@@ -49,7 +49,13 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) planar_reflections: bool,
     pub(in crate::renderer) legacy_fog: bool,
     pub(in crate::renderer) jump_shade: bool,
+    /// The GodotOcean is live (simulation, OceanSurface pass). World shaders
+    /// carry no ocean code; this alone no longer selects the Enhanced family.
     pub(in crate::renderer) ocean: bool,
+    /// Set only on the variant of PSOs that draw the ocean clipmap itself
+    /// (`ocean_surface_variant`): their own Enhanced (ocean-capable) layout and
+    /// module, independent of the world family. Never set on a world variant.
+    pub(in crate::renderer) ocean_surface: bool,
     /// Wetness/puddle shading compiled in. Off for dry scenes (see `weather_surface_needed`).
     pub(in crate::renderer) weather_surface: bool,
     /// r_fullbright / r_vertexLight / r_lightmap active.
@@ -340,6 +346,7 @@ impl WorldShaderVariantKey {
             && !self.ray_traced_shadows
             && !self.planar_reflections
             && !self.ocean
+            && !self.ocean_surface
             && !self.weather_surface
             && !self.baked_sun_relight
             && !self.classic_render_flags
@@ -377,17 +384,29 @@ impl WorldShaderVariantKey {
         self
     }
 
+    /// The ocean clipmap PSOs' variant: the world's features on the Enhanced
+    /// (ocean-capable) layout and module.
+    pub(in crate::renderer) fn ocean_surface_variant(self) -> Self {
+        Self { ocean_surface: true, ..self }
+    }
+
     pub(in crate::renderer) fn base_pass_key(mut self) -> Self {
         self.legacy_dlights = false;
         self
     }
 
     pub(in crate::renderer) fn family(self) -> WorldShaderFamily {
+        // Area lights run in the same clustered loop as point lights (the
+        // cluster/dynamic light modules are common to both families). Must not
+        // depend on program_mode: general PSOs normalize it before choosing
+        // their layout.
         if (self.point_lights && !self.lean_point_lights)
-            || self.area_lights
+            || (self.area_lights && !self.lean_point_lights)
             || self.irradiance_volume
             || self.live_gi // existing GI-capable physical layout, not a recipe restriction
-            || self.ocean
+            || self.ocean_surface
+            // Temporary family A/B: the previous rule (ocean forced Enhanced).
+            || (self.ocean && super::programs::ab_force_enhanced_dry())
         {
             WorldShaderFamily::Enhanced
         } else {
@@ -589,6 +608,9 @@ impl WorldShaderVariantKey {
         if self.ocean {
             enabled.push("ocean");
         }
+        if self.ocean_surface {
+            enabled.push("ocean-surface");
+        }
         if self.weather_surface {
             enabled.push("wet");
         }
@@ -710,12 +732,16 @@ mod forward_plus_lean_tests {
         assert!(v.compilation_constants().contains(&("ENABLE_POINT_LIGHTS", 1.0)));
         let m = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_EXPLICIT_LIGHTMAP, MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP], 0.0);
         assert_ne!(m.for_variant(v, false).flags_w & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP, 0);
+        // Area lights share the Lean clustered loop when point lights are Lean.
+        assert_eq!(WorldShaderVariantKey { area_lights: true, ..v }.family(), WorldShaderFamily::Lean);
         for enhanced in [WorldShaderVariantKey { lean_point_lights: false, ..v },
-            WorldShaderVariantKey { area_lights: true, ..v },
+            WorldShaderVariantKey { area_lights: true, lean_point_lights: false, ..v },
             WorldShaderVariantKey { irradiance_volume: true, ..v },
             WorldShaderVariantKey { live_gi: true, ..v },
-            WorldShaderVariantKey { ocean: true, ..v }] {
+            WorldShaderVariantKey { ocean_surface: true, ..v }] {
             assert_eq!(enhanced.family(), WorldShaderFamily::Enhanced);
         }
+        // The live ocean no longer promotes the world; only its own PSOs are Enhanced.
+        assert_eq!(WorldShaderVariantKey { ocean: true, ..v }.family(), WorldShaderFamily::Lean);
     }
 }

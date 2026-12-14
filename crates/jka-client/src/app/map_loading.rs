@@ -78,6 +78,7 @@ pub(in crate::app) struct PerfSample {
     /// `waitshadermode`: hold until this r_fragmentShaderMode is requested and
     /// active with no variant compiling; `duration` is then the timeout.
     pub(in crate::app) ready_mode: Option<u8>,
+    pub(in crate::app) wait_for_bake: bool,
 }
 
 pub(in crate::app) struct MapLoadingState {

@@ -147,9 +147,6 @@ fn additive_weighted_sample(texel: vec4<f32>, m: Material, vertex_color: vec4<f3
     if (texel_encoded) { linear_texel = vec4<f32>(legacy_rgb_decode(texel.rgb), texel.a); }
     let encoded_tint = uses_legacy_constant_tint(m.header.w);
     sample = legacy_constant_sample(linear_texel, m.color.rgb, encoded_tint) * additive_stage_tint(m, vertex_color, encoded_tint);
-    if ((m.header.w & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
-        sample = vec4<f32>(sample.rgb * sky_gain, sample.a);
-    }
     if ((m.header.z & MATERIAL_FLAG_LEGACY_SRGB) != 0u) {
         let has_wave = (m.header.z & MATERIAL_FLAG_RGB_WAVE) != 0u && !jk2_encoded_wave();
         var wave = 1.0;
@@ -157,6 +154,9 @@ fn additive_weighted_sample(texel: vec4<f32>, m: Material, vertex_color: vec4<f3
             wave = rgb_wave_glow(m.wave_funcs.x, m.wave_rgb, additive_time(m));
         }
         sample = legacy_additive_source(sample, wave, has_wave);
+    }
+    if ((m.header.w & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
+        sample = vec4<f32>(sample.rgb * sky_gain, sample.a);
     }
     // Encode EACH source before weighting/summing: E(a + b) differs from E(a) + E(b).
     if (LEGACY_WORLD_ENCODED_BLEND) {
@@ -172,9 +172,10 @@ fn additive_weighted_sample(texel: vec4<f32>, m: Material, vertex_color: vec4<f3
 }
 fn additive_fused_contributions(input: AdditiveVertexOut, count: u32) -> vec4<f32> {
     var overlay_sky_gain = vec3<f32>(1.0);
-    if (ENABLE_BAKED_SUN_RELIGHT && (lighting_settings.baked_sun_debug_mode.w & (1u << 8u)) != 0u
+    if (ENABLE_BAKED_SUN_RELIGHT && (!ENABLE_CLASSIC_RENDER_FLAGS || camera.render_flags.z == 0u)
+        && input.lightmap_uv.x >= 0.0 && (lighting_settings.baked_sun_debug_mode.w & (1u << 7u)) != 0u
         && ((material.header.w | additive_stage1.header.w | additive_stage2.header.w) & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
-        overlay_sky_gain = baked_sky_overlay_gain(input.lightmap_uv);
+        overlay_sky_gain = relit_environment_overlay_gain(input.lightmap_uv, input.world_position, input.world_normal);
     }
     let base = textureSample(base_texture, base_sampler, vanilla_wake_uv(input.uv, vanilla_wake_slope(input.world_position, material.header.w, material.header.z, material.header.x)));
     var total = additive_weighted_sample(base, material, input.color, overlay_sky_gain, encoded_modulation_stage());

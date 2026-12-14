@@ -967,6 +967,41 @@ pub(in crate::renderer) fn create_ocean_far_pipeline(
 }
 
 impl Renderer {
+    /// The OceanSurface PSO: `ocean_pipeline_key()` state through vs_ocean /
+    /// fs_ocean, always on the Enhanced (ocean-capable) layout and module, so a
+    /// live ocean never changes the world family. Compiled on the pipeline
+    /// worker like the far ocean; until it is ready the authored water draws.
+    pub(in crate::renderer) fn ensure_ocean_surface_pipeline(&mut self) {
+        if !self.ocean_enabled { return; }
+        let Some(world) = self.world.as_ref() else { return; };
+        let variant = world.active_pipeline_variant;
+        if !variant.ocean { return; }
+        if world.pipeline_variants.get(&variant)
+            .is_none_or(|p| p.ocean_surface_pipeline.is_some()) { return; }
+        let format = self.scene_format();
+        let samples = self.msaa_samples;
+        let key = PipelineJobKey::new("ocean-surface", 0, pipeline_hash(&(variant, format, samples)));
+        if let Some(pipeline) = self.pipeline_jobs.take_ready::<wgpu::RenderPipeline>(key) {
+            if let Some(pipelines) = self.world.as_mut()
+                .and_then(|world| world.pipeline_variants.get_mut(&variant)) {
+                pipelines.ocean_surface_pipeline = Some(pipeline);
+            }
+            return;
+        }
+        let surface = variant.ocean_surface_variant().base_pass_key();
+        let (layout, shader) = if variant.ray_traced_shadows {
+            let Some(rt) = self.ray_traced_shadows.as_ref() else { return; };
+            (rt.world_pipeline_layout.clone(), rt.world_shader_for_variant(surface).clone())
+        } else {
+            (self.world_pipeline_layout.clone(), self.world_shader.clone())
+        };
+        let device = self.device.clone();
+        self.pipeline_jobs.request(key, "ocean surface", move || {
+            crate::renderer::create_world_pipeline(&device, &layout, &shader, format,
+                ocean_pipeline_key(), samples, false, false, Some(surface), false, None)
+        });
+    }
+
     /// Enqueue work only when infinite far water is actively requested, with
     /// the same cancellation/worker machinery as other optional pipelines.
     pub(in crate::renderer) fn ensure_ocean_far_pipeline(&mut self) {
@@ -974,7 +1009,7 @@ impl Renderer {
         let Some(world) = self.world.as_ref() else { return; };
         if !world.ocean_sky_regions.iter().any(Option::is_some) { return; }
         let variant = world.active_pipeline_variant;
-        if !variant.ocean || variant.family() != WorldShaderFamily::Enhanced {return;}
+        if !variant.ocean {return;}
         if self.world.as_ref().and_then(|world|
             world.pipeline_variants.get(&variant))
             .is_some_and(|p| p.ocean_far_pipeline.is_some()) {return;}
@@ -990,7 +1025,7 @@ impl Renderer {
         }
         let (layout, shader) = if variant.ray_traced_shadows {
             let Some(rt) = self.ray_traced_shadows.as_ref() else {return;};
-            (rt.world_pipeline_layout.clone(), rt.world_shader_for_variant(variant).clone())
+            (rt.world_pipeline_layout.clone(), rt.world_shader_for_variant(variant.ocean_surface_variant()).clone())
         } else {
             (self.world_pipeline_layout.clone(), self.world_shader.clone())
         };
@@ -1002,7 +1037,7 @@ impl Renderer {
 }
 
 /// Submerged Hybrid: Blue Water's own clipmap vertices (`OceanVertex`) through
-/// the Godot ocean material, `vs_ocean_native` with the ocean key's `fs_main`
+/// the Godot ocean material, `vs_ocean_native` with the ocean key's `fs_ocean`
 /// state, so only the mesh differs from the Godot water drawn above. With
 /// `wireframe`, its r_showtris overlay (`fs_wireframe`, lines, depth tested).
 pub(in crate::renderer) fn create_ocean_native_mesh_pipeline(
@@ -1049,7 +1084,7 @@ pub(in crate::renderer) fn create_ocean_native_mesh_pipeline(
             count: samples, ..Default::default()
         },
         fragment: Some(wgpu::FragmentState {
-            module: shader, entry_point: Some(if wireframe { "fs_wireframe" } else { "fs_main" }),
+            module: shader, entry_point: Some(if wireframe { "fs_wireframe" } else { "fs_ocean" }),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: if wireframe { &[] } else { constants.as_slice() }, ..Default::default()
             },
@@ -1078,7 +1113,7 @@ impl Renderer {
     pub(in crate::renderer) fn ensure_ocean_native_mesh_pipelines(&mut self, wireframe: bool) {
         let Some(world) = self.world.as_ref() else { return; };
         let variant = world.active_pipeline_variant;
-        if !variant.ocean || variant.family() != WorldShaderFamily::Enhanced { return; }
+        if !variant.ocean { return; }
         let Some(compiled) = world.pipeline_variants.get(&variant) else { return; };
         let wanted = [compiled.ocean_native_mesh_pipeline.is_none(),
             wireframe && self.wireframe_supported && compiled.ocean_native_mesh_wireframe_pipeline.is_none()];
@@ -1098,7 +1133,7 @@ impl Renderer {
             }
             let (layout, shader) = if variant.ray_traced_shadows {
                 let Some(rt) = self.ray_traced_shadows.as_ref() else { return; };
-                (rt.world_pipeline_layout.clone(), rt.world_shader_for_variant(variant).clone())
+                (rt.world_pipeline_layout.clone(), rt.world_shader_for_variant(variant.ocean_surface_variant()).clone())
             } else {
                 (self.world_pipeline_layout.clone(), self.world_shader.clone())
             };
@@ -1323,8 +1358,8 @@ pub(in crate::renderer) fn material_minimal_entry(
 }
 
 /// Base-pass pipelines that use the shared `shade_surface` material code. Sky and
-/// fused additive entry points keep the general program, and so does the key the
-/// ocean PSO takes over while the ocean is on. Every other stage is specialized,
+/// fused additive entry points keep the general program, and so does the ocean's
+/// key (stages sharing it; the ocean surface has its own PSO). Every other stage is specialized,
 /// transparent ones included, as in TaystJK: with the classification key
 /// (`MaterialFragmentKey::for_variant`) blended stages collapse into a few PSOs.
 pub(in crate::renderer) fn material_specialization_eligible(key: &PipelineKey) -> bool {
@@ -1486,8 +1521,8 @@ fn log_material_specialization(
             program_variant(variant, material), material, pipeline.class != DrawClass::Opaque,
             (pipeline.auto_sprite || pipeline.auto_sprite2), pipeline.legacy_srgb_three_stage,
         )).collect::<BTreeSet<_>>();
-        println!("[WORLD STAGE RECIPES] mode={} prepared_recipes={} program_pairs={} pipelines={} coverage={families:?} fallbacks={fallbacks:?} compile_ms={:.1}",
-            super::programs::active_mode(variant), jobs.len(), programs.len(), pipelines.len(), started.elapsed().as_secs_f64()*1000.0);
+        println!("[WORLD STAGE RECIPES] mode={} variant=[{}] prepared_recipes={} program_pairs={} pipelines={} coverage={families:?} fallbacks={fallbacks:?} compile_ms={:.1}",
+            super::programs::active_mode(variant), variant.short_label(), jobs.len(), programs.len(), pipelines.len(), started.elapsed().as_secs_f64()*1000.0);
     }
 }
 
@@ -1543,8 +1578,7 @@ impl WorldPipelineReuseCatalog {
                 }
             }
             for (&key, pipeline) in &set.pipelines {
-                let fog = variant.legacy_fog
-                    && !(variant.ocean && key == ocean_pipeline_key());
+                let fog = variant.legacy_fog;
                 self.insert(WorldPassPipelineIdentity::new(
                     variant, WorldPipelinePass::Base { authored_fog: fog },
                     key, format, samples,
@@ -1791,14 +1825,11 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         .then(|| super::shader_input::map_stage_scope(device));
     // Every eligible material has a specialized PSO in this complete variant.
     // The general base PSO is never selected for such a key; retain general
-    // pipelines for sky, fused stages and the authored ocean path only.
-    let mut base_jobs = plan.base_keys.iter().copied()
+    // pipelines for sky, fused stages and the ocean-key stages only. The ocean
+    // surface itself has its own PSO (`ensure_ocean_surface_pipeline`).
+    let base_jobs = plan.base_keys.iter().copied()
         .filter(|key| !shader_variant.material_specialization || !material_specialization_eligible(key))
         .map(|key| (key, shader_variant.legacy_fog)).collect::<Vec<_>>();
-    if shader_variant.ocean {
-        base_jobs.retain(|&(key, _)| key != ocean_pipeline_key());
-        base_jobs.push((ocean_pipeline_key(), false));
-    }
     // The first seven pass groups already have exact logical job counts.
     // Publish them together on the runtime worker, without extra scans or
     // moving specialization/dedup work ahead of cancellation checkpoints.
@@ -2042,6 +2073,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         encoded_fog_pipelines,
         encoded_world_pipelines,
         encoded_no_height_keys: plan.encoded_no_height_keys.clone(),
+        ocean_surface_pipeline: None,
         ocean_far_pipeline: None,
         ocean_native_mesh_pipeline: None,
         ocean_native_mesh_wireframe_pipeline: None,
@@ -2103,12 +2135,6 @@ pub(in crate::renderer) fn create_world_pipelines(
         .into_iter()
         .map(|key| (key, legacy_fog))
         .collect::<Vec<_>>();
-    if shader_variant.is_some_and(|key| key.ocean) {
-        // Ocean never uses the legacy-fog entry point. Avoid compiling the
-        // exact same native key twice within one general pipeline batch.
-        jobs.retain(|&(key, _)| key != ocean_pipeline_key());
-        jobs.push((ocean_pipeline_key(), false));
-    }
     let keys = jobs.iter().map(|&(key, _)| key).collect::<Vec<_>>();
     let compiled = compile_pipeline_jobs("world", jobs, |&(key, fog)| {
         create_world_pipeline(

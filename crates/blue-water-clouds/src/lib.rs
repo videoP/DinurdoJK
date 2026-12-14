@@ -1,5 +1,7 @@
 //! Preserved Blue Water volumetric clouds on the JKA device.
 pub use glam as math;
+#[path = "../../../vendor/blue-water-sea-and-sky/clouds/src/cached_sky.rs"]
+pub mod cached_sky;
 #[path = "../../../vendor/blue-water-sea-and-sky/clouds/src/aerial.rs"]
 pub mod aerial;
 #[path = "../../../vendor/blue-water-sea-and-sky/clouds/src/cascades.rs"]

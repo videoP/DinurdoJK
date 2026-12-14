@@ -15,10 +15,6 @@ if (((camera.render_flags.y & (3u << 24u)) != 0u)) {
         discard;
     }
     
-    if ((input.ocean_vertex >= 1.0 && ocean.appearance_b.w >= 8.0)) {
-        return hybrid_rendered_mesh_debug(input);
-    }
-    
     if (((material_flags_w() & MATERIAL_FLAG_GLASS) != 0u)) {
         return promoted_glass(input, front);
     }
@@ -44,10 +40,6 @@ if (((camera.render_flags.y & (3u << 24u)) != 0u)) {
         (!ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u)
     ))) {
         discard;
-    }
-    
-    if ((input.ocean_vertex >= 1.0 && ocean.appearance_b.w >= 8.0)) {
-        return hybrid_rendered_mesh_debug(input);
     }
     
     if (((material_flags_w() & MATERIAL_FLAG_GLASS) != 0u)) {

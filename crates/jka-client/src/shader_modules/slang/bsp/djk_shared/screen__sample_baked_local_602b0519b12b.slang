@@ -13,7 +13,7 @@ let dims = int2(textureDimensions(baked_local_texture));
 
 
 bool composed_lightmap_receiver(VertexOut input) {
-return (lighting_settings.baked_sun_debug_mode.z & 3u) != 0u && lightmapped_shadow_receiver(input);
+return (lighting_settings.baked_sun_debug_mode.z & 35u) != 0u && lightmapped_shadow_receiver(input);
 }
 
 

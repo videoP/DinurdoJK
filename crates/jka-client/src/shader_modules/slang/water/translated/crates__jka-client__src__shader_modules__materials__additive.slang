@@ -149,9 +149,6 @@ float4 additive_weighted_sample(float4 texel, Material m, float4 vertex_color, f
     if (texel_encoded) { linear_texel = float4(legacy_rgb_decode(texel.rgb), texel.a); }
     let encoded_tint = uses_legacy_constant_tint(m.header.w);
     wp_sample_value = legacy_constant_sample(linear_texel, m.color.rgb, encoded_tint) * additive_stage_tint(m, vertex_color, encoded_tint);
-    if ((m.header.w & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
-        wp_sample_value = float4(wp_sample_value.rgb * sky_gain, wp_sample_value.a);
-    }
     if ((m.header.z & MATERIAL_FLAG_LEGACY_SRGB) != 0u) {
         let has_wave = (m.header.z & MATERIAL_FLAG_RGB_WAVE) != 0u && !jk2_encoded_wave();
         var wave = 1.0;
@@ -161,6 +158,9 @@ float4 additive_weighted_sample(float4 texel, Material m, float4 vertex_color, f
         wp_sample_value = legacy_additive_source(wp_sample_value, wave, has_wave);
     }
     
+    if ((m.header.w & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
+        wp_sample_value = float4(wp_sample_value.rgb * sky_gain, wp_sample_value.a);
+    }
     if (LEGACY_WORLD_ENCODED_BLEND) {
         wp_sample_value = float4(legacy_rgb_encode(wp_sample_value.rgb), wp_sample_value.a);
     }
@@ -174,9 +174,10 @@ float4 additive_weighted_sample(float4 texel, Material m, float4 vertex_color, f
 }
 float4 additive_fused_contributions(AdditiveVertexOut wp_input, uint count) {
     var overlay_sky_gain = float3(1.0);
-    if (ENABLE_BAKED_SUN_RELIGHT && (lighting_settings.baked_sun_debug_mode.w & (1u << 8u)) != 0u
+    if (ENABLE_BAKED_SUN_RELIGHT && (!ENABLE_CLASSIC_RENDER_FLAGS || camera.render_flags.z == 0u)
+        && wp_input.lightmap_uv.x >= 0.0 && (lighting_settings.baked_sun_debug_mode.w & (1u << 7u)) != 0u
         && ((material.header.w | additive_stage1.header.w | additive_stage2.header.w) & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
-        overlay_sky_gain = baked_sky_overlay_gain(wp_input.lightmap_uv);
+        overlay_sky_gain = relit_environment_overlay_gain(wp_input.lightmap_uv, wp_input.world_position, wp_input.world_normal);
     }
     let base = wp_sample(base_texture, base_sampler, vanilla_wake_uv(wp_input.uv, vanilla_wake_slope(wp_input.world_position, material.header.w, material.header.z, material.header.x)));
     var total = additive_weighted_sample(base, material, wp_input.color, overlay_sky_gain, encoded_modulation_stage());

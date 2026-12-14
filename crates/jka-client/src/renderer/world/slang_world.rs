@@ -547,6 +547,30 @@ struct MapStages {
 
 static MAP_SCOPES: Mutex<Vec<Weak<MapStages>>> = Mutex::new(Vec::new());
 
+/// A source-level Slang failure is deterministic for its compiler identity
+/// (route, entry, source dependencies and defines). Remember a bounded set
+/// for the process so later PSOs sharing that stage go straight to the WGSL
+/// fallback instead of repeating a multi-second compile and its diagnostics.
+/// Only compiler errors qualify; binding remap/validation depends on the map.
+static FAILED_COMPILES: Mutex<std::collections::VecDeque<([u8; 32], String)>> =
+    Mutex::new(std::collections::VecDeque::new());
+const MAX_FAILED_COMPILES: usize = 64;
+
+pub(super) fn remembered_compile_failure(digest: &[u8; 32]) -> Option<String> {
+    FAILED_COMPILES.lock().unwrap_or_else(|p| p.into_inner()).iter()
+        .find(|(id, _)| id == digest)
+        .map(|(_, error)| format!("previous identical Slang compile failed: {error}"))
+}
+
+pub(super) fn remember_compile_failure(digest: [u8; 32], error: &str) {
+    if !error.starts_with("compile Slang shader") { return; }
+    let mut failed = FAILED_COMPILES.lock().unwrap_or_else(|p| p.into_inner());
+    if failed.iter().any(|(id, _)| *id == digest) { return; }
+    if failed.len() == MAX_FAILED_COMPILES { failed.pop_front(); }
+    // The first line identifies the failure; the full text was already logged.
+    failed.push_back((digest, error.lines().next().unwrap_or_default().to_owned()));
+}
+
 pub(in crate::renderer::world) fn map_stage_scope(device: &wgpu::Device) -> impl Drop {
     struct Scope(Arc<MapStages>);
     impl Drop for Scope {
@@ -741,8 +765,12 @@ pub(super) fn prepare_stage(
                     validate_fragment(&words, route)?;
                     Ok((unmapped, words))
                 };
+                if let Some(error) = remembered_compile_failure(&digest) {
+                    return Err(error);
+                }
                 let ((unmapped, words), linked) = crate::slang_runtime::compile_validated(
-                    &text, entry, stage, &defines, FLAGS, route.profile(), VERSION, linked_digest.is_some(), prepare)?;
+                    &text, entry, stage, &defines, FLAGS, route.profile(), VERSION, linked_digest.is_some(), prepare)
+                    .inspect_err(|error| remember_compile_failure(digest, error))?;
                 actual_digest = if linked { linked_digest.unwrap() } else { digest };
                 if let (Some(root), Some(path)) = (&root, &path) {
                     let written = spirv_store::write(root, path, &actual_digest, &unmapped);

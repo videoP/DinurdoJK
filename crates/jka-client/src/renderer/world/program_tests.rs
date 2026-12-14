@@ -999,32 +999,18 @@ fn trace_stage_eligibility_matches_program_selection() {
 }
 
 #[test]
-fn hybrid_ocean_dry_stages_use_lean_programs() {
+fn live_ocean_keeps_the_world_family() {
     let mut pipeline = super::super::pipelines::ocean_pipeline_key();
     pipeline.class = crate::renderer::DrawClass::Opaque;
     let wall = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
     let mode1 = WorldShaderVariantKey { material_specialization: true, ocean: true, ..Default::default() };
-    assert_eq!(mode1.family(), WorldShaderFamily::Enhanced);
-    let key = program_key(mode1, pipeline, wall);
-    assert_eq!(key.program, StageProgram::SpecializedLean);
-    let effective = program_variant(mode1, key);
-    assert!(!effective.ocean && effective.family() == WorldShaderFamily::Lean);
-    // The Enhanced-module specialization keeps the real variant.
-    assert!(program_variant(mode1, MaterialFragmentKey { program: StageProgram::Specialized, ..key }).ocean);
-    // Mode 1 on a dry variant is unchanged.
-    assert_eq!(program_key(WorldShaderVariantKey { ocean: false, ..mode1 }, pipeline, wall).program, StageProgram::Specialized);
-    // Another Enhanced feature or RT keeps the Enhanced program.
-    for blocked in [
-        WorldShaderVariantKey { irradiance_volume: true, ..mode1 },
-        WorldShaderVariantKey { ray_traced_shadows: true, ..mode1 },
-    ] {
-        assert!(dry_variant(blocked).is_none());
-        assert_eq!(program_key(blocked, pipeline, wall).program, StageProgram::Specialized);
-    }
+    // The clipmap has its own Enhanced PSO; the world stays Lean.
+    assert_eq!(mode1.family(), WorldShaderFamily::Lean);
+    assert_eq!(mode1.ocean_surface_variant().family(), WorldShaderFamily::Enhanced);
+    assert!(dry_variant(mode1).is_none());
+    assert_eq!(program_key(mode1, pipeline, wall).program, StageProgram::Specialized);
     let generated = WorldShaderVariantKey { program_mode: WorldProgramMode::Generated, ..mode1 };
-    let key = program_key(generated, pipeline, wall);
-    assert_eq!(key.program, StageProgram::GeneratedBasic);
-    assert!(!program_variant(generated, key).ocean);
+    assert_eq!(program_key(generated, pipeline, wall).program, StageProgram::GeneratedBasic);
 }
 
 #[test]
@@ -1135,10 +1121,16 @@ fn hybrid_lean_lighting_uses_generated_enhanced_receivers() {
     // Lit stages never reach the unlit minimal entry.
     let plain = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
     assert_ne!(program_key(lit, pipeline, plain).program, StageProgram::Minimal);
-    // Lean point lights no longer block the dry ocean delegation in Hybrid.
+    // A live ocean does not change the world family.
     let ocean = WorldShaderVariantKey { ocean: true, ..lit };
-    assert_eq!(dry_variant(ocean), Some(lit));
+    assert_eq!(ocean.family(), WorldShaderFamily::Lean);
     assert_eq!(program_key(ocean, pipeline, receiver).program, StageProgram::GeneratedEnhanced);
+    // The irradiance volume is carried by the Lean templates in Hybrid only.
+    let irradiance = WorldShaderVariantKey { irradiance_volume: true, ..lit };
+    assert_eq!(irradiance.family(), WorldShaderFamily::Enhanced);
+    assert!(supported_variant(irradiance));
+    assert_eq!(program_key(irradiance, pipeline, receiver).program, StageProgram::GeneratedEnhanced);
+    assert!(!supported_variant(WorldShaderVariantKey { program_mode: WorldProgramMode::Specialized, ..irradiance }));
 }
 
 #[test]

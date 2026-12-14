@@ -1244,7 +1244,7 @@ commands! {
         }
     }
 
-    cmd_waitshadermode ["waitshadermode", ] ("waitshadermode <mode> [timeout]", "Wait for r_fragmentShaderMode <mode> to be active with no world variant compiling.", CommandScope::Always) |self, command| {
+    cmd_waitshadermode ["waitshadermode", ] ("waitshadermode <mode> [timeout] [bake]", "Wait for r_fragmentShaderMode <mode> to be active with no world variant compiling. Add bake to require completed static lighting.", CommandScope::Always) |self, command| {
         let words: Vec<_> = command.split_whitespace().collect();
         match words.as_slice() {
             [_verb, arguments @ ..] => {

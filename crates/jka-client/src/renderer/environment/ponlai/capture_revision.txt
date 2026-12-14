@@ -1,1 +1,4 @@
 d4c8175d4065ed04ba72af2619ccd8a9b9a4910fb38519ec805164f232b5dab6
+ponlai-cloud-distance-horizon-v1
+ponlai-full-only-distant-optical-depth-v2
+ponlai-200km-thinner-clouds-additive-horizon-v3

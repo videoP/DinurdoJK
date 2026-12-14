@@ -51,25 +51,29 @@ float4 sample_clouds(float3 direction) {
     }
     return cloud;
 }
-// Authored JKA sky (r_skyBackend 0): clouds only, premultiplied over the sky stages already drawn.
+// Match the live SDR scene overlay (premultiplied output).
+float4 cloud_sdr(float4 cloud) {
+    float a=clamp(cloud.a,0.0,1.0);
+    if(a<=0.0) return float4(0.0);
+    float3 rgb=max(cloud.rgb,float3(0.0));
+    return float4(a*(rgb/(a+rgb)),a);
+}
 [shader("fragment")]
 float4 sky_clouds(float4 pixel:SV_Position):SV_Target0 {
     if(panorama.params.x<=0.5) return float4(0.0);
     float4 cloud=sample_clouds(pixel_direction(pixel));
-    if(panorama.params.z>0.5 && cloud.a>1e-4) {
-        float3 c=max(cloud.rgb/cloud.a,float3(0.0));
-        cloud=float4(c/(1.0+c)*cloud.a,cloud.a);
-    }
+    if(panorama.params.z>0.5) return cloud_sdr(cloud);
     return cloud;
 }
 [shader("fragment")]
 float4 sky_color(float4 pixel:SV_Position):SV_Target0 {
     float3 direction=pixel_direction(pixel);
     float3 radiance=sample_sky_faces(direction);
+    if(panorama.params.z>0.5) {radiance=max(radiance,float3(0.0));radiance=radiance/(1.0+radiance);}
     if(panorama.params.x>0.5) {
         float4 cloud=sample_clouds(direction);
+        if(panorama.params.z>0.5) cloud=cloud_sdr(cloud);
         radiance=cloud.rgb+radiance*(1.0-cloud.a);
     }
-    if(panorama.params.z>0.5) {radiance=max(radiance,float3(0.0));radiance=radiance/(1.0+radiance);}
     return float4(radiance,1.0);
 }

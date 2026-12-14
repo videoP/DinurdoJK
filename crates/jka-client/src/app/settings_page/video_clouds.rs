@@ -38,7 +38,7 @@ impl App {
         rows.set_default(Some(Value::Index(usize::from(d.cloud_model()))));
         if v.cloud_model() == 2 {
             rows.note(if v.sky_backend == 2 && v.fast_sky == 0 && !v.sky_fractal_override {
-                "Ponlai: upstream clouds and cirrus, cached with the sky. Weather and haze controls are on the Sky page."
+                "Ponlai: upstream clouds and cirrus, cached with the sky. Haze controls are on the Sky page."
             } else { "Ponlai clouds with Vanilla/Blue Water sky are not implemented yet; no substitute clouds are drawn." }, Tone::Dim);
         }
         rows.choice(act(|app, value| if let Value::Index(k) = value {
@@ -56,13 +56,15 @@ impl App {
             "Moving cloud shadows on BSP surfaces.", "r_cloudShadows", v.cloud_shadows);
         rows.reset_by(on_off(d.cloud_shadows), reset_env(u::ENV_ROW_CLOUD_SHADOWS));
         rows.disable_last(!on);
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_cloud_coverage(n) }),
-            "Cloud coverage",
-            "Fraction of sky filled with clouds. During Relight map, coverage also softens and weakens replacement sunlight and progressively removes the old baked direct sun. Static penumbrae require CSM.",
-            "", v.cloud_coverage, 0.0, 1.0, 0.01);
-        rows.display_last(&percent(v.cloud_coverage));
-        rows.reset_by(&percent(d.cloud_coverage), reset_env(u::ENV_ROW_CLOUD_COVERAGE));
-        rows.disable_last(!on);
+        if v.cloud_model() != 2 {
+            rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_cloud_coverage(n) }),
+                "Cloud coverage",
+                "Fraction of sky filled with clouds. During Relight map, coverage also softens and weakens replacement sunlight and progressively removes the old baked direct sun. Static penumbrae require CSM.",
+                "", v.cloud_coverage, 0.0, 1.0, 0.01);
+            rows.display_last(&percent(v.cloud_coverage));
+            rows.reset_by(&percent(d.cloud_coverage), reset_env(u::ENV_ROW_CLOUD_COVERAGE));
+            rows.disable_last(!on);
+        }
 
         rows.section("Render cost");
         let current = RESOLUTIONS.iter().position(|r| *r == v.cloud_render_resolution).unwrap_or(1);
@@ -85,23 +87,25 @@ impl App {
     fn ponlai_cloud_rows(&self, rows: &mut Rows) {
         let s = &self.video.blue_water_environment;
         rows.note("Wind follows the Weather page wind (speed and direction); each capture freezes it.", Tone::Faint);
-        let custom = s.ponlai_cloud_cover >= 0.0;
-        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_sky_environment(|s| s.ponlai_cloud_cover = if on { 0.5 } else { -1.0 }) }),
-            "Cloud cover override", "Upstream 'cloud cover override': replaces the weather's coverage. Off follows the weather.",
-            "", custom);
-        rows.set_default(Some(Value::Bool(false)));
-        if custom {
-            rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.ponlai_cloud_cover = n) }),
-                "Cloud cover", "Fraction of the sky the clouds cover.", "r_ponlaiCloudCover", s.ponlai_cloud_cover, 0.0, 1.0, 0.01);
-            rows.display_last(&percent(s.ponlai_cloud_cover));
-        }
-        // Upstream debug tunables (SkyLook.ts / HazeLook.ts), for the selected weather.
         let w = usize::from(s.ponlai_weather.min(3));
         let tune = &s.ponlai_tune;
         let base = crate::blue_water_environment::PonlaiTune::default();
         let name = ["Clear", "Fair", "Cloudy", "Overcast"][w];
+        let coverage_default = crate::blue_water_environment::PONLAI_COVERAGE[w];
+        rows.section("Ponlai clouds");
+        rows.choice(act(|app, value| if let Value::Index(k) = value {
+                app.edit_sky_environment(|s| s.ponlai_weather = k.min(3) as u8)
+            }), "Weather preset", "Native weather preset; each remembers its own coverage and cloud tuning.",
+            "r_ponlaiWeather", &["Clear", "Fair", "Cloudy", "Overcast"], w);
+        rows.set_default(Some(Value::Index(usize::from(Sky::default().ponlai_weather))));
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.edit_sky_environment(|s| s.ponlai_cloud_cover[usize::from(s.ponlai_weather.min(3))] = n)
+            }), "Cloud coverage", "Native coverage for this weather preset. Reset restores its original coverage. Changes recapture the sky.",
+            "r_ponlaiCloudCover", s.ponlai_cloud_cover[w], 0.0, 1.0, 0.01);
+        rows.display_last(&percent(s.ponlai_cloud_cover[w]));
+        rows.set_default(Some(Value::Number(coverage_default)));
         rows.section(&format!("Ponlai {} tuning", name.to_lowercase()));
-        rows.note("Upstream's debug tunables for the selected weather (sky.clouds.*, sky.weather.*). Each change recaptures the sky.", Tone::Faint);
+        rows.note("Upstream debug tunables for the selected weather. Each change recaptures the sky.", Tone::Faint);
         macro_rules! tune {
             ($label:expr, $help:literal, $cvar:literal, $field:ident, $lo:expr, $hi:expr, $step:expr, $log:expr) => {
                 rows.slider(act(|app, value| if let Value::Number(n) = value {
@@ -115,9 +119,34 @@ impl App {
         }
         tune!("Cloud base (m)", "Height of the cloud shell's base (sky.clouds.base).", "r_ponlaiCloudBase", base, 300.0, 6000.0, 10.0, false);
         tune!("Cloud top (m)", "Height of the cloud shell's top (sky.clouds.top).", "r_ponlaiCloudTop", top, 1500.0, 10000.0, 10.0, false);
-        tune!("Cloud type", "0 layered stratus to 1 heaped cumulus (sky.clouds.type).", "r_ponlaiCloudType", kind, 0.0, 1.0, 0.01, false);
+        // Preserve native per-weather values and console-authored intermediate values.
+        let kind = tune.kind[w];
+        let kind_choice = if kind == base.kind[w] { 0 } else if kind == 0.0 { 1 }
+            else if kind == 0.5 { 2 } else if kind == 1.0 { 3 } else { 4 };
+        let mut kind_labels = vec!["Weather default", "Stratus", "Mixed", "Cumulus"];
+        if kind_choice == 4 { kind_labels.push("Custom"); }
+        rows.dropdown(act(|app, value| if let Value::Index(k) = value {
+                if k < 4 {
+                    app.edit_sky_environment(|s| {
+                        let w = usize::from(s.ponlai_weather.min(3));
+                        s.ponlai_tune.kind[w] = match k { 1 => 0.0, 2 => 0.5, 3 => 1.0,
+                            _ => crate::blue_water_environment::PonlaiTune::default().kind[w] };
+                    });
+                }
+            }), "Cloud type", "Native layered stratus to heaped cumulus profile. Weather default preserves the upstream shape.",
+            "r_ponlaiCloudType", &kind_labels, kind_choice);
+        rows.set_default(Some(Value::Index(0)));
         tune!("Type spread", "How much the cloud type varies across the sky (sky.clouds.spread).", "r_ponlaiCloudSpread", spread, 0.0, 1.0, 0.01, false);
-        tune!("Far fade", "Fade of distant clouds toward the horizon (sky.clouds.farFade).", "r_ponlaiCloudFarFade", far_fade, 0.0, 1.0, 0.01, false);
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.edit_sky_environment(|s| {
+                    let w = usize::from(s.ponlai_weather.min(3));
+                    let mut km = s.ponlai_tune.draw_distance_km(); km[w] = n;
+                    s.ponlai_tune.set_draw_distance_km(km);
+                });
+            }), "Cloud draw distance (km)", "Maximum detailed cloud march distance. Distant clouds become less opaque before the smooth cutoff.",
+            "r_ponlaiCloudDrawDistance", tune.draw_distance_km()[w], 45.0, 200.0, 1.0);
+        rows.set_default(Some(Value::Number(base.draw_distance_km()[w])));
+        tune!("Horizon cloud coloring", "Strength of additive distant cloud coloration. Preserves the underlying sun/moon glow; 0 disables it.", "r_ponlaiHorizonCloud", horizon_cloud, 0.0, 1.0, 0.01, false);
         if crate::blue_water_environment::PONLAI_DECKED.contains(&w) {
             tune!("Shadow density", "Density of the clouds' shadow (sky.weather.shadowDensity).", "r_ponlaiShadowDensity", shadow_density, 0.02, 1.0, 0.01, true);
         } else {

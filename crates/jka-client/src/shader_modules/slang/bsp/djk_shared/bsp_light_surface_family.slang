@@ -31,6 +31,8 @@ let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 
 // @djk-relight-private realtime_ambient
 // @djk-relight-public
         unshadowed = lighting_settings.map_ambient.rgb;
+        if (cached_vertex) { unshadowed += lightmap; }
+        else if (lightmapped_shadow_receiver(input)) { unshadowed += realtime_bsp_sky(input.lightmap_uv); }
 // @djk-relight-end
     } else if (cached_vertex) {
         unshadowed = lightmap;

@@ -27,22 +27,53 @@ pub(in crate::renderer) fn piece_light(light: &scene::DynamicLight, piece: &[f32
     out
 }
 
-pub(in crate::renderer) fn source_enabled(light: &scene::DynamicLight, mask: u32) -> bool {
-    let reason = light.shader_promotion_mask & !FLARES;
-    let authored = light.shader_promotion_mask == 0
-        && light.emitter_normal.iter().any(|v| v.abs() > 1e-6);
-    let sources = reason | if authored { AUTHORED } else { 0 };
-    (sources & mask & (ALL & !FLARES)) != 0
-        && !(mask & AUTHORED != 0
-            && reason & crate::materials::SHADER_LIGHT_AUTHORED_OVERLAP != 0)
-        && light.surface_lighting
+// Authored lamps suppress overlapping shader promotions, but never flares.
+// A merged GPU light can have several sources with different permissions.
+fn source_bits(light: &scene::DynamicLight, authored_enabled: bool) -> u32 {
+    if !light.surface_lighting { return 0; }
+    let reason = light.shader_promotion_mask;
+    if authored_enabled && reason & crate::materials::SHADER_LIGHT_AUTHORED_OVERLAP != 0 {
+        return 0;
+    }
+    if reason == 0 && light.emitter_normal.iter().any(|v| v.abs() > 1e-6) {
+        return AUTHORED;
+    }
+    reason & (ALL & !FLARES)
 }
 
-/// Lamp-shadow selection can also use shadow-only world flares. The other
-/// source classes retain their existing independent illumination permissions.
+pub(in crate::renderer) fn source_enabled(light: &scene::DynamicLight, mask: u32) -> bool {
+    source_bits(light, mask & AUTHORED != 0) & mask != 0
+}
+
+fn shadow_bits(light: &scene::DynamicLight, authored_enabled: bool) -> u32 {
+    let flare = if light.surface_lighting { light.shader_promotion_mask & FLARES } else { 0 };
+    source_bits(light, authored_enabled) | flare
+}
+
 pub(in crate::renderer) fn shadow_source_enabled(light: &scene::DynamicLight, mask: u32) -> bool {
-    (mask & FLARES != 0 && light.shader_promotion_mask & FLARES != 0 && light.surface_lighting)
-        || source_enabled(light, mask)
+    shadow_bits(light, mask & AUTHORED != 0) & mask != 0
+}
+
+// Keep both cases so changing lamp settings never invalidates the index.
+// Only the immutable provenance is shared. Selection, PVS and the user's
+// enable mask remain live.
+pub(in crate::renderer) fn shadow_source_masks(
+    count: usize, sources: &[(usize, scene::DynamicLight)],
+) -> Vec<[u32; 2]> {
+    if sources.is_empty() { return Vec::new(); }
+    let mut masks = vec![[0; 2]; count];
+    for (index, light) in sources {
+        masks[*index][0] |= shadow_bits(light, false);
+        masks[*index][1] |= shadow_bits(light, true);
+    }
+    masks
+}
+
+impl crate::renderer::WorldGpu {
+    pub(in crate::renderer) fn shadow_source_active(&self, index: usize, mask: u32) -> bool {
+        self.shadow_source_masks.get(index)
+            .is_some_and(|bits| bits[usize::from(mask & AUTHORED != 0)] & mask != 0)
+    }
 }
 
 /// Per-light R32F irradiance stays within 64 MiB, independently of the sun.
@@ -570,11 +601,22 @@ impl crate::renderer::Renderer {
         self.activate_world_pipeline_variant();
         self.history_valid = false;
     }
-    /// Fully Realtime relighting ignores the authored lightmap entirely: no
-    /// sun/sky/lamp composition is built from it and the shader substitutes a
-    /// flat ambient term (`relighting_mode == 2`, Live).
+    /// Fully Realtime ignores authored lighting. Independent cached sky
+    /// visibility/diffuse augments ambient; directional and local lights stay live.
     pub(in crate::renderer) fn fully_realtime_world(&self) -> bool {
         self.sun_override && self.relighting_mode == 2
+    }
+    /// The settings route map lamps through the lamp lightmap (the same
+    /// `bake_local` condition the static-sun worker uses), whether or not
+    /// it is composed yet. Shader variants follow this, not bake readiness:
+    /// a pending bake must not select another world program family for the
+    /// second or so it takes (the map-load variant used to compile per-material
+    /// Enhanced programs for runtime area lights, then drop them on install).
+    pub(in crate::renderer) fn baked_local_lightmap_expected(&self) -> bool {
+        self.added_map_light_sources() != 0
+            && self.baked_sun_debug_mode == 0
+            && !self.fully_realtime_world()
+            && self.world.as_ref().is_none_or(|w| !w.static_sun.bake_failed())
     }
     pub(in crate::renderer) fn baked_local_lightmap_active(&self) -> bool {
         self.added_map_light_sources() != 0
@@ -592,10 +634,7 @@ impl crate::renderer::Renderer {
         index: usize,
     ) -> bool {
         self.baked_local_shadows
-            && world
-                .static_bake_sources
-                .iter()
-                .any(|(i, light)| *i == index && shadow_source_enabled(light, self.baked_local_sources))
+            && world.shadow_source_active(index, self.baked_local_sources)
     }
 
     pub(in crate::renderer) fn static_runtime_light_enabled(

@@ -20,9 +20,6 @@ float4 djk_sample = (float4)0;
     if ((texel_encoded)) { linear_texel = float4(legacy_rgb_decode(texel.rgb), texel.a); }
     let encoded_tint = uses_legacy_constant_tint(m.header.w);
     djk_sample = legacy_constant_sample(linear_texel, m.color.rgb, encoded_tint) * additive_stage_tint(m, vertex_color, encoded_tint);
-    if (((m.header.w & MATERIAL_FLAG_SKY_OVERLAY) != 0u)) {
-        djk_sample = float4(djk_sample.rgb * sky_gain, djk_sample.a);
-    }
     if (((m.header.z & MATERIAL_FLAG_LEGACY_SRGB) != 0u)) {
         let has_wave = (m.header.z & MATERIAL_FLAG_RGB_WAVE) != 0u && !jk2_encoded_wave();
         var wave = 1.0;
@@ -32,6 +29,9 @@ float4 djk_sample = (float4)0;
         djk_sample = legacy_additive_source(djk_sample, wave, has_wave);
     }
     
+    if ((m.header.w & MATERIAL_FLAG_SKY_OVERLAY) != 0u) {
+        djk_sample = float4(djk_sample.rgb * sky_gain, djk_sample.a);
+    }
     if ((LEGACY_WORLD_ENCODED_BLEND)) {
         djk_sample = float4(legacy_rgb_encode(djk_sample.rgb), djk_sample.a);
     }
@@ -47,9 +47,10 @@ float4 djk_sample = (float4)0;
 
 float4 additive_fused_contributions(AdditiveVertexOut input, uint count) {
 var overlay_sky_gain = float3(1.0);
-    if ((ENABLE_BAKED_SUN_RELIGHT && (lighting_settings.baked_sun_debug_mode.w & (1u << 8u)) != 0u
+    if ((ENABLE_BAKED_SUN_RELIGHT && (!ENABLE_CLASSIC_RENDER_FLAGS || camera.render_flags.z == 0u)
+        && input.lightmap_uv.x >= 0.0 && (lighting_settings.baked_sun_debug_mode.w & (1u << 7u)) != 0u
         && ((material.header.w | additive_stage1.header.w | additive_stage2.header.w) & MATERIAL_FLAG_SKY_OVERLAY) != 0u)) {
-        overlay_sky_gain = baked_sky_overlay_gain(input.lightmap_uv);
+        overlay_sky_gain = relit_environment_overlay_gain(input.lightmap_uv, input.world_position, input.world_normal);
     }
     let base = textureSample(base_texture, base_sampler, vanilla_wake_uv(input.uv, vanilla_wake_slope(input.world_position, material.header.w, material.header.z, material.header.x)));
     var total = additive_weighted_sample(base, djk_value_material(), input.color, overlay_sky_gain, encoded_modulation_stage());

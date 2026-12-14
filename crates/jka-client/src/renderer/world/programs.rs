@@ -33,8 +33,8 @@ impl WorldProgramMode {
 pub(in crate::renderer) enum StageProgram {
     #[default]
     Specialized,
-    /// Mode-1 specialization compiled from bsp_lean.wgsl for a dry stage while
-    /// Hybrid Ocean holds the variant in the Enhanced family (see `dry_variant`).
+    /// Mode-1 specialization compiled from bsp_lean.wgsl for a dry stage of an
+    /// ocean-promoted Enhanced world. No longer produced (see `dry_variant`).
     SpecializedLean,
     Minimal,
     SharedBasic,
@@ -74,27 +74,50 @@ impl VertexRecipe {
 }
 
 /// The scoped experimental feature envelope. Other configurations retain mode 1.
+/// Hybrid compiles Lean-source recipes against the Enhanced layout for the
+/// Enhanced-only features the Lean templates also carry: the composed live GI
+/// receiver and the irradiance volume (group 2 entries 13/14).
+fn recipe_family(v: WorldShaderVariantKey) -> WorldShaderFamily {
+    if v.program_mode == WorldProgramMode::Hybrid {
+        WorldShaderVariantKey { live_gi: false, irradiance_volume: false, ..v }.family()
+    } else {
+        v.family()
+    }
+}
+
 pub(in crate::renderer) fn supported_variant(v: WorldShaderVariantKey) -> bool {
-    let recipe_family = if v.program_mode == WorldProgramMode::Hybrid {
-        WorldShaderVariantKey { live_gi: false, ..v }.family()
-    } else { v.family() };
+    unsupported_variant_reason(v).is_none()
+}
+
+/// The first global feature that keeps `v` outside the recipe envelope.
+fn unsupported_variant_reason(v: WorldShaderVariantKey) -> Option<&'static str> {
     // Hybrid lit receivers use GeneratedEnhanced, which wraps the Lean fs_main
     // (clustered point/area lights, local shadows, cascaded sun shadow); see
     // `dynamic_lighting_live`. Shared/Generated modes keep the old restriction.
     let lit_recipes = v.program_mode == WorldProgramMode::Hybrid;
-    recipe_family == WorldShaderFamily::Lean
-        && (lit_recipes || !v.point_lights)
-        && !v.source_map_world
-        && !v.map_light_simulation
-        && !v.vertex_dlights
-        && (lit_recipes || !v.local_shadows)
-        && (lit_recipes || !v.cascaded_shadows)
-        && !v.ray_traced_shadows
-        && !v.weather_surface
-        && !v.classic_render_flags
-        && !v.planar_debug
-        && !v.dynamic_light_debug
-        && !v.sky_debug
+    if recipe_family(v) != WorldShaderFamily::Lean {
+        return Some(if v.point_lights && !v.lean_point_lights {
+            "envelope: point lighting forces Enhanced family"
+        } else if v.area_lights && !v.lean_point_lights {
+            "envelope: runtime area lighting forces Enhanced family"
+        } else {
+            "envelope: Enhanced family"
+        });
+    }
+    [
+        (!lit_recipes && v.point_lights, "envelope: point lights"),
+        (v.source_map_world, "envelope: Source-style map world"),
+        (v.map_light_simulation, "envelope: map light simulation"),
+        (v.vertex_dlights, "envelope: vertex dynamic lights"),
+        (!lit_recipes && v.local_shadows, "envelope: local shadows"),
+        (!lit_recipes && v.cascaded_shadows, "envelope: cascaded shadows"),
+        (v.ray_traced_shadows, "envelope: ray-traced shadows"),
+        (v.weather_surface, "envelope: weather surface"),
+        (v.classic_render_flags, "envelope: classic render flags"),
+        (v.planar_debug, "envelope: planar debug"),
+        (v.dynamic_light_debug, "envelope: dynamic-light debug"),
+        (v.sky_debug, "envelope: sky debug"),
+    ].into_iter().find_map(|(hit, reason)| hit.then_some(reason))
 }
 
 /// Hybrid Ocean promotes the whole variant to the Enhanced family (bsp.wgsl and
@@ -105,17 +128,26 @@ pub(in crate::renderer) fn supported_variant(v: WorldShaderVariantKey) -> bool {
 /// a subset of the Enhanced layout (identical groups 0/1/3/4, group 2 entries
 /// 0-9/16/17), so those programs are built against the Enhanced layout and draw
 /// with the frame's existing bind groups. RT variants keep their own modules.
-pub(in crate::renderer) fn dry_variant(v: WorldShaderVariantKey) -> Option<WorldShaderVariantKey> {
-    // Point-light buffers (group 2 entries 0/1) and local shadows (4/5) are in
-    // the shared Lean subset. Hybrid uses that; other modes keep the Enhanced
-    // module for lit ocean variants.
-    if !v.ocean || v.ray_traced_shadows
-        || (v.point_lights && v.program_mode != WorldProgramMode::Hybrid)
-    {
-        return None;
-    }
-    let dry = WorldShaderVariantKey { ocean: false, ..v };
-    (dry.family() == WorldShaderFamily::Lean).then_some(dry)
+/// Temporary Lean-vs-Enhanced A/B (2026-12-13): `DJK_AB_ENHANCED_DRY=1` at
+/// launch keeps dry stages on the Enhanced module. Use with
+/// r_fragmentShaderMode 1 and ocean on, where the only difference is the
+/// family. Remove once measured.
+/// Temporary family A/B (`DJK_AB_ENHANCED_DRY=1`): restores the previous rule
+/// that a live ocean promotes the whole world to Enhanced, dry stages included.
+pub(in crate::renderer) fn ab_force_enhanced_dry() -> bool {
+    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCE.get_or_init(|| {
+        let force = std::env::var_os("DJK_AB_ENHANCED_DRY").is_some_and(|value| value == "1");
+        if force { eprintln!("[FAMILY A/B] DJK_AB_ENHANCED_DRY=1: a live ocean keeps the world on the Enhanced module"); }
+        force
+    })
+}
+
+/// Formerly stripped `ocean` from stages of a world the live ocean had
+/// promoted to Enhanced. The ocean clipmap now has its own PSO variant
+/// (`ocean_surface_variant`), so the world family never needs escaping.
+pub(in crate::renderer) fn dry_variant(_v: WorldShaderVariantKey) -> Option<WorldShaderVariantKey> {
+    None
 }
 
 /// Whether a stage can reach the baked-sun/indirect relight code: an explicit
@@ -126,12 +158,12 @@ fn baked_relight_live(m: MaterialFragmentKey) -> bool {
         || (m.flags_w & (MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY)) != 0
 }
 
-/// The Lean surface adds clustered point/area light, local shadows and the
-/// cascaded sun shadow only for dynamic receivers and explicit lightmap
+/// The Lean surface adds clustered point/area light, local shadows, the
+/// irradiance volume and the cascaded sun shadow only for dynamic receivers and explicit lightmap
 /// stages marked DLIGHT_IN_LIGHTMAP. fs_world_minimal has none of these, so
 /// such stages need the fs_main-based GeneratedEnhanced recipe.
 fn dynamic_lighting_live(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
-    (v.point_lights || v.area_lights || v.local_shadows || v.cascaded_shadows)
+    (v.point_lights || v.area_lights || v.local_shadows || v.cascaded_shadows || v.irradiance_volume)
         && (m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
             || m.flags_w & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP != 0)
 }
@@ -245,8 +277,8 @@ fn ordinary_specialized_features(
         || p.auto_sprite || p.auto_sprite2 || p.deform_move || p.legacy_srgb_three_stage
         || m.tc_gen > 3
         || m.flags_w & (MATERIAL_FLAG_GLASS | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_VANILLA_WATER_WAKE) != 0
-        // Ocean is not excluded: only the reserved ocean pipeline draws ocean
-        // vertices (see `dry_variant`), so its fs_main branch is dead here.
+        // Ocean is not excluded: only the ocean surface PSO draws clipmap
+        // vertices, and world fs_main has no ocean branch.
         || v.ray_traced_shadows
     {
         return None;
@@ -551,15 +583,17 @@ pub(in crate::renderer) fn stage_rejection_reasons(
         exclude!(surface_deformation, "surface deformation enabled");
         exclude!(dynamic_light_debug, "dynamic-light debug enabled");
     } else {
-        if (if v.program_mode == WorldProgramMode::Hybrid { WorldShaderVariantKey { live_gi: false, ..v }.family() } else { v.family() }) != WorldShaderFamily::Lean {
+        if recipe_family(v) != WorldShaderFamily::Lean {
             reasons.push("world shader family is Enhanced (not Lean)");
             // `supported_variant` only tests family(), so report *which*
             // feature promoted the family. This is especially important for
             // Hybrid Ocean: the promoted world family covers dry BSP too.
-            if v.ocean { reasons.push("global ocean shading forces Enhanced family"); }
+            if v.ocean && ab_force_enhanced_dry() { reasons.push("family A/B: live ocean forces Enhanced family"); }
             if v.point_lights && !v.lean_point_lights { reasons.push("point lighting forces Enhanced family"); }
-            if v.area_lights { reasons.push("area lighting forces Enhanced family"); }
-            if v.irradiance_volume { reasons.push("irradiance volume forces Enhanced family"); }
+            if v.area_lights && !v.lean_point_lights { reasons.push("area lighting forces Enhanced family"); }
+            if v.irradiance_volume && v.program_mode != WorldProgramMode::Hybrid {
+                reasons.push("irradiance volume forces Enhanced family");
+            }
         }
         macro_rules! exclude { ($field:ident, $reason:literal) => {
             if v.$field { reasons.push($reason); }
@@ -664,8 +698,8 @@ pub(in crate::renderer) fn fallback_reason(
     m: MaterialFragmentKey,
 ) -> &'static str {
     let v = dry_variant(v).unwrap_or(v);
-    if !supported_variant(v) {
-        "features outside Minimal/Low/Medium envelope"
+    if let Some(reason) = unsupported_variant_reason(v) {
+        reason
     } else if p.auto_sprite || p.auto_sprite2 {
         "billboard vertex deformation"
     } else if p.legacy_srgb_three_stage {

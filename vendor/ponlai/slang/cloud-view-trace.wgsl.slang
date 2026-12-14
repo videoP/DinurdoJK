@@ -170,6 +170,7 @@ struct objectStruct {
     float nodeUniform78;
     float nodeUniform80;
     uint nodeUniform83;
+    float engineHorizonCloud;
 };
 
 static uint instanceIndex = (uint)0;
@@ -1102,7 +1103,10 @@ let numWorkgroups = WorkgroupCount();
 	let nodeConst1 = ( float2( ( ( nodeConst0.x * 2.0 ) - 1.0 ), ( 1.0 - ( nodeConst0.y * 2.0 ) ) ) * object.nodeUniform6 );
 	nodeVar1 = normalize( ( ( object.nodeUniform1 + ( object.nodeUniform2 * float3( nodeConst1.x ) ) ) + ( object.nodeUniform7 * float3( nodeConst1.y ) ) ) );
 	nodeVar2 = cloudLayerDistance( object.nodeUniform8, nodeVar1.y, object.nodeUniform9 );
-	nodeVar3 = min( cloudLayerDistance( object.nodeUniform8, nodeVar1.y, ( object.nodeUniform9 + object.nodeUniform10 ) ), 250000.0 );
+	// The legacy normalized authoring value now controls distance, not opacity.
+	let cloudLimit = min(200000.0, lerp(250000.0, 45000.0, clamp(object.nodeUniform15, 0.0, 1.0)));
+	let cloudShellExit = cloudLayerDistance(object.nodeUniform8, nodeVar1.y, object.nodeUniform9 + object.nodeUniform10);
+	nodeVar3 = min(cloudShellExit, cloudLimit);
 
 	if (( ( object.nodeUniform11 > 0.999 ) )) {
 
@@ -1112,12 +1116,6 @@ let numWorkgroups = WorkgroupCount();
 	}
 
 
-	if (( ( object.nodeUniform15 >= 1.0 ) )) {
-
-		nodeVar3 = min( nodeVar3, 45000.0 );
-		
-
-	}
 
 	nodeVar4 = float3( 0.0, 0.0, 0.0 );
 	nodeVar5 = float3( 0.0, 0.0, 0.0 );
@@ -1374,7 +1372,7 @@ let numWorkgroups = WorkgroupCount();
 
 			nodeVar27 = 0;
 			nodeVar29 = -1.0;
-			nodeVar65 = ( ( nodeVar63 * nodeVar23 ) * ( 1.0 - ( smoothstep( 25000.0, 45000.0, nodeVar25 ) * object.nodeUniform15 ) ) );
+			nodeVar65 = ( ( nodeVar63 * nodeVar23 ) * ( exp2(-max(nodeVar25 - 25000.0, 0.0) / 10000.0) * (1.0 - smoothstep(cloudLimit - 20000.0, cloudLimit, nodeVar25)) ) );
 			nodeVar66 = min( lerp( clamp( ( 0.5 / max( nodeVar65, 0.000001 ) ), ( nodeVar44 * 0.15 ), nodeVar44 ), ( nodeVar44 * 3.0 ), smoothstep( 1.0, 3.0, nodeVar28 ) ), ( nodeVar3 - nodeVar25 ) );
 			nodeVar67 = clamp( nodeVar48, 0.0, 1.0 );
 			nodeVar68 = exp( ( - ( nodeVar65 * nodeVar66 ) ) );
@@ -2329,6 +2327,29 @@ let numWorkgroups = WorkgroupCount();
 	}
 
 	nodeVar321 = float4( nodeVar202, nodeVar204 );
+	// Far-field artistic aerial fade: preserve nearby clouds, but do not let
+	// long grazing rays turn the periodic weather field into a dense carpet.
+	// Scale premultiplied radiance and opacity together to preserve compositing.
+	let distantVisibility = exp2(-max(nodeVar2 - 35000.0, 0.0) / 20000.0);
+	nodeVar4 = nodeVar4 * distantVisibility;
+	nodeVar11 = 1.0 - (1.0 - nodeVar11) * distantVisibility;
+	nodeVar5 = nodeVar5 * distantVisibility;
+	// Cheap continuation of the cloud layer beyond the useful detailed march.
+	// Optical depth, rather than linear coverage, makes the veil visible even
+	// for fair-weather presets. Begin the transition before the hard limit.
+	let veilStart = min(cloudLimit - 20000.0, 45000.0);
+	let veilEnd = min(cloudLimit, 100000.0);
+	let veilLength = max(cloudShellExit - max(nodeVar2, veilStart), 0.0);
+	let veilOpticalDepth = clamp(object.nodeUniform16, 0.0, 1.0) * veilLength / 10000.0;
+	let horizonStrength = clamp(object.engineHorizonCloud, 0.0, 1.0)
+	    * (1.0 - exp(-veilOpticalDepth))
+	    * smoothstep(veilStart, veilEnd, nodeVar2)
+	    * smoothstep(-0.003, 0.0, nodeVar1.y);
+	let horizonColor = max((cloudColumnTopRead[1u].xyz + object.nodeUniform57) * object.nodeUniform58 * 1.393, float3(0.0));
+	// Add radiance behind the detailed clouds without inventing opacity or depth.
+	// The sky, including sun/moon glow, retains its existing transmittance.
+	let horizonWeight = nodeVar11 * horizonStrength;
+	nodeVar4 = nodeVar4 + horizonColor * horizonWeight;
 	let nodeConst119 = clamp( ( ( nodeVar11 - 0.003 ) / 0.997 ), 0.0, 1.0 );
 	let nodeConst120 = float4( nodeVar4, nodeConst119 );
 	nodeVar322 = float4( ( nodeVar321.xyz + ( nodeConst120.xyz * float3( nodeVar321.w ) ) ), ( nodeVar321.w * nodeConst120.w ) );

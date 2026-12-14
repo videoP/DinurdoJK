@@ -2152,26 +2152,15 @@ nodeVar0 = normalize( ( v_positionWorld - render.cameraPosition ) );
 
 	nodeVar283 = djk_select( float3( 1.0, 1.0, 1.0 ), ( float3( 1.0, 1.0, 1.0 ) - nodeVar241 ), bool3( nodeConst63 ) );
 
-	nodeVar284 = ( ( ( nodeVar242 + ( nodeVar245 * ( nodeVar246 + ( ( ( ( ( ( ( ( bandToDisplay( exp( ( - ( ( ( ( float3( 0.005802, 0.013558, 0.0331 ) * float3( object.nodeUniform93 ) ) * float3( 8.0 ) ) * float3( atmoChapman( 795.0, ( nodeVar4 / 8.0 ), nodeVar0.y ) ) ) + float3( ( ( ( object.nodeUniform94 * object.nodeUniform95 ) * 0.005328 ) * atmoChapman( 5300.0, ( nodeVar4 / 1.2 ), nodeVar0.y ) ) ) ) ) ), object.nodeUniform77 ) * object.nodeUniform96 ) * float3( clamp( ( ( nodeVar1 - cos(acos(0.9998157121216442) * object.engineSkyControls.y) ) / max( fwidth( nodeVar1 ), 1e-7 ) ), 0.0, 1.0 ) ) ) * float3( ( ( 1.0 - ( nodeVar3 * 0.47 ) ) - ( ( nodeVar3 * nodeVar3 ) * 0.23 ) ) ) ) / float3( 0.011135585329767198 ) ) * float3( smoothstep( 0.0, 0.001, nodeVar0.y ) ) ) + ( nodeVar261 + ( ponlaiNightMoonGlow( nodeVar0, object.nodeUniform101, object.nodeUniform97, object.nodeUniform102 ) * float3( object.nodeUniform104 ) ) ) ) + ( nodeVar37 * float3( nodeVar278 ) ) ) * float3( nodeVar279 ) ) ) ) ) * float3( nodeVar155 ) ) + ( ( nodeVar280 * float3( ( 1.0 - nodeVar155 ) ) ) + ( nodeVar283 * nodeVar160 ) ) );
-	DiffuseColor = float4( nodeVar284 + float3(0.006, 0.0105, 0.02) * object.engineSkyControls.x, 1.0 );
-	DiffuseColor.w = ( DiffuseColor.w * object.nodeUniform105 );
-	DiffuseColor.w = 1.0;
-	Output = max( float4( DiffuseColor.xyz, DiffuseColor.w ), float4( 0.0 ) );
-	let nodeConst64 = float4( min( ( Output.xyz * float3( object.nodeUniform106 ) ), float3( 65504.0, 65504.0, 65504.0 ) ), Output.w );
-	output.m0 = nodeConst64;
+	// Engine capture ABI: stationary sky and premultiplied cloud radiance with
+	// transmittance. This is the original final dome equation, factored at T.
+	let skyPart = ( nodeVar242 + ( nodeVar245 * ( nodeVar246 + ( ( ( ( ( ( ( ( bandToDisplay( exp( ( - ( ( ( ( float3( 0.005802, 0.013558, 0.0331 ) * float3( object.nodeUniform93 ) ) * float3( 8.0 ) ) * float3( atmoChapman( 795.0, ( nodeVar4 / 8.0 ), nodeVar0.y ) ) ) + float3( ( ( ( object.nodeUniform94 * object.nodeUniform95 ) * 0.005328 ) * atmoChapman( 5300.0, ( nodeVar4 / 1.2 ), nodeVar0.y ) ) ) ) ) ), object.nodeUniform77 ) * object.nodeUniform96 ) * float3( clamp( ( ( nodeVar1 - cos(acos(0.9998157121216442) * object.engineSkyControls.y) ) / max( fwidth( nodeVar1 ), 1e-7 ) ), 0.0, 1.0 ) ) ) * float3( ( ( 1.0 - ( nodeVar3 * 0.47 ) ) - ( ( nodeVar3 * nodeVar3 ) * 0.23 ) ) ) ) / float3( 0.011135585329767198 ) ) * float3( smoothstep( 0.0, 0.001, nodeVar0.y ) ) ) + ( nodeVar261 + ( ponlaiNightMoonGlow( nodeVar0, object.nodeUniform101, object.nodeUniform97, object.nodeUniform102 ) * float3( object.nodeUniform104 ) ) ) ) + ( nodeVar37 * float3( nodeVar278 ) ) ) * float3( nodeVar279 ) ) ) ) );
+	let nightFloor = float3(0.006, 0.0105, 0.02) * object.engineSkyControls.x;
+	let cloudT = clamp(nodeVar155, 0.0, 1.0);
+	let cloudPart = nodeVar280 * (1.0 - cloudT) + nodeVar283 * nodeVar160 + nightFloor * (1.0 - cloudT);
+	output.m0 = float4(clamp((skyPart + nightFloor) * object.nodeUniform106, float3(-65504.0), float3(65504.0)), 1.0);
+	output.m1 = float4(clamp(cloudPart * object.nodeUniform106, float3(-65504.0), float3(65504.0)), cloudT);
 
-	if (( ( vMotionPrevious.w > 0.000001 ) )) {
-
-		nodeVar285 = ( ( float2( ( ( ( fragCoord.xy / render.nodeUniform109 ).x * 2.0 ) - 1.0 ), ( 1.0 - ( ( fragCoord.xy / render.nodeUniform109 ).y * 2.0 ) ) ) + render.nodeUniform110 ) - ( vMotionPrevious.xy / float2( vMotionPrevious.w ) ) );
-
-	} else {
-
-		nodeVar285 = float2( 0.0, 0.0 );
-
-	}
-
-	let nodeConst66 = float4( nodeVar285, 1.0, 0.0 );
-	output.m1 = nodeConst66;
 	nodeVar286 = textureLoad( nodeUniform111, int2( ( mul(float3( float2( int2( 0, 0 ) ), 1.0 ), object.nodeUniform112) ).xy ), uint( 0u ) );
 	let nodeConst67 = min( ( ( exp2( nodeVar286.w ) * 1.0 ) * object.nodeUniform106 ), 65504.0 );
 	output.m2 = float4( nodeConst67 );

@@ -222,6 +222,8 @@ impl Renderer {
                 cpu_vertices_rewritten = true;
                 (minimum, maximum)
             };
+            // Lamp visibility tests use these bounds even within the same camera cluster.
+            local_shadows.batch_bounds_revision = local_shadows.batch_bounds_revision.wrapping_add(1);
             for (set, indices) in [
                 (&mut *coarse_batches, &model.coarse_batches),
                 (&mut *full_batches, &model.full_batches),

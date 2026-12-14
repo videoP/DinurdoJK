@@ -617,6 +617,13 @@ let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
     
     let at=(float2(id.xy)+0.5)*float2(textureDimensions(source))/float2(dims)-0.5;
     let base=filtered_source(at);
+    if (parameters.authored_ambient.w < -0.5 && parameters.smoothing.y == 0.0) {
+        let diffuse=cached_sky_diffuse(int2(id.xy));
+        let packed=diffuse/(float3(1.0)+diffuse);
+        textureStore(sun_aux,int2(id.xy),float4(0.5,packed));
+        textureStore(corrected,int2(id.xy),base);
+        return;
+    }
     let cached=parameters.authored_ambient.w>0.5;
     // Only the retained authored term receives the cached sky gain.
     float3 residual_gain=float3(1.0);

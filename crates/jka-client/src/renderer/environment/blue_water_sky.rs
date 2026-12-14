@@ -59,7 +59,7 @@ impl crate::renderer::Renderer {
     /// backend. Quantize the direction to avoid restarting on tiny sun drift;
     /// cloud motion is frozen in the GI snapshot, not part of its identity.
     pub(in crate::renderer) fn cached_relight_environment_key(&self) -> Option<u64> {
-        if !self.sun_override || self.relighting_mode != 1 || self.sky_world_lighting_strength <= 0.0 {
+        if !self.sun_override || !matches!(self.relighting_mode, 1 | 2) || self.sky_world_lighting_strength <= 0.0 {
             return None;
         }
         // Ponlai's environment is its displayed cube's (ponlai_relight): its key, 0 until filtered.
@@ -235,7 +235,7 @@ pub(in crate::renderer) struct AtmosphereRenderer {
     /// Last time the sky/sun inputs changed while the cached panorama was active.
     panorama_scene_changed: Option<std::time::Instant>,
     /// Cloud-affecting settings the cached capture was frozen with.
-    panorama_cloud_key: Option<(u8, u8, f32, i32, bool)>,
+    panorama_cloud_key: Option<(u8, u8, f32, i32, bool, u8, f32, f32)>,
     frame_host_vp: glam::Mat4,
 }
 impl AtmosphereRenderer {
@@ -667,11 +667,11 @@ impl AtmosphereRenderer {
         }
         if panorama_mode {
             let size = settings.cloud_panorama_size.min(device.limits().max_texture_dimension_2d);
-            // Keep the full resolution. Use delayed GPU timings to reduce the ray cap (when
-            // perf capture is enabled), never to change texture size. Bound adjustment to avoid oscillation.
+            // Only the settled animated refresh is constrained by the low GPU budget.
+            // The first/settings-triggered full build adapts independently to render cadence.
             if let Some(p) = profiler.as_deref() {
                 let generation = p.latest_generation();
-                if settings.cloud_panorama_rays != 0 && p.enabled() && generation != self.panorama_profiler_generation {
+                if self.clouds.panorama_serving() && settings.cloud_panorama_rays != 0 && p.enabled() && generation != self.panorama_profiler_generation {
                     self.panorama_profiler_generation = generation;
                     if let Some(ms) = p.latest_timing().and_then(|t| t.milliseconds[GpuPass::BlueWaterCloudCapture.index()]).filter(|ms| *ms > 0.02) {
                         let ratio = (0.15 / ms).clamp(0.5, 1.15);
@@ -691,7 +691,7 @@ impl AtmosphereRenderer {
                 self.panorama_scene_changed = Some(std::time::Instant::now());
             }
             // Cloud settings outside the sky scene (quality, step scale, sun steps) also change the capture.
-            let cloud_key = Some((settings.quality, settings.cloud_quality, settings.cloud_far_step_scale, settings.cloud_sun_steps, settings.cloud_altitude_rebase));
+            let cloud_key = Some((settings.quality, settings.cloud_quality, settings.cloud_far_step_scale, settings.cloud_sun_steps, settings.cloud_altitude_rebase, settings.cloud_shadow_mode, settings.cloud_shadow_far, settings.cloud_panorama_height));
             if self.panorama_cloud_key.is_some() && self.panorama_cloud_key != cloud_key {
                 self.clouds.panorama_cancel();
                 self.panorama_scene_changed = Some(std::time::Instant::now());

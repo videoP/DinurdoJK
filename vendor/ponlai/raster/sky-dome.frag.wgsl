@@ -1806,26 +1806,15 @@ fn main( @location( 0 ) v_positionWorld : vec3<f32>,
 
 	nodeVar283 = select( vec3<f32>( 1.0, 1.0, 1.0 ), ( vec3<f32>( 1.0, 1.0, 1.0 ) - nodeVar241 ), vec3<bool>( nodeConst63 ) );
 
-	nodeVar284 = ( ( ( nodeVar242 + ( nodeVar245 * ( nodeVar246 + ( ( ( ( ( ( ( ( bandToDisplay( exp( ( - ( ( ( ( vec3<f32>( 0.005802, 0.013558, 0.0331 ) * vec3<f32>( object.nodeUniform93 ) ) * vec3<f32>( 8.0 ) ) * vec3<f32>( atmoChapman( 795.0, ( nodeVar4 / 8.0 ), nodeVar0.y ) ) ) + vec3<f32>( ( ( ( object.nodeUniform94 * object.nodeUniform95 ) * 0.005328 ) * atmoChapman( 5300.0, ( nodeVar4 / 1.2 ), nodeVar0.y ) ) ) ) ) ), object.nodeUniform77 ) * object.nodeUniform96 ) * vec3<f32>( clamp( ( ( nodeVar1 - cos(acos(0.9998157121216442) * object.engineSkyControls.y) ) / max( fwidth( nodeVar1 ), 1e-7 ) ), 0.0, 1.0 ) ) ) * vec3<f32>( ( ( 1.0 - ( nodeVar3 * 0.47 ) ) - ( ( nodeVar3 * nodeVar3 ) * 0.23 ) ) ) ) / vec3<f32>( 0.011135585329767198 ) ) * vec3<f32>( smoothstep( 0.0, 0.001, nodeVar0.y ) ) ) + ( nodeVar261 + ( ponlaiNightMoonGlow( nodeVar0, object.nodeUniform101, object.nodeUniform97, object.nodeUniform102 ) * vec3<f32>( object.nodeUniform104 ) ) ) ) + ( nodeVar37 * vec3<f32>( nodeVar278 ) ) ) * vec3<f32>( nodeVar279 ) ) ) ) ) * vec3<f32>( nodeVar155 ) ) + ( ( nodeVar280 * vec3<f32>( ( 1.0 - nodeVar155 ) ) ) + ( nodeVar283 * nodeVar160 ) ) );
-	DiffuseColor = vec4<f32>( nodeVar284 + vec3<f32>(0.006, 0.0105, 0.02) * object.engineSkyControls.x, 1.0 );
-	DiffuseColor.w = ( DiffuseColor.w * object.nodeUniform105 );
-	DiffuseColor.w = 1.0;
-	Output = max( vec4<f32>( DiffuseColor.xyz, DiffuseColor.w ), vec4<f32>( 0.0 ) );
-	let nodeConst64 = vec4<f32>( min( ( Output.xyz * vec3<f32>( object.nodeUniform106 ) ), vec3<f32>( 65504.0, 65504.0, 65504.0 ) ), Output.w );
-	output.m0 = nodeConst64;
+	// Engine capture ABI: stationary sky and premultiplied cloud radiance with
+	// transmittance. This is the original final dome equation, factored at T.
+	let skyPart = ( nodeVar242 + ( nodeVar245 * ( nodeVar246 + ( ( ( ( ( ( ( ( bandToDisplay( exp( ( - ( ( ( ( vec3<f32>( 0.005802, 0.013558, 0.0331 ) * vec3<f32>( object.nodeUniform93 ) ) * vec3<f32>( 8.0 ) ) * vec3<f32>( atmoChapman( 795.0, ( nodeVar4 / 8.0 ), nodeVar0.y ) ) ) + vec3<f32>( ( ( ( object.nodeUniform94 * object.nodeUniform95 ) * 0.005328 ) * atmoChapman( 5300.0, ( nodeVar4 / 1.2 ), nodeVar0.y ) ) ) ) ) ), object.nodeUniform77 ) * object.nodeUniform96 ) * vec3<f32>( clamp( ( ( nodeVar1 - cos(acos(0.9998157121216442) * object.engineSkyControls.y) ) / max( fwidth( nodeVar1 ), 1e-7 ) ), 0.0, 1.0 ) ) ) * vec3<f32>( ( ( 1.0 - ( nodeVar3 * 0.47 ) ) - ( ( nodeVar3 * nodeVar3 ) * 0.23 ) ) ) ) / vec3<f32>( 0.011135585329767198 ) ) * vec3<f32>( smoothstep( 0.0, 0.001, nodeVar0.y ) ) ) + ( nodeVar261 + ( ponlaiNightMoonGlow( nodeVar0, object.nodeUniform101, object.nodeUniform97, object.nodeUniform102 ) * vec3<f32>( object.nodeUniform104 ) ) ) ) + ( nodeVar37 * vec3<f32>( nodeVar278 ) ) ) * vec3<f32>( nodeVar279 ) ) ) ) );
+	let nightFloor = vec3<f32>(0.006, 0.0105, 0.02) * object.engineSkyControls.x;
+	let cloudT = clamp(nodeVar155, 0.0, 1.0);
+	let cloudPart = nodeVar280 * (1.0 - cloudT) + nodeVar283 * nodeVar160 + nightFloor * (1.0 - cloudT);
+	output.m0 = vec4<f32>(clamp((skyPart + nightFloor) * object.nodeUniform106, vec3<f32>(-65504.0), vec3<f32>(65504.0)), 1.0);
+	output.m1 = vec4<f32>(clamp(cloudPart * object.nodeUniform106, vec3<f32>(-65504.0), vec3<f32>(65504.0)), cloudT);
 
-	if ( ( vMotionPrevious.w > 0.000001 ) ) {
-
-		nodeVar285 = ( ( vec2<f32>( ( ( ( fragCoord.xy / render.nodeUniform109 ).x * 2.0 ) - 1.0 ), ( 1.0 - ( ( fragCoord.xy / render.nodeUniform109 ).y * 2.0 ) ) ) + render.nodeUniform110 ) - ( vMotionPrevious.xy / vec2<f32>( vMotionPrevious.w ) ) );
-
-	} else {
-
-		nodeVar285 = vec2<f32>( 0.0, 0.0 );
-
-	}
-
-	let nodeConst66 = vec4<f32>( nodeVar285, 1.0, 0.0 );
-	output.m1 = nodeConst66;
 	nodeVar286 = textureLoad( nodeUniform111, vec2<i32>( ( object.nodeUniform112 * vec3<f32>( vec2<f32>( vec2<i32>( 0, 0 ) ), 1.0 ) ).xy ), u32( 0u ) );
 	let nodeConst67 = min( ( ( exp2( nodeVar286.w ) * 1.0 ) * object.nodeUniform106 ), 65504.0 );
 	output.m2 = vec4<f32>( nodeConst67 );

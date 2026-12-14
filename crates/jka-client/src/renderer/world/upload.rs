@@ -3184,6 +3184,9 @@ pub(in crate::renderer) fn build_world(
             ),
             legacy_dlight_triangle_surfaces: legacy_triangle_surfaces,
             legacy_dlight_surfaces,
+            shadow_source_masks: crate::renderer::lighting::lightmap_local::shadow_source_masks(
+                dynamic_lights.len(), &static_bake_sources,
+            ),
             dynamic_lights,
         runtime_light_count,
         static_bake_sources,

@@ -64,13 +64,16 @@ pub struct Settings {
     /// Blue Water night glow and floor (1 upstream, 0 removes the floor), shared by
     /// the dome and environment lighting. Direct moonlight and stars are unchanged.
     pub night_sky: f32,
+    /// Display-only night white balance, as normalized RGB ratios and blend strength.
+    pub ponlai_night_tint: [f32; 3],
+    pub ponlai_night_tint_strength: f32,
     /// Apparent size of the sun's and the moon's discs on the dome (1 upstream). Appearance only.
     pub sun_size: f32,
     pub moon_size: f32,
     /// Ponlai cached sky (upstream Weather/Settings options): 0 clear, 1 fair, 2 cloudy, 3 overcast.
     pub ponlai_weather: u8,
-    /// Upstream cloud cover override (render.cloudOverride); negative follows the weather.
-    pub ponlai_cloud_cover: f32,
+    /// Native coverage for each weather, clear/fair/cloudy/overcast.
+    pub ponlai_cloud_cover: [f32; 4],
     pub ponlai_day_fog: bool,
     pub ponlai_sea_fog: bool,
     pub ponlai_tune: PonlaiTune,
@@ -84,7 +87,9 @@ pub struct PonlaiTune {
     pub top: [f32; 4],
     pub kind: [f32; 4],
     pub spread: [f32; 4],
+    /// Legacy 45–250 km encoding, with an effective 200 km cap. Preserve existing values below the cap.
     pub far_fade: [f32; 4],
+    pub horizon_cloud: [f32; 4],
     pub shadow_density: [f32; 4],
     pub haze: [f32; 4],
     pub sigma_red: [f32; 4],
@@ -102,6 +107,7 @@ impl Default for PonlaiTune {
             kind: [1.0, 1.0, 0.9, 0.05],
             spread: [0.0, 0.0, 0.3, 0.1],
             far_fade: [1.0, 1.0, 0.0, 0.0],
+            horizon_cloud: [0.25; 4],
             shadow_density: [1.0; 4],
             haze: [0.003, 0.003, 0.0021, 0.00974],
             sigma_red: [1.0, 1.0, 1.42, 1.42],
@@ -115,14 +121,23 @@ impl Default for PonlaiTune {
 }
 /// Weathers whose shadow density and haze upstream tunes (cloudy, overcast).
 pub const PONLAI_DECKED: [usize; 2] = [2, 3];
+/// Upstream Weather.ts endpoint coverage, matching the native weather port.
+pub const PONLAI_COVERAGE: [f32; 4] = [0.0, 0.32, 0.67, 0.94];
 impl PonlaiTune {
+    pub fn draw_distance_km(&self) -> [f32; 4] { self.far_fade.map(|f| (250.0 - 205.0 * f.clamp(0.0, 1.0)).min(200.0)) }
+    pub fn set_draw_distance_km(&mut self, values: [f32; 4]) {
+        self.far_fade = values.map(|km| (250.0 - km.clamp(45.0, 200.0)) / 205.0);
+    }
     pub fn sanitize(mut self) -> Self {
         let d = Self::default();
         for i in 0..4 { if !self.base[i].is_finite() { self.base[i] = d.base[i]; } }
         for i in 0..4 { if !self.top[i].is_finite() { self.top[i] = d.top[i]; } }
         for i in 0..4 { if !self.kind[i].is_finite() { self.kind[i] = d.kind[i]; } }
         for i in 0..4 { if !self.spread[i].is_finite() { self.spread[i] = d.spread[i]; } }
-        for i in 0..4 { if !self.far_fade[i].is_finite() { self.far_fade[i] = d.far_fade[i]; } }
+        for i in 0..4 {
+            self.far_fade[i] = if self.far_fade[i].is_finite() { self.far_fade[i].clamp(0.0, 1.0) } else { d.far_fade[i] };
+            self.horizon_cloud[i] = if self.horizon_cloud[i].is_finite() { self.horizon_cloud[i].clamp(0.0, 1.0) } else { d.horizon_cloud[i] };
+        }
         for i in 0..4 { if !self.shadow_density[i].is_finite() { self.shadow_density[i] = d.shadow_density[i]; } }
         for i in 0..4 { if !self.haze[i].is_finite() { self.haze[i] = d.haze[i]; } }
         for i in 0..4 { if !self.sigma_red[i].is_finite() { self.sigma_red[i] = d.sigma_red[i]; } }
@@ -183,10 +198,12 @@ impl Default for Settings {
             filmic: true,
             aerial_perspective: true,
             night_sky: 0.0,
+            ponlai_night_tint: Self::PONLAI_NIGHT_TINT,
+            ponlai_night_tint_strength: 1.0,
             sun_size: 1.0,
             moon_size: 1.0,
             ponlai_weather: 1,
-            ponlai_cloud_cover: -1.0,
+            ponlai_cloud_cover: PONLAI_COVERAGE,
             ponlai_day_fog: false,
             ponlai_sea_fog: false,
             ponlai_tune: PonlaiTune::default(),
@@ -194,6 +211,14 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    /// Default night color picker swatch: #2B313F (RGB ratios, not brightness).
+    pub const PONLAI_NIGHT_TINT: [f32; 3] = [43.0 / 255.0, 49.0 / 255.0, 63.0 / 255.0];
+
+    pub fn ponlai_night_grade(self) -> [f32; 4] {
+        let [r, g, b] = self.ponlai_night_tint;
+        [r, g, b, self.ponlai_night_tint_strength]
+    }
+
     /// Celestial intensities use the native Blue Water reference units.
     pub const FULL_MOON_WORLD_INTENSITY: f32 = blue_water_sky::state::MOONLIGHT as f32;
     pub const SUN_REFERENCE_INTENSITY: f32 = 6.6;
@@ -257,11 +282,17 @@ impl Settings {
         limit!(fog, 0.0, 1.0);
         limit!(visibility, 200.0, 100000.0);
         limit!(night_sky, 0.0, 1.0);
+        limit!(ponlai_night_tint_strength, 0.0, 1.0);
+        for (v, default) in self.ponlai_night_tint.iter_mut().zip(d.ponlai_night_tint) {
+            *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { default };
+        }
         limit!(sun_size, 0.1, 30.0);
         limit!(moon_size, 0.1, 30.0);
         limit!(world_lighting, 0.0, 1.0);
         self.ponlai_weather = self.ponlai_weather.min(3);
-        self.ponlai_cloud_cover = if self.ponlai_cloud_cover.is_finite() && self.ponlai_cloud_cover >= 0.0 { self.ponlai_cloud_cover.min(1.0) } else { -1.0 };
+        for (i, cover) in self.ponlai_cloud_cover.iter_mut().enumerate() {
+            *cover = if cover.is_finite() && *cover >= 0.0 { cover.min(1.0) } else { PONLAI_COVERAGE[i] };
+        }
         self.ponlai_tune = self.ponlai_tune.sanitize();
         self
     }

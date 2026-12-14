@@ -40,10 +40,13 @@ impl Renderer {
     /// Requested map lamps are not necessarily realtime area lights. Once
     /// composed, only selected baked lamps with GPU metadata can still feed
     /// the cluster path (unbaked receivers / wet specular / light debug).
-    /// Keep the existing fallback while a bake is pending or unsupported.
+    /// Keep the realtime fallback when no lamp bake is configured or it failed.
     pub(in crate::renderer) fn runtime_area_lights_needed(&self) -> bool {
         if !self.any_area_lights_enabled() { return false; }
-        if !self.baked_local_lightmap_active() { return true; }
+        // Realtime lamps are a fallback only when no lamp bake is coming.
+        // Until an expected bake composes, the lamps are briefly unlit
+        // instead of switching the world shader variant twice.
+        if !self.baked_local_lightmap_active() && !self.baked_local_lightmap_expected() { return true; }
         self.baked_local_shadows && self.world.as_ref().is_some_and(|world| {
             world.local_shadows.active_light_indices.iter().any(|index| {
                 world.static_sun.local_lights.iter().any(|(source, _)| source == index)
@@ -667,16 +670,24 @@ impl Renderer {
                 self.baked_indirect_highlight_preserve,
                 baked_shadow_ids[0], baked_shadow_ids[1],
             ],
-            baked_sun_debug_mode: [if sun_bake_ready && self.lightmap_signal == 15 && self.sun_override && self.relighting_mode==1 { 3 } else if sun_bake_ready { self.baked_sun_debug_mode } else { 0 }, u32::from(self.baked_sun_cache_active()), u32::from(self.static_sun_lightmap_active()) | (u32::from(self.baked_local_lightmap_active()) << 1) | (u32::from(self.baked_local_shadows && !self.baked_local_lightmap_active()) << 2) | (u32::from(self.static_world_csm_composed()) << 3) | (u32::from(self.baked_sun_removal_contour && self.world.as_ref().is_some_and(|world| world.sun_bake.contour_masks.is_some())) << 4), u32::from(self.has_active_moving_lamp_faces()) | (u32::from(all_local_baked)<<1)
+            baked_sun_debug_mode: [if sun_bake_ready && self.lightmap_signal == 15 && self.sun_override && self.relighting_mode==1 { 3 } else if sun_bake_ready { self.baked_sun_debug_mode } else { 0 }, u32::from(self.baked_sun_cache_active()), u32::from(self.static_sun_lightmap_active()) | (u32::from(self.baked_local_lightmap_active()) << 1) | (u32::from(self.baked_local_shadows && !self.baked_local_lightmap_active()) << 2) | (u32::from(self.static_world_csm_composed()) << 3) | (u32::from(self.baked_sun_removal_contour && self.world.as_ref().is_some_and(|world| world.sun_bake.contour_masks.is_some())) << 4)
+                | (u32::from(self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref())
+                    .is_some_and(|c| c.physical_composition_active())) << 5), u32::from(self.has_active_moving_lamp_faces()) | (u32::from(all_local_baked)<<1)
                 | (u32::from(self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref())
                     .is_some_and(|cache| cache.sky_overlay_active()))<<8)
+                // Bit 7: relit environmental stages, independent of sky-cache readiness.
+                | (u32::from(self.sun_override && matches!(self.relighting_mode, 1 | 2)) << 7)
+                // Bit 6: resident Realtime diffuse sky auxiliary pages.
+                | (u32::from(self.fully_realtime_world() && self.sky_world_lighting_strength > 0.0
+                    && self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref())
+                        .is_some_and(|cache| cache.realtime_sky_diffuse_active())) << 6)
                 // Bit 9: Fully Realtime. The shader never reads authored lightmaps.
                 | (u32::from(self.fully_realtime_world()) << 9)
                 | (u32::from(self.world.as_ref().and_then(|w|w.baked_sun_cache.as_ref())
                     .is_some_and(|c|c.adaptive_sun_active()))<<10)
                 | (u32::from(sun_bake_ready && self.lightmap_signal==15 && self.sun_override && self.relighting_mode==1)<<11)
                 | (u32::from(self.world.as_ref().and_then(|w|w.baked_sun_cache.as_ref()).is_some_and(|c|c.adaptive_local_active()))<<15)
-                | self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref()).map_or(0, |c| c.vertex_relight_flags())
+                | self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref()).map_or(0, |c| c.vertex_relight_flags(self.fully_realtime_world()) & if self.fully_realtime_world() && self.sky_world_lighting_strength <= 0.0 { 0 } else { u32::MAX })
                 | (crate::renderer::world_gi_debug() << 16)],
             runtime_sun_direction: {
                 let toward = -Vec3::from_array(runtime_light.direction);

@@ -1,12 +1,16 @@
 // Native engine display bridge, matching bsp_display.wgsl, column-major glam ABI.
-struct Camera { float4x4 vp; float4x4 inverse_vp; float4 viewport_read_sdr; float4 balance0; float4 balance1; float4 balance2; float4 desaturate_cool; };
+struct Camera { float4x4 vp; float4x4 inverse_vp; float4 viewport_read_sdr; float4 balance0; float4 balance1; float4 balance2; float4 desaturate_cool; float4 cloud_blend; float4 current_wind; float4 previous_wind; float4 tone_in0; float4 tone_in1; float4 tone_in2; float4 tone_out0; float4 tone_out1; float4 tone_out2; float4 tone_num; float4 tone_den; float4 shade; float4 highlight_grey; };
 [[vk::binding(0,0)]] ConstantBuffer<Camera> camera;
 [[vk::binding(1,0)]] Texture2DArray<float4> sky;
 [[vk::binding(2,0)]] SamplerState sky_sampler;
 [[vk::binding(3,0)]] Texture2D<float> noise;
 [[vk::binding(4,0)]] Texture2D<float4> sky_down;
+[[vk::binding(5,0)]] Texture2DArray<float4> previous_sky;
+[[vk::binding(6,0)]] Texture2D<float4> previous_down;
+[[vk::binding(7,0)]] Texture3D<float4> grade_lut;
+[[vk::binding(8,0)]] Texture2D<float4> exposure;
 // Same cube-face projection and horizon rule as bsp_display.wgsl.
-float3 sample_upper(float3 d){
+float4 sample_upper(Texture2DArray<float4> tex,float3 d,bool cloud){
     float3 a=abs(d);float2 uv;uint layer;
     if(a.x>=a.y && a.x>=a.z){
         if(d.x>=0.0){uv=float2(-d.z,-d.y)/a.x;layer=0;}
@@ -17,14 +21,47 @@ float3 sample_upper(float3 d){
         else{uv=float2(-d.x,-d.y)/a.z;layer=4;}
     }
     float2 st=uv*0.5+0.5;
-    if(layer!=2){uint w,h,l;sky.GetDimensions(w,h,l);st.y=min(st.y,(ceil(float(h)*0.5)-0.5)/float(h));}
-    return sky.SampleLevel(sky_sampler,float3(st,float(layer)),0.0).rgb;
+    if(layer!=2){uint w,h,l;tex.GetDimensions(w,h,l);st.y=min(st.y,(ceil(float(h)*0.5)-0.5)/float(h));}
+    if(cloud)layer+=5;
+    return tex.SampleLevel(sky_sampler,float3(st,float(layer)),0.0);
+}
+float3 shell_direction(float3 direction,float4 offset_height){
+    float height=max(offset_height.w,1.0);float3 e=offset_height.xyz;
+    if(direction.y<=0.0||height-e.y<0.05*height)return direction;
+    float planet=6360000.0;float b=dot(e,direction)+planet*direction.y;
+    float c=dot(e,e)+2.0*planet*(e.y-height)-height*height;
+    float disc=b*b-c;if(disc<=0.0)return direction;
+    return normalize(e+direction*max(-b+sqrt(disc),0.0));
+}
+float3 composite(Texture2DArray<float4> tex,Texture2D<float4> down,float3 d,float4 wind){
+    if(d.y<=0.0)return down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb;
+    float3 rgb=sample_upper(tex,d,false).rgb;
+    if(camera.cloud_blend.y>0.5){float4 c=sample_upper(tex,shell_direction(d,wind),true);rgb=rgb*saturate(c.a)+c.rgb;}
+    if(d.y<0.00872654)rgb=lerp(down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb,rgb,smoothstep(0.0,0.00872654,d.y));
+    return max(rgb,0.0);
 }
 float3 sample_visible(float3 d){
-    if(d.y>=0.0)return sample_upper(d);
-    float3 bg=sky_down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb;
-    if(d.y<=-0.08715574)return bg;
-    return lerp(sample_upper(float3(d.x,0.0,d.z)),bg,smoothstep(0.0,0.08715574,-d.y));
+    float3 current=composite(sky,sky_down,d,camera.current_wind);
+    if(camera.cloud_blend.x>=1.0)return current;
+    return lerp(composite(previous_sky,previous_down,d,camera.previous_wind),current,camera.cloud_blend.x);
+}
+float3 desaturate(float3 rgb){
+    float3x3 balance=float3x3(camera.balance0.xyz,camera.balance1.xyz,camera.balance2.xyz);
+    float3 b=mul(rgb,balance);
+    float cool=smoothstep(camera.desaturate_cool.z,camera.desaturate_cool.w,(b.z-b.x)/max(max(max(b.x,b.y),b.z)-min(min(b.x,b.y),b.z),0.000001));
+    return rgb+(dot(rgb,float3(0.2126,0.7152,0.0722))-rgb)*(camera.desaturate_cool.x*lerp(1.0,cool,camera.desaturate_cool.y));
+}
+// Original global SDR display grade, after composing the linear layers.
+float3 sdr_grade(float3 input){
+    float3 luma=float3(0.2126,0.7152,0.0722);float3 rgb=desaturate(input);
+    rgb*=exp2(min(log2(max(dot(rgb,luma),0.000001))-log2(camera.shade.x),0.0)*camera.shade.y);
+    float3x3 ti=float3x3(camera.tone_in0.xyz,camera.tone_in1.xyz,camera.tone_in2.xyz);
+    float3x3 to=float3x3(camera.tone_out0.xyz,camera.tone_out1.xyz,camera.tone_out2.xyz);
+    float3 x=max(mul(rgb,ti),0.0);float4 n=camera.tone_num;float4 d=camera.tone_den;
+    float3 y=saturate(mul(saturate((((x*n.x+n.y)*x+n.z)*x)/((((x*d.x+d.y)*x+d.z)*x)+1.0)),to));
+    float3 g=grade_lut.SampleLevel(sky_sampler,sqrt(max(y,0.0))*0.96875+0.015625,0.0).rgb;
+    rgb=g*g;float l=dot(rgb,luma);rgb=lerp(rgb,l,camera.highlight_grey.x*smoothstep(camera.highlight_grey.y,camera.highlight_grey.z,l)*camera.shade.z);
+    rgb=saturate(rgb);return lerp(rgb*4.5,pow(max(rgb,0.018),0.45)*1.099-0.099,step(0.018,rgb));
 }
 float3 srgb_decode(float3 c){float3 s=saturate(c);return float3(s.x<=0.04045?s.x/12.92:pow((s.x+0.055)/1.055,2.4),s.y<=0.04045?s.y/12.92:pow((s.y+0.055)/1.055,2.4),s.z<=0.04045?s.z/12.92:pow((s.z+0.055)/1.055,2.4));}
 [shader("vertex")] float4 sky_mask([[vk::location(0)]] float3 position:POSITION):SV_Position {
@@ -36,6 +73,7 @@ float3 srgb_decode(float3 c){float3 s=saturate(c);return float3(s.x<=0.04045?s.x
     float3 direction=normalize(b.xyz/b.w-a.xyz/a.w);
     float3 rgb=sample_visible(direction)*camera.viewport_read_sdr.z;
     if(camera.viewport_read_sdr.w>0.5){
+        rgb=sdr_grade(rgb*exp2(exposure.Load(int3(0,0,0)).x));
         float n=noise.Load(int3(int2(floor(pixel.xy)) & int2(63,63),0));
         rgb=saturate(rgb+(n-0.5)/255.0);
         if(camera.viewport_read_sdr.w>1.5)rgb=srgb_decode(rgb);

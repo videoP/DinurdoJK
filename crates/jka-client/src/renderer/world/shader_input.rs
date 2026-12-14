@@ -556,8 +556,10 @@ fn compile_words(
             index: restrict, buffer: restrict, image_load: restrict, binding_array: restrict,
         };
         use naga::back::spv::Capability as C;
+        // The registered world layout already requires a depth cube-array
+        // texture for local shadows, as does the normal wgpu Vulkan path.
         options.capabilities = Some([C::Shader, C::Matrix, C::ImageQuery,
-            C::DerivativeControl, C::Sampled1D, C::Image1D].into_iter().collect());
+            C::DerivativeControl, C::Sampled1D, C::Image1D, C::SampledCubeArray].into_iter().collect());
         options.use_storage_input_output_16 = false;
     } else {
         // The wgpu importer expects logical bindings; HAL remaps them later.
@@ -891,6 +893,9 @@ pub(in crate::renderer) fn prepare_capsule_stage(
                 (words, true)
             } else {
                 slang_stage_ram::record_compile();
+                if let Some(error) = slang_world::remembered_compile_failure(&digest) {
+                    return Err(error);
+                }
                 let ((bytes, words), linked) = crate::slang_runtime::compile_validated(
                     source, entry, stage, defines, flags, profile, VERSION, linked_digest.is_some(), |bytes| {
                         if bytes.len() < 20 || bytes.len() % 4 != 0 {
@@ -899,7 +904,7 @@ pub(in crate::renderer) fn prepare_capsule_stage(
                         let words = validate(bytes.chunks_exact(4)
                             .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())?;
                         Ok((bytes, words))
-                    })?;
+                    }).inspect_err(|error| slang_world::remember_compile_failure(digest, error))?;
                 let key = if linked { linked_digest.unwrap() } else { digest };
                 if let Some(path) = path.as_ref() { persist_cache(path, &key, bytes); }
                 (words, false)
@@ -1195,7 +1200,7 @@ pub(super) fn plan_base_stages(
             false, None, false, false, false);
         let Some(route) = raster_slang_route(variant, None, inputs.fragment_entry_point, false)
             else { continue; };
-        if inputs.vertex_entry_point.starts_with("vs_ocean") { continue; }
+        if wgsl_only_vertex_entry(inputs.vertex_entry_point) { continue; }
         // Only a handful of unique entries in a general pass. Compare full
         // overrides, including the per-fragment alpha-test bit.
         let mut intern = |stage: Stage, entry: &'static str, constants: Vec<(&'static str, f64)>| {
@@ -1224,7 +1229,7 @@ fn prepare_slang_pair(
     route: slang_world::FragmentSource,
     entry: &str, constants: &[(&str, f64)], map: &naga::back::spv::BindingMap,
 ) -> Result<StageModules, String> {
-    let ocean = entry.starts_with("vs_ocean");
+    let ocean = wgsl_only_vertex_entry(entry);
     let prepare_vertex = || slang_world::prepare_vertex(device, route, entry, constants, map);
     let mut early = None;
     let fragment = slang_world::prepare_stage(device, crate::slang_runtime::Stage::Fragment,
@@ -1235,7 +1240,7 @@ fn prepare_slang_pair(
         vertex: original_vertex.clone(), fragment, vertex_id: None, fragment_id: None,
         vertex_baked: false, slang: true, slang_vertex: false,
     };
-    // Ocean vertex entries are not part of the Slang templates.
+    // The analytic far / Blue Water native ocean vertices exist only in WGSL.
     if ocean {
         if dx12_slang_bridge_enabled(device) {
             log_slang_fallback(SlangFallback::Unported, &format!("DX12 BSP vertex {entry} has no Slang source"));
@@ -1251,6 +1256,12 @@ fn prepare_slang_pair(
         Err(error) => log_slang_fallback(SlangFallback::Failed, &format!("BSP {} {entry}: {error}", route.name())),
     }
     Ok(modules)
+}
+
+/// Ocean vertex entries without a Slang translation (bsp.wgsl only). The
+/// reserved ocean PSO's vs_ocean/vs_ocean_legacy are in the Enhanced templates.
+fn wgsl_only_vertex_entry(entry: &str) -> bool {
+    matches!(entry, "vs_ocean_native" | "vs_ocean_far")
 }
 
 fn raster_slang_route(variant: WorldShaderVariantKey, material: Option<MaterialFragmentKey>,
@@ -1275,7 +1286,7 @@ fn raster_slang_route(variant: WorldShaderVariantKey, material: Option<MaterialF
         // These entries already exist in both full lean/enhanced
         // translations (and the stripped encoded translation). Keep
         // their exact per-pass and per-material compile-time constants.
-        "fs_main" | "fs_main_legacy_fog"
+        "fs_main" | "fs_main_legacy_fog" | "fs_ocean"
         | "fs_legacy_fog_pass" | "fs_legacy_dlight_pass"
         | "fs_legacy_srgb_three_stage"
         | "fs_additive_fused2" | "fs_additive_fused3"
@@ -1320,7 +1331,7 @@ pub(in crate::renderer) fn prepare(
             if encoded_bsp_fragment {
                 return Err(unported("encoded RT BSP fragment has no composed Slang receiver".into()));
             }
-            if !sky && !matches!(fragment_entry, "fs_main" | "fs_main_legacy_fog" | "fs_additive_fused2" | "fs_additive_fused3" | "fs_legacy_srgb_three_stage" | "fs_legacy_dlight_pass" | "fs_legacy_fog_pass" | "fs_wireframe") {
+            if !sky && !matches!(fragment_entry, "fs_main" | "fs_main_legacy_fog" | "fs_ocean" | "fs_additive_fused2" | "fs_additive_fused3" | "fs_legacy_srgb_three_stage" | "fs_legacy_dlight_pass" | "fs_legacy_fog_pass" | "fs_wireframe") {
                 return Err(unported(format!("RT BSP entry {fragment_entry} has no composed Slang receiver")));
             }
             let glass = variant.rt_receiver_glass;

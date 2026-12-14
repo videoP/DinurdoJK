@@ -362,6 +362,10 @@ pub(in crate::renderer) struct WorldPipelineVariant {
     pub(super) encoded_no_height_keys: Option<BTreeSet<PipelineKey>>,
     pub(in crate::renderer) encoded_fog_pipelines: BTreeMap<(PipelineKey, bool), wgpu::RenderPipeline>,
     pub(in crate::renderer) pipelines: BTreeMap<PipelineKey, wgpu::RenderPipeline>,
+    /// The OceanSurface pass PSO (`ocean_pipeline_key` state, vs_ocean/fs_ocean)
+    /// on the Enhanced layout of `ocean_surface_variant`, whatever the world
+    /// family. Compiled on first use; the ocean stays off until it is ready.
+    pub(in crate::renderer) ocean_surface_pipeline: Option<wgpu::RenderPipeline>,
     /// Compiled asynchronously only on first use of r_oceanSkyExtend 2.
     pub(in crate::renderer) ocean_far_pipeline: Option<wgpu::RenderPipeline>,
     /// Submerged Hybrid: Blue Water's clipmap through the Godot ocean material
@@ -783,6 +787,8 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) dynamic_lights: Vec<scene::DynamicLight>,
     pub(in crate::renderer) runtime_light_count: usize,
     pub(in crate::renderer) static_bake_sources: Vec<(usize, scene::DynamicLight)>,
+    /// Per-light shadow sources with authored emitters disabled / enabled.
+    pub(in crate::renderer) shadow_source_masks: Vec<[u32; 2]>,
     /// Real-time emitter pieces of merged area fixtures, by `dynamic_lights`
     /// index: `[x, y, z, area fraction]` (scene::lighting::fixture_pieces).
     pub(in crate::renderer) lamp_pieces: std::collections::HashMap<usize, scene::LampShape>,

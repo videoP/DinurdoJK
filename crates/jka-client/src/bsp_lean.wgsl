@@ -1098,11 +1098,6 @@ fn shade_surface(vertex: VertexOut) -> vec4<f32> {
         stage_color.a = stage_color.a * (1.0 - input.color.a);
     }
     stage_color = apply_wave_gens(stage_color);
-    if (ENABLE_BAKED_SUN_RELIGHT && (material_flags_w() & MATERIAL_FLAG_SKY_OVERLAY) != 0u
-        && (lighting_settings.baked_sun_debug_mode.w & (1u << 8u)) != 0u) {
-        // Fade post-lightmap environmental overlays with the composed sky.
-        stage_color = vec4<f32>(stage_color.rgb * baked_sky_overlay_gain(input.lightmap_uv), stage_color.a);
-    }
     if ((material_flags_w() & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) { stage_color = vec4<f32>(stage_color.rgb * input.color.rgb, stage_color.a); }
 
     let authored_planar = ENABLE_PLANAR_REFLECTIONS && (material_flags() & MATERIAL_FLAG_PLANAR_REFLECTION) != 0u;
@@ -1332,6 +1327,13 @@ fn shade_surface(vertex: VertexOut) -> vec4<f32> {
         base = legacy_encoded_modulate(source_sample, stage_color);
     } else {
         base = legacy_constant_sample(base_texel_linear(source_sample), material.color.rgb, encoded_tint) * stage_color;
+    }
+    // Multiply linear RGB after authored rgbGen/texture decoding, never alpha.
+    if (ENABLE_BAKED_SUN_RELIGHT && classic_flags == 0u
+        && (material_flags_w() & MATERIAL_FLAG_SKY_OVERLAY) != 0u
+        && (lighting_settings.baked_sun_debug_mode.w & (1u << 7u)) != 0u
+        && input.lightmap_uv.x >= 0.0 && !relight_vertex_lit) {
+        base = vec4<f32>(base.rgb * relit_environment_overlay_gain(input.lightmap_uv, input.world_position, input.world_normal), base.a);
     }
     if (ninja_snow) { base = ninja_snow_apply_albedo(base, snow); }
     // An authored masked base with BSP vertex alpha 127/255 and GE128 cannot

@@ -34,25 +34,6 @@ float4 shade_surface(VertexOut vertex) {
         && dot(camera.clip_plane.xyz, input.world_position) + camera.clip_plane.w < 0.0)) {
         discard;
     }
-// @djk-if ocean
-    if ((input.ocean_vertex > 0.5)) {
-        if (((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled()))) {
-            return float4(float3(0.035) + runtime_dynamic_light_debug(input), 1.0);
-        }
-        let units_per_meter = max(ocean.ocean_info.z, 0.001);
-        let coastal=sample_coastal(float3(input.ocean_uv_m.x*units_per_meter,
-            ocean.spray_planes[0].x,input.ocean_uv_m.y*units_per_meter));
-        if ((coastal.field.w>0.999 && coastal.field.y<0.02)) {discard;}
-        if ((!ocean_mask_contains(int(round(input.ocean_vertex)) - 2, input.ocean_uv_m * units_per_meter))) {
-            discard;
-        }
-        let ocean_color = ocean_surface_sample(input, !front);
-        if ((ENABLE_LEGACY_FOG && ocean.appearance_b.w < 0.5)) {
-            return apply_ocean_legacy_fog(ocean_color, input.world_position);
-        }
-        return ocean_color;
-    }
-// @djk-endif
 // @djk-endif
     // Authored stage color, RGB/alpha generators and baked sky overlay.
     let encoded_tint = uses_legacy_constant_tint(material.header.w);
@@ -73,10 +54,6 @@ float4 shade_surface(VertexOut vertex) {
 // @djk-if enhanced
     if (((material_flags_w() & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u)) { stage_color = float4(stage_color.rgb * input.color.rgb, stage_color.a); }
 // @djk-endif
-    if ((ENABLE_BAKED_SUN_RELIGHT && (material_flags_w() & MATERIAL_FLAG_SKY_OVERLAY) != 0u
-        && (lighting_settings.baked_sun_debug_mode.w & (1u << 8u)) != 0u)) {
-        stage_color = float4(stage_color.rgb * baked_sky_overlay_gain(input.lightmap_uv), stage_color.a);
-    }
 // @djk-if lean
     if (((material_flags_w() & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u)) { stage_color = float4(stage_color.rgb * input.color.rgb, stage_color.a); }
 // @djk-endif
@@ -125,7 +102,7 @@ float4 shade_surface(VertexOut vertex) {
 // @djk-else
     let gi_pbr_path = (ENABLE_VOXEL_GI || ENABLE_CACHED_WORLD_GI) && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u;
 // @djk-endif
-// @djk-if enhanced
+// @djk-if irradiance
     let irradiance_pbr_path = ENABLE_IRRADIANCE_VOLUME
         && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u
         && input.lightmap_uv.x < 0.0
@@ -135,7 +112,7 @@ float4 shade_surface(VertexOut vertex) {
         && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u
         && (ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS);
     let needs_pbr_surface = ENABLE_PBR
-// @djk-if enhanced
+// @djk-if irradiance
         && (static_pbr_path || reflection_pbr_path || gi_pbr_path || irradiance_pbr_path || dynamic_pbr_path);
 // @djk-else
         && (static_pbr_path || reflection_pbr_path || gi_pbr_path || dynamic_pbr_path);
@@ -259,6 +236,12 @@ float4 shade_surface(VertexOut vertex) {
     } else {
         base = legacy_constant_sample(base_texel_linear(source_sample), material.color.rgb, encoded_tint) * stage_color;
     }
+    if (ENABLE_BAKED_SUN_RELIGHT && classic_flags == 0u
+        && (material_flags_w() & MATERIAL_FLAG_SKY_OVERLAY) != 0u
+        && (lighting_settings.baked_sun_debug_mode.w & (1u << 7u)) != 0u
+        && input.lightmap_uv.x >= 0.0 && !relight_vertex_lit) {
+        base = float4(base.rgb * relit_environment_overlay_gain(input.lightmap_uv, input.world_position, input.world_normal), base.a);
+    }
     if ((ninja_snow)) { base = ninja_snow_apply_albedo(base, snow); }
     let mask_alpha = djk_select(base.a, source_sample.a * material.color.a,
         (material_flags() & MATERIAL_FLAG_MASK_TEXTURE_ALPHA) != 0u);
@@ -325,7 +308,7 @@ float4 shade_surface(VertexOut vertex) {
         shared_pbr.n = snow.normal;
         shared_pbr.specular_n = weather_reflection_normal(snow.normal, weather);
         shared_pbr.roughness = weather_wet_roughness(snow.roughness, weather);
-// @djk-if enhanced
+// @djk-if irradiance
     }
     if ((irradiance_pbr_path)) {
         var indirect_normal = normalize(input.world_normal);
@@ -530,3 +513,93 @@ float4 shade_surface(VertexOut vertex) {
         base
     );
 }
+// @djk-if ocean
+
+
+// The reserved ocean pipeline (ocean_pipeline_key) has its own entries, so the
+// world vs_main/fs_main carry no ocean code. ocean_shade_surface keeps
+// shade_surface's shared prelude (snow normal, mirror clip) before the
+// GodotOcean clipmap material.
+float4 ocean_shade_surface(VertexOut vertex, bool front) {
+    var input = vertex;
+    let classic_flags = djk_select(0u, camera.render_flags.z, ENABLE_CLASSIC_RENDER_FLAGS);
+    let classic_lightmap_only = (classic_flags & CLASSIC_LIGHTMAP_ONLY) != 0u;
+    let ninja_snow = ENABLE_SURFACE_DEFORMATION && !classic_lightmap_only &&
+        ninja_snow_receiver_active(input.shell_kind, material_flags_w(), material_tc_gen(), material_flags());
+    if ((ninja_snow)) {
+        let snow = ninja_snow_material(input.world_position, input.world_normal, camera.camera_pos_time.xyz, camera.camera_forward.xyz);
+        input.world_normal = snow.normal;
+    }
+    if ((ENABLE_PLANAR_REFLECTIONS && dot(camera.clip_plane.xyz, camera.clip_plane.xyz) > 0.5
+        && dot(camera.clip_plane.xyz, input.world_position) + camera.clip_plane.w < 0.0)) {
+        discard;
+    }
+    if (((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled()))) {
+        return float4(float3(0.035) + runtime_dynamic_light_debug(input), 1.0);
+    }
+    let units_per_meter = max(ocean.ocean_info.z, 0.001);
+    let coastal=sample_coastal(float3(input.ocean_uv_m.x*units_per_meter,
+        ocean.spray_planes[0].x,input.ocean_uv_m.y*units_per_meter));
+    if ((coastal.field.w>0.999 && coastal.field.y<0.02)) {discard;}
+    if ((!ocean_mask_contains(int(round(input.ocean_vertex)) - 2, input.ocean_uv_m * units_per_meter))) {
+        discard;
+    }
+    let ocean_color = ocean_surface_sample(input, !front);
+    if ((ENABLE_LEGACY_FOG && ocean.appearance_b.w < 0.5)) {
+        return apply_ocean_legacy_fog(ocean_color, input.world_position);
+    }
+    return ocean_color;
+}
+
+
+// Only the OceanSurface PSO and its wireframe overlay (`ocean_surface_variant`,
+// Enhanced layout whatever the world family) use these entries, and they draw
+// only clipmap vertices.
+[shader("vertex")]
+VertexOut vs_ocean(VertexIn input, uint instance_index : SV_InstanceID, uint vertex_index : SV_VertexID) {
+    var output = ocean_world_vertex(input, instance_index, 0xffffffffu);
+    if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5)) {
+        output.sky_dir_ao = float4(material_gi_vertex_coord(vertex_index, instance_index), output.sky_dir_ao.w);
+    }
+    return output;
+}
+
+
+[shader("vertex")]
+VertexOut vs_ocean_legacy(VertexIn input, [[vk::location(6)]] uint legacy_dlight_surface_id : TEXCOORD6, uint instance_index : SV_InstanceID, uint vertex_index : SV_VertexID) {
+    var output = ocean_world_vertex(input, instance_index, legacy_dlight_surface_id);
+    if ((ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5)) {
+        output.sky_dir_ao = float4(material_gi_vertex_coord(vertex_index, instance_index), output.sky_dir_ao.w);
+    }
+    return output;
+}
+
+
+// Never paired with Legacy fog entries: ocean_shade_surface fogs the water itself.
+[shader("fragment")]
+float4 fs_ocean(VertexOut input, bool front : SV_IsFrontFace) : SV_Target0 {
+    if (((camera.render_flags.y & (3u << 24u)) != 0u)) {
+        return competitive_one_stage(input.uv);
+    }
+    if (((camera.render_flags.y & (1u << 23u)) != 0u)) {
+        return competitive_one_stage_lit(input.uv, input.lightmap_uv, input.color);
+    }
+    if ((ENABLE_SURFACE_DEFORMATION && surface_deformation_should_discard(
+        input.world_position, material_flags_w(), input.world_normal, input.shell_kind, input.shell_coverage, input.clip_position.xy,
+        (!ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u)
+    ))) {
+        discard;
+    }
+    if ((input.ocean_vertex >= 1.0 && ocean.appearance_b.w >= 8.0)) {
+        return hybrid_rendered_mesh_debug(input);
+    }
+    let shaded = ocean_shade_surface(input, front);
+// @djk-if public_gi_debug
+    if (ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u) { return shaded; }
+// @djk-endif
+    if (((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled()))) {
+        return shaded;
+    }
+    return legacy_rgb_output(apply_jump_shade(shaded, input.world_position));
+}
+// @djk-endif

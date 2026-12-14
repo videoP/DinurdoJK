@@ -27,10 +27,11 @@ impl App {
             world_program_binds: (0, 0),
             world_shader_programs: Default::default(),
             ready_mode: None,
+            wait_for_bake: false,
         });
     }
 
-    /// `waitshadermode <mode> [timeout=120]`: hold the command buffer until the
+    /// `waitshadermode <mode> [timeout=120] [bake]`: hold the command buffer until the
     /// renderer reports `mode` both requested and active with no world variant
     /// still compiling, so scripted measurements never sample a compile.
     pub(in crate::app) fn begin_shader_mode_wait(&mut self, arguments: &[&str]) {
@@ -38,7 +39,7 @@ impl App {
         let timeout = arguments.get(1).map_or(Some(120.0), |text| text.parse::<f64>().ok())
             .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
         let (Some(mode), Some(timeout)) = (mode, timeout) else {
-            self.push_console_line("usage: waitshadermode <0-5> [timeout_seconds]".to_owned());
+            self.push_console_line("usage: waitshadermode <0-5> [timeout_seconds] [bake]".to_owned());
             return;
         };
         crate::pipeline_jobs::trace_readiness(format_args!("phase=wait-start mode={mode}"));
@@ -53,6 +54,7 @@ impl App {
             world_program_binds: (0, 0),
             world_shader_programs: Default::default(),
             ready_mode: Some(mode),
+            wait_for_bake: arguments.get(2).is_some_and(|arg| arg.eq_ignore_ascii_case("bake")),
         });
     }
 
@@ -70,8 +72,13 @@ impl App {
             return;
         }
         let programs = stats.world_shader_programs;
+        // The world shader can be ready minutes before a cold lamp bake.
+        // Only require a composed lightmap when the capture asks for one.
+        let bake_ready = !sample.wait_for_bake || matches!(
+            self.sun_bake_progress, Some((_, crate::renderer::SunBakeStage::Ready))
+        );
         let ready = programs.requested == mode && programs.active == mode && !programs.pending
-            && benchmark_map_ready;
+            && benchmark_map_ready && bake_ready;
         let elapsed = sample.started.elapsed();
         if !ready && elapsed < sample.duration {
             return;

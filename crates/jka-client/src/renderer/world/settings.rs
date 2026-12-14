@@ -408,11 +408,19 @@ impl Renderer {
                         .iter()
                         .any(|batch| batch.ocean_clipmap.is_some())
             });
-        let needs_deformed_world = (self.wireframe_mask & ui::wireframe::OCEAN != 0
-                    && self.ocean_settings.backend == 0 && has_ocean_clipmap)
-                || (self.wireframe_mask & ui::wireframe::DEFORMATION != 0 && has_deformation);
-        if needs_deformed_world {
-            if let Some(variant) = active_key {
+        // The ocean clipmap overlay uses the ocean's own (Enhanced) variant;
+        // the snow deformation overlay uses the world's.
+        let ocean_wireframe = (self.wireframe_mask & ui::wireframe::OCEAN != 0
+            && self.ocean_settings.backend == 0
+            && has_ocean_clipmap)
+            .then_some(active_key.map(|key| key.ocean_surface_variant()))
+            .flatten();
+        let deformation_wireframe = (self.wireframe_mask & ui::wireframe::DEFORMATION != 0
+            && has_deformation)
+            .then_some(active_key)
+            .flatten();
+        for variant in [ocean_wireframe, deformation_wireframe].into_iter().flatten() {
+            {
                 if !self.world_wireframe_pipelines.contains_key(&variant) {
                     let key = PipelineJobKey::new(
                         "world-wireframe-variant",
@@ -602,6 +610,7 @@ impl Renderer {
             // further gated by the camera uniform so jumps never respecialize.
             jump_shade: self.jump_shade.engaged(),
             ocean: self.ocean_enabled,
+            ocean_surface: false,
             weather_surface: self.weather_surface_needed(),
             classic_render_flags: self.classic_world_render_flags() != 0,
             static_bsp_ao: self.static_bsp_ao_enabled,

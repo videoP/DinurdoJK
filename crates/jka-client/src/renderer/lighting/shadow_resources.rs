@@ -204,6 +204,8 @@ pub(in crate::renderer) struct LocalShadowResources {
     pub(in crate::renderer) selection_cluster: Option<Option<usize>>,
     pub(in crate::renderer) selection_position: Option<Vec3>,
     pub(in crate::renderer) selection_serial: u64,
+    pub(in crate::renderer) selection_memo: super::local_shadows::LampSelectMemo,
+    pub(in crate::renderer) batch_bounds_revision: u64,
     /// Receiver-side RGB glass-caster cache, indexed by the same cubemap slot.
     pub(in crate::renderer) glass_buffer: wgpu::Buffer,
 }

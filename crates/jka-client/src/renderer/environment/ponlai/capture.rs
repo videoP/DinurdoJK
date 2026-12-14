@@ -38,7 +38,12 @@ pub struct Cube {
     pub(super) irradiance_texture:wgpu::Texture,
     /// Original sky-probe RGBA32F (RGB irradiance, alpha log2 meter luminance).
     pub irradiance:wgpu::TextureView,
+    /// Layers 0..5 are the stationary dome; layers 5..10 store C.rgb and T.a.
     pub(super) faces:[wgpu::TextureView;5],
+    pub(super) cloud_faces:[wgpu::TextureView;5],
+    /// Reconstructed from the frozen request on both generation and disk hit.
+    pub(super) wind_origin:[f64;2],
+    pub(super) cloud_height:f32,
     pub(super) down_texture:wgpu::Texture,
     pub(super) down:wgpu::TextureView,
     /// The environment's source baked with this cube (sky_bake ENVIRONMENT_SOURCE equirect,
@@ -49,9 +54,10 @@ pub struct Cube {
 }
 impl Cube {
     pub(super) fn new(device:&wgpu::Device,key:CaptureKey)->Self{
-        let texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai visible dome cube"),size:wgpu::Extent3d{width:key.size,height:key.size,depth_or_array_layers:5},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
+        let texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai stationary sky + cloud layers"),size:wgpu::Extent3d{width:key.size,height:key.size,depth_or_array_layers:10},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
         let view=texture.create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2Array),..Default::default()});
         let faces=std::array::from_fn(|i|texture.create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2),base_array_layer:i as u32,array_layer_count:Some(1),..Default::default()}));
+        let cloud_faces=std::array::from_fn(|i|texture.create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2),base_array_layer:i as u32+5,array_layer_count:Some(1),..Default::default()}));
         let down_texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai visible background 2x2"),size:wgpu::Extent3d{width:2,height:2,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
         let down=down_texture.create_view(&Default::default());
         let irradiance_texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai frozen incident irradiance"),size:wgpu::Extent3d{width:1,height:1,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba32Float,usage:wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
@@ -59,7 +65,7 @@ impl Cube {
         let [w,h]=super::sky_bake::ENVIRONMENT_SOURCE;
         let environment_texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai frozen environment source"),size:wgpu::Extent3d{width:w,height:h,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
         let environment=environment_texture.create_view(&Default::default());
-        Self{key,texture,view,faces,down_texture,down,irradiance_texture,irradiance,environment_texture,environment,environment_read:0.}
+        Self{key,texture,view,faces,cloud_faces,wind_origin:[0.;2],cloud_height:1.,down_texture,down,irradiance_texture,irradiance,environment_texture,environment,environment_read:0.}
     }
     /// Undo the original dome's pre-exposure when consuming this linear capture.
     /// This is NOT the final display exposure or tone curve.
@@ -67,7 +73,7 @@ impl Cube {
     /// P: the whole stops (a power of two, PreExposure.ts) this cube was stored at.
     pub fn pre_exposure_stops(&self)->i32{f32::from_bits(self.key.pre_exposure_bits).log2().round() as i32}
 }
-struct Pending {cube:Cube,irradiance_encoded:bool,next:u32,eye:glam::Vec3,velocity:wgpu::TextureView,meter:wgpu::TextureView,done:Option<Arc<AtomicBool>>}
+struct Pending {cube:Cube,irradiance_encoded:bool,next:u32,eye:glam::Vec3,meter:wgpu::TextureView,done:Option<Arc<AtomicBool>>}
 /// Five high-resolution faces, in cube order with -Y omitted.
 const VISIBLE_FACES:[u32;5]=[0,1,2,4,5];
 pub struct Capture {dome:RasterPass,active:Option<Cube>,pending:Option<Pending>}
@@ -92,8 +98,8 @@ impl Capture {
         if self.active.as_ref().is_some_and(|a|a.key==key){self.pending=None;return Ok(false);}
         if self.pending.as_ref().is_some_and(|p|p.cube.key==key){return Ok(false);}
         let scratch=|label,format|device.create_texture(&wgpu::TextureDescriptor{label:Some(label),size:wgpu::Extent3d{width:key.size,height:key.size,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format,usage:wgpu::TextureUsages::RENDER_ATTACHMENT,view_formats:&[]}).create_view(&Default::default());
-        let velocity=scratch("Ponlai capture velocity",wgpu::TextureFormat::Rgba16Float);let meter=scratch("Ponlai capture meter",wgpu::TextureFormat::R16Float);
-        self.pending=Some(Pending{cube:Cube::new(device,key),irradiance_encoded:false,next:0,eye,velocity,meter,done:None});Ok(true)
+        let meter=scratch("Ponlai capture meter",wgpu::TextureFormat::R16Float);
+        self.pending=Some(Pending{cube:Cube::new(device,key),irradiance_encoded:false,next:0,eye,meter,done:None});Ok(true)
     }
     /// Freeze the measured texel in the same submission that generates it.
     pub(super) fn freeze_irradiance(&mut self,encoder:&mut wgpu::CommandEncoder,source:&wgpu::Texture)->Result<(),String>{
@@ -148,7 +154,7 @@ impl Capture {
         // Side faces only need the upper hemisphere. The display clamps horizon
         // samples to the last valid row and fades into the independent background.
         let scissor=if face==2{None}else{Some([0,0,key.size,key.size.div_ceil(2)])};
-        self.dome.encode_scissored(device,&mut encoder,&snapshot,resources,&[&p.cube.faces[p.next as usize],&p.velocity,&p.meter],scissor)?;
+        self.dome.encode_scissored(device,&mut encoder,&snapshot,resources,&[&p.cube.faces[p.next as usize],&p.cube.cloud_faces[p.next as usize],&p.meter],scissor)?;
         queue.submit([encoder.finish()]);p.next+=1;
         if p.next==5{let done=Arc::new(AtomicBool::new(false));let flag=done.clone();queue.on_submitted_work_done(move||flag.store(true,Ordering::Release));p.done=Some(done);}
         Ok(())

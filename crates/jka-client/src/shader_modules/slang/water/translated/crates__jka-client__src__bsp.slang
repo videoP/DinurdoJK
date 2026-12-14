@@ -2453,11 +2453,6 @@ float4 shade_surface(VertexOut vertex, bool front) {
     }
     stage_color = apply_wave_gens(stage_color);
     if ((material_flags_w() & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) { stage_color = float4(stage_color.rgb * wp_input.color.rgb, stage_color.a); }
-    if (ENABLE_BAKED_SUN_RELIGHT && (material_flags_w() & MATERIAL_FLAG_SKY_OVERLAY) != 0u
-        && (lighting_settings.baked_sun_debug_mode.w & (1u << 8u)) != 0u) {
-        
-        stage_color = float4(stage_color.rgb * baked_sky_overlay_gain(wp_input.lightmap_uv), stage_color.a);
-    }
 
     let authored_planar = ENABLE_PLANAR_REFLECTIONS && (material_flags() & MATERIAL_FLAG_PLANAR_REFLECTION) != 0u;
     let tcgen_environment = material_tc_gen() == 3u;
@@ -2673,6 +2668,12 @@ float4 shade_surface(VertexOut vertex, bool front) {
         base = legacy_encoded_modulate(source_sample, stage_color);
     } else {
         base = legacy_constant_sample(base_texel_linear(source_sample), material.color.rgb, encoded_tint) * stage_color;
+    }
+    if (ENABLE_BAKED_SUN_RELIGHT && classic_flags == 0u
+        && (material_flags_w() & MATERIAL_FLAG_SKY_OVERLAY) != 0u
+        && (lighting_settings.baked_sun_debug_mode.w & (1u << 7u)) != 0u
+        && wp_input.lightmap_uv.x >= 0.0 && !relight_vertex_lit) {
+        base = float4(base.rgb * relit_environment_overlay_gain(wp_input.lightmap_uv, wp_input.world_position, wp_input.world_normal), base.a);
     }
     if (ninja_snow) { base = ninja_snow_apply_albedo(base, snow); }
     

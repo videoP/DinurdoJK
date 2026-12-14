@@ -1796,6 +1796,19 @@
         "default": [
           8192
         ]
+      },
+      {
+        "name": "engineHorizonCloud",
+        "source": "clouds.horizonCloud",
+        "binding": 0,
+        "offset": 680,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
       }
     ],
     "uniform_size": 688,
@@ -2123,6 +2136,10 @@
           {
             "name": "nodeUniform92",
             "type": "u32"
+          },
+          {
+            "name": "engineHorizonCloud",
+            "type": "f32"
           }
         ],
         "size": 688
@@ -4327,6 +4344,19 @@
         "default": [
           230400
         ]
+      },
+      {
+        "name": "engineHorizonCloud",
+        "source": "clouds.horizonCloud",
+        "binding": 0,
+        "offset": 792,
+        "columns": 1,
+        "rows": 1,
+        "stride": 4,
+        "type": "f32",
+        "default": [
+          0
+        ]
       }
     ],
     "uniform_size": 800,
@@ -4634,6 +4664,10 @@
           {
             "name": "nodeUniform83",
             "type": "u32"
+          },
+          {
+            "name": "engineHorizonCloud",
+            "type": "f32"
           }
         ],
         "size": 800

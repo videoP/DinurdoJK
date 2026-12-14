@@ -802,7 +802,88 @@ fn local_light_attenuation(light: PointLight, distance_to_light: f32) -> f32 {
 // updated RGB == authored RGB and the recovered gain is exactly neutral.
 // @djk-include lighting/baked.wgsl#baked_additive_vertex_gain
 
+// Ordinary world entries never see clipmap vertices: only the reserved ocean
+// pipeline (vs_ocean*) and its wireframe overlay use ocean_world_vertex.
 fn world_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: u32) -> VertexOut {
+    var output: VertexOut;
+    // Only the planar-reflection pass sets render_flags.x, and it only exists while
+    // ENABLE_PLANAR_REFLECTIONS is on.
+    let allow_shell = !ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u;
+    let source_position = input.position;
+    let source_normal = input.normal;
+    var deformation = vec4<f32>(source_position, 0.0);
+    if (ENABLE_SURFACE_DEFORMATION) {
+        deformation = deform_surface_deformation_vertex(
+            source_position,
+            source_normal,
+            material_flags_w(),
+            instance_index,
+            allow_shell
+        );
+    }
+    let world_position = foliage_wind_position(deformation.xyz, material_flags_w(), camera.foliage_wind);
+    output.clip_position = camera.view_proj * vec4<f32>(world_position, 1.0);
+    output.uv = generated_uv(input);
+    output.lightmap_uv = input.lightmap_uv;
+    output.color = input.color;
+    if ((material_flags_w() & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) {
+        output.color = baked_additive_vertex_gain(input.color, input.lightmap_uv.x);
+    }
+    output.sky_dir_ao = vec4<f32>(world_position - camera.camera_pos_time.xyz, input.static_ao);
+    if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5) {
+        // No address for deforming/sprite/unsupported vertex paths by default.
+        output.sky_dir_ao = vec4<f32>(0.0,0.0,0.0,input.static_ao);
+    }
+    output.world_position = world_position;
+    output.world_normal = normalize(source_normal);
+    if (ENABLE_SURFACE_DEFORMATION) {
+        output.world_normal = surface_deformation_vertex_normal(
+            source_position, source_normal, material_flags_w(), instance_index, allow_shell
+        );
+    }
+    if ((material_flags_w() & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u) {
+        output.color.a = world_specular_alpha(world_position, output.world_normal, camera.camera_pos_time.xyz);
+    }
+    output.baked_sun_fit = vec4<f32>(0.0);
+    if (ENABLE_BAKED_SUN_RELIGHT && instance_index == 0u) {
+        let surface_count = arrayLength(&legacy_dlight_surface_masks) / 5u;
+        if (legacy_dlight_surface_id < surface_count) {
+            let base = surface_count + legacy_dlight_surface_id * 4u;
+            output.baked_sun_fit = bitcast<vec4<f32>>(vec4<u32>(
+                legacy_dlight_surface_masks[base], legacy_dlight_surface_masks[base + 1u],
+                legacy_dlight_surface_masks[base + 2u], legacy_dlight_surface_masks[base + 3u]));
+        }
+    }
+    output.vertex_dlight = transient_vertex_dlight(world_position, output.world_normal);
+    output.shell_kind = select(0u, 1u, instance_index != 0u);
+    output.shell_fog = vec2<f32>(deformation.w, local_fog_row(world_position));
+    output.ocean_wave_height = 0.0;
+    output.ocean_uv_m = deformation.xz / max(ocean.ocean_info.z, 0.001);
+    output.ocean_vertex = 0.0;
+    let vertex_lightgrid = sample_vertex_static_lightgrid(world_position, output.world_normal);
+    output.pbr_lightgrid_direction = vertex_lightgrid.direction;
+    output.pbr_lightgrid_lighting = vertex_lightgrid.lighting;
+    // Legacy dlight membership is constant for an authored BSP surface. Resolve
+    // the storage-buffer lookup once per vertex and pass the resulting bitmask
+    // flat to the fragment shader instead of reading the mask buffer for every
+    // world fragment. Unknown/procedural geometry preserves the conservative
+    // all-lights fallback used by the previous path.
+    var legacy_dlight_bits = 0u;
+    if (ENABLE_LEGACY_DLIGHTS) {
+        legacy_dlight_bits = 0xffffffffu;
+        if (instance_index == 0u && legacy_dlight_surface_id != 0xffffffffu) {
+            if (legacy_dlight_surface_id < arrayLength(&legacy_dlight_surface_masks)) {
+                legacy_dlight_bits = legacy_dlight_surface_masks[legacy_dlight_surface_id];
+            } else {
+                legacy_dlight_bits = 0u;
+            }
+        }
+    }
+    output.legacy_dlight_bits = legacy_dlight_bits;
+    return output;
+}
+
+fn ocean_world_vertex(input: VertexIn, instance_index: u32, legacy_dlight_surface_id: u32) -> VertexOut {
     var output: VertexOut;
     // Only the planar-reflection pass sets render_flags.x, and it only exists while
     // ENABLE_PLANAR_REFLECTIONS is on.
@@ -991,6 +1072,30 @@ fn material_gi_vertex_coord(index:u32,instance:u32)->vec3<f32> {
     if (ao_uv.x >= 0.0 && output.ocean_vertex <= 0.5) {
         output.ocean_uv_m = ao_uv;
         output.sky_dir_ao.w = 3.0;
+    }
+    return output;
+}
+
+// Only the OceanSurface PSO and its wireframe overlay (`ocean_surface_variant`,
+// Enhanced layout whatever the world family) use these entries, and they draw
+// only clipmap vertices. Ordinary vs_main has no clipmap code.
+@vertex fn vs_ocean(input: VertexIn, @builtin(instance_index) instance_index: u32, @builtin(vertex_index) vertex_index:u32) -> VertexOut {
+    var output=ocean_world_vertex(input, instance_index, 0xffffffffu);
+    if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5) {
+        output.sky_dir_ao=vec4<f32>(material_gi_vertex_coord(vertex_index,instance_index),output.sky_dir_ao.w);
+    }
+    return output;
+}
+
+@vertex fn vs_ocean_legacy(
+    input: VertexIn,
+    @location(6) legacy_dlight_surface_id: u32,
+    @builtin(instance_index) instance_index: u32,
+    @builtin(vertex_index) vertex_index:u32,
+) -> VertexOut {
+    var output=ocean_world_vertex(input, instance_index, legacy_dlight_surface_id);
+    if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5) {
+        output.sky_dir_ao=vec4<f32>(material_gi_vertex_coord(vertex_index,instance_index),output.sky_dir_ao.w);
     }
     return output;
 }
@@ -2636,6 +2741,43 @@ fn remove_baked_sun(lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec3<f3
 // tone controls. Its direction/intensity never modify the original-sun cache.
 // @djk-include lighting/baked.wgsl#light_bsp_surface
 
+// fs_ocean's clipmap surface: shade_surface's shared prelude (snow normal,
+// mirror clip) and the GodotOcean clipmap material.
+fn ocean_shade_surface(vertex: VertexOut, front: bool) -> vec4<f32> {
+    var input = vertex;
+    let classic_flags = select(0u, camera.render_flags.z, ENABLE_CLASSIC_RENDER_FLAGS);
+    let classic_lightmap_only = (classic_flags & CLASSIC_LIGHTMAP_ONLY) != 0u;
+    let ninja_snow = ENABLE_SURFACE_DEFORMATION && !classic_lightmap_only &&
+        ninja_snow_receiver_active(input.shell_kind, material_flags_w(), material_tc_gen(), material_flags());
+    if (ninja_snow) {
+        let snow = ninja_snow_material(input.world_position, input.world_normal, camera.camera_pos_time.xyz, camera.camera_forward.xyz);
+        input.world_normal = snow.normal;
+    }
+    if (ENABLE_PLANAR_REFLECTIONS && dot(camera.clip_plane.xyz, camera.clip_plane.xyz) > 0.5
+        && dot(camera.clip_plane.xyz, input.world_position) + camera.clip_plane.w < 0.0) {
+        discard;
+    }
+    if ((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled())) {
+        return vec4<f32>(vec3<f32>(0.035) + runtime_dynamic_light_debug(input), 1.0);
+    }
+    let units_per_meter = max(ocean.ocean_info.z, 0.001);
+    let coastal=sample_coastal(vec3<f32>(input.ocean_uv_m.x*units_per_meter,
+        ocean.spray_planes[0].x,input.ocean_uv_m.y*units_per_meter));
+    if (coastal.field.w>0.999 && coastal.field.y<0.02) {discard;}
+    if (!ocean_mask_contains(i32(round(input.ocean_vertex)) - 2, input.ocean_uv_m * units_per_meter)) {
+        discard;
+    }
+    // The ocean pipeline never uses the fs_main_legacy_fog entry, so this
+    // is the only place Legacy fog reaches the GodotOcean surface. It is
+    // compiled only into Legacy fog world variants.
+    let ocean_color = ocean_surface_sample(input, !front);
+    // Numeric foam diagnostics must not be washed out by map fog.
+    if (ENABLE_LEGACY_FOG && ocean.appearance_b.w < 0.5) {
+        return apply_ocean_legacy_fog(ocean_color, input.world_position, input.shell_fog.y);
+    }
+    return ocean_color;
+}
+
 fn shade_surface(vertex: VertexOut, front: bool) -> vec4<f32> {
     var input = vertex;
     let classic_flags = select(0u, camera.render_flags.z, ENABLE_CLASSIC_RENDER_FLAGS);
@@ -2657,29 +2799,6 @@ fn shade_surface(vertex: VertexOut, front: bool) -> vec4<f32> {
         && dot(camera.clip_plane.xyz, input.world_position) + camera.clip_plane.w < 0.0) {
         discard;
     }
-    // BEGIN OCEAN-ONLY FRAGMENT
-    if (input.ocean_vertex > 0.5) {
-        if ((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled())) {
-            return vec4<f32>(vec3<f32>(0.035) + runtime_dynamic_light_debug(input), 1.0);
-        }
-        let units_per_meter = max(ocean.ocean_info.z, 0.001);
-        let coastal=sample_coastal(vec3<f32>(input.ocean_uv_m.x*units_per_meter,
-            ocean.spray_planes[0].x,input.ocean_uv_m.y*units_per_meter));
-        if (coastal.field.w>0.999 && coastal.field.y<0.02) {discard;}
-        if (!ocean_mask_contains(i32(round(input.ocean_vertex)) - 2, input.ocean_uv_m * units_per_meter)) {
-            discard;
-        }
-        // The ocean pipeline never uses the fs_main_legacy_fog entry, so this
-        // is the only place Legacy fog reaches the GodotOcean surface. It is
-        // compiled only into Legacy fog world variants.
-        let ocean_color = ocean_surface_sample(input, !front);
-        // Numeric foam diagnostics must not be washed out by map fog.
-        if (ENABLE_LEGACY_FOG && ocean.appearance_b.w < 0.5) {
-            return apply_ocean_legacy_fog(ocean_color, input.world_position, input.shell_fog.y);
-        }
-        return ocean_color;
-    }
-    // END OCEAN-ONLY FRAGMENT
     let encoded_tint = uses_legacy_constant_tint(material.header.w);
     var stage_color = vec4<f32>(select(material.color.rgb, vec3<f32>(1.0), encoded_tint), material.color.a);
     if ((material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
@@ -2697,11 +2816,6 @@ fn shade_surface(vertex: VertexOut, front: bool) -> vec4<f32> {
     }
     stage_color = apply_wave_gens(stage_color);
     if ((material_flags_w() & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) { stage_color = vec4<f32>(stage_color.rgb * input.color.rgb, stage_color.a); }
-    if (ENABLE_BAKED_SUN_RELIGHT && (material_flags_w() & MATERIAL_FLAG_SKY_OVERLAY) != 0u
-        && (lighting_settings.baked_sun_debug_mode.w & (1u << 8u)) != 0u) {
-        // Fade post-lightmap environmental overlays with the composed sky.
-        stage_color = vec4<f32>(stage_color.rgb * baked_sky_overlay_gain(input.lightmap_uv), stage_color.a);
-    }
 
     let authored_planar = ENABLE_PLANAR_REFLECTIONS && (material_flags() & MATERIAL_FLAG_PLANAR_REFLECTION) != 0u;
     let tcgen_environment = material_tc_gen() == 3u;
@@ -2933,6 +3047,13 @@ fn shade_surface(vertex: VertexOut, front: bool) -> vec4<f32> {
         base = legacy_encoded_modulate(source_sample, stage_color);
     } else {
         base = legacy_constant_sample(base_texel_linear(source_sample), material.color.rgb, encoded_tint) * stage_color;
+    }
+    // Multiply linear RGB after authored rgbGen/texture decoding, never alpha.
+    if (ENABLE_BAKED_SUN_RELIGHT && classic_flags == 0u
+        && (material_flags_w() & MATERIAL_FLAG_SKY_OVERLAY) != 0u
+        && (lighting_settings.baked_sun_debug_mode.w & (1u << 7u)) != 0u
+        && input.lightmap_uv.x >= 0.0 && !relight_vertex_lit) {
+        base = vec4<f32>(base.rgb * relit_environment_overlay_gain(input.lightmap_uv, input.world_position, input.world_normal), base.a);
     }
     if (ninja_snow) { base = ninja_snow_apply_albedo(base, snow); }
     // An authored masked base with BSP vertex alpha 127/255 and GE128 cannot
@@ -3392,11 +3513,6 @@ fn hybrid_rendered_mesh_debug(input: VertexOut) -> vec4<f32> {
     )) {
         discard;
     }
-    // BEGIN OCEAN-ONLY FRAGMENT
-    if (input.ocean_vertex >= 1.0 && ocean.appearance_b.w >= 8.0) {
-        return hybrid_rendered_mesh_debug(input);
-    }
-    // END OCEAN-ONLY FRAGMENT
     if ((material_flags_w() & MATERIAL_FLAG_GLASS) != 0u) {
         return promoted_glass(input, front);
     }
@@ -3421,11 +3537,6 @@ fn hybrid_rendered_mesh_debug(input: VertexOut) -> vec4<f32> {
     )) {
         discard;
     }
-    // BEGIN OCEAN-ONLY FRAGMENT
-    if (input.ocean_vertex >= 1.0 && ocean.appearance_b.w >= 8.0) {
-        return hybrid_rendered_mesh_debug(input);
-    }
-    // END OCEAN-ONLY FRAGMENT
     if ((material_flags_w() & MATERIAL_FLAG_GLASS) != 0u) {
         return promoted_glass(input, front);
     }
@@ -3435,6 +3546,32 @@ fn hybrid_rendered_mesh_debug(input: VertexOut) -> vec4<f32> {
         return shaded;
     }
     return legacy_fog_output(apply_jump_shade(shaded, input.world_position), input.world_position, input.clip_position.xy, input.shell_fog.y);
+}
+
+// The reserved ocean pipeline's fragment entry (never fs_main_legacy_fog:
+// ocean_shade_surface applies Legacy fog itself).
+@fragment fn fs_ocean(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if ((camera.render_flags.y & (3u << 24u)) != 0u) {
+        return competitive_one_stage(input.uv);
+    }
+    if ((camera.render_flags.y & (1u << 23u)) != 0u) {
+        return competitive_one_stage_lit(input.uv, input.lightmap_uv, input.color);
+    }
+    if (ENABLE_SURFACE_DEFORMATION && surface_deformation_should_discard(
+        input.world_position, material_flags_w(), input.world_normal, input.shell_kind, input.shell_fog.x, input.clip_position.xy,
+        (!ENABLE_PLANAR_REFLECTIONS || camera.render_flags.x == 0u)
+    )) {
+        discard;
+    }
+    if (input.ocean_vertex >= 1.0 && ocean.appearance_b.w >= 8.0) {
+        return hybrid_rendered_mesh_debug(input);
+    }
+    let shaded = ocean_shade_surface(input, front);
+    if (ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u) { return shaded; }
+    if ((ENABLE_DYNAMIC_LIGHT_DEBUG && dynamic_light_debug_enabled())) {
+        return shaded;
+    }
+    return legacy_rgb_output(apply_jump_shade(shaded, input.world_position));
 }
 
 @fragment fn fs_legacy_fog_pass(input: VertexOut, @builtin(front_facing) _front: bool) -> @location(0) vec4<f32> {

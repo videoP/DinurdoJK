@@ -277,19 +277,21 @@ impl Renderer {
             return;
         }
 
+        let point = self.static_point_lighting_enabled();
+        let sources = self.added_map_light_sources();
+        let promoted = sources & crate::materials::SHADER_LIGHT_ALL;
+        let baked = if self.baked_local_shadows { self.baked_local_sources } else { 0 };
         let selected = {
-            let Some(world) = self.world.as_ref() else {
-                return;
-            };
-            select_relevant_shadow_lights(
-                world,
-                focus,
-                self.static_point_lighting_enabled(),
-                self.added_map_light_sources() & super::lightmap_local::AUTHORED != 0,
-                self.added_map_light_sources() & crate::materials::SHADER_LIGHT_ALL != 0,
-                self.added_map_light_sources() & crate::materials::SHADER_LIGHT_ALL,
-                if self.baked_local_shadows { self.baked_local_sources } else { 0 },
-            )
+            let Some(world) = self.world.as_mut() else { return; };
+            // Retain camera visibility across the 32-unit player reselections.
+            // The character selector has a different source mask and its own memo.
+            let mut memo = std::mem::take(&mut world.local_shadows.selection_memo);
+            let selected = select_relevant_shadow_lights_memo(
+                world, focus, point, sources & super::lightmap_local::AUTHORED != 0,
+                promoted != 0, promoted, baked, &mut memo,
+            );
+            world.local_shadows.selection_memo = memo;
+            selected
         };
 
         let old_area_lights = self.runtime_area_lights_needed();
@@ -683,14 +685,18 @@ pub(in crate::renderer) fn local_shadow_importance(
     }
 
     if light.shadow_power > 0.0 {
-        let distance_sq=Vec3::from_array(light.position).distance_squared(camera_position);
+        let delta = camera_position - Vec3::from_array(light.position);
+        let distance_sq = delta.length_squared();
+        let reach = light.radius + 128.0;
+        // The window below is zero outside the lamp's influence. A large
+        // outdoor PVS can admit thousands of these lamps per character.
+        if distance_sq >= reach * reach { return 0.0; }
         let normal=Vec3::from_array(light.emitter_normal);
-        let toward_player=(camera_position-Vec3::from_array(light.position)).normalize_or_zero();
+        let toward_player = delta.normalize_or_zero();
         let emission=if normal.length_squared()>1e-6 {
             let cosine=normal.normalize().dot(toward_player);
             if light.emitter_two_sided {cosine.abs()} else {cosine.max(0.0)}
         } else {1.0};
-        let reach=light.radius+128.0;
         let window=(1.0-distance_sq/(reach*reach)).max(0.0);
         return emission*light.shadow_power/(distance_sq+4096.0)*window*window
             * if already_active {LOCAL_SHADOW_HYSTERESIS} else {1.0};
@@ -772,40 +778,19 @@ fn combine_lamp_shadow_candidates(
     representatives.into_iter().map(|(index, _)| index).collect()
 }
 
-/// Focus-independent lamp facts reused across selections and frames (capsule
-/// shadows select per character, every frame). `world.dynamic_lights` is fixed
-/// at world upload, so the per-light flag and camera-PVS filters depend only
-/// on the key: world, camera cluster (`world.last_cluster`), selection flags
-/// and `baked_sources`. Any change rebuilds the memo.
+/// Per-world eligibility is independent of the camera and the player.
+/// Only the visible-batch test depends on the camera cluster. Keep one
+/// result per eligible light, evaluated lazily for lamps that can contribute.
 #[derive(Default)]
 pub(in crate::renderer) struct LampSelectMemo {
-    key: Option<(usize, u64, Option<Option<usize>>, u32, u32, u8, usize)>,
+    key: Option<(usize, u64, u32, u32, u8, usize)>,
     baked: Vec<bool>,
-    /// Lights passing every focus-independent filter, ascending index.
     eligible: Vec<usize>,
-    /// BSP cluster of each eligible baked lamp (None = outside the PVS tree).
     lamp_cluster: Vec<Option<usize>>,
+    camera_key: (Option<Option<usize>>, u64),
+    camera_visible: Vec<Option<bool>>,
 }
 
-pub(in crate::renderer) fn select_relevant_shadow_lights(
-    world: &WorldGpu,
-    focus: Vec3,
-    include_point_lights: bool,
-    include_authored_area_lights: bool,
-    shader_promotion_enabled: bool,
-    shader_promotion_mask: u32,
-    baked_sources: u32,
-) -> Vec<usize> {
-    select_relevant_shadow_lights_memo(
-        world, focus, include_point_lights, include_authored_area_lights,
-        shader_promotion_enabled, shader_promotion_mask, baked_sources,
-        &mut LampSelectMemo::default(),
-    )
-}
-
-/// Same selection as [`select_relevant_shadow_lights`]. Its filters are pure
-/// conjunctions, so the focus-independent ones are evaluated once per memo key
-/// and only the focus-dependent score and player-PVS test run per call.
 pub(in crate::renderer) fn select_relevant_shadow_lights_memo(
     world: &WorldGpu,
     focus: Vec3,
@@ -820,22 +805,17 @@ pub(in crate::renderer) fn select_relevant_shadow_lights_memo(
     let flags = u8::from(include_point_lights)
         | u8::from(include_authored_area_lights) << 1
         | u8::from(shader_promotion_enabled) << 2;
-    let key = (world as *const WorldGpu as usize, world.remap_asset_hash, world.last_cluster,
+    let key = (world as *const WorldGpu as usize, world.remap_asset_hash,
         baked_sources, shader_promotion_mask, flags, count);
+    let camera_key = (world.last_cluster, world.local_shadows.batch_bounds_revision);
     if memo.key != Some(key) {
-        // Compute enabled provenance once rather than searching the bake
-        // catalog per candidate. Flare sources are shadow-only, not baked.
         let mut baked = vec![false; count];
-        for (index, light) in &world.static_bake_sources {
-            if let Some(enabled) = baked.get_mut(*index) {
-                *enabled |= super::lightmap_local::shadow_source_enabled(light, baked_sources);
-            }
-        }
         let visibility = world.visibility.as_ref();
         let mut eligible = Vec::new();
         let mut lamp_cluster = Vec::new();
         for (index, light) in world.dynamic_lights.iter().copied().enumerate() {
-            let is_baked = baked[index];
+            let is_baked = world.shadow_source_active(index, baked_sources);
+            baked[index] = is_baked;
             if index >= world.runtime_light_count && !is_baked { continue; }
             if !light.surface_lighting {
                 continue;
@@ -859,16 +839,18 @@ pub(in crate::renderer) fn select_relevant_shadow_lights_memo(
             if !is_area && !include_point_lights && !is_baked {
                 continue;
             }
-            // Cubemaps cover both hemispheres, including two-sided glow.
-            if !local_light_is_pvs_relevant(world, light) {
-                continue;
-            }
             eligible.push(index);
             lamp_cluster.push(if is_baked {
                 visibility.and_then(|vis| vis.cluster_at(scene::jka_position(light.position)))
             } else { None });
         }
-        *memo = LampSelectMemo { key: Some(key), baked, eligible, lamp_cluster };
+        *memo = LampSelectMemo {
+            key: Some(key), baked, camera_key,
+            camera_visible: vec![None; eligible.len()], eligible, lamp_cluster,
+        };
+    } else if memo.camera_key != camera_key {
+        memo.camera_key = camera_key;
+        memo.camera_visible.fill(None);
     }
     // inferred_lamp_in_player_pvs, with the lamp cluster memoized and the
     // focus cluster looked up at most once per call.
@@ -889,6 +871,11 @@ pub(in crate::renderer) fn select_relevant_shadow_lights_memo(
                     .get_or_insert_with(|| vis.cluster_at(scene::jka_position(focus.to_array())));
                 if !vis.visible(from, &[lamp]) { continue; }
             }
+        }
+        // This exact sphere test can walk every visible BSP batch on a
+        // miss. Score and player PVS are cheaper and must both pass anyway.
+        if !*memo.camera_visible[slot].get_or_insert_with(|| local_light_is_pvs_relevant(world, light)) {
+            continue;
         }
         candidates.push((index, score));
     }
@@ -1091,6 +1078,8 @@ pub(in crate::renderer) fn create_local_shadow_resources(
         shadowed_light_count: 0,
         selection_cluster: None,
         selection_position: None,
+        selection_memo: LampSelectMemo::default(),
+        batch_bounds_revision: 0,
         selection_serial: 0,
         glass_buffer: device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("JKA raster RGB glass caster slots"),

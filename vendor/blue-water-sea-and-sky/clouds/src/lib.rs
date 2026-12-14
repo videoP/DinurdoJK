@@ -11,6 +11,7 @@
 pub mod aerial;
 pub mod bolt;
 pub mod cascades;
+pub mod cached_sky;
 pub mod detail_noise;
 pub mod game_sky;
 mod gpu;

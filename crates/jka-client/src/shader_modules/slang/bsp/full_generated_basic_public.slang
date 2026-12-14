@@ -28,6 +28,7 @@ struct StaticLightGridSettings {
     float4 inv_size;
     float4 bounds;
 };
+#include "djk_shared/lighting__IrradianceVolumeSettings_655a103f9a8e.slang"
 #include "djk_shared/lighting__StaticPbrLighting_5ba0f3fca417.slang"
 
 struct SurfaceFogSettings {
@@ -45,6 +46,11 @@ struct VertexLightgridSample {
 };
 #include "djk_shared/shadows__RasterGlassTriangle_33f089a0856e.slang"
 #include "djk_shared/lighting__PbrMaterialSample_3c18a16d2f28.slang"
+
+struct BevyIrradianceVolumeSample {
+    float3 irradiance;
+    float weight;
+};
 #include "djk_shared/interface__MinimalVertexOut_eb70d10eb2a1.slang"
 #include "djk_shared/simulation__WeatherSurfaceSettings_f4731c3033eb.slang"
 #include "djk_shared/interface__LegacyStampGpu_f977b4c43425.slang"
@@ -120,6 +126,11 @@ static const bool ENABLE_AREA_LIGHTS = DJK_ENABLE_AREA_LIGHTS;
 #define DJK_ENABLE_VOXEL_GI false
 #endif
 static const bool ENABLE_VOXEL_GI = DJK_ENABLE_VOXEL_GI;
+
+#ifndef DJK_ENABLE_IRRADIANCE_VOLUME
+#define DJK_ENABLE_IRRADIANCE_VOLUME false
+#endif
+static const bool ENABLE_IRRADIANCE_VOLUME = DJK_ENABLE_IRRADIANCE_VOLUME;
 
 #ifndef DJK_ENABLE_LOCAL_SHADOWS
 #define DJK_ENABLE_LOCAL_SHADOWS false
@@ -282,6 +293,7 @@ static const uint MATERIAL_KEY_ALPHA_FUNC = DJK_MATERIAL_KEY_ALPHA_FUNC;
 [[vk::binding(2, 2)]] ConstantBuffer<LightingSettings> lighting_settings : register(b2, space2);
 #include "djk_shared/helpers__declarations_b52a265762d4.slang"
 #include "djk_shared/helpers__declarations_5a112aabbaa4.slang"
+#include "djk_shared/helpers__declarations_ab81dffd159d.slang"
 #include "djk_shared/lighting__djk_length_legacy_dlight_surface_masks_127a579a59fd.slang"
 #include "djk_shared/helpers__declarations_1ba0094b6975.slang"
 #include "djk_shared/helpers__djk_length_raster_glass_slots_29a24f414a34.slang"
@@ -589,6 +601,8 @@ float4 companion_sample_metallic(float2 uv);
 float4 companion_sample_specular(float2 uv);
 
 PbrMaterialSample sample_pbr_material(float2 uv);
+
+BevyIrradianceVolumeSample bevy_irradiance_volume_light(float3 world_position, float3 N);
 #include "djk_shared/lighting__default_pbr_surface_43644c7a41ec.slang"
 
 float legacy_srgb_channel_to_linear(float value);
@@ -628,6 +642,7 @@ float old_sun_texel_visible(int2 pixel, float receiver_depth, float sky_receiver
 float original_sun_visibility(VertexOut input, float3 normal);
 
 float3 baked_sky_overlay_gain(float2 uv);
+float3 relit_environment_overlay_gain(float2 uv, float3 position, float3 normal);
 
 float3 baked_indirect_tone(float3 rgb);
 
@@ -884,7 +899,7 @@ return (camera.render_flags.y & 524288u) != 0u;
 #include "djk_shared/shadows__local_light_shadow_visibility_f88e35cea001.slang"
 #include "djk_shared/helpers__baked_local_moving_visibility_92a5914c241d.slang"
 #include "djk_shared/helpers__raster_glass_throughput_7da926dd32e4.slang"
-#include "djk_shared/shadows__sun_shadow_transmission_3dc9b196785e.slang"
+#include "djk_shared/shadows__sun_shadow_transmission_375825185c93.slang"
 #include "djk_shared/shadows__local_light_shadow_rgb_beee33a19ccf.slang"
 #include "djk_shared/bsp_emitter_visibility.slang"
 #include "djk_shared/lighting__quad_light_7b8b8bcd24e7.slang"
@@ -899,6 +914,7 @@ return (lighting_settings.feature_flags.z & 0x100u) != 0u;
 #include "djk_shared/lighting__geometry_schlick_ggx_ee6b9103ca30.slang"
 #include "djk_shared/bsp_pbr_material.slang"
 #include "djk_shared/lighting__default_pbr_surface_19d92cae9929.slang"
+#include "djk_shared/lighting__bevy_irradiance_volume_light_695b9869357a.slang"
 #include "djk_shared/lighting__clustered_dynamic_light_pbr_1b05605e5c10.slang"
 #include "djk_shared/helpers__legacy_srgb_channel_to_linear_fdf82c38e77c.slang"
 #include "djk_shared/bsp_fog_apply_lean.slang"

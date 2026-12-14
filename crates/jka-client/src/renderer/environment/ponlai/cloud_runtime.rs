@@ -226,7 +226,9 @@ impl CloudGpu {
         let name=uniforms.spec.name;let k=self.kernels.get(name).ok_or_else(||format!("No dynamic kernel {name}"))?;
         let count=match name{"cloud-view-trace"|"cloud-view-high"|"cloud-view-box"=>self.view.trace_width*self.view.trace_height,"cloud-view-resolve-a"|"cloud-view-resolve-b"=>self.view.width*self.view.height,_=>k.default_count()};
         // Three's trailing dispatch-count uniform is part of the generated ABI.
-        let count_field=k.spec.fields.last().ok_or("missing count field")?;
+        // Engine-added fields (`engine*`, e.g. engineHorizonCloud) are appended after upstream's
+        // trailing count, so the count is the last non-engine field.
+        let count_field=k.spec.fields.iter().rev().find(|f|!f.name.starts_with("engine")).ok_or("missing count field")?;
         if count_field.scalar!="u32"||!count_field.source.is_empty(){return Err(format!("{name}: unexpected dispatch-count field"));}
         uniforms.set(count_field.name,&[count as f64])?;
         if name.starts_with("cloud-view-"){let width=if name.starts_with("cloud-view-resolve"){self.view.width}else{self.view.trace_width};let field=k.spec.fields.first().ok_or("missing width")?;uniforms.set(field.name,&[width as f64])?;}

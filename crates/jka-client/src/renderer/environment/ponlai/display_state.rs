@@ -16,21 +16,65 @@ fn white_balance(white:[f64;3])->DMat3{
     let target=rgb*DVec3::from_array(white);let scale=(bradford*(target/target.y))/(bradford*d65);
     rgb.inverse()*bradford.inverse()*DMat3::from_diagonal(scale)*bradford*rgb
 }
-#[derive(Clone,Debug)]pub struct State{pub white:[f64;3],pub balance:[f64;9],pub tone_in:[f64;9],pub tone_out:[f64;9],pub curve:[f64;6],pub pivot:f64,pub slope:f64,pub desaturate:f64,pub cool:f64,pub local:[f64;4],pub night:f64,pub highlight:f64}
+#[derive(Clone,Debug)]pub struct State{day_white:[f64;3],pub white:[f64;3],pub balance:[f64;9],pub tone_in:[f64;9],pub tone_out:[f64;9],pub curve:[f64;6],pub pivot:f64,pub slope:f64,pub desaturate:f64,pub cool:f64,pub local:[f64;4],pub night:f64,pub highlight:f64}
 impl State{
     /// night is the display weight, not the exposure-night weight. cloud and overcast are the
     /// real weather mix, not coverage or a derived opacity.
     pub fn new(e:f64,night:f64,cloud:f64,overcast:f64,rising:bool)->Result<Self,String>{
         if ![e,night,cloud,overcast].iter().all(|x|x.is_finite())||!(0.0..=1.0).contains(&night)||!(0.0..=1.0).contains(&cloud)||!(0.0..=cloud).contains(&overcast){return Err("invalid Ponlai display state".into());}
         let t=table();let d=&t["display"];let key=|v:&Value,k:&str,rising:bool|keyed(v,e,night,cloud,rising,k);
-        let w=&d["whiteBalance"];let white=["r","g","b"].map(|k|mix(mix(keyed(w,e,0.,cloud,rising,k),n(&d["whiteOvercast"][k]),overcast),n(&w["night"][k]),night));let balance=white_balance(white);
-        Ok(Self{white,balance:balance.to_cols_array(),tone_in:(DMat3::from_cols_array(&arr(&t["toneIn"]))*balance).to_cols_array(),tone_out:arr(&t["toneOut"]),curve:arr(&t["curve"]),pivot:0.18*2f64.powf(key(&d["shadowContrast"],"pivot",false)),slope:key(&d["shadowContrast"],"slope",false),desaturate:key(&d["desaturation"],"amount",rising),cool:key(&d["desaturation"],"cool",rising),local:["hinge","low","high","width"].map(|k|key(&t["local"],k,false)),night,highlight:overcast*(1.-night)})
+        let w=&d["whiteBalance"];let day_white=["r","g","b"].map(|k|mix(keyed(w,e,0.,cloud,rising,k),n(&d["whiteOvercast"][k]),overcast));let white=std::array::from_fn(|i|mix(day_white[i],n(&w["night"][["r","g","b"][i]]),night));let balance=white_balance(white);
+        Ok(Self{day_white,white,balance:balance.to_cols_array(),tone_in:(DMat3::from_cols_array(&arr(&t["toneIn"]))*balance).to_cols_array(),tone_out:arr(&t["toneOut"]),curve:arr(&t["curve"]),pivot:0.18*2f64.powf(key(&d["shadowContrast"],"pivot",false)),slope:key(&d["shadowContrast"],"slope",false),desaturate:key(&d["desaturation"],"amount",rising),cool:key(&d["desaturation"],"cool",rising),local:["hinge","low","high","width"].map(|k|key(&t["local"],k,false)),night,highlight:overcast*(1.-night)})
+    }
+    /// Replace only the nighttime white-balance endpoint, keeping the original
+    /// twilight interpolation, exposure, contrast and saturation. The picker
+    /// represents RGB ratios: normalize luminance to the upstream endpoint,
+    /// so changing the value of the swatch is not another brightness control.
+    pub fn with_night_tint(&self,tint:[f32;4])->Self {
+        let [r,g,b,strength]=tint;
+        // Only the original upstream white point is an identity for this state.
+        // The configurable engine default may be a different color.
+        let upstream_picker: [f32;3]=[0.527 / 1.2, 1.0 / 1.2, 1.0];
+        if self.night==0. || ([r,g,b]==upstream_picker && strength==1.) {return self.clone();}
+        let upstream=&table()["display"]["whiteBalance"]["night"];
+        let native=DVec3::new(n(&upstream["r"]),n(&upstream["g"]),n(&upstream["b"]));
+        let luma=DVec3::new(0.2126,0.7152,0.0722);
+        let y=native.dot(luma);
+        let neutral=DVec3::splat(y);
+        let raw=DVec3::new(f64::from(r),f64::from(g),f64::from(b));
+        let peak=raw.max_element();
+        // Degenerate black is neutral; bound extreme saturated white points
+        // so chromatic adaptation remains well-conditioned.
+        let chosen=if peak<=1e-6 {neutral} else {
+            let rgb=(raw/peak).max(DVec3::splat(0.05));
+            rgb*(y/rgb.dot(luma))
+        };
+        let target=neutral.lerp(chosen,f64::from(strength).clamp(0.,1.)).to_array();
+        let mut out=self.clone();
+        out.white=std::array::from_fn(|i|mix(self.day_white[i],target[i],self.night));
+        let balance=white_balance(out.white);
+        out.balance=balance.to_cols_array();
+        out.tone_in=(DMat3::from_cols_array(&arr(&table()["toneIn"]))*balance).to_cols_array();
+        out
     }
     /// display-grade's scene-linear steps for an HDR target: balance columns (xyz, w unused),
     /// then [desaturate, desaturateCool, COOL_FROM, COOL_TO]. The tone curve stays the engine's.
     pub fn hdr_grade(&self)->[f32;16]{
         let d=&table()["display"];let b=self.balance.map(|v|v as f32);
         [b[0],b[1],b[2],0.,b[3],b[4],b[5],0.,b[6],b[7],b[8],0.,self.desaturate as f32,self.cool as f32,n(&d["coolShare"]["from"]) as f32,n(&d["coolShare"]["to"]) as f32]
+    }
+    /// Parameters for the same cached global SDR grade, evaluated *after*
+    /// composing the moving linear cloud layer. Matrix columns are vec4-aligned.
+    pub fn sdr_grade(&self)->[f32;40]{
+        let mut a=[0.;40];
+        for (k,m) in [self.tone_in,self.tone_out].iter().enumerate(){
+            for i in 0..3{for j in 0..3{a[k*12+i*4+j]=m[i*3+j] as f32;}}
+        }
+        for i in 0..3{a[24+i]=self.curve[i] as f32;a[28+i]=self.curve[i+3] as f32;}
+        a[32]=self.pivot as f32;a[33]=self.slope as f32;a[34]=self.highlight as f32;
+        let d=&table()["display"]["highlightGrey"];
+        a[36]=n(&d["amount"]) as f32;a[37]=n(&d["from"]) as f32;a[38]=n(&d["to"]) as f32;
+        a
     }
     pub fn apply(&self,s:&mut super::raster::Snapshot)->Result<(),String>{
         let d=&table()["display"];

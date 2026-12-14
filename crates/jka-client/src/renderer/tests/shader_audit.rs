@@ -634,6 +634,7 @@ fn minimal_key() -> WorldShaderVariantKey {
         legacy_fog: false,
         jump_shade: false,
         ocean: false,
+        ocean_surface: false,
         weather_surface: false,
         classic_render_flags: false,
         static_bsp_ao: false,
