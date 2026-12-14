@@ -9,7 +9,6 @@ use crate::renderer::{
     active_batch_selection, ActiveBatchSelection, batch_area_visible, batch_face_plane_rejected, face_plane_selection, selection_stats, draw_partial_face_batch, FacePlaneSelection, RunCull, bevy_cascade_shadow_matrices, block_on,
     camera_depth_clear, claim_ocean_clipmap, draw_snow_shell, draw_world_batch, draw_world_batch_secondary, secondary_batch_range,
     effective_area_mask, hidden_bsp_model_surface, hidden_inline_batch, inline_run_fog_depth, inline_stage_info, inspector_index_range,
-    ocean_pipeline_key,
     ocean_suppresses_batch, pack_inline_draws, refresh_auto4_lazy_collapse, same_world_surface,
     sample_view_rotation, scene, select_planar_reflection_views, snow_shell_draw_near_center,
     dlss_jitter, temporal_jitter, ui, update_active_cull_indices, update_visibility, weather,
@@ -568,7 +567,13 @@ impl Renderer {
         // Promote authored water only once both the setting and active compiled
         // PSO and native surface agree that ocean support is live; until then
         // authored water remains, including its normal geometry and optics.
-        let render_ocean = self.ocean_enabled && native_ocean_ready && active_world_variant.is_some_and(|key| key.ocean);
+        // The OceanSurface PSO has its own Enhanced layout (whatever the world
+        // family) and compiles on first use; authored water draws until then.
+        self.ensure_ocean_surface_pipeline();
+        let ocean_surface_ready = self.world.as_ref().is_some_and(|world| world.pipeline_variants
+            .get(&world.active_pipeline_variant).is_some_and(|p| p.ocean_surface_pipeline.is_some()));
+        let render_ocean = self.ocean_enabled && native_ocean_ready && ocean_surface_ready
+            && active_world_variant.is_some_and(|key| key.ocean);
         let ninja_ocean = render_ocean && self.ocean_settings.ninja_requested();
         let legacy_ocean = render_ocean && !ninja_ocean;
         // Auxiliary passes encoded before native preparation use the most
@@ -4589,7 +4594,8 @@ impl Renderer {
             format: flare_scene_format, samples: self.msaa_samples, sdr: !self.hdr_enabled,
         };
         if let Some(host) = self.ponlai_host.as_mut().filter(|_| self.sky_backend == 2 && self.fast_sky == 0) {
-            host.tick(&self.device, &self.queue, &mut self.pipeline_jobs, ponlai_target, &mut self.ponlai_cached_sky);
+            host.tick(&self.device, &self.queue, &mut self.pipeline_jobs, ponlai_target, &mut self.ponlai_cached_sky,
+                self.blue_water_environment.ponlai_night_grade());
         }
         // Ponlai owns the BSP sky only when its published cube and target pipeline
         // are both compatible. First-generation and resize must not mask vanilla sky.
@@ -7440,7 +7446,7 @@ impl Renderer {
                     pass.begin_pipeline_statistics_query(query, 1);
                 }
                 if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-                pass.set_pipeline(&active_pipeline_variant.pipelines[&ocean_pipeline_key()]);
+                pass.set_pipeline(active_pipeline_variant.ocean_surface_pipeline.as_ref().expect("render_ocean requires the ocean surface PSO"));
                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
@@ -7627,7 +7633,7 @@ impl Renderer {
                             info.perf_encode_calls.draw_indexed += drawn;
                         }
                         // Later translucent and diagnostic draws share this pass.
-                        pass.set_pipeline(&active_pipeline_variant.pipelines[&ocean_pipeline_key()]);
+                        pass.set_pipeline(active_pipeline_variant.ocean_surface_pipeline.as_ref().expect("render_ocean requires the ocean surface PSO"));
                         pass.set_vertex_buffer(0, world.vertex_buffer.slice(..));
                         pass.set_vertex_buffer(1, world.legacy_dlight_surface_id_buffer.slice(..));
                         pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -7686,7 +7692,7 @@ impl Renderer {
                     }
                     // Later translucent and diagnostic draws share this pass.
                     // Restore the host pipeline's camera/resource contracts.
-                    pass.set_pipeline(&active_pipeline_variant.pipelines[&ocean_pipeline_key()]);
+                    pass.set_pipeline(active_pipeline_variant.ocean_surface_pipeline.as_ref().expect("render_ocean requires the ocean surface PSO"));
                     pass.set_bind_group(0, &self.camera_bind_group, &[]);
                     pass.set_bind_group(2, rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group), &[]);
                     pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
@@ -8557,15 +8563,21 @@ impl Renderer {
                     && self.camera_water_surface > crate::renderer::NO_WATER_SURFACE
                     && self.ocean_settings.uses_godot_submerged_mesh();
                 let native_submerged = hybrid_godot_surface && native_submerged_mesh_ready;
-                if let Some(pipeline) = self.world_wireframe_pipelines.get(&variant_key) {
+                {
                     // Until its native mesh can draw, submerged Hybrid falls back
                     // to the Godot clipmap; overlay the indices actually drawn.
-                    if mask & ui::wireframe::OCEAN != 0
+                    // The clipmap uses the ocean's own (Enhanced) layout and
+                    // wireframe PSO, whatever family the world is on.
+                    let ocean_wireframe = if mask & ui::wireframe::OCEAN != 0
                         && render_ocean
                         && self.ocean_settings.surface_pixels
                         && (self.ocean_settings.backend == 0 || (hybrid_godot_surface && !native_submerged))
-                        && variant_family == WorldShaderFamily::Enhanced
                     {
+                        self.world_wireframe_pipelines.get(&variant_key.ocean_surface_variant())
+                    } else {
+                        None
+                    };
+                    if let Some(pipeline) = ocean_wireframe {
                         if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
                         pass.set_pipeline(pipeline);
                         if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
@@ -8654,7 +8666,9 @@ impl Renderer {
                         }
                     }
 
-                    if mask & ui::wireframe::DEFORMATION != 0 {
+                    if let Some(pipeline) = self.world_wireframe_pipelines.get(&variant_key)
+                        .filter(|_| mask & ui::wireframe::DEFORMATION != 0)
+                    {
                         if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
                         pass.set_pipeline(pipeline);
                         if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }

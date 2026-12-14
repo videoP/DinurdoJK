@@ -1815,8 +1815,11 @@ pub(in crate::renderer) fn create_world_wireframe_pipeline(
     let vertex_constants = shader_constants.iter().copied()
         .filter(|(name, _)| !matches!(*name, "ENABLE_RAY_TRACED_SHADOWS" | "ENABLE_ALPHA_TEST"))
         .collect::<Vec<_>>();
+    // The ocean overlay's PSO (`ocean_surface_variant`) draws the clipmap,
+    // which only the ocean vertex entry places.
+    let vertex_entry = if shader_variant.ocean_surface { "vs_ocean" } else { "vs_main" };
     let input_modules = crate::renderer::world::shader_input::prepare(
-        device, layout, shader, shader_variant, None, "vs_main", "fs_wireframe",
+        device, layout, shader, shader_variant, None, vertex_entry, "fs_wireframe",
         &vertex_constants, &shader_constants, false, None,
     );
     let vertex_baked = input_modules.as_ref().is_some_and(|modules| modules.vertex_baked);
@@ -1826,7 +1829,7 @@ pub(in crate::renderer) fn create_world_wireframe_pipeline(
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: input_modules.as_ref().map_or(shader, |modules| &modules.vertex),
-            entry_point: Some("vs_main"),
+            entry_point: Some(vertex_entry),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: if vertex_baked { &[] } else { &shader_constants },
                 ..Default::default()
@@ -2018,7 +2021,15 @@ pub(in crate::renderer) fn world_stage_inputs(
     let generated_entry = material_key.is_some_and(|key| matches!(key.program,
         crate::renderer::world::programs::StageProgram::GeneratedBasic
         | crate::renderer::world::programs::StageProgram::GeneratedEnhanced));
-    let vertex_entry_point = if key.auto_sprite {
+    // Only the OceanSurface PSO (`ocean_surface_variant`) draws clipmap vertices;
+    // world vs_main/fs_main carry no ocean code.
+    let ocean_entry = shader_variant.is_some_and(|variant| variant.ocean_surface)
+        && key == PipelineKey::authored_ocean()
+        && !legacy_fog && !fog_pass && !legacy_dlight_pass
+        && !reflection_capture && !encoded_blend && material_key.is_none();
+    let vertex_entry_point = if ocean_entry {
+        if legacy_dlight_vertex_stream { "vs_ocean_legacy" } else { "vs_ocean" }
+    } else if key.auto_sprite {
         if legacy_dlight_vertex_stream { "vs_autosprite_legacy" } else { "vs_autosprite" }
     } else if key.auto_sprite2 {
         if legacy_dlight_vertex_stream { "vs_autosprite2_legacy" } else { "vs_autosprite2" }
@@ -2064,6 +2075,8 @@ pub(in crate::renderer) fn world_stage_inputs(
         "fs_generated"
     } else if minimal_entry {
         "fs_world_minimal"
+    } else if ocean_entry {
+        "fs_ocean"
     } else {
         world_base_fragment_entry(key, legacy_fog, shader_variant.is_some())
     };

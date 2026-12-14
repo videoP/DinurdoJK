@@ -25,7 +25,7 @@ struct Composition {
     sky_environment_key: Option<u64>,
     /// r_skyWorldGainMode calibration (mode, authored toward-sun Y, valid).
     gain: [f32; 4],
-    // xyz authored ambient to restore; w cached physical composition flag.
+    // xyz authored ambient to restore; w: 1 cached physical, -1 realtime sky-only, 0 legacy.
     authored_ambient: [f32; 4],
     authored_minlight: [f32; 4],
 }
@@ -84,7 +84,7 @@ struct Parameters {
     sky: [f32; 4],
     moon: [f32; 4],
     gain: [f32; 4],
-    // xyz authored ambient to restore; w cached physical composition flag.
+    // xyz authored ambient to restore; w: 1 cached physical, -1 realtime sky-only, 0 legacy.
     authored_ambient: [f32; 4],
     authored_minlight: [f32; 4],
 }
@@ -316,9 +316,16 @@ impl LightmapCache {
         self.composition.is_some()
     }
 
+    /// Physical cached pages already contain graded authored RGB and new sky fill.
+    /// Independent of whether replacement sun or local lamps were baked.
+    pub(in crate::renderer) fn physical_composition_active(&self) -> bool {
+        self.active && self.composition.as_ref().is_some_and(|c| c.authored_ambient[3] > 0.5)
+    }
+
     /// Flags consumed only by true static vertex-only receivers.
-    pub(in crate::renderer) fn vertex_relight_flags(&self) -> u32 {
-        self.vertex_sky.as_ref().filter(|s| s.active && s.has_physical && s.relight.ambient[3] > 0.5)
+    pub(in crate::renderer) fn vertex_relight_flags(&self, realtime: bool) -> u32 {
+        self.vertex_sky.as_ref().filter(|s| s.active && s.has_physical &&
+            if realtime { s.relight.ambient[3] < -0.5 } else { s.relight.ambient[3] > 0.5 })
             .map_or(0, |s| (1 << 12) | (u32::from(s.relight.sun[3] > 0.5) << 13)
                 | (u32::from(s.relight.minlight[3] > 0.5) << 14))
     }
@@ -351,9 +358,15 @@ impl LightmapCache {
     pub(in crate::renderer) fn adaptive_local_active(&self)->bool {
         self.active && self.signal==0 && self.adaptive_local_resident
     }
+    pub(in crate::renderer) fn realtime_sky_diffuse_active(&self) -> bool {
+        self.active && self.signal == 0 && !self.sun_aux.is_empty()
+            && self.composition.as_ref().is_some_and(|c| c.authored_ambient[3] < -0.5
+                && c.sky.is_some_and(|s| s.0 > 0.0))
+    }
     pub(in crate::renderer) fn sky_overlay_active(&self) -> bool {
         self.active && self.signal == 0 && !self.sun_aux.is_empty()
-            && self.composition.as_ref().and_then(|c| c.sky).is_some_and(|s| s.0 > 0.0)
+            && self.composition.as_ref().is_some_and(|c| c.authored_ambient[3] >= 0.0
+                && c.sky.is_some_and(|s| s.0 > 0.0))
     }
     pub(in crate::renderer) fn static_csm_active(&self) -> bool {
         self.active && !self.sun_aux.is_empty()
@@ -1069,6 +1082,7 @@ impl Renderer {
             return;
         };
         let cached_relight = self.sun_override && self.relighting_mode == 1 && !world.source_map;
+        let realtime_sky = self.fully_realtime_world() && !world.source_map;
         let restore = (1.0 - self.baked_indirect_scale).clamp(0.0, 1.0);
         let target = self.relight_ambient_target();
         let retained = self.baked_indirect_scale.clamp(0.0, 2.0);
@@ -1078,7 +1092,7 @@ impl Renderer {
             (target[i] - world.source_map_lighting.ambient[i].max(0.0) * retained).max(0.0)
         });
         let minlight = world.source_map_lighting.minlight.map(|v| if restore > 0.0 { v.max(0.0) } else { 0.0 });
-        let supported = (cached_relight || self.baked_sun_cache || (self.added_map_light_sources() != 0)) && !world.source_map;
+        let supported = (cached_relight || realtime_sky || self.baked_sun_cache || (self.added_map_light_sources() != 0)) && !world.source_map;
         let removal = supported
             && world.baked_sun_encoding.is_some()
             && world.baked_sun_radiance.is_some()
@@ -1093,7 +1107,7 @@ impl Renderer {
         let compose_sun = sun_ready && !live_preview;
         // A Realtime protected sky needs cached receivers, not a cached sun.
         // Its sky openness/transport is independent of time and sun direction.
-        let sky_ready = (self.baked_sun_cache || cached_relight) && world.static_sun.sky_ready();
+        let sky_ready = (self.baked_sun_cache || cached_relight || realtime_sky) && world.static_sun.sky_ready();
         let local_ready = (self.added_map_light_sources() != 0) && !self.fully_realtime_world()
             && world.static_sun.local_ready();
         let explicit_sun = self.sun_lighting || (self.sun_override && self.blue_water_night());
@@ -1169,7 +1183,8 @@ impl Renderer {
                 ],
                 isolate_sky: self.sky_world_light_isolation,
                 gain: self.sky_gain_calibration(),
-                authored_ambient: if cached_relight { [ambient[0], ambient[1], ambient[2], 1.0] } else { [0.0; 4] },
+                authored_ambient: if cached_relight { [ambient[0], ambient[1], ambient[2], 1.0] }
+                    else if realtime_sky { [0.0, 0.0, 0.0, -1.0] } else { [0.0; 4] },
                 authored_minlight: if cached_relight { [minlight[0], minlight[1], minlight[2], 0.0] } else { [0.0; 4] },
                 static_csm: compose_sun && explicit_sun
                     && self.cascaded_shadow_mode.has_static_cascades(),
@@ -1277,14 +1292,14 @@ impl Renderer {
                     self.sky_gain_calibration(),
                 )),
                 environment, self.debug_world_vertex_alpha_one,
-                composition.as_ref().filter(|_| cached_relight && signal == 0).map_or_else(VertexRelight::default, |p| VertexRelight {
+                composition.as_ref().filter(|_| (cached_relight || realtime_sky) && signal == 0).map_or_else(VertexRelight::default, |p| VertexRelight {
                     adjust: p.adjust, curve: p.curve, ambient: p.authored_ambient,
                     minlight: [p.authored_minlight[0], p.authored_minlight[1], p.authored_minlight[2], if local_ready { 1.0 } else { 0.0 }],
                     sun: [p.radiance[0], p.radiance[1], p.radiance[2], if p.mode == 1.0 { 1.0 } else { 0.0 }],
                 }),
             );
             c.sky_composed_at = sky_light.map(|_| std::time::Instant::now());
-            if sky_light.is_some() { rverbose!(1, "[CACHED SKY] composed environment={:?} night_brightness={:.3} sky_only={}", environment_key, self.blue_water_environment.night_sky, sky_only); }
+            if sky_light.is_some() { rverbose!(1, "[CACHED SKY] composed environment={:?} night_brightness={:.3} sky_only={} receiver_pages={} vertex_receivers={} sun={} local={} gain_mode={} original_contribution={:.3}", environment_key, self.blue_water_environment.night_sky, sky_only, world.static_sun.sky_normals.len(), world.static_sun.vertex_sky.len(), compose_sun, local_ready, self.sky_world_gain_mode, self.baked_indirect_scale); }
             laps.lap("vertex sky");
             if sky_only {
                 self.world = Some(world);

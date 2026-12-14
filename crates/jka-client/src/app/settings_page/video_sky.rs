@@ -261,6 +261,15 @@ impl App {
             "Weather", "Upstream weather preset: cloud cover, density, light and haze. Fair is the upstream default.",
             "r_ponlaiWeather", &["Clear", "Fair", "Cloudy", "Overcast"], usize::from(s.ponlai_weather.min(3)));
         rows.set_default(Some(Value::Index(usize::from(e.ponlai_weather))));
+        rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                app.edit_sky_environment(|s| s.ponlai_night_tint = rgb);
+            }), "Night color grade", "Display white balance for the Ponlai night sky and clouds. White is neutral; black is treated as neutral. Brightness is separate.",
+            "r_ponlaiNightTint", s.ponlai_night_tint, &[e.ponlai_night_tint, [1.0; 3]]);
+        rows.set_default(Some(Value::Color(e.ponlai_night_tint)));
+        rows.cvar_slider("Night color grade strength", "0% removes the night-specific white balance; 100% uses the selected color. No cloud or atmosphere recapture.",
+            "r_ponlaiNightTintStrength", s.ponlai_night_tint_strength, 0.0, 1.0, 0.01);
+        rows.set_default(Some(Value::Number(e.ponlai_night_tint_strength)));
+        rows.display_last(&format!("{:.0}%", s.ponlai_night_tint_strength * 100.0));
         rows.cvar_slider("Night sky brightness", "Additional diffuse night glow for the sky, environment lighting and water; direct moonlight is independent.", "r_blueSkyNightSky", s.night_sky, 0.0, 1.0, 0.01);
         rows.set_default(Some(Value::Number(e.night_sky)));
         rows.cvar_slider("Sun size", "Apparent Ponlai solar disc size. 1 is upstream; direct sunlight is unchanged.", "r_blueSkySunSize", s.sun_size, 0.25, 30.0, 0.05);

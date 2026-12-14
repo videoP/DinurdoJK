@@ -6,7 +6,7 @@ use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicU8,Ordering}}};
 
 // Bump whenever the cube layout, rendering semantics or serialized header change.
-const MAGIC:&[u8;8]=b"PONCUB05";
+const MAGIC:&[u8;8]=b"PONCUB06";
 const METER_BYTES:usize=16;
 /// The environment's source (sky_bake ENVIRONMENT_SOURCE, RGBA16F rows), then its read scale
 /// (f32, padded to 16 bytes), between the faces and the meter.
@@ -14,7 +14,7 @@ const ENVIRONMENT_BYTES:usize=super::sky_bake::ENVIRONMENT_SOURCE[0] as usize*su
 const READ_BYTES:usize=16;
 const DOWN_BYTES:usize=2*2*8;
 const DOWN_PADDED:usize=2*wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-fn faces_len(size:u32)->usize{size as usize*size as usize*5*8+DOWN_BYTES}
+fn faces_len(size:u32)->usize{size as usize*size as usize*10*8+DOWN_BYTES}
 const HEADER:usize=8+32+4+4+12+32;
 const MAX_SIZE:u32=4096;
 fn payload_len(size:u32)->Result<usize,String>{
@@ -37,7 +37,7 @@ pub fn path(root:&Path,key:&CaptureKey)->PathBuf{
     let digest=Sha256::digest(key_bytes(key));let name=digest.iter().map(|b|format!("{b:02x}")).collect::<String>();
     root.join("sky").join("ponlai").join(format!("{name}.cube16"))
 }
-/// Exact bytes in five visible face layer order then 2x2 background, top-left origin, RGBA16F little endian.
+/// Exact bytes: five stationary faces, five cloud faces (C.rgb, T.a), then 2x2 background, top-left origin, RGBA16F little endian.
 pub struct Payload{key:CaptureKey,bytes:Vec<u8>}
 impl Payload{
     pub fn key(&self)->&CaptureKey{&self.key}
@@ -72,31 +72,36 @@ impl Payload{
     }
     /// Upload on render owner; no atmospheric/cloud pipelines are needed for a hit.
     pub fn upload(self,device:&wgpu::Device,queue:&wgpu::Queue)->Result<Cube,String>{
-        let n=self.key.size;if n>device.limits().max_texture_dimension_2d||device.limits().max_texture_array_layers<5{return Err("Ponlai cache exceeds GPU limits".into());}
+        let n=self.key.size;if n>device.limits().max_texture_dimension_2d||device.limits().max_texture_array_layers<10{return Err("Ponlai cache exceeds GPU limits".into());}
         let mut cube=Cube::new(device,self.key);let faces=faces_len(n);
         let [ew,eh]=super::sky_bake::ENVIRONMENT_SOURCE;
         queue.write_texture(cube.environment_texture.as_image_copy(),&self.bytes[faces..faces+ENVIRONMENT_BYTES],wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(ew*8),rows_per_image:Some(eh)},wgpu::Extent3d{width:ew,height:eh,depth_or_array_layers:1});
         cube.environment_read=environment_read(&self.bytes);
-        queue.write_texture(wgpu::TexelCopyTextureInfo{texture:&cube.texture,mip_level:0,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All},&self.bytes[..faces-DOWN_BYTES],wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(n*8),rows_per_image:Some(n)},wgpu::Extent3d{width:n,height:n,depth_or_array_layers:5});
+        let layer_bytes=(faces-DOWN_BYTES)/2;
+        queue.write_texture(wgpu::TexelCopyTextureInfo{texture:&cube.texture,mip_level:0,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All},&self.bytes[..layer_bytes],wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(n*8),rows_per_image:Some(n)},wgpu::Extent3d{width:n,height:n,depth_or_array_layers:5});
+        queue.write_texture(wgpu::TexelCopyTextureInfo{texture:&cube.texture,mip_level:0,origin:wgpu::Origin3d{x:0,y:0,z:5},aspect:wgpu::TextureAspect::All},&self.bytes[layer_bytes..faces-DOWN_BYTES],wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(n*8),rows_per_image:Some(n)},wgpu::Extent3d{width:n,height:n,depth_or_array_layers:5});
         queue.write_texture(cube.down_texture.as_image_copy(),&self.bytes[faces-DOWN_BYTES..faces],wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(16),rows_per_image:Some(2)},cube.down_texture.size());
         queue.write_texture(cube.irradiance_texture.as_image_copy(),&self.bytes[self.bytes.len()-METER_BYTES..],wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:None,rows_per_image:None},wgpu::Extent3d{width:1,height:1,depth_or_array_layers:1});Ok(cube)
     }
 }
 /// Bounded one-capture readback ticket. Drop superseded tickets instead of blocking.
-pub struct Readback{key:CaptureKey,buffer:wgpu::Buffer,row:u32,environment_read:f32,state:Arc<AtomicU8>,worker:Option<std::sync::mpsc::Receiver<Result<Payload,String>>>}
+pub struct Readback{key:CaptureKey,buffer:wgpu::Buffer,cloud_buffer:wgpu::Buffer,row:u32,environment_read:f32,state:Arc<AtomicU8>,cloud_state:Arc<AtomicU8>,worker:Option<std::sync::mpsc::Receiver<Result<Payload,String>>>}
 impl Readback{
     pub fn start(device:&wgpu::Device,queue:&wgpu::Queue,cube:&Cube)->Result<Self,String>{
         validate_key(&cube.key)?;let n=cube.key.size;let row=(n*8).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)*wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let [ew,eh]=super::sky_bake::ENVIRONMENT_SOURCE;let down_offset=u64::from(row)*u64::from(n)*5;let environment_offset=down_offset+DOWN_PADDED as u64;
         let meter_offset=environment_offset+ENVIRONMENT_BYTES as u64;let size=meter_offset+u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);if size>device.limits().max_buffer_size{return Err("Ponlai readback exceeds GPU buffer limit".into());}
         let buffer=device.create_buffer(&wgpu::BufferDescriptor{label:Some("Ponlai cube cache readback"),size,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+        let cloud_buffer=device.create_buffer(&wgpu::BufferDescriptor{label:Some("Ponlai cloud layer cache readback"),size:down_offset,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Ponlai cube cache copy")});
         encoder.copy_texture_to_buffer(cube.texture.as_image_copy(),wgpu::TexelCopyBufferInfo{buffer:&buffer,layout:wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(row),rows_per_image:Some(n)}},wgpu::Extent3d{width:n,height:n,depth_or_array_layers:5});
+        encoder.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo{texture:&cube.texture,mip_level:0,origin:wgpu::Origin3d{x:0,y:0,z:5},aspect:wgpu::TextureAspect::All},wgpu::TexelCopyBufferInfo{buffer:&cloud_buffer,layout:wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(row),rows_per_image:Some(n)}},wgpu::Extent3d{width:n,height:n,depth_or_array_layers:5});
         encoder.copy_texture_to_buffer(cube.down_texture.as_image_copy(),wgpu::TexelCopyBufferInfo{buffer:&buffer,layout:wgpu::TexelCopyBufferLayout{offset:down_offset,bytes_per_row:Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),rows_per_image:Some(2)}},cube.down_texture.size());
         encoder.copy_texture_to_buffer(cube.environment_texture.as_image_copy(),wgpu::TexelCopyBufferInfo{buffer:&buffer,layout:wgpu::TexelCopyBufferLayout{offset:environment_offset,bytes_per_row:Some(ew*8),rows_per_image:Some(eh)}},wgpu::Extent3d{width:ew,height:eh,depth_or_array_layers:1});
         encoder.copy_texture_to_buffer(cube.irradiance_texture.as_image_copy(),wgpu::TexelCopyBufferInfo{buffer:&buffer,layout:wgpu::TexelCopyBufferLayout{offset:meter_offset,bytes_per_row:None,rows_per_image:None}},wgpu::Extent3d{width:1,height:1,depth_or_array_layers:1});queue.submit([encoder.finish()]);
         let state=Arc::new(AtomicU8::new(0));let flag=state.clone();buffer.slice(..).map_async(wgpu::MapMode::Read,move|r|flag.store(if r.is_ok(){1}else{2},Ordering::Release));
-        Ok(Self{key:cube.key.clone(),buffer,row,environment_read:cube.environment_read,state,worker:None})
+        let cloud_state=Arc::new(AtomicU8::new(0));let flag=cloud_state.clone();cloud_buffer.slice(..).map_async(wgpu::MapMode::Read,move|r|flag.store(if r.is_ok(){1}else{2},Ordering::Release));
+        Ok(Self{key:cube.key.clone(),buffer,cloud_buffer,row,environment_read:cube.environment_read,state,cloud_state,worker:None})
     }
     /// After regular nonblocking device polling. None = pending. Consume exactly once.
     /// A potentially hundreds-of-MiB row copy never runs on the render owner.
@@ -106,14 +111,18 @@ impl Readback{
             let result=match rx.try_recv(){Ok(result)=>result,Err(TryRecvError::Empty)=>return Ok(None),Err(TryRecvError::Disconnected)=>Err("Ponlai cube packing worker stopped".into())};
             self.worker=None;self.state.store(3,Ordering::Release);return result.map(Some);
         }
-        match self.state.load(Ordering::Acquire){0=>return Ok(None),1=>{},_=>return Err("Ponlai readback failed or consumed".into())}
-        let key=self.key.clone();let buffer=self.buffer.clone();let row=self.row as usize;let read=self.environment_read;
+        match (self.state.load(Ordering::Acquire),self.cloud_state.load(Ordering::Acquire)){
+            (0,0|1)|(1,0)=>return Ok(None), (1,1)=>{},_=>return Err("Ponlai layered readback failed or consumed".into())
+        }
+        let key=self.key.clone();let buffer=self.buffer.clone();let cloud_buffer=self.cloud_buffer.clone();let row=self.row as usize;let read=self.environment_read;
         let (tx,rx)=mpsc::sync_channel(1);
         // Mapping completed; the worker owns its buffer handle until the copy and unmap.
         // Dropping a superseded ticket cannot publish the worker's payload.
         std::thread::Builder::new().name("ponlai-cache-pack".into()).spawn(move||{
-            let result=match buffer.slice(..).get_mapped_range(){Ok(data)=>pack_mapped(&key,row,read,&data),Err(e)=>Err(format!("Ponlai cache readback map: {e:?}"))};
-            buffer.unmap();let _=tx.send(result);
+            let result=match (buffer.slice(..).get_mapped_range(),cloud_buffer.slice(..).get_mapped_range()){
+                (Ok(data),Ok(cloud))=>pack_mapped(&key,row,read,&data,&cloud),_=>Err("Ponlai layered cache readback map failed".into())
+            };
+            buffer.unmap();cloud_buffer.unmap();let _=tx.send(result);
         }).map_err(|e|format!("Ponlai cache packing worker: {e}"))?;
         self.state.store(4,Ordering::Release);self.worker=Some(rx);Ok(None)
     }
@@ -121,15 +130,15 @@ impl Readback{
 }
 /// Remove GPU row padding while preserving the original layer order and irradiance bytes.
 /// Called on a worker after mapping, not from the renderer's frame loop.
-fn pack_mapped(key:&CaptureKey,row:usize,read:f32,data:&[u8])->Result<Payload,String>{
+fn pack_mapped(key:&CaptureKey,row:usize,read:f32,data:&[u8],cloud:&[u8])->Result<Payload,String>{
     let n=key.size as usize;let len=validate_key(key)?;
     let down=row.checked_mul(n).and_then(|v|v.checked_mul(5)).ok_or("Ponlai readback row overflow")?;
     let offset=down.checked_add(DOWN_PADDED).ok_or("Ponlai readback background overflow")?;
     let meter=offset.checked_add(ENVIRONMENT_BYTES).ok_or("Ponlai readback environment overflow")?;
     let end=meter.checked_add(METER_BYTES).ok_or("Ponlai readback meter overflow")?;
-    if row<n*8||end>data.len(){return Err("Ponlai readback row/meter out of bounds".into());}
+    if row<n*8||end>data.len()||cloud.len()!=down{return Err("Ponlai readback row/meter out of bounds".into());}
     let mut bytes=Vec::with_capacity(len);
-    for r in data[..down].chunks_exact(row){bytes.extend_from_slice(&r[..n*8]);}
+    for r in data[..down].chunks_exact(row).chain(cloud.chunks_exact(row)){bytes.extend_from_slice(&r[..n*8]);}
     for r in data[down..offset].chunks_exact(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize){bytes.extend_from_slice(&r[..16]);}
     bytes.extend_from_slice(&data[offset..meter]);
     let mut read_bytes=[0u8;READ_BYTES];read_bytes[..4].copy_from_slice(&read.to_le_bytes());bytes.extend_from_slice(&read_bytes);
@@ -145,12 +154,13 @@ fn environment_read(bytes:&[u8])->f32{let at=bytes.len()-METER_BYTES-READ_BYTES;
         let k=key();let n=k.size as usize;let stride=256;let down=stride*n*5;let offset=down+DOWN_PADDED;let meter=offset+ENVIRONMENT_BYTES;
         let mut data=vec![0xcc;meter+256];let mut expect=vec![];
         for i in 0..n*5{for j in 0..n*8{let b=(i*n*8+j) as u8;data[i*stride+j]=b;expect.push(b);}}
+        let clouds=vec![19u8;down];expect.extend(std::iter::repeat_n(19u8,n*n*5*8));
         for i in 0..2{let at=down+i*256;data[at..at+16].fill(40+i as u8);expect.extend_from_slice(&data[at..at+16]);}
         data[offset..meter].fill(3);expect.extend(std::iter::repeat_n(3u8,ENVIRONMENT_BYTES));
         let mut read=[0u8;READ_BYTES];read[..4].copy_from_slice(&2f32.to_le_bytes());expect.extend_from_slice(&read);
         data[meter..meter+16].fill(0);expect.extend_from_slice(&[0;16]);
-        assert_eq!(pack_mapped(&k,stride,2.,&data).unwrap().bytes,expect);
-        assert!(pack_mapped(&k,stride,2.,&data[..meter+15]).is_err());assert!(pack_mapped(&k,n*8-1,2.,&data).is_err());assert!(pack_mapped(&k,stride,0.,&data).is_err());
+        assert_eq!(pack_mapped(&k,stride,2.,&data,&clouds).unwrap().bytes,expect);
+        assert!(pack_mapped(&k,stride,2.,&data[..meter+15],&clouds).is_err());assert!(pack_mapped(&k,n*8-1,2.,&data,&clouds).is_err());assert!(pack_mapped(&k,stride,0.,&data,&clouds).is_err());
     }
     #[test]fn roundtrip_and_corruption(){
         let root=std::env::temp_dir().join(format!("ponlai-cache-test-{}",std::process::id()));let _=fs::remove_dir_all(&root);

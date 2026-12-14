@@ -10,7 +10,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-struct Route { enhanced: bool, ocean: bool, generated: bool, explicit_lightmap: bool, private: bool }
+struct Route { enhanced: bool, ocean: bool, generated: bool, explicit_lightmap: bool, irradiance: bool, private: bool }
 impl Route {
     fn from_path(path: &Path) -> io::Result<Self> {
         let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| invalid("invalid BSP filename"))?;
@@ -25,13 +25,15 @@ impl Route {
             "full_generated_basic" | "full_generated_enhanced" => (false,false,true,false),
             _ => return Err(invalid(format!("unknown surface route {name}"))),
         };
-        Ok(Self { enhanced, ocean, generated, explicit_lightmap, private })
+        // RT Lean templates have no irradiance-volume declarations.
+        let irradiance = !name.starts_with("rt_lean");
+        Ok(Self { enhanced, ocean, generated, explicit_lightmap, irradiance, private })
     }
     fn flag(&self, flag: &str) -> io::Result<bool> {
         Ok(match flag {
             "enhanced" => self.enhanced, "lean" => !self.enhanced,
             "ocean" => self.ocean, "generated" => self.generated,
-            "explicit_lightmap" => self.explicit_lightmap, "private" => self.private,
+            "explicit_lightmap" => self.explicit_lightmap, "irradiance" => self.irradiance, "private" => self.private,
             "public_gi_debug" => !self.private && !self.generated,
             "cached_gi" => !self.generated,
             _ => return Err(invalid(format!("unknown BSP surface selector {flag}"))),

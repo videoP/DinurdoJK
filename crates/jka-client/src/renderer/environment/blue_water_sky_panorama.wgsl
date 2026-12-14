@@ -93,27 +93,31 @@ fn sample_clouds(direction: vec3<f32>) -> vec4<f32> {
     }
     return cloud;
 }
-// Authored JKA sky (r_skyBackend 0): clouds only, premultiplied over the sky stages already drawn.
+// The live scene overlay maps straight cloud radiance before premultiplication.
+fn cloud_sdr(cloud: vec4<f32>) -> vec4<f32> {
+    let a = clamp(cloud.a, 0.0, 1.0);
+    if a <= 0.0 { return vec4<f32>(0.0); }
+    let rgb = max(cloud.rgb, vec3<f32>(0.0));
+    return vec4<f32>(a * (rgb / (vec3<f32>(a) + rgb)), a);
+}
+// Authored JKA sky: premultiplied clouds over existing sky stages.
 @fragment fn sky_clouds(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     if panorama.params.x <= 0.5 { return vec4<f32>(0.0); }
-    var cloud = sample_clouds(pixel_direction(pixel));
-    if panorama.params.z > 0.5 && cloud.a > 1e-4 {
-        // SDR target: tonemap the unpremultiplied cloud colour, as sky_color does for the whole sky.
-        let c = max(cloud.rgb / cloud.a, vec3<f32>(0.0));
-        cloud = vec4<f32>(c / (vec3<f32>(1.0) + c) * cloud.a, cloud.a);
-    }
+    let cloud = sample_clouds(pixel_direction(pixel));
+    if panorama.params.z > 0.5 { return cloud_sdr(cloud); }
     return cloud;
 }
 @fragment fn sky_color(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     let direction = pixel_direction(pixel);
     var radiance = sample_sky_faces(direction);
-    if panorama.params.x > 0.5 {
-        let cloud = sample_clouds(direction);
-        radiance = cloud.rgb + radiance * (1.0 - cloud.a);
-    }
     if panorama.params.z > 0.5 {
         radiance = max(radiance, vec3<f32>(0.0));
         radiance = radiance / (vec3<f32>(1.0) + radiance);
+    }
+    if panorama.params.x > 0.5 {
+        var cloud = sample_clouds(direction);
+        if panorama.params.z > 0.5 { cloud = cloud_sdr(cloud); }
+        radiance = cloud.rgb + radiance * (1.0 - cloud.a);
     }
     return vec4<f32>(radiance, 1.0);
 }

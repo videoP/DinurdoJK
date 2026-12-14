@@ -199,6 +199,7 @@ pub(crate) fn draw_batches_share_state(a: &DrawBatch, b: &DrawBatch) -> bool {
         && a.lightmap == b.lightmap
         && a.lightstyle_slot == b.lightstyle_slot
         && a.modulate_lightmap == b.modulate_lightmap
+        && a.baked_sky_overlay == b.baked_sky_overlay
         && a.dlight_in_lightmap_stage == b.dlight_in_lightmap_stage
         && a.vertex_lit == b.vertex_lit
         && a.tc_gen == b.tc_gen

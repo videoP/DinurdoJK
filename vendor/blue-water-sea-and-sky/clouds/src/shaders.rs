@@ -177,6 +177,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn panorama_capture_composes_with_world_space_shadows() {
+        let path = "naval-clouds/shaders/panorama_capture.wgsl";
+        let defs = [("PANORAMA_CAPTURE", ShaderDefValue::Bool(true))];
+        let module = compose(include_str!("../shaders/panorama_capture.wgsl"), path, &defs)
+            .unwrap_or_else(|report| panic!("{path}: {report}"));
+        validate(&module, path);
+    }
+
     /// The sky's dome and bake compose over the hooks, as `Sky::attach_clouds` builds them.
     #[test]
     fn the_sky_composes_over_the_hooks() {

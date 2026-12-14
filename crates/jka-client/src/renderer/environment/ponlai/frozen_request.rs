@@ -83,7 +83,11 @@ impl Inputs {
         let scale=2_f32.powi(pre_exposure_stops(self.measured_ev));
         let view=FrozenView{haze:haze.cloud_medium,flashes:[Flash::INACTIVE;4],flash_on:0.,pre_exposure:f64::from(scale)};
         let cloud_shadow=frozen_cloud_shadow(eye,self.displacement,self.gust_time);
-        let look=std::sync::Arc::new(super::display_state::FrozenLook::new(&day,shares,&state,key_lift,self.sky_fill,self.exposure_offset)?);
+        // JKA display calibration: Ponlai's native night exposure is brighter than
+        // Blue Water even with zero added airglow. Fade in a night-only EV offset;
+        // retain upstream standalone exposure and all physical lighting inputs.
+        let night_offset=if day.engine.is_some(){-2.0*day.night_visibility}else{0.};
+        let look=std::sync::Arc::new(super::display_state::FrozenLook::new(&day,shares,&state,key_lift,self.sky_fill,self.exposure_offset+night_offset)?);
         // Host::desire seals the identity against actual immutable depth bytes.
         // A zero digest here is not a valid disk-cache key.
         Ok(Request{key:CaptureKey{scene_digest:[0;32],size:self.cube_size,pre_exposure_bits:scale.to_bits(),eye_bits:self.eye.to_array().map(f32::to_bits)},

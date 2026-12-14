@@ -12,7 +12,10 @@ impl Identity{
     fn fields<'a>(&mut self,fields:impl Iterator<Item=(&'a str,&'a [f64])>)->Result<(),String>{for (name,values) in fields{self.bytes(name.as_bytes());self.values(values)?;}self.bytes(b"");Ok(())}
 }
 pub(super) fn seal(r:&mut Request,sun:&FrozenSun,language:ShaderLanguage)->Result<(),String>{
-    let mut h=Identity(Sha256::new());h.bytes(b"Ponlai cached native radiance v5: shared celestial disc controls and visible night floor");h.bytes(include_bytes!("capture_revision.txt"));
+    // All production admissions, including motion, must have the full settled view.
+    // `cached` controls persistence only; it does not select a preview quality.
+    r.settle_cycles=super::cloud_schedule::SETTLE_CYCLES;
+    let mut h=Identity(Sha256::new());h.bytes(b"Ponlai cached native radiance v6: stationary sky and premultiplied cloud layers");h.bytes(include_bytes!("capture_revision.txt"));
     // Existing key fields are redundant in the on-disk header but included in
     // this digest as well. Never include the previous digest (idempotence).
     if !(1..=4096).contains(&r.key.size)||r.view_size.contains(&0)||!(1..=8).contains(&r.haze_subsamples)||!r.view.pre_exposure.is_finite()||r.view.pre_exposure<=0.||f64::from(f32::from_bits(r.key.pre_exposure_bits))!=r.view.pre_exposure{return Err("invalid frozen Ponlai request dimensions/exposure".into());}

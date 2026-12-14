@@ -1418,17 +1418,17 @@ impl VideoSettings {
         self.active_relighting_mode() >= 2
     }
 
-    /// Sky gain baked into cached lightmaps: Baked relighting only.
-    /// Live and Original never bake it.
+    /// Static sky receiver preparation serves both relit modes.
+    /// Live caches only sky visibility/diffuse, not authored or direct lighting.
     pub fn effective_sky_world_bake(&self) -> u8 {
-        u8::from(self.active_relighting_mode() == 1)
+        u8::from(matches!(self.active_relighting_mode(), 1 | 2))
     }
 
     pub fn effective_relighting(&self) -> Self {
         let mut effective = *self;
         // Baked is the existing rendering path: preserve every saved sun,
-        // sky-bake, filtering and nearby-shadow preference. Only Realtime
-        // replaces its static lighting delivery with the fullscreen sky pass.
+        // sky-bake, filtering and nearby-shadow preference. Realtime uses
+        // independent sky diffuse with live direct lighting.
         effective.blue_water_environment.world_lighting = 0.0;
         effective.sky_world_lighting_strength = if self.sun_override {
             self.sky_world_lighting_strength.clamp(0.0, 1.0)
@@ -1441,13 +1441,14 @@ impl VideoSettings {
             // the atmosphere gain only takes over toward dusk/night.
             effective.sun_lighting = true;
             if self.active_relighting_mode() == 2 {
-                // The authored lightmap is ignored, so nothing may be baked,
-                // composed or subtracted from it.
+                // Do not bake/remove authored sun or lamps. Sky visibility
+                // is independent of those controls. No fullscreen sky gain
+                // on top of the new additive BSP irradiance.
                 effective.baked_sun_cache = false;
                 effective.baked_sun_removal = 0.0;
                 effective.baked_sun_removal_auto = false;
                 effective.baked_sun_removal_contour = false;
-                effective.blue_water_environment.world_lighting = effective.sky_world_lighting_strength;
+                effective.blue_water_environment.world_lighting = 0.0;
             }
         }
         if !self.sun_override {

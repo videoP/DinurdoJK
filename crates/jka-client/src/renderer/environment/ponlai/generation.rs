@@ -31,13 +31,13 @@ pub(crate) fn take_prepared(manager:&mut crate::pipeline_jobs::PipelineJobManage
 /// grading, asset and shader identities). Do not hash just the hour.
 #[derive(Clone)]
 pub struct Request {pub key:CaptureKey,pub state:FrameState,pub look:std::sync::Arc<super::display_state::FrozenLook>,pub medium:Medium,pub view:FrozenView,pub view_size:[u32;2],pub band_push:f64,pub haze:HazeState,pub cloud_shadow:CloudShadowState,pub haze_subsamples:u32,
-    /// 16-slot settle cycles (SETTLE_CYCLES full, 1 for a drag preview).
+    /// 16-slot settle cycles; production requests must use SETTLE_CYCLES.
     pub settle_cycles:u32,
-    /// False for drag previews: no disk lookup or save.
+    /// False for transient motion: no disk lookup or save; same visual quality.
     pub cached:bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Advance{Waiting,Submitted,Complete}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Progress{Atmosphere,Maps(u32,u32),SkyBake,Settle(u32,u32,u32),HazeAndDome(u32,u32,u32,u32),GpuCompletion,Complete}
-pub struct Generation {p:Prepared,request:Request,maps:MapUpdate,settle:Option<Settle>,haze_rest:Option<FaceRest>,atmo_ready:bool,bake_ready:bool,complete:bool,started:std::time::Instant,submissions:u32}
+pub struct Generation {p:Prepared,request:Request,maps:MapUpdate,settle:Option<Settle>,haze_rest:Option<FaceRest>,atmo_ready:bool,bake_ready:bool,complete:bool,started:std::time::Instant,submissions:u32,step_budget:u32}
 /// Ordered steps recorded into one submission. Queue order is unchanged; this only
 /// removes a completion round trip (2-3 frames) between consecutive dispatches.
 const STEPS_PER_SUBMIT:u32=16;
@@ -46,12 +46,14 @@ const STEPS_PER_SUBMIT:u32=16;
 pub struct FaceHaze<'a>{pub light:&'a wgpu::TextureView,pub sampler:&'a wgpu::Sampler,pub fields:&'a [(&'a str,&'a [f64])]}
 impl Generation {
     pub fn new(device:&wgpu::Device,mut p:Prepared,request:Request)->Result<Self,String>{
+        if request.settle_cycles!=super::cloud_schedule::SETTLE_CYCLES{return Err("Ponlai refuses incomplete-quality panorama generation".into());}
         if f64::from(f32::from_bits(request.key.pre_exposure_bits))!=request.view.pre_exposure||!request.band_push.is_finite(){return Err("frozen exposure/key mismatch".into());}
         let h=request.haze.cloud_medium;let v=request.view.haze;if h.layer!=v.layer||h.ground!=v.ground||h.sigma!=v.sigma{return Err("cloud/haze medium mismatch".into());}
         let eye=glam::Vec3::from_array(request.key.eye_bits.map(f32::from_bits));
         p.cloud.resize(device,request.view_size[0],request.view_size[1])?;p.capture.request(device,request.key.clone(),eye)?;
-        let maps=MapUpdate::new(&request.state)?;Ok(Self{p,request,maps,settle:None,haze_rest:None,atmo_ready:false,bake_ready:false,complete:false,started:std::time::Instant::now(),submissions:0})
+        let maps=MapUpdate::new(&request.state)?;Ok(Self{p,request,maps,settle:None,haze_rest:None,atmo_ready:false,bake_ready:false,complete:false,started:std::time::Instant::now(),submissions:0,step_budget:STEPS_PER_SUBMIT})
     }
+    pub fn set_step_budget(&mut self,steps:u32){self.step_budget=steps.clamp(1,STEPS_PER_SUBMIT);}
     pub fn key(&self)->&CaptureKey{&self.request.key}
     pub fn progress(&self)->Progress{
         if self.complete{return Progress::Complete;}
@@ -65,7 +67,7 @@ impl Generation {
     pub fn advance(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,sun:&SunMaps<'_>)->Result<Advance,String>{
         if self.complete{return Ok(Advance::Complete);}
         if self.p.flight.as_ref().is_some_and(|f|!f.load(Ordering::Acquire)){return Ok(Advance::Waiting);}self.p.flight=None;
-        if self.p.capture.publish_ready(){self.complete=true;eprintln!("[PONLAI] {} capture generated in {:.2} s, {} submissions",if self.request.cached{"full"}else{"preview"},self.started.elapsed().as_secs_f64(),self.submissions);return Ok(Advance::Complete);}
+        if self.p.capture.publish_ready(){self.complete=true;if self.step_budget<STEPS_PER_SUBMIT{rverbose!(1,"[PONLAI] cloud motion capture generated in {:.2} s, {} submissions",self.started.elapsed().as_secs_f64(),self.submissions);}else{eprintln!("[PONLAI] {} capture generated in {:.2} s, {} submissions",if self.request.cached{"full"}else{"uncached full"},self.started.elapsed().as_secs_f64(),self.submissions);}return Ok(Advance::Complete);}
         let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Ponlai generation step")});
         let mut steps=0u32;
         loop{
@@ -89,7 +91,7 @@ impl Generation {
                 rest.encode_next(&self.p.haze,device,&mut encoder,&self.request.state,&self.request.haze,&self.p.atmo,&self.p.cloud,&products,sun,&self.request.cloud_shadow,self.request.view.pre_exposure,self.request.band_push,self.request.haze_subsamples)?;
             }else{s.encode_next(device,&mut encoder,&self.p.atmo,&self.p.cloud,&self.request.state)?;}
         }else if steps==0{return Ok(Advance::Waiting);}else{break;}
-        steps+=1;if steps>=STEPS_PER_SUBMIT{break;}
+        steps+=1;if steps>=self.step_budget{break;}
         }
         queue.submit([encoder.finish()]);self.p.flight=Some(completion(queue));self.submissions+=1;Ok(Advance::Submitted)
     }

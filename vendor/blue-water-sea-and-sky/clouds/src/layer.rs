@@ -1534,8 +1534,7 @@ impl CloudLayer {
         }
     }
     pub fn panorama_enabled(&self) -> bool { self.panorama_mode }
-    /// True once a complete cached panorama exists and replaces the native march. While the cache is still
-    /// filling (first use, size change) the native volumetric march is the placeholder.
+    /// Only a complete full-resolution panorama replaces the native march.
     pub fn panorama_serving(&self) -> bool { self.panorama_mode && self.panorama.as_ref().is_some_and(|p| p.valid()) }
     pub fn panorama_needs_start(&self, size: u32, max_rays: u32, tune: PanoramaTune) -> bool {
         self.panorama_mode && self.panorama.as_ref().is_none_or(|p| p.size() != size || ((max_rays != 0 || !p.valid() || p.restart_pending()) && p.needs_start(std::time::Instant::now())))
@@ -1565,6 +1564,7 @@ impl CloudLayer {
             p.start(queue, self.uniforms, now, tune.height);
             let mut entries = field_resources(&p.frozen, &self.weather, &self.shape, &self.detail,
                 &self.turbulence, &self.blue_noise, &self.samplers);
+            // Retain the shared layout; the panorama shader does not sample these camera-fit maps.
             entries.push((6, wgpu::BindingResource::TextureView(&self.shadow_targets.history[self.shadow_latest].view)));
             entries.push((11, wgpu::BindingResource::TextureView(&self.empty_depth.view)));
             entries.push((12, wgpu::BindingResource::TextureView(&self.underwater_probe)));

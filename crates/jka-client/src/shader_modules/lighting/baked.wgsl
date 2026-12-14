@@ -346,6 +346,35 @@ fn baked_sky_overlay_gain(uv: vec2<f32>) -> vec3<f32> {
     return packed / max(vec3<f32>(1.0) - packed, vec3<f32>(0.001));
 }
 
+// Absolute sky irradiance for Realtime only; never sample authored RGB.
+fn realtime_bsp_sky(uv: vec2<f32>) -> vec3<f32> {
+    if (lighting_settings.baked_sun_debug_mode.w & (1u << 6u)) == 0u { return vec3(0.0); }
+    if uv.x < 0.0 || uv.y < 0.0 { return vec3(0.0); }
+    if (material_flags_w() & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION) != 0u { return vec3(0.0); }
+    let packed = textureSampleLevel(static_sun_aux, lightmap_sampler, uv, 0.0);
+    if abs(packed.r - 0.5) > 0.01 { return vec3(0.0); }
+    return packed.gba / max(vec3(1.0) - packed.gba, vec3(0.001));
+}
+
+// Post-lightmap environmental layers are surface colour, not emitted light.
+// Sample the same bound composed lightmap as the base. In Fully Realtime
+// the authored lightmap is intentionally ignored, just as for the base.
+fn relit_environment_overlay_gain(uv: vec2<f32>, position: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    if (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) == 0u {
+        return max(textureSampleLevel(lightmap_texture, lightmap_sampler, uv, 0.0).rgb, vec3<f32>(0.0));
+    }
+    var gain = max(lighting_settings.map_ambient.rgb, vec3<f32>(0.0)) + realtime_bsp_sky(uv);
+    if lighting_settings.runtime_sun_radiance.w < 0.5 { return gain; }
+    let facing = max(dot(normalize(normal), normalize(lighting_settings.runtime_sun_direction.xyz)), 0.0);
+    if facing <= 0.0 { return gain; }
+    if all(lighting_settings.runtime_sun_radiance.rgb <= vec3<f32>(0.0)) { return gain; }
+    var receiver: VertexOut;
+    receiver.world_position = position;
+    receiver.world_normal = normal;
+    receiver.lightmap_uv = uv;
+    return gain + lighting_settings.runtime_sun_radiance.rgb * facing * sun_shadow_transmission(receiver, normal);
+}
+
 fn baked_indirect_tone(rgb: vec3<f32>) -> vec3<f32> {
     let intensity = lighting_settings.baked_indirect_adjust.x;
     let saturation = lighting_settings.baked_indirect_adjust.y;
@@ -467,6 +496,8 @@ fn light_bsp_surface(coarse_lightmap: vec3<f32>, flux: f32, input: VertexOut) ->
     if fully_realtime {
         // Shared linear RGB ambient, independent of live GI coverage.
         unshadowed = lighting_settings.map_ambient.rgb;
+        if cached_vertex { unshadowed += lightmap; }
+        else if lightmapped_shadow_receiver(input) { unshadowed += realtime_bsp_sky(input.lightmap_uv); }
     } else if cached_vertex {
         unshadowed = lightmap;
     } else if static_receiver {

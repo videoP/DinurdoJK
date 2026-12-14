@@ -11,7 +11,7 @@ fn sample_baked_local(uv: vec2<f32>, layer: i32) -> f32 {
 }
 // Runtime receiver helpers.
 fn composed_lightmap_receiver(input: VertexOut) -> bool {
-    return (lighting_settings.baked_sun_debug_mode.z & 3u) != 0u && lightmapped_shadow_receiver(input);
+    return (lighting_settings.baked_sun_debug_mode.z & 35u) != 0u && lightmapped_shadow_receiver(input);
 }
 fn lightmapped_shadow_receiver(input: VertexOut) -> bool {
     return (material_flags_w() & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION) == 0u && input.shell_kind == 0u

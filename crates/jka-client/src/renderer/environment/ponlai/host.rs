@@ -1,6 +1,7 @@
 //! Render-loop ownership of the cached Ponlai transaction. Only a host with
 //! real frozen map shadow inputs may submit work. SDR uses the original cached global grade.
 use std::{path::PathBuf,sync::Arc};
+use blue_water_clouds::cached_sky::{MotionClock,Refresh};
 use super::display_state::FrozenLook;
 use crate::pipeline_jobs::{hash_config,PipelineJobKey,PipelineJobManager};
 use super::{bsp_display::{Display,Target},cache_owner::{Action,Owner},capture::{CaptureKey,Cube},cloud_runtime::ShaderLanguage,generation::{self,Advance,Generation,Prepared,Progress,Request},haze_gpu::SunMaps};
@@ -17,7 +18,7 @@ impl FrozenSun {
 }
 
 #[derive(Clone)]
-struct Wanted {request:Request,sun:FrozenSun,language:ShaderLanguage}
+struct Wanted {request:Request,sun:FrozenSun,language:ShaderLanguage,animated:bool}
 struct Build {generation:Generation,sun:FrozenSun,language:ShaderLanguage}
 
 /// One controller per device. Cache/display ownership deliberately differs:
@@ -29,9 +30,10 @@ pub struct Host {
     display_job:Option<(Target,ShaderLanguage,PipelineJobKey)>,
     display_failure:Option<(Target,ShaderLanguage)>,
     cube:Option<(Cube,Arc<FrozenLook>)>,displayed:Option<(CaptureKey,Target,ShaderLanguage)>,displayed_look:Option<(CaptureKey,Arc<FrozenLook>)>,
+    motion:MotionClock,refresh:Refresh,motion_budget:u32,
 }
 impl Host {
-    pub fn new(root:PathBuf)->Self{Self{owner:Owner::new(root),wanted:None,pending:None,prepared:None,build:None,native_job:None,display_job:None,display_failure:None,cube:None,displayed:None,displayed_look:None}}
+    pub fn new(root:PathBuf)->Self{Self{owner:Owner::new(root),wanted:None,pending:None,prepared:None,build:None,native_job:None,display_job:None,display_failure:None,cube:None,displayed:None,displayed_look:None,motion:MotionClock::default(),refresh:Refresh::default(),motion_budget:1}}
     pub fn desire(&mut self,mut request:Request,sun:FrozenSun,language:ShaderLanguage)->Result<(),String>{
         if !sun.ready || sun.size.contains(&0) || !sun.coordinate.is_finite() || !sun.to_previous.is_finite() || !(0. ..=1.).contains(&sun.weight){return Err("Ponlai requires valid frozen map shadow inputs".into());}
         super::request_identity::seal(&mut request,&sun,language)?;
@@ -43,7 +45,39 @@ impl Host {
             return Ok(());
         }
         if request.cached{self.owner.desire(Some(request.key.clone()));}else{self.owner.desire_uncached(request.key.clone());}
-        self.wanted=Some(Wanted{request,sun,language});Ok(())
+        self.motion=MotionClock::default();self.refresh=Refresh::default();
+        self.wanted=Some(Wanted{request,sun,language,animated:false});Ok(())
+    }
+    /// The selection owner calls this only for settled settings. Refreshes reuse
+    /// the existing immutable map-shadow snapshot and native atmosphere LUTs.
+    /// The previous display survives any failed/cancelled generation.
+    pub fn animate(&mut self,device:&wgpu::Device,display:&mut Option<Display>,source_time:f64,frozen:bool,velocity:[f64;2],rays:u32)->Result<(),String>{
+        let Some(w)=self.wanted.as_ref()else{return Ok(());};
+        let Some(d)=display.as_mut()else{return Ok(());};
+        let eligible=w.request.look.has_clouds && (w.request.cached||w.animated);
+        let paused=frozen||rays==0||!eligible||(!w.animated && d.key()!=Some(&w.request.key));
+        self.motion.tick(source_time,paused,velocity);
+        if w.animated || d.key()==Some(&w.request.key){
+            d.set_wind(self.motion.displacement);
+            d.set_blend(device,self.refresh.blend(self.motion.seconds));
+        }
+        if paused||!d.can_animate()||self.busy()||d.key()!=Some(&w.request.key)||!self.refresh.due(self.motion.seconds){return Ok(());}
+        let mut request=w.request.clone();
+        let axis:[f64;2]=request.state.get("clouds.windAxis").ok_or("missing cached cloud wind axis")?.try_into().map_err(|_|"invalid cached cloud wind axis")?;
+        request.state.follow_cached_clouds(self.motion.seconds,axis,self.motion.displacement,request.cloud_shadow.origin,6)?;
+        request.cloud_shadow.wind_displacement=self.motion.displacement;
+        request.cloud_shadow.gust_time=self.motion.seconds.rem_euclid(100.);
+        // The native angular cloud map is the fast refresh source. Do not run
+        // the 960-slot high quality view settle for every motion frame.
+        request.settle_cycles=0;
+        request.cached=false;
+        super::request_identity::seal(&mut request,&w.sun,w.language)?;
+        if request.key==w.request.key{return Ok(());}
+        self.motion_budget=(rays/4096).clamp(1,8);
+        self.refresh.start(self.motion.seconds);
+        self.owner.desire_uncached(request.key.clone());
+        self.wanted=Some(Wanted{request,sun:w.sun.clone(),language:w.language,animated:true});
+        Ok(())
     }
     /// A newer shadow cut is pending; keep the displayed cube but reject obsolete work.
     pub fn suspend(&mut self){self.owner.desire(None);self.wanted=None;}
@@ -57,17 +91,24 @@ impl Host {
     pub fn displayed_meter<'a>(&self,display:&'a Display)->Option<super::display_gpu::MeterInput<'a>>{
         Some(self.displayed_look(display)?.frozen_meter(display.irradiance()?))
     }
-    fn receive_cube(&mut self,cube:Cube){
-        if let Some(w)=self.wanted.as_ref(){if w.request.key==cube.key{self.cube=Some((cube,w.request.look.clone()));}}
+    fn receive_cube(&mut self,mut cube:Cube){
+        if let Some(w)=self.wanted.as_ref(){if w.request.key==cube.key{
+            // These are frozen request fields, also available on disk-cache hits.
+            // Match the Bluewater shell approximation at 25% of the cloud thickness.
+            let scalar=|name:&str|w.request.state.get(name).and_then(|v|v.first()).copied().unwrap_or(0.);
+            cube.wind_origin=w.request.cloud_shadow.wind_displacement;
+            cube.cloud_height=(scalar("clouds.shellBottom")+0.25*scalar("clouds.shellThickness")-scalar("clouds.camY")).max(1.) as f32;
+            self.cube=Some((cube,w.request.look.clone()));
+        }}
     }
     /// A capture is being prepared or generated (disk lookup included).
     pub fn busy(&self)->bool{self.build.is_some()||self.pending.is_some()||self.owner.lookup_pending()}
     /// The in-flight capture is a drag preview.
-    pub fn preview_busy(&self)->bool{self.busy()&&self.wanted.as_ref().is_some_and(|w|!w.request.cached)}
+    pub fn preview_busy(&self)->bool{self.busy()&&self.wanted.as_ref().is_some_and(|w|!w.request.cached&&!w.animated)}
     pub fn progress(&self)->Option<Progress>{self.build.as_ref().map(|b|b.generation.progress())}
     /// Stage-local submitted work, not an invented percentage of elapsed time.
     pub(crate) fn hud_progress(&self)->Option<(&'static str,u32,u32)>{
-        if self.wanted.is_none(){return None;}
+        if self.wanted.as_ref().is_none_or(|w|w.animated){return None;}
         if let Some(p)=self.progress(){return match p{
             Progress::Atmosphere=>Some(("Atmosphere LUTs",0,0)),
             Progress::Maps(n,t)=>Some(("Cloud maps / submitted",n,t)),
@@ -94,14 +135,19 @@ impl Host {
     /// Called from the render loop before the sky draw. No waits. The engine's
     /// normal device polling drives completion callbacks. Existing targets are
     /// untouched: SDR grade is prepared into a separate display cube.
-    pub fn tick(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,jobs:&mut PipelineJobManager,target:Target,display:&mut Option<Display>){
+    pub fn tick(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,jobs:&mut PipelineJobManager,target:Target,display:&mut Option<Display>,night_tint:[f32;4]){
+        if let Some(d)=display.as_mut(){
+            if let Some(look)=self.displayed_look(d){
+                if let Err(e)=d.regrade(device,queue,look,night_tint){eprintln!("[PONLAI] night grade: {e}");}
+            }
+        }
         self.reconcile(jobs);
         // Drive completion even when the engine has no diagnostic poll enabled.
         // No poll is added to steady-state cached sky rendering.
         if self.build.is_some()||self.pending.is_some()||self.owner.io_pending(){let _=device.poll(wgpu::PollType::Poll);}
         match self.owner.poll(device,queue){
             Ok(Action::Install(cube))=>{eprintln!("[PONLAI] disk cache hit");self.receive_cube(cube);self.pending=None;if let Some((_,key))=self.native_job.take(){jobs.cancel_slot(key.family,key.slot);}},
-            Ok(Action::Generate(key))=>{eprintln!("[PONLAI] disk cache miss; preparing native capture");if self.wanted.as_ref().is_some_and(|w|w.request.key==key){self.pending=Some(key);}},
+            Ok(Action::Generate(key))=>{if !self.wanted.as_ref().is_some_and(|w|w.animated){eprintln!("[PONLAI] preparing native capture");}if self.wanted.as_ref().is_some_and(|w|w.request.key==key){self.pending=Some(key);}},
             Ok(Action::Idle)=>{},Err(e)=>eprintln!("[PONLAI] cache poll: {e}"),
         }
         if self.pending.is_some() && self.build.is_none(){
@@ -113,7 +159,7 @@ impl Host {
                     if let Some(result)=generation::take_prepared(jobs,key){self.native_job=None;match result{Ok(p)=>self.prepared=Some((language,p)),Err(e)=>{jobs.cancel_slot(key.family,key.slot);self.pending=None;self.fail(&wanted_key,e);}}}
                 }
                 if let Some((language,p))=self.prepared.take(){
-                    self.pending=None;let w=self.wanted.as_ref().expect("pending request").clone();let key=w.request.key.clone();match Generation::new(device,p,w.request){Ok(generation)=>self.build=Some(Build{generation,sun:w.sun,language}),Err(e)=>self.fail(&key,e)}
+                    self.pending=None;let w=self.wanted.as_ref().expect("pending request").clone();let key=w.request.key.clone();match Generation::new(device,p,w.request){Ok(mut generation)=>{if w.animated{generation.set_step_budget(self.motion_budget);}self.build=Some(Build{generation,sun:w.sun,language});},Err(e)=>self.fail(&key,e)}
                 }
             }
         }
@@ -125,9 +171,9 @@ impl Host {
             }
         }
         if let Some(e)=self.owner.diagnostic(){eprintln!("[PONLAI] {e}");}
-        self.present(device,queue,jobs,target,display);
+        self.present(device,queue,jobs,target,display,night_tint);
     }
-    fn present(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,jobs:&mut PipelineJobManager,target:Target,display:&mut Option<Display>){
+    fn present(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,jobs:&mut PipelineJobManager,target:Target,display:&mut Option<Display>,night_tint:[f32;4]){
         let Some(w)=self.wanted.as_ref() else{if let Some((_,_,key))=self.display_job.take(){jobs.cancel_slot(key.family,key.slot);}return;};
         if !target.supported(){if let Some((_,_,key))=self.display_job.take(){jobs.cancel_slot(key.family,key.slot);}return;}
         let language=w.language;
@@ -136,12 +182,12 @@ impl Host {
         if self.displayed.as_ref().is_some_and(|(key,t,l)|key==&cube.key&&*t==target&&*l==language) && display.is_some() && self.displayed_look.as_ref().is_some_and(|(_,old)|Arc::ptr_eq(old,look)){
             if let Some((_,_,key))=self.display_job.take(){jobs.cancel_slot(key.family,key.slot);}return;
         }
-        if self.displayed.as_ref().is_some_and(|(_,t,l)|*t==target&&*l==language){if let Some(d)=display.as_mut(){match d.install(device,queue,cube.clone(),look){Ok(())=>{eprintln!("[PONLAI] cached sky installed");self.displayed=Some((cube.key.clone(),target,language));self.displayed_look=Some((cube.key.clone(),look.clone()));},Err(e)=>{self.display_failure=Some((target,language));eprintln!("[PONLAI] SDR grade: {e}");}}return;}}
+        if self.displayed.as_ref().is_some_and(|(_,t,l)|*t==target&&*l==language){if let Some(d)=display.as_mut(){let animated=w.animated&&w.request.key==cube.key&&d.can_animate();match d.install(device,queue,cube.clone(),look,night_tint,animated){Ok(())=>{if animated{self.refresh.publish(self.motion.seconds);}else{if !w.animated && w.request.key==cube.key{self.motion=MotionClock::default();self.refresh=Refresh::default();}eprintln!("[PONLAI] cached sky installed");}self.displayed=Some((cube.key.clone(),target,language));self.displayed_look=Some((cube.key.clone(),look.clone()));},Err(e)=>{self.display_failure=Some((target,language));eprintln!("[PONLAI] SDR grade: {e}");}}return;}}
         let key=PipelineJobKey::new("ponlai-bsp-display",0,hash_config(&(target.format,target.samples,target.sdr,language)));
         if self.display_job!=Some((target,language,key)){
             let device=device.clone();let queue=queue.clone();jobs.request(key,"Ponlai cached sky display",move||Display::new(&device,&queue,target,language));self.display_job=Some((target,language,key));
         }
         let result=if jobs.is_failed(key){Some(Err("Ponlai BSP display worker failed".to_owned()))}else{jobs.take_ready::<Result<Display,String>>(key)};
-        if let Some(result)=result{self.display_job=None;match result{Ok(mut d)=>{match d.install(device,queue,cube.clone(),look){Ok(())=>{eprintln!("[PONLAI] cached sky installed");*display=Some(d);self.displayed=Some((cube.key.clone(),target,language));self.displayed_look=Some((cube.key.clone(),look.clone()));self.display_failure=None;},Err(e)=>{self.display_failure=Some((target,language));eprintln!("[PONLAI] SDR grade: {e}");}}},Err(e)=>{jobs.cancel_slot(key.family,key.slot);self.display_failure=Some((target,language));eprintln!("[PONLAI] {e}");}}}
+        if let Some(result)=result{self.display_job=None;match result{Ok(mut d)=>{match d.install(device,queue,cube.clone(),look,night_tint,false){Ok(())=>{if !w.animated&&w.request.key==cube.key{self.motion=MotionClock::default();self.refresh=Refresh::default();}eprintln!("[PONLAI] cached sky installed");*display=Some(d);self.displayed=Some((cube.key.clone(),target,language));self.displayed_look=Some((cube.key.clone(),look.clone()));self.display_failure=None;},Err(e)=>{self.display_failure=Some((target,language));eprintln!("[PONLAI] SDR grade: {e}");}}},Err(e)=>{jobs.cancel_slot(key.family,key.slot);self.display_failure=Some((target,language));eprintln!("[PONLAI] {e}");}}}
     }
 }

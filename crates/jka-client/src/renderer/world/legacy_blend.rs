@@ -8,25 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 /// Ordered encoded draws use uploaded BSP vertices. The ocean has its own
-/// pipeline and draw pass. Remove its fragment calls before Naga compacts the
-/// entry point so the driver never sees the clipmap shading call graph here.
+/// pipeline, draw pass and entry points (vs_ocean/fs_ocean), so fs_main has no
+/// clipmap shading call graph to remove before Naga compacts the entry point.
 pub(in crate::renderer) fn bsp_fragment_source() -> &'static str {
     static SOURCE: OnceLock<String> = OnceLock::new();
     SOURCE.get_or_init(|| {
-        let base = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl"));
-        let mut bsp = String::with_capacity(base.len());
-        let mut remaining = base;
-        for _ in 0..3 {
-            let (before, ocean) = remaining.split_once("    // BEGIN OCEAN-ONLY FRAGMENT")
-                .expect("BSP ocean fragment block");
-            let (_, after) = ocean.split_once("    // END OCEAN-ONLY FRAGMENT")
-                .expect("end of BSP ocean fragment block");
-            bsp.push_str(before);
-            remaining = after;
-        }
-        assert!(!remaining.contains("BEGIN OCEAN-ONLY FRAGMENT"));
-        bsp.push_str(remaining);
-        crate::renderer::compose_world_shader(&bsp)
+        crate::renderer::compose_world_shader(
+            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp.wgsl")))
     })
 }
 

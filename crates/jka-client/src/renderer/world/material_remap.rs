@@ -766,6 +766,9 @@ impl Renderer {
         world.active_selection_key = None;
         world.inline_pvs.dirty = true;
         world.last_cluster = None;
+        // The next frame can return straight to the same cluster with new batch lists.
+        world.local_shadows.batch_bounds_revision = world.local_shadows.batch_bounds_revision.wrapping_add(1);
+        world.local_shadows.selection_position = None;
         world.ocean_gate_cache = None;
         world.coarse_all_batches = (0..world.coarse_batches.len()).collect();
         world.full_all_batches = if world.sky_portal.is_some() { (0..world.full_batches.len()).collect() } else { Vec::new() };

@@ -267,6 +267,14 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {{
     // Subtract each original luxel BEFORE resampling, matching normal filtering.
     let at=(vec2<f32>(id.xy)+0.5)*vec2<f32>(textureDimensions(source))/vec2<f32>(dims)-0.5;
     let base=filtered_source(at);
+    if parameters.authored_ambient.w < -0.5 && parameters.smoothing.y == 0.0 {{
+        let diffuse=cached_sky_diffuse(vec2<i32>(id.xy));
+        let packed=diffuse/(vec3(1.0)+diffuse);
+        // R=0.5 tags real sky pages; the unbound/imported fallback is white.
+        textureStore(sun_aux,vec2<i32>(id.xy),vec4(0.5,packed));
+        textureStore(corrected,vec2<i32>(id.xy),base);
+        return;
+    }}
     let cached=parameters.authored_ambient.w>0.5;
     // Only the retained authored term receives the cached sky gain.
     var residual_gain=vec3<f32>(1.0);

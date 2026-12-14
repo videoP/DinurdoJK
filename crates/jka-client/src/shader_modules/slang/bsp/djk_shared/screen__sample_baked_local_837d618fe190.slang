@@ -12,7 +12,7 @@ float sample_baked_local(float2 uv, int layer) {
 }
 
 bool composed_lightmap_receiver(VertexOut input) {
-    return (lighting_settings.baked_sun_debug_mode.z & 3u) != 0u && lightmapped_shadow_receiver(input);
+    return (lighting_settings.baked_sun_debug_mode.z & 35u) != 0u && lightmapped_shadow_receiver(input);
 }
 bool lightmapped_shadow_receiver(VertexOut input) {
     return (material_flags_w() & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION) == 0u && input.shell_kind == 0u

@@ -39,6 +39,7 @@ impl DisplayGpu{
         for(name,v)in [("meter.key",k.key),("meter.highlight",k.highlight),("meter.skyShare",k.sky),("meter.offset",input.offset),("meter.skyFill",input.sky_fill),("meter.liftedKeyY",input.lifted_key_y),("meter.dt",input.dt),("meter.up",k.adapt_up),("meter.down",k.adapt_down),("meter.snap",snap)]{s.set(1,2,name,&[v])?;}s.set(1,2,"meter.keyColor",&input.key_color)?;
         let next=1-self.previous;self.meter.encode(device,encoder,&s,&[(1,0,B::Sampler(&self.sampler)),(1,1,B::TextureView(input.irradiance)),(1,3,B::Sampler(&self.sampler)),(1,4,B::TextureView(&self.ev[self.previous].view))],&[&self.ev[next].view])?;self.previous=next;self.valid=true;Ok(())
     }
+    pub(super) fn grade_lut(&self)->&wgpu::TextureView{&self.lut.view}
     pub fn exposure(&self)->Option<&wgpu::TextureView>{self.valid.then_some(&self.ev[self.previous].view)}
     /// Same texel as `exposure()`: .x is the EV (Exposure.ts), read back by the host.
     pub fn exposure_texture(&self)->Option<&wgpu::Texture>{self.valid.then_some(&self.ev[self.previous].texture)}

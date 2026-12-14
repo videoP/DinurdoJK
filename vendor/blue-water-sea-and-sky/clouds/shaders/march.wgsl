@@ -531,6 +531,27 @@ fn sun_optical_depth(position: vec3<f32>, height: f32, surface_normal: vec3<f32>
     }
     var optical_depth = toward_sun.value;
     if height < clouds.heights.z {
+#ifdef PANORAMA_CAPTURE
+        // A full cube has no camera frustum. The screen Beer maps stop at
+        // its boundaries, making hard seams in an otherwise continuous cloud.
+        // Keep the native near-light march, then integrate the remaining ray
+        // with the same six-step field sampling used by hooks::bake_sun_optical_depth.
+        if clouds.experiments.y <= 0.5 {
+            let reach = distance_to_shadow_top(position);
+            let enter = max(toward_sun.ray_distance, 0.0);
+            if reach > enter {
+                let step_size = (reach - enter) / 6.0;
+                for (var i = 0; i < 6; i++) {
+                    let point = position + clouds.sun.xyz * (enter + (f32(i) + 0.5) * step_size);
+                    let uv = weather_uv(point);
+                    let weather = sample_weather(uv, length(point) - clouds.sun.w, mip_level, true);
+                    if any(weather.density > vec4<f32>(clouds.march_limits.y)) {
+                        optical_depth += sample_media(weather, point, uv, mip_level, 0.5).extinction * step_size;
+                    }
+                }
+            }
+        }
+#else
         optical_depth += shadow_optical_depth(
             position,
             toward_sun.ray_distance,
@@ -538,6 +559,7 @@ fn sun_optical_depth(position: vec3<f32>, height: f32, surface_normal: vec3<f32>
             jitter,
             pixel,
         );
+#endif
     }
     return optical_depth;
 }

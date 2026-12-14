@@ -774,6 +774,7 @@ float old_sun_texel_visible(int2 pixel, float receiver_depth, float sky_receiver
 float original_sun_visibility(VertexOut input, float3 normal);
 
 float3 baked_sky_overlay_gain(float2 uv);
+float3 relit_environment_overlay_gain(float2 uv, float3 position, float3 normal);
 
 float3 baked_indirect_tone(float3 rgb);
 

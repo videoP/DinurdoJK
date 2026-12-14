@@ -327,6 +327,23 @@ float original_sun_visibility(VertexOut wp_input, float3 normal) {
 
 
 
+// Match the WGSL environmental overlay receiver; no new material variant.
+float3 relit_environment_overlay_gain(float2 uv, float3 position, float3 normal) {
+    if ((lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) == 0u) {
+        return max(wp_sample_level(lightmap_texture, lightmap_sampler, uv, 0.0).rgb, float3(0.0));
+    }
+    float3 gain = max(lighting_settings.map_ambient.rgb, float3(0.0));
+    if (lighting_settings.runtime_sun_radiance.w < 0.5) { return gain; }
+    float facing = max(dot(normalize(normal), normalize(lighting_settings.runtime_sun_direction.xyz)), 0.0);
+    if (facing <= 0.0) { return gain; }
+    if (all(lighting_settings.runtime_sun_radiance.rgb <= float3(0.0))) { return gain; }
+    VertexOut receiver = (VertexOut)0;
+    receiver.world_position = position;
+    receiver.world_normal = normal;
+    receiver.lightmap_uv = uv;
+    return gain + lighting_settings.runtime_sun_radiance.rgb * facing * sun_shadow_transmission(receiver, normal);
+}
+
 float3 baked_sky_overlay_gain(float2 uv) {
     let packed = wp_sample_level(static_sun_aux, lightmap_sampler, uv, 0.0).gba;
     return packed / max(float3(1.0) - packed, float3(0.001));

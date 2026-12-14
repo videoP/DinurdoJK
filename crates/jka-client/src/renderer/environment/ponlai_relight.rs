@@ -67,7 +67,7 @@ impl PonlaiRelight {
     fn ready(&self) -> bool { self.installed.is_some() }
 
     /// The cube's environment source into level 0, the prefilter over the rest, and the key light.
-    fn install(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cube: &Cube, look: &FrozenLook) {
+    fn install(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cube: &Cube, look: &FrozenLook, lighting_key: &CaptureKey) {
         let face = self.map.layout.face_size;
         let mut params = [0u8; 16];
         params[..4].copy_from_slice(&face.to_le_bytes());
@@ -121,9 +121,9 @@ impl PonlaiRelight {
             v(look.sun_dir), v(look.moon_dir), look.moon_phase as f32);
         queue.write_buffer(&self.map.uniforms, 0, bytemuck::bytes_of(&uniforms));
         queue.submit([encoder.finish()]);
-        let k = &cube.key;
+        let k = lighting_key;
         self.key = hash_config(&(k.scene_digest, k.size, k.pre_exposure_bits, k.eye_bits, self.map.generation)).max(1);
-        self.installed = Some(cube.key.clone());
+        self.installed = Some(lighting_key.clone());
         rverbose!(1, "[PONLAI ENV] installed generation={} read={:.6} night_fill={:.3} key_intensity={:.3}", self.map.generation, read, night_fill, self.light.intensity);
     }
 }
@@ -178,8 +178,11 @@ impl Renderer {
         let (Some(display), Some(host)) = (self.ponlai_cached_sky.as_ref(), self.ponlai_host.as_ref()) else { return; };
         let (Some(cube), Some(look)) = (display.cube(), host.displayed_look(display)) else { return; };
         let Some(relight) = self.ponlai_relight.relight.as_mut() else { return; };
-        if relight.installed.as_ref() != Some(&cube.key) {
-            relight.install(&self.device, &self.queue, cube, look);
+        // Motion-only cloud captures must not restart the cached BSP lightmap
+        // compositor. Freeze the lighting snapshot until actual settings change.
+        let lighting_key=display.lighting_key().unwrap_or(&cube.key);
+        if relight.installed.as_ref() != Some(lighting_key) {
+            relight.install(&self.device, &self.queue, cube, look, lighting_key);
         }
     }
 

@@ -14,8 +14,7 @@ def compose(R,N,family,composition):
         path,section=m[1].split('#'); return read('shader_modules/'+path).split('// @djk-section '+section+'\n',1)[1].split('// @djk-endsection',1)[0]
     fn={'enhanced':'bsp.wgsl','encoded':'bsp.wgsl','lean':'bsp_lean.wgsl','fast':'bsp_fast.wgsl'}[family]
     base=re.sub(r'^// @djk-include (.*)$',inc,read(fn),flags=re.M)
-    if family=='encoded':
-        base,n=re.subn(r'    // BEGIN OCEAN-ONLY FRAGMENT.*?    // END OCEAN-ONLY FRAGMENT','',base,flags=re.S);assert n==3
+    # The ocean branches live in vs_ocean/fs_ocean; fs_main has none to strip.
     flags='\n'.join(f'const {n}: u32 = {v}u;' for n,v in re.findall(r'^\s*(MATERIAL_\w+) = (0x[0-9a-fA-F]+);',read('material_flags.rs'),re.M))+'\nconst MATERIAL_SURFACE_KIND_SHIFT: u32 = 8u;\n'
     deformation=read('surface_deformation.wgsl')+'\n'+read('vanilla_water_wake.wgsl')
     if composition=='private':

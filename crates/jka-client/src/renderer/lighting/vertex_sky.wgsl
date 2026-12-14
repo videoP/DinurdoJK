@@ -104,7 +104,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (index >= arrayLength(&receivers)) { return; }
     let receiver = receivers[index];
     var rgb = receiver.authored_color.rgb;
-    if settings.flags.x != 0u && settings.relight.ambient.w > 0.5 && receiver.lamp_flux.w >= 0.0 {
+    if settings.flags.x != 0u && settings.relight.ambient.w < -0.5 {
+        if receiver.lamp_flux.w >= 0.0 { rgb = vertex_cached_sky(receiver.packed); }
+    } else if settings.flags.x != 0u && settings.relight.ambient.w > 0.5 && receiver.lamp_flux.w >= 0.0 {
         rgb = vertex_indirect_tone(rgb) * vertex_sky_gain(receiver.packed, bitcast<vec2<f32>>(receiver.reserved)) + vertex_cached_sky(receiver.packed) + settings.relight.ambient.rgb;
         if settings.relight.sun.w > 0.5 { rgb += settings.relight.sun.rgb * receiver.lamp_flux.w; }
         if settings.relight.minlight.w > 0.5 { rgb += receiver.lamp_flux.rgb; }

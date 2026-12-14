@@ -2561,7 +2561,10 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             }
             // Physical cached RGB is limited to genuine static vertex-only opaque/masked
             // receivers. Inline movers and legacy additive sky stages retain their old path.
-            let physical = key.cached_texel != 0 && batch_index < geometry.world_batch_count
+            // A sky-only key with no directional bake is Realtime; its
+            // genuine static vertex receivers also need independent diffuse RGB.
+            let physical = (key.cached_texel != 0 || (key.sky == 2 && !key.bake_sun))
+                && batch_index < geometry.world_batch_count
                 && batch.vertex_lit && batch.lightmap.is_none()
                 && matches!(batch.rgb_gen, jka_assets::shader::RgbGen::Vertex | jka_assets::shader::RgbGen::ExactVertex)
                 && batch.pipeline.blend == scene::BlendMode::Opaque
@@ -2887,13 +2890,13 @@ impl Renderer {
         // Protected rooms still need a one-shot *direction-independent* sky
         // openness/transport bake in Realtime. The dynamic sun itself remains
         // live CSM. Do not couple sky receiver preparation to sun tracing.
-        let sky = if (self.baked_sun_cache || self.relighting_mode == 1) && self.baked_sun_debug_mode == 0
+        let sky = if (self.baked_sun_cache || self.relighting_mode == 1 || fully_realtime) && self.baked_sun_debug_mode == 0
             && self.sun_override && self.sky_world_bake_ab != 0
             && self.sky_world_lighting_strength > 0.0
-            && (bake_sun || self.relighting_mode == 1) {
+            && (bake_sun || self.relighting_mode == 1 || fully_realtime) {
             2
         } else { 0 };
-        let sky_transport = sky == 2 && self.sky_world_light_isolation;
+        let sky_transport = sky == 2 && self.sky_world_light_isolation && !fully_realtime;
         let sky_method = if sky == 2 {
             if self.baked_sky_method == 1 && !self.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {0}
             else {self.baked_sky_method}
@@ -3399,6 +3402,9 @@ impl StaticSun {
     }
     pub(in crate::renderer) fn bake_pending(&self) -> bool {
         self.pending.is_some()
+    }
+    pub(in crate::renderer) fn bake_failed(&self) -> bool {
+        self.failed.is_some()
     }
     pub(in crate::renderer) fn ready(&self) -> bool {
         self.key.as_ref().is_some_and(|k| k.bake_sun) && !self.flux.is_empty()

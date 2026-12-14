@@ -87,10 +87,9 @@ impl crate::renderer::Renderer {
     }
 }
 
-/// Settings-owned cached sky. The anchor is frozen at selection; walking never requests
-/// new captures. Like Blue Water's baked sky: while a setting moves, small one-cycle
-/// previews (no disk cache) follow it as fast as they complete; after a short quiet
-/// period the full capture replaces the last preview. The last complete cube stays drawn.
+/// Settings-owned full cached sky. A settled settings change requests one final
+/// capture; walking never requests new captures. Keep the last complete cube
+/// while the native frozen renderer generates the replacement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SelectionKey { hour: u32, moon: u32, slang: bool, clouds: bool, stops: i32,
     /// Weather preset, engine wind (speed, direction bits), cover override, fog switches,
@@ -103,7 +102,6 @@ struct SelectionKey { hour: u32, moon: u32, slang: bool, clouds: bool, stops: i3
 pub(in crate::renderer) struct Selection {
     observed: Option<(SelectionKey, std::time::Instant)>,
     submitted: Option<SelectionKey>,
-    previewed: Option<SelectionKey>,
     anchor: Option<glam::Vec3>,
     /// The last EV read back from a displayed cube's meter (PreExposure.ts: P follows the
     /// last reading; a scene cut, here a new map, resets it to the fresh load's).
@@ -112,9 +110,6 @@ pub(in crate::renderer) struct Selection {
 impl Selection {
     pub(in crate::renderer) fn active(&self)->bool { self.observed.is_some() }
 }
-/// Drag preview, like Blue Water's live clear-sky rebake: full face size, no cloud-view
-/// settle (the dome's own cloud panorama), a smaller frozen shadow and one haze subsample.
-const PREVIEW_SHADOW: u32 = 1024;
 const QUIET: std::time::Duration = std::time::Duration::from_millis(350);
 impl crate::renderer::Renderer {
     pub(in crate::renderer) fn tick_ponlai_selection(&mut self, eye:glam::Vec3, shader_time:f32) {
@@ -138,7 +133,7 @@ impl crate::renderer::Renderer {
         let sun=self.active_sun();
         let key=SelectionKey {hour:self.ponlai_hour.to_bits(),moon:env.moon_phase.to_bits(),slang:self.shader_input_mode==5,clouds:self.ponlai_clouds_enabled,
             stops:super::ponlai::frozen_request::pre_exposure_stops(self.ponlai_selection.last_ev),
-            weather:env.ponlai_weather,wind:[wind.speed.to_bits(),wind.direction.to_bits()],cover:env.ponlai_cloud_cover.to_bits(),
+            weather:env.ponlai_weather,wind:[wind.speed.to_bits(),wind.direction.to_bits()],cover:env.ponlai_cloud_cover[usize::from(env.ponlai_weather.min(3))].to_bits(),
             fog:u8::from(env.ponlai_day_fog)|u8::from(env.ponlai_sea_fog)<<1,
             moon_at:[(moon_up*100.).round() as i32,(moon_turn*100.).round() as i32],
             size:super::blue_water_sky::baked_sky_face_size(self.picmip),
@@ -151,26 +146,31 @@ impl crate::renderer::Renderer {
             let p_only=self.ponlai_selection.observed.is_some_and(|(k,_)|SelectionKey{stops:key.stops,..k}==key);
             let at=if p_only {now.checked_sub(QUIET).unwrap_or(now)} else {now};
             self.ponlai_selection.observed=Some((key,at));
-            if p_only { self.ponlai_selection.previewed=Some(key); }
         }
         if self.ponlai_shadow_pending.is_some(){ self.poll_ponlai_bsp_capture(); }
-        if self.ponlai_selection.submitted==Some(key) { return; }
-        let quiet=now.duration_since(self.ponlai_selection.observed.unwrap().1)>=QUIET;
-        let preview_busy=self.ponlai_shadow_pending.is_some()||self.ponlai_host.as_ref().is_some_and(|h|h.preview_busy());
-        let preview=if quiet { false }
-            else if self.ponlai_selection.previewed!=Some(key) && !preview_busy { true }
-            else { return };
+        if self.ponlai_selection.submitted==Some(key) {
+            if self.ponlai_shadow_pending.is_none(){
+                if let Some(host)=self.ponlai_host.as_mut(){
+                    let [x,y]=wind.at(shader_time);
+                    let scale=f64::from(env.cloud_panorama_wind)/f64::from(crate::ocean::OCEAN_UNITS_PER_METER);
+                    let velocity=[f64::from(x)*scale,-f64::from(y)*scale];
+                    if let Err(e)=host.animate(&self.device,&mut self.ponlai_cached_sky,f64::from(shader_time),env.cloud_freeze,velocity,env.cloud_panorama_rays){eprintln!("[PONLAI] cloud motion: {e}");}
+                }
+            }
+            return;
+        }
+        if now.duration_since(self.ponlai_selection.observed.unwrap().1)<QUIET { return; }
         let language=if key.slang {ShaderLanguage::SlangExperimental}else{ShaderLanguage::Wgsl};
         match self.prepare_ponlai_bsp_shadow(language) {
             Ok(false)=>return,
             Err(e)=>{self.ponlai_selection.submitted=Some(key);eprintln!("[PONLAI] shadow preparation failed: {e}");return;},
             Ok(true)=>{},
         }
-        if preview { self.ponlai_selection.previewed=Some(key); } else { self.ponlai_selection.submitted=Some(key); }
-        self.submit_ponlai_capture(key,eye,shader_time,language,preview);
+        self.ponlai_selection.submitted=Some(key);
+        self.submit_ponlai_capture(key,eye,shader_time,language);
     }
 
-    fn submit_ponlai_capture(&mut self,key:SelectionKey,eye:glam::Vec3,shader_time:f32,language:ShaderLanguage,preview:bool) {
+    fn submit_ponlai_capture(&mut self,key:SelectionKey,eye:glam::Vec3,shader_time:f32,language:ShaderLanguage) {
         use super::ponlai::{Medium,View,weather::{Weather,Sky},frozen_request::Inputs,bsp_shadow::{self,Sides}};
         use crate::materials::CullMode;
         let eye=*self.ponlai_selection.anchor.get_or_insert(eye);
@@ -214,7 +214,7 @@ impl crate::renderer::Renderer {
         let input=Inputs {hour:f32::from_bits(key.hour),lunar_phase:f64::from(f32::from_bits(key.moon)),scene_time:0.,
             wind_axis:[-h.cos(),-h.sin()],displacement:[0.;2],gust_time:0.,
             eye:glam::Vec3::ZERO,medium:Medium::default(),atmosphere:View::default(),measured_ev:self.ponlai_selection.last_ev,
-            sky_fill:1.,exposure_offset:0.,cube_size:size,cloud_view_size:[view;2],haze_subsamples:if preview{1}else{4},
+            sky_fill:1.,exposure_offset:0.,cube_size:size,cloud_view_size:[view;2],haze_subsamples:4,
             light_taps:6,band_push:0.,day_fog:key.fog&1!=0,sea_fog:key.fog&2!=0,
             moon:[f64::from(key.moon_at[0])/100.,f64::from(key.moon_at[1])/100.],
             cloud_cover:if !key.clouds {Some(0.)} else {(cover>=0.).then_some(f64::from(cover))},
@@ -227,13 +227,13 @@ impl crate::renderer::Renderer {
                 sun_size:f64::from(f32::from_bits(key.sun_size)),moon_size:f64::from(f32::from_bits(key.moon_size)),
             }), clouds_enabled:key.clouds,
             wind_speed:Some(f64::from(wind_speed/crate::ocean::OCEAN_UNITS_PER_METER)),
-            settle_cycles:if preview{0}else{super::ponlai::cloud_schedule::SETTLE_CYCLES},cached:!preview,
+            settle_cycles:super::ponlai::cloud_schedule::SETTLE_CYCLES,cached:true,
             tune:ponlai_tune(&self.blue_water_environment.ponlai_tune)};
         match self.begin_ponlai_environment_capture(self.ponlai_cache_root.clone(),language,input,&weather,eye,ground,centre,
-            extent*2.,0.,true,if preview{PREVIEW_SHADOW}else{2048},shader_time,&casters){
-            Ok(true)=>if !preview {eprintln!("[PONLAI] queued frozen sky at {:.2} h, {}x{} faces, clouds={} {:?}, moon {:.1}/{:.1} deg, wind {:.1} m/s, {:?}, {} caster batches",
+            extent*2.,0.,true,2048,shader_time,&casters){
+            Ok(true)=>{eprintln!("[PONLAI] queued frozen sky at {:.2} h, {}x{} faces, clouds={} {:?}, moon {:.1}/{:.1} deg, wind {:.1} m/s, {:?}, {} caster batches",
                 self.ponlai_hour,size,size,key.clouds,sky,f64::from(key.moon_at[0])/100.,f64::from(key.moon_at[1])/100.,wind_speed/crate::ocean::OCEAN_UNITS_PER_METER,language,casters.len())},
-            Ok(false)=>if preview {self.ponlai_selection.previewed=None} else {self.ponlai_selection.submitted=None},
+            Ok(false)=>self.ponlai_selection.submitted=None,
             Err(e)=>eprintln!("[PONLAI] capture request failed: {e}"),
         }
     }
@@ -242,7 +242,7 @@ impl crate::renderer::Renderer {
 /// The menu's per-weather tunables as the port's upstream Tune (clamped to upstream's ranges).
 fn ponlai_tune(t:&crate::blue_water_environment::PonlaiTune)->super::ponlai::tune::Tune{
     let f=|v:[f32;4]|v.map(f64::from);
-    super::ponlai::tune::Tune{base:f(t.base),top:f(t.top),kind:f(t.kind),spread:f(t.spread),far_fade:f(t.far_fade),shadow_density:f(t.shadow_density),
+    super::ponlai::tune::Tune{base:f(t.base),top:f(t.top),kind:f(t.kind),spread:f(t.spread),far_fade:f(t.far_fade),horizon_cloud:f(t.horizon_cloud),shadow_density:f(t.shadow_density),
         haze:f(t.haze),sigma_red:f(t.sigma_red),sigma_blue:f(t.sigma_blue),aerosol_scale:f(t.aerosol_scale),aerosol_height:f(t.aerosol_height),
         top_scale:f(t.top_scale),width_scale:f(t.width_scale)}.sanitized()
 }
