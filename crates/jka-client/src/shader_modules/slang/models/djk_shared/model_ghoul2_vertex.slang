@@ -101,6 +101,11 @@ VertexOut vs_main(VertexIn input, uint draw_index : SV_VulkanInstanceID) {
     output.normal = render_normal;
     output.draw_index = draw_index;
     var draw_color = draw.color;
+#if DJK_ENABLE_TIDEWATER_LIGHTING
+    output.tw_excluded = uint(draw.color.a < 0.0);
+    output.tw_classic_direct = float3(0.0);
+    output.tw_classic_ambient = float3(0.0);
+#endif
 
     if (!ENABLE_SOURCE_MATERIAL && draw.params.y != 0u && draw.color.a > -3.0) {
         var incoming = 0.0;
@@ -128,6 +133,10 @@ VertexOut vs_main(VertexIn input, uint draw_index : SV_VulkanInstanceID) {
             
             applied = select(lighting <= float3(0.04045), lighting / 12.92, pow((lighting + float3(0.055)) / 1.055, float3(2.4)));
         }
+#if DJK_ENABLE_TIDEWATER_LIGHTING
+        output.tw_classic_ambient = draw.classic_ambient.xyz / 255.0;
+        output.tw_classic_direct = (incoming * draw.classic_directed.xyz + sun_incoming * draw.classic_sun_directed.xyz) / 255.0;
+#endif
         draw_color = float4(draw.color.rgb * applied, draw.color.a);
     }
     if (!is_disintegration(draw.color.a)) {

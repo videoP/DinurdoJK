@@ -75,7 +75,7 @@ float3 relit_environment_overlay_gain(float2 uv, float3 position, float3 normal)
         return max(textureSampleLevel(lightmap_texture, lightmap_sampler, uv, 0.0).rgb, float3(0.0));
     }
     float3 gain = max(lighting_settings.map_ambient.rgb, float3(0.0)) + realtime_bsp_sky(uv);
-    if (lighting_settings.runtime_sun_radiance.w < 0.5) { return gain; }
+    if ((!ENABLE_RUNTIME_CELESTIAL || lighting_settings.runtime_sun_radiance.w < 0.5)) { return gain; }
     float facing = max(dot(normalize(normal), normalize(lighting_settings.runtime_sun_direction.xyz)), 0.0);
     if (facing <= 0.0) { return gain; }
     if (all(lighting_settings.runtime_sun_radiance.rgb <= float3(0.0))) { return gain; }

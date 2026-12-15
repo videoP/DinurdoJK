@@ -73,8 +73,42 @@ let srgb_to_rec2020 = float3x3(
 // DJK_NINJA_DEMO_FILM
 
 
+float3 ponlai_grade_desaturate(float3 rgb) {
+let g = settings.ponlai_grade;
+    let balance = float3x3(g[0].xyz, g[1].xyz, g[2].xyz);
+    let b = mul(rgb, balance);
+    let cool = smoothstep(g[3].z, g[3].w, (b.z - b.x) / max(max(max(b.x, b.y), b.z) - min(min(b.x, b.y), b.z), 0.000001));
+    return rgb + (float3(dot(rgb, float3(0.2126, 0.7152, 0.0722))) - rgb) * (g[3].x * lerp(1.0, cool, g[3].y));
+}
+
+
+float3 ponlai_frame_grade(float3 input) {
+let g = settings.ponlai_grade;
+    let luma = float3(0.2126, 0.7152, 0.0722);
+    var rgb = ponlai_grade_desaturate(max(input, float3(0.0)));
+    rgb *= exp2(min(log2(max(dot(rgb, luma), 0.000001)) - log2(g[12].x), 0.0) * g[12].y);
+    let tone_in = float3x3(g[4].xyz, g[5].xyz, g[6].xyz);
+    let tone_out = float3x3(g[7].xyz, g[8].xyz, g[9].xyz);
+    let x = max(mul(rgb, tone_in), float3(0.0));
+    let n = g[10];
+    let d = g[11];
+    let curve = clamp((((x * n.x + float3(n.y)) * x + float3(n.z)) * x) / ((((x * d.x + float3(d.y)) * x + float3(d.z)) * x) + float3(1.0)), float3(0.0), float3(1.0));
+    let y = clamp(mul(curve, tone_out), float3(0.0), float3(1.0));
+    let graded = textureSampleLevel(ponlai_grade_lut, color_lut_sampler, sqrt(max(y, float3(0.0))) * 0.96875 + float3(0.015625), 0.0).rgb;
+    rgb = graded * graded;
+    let l = dot(rgb, luma);
+    rgb = lerp(rgb, float3(l), g[13].x * smoothstep(g[13].y, g[13].z, l) * g[12].z);
+    rgb = clamp(rgb, float3(0.0), float3(1.0));
+    let code = lerp(rgb * 4.5, pow(max(rgb, float3(0.018)), float3(0.45)) * 1.099 - float3(0.099), step(float3(0.018), rgb));
+    return djk_select(pow((code + float3(0.055)) / 1.055, float3(2.4)), code / 12.92, code <= float3(0.04045));
+}
+
+
 float3 display_mapping(float3 color) {
-if ((settings.color.y == 5.0)) {
+if ((settings.color.y == 6.0)) {
+        return ponlai_frame_grade(color);
+    }
+    if ((settings.color.y == 5.0)) {
         return ninja_demo_film(color);
     }
     if ((settings.color.y > 3.5)) {

@@ -32,6 +32,9 @@ pub(crate) fn digest(text: &str) -> String {
     // a dedicated load/archive test below.
     let projected = text
         .replace(", cloud_quality: 4", "")
+        .replace(", marine_fish: false", "")
+        .replace(", marine_fish: true", "")
+        .replace(", marine_fish_density: 1.0", "")
         // These fields were added after the frozen Debug layout. Project them
         // out for legacy fixtures; promoted defaults and live A/B setters are
         // checked by the headless runtime test. Ghoul2's intentional default
@@ -219,6 +222,8 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta r_worldFlares ")
                     && !line.starts_with("seta r_saberFlares ")
                     && !line.starts_with("seta r_md3AutoLod ")
+                    && !line.starts_with("seta r_marineFish ")
+                    && !line.starts_with("seta r_marineFishDensity ")
                     && !line.starts_with("seta r_oceanInteraction ")
                     && !line.starts_with("seta r_oceanInteractionStrength ")
                     && !line.starts_with("seta r_oceanInteractionFx ")
@@ -845,4 +850,20 @@ fn fx_fps_game_loads_and_archives_without_changing_rate() {
         assert_eq!(config::load_video_settings(&path).fx_fps_game, game);
         assert_eq!(config::load_video_settings(&path).fx_fps, 137);
     }
+}
+
+#[test]
+fn marine_fish_opt_in_archives() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("marine-fish.cfg");
+    assert!(!crate::ui::VideoSettings::default().ocean_settings.marine_fish);
+    assert_eq!(crate::ui::VideoSettings::default().ocean_settings.marine_fish_density, 1.0);
+    fs::write(&path, "seta r_marineFish 1\nseta r_marineFishDensity 3.5\n").unwrap();
+    let settings = config::load_video_settings(&path);
+    assert!(settings.ocean_settings.marine_fish);
+    assert_eq!(settings.ocean_settings.marine_fish_density, 3.5);
+    config::save_video_settings(&path, settings, &crate::keybinds::Bindings::default(),
+        &config::ClientPresentationSettings::default(), &config::AudioSettings::default()).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().contains(r#"seta r_marineFish "1""#));
+    assert_eq!(config::load_video_settings(&path).ocean_settings.marine_fish_density, 3.5);
 }

@@ -386,6 +386,8 @@ pub(in crate::renderer) struct PostUniform {
     pub(in crate::renderer) cloud_prev_view_proj: [[f32; 4]; 4],
     pub(in crate::renderer) prev_view_proj: [[f32; 4]; 4],
     pub(in crate::renderer) motion_prev_view_proj: [[f32; 4]; 4],
+    // Ponlai frame grade (tone mode 6): bsp_display hdr_grade[16] + sdr_grade[40].
+    pub(in crate::renderer) ponlai_grade: [[f32; 4]; 14],
 }
 
 #[repr(C)]

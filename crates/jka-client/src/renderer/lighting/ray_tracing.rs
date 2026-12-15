@@ -2204,7 +2204,9 @@ pub(in crate::renderer) fn rt_receiver_layout_entries(_features: ReceiverFeature
             alpha_entries[3], alpha_entries[4], alpha_entries[5],
             cache_entries[0], cache_entries[1],
     ];
-    entries.to_vec()
+    let mut entries = entries.to_vec();
+    entries.extend(super::shadow_resources::TidewaterReceiverBinding::layout_entries(21));
+    entries
 }
 
 
@@ -2276,7 +2278,7 @@ pub(in crate::renderer) fn create_rt_receiver_bind_group(
         shadow_array_view, shadow_sampler, sky_array_view, receiver_buffer,
         fog_control_buffer, weather_height_view, weather_sampler, weather_surface_buffer,
     );
-    let entries = [
+    let mut entries = vec![
         shadow_depth, shadow_sampling, shadow_params, fog,
         weather_height, weather_surface, weather_sampling, sky,
         wgpu::BindGroupEntry {
@@ -2316,6 +2318,7 @@ pub(in crate::renderer) fn create_rt_receiver_bind_group(
             resource: wgpu::BindingResource::TextureView(&receiver.local.published),
         },
     ];
+    entries.extend(shadow.tidewater_receiver.entries(21));
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA hardware ray-traced lighting/weather receiver bind group"),
         layout,
@@ -2382,14 +2385,23 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
     weather_height_view: &wgpu::TextureView,
     weather_sampler: &wgpu::Sampler,
     weather_surface_buffer: &wgpu::Buffer,
+    forward_cloud: &crate::renderer::lighting::shadow_resources::ForwardCloudBinding,
+    tidewater_receiver: &super::shadow_resources::TidewaterReceiverBinding,
 ) -> wgpu::BindGroup {
+    let [a, b, c, d, e, f, g, h] = shadow_receiver_entries(
+        shadow_array_view, shadow_sampler, sky_array_view, receiver_buffer,
+        fog_control_buffer, weather_height_view, weather_sampler, weather_surface_buffer,
+    );
+    let mut entries = vec![a, b, c, d, e, f, g, h,
+            wgpu::BindGroupEntry { binding: 18,
+                resource: wgpu::BindingResource::TextureView(&forward_cloud.view) },
+            wgpu::BindGroupEntry { binding: 19,
+                resource: wgpu::BindingResource::Sampler(&forward_cloud.sampler) },
+            wgpu::BindGroupEntry { binding: 20, resource: forward_cloud.uniform.as_entire_binding() },
+    ];
+    entries.extend(tidewater_receiver.entries(21));
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("JKA cascaded sun/weather receiver bind group"),
-        layout,
-        entries: &shadow_receiver_entries(
-            shadow_array_view, shadow_sampler, sky_array_view, receiver_buffer,
-            fog_control_buffer, weather_height_view, weather_sampler, weather_surface_buffer,
-        ),
+        label: Some("JKA cascaded sun/weather receiver bind group"), layout, entries: &entries,
     })
 }
 

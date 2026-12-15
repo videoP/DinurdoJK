@@ -82,6 +82,9 @@ impl App {
         rows.section("Image");
         rows.choice(ShotId::Panorama, "Type", "A standard frame or a 360\u{b0} panorama from this viewpoint.", "",
             &["Standard", "360\u{b0} Panorama"], usize::from(options.panorama));
+        if !options.panorama {
+            rows.note("Standard captures inherit the Camera page view projection and projection strength. 360 panoramas use their own lens.", Tone::Faint);
+        }
         if options.panorama {
             let labels: Vec<&str> = PhotoProjection::ALL.iter().map(|p| p.label()).collect();
             let coverage = match options.projection {

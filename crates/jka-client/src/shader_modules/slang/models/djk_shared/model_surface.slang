@@ -3,6 +3,10 @@
 // Ordinary and encoded variants share this material/coverage path. The
 // encoded entry applies its legacy transfer after masked_color returns.
 float4 model_surface_color(VertexOut input, float4 tex) {
+#if DJK_ENABLE_TIDEWATER_LIGHTING
+    twModelExcluded = input.tw_excluded != 0u;
+    twModelPixel = input.clip_position.xy;
+#endif
     return fogged(
         model_wet_color_with_water(studio_light_color(shaded_color(input, tex), tex * input.color, input.normal, input.world_position), input.normal, input.world_position, immersion_wetness(input)),
         input.world_position,
@@ -21,6 +25,7 @@ float4 fs_main(VertexOut input) : SV_Target0 {
 float4 masked_color(VertexOut input, bool authored_stage) {
     let tex = base_texture.Sample(base_sampler, input.uv);
     if (is_disintegration(input.color.a)) {
+        twModelExcluded = true;
         if (tex.a < 0.5) { discard; }
         let lit = fogged(
             model_wet_color_with_water(studio_light_color(disintegration_shaded_color(input, tex), tex * float4(input.color.rgb, 1.0), input.normal, input.world_position), input.normal, input.world_position, 0.0),

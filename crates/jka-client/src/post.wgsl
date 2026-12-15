@@ -35,6 +35,8 @@ struct AutoExposureState {
 @group(0) @binding(26) var portal_depth_texture: texture_depth_2d;
 @group(0) @binding(27) var jk2_gamma_lut: texture_2d<f32>;
 @group(0) @binding(28) var tess_inside_probe: texture_2d<f32>;
+// Ponlai's display-grade colour LUT (vendor/ponlai/grade.rgba16f), tone mapping 6.
+@group(0) @binding(29) var ponlai_grade_lut: texture_3d<f32>;
 // Sparse march output, read only by fs_cloud_resolve. It lives in its own bind
 // group because the march pipeline renders into this texture and so must not
 // have it bound; per-entry-point reachability keeps group 1 out of that
@@ -101,7 +103,44 @@ fn aces_fitted(x: vec3<f32>) -> vec3<f32> {
 // @djk-include post/depth_reconstruction.wgsl#scene
 // BLUE_WATER_DISPLAY_LIBRARY
 
+// Ponlai's display grade over the whole frame (tone mapping 6, r_ponlaiFrameGrade): the dome's
+// sdr_grade (renderer/environment/ponlai/bsp_display.wgsl: display-grade.frag with LOCAL_TONE_ON
+// false, display.tone 0, vignette 0, the original LUT and BT.709 transfer). The dome reaches it
+// exposed (raw x 2^EV / 2^P) and ungraded. The BT.709 codes are what upstream shows; decode them
+// so the engine's linear output steps and sRGB target reproduce them.
+fn ponlai_grade_desaturate(rgb: vec3<f32>) -> vec3<f32> {
+    let g = settings.ponlai_grade;
+    let balance = mat3x3<f32>(g[0].xyz, g[1].xyz, g[2].xyz);
+    let b = balance * rgb;
+    let cool = smoothstep(g[3].z, g[3].w, (b.z - b.x) / max(max(max(b.x, b.y), b.z) - min(min(b.x, b.y), b.z), 0.000001));
+    return rgb + (vec3<f32>(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722))) - rgb) * (g[3].x * mix(1.0, cool, g[3].y));
+}
+
+fn ponlai_frame_grade(input: vec3<f32>) -> vec3<f32> {
+    let g = settings.ponlai_grade;
+    let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+    var rgb = ponlai_grade_desaturate(max(input, vec3<f32>(0.0)));
+    rgb *= exp2(min(log2(max(dot(rgb, luma), 0.000001)) - log2(g[12].x), 0.0) * g[12].y);
+    let tone_in = mat3x3<f32>(g[4].xyz, g[5].xyz, g[6].xyz);
+    let tone_out = mat3x3<f32>(g[7].xyz, g[8].xyz, g[9].xyz);
+    let x = max(tone_in * rgb, vec3<f32>(0.0));
+    let n = g[10];
+    let d = g[11];
+    let curve = clamp((((x * n.x + vec3<f32>(n.y)) * x + vec3<f32>(n.z)) * x) / ((((x * d.x + vec3<f32>(d.y)) * x + vec3<f32>(d.z)) * x) + vec3<f32>(1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let y = clamp(tone_out * curve, vec3<f32>(0.0), vec3<f32>(1.0));
+    let graded = textureSampleLevel(ponlai_grade_lut, color_lut_sampler, sqrt(max(y, vec3<f32>(0.0))) * 0.96875 + vec3<f32>(0.015625), 0.0).rgb;
+    rgb = graded * graded;
+    let l = dot(rgb, luma);
+    rgb = mix(rgb, vec3<f32>(l), g[13].x * smoothstep(g[13].y, g[13].z, l) * g[12].z);
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let code = mix(rgb * 4.5, pow(max(rgb, vec3<f32>(0.018)), vec3<f32>(0.45)) * 1.099 - vec3<f32>(0.099), step(vec3<f32>(0.018), rgb));
+    return select(pow((code + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), code / 12.92, code <= vec3<f32>(0.04045));
+}
+
 fn display_mapping(color: vec3<f32>) -> vec3<f32> {
+    if (settings.color.y == 6.0) {
+        return ponlai_frame_grade(color);
+    }
     if (settings.color.y == 5.0) {
         return ninja_demo_film(color);
     }

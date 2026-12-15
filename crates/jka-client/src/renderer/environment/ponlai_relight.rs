@@ -7,12 +7,56 @@
 //! the readers sample its CubeUV atlas layout.
 use blue_water_sky::{CelestialLight, CubeUvLayout, EnvironmentMap, EnvironmentPrefilter, EnvironmentUniforms};
 use glam::Vec3;
-use super::ponlai::{capture::{CaptureKey, Cube}, cloud_runtime::ShaderLanguage, display_state::FrozenLook, sky_bake::ENVIRONMENT_SOURCE};
+use super::ponlai::{capture::{CaptureKey, Cube}, cloud_runtime::ShaderLanguage, display_state::FrozenLook, sky_bake::{ENVIRONMENT_SOURCE, SEEN_PANORAMA}};
 use crate::pipeline_jobs::{hash_config, PipelineJobKey};
 use crate::renderer::Renderer;
 
 const SLANG: &str = include_str!("ponlai_relight.slang");
 const WGSL: &str = include_str!("ponlai_relight.wgsl");
+
+/// `PonlaiSeaHaze` (WaterMaterial__depthFull.slang), floats: the four side faces' world-to-view
+/// matrices (capture.rs SEA_HAZE_FACES), their projection, then slices; grid + far; switches;
+/// sigma + band push; layer + light read; ground; enabled.
+pub(crate) const SEA_HAZE_PARAMS: usize = 108;
+
+fn sea_haze_params(h: &super::ponlai::display_state::SeaHaze) -> [f32; SEA_HAZE_PARAMS] {
+    use super::ponlai::capture::{FaceCamera, SEA_HAZE_FACES};
+    let mut p = [0.0; SEA_HAZE_PARAMS];
+    for (i, &face) in SEA_HAZE_FACES.iter().enumerate() {
+        // (only the rotation is read: the composite takes directions, as upstream's `skyHaze`)
+        let camera = FaceCamera::new(face, 1, Vec3::ZERO).expect("valid cube face");
+        p[i * 16..i * 16 + 16].copy_from_slice(&camera.view.to_cols_array());
+        if i == 0 { p[64..80].copy_from_slice(&camera.projection.to_cols_array()); }
+    }
+    // The light volume holds pre-exposed scene units (PreExposure.ts); the water's are the atlas's.
+    let scale = crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY / (11.0 / 16.0);
+    p[80..84].copy_from_slice(&h.slices);
+    p[84..88].copy_from_slice(&[h.grid[0], h.grid[1], h.grid[2], h.far]);
+    p[88..92].copy_from_slice(&h.switches);
+    p[92..96].copy_from_slice(&[h.sigma[0], h.sigma[1], h.sigma[2], h.band_push]);
+    p[96..100].copy_from_slice(&[h.layer[0], h.layer[1], h.layer[2], scale / h.pre_exposure]);
+    p[100..104].copy_from_slice(&[h.ground[0], h.ground[1], h.ground[2], 0.0]);
+    p[104] = 1.0;
+    p
+}
+
+// SkyTrack's native key uses the selected sun tint only for luminance and
+// can further desaturate it under clouds. The engine owns the direct-light
+// RGB: filter the atmospheric hue by the selected RGB, then keep the existing
+// peak-normalized color / independent intensity convention.
+fn engine_solar_tint(native: Vec3, selected: Vec3) -> Vec3 {
+    let selected = selected.max(Vec3::ZERO);
+    let native = native.max(Vec3::ZERO);
+    let filtered = native * selected;
+    let peak = filtered.max_element();
+    if peak > 1e-12 {
+        return filtered / peak;
+    }
+    // An extinct/fully clouded native key has no usable hue. Preserve the
+    // selected color instead of replacing it with white.
+    let peak = selected.max_element();
+    if peak > 1e-12 { selected / peak } else { Vec3::ZERO }
+}
 
 pub(in crate::renderer) struct PonlaiRelight {
     language: ShaderLanguage,
@@ -22,9 +66,21 @@ pub(in crate::renderer) struct PonlaiRelight {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
+    /// The seen panorama filtered the same way (r_tidewaterPonlaiSea): the sky upstream's sea
+    /// reflects (Water.ts `sky.sample`, Sky.ts `equirect`), with the fog layer the land's lacks.
+    sea_map: EnvironmentMap,
+    sea_prefilter: EnvironmentPrefilter,
+    sea_params: wgpu::Buffer,
     /// The displayed cube whose source and look the atlas and the light hold.
     installed: Option<CaptureKey>,
     light: CelestialLight,
+    /// Upstream's own key (sky.sunColor: tint x 11/16 x transmittance) in the atlas's units, for the
+    /// water, which reads it beside this atlas. `light` keeps the engine's intensity for the map.
+    water_light: CelestialLight,
+    /// Upstream's `shared.skyLift` for the installed look (Ponlai sea reflection band).
+    water_sky_lift: f32,
+    /// The installed cube's sea haze volumes and their composite's parameters (r_tidewaterPonlaiSea).
+    sea_haze: Option<(wgpu::TextureView, [f32; SEA_HAZE_PARAMS])>,
     /// Names the installed cube for the relight caches; never 0 (0 = nothing filtered yet).
     key: u64,
 }
@@ -35,6 +91,8 @@ impl PonlaiRelight {
         // three lays the CubeUV atlas out from the equirect it filters (PMREMGenerator).
         let map = EnvironmentMap::new(device, CubeUvLayout::from_bake_width(ENVIRONMENT_SOURCE[0]));
         let prefilter = EnvironmentPrefilter::new(device, &map);
+        let sea_map = EnvironmentMap::new(device, CubeUvLayout::from_bake_width(SEEN_PANORAMA[0]));
+        let sea_prefilter = EnvironmentPrefilter::new(device, &sea_map);
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("Ponlai relight source"), entries: &[
             entry(0, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
@@ -60,8 +118,10 @@ impl PonlaiRelight {
             mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("Ponlai relight source"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Ok(Self { language, map, prefilter, pipeline, layout, sampler, params, installed: None,
-            light: CelestialLight { direction: Vec3::Y, color: Vec3::ONE, intensity: 0.0, night: false }, key: 0 })
+        let sea_params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("Ponlai sea source"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        Ok(Self { language, map, prefilter, pipeline, layout, sampler, params, sea_map, sea_prefilter, sea_params, installed: None,
+            light: CelestialLight { direction: Vec3::Y, color: Vec3::ONE, intensity: 0.0, night: false },
+            water_light: CelestialLight { direction: Vec3::Y, color: Vec3::ONE, intensity: 0.0, night: false }, water_sky_lift: 1.0, sea_haze: None, key: 0 })
     }
 
     fn ready(&self) -> bool { self.installed.is_some() }
@@ -69,6 +129,7 @@ impl PonlaiRelight {
     /// The cube's environment source into level 0, the prefilter over the rest, and the key light.
     fn install(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cube: &Cube, look: &FrozenLook, lighting_key: &CaptureKey) {
         let face = self.map.layout.face_size;
+        let sea_face = self.sea_map.layout.face_size;
         let mut params = [0u8; 16];
         params[..4].copy_from_slice(&face.to_le_bytes());
         // Ponlai's atmosphere uses 11/16 normalized solar illuminance; the engine's
@@ -80,13 +141,19 @@ impl PonlaiRelight {
         params[4..8].copy_from_slice(&read.to_le_bytes());
         params[8..12].copy_from_slice(&night_fill.to_le_bytes());
         queue.write_buffer(&self.params, 0, &params);
+        // The seen panorama: the same store and read as the source (sky_bake `panorama_read`).
+        params[..4].copy_from_slice(&sea_face.to_le_bytes());
+        queue.write_buffer(&self.sea_params, 0, &params);
         let storage = self.map.texture.create_view(&Default::default());
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Ponlai relight source"), layout: &self.layout, entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&cube.environment) },
+        let sea_storage = self.sea_map.texture.create_view(&Default::default());
+        let source_group = |label, source: &wgpu::TextureView, storage: &wgpu::TextureView, params: &wgpu::Buffer| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout: &self.layout, entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&storage) },
-            wgpu::BindGroupEntry { binding: 3, resource: self.params.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(storage) },
+            wgpu::BindGroupEntry { binding: 3, resource: params.as_entire_binding() },
         ]});
+        let group = source_group("Ponlai relight source", &cube.environment, &storage, &self.params);
+        let sea_group = source_group("Ponlai sea source", &cube.seen, &sea_storage, &self.sea_params);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Ponlai relight environment") });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Ponlai relight environment"), timestamp_writes: None });
@@ -94,8 +161,13 @@ impl PonlaiRelight {
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups((3 * face).div_ceil(8), (2 * face).div_ceil(8), 1);
             self.prefilter.encode(&mut pass);
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &sea_group, &[]);
+            pass.dispatch_workgroups((3 * sea_face).div_ceil(8), (2 * sea_face).div_ceil(8), 1);
+            self.sea_prefilter.encode(&mut pass);
         }
         self.map.generation += 1;
+        self.sea_map.generation += 1;
         let v = |a: [f64; 3]| Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32);
         // As Blue Water's `choose_light` splits its key: the brightest channel is the intensity,
         // the rest the tint. The key is upstream's (sun handing off to moon), unlifted.
@@ -113,13 +185,26 @@ impl PonlaiRelight {
                 CelestialLight { direction:v(look.moon_dir), color:Vec3::new(0.70,0.82,1.0),
                     intensity:if look.moon_dir[1]>0.0 {engine.moon_intensity as f32}else{0.0}, night:true }
             } else {
-                CelestialLight { direction:v(look.sun_dir),color:v(engine.sun_color),
+                let tint = engine_solar_tint(v(look.key_color), v(engine.sun_color));
+                CelestialLight { direction:v(look.sun_dir),color:tint,
                     intensity:engine.sun_intensity.max(0.0) as f32 / 255.0 * crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY,night:false }
             };
         }
+        // The sun's own magnitude, converted to the atlas's units (`scale` above); by night the
+        // engine's moon as the map takes it.
+        let native = v(look.key_color).max(Vec3::ZERO);
+        let peak = native.max_element();
+        self.water_light = if look.key_is_moon || look.sun_dir[1] <= 0.0 || peak <= 1e-12 { self.light } else {
+            CelestialLight { direction: self.light.direction, color: native / peak, intensity: peak * scale as f32, night: false }
+        };
+        self.water_sky_lift = look.sky_lift as f32;
+        self.sea_haze = look.sea_haze.as_ref().map(|h| (cube.haze.clone(), sea_haze_params(h)));
         let uniforms = EnvironmentUniforms::new(&self.map.layout, self.map.generation, &self.light,
             v(look.sun_dir), v(look.moon_dir), look.moon_phase as f32);
         queue.write_buffer(&self.map.uniforms, 0, bytemuck::bytes_of(&uniforms));
+        let sea_uniforms = EnvironmentUniforms::new(&self.sea_map.layout, self.sea_map.generation, &self.light,
+            v(look.sun_dir), v(look.moon_dir), look.moon_phase as f32);
+        queue.write_buffer(&self.sea_map.uniforms, 0, bytemuck::bytes_of(&sea_uniforms));
         queue.submit([encoder.finish()]);
         let k = lighting_key;
         self.key = hash_config(&(k.scene_digest, k.size, k.pre_exposure_bits, k.eye_bits, self.map.generation)).max(1);
@@ -143,8 +228,16 @@ impl Slot {
     fn ready(&self) -> Option<&PonlaiRelight> { self.relight.as_ref().filter(|r| r.ready()) }
     /// The filtered environment, borrowing this field alone (for callers holding other fields).
     pub(in crate::renderer) fn environment(&self) -> Option<&EnvironmentMap> { self.ready().map(|r| &r.map) }
+    /// The seen panorama's environment (r_tidewaterPonlaiSea), borrowing this field alone.
+    pub(in crate::renderer) fn sea_environment(&self) -> Option<&EnvironmentMap> { self.ready().map(|r| &r.sea_map) }
     /// Its key light, likewise.
     pub(in crate::renderer) fn light(&self) -> Option<CelestialLight> { self.ready().map(|r| r.light) }
+    /// The key at upstream's magnitude, in the atlas's units (Tidewater water).
+    pub(in crate::renderer) fn water_light(&self) -> Option<CelestialLight> { self.ready().map(|r| r.water_light) }
+    /// The installed cube's sea haze volumes and parameters (r_tidewaterPonlaiSea).
+    pub(in crate::renderer) fn sea_haze(&self) -> Option<&(wgpu::TextureView, [f32; SEA_HAZE_PARAMS])> { self.ready().and_then(|r| r.sea_haze.as_ref()) }
+    /// Upstream's low-sun sky lift for the installed look (1 for none).
+    pub(in crate::renderer) fn water_sky_lift(&self) -> f32 { self.ready().map_or(1.0, |r| r.water_sky_lift) }
 }
 
 impl Renderer {
@@ -224,5 +317,23 @@ impl Renderer {
             direction.unwrap_or(Vec3::Y).to_array(),
             if direction.is_some() { self.blue_water_environment.effective_moon_intensity() } else { 0.0 },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::engine_solar_tint;
+    use glam::Vec3;
+
+    #[test]
+    fn engine_solar_tint_preserves_selected_channels() {
+        let sunset = Vec3::new(0.8, 0.4, 0.2);
+        assert_eq!(engine_solar_tint(sunset, Vec3::ONE), Vec3::new(1.0, 0.5, 0.25));
+        assert_eq!(engine_solar_tint(sunset, Vec3::X), Vec3::X);
+        assert_eq!(engine_solar_tint(sunset, Vec3::Y), Vec3::Y);
+        assert_eq!(engine_solar_tint(sunset, Vec3::Z), Vec3::Z);
+        assert_eq!(engine_solar_tint(sunset, Vec3::new(1.0, 0.5, 0.0)), Vec3::new(1.0, 0.25, 0.0));
+        assert_eq!(engine_solar_tint(Vec3::ZERO, Vec3::X), Vec3::X);
+        assert_eq!(engine_solar_tint(sunset, Vec3::ZERO), Vec3::ZERO);
     }
 }

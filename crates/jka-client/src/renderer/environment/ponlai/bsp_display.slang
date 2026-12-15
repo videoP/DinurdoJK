@@ -34,10 +34,14 @@ float3 shell_direction(float3 direction,float4 offset_height){
     return normalize(e+direction*max(-b+sqrt(disc),0.0));
 }
 float3 composite(Texture2DArray<float4> tex,Texture2D<float4> down,float3 d,float4 wind){
-    if(d.y<=0.0)return down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb;
-    float3 rgb=sample_upper(tex,d,false).rgb;
-    if(camera.cloud_blend.y>0.5){float4 c=sample_upper(tex,shell_direction(d,wind),true);rgb=rgb*saturate(c.a)+c.rgb;}
-    if(d.y<0.00872654)rgb=lerp(down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb,rgb,smoothstep(0.0,0.00872654,d.y));
+    // Above the horizon the sky alone (upstream SkyDome.ts `domeColour` switches at d.y = 0); below
+    // it the horizon's sky fades into the background within half a degree, where the sea covers it.
+    float3 bg=down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb;
+    if(d.y<=-0.00872654)return bg;
+    float3 s=d.y<0.0?normalize(float3(d.x,0.0,d.z)):d;
+    float3 rgb=sample_upper(tex,s,false).rgb;
+    if(camera.cloud_blend.y>0.5){float4 c=sample_upper(tex,shell_direction(s,wind),true);rgb=rgb*saturate(c.a)+c.rgb;}
+    if(d.y<0.0)rgb=lerp(rgb,bg,smoothstep(0.0,0.00872654,-d.y));
     return max(rgb,0.0);
 }
 float3 sample_visible(float3 d){
@@ -77,6 +81,8 @@ float3 srgb_decode(float3 c){float3 s=saturate(c);return float3(s.x<=0.04045?s.x
         float n=noise.Load(int3(int2(floor(pixel.xy)) & int2(63,63),0));
         rgb=saturate(rgb+(n-0.5)/255.0);
         if(camera.viewport_read_sdr.w>1.5)rgb=srgb_decode(rgb);
+    }else if(camera.viewport_read_sdr.w<-0.5){
+        // Whole-frame grade (post tone mapping 6): exposed linear, graded once in post.
     }else{
         // HDR: display-grade's desaturation (cool share read through the white balance), then the balance.
         float3x3 balance=float3x3(camera.balance0.xyz,camera.balance1.xyz,camera.balance2.xyz);

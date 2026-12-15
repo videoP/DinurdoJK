@@ -4,6 +4,261 @@ use super::cvar_prelude::*;
 use crate::console::cvars::CvarScalar;
 
 video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
+    APP_R_MARINEFISH {
+        name: "r_marineFish", default: "0", range: "0|1",
+        description: "Procedural Tidewater fish, rays and turtles in promoted BSP water. Cosmetic only; no work while disabled.",
+        kind: CvarType::Bool, field: ocean_settings.marine_fish, archive: 38200
+    }
+    APP_R_MARINEFISHDENSITY {
+        name: "r_marineFishDensity", default: "1", range: "0.25..4",
+        description: "Procedural marine population multiplier: changes the number of persistent groups, not fish per school. 1 = original density; 4 = up to four times as many groups. Applies live.",
+        kind: CvarType::Float { min: 0.25, max: 4.0 }, field: ocean_settings.marine_fish_density, archive: 38202
+    }
+    APP_R_REEF {
+        name: "r_reef", default: "0",
+        range: "0|1", description: "Procedural reef decorations. First enable requires a map reload to prepare the reef.",
+        kind: CvarType::Bool, field: ocean_settings.reef.enabled, archive: 39200
+    }
+    APP_R_REEFMINDEPTH {
+        name: "r_reefMinDepth", default: "1.5",
+        range: "0..300", description: "Minimum reef attachment depth in metres (live).",
+        kind: CvarType::Float { min: 0.0, max: 300.0 }, field: ocean_settings.reef.min_depth, archive: 39237
+    }
+    APP_R_REEFMAXDEPTH {
+        name: "r_reefMaxDepth", default: "30",
+        range: "0..300", description: "Maximum reef attachment depth in metres (live).",
+        kind: CvarType::Float { min: 0.0, max: 300.0 }, field: ocean_settings.reef.max_depth, archive: 39238
+    }
+    APP_R_REEFMAXSLOPE {
+        name: "r_reefMaxSlope", default: "60",
+        range: "0..90", description: "Maximum reef attachment slope in degrees from horizontal (live).",
+        kind: CvarType::Float { min: 0.0, max: 90.0 }, field: ocean_settings.reef.max_slope, archive: 39239
+    }
+    APP_R_REEFMATERIALFILTER {
+        name: "r_reefMaterialFilter", default: "1",
+        range: "0|1", description: "Only spawn on the allowed submerged JKA materials.",
+        kind: CvarType::Bool, field: ocean_settings.reef.material_filter, archive: 39201
+    }
+    APP_R_REEFMATERIALSAND {
+        name: "r_reefMaterialSand", default: "1",
+        range: "0|1", description: "Allow reef spawning on Sand.",
+        kind: CvarType::Bool, field: ocean_settings.reef.sand, archive: 39202
+    }
+    APP_R_REEFMATERIALROCK {
+        name: "r_reefMaterialRock", default: "1",
+        range: "0|1", description: "Allow reef spawning on Rock.",
+        kind: CvarType::Bool, field: ocean_settings.reef.rock, archive: 39203
+    }
+    APP_R_REEFMATERIALGRAVEL {
+        name: "r_reefMaterialGravel", default: "1",
+        range: "0|1", description: "Allow reef spawning on Gravel.",
+        kind: CvarType::Bool, field: ocean_settings.reef.gravel, archive: 39204
+    }
+    APP_R_REEFMATERIALDIRT {
+        name: "r_reefMaterialDirt", default: "1",
+        range: "0|1", description: "Allow reef spawning on Dirt.",
+        kind: CvarType::Bool, field: ocean_settings.reef.dirt, archive: 39205
+    }
+    APP_R_REEFMATERIALMUD {
+        name: "r_reefMaterialMud", default: "1",
+        range: "0|1", description: "Allow reef spawning on Mud.",
+        kind: CvarType::Bool, field: ocean_settings.reef.mud, archive: 39206
+    }
+    APP_R_REEFMATERIALOTHER {
+        name: "r_reefMaterialOther", default: "0",
+        range: "0|1", description: "Allow reef spawning on Other materials (including metal).",
+        kind: CvarType::Bool, field: ocean_settings.reef.other, archive: 39207
+    }
+    APP_R_REEFBOULDERDENSITY {
+        name: "r_reefBoulderDensity", default: "1",
+        range: "0..2", description: "Independent Star coral boulders density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.boulder_density, archive: 39210
+    }
+    APP_R_REEFLOBESDENSITY {
+        name: "r_reefLobesDensity", default: "1",
+        range: "0..2", description: "Independent Lobed star coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.lobes_density, archive: 39211
+    }
+    APP_R_REEFBRAINDENSITY {
+        name: "r_reefBrainDensity", default: "1",
+        range: "0..2", description: "Independent Brain coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.brain_density, archive: 39212
+    }
+    APP_R_REEFBRAINWIDEDENSITY {
+        name: "r_reefBrainWideDensity", default: "1",
+        range: "0..2", description: "Independent Wide-groove brain coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.brain_wide_density, archive: 39213
+    }
+    APP_R_REEFSTARLETDENSITY {
+        name: "r_reefStarletDensity", default: "1",
+        range: "0..2", description: "Independent Starlet coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.starlet_density, archive: 39214
+    }
+    APP_R_REEFKNOBBYDENSITY {
+        name: "r_reefKnobbyDensity", default: "1",
+        range: "0..2", description: "Independent Mustard hill coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.knobby_density, archive: 39215
+    }
+    APP_R_REEFPILLARDENSITY {
+        name: "r_reefPillarDensity", default: "1",
+        range: "0..2", description: "Independent Pillar coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.pillar_density, archive: 39216
+    }
+    APP_R_REEFELKHORNDENSITY {
+        name: "r_reefElkhornDensity", default: "1",
+        range: "0..2", description: "Independent Elkhorn coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.elkhorn_density, archive: 39217
+    }
+    APP_R_REEFSTAGHORNDENSITY {
+        name: "r_reefStaghornDensity", default: "1",
+        range: "0..2", description: "Independent Staghorn coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.staghorn_density, archive: 39218
+    }
+    APP_R_REEFFINGERDENSITY {
+        name: "r_reefFingerDensity", default: "1",
+        range: "0..2", description: "Independent Finger coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.finger_density, archive: 39219
+    }
+    APP_R_REEFFIREDENSITY {
+        name: "r_reefFireDensity", default: "1",
+        range: "0..2", description: "Independent Fire coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.fire_density, archive: 39220
+    }
+    APP_R_REEFPLATEDENSITY {
+        name: "r_reefPlateDensity", default: "1",
+        range: "0..2", description: "Independent Plate coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.plate_density, archive: 39221
+    }
+    APP_R_REEFRODDENSITY {
+        name: "r_reefRodDensity", default: "1",
+        range: "0..2", description: "Independent Sea rods density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.rod_density, archive: 39222
+    }
+    APP_R_REEFWHIPDENSITY {
+        name: "r_reefWhipDensity", default: "1",
+        range: "0..2", description: "Independent Sea whips density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.whip_density, archive: 39223
+    }
+    APP_R_REEFFANDENSITY {
+        name: "r_reefFanDensity", default: "1",
+        range: "0..2", description: "Independent Sea fans density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.fan_density, archive: 39224
+    }
+    APP_R_REEFPLUMEDENSITY {
+        name: "r_reefPlumeDensity", default: "1",
+        range: "0..2", description: "Independent Sea plumes density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.plume_density, archive: 39225
+    }
+    APP_R_REEFLETTUCEDENSITY {
+        name: "r_reefLettuceDensity", default: "1",
+        range: "0..2", description: "Independent Lettuce coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.lettuce_density, archive: 39226
+    }
+    APP_R_REEFWALLPLATEDENSITY {
+        name: "r_reefWallPlateDensity", default: "1",
+        range: "0..2", description: "Independent Wall plates density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.wall_plate_density, archive: 39227
+    }
+    APP_R_REEFWIREDENSITY {
+        name: "r_reefWireDensity", default: "1",
+        range: "0..2", description: "Independent Wire coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.wire_density, archive: 39228
+    }
+    APP_R_REEFBLACKCORALDENSITY {
+        name: "r_reefBlackCoralDensity", default: "1",
+        range: "0..2", description: "Independent Black coral density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.black_coral_density, archive: 39229
+    }
+    APP_R_REEFBARRELDENSITY {
+        name: "r_reefBarrelDensity", default: "1",
+        range: "0..2", description: "Independent Barrel sponges density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.barrel_density, archive: 39230
+    }
+    APP_R_REEFTUBEDENSITY {
+        name: "r_reefTubeDensity", default: "1",
+        range: "0..2", description: "Independent Tube sponges density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.tube_density, archive: 39231
+    }
+    APP_R_REEFVASEDENSITY {
+        name: "r_reefVaseDensity", default: "1",
+        range: "0..2", description: "Independent Vase sponges density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.vase_density, archive: 39232
+    }
+    APP_R_REEFROPEDENSITY {
+        name: "r_reefRopeDensity", default: "1",
+        range: "0..2", description: "Independent Rope sponges density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.rope_density, archive: 39233
+    }
+    APP_R_REEFEARDENSITY {
+        name: "r_reefEarDensity", default: "1",
+        range: "0..2", description: "Independent Elephant ear sponges density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.ear_density, archive: 39234
+    }
+    APP_R_REEFBARRELDEEPDENSITY {
+        name: "r_reefBarrelDeepDensity", default: "1",
+        range: "0..2", description: "Independent Deep barrel sponges density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.barrel_deep_density, archive: 39235
+    }
+    APP_R_REEFFANDEEPDENSITY {
+        name: "r_reefFanDeepDensity", default: "1",
+        range: "0..2", description: "Independent Deep sea fans density multiplier; 0 hides this type.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.fan_deep_density, archive: 39236
+    }
+    APP_R_TIDEWATERLODRANGE {
+        name: "r_tidewaterLodRange", default: "2.5",
+        range: "1..2.5", description: "Tidewater: distant CDLOD range factor. Lower selects coarse nodes sooner; nearest three levels and outer coverage remain unchanged.",
+        kind: CvarType::Float { min: 1.0, max: 2.5 }, field: ocean_settings.tidewater.lod_range_factor, archive: 38195
+    }
+    APP_R_TIDEWATERFETCH {
+        name: "r_tidewaterFetch", default: "120",
+        range: "5..2000 km", description: "Tidewater: distance the wind has blown over open water; longer fetch, longer and higher waves.",
+        kind: CvarType::Float { min: 5.0, max: 2000.0 }, field: ocean_settings.tidewater.fetch, archive: 38192
+    }
+    APP_R_TIDEWATERWHITECAPS {
+        name: "r_tidewaterWhitecaps", default: "0.5",
+        range: "0..1", description: "Tidewater: more whitecaps form at less compression and persist longer. Changes the foam simulation, not the wave spectrum.",
+        kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.tidewater.whitecaps, archive: 38193
+    }
+    APP_R_TIDEWATERMAPAUTHORING {
+        name: "r_tidewaterMapAuthoring", default: "1",
+        range: "0|1", description: "Tidewater: use the first real map/server-authored ocean's heading, amplitude, wind chop and foam. Does not overwrite archived controls.",
+        kind: CvarType::Bool, field: ocean_settings.tidewater.map_authoring, archive: 38194
+    }
+    APP_R_TIDEWATERSOURCEHINTS {
+        name: "r_tidewaterSourceHints", default: "1",
+        range: "0|1", description: "Tidewater: use the promoted JKA shader's hue per pool for default water, scattering, crest and lens fog colors. Custom picker colors win. 0 uses the shared colors.",
+        kind: CvarType::Bool, field: ocean_settings.tidewater.source_hints, archive: 38198
+    }
+    APP_R_TIDEWATERAB {
+        name: "r_tidewaterAB", default: "0",
+        range: "0..511", description: "Tidewater A/B bits (0 = all on): 1 caustic/light-map producers off, 2 horizon extension off, 4 seabed refraction trace off, 8 waterline post off, 16 Godot medium instead of Tidewater's, 32 shafts off, 64 marine snow off, 128 sea haze off, 256 lens droplets off.",
+        kind: CvarType::Int { min: 0, max: 511 }, field: ocean_settings.tidewater.ab, archive: 38199
+    }
+    APP_R_TIDEWATERCAUSTICS {
+        name: "r_tidewaterCaustics", default: "0",
+        range: "0..2", description: "Tidewater caustics while the camera is underwater: 0 Tidewater's own, 1 Fluid Ninja's lake caustics on submerged geometry (needs Fluid Ninja in the build), 2 Fluid Ninja debug view (blue sky, green above the plane, red below scaled by the caustics). Above water Tidewater's stay.",
+        kind: CvarType::Int { min: 0, max: 2 }, field: ocean_settings.tidewater.caustics, archive: 38200
+    }
+    APP_R_TIDEWATERNINJACAUSTICSGAIN {
+        name: "r_tidewaterNinjaCausticsGain", default: "1",
+        range: "0..20", description: "Tidewater with r_tidewaterCaustics 1: strength of the Fluid Ninja caustics underwater (scales their swing around 1; 1 is the lakes' raw strength).",
+        kind: CvarType::Float { min: 0.0, max: 20.0 }, field: ocean_settings.tidewater.ninja_caustics_gain, archive: 38202
+    }
+    APP_R_TIDEWATERSHAFTSSTRENGTH {
+        name: "r_tidewaterShaftsStrength", default: "1",
+        range: "0..10", description: "Underwater sun shaft strength for either Tidewater sea material. 0 skips the half-resolution pass, 1 is the original strength. r_tidewaterAB bit 32 overrides this to off. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 10.0 }, field: ocean_settings.tidewater.shafts_strength, archive: 38204
+    }
+    APP_R_TIDEWATERSNOWDENSITY {
+        name: "r_tidewaterSnowDensity", default: "1",
+        range: "0..4", description: "Marine snow particle density relative to the new 6000-instance default. 0 disables the draw, 1 is default, 2 restores the original 12000 instances. r_tidewaterAB bit 64 overrides this to off. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 4.0 }, field: ocean_settings.tidewater.snow_density, archive: 38205
+    }
+    APP_R_TIDEWATERPONLAISEA {
+        name: "r_tidewaterPonlaiSea", default: "0",
+        range: "0|1", description: "Tidewater surface lighting: 0 Tidewater's own water material, 1 Ponlai's sea lighting (Water.ts: reflection lobe over the unresolved slopes, darkened horizon band, Beckmann sun glint, Lee et al. shallow-water body). Waves, foam and simulation stay Tidewater's.",
+        kind: CvarType::Bool, field: ocean_settings.tidewater.ponlai_sea, archive: 38203
+    }
     APP_R_BLUEWATERCOASTSHELTER {
         name: "r_blueWaterCoastShelter", default: "0",
         range: "0|1", description: "Upstream coast: 1 includes land/wind-fetch shelter; 0 keeps depth breaking and moving surf only. Shelter can remove long waves under weak wind. Use bluewater_coast_debug to inspect local attenuation.",
@@ -151,8 +406,28 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_HYBRIDMATERIAL {
         name: "r_hybridMaterial", default: "1",
-        range: "0..4", description: "Hybrid ocean quality: 0 original Bluewater material; 1 compact full-resolution GGX/foam (default, honors r_hybridSSR); 2 compact with SSR disabled; 3 experimental adaptive compact: restores resolved near ripples, skips unresolvable FFT cascade reads and draws inexpensive stable world-space sun glints. Material 3 honors r_hybridSSR. 4 private Fluid Ninja (r_ninjaOceanPreset) + bounded FFT; FFT wave height 0 runs the Ninja surface alone. 4 requires the Ninja preset's authored textures. All fast modes shade at native pixel resolution, independent of r_oceanPixelDetail; native FFT geometry, sky admission, and underwater behavior are preserved.",
-        kind: CvarType::Int { min: 0, max: 4 }, field: ocean_settings.hybrid_material, archive: 25206
+        range: "0..5", description: "Hybrid ocean quality: 0 original Bluewater material; 1 compact full-resolution GGX/foam (default, honors r_hybridSSR); 2 compact with SSR disabled; 3 experimental adaptive compact: restores resolved near ripples, skips unresolvable FFT cascade reads and draws inexpensive stable world-space sun glints. Material 3 honors r_hybridSSR. 4 private Fluid Ninja (r_ninjaOceanPreset) + bounded FFT; FFT wave height 0 runs the Ninja surface alone. 4 requires the Ninja preset's authored textures. 5 Ninja FFT (optimized): Coast offshore vertex-interpolated FFT slopes and noise ripples; independent live A/B controls. All fast modes shade at native pixel resolution, independent of r_oceanPixelDetail; native FFT geometry, sky admission, and underwater behavior are preserved.",
+        kind: CvarType::Int { min: 0, max: 5 }, field: ocean_settings.hybrid_material, archive: 25206
+    }
+    APP_R_NINJAOCEANHEAVYSHADING {
+        name: "r_ninjaOceanHeavyShading", default: "1",
+        range: "0|1", description: "Ninja FFT optimized offshore heavy wave shading: 0 direct pixel FFT, 1 vertex FFT with interpolated slope/strain/foam moments. No geometry change. Applies live.",
+        kind: CvarType::Int { min: 0, max: 1 }, field: ocean_settings.ninja_ocean_heavy_shading, archive: 37157
+    }
+    APP_R_NINJAOCEANMEDIUMSHADING {
+        name: "r_ninjaOceanMediumShading", default: "1",
+        range: "0|1", description: "Ninja FFT optimized offshore medium wave shading: 0 direct pixel FFT, 1 vertex FFT with interpolated slope/strain/foam moments. Applies live.",
+        kind: CvarType::Int { min: 0, max: 1 }, field: ocean_settings.ninja_ocean_medium_shading, archive: 37158
+    }
+    APP_R_NINJAOCEANFINESHADING {
+        name: "r_ninjaOceanFineShading", default: "1",
+        range: "0..2", description: "Ninja FFT optimized offshore fine shading: 0 direct FFT, 1 moving noise ripples, 2 statistical roughness only. No FFT simulation or displacement change. Applies live.",
+        kind: CvarType::Int { min: 0, max: 2 }, field: ocean_settings.ninja_ocean_fine_shading, archive: 37159
+    }
+    APP_R_NINJAOCEANNOISESTRENGTH {
+        name: "r_ninjaOceanNoiseStrength", default: "1",
+        range: "0..2", description: "Ninja FFT optimized offshore noise ripple slope strength relative to the finest cascade's slope variance. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.ninja_ocean_noise_strength, archive: 37160
     }
     APP_R_NINJAOCEANPRESET {
         name: "r_ninjaOceanPreset", default: "1",
@@ -336,7 +611,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_HYBRIDSSR {
         name: "r_hybridSSR", default: "0",
-        range: "0|1", description: "Hybrid only: native screen-space reflection tracing (sky/env reflection remains).",
+        range: "0|1", description: "Hybrid and Tidewater: screen-space reflection tracing (sky/env reflection remains).",
         kind: CvarType::Bool, field: ocean_settings.hybrid_ssr, archive: 25205
     }
     APP_R_HYBRIDCAUSTICSFAST {
@@ -422,6 +697,106 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
 }
 
 app_cvars! {
+    APP_R_TIDEWATERWATERCOLOR {
+        runtime: CvarDef::new("r_tidewaterWaterColor", "0.12245643 0.6872893 0.83945704", "r g b (0..1)",
+            "Tidewater water color: linear RGB transmission through 5m at clarity 1; white transmits, darker channels are absorbed.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| { let c = app.video.ocean_settings.tidewater.water_color;
+                CvarValue::String(format!("{} {} {}", c[0], c[1], c[2])) },
+            |app, value| App::cvar_set_tidewater_water_color(app, APP_R_TIDEWATERWATERCOLOR.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_tidewater_water_color, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Some(c) = parse_vec3(value) {
+                    if c.iter().all(|v| v.is_finite()) { settings.ocean_settings.tidewater.water_color = c.map(|v| v.clamp(0.0, 1.0)); }
+                }
+            }),
+            archive: Some((38195, |state| { let c = state.video.ocean_settings.tidewater.water_color;
+                format!("{} {} {}", c[0], c[1], c[2]) })),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_tidewater_water_color(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.ocean_settings.tidewater.water_color = Self::parse_cvar_floats(name, value)?.map(|v| v.clamp(0.0, 1.0));
+                self.commit_ocean_settings();
+                Ok(())
+            }
+        }]
+    }
+    APP_R_TIDEWATERSCATTERINGCOLOR {
+        runtime: CvarDef::new("r_tidewaterScatteringColor", "0.12 0.18 0.24", "r g b (0..1)",
+            "Tidewater scattering color: RGB per-metre scattering at clarity 1, scaled by 0.1. Higher values increase scattering and extinction.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| { let c = app.video.ocean_settings.tidewater.scattering_color;
+                CvarValue::String(format!("{} {} {}", c[0], c[1], c[2])) },
+            |app, value| App::cvar_set_tidewater_scattering_color(app, APP_R_TIDEWATERSCATTERINGCOLOR.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_tidewater_scattering_color, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Some(c) = parse_vec3(value) {
+                    if c.iter().all(|v| v.is_finite()) { settings.ocean_settings.tidewater.scattering_color = c.map(|v| v.clamp(0.0, 1.0)); }
+                }
+            }),
+            archive: Some((38196, |state| { let c = state.video.ocean_settings.tidewater.scattering_color;
+                format!("{} {} {}", c[0], c[1], c[2]) })),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_tidewater_scattering_color(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.ocean_settings.tidewater.scattering_color = Self::parse_cvar_floats(name, value)?.map(|v| v.clamp(0.0, 1.0));
+                self.commit_ocean_settings();
+                Ok(())
+            }
+        }]
+    }
+    APP_R_TIDEWATERCRESTCOLOR {
+        runtime: CvarDef::new("r_tidewaterCrestColor", "0.12 0.55 0.45", "r g b (0..1)",
+            "Tidewater sunlit crest translucency color, before the original 0.06 strength.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| { let c = app.video.ocean_settings.tidewater.crest_color;
+                CvarValue::String(format!("{} {} {}", c[0], c[1], c[2])) },
+            |app, value| App::cvar_set_tidewater_crest_color(app, APP_R_TIDEWATERCRESTCOLOR.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_tidewater_crest_color, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Some(c) = parse_vec3(value) {
+                    if c.iter().all(|v| v.is_finite()) { settings.ocean_settings.tidewater.crest_color = c.map(|v| v.clamp(0.0, 1.0)); }
+                }
+            }),
+            archive: Some((38197, |state| { let c = state.video.ocean_settings.tidewater.crest_color;
+                format!("{} {} {}", c[0], c[1], c[2]) })),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_tidewater_crest_color(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.ocean_settings.tidewater.crest_color = Self::parse_cvar_floats(name, value)?.map(|v| v.clamp(0.0, 1.0));
+                self.commit_ocean_settings();
+                Ok(())
+            }
+        }]
+    }
+    APP_R_TIDEWATERSNOWCOLOR {
+        runtime: CvarDef::new("r_tidewaterSnowColor", "0.9 1 0.95", "r g b (0..1)",
+            "Tidewater marine snow (underwater debris specks) tint, linear RGB; multiplies the light reaching their depth. Upstream 0.9 1 0.95.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| { let c = app.video.ocean_settings.tidewater.snow_color;
+                CvarValue::String(format!("{} {} {}", c[0], c[1], c[2])) },
+            |app, value| App::cvar_set_tidewater_snow_color(app, APP_R_TIDEWATERSNOWCOLOR.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_tidewater_snow_color, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Some(c) = parse_vec3(value) {
+                    if c.iter().all(|v| v.is_finite()) { settings.ocean_settings.tidewater.snow_color = c.map(|v| v.clamp(0.0, 1.0)); }
+                }
+            }),
+            archive: Some((38201, |state| { let c = state.video.ocean_settings.tidewater.snow_color;
+                format!("{} {} {}", c[0], c[1], c[2]) })),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_tidewater_snow_color(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.ocean_settings.tidewater.snow_color = Self::parse_cvar_floats(name, value)?.map(|v| v.clamp(0.0, 1.0));
+                self.commit_ocean_settings();
+                Ok(())
+            }
+        }]
+    }
     APP_R_LAKEWATERCOLOR {
         runtime: CvarDef::new("r_lakeWaterColor", "0.41818184 0.9619174 1", "r g b (0..1)",
             "Lake optical color for absorption and scattering; independent of surface tint and fog.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
@@ -576,7 +951,7 @@ app_cvars! {
     }
     APP_R_HYBRIDTRANSPARENCY {
         runtime: CvarDef::new("r_hybridTransparency", "1", "0.1..10",
-            "Hybrid clarity multiplier for both Godot submerged absorption distance and Blue Water surface.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            "Hybrid clarity multiplier for Godot submerged absorption distance and Blue Water surface; Tidewater surface clarity uses the same value (0.3..2 effective).", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.ocean_settings.hybrid_transparency.to_string()),
             |app, value| App::cvar_set_hybrid_transparency(app, APP_R_HYBRIDTRANSPARENCY.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_hybrid_transparency, None),
@@ -731,7 +1106,7 @@ app_cvars! {
 
     APP_R_BLUEWATERHEIGHT {
         runtime: CvarDef::new("r_blueWaterHeight", "", "0.0..=60.0",
-            "Significant wave height in metres (4 times the surface height standard deviation). Zero is flat.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            "Shared ocean wave height in metres. Blue Water: significant height (4 times the surface height standard deviation); Tidewater: height relative to the default sea. Zero is flat.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.ocean_settings.blue_water_waves.height.to_string()),
             |app, value| App::cvar_set_blue_water_height(app, APP_R_BLUEWATERHEIGHT.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_blue_water_height, None),
@@ -800,7 +1175,7 @@ app_cvars! {
     }
     APP_R_BLUEWATERCHOPPINESS {
         runtime: CvarDef::new("r_blueWaterChoppiness", "", "0.0..=4.0",
-            "Horizontal displacement strength. Zero keeps only vertical waves.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            "Shared horizontal displacement strength. Tidewater calibrates to its upstream default and clamps its effective chop. Zero keeps only vertical waves.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.ocean_settings.blue_water_waves.choppiness.to_string()),
             |app, value| App::cvar_set_blue_water_choppiness(app, APP_R_BLUEWATERCHOPPINESS.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_blue_water_choppiness, None),
@@ -906,9 +1281,9 @@ app_cvars! {
         }]
     }
     APP_R_OCEANTYPE {
-        runtime: CvarDef::new("r_oceanType", "4", "0..4",
-            "Water promotion: 0 stock JKA, 1 Godot ocean, 2 legacy alias for Hybrid, 3 Hybrid ocean, 4 lakes/ponds (Source water, no FFT).",
-            CvarType::Int { min: 0, max: 4 }, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_oceanType", "4", "0..5",
+            "Water promotion: 0 stock JKA, 1 Godot ocean, 2 legacy alias for Hybrid, 3 Hybrid ocean, 4 lakes/ponds (Source water, no FFT), 5 Tidewater open ocean.",
+            CvarType::Int { min: 0, max: 5 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(i32::from(app.ocean_type())),
             |app, value| {
                 let CvarValue::Int(value) = value else { unreachable!() };
@@ -918,7 +1293,7 @@ app_cvars! {
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(v) = value.parse::<u8>() {
-                    if v <= 4 {
+                    if v <= 5 {
                         settings.ocean = v != 0;
                         if v != 0 {
                             settings.ocean_settings.backend = if v == 2 { 2 } else { v - 1 };
@@ -1187,7 +1562,7 @@ app_cvars! {
     }
     APP_R_OCEANFOAMGAIN {
         runtime: CvarDef::new("r_oceanFoamGain", "1", "0..16",
-            "Post-simulation breaker foam strength before smoothstep. 1 unchanged, 4 or 8 shows marginal foam.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            "Post-simulation breaker foam strength before smoothstep. 1 unchanged, 4 or 8 shows marginal foam. Tidewater applies the same gain to surface foam coverage.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.ocean_settings.foam_gain.to_string()),
             |app, value| App::cvar_set_ab_foam_gain(app, APP_R_OCEANFOAMGAIN.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_ab_foam_gain, None),

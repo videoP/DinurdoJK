@@ -349,6 +349,8 @@ impl Renderer {
             // Merged area fixtures are lit as their pieces: the first takes
             // the fixture's slot, the rest follow all primaries.
             let pieces = self.runtime_lamp_pieces(world, index, light).unwrap_or(&[]);
+            let scaled = super::lightmap_local::scaled_source(*light, self.added_map_light_sources(), self.added_map_light_strengths);
+            let light = &scaled;
             let piece_lights: Vec<_> = pieces.iter().map(|piece| super::lightmap_local::piece_light(light, piece)).collect();
             let first_piece = piece_lights.first();
             let light = first_piece.unwrap_or(light);
@@ -587,8 +589,7 @@ impl Renderer {
         let runtime_light = self.relit_celestial();
         // Treat a moonless Blue Water night as an explicit zero direct light,
         // not legacy baked-sun darkening from the hidden solar shadow map.
-        let runtime_celestial_enabled = self.sun_lighting
-            || (self.sun_override && self.blue_water_night());
+        let runtime_celestial_enabled = self.runtime_celestial_enabled();
         // A map built only for capsule shadows stays invisible to the world
         // shader, which would otherwise sample it per pixel for no effect.
         let old_map = self.shadow_resources.original_sun_cache.filter(|cache| {

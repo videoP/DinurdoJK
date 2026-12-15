@@ -95,6 +95,8 @@ pub const CONTROL_ACTIONS: &[ControlAction] = &[
     // DinurdoJK-local actions stay available, but do not create extra top-level groups.
     ControlAction { label: "SURFACE TRACE", command: "trace", group: "Other" },
     ControlAction { label: "PUDDLE DEBUG", command: "puddle_debug", group: "Other" },
+    ControlAction { label: "EQUIP / STOW", command: "fishing", group: "Fishing" },
+    ControlAction { label: "FISH INVENTORY", command: "fish_inventory", group: "Fishing" },
 ];
 
 /// Bind overrides that only apply while spectating a live game. Normal `bind`
@@ -115,6 +117,18 @@ pub const DEMO_CONTROL_ACTIONS: &[ControlAction] = &[
     ControlAction { label: "CHANGE CAMERA TYPE", command: "demo_camera", group: "Demo" },
     ControlAction { label: "ENTER FREECAM", command: "demo_freecam", group: "Demo" },
 ];
+
+pub const FISHING_CONTROL_ACTIONS: &[ControlAction] = &[
+    ControlAction { label: "CAST / STRIKE / HOLD TO REEL", command: "fish_cast", group: "Fishing" },
+    ControlAction { label: "HOLD PAYOUT / LIGHT DRAG", command: "fish_retrieve", group: "Fishing" },
+    ControlAction { label: "REEL IN (15 CM STEP)", command: "fish_reel", group: "Fishing" },
+    ControlAction { label: "LET LINE OUT (15 CM STEP)", command: "fish_payout", group: "Fishing" },
+    ControlAction { label: "CYCLE BOBBER / LURE", command: "fish_cycle", group: "Fishing" },
+    ControlAction { label: "REORIENT FISHING CAMERA", command: "fish_camera_reorient", group: "Fishing" },
+    ControlAction { label: "TOGGLE FISHING CAMERA", command: "fish_camera_toggle", group: "Fishing" },
+];
+pub fn fishing_selection(index:usize)->usize { demo_selection(DEMO_CONTROL_ACTIONS.len())+index }
+pub fn is_fishing_selection(selection:usize)->bool { (fishing_selection(0)..fishing_selection(FISHING_CONTROL_ACTIONS.len())).contains(&selection) }
 
 pub fn demo_inherit_command(command: &str) -> &'static str {
     match command {
@@ -182,6 +196,7 @@ pub fn control_action(selection: usize) -> Option<&'static ControlAction> {
     ) {
         return Some(action);
     }
+    if is_fishing_selection(selection){return FISHING_CONTROL_ACTIONS.get(selection-fishing_selection(0));}
     DEMO_CONTROL_ACTIONS.get(selection.saturating_sub(demo_selection(0)))
 }
 
@@ -203,11 +218,13 @@ pub struct Bindings {
     map: HashMap<BindKey, String>,
     spectator_map: HashMap<BindKey, String>,
     demo_map: HashMap<BindKey, String>,
+    fishing_map: HashMap<BindKey, String>,
 }
 
 impl Default for Bindings {
     fn default() -> Self {
-        let mut bindings = Self { map: HashMap::new(), spectator_map: HashMap::new(), demo_map: HashMap::new() };
+        let mut bindings = Self { map: HashMap::new(), spectator_map: HashMap::new(), demo_map: HashMap::new(), fishing_map: HashMap::new() };
+        for (key,action) in [(BindKey::Mouse(1),"fish_cast"),(BindKey::Mouse(2),"fish_retrieve"),(BindKey::WheelUp,"fish_reel"),(BindKey::WheelDown,"fish_payout")] {bindings.set_fishing(key,action);}
         // Mirrors the stock MP mpdefault.cfg, which jaPRO also runs on (it ships no
         // default binds of its own). Commands this client does not implement yet
         // (+strafe, +lookup/+lookdown, +left/+right, +mlook,
@@ -327,6 +344,29 @@ impl Bindings {
         lookup(key).or_else(|| left_modifier_for_right(key).and_then(lookup))
     }
 
+    pub fn get_fishing(&self,key:BindKey)->Option<&str>{
+        self.fishing_map.get(&key).map(String::as_str).or_else(||{
+            (!self.fishing_map.values().any(|v|v=="fish_cycle")
+                && self.get(key).is_some_and(|v|v.trim().eq_ignore_ascii_case("saberAttackCycle"))).then_some("fish_cycle")
+        })
+    }
+    pub fn set_fishing(&mut self,key:BindKey,command:impl Into<String>){
+        let command=command.into();
+        if FISHING_CONTROL_ACTIONS.iter().any(|a|a.command==command){self.fishing_map.insert(key,command);}
+    }
+    pub fn unbind_fishing(&mut self,key:BindKey)->bool{self.fishing_map.remove(&key).is_some()}
+    pub fn clear_fishing(&mut self){self.fishing_map.clear();}
+    pub fn unbind_fishing_command(&mut self,command:&str)->usize{
+        let before=self.fishing_map.len();self.fishing_map.retain(|_,v|v!=command);before-self.fishing_map.len()
+    }
+    pub fn fishing_sorted(&self)->Vec<(BindKey,String)>{let mut entries:Vec<_>=self.fishing_map.iter().map(|(k,v)|(*k,v.clone())).collect();entries.sort_by_key(|(k,_)|key_name(*k));entries}
+    pub fn display_for_fishing(&self,command:&str)->String{
+        let keys=self.fishing_sorted().into_iter().filter_map(|(k,v)|(v==command).then(||key_name(k))).collect::<Vec<_>>();
+        if keys.is_empty()&&command=="fish_cycle"{
+            let inherited=self.display_for_command("saberAttackCycle");
+            if inherited=="UNBOUND"{inherited}else{format!("{inherited} (inherited)")}
+        }else if keys.is_empty(){"UNBOUND".into()}else{keys.join(" OR ")}
+    }
     pub fn get_demo(&self, key: BindKey) -> Option<&str> {
         self.demo_map.get(&key).map(String::as_str)
     }
@@ -536,6 +576,8 @@ impl Bindings {
             out.push_str(&escape_cfg(&command));
             out.push_str("\"\n");
         }
+        out.push_str("\n// Contextual fishing binds; normal bindings are unchanged.\nunbindfishall\n");
+        for (key,command) in self.fishing_sorted(){out.push_str(&format!("bindfish {} \"{}\"\n",key_name(key),escape_cfg(&command)));}
         out.push_str("\n// Demo-only action overrides; missing actions inherit gameplay/spectator binds.\nunbinddemoall\n");
         for (key, command) in self.demo_sorted() {
             out.push_str("binddemo ");
@@ -559,6 +601,11 @@ fn apply_cfg(bindings: &mut Bindings, text: &str) -> bool {
         if words[0].eq_ignore_ascii_case("unbindall") {
             bindings.clear();
             saw_bindings = true;
+            continue;
+        }
+        if words[0].eq_ignore_ascii_case("unbindfishall"){bindings.clear_fishing();saw_bindings=true;continue;}
+        if words[0].eq_ignore_ascii_case("bindfish") && words.len()>=3 {
+            if let Some(key)=parse_key(&words[1]){bindings.set_fishing(key,words[2..].join(" "));saw_bindings=true;}
             continue;
         }
         if words[0].eq_ignore_ascii_case("unbinddemoall") {

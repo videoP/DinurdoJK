@@ -183,6 +183,7 @@ impl Renderer {
             self.blue_water_environment.moon_intensity_custom,
         );
         let old_relighting_mode = self.relighting_mode;
+        let old_runtime_celestial = self.runtime_celestial_enabled();
         self.relighting_mode = effects.relighting_mode.min(3);
         self.sun_override = effects.sun_override;
         self.sky_sun_custom = effects.sky_sun_custom;
@@ -226,7 +227,10 @@ impl Renderer {
         self.baked_indirect_highlight_preserve = effects.baked_indirect_highlight_preserve.clamp(0.0, 1.0);
         self.baked_sun_edge_softness = effects.baked_sun_edge_softness.clamp(0.0, 24.0);
         self.baked_sun_direct_limit = effects.baked_sun_direct_limit.clamp(0.0, 0.9);
-        if old_relighting_mode != self.relighting_mode || previous_sun.0 != self.sun_override {
+        // The runtime celestial flag is a compiled variant bit: a sun crossing
+        // the horizon or an r_sunLighting change selects the matching program.
+        if old_relighting_mode != self.relighting_mode || previous_sun.0 != self.sun_override
+            || old_runtime_celestial != self.runtime_celestial_enabled() {
             self.activate_world_pipeline_variant();
         }
         let current_sun = (self.sun_override, self.sky_sun_custom, self.sun_yaw, self.sun_pitch,

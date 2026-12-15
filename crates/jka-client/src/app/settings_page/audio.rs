@@ -74,6 +74,17 @@ impl App {
         rows.cvar_slider("River ambience", "Water loops driven by solved river flow. Scaled by effects volume; zero turns river ambience off.",
             "s_riverVolume", a.river_volume, 0.0, 1.0, 0.01);
         rows.display_last(&percent(a.river_volume));
+        rows.section("Water soundscape");
+        rows.cvar_switch("Enhanced water sounds", "Tidewater water recordings and ambience. Requires the water audio PK3; falls back to stock if missing.", "s_waterSounds", a.water_sounds.enabled);
+        rows.cvar_slider("Ocean ambience", "Distant coastal surf.", "s_oceanAmbienceVolume", a.water_sounds.ocean, 0.0, 1.0, 0.01);
+        rows.display_last(&percent(a.water_sounds.ocean));
+        rows.cvar_slider("Underwater ambience", "Hydrophone background recording.", "s_underwaterAmbienceVolume", a.water_sounds.underwater, 0.0, 1.0, 0.01);
+        rows.display_last(&percent(a.water_sounds.underwater));
+        rows.cvar_slider("Water movement", "Swimming, wading, splashes and immersion transitions.", "s_waterMovementVolume", a.water_sounds.movement, 0.0, 1.0, 0.01);
+        rows.display_last(&percent(a.water_sounds.movement));
+        rows.cvar_slider("Shoreline surf", "Shallow coast lapping (dynamic breakers planned separately).", "s_shorelineSurfVolume", a.water_sounds.surf, 0.0, 1.0, 0.01);
+        rows.display_last(&percent(a.water_sounds.surf));
+        rows.section("Device");
         rows.cvar_choice("Mixer rate",
             "Internal software mixer rate. Independent of the output device; Auto picks 44.1 kHz for both JKA and JK2. Applies on snd_restart or a new game session.",
             "s_khz", &[("0", "Auto"), ("11", "11.025"), ("22", "22.05"), ("44", "44.1"), ("48", "48 kHz")], &a.mix_khz.to_string());
@@ -92,8 +103,8 @@ impl App {
             "Surface footstep sounds for walking and running. Footprints are a visual setting (Environment > Surface).",
             "cg_footsteps", &[("0", "Off"), ("3", "On")], if g.footsteps > 0 { "3" } else { "0" });
         rows.cvar_choice("Underwater audio",
-            "Muffle gameplay sounds while submerged. A smooth low-pass and attenuation, independent of Steam Audio and EAL; music and UI stay clear.",
-            "s_underwater", &[("0", "Off"), ("1", "Subtle"), ("2", "Normal"), ("3", "Heavy")], &a.underwater.to_string());
+            "Tidewater depth-dependent double low-pass and attenuation. Works with every positional audio engine; music and UI stay clear.",
+            "s_underwater", &[("0", "Off"), ("2", "On")], if a.underwater == 0 { "0" } else { "2" });
 
         rows.section("Combat & game feedback");
         rows.cvar_dropdown("Hit sound",

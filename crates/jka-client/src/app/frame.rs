@@ -214,7 +214,16 @@ impl App {
         let studio_demo = self.studio_demo_scene_active();
         // Profile standing in the live world (menu map or the player's spot).
         let profile_scene = self.profile_preview_active && !studio_demo && self.profile_page.scene.is_some();
-        let dynamic_models = self.snapshot_dynamic_models(studio_demo, profile_scene);
+        let mut dynamic_models = self.snapshot_dynamic_models(studio_demo, profile_scene);
+        if !studio_demo && !profile_scene && self.fishing.active() && !self.fishing.draws().is_empty() {
+            Arc::make_mut(&mut dynamic_models).extend(self.fishing.draws().iter().cloned());
+        }
+        if !studio_demo && !profile_scene && !self.fishing.trophy_draws().is_empty(){
+            Arc::make_mut(&mut dynamic_models).extend(self.fishing.trophy_draws().iter().cloned());
+        }
+        if !studio_demo && !profile_scene && !self.remote_fishing.draws().is_empty(){
+            Arc::make_mut(&mut dynamic_models).extend(self.remote_fishing.draws().iter().cloned());
+        }
         let inline_models = self.snapshot_inline_models();
         // Profile/asset previews are isolated UI scenes, equivalent to the
         // RDF_NOWORLDMODEL model widgets in the JKA UI. They must never inherit
@@ -288,6 +297,7 @@ impl App {
         crate::renderer::set_world_visibility_debug_allowed(world_allowed);
         RenderSnapshot {
             scene_at: Instant::now(),
+            fishing_wave: if !studio_demo&&!profile_scene&&!isolated_preview&&!self.front_end {self.fishing.wave_request()}else{None},
             hitch_record: self.network.hitch_record,
             visibility_debug: crate::renderer::VisibilityDebugPolicy {
                 world_allowed,
@@ -946,7 +956,7 @@ mod frontend_scene_camera_tests {
         let reference = frontend_scene_camera(Camera::new_with_fov(
             [100.0, 35.0, -50.0], 0.2, 90.0,
         ));
-        for gameplay_fov in [1.0, 50.0, 90.0, 120.0, 140.0] {
+        for gameplay_fov in [1.0, 50.0, 90.0, 120.0, 140.0, 160.0] {
             let gameplay = Camera::new_with_fov([100.0, 35.0, -50.0], 0.2, gameplay_fov);
             let menu = frontend_scene_camera(gameplay);
             assert_eq!(gameplay.cg_fov(), gameplay_fov, "gameplay FOV must survive");

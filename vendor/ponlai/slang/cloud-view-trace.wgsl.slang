@@ -171,6 +171,8 @@ struct objectStruct {
     float nodeUniform80;
     uint nodeUniform83;
     float engineHorizonCloud;
+    // DinurdoJK: first instance of a banded dispatch (0 for a whole dispatch).
+    uint engineIndexBase;
 };
 
 static uint instanceIndex = (uint)0;
@@ -1087,7 +1089,7 @@ let numWorkgroups = WorkgroupCount();
 	
 
 	
-	instanceIndex = globalId.x
+	instanceIndex = object.engineIndexBase + globalId.x
 		+ globalId.y * ( 64 * numWorkgroups.x )
 		+ globalId.z * ( 64 * numWorkgroups.x ) * ( 1 * numWorkgroups.y );
 

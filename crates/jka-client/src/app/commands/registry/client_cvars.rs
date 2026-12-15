@@ -916,7 +916,7 @@ app_cvars! {
         runtime: CvarDef::new(
                 "cg_fov",
                 "",
-                "1..140",
+                "1..160",
                 "Horizontal FOV on the legacy 4:3 baseline.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,

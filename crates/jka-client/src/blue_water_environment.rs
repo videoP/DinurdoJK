@@ -69,6 +69,11 @@ pub struct Settings {
     pub ponlai_night_tint_strength: f32,
     /// Apparent size of the sun's and the moon's discs on the dome (1 upstream). Appearance only.
     pub sun_size: f32,
+    /// Experimental low-sun sky radiance balance; approved solar fixes are always enabled.
+    pub ponlai_sunset_haze_ab: bool,
+    /// Ponlai's display grade (desaturation, white balance, tone curve, colour LUT) over the whole
+    /// frame on a float scene, as upstream grades its frame; false grades only the sky dome.
+    pub ponlai_frame_grade: bool,
     pub moon_size: f32,
     /// Ponlai cached sky (upstream Weather/Settings options): 0 clear, 1 fair, 2 cloudy, 3 overcast.
     pub ponlai_weather: u8,
@@ -201,6 +206,8 @@ impl Default for Settings {
             ponlai_night_tint: Self::PONLAI_NIGHT_TINT,
             ponlai_night_tint_strength: 1.0,
             sun_size: 1.0,
+            ponlai_sunset_haze_ab: false,
+            ponlai_frame_grade: true,
             moon_size: 1.0,
             ponlai_weather: 1,
             ponlai_cloud_cover: PONLAI_COVERAGE,

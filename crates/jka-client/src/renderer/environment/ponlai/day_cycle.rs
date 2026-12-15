@@ -37,7 +37,7 @@ fn turn_key(sun:Vec3,moon:Vec3,t:f64)->Vec3 {
 }
 /// Host bridge only: the upstream standalone clock retains its authored defaults.
 #[derive(Clone,Copy,Debug)]
-pub struct EngineLighting {pub sun:Vec3,pub sun_color:Vec3,pub sun_intensity:f64,pub moon_intensity:f64,pub night_sky:f64,pub sun_size:f64,pub moon_size:f64}
+pub struct EngineLighting {pub sun:Vec3,pub sun_color:Vec3,pub sun_intensity:f64,pub moon_intensity:f64,pub night_sky:f64,pub sun_size:f64,pub moon_size:f64,pub sun_experiments:u8}
 #[derive(Clone,Copy,Debug)]
 pub struct DaySnapshot {pub engine:Option<EngineLighting>,pub hour:f64,pub day:u64,pub sun_dir:Vec3,pub moon_dir:Vec3,pub moon_sun_dir:Vec3,pub key_dir:Vec3,pub handoff:f64,pub elevation:f64,pub azimuth:f64,pub moon_elevation:f64,pub moon_azimuth:f64,pub moon_phase:f64,pub moon_illumination:f64,pub moon_visibility:f64,pub moon_key_gain:f64,pub star_frame:[f64;9],pub daylight:f64,pub night_visibility:f64,pub exposure:f64,pub overcast_adaptation:f64,pub night_sky_level:f64}
 #[derive(Clone,Copy,Debug)]

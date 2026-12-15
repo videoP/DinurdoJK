@@ -979,7 +979,9 @@ impl CloudLayer {
         let shadow_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cloud shadow uniforms"),
             size: std::mem::size_of::<CloudShadowUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+                // DinurdoJK: copied into the world pass's forward cloud uniform.
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let shadow_interface = make_shadow_interface(

@@ -97,7 +97,7 @@ struct SelectionKey { hour: u32, moon: u32, slang: bool, clouds: bool, stops: i3
     weather: u8, wind: [u32;2], cover: u32, fog: u8, moon_at: [i32;2], size: u32,
     /// Upstream debug tunables (clouds, decked-sky haze).
     tune: u64,
-    sun: [u32;3], sun_color: [u32;3], sun_intensity: u32, moon_intensity: u32, night_sky: u32, sun_size: u32, moon_size: u32 }
+    sun: [u32;3], sun_color: [u32;3], sun_intensity: u32, moon_intensity: u32, night_sky: u32, sun_size: u32, moon_size: u32, sun_experiments: u8 }
 #[derive(Default)]
 pub(in crate::renderer) struct Selection {
     observed: Option<(SelectionKey, std::time::Instant)>,
@@ -139,7 +139,9 @@ impl crate::renderer::Renderer {
             size:super::blue_water_sky::baked_sky_face_size(self.picmip),
             tune:ponlai_tune(&env.ponlai_tune).digest(),
             sun:sun.direction.map(|v|(-v).to_bits()), sun_color:sun.color.map(f32::to_bits),
-            sun_intensity:sun.intensity.to_bits(),moon_intensity:env.effective_moon_intensity().to_bits(),night_sky:env.night_sky.to_bits(),sun_size:env.sun_size.to_bits(),moon_size:env.moon_size.to_bits()};
+            sun_intensity:sun.intensity.to_bits(),moon_intensity:env.effective_moon_intensity().to_bits(),night_sky:env.night_sky.to_bits(),sun_size:env.sun_size.to_bits(),moon_size:env.moon_size.to_bits(),
+            // Bits 0/1 are the approved disc and sunlight fixes; bit 2 is the new haze A/B.
+            sun_experiments:3|(u8::from(env.ponlai_sunset_haze_ab)<<2)};
         let now=std::time::Instant::now();
         if self.ponlai_selection.observed.map(|(k,_)|k)!=Some(key) {
             // A new P from the meter is not a settings edit: full capture, no quiet period or preview.
@@ -154,7 +156,10 @@ impl crate::renderer::Renderer {
                     let [x,y]=wind.at(shader_time);
                     let scale=f64::from(env.cloud_panorama_wind)/f64::from(crate::ocean::OCEAN_UNITS_PER_METER);
                     let velocity=[f64::from(x)*scale,-f64::from(y)*scale];
-                    if let Err(e)=host.animate(&self.device,&mut self.ponlai_cached_sky,f64::from(shader_time),env.cloud_freeze,velocity,env.cloud_panorama_rays){eprintln!("[PONLAI] cloud motion: {e}");}
+                    // Calm air: no drift, so hold the cloud clock instead of regenerating a full
+                    // settled capture every few seconds (only clouds.evolve would differ).
+                    let calm=!(wind.speed>0.0);
+                    if let Err(e)=host.animate(&self.device,&mut self.ponlai_cached_sky,f64::from(shader_time),env.cloud_freeze||calm,velocity,env.cloud_panorama_rays){eprintln!("[PONLAI] cloud motion: {e}");}
                 }
             }
             return;
@@ -225,6 +230,7 @@ impl crate::renderer::Renderer {
                 moon_intensity:f64::from(f32::from_bits(key.moon_intensity)),
                 night_sky:f64::from(f32::from_bits(key.night_sky)),
                 sun_size:f64::from(f32::from_bits(key.sun_size)),moon_size:f64::from(f32::from_bits(key.moon_size)),
+                sun_experiments:key.sun_experiments,
             }), clouds_enabled:key.clouds,
             wind_speed:Some(f64::from(wind_speed/crate::ocean::OCEAN_UNITS_PER_METER)),
             settle_cycles:super::ponlai::cloud_schedule::SETTLE_CYCLES,cached:true,

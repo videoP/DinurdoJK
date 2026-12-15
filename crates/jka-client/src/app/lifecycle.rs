@@ -204,6 +204,7 @@ impl ApplicationHandler<UserEvent> for App {
             crate::thread_activity::Task::Event,
         );
         match event {
+            UserEvent::FishingWave(sample)=>self.fishing.accept_wave_sample(sample),
             UserEvent::Update(event) => {
                 self.handle_update_event(event);
             }
@@ -2738,7 +2739,10 @@ impl ApplicationHandler<UserEvent> for App {
                     _ => None,
                 };
                 if let Some(key) = key {
-                    self.execute_binding_tap(key);
+                    let count=if self.fishing.active() && self.bindings.get_fishing(key).is_some(){
+                        match delta {MouseScrollDelta::LineDelta(_,y)=>y.abs().round().clamp(1.0,8.0) as u32,_=>1}
+                    }else{1};
+                    for _ in 0..count{self.execute_binding_tap(key);}
                 }
             }
             WindowEvent::MouseWheel { delta, .. } if self.overlay == OverlayMode::Console => {
@@ -3312,6 +3316,15 @@ impl ApplicationHandler<UserEvent> for App {
                             && !event.repeat
                             && code == KeyCode::Escape
                         {
+                            self.set_overlay(OverlayMode::None);
+                        }
+                        return;
+                    }
+                    OverlayMode::FishInventory => {
+                        if event.state == ElementState::Pressed && !event.repeat
+                            && (code == KeyCode::Escape || self.bindings.get_resolved(
+                                keybinds::bind_key_for_code(code), self.spectator_binding_context())
+                                .is_some_and(|b| b.trim().eq_ignore_ascii_case("fish_inventory"))) {
                             self.set_overlay(OverlayMode::None);
                         }
                         return;

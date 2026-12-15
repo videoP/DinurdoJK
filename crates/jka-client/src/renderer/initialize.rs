@@ -603,6 +603,7 @@ impl Renderer {
                 depth_texture_entry(26),
                 texture_entry(27), // JK2MV gamma/overbright LUT (same pass)
                 texture_entry(28), // Tesseract 1x1 in-cloud fog probe, dummy otherwise
+                texture_3d_entry(29), // Ponlai display-grade LUT (tone mapping 6)
             ],
         });
         let post_shader = create_shader_module_timed(
@@ -912,7 +913,7 @@ impl Renderer {
             label: Some("JKA clustered-light render layout"),
             entries: &lighting_layout_entries,
         });
-        let shadow_receiver_layout_entries = [
+        let mut shadow_receiver_layout_entries = vec![
                     depth_array_texture_entry(0),
                     comparison_sampler_entry(1),
                     uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
@@ -927,7 +928,12 @@ impl Renderer {
                     ),
                     nonfiltering_sampler_entry(6, wgpu::ShaderStages::FRAGMENT),
                     depth_array_texture_entry(7),
+                    // Forward cloud shadows (forward_cloud_shadows.slang).
+                    texture_entry(18),
+                    sampler_entry(19),
+                    uniform_entry(20, wgpu::ShaderStages::FRAGMENT),
                 ];
+        shadow_receiver_layout_entries.extend(super::lighting::shadow_resources::TidewaterReceiverBinding::layout_entries(21));
         let shadow_receiver_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA cascaded-shadow receiver layout"),
             entries: &shadow_receiver_layout_entries,
@@ -1787,6 +1793,7 @@ impl Renderer {
         let gamma = 1.0;
         let (jk2_gamma_lut_texture, jk2_gamma_lut_view) =
             super::brightness_settings::create_jk2_gamma_lut(&device, &queue, gamma);
+        let ponlai_grade_lut_view = super::environment::ponlai::display_gpu::frame_grade_lut(&device, &queue);
         // Finalized cloud path is lazy: the shared post pipeline is compiled once,
         // while the heavy 96^3 noise/cached-FBM texture is only generated and
         // uploaded if volumetric clouds are actually enabled.
@@ -1940,6 +1947,7 @@ impl Renderer {
                 cloud_prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 motion_prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+                ponlai_grade: [[0.0; 4]; 14],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -2086,6 +2094,7 @@ impl Renderer {
                             &color_lut_view,
                             &color_lut_sampler,
                             &jk2_gamma_lut_view,
+                            &ponlai_grade_lut_view,
                             &cloud_noise_fallback.detail_view,
                             &cloud_noise_fallback.sampler,
                             &targets.cloud_transfer_views[cloud_index],
@@ -2151,6 +2160,7 @@ impl Renderer {
             &color_lut_view,
             &color_lut_sampler,
             &jk2_gamma_lut_view,
+            &ponlai_grade_lut_view,
             &cloud_noise_fallback.detail_view,
             &cloud_noise_fallback.sampler,
             &targets.cloud_transfer_views[0],
@@ -2489,6 +2499,7 @@ impl Renderer {
             studio_revision: 0,
             scene_time: None,
             photo_capture_active: false,
+            view_projection_gpu: None,
             weather_server_time_ms: None,
             vanilla_water_tint_time_ms: None,
             river_wake_debug_subject: None,
@@ -2590,6 +2601,7 @@ impl Renderer {
             eye_wave_correction: None,
             eye_wave_log: Default::default(),
             ocean_enabled: false,
+            marine_fish: Default::default(),
             ocean_sky_extend: true,
             ocean_sky_infinite: true,
             ocean_extension_mask: 0,
@@ -2880,6 +2892,7 @@ impl Renderer {
             ponlai_cached_sky: None,
             ponlai_host: None,
             ponlai_relight: Default::default(),
+            ponlai_bloom: Default::default(),
             ponlai_shadow_pipelines: None,
             ponlai_shadow_pending: None,
             // Match the startup targets until the video settings are applied.
@@ -2960,6 +2973,7 @@ impl Renderer {
             color_lut_sampler,
             _jk2_gamma_lut_texture: jk2_gamma_lut_texture,
             jk2_gamma_lut_view,
+            ponlai_grade_lut_view,
             jk2_gamma_lut_key: (gamma.to_bits(), 0),
             jk2_gamma_baked: false,
             cloud_noise_fallback,
@@ -3035,6 +3049,7 @@ impl Renderer {
             cloud_foreground: Vec::new(),
             dynamic_light_brightness: 1.0,
             added_map_light_sources_mask: 0,
+            added_map_light_strengths: [0; 4],
             baked_local_sources: crate::renderer::lighting::lightmap_local::DEFAULT_SOURCES,
             baked_local_shadows: false,
             lamp_shadow_debug_pending: false,

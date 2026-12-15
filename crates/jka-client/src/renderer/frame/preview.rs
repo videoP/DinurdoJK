@@ -178,6 +178,7 @@ impl Renderer {
             &self.device,
             &self.queue,
             dynamic_models,
+            camera.position,
             None,
             None,
             false,

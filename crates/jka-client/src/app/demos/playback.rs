@@ -1168,6 +1168,16 @@ impl App {
                 sample.policy,
             ),
         };
+        // Presentation-only fishing camera. Use the real sample for all aim,
+        // movement, hand attachments and network state; only camera angles
+        // and chase parameters are overridden. Reset damping at transitions.
+        let (fishing_view,reset_fishing_camera)=self.fishing.camera_params(
+            &sample,render_third_person&&!spectator_view&&sample.policy.health>0
+                &&sample.policy.pm_type==0&&sample.policy.vehicle_num==0&&sample.policy.zoom_mode==0&&sample.policy.falling_to_death==0
+                &&self.game_session.as_ref().is_some_and(|s|s.local||s.live),
+            self.third_person,
+        );
+        if reset_fishing_camera{self.third_person_camera.reset();}
         // CG_DrawStats -> CG_DrawVehicleHud inputs for this frame (cg.time).
         // CG_DrawActiveFrame: trap->SetUserCmdValue(..., bUseFighterPitch)
         // selects m_pitchVeh for a fighter under bg_fighterAltControl.
@@ -1278,7 +1288,8 @@ impl App {
                     }
                 }
             }
-            let view = offset_third_person_view_optional_world(
+            if let Some((settings,angles,_))=fishing_view {third_person=settings;camera_angles=angles;}
+            let mut view = offset_third_person_view_optional_world(
                 self.map_collision.as_mut(),
                 third_person,
                 &mut self.third_person_camera,
@@ -1305,11 +1316,14 @@ impl App {
                     teleported: sample.teleported,
                 },
             );
+            if let Some((_,_,shoulder))=fishing_view {
+                super::super::fishing::fishing_shoulder_view(self.map_collision.as_mut(),&mut view,shoulder,sample.client_num);
+            }
             self.log_spectator_camera_debug(&sample, &view);
             self.camera.position = glam::Vec3::from_array(scene::render_position(view.origin));
             self.camera.yaw = view.angles[1].to_radians();
             self.camera.pitch = -view.angles[0].to_radians();
-            if latch_input_available {
+            if latch_input_available && fishing_view.is_none() {
                 if let Some(latch) = view.late_latch {
                     self.render_view_latch = ViewLatchMode::ThirdPerson(latch);
                 }
@@ -1916,7 +1930,7 @@ impl App {
                 self.video.ao_fields && self.video.thermal_vision == 0,
             );
             let rt_rigid_casters_enabled = self.video.dynamic_lights == DynamicLightsMode::RayTracedHardware
-                || crate::renderer::surfel_ray_queries_requested()
+                || crate::renderer::surfel_ray_queries_requested(self.video.active_relighting_mode())
                 || (crate::renderer::cached_world_gi_requested(self.video.sun_override,self.video.active_relighting_mode())
                     && crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC));
             let blob_shadow_settings = self.video.player_blob_shadow_settings();
@@ -1960,6 +1974,12 @@ impl App {
             // Capture the same runtime cg_fov used to present the current scene;
             // cg_fovViewmodel is a separate authored horizontal 4:3 FOV.
             playback.view_weapon = self.view_weapon;
+            playback.fishing_active = (playback.local || playback.live) && self.fishing.active();
+            playback.player_presenter.set_remote_fishing_owners(if playback.live {self.remote_fishing.mask()}else{0});
+            let sling_owner=if playback.local {Some(0)} else if playback.live {connection_client_num.map(|n|n as u16)} else {None};
+            playback.player_presenter.set_fish_sling(sling_owner.map(|n|(n,self.fishing.sling())),
+                playback.live && self.remote_fishing.receives_trophies());
+            if playback.fishing_active { playback.view_weapon.draw_gun = 0; }
             playback.view_weapon_world_fov = self.camera.cg_fov();
             playback.weapon_fx.set_gpu_staging(
                 self.video.fx_particle_simulation && self.video.fx_geometry == FxGeometryMode::Gpu
@@ -2818,10 +2838,11 @@ impl App {
                 let audio_eye = audio_head
                     .filter(|_| App::listener_at_head())
                     .unwrap_or(camera_eye);
-                let bsp_submerged = playback.sound_presenter.as_ref().is_some_and(|s| s.underwater_enabled())
-                    && playback.player_presenter.audio_listener_in_bsp_water(audio_eye);
-                let river_submerged = playback.sound_presenter.as_ref().is_some_and(|s| s.underwater_enabled())
-                    && crate::river_runtime::listener_in_river(audio_eye);
+                let water_depth = if playback.sound_presenter.as_ref().is_some_and(|s| s.underwater_enabled()) {
+                    let bsp = playback.player_presenter.audio_listener_bsp_water_depth(audio_eye);
+                    let river = crate::river_runtime::listener_river_depth(audio_eye);
+                    bsp.into_iter().chain(river).reduce(f32::max)
+                } else { None };
                 if let Some(sound) = &mut playback.sound_presenter {
                     let yaw = self.camera.yaw;
                     sound.frame(
@@ -2834,7 +2855,7 @@ impl App {
                         },
                         &playback.presented_entities,
                         playback.audio_followed_entity.as_ref(),
-                        bsp_submerged || river_submerged,
+                        water_depth,
                     );
                     if let Some(snapshot) = playback.client_game.current_snapshot() {
                         sound.update_announcer(

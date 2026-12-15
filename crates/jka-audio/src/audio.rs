@@ -4,7 +4,7 @@ mod underwater;
 mod bench_capture;
 pub mod audiobench;
 pub use bench_capture::BenchCapture;
-use underwater::{DryMusicSource, UnderwaterControl, UnderwaterSource};
+use underwater::{DryMusicSource, UnderwaterControl};
 mod eal_scene;
 mod echofield;
 mod positional;
@@ -708,7 +708,7 @@ impl SoundAssets {
         }
         // JKA commonly requests a .wav whose shipped asset is an .mp3.
         let stem = qpath.strip_suffix(".wav").or_else(|| qpath.strip_suffix(".mp3")).unwrap_or(qpath);
-        let candidates = if qpath.ends_with(".ogg") {
+        let candidates = if qpath.ends_with(".ogg") || qpath.ends_with(".flac") {
             // Explicit compressed recordings must be read verbatim; do not
             // append .wav/.mp3 or silently substitute a different asset.
             vec![qpath.to_owned()]
@@ -2552,7 +2552,7 @@ struct MusicVoice {
 }
 
 struct Voice { loop_start: Option<usize>, player: Player, wet_player: Option<EalVoiceHandle>, sound: Arc<RegisteredSound>, gains: Arc<Gains>, request: SoundRequest, steam_audio_capable: bool, volume: f32, doppler: f32 }
-struct LoopVoice { pitch: f32, qpath: String, player: Player, wet_player: Option<EalVoiceHandle>, sound: Arc<RegisteredSound>, gains: Arc<Gains>, steam_audio_capable: bool, doppler: f32 }
+struct LoopVoice { water_origin: Option<SoundOrigin>, pitch: f32, qpath: String, player: Player, wet_player: Option<EalVoiceHandle>, sound: Arc<RegisteredSound>, gains: Arc<Gains>, steam_audio_capable: bool, doppler: f32 }
 impl LoopVoice {
     fn playback_ratio(&self) -> f32 { (self.pitch * self.doppler).clamp(0.25, 4.0) }
     fn apply_pitch(&self) {
@@ -2750,6 +2750,9 @@ pub struct AudioBackend {
     music_mixer: Mixer,
     underwater_control: UnderwaterControl,
     underwater_mode: u8,
+    submerged_source_control: UnderwaterControl,
+    source_water_query: Option<Box<dyn FnMut([f32; 3]) -> bool + Send>>,
+    last_water_route_frame: Option<u64>,
     _device: Option<DeviceOutput>,
     listener: Listener,
     origins: HashMap<u16, [f32; 3]>,
@@ -2900,8 +2903,10 @@ impl AudioBackend {
         let (mixer, mut game_output) = native_mixer::live_mixer(output_sample_rate);
         game_output.enable_acoustic_stems();
         let (music_mixer, music_output) = native_mixer::live_mixer(output_sample_rate);
-        let underwater_control = Arc::new(AtomicU8::new(0));
-        master_mixer.add(UnderwaterSource::new(game_output, Arc::clone(&underwater_control)));
+        let underwater_control = Arc::new(AtomicU32::new(0));
+        let submerged_source_control = Arc::new(AtomicU32::new(0));
+        game_output.enable_water_buses(Arc::clone(&underwater_control), Arc::clone(&submerged_source_control));
+        master_mixer.add(DryMusicSource::new(game_output));
         master_mixer.add(DryMusicSource::new(music_output));
         let overload_samples = Arc::new(AtomicU64::new(0));
         let peak_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
@@ -2918,7 +2923,7 @@ impl AudioBackend {
         let device = device.start(tap)?;
 
         Ok(Self::with_mixers(
-            mixer, music_mixer, underwater_control,
+            mixer, music_mixer, underwater_control, submerged_source_control,
             BackendOutput {
                 device: Some(device), channels: output_channels,
                 sample_rate: output_sample_rate.get(), sample_format: output_sample_format,
@@ -2932,11 +2937,13 @@ impl AudioBackend {
         let (mixer, mut game_output) = native_mixer::mixer(rate);
         game_output.enable_acoustic_stems();
         let (music_mixer, music_output) = native_mixer::mixer(rate);
-        let underwater_control = Arc::new(AtomicU8::new(0));
-        master_mixer.add(UnderwaterSource::new(game_output, Arc::clone(&underwater_control)));
+        let underwater_control = Arc::new(AtomicU32::new(0));
+        let submerged_source_control = Arc::new(AtomicU32::new(0));
+        game_output.enable_water_buses(Arc::clone(&underwater_control), Arc::clone(&submerged_source_control));
+        master_mixer.add(DryMusicSource::new(game_output));
         master_mixer.add(DryMusicSource::new(music_output));
         Self::with_mixers(
-            mixer, music_mixer, underwater_control,
+            mixer, music_mixer, underwater_control, submerged_source_control,
             BackendOutput {
                 device: None, channels: 2, sample_rate: rate.get(),
                 sample_format: "offline f32 (48 kHz capture)".into(), buffer_size: "offline".into(),
@@ -2953,6 +2960,7 @@ impl AudioBackend {
         mixer: Mixer,
         music_mixer: Mixer,
         underwater_control: UnderwaterControl,
+        submerged_source_control: UnderwaterControl,
         output: BackendOutput,
         steam_audio_enabled: bool,
         steam_audio_binaural_enabled: bool,
@@ -2996,6 +3004,9 @@ impl AudioBackend {
             music_mixer,
             underwater_control,
             underwater_mode: 0,
+            submerged_source_control,
+            source_water_query: None,
+            last_water_route_frame: None,
             _device: output.device,
             origins: HashMap::new(),
             listener: Listener { entity: 0, origin: [0.0; 3], ahead: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], left: [0.0, 1.0, 0.0] },
@@ -3114,7 +3125,7 @@ impl AudioBackend {
         backend.jk2_mode = self.jk2_mode;
         backend.music_level = self.music_level;
         backend.rate = 1.0;
-        backend.set_underwater(self.underwater_mode, false);
+        backend.set_underwater(self.underwater_mode, None);
         backend.echo_settings = self.echo_settings;
         backend.ambience.weather = self.ambience.weather;
         backend.echo_ambience_assets = self.echo_ambience_assets.as_ref().map(AssetSearchPath::fork);
@@ -3819,7 +3830,7 @@ impl AudioBackend {
                 *worker.status.ambience_assets.lock().unwrap_or_else(|error| error.into_inner()) = self.echo_ambience_assets.as_ref().map(AssetSearchPath::fork);
                 worker.status.ambience_paused.store(self.rate == 0.0, Ordering::Relaxed);
                 worker.status.vercidium_eal.store(self.vercidium_eal, Ordering::Relaxed);
-                worker.status.software_underwater.store(self.underwater_mode != 0, Ordering::Relaxed);
+                worker.status.software_underwater.store(self.underwater_mode != 0 && self.ambience.weather.submerged, Ordering::Relaxed);
                 self.eal_worker_status = Some(Arc::clone(&worker.status));
                 let (bus, wet) = EalBus::new(worker, self.listener, Arc::clone(&self.eal_enabled), Arc::clone(&self.eal_debug_mode), self.output_sample_rate, self._device.is_none());
                 bus.update_listener(self.listener, self.eal_hrtf_enabled);
@@ -3848,6 +3859,8 @@ impl AudioBackend {
         for i in 0..self.voices.len() {
             let voice = &self.voices[i];
             if voice.wet_player.is_some() || matches!(voice.request.channel, 8 | 11 | 14) ||
+                ((matches!(voice.request.origin, SoundOrigin::Local) || voice.request.entity == self.listener.entity)
+                    && (voice.request.qpath.starts_with("sound/japro/water/underwater/") || voice.request.qpath.starts_with("sound/japro/water/transitions/"))) ||
                 !(matches!(voice.request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_)) ||
                     ((self.vercidium || self.sauerract) && voice.gains.eal_local_wet.load(Ordering::Relaxed))) { continue; }
             if !self.eal_oneshot_budget_left() { break; }
@@ -3916,6 +3929,7 @@ impl AudioBackend {
         // live switch the first frame after the worker reports ready.
         self.refresh_steam_audio_environmental_runtime();
         self.refresh_voice_gains();
+        self.refresh_water_routes();
         self.log_mix_frame();
         let mut ambience = std::mem::take(&mut self.ambience);
         ambience.frame(self);
@@ -4015,20 +4029,77 @@ impl AudioBackend {
         }
     }
 
-    /// Only the game-sound bus is filtered; the separate music mixer is dry.
-    /// A single atomic write updates the audio-thread DSP without reallocating voices.
-    pub fn set_underwater(&mut self, mode: u8, listener_submerged: bool) {
+    /// Map-scoped classifier, called only on the control thread. The client
+    /// supplies the existing collision world and authored ocean bounds.
+    pub fn set_water_source_query(&mut self, query: Option<Box<dyn FnMut([f32; 3]) -> bool + Send>>) {
+        self.source_water_query = query;
+        self.last_water_route_frame = None;
+    }
+
+    fn source_is_submerged(&mut self, origin: SoundOrigin) -> bool {
+        if self.underwater_mode == 0 || self.native_emitter_loops() { return false; }
+        match origin {
+            SoundOrigin::Local => self.ambience.weather.submerged,
+            SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => self.source_water_query.as_mut().is_some_and(|query| query(p)),
+        }
+    }
+
+    fn refresh_water_routes(&mut self) {
+        if self.underwater_mode == 0 { return; }
+        let frame = self.mixer.frames();
+        if self.last_water_route_frame.is_some_and(|last| frame.saturating_sub(last) < u64::from(self.output_sample_rate) / 20) { return; }
+        self.last_water_route_frame = Some(frame);
+        // Native acoustic workers return a premixed stream; preserve Phase 1
+        // for the entire route instead of mixing differently filtered copies.
+        let native = self.native_emitter_loops();
+        let local_wet = self.ambience.weather.submerged;
+        let query = &mut self.source_water_query;
+        for voice in &self.voices {
+            if matches!(voice.request.channel, 8 | 11 | 14) { continue; }
+            let wet = !native && match voice.request.origin {
+                SoundOrigin::Local => local_wet,
+                SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => query.as_mut().is_some_and(|q| q(p)),
+            };
+            voice.player.set_source_water(wet);
+        }
+        for voice in self.loop_voices.values() {
+            // Merged legacy loops without a unique source retain Phase 1.
+            let wet = !native && match voice.water_origin {
+                Some(SoundOrigin::Local) => local_wet,
+                Some(SoundOrigin::Entity(p) | SoundOrigin::Fixed(p)) => query.as_mut().is_some_and(|q| q(p)),
+                None => false,
+            };
+            voice.player.set_source_water(wet);
+        }
+    }
+
+    /// The two gameplay buses share the same mixer clock; music is dry.
+    /// Atomic targets update the audio-thread DSP without reallocating voices.
+    pub fn set_underwater(&mut self, mode: u8, depth_metres: Option<f32>) {
+        let listener_submerged = depth_metres.is_some();
         if self.ambience.weather.submerged != listener_submerged {
             self.ambience.weather.submerged = listener_submerged;
             self.publish_echofield_weather();
         }
-        let next = if listener_submerged { mode.min(3) } else { 0 };
+        let next = if mode != 0 { 2 } else { 0 };
+        let encoded = underwater::encode_depth(if next != 0 { depth_metres } else { None });
+        let water = if next == 0 { 0 } else if listener_submerged { underwater::MILD_WATER } else { underwater::encode_depth(Some(0.0)) };
+        if self.submerged_source_control.load(Ordering::Relaxed) != water {
+            self.submerged_source_control.store(water, Ordering::Relaxed);
+        }
+        if self.underwater_control.load(Ordering::Relaxed) != encoded {
+            self.underwater_control.store(encoded, Ordering::Relaxed);
+        }
         if self.underwater_mode != next {
             self.underwater_mode = next;
-            self.underwater_control.store(next, Ordering::Relaxed);
-            if let Some(status) = &self.eal_worker_status {
-                status.software_underwater.store(next != 0, Ordering::Relaxed);
+            self.last_water_route_frame = None;
+            if next == 0 {
+                for voice in &self.voices { voice.player.set_source_water(false); }
+                for voice in self.loop_voices.values() { voice.player.set_source_water(false); }
             }
+        }
+        if let Some(status) = &self.eal_worker_status {
+            status.software_underwater.store(next != 0 && listener_submerged, Ordering::Relaxed);
         }
     }
 
@@ -4193,6 +4264,8 @@ impl AudioBackend {
             spatial_count: usize,
             environment_origin: Option<[f32; 3]>,
             source_origin: Option<[f32; 3]>,
+            water_origin: Option<SoundOrigin>,
+            emitter_count: usize,
             pitch: Option<f32>,
         }
 
@@ -4225,6 +4298,8 @@ impl AudioBackend {
             let key = if self.loop_voices.contains_key(&key) { key } else { request.qpath.clone() };
             let total = totals.entry(key).or_default();
             total.pitch = request.pitch;
+            total.emitter_count += 1;
+            total.water_origin = (total.emitter_count == 1).then_some(request.origin);
             total.source_origin = Some(match request.origin { SoundOrigin::Local => self.listener.origin, SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => p });
             total.stereo[0] += spatial.stereo[0] * request.volume;
             total.stereo[1] += spatial.stereo[1] * request.volume;
@@ -4258,6 +4333,7 @@ impl AudioBackend {
         }
         for (qpath, voice) in &mut self.loop_voices {
             let total = totals.get(qpath);
+            voice.water_origin = total.and_then(|t| t.water_origin);
             let pitch = total.and_then(|t| t.pitch).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.5, 2.0);
             if (voice.pitch - pitch).abs() > 1e-4 {
                 voice.pitch = pitch;
@@ -4496,7 +4572,12 @@ impl AudioBackend {
                 (fallback(), false)
             };
             if self.rate == 0.0 { player.pause(); }
-            self.loop_voices.insert(key, LoopVoice { pitch: 1.0, qpath: qpath.clone(), player, wet_player, sound: retained_sound, gains, steam_audio_capable, doppler: 1.0 });
+            let origin = {
+                let mut origins = self.loops.iter().filter(|r| self.loop_key(r) == key).map(|r| r.origin);
+                origins.next().filter(|_| origins.next().is_none())
+            };
+            if let Some(origin) = origin { player.set_source_water(self.source_is_submerged(origin)); }
+            self.loop_voices.insert(key, LoopVoice { water_origin: origin, pitch: 1.0, qpath: qpath.clone(), player, wet_player, sound: retained_sound, gains, steam_audio_capable, doppler: 1.0 });
         }
         if split && !self.river_loops.is_empty() {
             for key in selected.iter().filter(|key| key.starts_with(RIVER_LOOP_PREFIX)) {
@@ -4660,9 +4741,12 @@ impl AudioBackend {
         // music (14) must stay intelligible even when the camera is submerged.
         // Preserve Steam Audio's spatial treatment of positional emote music;
         // only its final routing bypasses the underwater gameplay bus.
-        let is_dry_voice = matches!(request.channel, 8 | 11 | 14);
+        let water_recording_local = (matches!(request.origin, SoundOrigin::Local) || request.entity == self.listener.entity)
+            && (request.qpath.starts_with("sound/japro/water/underwater/")
+                || request.qpath.starts_with("sound/japro/water/transitions/"));
+        let is_dry_voice = matches!(request.channel, 8 | 11 | 14) || water_recording_local;
         let voice_mixer = if is_dry_voice { &self.music_mixer } else { &self.mixer };
-        let own_send = !world_positional && !matches!(request.channel, 8 | 9 | 11 | 13 | 14)
+        let own_send = !is_dry_voice && !world_positional && !matches!(request.channel, 8 | 9 | 11 | 13 | 14)
             && matches!(request.origin, SoundOrigin::Local | SoundOrigin::Entity(_) | SoundOrigin::Fixed(_));
         gains.eal_local_wet.store(own_send, Ordering::Relaxed);
         let wet_player = if !is_dry_voice
@@ -4730,7 +4814,51 @@ impl AudioBackend {
                 self.mixer.connect(send, false).detach();
             }
         }
+        if !is_dry_voice { player.set_source_water(self.source_is_submerged(request.origin)); }
         self.voices.push(Voice { loop_start, player, wet_player, sound: retained_sound, gains, request, steam_audio_capable, volume, doppler: 1.0 });
+    }
+
+    /// Tidewater one-shots keep the authored sample-rate variation without
+    /// changing the global timescale or allocating/copying decoded PCM.
+    pub fn play_water_shot(&mut self, request: SoundRequest, sound: Arc<RegisteredSound>, volume: f32, pitch: f32, limit: usize) {
+        self.reap_finished_voices();
+        let group = request.qpath.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        if self.voices.len() >= MAX_VOICES - 8 || self.voices.iter().filter(|v| v.loop_start.is_none()
+            && v.request.qpath.rsplit_once('/').is_some_and(|(p, _)| p == group)).count() >= limit { return; }
+        let mut pitched = (*sound).clone();
+        pitched.sample_rate = source::SampleRate::new((sound.sample_rate.get() as f32 * pitch.clamp(0.5, 2.0)).round() as u32).unwrap_or(sound.sample_rate);
+        pitched.legacy_asset = false;
+        pitched.legacy_pcm = Default::default();
+        self.play_scaled(request, Arc::new(pitched), volume.clamp(0.0, 1.0));
+    }
+
+    /// Stable independent ambient beds. Existing gain smoothing and the
+    /// mixer clock manage fades, pausing, time scale and device restart.
+    pub fn set_water_bed(&mut self, path: &str, origin: SoundOrigin, sound: Arc<RegisteredSound>, volume: f32) {
+        self.reap_finished_voices();
+        let volume = volume.clamp(0.0, 1.0);
+        if let Some(v) = self.voices.iter_mut().find(|v| v.loop_start.is_some() && v.request.qpath == path) {
+            v.request.origin = origin;
+            v.volume = volume;
+            return;
+        }
+        if self.voices.len() >= MAX_VOICES - 8 { return; }
+        self.play_with_loop(SoundRequest { qpath: path.to_owned(), entity: 1023, channel: 0, origin }, sound, volume, Some(0));
+    }
+    pub fn stop_water_bed(&mut self, path: &str) {
+        if let Some(i) = self.voices.iter().position(|v| v.loop_start.is_some() && v.request.qpath == path) {
+            let v = self.voices.remove(i);
+            self.retire(v.player, v.wet_player, &v.gains);
+        }
+    }
+    pub fn clear_water_sounds(&mut self) {
+        let mut i = 0;
+        while i < self.voices.len() {
+            if self.voices[i].request.qpath.starts_with("sound/japro/water/") {
+                let v = self.voices.remove(i);
+                self.retire(v.player, v.wet_player, &v.gains);
+            } else { i += 1; }
+        }
     }
 
     /// Sparse river drop arrivals use the same positional route as other
@@ -5021,6 +5149,7 @@ impl AudioBackend {
         self.loops.clear();
         self.river_loops.clear();
         self.origins.clear();
+        self.last_water_route_frame = None;
         // A seek/unload discards room history. Native teardown stays on its
         // worker; the next frame starts a fresh bus if requested.
         if let Some(player) = self.eal_wet_player.take() { player.stop(); }
@@ -5140,7 +5269,9 @@ fn sound_spatialization_mode(
         SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => p,
         SoundOrigin::Local => unreachable!(),
     };
-    let mut spatial = spatialize_detail_mode(origin, listener, request.channel, separation, jk2);
+    let mut spatial = if request.qpath == "sound/japro/water/ambience/surf_far.flac" {
+        spatialize_with_attenuation(origin, listener, separation, jk2, f32::MAX, 0.0, false)
+    } else { spatialize_detail_mode(origin, listener, request.channel, separation, jk2) };
     spatial.stereo = spatial.stereo.map(|gain| gain * volume);
     spatial.mono *= volume;
     spatial

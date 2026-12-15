@@ -314,6 +314,7 @@ impl App {
 
     /// In-game selections share the same taunt transport; Profile previews stay local.
     pub(in crate::app) fn play_game_emote(&mut self, emote: crate::emotes::Emote) {
+        if self.fishing.active(){self.stop_fishing();}
         if self.live_connected() {
             if let Some(id) = crate::emotes::network::wire_id(&emote) {
                 self.live_input.queue_emote_taunt(id);

@@ -216,7 +216,7 @@ impl Default for WorldFlareRenderer {
 /// Legacy and enhanced draws share one Slang module and bind group layouts.
 const FLARE_RECIPE: native::Recipe<'static> = {
     const SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/world_flares.slang"));
-    native::Recipe { vertex: SOURCE, fragment: SOURCE, groups: &[&[0, 1, 2], &[0, 1, 2]] }
+    native::Recipe { tidewater: false, vertex: SOURCE, fragment: SOURCE, groups: &[&[0, 1, 2], &[0, 1, 2]] }
 };
 
 fn flare_draw_layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {

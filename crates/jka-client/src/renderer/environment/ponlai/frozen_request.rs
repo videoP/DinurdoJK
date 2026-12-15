@@ -87,7 +87,12 @@ impl Inputs {
         // Blue Water even with zero added airglow. Fade in a night-only EV offset;
         // retain upstream standalone exposure and all physical lighting inputs.
         let night_offset=if day.engine.is_some(){-2.0*day.night_visibility}else{0.};
-        let look=std::sync::Arc::new(super::display_state::FrozenLook::new(&day,shares,&state,key_lift,self.sky_fill,self.exposure_offset+night_offset)?);
+        let mut look=super::display_state::FrozenLook::new(&day,shares,&state,key_lift,self.sky_fill,self.exposure_offset+night_offset)?;
+        look.sea_haze=super::display_state::SeaHaze::new(&haze,self.band_push,f64::from(scale)).map_err(|e|eprintln!("[PONLAI] sea haze: {e}")).ok();
+        // LightShafts.ts `update`'s fogVisibility: the haze's transmittance toward the flare's body
+        // from the eye (VolumetricHaze.ts `transmittance`)
+        if let Some(h)=look.sea_haze.as_ref(){look.bloom.flare.transmittance=super::display_state::sky_transmittance(eye[1],look.bloom.flare.direction,h);}
+        let look=std::sync::Arc::new(look);
         // Host::desire seals the identity against actual immutable depth bytes.
         // A zero digest here is not a valid disk-cache key.
         Ok(Request{key:CaptureKey{scene_digest:[0;32],size:self.cube_size,pre_exposure_bits:scale.to_bits(),eye_bits:self.eye.to_array().map(f32::to_bits)},

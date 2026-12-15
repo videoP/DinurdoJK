@@ -161,11 +161,12 @@ impl Renderer {
         let pd=slot.field.outputs().pressure_divergence.unwrap_or(&self.zero);
         Some(device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Ocean2 height inputs"),layout:&self.height_layout,entries:&[b(0,params),t(4,pd),t(5,&a.material[2]),t(6,&a.material[3]),s(7,&self.clamp),s(8,&self.repeat)]}))
     }
-    pub fn encode_eye(&self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,index:usize,waves:&wgpu::BindGroup,eye:[f32;3],time:f32,spacing:f32,result:&wgpu::Buffer)->bool{
+    pub fn encode_eye(&self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,index:usize,waves:&wgpu::BindGroup,eye:[f32;3],time:f32,spacing:f32,result:&wgpu::Buffer,params_override:Option<&wgpu::Buffer>)->bool{
         if self.epoch!=timeline_epoch() {return false;}
         let Some(slot)=self.slots[index].as_ref() else{return false};
-        let Some(group)=self.height_group(device,slot,&slot.eye_params) else{return false};
-        queue.write_buffer(&slot.eye_params,0,bytemuck::cast_slice(&[[slot.center[0],slot.center[1],EXTENT_M,slot.plane/OCEAN_UNITS_PER_METER],[eye[0],eye[1]-slot.plane/OCEAN_UNITS_PER_METER,eye[2],time],[if self.fft{1.0}else{0.0},0.0,spacing,0.0]]));
+        let params=params_override.unwrap_or(&slot.eye_params);
+        let Some(group)=self.height_group(device,slot,params) else{return false};
+        queue.write_buffer(params,0,bytemuck::cast_slice(&[[slot.center[0],slot.center[1],EXTENT_M,slot.plane/OCEAN_UNITS_PER_METER],[eye[0],eye[1]-slot.plane/OCEAN_UNITS_PER_METER,eye[2],time],[if self.fft{1.0}else{0.0},0.0,spacing,0.0]]));
         let output=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Ocean2 eye result"),layout:&self.eye_layout,entries:&[b(0,result)]});
         let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Ocean2 combined eye height"),timestamp_writes:None});
         pass.set_pipeline(&self.eye_pipeline);pass.set_bind_group(0,&group,&[]);pass.set_bind_group(1,&self.empty,&[]);pass.set_bind_group(2,waves,&[]);pass.set_bind_group(3,&output,&[]);pass.dispatch_workgroups(1,1,1);true
@@ -278,14 +279,14 @@ impl Surface {
         match self { Self::Ocean2(r)=>r.begin(device,time,samples,wire,||load(false)), Self::Coast(r)=>r.begin(device,time,samples,wire,||load(true)) }
     }
     pub fn set_terrain_source(&mut self,source:Option<&std::sync::Arc<super::upstream_coast::Source>>,debug:u8,dump:u32,swell_deg:f32,
-        tint:[f32;3],transparency:f32,coast:[f32;12],lod:[[f32;4];2],detail:[f32;4]){
-        if let Self::Coast(r)=self { r.set_terrain_source(source,debug,dump,swell_deg,tint,transparency,coast,lod,detail); }
+        tint:[f32;3],transparency:f32,coast:[f32;12],lod:[[f32;4];2],detail:[f32;4],optimized:[f32;2]){
+        if let Self::Coast(r)=self { r.set_terrain_source(source,debug,dump,swell_deg,tint,transparency,coast,lod,detail,optimized); }
     }
     pub fn prepare(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,index:usize,waves:&wgpu::BindGroup,centre:[f32;2],plane:f32,eye:[f32;3],time:f32,spacing:f32,mask:&super::OceanMasks){
         each!(self,r=>r.prepare(device,queue,encoder,index,waves,centre,plane,eye,time,spacing,mask))
     }
-    pub fn encode_eye(&self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,index:usize,waves:&wgpu::BindGroup,eye:[f32;3],time:f32,spacing:f32,result:&wgpu::Buffer)->bool{
-        each!(self,r=>r.encode_eye(device,queue,encoder,index,waves,eye,time,spacing,result))
+    pub fn encode_eye(&self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,index:usize,waves:&wgpu::BindGroup,eye:[f32;3],time:f32,spacing:f32,result:&wgpu::Buffer,params_override:Option<&wgpu::Buffer>)->bool{
+        each!(self,r=>r.encode_eye(device,queue,encoder,index,waves,eye,time,spacing,result,params_override))
     }
     pub fn encode_probe(&self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,index:usize,waves:&wgpu::BindGroup,camera:&blue_water_gpu::original_surface::SurfaceCamera,spacing:f32,near:bool,boundary:&wgpu::Buffer,target:&wgpu::TextureView){
         each!(self,r=>r.encode_probe(device,queue,encoder,index,waves,camera,spacing,near,boundary,target))

@@ -38,7 +38,7 @@ const SURFACE: &[u32] = &[
 /// The post layout, bindings 0 through 28 without gaps.
 const POST: &[u32] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-    26, 27, 28,
+    26, 27, 28, 29,
 ];
 
 /// The grass layout, and the private blade material layout that replaces it.
@@ -127,11 +127,14 @@ pub(crate) enum ScreenShader {
     AoField,
     /// Needs `DJK_SAMPLES` (render_defined).
     AoFieldMsaa,
+    ReefAo,
+    ReefAoMsaa,
     /// BSP glass transmission, and its camera-only coverage mask.
     GlassWorld,
     GlassWorldMask,
     /// Blades from the compact instance buffer, and from GPU-prepared instances.
     Grass,
+    Reef,
     GrassPrepared,
     GrassShadow,
     /// The alpha-tested tuft caster.
@@ -188,10 +191,13 @@ impl ScreenShader {
             PhotoDownsample => (slang!("passes/photo_downsample_generated"), &[&[0]]),
             PhotoProjection => (slang!("passes/photo_projection_generated"), &[&[0, 1, 2]]),
             AoField => (slang!("passes/ao_field_generated"), &[&[0, 1], &[0, 1]]),
+            ReefAo => (slang!("passes/reef_ao_generated"), &[&[0, 1], &[0, 1]]),
+            ReefAoMsaa => (slang!("passes/reef_ao_msaa_generated"), &[&[0, 1], &[0, 1]]),
             AoFieldMsaa => (slang!("passes/ao_field_msaa_generated"), &[&[0, 1], &[0, 1]]),
             // The third group is `ocean::optics::layout`.
             GlassWorld => (slang!("passes/glass_world_generated"), &[CAMERA, SURFACE, &[0, 1, 2, 3, 4, 5, 6, 7]]),
             GlassWorldMask => (slang!("passes/glass_world_generated"), &[CAMERA]),
+            Reef => (slang!("effects/reef_generated"), &[&[0, 1, 2], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]),
             Grass => (slang!("effects/grass_generated"), &[CAMERA, GRASS, RECEIVER, &[0]]),
             GrassPrepared => (slang!("effects/grass_prepared_generated"), &[CAMERA, GRASS, RECEIVER, &[0]]),
             GrassShadow => (slang!("effects/grass_shadow_generated"), &[&[0], &[0]]),
@@ -310,8 +316,7 @@ pub(crate) fn render_defined(
 ) -> wgpu::RenderPipeline {
     let (source, groups) = shader.parts();
     let source = format!("{defines}{}", compose(source));
-    let recipe = native::Recipe {
-        vertex: &source,
+    let recipe = native::Recipe { tidewater: false, vertex: &source,
         fragment: &source,
         groups,
     };

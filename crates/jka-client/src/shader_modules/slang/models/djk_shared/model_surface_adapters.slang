@@ -71,7 +71,7 @@ float4 source_material_color(VertexOut input, float4 tex) {
     let geometric = normalize(input.normal);
     let n = source_tangent_normal(geometric, input.world_position, input.uv, normal_texel.rgb);
     let v = normalize(camera.camera_pos_time.xyz - input.world_position);
-    let ambient = draw.classic_ambient.xyz / 255.0;
+    let ambient = draw.classic_ambient.xyz / 255.0 * twModelAmbient(input.world_position,n);
     let half_lambert = (uint(draw.source_fresnel.w) & 1u) != 0u;
 
     SourceLighting sum;
@@ -83,7 +83,7 @@ float4 source_material_color(VertexOut input, float4 tex) {
         n,
         v,
         draw.classic_direction.xyz,
-        draw.classic_directed.xyz,
+        draw.classic_directed.xyz * twModelDirect(input.world_position,n),
         draw.source_phong,
         half_lambert
     );
@@ -93,7 +93,7 @@ float4 source_material_color(VertexOut input, float4 tex) {
         n,
         v,
         draw.classic_sun_direction.xyz,
-        draw.classic_sun_directed.xyz,
+        draw.classic_sun_directed.xyz * twModelDirect(input.world_position,n),
         draw.source_phong,
         half_lambert
     );
@@ -120,6 +120,18 @@ float4 shaded_color(VertexOut input, float4 tex) {
     if (ENABLE_SOURCE_MATERIAL) {
         return source_material_color(input, tex);
     }
+#if DJK_ENABLE_TIDEWATER_LIGHTING
+    let draw = skin_draws[input.draw_index];
+    if (draw.params.y != 0u && draw.color.a > -3.0 && !twModelExcluded && tw_receiver::eligible(input.world_position)) {
+        let n = normalize(input.normal);
+        let lighting = clamp(input.tw_classic_ambient * twModelAmbient(input.world_position,n) + input.tw_classic_direct * twModelDirect(input.world_position,n), float3(0.0), float3(1.0));
+        var applied = lighting;
+        if ((draw.params.y & 2u) != 0u) {
+            applied = select(lighting <= float3(0.04045), lighting / 12.92, pow((lighting + float3(0.055)) / 1.055, float3(2.4)));
+        }
+        return lit_color(input.normal, input.world_position, tex) * float4(draw.color.rgb * applied, input.color.a);
+    }
+#endif
     return lit_color(input.normal, input.world_position, tex) * input.color;
 }
 

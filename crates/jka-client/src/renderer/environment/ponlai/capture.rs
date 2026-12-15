@@ -51,7 +51,21 @@ pub struct Cube {
     pub(super) environment_texture:wgpu::Texture,
     pub environment:wgpu::TextureView,
     pub environment_read:f32,
+    /// The seen panorama baked with this cube (sky_bake SEEN_PANORAMA, the same store and read as
+    /// the environment's source): the sky the sea reflects (Water.ts `sky.sample`).
+    pub(super) seen_texture:wgpu::Texture,
+    pub seen:wgpu::TextureView,
+    /// The haze's light volume over the sea (r_tidewaterPonlaiSea): for each of SEA_HAZE_FACES, the
+    /// grid's rows SEA_HAZE_ROWS (the horizon and below) of the face's frozen volume, stacked in y.
+    pub(super) haze_texture:wgpu::Texture,
+    pub haze:wgpu::TextureView,
 }
+/// The side faces whose haze volumes the sea reads, in block order (+X, -X, +Z, -Z).
+pub const SEA_HAZE_FACES:[u32;4]=[0,1,4,5];
+/// The first grid row kept and the rows per face: the horizon's row (45) with the tricubic
+/// filter's margin above it, down to the grid's last row.
+pub const SEA_HAZE_ROWS:[u32;2]=[42,48];
+pub fn sea_haze_size()->[u32;3]{let g=super::haze_gpu::SIZE;[g[0],SEA_HAZE_ROWS[1]*SEA_HAZE_FACES.len() as u32,g[2]]}
 impl Cube {
     pub(super) fn new(device:&wgpu::Device,key:CaptureKey)->Self{
         let texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai stationary sky + cloud layers"),size:wgpu::Extent3d{width:key.size,height:key.size,depth_or_array_layers:10},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::RENDER_ATTACHMENT|wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
@@ -65,7 +79,13 @@ impl Cube {
         let [w,h]=super::sky_bake::ENVIRONMENT_SOURCE;
         let environment_texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai frozen environment source"),size:wgpu::Extent3d{width:w,height:h,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
         let environment=environment_texture.create_view(&Default::default());
-        Self{key,texture,view,faces,cloud_faces,wind_origin:[0.;2],cloud_height:1.,down_texture,down,irradiance_texture,irradiance,environment_texture,environment,environment_read:0.}
+        let [sw,sh]=super::sky_bake::SEEN_PANORAMA;
+        let seen_texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai frozen seen panorama"),size:wgpu::Extent3d{width:sw,height:sh,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
+        let seen=seen_texture.create_view(&Default::default());
+        let [hw,hh,hd]=sea_haze_size();
+        let haze_texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai frozen sea haze"),size:wgpu::Extent3d{width:hw,height:hh,depth_or_array_layers:hd},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D3,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::COPY_SRC|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
+        let haze=haze_texture.create_view(&Default::default());
+        Self{key,texture,view,faces,cloud_faces,wind_origin:[0.;2],cloud_height:1.,down_texture,down,irradiance_texture,irradiance,environment_texture,environment,environment_read:0.,seen_texture,seen,haze_texture,haze}
     }
     /// Undo the original dome's pre-exposure when consuming this linear capture.
     /// This is NOT the final display exposure or tone curve.
@@ -108,10 +128,25 @@ impl Capture {
         encoder.copy_texture_to_texture(source.as_image_copy(),p.cube.irradiance_texture.as_image_copy(),source.size());p.irradiance_encoded=true;Ok(())
     }
     /// Freeze the environment's source with the irradiance, in the same submission.
-    pub(super) fn freeze_environment(&mut self,encoder:&mut wgpu::CommandEncoder,source:&wgpu::Texture,read:f64)->Result<(),String>{
+    pub(super) fn freeze_environment(&mut self,encoder:&mut wgpu::CommandEncoder,source:&wgpu::Texture,seen:&wgpu::Texture,read:f64)->Result<(),String>{
         let p=self.pending.as_mut().ok_or("no pending Ponlai capture")?;
         if p.next!=0||source.format()!=wgpu::TextureFormat::Rgba16Float||source.size()!=p.cube.environment_texture.size()||!read.is_finite()||read<=0.{return Err("invalid frozen Ponlai environment source".into());}
-        encoder.copy_texture_to_texture(source.as_image_copy(),p.cube.environment_texture.as_image_copy(),source.size());p.cube.environment_read=read as f32;Ok(())
+        if seen.format()!=wgpu::TextureFormat::Rgba16Float||seen.size()!=p.cube.seen_texture.size(){return Err("invalid frozen Ponlai seen panorama".into());}
+        encoder.copy_texture_to_texture(source.as_image_copy(),p.cube.environment_texture.as_image_copy(),source.size());
+        encoder.copy_texture_to_texture(seen.as_image_copy(),p.cube.seen_texture.as_image_copy(),seen.size());p.cube.environment_read=read as f32;Ok(())
+    }
+    /// Keep a side face's haze light volume over the sea (SEA_HAZE_FACES), in the face's own submission.
+    pub(super) fn freeze_haze(&mut self,encoder:&mut wgpu::CommandEncoder,face:u32,light:&wgpu::Texture)->Result<(),String>{
+        let p=self.pending.as_mut().ok_or("no pending Ponlai capture")?;
+        let Some(block)=SEA_HAZE_FACES.iter().position(|&f|f==face) else {return Ok(());};
+        let g=super::haze_gpu::SIZE;
+        if light.size()!=(wgpu::Extent3d{width:g[0],height:g[1],depth_or_array_layers:g[2]})||light.format()!=wgpu::TextureFormat::Rgba16Float{return Err("invalid Ponlai haze light volume".into());}
+        let [first,rows]=SEA_HAZE_ROWS;
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo{texture:light,mip_level:0,origin:wgpu::Origin3d{x:0,y:first,z:0},aspect:wgpu::TextureAspect::All},
+            wgpu::TexelCopyTextureInfo{texture:&p.cube.haze_texture,mip_level:0,origin:wgpu::Origin3d{x:0,y:rows*block as u32,z:0},aspect:wgpu::TextureAspect::All},
+            wgpu::Extent3d{width:g[0],height:rows,depth_or_array_layers:g[2]});
+        Ok(())
     }
     /// Clear the independent lower background in pre-exposed linear radiance.
     /// Uses the same diffuse sea-body and night-ambient inputs as SkyBake, without

@@ -266,7 +266,7 @@ impl Renderer {
         // parked. Such entries are rebuilt from the retained prepared source.
         let resident = resident.filter(|entry| {
             let world = &entry.world;
-            (!crate::renderer::rc_material_capture_requested() || world.rc_static_scene.is_some() || !self.ray_tracing_supported)
+            (!crate::renderer::rc_material_capture_requested(self.relighting_mode) || world.rc_static_scene.is_some() || !self.ray_tracing_supported)
                 && world.remap_scene_format == self.scene_format()
                 && world.remap_msaa_samples == self.msaa_samples
                 && world.remap_picmip == self.picmip
@@ -351,6 +351,7 @@ impl Renderer {
             self.scene_format(),
             self.msaa_samples,
             self.ray_tracing_supported,
+            crate::renderer::rc_material_capture_requested(self.relighting_mode),
             initial_shader_variant.legacy_fog,
             &self.white,
             &self.missing,
@@ -376,6 +377,7 @@ impl Renderer {
             &self.grass_renderer,
             &self.surface_sprite_effect_renderer,
             self.ocean_enabled,
+            self.ocean_settings.reef.enabled,
             self.compress_pbr_companions(),
             self.picmip,
             if self.bc_compression_supported { self.texture_compression } else { 0 },

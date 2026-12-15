@@ -20,6 +20,7 @@ struct Control {
     finished: AtomicBool,
     paused: AtomicBool,
     speed: AtomicU32,
+    source_water: AtomicBool,
 }
 
 pub(super) struct Player {
@@ -40,6 +41,9 @@ impl Player {
     }
     pub(super) fn speed(&self) -> f32 { f32::from_bits(self.control.speed.load(Ordering::Relaxed)) }
     pub(super) fn is_legacy(&self) -> bool { self.legacy }
+    pub(super) fn set_source_water(&self, wet: bool) {
+        self.control.source_water.store(wet, Ordering::Relaxed);
+    }
     pub(super) fn detach(mut self) { self.detached = true; }
 }
 impl Drop for Player {
@@ -124,7 +128,7 @@ impl FrameReader {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MixPart { Direct, Wet, Native }
-struct Input { reader: FrameReader, control: Arc<Control>, part: MixPart }
+struct Input { reader: FrameReader, control: Arc<Control>, part: MixPart, water_mix: f32 }
 impl Drop for Input {
     fn drop(&mut self) { self.control.finished.store(true, Ordering::Release); }
 }
@@ -147,8 +151,8 @@ impl Mixer {
     pub(super) fn connect_part<S: Source + Send + 'static>(&self, source: S, legacy: bool, part: MixPart) -> Player {
         self.reap_retired();
         let control = Arc::new(Control { stopped: AtomicBool::new(false), finished: AtomicBool::new(false),
-            paused: AtomicBool::new(false), speed: AtomicU32::new(1.0f32.to_bits()) });
-        let input = Input { reader: FrameReader::new(source, !legacy), control: Arc::clone(&control), part };
+            paused: AtomicBool::new(false), speed: AtomicU32::new(1.0f32.to_bits()), source_water: AtomicBool::new(false) });
+        let input = Input { reader: FrameReader::new(source, !legacy), control: Arc::clone(&control), part, water_mix: 0.0 };
         // On overflow/disconnect the rejected Input is dropped and marks the
         // returned handle finished. Never block the simulation or audio thread.
         let _ = self.sender.try_send(input);
@@ -172,7 +176,7 @@ fn mixer_with_block(rate: NonZeroU32, block_frames: usize) -> (Mixer, MixerSourc
     (Mixer { sender, clock: Arc::clone(&clock), retired: std::sync::Mutex::new(retired) },
         MixerSource { receiver, active: Vec::with_capacity(MAX_INPUTS), retire,
             clock, rate, block_frames, block: [[0.0; 2]; LIVE_BLOCK_FRAMES],
-            cursor: block_frames * 2, diagnostic_game: false })
+            cursor: block_frames * 2, diagnostic_game: false, water_filters: None })
 }
 
 pub(super) struct MixerSource {
@@ -185,9 +189,14 @@ pub(super) struct MixerSource {
     block: [[f32; 2]; LIVE_BLOCK_FRAMES],
     cursor: usize,
     diagnostic_game: bool,
+    water_filters: Option<[super::underwater::UnderwaterFilter; 2]>,
 }
 impl MixerSource {
     pub(super) fn enable_acoustic_stems(&mut self) { self.diagnostic_game = true; }
+    pub(super) fn enable_water_buses(&mut self, air: super::underwater::UnderwaterControl, water: super::underwater::UnderwaterControl) {
+        let rate = self.rate.get();
+        self.water_filters = Some([air, water].map(|c| super::underwater::UnderwaterFilter::new(c, rate)));
+    }
     fn retire_input(retire: &SyncSender<Input>, input: Input) {
         // Publish completion now, not when the control thread frees the DSP.
         input.control.finished.store(true, Ordering::Release);
@@ -212,6 +221,8 @@ impl MixerSource {
         }
         let block = &mut self.block[..self.block_frames];
         block.fill([0.0; 2]);
+        let mut water = [[0.0_f32; 2]; LIVE_BLOCK_FRAMES];
+        let water_enabled = self.water_filters.is_some();
         let rate = self.rate.get();
         let stem = if self.diagnostic_game { super::acoustic_stem() } else { 0 };
         let mut i = 0;
@@ -228,12 +239,41 @@ impl MixerSource {
                 _ => true,
             };
             let mut done = false;
-            for sum in block.iter_mut() {
-                let Some(frame) = voice.reader.frame_with_step(step) else { done = true; break; };
-                if audible { sum[0] += frame[0]; sum[1] += frame[1]; }
+            // One routing decision per voice/block; no per-voice filter or raycast.
+            let target = if water_enabled && voice.control.source_water.load(Ordering::Relaxed) { 1.0 } else { 0.0 };
+            let route_step = 1.0 / (rate as f32 * 0.01).max(1.0);
+            if voice.water_mix == 0.0 && target == 0.0 {
+                for sum in block.iter_mut() {
+                    let Some(frame) = voice.reader.frame_with_step(step) else { done = true; break; };
+                    if audible { sum[0] += frame[0]; sum[1] += frame[1]; }
+                }
+            } else if voice.water_mix == 1.0 && target == 1.0 {
+                for sum in water[..self.block_frames].iter_mut() {
+                    let Some(frame) = voice.reader.frame_with_step(step) else { done = true; break; };
+                    if audible { sum[0] += frame[0]; sum[1] += frame[1]; }
+                }
+            } else {
+                for (air, wet) in block.iter_mut().zip(water.iter_mut()) {
+                    let Some(frame) = voice.reader.frame_with_step(step) else { done = true; break; };
+                    voice.water_mix += (target - voice.water_mix).clamp(-route_step, route_step);
+                    if audible {
+                        for ch in 0..2 {
+                            let v = frame[ch] * voice.water_mix;
+                            air[ch] += frame[ch] - v;
+                            wet[ch] += v;
+                        }
+                    }
+                }
             }
             if done { Self::retire_input(&self.retire, self.active.remove(i)); }
             else { i += 1; }
+        }
+        if let Some([air_filter, water_filter]) = &mut self.water_filters {
+            for (air, wet) in block.iter_mut().zip(water.iter()) {
+                for ch in 0..2 {
+                    air[ch] = air_filter.process(air[ch], rate) + water_filter.process(wet[ch], rate);
+                }
+            }
         }
         self.clock.fetch_add(self.block_frames as u64, Ordering::Release);
         self.cursor = 0;

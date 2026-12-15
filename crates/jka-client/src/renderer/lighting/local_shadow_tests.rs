@@ -334,6 +334,7 @@ fn local_cubemap_captured_entity_blocks_baked_light_on_all_faces_on_gpu() {
             &device,
             &queue,
             &[surface],
+            glam::Vec3::ZERO,
             None,
             None,
             false,

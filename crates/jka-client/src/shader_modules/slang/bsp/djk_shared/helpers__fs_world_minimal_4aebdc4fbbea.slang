@@ -42,6 +42,17 @@ if (((camera.render_flags.y & (3u << 24u)) != 0u)) {
         let lightmap_color = textureSample(lightmap_texture, lightmap_sampler, input.lightmap_uv).rgb;
         base = float4(implicit_lightmap_rgb(base.rgb, lightmap_color), base.a);
     }
+    if (ENABLE_FORWARD_CLOUD_SHADOWS) {
+        // Cloud shadow on the lighting term; flat normal from screen derivatives,
+        // computed outside the material branch so the derivatives stay uniform.
+        let cloud_p = input.world_ao.xyz;
+        var cloud_n = cross(ddx(cloud_p), ddy(cloud_p));
+        if (dot(cloud_n, camera.camera_pos_time.xyz - cloud_p) < 0.0) { cloud_n = -cloud_n; }
+        if ((((material_flags() & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP)) != 0u && input.lightmap_uv.x >= 0.0)
+            || ((material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u && (material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u))) {
+            base = float4(base.rgb * forward_cloud_gain(cloud_p, cloud_n), base.a);
+        }
+    }
     if ((ENABLE_STATIC_BSP_AO && (camera.render_flags.y & 1u) != 0u
         && (material_tc_gen() == 1u || (material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) != 0u || (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u))) {
         base = float4(base.rgb * clamp(input.world_ao.w, 0.0, 1.0), base.a);

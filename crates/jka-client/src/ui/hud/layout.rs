@@ -38,6 +38,7 @@ pub enum HudElementId {
     YawSpeed,
     /// DinurdoJK `cg_killfeed`: top-right obituary list.
     KillFeed,
+    DepthMeter,
 }
 
 impl HudElementId {
@@ -45,7 +46,7 @@ impl HudElementId {
     // position is now the clickable `OverlayMode::Trace` egui menu, which
     // isn't a draggable HUD element. The variant, its cvar prefix and its
     // offset field stay (see `element`/`element_mut`) so old configs still load.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Health,
         Self::Shield,
         Self::Ammo,
@@ -76,6 +77,7 @@ impl HudElementId {
         Self::VerticalSpeed,
         Self::YawSpeed,
         Self::KillFeed,
+        Self::DepthMeter,
     ];
 
     pub fn label(self) -> &'static str {
@@ -111,6 +113,7 @@ impl HudElementId {
             Self::VerticalSpeed => "VERTICAL SPEED",
             Self::YawSpeed => "YAW SPEED",
             Self::KillFeed => "KILL FEED",
+            Self::DepthMeter => "DEPTH METER",
 
         }
     }
@@ -148,6 +151,7 @@ impl HudElementId {
             Self::VerticalSpeed => "cg_hudVerticalSpeed",
             Self::YawSpeed => "cg_hudYawSpeed",
             Self::KillFeed => "cg_hudKillFeed",
+            Self::DepthMeter => "cg_hudDepthMeter",
 
         }
     }
@@ -340,6 +344,9 @@ pub struct HudLayout {
     pub vertical_speed: HudElementLayout,
     pub yaw_speed: HudElementLayout,
     pub kill_feed: HudElementLayout,
+    pub depth_meter: HudElementLayout,
+    pub depth_meter_enabled: bool,
+    pub depth_meter_color: [f32; 3],
 
     pub snap_to_grid: bool,
     pub grid_size: f32,
@@ -383,6 +390,9 @@ impl Default for HudLayout {
             vertical_speed: HudElementLayout { offset: [-3.05, -2.725], scale: 0.99, ..HUD_UNMOVED },
             yaw_speed: HudElementLayout { offset: [2.95, -2.725], scale: 0.99, ..HUD_UNMOVED },
             kill_feed: HudElementLayout { offset: [0.0, -3.0], ..HUD_UNMOVED },
+            depth_meter: HUD_UNMOVED,
+            depth_meter_enabled: true,
+            depth_meter_color: [1.0; 3],
 
             // Authored default placements, taken from Bucky.cfg.
             health: HudElementLayout {
@@ -449,6 +459,7 @@ impl HudLayout {
             HudElementId::VerticalSpeed => self.vertical_speed,
             HudElementId::YawSpeed => self.yaw_speed,
             HudElementId::KillFeed => self.kill_feed,
+            HudElementId::DepthMeter => self.depth_meter,
 
         }
     }
@@ -486,6 +497,7 @@ impl HudLayout {
             HudElementId::VerticalSpeed => &mut self.vertical_speed,
             HudElementId::YawSpeed => &mut self.yaw_speed,
             HudElementId::KillFeed => &mut self.kill_feed,
+            HudElementId::DepthMeter => &mut self.depth_meter,
 
         }
     }
@@ -793,6 +805,12 @@ pub(crate) fn hud_stock_rect(
             else { virtual_rect(0.0, 240.0, 640.0, 240.0) }
         }
         HudElementId::VelocityCompass => virtual_rect(0.0, 288.0, 640.0, 32.0),
+        HudElementId::DepthMeter => {
+            // Match the text line box; keep the handle and text aligned at any aspect.
+            let line = 14.0 * sy;
+            HudRect { x: w as f32 * 0.5 - 5.0 * line, y: 82.0 * sy,
+                width: 10.0 * line, height: line }
+        }
         // Same column `killfeed::build_killfeed` draws into, six rows tall.
         HudElementId::KillFeed => {
             let [x, y, width, height] =
@@ -1237,6 +1255,7 @@ mod neighbor_resize_tests {
             ("cg_hudEnemyInfo", "tl -3.937 0.000 1.007 1.000 1.000"),
             ("cg_hudMiniScores", "tl 2.825 1.946 0.996 1.000 1.000"),
             ("cg_hudKillFeed", "tl 0.000 -3.000 1.000 1.000 1.000"),
+            ("cg_hudDepthMeter", "tl 0.000 0.000 1.000 1.000 1.000"),
             ("cg_hudFlagStatus", "tl 0.000 0.000 1.000 1.000 1.000"),
         ] {
             let id = HudElementId::from_cvar(name).unwrap();

@@ -12,8 +12,8 @@ use crate::ocean::{links, OceanSettings};
 use crate::ui::color_picker::hex;
 use crate::ui::kit::Tone;
 
-const RENDERERS: [&str; 4] = ["Off / JKA", "Godot", "Hybrid", "Lakes / ponds"];
-const RENDERER_TYPES: [u8; 4] = [0, 1, 3, 4];
+const RENDERERS: [&str; 5] = ["Off / JKA", "Godot", "Hybrid", "Lakes / ponds", "Tidewater"];
+const RENDERER_TYPES: [u8; 5] = [0, 1, 3, 4, 5];
 const MAP_SIZES: [u32; 4] = [128, 256, 512, 1024];
 const CASCADE_FIELDS: [(&str, &str, f32, f32); 12] = [
     ("Tile length X", "Repeat size along X, in metres. Larger values carry broader waves and repeat less often.", 1.0, 2000.0),
@@ -148,7 +148,7 @@ impl App {
                 }
             }),
             "Water renderer",
-            "How map water is promoted. Off keeps stock JKA water. Lakes / ponds uses Half-Life 2 (Source) water over subtle noise relief, without ocean FFT or an infinite horizon. Switch live to compare; sky and clouds are independent.",
+            "How map water is promoted. Off keeps stock JKA water. Lakes / ponds uses Half-Life 2 (Source) water over subtle noise relief, without ocean FFT or an infinite horizon. Tidewater is the Tidewater open ocean (FFT, foam, CDLOD), no shore yet. Switch live to compare; sky and clouds are independent.",
             "r_ocean", &RENDERERS, RENDERER_TYPES.iter().position(|&kind| kind == self.ocean_type()).unwrap_or(2));
         rows.pending_key("ocean");
         if !self.video.ocean {
@@ -158,12 +158,193 @@ impl App {
         if !self.applied_ocean {
             rows.note("Ocean resources need Apply: this renderer started without them.", Tone::Warning);
         }
+        rows.section("Marine environment");
+        rows.cvar_switch("Procedural fish", "Tidewater fish, rays and turtles in suitable submerged habitats. Client-side decoration; applies live.",
+            "r_marineFish", self.video.ocean_settings.marine_fish);
+        rows.cvar_slider("Fish density", "Population multiplier. Adds or hides whole persistent schools without reseeding existing fish. 1 = original density.",
+            "r_marineFishDensity", self.video.ocean_settings.marine_fish_density, 0.25, 4.0, 0.05);
+        rows.set_default(Some(Value::Number(1.0)));
+        self.reef_rows(rows);
         match self.video.ocean_settings.backend {
             3 => self.lake_rows(rows),
+            4 => self.tidewater_rows(rows),
             0 => self.godot_ocean_rows(rows),
             _ => self.hybrid_rows(rows),
         }
         title
+    }
+
+    fn reef_rows(&self, rows: &mut Rows) {
+        let reef = self.video.ocean_settings.reef;
+        rows.section("Procedural coral reef");
+        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.reef.enabled = on) }),
+            "Coral reef", "Tidewater's procedural coral and sponge meshes. First enable on a loaded map requires a reload; subsequent on/off and density changes are live.", "r_reef", reef.enabled);
+        if !reef.enabled { return; }
+        rows.slider(act(|app, value| if let Value::Number(v) = value { app.edit_shared_ocean(|o| o.reef.min_depth = v) }),
+            "Minimum depth (m)", "Shallowest attachment depth. Updates live; individual shapes must still fit underwater.", "r_reefMinDepth", reef.min_depth, 0.0, 300.0, 0.5);
+        rows.set_default(Some(Value::Number(1.5)));
+        rows.slider(act(|app, value| if let Value::Number(v) = value { app.edit_shared_ocean(|o| o.reef.max_depth = v) }),
+            "Maximum depth (m)", "Deepest attachment depth. Updates live.", "r_reefMaxDepth", reef.max_depth, 0.0, 300.0, 0.5);
+        rows.set_default(Some(Value::Number(30.0)));
+        rows.slider(act(|app, value| if let Value::Number(v) = value { app.edit_shared_ocean(|o| o.reef.max_slope = v) }),
+            "Maximum slope (degrees)", "0 is horizontal, 90 permits any upward-facing slope. Updates live.", "r_reefMaxSlope", reef.max_slope, 0.0, 90.0, 1.0);
+        rows.set_default(Some(Value::Number(60.0)));
+        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.reef.material_filter = on) }),
+            "Restrict seabed materials", "Use authored JKA surface material flags. Off allows any eligible submerged floor, including metal.", "r_reefMaterialFilter", reef.material_filter);
+        if reef.material_filter {
+            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.reef.sand = on) }), "Sand", "Allow colonies to attach to this underwater material.", "r_reefMaterialSand", reef.sand);
+            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.reef.rock = on) }), "Rock", "Allow colonies to attach to this underwater material.", "r_reefMaterialRock", reef.rock);
+            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.reef.gravel = on) }), "Gravel", "Allow colonies to attach to this underwater material.", "r_reefMaterialGravel", reef.gravel);
+            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.reef.dirt = on) }), "Dirt", "Allow colonies to attach to this underwater material.", "r_reefMaterialDirt", reef.dirt);
+            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.reef.mud = on) }), "Mud", "Allow colonies to attach to this underwater material.", "r_reefMaterialMud", reef.mud);
+            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.reef.other = on) }), "Other materials (including metal)", "Allow colonies to attach to this underwater material.", "r_reefMaterialOther", reef.other);
+        }
+        rows.note("0 = off, 1 = original relative abundance, 2 = double density. Species retain Tidewater's depth preferences.", Tone::Dim);
+        for (i, density) in reef.densities().into_iter().enumerate() {
+            rows.slider(act_n(|app, n, value| if let Value::Number(v) = value { app.edit_shared_ocean(|o| o.reef.set_density(n as usize, v)) }, i as u32),
+                crate::ocean::reef::LABELS[i], "Independent density multiplier (0 disables this species).", crate::ocean::reef::CVARS[i], density, 0.0, 2.0, 0.05);
+            rows.set_default(Some(Value::Number(1.0)));
+        }
+    }
+
+    fn tidewater_rows(&self, rows: &mut Rows) {
+        use crate::ocean::{TidewaterSettings, OCEAN_UNITS_PER_METER};
+        let o = &self.video.ocean_settings;
+        let d = OceanSettings::default();
+        let wind = self.video.weather_wind;
+        let default_wind = crate::ocean::AtmosphericWind::default();
+        let wind_mps = wind.speed / OCEAN_UNITS_PER_METER;
+        rows.section("Sea state");
+        rows.note("Wind and wave settings are shared with the other applicable ocean models. Tidewater uses its own four-cascade FFT. At the waterline it draws its own lens split and meniscus; below it, its own underwater medium.", Tone::Faint);
+        rows.choice(act(|app, value| if let Value::Index(k) = value {
+                if let Some(p) = TidewaterSettings::CONDITIONS.get(k) {
+                    // Batch both settings into the existing shared wind setter:
+                    // one coherent ocean snapshot plus weather/sky publication.
+                    TidewaterSettings::apply_conditions(&mut app.video.ocean_settings, k);
+                    app.video.ocean_settings = app.video.ocean_settings.sanitize();
+                    app.set_weather_wind_speed(p.wind * OCEAN_UNITS_PER_METER);
+                }
+            }),
+            "Conditions", "Tidewater Calm, Breezy, Choppy and Storm. Sets shared wind, wave height and chop plus fetch and whitecaps. Leaves headings and clarity alone.",
+            "", &["Calm", "Breezy", "Choppy", "Storm"], TidewaterSettings::conditions_index(o, wind_mps));
+        // No default preset reset: archived shared settings can describe a custom sea.
+        rows.set_default(None);
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_speed(n * OCEAN_UNITS_PER_METER) }),
+            "Wind speed (m/s)", "Shared atmospheric wind. Drives local wind waves and whitecaps. Tidewater's spectral range is 0.5..30 m/s.",
+            "r_weatherWind", wind_mps.clamp(0.5, 30.0), 0.5, 30.0, 0.1);
+        rows.set_default(Some(Value::Number(default_wind.speed / OCEAN_UNITS_PER_METER)));
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_direction(n) }),
+            "Wind direction", "Shared atmospheric wind heading in degrees. The authored map ocean can override Tidewater's wave heading.",
+            "r_weatherWind", wind.direction.rem_euclid(360.0), 0.0, 360.0, 1.0);
+        rows.set_default(Some(Value::Number(default_wind.direction.rem_euclid(360.0))));
+        macro_rules! tw {
+            ($label:literal, $help:literal, $cvar:literal, $($f:ident).+ ; $lo:expr, $hi:expr, $step:expr) => {
+                rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.$($f).+ = n) }),
+                    $label, $help, $cvar, o.$($f).+, $lo, $hi, $step);
+                rows.set_default(Some(Value::Number(d.$($f).+)));
+            };
+        }
+        tw!("Fetch (km)", "Distance the wind has blown over open water: longer fetch, longer and higher waves.", "r_tidewaterFetch", tidewater.fetch; 5.0, 2000.0, 1.0);
+        rows.logarithmic_last();
+        tw!("Choppiness", "Shared horizontal displacement strength. Tidewater maps the shared default to 0.9 and caps its own chop at 1.6.", "r_blueWaterChoppiness", blue_water_waves.choppiness; 0.0, 4.0, 0.01);
+        let max_height = TidewaterSettings::height_for_swell(2.0).min(60.0);
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.blue_water_waves.height = n) }),
+            "Swell size / wave height (m)", "Shared master wave height. Tidewater scales local and swell energy relative to the shared default; 0 is flat. This range corresponds to its upstream swell slider; higher saved values from Hybrid are retained but capped for Tidewater.",
+            "r_blueWaterHeight", o.blue_water_waves.height.min(max_height), 0.0, max_height, 0.01);
+        rows.set_default(Some(Value::Number(d.blue_water_waves.height)));
+        tw!("Swell direction", "Shared ocean swell heading. The local wind sea follows Weather; the long swell follows this heading unless map authoring overrides it.", "r_blueWaterDirection", blue_water_waves.direction; -180.0, 180.0, 1.0);
+        tw!("Whitecaps", "More whitecaps form at less compression and last longer. Independent of post-simulation foam brightness/gain.", "r_tidewaterWhitecaps", tidewater.whitecaps; 0.0, 1.0, 0.01);
+        tw!("Foam gain", "Shared post-simulation foam strength. Changes visible coverage without regenerating the spectrum.", "r_oceanFoamGain", foam_gain; 0.0, 16.0, 0.05);
+        rows.section("Water");
+        rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.tidewater.ponlai_sea = k == 1) }),
+            "Sea lighting", "Tidewater: Tidewater's own water material. Ponlai: the same Tidewater waves, foam and simulation shaded with Ponlai's sea lighting (reflection lobe over the unresolved slopes, darkened horizon band, Beckmann sun glint, Lee et al. water body). Clarity and water colours apply to Tidewater lighting only.",
+            "r_tidewaterPonlaiSea", &["Tidewater", "Ponlai"], usize::from(o.tidewater.ponlai_sea));
+        rows.set_default(Some(Value::Index(usize::from(d.tidewater.ponlai_sea))));
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.hybrid_transparency = n) }),
+            "Clarity", "Shared ocean transparency. Lower means more suspended sediment and plankton (greener, murkier). Tidewater surface range: 0.3..2.",
+            "r_hybridTransparency", o.hybrid_transparency.clamp(0.3, 2.0), 0.3, 2.0, 0.01);
+        rows.set_default(Some(Value::Number(d.hybrid_transparency)));
+        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.hybrid_ssr = on) }),
+            "Water reflections (SSR)", "Shared with Hybrid. Trace scene reflections; the environment reflection remains when off.",
+            "r_hybridSSR", o.hybrid_ssr);
+        rows.set_default(Some(Value::Bool(d.hybrid_ssr)));
+        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.tidewater.source_hints = on) }),
+            "Source shader hints", "Use each promoted JKA water shader's hue for default water, scattering, crest and underwater fog colors. Custom picker values override their individual hints. Off uses the shared colors; wave settings and clarity are unchanged.",
+            "r_tidewaterSourceHints", o.tidewater.source_hints);
+        rows.set_default(Some(Value::Bool(d.tidewater.source_hints)));
+        for (target, label, help, cvar, rgb, default) in [
+            (0u32, "Water color", "Transmitted light through 5 m of water at clarity 1. Darker channels are absorbed more; sky reflection stays independent. RGB values are linear.", "r_tidewaterWaterColor", o.tidewater.water_color, d.tidewater.water_color),
+            (1, "Scattering color", "Color and strength of in-scattered light in the water. RGB 1 maps to 0.1 per metre at clarity 1. Also changes extinction; clarity still scales it.", "r_tidewaterScatteringColor", o.tidewater.scattering_color, d.tidewater.scattering_color),
+            (2, "Wave crest color", "Sunlight scattered through thin wave crests. The original Tidewater crest-light strength is unchanged.", "r_tidewaterCrestColor", o.tidewater.crest_color, d.tidewater.crest_color),
+            (3, "Underwater fog color (Godot)", "Shared Godot fog color. Tidewater uses it below the waterline only with the Tidewater underwater medium off (A/B section). Separate from Tidewater's physical surface optics.", "r_oceanFogColor", o.optics.fog_color, d.optics.fog_color),
+        ] {
+            rows.color(act_n(|app, n, value| if let Value::Color(rgb) = value {
+                app.edit_shared_ocean(|o| match n {
+                    0 => o.tidewater.water_color = rgb,
+                    1 => o.tidewater.scattering_color = rgb,
+                    2 => o.tidewater.crest_color = rgb,
+                    _ => o.optics.fog_color = rgb,
+                });
+            }, target), label, help, cvar, rgb, &[]);
+            rows.set_default(Some(Value::Color(default)));
+        }
+        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.tidewater.map_authoring = on) }),
+            "Map-authored sea state", "Let the first real map/server-authored ocean override wave headings and multiply wave height, chop and whitecaps without changing the saved shared controls.",
+            "r_tidewaterMapAuthoring", o.tidewater.map_authoring);
+        rows.set_default(Some(Value::Bool(d.tidewater.map_authoring)));
+        if o.tidewater.map_authoring && !self.authored_oceans.is_empty() {
+            rows.note("Map sea state active. Displayed sliders are saved shared values; the map modifies the effective Tidewater sea.", Tone::Dim);
+        }
+        rows.section("Underwater");
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+            app.edit_shared_ocean(|o| {
+                o.tidewater.shafts_strength = n;
+                // An explicit slider edit supersedes the old on/off menu bit.
+                o.tidewater.ab &= !32u16;
+            });
+        }), "Light shafts strength", "Underwater sun rays. 0 skips the shaft pass; 1 is the original strength. Applies live to Tidewater and Ponlai sea lighting. Requires underwater lighting, medium and waterline.",
+            "r_tidewaterShaftsStrength", if o.tidewater.ab & 32 == 0 { o.tidewater.shafts_strength } else { 0.0 }, 0.0, 10.0, 0.1);
+        rows.set_default(Some(Value::Number(d.tidewater.shafts_strength)));
+        rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.tidewater.caustics = k.min(1) as u8) }),
+            "Caustics", "Caustics while the camera is underwater. Tidewater: its own caustics on the seabed and models. Fluid Ninja: the lakes' animated Ninja caustics on everything below the surface (needs Fluid Ninja in the build; otherwise Tidewater's stay). Above water Tidewater's are used either way.",
+            "r_tidewaterCaustics", &["Tidewater", "Fluid Ninja"], usize::from(o.tidewater.caustics.min(1)));
+        rows.set_default(Some(Value::Index(usize::from(d.tidewater.caustics))));
+        if o.tidewater.caustics >= 1 {
+            rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.tidewater.ninja_caustics_gain = n) }),
+                "Ninja caustics strength", "Strength of the Fluid Ninja caustics underwater. 1 is the lakes' raw strength, which the open-ocean water hides.",
+                "r_tidewaterNinjaCausticsGain", o.tidewater.ninja_caustics_gain, 0.0, 20.0, 0.1);
+            rows.set_default(Some(Value::Number(d.tidewater.ninja_caustics_gain)));
+        }
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+            app.edit_shared_ocean(|o| {
+                o.tidewater.snow_density = n;
+                // An explicit slider edit supersedes the old on/off menu bit.
+                o.tidewater.ab &= !64u16;
+            });
+        }), "Marine snow density", "Number of drifting debris specks underwater. 0 disables the draw, 1 is the default (half the original density), 2 is the original density. Applies live to Tidewater and Ponlai sea lighting.",
+            "r_tidewaterSnowDensity", if o.tidewater.ab & 64 == 0 { o.tidewater.snow_density } else { 0.0 }, 0.0, 4.0, 0.1);
+        rows.set_default(Some(Value::Number(d.tidewater.snow_density)));
+        rows.color(act(|app, value| if let Value::Color(rgb) = value { app.edit_shared_ocean(|o| o.tidewater.snow_color = rgb) }),
+            "Marine snow color", "Tint of the drifting debris specks underwater, multiplying the light that reaches their depth. Linear RGB; upstream is a slightly green white.",
+            "r_tidewaterSnowColor", o.tidewater.snow_color, &[]);
+        rows.set_default(Some(Value::Color(d.tidewater.snow_color)));
+        rows.section("A/B features");
+        rows.note("Each switch is one r_tidewaterAB bit, for comparing looks and cost. All on is the full port.", Tone::Faint);
+        for (bit, label, help) in [
+            (1u32, "Underwater lighting", "Caustics and the underwater light maps on the seabed, world and models."),
+            (2, "Horizon extension", "Sea rings past the map out to the horizon."),
+            (4, "Seabed refraction trace", "The refracted seabed seen through the surface from above."),
+            (8, "Waterline", "Tidewater's lens split and meniscus. Off uses the Godot submerged composite before the water."),
+            (16, "Underwater medium", "Tidewater's participating medium below the waterline. Off uses the Godot underwater fog."),
+            (128, "Sea haze", "Marine air haze and sun rays above water. Off automatically when map or native fog is active."),
+            (256, "Lens droplets", "Water drops on the lens after surfacing."),
+        ] {
+            let mask = bit as u16;
+            rows.switch(act_n(|app, bit, value| if let Value::Bool(on) = value {
+                app.edit_shared_ocean(|o| if on { o.tidewater.ab &= !(bit as u16) } else { o.tidewater.ab |= bit as u16 });
+            }, bit), label, help, "r_tidewaterAB", o.tidewater.ab & mask == 0);
+            rows.set_default(Some(Value::Bool(true)));
+        }
     }
 
     fn lake_rows(&self, rows: &mut Rows) {
@@ -246,13 +427,28 @@ impl App {
         }
         rows.section("Hybrid ocean");
         rows.note("Shared FFT ocean with selectable surface and underwater materials.", Tone::Faint);
-        let count = if jka_ninja::INCLUDED { 5 } else { 4 };
-        let labels = ["Original", "Optimized", "Sky only", "Adaptive + glints", "Ninja + FFT"];
-        rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.hybrid_material = k.min(4) as u8) }),
+        let count = if jka_ninja::INCLUDED { 6 } else { 4 };
+        let labels = ["Original", "Optimized", "Sky only", "Adaptive + glints", "Ninja + FFT", "Ninja FFT (optimized)"];
+        rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.hybrid_material = k.min(5) as u8) }),
             "Ocean quality",
-            "Hybrid surface material. Adaptive (experimental) keeps native-resolution pixels and FFT geometry, restores near fine ripples and pixel-size sun sparkles, and skips fully filtered FFT reads farther away. Optimized removes those details. Sky only is optimized with SSR forced off. Original is the full Bluewater material. Changes apply live.",
+            "Hybrid surface material. Adaptive (experimental) keeps native-resolution pixels and FFT geometry, restores near fine ripples and pixel-size sun sparkles, and skips fully filtered FFT reads farther away. Optimized removes those details. Sky only is optimized with SSR forced off. Original is the full Bluewater material. Ninja FFT (optimized) experiments with interpolated offshore slopes and fine noise. Changes apply live.",
             "r_hybridMaterial", &labels[..count], usize::from(o.hybrid_material));
-        if o.hybrid_material == 4 && o.ninja_preset == 1 && jka_ninja::INCLUDED {
+        if o.hybrid_material == 5 && jka_ninja::INCLUDED {
+            rows.section("Ninja FFT optimized (offshore)");
+            let band_labels = ["Per-pixel FFT", "Vertex interpolation"];
+            rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.ninja_ocean_heavy_shading = k.min(1) as u8) }),
+                "Heavy waves", "Compare direct FFT shading to interpolated vertex attributes; geometry is unchanged.",
+                "r_ninjaOceanHeavyShading", &band_labels, usize::from(o.ninja_ocean_heavy_shading));
+            rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.ninja_ocean_medium_shading = k.min(1) as u8) }),
+                "Medium waves", "Compare direct FFT shading to interpolated vertex attributes.",
+                "r_ninjaOceanMediumShading", &band_labels, usize::from(o.ninja_ocean_medium_shading));
+            rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_shared_ocean(|o| o.ninja_ocean_fine_shading = k.min(2) as u8) }),
+                "Fine waves", "Replace fine FFT shading with moving noise, or keep only its unresolved roughness.",
+                "r_ninjaOceanFineShading", &["Per-pixel FFT", "Noise ripples", "Roughness only"], usize::from(o.ninja_ocean_fine_shading));
+            rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.ninja_ocean_noise_strength = n) }),
+                "Noise strength", "Slope strength relative to the fine FFT cascade.", "r_ninjaOceanNoiseStrength", o.ninja_ocean_noise_strength, 0.0, 2.0, 0.05);
+        }
+        if (o.hybrid_material == 5 || (o.hybrid_material == 4 && o.ninja_preset == 1)) && jka_ninja::INCLUDED {
             self.coast_rows(rows);
         }
 

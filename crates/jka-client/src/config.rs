@@ -288,9 +288,10 @@ pub struct AudioSettings {
     pub voice_volume: f32,
     pub music_volume: f32,
     pub emote_music_volume: f32,
-    /// Listener-based gameplay sound muffling: 0 off, 1 subtle, 2 normal, 3 heavy.
+    /// Tidewater depth-dependent gameplay muffling: 0 off, 2 on (1/3 legacy aliases).
     pub underwater: u8,
     pub river_volume: f32,
+    pub water_sounds: crate::cgame::sound_presenter::WaterSoundSettings,
     /// `s_ambientVolume`: level of the map's ambient sound sets (not in stock JKA).
     pub ambient_volume: f32,
     pub variometer: bool,
@@ -360,6 +361,7 @@ impl Default for AudioSettings {
             emote_music_volume: 0.5,
             underwater: 2,
             river_volume: 1.0,
+            water_sounds: Default::default(),
             ambient_volume: 1.0,
             variometer: false,
             variometer_style: 0,

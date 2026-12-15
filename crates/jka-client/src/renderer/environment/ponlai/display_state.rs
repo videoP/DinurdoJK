@@ -87,6 +87,26 @@ impl State{
         for (name,values) in fields{s.set(1,2,name,values)?;}Ok(())
     }
 }
+/// The haze medium the Ponlai sea's own composite reads (VolumetricHaze.ts `apply`/`fogOver`, over
+/// the cube's frozen light volumes: capture.rs SEA_HAZE_FACES), from the request's HazeState.
+#[derive(Clone,Copy,Debug)]
+pub struct SeaHaze {
+    pub far:f32,pub slices:[f32;4],pub grid:[f32;3],pub switches:[f32;4],
+    pub sigma:[f32;3],pub layer:[f32;3],pub ground:[f32;3],pub band_push:f32,
+    /// The light volume's pre-exposure (PreExposure.ts P scale), divided out on read.
+    pub pre_exposure:f32,
+}
+impl SeaHaze {
+    pub fn new(haze:&super::haze_state::HazeState,band_push:f64,pre_exposure:f64)->Result<Self,String>{
+        fn get<const N:usize>(h:&super::haze_state::HazeState,n:&str)->Result<[f32;N],String>{
+            let v=h.get(n).ok_or_else(||format!("missing {n}"))?;if v.len()<N||v.iter().any(|x|!x.is_finite()){return Err(format!("invalid {n}"));}
+            Ok(std::array::from_fn(|i|v[i] as f32))
+        }
+        if !band_push.is_finite()||!pre_exposure.is_finite()||pre_exposure<=0.{return Err("invalid Ponlai sea haze inputs".into());}
+        Ok(Self{far:get::<1>(haze,"haze.far")?[0],slices:get(haze,"haze.slices")?,grid:get(haze,"haze.gridSize")?,switches:get(haze,"haze.switches")?,
+            sigma:get(haze,"haze.sigma")?,layer:get(haze,"haze.layer")?,ground:get(haze,"haze.ground")?,band_push:band_push as f32,pre_exposure:pre_exposure as f32})
+    }
+}
 /// Frozen artistic state and incident-meter inputs. Retained with the actually
 /// displayed cube, not read from the current slider during an unfinished bake.
 #[derive(Clone,Debug)]
@@ -99,6 +119,73 @@ pub struct FrozenLook {
     pub key_dir:[f64;3],pub key_is_moon:bool,
     pub sun_dir:[f64;3],pub moon_dir:[f64;3],pub moon_phase:f64,
     pub engine:Option<super::day_cycle::EngineLighting>,pub night_visibility:f64,
+    /// RenderStages.ts `shared.skyLift` (AmbientRelight.ts `lowSunSkyLift`), for the sea's reflection.
+    pub sky_lift:f64,
+    /// The haze medium for the Ponlai sea's composite (set by the request's assembly).
+    pub sea_haze:Option<SeaHaze>,
+    /// PhysicalBloom.ts `update`'s keys and LightShafts.ts's flare, for the frame-grade bloom.
+    pub bloom:Bloom,
+}
+/// The bloom's land and sky sets and the levels' weights (PhysicalBloom.ts `update`, the display
+/// look's `bloom` keys at the sun's elevation, the night's display weight and the cloud), the
+/// factor it is added with (Pipeline.ts `u.bloom`) and the flare it carries (LightShafts.ts).
+#[derive(Clone,Copy,Debug)]
+pub struct Bloom {
+    /// threshold, knee, share, cap, skyThreshold, skyKnee, skyShare, skyCap, w0..w7
+    pub keys:[f64;16],
+    /// look.strengths.bloom x ( 1 + tone 0.5 ) x ( 1 + night NIGHT.bloom ): TONE and NIGHT.bloom
+    /// are 0 in production (Pipeline.ts `TONE`, PipelineDisplay.ts `NIGHT`).
+    pub factor:f64,
+    pub flare:Flare,
+}
+pub const BLOOM_KEYS:[&str;16]=["threshold","knee","share","cap","skyThreshold","skyKnee","skyShare","skyCap","w0","w1","w2","w3","w4","w5","w6","w7"];
+/// The flare's body (LightShafts.ts `setSun`, `setMoon`, `update`): the sun's, or the moon's while
+/// it is the key. Scene units; `transmittance` the haze's toward it from the eye (`air.transmittance`).
+#[derive(Clone,Copy,Debug)]
+pub struct Flare {
+    pub direction:[f64;3],pub color:[f64;3],
+    /// GLOW: the glow's radiance over its irradiance by the body's elevation (times MOON_FLARE.gain)
+    pub glow:f64,
+    /// GLOW_WIDTH or MOON_FLARE.width (frame heights), GLOW_TINT (the sun's) or white
+    pub width:f64,pub tint:[f64;3],
+    /// SUN_DISC_RADIUS or MOON_ANGULAR_RADIUS (radians)
+    pub radius:f64,
+    pub transmittance:f64,
+}
+impl Flare {
+    // LightShafts.ts GLOW, GLOW_WIDTH, GLOW_TINT, MOON_FLARE; lighting/SunDisc.ts SUN_DISC_RADIUS
+    // (Radiometry.ts SUN_DISPLAY_RADIUS, scale 1); sky/NightSky.ts MOON_ANGULAR_RADIUS.
+    fn new(sun_dir:[f64;3],sun_color:[f64;3],moon_dir:[f64;3],key_color:[f64;3],moon:bool)->Self{
+        let smooth=|x:f64,a:f64,b:f64|{let t=((x-a)/(b-a)).clamp(0.,1.);t*t*(3.-2.*t)};
+        let direction=if moon{moon_dir}else{sun_dir};
+        let elevation=direction[1].clamp(-1.,1.).asin().to_degrees();
+        let glow=mix(0.8,1.9,smooth(elevation,4.,7.))*if moon{14.8}else{1.};
+        let color=if moon{let y=0.2126*key_color[0]+0.7152*key_color[1]+0.0722*key_color[2];key_color.map(|c|mix(c,y,0.95))}else{sun_color};
+        Self{direction,color,glow,width:if moon{0.0347}else{0.045},tint:if moon{[1.;3]}else{[1.15,1.,1.]},
+            radius:if moon{5.*0.0045}else{1.1f64.to_radians()},transmittance:1.}
+    }
+}
+/// HazeDepth.ts `meanExtinctionAt`
+fn mean_extinction_at(a0:f64,b0:f64,layer:[f64;3],ground:[f64;3])->f64{
+    let a=a0.min(b0).max(0.);let b=a0.max(b0).max(0.);let span=b-a;
+    let share=|x:f64|if x<1e-3{1.-x/2.+x*x/6.}else{(1.-(-x).exp())/x};
+    let low=a.min(layer[2]);let under=b.min(layer[2])-low;
+    let density=if b>layer[2]{layer[0]*under/span.max(1e-30)}else{layer[0]};
+    let ua=a-ground[1];let ub=b-ground[1];let w2=ground[2]*ground[2];
+    let r=(ua*ua+w2).sqrt()+(ub*ub+w2).sqrt();
+    density*(-low/layer[1]).exp()*share(under/layer[1])+ground[0]*(1.-(ua+ub)/r.max(1e-6))
+}
+/// HazeDepth.ts `skyTransmittance` with BandMatrix.ts `bandToDisplayColor`: the medium's
+/// transmittance from `height` (m) toward `direction` to the atmosphere's top, its luminance.
+pub fn sky_transmittance(height:f64,direction:[f64;3],haze:&SeaHaze)->f64{
+    const BOTTOM:f64=6_360_000.;const TOP:f64=6_460_000.;
+    let f=|v:[f32;3]|v.map(f64::from);let (layer,ground,sigma)=(f(haze.layer),f(haze.ground),f(haze.sigma));
+    let dy=direction[1].max(1e-4);let r=height+BOTTOM;
+    let length=-r*dy+(r*r*dy*dy+(TOP-r)*(TOP+r)).sqrt();
+    let tau=length*mean_extinction_at(height,height+dy*length,layer,ground);
+    let t=sigma.map(|s|(-tau*s).exp());let s=f64::from(haze.band_push);
+    let lum=|c:[f64;3]|0.2126*c[0]+0.7152*c[1]+0.0722*c[2];let y=lum(t);
+    lum(t.map(|c|(c*(1.+s)-y*s).clamp(0.,1.)))
 }
 impl FrozenLook {
     pub fn new(day:&super::day_cycle::DaySnapshot,shares:[f64;4],state:&super::sky_track::FrameState,key_lift:bool,sky_fill:f64,offset:f64)->Result<Self,String>{
@@ -106,12 +193,16 @@ impl FrozenLook {
         let cloud=super::weather::clouded_share(shares);let night=day.weights(cloud);let rising=day.rising();
         let grade=State::new(day.elevation,night.display,cloud,shares[3],rising)?;
         let keys=super::exposure_keys::keys_at(day.elevation,night.exposure,shares,rising);
-        let key_color=state.get("sky.keyColor").ok_or("missing Ponlai display key colour")?.try_into().map_err(|_|"invalid Ponlai display key colour")?;
+        let key_color:[f64;3]=state.get("sky.keyColor").ok_or("missing Ponlai display key colour")?.try_into().map_err(|_|"invalid Ponlai display key colour")?;
         let (_,lifted_key_y)=state.lifted_key(key_lift)?;
         let key_dir:[f64;3]=state.get("sky.keyDir").ok_or("missing Ponlai key direction")?.try_into().map_err(|_|"invalid Ponlai key direction")?;
         let key_is_moon=state.get("sky.keyIsMoon").and_then(|v|v.first()).copied().ok_or("missing Ponlai moon-key flag")?>0.;
+        let sun_color:[f64;3]=state.get("sky.sunColor").ok_or("missing Ponlai sun colour")?.try_into().map_err(|_|"invalid Ponlai sun colour")?;
+        let d=&table()["display"];
+        let bloom=Bloom{keys:BLOOM_KEYS.map(|k|keyed(&d["bloom"],day.elevation,night.display,cloud,false,k)),factor:n(&d["strengths"]["bloom"]),
+            flare:Flare::new(day.sun_dir,sun_color,day.moon_dir,key_color,key_is_moon)};
         Ok(Self{grade,keys,key_color,lifted_key_y,sky_fill,offset,has_clouds:["clouds.coverage","clouds.streaks"].iter().any(|n|state.get(n).is_some_and(|v|v[0]>0.)),
-            key_dir,key_is_moon,sun_dir:day.sun_dir,moon_dir:day.moon_dir,moon_phase:day.moon_phase,engine:day.engine,night_visibility:day.night_visibility})
+            key_dir,key_is_moon,sun_dir:day.sun_dir,moon_dir:day.moon_dir,moon_phase:day.moon_phase,engine:day.engine,night_visibility:day.night_visibility,sky_lift:super::weather::low_sun_sky_lift(day.elevation,cloud),sea_haze:None,bloom})
     }
     /// A frozen/cached sky uses the upstream paused/cut meter branch (snap).
     /// The caller must obtain irradiance from the same displayed cube.

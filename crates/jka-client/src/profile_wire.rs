@@ -72,6 +72,49 @@ pub fn encode_cosmetics(color: u8, value: PackedCosmetics) -> String {
     format!("{color}z1{}", encode64(&bytes))
 }
 
+/// Session-only fishing trophies. Zero is empty; low five bits are the stable
+/// Tidewater species table index plus one, next eight bits quantize its weight.
+/// Keep the old 72 cosmetic bits intact (all 32 jaPRO bits are occupied).
+pub const FISH_SLING_SLOTS: usize = 4;
+pub type FishSling = [u16; FISH_SLING_SLOTS];
+pub const FISH_WIRE_SPECIES: u16 = 18;
+
+pub fn pack_fish(species: usize, weight_fraction: f32) -> u16 {
+    if species >= FISH_WIRE_SPECIES as usize || !weight_fraction.is_finite() { return 0; }
+    (species as u16 + 1) | (((weight_fraction.clamp(0.0, 1.0)*255.0).round() as u16) << 5)
+}
+pub fn unpack_fish(word: u16) -> Option<(usize, f32)> {
+    let species = word & 31;
+    if species == 0 || species > FISH_WIRE_SPECIES || word >> 13 != 0 { return None; }
+    Some((usize::from(species-1), f32::from(word >> 5)/255.0))
+}
+fn decode_fish_tail(tail: &[u8]) -> Option<FishSling> {
+    let body = tail.strip_prefix(b"f1")?;
+    // Eight bytes / eleven base64url chars, canonical encoding only.
+    if body.len() != 11 { return None; }
+    let bytes = decode64(body)?;
+    if bytes.len() != 8 { return None; }
+    let slots = std::array::from_fn(|i| u16::from_le_bytes([bytes[2*i], bytes[2*i+1]]));
+    if slots.iter().any(|&w| w != 0 && unpack_fish(w).is_none()) { return None; }
+    Some(slots)
+}
+pub fn decode_fish_sling(value: &[u8]) -> FishSling {
+    let Some((_, suffix)) = split_color(value) else { return [0; FISH_SLING_SLOTS] };
+    if decode_received_cosmetics(value).is_none() || suffix.len() < 14 { return [0; FISH_SLING_SLOTS]; }
+    decode_fish_tail(&suffix[14..]).unwrap_or_default()
+}
+/// Only emitted on live, explicitly fishing-enabled connections; never archived.
+pub fn encode_fish_sling(color: u8, cosmetics: PackedCosmetics, slots: FishSling) -> String {
+    let mut out = encode_cosmetics(color, cosmetics);
+    if slots.iter().any(|&w| unpack_fish(w).is_some()) {
+        let bytes: Vec<u8> = slots.into_iter().flat_map(|w| {
+            (if unpack_fish(w).is_some() {w} else {0}).to_le_bytes()
+        }).collect();
+        out.push_str("f1"); out.push_str(&encode64(&bytes));
+    }
+    out
+}
+
 pub fn decode_cosmetics(value: &[u8]) -> Option<(i32, PackedCosmetics)> {
     let (color, suffix) = split_color(value)?;
     let body = suffix.strip_prefix(b"z1".as_slice())?;
@@ -84,6 +127,16 @@ pub fn decode_cosmetics(value: &[u8]) -> Option<(i32, PackedCosmetics)> {
         hat: ((word >> 20) as u32) & HASH_MASK,
         cape: (word as u32) & HASH_MASK,
     }))
+}
+
+/// Network-only extension: retain the original cosmetic prefix even if the
+/// server truncates the optional fish tail. The cvar parser stays strict z1.
+pub fn decode_received_cosmetics(value: &[u8]) -> Option<(i32,PackedCosmetics)> {
+    let (_,suffix)=split_color(value)?;
+    if suffix.len()<=14 {return decode_cosmetics(value)}
+    let tail=&suffix[14..];
+    if !tail.starts_with(b"f1") && tail!=b"f" {return None}
+    decode_cosmetics(&value[..value.len()-tail.len()])
 }
 
 fn split_color(value: &[u8]) -> Option<(i32, &[u8])> {
@@ -275,6 +328,22 @@ mod tests {
         assert_eq!(text.len(), 15); // numeric saber + 14-character suffix
         assert_eq!(decode_cosmetics(text.as_bytes()), Some((4, value)));
         assert!(decode_cosmetics(b"4santahat").is_none());
+    }
+    #[test]
+    fn fish_tail_keeps_cosmetics_and_rejects_truncation() {
+        let cosmetics=PackedCosmetics{mask:0x80000001,hat:cosmetic_id("santahat"),cape:cosmetic_id("vadercape")};
+        let slots=[pack_fish(0,0.0),pack_fish(17,1.0),pack_fish(5,0.5),0];
+        let text=encode_fish_sling(4,cosmetics,slots);
+        assert_eq!(text.len(),28);
+        assert_eq!(decode_received_cosmetics(text.as_bytes()),Some((4,cosmetics)));
+        assert_eq!(decode_fish_sling(text.as_bytes()),slots);
+        assert_eq!(decode_cosmetics(text.as_bytes()),None); // never archive tail
+        for n in 15..text.len(){
+            assert_eq!(decode_received_cosmetics(&text.as_bytes()[..n]),Some((4,cosmetics)));
+            assert_eq!(decode_fish_sling(&text.as_bytes()[..n]),[0;4]);
+        }
+        assert_eq!(encode_fish_sling(4,cosmetics,[0;4]),encode_cosmetics(4,cosmetics));
+        assert_eq!(unpack_fish(19),None);assert_eq!(unpack_fish(0x8001),None);
     }
     #[test]
     fn compressed_ancestry_uses_two_coordinates_not_three_sparse_entries() {

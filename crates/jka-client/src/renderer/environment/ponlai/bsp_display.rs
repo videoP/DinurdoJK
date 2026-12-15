@@ -6,10 +6,12 @@ use wgpu::util::DeviceExt;
 const WGSL:&str=include_str!("bsp_display.wgsl");
 const SLANG:&str=include_str!("bsp_display.slang");
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub struct Target { pub format:wgpu::TextureFormat,pub samples:u32,pub sdr:bool }
+/// `frame`: the engine grades the whole frame with Ponlai's grade (post tone mapping 6), so the
+/// dome writes its exposed linear radiance with no grade of its own (implies !sdr, float target).
+pub struct Target { pub format:wgpu::TextureFormat,pub samples:u32,pub sdr:bool,pub frame:bool }
 impl Target {
-    pub fn supported(self)->bool{use wgpu::TextureFormat as F; if self.sdr {matches!(self.format,F::Rgba8Unorm|F::Bgra8Unorm|F::Rgba8UnormSrgb|F::Bgra8UnormSrgb|F::Rgba16Float)}else{self.format==F::Rgba16Float}}
-    fn output_mode(self)->f32{if !self.sdr{0.}else if self.format.is_srgb()||self.format==wgpu::TextureFormat::Rgba16Float{2.}else{1.}}
+    pub fn supported(self)->bool{use wgpu::TextureFormat as F; if self.frame {return !self.sdr&&self.format==F::Rgba16Float;} if self.sdr {matches!(self.format,F::Rgba8Unorm|F::Bgra8Unorm|F::Rgba8UnormSrgb|F::Bgra8UnormSrgb|F::Rgba16Float)}else{self.format==F::Rgba16Float}}
+    fn output_mode(self)->f32{if self.frame{-1.}else if !self.sdr{0.}else if self.format.is_srgb()||self.format==wgpu::TextureFormat::Rgba16Float{2.}else{1.}}
 }
 pub struct Display {target:Target,pipeline:wgpu::RenderPipeline,layout:wgpu::BindGroupLayout,sampler:wgpu::Sampler,screen:wgpu::Buffer,portal:wgpu::Buffer,groups:Option<[wgpu::BindGroup;2]>,cube:Option<Cube>,grade:Option<super::display_gpu::DisplayGpu>,noise:wgpu::TextureView,has_clouds:bool,
     /// One readback of the installed cube's frozen meter: buffer, map state, the cube's P.
@@ -129,6 +131,25 @@ impl Display {
         let state=look.grade.with_night_tint(tint);
         self.hdr_grade=state.hdr_grade();self.sdr_grade=state.sdr_grade();self.night_tint=tint;Ok(())
     }
+    /// Post tone mapping 6 parameters, in post.wgsl `ponlai_grade` order: balance columns,
+    /// desaturate/cool, tone in, tone out, curve, shade, highlight grey (bsp_display's Camera
+    /// fields from `balance0`, cloud/wind fields skipped). None until a frame-target cube is
+    /// installed and metered.
+    pub fn frame_grade(&self)->Option<[[f32;4];14]>{
+        if !self.target.frame||self.groups.is_none()||self.hdr_exposure.is_none(){return None;}
+        let mut a=[[0f32;4];14];
+        for i in 0..4{a[i].copy_from_slice(&self.hdr_grade[i*4..i*4+4]);}
+        for i in 0..10{a[4+i].copy_from_slice(&self.sdr_grade[i*4..i*4+4]);}
+        Some(a)
+    }
+    /// 2^EV of the displayed cube's meter: physical sky radiance to the dome's exposed linear.
+    pub fn sky_exposure(&self)->Option<f32>{self.hdr_exposure}
+    /// The screen camera uniform (its cloud blend and winds) and the current and previous layered
+    /// cubes (their cloud layers), for the bloom's flare visibility (bloom.rs).
+    pub fn screen_camera(&self)->&wgpu::Buffer{&self.screen}
+    pub fn cloud_layers(&self)->Option<(&wgpu::TextureView,&wgpu::TextureView)>{
+        let (view,_)=self.display_views.as_ref()?;Some((view,self.previous_views.as_ref().map_or(view,|(old,_)|old)))
+    }
     pub fn key(&self)->Option<&super::capture::CaptureKey>{self.cube.as_ref().map(|c|&c.key)}
     /// Meter and sky always come from the same displayed cube, even during replacement.
     pub fn irradiance(&self)->Option<&wgpu::TextureView>{self.cube.as_ref().map(|c|&c.irradiance)}
@@ -160,4 +181,4 @@ impl Display {
     }
 }
 
-#[cfg(test)] mod target_tests {use super::*;#[test]fn sdr_and_hdr_target_admission(){use wgpu::TextureFormat as F; for f in [F::Bgra8Unorm,F::Bgra8UnormSrgb,F::Rgba16Float]{let t=Target{format:f,samples:4,sdr:true};assert!(t.supported());assert_eq!(t.output_mode(),if f==F::Bgra8Unorm{1.}else{2.});}assert!(!Target{format:F::Bgra8Unorm,samples:1,sdr:false}.supported());assert_eq!(Target{format:F::Rgba16Float,samples:1,sdr:false}.output_mode(),0.);}}
+#[cfg(test)] mod target_tests {use super::*;#[test]fn sdr_and_hdr_target_admission(){use wgpu::TextureFormat as F; for f in [F::Bgra8Unorm,F::Bgra8UnormSrgb,F::Rgba16Float]{let t=Target{format:f,samples:4,sdr:true,frame:false};assert!(t.supported());assert_eq!(t.output_mode(),if f==F::Bgra8Unorm{1.}else{2.});}assert!(!Target{format:F::Bgra8Unorm,samples:1,sdr:false,frame:false}.supported());assert_eq!(Target{format:F::Rgba16Float,samples:1,sdr:false,frame:false}.output_mode(),0.);assert_eq!(Target{format:F::Rgba16Float,samples:1,sdr:false,frame:true}.output_mode(),-1.);}}

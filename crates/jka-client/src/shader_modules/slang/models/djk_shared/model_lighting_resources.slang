@@ -16,6 +16,24 @@ struct ModelCelestialShadows {
 [[vk::binding(9, 1)]] ConstantBuffer<ModelCelestialShadows> model_celestial : register(b9, space1);
 #endif
 
+// Blue Water cloud shadow map, shared with the world pass (bsp forward_cloud_shadows.slang).
+struct ModelCloudShadow {
+    float3 sun_direction;
+    float strength;
+    float2 wind_offset;
+    float2 camera;
+    float size;
+    float enabled;
+    float2 padding;
+    float4 clearing;
+    float4 transform;
+};
+#if !DJK_MODEL_GLASS
+[[vk::binding(12, 1)]] Texture2D<float4> model_cloud_map : register(t12, space1);
+[[vk::binding(13, 1)]] SamplerState model_cloud_sampler : register(s13, space1);
+[[vk::binding(14, 1)]] ConstantBuffer<ModelCloudShadow> model_cloud : register(b14, space1);
+#endif
+
 struct ModelIrradianceVolumeSettings {
     float4x4 light_from_world;
     float4 falloff_intensity;
@@ -29,3 +47,5 @@ struct ModelIrradianceVolumeSettings {
 [[vk::binding(10, 1)]] Texture3D<float4> entity_indirect_probes : register(t10, space1);
 [[vk::binding(11, 1)]] ConstantBuffer<ModelIrradianceVolumeSettings> entity_indirect_info : register(b11, space1);
 #endif
+
+#include "tidewater_receiver.slang"

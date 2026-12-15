@@ -169,6 +169,15 @@ impl Renderer {
             })
     }
 
+    /// The installed Ponlai snapshot already computed upstream's atmospheric
+    /// key hue. Keep the host intensity, direction, and horizon fade unchanged.
+    pub(in crate::renderer) fn ponlai_solar_tint(&self, sun: &mut DirectionalSun) {
+        if self.sky_backend != 2 || sun.direction[1] >= 0.0 { return; }
+        if let Some(light) = self.ponlai_relight.light().filter(|light| !light.night) {
+            sun.color = light.color.to_array();
+        }
+    }
+
     /// Keep the editor's authored sun for the atmosphere and GUI, but stop
     /// injecting real-time sunlight into the BSP after it sets. This does not
     /// alter the map's baked lightmap (which requires baked-sun removal).
@@ -179,8 +188,16 @@ impl Renderer {
             // light travel, so positive Y is below the horizon.
             // Fade across the horizon instead of instantaneously popping.
             sun.intensity *= (-sun.direction[1] / 0.035).clamp(0.0, 1.0);
+            self.ponlai_solar_tint(&mut sun);
         }
         sun
+    }
+
+    /// Whether the runtime celestial key light (`runtime_sun_radiance.w`) can be
+    /// on. Settings-derived only: the sun or moon direction comes from the sun
+    /// editor or the map, so this changes only when those settings do.
+    pub(in crate::renderer) fn runtime_celestial_enabled(&self) -> bool {
+        self.sun_lighting || (self.sun_override && self.blue_water_night())
     }
 
     pub(in crate::renderer) fn blue_water_night(&self) -> bool {

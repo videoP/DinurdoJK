@@ -6,11 +6,19 @@ use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicU8,Ordering}}};
 
 // Bump whenever the cube layout, rendering semantics or serialized header change.
-const MAGIC:&[u8;8]=b"PONCUB06";
+// 07: captures before the haze-panorama vertex fix hold a black environment and meter probe.
+// 08: the seen panorama (the sea's reflection) follows the environment's source.
+// 09: the sea's haze light volumes (capture.rs SEA_HAZE_FACES) follow the seen panorama.
+const MAGIC:&[u8;8]=b"PONCUB09";
 const METER_BYTES:usize=16;
 /// The environment's source (sky_bake ENVIRONMENT_SOURCE, RGBA16F rows), then its read scale
 /// (f32, padded to 16 bytes), between the faces and the meter.
 const ENVIRONMENT_BYTES:usize=super::sky_bake::ENVIRONMENT_SOURCE[0] as usize*super::sky_bake::ENVIRONMENT_SOURCE[1] as usize*8;
+/// The seen panorama (sky_bake SEEN_PANORAMA, RGBA16F rows), right after the source.
+const SEEN_BYTES:usize=super::sky_bake::SEEN_PANORAMA[0] as usize*super::sky_bake::SEEN_PANORAMA[1] as usize*8;
+/// The sea's haze volumes (capture.rs `sea_haze_size`, RGBA16F rows, slice after slice), after the seen panorama.
+fn haze_bytes()->usize{let [w,h,d]=super::capture::sea_haze_size();w as usize*h as usize*d as usize*8}
+fn sources_bytes()->usize{ENVIRONMENT_BYTES+SEEN_BYTES+haze_bytes()}
 const READ_BYTES:usize=16;
 const DOWN_BYTES:usize=2*2*8;
 const DOWN_PADDED:usize=2*wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
@@ -19,7 +27,7 @@ const HEADER:usize=8+32+4+4+12+32;
 const MAX_SIZE:u32=4096;
 fn payload_len(size:u32)->Result<usize,String>{
     if !(1..=MAX_SIZE).contains(&size){return Err("Ponlai cache face size out of range".into());}
-    Ok(faces_len(size)+ENVIRONMENT_BYTES+READ_BYTES+METER_BYTES)
+    Ok(faces_len(size)+sources_bytes()+READ_BYTES+METER_BYTES)
 }
 fn key_bytes(key:&CaptureKey)->Vec<u8>{
     let mut b=Vec::with_capacity(60);b.extend_from_slice(MAGIC);b.extend_from_slice(&key.scene_digest);
@@ -76,6 +84,10 @@ impl Payload{
         let mut cube=Cube::new(device,self.key);let faces=faces_len(n);
         let [ew,eh]=super::sky_bake::ENVIRONMENT_SOURCE;
         queue.write_texture(cube.environment_texture.as_image_copy(),&self.bytes[faces..faces+ENVIRONMENT_BYTES],wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(ew*8),rows_per_image:Some(eh)},wgpu::Extent3d{width:ew,height:eh,depth_or_array_layers:1});
+        let [sw,sh]=super::sky_bake::SEEN_PANORAMA;
+        let [hw,hh,hd]=super::capture::sea_haze_size();let haze_at=faces+ENVIRONMENT_BYTES+SEEN_BYTES;
+        queue.write_texture(cube.haze_texture.as_image_copy(),&self.bytes[haze_at..haze_at+haze_bytes()],wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(hw*8),rows_per_image:Some(hh)},wgpu::Extent3d{width:hw,height:hh,depth_or_array_layers:hd});
+        queue.write_texture(cube.seen_texture.as_image_copy(),&self.bytes[faces+ENVIRONMENT_BYTES..faces+ENVIRONMENT_BYTES+SEEN_BYTES],wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(sw*8),rows_per_image:Some(sh)},wgpu::Extent3d{width:sw,height:sh,depth_or_array_layers:1});
         cube.environment_read=environment_read(&self.bytes);
         let layer_bytes=(faces-DOWN_BYTES)/2;
         queue.write_texture(wgpu::TexelCopyTextureInfo{texture:&cube.texture,mip_level:0,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All},&self.bytes[..layer_bytes],wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(n*8),rows_per_image:Some(n)},wgpu::Extent3d{width:n,height:n,depth_or_array_layers:5});
@@ -90,7 +102,8 @@ impl Readback{
     pub fn start(device:&wgpu::Device,queue:&wgpu::Queue,cube:&Cube)->Result<Self,String>{
         validate_key(&cube.key)?;let n=cube.key.size;let row=(n*8).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)*wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let [ew,eh]=super::sky_bake::ENVIRONMENT_SOURCE;let down_offset=u64::from(row)*u64::from(n)*5;let environment_offset=down_offset+DOWN_PADDED as u64;
-        let meter_offset=environment_offset+ENVIRONMENT_BYTES as u64;let size=meter_offset+u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);if size>device.limits().max_buffer_size{return Err("Ponlai readback exceeds GPU buffer limit".into());}
+        let [sw,sh]=super::sky_bake::SEEN_PANORAMA;let seen_offset=environment_offset+ENVIRONMENT_BYTES as u64;
+        let meter_offset=environment_offset+sources_bytes() as u64;let size=meter_offset+u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);if size>device.limits().max_buffer_size{return Err("Ponlai readback exceeds GPU buffer limit".into());}
         let buffer=device.create_buffer(&wgpu::BufferDescriptor{label:Some("Ponlai cube cache readback"),size,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let cloud_buffer=device.create_buffer(&wgpu::BufferDescriptor{label:Some("Ponlai cloud layer cache readback"),size:down_offset,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Ponlai cube cache copy")});
@@ -98,6 +111,9 @@ impl Readback{
         encoder.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo{texture:&cube.texture,mip_level:0,origin:wgpu::Origin3d{x:0,y:0,z:5},aspect:wgpu::TextureAspect::All},wgpu::TexelCopyBufferInfo{buffer:&cloud_buffer,layout:wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(row),rows_per_image:Some(n)}},wgpu::Extent3d{width:n,height:n,depth_or_array_layers:5});
         encoder.copy_texture_to_buffer(cube.down_texture.as_image_copy(),wgpu::TexelCopyBufferInfo{buffer:&buffer,layout:wgpu::TexelCopyBufferLayout{offset:down_offset,bytes_per_row:Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),rows_per_image:Some(2)}},cube.down_texture.size());
         encoder.copy_texture_to_buffer(cube.environment_texture.as_image_copy(),wgpu::TexelCopyBufferInfo{buffer:&buffer,layout:wgpu::TexelCopyBufferLayout{offset:environment_offset,bytes_per_row:Some(ew*8),rows_per_image:Some(eh)}},wgpu::Extent3d{width:ew,height:eh,depth_or_array_layers:1});
+        encoder.copy_texture_to_buffer(cube.seen_texture.as_image_copy(),wgpu::TexelCopyBufferInfo{buffer:&buffer,layout:wgpu::TexelCopyBufferLayout{offset:seen_offset,bytes_per_row:Some(sw*8),rows_per_image:Some(sh)}},wgpu::Extent3d{width:sw,height:sh,depth_or_array_layers:1});
+        let [hw,hh,hd]=super::capture::sea_haze_size();let haze_offset=seen_offset+SEEN_BYTES as u64;
+        encoder.copy_texture_to_buffer(cube.haze_texture.as_image_copy(),wgpu::TexelCopyBufferInfo{buffer:&buffer,layout:wgpu::TexelCopyBufferLayout{offset:haze_offset,bytes_per_row:Some(hw*8),rows_per_image:Some(hh)}},wgpu::Extent3d{width:hw,height:hh,depth_or_array_layers:hd});
         encoder.copy_texture_to_buffer(cube.irradiance_texture.as_image_copy(),wgpu::TexelCopyBufferInfo{buffer:&buffer,layout:wgpu::TexelCopyBufferLayout{offset:meter_offset,bytes_per_row:None,rows_per_image:None}},wgpu::Extent3d{width:1,height:1,depth_or_array_layers:1});queue.submit([encoder.finish()]);
         let state=Arc::new(AtomicU8::new(0));let flag=state.clone();buffer.slice(..).map_async(wgpu::MapMode::Read,move|r|flag.store(if r.is_ok(){1}else{2},Ordering::Release));
         let cloud_state=Arc::new(AtomicU8::new(0));let flag=cloud_state.clone();cloud_buffer.slice(..).map_async(wgpu::MapMode::Read,move|r|flag.store(if r.is_ok(){1}else{2},Ordering::Release));
@@ -134,7 +150,7 @@ fn pack_mapped(key:&CaptureKey,row:usize,read:f32,data:&[u8],cloud:&[u8])->Resul
     let n=key.size as usize;let len=validate_key(key)?;
     let down=row.checked_mul(n).and_then(|v|v.checked_mul(5)).ok_or("Ponlai readback row overflow")?;
     let offset=down.checked_add(DOWN_PADDED).ok_or("Ponlai readback background overflow")?;
-    let meter=offset.checked_add(ENVIRONMENT_BYTES).ok_or("Ponlai readback environment overflow")?;
+    let meter=offset.checked_add(sources_bytes()).ok_or("Ponlai readback environment overflow")?;
     let end=meter.checked_add(METER_BYTES).ok_or("Ponlai readback meter overflow")?;
     if row<n*8||end>data.len()||cloud.len()!=down{return Err("Ponlai readback row/meter out of bounds".into());}
     let mut bytes=Vec::with_capacity(len);
@@ -151,12 +167,12 @@ fn environment_read(bytes:&[u8])->f32{let at=bytes.len()-METER_BYTES-READ_BYTES;
     use super::*;
     fn key()->CaptureKey{CaptureKey{scene_digest:[9;32],size:3,pre_exposure_bits:4f32.to_bits(),eye_bits:[0;3]}}
     #[test]fn padded_rows_and_meter_are_lossless(){
-        let k=key();let n=k.size as usize;let stride=256;let down=stride*n*5;let offset=down+DOWN_PADDED;let meter=offset+ENVIRONMENT_BYTES;
+        let k=key();let n=k.size as usize;let stride=256;let down=stride*n*5;let offset=down+DOWN_PADDED;let meter=offset+sources_bytes();
         let mut data=vec![0xcc;meter+256];let mut expect=vec![];
         for i in 0..n*5{for j in 0..n*8{let b=(i*n*8+j) as u8;data[i*stride+j]=b;expect.push(b);}}
         let clouds=vec![19u8;down];expect.extend(std::iter::repeat_n(19u8,n*n*5*8));
         for i in 0..2{let at=down+i*256;data[at..at+16].fill(40+i as u8);expect.extend_from_slice(&data[at..at+16]);}
-        data[offset..meter].fill(3);expect.extend(std::iter::repeat_n(3u8,ENVIRONMENT_BYTES));
+        data[offset..meter].fill(3);expect.extend(std::iter::repeat_n(3u8,sources_bytes()));
         let mut read=[0u8;READ_BYTES];read[..4].copy_from_slice(&2f32.to_le_bytes());expect.extend_from_slice(&read);
         data[meter..meter+16].fill(0);expect.extend_from_slice(&[0;16]);
         assert_eq!(pack_mapped(&k,stride,2.,&data,&clouds).unwrap().bytes,expect);

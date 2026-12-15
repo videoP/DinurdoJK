@@ -20,5 +20,10 @@ float3 sun_disc(float3 direction, float pixel) {
     let limb = float3(1.0) - SUN_LIMB * (1.0 - mu);
     let edge = smoothstep(-pixel * EDGE_PX, pixel * EDGE_PX, -(angle - radius));
     let corona = exp(max(angle - radius, 0.0) / -corona_width) * CORONA;
-    return sky.sun_irradiance * ((limb * edge + corona) * SUN_DISC) * (1.0 - moon_cover(direction, sky.moon_direction, pixel));
+    // Boost the solid disc, not the surrounding corona or the light it casts.
+    // At low elevations the existing atmospheric transmittance can otherwise
+    // make the disc almost indistinguishable from the forward-scattered sky.
+    let low_sun = 1.0 - smoothstep(0.0, 0.25, sky.sun_direction.y);
+    let disc_gain = lerp(1.6, 6.0, low_sun);
+    return sky.sun_irradiance * ((limb * edge * disc_gain + corona) * SUN_DISC) * (1.0 - moon_cover(direction, sky.moon_direction, pixel));
 }

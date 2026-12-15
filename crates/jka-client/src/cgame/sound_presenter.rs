@@ -6,6 +6,9 @@ use crate::audio::{
 use crate::steam_audio::SteamAudioBakeData;
 #[path = "river_ambience.rs"]
 mod river_ambience;
+#[path = "water_soundscape.rs"]
+mod water_soundscape;
+pub use water_soundscape::WaterSoundSettings;
 use jka_protocol::entity_event::EntityEvent;
 use jka_assets::{
     bsp::AcousticMesh,
@@ -345,12 +348,14 @@ pub struct SoundPresenter {
     eal_hrtf_enabled: bool,
     eal_debug_mode: u8,
     underwater_mode: u8,
-    listener_submerged: bool,
+    listener_depth_metres: Option<f32>,
     river_foot_contact: RiverFootContact,
     river_ambience: river_ambience::RiverAmbience,
+    water_sounds: water_soundscape::WaterSoundscape,
     /// Authored BSP/server oceans; ordinary waterbrush contents are queried
     /// from the authoritative collision world by the session.
     underwater_oceans: Vec<([f32; 3], [f32; 3], f32)>,
+    audio_water_collision: Option<jka_movement::CollisionWorld>,
     /// Physical-device backend parked while deterministic demo export owns an
     /// offline software mixer. None during ordinary gameplay.
     offline_restore_backend: Option<AudioBackend>,
@@ -468,10 +473,12 @@ impl SoundPresenter {
             eal_hrtf_enabled: false,
             eal_debug_mode: 0,
             underwater_mode: 2,
-            listener_submerged: false,
+            listener_depth_metres: None,
             river_foot_contact: RiverFootContact::default(),
             river_ambience: river_ambience::RiverAmbience::default(),
+            water_sounds: Default::default(),
             underwater_oceans: Vec::new(),
+            audio_water_collision: None,
             offline_restore_backend: None,
             offline_capture_active: false,
             warnings: HashSet::new(),
@@ -624,6 +631,7 @@ impl SoundPresenter {
     pub fn retry_failed_assets(&mut self) -> Result<usize, String> {
         let retried = self.assets.retry_failed_assets()?;
         self.river_ambience.retry_assets();
+        self.water_sounds.retry();
         self.warnings.clear();
         self.custom_sound_profiles.clear();
         self.prep.ambient_sets = load_ambient_sets(&mut self.assets);
@@ -942,6 +950,7 @@ impl SoundPresenter {
     /// An authored FX `sound` primitive or a manually emitted blade/world
     /// contact sound, retaining the call-site entity and channel semantics.
     pub fn play_fx_sound(&mut self, qpath: &str, origin: [f32; 3], entity: u16, channel: i32) {
+        if self.replace_water_path(qpath, entity, origin) { return ; }
         if self.backend.is_none() {
             return;
         }
@@ -961,6 +970,7 @@ impl SoundPresenter {
     /// `S_StartSound(origin, entnum, channel, sfx)` from predicted BG code. A
     /// NULL origin follows the entity, starting from `position`.
     pub fn play_entity_sound(&mut self, qpath: &str, entity: u16, channel: i32, position: [f32; 3], fixed: bool) {
+        if self.replace_water_path(qpath, entity, position) { return ; }
         if self.backend.is_none() {
             return;
         }
@@ -980,6 +990,7 @@ impl SoundPresenter {
     /// Whether the sound was handed to the backend (`false`: no backend, or the
     /// sample could not be registered, which is also warned about once).
     pub fn play_footstep(&mut self, qpath: &str, entity: u16, position: [f32; 3]) -> bool {
+        if self.replace_water_path(qpath, entity, position) { return true; }
         const CHAN_BODY: i32 = 6;
         if self.backend.is_none() {
             return false;
@@ -1178,15 +1189,66 @@ impl SoundPresenter {
         self.river_ambience.set_volume(volume, self.backend.as_mut());
     }
 
-    /// Set the archived listener-only preset live. No backend restart.
+    /// Set the archived listener-only effect live. No backend restart.
     pub fn set_underwater_mode(&mut self, mode: u8) {
-        self.underwater_mode = mode.min(3);
+        self.underwater_mode = if mode == 0 { 0 } else { 2 };
         if let Some(backend) = &mut self.backend {
-            backend.set_underwater(self.underwater_mode, self.listener_submerged);
+            backend.set_underwater(self.underwater_mode, self.listener_depth_metres);
         }
     }
 
-    pub fn underwater_enabled(&self) -> bool { self.underwater_mode != 0 || self.engines.echofield_reverb }
+    pub fn underwater_enabled(&self) -> bool { self.underwater_mode != 0 || self.engines.echofield_reverb || self.water_sounds.settings.enabled }
+
+    pub fn set_water_sound_settings(&mut self, settings: WaterSoundSettings) {
+        if self.water_sounds.settings.enabled != settings.enabled { self.water_sounds.reset(); }
+        self.water_sounds.settings = settings;
+        if !settings.enabled {
+            if let Some(backend) = &mut self.backend { backend.clear_water_sounds(); }
+        }
+    }
+
+    fn water_at(&mut self, p: [f32; 3]) -> bool {
+        use jka_movement::{TraceWorld, ENTITY_NONE};
+        self.underwater_oceans.iter().any(|(lo, hi, z)| p[0]>=lo[0] && p[0]<=hi[0] && p[1]>=lo[1] && p[1]<=hi[1] && p[2]>=lo[2] && p[2]<=*z)
+            || self.audio_water_collision.as_mut().is_some_and(|world| world.point_contents(p, ENTITY_NONE)&4 != 0)
+    }
+
+    fn water_shot(&mut self, kind: &str, entity: u16, origin: [f32;3], strength: f32) -> bool {
+        if !self.water_sounds.settings.enabled { return false; }
+        self.backend.as_mut().is_some_and(|b| self.water_sounds.shot(b, kind, entity, SoundOrigin::Entity(origin), strength))
+    }
+
+    fn replace_water_path(&mut self, path: &str, entity: u16, origin: [f32;3]) -> bool {
+        if !self.water_sounds.settings.enabled { return false; }
+        let kind = match path {
+            "sound/player/watr_in.wav" => "soft_splash",
+            "sound/player/watr_out.wav" => "emerge",
+            "sound/player/watr_un.wav" => "submerge",
+            _ if path.starts_with("sound/player/footsteps/water_run") => {
+                if self.water_at([origin[0], origin[1], origin[2]+24.0]) { "uw_swim" } else { "step_water" }
+            }
+            _ => return false,
+        };
+        self.water_shot(kind, entity, origin, 0.5)
+    }
+
+    fn replace_water_event(&mut self, event: &PresentationEvent) -> bool {
+        if !self.water_sounds.settings.enabled { return false; }
+        use EntityEvent::*;
+        let p = event.position;
+        let speed = super::entity_vec3(&event.state, "pos.trDelta").map_or(0.0, |v| -v[2]);
+        let strength = (speed / (12.0 * crate::ocean::OCEAN_UNITS_PER_METER)).clamp(0.2, 1.0);
+        let kind = match event.event {
+            EV_FOOTSPLASH | EV_FOOTWADE => "step_water",
+            EV_SWIM => if self.water_at([p[0],p[1],p[2]+24.0]) { "uw_swim" } else { "swim" },
+            EV_WATER_TOUCH => if strength >= 0.6 { "splash" } else { "soft_splash" },
+            EV_WATER_UNDER => "submerge",
+            EV_WATER_LEAVE => "emerge",
+            EV_WATER_CLEAR => { self.water_shot("emerge", event.entity_num, p, 1.0); return false; } // retain stock gasp
+            _ => return false,
+        };
+        self.water_shot(kind, event.entity_num, p, strength)
+    }
 
     pub fn set_echofield_weather(&mut self, hour: f32, rains: bool, storm: bool, wind: f32, temperature: f32) {
         if let Some(backend) = &mut self.backend {
@@ -1219,8 +1281,24 @@ impl SoundPresenter {
     }
 
     pub fn set_underwater_oceans(&mut self, oceans: &[crate::ocean::authoring::AuthoredOcean]) {
+        self.water_sounds.reset();
         self.underwater_oceans.clear();
         self.underwater_oceans.extend(oceans.iter().map(|o| (o.mins, o.maxs, o.height)));
+        self.install_water_source_query();
+    }
+
+    fn install_water_source_query(&mut self) {
+        use jka_movement::{TraceWorld, ENTITY_NONE};
+        let mut collision = self.audio_water_collision.clone();
+        let oceans = self.underwater_oceans.clone();
+        if let Some(backend) = &mut self.backend {
+            backend.set_water_source_query(Some(Box::new(move |p| {
+                oceans.iter().any(|(mins, maxs, height)| {
+                    p[0] >= mins[0] && p[0] <= maxs[0] && p[1] >= mins[1] && p[1] <= maxs[1]
+                        && p[2] >= mins[2] && p[2] <= *height
+                }) || collision.as_mut().is_some_and(|world| world.point_contents(p, ENTITY_NONE) & 0x4 != 0)
+            })));
+        }
     }
 
     pub fn frame(
@@ -1228,17 +1306,18 @@ impl SoundPresenter {
         listener: Listener,
         entities: &[PresentedEntity],
         followed_entity: Option<&PresentedEntity>,
-        bsp_submerged: bool,
+        water_depth_metres: Option<f32>,
     ) {
         // The waterHeight plane is in JKA Z, unlike renderer Y. Unlike an
         // infinite ocean plane, check the authored map brush bounds too.
-        self.listener_submerged = bsp_submerged ||
-            self.underwater_oceans.iter().any(|(mins, maxs, height)| {
-                let p = listener.origin;
-                p[0] >= mins[0] && p[0] <= maxs[0] &&
-                p[1] >= mins[1] && p[1] <= maxs[1] &&
-                p[2] >= mins[2] && p[2] <= *height
-            });
+        let authored_depth = self.underwater_oceans.iter().filter_map(|(mins, maxs, height)| {
+            let p = listener.origin;
+            (p[0] >= mins[0] && p[0] <= maxs[0] &&
+             p[1] >= mins[1] && p[1] <= maxs[1] &&
+             p[2] >= mins[2] && p[2] <= *height)
+                .then(|| (*height - p[2]) / crate::ocean::OCEAN_UNITS_PER_METER)
+        }).reduce(f32::max);
+        self.listener_depth_metres = water_depth_metres.into_iter().chain(authored_depth).reduce(f32::max);
         // Offline sessions have no connection ID; first-person presentation may
         self.poll_emote_warmup();
         for result in crate::emotes::poll_prepared_audio() { let _ = self.assets.cache_emote_decode(result); }
@@ -1278,7 +1357,7 @@ impl SoundPresenter {
             }
         }
         if let Some(backend) = &mut self.backend {
-            backend.set_underwater(self.underwater_mode, self.listener_submerged);
+            backend.set_underwater(self.underwater_mode, self.listener_depth_metres);
             self.river_ambience.update(&mut self.assets, backend, listener.origin);
             backend.set_echofield_movers(audio_entities(entities, followed_entity).filter_map(|entity| {
                 if entity.state.field_i32("solid") != Some(SOLID_BMODEL) {
@@ -1300,6 +1379,8 @@ impl SoundPresenter {
                 audio_entities(entities, followed_entity)
                     .map(|entity| (entity.number, loop_origin(entity, midpoints))),
             );
+            self.water_sounds.update(&mut self.assets, backend, listener, self.listener_depth_metres,
+                &self.underwater_oceans, self.audio_water_collision.as_mut());
         }
     }
     /// `CG_PlayBufferedSounds` and the timelimit/fraglimit announcer warnings of
@@ -1454,9 +1535,10 @@ impl SoundPresenter {
         self.offline_restore_backend = live;
         self.offline_capture_active = true;
         self.backend = Some(offline);
+        self.install_water_source_query();
         if let Some(backend) = &mut self.backend {
             backend.set_jk2_mode(jka_assets::pk3::active_jk2().is_some());
-            backend.set_underwater(self.underwater_mode, self.listener_submerged);
+            backend.set_underwater(self.underwater_mode, self.listener_depth_metres);
             if self.offline_restore_backend.is_none() {
                 backend.set_eal_hrtf_enabled(self.eal_hrtf_enabled);
                 backend.set_echofield_settings(self.echofield_settings);
@@ -1520,6 +1602,7 @@ impl SoundPresenter {
         self.item_pickup_until.clear();
         self.last_local_equipped_weapon = None;
         self.river_foot_contact = RiverFootContact::default();
+        self.water_sounds.reset();
         jka_river::river_ambience::invalidate();
         self.river_ambience.clear(self.backend.as_mut());
         self.announcer = Announcer::default();
@@ -1690,6 +1773,9 @@ impl SoundPresenter {
             Err(error) => eprintln!("EAL ZONES: {error}; disabled for this map"),
         }
         self.echo_bsp = prepared.or_else(|| self.assets.echo_geometry_input(name));
+        self.water_sounds.reset();
+        self.audio_water_collision = collision.cloned();
+        self.install_water_source_query();
         // Whether the level has an `.eal` decides the EAL fallback engine.
         self.engines = self.positional.engines(self.eal_fallback, self.acoustic_data_eal && self.eal_map.is_some());
         if self.engines.vercidium {
@@ -1762,7 +1848,7 @@ impl SoundPresenter {
         backend.set_mix(effects_volume, voice_volume, separation);
         backend.set_music_level((music_volume * self.music_mult).clamp(0.0, 1.0));
         backend.set_rate(rate);
-        backend.set_underwater(self.underwater_mode, self.listener_submerged);
+        backend.set_underwater(self.underwater_mode, self.listener_depth_metres);
         self.steam_mesh = acoustic_mesh.clone();
         self.steam_bake = bake.clone();
         backend.set_steam_audio_map(acoustic_mesh, bake);
@@ -1778,6 +1864,7 @@ impl SoundPresenter {
         backend.set_eal_debug_mode(self.eal_debug_mode);
         let info = backend.info();
         self.backend = Some(backend);
+        self.install_water_source_query();
         self.mix_rate = mix_rate;
         self.assets.set_mixer_rate(mix_rate);
         self.music_base = music_volume;
@@ -1932,6 +2019,7 @@ impl SoundPresenter {
             return Some(EventDispatchResult::Partial("SOUND_SKIPPED_CATCHUP"));
         }
 
+        if self.replace_water_event(event) { return Some(sound.result); }
         let entity = sound.plays[0].entity;
         let recent_pain = |presenter: &Self| {
             presenter

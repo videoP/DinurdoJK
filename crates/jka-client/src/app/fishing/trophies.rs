@@ -1,0 +1,273 @@
+//! Session-only catches. No persistent inventory and no server entities.
+use super::*;
+use crate::profile_wire::{self, FishSling};
+
+const MAX_DROPS:usize=8;
+const DROP_LIFE:f32=8.0;
+
+struct DropFish {
+    species:usize, kg:f32, position:Vec3, velocity:Vec3, yaw:f32,
+    age:f32, grounded:bool, wet:bool, next_hop:f32,
+}
+#[derive(Default)]
+pub(super) struct Trophies {
+    pub(super) request:u64,
+    sling:FishSling,
+    drops:Vec<DropFish>,
+    last:Option<Instant>,acc:f32,
+    draws:Vec<DynamicModelSurface>,
+}
+impl Trophies {
+    pub(super) fn has_local(&self)->bool{self.sling.iter().any(|&w|w!=0)||!self.drops.is_empty()}
+}
+impl Fishing {
+    pub(in crate::app) fn sling(&self)->FishSling{self.trophies.sling}
+    pub(in crate::app) fn trophy_draws(&self)->&[DynamicModelSurface]{&self.trophies.draws}
+    pub(in crate::app) fn reset_trophies(&mut self){self.trophies=Default::default();if !self.active(){self.mesh=None;}}
+    pub(super) fn release_catch(&mut self){
+        let Some((species,kg))=self.catch.take()else{return};
+        let position=self.landed_hook(self.tip,self.t)-Vec3::Y*(fish_length_cm(species,kg)*0.005);
+        self.spawn_drop(species,kg,position);
+        self.set(State::Idle);self.say("Fish released");
+    }
+    fn spawn_drop(&mut self,species:usize,kg:f32,position:Vec3){
+        if self.trophies.drops.len()>=MAX_DROPS{self.trophies.drops.remove(0);}
+        let yaw=self.rng.next()*std::f32::consts::TAU;
+        self.trophies.drops.push(DropFish{species,kg,position,velocity:Vec3::new(yaw.cos()*0.35,0.1,yaw.sin()*0.35),yaw,age:0.0,grounded:false,wet:false,next_hop:0.0});
+    }
+    fn drop_sling_slot(&mut self,index:usize,expected:u16,position:Vec3)->bool{
+        let Some(&word)=self.trophies.sling.get(index)else{return false};
+        if word!=expected{return false}
+        let Some((species,q))=profile_wire::unpack_fish(word)else{return false};
+        let Some(spec)=SPECIES.get(species)else{return false};
+        let kg=lerp(spec.kg[0],spec.kg[1],q);
+        self.trophies.sling[index]=0;
+        self.spawn_drop(species,kg,position);
+        true
+    }
+    pub(super) fn sling_catch(&mut self){
+        let Some((species,kg))=self.catch else{return};
+        let Some(slot)=self.trophies.sling.iter_mut().find(|w|**w==0)else{self.say("Fish sling full - open Fish Inventory");return};
+        let range=SPECIES[species].kg;
+        *slot=profile_wire::pack_fish(species,(kg-range[0])/(range[1]-range[0]));
+        self.catch=None;self.set(State::Idle);self.say("Fish slung on back");
+        self.sounds.push(Sound::Bail);
+    }
+}
+impl DropFish {
+    fn tick(&mut self,world:&mut impl TraceWorld,map:&water::WaterMap<'_>,dt:f32)->bool{
+        self.age+=dt;
+        if self.age>=DROP_LIFE{return false}
+        if self.wet {self.position+=self.velocity*dt;return true}
+        let length=fish_length_cm(self.species,self.kg)*0.01;
+        let radius=(length*0.12).clamp(0.025,0.16);
+        if self.grounded && self.age>=self.next_hop && self.age<4.5 {
+            let strength=(1.0-self.age/5.0).max(0.0);
+            self.yaw+=0.8*(self.age*7.1).sin();
+            self.velocity=Vec3::new(self.yaw.cos()*0.7,1.25,self.yaw.sin()*0.7)*strength;
+            self.grounded=false;self.next_hop=self.age+0.55;
+        }
+        if self.grounded{return true}
+        self.velocity.y-=9.81*dt;
+        let next=self.position+self.velocity*dt;
+        // Sweep the bottom of the body, with the same promoted water detection
+        // as fishing but without expensive habitat/depth queries or cast logs.
+        let a=self.position-Vec3::Y*radius;let b=next-Vec3::Y*radius;
+        match map.release_contact(world,a,b){
+            water::ReleaseContact::Clear=>self.position=next,
+            water::ReleaseContact::Ground(p,normal)=>{
+                self.position=p+Vec3::Y*radius+normal*0.012;
+                if normal.y>0.45 {self.velocity=Vec3::ZERO;self.grounded=true;self.next_hop=self.age+0.22;}
+                else {self.velocity=(self.velocity-normal*self.velocity.dot(normal).min(0.0))*0.35;}
+            },
+            water::ReleaseContact::Water(p)=>{
+                // Local release only: swim a short distance and fade rather
+                // than injecting into the independent procedural fish schools.
+                self.position=p;self.velocity=Vec3::new(self.yaw.cos()*0.55,-0.4,self.yaw.sin()*0.55);
+                self.age=self.age.max(DROP_LIFE-0.8);self.wet=true;
+            },
+        }
+        true
+    }
+    fn draw(&self,mesh:&visuals::Meshes,draws:&mut Vec<DynamicModelSurface>){
+        let roll=if self.wet{0.0}else{std::f32::consts::FRAC_PI_2+0.6*(self.age*15.0).sin()*(1.0-self.age/5.0).clamp(0.0,1.0)};
+        let q=Quat::from_rotation_y(self.yaw)*Quat::from_rotation_z(roll);
+        // The mesh leaves the hook head-up, then tumbles onto its side.
+        let fall=(self.age/0.4).clamp(0.0,1.0);
+        let basis=Mat3::from_quat((Quat::from_rotation_y(self.yaw)*Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)).slerp(q,fall));
+        let flap=if self.wet{(self.age*18.0).sin()*0.09}else{(self.age*15.0).sin()*0.13*(1.0-self.age/5.0).clamp(0.0,1.0)};
+        let alpha=((DROP_LIFE-self.age)/0.8).clamp(0.0,1.0);
+        mesh.draw_trophy(self.species,self.kg,self.position,basis,false,flap,alpha,draws);
+    }
+}
+impl App {
+    fn fish_inventory_valid(&self)->bool{
+        let local=self.net.is_none()&&self.local_server.is_some()&&self.game_session.as_ref().is_some_and(|s|s.local&&s.phase==SessionPhase::Playing);
+        (local||self.fishing_network_allowed()) && !self.front_end && self.loading.is_none()
+            && self.current_player_state().is_some_and(|p|{
+                let policy=super::super::PlayerViewPolicyState::from_player_state(p);
+                policy.health>0&&policy.pm_type==0&&policy.team!=3
+            }) && (!self.fishing.trophies.has_local()||self.fishing.trophies.request==self.latest_request_id)
+    }
+    pub(in crate::app) fn toggle_fish_inventory(&mut self){
+        if self.overlay==OverlayMode::FishInventory{self.set_overlay(OverlayMode::None);return;}
+        if !matches!(self.overlay,OverlayMode::None|OverlayMode::Console)||!self.fish_inventory_valid()||self.video.skip_ui||self.video_confirmation.is_some(){return;}
+        // Do not offer a pause exploit during a fight, bite, or cast.
+        if !matches!(self.fishing.state,State::Stowed|State::Idle|State::Landing){
+            self.fishing.say("Finish retrieving the line before opening Fish Inventory");
+            self.publish_transient_ui();return;
+        }
+        self.set_overlay(OverlayMode::FishInventory);
+    }
+    pub(in crate::app) fn egui_fish_inventory(&mut self,root:&mut egui::Ui){
+        if self.overlay!=OverlayMode::FishInventory{return}
+        if !self.fish_inventory_valid(){self.set_overlay(OverlayMode::None);return;}
+        let slots=self.fishing.sling();
+        let carried=slots.iter().filter(|&&w|w!=0).count();
+        let catch=self.fishing.catch.filter(|_|self.fishing.state==State::Landing);
+        let ready=self.fishing.t>=0.8;
+        let mut open=true;
+        let mut catch_action=None;
+        let mut drop_slot=None;
+        egui::Window::new("Fish Inventory")
+            .id(egui::Id::new("jka_fish_inventory"))
+            .open(&mut open).collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO)
+            .default_width(365.0).show(root.ctx(),|ui|{
+                ui.heading(format!("On back · {carried} / {}",slots.len()));
+                ui.separator();
+                for (i,word) in slots.into_iter().enumerate(){
+                    ui.push_id(i,|ui|{
+                        ui.horizontal(|ui|{
+                            ui.label(format!("{}.",i+1));
+                            if let Some((species,q))=profile_wire::unpack_fish(word){
+                                let spec=&SPECIES[species];let kg=lerp(spec.kg[0],spec.kg[1],q);
+                                ui.vertical(|ui|{ui.strong(spec.name);ui.label(format!("~{:.2} kg · {:.1} cm",kg,fish_length_cm(species,kg)));});
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                                    if ui.button("Drop").clicked(){drop_slot=Some((i,word));}
+                                });
+                            }else{ui.label(egui::RichText::new("Empty slot").weak());}
+                        });
+                    });
+                }
+                ui.add_space(8.0);ui.separator();ui.heading("On rod");
+                if let Some((species,kg))=catch{
+                    ui.strong(SPECIES[species].name);
+                    ui.label(format!("{kg:.2} kg · {:.1} cm",fish_length_cm(species,kg)));
+                    ui.horizontal(|ui|{
+                        if ui.add_enabled(ready&&carried<slots.len(),egui::Button::new("Sling on back")).clicked(){catch_action=Some(true);}
+                        if ui.add_enabled(ready,egui::Button::new("Release")).clicked(){catch_action=Some(false);}
+                    });
+                    if carried==slots.len(){ui.label("Back full — drop a fish first.");}
+                }else{ui.label(egui::RichText::new("No fish on the rod").weak());}
+                ui.separator();ui.label(egui::RichText::new("Session only · Escape to close").weak());
+            });
+        if let Some((i,word))=drop_slot{
+            // The player centre is a collision-safe fallback even in first
+            // person, when the rendered back attachment may not be available.
+            let location=self.current_player_state().and_then(|p|Some((p.field_i32("clientNum")? as u16,
+                Vec3::from_array(scene::render_position([p.field_f32("origin[0]")?,p.field_f32("origin[1]")?,p.field_f32("origin[2]")?]))/U)));
+            if let Some((client,origin))=location{
+                let position=self.game_session.as_ref().and_then(|s|s.player_presenter.fish_sling_anchors().get(&client))
+                    .map(|(p,_,_)|Vec3::from_array(*p)/U).filter(|p|p.is_finite()&&p.distance(origin)<1.5).unwrap_or(origin+Vec3::Y*0.25);
+                if self.fishing.drop_sling_slot(i,word,position){self.request_userinfo_send();self.publish_transient_ui();}
+            }
+        }
+        if let Some(sling)=catch_action{self.fishing_catch_command(sling);}
+        if !open{self.set_overlay(OverlayMode::None);}
+    }
+    pub(in crate::app) fn fishing_catch_command(&mut self,sling:bool){
+        if self.fishing.state!=State::Landing || self.fishing.t<0.8{return}
+        let old=self.fishing.sling();
+        if sling{self.fishing.sling_catch();}else{self.fishing.release_catch();}
+        if old!=self.fishing.sling(){self.request_userinfo_send();}
+        self.publish_transient_ui();
+    }
+    pub(in crate::app) fn clear_fishing_trophies(&mut self){
+        let had_sling=self.fishing.sling().iter().any(|&w|w!=0);
+        // Clear only the carry, not the independent fish already released.
+        self.fishing.trophies.sling=Default::default();
+        self.fishing.trophies.draws.clear();
+        if had_sling{self.request_userinfo_send();}
+        self.publish_transient_ui();
+    }
+    pub(in crate::app) fn tick_fishing_trophies(&mut self,now:Instant){
+        let online=self.fishing_network_allowed();
+        let local=self.net.is_none()&&self.local_server.is_some()&&self.game_session.as_ref().is_some_and(|s|s.local&&s.phase==SessionPhase::Playing);
+        let valid_player=!self.fishing.trophies.has_local()||self.current_player_state().is_none_or(|p|{
+            let policy=super::super::PlayerViewPolicyState::from_player_state(p);
+            policy.health>0&&policy.pm_type==0&&policy.team!=3
+        });
+        // Stowing, switching weapons or opening a menu must not erase the catch.
+        // Invalidation is map/session/death/policy based, not rod eligibility.
+        if self.fishing.trophies.has_local() && (self.fishing.trophies.request!=self.latest_request_id||!(local||online)||!valid_player){
+            let had_sling=self.fishing.sling().iter().any(|&w|w!=0);
+            self.fishing.reset_trophies();
+            if had_sling{self.request_userinfo_send();}
+        }
+        let f=&mut self.fishing;
+        f.trophies.draws.clear();
+        if !(local||online)||self.front_end||self.loading.is_some(){return}
+        // Remote receivers already opt into fishing and have loaded the meshes.
+        if !f.trophies.has_local() && !online{return}
+        let elapsed=f.trophies.last.replace(now).map_or(0.0,|last|now.saturating_duration_since(last).as_secs_f32());
+        if !f.trophies.drops.is_empty(){
+            if let Some(world)=self.map_collision.as_mut(){
+                let footprints=self.prepared_map_cache.as_ref().and_then(|c|c.map.coastal_bathymetry.as_deref()).map_or(&[][..],|j|j.water_footprints());
+                let map=water::WaterMap{sheets:self.map_mark_surfaces.as_deref(),oceans:&self.authored_oceans,footprints,promoted:&self.promoted_oceans};
+                f.trophies.acc=(f.trophies.acc+elapsed).min(0.1);
+                while f.trophies.acc>=STEP {
+                    f.trophies.drops.retain_mut(|d|d.tick(world,&map,STEP));f.trophies.acc-=STEP;
+                }
+            }else{f.trophies.drops.clear();}
+        }else{f.trophies.acc=0.0;}
+        if let Some(mesh)=f.mesh.as_ref(){
+            for drop in &f.trophies.drops{drop.draw(mesh,&mut f.trophies.draws);}
+        }
+        let Some(session)=self.game_session.as_ref()else{return};
+        let Some(mesh)=f.mesh.as_ref().or_else(||self.remote_fishing.trophy_meshes())else{return};
+        for (&_owner,&(point,forward,slots)) in session.player_presenter.fish_sling_anchors(){
+            let forward=horizontal(Vec3::from_array(forward)).normalize_or_zero();
+            if forward.length_squared()<0.5{continue}
+            let right=forward.cross(Vec3::Y);
+            let basis=Mat3::from_cols(right,forward,Vec3::Y);
+            let count=slots.iter().filter(|&&w|w!=0).count();
+            for (index,word) in slots.into_iter().filter(|&w|w!=0).enumerate(){
+                let Some((species,q))=profile_wire::unpack_fish(word)else{continue};
+                let Some(spec)=SPECIES.get(species)else{continue};
+                let kg=lerp(spec.kg[0],spec.kg[1],q);
+                let p=Vec3::from_array(point)/U-forward*0.13+right*((index as f32-(count.saturating_sub(1) as f32)*0.5)*0.15)-Vec3::Y*(0.04*(index%2) as f32);
+                mesh.draw_trophy(species,kg,p,basis,true,0.0,1.0,&mut f.trophies.draws);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drop_one_slot_preserves_others_and_allows_new_sling(){
+        let mut f=Fishing::default();
+        for species in 0..4 {f.catch=Some((species,SPECIES[species].kg[0]));f.set(State::Landing);f.sling_catch();}
+        let before=f.sling();
+        assert!(!f.drop_sling_slot(1,before[0],Vec3::ZERO));
+        assert!(f.drop_sling_slot(1,before[1],Vec3::ZERO));
+        assert_eq!(f.sling(),[before[0],0,before[2],before[3]]);
+        assert_eq!(f.trophies.drops.len(),1);
+        f.catch=Some((4,SPECIES[4].kg[0]));f.set(State::Landing);f.sling_catch();
+        assert!(f.catch.is_none() && f.sling()[1]!=0);
+        assert_eq!(f.sling()[0],before[0]);assert_eq!(f.sling()[2],before[2]);assert_eq!(f.sling()[3],before[3]);
+    }
+    #[test]
+    fn four_fish_survive_stow_and_fifth_remains_on_hook(){
+        let mut f=Fishing::default();
+        assert_eq!(SPECIES.len(),profile_wire::FISH_WIRE_SPECIES as usize);
+        for species in 0..4 {f.catch=Some((species,SPECIES[species].kg[0]));f.set(State::Landing);f.sling_catch();assert!(f.state==State::Idle);}
+        f.catch=Some((4,0.5));f.set(State::Landing);f.sling_catch();
+        assert!(f.catch.is_some());assert!(f.state==State::Landing);
+        f.release_catch();assert_eq!(f.trophies.drops.len(),1);assert!(f.catch.is_none());
+        f.stop();assert_eq!(f.sling().iter().filter(|&&w|w!=0).count(),4);assert_eq!(f.trophies.drops.len(),1);
+        f.reset_trophies();assert!(!f.trophies.has_local());
+    }
+}

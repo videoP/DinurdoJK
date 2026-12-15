@@ -1459,6 +1459,65 @@ app_cvars! {
         implementations: []
     }
 
+    APP_CG_HUDDEPTHMETER {
+        runtime: CvarDef::new("cg_hudDepthMeter", "tl 0 0 1", "anchor x y scale", "Depth Meter layout (HUD Edit Mode).", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.hud_layout.element(HudElementId::DepthMeter).to_config()),
+            |app, value| {
+                let layout = HudElementLayout::from_config(&value.to_string()).ok_or_else(|| "expected anchor x y scale".to_owned())?;
+                *app.hud_layout.element_mut(HudElementId::DepthMeter) = layout;
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _, value| {
+                if let Some(layout) = HudElementLayout::from_config(value) { *settings.hud_layout.element_mut(HudElementId::DepthMeter) = layout; }
+            }),
+            archive: Some((816, |state| state.presentation.hud_layout.element(HudElementId::DepthMeter).to_config())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_CG_DRAWDEPTHMETER {
+        runtime: CvarDef::new("cg_drawDepthMeter", "1", "0|1", "Show camera depth in metres when at least one metre underwater.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::Bool(app.hud_layout.depth_meter_enabled),
+            |app, value| {
+                let CvarValue::Bool(enabled) = value else { unreachable!() };
+                app.hud_layout.depth_meter_enabled = enabled;
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _, value| {
+                if let Some(enabled) = parse_bool(value) { settings.hud_layout.depth_meter_enabled = enabled; }
+            }),
+            archive: Some((817, |state| u8::from(state.presentation.hud_layout.depth_meter_enabled).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_CG_DEPTHMETERCOLOR {
+        runtime: CvarDef::new("cg_depthMeterColor", "1 1 1", "r g b (0..1)", "Depth Meter text color.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| { let [r,g,b] = app.hud_layout.depth_meter_color; CvarValue::String(format!("{r} {g} {b}")) },
+            |app, value| App::cvar_set_depthmeter_color(app, "cg_depthMeterColor", &value.to_string()))
+            .with_text_setter(App::cvar_set_depthmeter_color, None),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _, value| {
+                if let Some(rgb) = parse_vec3(value).filter(|rgb| rgb.iter().all(|v| v.is_finite())) {
+                    settings.hud_layout.depth_meter_color = rgb.map(|v| v.clamp(0.0, 1.0));
+                }
+            }),
+            archive: Some((818, |state| { let [r,g,b] = state.presentation.hud_layout.depth_meter_color; format!("{r} {g} {b}") })),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_depthmeter_color(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let rgb: [f32; 3] = Self::parse_cvar_floats(name, value)?;
+                self.hud_layout.depth_meter_color = rgb.map(|v| v.clamp(0.0, 1.0));
+                self.mark_config_dirty(); self.publish_ui(); Ok(())
+            }
+        }]
+    }
+
     APP_CG_HUDKILLFEED {
         runtime: CvarDef::new("cg_hudKillFeed", "tl 0 0 1", "anchor x y scale", "KILL FEED layout (HUD Edit Mode).", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(app.hud_layout.element(HudElementId::KillFeed).to_config()),

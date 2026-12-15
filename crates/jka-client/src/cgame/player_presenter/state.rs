@@ -141,6 +141,11 @@ impl PlayerPresenter {
         self.saber_gore_hits.clear();
         self.saber_gore_blades.clear();
         self.last_gpu.clear();
+        self.fishing_owner = None;
+        self.fishing_hand = None;
+        self.remote_fishing_owners=0;
+        self.remote_fishing_hands.clear();
+        self.fish_sling_local=None;self.fish_sling_remote=false;self.fish_sling_anchors.clear();
         self.studio_bones.clear();
         self.studio_saber_tips.clear();
         self.vehicle_snaps.clear();
@@ -297,6 +302,11 @@ impl PlayerPresenter {
             fx_requests: Vec::new(),
             grapple_owners: HashSet::new(),
             grapple_hands: HashMap::new(),
+            fishing_owner: None,
+            fishing_hand: None,
+            remote_fishing_owners:0,
+            remote_fishing_hands:HashMap::new(),
+            fish_sling_local:None,fish_sling_remote:false,fish_sling_anchors:HashMap::new(),
             breath_puff_times: HashMap::new(),
             breath_talking: HashSet::new(),
             cold_breath_effects: false,
@@ -415,6 +425,7 @@ impl PlayerPresenter {
             capsule_proxy_lowest: false,
             ao_fields_enabled: false,
             collision_world: None,
+            audio_water_depth_sample: None,
             blob_shadow_opacity: 0.0,
             blob_shadow_contact: false,
             blob_shadow_npc_mode: 0,

@@ -177,6 +177,7 @@ pub(in crate::renderer) fn build_world(
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
     ray_tracing_supported: bool,
+    rc_material_capture_requested: bool,
     legacy_fog: bool,
     white: &GpuImage,
     missing: &GpuImage,
@@ -202,6 +203,7 @@ pub(in crate::renderer) fn build_world(
     grass_renderer: &GrassRenderer,
     surface_sprite_effect_renderer: &SurfaceSpriteEffectRenderer,
     build_ocean_meshes: bool,
+    build_reef: bool,
     compress_pbr_companions: bool,
     picmip: u32,
     texture_compression: u8,
@@ -275,13 +277,23 @@ pub(in crate::renderer) fn build_world(
         inline_models: inline_model_sources,
         mark_surfaces,
         water_brush_bounds,
-        collision,
+        collision: mut collision,
         thermal_liquids,
         ..
     } = map;
     // Decide texture usages immediately after receiving the prepared map. BC
     // encoding depends on this immutable material classification, NOT on GPU
     // state, so workers can encode while the renderer builds indexed geometry.
+    if build_reef {
+        eprintln!("[REEF] build requested: source_map={} collision={} water_bounds={} batches={}",
+            source_map, collision.is_some(), water_brush_bounds.len(), coarse_sources.len());
+        if source_map { eprintln!("[REEF] skipped: Source map"); }
+    } else {
+        eprintln!("[REEF] skipped: disabled at world upload");
+    }
+    let reef = if build_reef && !source_map {
+        super::reef::ReefMap::prepare(&vertices, &coarse_sources, &water_brush_bounds, collision.as_mut(), visibility.as_ref())
+    } else { None };
     let texture_classify_started = Instant::now();
     // Companion maps are only safe to BC-compress when that image is not also
     // referenced as authored color/emissive/sky data. Role bits choose rend2's
@@ -3035,7 +3047,7 @@ pub(in crate::renderer) fn build_world(
     // Both sun bakes live for the whole map; give them only the texels they
     // read so they do not pin every decoded image after upload.
     // Only retain the full decoded table until RC's packed atlas has been built.
-    let rc_textures = (ray_tracing_supported && crate::renderer::rc_material_capture_requested())
+    let rc_textures = (ray_tracing_supported && rc_material_capture_requested)
         .then(|| Arc::clone(&texture_data));
     let texture_data = sun_caster_textures(&texture_data, &sun_bake_batches);
     let static_sun = crate::renderer::lighting::lightmap_sun::StaticSun::new(
@@ -3085,6 +3097,7 @@ pub(in crate::renderer) fn build_world(
     } else { None };
 
     let mut world = WorldGpu {
+            reef,
             pbr_baked_color_flags,
             rc_static_scene: None,
             rc_hit_table_needs_upload: ray_tracing_supported && rc_textures.is_none(),

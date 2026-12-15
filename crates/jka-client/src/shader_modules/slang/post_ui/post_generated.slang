@@ -103,6 +103,8 @@ uint djk_length_auto_exposure_state() { uint n, stride; auto_exposure_state.GetD
 
 [[vk::binding(27, 0)]] Texture2D<float4> jk2_gamma_lut : register(t27, space0);
 
+[[vk::binding(29, 0)]] Texture3D<float4> ponlai_grade_lut : register(t29, space0);
+
 static const uint FROXEL_X = 80u;
 
 static const uint FROXEL_Y = 45u;
@@ -201,6 +203,10 @@ float3 bw_agx_contrast(float3 x);
 float3 bw_agx(float3 color);
 
 float3 ninja_demo_film(float3 color);
+
+float3 ponlai_grade_desaturate(float3 rgb);
+
+float3 ponlai_frame_grade(float3 input);
 
 float3 display_mapping(float3 color);
 
@@ -1821,7 +1827,7 @@ let gamma = max(settings.color.x, 0.05);
         color = apply_legacy_weather_air(color, input.uv, centre_depth);
     }
 
-    if ((settings.color.y == 5.0)) {
+    if ((settings.color.y == 5.0) || (settings.color.z > 1.5)) {
         color += textureSampleLevel(bloom_half_texture, scene_sampler, input.uv, 0.0).rgb;
     } else if ((post_feature(POST_FEATURE_BLOOM) && bloom_enabled)) {
         let levels = bloom_levels(input.uv);
@@ -1966,7 +1972,7 @@ let gamma = max(settings.color.x, 0.05);
 
     color = apply_legacy_weather_air(color, input.uv, centre_depth);
 
-    if ((settings.color.y == 5.0)) {
+    if ((settings.color.y == 5.0) || (settings.color.z > 1.5)) {
         color += textureSampleLevel(bloom_half_texture, scene_sampler, input.uv, 0.0).rgb;
     } else if ((bloom_enabled)) {
         let levels = bloom_levels(input.uv);

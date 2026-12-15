@@ -238,6 +238,7 @@ pub struct ClientInfo {
     pub global_cape: String,
     /// DinurdoJK v1 packed c1 cosmetics, independent of jaPRO's server c5.
     pub packed_cosmetics: Option<crate::profile_wire::PackedCosmetics>,
+    pub fish_sling: crate::profile_wire::FishSling,
     /// Reversible, bounded and quantized Anny/mesh parameters from packed c2.
     pub body_wire: Option<crate::profile_wire::BodyWire>,
     /// Local viewer's settings are exact; remote wire settings are quantized.
@@ -271,6 +272,7 @@ impl ClientInfo {
             global_hat: String::new(),
             global_cape: String::new(),
             packed_cosmetics: None,
+            fish_sling: Default::default(),
             body_wire: None,
             local_body: false,
         }
@@ -2463,7 +2465,7 @@ impl ClientGameState {
         let c2 = info_value(configstring, b"c2").unwrap_or(b"4");
         // Detect our versioned values first, then faithfully fall back to the
         // TaystJK numeric-prefix/hat/cape convention, then saber colors only.
-        let packed_cosmetics = crate::profile_wire::decode_cosmetics(c1);
+        let packed_cosmetics = crate::profile_wire::decode_received_cosmetics(c1);
         let body_wire = crate::profile_wire::BodyWire::decode(c2);
         let (color1_number, global_hat) = if let Some((color, _)) = packed_cosmetics {
             (color, String::new())
@@ -2525,6 +2527,7 @@ impl ClientGameState {
             global_hat,
             global_cape,
             packed_cosmetics: packed_cosmetics.map(|(_, value)| value),
+            fish_sling: crate::profile_wire::decode_fish_sling(c1),
             body_wire: body_wire.map(|(_, value)| value),
             local_body: false,
         })
@@ -2626,6 +2629,7 @@ impl ClientGameState {
                 global_hat: String::new(),
                 global_cape: String::new(),
                 packed_cosmetics: None,
+                fish_sling: Default::default(),
                 body_wire: None,
                 local_body: false,
             },

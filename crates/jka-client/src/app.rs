@@ -30,6 +30,7 @@ mod display;
 mod gamma;
 mod filesystem;
 mod frame;
+mod fishing;
 mod frontend_previews;
 mod falling_death;
 mod frontend_scene_cache;
@@ -287,6 +288,9 @@ struct AccountEditor {
 }
 
 pub struct App {
+    fishing: fishing::Fishing,
+    fishing_context_keys: std::collections::HashMap<keybinds::BindKey,String>,
+    remote_fishing: fishing::RemoteFishing,
     extensions: crate::extensions::Manager,
     updater: crate::updater::State,
     base: PathBuf,

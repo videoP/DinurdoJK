@@ -1095,6 +1095,9 @@ impl GameSession {
                 )
             }
         });
+        self.fishing_attachment = None;
+        self.player_presenter.set_fishing_owner(
+            if self.fishing_active && sample_owns_camera && sample_third_person { followed_entity_num } else { None });
         dynamic_models.extend(
             self.player_presenter.present_snapshot_players(
                 &self.presented_entities,
@@ -1155,7 +1158,7 @@ impl GameSession {
         // FPLS also applies when following a saber player: in spectator
         // first-person mode it hides the head/hoses while keeping posed arms,
         // hands and saber. With cg_fpls 0 the camera is third person instead.
-        let first_person_saber = sample_owns_camera
+        let first_person_saber = !self.fishing_active && sample_owns_camera
             && !sample_third_person
             && first_person_lightsaber
             && matches!(sample.policy.weapon, WP_MELEE | WP_SABER);
@@ -1400,6 +1403,11 @@ impl GameSession {
             }
             self.client_perf.player_present_ms +=
                 ghost_present_started.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        if self.fishing_active && sample_owns_camera && sample_third_person {
+            self.fishing_attachment = self.player_presenter.fishing_hand()
+                .map(|hand| (sample.eye_position, sample.view_angles, hand));
         }
 
         // Grapple lines need the completed Ghoul2 hand pose, including the

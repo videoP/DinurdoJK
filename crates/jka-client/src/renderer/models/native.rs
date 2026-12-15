@@ -8,7 +8,7 @@ use wgpu::hal::djk_shader_progress::{self as progress, Origin};
 pub(in crate::renderer) const MD3: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3.slang"));
 pub(in crate::renderer) const SKIN: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin.slang"));
 const CAMERA: &[u32] = &[0,1,2,3,4];
-const MATERIAL: &[u32] = &[0,1,2,3,4,5,6,7,8,9,10,11];
+const MATERIAL: &[u32] = &[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25];
 const BONES: &[u32] = &[0,1];
 const GLASS: &[u32] = &[0,1,2,3,4,5,6,7];
 const FIXTURE: &[u32] = &[0,1,2];
@@ -16,28 +16,38 @@ const GORE: &[u32] = &[0,1,2,3,10,11];
 const MOTION: &[u32] = &[16,17];
 
 #[derive(Clone, Copy)]
-pub(in crate::renderer) enum Variant { Ordinary, Encoded, Glass, Gore, Motion }
+pub(in crate::renderer) enum Variant { Ordinary, Encoded, Glass, Gore, Motion, OrdinaryTidewater, EncodedTidewater, GlassTidewater }
+impl Variant {
+    pub fn tidewater(self) -> bool { matches!(self, Self::OrdinaryTidewater | Self::EncodedTidewater | Self::GlassTidewater) }
+    pub fn with_tidewater(self, enabled: bool) -> Self { if !enabled { return self; } match self { Self::Ordinary => Self::OrdinaryTidewater, Self::Encoded => Self::EncodedTidewater, Self::Glass => Self::GlassTidewater, _ => self } }
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::renderer) struct Recipe<'a> {
     pub vertex: &'a str,
     pub fragment: &'a str,
     pub groups: &'a [&'a [u32]],
+    pub tidewater: bool,
 }
 
 pub(in crate::renderer) fn model(skin: bool, variant: Variant) -> Recipe<'static> {
     use Variant::*;
-    match (skin, variant) {
-        (false, Ordinary | Motion) => Recipe { vertex: MD3, fragment: MD3, groups: &[CAMERA,MATERIAL] },
-        (true, Ordinary) => Recipe { vertex: SKIN, fragment: SKIN, groups: &[CAMERA,MATERIAL,BONES] },
-        (false, Glass) => Recipe { vertex: MD3, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3_glass.slang")), groups: &[CAMERA,MATERIAL,GLASS] },
-        (true, Glass) => Recipe { vertex: SKIN, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_glass.slang")), groups: &[CAMERA,MATERIAL,BONES,GLASS] },
-        (false, Encoded) => Recipe { vertex: MD3, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3_encoded.slang")), groups: &[CAMERA,MATERIAL] },
-        (true, Encoded) => Recipe { vertex: SKIN, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_encoded.slang")), groups: &[CAMERA,MATERIAL,BONES] },
-        (true, Gore) => Recipe { vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,GORE] },
-        (true, Motion) => Recipe { vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,MOTION] },
+    let tidewater = variant.tidewater();
+    let variant = match variant { OrdinaryTidewater => Ordinary, EncodedTidewater => Encoded, GlassTidewater => Glass, v => v };
+    let mut recipe = match (skin, variant) {
+        (false, Ordinary | Motion) => Recipe { tidewater: false, vertex: MD3, fragment: MD3, groups: &[CAMERA,MATERIAL] },
+        (true, Ordinary) => Recipe { tidewater: false, vertex: SKIN, fragment: SKIN, groups: &[CAMERA,MATERIAL,BONES] },
+        (false, Glass) => Recipe { tidewater: false, vertex: MD3, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3_glass.slang")), groups: &[CAMERA,MATERIAL,GLASS] },
+        (true, Glass) => Recipe { tidewater: false, vertex: SKIN, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_glass.slang")), groups: &[CAMERA,MATERIAL,BONES,GLASS] },
+        (false, Encoded) => Recipe { tidewater: false, vertex: MD3, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3_encoded.slang")), groups: &[CAMERA,MATERIAL] },
+        (true, Encoded) => Recipe { tidewater: false, vertex: SKIN, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_encoded.slang")), groups: &[CAMERA,MATERIAL,BONES] },
+        (true, Gore) => Recipe { tidewater: false, vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,GORE] },
+        (true, Motion) => Recipe { tidewater: false, vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,MOTION] },
         (false, Gore) => unreachable!("SkinGore only uses Ghoul2"),
-    }
+        _ => unreachable!("normalized variant"),
+    };
+    recipe.tidewater = tidewater;
+    recipe
 }
 
 // Normalize overrides against the defaults in WP02. In particular the
@@ -92,8 +102,10 @@ pub(in crate::renderer) fn render_tracked(device:&wgpu::Device, recipe:Recipe<'_
     let fs_entry=desc.fragment.as_ref().and_then(|fs|fs.entry_point).unwrap_or("");
     if !available(device) { record_compiler(false,vs_entry,fs_entry,UNAVAILABLE); return wgsl_tracked(device,desc); }
     let native=(|| -> Result<_,String> {
-        let vs=prepare_capsule_stage(device,recipe.vertex,vs_entry,Stage::Vertex,&defines(desc.vertex.compilation_options.constants)?,recipe.groups,(1,1,1))?;
-        let fs=desc.fragment.as_ref().map(|fs|prepare_capsule_stage(device,recipe.fragment,fs_entry,Stage::Fragment,&defines(fs.compilation_options.constants)?,recipe.groups,(1,1,1))).transpose()?;
+        let mut vs_defines=defines(desc.vertex.compilation_options.constants)?;
+        if recipe.tidewater { vs_defines.insert("DJK_ENABLE_TIDEWATER_LIGHTING".into(), "1".into()); }
+        let vs=prepare_capsule_stage(device,recipe.vertex,vs_entry,Stage::Vertex,&vs_defines,recipe.groups,(1,1,1))?;
+        let fs=desc.fragment.as_ref().map(|fs| { let mut d=defines(fs.compilation_options.constants)?; if recipe.tidewater { d.insert("DJK_ENABLE_TIDEWATER_LIGHTING".into(),"1".into()); } prepare_capsule_stage(device,recipe.fragment,fs_entry,Stage::Fragment,&d,recipe.groups,(1,1,1)) }).transpose()?;
         let native_desc=wgpu::RenderPipelineDescriptor {
             vertex:wgpu::VertexState {module:&vs,entry_point:desc.vertex.entry_point,compilation_options:Default::default(),buffers:desc.vertex.buffers},
             fragment:desc.fragment.as_ref().zip(fs.as_ref()).map(|(original,module)|wgpu::FragmentState {module,entry_point:original.entry_point,compilation_options:Default::default(),targets:original.targets}),

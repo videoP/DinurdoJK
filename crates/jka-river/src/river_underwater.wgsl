@@ -95,7 +95,7 @@ fn river_hybrid_underside(input: RiverOut, graph_normal: vec3<f32>, foam: RiverF
 
 // Listener probe: an isolated 1x1 pass, after the solver, not a CPU
 // approximation of the river source bounds. MAX-blended RGB channels OR
-// overlapping water bodies; alpha stores the thick-fluid contact.
+// overlapping water bodies; red stores eye depth, alpha stores thick-fluid contact.
 struct RiverAudioListener {
     eye: vec4<f32>,
     foot: vec4<f32>,
@@ -107,7 +107,7 @@ struct RiverAudioListener {
 }
 @fragment fn fs_river_audio() -> @location(0) vec4<f32> {
     // Only thick foot contacts use the spare alpha channel; water audio
-    // keeps its original RGB bits. MAX blending prefers lava over slime.
+    // uses red for wet/depth, green and blue for foot/camera wetness. MAX blending prefers lava over slime.
     let kind = authored.underwater_depth.z;
     if kind > 0.5 {
         let foot = river_eye_water_at(river_audio_listener.foot.xyz);
@@ -122,7 +122,11 @@ struct RiverAudioListener {
     // The river optics use the render eye, which can be below the surface
     // even when the third-person player's eye is still in air.
     let render_eye = river_eye_water_at(river_view.eye.xyz);
-    return vec4<f32>(eye.z, foot.z, render_eye.z, 0.0);
+    // Red: zero = dry, 1..255 = wet plus depth at 4 map units/step.
+    // Surface/eye are in solver centimetres; 0.1m quantization at 40u/m.
+    let depth = clamp(round((eye.x - river_audio_listener.eye.z) / (RIVER_CM_PER_UNIT * 4.0)), 0.0, 254.0);
+    let eye_code = select(0.0, (1.0 + depth) / 255.0, eye.z > 0.5);
+    return vec4<f32>(eye_code, foot.z, render_eye.z, 0.0);
 }
 
 struct RiverSubmergedOut {

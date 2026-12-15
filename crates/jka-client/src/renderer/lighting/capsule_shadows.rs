@@ -80,7 +80,22 @@ struct CameraData {
     tile: [u32; 4],
     sun_view_proj: [[f32; 4]; 4],
     sun: [f32; 4], // toward the authored sun, 1 when its cached map is bound
-    screen: [f32; 4], // render width, height
+    screen: [f32; 4], // width, height, relit-world flag, reserved
+    csm_view_proj: [[[f32; 4]; 4]; 4],
+    csm_texel_sizes: [f32; 4],
+    csm_splits: [f32; 4],
+    csm_forward: [f32; 4],
+    csm_params: [f32; 4], // valid, sky admission, depth bias, normal bias
+}
+
+/// Existing static world CSM only: never schedule a new shadow pass for capsules.
+pub(in crate::renderer) struct CapsuleSunCascades {
+    pub matrices: [Mat4; 4],
+    pub texel_sizes: [f32; 4],
+    pub splits: [f32; 4],
+    pub forward: Vec3,
+    pub toward: Vec3,
+    pub sky_admission: bool,
 }
 
 pub(in crate::renderer) struct CapsuleFrame {
@@ -768,6 +783,7 @@ impl CapsuleShadows {
         models: &[DynamicModelSurface],
         world: Option<&WorldGpu>,
         relight: Option<EntitySunRelight>,
+        relit_world: bool,
         sun: Option<Vec3>,
         dlights: &[EntityDlight],
         transient_count: usize,
@@ -983,17 +999,25 @@ impl CapsuleShadows {
             }
             let luma = |x: [f32; 3]| Vec3::from_array(x).dot(Vec3::new(0.2126, 0.7152, 0.0722)).max(0.0);
             let elevation = |d: Vec3| smoothstep(0.0, 0.2, d.y);
-            let base = if mode != 0 { direct_strength * 0.65 } else { 0.0 };
+            // Contact grounding uses the same light selection at a fixed reference
+            // strength. The user's direct-shadow multiplier must not darken it.
+            let base = if mode != 0 { 0.65 } else { 0.0 };
             let v4_direct = CAPSULE_DIRECT_REFERENCE_V4 && !frame.mesh && mode != 0;
             let mut lights = [DirectLight::zeroed(); MAX_DIRECT_LIGHTS];
             let mut light_count = 0usize;
             let light_started = std::time::Instant::now();
             if base > 0.0 {
-                let (sun_dir, sun_l, grid_dir, grid_l, ambient_l, coherence) = classic_light.map_or(
+                let (mut sun_dir, mut sun_l, grid_dir, grid_l, ambient_l, coherence) = classic_light.map_or(
                     (sun.unwrap_or(Vec3::Y), if sun.is_some() { 0.65 } else { 0.0 }, Vec3::Y, 0.0, 0.35, 0.0),
                     |l| (Vec3::from_array(l.sun_direction), luma(l.sun_directed), Vec3::from_array(l.direction),
                         luma(l.directed), luma(l.ambient), l.direction_coherence.clamp(0.0, 1.0)),
                 );
+                if relit_world {
+                    // The lightgrid may still describe the authored direction in
+                    // Baked mode. The world uses the current celestial key.
+                    sun_dir = sun.unwrap_or(Vec3::ZERO);
+                    if sun.is_none() { sun_l = 0.0; }
+                }
                 let total = (sun_l + grid_l + ambient_l).max(1e-6);
                 let mut candidates: Vec<(f32, usize, DirectLight)> = Vec::new();
                 let mut transient_total = 0.0f32;
@@ -1047,11 +1071,14 @@ impl CapsuleShadows {
                     let mapped = mapped_sun.is_some_and(|d| d.dot(dir) > 0.995);
                     let weight = base * sun_l / denominator * elevation(dir);
                     candidates.push((sun_l, usize::MAX - 1, DirectLight {
-                        source: dir.extend(if mapped { 2.0 } else { 0.0 }).to_array(),
+                        source: dir.extend(if mapped || relit_world { 2.0 } else { 0.0 }).to_array(),
                         params: [weight, SUN_RANGE, 0.0, 0.0],
                     }));
                 }
-                if let Some(dir) = grid_dir.try_normalize() {
+                // A residual baked lightgrid vector is not a separately identified
+                // lamp. In relit mode it belongs to the retained indirect term,
+                // not a second projected direct shadow. Explicit lamps/FX remain.
+                if let Some(dir) = grid_dir.try_normalize().filter(|_| !relit_world) {
                     // The blended residual is only a fallback. Fade it away
                     // as explicit lamps become reliable, rather than producing
                     // a second competing artificial shadow from the grid.
@@ -1084,6 +1111,9 @@ impl CapsuleShadows {
             light_ms += light_started.elapsed().as_secs_f64() * 1000.0;
             if mode & 1 != 0 {
                 frame.contact_lights.insert(entity_num, (lights, light_count));
+            }
+            for light in &mut lights[..light_count] {
+                light.params[0] *= direct_strength;
             }
             let direct = lights[..light_count].iter().map(|l| l.params[0]).sum::<f32>();
             if direct < 0.001 && !debug {
@@ -1245,9 +1275,10 @@ impl CapsuleShadows {
                 effective += light.params[0] * facing * exposure;
             }
         }
-        // Never remove grounding entirely. In ambient-only rooms restore
-        // the existing full contact opacity, including the airborne fade.
-        let target = 1.0 - 0.90 * smoothstep(0.04, 0.65, effective);
+        // Keep a subtle ambient contact mark even in full celestial shadow.
+        // The presenter supplies a 3x contact opacity; never restore that full
+        // multiplier when direct shadows disappear. Classic Blob is separate.
+        let target = 0.15 - 0.10 * smoothstep(0.04, 0.65, effective);
         let h = self.contact_history.entry(entity).or_insert(ContactHistory {
             map, center, scale: target, target, sample_center: center, sampled: now, updated: now,
         });
@@ -1281,6 +1312,8 @@ impl CapsuleShadows {
         shader_input_mode: u8,
         rt_models: Option<&crate::renderer::rt_models::RtModelReceivers>,
         sun_map: Option<(Mat4, Vec3)>,
+        current_csm: Option<&CapsuleSunCascades>,
+        relit_world: bool,
         sun_depth: &wgpu::TextureView,
         sun_sky: &wgpu::TextureView,
     ) {
@@ -1306,6 +1339,7 @@ impl CapsuleShadows {
         // Bind the authored map only if a matched source in the new list needs it.
         // The original V4 comparison path never samples it.
         let sun_map = if v4_reference && !frame.groups.iter().any(|g| g.lights[..g.span[3] as usize].iter().any(|l| l.source[3] >= 2.0)) { None } else { sun_map };
+        let current_csm = current_csm.filter(|_| frame.groups.iter().any(|g| g.lights[..g.span[3] as usize].iter().any(|l| l.source[3] >= 2.0 && l.params[0] > 0.001)));
         let tiles = TileList::new(frame, width, height);
         let origin = tiles
             .bounds
@@ -1316,8 +1350,15 @@ impl CapsuleShadows {
             view_proj: view_proj.to_cols_array_2d(),
             tile: [tiles.cols, tiles.rows, origin[0], origin[1]],
             sun_view_proj: sun_map.map_or(Mat4::IDENTITY, |(m, _)| m).to_cols_array_2d(),
-            sun: sun_map.map_or([0.0; 4], |(_, toward)| toward.extend(if frame.debug && !v4_reference { 2.0 } else { 1.0 }).to_array()),
-            screen: [width as f32, height as f32, 0.0, 0.0],
+            sun: if let Some(csm) = current_csm { csm.toward.extend(1.0).to_array() } else {
+                sun_map.map_or([0.0; 4], |(_, toward)| toward.extend(if frame.debug && !v4_reference { 2.0 } else { 1.0 }).to_array())
+            },
+            screen: [width as f32, height as f32, if relit_world { 1.0 } else { 0.0 }, 0.0],
+            csm_view_proj: current_csm.map_or([Mat4::IDENTITY.to_cols_array_2d(); 4], |c| c.matrices.map(|m| m.to_cols_array_2d())),
+            csm_texel_sizes: current_csm.map_or([0.0; 4], |c| c.texel_sizes),
+            csm_splits: current_csm.map_or([0.0; 4], |c| c.splits),
+            csm_forward: current_csm.map_or([0.0; 4], |c| c.forward.extend(0.0).to_array()),
+            csm_params: current_csm.map_or([0.0; 4], |c| [1.0, if c.sky_admission { 1.0 } else { 0.0 }, crate::renderer::BEVY_CSM_SHADOW_DEPTH_BIAS, crate::renderer::BEVY_CSM_SHADOW_NORMAL_BIAS]),
         };
         queue.write_buffer(&g.camera, 0, bytemuck::bytes_of(&camera));
         if frame.capsules.len() > g.shape_capacity {

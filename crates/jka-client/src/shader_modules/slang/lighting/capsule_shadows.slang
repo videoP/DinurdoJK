@@ -20,7 +20,8 @@ static const uint TILE = 8;
 // sun_view_proj/sun: the cached authored-sun map (shadow + sky layer 4) and
 // the unit direction toward that sun; sun.w is 1 once the map is ready.
 struct CameraData { column_major float4x4 inv_view_proj; float4 eye; column_major float4x4 view_proj; uint4 tile;
-    column_major float4x4 sun_view_proj; float4 sun; float4 screen; };
+    column_major float4x4 sun_view_proj; float4 sun; float4 screen;
+    column_major float4x4 csm_view_proj[4]; float4 csm_texel_sizes; float4 csm_splits; float4 csm_forward; float4 csm_params; };
 struct Capsule { float4 a; float4 b; };
 // light: toward the sun (or the grid light without a sun), w unused.
 // params: any direct, unused, sun reach, unused. grid: toward the
@@ -224,7 +225,21 @@ float model_proxy_weight(float3 p, float3 n, float3 a, float3 b, float r) {
 float receiver_sun(float3 p, float3 n) {
     if (camera.sun.w<0.5) {return 1.0;}
     let toward=camera.sun.xyz;
-    let clip=mul(camera.sun_view_proj,float4(p+toward*1.5,1.0));
+    int layer=SUN_LAYER;
+    float4 clip;
+    let current=camera.csm_params.x>0.5;
+    if (current) {
+        let depth=max(dot(p-camera.eye.xyz,camera.csm_forward.xyz),0.0);
+        layer=0;
+        if (depth>camera.csm_splits.x) {layer=1;}
+        if (depth>camera.csm_splits.y) {layer=2;}
+        if (depth>camera.csm_splits.z) {layer=3;}
+        if (depth>camera.csm_splits.w) {return 0.0;}
+        let offset=n*(camera.csm_texel_sizes[layer]*camera.csm_params.w)+toward*camera.csm_params.z;
+        clip=mul(camera.csm_view_proj[layer],float4(p+offset,1.0));
+    } else {
+        clip=mul(camera.sun_view_proj,float4(p+toward*1.5,1.0));
+    }
     if (clip.w<=0.0) {return 0.0;}
     let ndc=clip.xyz/clip.w;
     if (any(abs(ndc.xy)>=float2(0.995)) || ndc.z<=0.0 || ndc.z>=1.0) {return 0.0;}
@@ -232,14 +247,18 @@ float receiver_sun(float3 p, float3 n) {
     let dims=int2(int(w),int(h));
     let texel=(ndc.xy*float2(0.5,-0.5)+float2(0.5))*float2(dims);
     let sky_receiver=0.5+atan(ndc.z)/3.14159265358979323846;
-    let bias=0.00035+0.001*(1.0-max(dot(n,toward),0.0));
+    let bias=current ? 0.0 : 0.00035+0.001*(1.0-max(dot(n,toward),0.0));
     var sum=0.0;
     for(int k=0;k<5;k++) {
         let off=float2(k==0 ? 0.0 : ((k&1)!=0 ? 1.0 : -1.0),k==0 ? 0.0 : ((k&2)!=0 ? 1.0 : -1.0));
         let loc=clamp(int2(floor(texel+off)),int2(0),dims-int2(1));
-        let sky=sun_sky.Load(int4(loc,SUN_LAYER,0));
-        let caster=sun_depth.Load(int4(loc,SUN_LAYER,0));
-        if (sky>0.000001 && sky>=sky_receiver-0.0005 && ndc.z+bias>=caster) {sum+=1.0;}
+        bool sky_ok=true;
+        if (!current || camera.csm_params.y>0.5) {
+            let sky=sun_sky.Load(int4(loc,layer,0));
+            sky_ok=sky>0.000001 && sky>=sky_receiver-0.0005;
+        }
+        let caster=sun_depth.Load(int4(loc,layer,0));
+        if (sky_ok && ndc.z+bias>=caster) {sum+=1.0;}
     }
     return sum*0.2;
 }
@@ -351,6 +370,7 @@ float multi_direct(Group g,float3 p,float3 sample_p,float3 n,bool model) {
             let mapped=camera.sun.w>=0.5 && dot(camera.sun.xyz,dir)>0.98;
             // Match WGSL: modulate contribution, never switch the reach.
             if (mapped) {weight*=receiver_sun(p,n);}
+            else if (camera.screen.z>0.5) {continue;} // no matching relit visibility
             fade_start=(128.0*0.65)/reach;
         }
         if (weight<=0.001) {continue;}

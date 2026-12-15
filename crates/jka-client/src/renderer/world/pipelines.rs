@@ -33,6 +33,14 @@ impl Renderer {
         }
     }
     /// Format the gameplay scene renders into, ignoring the asset viewer.
+    /// r_ponlaiFrameGrade: the Ponlai dome writes exposed linear radiance and the
+    /// post composite applies upstream's SDR display chain to the whole frame.
+    /// Settings-only so the scene format never depends on bake progress.
+    pub(in crate::renderer) fn ponlai_frame_grade_wanted(&self) -> bool {
+        self.sky_backend == 2 && self.fast_sky == 0 && !self.sky_fractal_override
+            && self.hdr_output.is_none() && self.blue_water_environment.ponlai_frame_grade
+    }
+
     pub(in crate::renderer) fn gameplay_scene_format(&self) -> wgpu::TextureFormat {
         // Legacy OpenGL starts with GL_DITHER enabled, and the OpenJK/TaystJK
         // vanilla renderer path leaves that default in place. WGPU has no
@@ -53,6 +61,7 @@ impl Renderer {
             || self.glow_mode.enabled()
             || self.halation_enabled
             || legacy2_precision
+            || self.ponlai_frame_grade_wanted()
         {
             wgpu::TextureFormat::Rgba16Float
         } else {

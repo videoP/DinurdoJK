@@ -807,6 +807,13 @@ impl SurfaceRenderer {
         let (steps, ssr) = (self.config.reflection_steps, self.config.ninja_ssr);
         let layouts = || [self.pipeline.camera_layout.clone(), self.pipeline.surface_layout.clone(),
             waves.clone(), self.pipeline.environment_layout.clone(), coast.draw_layout.clone()];
+        if settings.hybrid_material == 5 && settings.ninja_fft() {
+            Self::ensure_coast_shader(jobs, PipelineJobKey::new("coast-optimized-fft", 0, hash),
+                "Ninja optimized offshore FFT", &mut coast.optimized_fft, || {
+                    let (device, layouts) = (device.clone(), layouts());
+                    move || super::ninja_coast::optimized_fft_pipeline(&device, &layouts, (target.3, target.2, steps, ssr))
+                });
+        }
         if settings.ninja_coast_adaptive {
             Self::ensure_coast_shader(jobs, PipelineJobKey::new("coast-adaptive", 0, hash),
                 "Coast adaptive shading", &mut coast.adaptive, || {
@@ -858,6 +865,8 @@ impl SurfaceRenderer {
         if let Some(result) = jobs.take_ready::<Result<T, String>>(key) {
             if let Err(error) = &result {
                 eprintln!("[OCEAN NINJA] {label} unavailable: {error}");
+            } else {
+                if label == "Ninja optimized offshore FFT" { eprintln!("[OCEAN NINJA] {label} ready"); }
             }
             *shader = Some(result);
         } else if !jobs.is_compiling(key) {
@@ -1005,6 +1014,10 @@ impl OceanGpu {
         sky_faces: Option<[&wgpu::TextureView; 6]>,
     ) -> bool {
         use crate::pipeline_jobs::{hash_config, PipelineJobKey};
+        if self.settings.backend != 4 && (self.tidewater.is_some() || self.tidewater_failed.is_some()) {
+            self.cancel_tidewater(jobs);
+            self.tidewater_failed = None;
+        }
         if self.settings.backend != 2 {
             jobs.cancel_slot("native-ocean-surface", 0);
             jobs.cancel_slot("native-ocean-clipmap", 0);
@@ -1012,7 +1025,11 @@ impl OceanGpu {
             jobs.cancel_slot("coast-wave-clipmap", 0);
             jobs.cancel_slot("coast-adaptive", 0);
             jobs.cancel_slot("coast-late-fft", 0);
+            jobs.cancel_slot("coast-optimized-fft", 0);
             jobs.cancel_slot("ninja-vortex", 0);
+            if self.settings.backend == 4 {
+                return self.ensure_tidewater(jobs, device, queue, target);
+            }
             return true;
         }
         let config = SurfaceConfig::new(target, self.settings);
@@ -1021,7 +1038,7 @@ impl OceanGpu {
             surface.ensure_mesh(jobs, device, config.segments, config.levels);
             surface.ensure_ssr_variant(jobs, device, config.cost_probe);
             if self.settings.ninja_coast_deep_water > 0.0 && (self.settings.ninja_coast_adaptive
-                || self.settings.ninja_coast_wave_clipmap || self.settings.ninja_coast_fft_late)
+                || self.settings.ninja_coast_wave_clipmap || self.settings.ninja_coast_fft_late || self.settings.hybrid_material == 5)
             {
                 surface.ensure_coast_variants(jobs, device, blue.surface_waves.layout(), self.settings);
             }
@@ -1036,6 +1053,7 @@ impl OceanGpu {
             jobs.cancel_slot("coast-wave-clipmap", 0);
             jobs.cancel_slot("coast-adaptive", 0);
             jobs.cancel_slot("coast-late-fft", 0);
+            jobs.cancel_slot("coast-optimized-fft", 0);
             jobs.cancel_slot("ninja-vortex", 0);
         }
         // The layout handle also identifies the wave resource generation. A
@@ -1119,6 +1137,11 @@ impl OceanGpu {
         vortices: &[jka_movement::SailingVortex],
         vortex_load: impl FnOnce() -> Result<super::NinjaVortexAssets, String>,
     ) {
+        if self.settings.backend == 4 {
+            self.prepare_tidewater(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
+                sky_faces, sky_environment, sky_light, seconds, camera_water_surface, ninja_load);
+            return;
+        }
         if self.settings.backend == 3 {
             self.prepare_lakes(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
                 sky_faces, sky_environment, aerial, cloud, seconds, lake_planar,
@@ -2126,6 +2149,7 @@ impl OceanGpu {
     /// that its per-pool textures/field exist or have a drawable bind group.
     pub fn original_surface_prepared(&self) -> bool {
         if self.settings.backend == 3 { return self.lakes.is_some(); }
+        if self.settings.backend == 4 { return self.tidewater.is_some(); }
         self.blue_water.as_ref().is_some_and(|blue| blue.original_surface.is_some())
     }
 
@@ -2162,6 +2186,7 @@ impl OceanGpu {
 
     pub fn original_surface_triangles(&self, index: usize) -> Option<u64> {
         if self.settings.backend == 3 { return self.lakes.as_ref()?.triangles(index); }
+        if self.settings.backend == 4 { return self.tidewater.as_ref()?.triangles(index); }
         let renderer = self.blue_water.as_ref()?.original_surface.as_ref()?;
         let slot = renderer.slots.get(index)?.as_ref()?;
         slot.ready.then(|| {
@@ -2382,6 +2407,11 @@ impl OceanGpu {
             lakes.scene.capture(device, encoder, color, depth);
             return;
         }
+        if let Some(tidewater) = &self.tidewater {
+            // Tidewater's opaque copy (SceneRenderer: color and depth before water).
+            tidewater.scene.capture(device, encoder, color, depth);
+            return;
+        }
         if let Some(renderer) = self
             .blue_water
             .as_ref()
@@ -2570,6 +2600,10 @@ impl OceanGpu {
             if let Some(lakes) = &self.lakes { lakes.draw_wireframe(pass, admitted); }
             return;
         }
+        if self.settings.backend == 4 {
+            if let Some(tidewater) = &self.tidewater { tidewater.draw_wireframe(pass, admitted); }
+            return;
+        }
         let Some(blue) = self.blue_water.as_ref() else { return; };
         let Some(renderer) = blue.original_surface.as_ref() else { return; };
         let selected = if renderer.config.ninja_mode != 0 { renderer.ninja.as_ref().and_then(|n|n.wire()) }
@@ -2735,6 +2769,7 @@ impl OceanGpu {
         coast_adaptive: Option<usize>,
     ) -> (u32, u32, u64) {
         if let Some(lakes) = &self.lakes { return lakes.draw(pass, admitted); }
+        if let Some(tidewater) = &self.tidewater { return tidewater.draw(pass, admitted); }
         let Some(blue) = self.blue_water.as_ref() else {
             return (0, 0, 0);
         };
@@ -2782,7 +2817,14 @@ impl OceanGpu {
                         }
                         _ => None,
                     };
-                    if let Some(adaptive) = adaptive {
+                    let optimized = match ninja {
+                        super::ninja_ocean::Surface::Coast(coast) if self.settings.hybrid_material == 5 && self.settings.ninja_fft() =>
+                            coast.optimized_fft.as_ref().and_then(|pipeline| pipeline.as_ref().ok()),
+                        _ => None,
+                    };
+                    if let Some(optimized) = optimized {
+                        pass.set_pipeline(optimized);
+                    } else if let Some(adaptive) = adaptive {
                         pass.set_pipeline(&adaptive.full);
                         pass.set_bind_group(5, &adaptive.target.binding, &[]);
                     } else if let Some((pipeline, clipmap)) = cached {

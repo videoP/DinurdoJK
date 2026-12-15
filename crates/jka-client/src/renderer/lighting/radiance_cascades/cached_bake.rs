@@ -159,6 +159,7 @@ pub(super) struct CachedBake {
     chart_lookup: wgpu::Buffer,
     keys:Option<Keys>,state:State,stable_since:std::time::Instant,debounce:bool,persist:Option<Persist>,
     preview:Option<(u64,GpuImage)>,
+    resident_history:VecDeque<(Key,Resident,u64)>,
     transport:Option<super::transport::Transport>, transport_scene:Option<u64>,
     direct_identity:Option<(u64,Option<u64>)>, direct_input:Option<super::direct_input::DirectInput>, direct_prepared:bool,
 }
@@ -194,7 +195,7 @@ impl CachedBake {
         let hash=cached_world::hash_bytes(hash,&crate::renderer::world_gi_surfel_stride().to_le_bytes());
         rverbose!(1, "[WorldGI] quality: samples={samples}, bounces={bounces}, transport rays={}, requested spacing={}, lamp samples={}",sampling_quality[0],sampling_quality[1],sampling_quality[2]);
         if let Some(scope)=scope {charts.triangles.retain(|t|scope.includes(&t.positions));}
-        Ok(Self{bench_run,bench_scope:scope,directory:cache.relighting_directory.clone(),map_hash:cache.map_hash,layout_hash:hash,geometry_hash,pack,page_count,samples,bounces,sampling_quality,probe_pack,grid,chart_triangles:charts.triangles,chart_lookup,keys:None,state:State::Initial,stable_since:std::time::Instant::now(),debounce:true,persist:None,preview:None,transport:None,transport_scene:None,direct_identity:None,direct_input:None,direct_prepared:false})
+        Ok(Self{bench_run,bench_scope:scope,directory:cache.relighting_directory.clone(),map_hash:cache.map_hash,layout_hash:hash,geometry_hash,pack,page_count,samples,bounces,sampling_quality,probe_pack,grid,chart_triangles:charts.triangles,chart_lookup,keys:None,state:State::Initial,stable_since:std::time::Instant::now(),debounce:true,persist:None,preview:None,resident_history:VecDeque::new(),transport:None,transport_scene:None,direct_identity:None,direct_input:None,direct_prepared:false})
     }
     pub(super) fn chart_lookup(&self)->&wgpu::Buffer { &self.chart_lookup }
     pub(super) fn atlas_layout(&self)->[u32;4]{[self.pack.cols,self.pack.size[0],self.pack.size[1],self.page_count]}
@@ -233,6 +234,23 @@ impl CachedBake {
     }
     pub(super) fn pages(&self)->Option<(u64,&[GpuImage])>{match &self.state {State::Ready(r)=>Some((r.id,&r.pages)),_=>None}}
     pub(super) fn probes(&self)->Option<(u64,&wgpu::TextureView,&wgpu::Buffer)>{match &self.state {State::Ready(r)=>r.probes.as_ref().map(|(v,b)|(r.id,v,b)),_=>None}}
+    // Retain at most two previously finished GPU generations, no readback or
+    // upload on an A/B toggle. Only keep final atlases (including probes).
+    // Account for the full probe texture conservatively and keep active state
+    // outside the history budget, as in the direct resident cache.
+    fn archive_ready(&mut self) {
+        let Some(key)=self.keys.map(|k|k.world) else {return;};
+        if self.bench_run!=0 || self.persist.is_some() {return;}
+        if !matches!(&self.state,State::Ready(r) if r._atlas.is_some()) {return;}
+        let State::Ready(r)=std::mem::replace(&mut self.state,State::Initial) else {unreachable!()};
+        let probe_bytes=self.probe_pack.map_or(0,|p|p.size.into_iter().map(u64::from).product::<u64>()*8);
+        let bytes=r._atlas.as_ref().map_or(0,ResidentAtlas::resident_bytes).saturating_add(probe_bytes);
+        const BUDGET:u64=256*1024*1024;
+        if bytes>BUDGET{return;}
+        self.resident_history.retain(|(k,_,_)|*k!=key);
+        self.resident_history.push_back((key,r,bytes));
+        while self.resident_history.len()>2 || self.resident_history.iter().map(|(_,_,b)|*b).sum::<u64>()>BUDGET {self.resident_history.pop_front();}
+    }
     fn begin_load(&self,keys:Keys)->State{
         let directory=self.directory.clone();let (tx,rx)=mpsc::channel();
         std::thread::spawn(move||{let result=(||{
@@ -316,7 +334,7 @@ impl CachedBake {
         let direct_hash=direct.and_then(|s|{
             if !s.gi_direct_ready(){self.direct_identity=None;return None;}
             if !self.direct_identity.is_some_and(|(generation,_)|generation==s.generation){
-                let key=super::direct_input::DirectInput::spec(device,s).and_then(|_|s.gi_direct_key());
+                let key=super::direct_input::DirectInput::spec(device,s).and_then(|(_,_,_,_,local,sun)|s.gi_direct_key(local,sun));
                 self.direct_identity=Some((s.generation,key));
             }
             self.direct_identity.and_then(|(_,key)|key)
@@ -338,7 +356,16 @@ impl CachedBake {
             // Settle only real lighting changes (or a direct cache still
             // finishing); the first key of a fresh map/layout starts at once.
             self.debounce=self.keys.is_some() || (direct.is_some() && direct_hash.is_none());
-            self.keys=Some(keys);self.state=State::Initial;self.persist=None;self.preview=None;if let Some(t)=self.transport.as_mut(){t.invalidate_lighting();}self.direct_input=None;self.direct_prepared=false;self.stable_since=std::time::Instant::now();return false;}
+            // Remove the target before archiving the departing generation so
+            // budget eviction cannot discard the requested hit.
+            let cached=self.resident_history.iter().position(|(k,_,_)|*k==key).and_then(|i|self.resident_history.remove(i));
+            self.archive_ready();
+            self.keys=Some(keys);self.state=State::Initial;self.persist=None;self.preview=None;if let Some(t)=self.transport.as_mut(){t.invalidate_lighting();}self.direct_input=None;self.direct_prepared=false;self.stable_since=std::time::Instant::now();
+            if let Some((_,mut resident,_))=cached {
+                resident.id=next_resident_id();self.state=State::Ready(resident);
+                rverbose!(1,"[WorldGI] resident history hit; no upload or tracing");
+            }
+            return false;}
         if matches!(self.state,State::Ready(_)){self.step_persist(device,queue,encoder);return true;}
         if self.bench_run!=0 {if let Some((_,stage))=self.progress(){crate::renderer::light_bench::gi_stage(self.bench_run,stage);}}
         if matches!(self.state,State::Initial){

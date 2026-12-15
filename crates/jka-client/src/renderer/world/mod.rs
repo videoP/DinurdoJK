@@ -20,5 +20,6 @@ pub(in crate::renderer) mod sky_normals;
 pub(in crate::renderer) mod settings;
 pub(in crate::renderer) mod types;
 pub(in crate::renderer) mod upload;
+pub(in crate::renderer) mod reef;
 pub(in crate::renderer) mod variants;
 pub(in crate::renderer) mod videos;

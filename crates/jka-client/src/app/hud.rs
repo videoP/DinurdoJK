@@ -489,6 +489,7 @@ impl App {
             text: "Center print text".to_owned(),
             alpha: 1.0,
             y_fraction: 0.30,
+            fishing_fight: None,
         });
         follow_name.get_or_insert_with(|| "Followed Player".to_owned());
         vote_line.get_or_insert_with(|| "Vote (30): map ffa_bespin  Yes: 1  No: 0".to_owned());

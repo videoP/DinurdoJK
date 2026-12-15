@@ -226,12 +226,19 @@ pub(crate) fn set_gi_source_enabled(source: u8, enabled: bool) {
         GI_SOURCES.fetch_and(!source, std::sync::atomic::Ordering::Relaxed);
     }
 }
-// 1 when any shaded GI source class is enabled.
-pub(crate) fn rc_world_bounce_mode() -> u8 {
-    u8::from(gi_sources() != 0)
+// The archived mask is a preference, not a renderer enable. Original JKA
+// lighting must never dispatch or sample either GI lane, even if saved on.
+pub(crate) fn effective_gi_sources(relighting_mode: u8) -> u8 {
+    if relighting_mode == 0 { 0 } else { gi_sources() }
 }
-pub(crate) fn rc_material_capture_requested() -> bool {
-    rc_debug_mode() != 0 || rc_world_bounce_mode() != 0
+pub(crate) fn effective_rc_debug_mode(relighting_mode: u8) -> u8 {
+    if relighting_mode == 0 { 0 } else { rc_debug_mode() }
+}
+pub(crate) fn rc_world_bounce_mode(relighting_mode: u8) -> u8 {
+    u8::from(effective_gi_sources(relighting_mode) != 0)
+}
+pub(crate) fn rc_material_capture_requested(relighting_mode: u8) -> bool {
+    effective_rc_debug_mode(relighting_mode) != 0 || rc_world_bounce_mode(relighting_mode) != 0
 }
 
 /// Cached World GI always uses camera-independent RNM (internal method 2).
@@ -241,10 +248,10 @@ pub(crate) fn cached_world_gi_requested(sun_override: bool, relighting_mode: u8)
 }
 
 /// Request shared ray-query geometry independently of direct lighting.
-pub(crate) fn surfel_ray_queries_requested() -> bool {
+pub(crate) fn surfel_ray_queries_requested(relighting_mode: u8) -> bool {
     match rc_method() {
-        3 => rc_material_capture_requested(),
-        4 | 5 => rc_debug_mode() == 0 && rc_world_bounce_mode() != 0,
+        3 => rc_material_capture_requested(relighting_mode),
+        4 | 5 => effective_rc_debug_mode(relighting_mode) == 0 && rc_world_bounce_mode(relighting_mode) != 0,
         _ => false,
     }
 }
@@ -388,6 +395,7 @@ mod api;
 mod bindings;
 mod capture;
 mod photo_capture;
+mod view_projection;
 pub use photo_capture::{PhotoOptions, PhotoProjection, PhotoCaptureRequest};
 mod companion;
 mod context;
@@ -410,6 +418,7 @@ mod ninja_snow_berm;
 mod ninja_lava;
 mod ninja_lava_steam;
 mod frame;
+mod marine_fish;
 mod frametime_graph;
 mod glass;
 mod initialize;
@@ -468,6 +477,7 @@ pub(crate) use ninja_lava_steam::{enabled as lava_steam_enabled, set_enabled as 
 pub(crate) use ninja_fire::{lava_haze_enabled, set_lava_haze_enabled,
     lava_haze_debug_mode, set_lava_haze_debug_mode};
 pub(crate) use ninja_hvol::{temporal_enabled as hvol_temporal_enabled, set_temporal_enabled as set_hvol_temporal_enabled};
+pub(crate) use world::shader_input::prepare_capsule_stage as prepare_slang_stage;
 pub(crate) use ninja_fire::lava_embers::{mode as lava_embers_mode, set_mode as set_lava_embers_mode};
 mod brightness;
 mod brightness_settings;
@@ -1095,6 +1105,7 @@ struct Renderer {
     scene_time: Option<f32>,
     // Photo views use frozen exposure and no cross-view visibility history.
     photo_capture_active: bool,
+    view_projection_gpu: Option<view_projection::ProjectionGpu>,
     /// CGame's multiplayer/demo serverTime for deterministic native lightning.
     weather_server_time_ms: Option<i32>,
     vanilla_water_tint_time_ms: Option<i32>,
@@ -1235,6 +1246,7 @@ struct Renderer {
     eye_wave_correction: Option<f32>,
     eye_wave_log: crate::ocean::eye_wave::EyeWaveLog,
     ocean_enabled: bool,
+    marine_fish: marine_fish::MarineFish,
     ocean_sky_extend: bool,
     /// Mesh-free far-plane continuation, live only in r_oceanSkyExtend 2.
     ocean_sky_infinite: bool,
@@ -1622,6 +1634,8 @@ struct Renderer {
     ponlai_host: Option<environment::ponlai::host::Host>,
     /// Ponlai's environment and key for the relight readers, from the displayed cube.
     ponlai_relight: environment::ponlai_relight::Slot,
+    /// Ponlai's physical bloom over its frame grade (r_glow bloom/combined).
+    ponlai_bloom: environment::ponlai_bloom::Slot,
     ponlai_shadow_pipelines: Option<(environment::ponlai::cloud_runtime::ShaderLanguage,environment::ponlai::bsp_shadow::Pipelines)>,
     ponlai_shadow_pending: Option<environment::ponlai_host::ShadowPending>,
     clouds_enabled: bool,
@@ -1706,6 +1720,8 @@ struct Renderer {
     // 8 KiB 1D transfer LUT. JK2-only, updated on gamma/overbright changes.
     _jk2_gamma_lut_texture: wgpu::Texture,
     jk2_gamma_lut_view: wgpu::TextureView,
+    /// Ponlai's constant display-grade LUT for post tone mapping 6 (r_ponlaiFrameGrade).
+    ponlai_grade_lut_view: wgpu::TextureView,
     jk2_gamma_lut_key: (u32, u8),
     // The existing color grading texture contains JK2's output transfer when
     // SDR grading is active and there are no intervening lens/rain effects.
@@ -1824,6 +1840,7 @@ struct Renderer {
     /// Setup > Video brightness multiplier applied to runtime dynamic lights.
     dynamic_light_brightness: f32,
     added_map_light_sources_mask: u32,
+    added_map_light_strengths: [u8; 4],
     baked_local_sources: u32,
     baked_local_shadows: bool,
     // Set by r_lampShadowDebug command; consumed on the next shadow-selection

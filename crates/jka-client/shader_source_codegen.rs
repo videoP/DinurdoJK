@@ -157,6 +157,19 @@ fn expand_slang(
     for (index, line) in source.split_inclusive('\n').enumerate() {
         let directive = line.trim_end_matches(['\r', '\n']);
         let bad = |message: &str| invalid(format!("{}:{}: {message}", template.display(), index + 1));
+        // Allow the BSP/model host adapter to reuse the live Tidewater hook library,
+        // not a fork. Public and private expansion both use the public host directory.
+        if nested && directive == "#include \"tidewater_shared/tw_receiver_host.slang\"" {
+            let root = directory.parent().and_then(Path::parent)
+                .ok_or_else(|| bad("missing Slang family root"))?;
+            let shared = root.join("tidewater/djk_shared");
+            let include = "#include \"tw_receiver_host.slang\"\n";
+            let body = expand_slang(include, template, &shared, true,
+                &mut BTreeMap::new(), &mut BTreeSet::new())?;
+            if line.ends_with("\r\n") { result.push_str(&body.replace('\n', "\r\n")); }
+            else { result.push_str(&body); }
+            continue;
+        }
         let prefix = if nested { "#include \"" } else { "#include \"djk_shared/" };
         if let Some(reference) = directive.strip_prefix(prefix) {
             let name = reference.strip_suffix('"').ok_or_else(|| bad("invalid shared Slang include"))?;
@@ -214,7 +227,7 @@ pub fn expand_ninja_helpers(source: &str, template: &Path, public: &Path, privat
 /// Emit only runtime-facing families; composed offline water/sky candidates
 /// do not enter the game binary or normal build. No compiler is invoked here.
 pub fn generate_slang(crate_root: &Path, output: &Path) -> io::Result<()> {
-    const FAMILIES: &[&str] = &["bsp", "models", "effects", "lighting", "passes", "post_ui", "sky_weather"];
+    const FAMILIES: &[&str] = &["bsp", "models", "effects", "lighting", "passes", "post_ui", "sky_weather", "tidewater"];
     for family in FAMILIES {
         let library = crate_root.join("src/shader_modules/slang").join(family);
         let directory = library.join("djk_shared");

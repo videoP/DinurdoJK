@@ -20,6 +20,7 @@ pub mod disk_cache;
 pub mod night_assets;
 pub mod sky_bake;
 pub mod bsp_display;
+pub mod bloom;
 pub mod cache_jobs;
 pub mod cache_owner;
 pub mod host;

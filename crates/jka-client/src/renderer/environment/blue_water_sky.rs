@@ -914,6 +914,10 @@ impl AtmosphereRenderer {
         models_lit
     }
     /// Lightning's current flash (a multiple of the sky's light), 0 without native weather.
+    /// Render-space height of the cloud frame's y = 0 (sea plane minus the reference drop).
+    pub(in crate::renderer) fn map_height(&self) -> f32 {
+        self.map_height
+    }
     pub fn flash(&self) -> f32 {
         if self.settings.weather_backend == 1 { self.weather.light().flash } else { 0.0 }
     }
@@ -1325,7 +1329,7 @@ impl BakedSkyCube {
         };
         let slang = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/sky_weather/blue_water_sky_panorama.slang"));
         self.panorama_pipeline = Some(crate::renderer::models::native::render(device,
-            crate::renderer::models::native::Recipe { vertex: slang, fragment: slang, groups: &[&[0,1,2,3], &[0,1,2,3]] }, &desc));
+            crate::renderer::models::native::Recipe { tidewater: false, vertex: slang, fragment: slang, groups: &[&[0,1,2,3], &[0,1,2,3]] }, &desc));
     }
     fn bind_panorama<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, group: &'a wgpu::BindGroup, portal: bool) -> bool {
         let Some(pipeline) = &self.panorama_pipeline else { return false; };

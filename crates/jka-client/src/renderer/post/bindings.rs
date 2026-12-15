@@ -198,6 +198,7 @@ pub(in crate::renderer) fn create_post_bind_group(
     color_lut_view: &wgpu::TextureView,
     color_lut_sampler: &wgpu::Sampler,
     jk2_gamma_lut_view: &wgpu::TextureView,
+    ponlai_grade_lut_view: &wgpu::TextureView,
     cloud_detail_view: &wgpu::TextureView,
     cloud_noise_sampler: &wgpu::Sampler,
     cloud_transfer_view: &wgpu::TextureView,
@@ -267,6 +268,10 @@ pub(in crate::renderer) fn create_post_bind_group(
             wgpu::BindGroupEntry {
                 binding: 27,
                 resource: wgpu::BindingResource::TextureView(jk2_gamma_lut_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 29,
+                resource: wgpu::BindingResource::TextureView(ponlai_grade_lut_view),
             },
             wgpu::BindGroupEntry {
                 binding: 11,

@@ -138,6 +138,9 @@ pub(in crate::app) struct GameSession {
     pub(in crate::app) presented_player_state: Option<jka_protocol::server::PlayerState>,
     /// Live per-frame client-only viewmodel controls; independent of server snapshots.
     pub(in crate::app) view_weapon: crate::camera::ViewWeaponSettings,
+    pub(in crate::app) fishing_active: bool,
+    /// Render-space player eye, JKA view angles, and full animated saber grip.
+    pub(in crate::app) fishing_attachment: Option<([f32; 3], [f32; 3], crate::cgame::player_presenter::SaberGrip)>,
     /// cg_fov on the 4:3 baseline, sampled before the session presents weapons.
     pub(in crate::app) view_weapon_world_fov: f32,
     /// TaystJK-style 100 ms crouch eye-height transition, presentation only.

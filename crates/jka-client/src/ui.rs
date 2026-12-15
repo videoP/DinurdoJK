@@ -128,7 +128,7 @@ use chat::{
     build_chat_history, build_chat_input, build_console_notify, KEY_ATLAS_ROWS, KEY_TEXTURE_SOURCE,
 };
 pub use chat::{KEY_ART_SIZE, KEY_ATLAS_COLUMNS, MOVEMENT_KEY_ART};
-pub(crate) use compose::gameplay_hud_visible;
+pub(crate) use compose::{gameplay_hud_visible, build_depth_meter_vertices};
 pub use compose::{
     build_dynamic_static_vertices, build_movement_vertices, build_perf_overlay_vertices, build_transient_vertices,
     build_vertices,
@@ -278,7 +278,10 @@ pub mod wireframe {
     pub const RIVER: u32 = 1 << 7;
     /// r_lavaPromotion mesh (the chunks drawn this frame, after WPO).
     pub const LAVA: u32 = 1 << 8;
-    pub const ALL: u32 = MAP | PLAYERS | ENTITIES | EFFECTS | GRASS | OCEAN | DEFORMATION | RIVER | LAVA;
+    /// Procedural coral and sponge meshes, using their visible instance LODs.
+    pub const REEF: u32 = 1 << 9;
+    pub const FISH: u32 = 1 << 10;
+    pub const ALL: u32 = MAP | PLAYERS | ENTITIES | EFFECTS | GRASS | OCEAN | DEFORMATION | RIVER | LAVA | REEF | FISH;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +318,8 @@ pub enum OverlayMode {
     RaceGhosts,
     /// Persistent map-scoped teleport bookmarks.
     Telemarks,
+    /// Session-only fishing catch and sling management.
+    FishInventory,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -425,6 +430,18 @@ pub struct UiCenterPrint {
     pub alpha: f32,
     /// Legacy CGame virtual-screen Y as a 0..1 screen-height fraction.
     pub y_fraction: f32,
+    /// Local fishing fight meter, transported with transient centerprint updates.
+    pub fishing_fight: Option<UiFishingFight>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiFishingFight {
+    pub tension: f32,
+    pub stamina: f32,
+    pub distance: f32,
+    pub reeling: bool,
+    pub paying_out: bool,
+    pub line_length: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

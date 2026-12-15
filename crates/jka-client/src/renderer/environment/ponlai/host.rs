@@ -33,7 +33,7 @@ pub struct Host {
     motion:MotionClock,refresh:Refresh,motion_budget:u32,
 }
 impl Host {
-    pub fn new(root:PathBuf)->Self{Self{owner:Owner::new(root),wanted:None,pending:None,prepared:None,build:None,native_job:None,display_job:None,display_failure:None,cube:None,displayed:None,displayed_look:None,motion:MotionClock::default(),refresh:Refresh::default(),motion_budget:1}}
+    pub fn new(root:PathBuf)->Self{Self{owner:Owner::new(root),wanted:None,pending:None,prepared:None,build:None,native_job:None,display_job:None,display_failure:None,cube:None,displayed:None,displayed_look:None,motion:MotionClock::default(),refresh:Refresh::default(),motion_budget:32768}}
     pub fn desire(&mut self,mut request:Request,sun:FrozenSun,language:ShaderLanguage)->Result<(),String>{
         if !sun.ready || sun.size.contains(&0) || !sun.coordinate.is_finite() || !sun.to_previous.is_finite() || !(0. ..=1.).contains(&sun.weight){return Err("Ponlai requires valid frozen map shadow inputs".into());}
         super::request_identity::seal(&mut request,&sun,language)?;
@@ -73,7 +73,10 @@ impl Host {
         request.cached=false;
         super::request_identity::seal(&mut request,&w.sun,w.language)?;
         if request.key==w.request.key{return Ok(());}
-        self.motion_budget=(rays/4096).clamp(1,8);
+        // One Ponlai trace ray costs about a quarter of a Blue Water panorama ray
+        // budget slot: the 8192 default records 32768 trace rays (~0.55 ms, ~7 s per
+        // motion capture on an RTX-class GPU, measured 2026-12-14).
+        self.motion_budget=rays.saturating_mul(4);
         self.refresh.start(self.motion.seconds);
         self.owner.desire_uncached(request.key.clone());
         self.wanted=Some(Wanted{request,sun:w.sun.clone(),language:w.language,animated:true});
@@ -159,7 +162,7 @@ impl Host {
                     if let Some(result)=generation::take_prepared(jobs,key){self.native_job=None;match result{Ok(p)=>self.prepared=Some((language,p)),Err(e)=>{jobs.cancel_slot(key.family,key.slot);self.pending=None;self.fail(&wanted_key,e);}}}
                 }
                 if let Some((language,p))=self.prepared.take(){
-                    self.pending=None;let w=self.wanted.as_ref().expect("pending request").clone();let key=w.request.key.clone();match Generation::new(device,p,w.request){Ok(mut generation)=>{if w.animated{generation.set_step_budget(self.motion_budget);}self.build=Some(Build{generation,sun:w.sun,language});},Err(e)=>self.fail(&key,e)}
+                    self.pending=None;let w=self.wanted.as_ref().expect("pending request").clone();let key=w.request.key.clone();match Generation::new(device,p,w.request){Ok(mut generation)=>{if w.animated{generation.set_ray_budget(self.motion_budget);}self.build=Some(Build{generation,sun:w.sun,language});},Err(e)=>self.fail(&key,e)}
                 }
             }
         }

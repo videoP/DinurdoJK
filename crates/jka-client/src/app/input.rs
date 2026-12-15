@@ -600,6 +600,8 @@ impl App {
             .find(|word| word.starts_with("@bind:"))
             .map(str::to_owned);
 
+        if self.fishing_button(&plus_verb, is_down, source.clone()) { return true; }
+
         // TaystJK CG_ZoomDown/Up: while Disruptor alternate singlefire
         // is selected, +zoom is a held altattack, not an FOV change.
         if plus_verb == "+zoom" {
@@ -1014,6 +1016,23 @@ impl App {
     }
 
     fn execute_binding_down_from(&mut self, key: BindKey, source_key: BindKey, repeat: bool) {
+        // The equip/stow bind is an escape hatch even if its key also has a
+        // fishing-context override. Never toggle repeatedly on OS autorepeat.
+        let fishing_toggle = self.bindings.get_resolved(key, self.spectator_binding_context())
+            .is_some_and(|binding| binding.trim().eq_ignore_ascii_case("fishing"));
+        if fishing_toggle {
+            if !repeat && !self.fishing_context_keys.contains_key(&source_key) {
+                self.append_console_commands(vec!["fishing".to_owned()]);
+            }
+            return;
+        }
+        // Inventory is a normal bind, available with the rod stowed too.
+        if self.bindings.get_resolved(key,self.spectator_binding_context())
+            .is_some_and(|b|b.trim().eq_ignore_ascii_case("fish_inventory")) {
+            if !repeat {self.toggle_fish_inventory();}
+            return;
+        }
+        if self.fishing_context_press(key,source_key,repeat){return;}
         // Demo command overrides are application actions, not repeatable binds.
         if repeat && self.demo_playback_active() && self.bindings.get_demo(key).is_some() {
             return;
@@ -1083,6 +1102,7 @@ impl App {
         key: BindKey,
         source_key: BindKey,
     ) {
+        if self.fishing_context_release(source_key){return;}
         if self.handle_demo_override(key, false) { return; }
         let Some((binding, source)) = self.resolved_binding_with_source(key, source_key) else {
             return;
@@ -1122,7 +1142,10 @@ impl App {
             return;
         };
         let command = action.command;
-        if keybinds::is_demo_selection(self.controls_selected) {
+        if keybinds::is_fishing_selection(self.controls_selected) {
+            self.bindings.unbind_fishing_command(command);
+            self.bindings.set_fishing(key,command);
+        } else if keybinds::is_demo_selection(self.controls_selected) {
             self.bindings.unbind_demo_command(command);
             self.bindings.set_demo(key, command);
         } else if keybinds::is_spectator_selection(self.controls_selected) {
@@ -1142,7 +1165,9 @@ impl App {
     pub(in crate::app) fn unbind_selected_control(&mut self) {
         if let Some(action) = keybinds::control_action(self.controls_selected) {
             let command = action.command;
-            let changed = if keybinds::is_demo_selection(self.controls_selected) {
+            let changed = if keybinds::is_fishing_selection(self.controls_selected) {
+                self.bindings.unbind_fishing_command(command)
+            } else if keybinds::is_demo_selection(self.controls_selected) {
                 self.bindings.unbind_demo_command(command)
             } else if keybinds::is_spectator_selection(self.controls_selected) {
                 self.bindings.unbind_spectator_command(command)

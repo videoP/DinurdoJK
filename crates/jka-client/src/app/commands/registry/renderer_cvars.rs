@@ -6,6 +6,15 @@ use crate::ui::InlineTransformMode;
 // before closure inference for setters and dynamic cvar bindings.
 type CvarDef = crate::console::cvars::CvarDef<App>;
 
+// Preserve legacy textual booleans while accepting the four strength steps.
+fn parse_map_light_strength(value: &str) -> Option<u8> {
+    match value {
+        "2" => Some(2),
+        "3" => Some(3),
+        _ => parse_bool(value).map(u8::from),
+    }
+}
+
 app_cvars! {
     APP_R_SCREENSHOTOPTIONS {
         runtime: CvarDef::new("r_screenshotOptions", "0,equirectangular,0,8192,png,1,1,1,0,1,1", "mode,projection,width,panoramaWidth,format,supersample,hideUI,hideWeapon,hidePlayer,maxMSAA,embedGameMetadata", "Archived preferences for the Screenshot page.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
@@ -1573,7 +1582,7 @@ app_cvars! {
 
     // Compatibility action, not an additional archived master toggle.
     APP_R_WORLDGI {
-        runtime: CvarDef::new("r_worldGI", "0", "0|1", "Environmental indirect lighting from sun/moon, sky and enabled map lamps. Cached relighting uses the sparse RNM disk bake; other modes use realtime surfels. Method 4 has independent realtime history.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_worldGI", "0", "0|1", "Environmental indirect lighting from sun/moon, sky and enabled map lamps. Only active with relighting enabled. Cached relighting uses the sparse RNM disk bake; Live uses realtime surfels. Method 4 has independent realtime history.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD))),
             |app, value| app.set_gi_source("r_worldGI", &value.to_string(), crate::renderer::GI_WORLD))
             .with_text_setter(|app, name, value| app.set_gi_source(name, value, crate::renderer::GI_WORLD), None),
@@ -1599,14 +1608,15 @@ app_cvars! {
                 self.push_console_line(format!("[RC] World GI={} Dynamic GI={}{}",
                     u8::from(crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD)),
                     u8::from(crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC)),
-                    if self.rc_hit_table_restart_pending() { "; pending Apply Video Settings or vid_restart (map hit table)" } else { "" }));
+                    if self.video.active_relighting_mode() == 0 { "; saved only (relighting Off; GI inactive)" }
+                    else if self.rc_hit_table_restart_pending() { "; pending Apply Video Settings or vid_restart (map hit table)" } else { "" }));
                 self.publish_ui();
             }
         }]
     }
 
     APP_R_DYNAMICGI {
-        runtime: CvarDef::new("r_dynamicGI", "0", "0|1", "Indirect illumination from transient gameplay lights. Method 4 has independent realtime history and idles without transient emitters; methods 3 and 5 are experimental. Cached World GI uses method 4 for the dynamic companion.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_dynamicGI", "0", "0|1", "Indirect illumination from transient gameplay lights in Baked or Live relighting only. Method 4 has independent realtime history and idles without transient emitters; methods 3 and 5 are experimental. Cached World GI uses method 4 for the dynamic companion.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC))),
             |app, value| app.set_gi_source("r_dynamicGI", &value.to_string(), crate::renderer::GI_DYNAMIC))
             .with_text_setter(|app, name, value| app.set_gi_source(name, value, crate::renderer::GI_DYNAMIC), None),
@@ -2085,8 +2095,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_promoteShaderGlow",
                 "",
-                "0..1",
-                "Allow shader-light promotion from authored shader-stage glow markers.",
+                "0..3",
+                "Glow-stage light strength: 0 off, 1 normal, 2 double, 3 triple.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2096,16 +2106,17 @@ app_cvars! {
             .with_text_setter(App::cvar_set_r_promoteshaderglow, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
-                    settings.promote_shader_glow = parse_bool(value).unwrap_or(settings.promote_shader_glow);
+                    settings.promote_shader_glow = parse_map_light_strength(value).unwrap_or(settings.promote_shader_glow);
                 }),
-                archive: Some((10421, |state| format!("{}", u8::from(state.video.promote_shader_glow)))),
+                archive: Some((10421, |state| format!("{}", state.video.promote_shader_glow))),
                 ..CvarBinding::NONE
             },
         implementations: [
             impl App {
-                fn cvar_get_r_promoteshaderglow(&self) -> String { bool_value(self.video.promote_shader_glow) }
+                fn cvar_get_r_promoteshaderglow(&self) -> String { self.video.promote_shader_glow.to_string() }
                 fn cvar_set_r_promoteshaderglow(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.promote_shader_glow = Self::parse_cvar_bool(name, value)?;
+                    self.video.promote_shader_glow = parse_map_light_strength(value)
+                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
                     self.sync_added_map_lights();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -2119,8 +2130,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_promoteShaderAdditive",
                 "",
-                "0..1",
-                "Allow shader-light promotion from visible additive GL_ONE GL_ONE or SRC_ALPHA ONE stages.",
+                "0..3",
+                "Additive-stage light strength: 0 off, 1 normal, 2 double, 3 triple.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2130,16 +2141,17 @@ app_cvars! {
             .with_text_setter(App::cvar_set_r_promoteshaderadditive, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
-                    settings.promote_shader_additive = parse_bool(value).unwrap_or(settings.promote_shader_additive);
+                    settings.promote_shader_additive = parse_map_light_strength(value).unwrap_or(settings.promote_shader_additive);
                 }),
-                archive: Some((10422, |state| format!("{}", u8::from(state.video.promote_shader_additive)))),
+                archive: Some((10422, |state| format!("{}", state.video.promote_shader_additive))),
                 ..CvarBinding::NONE
             },
         implementations: [
             impl App {
-                fn cvar_get_r_promoteshaderadditive(&self) -> String { bool_value(self.video.promote_shader_additive) }
+                fn cvar_get_r_promoteshaderadditive(&self) -> String { self.video.promote_shader_additive.to_string() }
                 fn cvar_set_r_promoteshaderadditive(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.promote_shader_additive = Self::parse_cvar_bool(name, value)?;
+                    self.video.promote_shader_additive = parse_map_light_strength(value)
+                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
                     self.sync_added_map_lights();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -2153,8 +2165,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_promoteShaderEmissive",
                 "",
-                "0..1",
-                "Allow shader-light promotion from modern _emissive/_emission/_emit/_glow companion textures.",
+                "0..3",
+                "Emissive companion-map light strength: 0 off, 1 normal, 2 double, 3 triple.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2164,16 +2176,17 @@ app_cvars! {
             .with_text_setter(App::cvar_set_r_promoteshaderemissive, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
-                    settings.promote_shader_emissive = parse_bool(value).unwrap_or(settings.promote_shader_emissive);
+                    settings.promote_shader_emissive = parse_map_light_strength(value).unwrap_or(settings.promote_shader_emissive);
                 }),
-                archive: Some((10423, |state| format!("{}", u8::from(state.video.promote_shader_emissive)))),
+                archive: Some((10423, |state| format!("{}", state.video.promote_shader_emissive))),
                 ..CvarBinding::NONE
             },
         implementations: [
             impl App {
-                fn cvar_get_r_promoteshaderemissive(&self) -> String { bool_value(self.video.promote_shader_emissive) }
+                fn cvar_get_r_promoteshaderemissive(&self) -> String { self.video.promote_shader_emissive.to_string() }
                 fn cvar_set_r_promoteshaderemissive(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.promote_shader_emissive = Self::parse_cvar_bool(name, value)?;
+                    self.video.promote_shader_emissive = parse_map_light_strength(value)
+                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
                     self.sync_added_map_lights();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -2222,8 +2235,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_emissiveAreaLights",
                 "",
-                "0..1",
-                "Enable mapper-authored q3map_surfacelight surfaces as runtime area lights. Shader promotion is controlled independently by r_promoteShaderGlow/Additive/Emissive.",
+                "0..3",
+                "Mapper-authored q3map_surfacelight strength: 0 off, 1 normal, 2 double, 3 triple. Promotion strengths remain independent.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2241,23 +2254,24 @@ app_cvars! {
                 load_video: Some(|settings, _name, value, _context| {
                     {
                         settings.emissive_area_lights =
-                            parse_bool(value).unwrap_or(settings.emissive_area_lights)
+                            parse_map_light_strength(value).unwrap_or(settings.emissive_area_lights)
                     }
                 }),
                 archive: Some((142, |state| {
                     let settings = state.video;
-                    format!("{}", u8::from(settings.emissive_area_lights))
+                    format!("{}", settings.emissive_area_lights)
                 })),
                 ..CvarBinding::NONE
             },
         implementations: [
             impl App {
                 fn cvar_get_r_emissivearealights(&self) -> String {
-                    bool_value(self.video.emissive_area_lights)
+                    self.video.emissive_area_lights.to_string()
                 }
                 fn cvar_set_r_emissivearealights(&mut self, name: &str, value: &str) -> Result<(), String> {
                     {
-                        self.video.emissive_area_lights = Self::parse_cvar_bool(name, value)?;
+                        self.video.emissive_area_lights = parse_map_light_strength(value)
+                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
                         self.sync_added_map_lights();
                         self.mark_config_dirty();
                         self.publish_ui();
@@ -6358,7 +6372,7 @@ app_cvars! {
     }
 
     APP_R_SHOWTRIS {
-        runtime: CvarDef::new("r_showtris", "", "0..511", "Wireframe category bitmask: 1 map, 2 players, 4 entities, 8 effects, 16 grass, 32 ocean, 64 deformation, 128 river, 256 lava.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_showtris(app)), |app, value| App::cvar_set_r_showtris(app, APP_R_SHOWTRIS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_showtris, None),
+        runtime: CvarDef::new("r_showtris", "", "0..2047", "Wireframe category bitmask: 1 map, 2 players, 4 entities, 8 effects, 16 grass, 32 ocean, 64 deformation, 128 river, 256 lava, 512 coral reef, 1024 fish.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_showtris(app)), |app, value| App::cvar_set_r_showtris(app, APP_R_SHOWTRIS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_showtris, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
                     if let Ok(mask) = value.trim().parse::<u32>() {

@@ -484,6 +484,9 @@ impl App {
         // Like CG_ScanForCrosshairEntity, trace once with the presented
         // entities and latest angles. Mouse events only reproject the reticle.
         if trace { self.hitch.pending.camera = lap(); }
+        self.tick_fishing(now);
+        self.tick_remote_fishing();
+        self.tick_fishing_trophies(now);
         self.update_crosshair_target(now);
         if trace { self.hitch.pending.crosshair = lap(); }
         self.update_model_placement();

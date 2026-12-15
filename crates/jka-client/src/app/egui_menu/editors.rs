@@ -544,6 +544,7 @@ impl App {
                 HudElementId::MovementKeys => self.movement_keys_hud.mode == 0,
                 HudElementId::Fps => crate::performance::overlay::corner(self.video.draw_fps) == 0,
                 HudElementId::KillFeed => !self.killfeed_settings.enabled,
+                HudElementId::DepthMeter => !self.hud_layout.depth_meter_enabled,
                 _ => false,
             };
             let label = if disabled {
@@ -711,6 +712,17 @@ impl App {
                                 close_editor = true;
                             }
                         });
+                        if self.hud_edit_selected == Some(HudElementId::DepthMeter) {
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut self.hud_layout.depth_meter_enabled, "Show Depth Meter in game").changed() {
+                                    layout_changed = true;
+                                }
+                                ui.label("Color");
+                                if ui.color_edit_button_rgb(&mut self.hud_layout.depth_meter_color).changed() {
+                                    layout_changed = true;
+                                }
+                            });
+                        }
                         ui.horizontal(|ui| {
                             theme::label(
                                 ui,

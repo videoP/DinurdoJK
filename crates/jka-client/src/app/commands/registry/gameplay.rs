@@ -75,6 +75,49 @@ impl App {
 }
 
 commands! {
+    cmd_fishing ["fishing"] ("fishing [0|1|release|sling|clear]", "Toggle fishing, stow/equip, release or sling a catch, or clear carried trophies. Offline or permitted online FFA.", CommandScope::Always) |self, command| {
+        match command.split_whitespace().nth(1) {
+            None => self.toggle_fishing(),
+            Some("0") => { self.stop_fishing(); self.publish_transient_ui(); },
+            Some("1") => { if !self.fishing.active() { self.toggle_fishing(); } },
+            Some("release") => self.fishing_catch_command(false),
+            Some("sling") => self.fishing_catch_command(true),
+            Some("clear") => self.clear_fishing_trophies(),
+            _ => self.push_console_line("Usage: fishing [0|1|release|sling|clear]"),
+        }
+        CommandResult::Handled
+    }
+
+    cmd_fish_inventory ["fish_inventory"] ("fish_inventory", "Open/close session fish inventory; drop a carried fish or sling the landed catch.", CommandScope::Always) |self, _command| {
+        self.toggle_fish_inventory();
+        CommandResult::Handled
+    }
+
+    cmd_fishing_hints ["fishing_hints"] ("fishing_hints <0|1>", "Optional plain-text fight hints. Off by default.", CommandScope::Always) |self, command| {
+        match command.split_whitespace().nth(1) {
+            Some("0")=>self.set_fishing_hints(false),Some("1")=>self.set_fishing_hints(true),
+            _=>self.push_console_line("Usage: fishing_hints 0 or 1"),
+        }
+        CommandResult::Handled
+    }
+
+    cmd_fishing_camera ["fishing_camera", "cg_fishingCameraLock", "fishing_camera_pitch", "cg_fishingCameraPitch", "fishing_camera_range", "cg_fishingCameraRange", "fishing_camera_offset", "cg_fishingCameraOffset"] ("fishing_camera [0|1]", "Fishing-only camera: toggle, pitch, range and signed shoulder offset. Runtime settings.", CommandScope::Always) |self, command| {
+        let mut words=command.split_whitespace();let name=words.next().unwrap_or("fishing_camera");
+        self.fishing_camera_setting(name,words.next());
+        CommandResult::Handled
+    }
+
+    cmd_fishing_camera_reorient ["fishing_camera_reorient"] ("fishing_camera_reorient", "Re-centre fishing camera on current aim.", CommandScope::Always) |self, _command| {
+        self.fishing_camera_reorient();
+        CommandResult::Handled
+    }
+
+    cmd_fishing_online ["fishing_online"] ("fishing_online <0|1>", "Opt in to fishing on the current permitted JKA FFA server; resets at disconnect.", CommandScope::Always) |self, command| {
+        let value=command.split_whitespace().nth(1);
+        match value {Some("1")=>self.enable_fishing_network(),Some("0")=>self.disable_fishing_network(),_=>self.push_console_line("Usage: fishing_online 1 (only on servers that permit fishing), fishing_online 0")}
+        CommandResult::Handled
+    }
+
     // TaystJK codemp/client/cl_input.cpp IN_CenterView. This is an engine
     // input command, not a cgame/server command: never forward it over the wire.
     cmd_centerview ["centerview"] ("centerview", "Center the view pitch.", CommandScope::Always) |self, _command| {

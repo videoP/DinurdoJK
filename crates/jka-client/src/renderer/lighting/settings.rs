@@ -185,19 +185,23 @@ impl Renderer {
 
     /// One authoritative mask; neither shadow sources nor legacy masters may
     /// activate illumination. Skip expensive GPU/PSO work for unchanged state.
-    pub(in crate::renderer) fn set_added_map_light_sources(&mut self, sources: u32) {
+    pub(in crate::renderer) fn set_added_map_light_sources(&mut self, sources: u32, strengths: [u8; 4]) {
         let sources = sources & crate::materials::ADDED_MAP_LIGHT_ALL;
-        if self.added_map_light_sources_mask == sources {
-            return;
-        }
+        let strengths = strengths.map(|v| v.min(3));
+        let mask_changed = self.added_map_light_sources_mask != sources;
+        if !mask_changed && self.added_map_light_strengths == strengths { return; }
         self.added_map_light_sources_mask = sources;
+        self.added_map_light_strengths = strengths;
         if let Some(world) = &mut self.world {
             world.local_shadows.selection_position = None;
         }
         self.upload_light_buffer();
-        self.rebuild_frame_plan();
-        self.update_lighting_settings();
-        self.activate_world_pipeline_variant();
+        // A nonzero-to-nonzero gain change does not alter shader features.
+        if mask_changed {
+            self.rebuild_frame_plan();
+            self.update_lighting_settings();
+            self.activate_world_pipeline_variant();
+        }
         self.history_valid = false;
     }
 
@@ -210,8 +214,57 @@ impl Renderer {
     /// cloud shadow, so models give post a smooth sun-facing value instead of a
     /// per-triangle depth-derived one. Off (w = 0) unless clouds and cloud
     /// shadows are both on; the GPU write is skipped while nothing changed.
+    /// Blue Water cloud shadows sampled by the world and model shaders
+    /// (forward_cloud_shadows.slang) instead of the screen-space scene-light
+    /// pass, which needs the depth/mask prepass. Settings-derived only, so the
+    /// world variant changes only when these settings do.
+    pub(in crate::renderer) fn forward_cloud_shadows_active(&self) -> bool {
+        self.clouds_enabled && self.cloud_shadows_enabled && self.shader_input_mode == 5
+            && !self.hardware_rt_requested()
+    }
+
+    /// Bind the Blue Water cloud shadow map to the world receiver (group 3)
+    /// and the model lighting group, or the fallback when forward cloud
+    /// shadows are off. Rebinds only when the map identity changes.
+    pub(in crate::renderer) fn sync_tidewater_receiver_binding(&mut self) {
+        let source = self.ocean.as_ref().filter(|_| self.ocean_enabled).and_then(crate::ocean::OceanGpu::tidewater_lighting);
+        self.dynamic_model_renderer.install_tidewater_lighting(&self.device, &mut self.pipeline_jobs,
+            self.ocean.as_ref().filter(|_| self.ocean_enabled).and_then(crate::ocean::OceanGpu::tidewater_lighting));
+        if self.shadow_resources.tidewater_receiver.sync(source) {
+            self.rebuild_weather_surface_receiver_bind_group();
+        }
+    }
+
+    pub(in crate::renderer) fn sync_forward_cloud_binding(&mut self) {
+        let source = self.blue_water_sky.as_ref()
+            .filter(|_| self.forward_cloud_shadows_active())
+            .map(|sky| sky.clouds.shadow());
+        let forward = &self.shadow_resources.forward_cloud;
+        let (view, sampler) = source.map_or(
+            (&forward.fallback_view, &forward.fallback_sampler), |s| (&s.view, &s.sampler));
+        let changed = (&forward.view != view || &forward.sampler != sampler)
+            .then(|| (view.clone(), sampler.clone()));
+        let disable = source.is_none() && forward.active;
+        if let Some((view, sampler)) = changed {
+            self.shadow_resources.forward_cloud.view = view;
+            self.shadow_resources.forward_cloud.sampler = sampler;
+            self.rebuild_weather_surface_receiver_bind_group();
+        }
+        if disable {
+            self.queue.write_buffer(&self.shadow_resources.forward_cloud.uniform,
+                crate::renderer::lighting::shadow_resources::FORWARD_CLOUD_SOURCE_SIZE, &[0u8; 16]);
+            self.shadow_resources.forward_cloud.active = false;
+        }
+        let forward = &self.shadow_resources.forward_cloud;
+        self.dynamic_model_renderer.install_cloud_shadows(&self.device,
+            &forward.view, &forward.sampler, &forward.uniform);
+    }
+
     pub(in crate::renderer) fn sync_entity_cloud_shadow_sun(&mut self) {
-        let sun = if self.clouds_enabled && self.cloud_shadows_enabled {
+        // Forward cloud shadows shade models in their own shader; the facing
+        // code is only for the screen-space scene-light pass.
+        let sun = if self.clouds_enabled && self.cloud_shadows_enabled
+            && !self.forward_cloud_shadows_active() {
             let toward_sun = -Vec3::from_array(self.active_sun().direction);
             toward_sun
                 .try_normalize()

@@ -22,6 +22,8 @@ impl Renderer {
             &self.shadow_resources.weather_height_view,
             &self.shadow_resources.weather_sampler,
             &self.shadow_resources.weather_surface_buffer,
+            &self.shadow_resources.forward_cloud,
+            &self.shadow_resources.tidewater_receiver,
         );
         if let Some(rt) = self.ray_traced_shadows.as_mut() {
             rt.receiver_bind_group = create_rt_receiver_bind_group(
@@ -211,6 +213,10 @@ impl Renderer {
     /// Hybrid decides "under water", the underwater cull and the Godot/Blue Water
     /// mesh from the rasterized wave over the eye, not the flat BSP plane.
     pub(in crate::renderer) fn hybrid_wave_surface_active(&self) -> bool {
+        // Tidewater classifies the eye by its camera water query readback.
+        if self.ocean_enabled && self.ocean_settings.backend == 4 {
+            return self.ocean.as_ref().is_some_and(|gpu| gpu.backend() == 4);
+        }
         self.ocean_enabled
             && self.ocean_settings.backend == 2
             && self.ocean.as_ref().is_some_and(|gpu| gpu.backend() != 0)

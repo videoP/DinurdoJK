@@ -112,7 +112,7 @@ impl Renderer {
                 let pipeline = |alpha| match slang.as_deref() {
                     Some(source) => create_dynamic_model_pipeline_recipe_tracked(
                         &device, &layout, &shader, key.0, key.1, alpha, key.2, true, true,
-                        Recipe { vertex: source, fragment: source, groups: screen_slang::RT_MODEL_GROUPS },
+                        Recipe { tidewater: false, vertex: source, fragment: source, groups: screen_slang::RT_MODEL_GROUPS },
                     ),
                     None => TrackedPipeline {
                         pipeline: create_dynamic_model_pipeline_inner(

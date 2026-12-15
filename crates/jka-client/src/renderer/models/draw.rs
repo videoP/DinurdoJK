@@ -146,13 +146,76 @@ impl DynamicModelRenderer {
     /// caller can skip the pre-water phase otherwise.
     pub(in crate::renderer) fn classify_submerged_fx(
         &mut self, volumes: &[crate::ocean::WaterVolume], crest: f32,
+        saber_blades: &[(crate::renderer::CloudForegroundBlade, bool)],
     ) -> bool {
         let mut any = false;
-        for draw in &mut self.fx_sprite_draws {
-            draw.submerged = !dynamic_model_writes_depth(draw.alpha_mode)
+        let mut draw_index = 0;
+        while draw_index < self.fx_sprite_draws.len() {
+            let draw = &mut self.fx_sprite_draws[draw_index];
+            let old = !dynamic_model_writes_depth(draw.alpha_mode)
                 && draw.bounds.is_some_and(|(min, max)|
                     crate::ocean::optics::under_water_plane(volumes, min, max, crest));
-            any |= draw.submerged;
+            draw.submerged = old;
+            // FX are batched by material, not by blade. Assign each actual
+            // saber instance to its nearest blade centreline, then split only
+            // mixed wet/dry ranges. Do not split lightning, ropes or other FX.
+            let saber_texture = draw.texture_key.as_ref().is_some_and(|key| {
+                // Identity begins with the authored image label.
+                key.contains("gfx/effects/sabers/")
+            });
+            if saber_blades.is_empty() || !saber_texture || draw.bounds.is_none()
+                || dynamic_model_writes_depth(draw.alpha_mode) {
+                any |= old;
+                draw_index += 1;
+                continue;
+            }
+            let first = draw.first_instance as usize;
+            let end = first.saturating_add(draw.instance_count as usize);
+            let Some(instances) = self.scratch_fx_sprite_instances.get(first..end) else {
+                any |= old;
+                draw_index += 1;
+                continue;
+            };
+            let classify = |instance: &crate::renderer::FxGpuSpriteInstance| {
+                let p = Vec3::from_slice(&instance.origin[..3]);
+                saber_blades.iter().filter_map(|(blade, wet)| {
+                    let a = Vec3::from_array(blade.start);
+                    let d = Vec3::from_array(blade.end) - a;
+                    let t = ((p - a).dot(d) / d.length_squared().max(1e-6)).clamp(0.0, 1.0);
+                    let distance = (p - a - d * t).length_squared();
+                    // The actual legacy beads and modern line/caps are centred
+                    // on the blade; nearby unrelated material users are not.
+                    (distance <= 4.0).then_some((distance, *wet))
+                }).min_by(|a,b| a.0.total_cmp(&b.0)).map_or(old, |(_, wet)| wet)
+            };
+            let Some(first_instance) = instances.first() else { draw_index += 1; continue; };
+            let mut wet = classify(first_instance);
+            let mut run_start = 0;
+            let mut runs = Vec::new();
+            for (i, instance) in instances.iter().enumerate().skip(1) {
+                let next = classify(instance);
+                if next != wet {
+                    runs.push((run_start, i, wet));
+                    run_start = i;
+                    wet = next;
+                }
+            }
+            if runs.is_empty() {
+                draw.submerged = wet;
+                any |= wet;
+                draw_index += 1;
+                continue;
+            }
+            runs.push((run_start, instances.len(), wet));
+            let template = draw.clone();
+            let count = runs.len();
+            let replacements = runs.into_iter().map(|(a,b,wet)| {
+                any |= wet;
+                FxGpuSpritePreparedDraw { first_instance: template.first_instance + a as u32,
+                    instance_count: (b-a) as u32, submerged: wet, ..template.clone() }
+            });
+            self.fx_sprite_draws.splice(draw_index..draw_index + 1, replacements);
+            draw_index += count;
         }
         any
     }
@@ -240,6 +303,7 @@ impl DynamicModelRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         surfaces: &[DynamicModelSurface],
+        camera_position: Vec3,
         classic_grid: Option<&scene::ClassicEntityLightGrid>,
         reflection_probes: Option<&crate::renderer::ReflectionProbeGpuSet>,
         separate_wireframe_classes: bool,
@@ -274,6 +338,7 @@ impl DynamicModelRenderer {
                 device,
                 queue,
                 surfaces,
+                camera_position,
                 classic_grid,
                 rt_receivers,
                 prepare_authored_glow,
@@ -528,12 +593,16 @@ impl DynamicModelRenderer {
             let first_index = indices.len() as u32;
             self.record_cpu_geometry(surface.geometry_source, surface.vertices.len(), surface.indices.len());
             let cached_md3 = self.md3_geometry_cache
+                && !super::prepare::is_fishing_tackle(surface)
                 && surface.geometry_source == crate::renderer::ModelGeometrySource::Md3
                 // A reused dry MD3 vertex stream must not mask live player wetness.
                 && !(surface.wireframe_class == crate::renderer::DynamicWireframeClass::Player
                     && self.entity_water.contains_key(&surface.entity_num))
                 && self.md3_stream_cache.append(surface, classic_light, &mut vertices, &mut indices);
-            if cached_md3 {
+            if super::prepare::is_fishing_tackle(surface) {
+                super::prepare::append_fishing_tackle_vertices(&mut vertices,surface.vertices.as_slice(),classic_light,camera_position,super::prepare::is_fishing_textured_rod(surface));
+                indices.extend(surface.indices.iter().map(|index|base_vertex.saturating_add(*index)));
+            } else if cached_md3 {
                 // Already lit and rebased with these exact source allocations,
                 // sampled lights and stream offsets. Preserve the original draw.
             } else if self.model_prepare_threads != 0 {

@@ -28,6 +28,62 @@ mod strength_tests {
 }
 
 app_cvars! {
+    APP_R_VIEWPROJECTION {
+        runtime: CvarDef::new(
+            "r_viewProjection", "0", "0..3",
+            "0 regular, 1 Panini, 2 equidistant fisheye, 3 partial equirectangular. Single-camera, presentation-only lens.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.view_projection.to_string()),
+            |app, value| App::cvar_set_r_viewprojection(app, APP_R_VIEWPROJECTION.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_r_viewprojection, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _, value, _| {
+                if let Ok(mode) = value.trim().parse::<u8>() { settings.view_projection = mode.min(3); }
+            }),
+            archive: Some((19980, |state| state.video.view_projection.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_r_viewprojection(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let mode = value.trim().parse::<u8>().ok().filter(|v| *v <= 3)
+                        .ok_or_else(|| format!("{name}: expected integer 0..3"))?;
+                    self.video.view_projection = mode;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+    APP_R_VIEWPROJECTIONSTRENGTH {
+        runtime: CvarDef::new(
+            "r_viewProjectionStrength", "0.5", "0..1", "Projection strength for every non-regular lens; 0 is regular perspective, 1 is full correction.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.view_projection_strength.to_string()),
+            |app, value| App::cvar_set_r_viewprojectionstrength(app, APP_R_VIEWPROJECTIONSTRENGTH.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_r_viewprojectionstrength, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _, value, _| {
+                if let Some(v) = normalized_post_strength(value) { settings.view_projection_strength = v; }
+            }),
+            archive: Some((19981, |state| state.video.view_projection_strength.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_r_viewprojectionstrength(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.view_projection_strength = normalized_post_strength(value)
+                        .ok_or_else(|| format!("{name}: expected number 0..1"))?;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
     APP_R_DLSS {
         runtime: CvarDef::new(
             "r_dlss", "0", "0..1",

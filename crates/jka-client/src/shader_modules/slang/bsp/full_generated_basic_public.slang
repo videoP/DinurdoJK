@@ -193,6 +193,18 @@ static const bool ENABLE_JUMP_SHADE = DJK_ENABLE_JUMP_SHADE;
 #endif
 static const bool ENABLE_BAKED_SUN_RELIGHT = DJK_ENABLE_BAKED_SUN_RELIGHT;
 
+#ifndef DJK_ENABLE_RUNTIME_CELESTIAL
+#define DJK_ENABLE_RUNTIME_CELESTIAL true
+#endif
+static const bool ENABLE_RUNTIME_CELESTIAL = DJK_ENABLE_RUNTIME_CELESTIAL;
+
+#ifndef DJK_ENABLE_FORWARD_CLOUD_SHADOWS
+#define DJK_ENABLE_FORWARD_CLOUD_SHADOWS false
+#endif
+static const bool ENABLE_FORWARD_CLOUD_SHADOWS = DJK_ENABLE_FORWARD_CLOUD_SHADOWS;
+#include "djk_shared/forward_cloud_shadows.slang"
+#include "djk_shared/tidewater_receiver.slang"
+
 #ifndef DJK_ENABLE_STATIC_BSP_AO
 #define DJK_ENABLE_STATIC_BSP_AO true
 #endif

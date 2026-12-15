@@ -12,6 +12,10 @@ pub const EMOTE_CAPACITY: u16 = 1 << EMOTE_ID_BITS;
 // instead of a catalog emote, retaining the existing aim-angle transport.
 pub const MATCH_BASE_ID: u16 = 8128;
 pub const MATCH_CLIENT_COUNT: u16 = 32;
+// 8160..8163: fishing cast with four power levels. Not catalog or MATCH IDs.
+pub const FISH_CAST_BASE:u16=8160;
+pub fn fishing_cast_id(power:f32)->u16{FISH_CAST_BASE+(power.clamp(0.0,1.0)*3.0).round() as u16}
+pub fn fishing_cast_power(id:u16)->Option<f32>{(FISH_CAST_BASE..FISH_CAST_BASE+4).contains(&id).then(|| f32::from(id-FISH_CAST_BASE)/3.0)}
 
 pub fn match_reference_id(client: u16) -> Option<u16> {
     (client < MATCH_CLIENT_COUNT).then(|| MATCH_BASE_ID + client)
