@@ -203,6 +203,9 @@ impl CaptureSceneState {
             post.motion_blur_strength = 0.0;
             post.cloud_temporal = false;
             if options.panorama {
+                // Cube faces must stay rectilinear; the existing spherical output
+                // projector runs once after all six views have been captured.
+                post.view_projection = 0;
                 post.ssao = false;
                 post.contact_shadows = false;
                 // Keep planar promotion, not view-local screen-space SSR.

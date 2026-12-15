@@ -34,6 +34,116 @@ app_cvars! {
             }
         }]
     }
+    APP_S_WATERSOUNDS {
+        runtime: CvarDef::new("s_waterSounds", "1", "0|1", "Enable enhanced water recordings and ambience. Off keeps stock water sounds.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Bool(app.audio.water_sounds.enabled),
+            |app, value| App::cvar_set_watersounds(app, APP_S_WATERSOUNDS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_watersounds, None),
+        config: CvarBinding {
+            load_audio: Some(|settings, _, value| { settings.water_sounds.enabled = parse_bool(value).unwrap_or(settings.water_sounds.enabled); }),
+            archive: Some((56000, |state| u8::from(state.audio.water_sounds.enabled).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_watersounds(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.audio.water_sounds.enabled = Self::parse_cvar_bool(name, value)?;
+                if let Some(sound) = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut()) {
+                    sound.set_water_sound_settings(self.audio.water_sounds);
+                }
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+    APP_S_OCEANAMBIENCEVOLUME {
+        runtime: CvarDef::new("s_oceanAmbienceVolume", "1", "0..1", "Distant ocean surf ambience volume.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.audio.water_sounds.ocean),
+            |app, value| App::cvar_set_oceanambiencevolume(app, APP_S_OCEANAMBIENCEVOLUME.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_oceanambiencevolume, None),
+        config: CvarBinding {
+            load_audio: Some(|settings, _, value| { if let Some(level) = value.parse::<f32>().ok().filter(|n| n.is_finite()) { settings.water_sounds.ocean = level.clamp(0.0, 1.0); } }),
+            archive: Some((56001, |state| format!("{:.3}", state.audio.water_sounds.ocean))),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_oceanambiencevolume(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.audio.water_sounds.ocean = Self::parse_cvar_finite(name, value)?.clamp(0.0, 1.0);
+                if let Some(sound) = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut()) {
+                    sound.set_water_sound_settings(self.audio.water_sounds);
+                }
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+    APP_S_UNDERWATERAMBIENCEVOLUME {
+        runtime: CvarDef::new("s_underwaterAmbienceVolume", "1", "0..1", "Underwater hydrophone ambience volume.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.audio.water_sounds.underwater),
+            |app, value| App::cvar_set_underwaterambiencevolume(app, APP_S_UNDERWATERAMBIENCEVOLUME.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_underwaterambiencevolume, None),
+        config: CvarBinding {
+            load_audio: Some(|settings, _, value| { if let Some(level) = value.parse::<f32>().ok().filter(|n| n.is_finite()) { settings.water_sounds.underwater = level.clamp(0.0, 1.0); } }),
+            archive: Some((56002, |state| format!("{:.3}", state.audio.water_sounds.underwater))),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_underwaterambiencevolume(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.audio.water_sounds.underwater = Self::parse_cvar_finite(name, value)?.clamp(0.0, 1.0);
+                if let Some(sound) = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut()) {
+                    sound.set_water_sound_settings(self.audio.water_sounds);
+                }
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+    APP_S_WATERMOVEMENTVOLUME {
+        runtime: CvarDef::new("s_waterMovementVolume", "1", "0..1", "Enhanced water interactions volume.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.audio.water_sounds.movement),
+            |app, value| App::cvar_set_watermovementvolume(app, APP_S_WATERMOVEMENTVOLUME.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_watermovementvolume, None),
+        config: CvarBinding {
+            load_audio: Some(|settings, _, value| { if let Some(level) = value.parse::<f32>().ok().filter(|n| n.is_finite()) { settings.water_sounds.movement = level.clamp(0.0, 1.0); } }),
+            archive: Some((56003, |state| format!("{:.3}", state.audio.water_sounds.movement))),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_watermovementvolume(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.audio.water_sounds.movement = Self::parse_cvar_finite(name, value)?.clamp(0.0, 1.0);
+                if let Some(sound) = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut()) {
+                    sound.set_water_sound_settings(self.audio.water_sounds);
+                }
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+    APP_S_SHORELINESURFVOLUME {
+        runtime: CvarDef::new("s_shorelineSurfVolume", "1", "0..1", "Shallow coast lapping volume; reserved for dynamic surf as well.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.audio.water_sounds.surf),
+            |app, value| App::cvar_set_shorelinesurfvolume(app, APP_S_SHORELINESURFVOLUME.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_shorelinesurfvolume, None),
+        config: CvarBinding {
+            load_audio: Some(|settings, _, value| { if let Some(level) = value.parse::<f32>().ok().filter(|n| n.is_finite()) { settings.water_sounds.surf = level.clamp(0.0, 1.0); } }),
+            archive: Some((56004, |state| format!("{:.3}", state.audio.water_sounds.surf))),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_shorelinesurfvolume(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.audio.water_sounds.surf = Self::parse_cvar_finite(name, value)?.clamp(0.0, 1.0);
+                if let Some(sound) = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut()) {
+                    sound.set_water_sound_settings(self.audio.water_sounds);
+                }
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
     APP_S_RIVERVOLUME {
         runtime: CvarDef::new("s_riverVolume", "1", "0..1", "Simulation-driven river ambience; scaled by s_volume. Zero disables acoustic sampling and playback.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Float(app.audio.river_volume),
@@ -88,19 +198,19 @@ app_cvars! {
     }
     APP_S_UNDERWATER {
         runtime: CvarDef::new("s_underwater", "2", "0..3",
-            "Underwater gameplay audio: 0 off, 1 subtle (3500 Hz/-2 dB), 2 normal (1400 Hz/-5 dB), 3 heavy (650 Hz/-8 dB). Map music and UI are unaffected.",
+            "Tidewater depth-dependent underwater gameplay audio: 0 off, 1/2/3 on (legacy values accepted; normalized to 2). Map music and UI are unaffected.",
             CvarType::Int { min: 0, max: 3 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(i32::from(app.audio.underwater)),
             |app, value| App::cvar_set_s_underwater(app, APP_S_UNDERWATER.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_s_underwater, None),
         config: CvarBinding {
-            load_audio: Some(|settings, _, value| { settings.underwater = int_in(value, 3).unwrap_or(settings.underwater); }),
+            load_audio: Some(|settings, _, value| { settings.underwater = if int_in(value, 3).unwrap_or(settings.underwater) == 0 { 0 } else { 2 }; }),
             archive: Some((27355, |state| state.audio.underwater.to_string())),
             ..CvarBinding::NONE
         },
         implementations: [impl App {
             fn cvar_set_s_underwater(&mut self, name: &str, value: &str) -> Result<(), String> {
-                self.audio.underwater = Self::parse_cvar_finite(name, value)?.clamp(0.0, 3.0) as u8;
+                self.audio.underwater = if Self::parse_cvar_finite(name, value)?.clamp(0.0, 3.0) as u8 == 0 { 0 } else { 2 };
                 self.apply_underwater_audio();
                 self.mark_config_dirty();
                 self.publish_ui();

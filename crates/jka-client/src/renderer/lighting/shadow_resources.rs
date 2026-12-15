@@ -127,6 +127,9 @@ pub(in crate::renderer) struct ShadowResources {
     pub(in crate::renderer) receiver_buffer: wgpu::Buffer,
     pub(in crate::renderer) weather_surface_buffer: wgpu::Buffer,
     pub(in crate::renderer) receiver_bind_group: wgpu::BindGroup,
+    /// Forward cloud shadows (group 3 bindings 18..=20), shared with models.
+    pub(in crate::renderer) forward_cloud: ForwardCloudBinding,
+    pub(in crate::renderer) tidewater_receiver: TidewaterReceiverBinding,
     pub(in crate::renderer) caster_buffers: Vec<wgpu::Buffer>,
     pub(in crate::renderer) caster_bind_groups: Vec<wgpu::BindGroup>,
     pub(in crate::renderer) pipeline: wgpu::RenderPipeline,
@@ -135,6 +138,124 @@ pub(in crate::renderer) struct ShadowResources {
     pub(in crate::renderer) bevy_mask_pipeline: wgpu::RenderPipeline,
     pub(in crate::renderer) bevy_translucent_pipeline: wgpu::RenderPipeline,
     pub(in crate::renderer) bevy_sky_pipeline: wgpu::RenderPipeline,
+}
+
+/// The cloud shadow map that world and model shaders sample directly, so the
+/// screen-space Blue Water cloud pass (and its depth prepass) is not needed.
+/// `view`/`sampler` are the installed cloud map or the 1x1 fallback; the
+/// uniform's `transform.z` gates the lookup in the shaders.
+pub(in crate::renderer) struct ForwardCloudBinding {
+    pub(in crate::renderer) _fallback_texture: wgpu::Texture,
+    pub(in crate::renderer) fallback_view: wgpu::TextureView,
+    pub(in crate::renderer) fallback_sampler: wgpu::Sampler,
+    pub(in crate::renderer) uniform: wgpu::Buffer,
+    pub(in crate::renderer) view: wgpu::TextureView,
+    pub(in crate::renderer) sampler: wgpu::Sampler,
+    /// Whether the uniform currently enables the lookup.
+    pub(in crate::renderer) active: bool,
+}
+
+/// Bytes of the shader-side ForwardCloudShadow: the Blue Water CloudShadow
+/// uniform (64 B) followed by the render-to-cloud-space transform.
+pub(in crate::renderer) const FORWARD_CLOUD_UNIFORM_SIZE: u64 = 80;
+pub(in crate::renderer) const FORWARD_CLOUD_SOURCE_SIZE: u64 = 64;
+
+/// Always present in the receiver layouts. The views/buffer are replaced only
+/// when WP10's resource generation or availability changes.
+#[derive(Clone)]
+pub(in crate::renderer) struct TidewaterReceiverBinding {
+    fallback_view: wgpu::TextureView,
+    fallback_params: wgpu::Buffer,
+    views: [wgpu::TextureView; 7],
+    params: wgpu::Buffer,
+    samplers: [wgpu::Sampler; 3],
+    generation: Option<u64>,
+}
+impl TidewaterReceiverBinding {
+    pub(in crate::renderer) fn new(device: &wgpu::Device) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Tidewater receiver fallback"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let fallback_view = texture.create_view(&Default::default());
+        let fallback_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Tidewater receiver zero params"),
+            size: std::mem::size_of::<crate::ocean::TidewaterHookParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM, mapped_at_creation: false,
+        });
+        let sampler = |address, aniso| device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: address, address_mode_v: address,
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear, anisotropy_clamp: aniso,
+            ..Default::default()
+        });
+        Self { views: std::array::from_fn(|_| fallback_view.clone()), params: fallback_params.clone(),
+            fallback_view, fallback_params, generation: None, samplers: [
+                sampler(wgpu::AddressMode::Repeat, 1), sampler(wgpu::AddressMode::ClampToEdge, 1),
+                sampler(wgpu::AddressMode::Repeat, 8),
+            ] }
+    }
+    pub(in crate::renderer) fn sync(&mut self, source: Option<crate::ocean::TidewaterLighting<'_>>) -> bool {
+        let generation = source.as_ref().map(|s| s.generation());
+        if self.generation == generation { return false; }
+        self.generation = generation;
+        if let Some(s) = source {
+            self.views = [s.waves0, s.level0, s.waves1, s.level1, s.sea_detail_noise, s.caustics_fine, s.caustics_broad].map(|v| (*v).clone());
+            self.params = s.hook_params.clone();
+        } else {
+            self.views = std::array::from_fn(|_| self.fallback_view.clone());
+            self.params = self.fallback_params.clone();
+        }
+        true
+    }
+    pub(in crate::renderer) fn generation(&self) -> Option<u64> { self.generation }
+    pub(in crate::renderer) fn layout_entries(base: u32) -> Vec<wgpu::BindGroupLayoutEntry> {
+        use crate::renderer::{texture_entry, uniform_entry, sampler_entry};
+        (base..base+7).map(texture_entry)
+            .chain([uniform_entry(base+7, wgpu::ShaderStages::FRAGMENT)])
+            .chain((base+8..base+11).map(sampler_entry)).collect()
+    }
+    pub(in crate::renderer) fn entries(&self, base: u32) -> Vec<wgpu::BindGroupEntry<'_>> {
+        self.views.iter().enumerate().map(|(i, v)| wgpu::BindGroupEntry {
+            binding: base + i as u32, resource: wgpu::BindingResource::TextureView(v),
+        }).chain([wgpu::BindGroupEntry { binding: base+7, resource: self.params.as_entire_binding() }])
+        .chain(self.samplers.iter().enumerate().map(|(i, s)| wgpu::BindGroupEntry {
+            binding: base+8+i as u32, resource: wgpu::BindingResource::Sampler(s),
+        })).collect()
+    }
+}
+
+impl ForwardCloudBinding {
+    pub(in crate::renderer) fn new(device: &wgpu::Device) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forward cloud shadow fallback"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let fallback_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let fallback_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("forward cloud shadow sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        // Zero-initialized: transform.z == 0 keeps every lookup disabled.
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("forward cloud shadow uniform"),
+            size: FORWARD_CLOUD_UNIFORM_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            view: fallback_view.clone(), sampler: fallback_sampler.clone(),
+            _fallback_texture: texture, fallback_view, fallback_sampler, uniform, active: false,
+        }
+    }
 }
 
 impl ShadowResources {
@@ -539,6 +660,8 @@ pub(in crate::renderer) fn create_shadow_resources(
         }),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
+    let forward_cloud = ForwardCloudBinding::new(device);
+    let tidewater_receiver = TidewaterReceiverBinding::new(device);
     let receiver_bind_group = create_shadow_receiver_bind_group(
         device,
         receiver_layout,
@@ -550,6 +673,8 @@ pub(in crate::renderer) fn create_shadow_resources(
         &weather_height_view,
         &weather_sampler,
         &weather_surface_buffer,
+        &forward_cloud,
+        &tidewater_receiver,
     );
     /*let receiver_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA cascaded sun shadow receiver bind group"),
@@ -623,6 +748,8 @@ pub(in crate::renderer) fn create_shadow_resources(
         receiver_buffer,
         weather_surface_buffer,
         receiver_bind_group,
+        forward_cloud,
+        tidewater_receiver,
         caster_buffers,
         caster_bind_groups,
         pipeline,

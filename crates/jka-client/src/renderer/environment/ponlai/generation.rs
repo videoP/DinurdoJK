@@ -37,7 +37,9 @@ pub struct Request {pub key:CaptureKey,pub state:FrameState,pub look:std::sync::
     pub cached:bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Advance{Waiting,Submitted,Complete}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Progress{Atmosphere,Maps(u32,u32),SkyBake,Settle(u32,u32,u32),HazeAndDome(u32,u32,u32,u32),GpuCompletion,Complete}
-pub struct Generation {p:Prepared,request:Request,maps:MapUpdate,settle:Option<Settle>,haze_rest:Option<FaceRest>,atmo_ready:bool,bake_ready:bool,complete:bool,started:std::time::Instant,submissions:u32,step_budget:u32}
+pub struct Generation {p:Prepared,request:Request,maps:MapUpdate,settle:Option<Settle>,haze_rest:Option<FaceRest>,atmo_ready:bool,bake_ready:bool,complete:bool,started:std::time::Instant,submissions:u32,
+    /// Motion captures: trace instances (cloud rays) per submission; None = full speed.
+    ray_budget:Option<u32>}
 /// Ordered steps recorded into one submission. Queue order is unchanged; this only
 /// removes a completion round trip (2-3 frames) between consecutive dispatches.
 const STEPS_PER_SUBMIT:u32=16;
@@ -51,9 +53,12 @@ impl Generation {
         let h=request.haze.cloud_medium;let v=request.view.haze;if h.layer!=v.layer||h.ground!=v.ground||h.sigma!=v.sigma{return Err("cloud/haze medium mismatch".into());}
         let eye=glam::Vec3::from_array(request.key.eye_bits.map(f32::from_bits));
         p.cloud.resize(device,request.view_size[0],request.view_size[1])?;p.capture.request(device,request.key.clone(),eye)?;
-        let maps=MapUpdate::new(&request.state)?;Ok(Self{p,request,maps,settle:None,haze_rest:None,atmo_ready:false,bake_ready:false,complete:false,started:std::time::Instant::now(),submissions:0,step_budget:STEPS_PER_SUBMIT})
+        let maps=MapUpdate::new(&request.state)?;Ok(Self{p,request,maps,settle:None,haze_rest:None,atmo_ready:false,bake_ready:false,complete:false,started:std::time::Instant::now(),submissions:0,ray_budget:None})
     }
-    pub fn set_step_budget(&mut self,steps:u32){self.step_budget=steps.clamp(1,STEPS_PER_SUBMIT);}
+    /// Pace a motion capture: each submission records about `rays` cloud-view-trace
+    /// instances (one view ray each), splitting a slot's trace into bands when needed.
+    /// Other steps count as `SETTLE_REST_COST`. Lower values take longer, never less work.
+    pub fn set_ray_budget(&mut self,rays:u32){self.ray_budget=Some(rays.max(64));}
     pub fn key(&self)->&CaptureKey{&self.request.key}
     pub fn progress(&self)->Progress{
         if self.complete{return Progress::Complete;}
@@ -67,13 +72,13 @@ impl Generation {
     pub fn advance(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,sun:&SunMaps<'_>)->Result<Advance,String>{
         if self.complete{return Ok(Advance::Complete);}
         if self.p.flight.as_ref().is_some_and(|f|!f.load(Ordering::Acquire)){return Ok(Advance::Waiting);}self.p.flight=None;
-        if self.p.capture.publish_ready(){self.complete=true;if self.step_budget<STEPS_PER_SUBMIT{rverbose!(1,"[PONLAI] cloud motion capture generated in {:.2} s, {} submissions",self.started.elapsed().as_secs_f64(),self.submissions);}else{eprintln!("[PONLAI] {} capture generated in {:.2} s, {} submissions",if self.request.cached{"full"}else{"uncached full"},self.started.elapsed().as_secs_f64(),self.submissions);}return Ok(Advance::Complete);}
+        if self.p.capture.publish_ready(){self.complete=true;if self.ray_budget.is_some(){rverbose!(1,"[PONLAI] cloud motion capture generated in {:.2} s, {} submissions",self.started.elapsed().as_secs_f64(),self.submissions);}else{eprintln!("[PONLAI] {} capture generated in {:.2} s, {} submissions",if self.request.cached{"full"}else{"uncached full"},self.started.elapsed().as_secs_f64(),self.submissions);}return Ok(Advance::Complete);}
         let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Ponlai generation step")});
-        let mut steps=0u32;
+        let mut steps=0u32;let mut spent=0u32;
         loop{
-        if !self.atmo_ready{self.p.atmo.update(device,&mut encoder,self.request.medium,self.request.state.view);self.atmo_ready=true;}
-        else if !self.maps.done(){self.maps.encode_next(device,&mut encoder,&self.p.atmo,&self.p.cloud,&self.request.state)?;}
-        else if !self.bake_ready{self.p.bake.encode(device,&mut encoder,&self.request.state,&self.p.atmo,&self.p.cloud,self.maps.dome_read(),&self.request.haze,&self.request.cloud_shadow,self.request.band_push)?;self.p.capture.freeze_irradiance(&mut encoder,self.p.bake.irradiance_texture())?;let read=self.p.bake.products(&self.request.state)?.panorama_read;self.p.capture.freeze_environment(&mut encoder,self.p.bake.environment_texture(),read)?;self.p.capture.freeze_background(&mut encoder,&self.request.state)?;self.bake_ready=true;}
+        if !self.atmo_ready{self.p.atmo.update(device,&mut encoder,self.request.medium,self.request.state.view);self.atmo_ready=true;spent=spent.saturating_add(super::cloud_schedule::SETTLE_REST_COST);}
+        else if !self.maps.done(){self.maps.encode_next(device,&mut encoder,&self.p.atmo,&self.p.cloud,&self.request.state)?;spent=spent.saturating_add(super::cloud_schedule::SETTLE_REST_COST);}
+        else if !self.bake_ready{self.p.bake.encode(device,&mut encoder,&self.request.state,&self.p.atmo,&self.p.cloud,self.maps.dome_read(),&self.request.haze,&self.request.cloud_shadow,self.request.band_push)?;self.p.capture.freeze_irradiance(&mut encoder,self.p.bake.irradiance_texture())?;let read=self.p.bake.products(&self.request.state)?.panorama_read;self.p.capture.freeze_environment(&mut encoder,self.p.bake.environment_texture(),self.p.bake.seen_texture(),read)?;self.p.capture.freeze_background(&mut encoder,&self.request.state)?;self.bake_ready=true;spent=spent.saturating_add(super::cloud_schedule::SETTLE_REST_COST);}
         else if let Some((face,camera))=self.p.capture.next_camera(){
             if self.settle.is_none(){self.settle=Some(Settle::new(camera,self.request.view_size,self.request.view,self.request.settle_cycles)?);}
             let s=self.settle.as_mut().ok_or("missing settle")?;
@@ -82,6 +87,7 @@ impl Generation {
                 let rest=self.haze_rest.as_mut().ok_or("missing haze rest")?;
                 if rest.done(){
                     let values=rest.dome_fields(&self.request.haze)?;let fields=values.fields();
+                    self.p.capture.freeze_haze(&mut encoder,face,self.p.haze.light_texture())?;
                     let (light,sampler)=self.p.haze.output();let light:wgpu::TextureView=light.clone();let sampler:wgpu::Sampler=sampler.clone();
                     // The dome submits this encoder, including the steps recorded before it.
                     self.submit_haze_and_dome(device,queue,encoder,face,FaceHaze{light:&light,sampler:&sampler,fields:&fields})?;
@@ -89,9 +95,10 @@ impl Generation {
                 }
                 let products=self.p.bake.products(&self.request.state)?;
                 rest.encode_next(&self.p.haze,device,&mut encoder,&self.request.state,&self.request.haze,&self.p.atmo,&self.p.cloud,&products,sun,&self.request.cloud_shadow,self.request.view.pre_exposure,self.request.band_push,self.request.haze_subsamples)?;
-            }else{s.encode_next(device,&mut encoder,&self.p.atmo,&self.p.cloud,&self.request.state)?;}
+                spent=spent.saturating_add(super::cloud_schedule::SETTLE_REST_COST);
+            }else{let band=self.ray_budget.map_or(u32::MAX,|b|b.saturating_sub(spent).max(1));spent=spent.saturating_add(s.encode_next(device,&mut encoder,&self.p.atmo,&self.p.cloud,&self.request.state,band)?);}
         }else if steps==0{return Ok(Advance::Waiting);}else{break;}
-        steps+=1;if steps>=self.step_budget{break;}
+        steps+=1;if steps>=STEPS_PER_SUBMIT||self.ray_budget.is_some_and(|b|spent>=b){break;}
         }
         queue.submit([encoder.finish()]);self.p.flight=Some(completion(queue));self.submissions+=1;Ok(Advance::Submitted)
     }

@@ -67,6 +67,14 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) static_bsp_ao_atlas: bool,
     /// Compile BSP baked-sun separation only when actually selected.
     pub(in crate::renderer) baked_sun_relight: bool,
+    /// The runtime celestial key light can be on (`runtime_sun_radiance.w`).
+    /// When false, its relight branches (adaptive refine, static CSM sun,
+    /// direct sun term, overlay sun) are compiled out instead of skipped.
+    pub(in crate::renderer) runtime_celestial: bool,
+    /// Blue Water cloud shadows sampled in the world pass (bindings 18..=20 of
+    /// group 3) instead of the screen-space scene-light pass and its prepass.
+    pub(in crate::renderer) forward_cloud_shadows: bool,
+    pub(in crate::renderer) tidewater_lighting: bool,
     /// An r_planarDebug view is selected.
     pub(in crate::renderer) planar_debug: bool,
     /// Directional baked lighting (deluxemap / lightgrid) on PBR surfaces; implies `pbr`.
@@ -249,6 +257,14 @@ impl MaterialFragmentKey {
             keep |= MATERIAL_FLAG_VERTEX_LIT;
             fix_tc_gen = true;
         }
+        if variant.tidewater_lighting {
+            keep |= MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP
+                | MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_DYNAMIC_RECEIVER | MATERIAL_FLAG_OPAQUE_STAGE;
+            keep_w |= MATERIAL_FLAG_BAKED_ADDITIVE;
+        }
+        if variant.forward_cloud_shadows {
+            keep |= MATERIAL_FLAG_VERTEX_LIT;
+        }
         if variant.map_light_simulation || variant.source_map_world {
             keep |= MATERIAL_FLAG_DYNAMIC_RECEIVER | MATERIAL_FLAG_VERTEX_LIT;
         }
@@ -347,6 +363,7 @@ impl WorldShaderVariantKey {
             && !self.planar_reflections
             && !self.ocean
             && !self.ocean_surface
+            && !self.tidewater_lighting
             && !self.weather_surface
             && !self.baked_sun_relight
             && !self.classic_render_flags
@@ -387,7 +404,7 @@ impl WorldShaderVariantKey {
     /// The ocean clipmap PSOs' variant: the world's features on the Enhanced
     /// (ocean-capable) layout and module.
     pub(in crate::renderer) fn ocean_surface_variant(self) -> Self {
-        Self { ocean_surface: true, ..self }
+        Self { ocean_surface: true, tidewater_lighting: false, ..self }
     }
 
     pub(in crate::renderer) fn base_pass_key(mut self) -> Self {
@@ -520,6 +537,8 @@ impl WorldShaderVariantKey {
             "ENABLE_STATIC_BSP_AO_ATLAS",
             f64::from(u8::from(self.static_bsp_ao && self.static_bsp_ao_atlas)),
         ));
+        constants.push(("ENABLE_RUNTIME_CELESTIAL", f64::from(u8::from(self.runtime_celestial))));
+        constants.push(("ENABLE_FORWARD_CLOUD_SHADOWS", f64::from(u8::from(self.forward_cloud_shadows))));
         // The stock BSP shaders intentionally do not declare the experimental
         // ray-query override. Only the lazily-created RT shader receives it, so
         // selecting any raster shadow mode keeps the normal WGSL/layout exactly

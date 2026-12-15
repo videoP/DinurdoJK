@@ -794,10 +794,57 @@ impl PlayerPresenter {
             world.point_contents(position, ENTITY_NONE) & 0x4 != 0)
     }
 
+    /// Depth to the first sampled dry interval above a wet listener. Use the
+    /// collision BSP (including placed brushes), not a global water plane.
+    /// Search only when submerged, then refine the boundary to 1/4 map unit.
+    /// Geometric sampling is bounded; very thin intervening air gaps can be
+    /// missed, and depths beyond 32768 map units saturate at that limit.
+    pub fn audio_listener_bsp_water_depth(&mut self, position: [f32; 3]) -> Option<f32> {
+        use jka_movement::{TraceWorld, ENTITY_NONE};
+        let world = self.collision_world.as_mut()?;
+        let mut wet_at = |dz: f32| {
+            let mut p = position;
+            p[2] += dz;
+            world.point_contents(p, ENTITY_NONE) & 0x4 != 0
+        };
+        if !wet_at(0.0) {
+            self.audio_water_depth_sample = None;
+            return None;
+        }
+        if let Some((at, surface, time)) = self.audio_water_depth_sample {
+            let drift_sq = (position[0] - at[0]).powi(2) + (position[1] - at[1]).powi(2);
+            if time.elapsed() < std::time::Duration::from_millis(33)
+                && drift_sq < 8.0 * 8.0 && (position[2] - at[2]).abs() < 16.0
+                && surface >= position[2] {
+                return Some((surface - position[2]) / crate::ocean::OCEAN_UNITS_PER_METER);
+            }
+        }
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        const MAX_DEPTH: f32 = 32_768.0;
+        while wet_at(hi) {
+            lo = hi;
+            if hi >= MAX_DEPTH {
+                self.audio_water_depth_sample = Some((position, position[2] + hi, std::time::Instant::now()));
+                return Some(hi / crate::ocean::OCEAN_UNITS_PER_METER);
+            }
+            // Small near-surface steps; logarithmic search in deep water.
+            hi = (hi + hi.clamp(1.0, 40.0).max(hi * 0.25)).min(MAX_DEPTH);
+        }
+        while hi - lo > 0.25 {
+            let mid = (lo + hi) * 0.5;
+            if wet_at(mid) { lo = mid; } else { hi = mid; }
+        }
+        let depth = (lo + hi) * 0.5;
+        self.audio_water_depth_sample = Some((position, position[2] + depth, std::time::Instant::now()));
+        Some(depth / crate::ocean::OCEAN_UNITS_PER_METER)
+    }
+
     /// Install the current map collision world for OpenJK-style blob traces.
     /// This is map-scoped and must not be rebound every frame.
     pub fn set_collision_world(&mut self, world: Option<CollisionWorld>) {
         self.collision_world = world;
+        self.audio_water_depth_sample = None;
         self.blob_shadow_instances.clear();
         self.enemy_ground_marker_instances.clear();
     }

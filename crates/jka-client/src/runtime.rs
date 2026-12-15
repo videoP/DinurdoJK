@@ -268,6 +268,7 @@ pub struct PhotoProgress {
 }
 
 pub enum UserEvent {
+    FishingWave(crate::ocean::FishingWaveSample),
     Update(crate::updater::Event),
     BlueWaterThunder { volume: f32, sample: Option<u8> },
     /// Credential Manager enumeration completes on a separate thread; the main

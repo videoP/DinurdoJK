@@ -46,6 +46,7 @@ static AUDIO_RESULT_THICK_FOOT: AtomicU8 = AtomicU8::new(0);
 static AUDIO_RESULT_FOOT_WET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUDIO_RESULT_CAMERA_WET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUDIO_RESULT_TIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AUDIO_RESULT_EYE_DEPTH: AtomicU8 = AtomicU8::new(0);
 static AUDIO_RESULT_WET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn audio_clock_ms() -> u64 {
@@ -64,6 +65,7 @@ pub fn set_river_probe_presence(water: bool, contacts: bool) {
         AUDIO_RESULT_SEQ.fetch_add(1, Ordering::AcqRel);
         AUDIO_RESULT_TIME.store(0, Ordering::Relaxed);
         AUDIO_RESULT_WET.store(false, Ordering::Relaxed);
+        AUDIO_RESULT_EYE_DEPTH.store(0, Ordering::Relaxed);
         AUDIO_RESULT_FOOT_WET.store(false, Ordering::Relaxed);
         AUDIO_RESULT_THICK_FOOT.store(0, Ordering::Relaxed);
         AUDIO_RESULT_CAMERA_WET.store(false, Ordering::Relaxed);
@@ -82,6 +84,8 @@ pub struct AudioListenerProbe {
 #[derive(Clone, Copy, Debug)]
 pub struct RiverAudioContact {
     pub eye: bool,
+    /// Zero dry; 1..255 wet at four map units per depth step.
+    pub eye_depth_code: u8,
     pub foot: bool,
     pub camera: bool,
     /// Packed kind + depth from the same async 1-pixel contact probe.
@@ -90,6 +94,11 @@ pub struct RiverAudioContact {
 }
 
 impl RiverAudioContact {
+    pub fn eye_depth_metres(self) -> Option<f32> {
+        // 4 JKA units per step, 40 units per metre (ocean scale).
+        self.eye.then(|| f32::from(self.eye_depth_code.saturating_sub(1)) * 0.1)
+    }
+
     /// 1..127 = slime, 128..254 = lava; remainder is depth in map units.
     pub fn thick_splash(self) -> Option<(FluidKind, [f32; 3])> {
         let (kind, depth) = match self.thick_foot {
@@ -123,6 +132,7 @@ pub fn listener_water_contact(eye: [f32; 3], foot: [f32; 3]) -> Option<RiverAudi
     if start & 1 != 0 { return None; }
     let time = AUDIO_RESULT_TIME.load(Ordering::Relaxed);
     let eye_wet = AUDIO_RESULT_WET.load(Ordering::Relaxed);
+    let eye_depth_code = AUDIO_RESULT_EYE_DEPTH.load(Ordering::Relaxed);
     let foot_wet = AUDIO_RESULT_FOOT_WET.load(Ordering::Relaxed);
     let thick_foot = AUDIO_RESULT_THICK_FOOT.load(Ordering::Relaxed);
     let camera_wet = AUDIO_RESULT_CAMERA_WET.load(Ordering::Relaxed);
@@ -138,6 +148,7 @@ pub fn listener_water_contact(eye: [f32; 3], foot: [f32; 3]) -> Option<RiverAudi
     };
     (nearby(sampled_eye, eye) && nearby(sampled_foot, foot)).then_some(RiverAudioContact {
         eye: eye_wet && audio_rivers_present(),
+        eye_depth_code,
         foot: foot_wet && audio_rivers_present(),
         camera: camera_wet && audio_rivers_present(),
         thick_foot,
@@ -147,7 +158,11 @@ pub fn listener_water_contact(eye: [f32; 3], foot: [f32; 3]) -> Option<RiverAudi
 
 /// Demo listeners have no reliable feet: preserve the existing eye-only path.
 pub fn listener_in_river(eye: [f32; 3]) -> bool {
-    listener_water_contact(eye, eye).is_some_and(|water| water.eye)
+    listener_river_depth(eye).is_some()
+}
+
+pub fn listener_river_depth(eye: [f32; 3]) -> Option<f32> {
+    listener_water_contact(eye, eye).and_then(RiverAudioContact::eye_depth_metres)
 }
 
 /// Render thread: returns None when audio isn't querying river water.
@@ -169,6 +184,7 @@ pub fn publish_audio_result(sample: AudioListenerProbe, water: RiverAudioContact
     for (slot, value) in AUDIO_RESULT_EYE.iter().zip(sample.eye) { slot.store(value.to_bits(), Ordering::Relaxed); }
     for (slot, value) in AUDIO_RESULT_FOOT.iter().zip(sample.foot) { slot.store(value.to_bits(), Ordering::Relaxed); }
     AUDIO_RESULT_WET.store(water.eye, Ordering::Relaxed);
+    AUDIO_RESULT_EYE_DEPTH.store(water.eye_depth_code, Ordering::Relaxed);
     AUDIO_RESULT_FOOT_WET.store(water.foot, Ordering::Relaxed);
     AUDIO_RESULT_THICK_FOOT.store(water.thick_foot, Ordering::Relaxed);
     AUDIO_RESULT_CAMERA_WET.store(water.camera, Ordering::Relaxed);
@@ -2512,7 +2528,7 @@ mod thick_contact_tests {
     use super::*;
     #[test]
     fn contact_alpha_decodes_kind_and_surface_height() {
-        let c = RiverAudioContact { eye: false, foot: false, camera: false,
+        let c = RiverAudioContact { eye: false, eye_depth_code: 0, foot: false, camera: false,
             thick_foot: 21, sampled_foot: [1.0, 2.0, 3.0] };
         assert_eq!(c.thick_splash(), Some((FluidKind::Slime, [1.0, 2.0, 23.0])));
         assert_eq!(RiverAudioContact { thick_foot: 148, ..c }.thick_splash(),

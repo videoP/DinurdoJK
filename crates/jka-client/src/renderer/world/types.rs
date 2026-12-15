@@ -627,6 +627,7 @@ impl CachedGiReceiver {
 }
 
 pub(in crate::renderer) struct WorldGpu {
+    pub(in crate::renderer) reef: Option<super::reef::ReefMap>,
     /// Rend2 tr.hdrLighting is set only by authored HDR lightmaps, not by
     /// promoting an ordinary lightmap into an FP16 GPU texture.
     /// Bit 0: legacy baked color. Bit 1: LDR lightmap samples already UNORM.

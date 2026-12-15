@@ -38,13 +38,17 @@ fn shell_direction(direction:vec3<f32>,offset_height:vec4<f32>)->vec3<f32>{
     return normalize(e+direction*max(-b+sqrt(disc),0.0));
 }
 fn composite(tex:texture_2d_array<f32>,down:texture_2d<f32>,d:vec3<f32>,wind:vec4<f32>)->vec3<f32>{
-    if d.y<=0.0{return textureSampleLevel(down,sky_sampler,vec2<f32>(0.5),0.0).rgb;}
-    var rgb=sample_upper(tex,d,false).rgb;
+    // Above the horizon the sky alone (upstream SkyDome.ts `domeColour` switches at d.y = 0); below
+    // it the horizon's sky fades into the background within half a degree, where the sea covers it.
+    let bg=textureSampleLevel(down,sky_sampler,vec2<f32>(0.5),0.0).rgb;
+    if d.y<=-0.00872654{return bg;}
+    let s=select(d,normalize(vec3<f32>(d.x,0.0,d.z)),d.y<0.0);
+    var rgb=sample_upper(tex,s,false).rgb;
     if camera.cloud_blend.y>0.5 {
-        let c=sample_upper(tex,shell_direction(d,wind),true);
+        let c=sample_upper(tex,shell_direction(s,wind),true);
         rgb=rgb*clamp(c.a,0.0,1.0)+c.rgb;
     }
-    if d.y<0.00872654 {rgb=mix(textureSampleLevel(down,sky_sampler,vec2<f32>(0.5),0.0).rgb,rgb,smoothstep(0.0,0.00872654,d.y));}
+    if d.y<0.0 {rgb=mix(rgb,bg,smoothstep(0.0,0.00872654,-d.y));}
     return max(rgb,vec3<f32>(0.0));
 }
 fn sample_visible(d:vec3<f32>)->vec3<f32>{
@@ -91,6 +95,8 @@ fn srgb_decode(c:vec3<f32>)->vec3<f32> {
         let n=textureLoad(noise,vec2<i32>(floor(pixel.xy)) & vec2<i32>(63),0).r;
         rgb=clamp(rgb+vec3<f32>((n-0.5)/255.),vec3<f32>(0.),vec3<f32>(1.));
         if camera.viewport_read_sdr.w>1.5 {rgb=srgb_decode(rgb);}
+    } else if camera.viewport_read_sdr.w<-0.5 {
+        // Whole-frame grade (post tone mapping 6): exposed linear, graded once in post.
     } else {
         // HDR: display-grade's desaturation (cool share read through the white balance), then the balance.
         let balance=mat3x3<f32>(camera.balance0.xyz,camera.balance1.xyz,camera.balance2.xyz);

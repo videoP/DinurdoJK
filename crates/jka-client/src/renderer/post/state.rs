@@ -401,18 +401,27 @@ impl Renderer {
             .map_or(([0.0; 4], 0.0), |(color, depth, scale, exp2)| {
                 ([color[0], color[1], color[2], depth], if exp2 { -scale } else { scale })
             });
+        let ponlai_grade = if self.ponlai_frame_grade_wanted() && !crate::renderer::collision_world_only() {
+            self.ponlai_cached_sky.as_ref().and_then(|sky| sky.frame_grade())
+        } else {
+            None
+        };
         let uniform = PostUniform {
             color: PostColorSettings {
                 gamma: self.output_gamma(),
                 // The floating-point scene format and display tone mapping are
                 // independent: 0 off, 0..1 SDR ACES, 3 HDR output, 4 upstream
                 // Blue Water SDR display grade + AgX.
-                tone_mapping: if self.hdr_output.is_some() { 3.0 } else if self.native_display_mapping_active() {
+                // 6: Ponlai's upstream SDR display chain over the whole frame.
+                tone_mapping: if self.hdr_output.is_some() { 3.0 } else if ponlai_grade.is_some() {
+                    6.0
+                } else if self.native_display_mapping_active() {
                     4.0
                 } else {
                     self.tone_mapping_strength
                 },
-                bloom: if self.glow_mode.enabled() { 1.0 } else { 0.0 },
+                // 2: Ponlai's bloom, its result whole in the half level (ponlai_bloom.rs).
+                bloom: if self.ponlai_bloom_active() { 2.0 } else if self.glow_mode.enabled() { 1.0 } else { 0.0 },
                 ssao: if self.ssao_enabled { 1.0 } else { 0.0 },
             },
             aa: PostAaSettings {
@@ -612,6 +621,7 @@ impl Renderer {
             cloud_prev_view_proj: cloud_prev_view_proj.to_cols_array_2d(),
             prev_view_proj: prev_view_proj.to_cols_array_2d(),
             motion_prev_view_proj: motion_prev_view_proj.to_cols_array_2d(),
+            ponlai_grade: ponlai_grade.unwrap_or([[0.0; 4]; 14]),
         };
         self.queue
             .write_buffer(&self.post_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -804,6 +814,7 @@ impl Renderer {
                             &self.color_lut_view,
                             &self.color_lut_sampler,
                             &self.jk2_gamma_lut_view,
+                            &self.ponlai_grade_lut_view,
                             &cloud_noise.detail_view,
                             &cloud_noise.sampler,
                             &self.targets.cloud_transfer_views[cloud_index],
@@ -847,6 +858,7 @@ impl Renderer {
             &self.color_lut_view,
             &self.color_lut_sampler,
             &self.jk2_gamma_lut_view,
+            &self.ponlai_grade_lut_view,
             &noise.detail_view,
             &noise.sampler,
             &self.targets.cloud_transfer_views[0],

@@ -293,6 +293,7 @@ impl DynamicModelRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         surfaces: &[DynamicModelSurface],
+        camera_position: glam::Vec3,
         classic_grid: Option<&scene::ClassicEntityLightGrid>,
         rt_receivers: bool,
         prepare_authored_glow: bool,
@@ -528,11 +529,16 @@ impl DynamicModelRenderer {
             let base_vertex = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
             let first_index = u32::try_from(indices.len()).unwrap_or(u32::MAX);
             if rt_receivers {
-                raw_colors.extend(surface.vertices.iter().map(|vertex| vertex.color));
+                let textured_rod=super::prepare::is_fishing_textured_rod(surface);
+                raw_colors.extend(surface.vertices.iter().map(|vertex| if textured_rod {[1.0;4]} else {vertex.color}));
             }
-            super::prepare::append_classic_lit_vertices(
-                &mut vertices, surface.vertices.as_slice(), classic_light,
-            );
+            if super::prepare::is_fishing_tackle(surface) {
+                super::prepare::append_fishing_tackle_vertices(&mut vertices,surface.vertices.as_slice(),classic_light,camera_position,super::prepare::is_fishing_textured_rod(surface));
+            } else {
+                super::prepare::append_classic_lit_vertices(
+                    &mut vertices, surface.vertices.as_slice(), classic_light,
+                );
+            }
             if let Some(offset) = surface.vertex_translation() {
                 super::prepare::translate_vertices(&mut vertices[base_vertex as usize..], offset);
             }

@@ -109,7 +109,9 @@ struct objectStruct {
 	nodeUniform78 : f32,
 	nodeUniform80 : f32,
 	nodeUniform83 : u32,
-	engineHorizonCloud : f32
+	engineHorizonCloud : f32,
+	// DinurdoJK: first instance of a banded dispatch (0 for a whole dispatch).
+	engineIndexBase : u32
 };
 @binding( 0 ) @group( 0 )
 var<uniform> object : objectStruct;
@@ -675,7 +677,7 @@ fn main( @builtin( global_invocation_id ) globalId : vec3<u32>,
 	
 
 	// system
-	instanceIndex = globalId.x
+	instanceIndex = object.engineIndexBase + globalId.x
 		+ globalId.y * ( 64 * numWorkgroups.x )
 		+ globalId.z * ( 64 * numWorkgroups.x ) * ( 1 * numWorkgroups.y );
 

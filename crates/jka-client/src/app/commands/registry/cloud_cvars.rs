@@ -43,7 +43,7 @@ app_cvars! {
     }
     APP_R_BLUECLOUDPANORAMARAYS {
         runtime: CvarDef::new("r_blueCloudPanoramaRays", "8192", "0..32768",
-            "Blue Water: hard ray cap per frame (GPU profiler may reduce it). Ponlai: motion capture budget, mapped to 1..8 native steps per submission. 0 stops periodic refreshes after the initial cache. Lower values extend capture time, not resolution.",
+            "Blue Water: hard ray cap per frame (GPU profiler may reduce it). Ponlai: motion capture budget, 4x this many cloud trace rays per submission (the view trace is split into bands); lower = smoother frames, slower cloud refresh. 0 stops periodic refreshes after the initial cache. Lower values extend capture time, not resolution.",
             CvarType::Int { min: 0, max: 32768 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(app.video.blue_water_environment.cloud_panorama_rays as i32),
             |app, value| {
@@ -555,6 +555,18 @@ app_cvars! {
             |app:&App|CvarValue::String(app.video.blue_water_environment.night_sky.to_string()),|app,value|App::cvar_set_bluesky_night_sky(app,APP_R_BLUESKYNIGHTSKY.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_night_sky,None),
         config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.parse::<f32>() {if v.is_finite() {settings.blue_water_environment.night_sky=v.clamp(0.0, 1.0) as f32;}}}),archive:Some((27327,|state|state.video.blue_water_environment.night_sky.to_string())),..CvarBinding::NONE},
         implementations:[impl App {fn cvar_set_bluesky_night_sky(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.night_sky=App::parse_cvar_finite(name,value)?.clamp(0.0,1.0) as f32; app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+    }
+    APP_R_PONLAISUNSETHAZEAB {
+        runtime:CvarDef::new("r_ponlaiSunsetHazeAB","0","0|1","Ponlai: experimental low-sun atmospheric radiance balance (warm haze and luminous, less saturated solar disc).",CvarType::String,CvarFlags::NONE,LatchScope::None,
+            |app:&App|CvarValue::String(u8::from(app.video.blue_water_environment.ponlai_sunset_haze_ab).to_string()),|app,value|App::cvar_set_ponlai_sunset_haze_ab(app,APP_R_PONLAISUNSETHAZEAB.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_sunset_haze_ab,None),
+        config:CvarBinding::NONE,
+        implementations:[impl App {fn cvar_set_ponlai_sunset_haze_ab(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.ponlai_sunset_haze_ab=parse_bool(value).ok_or_else(||format!("{name} expects 0/1"))?;app.sync_post_effects();app.publish_ui();Ok(())}}]
+    }
+    APP_R_PONLAIFRAMEGRADE {
+        runtime:CvarDef::new("r_ponlaiFrameGrade","1","0|1","Ponlai: grade the whole frame (map, water, sky) with upstream's display grade on a float scene (1), or only the sky dome (0).",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+            |app:&App|CvarValue::String(u8::from(app.video.blue_water_environment.ponlai_frame_grade).to_string()),|app,value|App::cvar_set_ponlai_frame_grade(app,APP_R_PONLAIFRAMEGRADE.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_frame_grade,None),
+        config:CvarBinding {load_video:Some(|settings,name,value,_context| {if let Ok(v)=parse_bool(value).ok_or_else(||format!("{name} expects 0/1")) {settings.blue_water_environment.ponlai_frame_grade=v;}}),archive:Some((27376,|state|u8::from(state.video.blue_water_environment.ponlai_frame_grade).to_string())),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_frame_grade(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.ponlai_frame_grade=parse_bool(value).ok_or_else(||format!("{name} expects 0/1"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_BLUESKYSUNSIZE {
         runtime:CvarDef::new("r_blueSkySunSize","1","0.1..30","Apparent size of the Blue Water sun disc and corona (1 upstream); sunlight unchanged",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,

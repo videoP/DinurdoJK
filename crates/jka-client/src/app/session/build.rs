@@ -375,6 +375,7 @@ impl App {
                 sound.set_emote_music_volume(self.effective_emote_music_volume());
                 sound.set_underwater_mode(self.audio.underwater);
                 sound.set_river_volume(self.audio.river_volume);
+                sound.set_water_sound_settings(self.audio.water_sounds);
                 sound.set_ambient_volume(self.audio.ambient_volume);
                 sound.set_underwater_oceans(&self.authored_oceans);
                 if inherit_map { sound.set_steam_audio_map(
@@ -383,7 +384,7 @@ impl App {
                 ); }
                 if let Some(map_name) = session.map_name.as_deref() {
                     let geometry = self.cached_echo_geometry(map_name, &sound);
-                    sound.set_prepared_eal_map(map_name, geometry, None);
+                    sound.set_prepared_eal_map(map_name, geometry, if inherit_map { self.map_collision.as_ref() } else { None });
                 }
                 session.sound_presenter = Some(sound);
             }

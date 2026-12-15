@@ -380,7 +380,7 @@ impl LegacyModelBlend {
             immediate_size: 0,
         });
         let pipeline = |entry: &'static str, format: wgpu::TextureFormat, depth: bool| {
-            super::native::render(device, super::native::Recipe { vertex: if per_sample { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer_msaa.slang")) } else { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer.slang")) }, fragment: if per_sample { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer_msaa.slang")) } else { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer.slang")) }, groups: &[&[0,1]] }, &wgpu::RenderPipelineDescriptor {
+            super::native::render(device, super::native::Recipe { tidewater: false, vertex: if per_sample { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer_msaa.slang")) } else { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer.slang")) }, fragment: if per_sample { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer_msaa.slang")) } else { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer.slang")) }, groups: &[&[0,1]] }, &wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -538,7 +538,8 @@ impl DynamicModelRenderer {
             bank.format = Some(format);
         }
         let samples = self.fx_sprite_samples;
-        let config = pipeline_hash(&(format, samples, self.legacy_fog_compiled, self.model_wet_compiled));
+        let tidewater = self.tidewater_receiver.generation().is_some();
+        let config = pipeline_hash(&(format, samples, self.legacy_fog_compiled, self.model_wet_compiled, tidewater));
         for mode in crate::renderer::DYNAMIC_MODEL_ALPHA_ORDER
             .into_iter()
             .filter(|m| eligible(*m))
@@ -604,7 +605,7 @@ impl DynamicModelRenderer {
                             fog,
                             wet,
                             false,
-                            super::native::Variant::Encoded,
+                            super::native::Variant::Encoded.with_tidewater(tidewater),
                         )
                     } else {
                         super::pipelines::create_dynamic_model_pipeline_recipe(
@@ -617,7 +618,7 @@ impl DynamicModelRenderer {
                             fog,
                             wet,
                             false,
-                            super::native::model(false, super::native::Variant::Encoded),
+                            super::native::model(false, super::native::Variant::Encoded.with_tidewater(tidewater)),
                         )
                     }
                 });
@@ -651,7 +652,7 @@ impl DynamicModelRenderer {
             immediate_size: 0,
         });
         let source = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/scene_resolve.slang"));
-        let pipeline = super::native::render(device,super::native::Recipe {vertex:source,fragment:source,groups:&[&[0]]},&wgpu::RenderPipelineDescriptor {
+        let pipeline = super::native::render(device,super::native::Recipe { tidewater: false, vertex:source,fragment:source,groups:&[&[0]]},&wgpu::RenderPipelineDescriptor {
             label: Some("legacy model bounded scene resolve"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {

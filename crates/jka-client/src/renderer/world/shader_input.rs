@@ -807,7 +807,7 @@ pub(super) fn dx12_bridge_module(device: &wgpu::Device, words: Vec<u32>, entry: 
 // Slang route; remap to the actual Vulkan physical slots on Vulkan only.
 // DX12 uses logical bindings for the validated importer. The caller supplies the exact layout binding lists, not an
 // assumed identity map. Workgroup metadata must match the selected entry.
-pub(in crate::renderer) fn prepare_capsule_stage(
+pub(crate) fn prepare_capsule_stage(
     device: &wgpu::Device, source: &str, entry: &str,
     stage: crate::slang_runtime::Stage,
     defines: &std::collections::BTreeMap<String, String>,
@@ -1382,6 +1382,9 @@ pub(in crate::renderer) fn prepare(
             Ok(modules) => return Some(modules),
             Err(error) => log_slang_fallback(SlangFallback::Failed, &format!("BSP {} {fragment_entry}: {error}", route.name())),
         }
+    }
+    if variant.tidewater_lighting && fragment_constants.iter().any(|(k, _)| *k == "ENABLE_TIDEWATER_LIGHTING") {
+        return None; // native hook route failed; ordinary WGSL renders without hooks
     }
     if use_slang && bridge {
         if !attempted_slang_route {

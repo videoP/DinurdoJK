@@ -235,6 +235,12 @@ pub fn start(
 }
 
 impl Job {
+    /// Immutable promoted-water triangles in native BSP XY, with Z level.
+    /// Available immediately, even while bathymetry is baking or if it fails.
+    pub(crate) fn water_footprints(&self) -> &[(u32, f32, Vec<bathymetry::FootprintTriangle>)] {
+        &self.footprints
+    }
+
     /// Changes once when the worker publishes its terminal result. The app uses
     /// this to upload a debug mesh once, rather than rebuilding it every tick.
     pub fn debug_status_tag(&self) -> u8 {

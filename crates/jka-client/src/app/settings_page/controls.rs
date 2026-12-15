@@ -115,6 +115,19 @@ impl App {
         };
         let title = crate::app::egui_menu::title_case;
         let summary = match group {
+            "Fishing" => {
+                rows.section("Fishing");
+                for (index,action) in keybinds::CONTROL_ACTIONS.iter().enumerate().filter(|(_,a)|a.group=="Fishing"){
+                    let binding=self.bindings.display_for_command(action.command);
+                    self.controls_bind_row(rows,index,&title(action.label),if action.command=="fish_inventory"{"Manage carried fish and the current catch, even with rod stowed."}else{"Toggle fishing mode; normal binding."},&binding,binding=="UNBOUND","Clear");
+                }
+                for (index,action) in keybinds::FISHING_CONTROL_ACTIONS.iter().enumerate(){
+                    let binding=self.bindings.display_for_fishing(action.command);
+                    let cycle=action.command=="fish_cycle";
+                    self.controls_bind_row(rows,keybinds::fishing_selection(index),&title(action.label),if cycle{"Cycle tackle while the line is stowed. Defaults to your normal saber style bind."}else{"Overrides the normal key only while fishing; wheel pulses or hold a key."},&binding,binding=="UNBOUND",if cycle{"Inherit"}else{"Clear"});
+                }
+                "Fishing-only inputs replace the usual key action while the rod is equipped."
+            }
             "Spectate" => {
                 rows.section("Spectate");
                 for (index, action) in keybinds::SPECTATOR_CONTROL_ACTIONS.iter().enumerate() {

@@ -13,6 +13,11 @@ use crate::renderer::lighting::rt_diagnostics;
 use super::native::{self, Variant, Recipe};
 use crate::renderer::reflections::planar::PLANAR_COLOR_FORMAT;
 
+fn tidewater_model_mode(mode: DynamicModelAlphaMode) -> bool {
+    matches!(mode, DynamicModelAlphaMode::Opaque | DynamicModelAlphaMode::Mask | DynamicModelAlphaMode::Blend
+        | DynamicModelAlphaMode::BlendDepthWrite | DynamicModelAlphaMode::MaskBlend | DynamicModelAlphaMode::StageMaskBlend | DynamicModelAlphaMode::Glass)
+}
+
 fn studio_capture_blend(mode:DynamicModelAlphaMode, mut blend:Option<wgpu::BlendState>, capture:bool) -> Option<wgpu::BlendState> {
     if capture && matches!(mode, DynamicModelAlphaMode::AdditiveOne|DynamicModelAlphaMode::Additive
         |DynamicModelAlphaMode::Modulate|DynamicModelAlphaMode::DstColorAdd
@@ -106,7 +111,8 @@ impl DynamicModelRenderer {
     ) {
         let surface_format = self.fx_sprite_surface_format;
         let samples = self.fx_sprite_samples;
-        let config = pipeline_hash(&(surface_format, samples, self.legacy_fog_compiled, self.model_wet_compiled));
+        let tidewater = self.tidewater_receiver.generation().is_some();
+        let config = pipeline_hash(&(surface_format, samples, self.legacy_fog_compiled, self.model_wet_compiled, self.tidewater_receiver.generation().is_some()));
         let index = alpha_mode.index();
         if skin {
             let key = PipelineJobKey::new("ghoul2-model", index as u32, config);
@@ -125,7 +131,7 @@ impl DynamicModelRenderer {
                     alpha_mode,
                     legacy_fog,
                     model_wet,
-                    false, false, false, false, Variant::Ordinary,
+                    false, false, false, false, Variant::Ordinary.with_tidewater(tidewater && tidewater_model_mode(alpha_mode)),
                 )
             });
         } else {
@@ -144,7 +150,7 @@ impl DynamicModelRenderer {
                     samples,
                     alpha_mode,
                     legacy_fog,
-                    model_wet, false, false, false, false, Some(native::model(false, if alpha_mode == DynamicModelAlphaMode::Glass {Variant::Glass} else {Variant::Ordinary})),
+                    model_wet, false, false, false, false, Some(native::model(false, (if alpha_mode == DynamicModelAlphaMode::Glass {Variant::Glass} else {Variant::Ordinary}).with_tidewater(tidewater && tidewater_model_mode(alpha_mode)))),
                 )
             });
         }
@@ -161,7 +167,8 @@ impl DynamicModelRenderer {
     ) {
         let surface_format = self.fx_sprite_surface_format;
         let samples = self.fx_sprite_samples;
-        let config = pipeline_hash(&(surface_format, samples, self.legacy_fog_compiled, self.model_wet_compiled));
+        let tidewater = self.tidewater_receiver.generation().is_some();
+        let config = pipeline_hash(&(surface_format, samples, self.legacy_fog_compiled, self.model_wet_compiled, self.tidewater_receiver.generation().is_some()));
         let key = PipelineJobKey::new("ghoul2-model-source", alpha_mode.index() as u32, config);
         let device = device.clone();
         let layout = if alpha_mode == DynamicModelAlphaMode::Glass { self.glass_skin_pipeline_layout.clone() } else { self.skin_pipeline_layout.clone() };
@@ -178,7 +185,7 @@ impl DynamicModelRenderer {
                 alpha_mode,
                 legacy_fog,
                 model_wet,
-                false, true, false, false, Variant::Ordinary,
+                false, true, false, false, Variant::Ordinary.with_tidewater(tidewater && tidewater_model_mode(alpha_mode)),
             )
         });
     }
@@ -192,7 +199,7 @@ impl DynamicModelRenderer {
     ) {
         let surface_format = self.fx_sprite_surface_format;
         let samples = self.fx_sprite_samples;
-        let config = pipeline_hash(&(surface_format, samples, self.legacy_fog_compiled, self.model_wet_compiled));
+        let config = pipeline_hash(&(surface_format, samples, self.legacy_fog_compiled, self.model_wet_compiled, self.tidewater_receiver.generation().is_some()));
         let index = alpha_mode.index();
         if skin {
             let key = PipelineJobKey::new("ghoul2-model-glow", index as u32, config);
@@ -262,7 +269,7 @@ impl DynamicModelRenderer {
         let mut failed = 0;
         let mut total = 0;
         let model_config = pipeline_hash(&(self.fx_sprite_surface_format,
-            self.fx_sprite_samples, self.legacy_fog_compiled, self.model_wet_compiled));
+            self.fx_sprite_samples, self.legacy_fog_compiled, self.model_wet_compiled, self.tidewater_receiver.generation().is_some()));
         let fx_config = pipeline_hash(&(self.fx_sprite_surface_format,
             self.fx_sprite_samples, self.legacy_fog_compiled, self.fx_zero_alpha_discard));
         for &mode in modes {
@@ -338,7 +345,7 @@ impl DynamicModelRenderer {
         }
         let surface_format = self.fx_sprite_surface_format;
         let samples = self.fx_sprite_samples;
-        let config = pipeline_hash(&(surface_format, samples, self.legacy_fog_compiled, self.model_wet_compiled));
+        let config = pipeline_hash(&(surface_format, samples, self.legacy_fog_compiled, self.model_wet_compiled, self.tidewater_receiver.generation().is_some()));
         for alpha_mode in DYNAMIC_MODEL_ALPHA_ORDER {
             let index = alpha_mode.index();
             if model_mask & (1 << index) != 0 && self.model_pipelines[index].is_none() {
@@ -413,7 +420,8 @@ impl DynamicModelRenderer {
             self.planar_fx_sprite_pipelines = Default::default();
             self.planar_fx_rope_pipeline = None;
         }
-        let config = pipeline_hash(&(format, 1u32, self.legacy_fog_compiled, self.model_wet_compiled));
+        let tidewater = self.tidewater_receiver.generation().is_some();
+        let config = pipeline_hash(&(format, 1u32, self.legacy_fog_compiled, self.model_wet_compiled, self.tidewater_receiver.generation().is_some()));
         for mode in DYNAMIC_MODEL_ALPHA_ORDER {
             // Screen-space glass has its own captured-scene bind group, which
             // the isolated portal does not own. Do not borrow the main view's.
@@ -431,7 +439,7 @@ impl DynamicModelRenderer {
                     let model_wet = self.model_wet_compiled;
                     jobs.request(key, "mirror MD3 variant", move || {
                         create_dynamic_model_pipeline_inner_winding(&device, &layout, &shader,
-                            format, 1, mode, legacy_fog, model_wet, false, false, false, true, Some(native::model(false, Variant::Ordinary))).pipeline
+                            format, 1, mode, legacy_fog, model_wet, false, false, false, true, Some(native::model(false, Variant::Ordinary.with_tidewater(tidewater && tidewater_model_mode(mode))))).pipeline
                     });
                 }
             }
@@ -455,7 +463,7 @@ impl DynamicModelRenderer {
                     let model_wet = self.model_wet_compiled;
                     jobs.request(key, "mirror Ghoul2 variant", move || {
                         create_ghoul2_skin_pipeline_winding(&device, &layout, &shader, format,
-                            1, mode, legacy_fog, model_wet, false, source, true, false, Variant::Ordinary).pipeline
+                            1, mode, legacy_fog, model_wet, false, source, true, false, Variant::Ordinary.with_tidewater(tidewater && tidewater_model_mode(mode))).pipeline
                     });
                 }
             }
@@ -474,7 +482,7 @@ impl DynamicModelRenderer {
                         let wet = self.model_wet_compiled;
                         jobs.request(key, "camera portal MD3 variant", move || {
                             create_dynamic_model_pipeline_inner_winding(&device, &layout, &shader,
-                                format, 1, mode, fog, wet, false, false, false, false, Some(native::model(false, Variant::Ordinary))).pipeline
+                                format, 1, mode, fog, wet, false, false, false, false, Some(native::model(false, Variant::Ordinary.with_tidewater(tidewater && tidewater_model_mode(mode))))).pipeline
                         });
                     }
                 }
@@ -492,7 +500,7 @@ impl DynamicModelRenderer {
                         let wet = self.model_wet_compiled;
                         jobs.request(key, "camera portal Ghoul2 variant", move || {
                             create_ghoul2_skin_pipeline_winding(&device, &layout, &shader,
-                                format, 1, mode, fog, wet, false, source, false, false, Variant::Ordinary).pipeline
+                                format, 1, mode, fog, wet, false, source, false, false, Variant::Ordinary.with_tidewater(tidewater && tidewater_model_mode(mode))).pipeline
                         });
                     }
                 }
@@ -1295,7 +1303,7 @@ impl FxShader {
             Self::Rope => (ROPE, &[CAMERA, MATERIAL]),
             Self::Resident => (RESIDENT, &[CAMERA, MATERIAL, &[0, 1, 2]]),
         };
-        Recipe { vertex: source, fragment: source, groups }
+        Recipe { tidewater: false, vertex: source, fragment: source, groups }
     }
 }
 
@@ -1798,7 +1806,7 @@ fn create_ghoul2_skin_pipeline_winding(
         multiview_mask: None,
         cache: pipeline_cache.as_ref(),
     };
-    native::render_tracked(device,native::model(true, if alpha_mode == DynamicModelAlphaMode::Glass { Variant::Glass } else { variant }),&desc)
+    native::render_tracked(device,native::model(true, if alpha_mode == DynamicModelAlphaMode::Glass { Variant::Glass.with_tidewater(variant.tidewater()) } else { variant }),&desc)
 }
 
 pub(in crate::renderer) fn create_world_wireframe_pipeline(
@@ -2098,6 +2106,11 @@ pub(in crate::renderer) fn world_stage_inputs(
         constants
     });
     let shader_constants = global_shader_constants.map(|mut constants| {
+        if shader_variant.is_some_and(|v| v.tidewater_lighting && v.shader_input_mode == 5 && !v.ocean_surface)
+            && key.class != DrawClass::Sky && key != PipelineKey::authored_ocean()
+            && matches!(fragment_entry_point, "fs_main" | "fs_main_legacy_fog" | "fs_generated") {
+            constants.push(("ENABLE_TIDEWATER_LIGHTING", 1.0));
+        }
         if fragment_entry_point == "fs_material_map_debug" {
             constants.push(("MATERIAL_MAP_DEBUG", f64::from(material_map_debug)));
         }
@@ -2222,10 +2235,11 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
         },
         None => Default::default(),
     };
+    let wgsl_fragment_constants = shader_constants.as_ref().map(|v| v.iter().copied().filter(|(name, _)| *name != "ENABLE_TIDEWATER_LIGHTING").collect::<Vec<_>>());
     let fragment_compilation_options = if shader_complexity {
         Default::default()
     } else {
-        match shader_constants.as_ref() {
+        match wgsl_fragment_constants.as_ref() {
             Some(constants) => wgpu::PipelineCompilationOptions {
                 constants,
                 ..Default::default()

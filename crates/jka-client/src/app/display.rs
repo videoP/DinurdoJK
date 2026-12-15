@@ -751,7 +751,7 @@ impl App {
         self.rc_hit_table_needs_upload
             && self.loading.is_none()
             && self.loaded_map_prepare_options().is_some()
-            && crate::renderer::rc_material_capture_requested()
+            && crate::renderer::rc_material_capture_requested(self.video.active_relighting_mode())
     }
 
     pub(in crate::app) fn map_prepare_restart_required(&self) -> bool {
@@ -911,13 +911,13 @@ impl App {
                 self.applied_texture_compression, self.video.texture_compression));
         }
         if self.rc_hit_table_restart_pending() {
-            if crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD) {
+            if crate::renderer::effective_gi_sources(self.video.active_relighting_mode()) & crate::renderer::GI_WORLD != 0 {
                 add("world_gi", "World GI", "Off -> On (prepare map hit table)".to_owned());
             }
-            if crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC) {
+            if crate::renderer::effective_gi_sources(self.video.active_relighting_mode()) & crate::renderer::GI_DYNAMIC != 0 {
                 add("dynamic_gi", "Dynamic GI", "Off -> On (prepare map hit table)".to_owned());
             }
-            if crate::renderer::rc_debug_mode() != 0 {
+            if crate::renderer::effective_rc_debug_mode(self.video.active_relighting_mode()) != 0 {
                 add("rc_debug", "GI debug preview", "Prepare map hit table".to_owned());
             }
         }

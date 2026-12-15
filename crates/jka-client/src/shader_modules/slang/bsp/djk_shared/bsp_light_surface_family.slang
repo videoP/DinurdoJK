@@ -3,6 +3,8 @@
 // @djk-relight-private receiver_signature
 // @djk-relight-public
 float3 light_bsp_surface(float3 coarse_lightmap, float flux, VertexOut input) {
+    // The public static-receiver paths (early return, static CSM helper) apply the Tidewater hooks.
+    let tw_static_unhooked = false;
 // @djk-relight-end
 let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 0u;
     let static_receiver = !fully_realtime && static_sun_lightmap_receiver(input);
@@ -16,10 +18,10 @@ let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 
         && (lighting_settings.baked_sun_debug_mode.w & ((1u << 10u) | (1u << 11u) | 1u)) == 0u
         && (lighting_settings.baked_sun_debug_mode.z & 8u) == 0u
         && (flux <= 0.0 || !ENABLE_CASCADED_SHADOWS || shadow_settings.light_direction_enabled.w < 1.5)) {
-        if (flux > 0.0 && lighting_settings.runtime_sun_radiance.w > 0.5) {
-            return max(lightmap, float3(0.0));
+        if (flux > 0.0 && (ENABLE_RUNTIME_CELESTIAL && lighting_settings.runtime_sun_radiance.w > 0.5)) {
+            return max(lightmap, float3(0.0)) * twDirect(input.world_position, input.world_normal);
         }
-        return lightmap;
+        return lightmap * twDirect(input.world_position, input.world_normal);
     }
 // @djk-relight-end
     let cached_vertex = (lighting_settings.baked_sun_debug_mode.w & (1u << 12u)) != 0u && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE) && (material_flags() & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP)) == 0u && (material_flags_w() & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION) == 0u && input.shell_kind == 0u;
@@ -48,6 +50,11 @@ let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 
 // @djk-relight-end
     }
     if (static_receiver && (lighting_settings.baked_sun_debug_mode.w & (1u<<11u))!=0u) return unshadowed;
+    if (ENABLE_TIDEWATER_LIGHTING && lighting_settings.baked_sun_debug_mode.x == 0u && (!static_receiver || tw_static_unhooked)) {
+        // A separated/realtime remainder is indirect; an unseparated lightmap is direct by policy.
+        let separated = !static_receiver && (fully_realtime || (!cached_vertex && !composed_lightmap_receiver(input)));
+        unshadowed *= separated ? twAmbient(input.world_position, input.world_normal) : twDirect(input.world_position, input.world_normal);
+    }
     var remaining = unshadowed;
 // @djk-relight-private local_light_policy
 // @djk-relight-public
@@ -55,14 +62,16 @@ let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 
         && (lighting_settings.baked_sun_debug_mode.w & 1u) != 0u) { remaining = shade_baked_local(unshadowed, input); }
 // @djk-relight-end
     if ((static_receiver || (cached_vertex && (lighting_settings.baked_sun_debug_mode.w & (1u << 13u)) != 0u) || lighting_settings.baked_sun_debug_mode.x != 0u
-        || lighting_settings.runtime_sun_radiance.w < 0.5)) {
+        || (!ENABLE_RUNTIME_CELESTIAL || lighting_settings.runtime_sun_radiance.w < 0.5))) {
         return remaining;
     }
     let facing = max(dot(normalize(input.world_normal), normalize(lighting_settings.runtime_sun_direction.xyz)), 0.0);
     if ((facing <= 0.0 || all(lighting_settings.runtime_sun_radiance.rgb <= float3(0.0)))) { return remaining; }
 // @djk-relight-private sun_visibility_policy
 // @djk-relight-public
-    float3 visibility = sun_shadow_transmission(input, input.world_normal);
+    var sun_receiver = input;
+    sun_receiver.world_position = twShadow(input.world_position, input.world_normal, input.clip_position.xy);
+    float3 visibility = sun_shadow_transmission(sun_receiver, input.world_normal);
 // @djk-relight-end
-    return remaining + lighting_settings.runtime_sun_radiance.rgb * facing * visibility;
+    return remaining + lighting_settings.runtime_sun_radiance.rgb * facing * visibility * twDirect(input.world_position, input.world_normal);
 }

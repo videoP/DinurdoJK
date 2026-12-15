@@ -807,6 +807,8 @@ impl App {
             .unwrap_or(self.video.weather_wind);
         let effective = self.video.effective_relighting();
         let effects = PostEffects {
+            view_projection: self.video.view_projection,
+            view_projection_strength: self.video.view_projection_strength,
             thermal_vision: self.video.thermal_vision,
             hdr: self.video.hdr,
             hdr_paper_white: self.video.hdr_paper_white,
@@ -1006,6 +1008,7 @@ impl App {
     pub(in crate::app) fn sync_added_map_lights(&self) {
         self.render_command(RenderCommand::SetAddedMapLightSources(
             self.video.added_map_light_sources(),
+            self.video.added_map_light_strengths(),
         ));
     }
 
@@ -1272,17 +1275,17 @@ impl App {
             ui::VIDEO_ROW_BAKED_LOCAL_FX => { self.video.baked_local_sources ^= 16; self.sync_lamp_shadow_sources(); self.mark_config_dirty(); }
             ui::VIDEO_ROW_BAKED_LOCAL_FLARES => { self.video.baked_local_sources ^= 32; self.sync_lamp_shadow_sources(); self.mark_config_dirty(); }
             ui::VIDEO_ROW_PROMOTE_SHADER_GLOW => {
-                self.video.promote_shader_glow = !self.video.promote_shader_glow;
+                self.video.promote_shader_glow = (i32::from(self.video.promote_shader_glow) + direction).rem_euclid(4) as u8;
                 self.sync_added_map_lights();
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE => {
-                self.video.promote_shader_additive = !self.video.promote_shader_additive;
+                self.video.promote_shader_additive = (i32::from(self.video.promote_shader_additive) + direction).rem_euclid(4) as u8;
                 self.sync_added_map_lights();
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE => {
-                self.video.promote_shader_emissive = !self.video.promote_shader_emissive;
+                self.video.promote_shader_emissive = (i32::from(self.video.promote_shader_emissive) + direction).rem_euclid(4) as u8;
                 self.sync_added_map_lights();
                 self.mark_config_dirty();
             }
@@ -1368,7 +1371,7 @@ impl App {
                 );
             }
             ui::VIDEO_ROW_EMISSIVE_AREA_LIGHTS => {
-                self.video.emissive_area_lights = !self.video.emissive_area_lights;
+                self.video.emissive_area_lights = (i32::from(self.video.emissive_area_lights) + direction).rem_euclid(4) as u8;
                 self.sync_added_map_lights();
                 self.mark_config_dirty();
             }
@@ -1900,7 +1903,7 @@ impl App {
     }
 
     pub(in crate::app) fn set_ocean_type(&mut self, ocean_type: u8) {
-        let ocean_type = if ocean_type == 2 { 3 } else { ocean_type.min(4) };
+        let ocean_type = if ocean_type == 2 { 3 } else { ocean_type.min(5) };
         let enabled = ocean_type != 0;
         if enabled {
             self.video.ocean_settings.backend = ocean_type - 1;

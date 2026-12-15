@@ -147,6 +147,41 @@ impl Source {
             cache_directory,
         })
     }
+    /// Marine habitat worker. Share the existing immutable BSP raster geometry,
+    /// but never replace Ninja's live wanted-tile queue. Coordinates are render XZ;
+    /// the bathymetry raster is JKA XY (Y = -render Z).
+    pub(crate) fn marine_fish_bed(&self, slot: usize, plane: f32, origin: [f32; 2], size: [usize; 2], cell: f32) -> Result<Vec<f32>, String> {
+        let (_, level, triangles) = self.footprints.iter().find(|(s, _, _)| *s as usize == slot)
+            .ok_or_else(|| "no promoted BSP footprint".to_owned())?;
+        if (*level - plane).abs() > 1.0 { return Err("water plane mismatch".into()); }
+        let geometry = self.ninja_geometry.get_or_init(||
+            jka_assets::bsp::bathymetry::Geometry::from_bsp(&self.bsp).map(Arc::new)).clone()?;
+        let [nx,nz] = size;
+        let start = [origin[0], -(origin[1] + (nz-1) as f32 * cell)];
+        let mut heights = geometry.upstream_shore_heights(start, size, cell, *level, triangles, true)?;
+        for z in 0..nz/2 {
+            for x in 0..nx { heights.swap(z*nx+x, (nz-1-z)*nx+x); }
+        }
+        // Unlike the wave solver, fish may not use extrapolated depths beyond
+        // the authored water polygon. Use the same signed-edge test as BSP.
+        for z in 0..nz {
+            for x in 0..nx {
+                let p = [origin[0]+x as f32*cell, -(origin[1]+z as f32*cell)];
+                let inside = triangles.iter().any(|t| {
+                    let mut pos=false; let mut neg=false; let mut area=0.0_f64;
+                    for i in 0..3 {
+                        let a=t[i]; let b=t[(i+1)%3];
+                        let e=f64::from(b[0]-a[0])*f64::from(p[1]-a[1])-f64::from(b[1]-a[1])*f64::from(p[0]-a[0]);
+                        pos|=e>1e-6; neg|=e< -1e-6;
+                        area+=f64::from(a[0])*f64::from(b[1])-f64::from(a[1])*f64::from(b[0]);
+                    }
+                    area.abs()>1e-6 && !(pos&&neg)
+                });
+                if !inside { heights[z*nx+x]=f32::NAN; }
+            }
+        }
+        Ok(heights)
+    }
     fn ninja_level(&self, slot: usize, plane: f32) -> f32 {
         self.footprints.iter().find(|(s, _, _)| *s as usize == slot).map_or(plane, |(_, level, _)| *level)
     }

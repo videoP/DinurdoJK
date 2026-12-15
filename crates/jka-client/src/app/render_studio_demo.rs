@@ -783,9 +783,11 @@ impl StudioDemoSource {
                 .normalize_or_zero();
             let left = glam::Vec3::Z.cross(ahead).normalize_or_zero();
             let up = ahead.cross(left).normalize_or_zero();
-            let wet = session.sound_presenter.as_ref().is_some_and(|s| s.underwater_enabled())
-                && (session.player_presenter.audio_listener_in_bsp_water(eye)
-                    || crate::river_runtime::listener_in_river(eye));
+            let water_depth = if session.sound_presenter.as_ref().is_some_and(|s| s.underwater_enabled()) {
+                let bsp = session.player_presenter.audio_listener_bsp_water_depth(eye);
+                let river = crate::river_runtime::listener_river_depth(eye);
+                bsp.into_iter().chain(river).reduce(f32::max)
+            } else { None };
             if let Some(sound) = &mut session.sound_presenter {
                 sound.frame(
                     crate::audio::Listener {
@@ -797,7 +799,7 @@ impl StudioDemoSource {
                     },
                     &session.presented_entities,
                     session.audio_followed_entity.as_ref(),
-                    wet,
+                    water_depth,
                 );
             }
         }

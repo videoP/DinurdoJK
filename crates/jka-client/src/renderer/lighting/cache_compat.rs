@@ -58,7 +58,7 @@ pub(super) fn discard(path: &Path) {
 
 
 // Combined compressed on-disk budget for world atlases and entity probe
-// volumes, across maps and lighting settings. No arbitrary file-count limit.
+// volumes, across all maps and lighting settings. No arbitrary file-count limit.
 const GI_ILLUMINATION_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const GI_PROBE_LAYOUT_XOR: u64 = 0x50524f424553;
 type GiGeneration = (u64, u64, u64);
@@ -96,14 +96,23 @@ pub(super) fn gi_illumination_access(keep: &Path, version: u64) {
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(keep) {
         let _ = file.set_modified(std::time::SystemTime::now());
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return; };
+    // One budget across every illumination/<map> folder (and legacy flat
+    // files in the root), so disk use does not grow with the number of maps.
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Some(root) = dir.parent().filter(|r| r.file_name().is_some_and(|n| n == "illumination")) {
+        dirs = vec![root.to_path_buf()];
+        if let Ok(entries) = std::fs::read_dir(root) {
+            dirs.extend(entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
+        }
+    }
+    let entries = dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flat_map(|e| e.flatten());
     struct Generation {
         last_used: std::time::SystemTime,
         files: Vec<(std::path::PathBuf, u64)>,
     }
     let mut groups = std::collections::BTreeMap::<GiGeneration, Generation>::new();
     let mut bytes = 0u64;
-    for entry in entries.flatten() {
+    for entry in entries {
         if !entry.file_type().is_ok_and(|t| t.is_file()) { continue; }
         let path = entry.path();
         let Some(key) = gi_generation(&path, version) else { continue; };

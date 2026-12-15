@@ -7,6 +7,7 @@ float4 shade_surface(VertexOut vertex, bool front) {
 float4 shade_surface(VertexOut vertex) {
 // @djk-endif
     var input = vertex;
+    twPrepare(input.world_position);
 // @djk-if lean
     if ((ENABLE_PLANAR_REFLECTIONS && dot(camera.clip_plane.xyz, camera.clip_plane.xyz) > 0.5
         && dot(camera.clip_plane.xyz, input.world_position) + camera.clip_plane.w < 0.0)) {
@@ -230,6 +231,30 @@ float4 shade_surface(VertexOut vertex) {
             stage_color = float4(material.color.rgb * baked, stage_color.a);
         }
     }
+    // Tidewater: authored light only; explicit/vertex relight is handled in light_bsp_surface.
+    if (ENABLE_TIDEWATER_LIGHTING && classic_flags == 0u && !relight_explicit && !relight_vertex_lit) {
+        if (explicit_lightmap_stage && input.lightmap_uv.x >= 0.0) {
+            source_sample.rgb *= twDirect(input.world_position, input.world_normal);
+        } else if (!explicit_lightmap_stage && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX)
+            && (material_flags_w() & MATERIAL_FLAG_BAKED_ADDITIVE) == 0u && !vertex_baked_pbr) {
+            stage_color.rgb *= twDirect(input.world_position, input.world_normal);
+        }
+    }
+    // Blue Water cloud shadows darken the surface's light once: its explicit
+    // $lightmap stage or its vertex lighting (the implicit lightmap is below).
+    if (ENABLE_FORWARD_CLOUD_SHADOWS && classic_flags == 0u) {
+        let cloud_explicit = explicit_lightmap_stage && input.lightmap_uv.x >= 0.0;
+        let cloud_vertex = !explicit_lightmap_stage && (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u
+            && (material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u;
+        if (cloud_explicit || cloud_vertex) {
+            let cloud = forward_cloud_gain(input.world_position, input.world_normal);
+            if (cloud_explicit) {
+                source_sample = float4(source_sample.rgb * cloud, source_sample.a);
+            } else {
+                stage_color = float4(stage_color.rgb * cloud, stage_color.a);
+            }
+        }
+    }
     float4 base = (float4)0;
     if ((encoded_modulation_stage() && !relight_vertex_lit)) {
         base = legacy_encoded_modulate(source_sample, stage_color);
@@ -289,7 +314,7 @@ float4 shade_surface(VertexOut vertex) {
         && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u
         && input.lightmap_uv.x < 0.0
         && (material_flags() & MATERIAL_FLAG_VERTEX_LIT) == 0u)) {
-        base = float4(albedo * lighting_settings.map_ambient.rgb, base.a);
+        base = float4(albedo * lighting_settings.map_ambient.rgb * twAmbient(input.world_position, input.world_normal), base.a);
     }
     // Prepare PBR state for the selected lighting paths.
     var reflection_lighting = djk_select(stage_color.rgb, stage_color.rgb * material.color.rgb, encoded_tint);
@@ -328,7 +353,7 @@ float4 shade_surface(VertexOut vertex) {
             diffuse_occlusion = surface.ao;
         }
         let probe = bevy_irradiance_volume_light(input.world_position, indirect_normal);
-        base = float4(probe.irradiance * diffuse_color * diffuse_occlusion, base.a);
+        base = float4(probe.irradiance * diffuse_color * diffuse_occlusion * twAmbient(input.world_position, indirect_normal), base.a);
 // @djk-endif
     }
     // Authored lightmap and baked sunlight.
@@ -347,6 +372,12 @@ float4 shade_surface(VertexOut vertex) {
                 return float4(lightmap_color, base.a);
             }
         }
+        else if (ENABLE_TIDEWATER_LIGHTING && classic_flags == 0u) {
+            lightmap_color *= twDirect(input.world_position, input.world_normal);
+        }
+        if (ENABLE_FORWARD_CLOUD_SHADOWS && classic_flags == 0u) {
+            lightmap_color *= forward_cloud_gain(input.world_position, input.world_normal);
+        }
         if ((classic_lightmap_only)) {
             base = float4(lightmap_color, base.a);
         } else {
@@ -362,7 +393,7 @@ float4 shade_surface(VertexOut vertex) {
     }
     if ((ENABLE_PBR && ENABLE_DELUXE && has_pbr_brdf_map && classic_flags == 0u
         && vertex_baked_pbr && (material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) == 0u)) {
-        let vertex_lighting = djk_select(input.color.rgb, legacy_rgb_decode(input.color.rgb), pbr_settings.values.w != 0u);
+        let vertex_lighting = djk_select(input.color.rgb, legacy_rgb_decode(input.color.rgb), pbr_settings.values.w != 0u) * twDirect(input.world_position, input.world_normal);
         let baked = static_baked_pbr(input, albedo, surface_uv, vertex_lighting, weather, shared_frame, shared_pbr);
         base = float4(rend2_baked_color(albedo, vertex_lighting, baked.diffuse_factor, baked.specular, pbr_settings.values.w != 0u), base.a);
         reflection_lighting = baked.ibl_radiance;
@@ -405,8 +436,10 @@ float4 shade_surface(VertexOut vertex) {
 // @djk-else
     if ((ENABLE_CASCADED_SHADOWS && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u)) {
 // @djk-endif
-        if ((lighting_settings.runtime_sun_radiance.w < 0.5 && !static_sun_lightmap_receiver(input))) {
-        let shadow_rgb = sun_shadow_transmission(input, input.world_normal);
+        if (((!ENABLE_RUNTIME_CELESTIAL || lighting_settings.runtime_sun_radiance.w < 0.5) && !static_sun_lightmap_receiver(input))) {
+        VertexOut tw_shadow_input = input;
+        tw_shadow_input.world_position = twShadow(input.world_position, input.world_normal, input.clip_position.xy);
+        let shadow_rgb = sun_shadow_transmission(tw_shadow_input, input.world_normal);
         let light_direction = normalize(shadow_settings.light_direction_enabled.xyz);
         let sun_facing = max(dot(normalize(input.world_normal), -light_direction), 0.0);
         let shadow_strength = shadow_settings.params.z * sun_facing;

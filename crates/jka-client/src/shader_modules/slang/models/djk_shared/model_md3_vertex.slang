@@ -23,6 +23,9 @@ VertexOut vs_main(VertexIn input) {
     output.uv = input.uv;
     output.normal = normalize(input.normal);
     output.color = input.color;
+#if DJK_ENABLE_TIDEWATER_LIGHTING
+    output.tw_excluded = uint(input.depth_hack != 0.0 || input.color.a < 0.0);
+#endif
     output.world_position = world_position;
     output.water_wetness = input.water_wetness;
     output.legacy_blob = select(input.depth_hack < 0.0, 1.0, 0.0);

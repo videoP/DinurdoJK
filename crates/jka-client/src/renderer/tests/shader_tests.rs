@@ -420,6 +420,7 @@ fn post_uniform_matches_the_shared_wgsl_struct() {
             "motion_prev_view_proj",
             offset_of!(PostUniform, motion_prev_view_proj),
         ),
+        ("ponlai_grade", offset_of!(PostUniform, ponlai_grade)),
     ] {
         assert_eq!(
             offset_of_member(&members, name) as usize,
@@ -1594,6 +1595,7 @@ fn entity_shadow_pass_writes_caster_depth() {
             &device,
             &queue,
             &[surface],
+            glam::Vec3::ZERO,
             None,
             None,
             false,

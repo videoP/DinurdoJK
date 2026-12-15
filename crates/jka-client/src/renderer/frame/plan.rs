@@ -157,10 +157,18 @@ impl Renderer {
         let rain_lens_copy = self.weather.rain.enabled
             && self.weather.rain.glass_enabled
             && self.weather.rain.fast_post;
+        // Blue Water's screen-space scene-light pass reads the prepass mask and
+        // linear depth. With forward cloud shadows it runs only for world
+        // lighting or lightning; cloud rendering itself uses the depth buffer.
+        let blue_water_scene_prepass = self.clouds_enabled
+            && ((self.cloud_shadows_enabled && !self.forward_cloud_shadows_active())
+                || self.blue_water_environment.world_lighting > 0.0
+                || self.blue_water_environment.weather_backend == 1);
         let other_full_post_effects = self.thermal_vision != 0
             || self.ocean_enabled
             || (self.native_sky_surface_visible() && self.blue_water_environment.filmic)
             || self.tone_mapping_enabled
+            || self.ponlai_frame_grade_wanted()
             || self.glow_mode.enabled()
             || self.halation_enabled
             || self.ssao_enabled
@@ -169,7 +177,7 @@ impl Renderer {
             || self.contact_shadows_enabled
             || fog_enabled
             || legacy_global_fog
-            || self.clouds_enabled
+            || blue_water_scene_prepass
             || self.weather.snow.enabled
             || self.weather.atmosphere.active()
             || self.ssr_enabled
@@ -215,7 +223,7 @@ impl Renderer {
             || self.contact_shadows_enabled
             || fog_enabled
             || legacy_global_fog
-            || self.clouds_enabled
+            || blue_water_scene_prepass
             || self.weather.snow.enabled
             || self.weather.atmosphere.active()
             || self.ssr_enabled
@@ -232,7 +240,7 @@ impl Renderer {
             self.contact_shadows_enabled,
             fog_enabled,
             legacy_global_fog,
-            self.clouds_enabled,
+            blue_water_scene_prepass,
             self.weather.snow.enabled,
             self.weather.atmosphere.active(),
             self.ssr_enabled,

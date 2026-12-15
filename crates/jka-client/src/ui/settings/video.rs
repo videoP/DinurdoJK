@@ -28,6 +28,8 @@ pub(crate) const OPENJK_R_MODES: [[u32; 2]; 13] = [
 #[derive(Debug, Clone, Copy)]
 pub struct VideoSettings {
     pub photo: crate::renderer::PhotoOptions,
+    pub view_projection: u8,
+    pub view_projection_strength: f32,
     pub patch_subdivisions: f32,
     pub patch_stitching: bool,
     pub lod_curve_error: f32,
@@ -600,9 +602,9 @@ pub struct VideoSettings {
     /// Infer transient lights from emissive legacy EFX that omit Light{} stages.
     pub promote_fx_lights: u8,
     pub baked_local_sources: u32,
-    pub promote_shader_glow: bool,
-    pub promote_shader_additive: bool,
-    pub promote_shader_emissive: bool,
+    pub promote_shader_glow: u8,
+    pub promote_shader_additive: u8,
+    pub promote_shader_emissive: u8,
     pub rt_samples: u32,
     /// 0 = stock JKA 1 - d^2/r^2, 1 = windowed inverse-square.
     pub dynamic_light_falloff: u32,
@@ -679,7 +681,7 @@ pub struct VideoSettings {
     pub deluxe_mapping: bool,
     /// Scale the specular response produced by directional baked lighting.
     pub deluxe_specular: f32,
-    pub emissive_area_lights: bool,
+    pub emissive_area_lights: u8,
     pub dynamic_shadows: DynamicShadowsMode,
     pub enemy_ground_markers: bool,
     pub local_light_shadows: bool,
@@ -856,6 +858,8 @@ impl Default for VideoSettings {
     fn default() -> Self {
         let mut settings = Self {
             photo: crate::renderer::PhotoOptions::default(),
+            view_projection: 0,
+            view_projection_strength: 0.5,
             patch_subdivisions: 4.0,
             patch_stitching: true,
             lod_curve_error: 250.0,
@@ -1224,9 +1228,9 @@ impl Default for VideoSettings {
             promote_fx_lights: 0,
             // No inferred lamp shadows until a source is explicitly selected.
             baked_local_sources: 1,
-            promote_shader_glow: false,
-            promote_shader_additive: false,
-            promote_shader_emissive: false,
+            promote_shader_glow: 0,
+            promote_shader_additive: 0,
+            promote_shader_emissive: 0,
             rt_samples: 2,
             dynamic_light_falloff: 0,
             rt_trace_rate: 2,
@@ -1259,7 +1263,7 @@ impl Default for VideoSettings {
             pbr_cubemaps: true,
             deluxe_mapping: true,
             deluxe_specular: 1.0,
-            emissive_area_lights: false,
+            emissive_area_lights: 0,
             dynamic_shadows: DynamicShadowsMode::Off,
             enemy_ground_markers: false,
             local_light_shadows: false,
@@ -1400,13 +1404,19 @@ impl VideoSettings {
 
     /// Which exact map surface types may add light. The shadow-source mask is
     /// intentionally NOT consulted here: it only selects moving lamp shadows.
+    pub fn added_map_light_strengths(&self) -> [u8; 4] {
+        if !self.sun_override { return [0; 4]; }
+        [self.promote_shader_glow, self.promote_shader_additive,
+            self.promote_shader_emissive, self.emissive_area_lights].map(|v| v.min(3))
+    }
+
     pub fn added_map_light_sources(&self) -> u32 {
         if !self.sun_override { return 0; }
         let mut mask = 0_u32;
-        if self.promote_shader_glow { mask |= crate::materials::SHADER_LIGHT_GLOW; }
-        if self.promote_shader_additive { mask |= crate::materials::SHADER_LIGHT_ADDITIVE; }
-        if self.promote_shader_emissive { mask |= crate::materials::SHADER_LIGHT_EMISSIVE_COMPANION; }
-        if self.emissive_area_lights { mask |= crate::materials::ADDED_MAP_LIGHT_AUTHORED; }
+        if self.promote_shader_glow != 0 { mask |= crate::materials::SHADER_LIGHT_GLOW; }
+        if self.promote_shader_additive != 0 { mask |= crate::materials::SHADER_LIGHT_ADDITIVE; }
+        if self.promote_shader_emissive != 0 { mask |= crate::materials::SHADER_LIGHT_EMISSIVE_COMPANION; }
+        if self.emissive_area_lights != 0 { mask |= crate::materials::ADDED_MAP_LIGHT_AUTHORED; }
         mask
     }
 
@@ -1457,7 +1467,7 @@ impl VideoSettings {
             effective.baked_sun_removal = 0.0;
             effective.baked_sun_removal_auto = false;
             effective.baked_sun_removal_contour = false;
-            effective.emissive_area_lights = false;
+            effective.emissive_area_lights = 0;
         }
         // Residual baked-light grading belongs to Baked only. Render with
         // neutral values in Off/Realtime without overwriting saved edits.
@@ -1542,10 +1552,13 @@ mod relighting_tests {
         video.sun_override = true;
         video.baked_local_sources = 31; // Lamp-shadow sources cannot add illumination.
         assert_eq!(video.added_map_light_sources(), 0);
-        video.promote_shader_glow = true;
+        video.promote_shader_glow = 1;
         assert_eq!(video.added_map_light_sources(), crate::materials::SHADER_LIGHT_GLOW);
-        video.promote_shader_glow = false;
-        video.emissive_area_lights = true;
+        video.promote_shader_glow = 3;
+        assert_eq!(video.added_map_light_sources(), crate::materials::SHADER_LIGHT_GLOW);
+        assert_eq!(video.added_map_light_strengths(), [3, 0, 0, 0]);
+        video.promote_shader_glow = 0;
+        video.emissive_area_lights = 1;
         assert_eq!(video.added_map_light_sources(), crate::materials::ADDED_MAP_LIGHT_AUTHORED);
         video.sun_override = false;
         assert_eq!(video.added_map_light_sources(), 0);
@@ -1562,8 +1575,8 @@ mod relighting_tests {
         saved.baked_indirect_power = 2.5;
         saved.baked_indirect_highlight_preserve = 0.7;
         saved.blue_water_environment.world_lighting = 0.9;
-        saved.promote_shader_glow = true;
-        saved.emissive_area_lights = true;
+        saved.promote_shader_glow = 1;
+        saved.emissive_area_lights = 1;
         saved.map_light_simulation = true;
         saved.baked_local_sources = 31;
         saved.dynamic_shadows = DynamicShadowsMode::CascadedShadowMapsEntities;
@@ -1574,7 +1587,7 @@ mod relighting_tests {
         assert_eq!((off.baked_indirect_scale, off.baked_indirect_saturation, off.baked_indirect_power), (1.0, 1.0, 1.0));
         assert_eq!(off.baked_indirect_highlight_preserve, 0.0);
         assert_eq!(off.blue_water_environment.world_lighting, 0.0);
-        assert!(!off.emissive_area_lights);
+        assert_eq!(off.emissive_area_lights, 0);
         assert_eq!(off.added_map_light_sources(), 0);
         assert!(off.map_light_simulation, "source .map previews must not depend on relighting");
         assert_eq!(off.baked_local_sources, 31);
@@ -1583,7 +1596,7 @@ mod relighting_tests {
         saved.sun_override = true;
         assert_eq!(saved.effective_shadow_mode(), DynamicShadowsMode::Realistic);
         let on = saved.effective_relighting();
-        assert!(on.sun_lighting && on.emissive_area_lights && on.map_light_simulation);
+        assert!(on.sun_lighting && on.emissive_area_lights != 0 && on.map_light_simulation);
         assert_eq!(on.added_map_light_sources(), crate::materials::SHADER_LIGHT_GLOW | crate::materials::ADDED_MAP_LIGHT_AUTHORED);
         assert_eq!(on.baked_sun_removal, 0.8);
         assert_eq!((on.baked_indirect_scale, on.baked_indirect_saturation, on.baked_indirect_power), (0.4, 0.3, 2.5));

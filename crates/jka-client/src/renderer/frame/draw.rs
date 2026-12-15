@@ -277,6 +277,7 @@ impl Renderer {
     /// one encoder implementation for visible and background baking, including
     /// cache key changes, readback, saving and sparse uploads.
     fn record_cached_world_gi(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if !crate::renderer::cached_world_gi_requested(self.sun_override, self.relighting_mode) { return; }
         // Keep the resident indirect preview while a time-of-day slider is
         // held. Do not restart the static GI solve for every intermediate sun.
         if self.sun_bake_deferred { return; }
@@ -585,7 +586,7 @@ impl Renderer {
         } else {
             0
         };
-        if legacy_ocean && self.ocean_sky_infinite && self.ocean_settings.backend != 3 {
+        if legacy_ocean && self.ocean_sky_infinite && !matches!(self.ocean_settings.backend, 3 | 4) {
             self.ensure_ocean_far_pipeline();
         }
         if render_ocean && self.ocean_settings.uses_godot_submerged_mesh() {
@@ -614,7 +615,10 @@ impl Renderer {
         }
         // BSP water volumes are valid even with the promoted ocean renderer
         // disabled. DOF underwater-only still needs to recognize stock water.
-        if render_ocean || (self.dof_mode == DofMode::UnderwaterOnly
+        let depth_hud = self.ui_state.hud_layout.depth_meter_enabled
+            && self.ui_state.video.draw_hud
+            && ui::gameplay_hud_visible(&self.ui_state, self.config.width, self.config.height);
+        if render_ocean || depth_hud || (self.dof_mode == DofMode::UnderwaterOnly
             && self.depth_of_field_strength > 0.001)
         {
             self.refresh_water_boxes(camera.position);
@@ -775,6 +779,7 @@ impl Renderer {
             self.tick_ponlai_selection(camera.position, frame_time);
             // Last frame's displayed cube: its environment and key for the relight readers.
             self.tick_ponlai_relight();
+            self.tick_ponlai_bloom();
         }
         let frame_delta = if self.previous_frame_time > 0.0 {
             (frame_time - self.previous_frame_time).clamp(0.0, 0.25)
@@ -833,8 +838,8 @@ impl Renderer {
         prepare_laps.lap("GPU profiler begin + ocean");
         // RC's first live consumer is an explicitly raw, world-only irradiance
         // diagnostic. Keep it separate from ordinary direct lighting and BRDFs.
-        let rc_debug = crate::renderer::rc_debug_mode();
-        let gi_sources = crate::renderer::gi_sources();
+        let rc_debug = crate::renderer::effective_rc_debug_mode(self.relighting_mode);
+        let gi_sources = crate::renderer::effective_gi_sources(self.relighting_mode);
         let world_gi = gi_sources & crate::renderer::GI_WORLD != 0;
         let dynamic_gi = gi_sources & crate::renderer::GI_DYNAMIC != 0;
         let rc_shaded = rc_debug == 0 && gi_sources != 0;
@@ -1175,6 +1180,15 @@ impl Renderer {
         let late_view_sample = latest_view
             .and_then(|state| sample_view_rotation(&mut render_camera, state, view_latch));
         let camera = &render_camera;
+        // One conventional source camera, shared by every world-space effect.
+        // The optional lens is only applied to the finished scene, not to its depth.
+        let projection = self.prepare_view_projection(camera, render_width, render_height);
+        if projection.is_some() && !plan.use_post {
+            // Use the existing scene resolve so authored encoded blends never
+            // accidentally write into the actual swapchain before the warp.
+            plan.use_post = true;
+            plan.gamma_only_post = true;
+        }
         self.refresh_vanilla_water_tint(camera.position.to_array(), ocean_owners);
         // Underwater mode 5 (Fluid Ninja) reads the river host's sun and its
         // textures later, under target borrows.
@@ -1277,7 +1291,7 @@ impl Renderer {
         // Pure native clouds without world lighting use depth-only capture.
         let blue_water_color_reader = self.blue_water_sky.as_ref().is_some_and(|_| {
             self.blue_water_environment.world_lighting > 0.0
-                || (self.clouds_enabled && self.cloud_shadows_enabled)
+                || (self.clouds_enabled && self.cloud_shadows_enabled && !self.forward_cloud_shadows_active())
                 || (native_sky_visible
                     && self.blue_water_environment.aerial_perspective)
                 || self.blue_water_environment.weather_backend == 1
@@ -1291,7 +1305,20 @@ impl Renderer {
             && self.offscreen_output.is_none()
             && !self.config.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING)
             && (blue_water_color_reader || blue_water_water_reader);
-        let forced_scene_copy = !plan.use_post && (glass_scene_possible
+        // WP14: do not stack Tidewater's marine atmosphere on map/native fog.
+        let tw_map_fog = self.weather.fog.legacy_effective() || self.weather.fog.has_global_fog()
+            || self.weather.fog.local_fog_count() != 0;
+        let tw_native_aerial = matches!(self.sky_backend, 1 | 2)
+            && self.blue_water_environment.aerial_perspective;
+        // r_tidewaterPonlaiSea lays Ponlai's own haze over the sea (WaterMaterial `ponlaiSeaHaze`).
+        let tw_ponlai_sea_haze = self.sky_backend == 2 && self.ocean_settings.tidewater.ponlai_sea;
+        let tw_haze_allowed = !tw_map_fog && !tw_native_aerial && !ninja_fog_active && !tw_ponlai_sea_haze
+            && self.thermal_vision == 0 && !collision_world_only;
+        let tw_post_active = render_ocean && self.ocean_settings.backend == 4 && self.thermal_vision == 0
+            && !collision_world_only && !competitive_no_world;
+        let tw_need_post = self.ocean.as_mut().is_some_and(|ocean| ocean.prepare_tidewater_wp14(
+            &mut self.pipeline_jobs, &self.device, tw_post_active, tw_haze_allowed, self.config.format));
+        let forced_scene_copy = !plan.use_post && (tw_need_post || glass_scene_possible
             || legacy_models_possible || legacy_world_possible
             || blue_water_needs_sampleable_scene);
         if forced_scene_copy {
@@ -1520,7 +1547,12 @@ impl Renderer {
         let crosshair_world = late_view_sample
             .map(|measurement| measurement.crosshair_world)
             .unwrap_or(dynamic_crosshair_world);
-        self.rebuild_player_name_tail(unjittered_view_proj, crosshair_world);
+        // Reuse the existing water classification and wave sample, including
+        // Tidewater's asynchronous eye query. No HUD-specific GPU readback.
+        let depth_m = (depth_hud && self.camera_water_surface > crate::renderer::NO_WATER_SURFACE)
+            .then(|| (self.camera_water_surface + self.eye_wave_offset - camera.position.y)
+                / crate::ocean::OCEAN_UNITS_PER_METER);
+        self.rebuild_player_name_tail(unjittered_view_proj, crosshair_world, projection, depth_m);
         let previous_unjittered_view_proj = if self.camera_history_valid {
             self.previous_unjittered_view_proj
         } else {
@@ -1710,6 +1742,7 @@ impl Renderer {
         let entity_shadow_frame = (self.cascaded_shadow_mode == DynamicShadowsMode::EntityMap
             && competitive_mask & probe::SHADOW_PASSES == 0)
             .then(|| self.prepare_entity_shadow(camera, player_position, frame_delta));
+        let mut capsule_current_csm = None;
         let shadow_matrices = if competitive_mask & probe::SHADOW_PASSES != 0 {
             None
         } else if entity_shadow_frame.is_some() {
@@ -1764,6 +1797,13 @@ impl Renderer {
                     });
                 }
             }
+            }
+            if self.sun_override && !moving_csm && self.capsule_shadow_mode & 1 != 0 {
+                capsule_current_csm = Some(crate::renderer::lighting::capsule_shadows::CapsuleSunCascades {
+                    matrices, texel_sizes, splits, forward: camera.forward(),
+                    toward: -shadow_direction.normalize_or_zero(),
+                    sky_admission: self.sun_visibility != SunVisibilityMode::Legacy,
+                });
             }
             self.write_shadow_uniforms(
                 &matrices,
@@ -2263,6 +2303,7 @@ impl Renderer {
         self.sync_entity_lightgrid_relight();
         self.dynamic_model_renderer.entity_sun_relight = self.entity_sun_relight();
         self.sync_entity_cloud_shadow_sun();
+        self.sync_forward_cloud_binding();
         self.dynamic_model_renderer.retire_sky_world(&self.queue,
             self.sun_override && self.blue_water_sky.is_some()
                 && self.sky_world_lighting_strength > 0.0);
@@ -2294,14 +2335,19 @@ impl Renderer {
             && competitive_mask & probe::SHADOW_PASSES == 0;
         let capsule_frame = if prepare_capsules {
             let relight = self.entity_sun_relight();
-            let sun = (self.sun_override || self.world.as_ref().is_some_and(|world| world.sun.is_some()))
-                .then(|| -Vec3::from_array(self.active_sun().direction));
+            let sun = if self.sun_override {
+                let key = self.relit_celestial();
+                (key.intensity > 0.0).then(|| -Vec3::from_array(key.direction))
+            } else {
+                self.world.as_ref().and_then(|world| world.sun)
+                    .map(|key| -Vec3::from_array(key.direction))
+            };
             let transient_count = if self.runtime_transient_lights_enabled() {
                 self.transient_lights.len().min(self.dynamic_model_renderer.entity_dlights.len()).min(crate::renderer::MAX_ENTITY_DLIGHTS)
             } else { 0 };
             let lamp_sources = if self.cascaded_shadow_mode == DynamicShadowsMode::Realistic { self.baked_local_sources } else { 0 };
             self.capsule_shadows.prepare(
-                dynamic_models, self.world.as_ref(), relight, sun,
+                dynamic_models, self.world.as_ref(), relight, self.sun_override, sun,
                 &self.dynamic_model_renderer.entity_dlights, transient_count, lamp_sources,
                 capsule_mapped_sun, self.capsule_shadow_max_lights,
                 self.capsule_shadow_mode, self.capsule_shadow_geometry, self.capsule_shadow_inflate, self.capsule_shadow_extend,
@@ -2327,6 +2373,7 @@ impl Renderer {
             &self.device,
             &self.queue,
             dynamic_models,
+            camera.position,
             entity_light_grid,
             self.world.as_ref().map(|world| &world.reflection_probes),
             split_dynamic_wireframe,
@@ -2405,10 +2452,21 @@ impl Renderer {
         // FX under it, such as a submerged saber blade, from an eye above it.
         // Those are drawn before the water (refracted and fogged by it) and the
         // rest after. An eye under the water needs no split.
-        let fx_water_split = optical_volumes.is_some()
-            && self.camera_water_surface <= crate::renderer::NO_WATER_SURFACE
+        let split_fx = optical_volumes.is_some()
+            && self.camera_water_surface <= crate::renderer::NO_WATER_SURFACE;
+        let tidewater_blades = if self.ocean_settings.backend == 4 {
+            // Queue before prepare_original_surface records WaterQuery. No
+            // extra dispatch, readback, synchronization or shader variant.
+            self.ocean.as_mut().map_or_else(Vec::new, |ocean| {
+                ocean.tidewater_saber_water_split(
+                    if split_fx { &self.cloud_foreground } else { &[] },
+                    &self.water_boxes, camera.position.to_array(),
+                )
+            })
+        } else { Vec::new() };
+        let fx_water_split = split_fx
             && self.ocean_settings.submerged_blend_crest().is_some_and(|crest|
-                self.dynamic_model_renderer.classify_submerged_fx(&self.water_boxes, crest));
+                self.dynamic_model_renderer.classify_submerged_fx(&self.water_boxes, crest, &tidewater_blades));
         info.dynamic_model_prepare_ms = dynamic_prepare_started.elapsed().as_secs_f64() * 1000.0;
         let (ghoul2_gpu_instances, ghoul2_gpu_draw_calls) =
             self.dynamic_model_renderer.ghoul2_draw_stats();
@@ -2668,7 +2726,8 @@ impl Renderer {
         // Set when this frame's ocean pass wrapped its draws in an occlusion
         // query, so the resolve after the last render pass knows to run.
         let mut ocean_query_encoded = false;
-        let ocean_sun = self.active_sun();
+        let mut ocean_sun = self.active_sun();
+        self.ponlai_solar_tint(&mut ocean_sun);
         let cached_relight_environment_key = self.cached_relight_environment_key();
         // Only these small values must survive the mutable live-river call.
         // Borrow geometry and masks in each consumer's scope instead.
@@ -2796,6 +2855,7 @@ impl Renderer {
                         &self.device, &self.queue, &mut encoder,
                         camera.position.to_array(), self.eye_wave_slot,
                     );
+                    ocean.encode_fishing_wave_probe(&self.device,&self.queue,&mut encoder);
                 }
             }
         }
@@ -3303,7 +3363,7 @@ impl Renderer {
             && !ninja_lava_steam_active && !ninja_lava_haze_active
             && !self.motion_vectors_wanted()
             && self.planar_reflection_debug_mode == PlanarReflectionDebugMode::Off
-            && !(self.clouds_enabled && self.cloud_shadows_enabled)
+            && !(self.clouds_enabled && self.cloud_shadows_enabled && !self.forward_cloud_shadows_active())
             && self.sky_backend != 1 && !self.sun_override
             && self.blue_water_environment.world_lighting <= 0.0
             && self.blue_water_sky.as_ref().is_none_or(|sky| sky.flash() <= 0.0)
@@ -4589,9 +4649,34 @@ impl Renderer {
         } else {
             self.config.format
         };
+        if self.ocean_settings.marine_fish && optical_volumes.is_some() && !frame_probe.skip_legacy_world_effects && !competitive_no_world {
+            let sun = self.relit_celestial();
+            if let Some(world) = self.world.as_ref() {
+                self.marine_fish.prepare(&self.device, &self.queue, self.upstream_shore_source.as_ref(),
+                    &world.ocean_surfaces, camera.position, view_proj, render_height, frame_delta, frame_time,
+                    sun, flare_scene_format, self.msaa_samples, self.wireframe_mask & ui::wireframe::FISH != 0,
+                    self.ocean_settings.marine_fish_density);
+            } else { self.marine_fish.clear(); }
+        } else { self.marine_fish.pause(); }
+        let reef_visible = self.ocean_enabled && self.ocean_settings.reef.enabled && !collision_world_only
+            && !competitive_no_world && !frame_probe.skip_legacy_world_effects
+            && competitive_mask & probe::GRASS == 0 && self.thermal_vision == 0 && !self.shader_complexity_enabled;
+        let reef_ao_active = reef_visible && self.ao_fields_enabled && local_occlusion_visible && optical_volumes.is_some();
+        if reef_visible {
+            let reef_sun = self.relit_celestial();
+            if let Some(world) = self.world.as_mut() {
+                if let Some(reef) = world.reef.as_mut() {
+                    reef.prepare_frame(&self.device, &self.queue, flare_scene_format, self.msaa_samples,
+                        self.ocean_settings.reef, view_proj, camera.position, camera_pos_time[3], reef_sun,
+                        world.visibility.as_ref(), world.last_cluster.flatten(), self.pvs_mode != PvsMode::Off, world.view_contents_collision.as_mut(),
+                        self.wireframe_mask & ui::wireframe::REEF != 0, &self.shadow_resources.tidewater_receiver, reef_ao_active);
+                }
+            }
+        }
         // Only a host-supplied frozen request creates this controller.
         let ponlai_target = crate::renderer::environment::ponlai::bsp_display::Target {
-            format: flare_scene_format, samples: self.msaa_samples, sdr: !self.hdr_enabled,
+            format: flare_scene_format, samples: self.msaa_samples,
+            sdr: !self.hdr_enabled && !self.ponlai_frame_grade_wanted(), frame: self.ponlai_frame_grade_wanted(),
         };
         if let Some(host) = self.ponlai_host.as_mut().filter(|_| self.sky_backend == 2 && self.fast_sky == 0) {
             host.tick(&self.device, &self.queue, &mut self.pipeline_jobs, ponlai_target, &mut self.ponlai_cached_sky,
@@ -4653,6 +4738,7 @@ impl Renderer {
         // Night-toned fastsky clear, taken before `smaa_frame` mutably borrows
         // `self.smaa_target` for the rest of the frame.
         let fast_sky_color = self.fast_sky_clear();
+        let ponlai_bloom = self.prepare_ponlai_bloom();
         let mut smaa_frame = if self.smaa_enabled {
             self.smaa_target
                 .as_mut()
@@ -4660,10 +4746,13 @@ impl Renderer {
         } else {
             None
         };
-        let final_output: &wgpu::TextureView = match smaa_frame.as_ref() {
+        let unwarped_destination: &wgpu::TextureView = match smaa_frame.as_ref() {
             Some(smaa_frame) => smaa_frame,
             None => presentation_output,
         };
+        let projection_source = projection.and_then(|_| self.view_projection_gpu.as_ref()
+            .and_then(|gpu| gpu.source_view()).cloned());
+        let final_output = projection_source.as_ref().unwrap_or(unwarped_destination);
         // RainyGlass is the WGPU equivalent of the upstream GrabPass: normal
         // post first resolves into its private full-resolution source, then the
         // lens pass refracts that finished scene into the real presentation
@@ -4740,8 +4829,12 @@ impl Renderer {
                     camera.position.to_array(),
                     &self.water_boxes,
                     world.ocean_masks.as_ref(),
-                    self.ocean_settings.underwater_cull_distance(),
-                    self.ocean_settings.surface_cull_depth(),
+                    self.ocean_settings.underwater_cull_distance_for_medium(plan.use_post && self.ocean.as_ref().is_some_and(|gpu| gpu.tidewater_medium_ready())),
+                    if self.ocean_settings.backend == 4 {
+                        self.ocean.as_ref().filter(|ocean| ocean.backend() == 4)
+                            .map_or_else(|| self.ocean_settings.surface_cull_depth(),
+                                |ocean| ocean.tidewater_surface_cull_depth().max(self.ocean_settings.surface_cull_depth()))
+                    } else { self.ocean_settings.surface_cull_depth() },
                     self.eye_wave_offset,
                 )
             });
@@ -4833,6 +4926,8 @@ impl Renderer {
                 && self.blue_water_environment.weather_backend != 1;
             // A water reflection or aerial receiver can remain visible when this PVS has no sky polygons.
             // Keep the physical sky's camera/time current; the draw below still uses exact BSP sky admission.
+            // Follow the compiled world variant: the shaders that read the uniform.
+            let forward_cloud_shadows = world.active_pipeline_variant.forward_cloud_shadows;
             if let Some(atmosphere) = self.blue_water_sky.as_mut() {
                 let first_sky_prepare_started = menu_scene_trace.then(Instant::now);
                 self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterSkyPrepare, false);
@@ -4864,6 +4959,19 @@ impl Renderer {
                     self.clouds_enabled, self.cloud_coverage,
                     [self.weather_wind.speed, self.weather_wind.direction], self.blue_water_environment, self.cloud_render_resolution.scale(), ocean_sun.intensity, frame_delta, self.weather.rain.native_sheltered(camera.position.to_array()));
                 atmosphere.cached_relight_environment_key = cached_relight_environment_key;
+                if forward_cloud_shadows {
+                    // The vendor writes its shadow uniform in prepare; mirror it
+                    // plus the render-to-cloud-space transform for the world pass.
+                    let forward = &mut self.shadow_resources.forward_cloud;
+                    encoder.copy_buffer_to_buffer(&atmosphere.clouds.shadow().uniforms, 0, &forward.uniform, 0,
+                        crate::renderer::lighting::shadow_resources::FORWARD_CLOUD_SOURCE_SIZE);
+                    let metres = 1.0 / crate::ocean::OCEAN_UNITS_PER_METER;
+                    let transform = [metres, -atmosphere.map_height() * metres, 1.0, 0.0f32];
+                    self.queue.write_buffer(&forward.uniform,
+                        crate::renderer::lighting::shadow_resources::FORWARD_CLOUD_SOURCE_SIZE,
+                        bytemuck::cast_slice(&transform));
+                    forward.active = true;
+                }
                 info.native_thunder.extend(atmosphere.take_thunder());
                 if let Some((_, matrix)) = sky_portal_view { atmosphere.write_portal_camera(&self.queue, matrix); }
                 self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterSkyPrepare, true);
@@ -4877,7 +4985,21 @@ impl Renderer {
                 // The sky's selected key light may be the moon instead.
                 let ocean_sky_gains = crate::ocean::night_sky_reflection_gains(
                     ocean_sun.direction[1], self.sky_backend != 2 && (self.sun_override || self.sky_backend == 1));
+                // Ponlai frame grade: the dome is physical x 2^EV, the relight atlas and
+                // key light physical x SUN_REFERENCE_INTENSITY / (11/16).
+                // Field reads only (smaa_target is mutably borrowed); frame_grade() is Some
+                // only for a frame-target cube, which ponlai_frame_grade_wanted() selected.
+                let ocean_exposure = if self.sky_backend == 2 && self.blue_water_environment.ponlai_frame_grade {
+                    self.ponlai_cached_sky.as_ref().filter(|sky| sky.frame_grade().is_some())
+                        .and_then(|sky| sky.sky_exposure())
+                        .map_or(1.0, |e| e * (11.0 / 16.0) / crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY)
+                } else { 1.0 };
                 if let Some(ocean) = self.ocean.as_mut().filter(|gpu| gpu.backend() != 0) {
+                    ocean.tidewater_exposure = ocean_exposure;
+                    ocean.tidewater_sky_lift = if self.sky_backend == 2 { self.ponlai_relight.water_sky_lift() } else { 1.0 };
+                    ocean.tidewater_haze = if self.sky_backend == 2 && self.ocean_settings.tidewater.ponlai_sea {
+                        self.ponlai_relight.sea_haze().map(|(view, params)| (view.clone(), *params))
+                    } else { None };
                     // Share Godot's *exact* PVS tile admission with the native
                     // Blue Water mesh. An absent cluster means outside the BSP,
                     // NOT "PVS disabled": that case must receive empty tiles.
@@ -4916,9 +5038,11 @@ impl Renderer {
                         &pvs, self.ocean_extension_mask, sky_faces,
                         &self.ocean_optics.water_distance, self.camera_water_surface,
                         match self.camera_water { crate::renderer::CameraWater::Air { slot } => Some(slot), _ => None },
-                        if self.sky_backend == 2 { self.ponlai_relight.environment() }
+                        // r_tidewaterPonlaiSea: the sea reflects Ponlai's seen panorama, as upstream's does.
+                        if self.sky_backend == 2 && self.ocean_settings.backend == 4 && self.ocean_settings.tidewater.ponlai_sea { self.ponlai_relight.sea_environment() }
+                            else if self.sky_backend == 2 { self.ponlai_relight.environment() }
                             else { self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1).map(|sky| sky.sky.environment()) },
-                        if self.sky_backend == 2 { self.ponlai_relight.light() }
+                        if self.sky_backend == 2 { self.ponlai_relight.water_light() }
                             else { self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1).map(|sky| sky.sky.light()) },
                         ocean_sky_gains,
                         self.blue_water_sky.as_ref().filter(|_| self.sky_backend == 1).map(|sky| &sky.aerial),
@@ -4950,6 +5074,7 @@ impl Renderer {
                             &self.device, &self.queue, &mut encoder,
                             camera.position.to_array(), self.eye_wave_slot,
                         );
+                        ocean.encode_fishing_wave_probe(&self.device,&self.queue,&mut encoder);
                     }
                 }
             }
@@ -6761,6 +6886,17 @@ impl Renderer {
             }
             self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::WorldMainPass, true);
             world_encoding!(false);
+            // Reefs are depth-writing receivers: submit before the water/optics scene copy.
+            if reef_visible {
+                if let Some(reef) = world.reef.as_ref() {
+                    reef.draw(&mut pass);
+                    // Keep reef lines in the submerged scene: the ocean depth
+                    // and refraction composite must see them, just like coral.
+                    if self.wireframe_mask & ui::wireframe::REEF != 0 {
+                        reef.draw_wireframe(&mut pass);
+                    }
+                }
+            }
             if stats_query.is_some() {
                 pass.end_pipeline_statistics_query();
                 self.frame_time_graph.stats_query_ended(info.world_shader_programs.active);
@@ -7027,7 +7163,22 @@ impl Renderer {
                 && !blue_water_indoor_skip;
 
             if optical_volumes.is_some() {
+                if self.ocean_settings.marine_fish { self.marine_fish.draw(&mut pass); }
+                // MarineSnow is opaque and depth-writing. Include it in the scene capture
+                // before the water (Tidewater App.js / MarineSnow.js), not as a post overlay.
+                if let Some(ocean) = self.ocean.as_ref() {
+                    ocean.draw_tidewater_snow(&mut pass, flare_scene_format, self.msaa_samples);
+                }
                 drop(pass);
+                // Coral fields must affect the scene before water refraction,
+                // haze and underwater optics sample it. No extra scene copy.
+                if reef_ao_active {
+                    if let Some(reef)=world.reef.as_ref() {
+                        self.ao_fields.draw_reef(&self.device,&self.queue,&mut encoder,reef.ao_casters(),
+                            &self.targets.depth_view,color_view,resolve_target,view_proj,
+                            (render_width,render_height),flare_scene_format,self.msaa_samples);
+                    }
+                }
                 let bw_portal_depth = self.portal_depth.target_view().filter(|_| self.portal_depth.inverse_scale != 0.0).map(|view| (view, self.portal_depth.inverse_scale));
                 // Reuse the existing sun CSM for moonlit native world lighting.
                 // No second depth pass, shadow textures, or daytime change.
@@ -7042,7 +7193,7 @@ impl Renderer {
                         || self.blue_water_environment.weather_backend == 1) {
                         self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterClouds, false);
                         let model_sky_lit = atmosphere.apply_scene(&self.device, &self.queue, &mut encoder,
-                            color_view, resolve_target, &self.targets.depth_view, self.cloud_shadows_enabled,
+                            color_view, resolve_target, &self.targets.depth_view, self.cloud_shadows_enabled && !self.world.as_ref().is_some_and(|w| w.active_pipeline_variant.forward_cloud_shadows),
                             bw_portal_depth, blue_water_moon_light, moon_csm,
                             (&self.targets.reflection_mask_view, &self.targets.linear_depth_view, sky_world_baked,
                                 self.realtime_sky_normals.as_ref().filter(|_| sky_normals_active).map(|s| &s.view)),
@@ -7081,6 +7232,10 @@ impl Renderer {
                 // receiver performs its own capture when actually enabled.
                 // Surface-off above water is an important no-reader A/B: the
                 // 3.7MP scene color+depth copy must not continue every frame.
+                // Tidewater fogs its submerged lens after the water, at the post
+                // anchor (`tidewater_underwater`), instead of the pre-water Godot composite.
+                let tidewater_post = self.ocean_settings.backend == 4 && plan.use_post
+                    && self.ocean.as_ref().is_some_and(|gpu| gpu.tidewater_post_ready(flare_scene_format));
                 let native_submerged_capture = self.camera_water_surface
                     > crate::renderer::NO_WATER_SURFACE
                     && matches!(self.ocean_settings.blue_water_underwater_mode, 0 | 1 | 3 | crate::ocean::NINJA_UNDERWATER_MODE)
@@ -7088,9 +7243,11 @@ impl Renderer {
                     // its post refreshes the scene copy itself (`draw_original_underwater`).
                     && !self.ocean_settings.uses_godot_submerged_mesh();
                 // Submerged Hybrid mode 4 draws neither the native surface nor its
-                // underwater medium: nothing reads the copy.
+                // underwater medium: nothing reads the copy. Tidewater still draws
+                // its surface, which refracts the copy from below as well.
                 let hybrid_godot_submerged = self.camera_water_surface > crate::renderer::NO_WATER_SURFACE
-                    && self.ocean_settings.uses_godot_fog_capture();
+                    && self.ocean_settings.uses_godot_fog_capture()
+                    && self.ocean_settings.backend != 4;
                 let native_capture_needed = (self.ocean_settings.surface_pixels && !hybrid_godot_submerged)
                     || native_submerged_capture;
                 // Include the original material's scene copy in optics timing.
@@ -7156,7 +7313,7 @@ impl Renderer {
                         godot_mesh: hybrid_godot_surface,
                         cull_radius: crate::ocean::optics::submerged_cull_radius(
                             camera.position.to_array(), &self.water_boxes, world.ocean_masks.as_ref(),
-                            self.ocean_settings.underwater_cull_distance(), self.eye_wave_offset,
+                            self.ocean_settings.underwater_cull_distance_for_medium(plan.use_post && self.ocean.as_ref().is_some_and(|gpu| gpu.tidewater_medium_ready())), self.eye_wave_offset,
                         ),
                     });
                 }
@@ -7268,7 +7425,7 @@ impl Renderer {
                 // capture without leaving any known legacy consumer unbound.
                 let native_only = self.ocean_settings.backend != 0
                     && !godot_receiver_live
-                    && !submerged
+                    && (!submerged || tidewater_post)
                     && !hybrid_wave_optics
                     && self.authored_oceans.is_empty();
                 let skip_capture = (native_only && !glass_capture_needed)
@@ -7339,7 +7496,7 @@ impl Renderer {
                             scissor,
                             godot_receiver_live,
                             hybrid_wave_optics,
-                            submerged && self.ocean_settings.uses_godot_fog_capture(),
+                            submerged && self.ocean_settings.uses_godot_fog_capture() && !tidewater_post,
                         );
                     }
                 }
@@ -7364,7 +7521,7 @@ impl Renderer {
                 // pixel where the camera ray doesn't actually enter water.
                 // Lake underwater modes 5 and 6 replace this medium with their own pass after water.
                 let lake_ninja = self.ocean_settings.backend == 3 && (ninja_underwater || source_underwater);
-                if !skip_capture && !lake_ninja && (hybrid_wave_optics ||
+                if !skip_capture && !lake_ninja && !tidewater_post && (hybrid_wave_optics ||
                     (submerged && (!self.ocean.as_ref().is_some_and(|gpu| gpu.original_underwater_active())
                         || self.ocean_settings.uses_godot_underwater()))) {
                     self.ocean_optics
@@ -7642,7 +7799,7 @@ impl Renderer {
                 // Draw the pre-existing geometric clipmap first. The analytic
                 // tail then fills only the exterior and cannot occlude displaced
                 // near-water triangles.
-                if legacy_ocean && self.ocean_sky_infinite && self.ocean_settings.surface_pixels && self.ocean_settings.backend != 3 {
+                if legacy_ocean && self.ocean_sky_infinite && self.ocean_settings.surface_pixels && !matches!(self.ocean_settings.backend, 3 | 4) {
                     if let Some(far_pipeline) = active_pipeline_variant.ocean_far_pipeline.as_ref() {
                         if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
                         pass.set_pipeline(far_pipeline);
@@ -7740,7 +7897,7 @@ impl Renderer {
                         self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterClouds, false);
                         let model_sky_lit = atmosphere.apply_scene(&self.device, &self.queue,
                             &mut encoder, color_view, resolve_target, &self.targets.depth_view,
-                            self.cloud_shadows_enabled, bw_portal_depth, blue_water_moon_light, moon_csm,
+                            self.cloud_shadows_enabled && !self.world.as_ref().is_some_and(|w| w.active_pipeline_variant.forward_cloud_shadows), bw_portal_depth, blue_water_moon_light, moon_csm,
                             (&self.targets.reflection_mask_view, &self.targets.linear_depth_view, sky_world_baked,
                                 self.realtime_sky_normals.as_ref().filter(|_| sky_normals_active).map(|s| &s.view)),
                             model_sky_world.then_some((&self.dynamic_model_renderer.entity_lighting_buffer,
@@ -9460,8 +9617,11 @@ impl Renderer {
                     })
                 }).collect()
             });
+            let reef_casters = if reef_ao_active {
+                self.world.as_ref().and_then(|w|w.reef.as_ref()).map_or(&[][..], |reef|reef.ao_casters())
+            } else { &[] };
             self.ao_fields.draw(
-                &self.device, &self.queue, &mut encoder, dynamic_models, &inline_casters,
+                &self.device, &self.queue, &mut encoder, dynamic_models, &inline_casters, reef_casters,
                 &self.targets.depth_view, scene_output, view_proj,
                 (render_width, render_height), flare_scene_format, self.msaa_samples,
             );
@@ -9475,7 +9635,11 @@ impl Renderer {
                 &self.dynamic_model_renderer, &self.camera_bind_group, self.shader_input_mode,
                 self.ray_traced_shadows.as_ref().and_then(|rt| rt.model_receivers.as_ref())
                     .filter(|_| rt_model_receivers),
-                capsule_sun_map, &self.shadow_resources._array_view,
+                capsule_sun_map,
+                capsule_current_csm.as_ref().filter(|_| !self.shadow_resources.parked()
+                    && self.shadow_resources.static_cascades.iter().zip(self.shadow_resources.rendered_generations.iter())
+                        .all(|(cached, rendered)| cached.is_some_and(|c| c.generation == *rendered))),
+                self.sun_override, &self.shadow_resources._array_view,
                 &self.shadow_resources.sky_array_view,
             );
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::CapsuleShadows, true);
@@ -9483,6 +9647,45 @@ impl Renderer {
 
         if let Some(frame) = capsule_frame {
             self.capsule_shadows.recycle(frame);
+        }
+
+        // Tidewater's waterline on the lens, with the Godot submerged fog below it,
+        // over the water and everything drawn after it, before any upscaler.
+        if plan.use_post && render_ocean && self.ocean_settings.backend == 4 {
+            if let Some(volumes) = optical_volumes.as_ref() {
+                let floor = if self.camera_water_surface > crate::renderer::NO_WATER_SURFACE {
+                    volumes.forward[3]
+                } else {
+                    // The pool under the eye (as `promoted_pool_over`, footprint only):
+                    // the lens can be wet before the eye is.
+                    let eye = camera.position;
+                    self.world.as_ref().and_then(|world| world.ocean_surfaces.iter().enumerate()
+                        .filter(|(_, s)| eye.x >= s.minimum[0] && eye.x <= s.maximum[0]
+                            && eye.z >= s.minimum[1] && eye.z <= s.maximum[1])
+                        .min_by(|a, b| (a.1.plane_height - eye.y).abs().total_cmp(&(b.1.plane_height - eye.y).abs()))
+                        .and_then(|(slot, _)| world.ocean_bottoms.get(slot).copied()))
+                        .unwrap_or(-1.0e9)
+                };
+                let fog = crate::ocean::TidewaterFog {
+                    color: [volumes.fog[0], volumes.fog[1], volumes.fog[2]],
+                    absorption: volumes.fog[3],
+                    darkening: volumes.params[0],
+                    floor,
+                };
+                if let Some(ocean) = self.ocean.as_mut() {
+                    ocean.tidewater_underwater(
+                        &self.device, &self.queue, &mut encoder, scene_output, flare_scene_format,
+                        &self.targets.depth_view, (render_width, render_height), fog,
+                        (tw_post_active && tw_haze_allowed && self.ocean_settings.tidewater.ab & 128 == 0).then_some(crate::ocean::HazeInput {
+                            output_size: (self.config.width.max(1), self.config.height.max(1)),
+                            shadow_depth: &self.shadow_resources._array_view,
+                            shadow_uniform: &self.shadow_resources.receiver_buffer,
+                            csm_enabled: shadow_matrices.is_some(),
+                            history_reset: !self.history_valid && self.taa_enabled,
+                        }),
+                    );
+                }
+            }
         }
 
         // NVIDIA DLSS runs once the world color is final and before every
@@ -9781,7 +9984,15 @@ impl Renderer {
 
         if self.glow_mode.enabled() || self.halation_enabled {
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::PostBloom, false);
-            if let (Some(bloom), Some(bind_groups)) = (&self.targets.bloom, &self.bloom_bind_groups)
+            // Ponlai's physical bloom over its frame grade, in place of the modern bloom (post
+            // reads its half level whole: `color.z` 2).
+            if ponlai_bloom {
+                let projection = camera.projection_for_viewport(render_width, render_height, 1.0, 1000.0);
+                self.ponlai_bloom.encode(crate::renderer::environment::ponlai_bloom::EncodeInputs {
+                    device: &self.device, queue: &self.queue, targets: &self.targets, glow_mode: self.glow_mode,
+                    sky: self.ponlai_cached_sky.as_ref(), host: self.ponlai_host.as_ref(),
+                }, &mut encoder, unjittered_view_proj, projection, (render_width, render_height));
+            } else if let (Some(bloom), Some(bind_groups)) = (&self.targets.bloom, &self.bloom_bind_groups)
             {
                 let labels = [
                     "JKA bloom half-resolution extract",
@@ -9840,13 +10051,20 @@ impl Renderer {
                 .write_encoder_timestamp(&mut encoder, GpuPass::RainHaze, true);
         }
 
+        // Tidewater lens uses the finished output-resolution TAA/bloom image,
+        // never the swapchain as a sampled texture. UI remains outside both lenses.
+        let tw_lens_source = if plan.use_post && tw_post_active {
+            self.ocean.as_mut().and_then(|ocean| ocean.tidewater_lens_source(&self.device, &self.queue,
+                (self.config.width.max(1), self.config.height.max(1)), self.config.format))
+        } else { None };
+        let tw_lens_destination = tw_lens_source.as_ref().unwrap_or(final_output);
         let post_output = if rain_glass_active {
             self.weather
                 .rain
                 .lens_glass_source_view()
                 .expect("active RainyGlass source view")
         } else {
-            final_output
+            tw_lens_destination
         };
         let mut taa_resolved_this_frame = false;
         if plan.use_post {
@@ -10005,9 +10223,14 @@ impl Renderer {
         if rain_glass_active {
             self.gpu_profiler
                 .write_encoder_timestamp(&mut encoder, GpuPass::RainLens, false);
-            self.weather.rain.render_lens_glass(&mut encoder, final_output);
+            self.weather.rain.render_lens_glass(&mut encoder, tw_lens_destination);
             self.gpu_profiler
                 .write_encoder_timestamp(&mut encoder, GpuPass::RainLens, true);
+        }
+        if tw_lens_source.is_some() {
+            if let Some(ocean) = self.ocean.as_ref() {
+                ocean.draw_tidewater_lens(&self.device, &mut encoder, final_output);
+            }
         }
         self.gpu_profiler
             .write_encoder_timestamp(&mut encoder, GpuPass::Post, true);
@@ -10117,6 +10340,19 @@ impl Renderer {
             preview.display(&self.device, &mut encoder, final_output, output);
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::RcDisplay, true);
         }
+        if let Some(lens) = projection {
+            if let Some(gpu) = self.view_projection_gpu.as_ref() {
+                gpu.encode(&self.queue, &mut encoder, unwarped_destination, lens);
+                if capture_api_calls {
+                    info.perf_encode_calls.render_passes += 1;
+                    info.perf_encode_calls.set_pipeline += 1;
+                    info.perf_encode_calls.set_bind_group += 1;
+                    info.perf_encode_calls.draw += 1;
+                }
+            }
+        }
+        // The native overlay and capture paths always see the real destination.
+        let final_output = unwarped_destination;
         // Inline Spout capture point: the scene is final and no local HUD,
         // console or egui has been drawn into it yet.
         if let Some(capture) = stream_capture.as_ref() {

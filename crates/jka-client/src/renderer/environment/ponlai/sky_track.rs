@@ -133,7 +133,7 @@ impl FrameState {
         let moon_key_above=mul(moon_key_color,moon_hue);let key_above=add(scale(sun_color,by_elevation(&t["lowKey"],e,"gain")),moon_key_above);
         let floor=moon_key_level*moon_e.to_radians().sin().max(0.)*num(&t["nightAmbientShare"])/std::f64::consts::PI*n.ambient;let night_ambient=scale(rgb(&t["nightAmbientHue"]),floor);
         // Host airglow is a visible radiance floor, not an exposure-meter input.
-        let controls=day.engine.map_or([0.,1.,1.,0.],|v|[v.night_sky*day.night_visibility/day.exposure.max(1.),v.sun_size.clamp(0.1,30.),v.moon_size.clamp(0.1,30.),0.]);
+        let controls=day.engine.map_or([0.,1.,1.,0.],|v|[v.night_sky*day.night_visibility/day.exposure.max(1.),v.sun_size.clamp(0.1,30.),v.moon_size.clamp(0.1,30.),f64::from(v.sun_experiments)]);
         a!("engine.skyControls",controls);
         let mut land=land_sky(t,e,rising,cloud);let clouded=weather::clouded_high_sun(e,shares,12.);if clouded>0.{let row=&t["cloudLightTint"];for i in 0..3{land[i]=num(&row[i]);}land[3]=num(&row[3])*clouded;}
         let overcast=smooth(0.65,0.98,w.coverage);let base_exposure=day.exposure*(1.+3.7*overcast*day.daylight*(1.-0.7*w.rain))*(1.+overcast*day.overcast_adaptation);let night_level=day.night_sky_level.min(1.);

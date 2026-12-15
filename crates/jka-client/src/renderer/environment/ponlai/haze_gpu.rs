@@ -4,12 +4,13 @@
 //! Supply real depth maps and their transforms; never manufacture clear visibility.
 use super::{Atmosphere,capture::FaceCamera,cloud_runtime::{CloudGpu,Kernel,ShaderLanguage,Uniforms},generation::FaceHaze,haze_state::HazeState,sky_bake::Products,sky_track::FrameState};
 use wgpu::BindingResource as B;
-const SIZE:[u32;3]=[160,90,64];
+pub const SIZE:[u32;3]=[160,90,64];
 const REST:u32=16; // HAZE_DEFAULTS.restFrames
 const ID3:[f64;9]=[1.,0.,0.,0.,1.,0.,0.,0.,1.];
 fn mat(m:glam::Mat4)->[f64;16]{m.to_cols_array().map(f64::from)}
 fn halton(mut n:u32,b:u32)->f64{let(mut f,mut v)=(1.,0.);while n>0{f/=f64::from(b);v+=f*f64::from(n%b);n/=b;}v}
-fn volume(device:&wgpu::Device,label:&str)->wgpu::TextureView{device.create_texture(&wgpu::TextureDescriptor{label:Some(label),size:wgpu::Extent3d{width:SIZE[0],height:SIZE[1],depth_or_array_layers:SIZE[2]},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D3,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::STORAGE_BINDING,view_formats:&[]}).create_view(&Default::default())}
+fn volume(device:&wgpu::Device,label:&str)->wgpu::TextureView{volume_texture(device,label).create_view(&Default::default())}
+fn volume_texture(device:&wgpu::Device,label:&str)->wgpu::Texture{device.create_texture(&wgpu::TextureDescriptor{label:Some(label),size:wgpu::Extent3d{width:SIZE[0],height:SIZE[1],depth_or_array_layers:SIZE[2]},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D3,format:wgpu::TextureFormat::Rgba16Float,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::STORAGE_BINDING|wgpu::TextureUsages::COPY_SRC,view_formats:&[]})}
 /// The original two-step shadow map's resources, in Ponlai metres/Y-up coordinates.
 /// Both layers must belong to the frozen state. `ready` is upstream's actual map state.
 pub struct SunMaps<'a>{pub depth:&'a wgpu::TextureView,pub coordinate:glam::Mat4,pub to_previous:glam::Mat4,pub weight:f64,pub size:[u32;2],pub ready:bool}
@@ -20,16 +21,19 @@ impl CloudShadowState{
  pub fn apply_compute(&self,u:&mut Uniforms)->Result<(),String>{for(n,v)in [("clouds.origin",self.origin.as_slice()),("clouds.shadowCentre",self.centre.as_slice()),("clouds.shadowFade",self.fade.as_slice()),("clouds.shadowFadeDirection",self.fade_direction.as_slice()),("shared.wind.displacement",self.wind_displacement.as_slice()),("shared.wind.gustTime",std::slice::from_ref(&self.gust_time))]{let present=u.fields().any(|(_,s)|s==n);if present{u.set(n,v)?;}}Ok(())}
  pub fn apply_raster(&self,u:&mut super::raster::Snapshot)->Result<(),String>{let fields:Vec<_>=u.fields().collect();for(g,b,n,s,_)in fields{let v=match s{"clouds.origin"=>self.origin.as_slice(),"clouds.shadowCentre"=>self.centre.as_slice(),"clouds.shadowFade"=>self.fade.as_slice(),"clouds.shadowFadeDirection"=>self.fade_direction.as_slice(),_=>continue};u.set(g,b,n,v)?;}Ok(())}
 }
-pub struct HazeGpu{visibility:[wgpu::TextureView;2],light:wgpu::TextureView,shadow:[Kernel;2],integrate:[Kernel;2],sampler:wgpu::Sampler,comparison:wgpu::Sampler}
+pub struct HazeGpu{visibility:[wgpu::TextureView;2],light:wgpu::TextureView,light_texture:wgpu::Texture,shadow:[Kernel;2],integrate:[Kernel;2],sampler:wgpu::Sampler,comparison:wgpu::Sampler}
 impl HazeGpu{
  /// Pipeline preparation must execute on a worker. This never runs on a cache hit.
  pub fn new(device:&wgpu::Device,language:ShaderLanguage)->Result<Self,String>{
  let shadow=[Kernel::new(device,"haze-visibility-a",language)?,Kernel::new(device,"haze-visibility-b",language)?];let integrate=[Kernel::new(device,"haze-light-a",language)?,Kernel::new(device,"haze-light-b",language)?];
  let sampler=device.create_sampler(&wgpu::SamplerDescriptor{label:Some("Ponlai haze linear clamp"),min_filter:wgpu::FilterMode::Linear,mag_filter:wgpu::FilterMode::Linear,..Default::default()});
  let comparison=device.create_sampler(&wgpu::SamplerDescriptor{label:Some("Ponlai SunShadow LessEqual"),compare:Some(wgpu::CompareFunction::LessEqual),min_filter:wgpu::FilterMode::Linear,mag_filter:wgpu::FilterMode::Linear,..Default::default()});
- Ok(Self{visibility:[volume(device,"Ponlai haze visibility0"),volume(device,"Ponlai haze visibility1")],light:volume(device,"Ponlai haze light"),shadow,integrate,sampler,comparison})
+ let light_texture=volume_texture(device,"Ponlai haze light");
+ Ok(Self{visibility:[volume(device,"Ponlai haze visibility0"),volume(device,"Ponlai haze visibility1")],light:light_texture.create_view(&Default::default()),light_texture,shadow,integrate,sampler,comparison})
  }
  pub fn output(&self)->(&wgpu::TextureView,&wgpu::Sampler){(&self.light,&self.sampler)}
+ /// The light volume itself, for the cube's sea haze (capture.rs `freeze_haze`).
+ pub fn light_texture(&self)->&wgpu::Texture{&self.light_texture}
  pub fn begin_face(&self,camera:FaceCamera)->FaceRest{FaceRest{camera,next:0,lit:false}}
 }
 pub struct FaceRest{camera:FaceCamera,next:u32,lit:bool}

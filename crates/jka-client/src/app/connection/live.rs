@@ -7,6 +7,7 @@ use crate::app::{
 impl App {
     pub(in crate::app) fn reset_remote_emotes(&mut self) {
         self.emote_net_rx.reset();
+        self.remote_fishing.clear_casts();
         crate::emotes::network::reset();
         crate::emotes::stop_world();
     }
@@ -748,9 +749,12 @@ impl App {
                 if self.game_session.as_ref().is_some_and(|session| session.live) {
                     if self.emote_net_rx.needs_reset(&snapshot) {
                         crate::emotes::network::reset();
+                        self.remote_fishing.clear_casts();
                     }
                     let own_client = self.net.as_ref().map(|net| net.session().client_num()).unwrap_or(-1);
                     let starts = self.emote_net_rx.on_snapshot(&snapshot, own_client);
+                    if self.fishing_network_allowed(){self.remote_fishing.on_snapshot(&snapshot, &starts);}
+                    else{self.remote_fishing.clear_casts();}
                     let catalog = crate::emotes::catalog(&self.base, self.game.as_deref()).unwrap_or_default();
                     crate::emotes::network::on_snapshot(&snapshot, own_client, &starts, &catalog);
                 }

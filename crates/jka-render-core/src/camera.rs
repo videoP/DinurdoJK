@@ -8,7 +8,7 @@ pub const DEFAULT_DISTANCE_CULL: f32 = 6000.0;
 /// authored against the original 4:3 viewport, not a raw vertical WGPU FOV.
 pub const DEFAULT_CG_FOV: f32 = 90.0;
 pub const MIN_CG_FOV: f32 = 1.0;
-pub const MAX_CG_FOV: f32 = 140.0;
+pub const MAX_CG_FOV: f32 = 160.0;
 pub const MIN_SPECTATOR_ORBIT_RANGE: f32 = 24.0;
 pub const MAX_SPECTATOR_ORBIT_RANGE: f32 = 1200.0;
 /// OpenJK keeps the camera far plane at least this far out.
@@ -1447,6 +1447,21 @@ mod tests {
         let widescreen_fov_x =
             2.0 * ((fov_y_16_9 * 0.5).tan() * (1920.0_f32 / 1080.0)).atan();
         assert!(widescreen_fov_x.to_degrees() > 90.0);
+    }
+
+    #[test]
+    fn gameplay_fov_accepts_160_degrees() {
+        let mut camera = Camera::new_with_fov([0.0, 0.0, 0.0], 0.0, 160.0);
+        assert_eq!(camera.cg_fov(), 160.0);
+        camera.set_cg_fov(170.0);
+        assert_eq!(camera.cg_fov(), 160.0);
+        for (width, height) in [(640, 480), (1920, 1080), (3440, 1440)] {
+            assert!(camera.view_projection(width, height).to_cols_array().iter().all(|v| v.is_finite()));
+            let tan_half_x = (camera.fov_y_for_viewport(width, height) * 0.5).tan()
+                * width as f32 / height as f32;
+            let fov_x = (2.0 * tan_half_x.atan()).to_degrees();
+            assert!((160.0 - 0.001..180.0).contains(&fov_x));
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::{CommandDef, CommandResult, CommandScope};
 use crate::app::{keybinds, App};
 commands! {
-    cmd_bind ["bind", "bindspec", "binddemo"] ("bind <key> [command]", "Bind a key to a command; bind <key> queries the current binding.", CommandScope::Always) |self, command| {
+    cmd_bind ["bind", "bindspec", "binddemo", "bindfish"] ("bind <key> [command]", "Bind a key to a command; bind <key> queries the current binding.", CommandScope::Always) |self, command| {
         let words = keybinds::split_command_words(command.trim_start_matches('/'));
         let Some(verb) = words.first() else {
             return CommandResult::Unhandled;
@@ -9,7 +9,8 @@ commands! {
 
         let spectator = verb.eq_ignore_ascii_case("bindspec");
         let demo = verb.eq_ignore_ascii_case("binddemo");
-        let label = if demo { "binddemo" } else if spectator { "bindspec" } else { "bind" };
+        let fishing = verb.eq_ignore_ascii_case("bindfish");
+        let label = if fishing { "bindfish" } else if demo { "binddemo" } else if spectator { "bindspec" } else { "bind" };
         match words.as_slice() {
             [_] => self.push_console_line(format!(
                 "^3{label} <key> [command]^7 - attach a {}command to a key",
@@ -17,7 +18,7 @@ commands! {
             )),
             [_, key_name] => match keybinds::parse_key(key_name) {
                 Some(key) => {
-                    let binding = if demo {
+                    let binding = if fishing { self.bindings.get_fishing(key) } else if demo {
                         self.bindings.get_demo(key)
                     } else if spectator {
                         self.bindings.get_spectator(key)
@@ -50,7 +51,11 @@ commands! {
             },
             [_, key_name, rest @ ..] => match keybinds::parse_key(key_name) {
                 Some(key) => {
-                    if demo {
+                    if fishing {
+                        let command=rest.join(" ");
+                        if !keybinds::FISHING_CONTROL_ACTIONS.iter().any(|a|a.command==command){self.push_console_line(format!("^1Invalid fishing action: {command}"));return CommandResult::Handled;}
+                        self.bindings.set_fishing(key,command);
+                    } else if demo {
                         let command = rest.join(" ");
                         if !keybinds::DEMO_CONTROL_ACTIONS.iter().any(|action| action.command == command) {
                             self.push_console_line(format!("^1Invalid demo action: {command}"));
@@ -73,7 +78,7 @@ commands! {
         return CommandResult::Handled;
     }
 
-    cmd_unbind ["unbind", "unbindspec", "unbinddemo"] ("unbind <key>", "Remove a key binding.", CommandScope::Always) |self, command| {
+    cmd_unbind ["unbind", "unbindspec", "unbinddemo", "unbindfish"] ("unbind <key>", "Remove a key binding.", CommandScope::Always) |self, command| {
         let words = keybinds::split_command_words(command.trim_start_matches('/'));
         let Some(verb) = words.first() else {
             return CommandResult::Unhandled;
@@ -81,14 +86,16 @@ commands! {
 
         let spectator = verb.eq_ignore_ascii_case("unbindspec");
         let demo = verb.eq_ignore_ascii_case("unbinddemo");
-        let label = if demo { "unbinddemo" } else if spectator { "unbindspec" } else { "unbind" };
+        let fishing = verb.eq_ignore_ascii_case("unbindfish");
+        let label = if fishing { "unbindfish" } else if demo { "unbinddemo" } else if spectator { "unbindspec" } else { "unbind" };
         if words.len() != 2 {
             self.push_console_line(format!(
                 "^3{label} <key>^7 - remove a {}key binding",
                 if demo { "demo-only " } else if spectator { "spectator-only " } else { "" }
             ));
         } else if let Some(key) = keybinds::parse_key(&words[1]) {
-            if demo {
+            if fishing {self.bindings.unbind_fishing(key);}
+            else if demo {
                 self.bindings.unbind_demo(key);
             } else if spectator {
                 self.bindings.unbind_spectator(key);
@@ -104,13 +111,14 @@ commands! {
         return CommandResult::Handled;
     }
 
-    cmd_unbindall ["unbindall", "unbindspecall", "unbinddemoall"] ("unbindall", "Remove all key bindings.", CommandScope::Always) |self, command| {
+    cmd_unbindall ["unbindall", "unbindspecall", "unbinddemoall", "unbindfishall"] ("unbindall", "Remove all key bindings.", CommandScope::Always) |self, command| {
         let words = keybinds::split_command_words(command.trim_start_matches('/'));
         let Some(verb) = words.first() else {
             return CommandResult::Unhandled;
         };
 
-        if verb.eq_ignore_ascii_case("unbinddemoall") {
+        if verb.eq_ignore_ascii_case("unbindfishall") {self.bindings.clear_fishing();}
+        else if verb.eq_ignore_ascii_case("unbinddemoall") {
             self.bindings.clear_demo();
         } else if verb.eq_ignore_ascii_case("unbindspecall") {
             self.bindings.clear_spectator();
@@ -123,7 +131,7 @@ commands! {
         return CommandResult::Handled;
     }
 
-    cmd_bindlist ["bindlist", "bindspeclist", "binddemolist"] ("bindlist", "List all current key bindings.", CommandScope::Always) |self, command| {
+    cmd_bindlist ["bindlist", "bindspeclist", "binddemolist", "bindfishlist"] ("bindlist", "List all current key bindings.", CommandScope::Always) |self, command| {
         let words = keybinds::split_command_words(command.trim_start_matches('/'));
         let Some(verb) = words.first() else {
             return CommandResult::Unhandled;
@@ -131,7 +139,7 @@ commands! {
 
         let spectator = verb.eq_ignore_ascii_case("bindspeclist");
         let demo = verb.eq_ignore_ascii_case("binddemolist");
-        let entries = if demo {
+        let entries = if verb.eq_ignore_ascii_case("bindfishlist") { self.bindings.fishing_sorted() } else if demo {
             self.bindings.demo_sorted()
         } else if spectator {
             self.bindings.spectator_sorted()

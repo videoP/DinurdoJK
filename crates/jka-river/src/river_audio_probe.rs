@@ -177,7 +177,7 @@ impl AudioProbe {
         let water = if result.is_ok() {
             let view = self.staging.slice(..).get_mapped_range();
             let contact = view.ok().map(|v| river_runtime::RiverAudioContact {
-                eye: v[0] > 127, foot: v[1] > 127, camera: v[2] > 127,
+                eye: v[0] != 0, eye_depth_code: v[0], foot: v[1] > 127, camera: v[2] > 127,
                 thick_foot: v[3], sampled_foot: sampled.foot,
             });
             self.staging.unmap();

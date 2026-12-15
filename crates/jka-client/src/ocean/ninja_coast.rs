@@ -461,6 +461,27 @@ pub(super) fn late_fft_pipeline(device: &wgpu::Device, groups: &[wgpu::BindGroup
     Ok(pipeline)
 }
 
+/// Separate offshore-only shader; the existing shore pipeline and its vertex ABI are unchanged.
+pub(super) fn optimized_fft_pipeline(device: &wgpu::Device, groups: &[wgpu::BindGroupLayout; 5],
+    (format, samples, steps, ssr): (wgpu::TextureFormat, u32, u32, bool)) -> Result<wgpu::RenderPipeline, String> {
+    let material = jka_ninja::coast_material_wgsl().ok_or("Fluid Ninja private provider not included")?;
+    let module = shader_composer::ninja_coast_optimized_module(&material, jka_water::river::slw::SHADER, steps, ssr)?;
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Ninja optimized offshore layout"), bind_group_layouts: &groups.each_ref().map(Some), immediate_size: 0,
+    });
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Ninja optimized offshore FFT"), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
+    });
+    let pipeline = split_pipeline(device, &layout, &shader, format, samples, true);
+    let valid = checked_scope(validation);
+    let enough_memory = checked_scope(memory);
+    valid?;
+    enough_memory?;
+    Ok(pipeline)
+}
+
 pub(super) struct Renderer {
     pub pipeline: wgpu::RenderPipeline,
     /// r_ninjaCoastDeepWater: the deep-water pass (`deep_fragment`), drawn before `pipeline`,
@@ -469,6 +490,8 @@ pub(super) struct Renderer {
     pub wave_clipmap: Option<Result<super::ninja_coast_wave_clipmap::Pipeline, String>>,
     pub adaptive: Option<Result<super::ninja_coast_adaptive::Pipeline, String>>,
     pub late_fft: Option<Result<wgpu::RenderPipeline, String>>,
+    pub optimized_fft: Option<Result<wgpu::RenderPipeline, String>>,
+    optimized: [f32; 2],
     /// Landscape wet-map receiver (`ninja_wet_fragment`): out = add + dst * mul.
     pub wet: wgpu::RenderPipeline,
     pub wire: Option<wgpu::RenderPipeline>,
@@ -597,7 +620,7 @@ impl Renderer {
             Ok(w) => w,
             Err(e) => { eprintln!("[OCEAN NINJA] Coast whitewater unavailable: {e}"); None }
         };
-        Ok(Self { pipeline, deep, wave_clipmap: None, adaptive: None, late_fft: None, wet, wire: None, shader, pipeline_layout, draw_layout, capture_layout, crest_pipeline, contacts_pipeline,
+        Ok(Self { pipeline, deep, wave_clipmap: None, adaptive: None, late_fft: None, optimized_fft: None, optimized: [7.0, 1.0], wet, wire: None, shader, pipeline_layout, draw_layout, capture_layout, crest_pipeline, contacts_pipeline,
             empty, height_layout, eye_layout, probe_layout, boundary_layout, eye_pipeline, probe_eye_pipeline, probe_pipeline,
             clamp, repeat, gf, zero, no_caustics, assets: None, source: None, debug: 0, swell: [1.0, 0.0], look: [1.0, 1.0, 1.0, 1.0], lod: [[0.0; 4]; 2], detail: [1.5, 1.0, 0.0, 0.0], options: 0.0,
             water_distance: [0.0; OCEAN_MAX_SURFACES], sim_distance: 0.0, far_mesh_levels: 0, shore_depth: 0.0, open_foam: 0.0, follow: [0.0, 1.0, 1.0], dump: Default::default(), slots: std::array::from_fn(|_| None),
@@ -613,10 +636,11 @@ impl Renderer {
     /// `tint`/`transparency`: Hybrid water color (relative to its default) and transparency for
     /// the Coast water body (scattering tint, extinction divisor).
     pub fn set_terrain_source(&mut self, source: Option<&Arc<Source>>, debug: u8, dump: u32, swell_deg: f32,
-        tint: [f32; 3], transparency: f32, coast: [f32; 12], lod: [[f32; 4]; 2], detail: [f32; 4]) {
+        tint: [f32; 3], transparency: f32, coast: [f32; 12], lod: [[f32; 4]; 2], detail: [f32; 4], optimized: [f32; 2]) {
         self.debug = debug;
         self.lod = lod;
         self.detail = detail;
+        self.optimized = optimized;
         self.whitewater_scale = coast[0];
         self.whitewater_opacity = coast[1];
         self.wave_gain_scale = coast[2];
@@ -675,11 +699,12 @@ impl Renderer {
     }
 
     pub fn encode_eye(&self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, index: usize,
-        waves: &wgpu::BindGroup, eye: [f32; 3], time: f32, spacing: f32, result: &wgpu::Buffer) -> bool {
+        waves: &wgpu::BindGroup, eye: [f32; 3], time: f32, spacing: f32, result: &wgpu::Buffer, params_override:Option<&wgpu::Buffer>) -> bool {
         if self.epoch != timeline_epoch() { return false; }
         let Some(slot) = self.slots[index].as_ref() else { return false };
-        let Some(group) = self.height_group(device, slot, &slot.eye_params) else { return false };
-        queue.write_buffer(&slot.eye_params, 0, bytemuck::cast_slice(&slot.capture_uniform(
+        let params=params_override.unwrap_or(&slot.eye_params);
+        let Some(group) = self.height_group(device, slot, params) else { return false };
+        queue.write_buffer(params, 0, bytemuck::cast_slice(&slot.capture_uniform(
             [eye[0], eye[1] - slot.plane / OCEAN_UNITS_PER_METER, eye[2]], time, self.fft, 0, spacing, self.swell, [0.0; 4])));
         let output = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Ninja coast eye result"), layout: &self.eye_layout, entries: &[b(0, result)] });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Ninja coast combined eye height"), timestamp_writes: None });
@@ -848,7 +873,7 @@ impl Renderer {
         let options = (self.options as u32) | if actor_wakes { 8 } else { 0 };
         let mesh = [slot.mesh_z_cm, self.swell[0], self.swell[1], options as f32];
         queue.write_buffer(&slot.params, 0, bytemuck::cast_slice(&[domain, config, mesh, self.look, self.lod[0], self.lod[1],
-            [self.shore_depth * 100.0, self.open_foam, 0.0, 0.0], self.detail]));
+            [self.shore_depth * 100.0, self.open_foam, self.optimized[0], self.optimized[1]], self.detail]));
         let due = !paused && slot.field.wants_step(self.delta, FFT_FEEDS_SIM && self.fft)?;
         let mut tracks = Vec::new();
         let mut points = Vec::new();

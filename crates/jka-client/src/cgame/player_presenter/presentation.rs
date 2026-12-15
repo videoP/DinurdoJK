@@ -9,7 +9,7 @@ use crate::cgame::player_presenter::{
     player_model_key,
     record_motion_pose_eval, record_pose_eval, presented_entity_velocity, reset_remote_player_saber_attachment,
     smooth_ghoul2_pose, smooth_head_look_yaw, source_dismember_surface_set, suppressed_during_intermission,
-    transform_jka_model_point, update_weapon_attachment, viewer_style_from, weapon_world_model,
+    transform_jka_model_point, transform_jka_model_vector, saber_hand_bolt_matrix_timed, SaberGrip, update_weapon_attachment, viewer_style_from, weapon_world_model,
     swim_tilt, move_lean::MoveLeanState, Arc, ClientGameState, DismemberPart, DismemberSourceSnap, DynamicModelAlphaMode,
     DynamicModelSurface, EntityPlayerState, FootstepStages, ForcedPlayerModels, Ghoul2Animator, CloakState, CloakVisual,
     Ghoul2PresentationView, HashMap, HashSet, Instant, Matrix3x4, ModelResolution, PlayerAngleState,
@@ -252,6 +252,23 @@ impl PlayerPresenter {
         self.grapple_hands.get(&owner).copied()
     }
 
+    /// Presentation only. No network weapon change or mutation of the attached
+    /// weapon slots. The local owner alone gets a fishing grip capture.
+    pub(crate) fn set_fishing_owner(&mut self, owner: Option<u16>) {
+        self.fishing_owner = owner;
+        self.fishing_hand = None;
+    }
+
+    pub(crate) fn set_remote_fishing_owners(&mut self,mask:u32){self.remote_fishing_owners=mask;self.remote_fishing_hands.clear();}
+    pub(crate) fn remote_fishing_hands(&self)->&HashMap<u16,(SaberGrip,[f32;3],i32)>{&self.remote_fishing_hands}
+    pub(crate) fn set_fish_sling(&mut self, local:Option<(u16,crate::profile_wire::FishSling)>, remote:bool){
+        self.fish_sling_local=local;self.fish_sling_remote=remote;self.fish_sling_anchors.clear();
+    }
+    pub(crate) fn fish_sling_anchors(&self)->&HashMap<u16,([f32;3],[f32;3],crate::profile_wire::FishSling)>{&self.fish_sling_anchors}
+    pub(crate) fn fishing_hand(&self) -> Option<SaberGrip> {
+        self.fishing_hand
+    }
+
     pub fn present_snapshot_players(
         &mut self,
         entities: &[PresentedEntity],
@@ -273,6 +290,9 @@ impl PlayerPresenter {
         }
         self.grapple_owners.clear();
         self.grapple_hands.clear();
+        self.fishing_hand = None;
+        self.remote_fishing_hands.clear();
+        self.fish_sling_anchors.clear();
         // Network missiles identify grapple owners in jaPRO / JA+. Reusing
         // this set later in present_player keeps Ghoul2 bolt work strictly
         // limited to actively grappling characters.
@@ -1401,6 +1421,10 @@ impl PlayerPresenter {
                 }
             }
         }
+        let local_fishing=entity.entity_type==ET_PLAYER && self.fishing_owner==Some(entity.number);
+        let remote_fishing=entity.entity_type==ET_PLAYER && entity.number<32 && entity.state.field_i32("eFlags").unwrap_or(0)&EF_DEAD==0
+            && self.remote_fishing_owners & (1u32<<entity.number)!=0 && submit_geometry;
+        let fishing_owner=local_fishing||remote_fishing;
         // Preserve model slot 1 before applying CG_General's source-instance
         // mutations. The detached Ghoul2 copy is made after slot 2/3 are
         // removed but before slot 1 is removed for weapon-arm/waist severs.
@@ -1755,7 +1779,8 @@ impl PlayerPresenter {
         // Cosmetic playback can be shorter than the accepted native taunt.
         // Keep that exact taunt instance masked after the clip ends; only this
         // animation input copy changes, never Pmove or the received entity.
-        let emote_animation_state = runtime.emote_taunt.animation_state(&entity.state, local_emote.is_some());
+        if fishing_owner {let _=runtime.emote_taunt.animation_state(&entity.state,true);}
+        let emote_animation_state = runtime.emote_taunt.animation_state(&entity.state, local_emote.is_some()&&!fishing_owner);
         let animation_update = if let Some(version) = jk2_version.filter(|_| jk2_body) {
             runtime.animation.update_jk2_body(
                 version,
@@ -2157,6 +2182,20 @@ impl PlayerPresenter {
         // Capture anchors from the exact pose used to render this player,
         // after animation, bone smoothing and procedural deformations. The
         // result is in renderer Y-up space and matches skinning/attachments.
+        if fishing_owner {
+            // Same internal attachment matrix as append_player_sabers. Do not
+            // reconstruct orientation from view angles, or apply model scale a
+            // second time: ghoul2_render_transform already scales render_axis.
+            let grip = saber_hand_bolt_matrix_timed(&mut self.perf, &model, &pose, "*r_hand")
+                .ok().flatten().map(|m| SaberGrip {
+                    origin: crate::scene::render_position(transform_jka_model_point(
+                        [m[0][3], m[1][3], m[2][3]], render_axis, render_origin)),
+                    axes: std::array::from_fn(|i| crate::scene::render_position(
+                        transform_jka_model_vector([m[0][i], m[1][i], m[2][i]], render_axis))),
+                });
+            if local_fishing {self.fishing_hand=grip;}
+            if remote_fishing {if let Some(grip)=grip{self.remote_fishing_hands.insert(entity.number,(grip,entity.angles,current_time));}}
+        }
         if entity.entity_type == ET_PLAYER {
             if let Some(bones) = &mut self.river_ninja_bones {
                 bones.insert(entity.number, river_ninja_pose(&model.gla, &pose, render_axis, render_origin));
@@ -2373,6 +2412,25 @@ impl PlayerPresenter {
                 (rgba, [1.0; 3], Some(self.ghost_material(ghost)))
             }
         };
+        // Cosmetic only, on the exact animated back bolt. Never reveal a
+        // hidden, dead, first-person, ghost, cloaked or duel-dimmed player.
+        if show_body_attachments && entity.entity_type==ET_PLAYER && e_flags&EF_DEAD==0
+            && info.gametype==0 && matches!(&cloak,CloakVisual::Normal)
+            && look.visible && matches!(look.ghost,crate::japro_cg::Ghost::None) && !look.dim && !look.duel_bubble
+            && body_rgba[3]>=0.99 {
+            let slots=match self.fish_sling_local {
+                Some((owner,slots)) if owner==entity.number=>slots,
+                _ if self.fish_sling_remote=>info.fish_sling,
+                _=>Default::default(),
+            };
+            if slots.iter().any(|&w|w!=0) {
+                if let Some(m)=model_bolt_matrix_timed(&mut self.perf,&model.glm,&model.gla,&pose,"*back").ok().flatten(){
+                    let p=crate::scene::render_position(transform_jka_model_point([m[0][3],m[1][3],m[2][3]],render_axis,render_origin));
+                    let forward=crate::scene::render_position(render_axis[0]);
+                    self.fish_sling_anchors.insert(entity.number,(p,forward,slots));
+                }
+            }
+        }
         let dismember_selection =
             source_dismember_surface_set(&model, self.dismembered.get(&entity.number));
         if rapier_corpse {
@@ -2616,7 +2674,7 @@ impl PlayerPresenter {
             }
         }
 
-        if attached_sabers[0] || attached_sabers[1] {
+        if !fishing_owner && (attached_sabers[0] || attached_sabers[1]) {
             if let Err(error) = self.append_player_sabers(
                 &mut draws,
                 entity,
@@ -2633,7 +2691,7 @@ impl PlayerPresenter {
                 self.report_saber_warning_once(entity.number, &error);
             }
         }
-        if let Some(weapon) = attached_weapon {
+        if let Some(weapon) = attached_weapon.filter(|_| !fishing_owner) {
             if let Err(error) = self.append_held_weapon(
                 &mut draws,
                 entity,

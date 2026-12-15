@@ -47,7 +47,7 @@ float3 adaptive_local_delta(float2 uv) {
 }
 
 float4 refine_composed_sun(float3 lightmap,float flux,VertexOut input) {
-    if ((lighting_settings.baked_sun_debug_mode.w & (1u<<10u))==0u || lighting_settings.runtime_sun_radiance.w<0.5) return float4(lightmap,flux);
+    if ((lighting_settings.baked_sun_debug_mode.w & (1u<<10u))==0u || (!ENABLE_RUNTIME_CELESTIAL || lighting_settings.runtime_sun_radiance.w < 0.5)) return float4(lightmap,flux);
     float delta=adaptive_sun_delta(input.lightmap_uv);
     if (delta==0.0) return float4(lightmap,flux);
     float3 gain=float3(1.0);

@@ -86,6 +86,7 @@ fn recipe_family(v: WorldShaderVariantKey) -> WorldShaderFamily {
 }
 
 pub(in crate::renderer) fn supported_variant(v: WorldShaderVariantKey) -> bool {
+    if v.tidewater_lighting { return false; }
     unsupported_variant_reason(v).is_none()
 }
 
@@ -1022,7 +1023,7 @@ impl GeneratedInterface {
     pub(super) fn new(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> Self {
         let shape = GeneratedShape::new(v, m);
         let enhanced = m.program == StageProgram::GeneratedEnhanced;
-        let needs_position = enhanced || v.legacy_fog || v.jump_shade;
+        let needs_position = enhanced || v.legacy_fog || v.jump_shade || v.forward_cloud_shadows || v.tidewater_lighting;
         let baked = enhanced && v.baked_sun_relight;
         let mut fields = vec![("uv", "vec2<f32>")];
         for (enabled, field) in [

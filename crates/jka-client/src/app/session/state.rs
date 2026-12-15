@@ -181,6 +181,8 @@ impl GameSession {
             water_wake: super::water_wake::WaterWakeTracker::default(),
             presented_player_state: None,
             view_weapon: crate::camera::ViewWeaponSettings::default(),
+            fishing_active: false,
+            fishing_attachment: None,
             view_weapon_world_fov: crate::camera::DEFAULT_CG_FOV,
             duck_view_height: super::sampling::DuckViewHeight::default(),
             scope_zoom: super::sampling::ScopeZoomState::default(),

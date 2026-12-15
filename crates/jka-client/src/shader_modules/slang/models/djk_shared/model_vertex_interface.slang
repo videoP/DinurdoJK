@@ -15,6 +15,9 @@ struct VertexIn {
 
 struct VertexOut {
     float4 clip_position : SV_Position;
+#if DJK_ENABLE_TIDEWATER_LIGHTING
+    [[vk::location(8)]] nointerpolation uint tw_excluded : TEXCOORD8;
+#endif
     [[vk::location(0)]] float2 uv : TEXCOORD0;
     [[vk::location(1)]] float3 normal : TEXCOORD1;
     [[vk::location(2)]] float4 color : TEXCOORD2;
@@ -22,6 +25,10 @@ struct VertexOut {
     [[vk::location(4)]] nointerpolation uint draw_index : TEXCOORD4;
     [[vk::location(5)]] float3 predator_local : TEXCOORD5;
     [[vk::location(6)]] nointerpolation float2 predator_grid : TEXCOORD6;
+#if DJK_ENABLE_TIDEWATER_LIGHTING
+    [[vk::location(9)]] float3 tw_classic_direct : TEXCOORD9;
+    [[vk::location(10)]] float3 tw_classic_ambient : TEXCOORD10;
+#endif
 };
 
 struct SourceLighting {
@@ -51,6 +58,9 @@ struct VertexIn {
 
 struct VertexOut {
     float4 clip_position : SV_Position;
+#if DJK_ENABLE_TIDEWATER_LIGHTING
+    [[vk::location(8)]] nointerpolation uint tw_excluded : TEXCOORD8;
+#endif
     [[vk::location(0)]] float2 uv : TEXCOORD0;
     [[vk::location(1)]] float3 normal : TEXCOORD1;
     [[vk::location(2)]] float4 color : TEXCOORD2;

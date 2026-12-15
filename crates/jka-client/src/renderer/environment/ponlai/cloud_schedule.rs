@@ -86,7 +86,13 @@ impl MapUpdate {
 /// The settled-view path of Clouds.settle. Each step is one trace/high/box/resolve
 /// slot, not one frame. History is invalid at slot zero, even if GPU textures
 /// contain data from the preceding cube face. No motion or exposure change.
-pub struct Settle { next:u32, total:u32, size:[u32;2], display_height:u32, basis:[[f64;3];3], tan:[f64;2], input:FrozenView }
+pub struct Settle { next:u32, total:u32, size:[u32;2], display_height:u32, basis:[[f64;3];3], tan:[f64;2], input:FrozenView,
+    /// Trace instances of slot `next` already recorded (banded motion captures).
+    traced:u32 }
+/// Measured GPU cost of one settle slot's high + box + resolve dispatches, in
+/// cloud-view-trace instances (0.28 ms vs 1.61 ms per 94,864 trace instances,
+/// RTX-class GPU, 2026-12-14). Paces a banded submission; never changes the work.
+pub const SETTLE_REST_COST: u32 = 16384;
 impl Settle {
     pub fn new(camera:FaceCamera,view_size:[u32;2],input:FrozenView,cycles:u32)->Result<Self,String>{
         if cycles>SETTLE_CYCLES||view_size.iter().any(|&n|n<8)||!input.pre_exposure.is_finite()||input.pre_exposure<=0.||!(input.pre_exposure*VIEW_HEADROOM).is_finite(){return Err("invalid Ponlai settle inputs".into());}
@@ -97,7 +103,7 @@ impl Settle {
         let right=-inverse.x_axis.truncate().normalize();
         let up=inverse.y_axis.truncate().normalize();let fwd=-inverse.z_axis.truncate().normalize();
         let basis=[right,up,fwd].map(|v|v.to_array().map(f64::from));
-        Ok(Self{next:0,total:16*cycles,size:view_size,display_height:camera.size,basis,tan:[1.,1.],input})
+        Ok(Self{next:0,total:16*cycles,size:view_size,display_height:camera.size,basis,tan:[1.,1.],input,traced:0})
     }
     pub fn progress(&self)->(u32,u32){(self.next,self.total)}
     pub fn done(&self)->bool{self.next==self.total}
@@ -125,16 +131,32 @@ impl Settle {
         const SOURCES:[&str;4]=["clouds.flash.0.source","clouds.flash.1.source","clouds.flash.2.source","clouds.flash.3.source"];
         for i in 0..4{v.push((COLORS[i],self.input.flashes[i].color.to_vec()));v.push((SOURCES[i],self.input.flashes[i].source.to_vec()));}v
     }
-    pub fn encode_next(&mut self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,atmo:&Atmosphere,cloud:&CloudGpu,state:&FrameState)->Result<bool,String>{
-        if self.done(){return Ok(false);}
+    /// Record the next part of the current slot and return its cost in trace
+    /// instances. `band` caps the trace instances recorded per call (u32::MAX =
+    /// the whole slot at once, as before). The trace is split into consecutive
+    /// instance ranges; high, box and resolve run whole once the trace is complete,
+    /// so every dispatch still sees exactly the inputs it had unbanded.
+    pub fn encode_next(&mut self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,atmo:&Atmosphere,cloud:&CloudGpu,state:&FrameState,band:u32)->Result<u32,String>{
+        if self.done(){return Ok(0);}
         if self.size!=[cloud.view.width,cloud.view.height]{return Err("Ponlai settle target resized during transaction".into());}
         let values=self.slot_values(self.next);
-        let resolve=if self.next%2==0{"cloud-view-resolve-a"}else{"cloud-view-resolve-b"};
-        for name in ["cloud-view-trace","cloud-view-high","cloud-view-box",resolve]{
-            let mut u=base(name,state)?;for (key,value) in &values {set_if(&mut u,key,value)?;}
-            cloud.encode(device,encoder,atmo,&mut u)?;
+        let trace=cloud.dispatch_count("cloud-view-trace")?;
+        let uniforms=|name:&str|->Result<Uniforms,String>{let mut u=base(name,state)?;for (key,value) in &values {set_if(&mut u,key,value)?;}Ok(u)};
+        let mut cost=0;
+        if self.traced<trace{
+            let end=self.traced.saturating_add(band.max(1)).min(trace);
+            let range=(self.traced>0||end<trace).then_some((self.traced,end));
+            cloud.encode_band(device,encoder,atmo,&mut uniforms("cloud-view-trace")?,range)?;
+            cost+=end-self.traced;self.traced=end;
+            if end<trace{return Ok(cost);}
+            // A whole-slot budget keeps the original one-step slot.
+            if band<u32::MAX{return Ok(cost);}
         }
-        self.next+=1;Ok(true)
+        let resolve=if self.next%2==0{"cloud-view-resolve-a"}else{"cloud-view-resolve-b"};
+        for name in ["cloud-view-high","cloud-view-box",resolve]{
+            cloud.encode(device,encoder,atmo,&mut uniforms(name)?)?;
+        }
+        self.traced=0;self.next+=1;Ok(cost+SETTLE_REST_COST)
     }
     /// Finish only the cloud/scale fields of the dome. Haze grid, band and other
     /// raster state remain explicit; do not fill them with zero/identity guesses.

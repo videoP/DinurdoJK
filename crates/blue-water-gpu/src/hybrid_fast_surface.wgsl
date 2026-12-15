@@ -207,7 +207,11 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
 #else
     let wave_detail = 1.0;
 #endif
+#ifdef JKA_NINJA_OPTIMIZED_FFT
+    let sample = ninja_opt_wave(input, wake.slick, dpdx(xz), dpdy(xz), wave_detail);
+#else
     let sample = jka_fast_wave_grad(xz, wake.slick, dpdx(xz), dpdy(xz), wave_detail);
+#endif
 #endif
     let to_camera = camera.position.xyz - input.world;
     let distance = max(length(to_camera), 1e-5);
@@ -314,8 +318,12 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
         patterns.gather, pattern.r, patterns.streaks, max(blur, patterns.streaks_blur), sample.jacobian);
     // Preserve the simulated gale streaks and their broad patch positions.
     // Reuse sampled lace instead of evaluating extra world-space tear noise.
+#ifdef JKA_NINJA_OPTIMIZED_FFT
+    let old = ninja_opt_old(input, dpdx(xz), dpdy(xz));
+#else
     let old = textureSampleGrad(field_displacement, field_sampler, field_uv(xz, 1), 1,
         dpdx(xz) / waves.tile.y, dpdy(xz) / waves.tile.y).w;
+#endif
     let wind = waves.wind.xy;
     let patches = value_noise(vec2<f32>(dot(xz, wind) / STREAK_PATCH_ALONG,
         dot(xz, vec2<f32>(-wind.y, wind.x)) / STREAK_PATCH_ACROSS), 907u);

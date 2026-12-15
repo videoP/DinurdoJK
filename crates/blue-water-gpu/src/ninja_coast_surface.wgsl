@@ -17,7 +17,7 @@ struct NinjaCoastHost {
     // w r_ninjaCoastCostProbe2 bits (per-operation ablation; see the cvar).
     lod2: vec4<f32>,
     // x r_ninjaCoastShoreDepth in UE cm (0 = sim detail over all water), y r_ninjaCoastOpenFoam strength.
-    shore: vec4<f32>,
+    shore: vec4<f32>, // z optimized wave-band flags, w optimized noise strength
     detail: vec4<f32>, // shore blend endpoint, FFT detail, Coast foam lace, additive deep red
 };
 @group(4) @binding(0) var<uniform> ninja_host: NinjaCoastHost;

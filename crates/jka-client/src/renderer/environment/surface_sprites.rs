@@ -569,7 +569,7 @@ impl SurfaceSpritePipelineRecipe {
         } else {
             (EFFECT, &[&[0, 1, 2, 3, 4], &[0, 1]])
         };
-        let native_recipe = crate::renderer::models::native::Recipe { vertex: source, fragment: source, groups };
+        let native_recipe = crate::renderer::models::native::Recipe { tidewater: false, vertex: source, fragment: source, groups };
         let pipeline_cache = crate::pipeline_cache::get();
         let descriptor = wgpu::RenderPipelineDescriptor {
             label: Some(match (self.resident, wireframe) {

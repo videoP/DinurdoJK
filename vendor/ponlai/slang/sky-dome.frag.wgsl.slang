@@ -2152,9 +2152,54 @@ nodeVar0 = normalize( ( v_positionWorld - render.cameraPosition ) );
 
 	nodeVar283 = djk_select( float3( 1.0, 1.0, 1.0 ), ( float3( 1.0, 1.0, 1.0 ) - nodeVar241 ), bool3( nodeConst63 ) );
 
+	// Engine host always enables the approved limb/aureole adjustments.
+	let sunMode = uint(object.engineSkyControls.w);
+	float sunEdge = clamp( ( ( nodeVar1 - cos(acos(0.9998157121216442) * object.engineSkyControls.y) ) / max( fwidth( nodeVar1 ), 1e-7 ) ), 0.0, 1.0 );
+	let sunEdgeWidth = clamp(max(0.055, fwidth(nodeVar2) * 0.8), 0.055, 0.4);
+	if ((sunMode & 1u) != 0u) {
+		sunEdge = 1.0 - smoothstep(1.0 - sunEdgeWidth, 1.0 + sunEdgeWidth, nodeVar2);
+		sunEdge += 0.045 * exp(-max(nodeVar2 - 1.0, 0.0) / 0.22) * (1.0 - smoothstep(2.5, 3.0, nodeVar2));
+	}
+	// Reduce the washed-out low-sun aureole without touching the solar disc,
+	// clouds or stars. Use the dome's own extinction, sampled at the sun.
+	if ((sunMode & 2u) != 0u && object.nodeUniform2.y > -0.02 && object.nodeUniform2.y < 0.25 && nodeVar1 > 0.88) {
+		let lowSun = (1.0 - smoothstep(0.015, 0.25, object.nodeUniform2.y)) * smoothstep(-0.02, 0.0, object.nodeUniform2.y);
+		let aureole = lowSun * smoothstep(0.88, 0.995, nodeVar1);
+		let solarAir = bandToDisplay(exp(-(float3(0.005802, 0.013558, 0.0331) * object.nodeUniform93 * 8.0 * atmoChapman(795.0, nodeVar4 / 8.0, object.nodeUniform2.y) + float3(object.nodeUniform94 * object.nodeUniform95 * 0.005328 * atmoChapman(5300.0, nodeVar4 / 1.2, object.nodeUniform2.y)))), object.nodeUniform77);
+		let tint = max(solarAir / max(max(solarAir.r, max(solarAir.g, solarAir.b)), 0.000001), float3(0.22));
+		nodeVar246 *= lerp(float3(1.0), lerp(float3(1.0), tint, 0.65) * 0.48, aureole);
+	}
+	float3 solarDiscRadiance = bandToDisplay( exp( ( - ( ( ( ( float3( 0.005802, 0.013558, 0.0331 ) * float3( object.nodeUniform93 ) ) * float3( 8.0 ) ) * float3( atmoChapman( 795.0, ( nodeVar4 / 8.0 ), nodeVar0.y ) ) ) + float3( ( ( ( object.nodeUniform94 * object.nodeUniform95 ) * 0.005328 ) * atmoChapman( 5300.0, ( nodeVar4 / 1.2 ), nodeVar0.y ) ) ) ) ) ), object.nodeUniform77 ) * object.nodeUniform96;
+	// Experimental sunset balance in linear radiance, before tone mapping.
+	// Grade the atmosphere/haze terms only: do not tint stars, the moon or
+	// the cloud radiance. Keep the existing cloud transmission of the disc.
+	if ((sunMode & 4u) != 0u) {
+		let sunY = object.nodeUniform2.y;
+		let low = (1.0 - smoothstep(0.035, 0.25, sunY)) * smoothstep(-0.045, 0.0, sunY);
+		let horizon = (1.0 - smoothstep(0.08, 0.42, nodeVar0.y));
+		let forward = smoothstep(0.35, 0.95, nodeVar1);
+		let hazeWeight = low * horizon * forward;
+		// A soft warm-white disc, still using the native extinction and limb.
+		let peak = max(solarDiscRadiance.r, max(solarDiscRadiance.g, solarDiscRadiance.b));
+		let discWarm = float3(1.0, 0.86, 0.64);
+		solarDiscRadiance = lerp(solarDiscRadiance, discWarm * peak, low * 0.82) * lerp(1.0, 2.8, low);
+		// Reduce the forward-scattered veil as well as tinting it. Tint alone
+		// cannot recover color once all three channels are display-clipped.
+		let air = max((nodeVar242 + nodeVar245 * nodeVar246) * nodeVar155 + nodeVar280 * (1.0 - nodeVar155), float3(0.0));
+		let airPeak = max(air.r, max(air.g, air.b));
+		// Bound the haze relative to the native solar source (in the same
+		// radiance units as the original disc, before its angular coverage).
+		let sourcePeak = max(object.nodeUniform96.r, max(object.nodeUniform96.g, object.nodeUniform96.b));
+		let airLimit = max(0.025, sourcePeak * 0.32);
+		let airScale = min(0.28, airLimit / max(airPeak, 0.000001));
+		let airGrade = lerp(float3(1.0), float3(1.0, 0.42, 0.095) * airScale, hazeWeight);
+		nodeVar246 *= airGrade;
+		nodeVar242 *= airGrade;
+		nodeVar280 *= airGrade;
+	}
 	// Engine capture ABI: stationary sky and premultiplied cloud radiance with
 	// transmittance. This is the original final dome equation, factored at T.
-	let skyPart = ( nodeVar242 + ( nodeVar245 * ( nodeVar246 + ( ( ( ( ( ( ( ( bandToDisplay( exp( ( - ( ( ( ( float3( 0.005802, 0.013558, 0.0331 ) * float3( object.nodeUniform93 ) ) * float3( 8.0 ) ) * float3( atmoChapman( 795.0, ( nodeVar4 / 8.0 ), nodeVar0.y ) ) ) + float3( ( ( ( object.nodeUniform94 * object.nodeUniform95 ) * 0.005328 ) * atmoChapman( 5300.0, ( nodeVar4 / 1.2 ), nodeVar0.y ) ) ) ) ) ), object.nodeUniform77 ) * object.nodeUniform96 ) * float3( clamp( ( ( nodeVar1 - cos(acos(0.9998157121216442) * object.engineSkyControls.y) ) / max( fwidth( nodeVar1 ), 1e-7 ) ), 0.0, 1.0 ) ) ) * float3( ( ( 1.0 - ( nodeVar3 * 0.47 ) ) - ( ( nodeVar3 * nodeVar3 ) * 0.23 ) ) ) ) / float3( 0.011135585329767198 ) ) * float3( smoothstep( 0.0, 0.001, nodeVar0.y ) ) ) + ( nodeVar261 + ( ponlaiNightMoonGlow( nodeVar0, object.nodeUniform101, object.nodeUniform97, object.nodeUniform102 ) * float3( object.nodeUniform104 ) ) ) ) + ( nodeVar37 * float3( nodeVar278 ) ) ) * float3( nodeVar279 ) ) ) ) );
+	let skyPart = ( nodeVar242 + ( nodeVar245 * ( nodeVar246 + ( ( ( ( ( ( ( ( solarDiscRadiance ) * float3( sunEdge ) ) * float3( ( ( 1.0 - ( nodeVar3 * 0.47 ) ) - ( ( nodeVar3 * nodeVar3 ) * 0.23 ) ) ) ) / float3( 0.011135585329767198 ) ) * float3( smoothstep( 0.0, 0.001, nodeVar0.y ) ) ) + ( nodeVar261 + ( ponlaiNightMoonGlow( nodeVar0, object.nodeUniform101, object.nodeUniform97, object.nodeUniform102 ) * float3( object.nodeUniform104 ) ) ) ) + ( nodeVar37 * float3( nodeVar278 ) ) ) * float3( nodeVar279 ) ) ) ) );
 	let nightFloor = float3(0.006, 0.0105, 0.02) * object.engineSkyControls.x;
 	let cloudT = clamp(nodeVar155, 0.0, 1.0);
 	let cloudPart = nodeVar280 * (1.0 - cloudT) + nodeVar283 * nodeVar160 + nightFloor * (1.0 - cloudT);

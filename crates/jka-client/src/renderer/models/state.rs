@@ -44,7 +44,11 @@ impl DynamicModelRenderer {
                 uniform_entry(9, wgpu::ShaderStages::FRAGMENT),
                 texture_3d_entry(10),
                 uniform_entry(11, wgpu::ShaderStages::FRAGMENT),
-            ],
+                // Forward cloud shadows (model_lighting_resources.slang).
+                texture_entry(12),
+                sampler_entry(13),
+                uniform_entry(14, wgpu::ShaderStages::FRAGMENT),
+            ].into_iter().chain(crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding::layout_entries(15)).collect::<Vec<_>>(),
         });
         let entity_lighting_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("JKA dynamic model entity lighting uniform"),
@@ -221,6 +225,13 @@ impl DynamicModelRenderer {
             size: std::mem::size_of::<crate::renderer::ShadowReceiverUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM, mapped_at_creation: false,
         });
+        // Zeroed: transform.z == 0 disables the lookup until the renderer
+        // installs the shared forward cloud binding.
+        let cloud_shadow_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("model cloud shadow fallback uniform"), size: 80,
+            usage: wgpu::BufferUsages::UNIFORM, mapped_at_creation: false,
+        });
+        let tidewater_receiver = crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding::new(device);
         let fallback_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("JKA dynamic model white fallback"),
             layout: &texture_layout,
@@ -255,7 +266,10 @@ impl DynamicModelRenderer {
                     resource: celestial_shadow_uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&indirect_probe_view) },
                 wgpu::BindGroupEntry { binding: 11, resource: indirect_probe_info.as_entire_binding() },
-            ],
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&white.view) },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&clamp_sampler) },
+                wgpu::BindGroupEntry { binding: 14, resource: cloud_shadow_uniform.as_entire_binding() },
+            ].into_iter().chain(tidewater_receiver.entries(15)).collect::<Vec<_>>(),
         });
         let vertex_capacity = 4096;
         let index_capacity = 4096;
@@ -405,6 +419,10 @@ impl DynamicModelRenderer {
             fallback_caster_bind_group: fallback_bind_group.clone(),
             celestial_shadow_sampler,
             celestial_shadow_uniform,
+            cloud_shadow_view: white.view.clone(),
+            cloud_shadow_sampler: clamp_sampler.clone(),
+            cloud_shadow_uniform,
+            tidewater_receiver,
             entity_ambient_lighting: EntityAmbientLightingMode::default(),
             entity_sun_relight: None,
             entity_dlights: Vec::new(),
@@ -1003,7 +1021,7 @@ impl DynamicModelRenderer {
             } else {
                 &self.repeat_sampler
             };
-            let mut entries = [
+            let mut entries = vec![
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::TextureView(&image.view),
@@ -1038,7 +1056,11 @@ impl DynamicModelRenderer {
                         resource: self.celestial_shadow_uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.indirect_probe_view) },
                     wgpu::BindGroupEntry { binding: 11, resource: self.indirect_probe_info.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.cloud_shadow_view) },
+                    wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&self.cloud_shadow_sampler) },
+                    wgpu::BindGroupEntry { binding: 14, resource: self.cloud_shadow_uniform.as_entire_binding() },
                 ];
+            entries.extend(self.tidewater_receiver.entries(15));
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("JKA dynamic model texture {}", texture.label)),
                 layout: &self.texture_layout, entries: &entries,
@@ -1093,6 +1115,19 @@ impl DynamicModelRenderer {
         self.rebind_model_lighting(device);
     }
 
+    /// Share the world receiver's forward cloud shadow map. Rebinds only when
+    /// the installed cloud map identity changes.
+    pub(in crate::renderer) fn install_cloud_shadows(&mut self, device: &wgpu::Device,
+        view: &wgpu::TextureView, sampler: &wgpu::Sampler, uniform: &wgpu::Buffer)
+    {
+        if &self.cloud_shadow_view == view && &self.cloud_shadow_sampler == sampler
+            && &self.cloud_shadow_uniform == uniform { return; }
+        self.cloud_shadow_view = view.clone();
+        self.cloud_shadow_sampler = sampler.clone();
+        self.cloud_shadow_uniform = uniform.clone();
+        self.rebind_model_lighting(device);
+    }
+
     /// Install additive GI without replacing the authored lightgrid volume.
     pub(in crate::renderer) fn install_indirect_probe_volume(&mut self, device: &wgpu::Device, volume: Option<(&wgpu::TextureView, &wgpu::Buffer)>) {
         let (view, info) = volume.unwrap_or((&self.irradiance_fallback_view, &self.irradiance_fallback_info_buffer));
@@ -1100,6 +1135,17 @@ impl DynamicModelRenderer {
         self.indirect_probe_view = view.clone();
         self.indirect_probe_info = info.clone();
         self.rebind_model_lighting(device);
+    }
+
+    pub(in crate::renderer) fn install_tidewater_lighting(&mut self, device: &wgpu::Device,
+        jobs: &mut PipelineJobManager, source: Option<crate::ocean::TidewaterLighting<'_>>) {
+        let before = self.tidewater_receiver.generation().is_some();
+        if !self.tidewater_receiver.sync(source) { return; }
+        self.rebind_model_lighting(device);
+        if before != self.tidewater_receiver.generation().is_some() {
+            self.rebuild_pipelines(device, self.fx_sprite_surface_format, self.fx_sprite_samples);
+            self.prewarm_core_model_pipelines(jobs, device);
+        }
     }
 
     fn rebind_model_lighting(&mut self, device: &wgpu::Device) {
@@ -1115,6 +1161,10 @@ impl DynamicModelRenderer {
         let flat_normal = &self.flat_normal.view;
         let celestial_sampler = &self.celestial_shadow_sampler;
         let celestial_uniform = &self.celestial_shadow_uniform;
+        let cloud_view = &self.cloud_shadow_view;
+        let cloud_sampler = &self.cloud_shadow_sampler;
+        let cloud_uniform = &self.cloud_shadow_uniform;
+        let tidewater_receiver = &self.tidewater_receiver;
         let rebind = |image: &wgpu::TextureView, normal: &wgpu::TextureView,
                       sampler: &wgpu::Sampler, celestial: &wgpu::TextureView, label: &str| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1143,7 +1193,10 @@ impl DynamicModelRenderer {
                         resource: celestial_uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(indirect_probe_view) },
                     wgpu::BindGroupEntry { binding: 11, resource: indirect_probe_info.as_entire_binding() },
-                ],
+                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cloud_view) },
+                    wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(cloud_sampler) },
+                    wgpu::BindGroupEntry { binding: 14, resource: cloud_uniform.as_entire_binding() },
+                ].into_iter().chain(tidewater_receiver.entries(15)).collect::<Vec<_>>(),
             })
         };
         self.fallback_bind_group = rebind(

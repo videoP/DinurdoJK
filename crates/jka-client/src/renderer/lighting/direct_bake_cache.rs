@@ -20,6 +20,15 @@ const DISK_BYTES_PER_KIND: u64 = 512 * 1024 * 1024;
 // existing smaller budget for other cache types sharing prune().
 const DIRECT_DISK_BYTES_PER_KIND: u64 = 4 * 1024 * 1024 * 1024;
 const DISK_COUNT_PER_KIND: usize = 64;
+// Combined lamp files are per-map and change with every gain edit; keep only a
+// small hot set. Reusable scalar fixture pages have their own per-map budget.
+const LAMP_HOT_COUNT: usize = 4;
+// Each of `sun` and `sun-authored`, global across maps (one entry per map).
+const SUN_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+const SUN_DISK_COUNT: usize = 32;
+// Global across all maps (not per map): reusable scalar fixture pages.
+const FIXTURE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+const FIXTURE_DISK_COUNT: usize = 8192;
 
 // Cache only completed immutable GPU pages. The active state remains the
 // authoritative shader input. Generation is deliberately NOT restored.
@@ -167,7 +176,7 @@ fn file_key(geometry: &Geometry, common: Option<u64>, kind: &str, inputs: &str, 
         return None;
     }
     let map = crate::renderer::lighting::sky_openness_cache::safe_map_name(&cache.map_name);
-    let path = cache.relighting_directory.join("direct").join(kind).join(format!("v{:016x}-{map}-{:016x}-{key:016x}.direct", version(), cache.map_hash));
+    let path = cache.relighting_directory.join("direct").join(kind).join(format!("{map}-{:016x}", cache.map_hash)).join(format!("v{:016x}-{map}-{:016x}-{key:016x}.direct", version(), cache.map_hash));
     Some(FileKey { path, key, counts, variable_pages: 0 })
 }
 pub(super) fn lamps(geometry: &Geometry, common: Option<u64>, key: &Key) -> Option<FileKey> {
@@ -180,31 +189,117 @@ pub(super) fn lamps(geometry: &Geometry, common: Option<u64>, key: &Key) -> Opti
     if adaptive {file.variable_pages=key.local_total_sizes.len();}
     Some(file)
 }
+// A scalar irradiance layer, not RGB. Photon transport never reads emitted
+// RGB; gain changes can reuse its exact result. Receiver modes 2/3 have a
+// radiance-dependent cutoff, so their keys retain color. Keep the adaptive
+// full-grid product on the aggregate path: detail admission is shared.
+pub(super) fn fixture(geometry: &Geometry, common: Option<u64>, key: &Key,
+    li: usize, page: usize, sizes: &[[u32; 2]], product: &str, hardware: bool) -> Option<FileKey> {
+    if key.run != 0 || key.debug_layers != 0 { return None; }
+    let (index, light) = *key.locals.get(li)?;
+    let light = fixture_key_light(light, key.local_method);
+    let shape = key.local_shapes.get(li)?;
+    static BACKEND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let backend = *BACKEND.get_or_init(|| super::super::cache_compat::fingerprint(&[
+        include_bytes!("local_photons.rs"), include_bytes!("direct_gpu.rs"),
+        include_bytes!("resident_photons.rs"), include_bytes!("resident_photons.wgsl"),
+        include_bytes!("path_traced_direct.rs"), include_bytes!("path_traced_direct.wgsl"),
+    ]));
+    let inputs = format!("fixture-v1 {product} page={page} sizes={sizes:?} texel={} index={index} light={light:?} shape={shape:?} aa={} normals={} terminator={} method={} hardware={hardware} backend={backend:016x}", key.cached_texel,key.aa,key.normals,key.terminator,key.local_method);
+    file_key(geometry, common, "fixtures", &inputs, page_counts(sizes, 1)?)
+}
+
+/// Scalar fixture layers never multiply by RGB. The only color dependence is
+/// the GPU receiver cutoff of promoted fixtures (modes 2/3), which reads
+/// max(RGB) for its weight and support (`gpu_cutoff_weight`,
+/// `gpu_fixture_bounds`, direct_gpu/path_traced_direct parameters). Photon
+/// transport and mode 0 read no color at all. Keep exactly that dependence.
+fn fixture_key_light(mut light: scene::DynamicLight, method: u8) -> scene::DynamicLight {
+    let cutoff = matches!(method, 2 | 3) && super::super::lightmap_local::gpu_promoted(&light);
+    light.color = if cutoff { [light.color.into_iter().fold(0.0f32, f32::max); 3] } else { [1.0; 3] };
+    light
+}
+
+/// Static BSP vertex receivers: sky openness sum and sky transport response
+/// (3 floats per receiver). Independent of sun and lamps.
+pub(super) fn vertex_sky(geometry: &Geometry, common: Option<u64>, key: &Key, count: usize, receivers: u64, rays: usize) -> Option<FileKey> {
+    if key.run != 0 || key.debug_layers != 0 || count == 0 { return None; }
+    let inputs = format!("vertex-sky-v1 receivers={receivers:016x} rays={rays} sky={} sky_method={} transport={}", key.sky, key.sky_method, key.sky_transport);
+    file_key(geometry, common, "fixtures", &inputs, vec![count.checked_mul(3)?])
+}
+
+/// One fixture's scalar irradiance (lit * cutoff weight) at static BSP
+/// vertex receivers; RGB is applied when composing.
+pub(super) fn vertex_fixture(geometry: &Geometry, common: Option<u64>, key: &Key, li: usize, count: usize, receivers: u64) -> Option<FileKey> {
+    if key.run != 0 || key.debug_layers != 0 || count == 0 { return None; }
+    let (index, light) = *key.locals.get(li)?;
+    let light = fixture_key_light(light, key.local_method);
+    let shape = key.local_shapes.get(li)?;
+    let inputs = format!("vertex-fixture-v1 receivers={receivers:016x} index={index} light={light:?} shape={shape:?} aa={} cutoff={}", key.aa, matches!(key.local_method, 2 | 3));
+    file_key(geometry, common, "fixtures", &inputs, vec![count])
+}
+
+pub(super) fn maintain_fixtures(geometry: &Geometry) {
+    let Some(cache) = geometry.disk_cache.as_ref() else { return; };
+    prune_kind(&cache.relighting_directory.join("direct").join("fixtures"), None, FIXTURE_DISK_BYTES, FIXTURE_DISK_COUNT);
+}
 pub(super) fn sun(geometry: &Geometry, common: Option<u64>, key: &Key) -> Option<FileKey> {
     if !key.bake_sun || key.debug_layers != 0 { return None; }
     let counts=page_counts(&key.sizes,2)?;
     let adaptive=super::adaptive_sun::enabled(key.cached_texel,key.aa,key.debug_layers);
-    let mut file=file_key(geometry, common, "sun", &format!("{:?} {:?} {} {} {} {} adaptive={adaptive} {}", key.sizes, key.direction, key.cloud_coverage_steps, key.aa, key.normals, key.terminator, include_str!("adaptive_sun.rs")), counts)?;
+    // Separate folders so retention can keep the authored sun next to the
+    // latest other direction; the cache key itself is unchanged.
+    let kind = if key.sun_authored { "sun-authored" } else { "sun" };
+    let mut file=file_key(geometry, common, kind, &format!("{:?} {:?} {} {} {} {} adaptive={adaptive} {}", key.sizes, key.direction, key.cloud_coverage_steps, key.aa, key.normals, key.terminator, include_str!("adaptive_sun.rs")), counts)?;
     if adaptive { file.variable_pages=key.sizes.len(); }
     Some(file)
 }
 
 impl FileKey {
-    pub(super) fn read(&self) -> Option<Vec<Vec<f32>>> {
+    fn maintain_combined(&self) {
+        touch(&self.path);
+        let Some(dir) = self.path.parent() else { return; };
+        let Some(root) = dir.parent() else { return; };
+        let kind = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        // Per map: a small hot set of composed lamp configurations; for the
+        // sun, one authored-direction entry ("sun-authored") plus the single
+        // latest other direction ("sun"). Each is a full-resolution flux copy.
+        let (per_map, bytes, count) = match kind {
+            "lamps" => (LAMP_HOT_COUNT, DIRECT_DISK_BYTES_PER_KIND, DISK_COUNT_PER_KIND),
+            "sun" | "sun-authored" => (1, SUN_DISK_BYTES, SUN_DISK_COUNT),
+            _ => (DISK_COUNT_PER_KIND, DIRECT_DISK_BYTES_PER_KIND, DISK_COUNT_PER_KIND),
+        };
+        prune_dir(dir, "direct", Some(&self.path), bytes, per_map);
+        // Global across maps.
+        prune_kind(root, Some(&self.path), bytes, count);
+    }
+    pub(super) fn read(&self) -> Option<Vec<Vec<f32>>> { self.read_impl(true) }
+    /// Per-fixture scalar layer: quiet on miss (one probe per fixture page),
+    /// rejects non-finite data, and leaves directory maintenance to the bake.
+    pub(super) fn read_layer(&self) -> Option<Vec<Vec<f32>>> {
+        let pages = self.read_impl(false)?;
+        if pages.iter().flatten().all(|x| x.is_finite()) { Some(pages) }
+        else { super::super::cache_compat::discard(&self.path); None }
+    }
+    fn read_impl(&self, maintain: bool) -> Option<Vec<Vec<f32>>> {
         let started = std::time::Instant::now();
-        if let Some(parent) = self.path.parent() {
+        if maintain { if let Some(parent) = self.path.parent() {
             super::super::cache_compat::prune_versions(parent, "direct", version(), super::super::cache_compat::named_key);
-        }
+        }}
         let file = match std::fs::File::open(&self.path) {
             Ok(file) => file,
             Err(e) => {
-                eprintln!("[DIRECT LIGHTMAP CACHE] disk miss {}: {e}", self.path.display());
+                if maintain { eprintln!("[DIRECT LIGHTMAP CACHE] disk miss {}: {e}", self.path.display()); }
                 return None;
             }
         };
         let result = self.decode(io::BufReader::new(file));
         match result {
-            Ok(pages) => { prune(&self.path, "direct"); println!("[DIRECT LIGHTMAP CACHE] disk hit {} in {:.2}s", self.path.display(), started.elapsed().as_secs_f64()); Some(pages) }
+            Ok(pages) => {
+                if maintain { self.maintain_combined(); println!("[DIRECT LIGHTMAP CACHE] disk hit {} in {:.2}s", self.path.display(), started.elapsed().as_secs_f64()); }
+                else { touch(&self.path); }
+                Some(pages)
+            }
             Err(e) => {
                 eprintln!("[DIRECT LIGHTMAP CACHE] read failed {}: {e}", self.path.display());
                 super::super::cache_compat::remove_invalid(&self.path, &e);
@@ -244,9 +339,13 @@ impl FileKey {
         if hash.finish() != u64::from_le_bytes(sum) || r.read(&mut [0])? != 0 { return Err(bad()); }
         Ok(pages)
     }
-    pub(super) fn write(&self, pages: &[&[f32]], cancel: &AtomicBool) {
+    pub(super) fn write(&self, pages: &[&[f32]], cancel: &AtomicBool) { self.write_impl(pages, cancel, true); }
+    pub(super) fn write_layer(&self, pages: &[&[f32]], cancel: &AtomicBool) {
+        if pages.iter().flat_map(|p| p.iter()).all(|x| x.is_finite()) { self.write_impl(pages, cancel, false); }
+    }
+    fn write_impl(&self, pages: &[&[f32]], cancel: &AtomicBool, maintain: bool) {
         if cancel.load(Ordering::Relaxed) {
-            println!("[DIRECT LIGHTMAP CACHE] save skipped (cancelled) {}", self.path.display());
+            if maintain { println!("[DIRECT LIGHTMAP CACHE] save skipped (cancelled) {}", self.path.display()); }
             return;
         }
         if pages.len() != self.counts.len()+self.variable_pages || pages.iter().zip(&self.counts).any(|(p,n)| p.len()!=*n) {
@@ -287,12 +386,19 @@ impl FileKey {
         })();
         if let Err(e) = result {
             let _ = std::fs::remove_file(&tmp);
-            eprintln!("[DIRECT LIGHTMAP CACHE] save failed {}: {e}", self.path.display());
-        } else {
+            if maintain || e.kind() != io::ErrorKind::Interrupted { eprintln!("[DIRECT LIGHTMAP CACHE] save failed {}: {e}", self.path.display()); }
+        } else if maintain {
             let raw_bytes = pages.iter().map(|p| p.len() as u64 * 4).sum::<u64>();
             let disk_bytes = std::fs::metadata(&self.path).map(|m| m.len()).ok();
             println!("[DIRECT LIGHTMAP CACHE] saved {} raw_bytes={raw_bytes} disk_bytes={disk_bytes:?}", self.path.display());
-            prune(&self.path, "direct");
+            self.maintain_combined();
+        } else {
+            // Fixture pages: bound the directory periodically during a long
+            // bake; maintain_fixtures() also runs at the start and end.
+            static WRITES: AtomicU64 = AtomicU64::new(0);
+            if WRITES.fetch_add(1, Ordering::Relaxed) % 16 == 15 {
+                if let Some(dir) = self.path.parent() { prune_dir(dir, "direct", Some(&self.path), FIXTURE_DISK_BYTES, FIXTURE_DISK_COUNT); }
+            }
         }
     }
 }
@@ -304,18 +410,40 @@ fn touch(path: &Path) {
 pub(in crate::renderer::lighting) fn prune(keep: &Path, extension: &str) -> usize {
     touch(keep);
     let Some(dir) = keep.parent() else { return 0; };
-    let Ok(entries) = std::fs::read_dir(dir) else { return 0; };
-    let mut entries: Vec<_> = entries.flatten().filter_map(|e| {
+    let budget = if extension == "direct" { DIRECT_DISK_BYTES_PER_KIND } else { DISK_BYTES_PER_KIND };
+    prune_dir(dir, extension, Some(keep), budget, DISK_COUNT_PER_KIND)
+}
+fn prune_dir(dir: &Path, extension: &str, keep: Option<&Path>, budget: u64, count_limit: usize) -> usize {
+    prune_files(std::slice::from_ref(&dir.to_path_buf()), extension, keep, budget, count_limit)
+}
+/// One budget for a whole cache kind (`direct/sun`, `direct/lamps`,
+/// `direct/fixtures`) across every per-map folder, as before maps had their
+/// own folders: disk use does not grow with the number of maps played.
+/// Incompatible-version files, including the pre-per-map flat layout left in
+/// the kind root, are removed exactly as `prune_versions` always did.
+fn prune_kind(root: &Path, keep: Option<&Path>, budget: u64, count_limit: usize) -> usize {
+    let mut dirs = vec![root.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(root) {
+        dirs.extend(entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
+    }
+    for dir in &dirs { super::super::cache_compat::prune_versions(dir, "direct", version(), super::super::cache_compat::named_key); }
+    prune_files(&dirs, "direct", keep, budget, count_limit)
+}
+fn prune_files(dirs: &[PathBuf], extension: &str, keep: Option<&Path>, budget: u64, count_limit: usize) -> usize {
+    // Parallel fixture-page writers may prune the same directory.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries: Vec<_> = dirs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flat_map(|entries| entries.flatten()).filter_map(|e| {
         let p = e.path(); if p.extension()?.to_str()? != extension { return None; }
-        let m = e.metadata().ok()?; if !m.is_file() { return None; }
+        if !e.file_type().ok()?.is_file() { return None; }
+        let m = e.metadata().ok()?;
         Some((p,m.len(),m.modified().unwrap_or(std::time::UNIX_EPOCH)))
     }).collect();
     entries.sort_by_key(|e| e.2);
     let mut bytes = entries.iter().map(|e| e.1).sum::<u64>(); let mut count=entries.len(); let mut removed=0;
-    let budget = if extension == "direct" { DIRECT_DISK_BYTES_PER_KIND } else { DISK_BYTES_PER_KIND };
     for (path,size,_) in entries {
-        if bytes <= budget && count <= DISK_COUNT_PER_KIND { break; }
-        if path == keep { continue; }
+        if bytes <= budget && count <= count_limit { break; }
+        if keep == Some(path.as_path()) { continue; }
         match std::fs::remove_file(&path) {
             Ok(()) => {
                 bytes=bytes.saturating_sub(size); count-=1; removed+=1;
@@ -332,6 +460,34 @@ pub(in crate::renderer::lighting) fn prune(keep: &Path, extension: &str) -> usiz
 #[cfg(test)]
 mod adaptive_cache_tests {
     use super::*;
+    #[test]
+    fn fixture_color_key_only_ignores_rgb_for_photon_methods() {
+        let a=scene::DynamicLight {position:[1.0,2.0,3.0],color:[0.5,0.4,0.3],radius:128.0,intensity:1.0,
+            shadow_power:0.0,falloff:scene::DynamicLightFalloff::Smooth,surface_lighting:true,emitter_normal:[0.0;3],
+            emitter_two_sided:false,angle_attenuation:true,angle_scale:0.0,extra_distance:0.0,shader_promotion_mask:1};
+        let b=scene::DynamicLight {color:a.color.map(|c|c*3.0),..a};
+        for method in [0,1,4,5,6,7] {assert_eq!(fixture_key_light(a,method),fixture_key_light(b,method));}
+        for method in [2,3] {assert_ne!(fixture_key_light(a,method),fixture_key_light(b,method));}
+        // Modes 2/3 cutoff reads only max(RGB); authored (unpromoted) lights ignore color.
+        let hue=scene::DynamicLight {color:[0.3,0.5,0.4],..a};
+        assert_eq!(fixture_key_light(a,3),fixture_key_light(hue,3));
+        let authored=|l:scene::DynamicLight|scene::DynamicLight{shader_promotion_mask:0,..l};
+        assert_eq!(fixture_key_light(authored(a),3),fixture_key_light(authored(b),3));
+        assert_ne!(fixture_key_light(a,7),fixture_key_light(scene::DynamicLight{radius:256.0,..a},7));
+    }
+    #[test]
+    fn scalar_fixture_roundtrip_and_cancel() {
+        let dir=std::env::temp_dir().join(format!("jka-fixture-cache-test-{}",std::process::id()));
+        let _=std::fs::remove_dir_all(&dir);
+        let file=FileKey{path:dir.join("fixture.direct"),key:42,counts:vec![4,2],variable_pages:0};
+        let cancel=AtomicBool::new(true);
+        file.write_layer(&[&[0.0,1.0,-1.0,0.25],&[0.5,0.0]],&cancel);
+        assert!(file.read_layer().is_none());
+        cancel.store(false,Ordering::Relaxed);
+        file.write_layer(&[&[0.0,1.0,-1.0,0.25],&[0.5,0.0]],&cancel);
+        let p=file.read_layer().unwrap();assert_eq!(p,vec![vec![0.0,1.0,-1.0,0.25],vec![0.5,0.0]]);
+        let _=std::fs::remove_dir_all(dir);
+    }
     #[test]
     fn variable_tail_roundtrip_and_empty_page() {
         let dir=std::env::temp_dir().join(format!("jka-adaptive-cache-test-{}",std::process::id()));

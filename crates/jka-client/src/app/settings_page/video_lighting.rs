@@ -98,7 +98,7 @@ impl App {
             | "Lightmap atlas extent" | "Material atlas density" | "RC probe spacing"
             | "RC base ray dimension" | "RC cascades" | "Split RC probe spacing"
             | "Split RC probe budget (log2)" | "RNM bake density" | "Surfel placement scale"
-                => if crate::renderer::rc_world_bounce_mode() != 0 { "GI method" } else { "World GI" },
+                => if crate::renderer::rc_world_bounce_mode(self.video.active_relighting_mode()) != 0 { "GI method" } else { "World GI" },
             "RT ray budget" | "RT regional TAA" | "RT samples" | "Dynamic light falloff"
             | "Promote emissive FX to lights" | "Dynamic light debug view" => "Dynamic lights",
             "Realtime nearby world shadows" | "Local light shadows"
@@ -143,7 +143,8 @@ impl App {
         if mode == 1 {
             rows.cvar_slider("Cached world texel size", "Target world units per texel for generated sunlight, lamp shadows, sky and GI. Smaller is sharper; device/bake budgets may limit effective density.", "r_cachedWorldTexel", self.cv_f("r_cachedWorldTexel"), 1.0, 64.0, 1.0);
         }
-        let world_gi = crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD);
+        let gi_sources = crate::renderer::effective_gi_sources(mode);
+        let world_gi = gi_sources & crate::renderer::GI_WORLD != 0;
         // World bounce and added lamps belong to the relit world; Off keeps the
         // authored lighting, so these rows are absent. Saved choices are retained.
         if mode != 0 {
@@ -173,11 +174,13 @@ impl App {
                 rows.reset_by(FX_TEXT[usize::from(d.promote_fx_lights.min(2))].0, vreset(u::VIDEO_ROW_PROMOTE_FX_LIGHTS));
             });
         }
-        let dynamic_gi = crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC);
-        rows.cvar_switch("Dynamic GI",
-            "Bounce light from transient gameplay lights only. Method 4 has independent history and suspends when no valid transient emitters remain. Other experimental methods still share history.",
-            "r_dynamicGI", dynamic_gi);
-        rows.pending_key("dynamic_gi");
+        let dynamic_gi = gi_sources & crate::renderer::GI_DYNAMIC != 0;
+        if mode != 0 {
+            rows.cvar_switch("Dynamic GI",
+                "Bounce light from transient gameplay lights only. Method 4 has independent history and suspends when no valid transient emitters remain. Other experimental methods still share history.",
+                "r_dynamicGI", dynamic_gi);
+            rows.pending_key("dynamic_gi");
+        }
         if developer && v.dynamic_lights != DynamicLightsMode::Off {
             rows.subsettings(|rows| {
                 if matches!(v.dynamic_lights, DynamicLightsMode::PerPixelForwardPlus | DynamicLightsMode::RayTracedHardware) {
@@ -283,25 +286,25 @@ impl App {
 
     fn lamp_light_rows(&self, rows: &mut Rows, d: &VideoSettings, relit: bool) {
         let v = &self.video;
-        rows.switch(step(u::VIDEO_ROW_EMISSIVE_AREA_LIGHTS, usize::from(v.emissive_area_lights)), "Shader source: authored surfacelight",
+        rows.choice(step(u::VIDEO_ROW_EMISSIVE_AREA_LIGHTS, usize::from(v.emissive_area_lights)), "Shader source: authored surfacelight",
             "Use mapper-authored q3map_surfacelight fixtures for added direct light and World GI (surfel methods). This is an individual source category, not a master switch.",
-            "r_emissiveAreaLights", v.emissive_area_lights);
-        rows.reset_by(on_off(d.emissive_area_lights), vreset(u::VIDEO_ROW_EMISSIVE_AREA_LIGHTS));
+            "r_emissiveAreaLights", &["Off", "1×", "2×", "3×"], usize::from(v.emissive_area_lights));
+        rows.reset_by(["Off", "1×", "2×", "3×"][usize::from(d.emissive_area_lights)], vreset(u::VIDEO_ROW_EMISSIVE_AREA_LIGHTS));
         rows.disable_last(!relit);
-        rows.switch(step(u::VIDEO_ROW_PROMOTE_SHADER_GLOW, usize::from(v.promote_shader_glow)), "Shader source: glow stages",
+        rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_GLOW, usize::from(v.promote_shader_glow)), "Shader source: glow stages",
             "Surfaces with the JKA glow marker emit light. Texture colour/energy and actual BSP surface geometry determine the light.",
-            "r_promoteShaderGlow", v.promote_shader_glow);
-        rows.reset_by(on_off(d.promote_shader_glow), vreset(u::VIDEO_ROW_PROMOTE_SHADER_GLOW));
+            "r_promoteShaderGlow", &["Off", "1×", "2×", "3×"], usize::from(v.promote_shader_glow));
+        rows.reset_by(["Off", "1×", "2×", "3×"][usize::from(d.promote_shader_glow)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_GLOW));
         rows.disable_last(!relit);
-        rows.switch(step(u::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE, usize::from(v.promote_shader_additive)), "Shader source: additive stages",
+        rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE, usize::from(v.promote_shader_additive)), "Shader source: additive stages",
             "Visible additive emission stages emit light. GL_ONE GL_ONE or SRC_ALPHA ONE: broader than glow, useful for legacy emissive materials never tagged for Dynamic Glow.",
-            "r_promoteShaderAdditive", v.promote_shader_additive);
-        rows.reset_by(on_off(d.promote_shader_additive), vreset(u::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE));
+            "r_promoteShaderAdditive", &["Off", "1×", "2×", "3×"], usize::from(v.promote_shader_additive));
+        rows.reset_by(["Off", "1×", "2×", "3×"][usize::from(d.promote_shader_additive)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE));
         rows.disable_last(!relit);
-        rows.switch(step(u::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE, usize::from(v.promote_shader_emissive)), "Shader source: emissive maps",
+        rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE, usize::from(v.promote_shader_emissive)), "Shader source: emissive maps",
             "Emissive companion textures emit light. _emissive/_emission/_emit/_glow maps; mostly-black masks are energy/coverage weighted so the surface is not a full-white emitter.",
-            "r_promoteShaderEmissive", v.promote_shader_emissive);
-        rows.reset_by(on_off(d.promote_shader_emissive), vreset(u::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE));
+            "r_promoteShaderEmissive", &["Off", "1×", "2×", "3×"], usize::from(v.promote_shader_emissive));
+        rows.reset_by(["Off", "1×", "2×", "3×"][usize::from(d.promote_shader_emissive)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE));
         rows.disable_last(!relit);
     }
 

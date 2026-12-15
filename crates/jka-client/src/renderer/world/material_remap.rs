@@ -236,7 +236,7 @@ impl Renderer {
         let Some(world) = self.world.as_ref() else { return Err("no resident world".into()) };
         // The packed RC atlas is tied to this exact material/index table.
         // Use the existing full reconstruction fallback for RC-loaded maps.
-        if world.rc_static_scene.is_some() || crate::renderer::rc_material_capture_requested() {
+        if world.rc_static_scene.is_some() || crate::renderer::rc_material_capture_requested(self.relighting_mode) {
             return Err("RC hit table requires full material reconstruction".into());
         }
         if world.remap_asset_source != map.base.source || world.remap_asset_hash != map.base.map_hash

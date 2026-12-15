@@ -1,6 +1,6 @@
 
 float4 static_csm_composed_sun(float3 lightmap, float flux, VertexOut input, float4 refined) {
-    if ((lighting_settings.baked_sun_debug_mode.z & 8u) == 0u || lighting_settings.runtime_sun_radiance.w < 0.5) {
+    if ((lighting_settings.baked_sun_debug_mode.z & 8u) == 0u || (!ENABLE_RUNTIME_CELESTIAL || lighting_settings.runtime_sun_radiance.w < 0.5)) {
         return float4(0.0);
     }
     let depth = max(dot(input.world_position - camera.camera_pos_time.xyz,
@@ -12,7 +12,13 @@ float4 static_csm_composed_sun(float3 lightmap, float flux, VertexOut input, flo
     if (aux.g > 0.5) { return float4(0.0); }
     let unshadowed = flux + aux.r * 4.0;
     let radiance = lighting_settings.runtime_sun_radiance.rgb;
-    let csm = max(lightmap + radiance * (unshadowed * sun_shadow_transmission(input, input.world_normal) - flux), float3(0.0));
+    VertexOut shadow_input = input;
+    shadow_input.world_position = twShadow(input.world_position, input.world_normal, input.clip_position.xy);
+    let sun_visible = sun_shadow_transmission(shadow_input, input.world_normal);
+    var csm = max(lightmap + radiance * (unshadowed * sun_visible - flux), float3(0.0));
+    if (ENABLE_TIDEWATER_LIGHTING) {
+        csm = max((lightmap - radiance * flux) * twAmbient(input.world_position, input.world_normal) + radiance * unshadowed * sun_visible * twDirect(input.world_position, input.world_normal), float3(0.0));
+    }
     if (inside >= 1.0) { return float4(csm, 1.0); }
     var baked = refined.rgb;
     if (refined.a > 0.0) {
@@ -31,7 +37,11 @@ float3 shade_composed_sun(float3 lightmap, float flux, VertexOut input) {
     if (static_csm.w > 0.5) { return static_csm.rgb; }
     if (refined.a <= 0.0) { return refined.rgb; }
     let visibility = lightmap_moving_sun_visibility(input);
-    if (lighting_settings.runtime_sun_radiance.w > 0.5) {
+    if ((ENABLE_RUNTIME_CELESTIAL && lighting_settings.runtime_sun_radiance.w > 0.5)) {
+        if (ENABLE_TIDEWATER_LIGHTING) {
+            let sun = lighting_settings.runtime_sun_radiance.rgb * refined.a;
+            return max((refined.rgb - sun) * twAmbient(input.world_position, input.world_normal) + sun * (1.0 - (1.0-visibility)*shadow_settings.params.z) * twDirect(input.world_position, input.world_normal), float3(0.0));
+        }
         return max(refined.rgb-lighting_settings.runtime_sun_radiance.rgb*refined.a*(1.0-visibility)*shadow_settings.params.z,float3(0.0));
     }
     if (visibility >= 0.9999) { return lightmap; }

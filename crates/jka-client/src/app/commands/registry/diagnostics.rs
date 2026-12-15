@@ -445,7 +445,8 @@ commands! {
 
     cmd_surfel_stats ["surfel_stats", ] ("surfel_stats", "Measure eight frames of Wicked surfel gathers, temporal blending, history-only reuse and candidate contribution. Results appear in latest.log.", CommandScope::Always) |self, _command| {
         if crate::renderer::rc_method() != 3
-            || (crate::renderer::rc_debug_mode() == 0 && crate::renderer::rc_world_bounce_mode() == 0)
+            || (crate::renderer::effective_rc_debug_mode(self.video.active_relighting_mode()) == 0
+                && crate::renderer::rc_world_bounce_mode(self.video.active_relighting_mode()) == 0)
         {
             self.push_console_line("surfel_stats requires active Wicked surfel GI (r_rcMethod 3).".to_owned());
         } else {

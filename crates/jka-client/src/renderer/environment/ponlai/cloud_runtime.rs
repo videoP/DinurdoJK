@@ -223,14 +223,32 @@ impl CloudGpu {
     pub fn clamp_sampler(&self)->&wgpu::Sampler{&self.clamp}
     pub fn dome_sampler(&self)->&wgpu::Sampler{&self.dome_sampler}
     pub fn encode(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,atmo:&super::Atmosphere,uniforms:&mut Uniforms)->Result<(),String>{
+        self.encode_band(device,encoder,atmo,uniforms,None)
+    }
+    /// Invocations of one whole dispatch of `name` at the current view size.
+    pub fn dispatch_count(&self,name:&str)->Result<u32,String>{
+        let k=self.kernels.get(name).ok_or_else(||format!("No dynamic kernel {name}"))?;
+        Ok(match name{"cloud-view-trace"|"cloud-view-high"|"cloud-view-box"=>self.view.trace_width*self.view.trace_height,"cloud-view-resolve-a"|"cloud-view-resolve-b"=>self.view.width*self.view.height,_=>k.default_count()})
+    }
+    /// `band` = instances [start, end) of the dispatch; only kernels with the
+    /// engine `engineIndexBase` field (cloud-view-trace) can be banded. The bands of
+    /// one dispatch together run exactly the same instances as the whole dispatch.
+    pub fn encode_band(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,atmo:&super::Atmosphere,uniforms:&mut Uniforms,band:Option<(u32,u32)>)->Result<(),String>{
         let name=uniforms.spec.name;let k=self.kernels.get(name).ok_or_else(||format!("No dynamic kernel {name}"))?;
-        let count=match name{"cloud-view-trace"|"cloud-view-high"|"cloud-view-box"=>self.view.trace_width*self.view.trace_height,"cloud-view-resolve-a"|"cloud-view-resolve-b"=>self.view.width*self.view.height,_=>k.default_count()};
+        let banded=k.spec.fields.iter().any(|f|f.name=="engineIndexBase");
+        if band.is_some()&&!banded{return Err(format!("{name}: dispatch cannot be banded"));}
+        let whole=match name{"cloud-view-trace"|"cloud-view-high"|"cloud-view-box"=>self.view.trace_width*self.view.trace_height,"cloud-view-resolve-a"|"cloud-view-resolve-b"=>self.view.width*self.view.height,_=>k.default_count()};
         // Three's trailing dispatch-count uniform is part of the generated ABI.
         // Engine-added fields (`engine*`, e.g. engineHorizonCloud) are appended after upstream's
         // trailing count, so the count is the last non-engine field.
         let count_field=k.spec.fields.iter().rev().find(|f|!f.name.starts_with("engine")).ok_or("missing count field")?;
         if count_field.scalar!="u32"||!count_field.source.is_empty(){return Err(format!("{name}: unexpected dispatch-count field"));}
-        uniforms.set(count_field.name,&[count as f64])?;
+        let (start,end)=band.unwrap_or((0,whole));
+        if start>=end||end>whole{return Err(format!("{name}: invalid band {start}..{end} of {whole}"));}
+        // The upstream bounds check compares the absolute instance index to the count.
+        uniforms.set(count_field.name,&[end as f64])?;
+        if banded{uniforms.set("engineIndexBase",&[start as f64])?;}
+        let count=end-start;
         if name.starts_with("cloud-view-"){let width=if name.starts_with("cloud-view-resolve"){self.view.width}else{self.view.trace_width};let field=k.spec.fields.first().ok_or("missing width")?;uniforms.set(field.name,&[width as f64])?;}
         let mut resources=Vec::new();for b in k.spec.bindings.iter().filter(|b|b.binding!=k.spec.uniform_binding){
             let resource=match b.kind{
@@ -243,3 +261,4 @@ impl CloudGpu {
         k.encode(device,encoder,uniforms,&resources,count)
     }
 }
+

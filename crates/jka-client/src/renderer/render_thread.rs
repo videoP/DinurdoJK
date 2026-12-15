@@ -951,6 +951,8 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
     let effective_lighting = video.effective_relighting();
     // Session-only A/B still needs to apply if changed before renderer startup.
     renderer.set_post_effects(PostEffects {
+        view_projection: video.view_projection,
+        view_projection_strength: video.view_projection_strength,
         thermal_vision: video.thermal_vision,
         hdr: video.hdr,
             hdr_paper_white: video.hdr_paper_white,
@@ -1152,7 +1154,7 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
     renderer.set_dynamic_light_falloff(video.dynamic_light_falloff);
     renderer.set_rt_trace_rate(video.rt_trace_rate);
     renderer.set_map_light_simulation(effective_lighting.map_light_simulation);
-    renderer.set_added_map_light_sources(video.added_map_light_sources());
+    renderer.set_added_map_light_sources(video.added_map_light_sources(), video.added_map_light_strengths());
     renderer.set_lamp_shadow_sources(video.baked_local_sources);
     renderer.set_entity_ambient_lighting(video.entity_ambient_lighting);
     renderer.set_local_light_shadows(video.local_light_shadows);
@@ -1355,6 +1357,8 @@ pub(in crate::renderer) fn render_thread_main(
     let mut shake_rng = crate::camera::ShakeRng::default();
     let mut motion_camera_sample_dt = 1.0 / 120.0;
     let mut motion_camera_changed_at = Instant::now();
+    let mut fishing_wave_sent: Option<(u64,u32,f32)> = None;
+    let mut fishing_wave_sent_at=Instant::now();
 
     // Owned exclusively by this thread. There is no shared collection state,
     // and each successful frame adds one small, allocation-free PerfRow.
@@ -1898,6 +1902,12 @@ pub(in crate::renderer) fn render_thread_main(
                         renderer.coastal_enabled = enabled;
                         renderer.coastal_pool = pool;
                         renderer.coastal_atlas = atlas;
+                        let same_source = match (&renderer.upstream_shore_source, &upstream_source) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !same_source { renderer.marine_fish.clear(); }
                         renderer.upstream_shore_source = upstream_source;
                     }
                     Ok(RenderCommand::SetRelightBakeDeferred(deferred)) => {
@@ -2265,8 +2275,8 @@ pub(in crate::renderer) fn render_thread_main(
                             lightmap_only,
                         );
                     }
-                    Ok(RenderCommand::SetAddedMapLightSources(mask)) => {
-                        renderer.set_added_map_light_sources(mask);
+                    Ok(RenderCommand::SetAddedMapLightSources(mask, strengths)) => {
+                        renderer.set_added_map_light_sources(mask, strengths);
                     }
                     Ok(RenderCommand::SetLampShadowSources(sources)) => {
                         renderer.set_lamp_shadow_sources(sources);
@@ -3055,6 +3065,9 @@ pub(in crate::renderer) fn render_thread_main(
                     renderer.dynamic_model_renderer.set_studio_lights(&[],&renderer.queue);
                     return renderer.render_asset_preview(&frame_camera,&[]);
                 }
+                if let Some(ocean)=renderer.ocean.as_mut(){
+                    ocean.set_fishing_wave_request(if preparation_only{None}else{snapshot.fishing_wave});
+                }
                 renderer.render(
                     &frame_camera,
                     snapshot.player_position,
@@ -3092,6 +3105,16 @@ pub(in crate::renderer) fn render_thread_main(
                 }
             }
         };
+        if render_result.is_ok() && snapshot.fishing_wave.is_some()
+            && fishing_wave_sent_at.elapsed().as_secs_f32()>=1.0/30.0 {
+            if let Some(sample)=renderer.ocean.as_ref().and_then(|o|o.fishing_wave_sample()) {
+                let id=(sample.request.map,sample.request.cast,sample.time);
+                if fishing_wave_sent!=Some(id){
+                    fishing_wave_sent=Some(id);fishing_wave_sent_at=Instant::now();
+                    let _=proxy.send_event(UserEvent::FishingWave(sample));
+                }
+            }
+        }else if snapshot.fishing_wave.is_none(){fishing_wave_sent=None;}
         let sun_status = renderer.static_sun_bake_status();
         if last_sun_bake_status != Some(sun_status) {
             last_sun_bake_status = Some(sun_status);

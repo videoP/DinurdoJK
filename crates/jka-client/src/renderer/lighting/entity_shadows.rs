@@ -38,7 +38,9 @@ pub(in crate::renderer) fn live_csm_region(
         }
     }
     if include_models {
-        let mut min=Vec3::splat(f32::INFINITY); let mut max=Vec3::splat(f32::NEG_INFINITY);
+        // Project each caster's own box: one world AABB around scattered items
+        // spans the whole cascade between them, and every receiver inside the
+        // region pays the cascade filter for no shadow.
         for model in models.iter().filter(|m|m.raster_visible && entities.is_none_or(|e| e.contains(&m.entity_num)) && matches!(m.alpha_mode,
             crate::renderer::DynamicModelAlphaMode::Opaque | crate::renderer::DynamicModelAlphaMode::Mask)) {
             if let Some(skin)=model.ghoul2_gpu.as_ref() {
@@ -46,9 +48,10 @@ pub(in crate::renderer) fn live_csm_region(
                 add_box((origin-Vec3::splat(radius)).to_array(),(origin+Vec3::splat(radius)).to_array());continue;
             }
             if model.fx_gpu_sprites.is_some() {return [-1.0,-1.0,1.0,1.0];}
+            let mut min=Vec3::splat(f32::INFINITY); let mut max=Vec3::splat(f32::NEG_INFINITY);
             for vertex in model.vertices.iter() {let p=Vec3::from_array(vertex.position);min=min.min(p);max=max.max(p);}
+            if min.is_finite() {add_box(min.to_array(),max.to_array());}
         }
-        if min.is_finite() {add_box(min.to_array(),max.to_array());}
     }
     if !low.is_finite() {return [1.0,1.0,-1.0,-1.0];}
     let pad=0.02;

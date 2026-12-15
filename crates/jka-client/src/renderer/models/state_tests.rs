@@ -320,6 +320,7 @@ fn fx_survives_raster_rt_and_back_preparation() {
                     &device,
                     &queue,
                     std::slice::from_ref(&surface),
+                    glam::Vec3::ZERO,
                     None,
                     None,
                     false,

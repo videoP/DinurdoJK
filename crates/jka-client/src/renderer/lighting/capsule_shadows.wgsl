@@ -4,7 +4,7 @@ const MESH_ENABLED:bool = false;
 const V4_REFERENCE:bool = false;
 const SAMPLE_COUNT:u32 = 1u;
 const TILE:u32 = 8u;
-struct CameraData { inv_view_proj:mat4x4<f32>, eye:vec4<f32>, view_proj:mat4x4<f32>, tile:vec4<u32>, sun_view_proj:mat4x4<f32>, sun:vec4<f32>, screen:vec4<f32> };
+struct CameraData { inv_view_proj:mat4x4<f32>, eye:vec4<f32>, view_proj:mat4x4<f32>, tile:vec4<u32>, sun_view_proj:mat4x4<f32>, sun:vec4<f32>, screen:vec4<f32>, csm_view_proj:array<mat4x4<f32>,4>, csm_texel_sizes:vec4<f32>, csm_splits:vec4<f32>, csm_forward:vec4<f32>, csm_params:vec4<f32> };
 struct Capsule { a:vec4<f32>, b:vec4<f32> };
 struct DirectLight { source:vec4<f32>, params:vec4<f32> };
 struct Group { rect:vec4<f32>, light:vec4<f32>, params:vec4<f32>, span:vec4<u32>, low:vec4<f32>, high:vec4<f32>, grid:vec4<f32>, weights:vec4<f32>, lights:array<DirectLight,4> };
@@ -183,21 +183,39 @@ fn model_proxy_weight(p:vec3<f32>,n:vec3<f32>,a:vec3<f32>,b:vec3<f32>,r:f32)->f3
 fn receiver_sun(p:vec3<f32>,n:vec3<f32>)->f32 {
     if camera.sun.w<0.5 {return 1.0;}
     let toward=camera.sun.xyz;
-    let clip=camera.sun_view_proj*vec4<f32>(p+toward*1.5,1.0);
+    var layer=SUN_LAYER;
+    var clip:vec4<f32>;
+    let current=camera.csm_params.x>0.5;
+    if current {
+        let depth=max(dot(p-camera.eye.xyz,camera.csm_forward.xyz),0.0);
+        layer=0;
+        if depth>camera.csm_splits.x {layer=1;}
+        if depth>camera.csm_splits.y {layer=2;}
+        if depth>camera.csm_splits.z {layer=3;}
+        if depth>camera.csm_splits.w {return 0.0;}
+        let offset=n*(camera.csm_texel_sizes[u32(layer)]*camera.csm_params.w)+toward*camera.csm_params.z;
+        clip=camera.csm_view_proj[u32(layer)]*vec4<f32>(p+offset,1.0);
+    } else {
+        clip=camera.sun_view_proj*vec4<f32>(p+toward*1.5,1.0);
+    }
     if clip.w<=0.0 {return 0.0;}
     let ndc=clip.xyz/clip.w;
     if any(abs(ndc.xy)>=vec2<f32>(0.995)) || ndc.z<=0.0 || ndc.z>=1.0 {return 0.0;}
     let dims=vec2<i32>(textureDimensions(sun_depth));
     let texel=(ndc.xy*vec2<f32>(0.5,-0.5)+vec2<f32>(0.5))*vec2<f32>(dims);
     let sky_receiver=0.5+atan(ndc.z)/3.14159265358979323846;
-    let bias=0.00035+0.001*(1.0-max(dot(n,toward),0.0));
+    let bias=select(0.00035+0.001*(1.0-max(dot(n,toward),0.0)),0.0,current);
     var sum=0.0;
     for(var k=0;k<5;k++) {
         let off=vec2<f32>(select(select(-1.0,1.0,(k&1)!=0),0.0,k==0),select(select(-1.0,1.0,(k&2)!=0),0.0,k==0));
         let loc=clamp(vec2<i32>(floor(texel+off)),vec2<i32>(0),dims-vec2<i32>(1));
-        let sky=textureLoad(sun_sky,loc,SUN_LAYER,0);
-        let caster=textureLoad(sun_depth,loc,SUN_LAYER,0);
-        if sky>0.000001 && sky>=sky_receiver-0.0005 && ndc.z+bias>=caster {sum+=1.0;}
+        var sky_ok=true;
+        if !current || camera.csm_params.y>0.5 {
+            let sky=textureLoad(sun_sky,loc,layer,0);
+            sky_ok=sky>0.000001 && sky>=sky_receiver-0.0005;
+        }
+        let caster=textureLoad(sun_depth,loc,layer,0);
+        if sky_ok && ndc.z+bias>=caster {sum+=1.0;}
     }
     return sum*0.2;
 }
@@ -288,6 +306,7 @@ fn multi_direct(g:Group,p:vec3<f32>,sample_p:vec3<f32>,n:vec3<f32>,model:bool)->
             // Receiver visibility changes the contribution, not the length
             // or the source classification of the entire projected shadow.
             if mapped {weight*=receiver_sun(p,n);}
+            else if camera.screen.z>0.5 {continue;} // no matching relit visibility: never darken ambient blindly
             fade_start=(128.0*0.65)/reach;
         }
         if weight<=0.001 {continue;}

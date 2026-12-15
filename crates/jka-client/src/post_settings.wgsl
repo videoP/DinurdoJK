@@ -2,7 +2,7 @@
 // binds the post buffer (post.wgsl and rain_haze_mask.wgsl); it must match the
 // field order of `PostUniform` in renderer.rs, which a unit test checks.
 struct PostSettings {
-    color: vec4<f32>, // gamma, tone mapping (0..1 SDR ACES / 3 HDR output / 4 native AgX), bloom (0 off, 1 on), ssao
+    color: vec4<f32>, // gamma, tone mapping (0..1 SDR ACES / 3 HDR output / 4 native AgX / 6 Ponlai grade), bloom (0 off, 1 on), ssao
     aa: vec4<f32>, // fxaa, viewport width, viewport height, taa
     taa_params: vec4<f32>, // x HDR scene, y reflection debug, z reflection quality, w reserved
     scene: vec4<f32>, // contact shadows, volumetric fog, ssr, history valid
@@ -42,4 +42,7 @@ struct PostSettings {
     cloud_prev_view_proj: mat4x4<f32>,
     prev_view_proj: mat4x4<f32>,
     motion_prev_view_proj: mat4x4<f32>,
+    // Ponlai whole-frame grade (tone mapping 6): balance columns 0..2, desaturate/cool 3, tone in 4..6,
+    // tone out 7..9, curve numerator 10 / denominator 11, shade 12, highlight grey 13.
+    ponlai_grade: array<vec4<f32>, 14>,
 };

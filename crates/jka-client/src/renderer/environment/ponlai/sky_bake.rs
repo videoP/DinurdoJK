@@ -8,6 +8,8 @@ const ID3:[f64;9]=[1.,0.,0.,0.,1.,0.,0.,0.,1.];
 /// The environment's PMREM source (Sky.ts `reflectionSource`): an equirect at the top tier's
 /// `environmentSource` width (Quality.ts: 1024), half as tall, half float.
 pub const ENVIRONMENT_SOURCE:[u32;2]=[1024,512];
+/// The seen panorama (Sky.ts `equirect`, 512 x 256): what the sea reflects (Water.ts `sky.sample`).
+pub const SEEN_PANORAMA:[u32;2]=[512,256];
 struct Target { _texture:wgpu::Texture, view:wgpu::TextureView }
 impl Target {
     fn new(device:&wgpu::Device,label:&str,w:u32,h:u32,format:wgpu::TextureFormat)->Self{
@@ -29,11 +31,13 @@ impl SkyBake{
     pub fn new(device:&wgpu::Device,language:ShaderLanguage)->Result<Self,String>{
         use wgpu::TextureFormat as F;let pass=|name,format|RasterPass::new(device,name,language,&[format]);
         let sampler=|label,u|device.create_sampler(&wgpu::SamplerDescriptor{label:Some(label),address_mode_u:u,min_filter:wgpu::FilterMode::Linear,mag_filter:wgpu::FilterMode::Linear,..Default::default()});
-        Ok(Self{upper:pass("sky-upper-layer",F::Rgba16Float)?,deck:pass("sky-deck-irradiance",F::Rgba32Float)?,panorama:pass("sky-haze-panorama",F::Rgba16Float)?,land:pass("sky-haze-land-panorama",F::Rgba16Float)?,probe:pass("sky-haze-panorama",F::Rgba32Float)?,integral:pass("sky-probe-irradiance",F::Rgba32Float)?,clear:pass("sky-clear-irradiance",F::Rgba32Float)?,layer:Target::new(device,"Ponlai upper layer",512,128,F::Rgba16Float),deck_light:Target::new(device,"Ponlai deck irradiance",1,1,F::Rgba32Float),seen:Target::new(device,"Ponlai visible panorama dependency",512,256,F::Rgba16Float),source:Target::new(device,"Ponlai environment source",ENVIRONMENT_SOURCE[0],ENVIRONMENT_SOURCE[1],F::Rgba16Float),small:Target::new(device,"Ponlai meter probe",64,32,F::Rgba32Float),irradiance:Target::new(device,"Ponlai sky irradiance and meter",1,1,F::Rgba32Float),clear_light:Target::new(device,"Ponlai clear irradiance",1,1,F::Rgba32Float),repeat:sampler("Ponlai panorama repeat",wgpu::AddressMode::Repeat),clamp:sampler("Ponlai LUT clamp",wgpu::AddressMode::ClampToEdge)})
+        Ok(Self{upper:pass("sky-upper-layer",F::Rgba16Float)?,deck:pass("sky-deck-irradiance",F::Rgba32Float)?,panorama:pass("sky-haze-panorama",F::Rgba16Float)?,land:pass("sky-haze-land-panorama",F::Rgba16Float)?,probe:pass("sky-haze-panorama",F::Rgba32Float)?,integral:pass("sky-probe-irradiance",F::Rgba32Float)?,clear:pass("sky-clear-irradiance",F::Rgba32Float)?,layer:Target::new(device,"Ponlai upper layer",512,128,F::Rgba16Float),deck_light:Target::new(device,"Ponlai deck irradiance",1,1,F::Rgba32Float),seen:Target::new(device,"Ponlai visible panorama dependency",SEEN_PANORAMA[0],SEEN_PANORAMA[1],F::Rgba16Float),source:Target::new(device,"Ponlai environment source",ENVIRONMENT_SOURCE[0],ENVIRONMENT_SOURCE[1],F::Rgba16Float),small:Target::new(device,"Ponlai meter probe",64,32,F::Rgba32Float),irradiance:Target::new(device,"Ponlai sky irradiance and meter",1,1,F::Rgba32Float),clear_light:Target::new(device,"Ponlai clear irradiance",1,1,F::Rgba32Float),repeat:sampler("Ponlai panorama repeat",wgpu::AddressMode::Repeat),clamp:sampler("Ponlai LUT clamp",wgpu::AddressMode::ClampToEdge)})
     }
     pub(super) fn irradiance_texture(&self)->&wgpu::Texture{&self.irradiance._texture}
     /// The environment's source as the last `encode` stored it (radiance x 2^panoramaStops).
     pub(super) fn environment_texture(&self)->&wgpu::Texture{&self.source._texture}
+    /// The seen panorama as the last `encode` stored it (the same store as the source).
+    pub(super) fn seen_texture(&self)->&wgpu::Texture{&self.seen._texture}
     /// Borrow completed outputs without dispatching the bake again.
     pub fn products(&self,state:&FrameState)->Result<Products<'_>,String>{
         let store=2f64.powf(scalar(state,"sky.panoramaStops")?);

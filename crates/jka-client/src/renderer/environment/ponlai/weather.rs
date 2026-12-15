@@ -88,6 +88,9 @@ pub fn overcast_deck_light(e:f64)->f64{smooth01((e+6.)/6.)}
 pub fn deck_light(e:f64,clouded:f64,overcast:f64)->f64{(clouded-overcast)*deck_ramp(e)+overcast*overcast_deck_light(e)}
 pub fn deck_sky_gain(e:f64,clouded:f64,overcast:f64)->f64{1.+2.*deck_light(e,clouded,overcast)}
 pub fn deck_sky_gap(e:f64,clouded:f64,overcast:f64)->f64{2.*(clouded-overcast)*deck_ramp(e)}
+/// AmbientRelight.ts `lowSunSkyLift` (LOW_SUN_SKY at its defaults): a low sun's lift of the sky's
+/// light, a gain (1 for none) at the sun's `elevation` (degrees) under the clouded share.
+pub fn low_sun_sky_lift(elevation:f64,clouded:f64)->f64{let(size,floor,floor_full,from,to)=(0.3,8.,17.,20.,35.);let shape=smooth01((elevation-floor)/(floor_full-floor))*(1.-smooth01((elevation-from)/(to-from)));let stops=size*shape*(1.-clouded);if stops>0.{2_f64.powf(stops)}else{1.}}
 pub fn clouded_high_sun(e:f64,mix:[f64;4],low:f64)->f64{clouded_share(mix)*smooth01((e-low)/(40.-low))}
 pub fn day_sky_at(level:f64,exponent:f64,e:f64)->f64{level*(e.to_radians().sin().max(12_f64.to_radians().sin())/18_f64.to_radians().sin()).powf(-exponent)}
 

@@ -137,6 +137,14 @@ impl CvarScalar for u8 {
     }
 }
 
+impl CvarScalar for u16 {
+    fn cvar_value(self) -> CvarValue { CvarValue::Int(self.into()) }
+    fn from_cvar_value(value: CvarValue) -> Result<Self, String> {
+        match value { CvarValue::Int(v) => Self::try_from(v).map_err(|_| "integer exceeds u16 range".into()),
+            _ => Err("expected integer cvar".into()), }
+    }
+}
+
 impl CvarScalar for u32 {
     fn cvar_value(self) -> CvarValue { CvarValue::Int(i32::try_from(self).expect("u32 cvar exceeds i32 domain")) }
     fn from_cvar_value(value: CvarValue) -> Result<Self, String> {

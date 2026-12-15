@@ -13,7 +13,7 @@ use crate::ui::PlanarReflectionDebugMode;
 
 const LEVELS: [(&str, &str); 4] = [("0", "Off"), ("1", "Basic"), ("2", "Verbose"), ("3", "Trace")];
 const CULL_LABELS: [&str; 4] = ["Off", "Counters only", "Hi-Z only", "Rejection reasons"];
-const WIREFRAME: [(u32, &str, &str); 9] = [
+const WIREFRAME: [(u32, &str, &str); 11] = [
     (u::wireframe::MAP, "Wireframe: map", "BSP/map triangles (excluding promoted ocean clipmaps)."),
     (u::wireframe::PLAYERS, "Wireframe: players", "Player Ghoul2/MD3 geometry, including GPU-skinned surfaces."),
     (u::wireframe::ENTITIES, "Wireframe: entities", "Items, vehicles, model entities and inline BSP brush movers."),
@@ -22,6 +22,8 @@ const WIREFRAME: [(u32, &str, &str); 9] = [
     (u::wireframe::OCEAN, "Wireframe: ocean", "Promoted ocean clipmap triangles after wave displacement."),
     (u::wireframe::RIVER, "Wireframe: river", "The river grid after solved surface and wave displacement, including dry cells."),
     (u::wireframe::LAVA, "Wireframe: lava", "The promoted lava mesh after wave displacement: only the chunks drawn this frame."),
+    (u::wireframe::REEF, "Wireframe: coral reef", "Actual visible coral and sponge triangles at their selected LOD, after sway and deformation."),
+    (u::wireframe::FISH, "Wireframe: procedural fish", "Animated marine fish triangles, using the same instances and LOD as the shaded pass."),
     (u::wireframe::DEFORMATION, "Wireframe: surface deformation", "3D Snowflow/footprint shell geometry after deformation."),
 ];
 

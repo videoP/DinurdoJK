@@ -1582,7 +1582,7 @@ pub fn ninja_coast_vortex_module(material: &str, vortex: &str, slw: &str, steps:
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CoastVariant { Full, Clipmap, Adaptive, Reduced, LateFft }
+enum CoastVariant { Full, Clipmap, Adaptive, Reduced, LateFft, OptimizedFft }
 
 /// Private Fluid Ninja Coast material on the same vendor vertex entry.
 /// `open_sea` (`r_ninjaCoastDeepWater` > 0) also compiles the compact (Optimized)
@@ -1590,6 +1590,10 @@ enum CoastVariant { Full, Clipmap, Adaptive, Reduced, LateFft }
 /// the shore band (`JKA_NINJA_OPEN_SEA`).
 pub fn ninja_coast_module(material: &str, slw: &str, steps: u32, ssr: bool, open_sea: bool) -> Result<wgpu::naga::Module, String> {
     ninja_coast_variant(material, slw, steps, ssr, open_sea, CoastVariant::Full)
+}
+
+pub fn ninja_coast_optimized_module(material: &str, slw: &str, steps: u32, ssr: bool) -> Result<wgpu::naga::Module, String> {
+    ninja_coast_variant(material, slw, steps, ssr, true, CoastVariant::OptimizedFft)
 }
 
 pub fn ninja_coast_clipmap_module(material: &str, slw: &str, steps: u32, ssr: bool) -> Result<wgpu::naga::Module, String> {
@@ -1634,6 +1638,7 @@ fn ninja_coast_variant(material: &str, slw: &str, steps: u32, ssr: bool, open_se
     host.push_str(match variant {
         CoastVariant::Clipmap => include_str!("ninja_coast_wave_clipmap.wgsl"),
         CoastVariant::Adaptive => include_str!("ninja_coast_adaptive.wgsl"),
+        CoastVariant::OptimizedFft => include_str!("ninja_coast_optimized_fft.wgsl"),
         CoastVariant::Full | CoastVariant::Reduced | CoastVariant::LateFft => "",
     });
     ninja_surface_module(material, slw, steps, ssr, &host, true, variant)
@@ -1662,6 +1667,18 @@ fn ninja_surface_module(material: &str, slw: &str, steps: u32, ssr: bool, host: 
         if source.matches(from).count() != 1 { return Err("Coast open-sea foam import anchor changed".into()); }
         source = source.replace(from, "#import naval_ocean::foam::{FoamPatterns, FOAM_GLOSS,");
     }
+    if variant == CoastVariant::OptimizedFft {
+        // Only this dedicated offshore module carries the extra interpolants.
+        // Keep the existing position calculation exactly the same.
+        for (from, to) in [
+            ("scatter, copies_grad, mix_zero", "scatter, copies_grad, copies_level, mix_zero"),
+            ("@location(1) world: vec3<f32>,", "@location(1) world: vec3<f32>,\n    @location(2) heavy_d: vec4<f32>,\n    @location(3) heavy_e: vec4<f32>,\n    @location(4) medium_d: vec4<f32>,\n    @location(5) medium_e: vec4<f32>,\n    @location(6) medium_old: f32,"),
+            ("output.world = world;\n    return output;", "output.world = world;\n    let heavy = ninja_opt_vertex_band(grid, spacing, 0);\n    let medium = ninja_opt_vertex_band(grid, spacing, 1);\n    output.heavy_d = heavy.d;\n    output.heavy_e = heavy.e;\n    output.medium_d = medium.d;\n    output.medium_e = medium.e;\n    output.medium_old = ninja_opt_vertex_old(grid, spacing);\n    return output;"),
+        ] {
+            if source.matches(from).count() != 1 { return Err(format!("Ninja optimized FFT anchor changed: {from}")); }
+            source = source.replace(from, to);
+        }
+    }
     if matches!(variant, CoastVariant::Adaptive | CoastVariant::Reduced) {
         source = jka_invariant_position(&source);
     }
@@ -1681,6 +1698,7 @@ fn ninja_surface_module(material: &str, slw: &str, steps: u32, ssr: bool, host: 
         CoastVariant::Adaptive => Some("JKA_NINJA_ADAPTIVE"),
         CoastVariant::Reduced => Some("JKA_NINJA_REDUCED"),
         CoastVariant::LateFft => Some("JKA_NINJA_LATE_FFT"),
+        CoastVariant::OptimizedFft => Some("JKA_NINJA_OPTIMIZED_FFT"),
         CoastVariant::Full => None,
     };
     if let Some(def) = variant_def { defs.insert(def.to_owned(), ShaderDefValue::Bool(true)); }

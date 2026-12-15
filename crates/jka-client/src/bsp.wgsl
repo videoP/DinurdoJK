@@ -166,6 +166,9 @@ override ENABLE_STATIC_BSP_AO: bool = true; // cached BSP ambient occlusion
 // r_staticBspAoMode atlas: AO from the world-density R8 atlas (bindings 18/19)
 // instead of the lightmap composite. Off = no atlas fetch or sample.
 override ENABLE_STATIC_BSP_AO_ATLAS: bool = false;
+// Slang strips the night-only relight paths with this; WGSL keeps the uniform test.
+override ENABLE_RUNTIME_CELESTIAL: bool = true;
+override ENABLE_FORWARD_CLOUD_SHADOWS: bool = false;
 override ENABLE_DELUXE: bool = true; // directional baked lighting (deluxemap / lightgrid) on PBR surfaces
 override ENABLE_DELUXE_SPECULAR: bool = true; // GGX lobe from the baked light direction
 override ENABLE_PLANAR_DEBUG: bool = true; // r_planarDebug views

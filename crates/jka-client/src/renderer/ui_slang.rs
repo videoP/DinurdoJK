@@ -40,6 +40,7 @@ pub(in crate::renderer) enum UiShader {
     CrtLottesFast,
     StudioTransition,
     StudioLens,
+    ViewProjection,
     /// Display encoding, UI overlay and SDR capture (`hdr_output.wgsl`).
     HdrOutput,
 }
@@ -69,6 +70,7 @@ impl UiShader {
             Self::CrtLottes => (post_ui!("crt_lottes"), &[THREE]),
             Self::CrtLottesFast => (post_ui!("crt_lottes_fast"), &[THREE]),
             Self::StudioTransition => (post_ui!("studio_transition"), &[&[0, 1, 2, 3, 4, 5, 6]]),
+            Self::ViewProjection => (post_ui!("view_projection"), &[THREE]),
             Self::StudioLens => (post_ui!("studio_lens"), &[&[0, 1, 2, 3]]),
             Self::HdrOutput => (post_ui!("hdr_output"), &[PAIR]),
         }
@@ -81,6 +83,6 @@ impl UiShader {
     ) -> wgpu::RenderPipeline {
         let (source, groups) = self.parts();
         let source = inline_includes(source);
-        native::render(device, native::Recipe { vertex: &source, fragment: &source, groups }, desc)
+        native::render(device, native::Recipe { tidewater: false, vertex: &source, fragment: &source, groups }, desc)
     }
 }

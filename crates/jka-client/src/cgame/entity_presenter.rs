@@ -2670,7 +2670,7 @@ impl EntityPresenter {
         // along the bobbing hand axes. angles_to_axis follows native JKA's
         // forward / left / up convention (cg.refdef.viewaxis).
         let view_axis = angles_to_axis(camera_angles);
-        let cg_fov = world_fov.clamp(1.0, 140.0);
+        let cg_fov = world_fov.clamp(1.0, crate::camera::MAX_CG_FOV);
         let gun_fov = if settings.fov_viewmodel != 0.0 {
             settings.fov_viewmodel.clamp(1.0, 140.0)
         } else {

@@ -560,8 +560,8 @@ impl Renderer {
         let cached_world_gi = !debug_maps && self.ray_tracing_supported
             && crate::renderer::cached_world_gi_requested(self.sun_override, self.relighting_mode);
         let rc_world = !debug_maps && self.ray_tracing_supported
-            && (crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC)
-                || (crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD) && !cached_world_gi));
+            && (crate::renderer::effective_gi_sources(self.relighting_mode)
+                & (crate::renderer::GI_DYNAMIC | if cached_world_gi { 0 } else { crate::renderer::GI_WORLD })) != 0;
         WorldShaderVariantKey {
             material_map_debug,
             // The debug fragment entries are provided by the shared WGSL module.
@@ -616,6 +616,11 @@ impl Renderer {
             static_bsp_ao: self.static_bsp_ao_enabled,
             static_bsp_ao_atlas: self.static_bsp_ao_enabled,
             baked_sun_relight: self.baked_lighting_shader_needed(),
+            // Same predicate as `runtime_sun_radiance.w`: with no celestial key
+            // light the night-only relight paths are compiled out.
+            runtime_celestial: self.runtime_celestial_enabled() && !source_map,
+            forward_cloud_shadows: !debug_maps && self.forward_cloud_shadows_active(),
+            tidewater_lighting: self.ocean_enabled && !debug_maps && self.shader_input_mode == 5 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some(),
             planar_debug: self.planar_reflection_debug_mode != PlanarReflectionDebugMode::Off,
             deluxe: self.deluxe_shader_enabled(),
             deluxe_specular: self.deluxe_shader_enabled() && self.effective_deluxe_specular() > 0.0,
@@ -759,6 +764,7 @@ impl Renderer {
 
     pub(in crate::renderer) fn sync_runtime_variant_flags(&mut self) {
         self.sync_model_wet();
+        self.sync_tidewater_receiver_binding();
         let needed = self.weather_surface_needed();
         let classic = self.classic_world_render_flags() != 0;
         let static_ao = self.static_bsp_ao_enabled;
@@ -770,11 +776,12 @@ impl Renderer {
         let surface_deformation = self.surface_deformation_shader_needed();
         let dynamic_light_debug = self.dynamic_light_debug;
         let sky_debug = self.sky_debug_shader_needed();
+        let forward_cloud_shadows = self.forward_cloud_shadows_active();
         let cached_world_gi = self.material_map_debug == 0 && self.ray_tracing_supported
             && crate::renderer::cached_world_gi_requested(self.sun_override, self.relighting_mode);
         let live_gi = self.material_map_debug == 0 && self.ray_tracing_supported
-            && (crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC)
-                || (crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD) && !cached_world_gi));
+            && (crate::renderer::effective_gi_sources(self.relighting_mode)
+                & (crate::renderer::GI_DYNAMIC | if cached_world_gi { 0 } else { crate::renderer::GI_WORLD })) != 0;
         if self.world_variant_pending.is_some()
             || self.world.as_ref().is_some_and(|world| {
                 let key = &world.active_pipeline_variant;
@@ -790,6 +797,8 @@ impl Renderer {
                     || key.dynamic_light_debug != dynamic_light_debug
                     || key.material_map_debug != self.material_map_debug
                     || key.sky_debug != sky_debug
+                    || (key.forward_cloud_shadows != forward_cloud_shadows && key.material_map_debug == 0)
+                    || key.tidewater_lighting != (self.material_map_debug == 0 && self.shader_input_mode == 5 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some())
                     || key.cached_world_gi != cached_world_gi
                     || key.live_gi != live_gi
             })

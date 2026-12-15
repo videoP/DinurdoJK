@@ -72,6 +72,11 @@ impl Snapshot {
 
 const POS:[wgpu::VertexAttribute;1]=wgpu::vertex_attr_array![0=>Float32x3];
 const QUAD:[wgpu::VertexAttribute;2]=[wgpu::VertexAttribute{format:wgpu::VertexFormat::Float32x2,offset:12,shader_location:0},wgpu::VertexAttribute{format:wgpu::VertexFormat::Float32x3,offset:0,shader_location:1}];
+/// Passes whose vertex stage takes three's QuadMesh `uv` (location 0) and `position` (location 1).
+/// The haze panoramas are among them: bound with positions only, their passthrough SPIR-V read
+/// an unbound location 1, the triangle collapsed and the environment source and meter probe
+/// stayed black (no validation catches it on the Slang route).
+fn quad_uv(name:&str)->bool{matches!(name,"sky-panorama-bake"|"sky-upper-layer"|"display-grade"|"sky-haze-panorama"|"sky-haze-land-panorama")}
 fn geometry(device:&wgpu::Device,name:&str)->Result<(wgpu::Buffer,Option<wgpu::Buffer>,u32),String>{
     let make=|label,contents,usage|device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some(label),contents,usage});
     if name=="sky-dome"{
@@ -79,7 +84,7 @@ fn geometry(device:&wgpu::Device,name:&str)->Result<(wgpu::Buffer,Option<wgpu::B
         let nv=u32::from_le_bytes(bytes[0..4].try_into().unwrap());let ni=u32::from_le_bytes(bytes[4..8].try_into().unwrap());let end=8+nv as usize*12;
         if bytes.len()!=end+ni as usize*4{return Err("invalid exported dome geometry".into());}
         Ok((make("Ponlai original sphere vertices",&bytes[8..end],wgpu::BufferUsages::VERTEX),Some(make("Ponlai original sphere indices",&bytes[end..],wgpu::BufferUsages::INDEX)),ni))
-    }else if matches!(name,"sky-panorama-bake"|"sky-upper-layer"|"display-grade"){
+    }else if quad_uv(name){
         let data:[f32;15]=[-1.,3.,0.,0.,-1.,-1.,-1.,0.,0.,1.,3.,-1.,0.,2.,1.];
         Ok((make("Three QuadGeometry",bytemuck::cast_slice(&data),wgpu::BufferUsages::VERTEX),None,3))
     }else{
@@ -118,7 +123,7 @@ impl RasterPass {
                 ShaderLanguage::SlangExperimental=>crate::renderer::world::shader_input::prepare_capsule_stage(device,&super::slang_source(slang),"main",stage,&BTreeMap::new(),&ids,(1,1,1)),
             }};
             let vs=module(spec.vertex,spec.vertex_slang,crate::slang_runtime::Stage::Vertex)?;let fs=module(spec.fragment,spec.fragment_slang,crate::slang_runtime::Stage::Fragment)?;
-            let buffers=[Some(wgpu::VertexBufferLayout{array_stride:if matches!(name,"sky-panorama-bake"|"sky-upper-layer"|"display-grade"){20}else{12},step_mode:wgpu::VertexStepMode::Vertex,attributes:if matches!(name,"sky-panorama-bake"|"sky-upper-layer"|"display-grade"){&QUAD}else{&POS}})];
+            let buffers=[Some(wgpu::VertexBufferLayout{array_stride:if quad_uv(name){20}else{12},step_mode:wgpu::VertexStepMode::Vertex,attributes:if quad_uv(name){&QUAD}else{&POS}})];
             let targets:Vec<_>=formats.iter().map(|&format|Some(wgpu::ColorTargetState{format,blend:None,write_mask:wgpu::ColorWrites::ALL})).collect();
             let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some(name),layout:Some(&pl),vertex:wgpu::VertexState{module:&vs,entry_point:Some("main"),compilation_options:Default::default(),buffers:&buffers},fragment:Some(wgpu::FragmentState{module:&fs,entry_point:Some("main"),compilation_options:Default::default(),targets:&targets}),primitive:wgpu::PrimitiveState{front_face:if mirrored{wgpu::FrontFace::Cw}else{wgpu::FrontFace::Ccw},cull_mode:if name=="sky-dome"{Some(wgpu::Face::Front)}else{None},..Default::default()},depth_stencil:None,multisample:Default::default(),multiview_mask:None,cache:None});
             let (vertices,indices,count)=geometry(device,name)?;Ok(Self{spec,layouts,pipeline,vertices,indices,count})

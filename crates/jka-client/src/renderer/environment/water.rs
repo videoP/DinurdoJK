@@ -115,7 +115,7 @@ impl Renderer {
                 camera,
                 &self.water_boxes,
                 world.ocean_masks.as_ref(),
-                self.ocean_settings.underwater_cull_distance(),
+                self.ocean_settings.underwater_cull_distance_for_medium(self.ocean.as_ref().is_some_and(|gpu| gpu.tidewater_medium_ready())),
                 self.eye_wave_offset,
             )
         });
@@ -305,12 +305,18 @@ impl Renderer {
         // Atmospheric wind is renderer-global. Ocean-specific settings may
         // arrive through their legacy API, but they cannot fork the wind field.
         settings.wind = self.weather_wind;
+        // Tidewater uses the first real published map ocean, including local
+        // preview overrides. Never infer authorship from default values.
+        settings.tidewater_authored = if settings.backend == 4 {
+            self.authored_ocean_definitions.first().map(|o| o.waves.sanitize())
+        } else { None };
         let recreate = self
             .ocean
             .as_ref()
             .is_some_and(|ocean| ocean.map_size() != settings.map_size
                 || (ocean.backend() == 0) != (settings.backend == 0)
-                || (ocean.backend() == 3) != (settings.backend == 3));
+                || (ocean.backend() == 3) != (settings.backend == 3)
+                || (ocean.backend() == 4) != (settings.backend == 4));
         self.ocean_settings = settings;
         self.ocean_interaction.set_falloff(settings);
         self.ocean_interaction.configure(&self.device, &self.queue,
@@ -367,11 +373,24 @@ impl Renderer {
         descriptors: Vec<crate::ocean::authoring::AuthoredOcean>,
     ) {
         self.authored_ocean_definitions = descriptors.clone();
+        if self.ocean_settings.backend == 4 {
+            // Map load/unload, network edits and preview changes all arrive
+            // here, including when no SetOceanSettings command is sent.
+            let authored = descriptors.first().map(|o| o.waves.sanitize());
+            if self.ocean_settings.tidewater_authored != authored {
+                self.ocean_settings.tidewater_authored = authored;
+                if self.ocean_enabled {
+                    if let Some(ocean) = &mut self.ocean {
+                        ocean.set_settings(&self.queue, self.ocean_settings);
+                    }
+                }
+            }
+        }
         // Native backends (Blue Water, Hybrid) draw water only through
         // the shared ocean's promoted pools, and an authored instance would claim
         // a pool it never draws. The app folds the map's values into the shared
         // settings instead (`effective_ocean_settings`).
-        if !self.ocean_enabled || self.ocean_settings.backend == 2 {
+        if !self.ocean_enabled || matches!(self.ocean_settings.backend, 2 | 4) {
             self.authored_oceans.clear();
             return;
         }

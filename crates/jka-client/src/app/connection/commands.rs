@@ -145,12 +145,31 @@ impl App {
         if let Some(password) = self.connection_saved_password.as_ref() {
             settings.password.clone_from(password);
         }
-        let info = if let Some(version) = self.net.as_ref().and_then(|net| net.session().jk2_version()) {
+        let mut info = if let Some(version) = self.net.as_ref().and_then(|net| net.session().jk2_version()) {
             let mut info = settings.jk2_userinfo_for_version(&self.solo_client_info.model_cvar(), version);
             let powers = self.jk2_effective_forcepowers();
             jka_protocol::session::set_info_value(&mut info, b"forcepowers", powers.as_bytes());
             info
         } else { settings.userinfo_for_server(&self.solo_client_info.model_cvar(), &server_info) };
+        // Fishing is a transient appearance overlay on the normal userinfo.
+        // Never put the catch in archived color1 or overwrite cp_cosmetics/c3/c4.
+        let sling=self.fishing.sling();
+        if self.fishing_network_allowed() && sling.iter().any(|&w|w!=0) {
+            if let Some(c1)=jka_protocol::commands::info_value(&info,b"color1") {
+                let (color,hat)=crate::global_cosmetics::decode_wire(c1);
+                let (color,cosmetics)=crate::profile_wire::decode_cosmetics(c1).unwrap_or((color,
+                    crate::profile_wire::PackedCosmetics{mask:settings.cosmetics,
+                        hat:crate::profile_wire::cosmetic_id(&hat),
+                        cape:crate::profile_wire::cosmetic_id(&settings.global_cape)}));
+                if let Ok(color)=u8::try_from(color) {
+                    let encoded=crate::profile_wire::encode_fish_sling(color,cosmetics,sling);
+                    let mut candidate=info.clone();
+                    if jka_protocol::session::set_info_value(&mut candidate,b"color1",encoded.as_bytes()) && candidate.len()<1000 {
+                        info=candidate;
+                    }
+                }
+            }
+        }
         let command = [b"userinfo \"".as_slice(), &info, b"\""].concat();
         let Some(net) = self.net.as_mut() else {
             return Err("network session disappeared while queuing userinfo".to_owned());
@@ -316,8 +335,21 @@ impl App {
         let words: Vec<_> = line.split_whitespace().collect();
         let Some(&verb) = words.first() else { return false; };
         let local_active = self.game_session.as_ref().is_some_and(|session| session.live && session.local);
-        if !self.live_connected() && !local_active { return false; }
         let action = crate::app::command_registry().find(verb).and_then(|def| def.game_command);
+        // Tackle-cycle is a contextual bind, not a server saber-style command.
+        // If the user explicitly binds another cycle key, the original style
+        // key must not change their saber while fishing.
+        if self.fishing.active()&&matches!(action,Some(GameCommand::Generic(jka_movement::GENCMD_SABERATTACKCYCLE))){return true;}
+        // Explicit weapon selection (including selecting the already-held saber)
+        // and saber activation must exit the client-only fishing context first.
+        // Do not wait for a weapon ID change or for the remote taunt to expire.
+        if self.fishing.active() && matches!(action,
+            Some(GameCommand::WeaponNext | GameCommand::WeaponPrev | GameCommand::WeaponLast
+                | GameCommand::WeaponClean | GameCommand::Weapon | GameCommand::Generic(1))) {
+            self.stop_fishing();
+            self.publish_transient_ui();
+        }
+        if !self.live_connected() && !local_active { return false; }
         if let Some(selection) = action.filter(|action| {
             !matches!(action, GameCommand::Generic(_) | GameCommand::Flipkick | GameCommand::AmRun)
         }) {

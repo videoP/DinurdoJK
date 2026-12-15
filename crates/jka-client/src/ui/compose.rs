@@ -109,6 +109,7 @@ pub fn build_vertices(
         | OverlayMode::StrafeTrails
         | OverlayMode::RaceGhosts
         | OverlayMode::Telemarks
+        | OverlayMode::FishInventory
         | OverlayMode::ShaderRemap => {}
     }
     // The trace result panel used to be drawn here from `ui.surface_inspector`
@@ -199,6 +200,28 @@ pub fn build_perf_overlay_vertices(out: &mut Vec<UiVertex>, ui: &UiSnapshot, wid
     }
     draw_placed(out, ui, HudElementId::Fps, width, height, |out| {
         build_perf_column(out, ui, width, height);
+    });
+}
+
+/// Camera-relative readout, appended to the existing late-frame UI batch.
+/// A dry camera emits no vertices; the editor always has a sample to move.
+pub(crate) fn build_depth_meter_vertices(
+    out: &mut Vec<UiVertex>, ui: &UiSnapshot, depth_m: Option<f32>, w: u32, h: u32,
+) {
+    if !gameplay_hud_visible(ui, w, h) { return; }
+    let editing = ui.mode == OverlayMode::HudEdit;
+    if !editing && (!ui.video.draw_hud || !ui.hud_layout.depth_meter_enabled) { return; }
+    let Some(depth) = (if editing { Some(12.4) } else {
+        depth_m.filter(|v| v.is_finite() && *v >= 1.0)
+    }) else { return; };
+    let bounds = super::hud_stock_rect(HudElementId::DepthMeter,
+        &super::HudRectContext::from_snapshot(ui), w, h);
+    let font = super::hud::font::HudFont::new(ui, w, h);
+    let text = format!("Depth: {depth:.1} m");
+    let [r, g, b] = ui.hud_layout.depth_meter_color;
+    draw_placed(out, ui, HudElementId::DepthMeter, w, h, |out| {
+        font.draw_centered(out, &text, bounds.x + bounds.width * 0.5, bounds.y,
+            bounds.height, [r, g, b, 1.0]);
     });
 }
 

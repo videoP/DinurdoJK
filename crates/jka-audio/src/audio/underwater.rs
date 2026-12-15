@@ -1,28 +1,43 @@
 //! Underwater gameplay bus, after Steam Audio/EAL and before the master saturation stage.
 //!
-//! The low-pass is the LOWPASS biquad coefficient calculation from Godot's
-//! `servers/audio/audio_filter_sw.cpp` (MIT license; Godot Engine contributors):
-//! https://github.com/godotengine/godot/blob/master/servers/audio/audio_filter_sw.cpp
-//! The per-channel transposed-direct-form-II state and coefficient glide are
-//! the corresponding stereo streaming implementation for the native f32 Source.
+//! Tidewater src/audio/SoundScape.js (_mix and _build): two serial low-pass
+//! stages, depth-dependent gain and 40/50 ms parameter time constants.
+//! Tidewater copyright (c) 2026 DRG Software Solutions LLC, MIT; see
+//! tidewater-underwater-audio.LICENSE in this directory.
+//! Existing RBJ/Godot low-pass code adapted for Web Audio Q and two stages.
+//! Godot Engine contributors (MIT), servers/audio/audio_filter_sw.cpp.
+//! Native stereo streaming DSP; no Web Audio dependency.
 //! Music lives on a different mixer and never passes through this stage.
-use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
+use std::sync::{atomic::{AtomicU32, Ordering}, Arc};
 use std::time::Duration;
 use super::Source;
 use super::native_mixer::MixerSource;
 
-/// One byte communicates both the saved preset and the listener's wet state.
-/// 0 means dry/off, 1/2/3 mean submerged with subtle/normal/heavy filtering.
-pub(super) type UnderwaterControl = Arc<AtomicU8>;
+/// One atomic f32 (depth metres + 1, encoded as bits; zero is dry/off).
+/// A zero-depth wet listener is distinct from a dry listener.
+pub(super) type UnderwaterControl = Arc<AtomicU32>;
+// Reserved NaN bit pattern, never produced by encode_depth.
+pub(super) const MILD_WATER: u32 = u32::MAX;
+
+pub(super) fn encode_depth(depth: Option<f32>) -> u32 {
+    depth.filter(|d| d.is_finite()).map_or(0, |d| (1.0 + d.max(0.0)).to_bits())
+}
+
+fn tidewater_targets(depth: f32) -> (f32, f32, f32) {
+    let deep = (depth / 12.0).clamp(0.0, 1.0);
+    let f = 520.0 + (260.0 - 520.0) * deep;
+    (f, (f * 1.4).min(20_000.0), 0.4 / (1.0 + depth / 5.0))
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Coefficients { b0: f32, b1: f32, b2: f32, a1: f32, a2: f32 }
 impl Coefficients {
-    fn lowpass(cutoff: f32, sample_rate: f32) -> Self {
-        // Godot's 2nd-order lowpass (RBJ biquad), Butterworth Q = 1/sqrt(2).
-        let omega = std::f32::consts::TAU * cutoff.min(sample_rate * 0.45) / sample_rate;
+    fn lowpass(cutoff: f32, q_db: f32, sample_rate: f32) -> Self {
+        let omega = std::f32::consts::TAU * cutoff.min(sample_rate * 0.499) / sample_rate;
         let (sin, cos) = omega.sin_cos();
-        let alpha = sin * std::f32::consts::FRAC_1_SQRT_2;
+        // Web Audio BiquadFilterNode LOWPASS interprets Q in dB, not
+        // linear Q. Match the upstream values 0.707 and 0.54 exactly.
+        let alpha = sin / (2.0 * 10.0_f32.powf(q_db / 20.0));
         let inv_a0 = 1.0 / (1.0 + alpha);
         Self {
             b0: (1.0 - cos) * 0.5 * inv_a0,
@@ -32,7 +47,7 @@ impl Coefficients {
             a2: (1.0 - alpha) * inv_a0,
         }
     }
-
+    #[inline]
     fn glide(&mut self, target: Self, rate: f32) {
         self.b0 += (target.b0 - self.b0) * rate;
         self.b1 += (target.b1 - self.b1) * rate;
@@ -42,73 +57,124 @@ impl Coefficients {
     }
 }
 
-struct UnderwaterFilter {
-    control: UnderwaterControl,
-    last_mode: u8,
+struct Stage {
     current: Coefficients,
     target: Coefficients,
-    // Independent state is essential: never cross-feed L/R samples.
     z1: [f32; 2],
     z2: [f32; 2],
-    wet: f32,
-    target_wet: f32,
+}
+impl Stage {
+    fn new(c: Coefficients) -> Self {
+        Self { current: c, target: c, z1: [0.0; 2], z2: [0.0; 2] }
+    }
+    #[inline]
+    fn process(&mut self, x: f32, channel: usize) -> f32 {
+        let y = self.current.b0 * x + self.z1[channel];
+        self.z1[channel] = self.current.b1 * x - self.current.a1 * y + self.z2[channel];
+        self.z2[channel] = self.current.b2 * x - self.current.a2 * y;
+        if self.z1[channel].abs() < 1.0e-20 { self.z1[channel] = 0.0; }
+        if self.z2[channel].abs() < 1.0e-20 { self.z2[channel] = 0.0; }
+        y
+    }
+    fn clear(&mut self) { self.z1 = [0.0; 2]; self.z2 = [0.0; 2]; }
+}
+
+const BLOCK: u32 = 32;
+const Q_DB: [f32; 2] = [0.707, 0.54];
+
+pub(super) struct UnderwaterFilter {
+    control: UnderwaterControl,
+    last_depth: u32,
+    stages: [Stage; 2],
+    cutoff: [f32; 2],
+    target_cutoff: [f32; 2],
     gain: f32,
     target_gain: f32,
-    glide: f32,
+    gain_glide: f32,
+    cutoff_glide: f32,
+    // A short dry bypass fade preserves exact unfiltered JKA audio in air.
+    wet: f32,
+    target_wet: f32,
+    wet_glide: f32,
+    remaining: u32,
     channel: usize,
 }
 impl UnderwaterFilter {
-    fn new(control: UnderwaterControl, sample_rate: u32) -> Self {
-        let sample_rate = sample_rate.max(1) as f32;
-        let coeff = Coefficients::lowpass(3_500.0, sample_rate);
+    pub(super) fn new(control: UnderwaterControl, sample_rate: u32) -> Self {
+        let sr = sample_rate.max(1) as f32;
         Self {
-            control, last_mode: 0, current: coeff, target: coeff,
-            z1: [0.0; 2], z2: [0.0; 2], wet: 0.0, target_wet: 0.0,
+            control, last_depth: 0,
+            stages: Q_DB.map(|q| Stage::new(Coefficients::lowpass(20_000.0, q, sr))),
+            cutoff: [20_000.0; 2], target_cutoff: [20_000.0; 2],
             gain: 1.0, target_gain: 1.0,
-            // ~200ms transition at the output sample rate, independent of FPS.
-            glide: 1.0 - (-1.0 / (0.2 * sample_rate)).exp(),
-            channel: 0,
+            gain_glide: 1.0 - (-1.0 / (0.05 * sr)).exp(),
+            cutoff_glide: 1.0 - (-(BLOCK as f32) / (0.04 * sr)).exp(),
+            wet: 0.0, target_wet: 0.0,
+            wet_glide: 1.0 - (-1.0 / (0.04 * sr)).exp(),
+            remaining: 0, channel: 0,
         }
     }
 
     #[inline]
-    fn process(&mut self, x: f32, sample_rate: u32) -> f32 {
+    pub(super) fn process(&mut self, x: f32, sample_rate: u32) -> f32 {
         let channel = self.channel;
         self.channel = (channel + 1) & 1;
         if channel == 0 {
-            let mode = self.control.load(Ordering::Relaxed).min(3);
-            if mode != self.last_mode {
-                self.last_mode = mode;
-                self.target_wet = if mode == 0 { 0.0 } else { 1.0 };
-                if mode != 0 {
-                    let (cutoff, db) = match mode {
-                        1 => (3_500.0, -2.0_f32),
-                        2 => (1_400.0, -5.0_f32),
-                        _ => (650.0, -8.0_f32),
-                    };
-                    self.target = Coefficients::lowpass(cutoff, sample_rate as f32);
-                    self.target_gain = 10.0_f32.powf(db / 20.0);
+            if self.remaining == 0 {
+                let raw = self.control.load(Ordering::Relaxed);
+                if raw != self.last_depth {
+                    self.last_depth = raw;
+                    if raw == 0 {
+                        self.target_cutoff = [20_000.0; 2];
+                        self.target_gain = 1.0;
+                        self.target_wet = 0.0;
+                    } else if raw == MILD_WATER {
+                        self.target_cutoff = [2500.0, 3500.0];
+                        self.target_gain = 0.8;
+                        self.target_wet = 1.0;
+                    } else {
+                        let (f1, f2, gain) = tidewater_targets((f32::from_bits(raw) - 1.0).max(0.0));
+                        self.target_cutoff = [f1, f2];
+                        self.target_gain = gain;
+                        self.target_wet = 1.0;
+                    }
                 }
+                // Smooth actual cutoff in Hz like AudioParam.setTargetAtTime.
+                // Recompute coefficients only every 32 stereo frames and
+                // interpolate across the block, not trigonometry per sample.
+                for i in 0..2 {
+                    let delta = self.target_cutoff[i] - self.cutoff[i];
+                    if delta != 0.0 {
+                        self.cutoff[i] = if delta.abs() < 0.01 { self.target_cutoff[i] }
+                            else { self.cutoff[i] + delta * self.cutoff_glide };
+                        self.stages[i].target = Coefficients::lowpass(self.cutoff[i], Q_DB[i], sample_rate as f32);
+                    }
+                }
+                self.remaining = BLOCK;
             }
-            self.wet += (self.target_wet - self.wet) * self.glide;
-            self.gain += (self.target_gain - self.gain) * self.glide;
-            // Coefficients glide as well as gain: switching presets submerged
-            // cannot introduce a click or cause the cutoff to jump mid-block.
-            self.current.glide(self.target, self.glide);
+            if self.target_wet == 0.0 && self.wet <= 0.00001 {
+                if self.wet != 0.0 {
+                    self.wet = 0.0;
+                    self.gain = 1.0;
+                    self.cutoff = [20_000.0; 2];
+                    for i in 0..2 {
+                        let stage = &mut self.stages[i];
+                        stage.target = Coefficients::lowpass(20_000.0, Q_DB[i], sample_rate as f32);
+                        stage.current = stage.target;
+                        stage.clear();
+                    }
+                }
+            } else {
+                self.wet += (self.target_wet - self.wet) * self.wet_glide;
+                self.gain += (self.target_gain - self.gain) * self.gain_glide;
+                let step = 1.0 / self.remaining as f32;
+                for stage in &mut self.stages { stage.current.glide(stage.target, step); }
+            }
+            self.remaining -= 1;
         }
-        if self.wet <= 0.00001 && self.target_wet == 0.0 {
-            // Exact dry bypass with zero filter history. Re-entering the water
-            // cannot replay the tail of an old sound from a previous submersion.
-            self.z1[channel] = 0.0;
-            self.z2[channel] = 0.0;
-            return x;
-        }
-        let y = self.current.b0 * x + self.z1[channel];
-        self.z1[channel] = self.current.b1 * x - self.current.a1 * y + self.z2[channel];
-        self.z2[channel] = self.current.b2 * x - self.current.a2 * y;
-        // Guard against denormals in long, silent underwater passages.
-        if self.z1[channel].abs() < 1.0e-20 { self.z1[channel] = 0.0; }
-        if self.z2[channel].abs() < 1.0e-20 { self.z2[channel] = 0.0; }
+        if self.wet == 0.0 && self.target_wet == 0.0 { return x; }
+        let y = self.stages[0].process(x, channel);
+        let y = self.stages[1].process(y, channel);
         x + (self.gain * y - x) * self.wet
     }
 }
@@ -130,41 +196,26 @@ impl Source for DryMusicSource {
     fn total_duration(&self) -> Option<Duration> { None }
 }
 
-pub(super) struct UnderwaterSource {
-    inner: MixerSource,
-    filter: UnderwaterFilter,
-    sample_rate: u32,
-}
-impl UnderwaterSource {
-    pub(super) fn new(inner: MixerSource, control: UnderwaterControl) -> Self {
-        let sample_rate = inner.sample_rate().get();
-        Self { inner, filter: UnderwaterFilter::new(control, sample_rate), sample_rate }
-    }
-}
-impl Iterator for UnderwaterSource {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        // The native bus produces silence while no voices are active.
-        Some(self.filter.process(self.inner.next().unwrap_or(0.0), self.sample_rate))
-    }
-}
-impl Source for UnderwaterSource {
-    fn current_span_len(&self) -> Option<usize> { None }
-    fn channels(&self) -> crate::audio::source::ChannelCount { std::num::NonZero::new(2).unwrap() }
-    fn sample_rate(&self) -> crate::audio::source::SampleRate { self.inner.sample_rate() }
-    fn total_duration(&self) -> Option<Duration> { None }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn filter(mode: u8) -> (UnderwaterControl, UnderwaterFilter) {
-        let control = Arc::new(AtomicU8::new(mode));
+    fn filter(depth: Option<f32>) -> (UnderwaterControl, UnderwaterFilter) {
+        let control = Arc::new(AtomicU32::new(encode_depth(depth)));
         (Arc::clone(&control), UnderwaterFilter::new(control, 48_000))
     }
     #[test]
+    fn upstream_depth_targets() {
+        assert_eq!(tidewater_targets(0.0), (520.0, 728.0, 0.4));
+        let (f1, f2, g) = tidewater_targets(12.0);
+        assert_eq!((f1, f2), (260.0, 364.0));
+        assert!((g - 0.4 / 3.4).abs() < 1e-6);
+        assert_eq!(tidewater_targets(24.0).0, 260.0);
+        assert!(tidewater_targets(24.0).2 < g);
+        assert_ne!(encode_depth(Some(0.0)), encode_depth(None));
+    }
+    #[test]
     fn dry_passthrough_is_exact_and_has_no_cross_channel_leak() {
-        let (_, mut f) = filter(0);
+        let (_, mut f) = filter(None);
         for n in 0..10_000 {
             let left = (n as f32 / 17.0).sin();
             assert_eq!(f.process(left, 48_000), left);
@@ -172,9 +223,9 @@ mod tests {
         }
     }
     #[test]
-    fn heavy_reduces_high_frequency_and_preserves_low_frequency() {
+    fn deep_water_reduces_high_frequency_and_preserves_low_frequency() {
         fn rms(freq: f32) -> f64 {
-            let (_, mut f) = filter(3);
+            let (_, mut f) = filter(Some(12.0));
             let mut square = 0.0_f64;
             for n in 0..96_000 {
                 let x = (std::f32::consts::TAU * freq * n as f32 / 48_000.0).sin();
@@ -187,13 +238,13 @@ mod tests {
         assert!(rms(8_000.0) < rms(150.0) * 0.1);
     }
     #[test]
-    fn wet_dry_preset_changes_are_continuous() {
-        let (control, mut f) = filter(0);
+    fn wet_dry_depth_changes_are_continuous() {
+        let (control, mut f) = filter(None);
         let mut previous = 0.0;
         for n in 0..96_000 {
-            if n == 4_000 { control.store(2, Ordering::Relaxed); }
-            if n == 21_000 { control.store(3, Ordering::Relaxed); }
-            if n == 35_000 { control.store(0, Ordering::Relaxed); }
+            if n == 4_000 { control.store(encode_depth(Some(0.0)), Ordering::Relaxed); }
+            if n == 21_000 { control.store(encode_depth(Some(12.0)), Ordering::Relaxed); }
+            if n == 35_000 { control.store(encode_depth(None), Ordering::Relaxed); }
             let y = f.process(0.25, 48_000);
             f.process(0.25, 48_000);
             assert!(y.is_finite());

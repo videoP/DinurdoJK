@@ -1034,6 +1034,7 @@ pub struct VisibilityDebugPolicy {
 #[derive(Clone)]
 pub struct RenderSnapshot {
     pub scene_at: Instant,
+    pub fishing_wave: Option<crate::ocean::FishingWaveRequest>,
     pub hitch_record: bool,
     pub visibility_debug: VisibilityDebugPolicy,
     pub window_focused: bool,
@@ -1150,6 +1151,8 @@ pub struct StudioSceneFrame {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PostEffects {
+    pub view_projection: u8,
+    pub view_projection_strength: f32,
     pub hdr: bool,
     pub hdr_paper_white: f32,
     pub hdr_peak: f32,
@@ -1644,7 +1647,7 @@ pub enum RenderCommand {
         vertex_light: bool,
         lightmap_only: bool,
     },
-    SetAddedMapLightSources(u32),
+    SetAddedMapLightSources(u32, [u8; 4]),
     SetLampShadowSources(u32),
     SetLampShadowDebug(u8),
     SetEntityAmbientLighting(EntityAmbientLightingMode),

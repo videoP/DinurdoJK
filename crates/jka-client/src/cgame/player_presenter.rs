@@ -212,12 +212,27 @@ pub struct StudioPoseBlend {
     pub weight: f32,
 }
 
+/// Full animated saber grip in render space (world units, Y up). Axes are
+/// the native Ghoul2 hand matrix columns transformed by the player model axis.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SaberGrip {
+    pub(crate) origin: [f32; 3],
+    pub(crate) axes: [[f32; 3]; 3],
+}
+
 pub struct PlayerPresenter {
     /// This frame's force-power FX requests (drained by the caller).
     fx_requests: Vec<PlayerFxRequest>,
     /// Hook owners only; pose their right-hand bolt on demand (not all players).
     grapple_owners: HashSet<u16>,
     grapple_hands: HashMap<u16, [f32; 3]>,
+    fishing_owner: Option<u16>,
+    fishing_hand: Option<SaberGrip>,
+    remote_fishing_owners:u32,
+    remote_fishing_hands: HashMap<u16,(SaberGrip,[f32;3],i32)>,
+    fish_sling_local: Option<(u16,crate::profile_wire::FishSling)>,
+    fish_sling_remote: bool,
+    fish_sling_anchors: HashMap<u16,([f32;3],[f32;3],crate::profile_wire::FishSling)>,
     /// TaystJK cent->breathPuffTime, separate per client, in server milliseconds.
     breath_puff_times: HashMap<u16, i32>,
     /// Per-entity S_GetVoiceVolume > 0, sampled from the existing audio backend.
@@ -476,6 +491,8 @@ pub struct PlayerPresenter {
     /// Map-scoped collision clone used only by OpenJK cg_shadows 1. Like the
     /// original CM_Trace call this traces static BSP collision, not entities.
     collision_world: Option<CollisionWorld>,
+    // One wet sample per map; expired/reprobed on movement or after 33ms.
+    audio_water_depth_sample: Option<([f32; 3], f32, std::time::Instant)>,
     blob_shadow_opacity: f32,
     blob_shadow_contact: bool,
     blob_shadow_npc_mode: u8,

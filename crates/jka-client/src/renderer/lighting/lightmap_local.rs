@@ -45,6 +45,23 @@ pub(in crate::renderer) fn source_enabled(light: &scene::DynamicLight, mask: u32
     source_bits(light, mask & AUTHORED != 0) & mask != 0
 }
 
+/// Gain is applied to linear emitted RGB, not radius, geometry or shadow
+/// power. A source with overlapping promotion reasons uses the maximum
+/// enabled gain, not their sum; authored precedence remains unchanged.
+/// Keep non-illuminating (shadow-only) entries and ordinary point lights
+/// unchanged. Called on copies so toggling gain never compounds.
+pub(in crate::renderer) fn scaled_source(mut light: scene::DynamicLight, mask: u32, strengths: [u8; 4]) -> scene::DynamicLight {
+    if !source_enabled(&light, mask) { return light; }
+    let reasons = if light.shader_promotion_mask == 0 { AUTHORED }
+        else { light.shader_promotion_mask & crate::materials::SHADER_LIGHT_ALL };
+    let mut gain = 0u8;
+    for (i, value) in strengths.into_iter().enumerate() {
+        if reasons & mask & (1 << i) != 0 { gain = gain.max(value); }
+    }
+    if gain != 1 { light.color = light.color.map(|c| c * f32::from(gain)); }
+    light
+}
+
 fn shadow_bits(light: &scene::DynamicLight, authored_enabled: bool) -> u32 {
     let flare = if light.surface_lighting { light.shader_promotion_mask & FLARES } else { 0 };
     source_bits(light, authored_enabled) | flare
@@ -394,6 +411,20 @@ mod tests {
         assert_eq!(gpu_cutoff_weight(&l,0.0),1.0);
     }
     #[test]
+    fn source_gain_preserves_geometry_and_does_not_stack() {
+        let mut l = scene::DynamicLight {position:[0.0;3],color:[0.25,0.5,1.0],radius:512.0,intensity:0.1,shadow_power:1000.0,
+            falloff:scene::DynamicLightFalloff::Smooth,surface_lighting:true,emitter_normal:[0.0,1.0,0.0],emitter_two_sided:false,
+            angle_attenuation:true,angle_scale:0.0,extra_distance:0.0,shader_promotion_mask:crate::materials::SHADER_LIGHT_GLOW | crate::materials::SHADER_LIGHT_ADDITIVE};
+        let mask = crate::materials::SHADER_LIGHT_GLOW | crate::materials::SHADER_LIGHT_ADDITIVE;
+        assert_eq!(scaled_source(l,mask,[1,1,0,0]), l);
+        let bright = scaled_source(l,mask,[2,3,0,0]);
+        assert_eq!(bright.color,[0.75,1.5,3.0]);
+        assert_eq!((bright.radius,bright.intensity,bright.shadow_power),(l.radius,l.intensity,l.shadow_power));
+        l.shader_promotion_mask = 0;
+        assert_eq!(scaled_source(l,AUTHORED,[0,0,0,2]).color,[0.5,1.0,2.0]);
+        assert_eq!(scaled_source(l,0,[0;4]), l);
+    }
+    #[test]
     fn world_flare_provenance_does_not_enable_other_source_classes() {
         let mut light = scene::DynamicLight {
             position: [0.0; 3], color: [1.0; 3], radius: 256.0,
@@ -528,6 +559,7 @@ impl crate::renderer::Renderer {
             .chain(flickering)
             .filter(|(light,_)| light.surface_lighting && source_enabled(light, mask))
             .filter_map(|(light,quad)| {
+                let light = scaled_source(light, mask, self.added_map_light_strengths);
                 let area = light.emitter_normal.iter().any(|v| v.abs() > 1e-6);
                 let intensity = match light.falloff {
                     DynamicLightFalloff::Smooth => light.intensity,

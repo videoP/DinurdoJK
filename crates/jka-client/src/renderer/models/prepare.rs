@@ -43,6 +43,68 @@ pub(super) fn append_classic_lit_vertices(
     }
 }
 
+/// Distinguish the textured custom MD3 from procedural untextured tackle.
+/// Custom rod color.rg carries roughness/metalness only until CPU packing.
+pub(super) fn is_fishing_textured_rod(surface: &crate::renderer::DynamicModelSurface) -> bool {
+    surface.texture.is_some() && surface.material_trace.as_deref() == Some("Fishing textured MD3 rod")
+}
+
+/// Only the fishing tackle opts into this path. Other models keep their
+/// original shader, light calculation, caches and threaded packing unchanged.
+pub(super) fn is_fishing_tackle(surface: &crate::renderer::DynamicModelSurface) -> bool {
+    is_fishing_textured_rod(surface) || (surface.texture.is_none() && surface.material_trace.as_deref()
+        .is_some_and(|name| matches!(name,"Tidewater bobber"|"Tidewater lure")))
+}
+
+// Tidewater engine/render/wgsl/lighting.js: F_Schlick, V_GGX_SmithCorrelated,
+// D_GGX and BRDF_GGX. Evaluate on the already deformed tackle vertices; this
+// is a vertex-lit integration, not the upstream fragment/IBL pipeline.
+fn tackle_ggx(l:Vec3,v:Vec3,n:Vec3,f0:Vec3,rough:f32)->Vec3 {
+    let nl=n.dot(l).clamp(0.0,1.0); let nv=n.dot(v).clamp(0.0,1.0);
+    if nl<=0.0 || nv<=0.0 {return Vec3::ZERO;}
+    let h=(l+v).normalize_or_zero();let nh=n.dot(h).clamp(0.0,1.0);let vh=v.dot(h).clamp(0.0,1.0);
+    let a2=rough.max(0.04).powi(4);
+    let gv=nl*(a2+(1.0-a2)*nv*nv).sqrt();let gl=nv*(a2+(1.0-a2)*nl*nl).sqrt();
+    let visibility=0.5/(gv+gl).max(1e-6);
+    let d=nh*nh*(a2-1.0)+1.0;
+    let distribution=std::f32::consts::FRAC_1_PI*a2/(d*d).max(1e-12);
+    let fresnel=((-5.55473*vh-6.98316)*vh).exp2();
+    (f0*(1.0-fresnel)+Vec3::splat(fresnel))*visibility*distribution
+}
+
+pub(super) fn append_fishing_tackle_vertices(vertices:&mut Vec<DynamicModelVertex>, source:&[DynamicModelVertex],light:Option<scene::ClassicEntityLight>,eye:Vec3,textured:bool) {
+    let Some(light)=light else { if textured { vertices.extend(source.iter().map(|v| { let mut v=*v;v.color=[1.0;4];v })); } else {vertices.extend_from_slice(source);} return; };
+    let ambient=Vec3::from_array(light.ambient)/255.0;
+    let lights=[(Vec3::from_array(light.direction),Vec3::from_array(light.directed)/255.0),
+                (Vec3::from_array(light.sun_direction),Vec3::from_array(light.sun_directed)/255.0)];
+    for src in source {
+        let mut dst=*src;
+        let n=Vec3::from_array(src.normal).normalize_or_zero();
+        let v=(eye-Vec3::from_array(src.position)).normalize_or_zero();
+        let base=if textured{Vec3::ONE}else{Vec3::new(src.color[0],src.color[1],src.color[2])};
+        let rough=if textured{src.color[0]}else{src.uv[0]}.clamp(0.04,1.0);
+        let coat=if textured{None}else if src.uv[1]>=4.0 {Some(0.04)}else if src.uv[1]>=2.0{Some(0.05)}else{None};
+        let metal=if textured{src.color[1]}else{src.uv[1]-if src.uv[1]>=4.0{4.0}else if src.uv[1]>=2.0{2.0}else{0.0}}.clamp(0.0,1.0);
+        let f0=Vec3::splat(0.04).lerp(base,metal);
+        let diffuse=base*(1.0-metal);
+        // The lightgrid has no directional IBL mip chain; retain its ambient
+        // as a diffuse/metal reflection proxy. Direct lobes use the actual
+        // incoming map and relit sun directions, not a camera-fixed light.
+        let mut rgb=base*ambient;
+        for (l,radiance) in lights {
+            let nl=n.dot(l).max(0.0);if nl<=0.0{continue;}
+            let mut spec=tackle_ggx(l,v,n,f0,rough);
+            if let Some(r)=coat {spec+=tackle_ggx(l,v,n,Vec3::splat(0.04),r);}
+            rgb+=radiance*nl*(diffuse+spec*std::f32::consts::PI);
+        }
+        // Very narrow clearcoat lobes cannot be accurately resolved by the
+        // vertex stream. Bound output to avoid a single vertex flashing HDR.
+        let rgb=rgb.clamp(Vec3::ZERO,Vec3::splat(4.0));
+        dst.color=[rgb.x,rgb.y,rgb.z,src.color[3]];
+        vertices.push(dst);
+    }
+}
+
 /// Pack the shared GPU draw ABI. Raster supplies the probe and Source material;
 /// RT compute supplies its output vertex offset and disables those features.
 #[inline]

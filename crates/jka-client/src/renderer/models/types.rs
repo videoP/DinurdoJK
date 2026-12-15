@@ -433,6 +433,7 @@ pub(in crate::renderer) struct DynamicGpuTexture {
     pub(in crate::renderer) caster_bind_group: wgpu::BindGroup,
 }
 
+#[derive(Clone)]
 pub(in crate::renderer) struct FxGpuSpritePreparedDraw {
     pub(in crate::renderer) entity_num: u16,
     pub(in crate::renderer) first_instance: u32,
@@ -526,6 +527,10 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) celestial_shadow_sampler: wgpu::Sampler,
     pub(in crate::renderer) celestial_shadow_uniform: wgpu::Buffer,
     pub(in crate::renderer) celestial_fallback_view: wgpu::TextureView,
+    pub(in crate::renderer) cloud_shadow_view: wgpu::TextureView,
+    pub(in crate::renderer) cloud_shadow_sampler: wgpu::Sampler,
+    pub(in crate::renderer) cloud_shadow_uniform: wgpu::Buffer,
+    pub(in crate::renderer) tidewater_receiver: crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding,
     pub(in crate::renderer) fallback_caster_bind_group: wgpu::BindGroup,
     pub(in crate::renderer) entity_ambient_lighting: EntityAmbientLightingMode,
     /// Set by the renderer each frame before `prepare`; None keeps the stock

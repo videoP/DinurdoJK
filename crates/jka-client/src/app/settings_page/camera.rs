@@ -21,6 +21,8 @@ pub(in crate::app) enum CameraId {
     Alpha,
     SpecialCam,
     Fov,
+    Projection,
+    ProjectionStrength,
     ZoomFov,
     DrawGun,
     GunX,
@@ -91,6 +93,14 @@ impl App {
         rows.slider(Fov, "FOV",
             "Field of view while walking. Horizontal, on the 4:3 baseline.",
             "cg_fov", self.camera.cg_fov(), crate::camera::MIN_CG_FOV, crate::camera::MAX_CG_FOV, 0.5);
+        rows.dropdown(Projection, "View projection",
+            "Regular perspective or a single-camera wide-angle lens. Standard advanced screenshots inherit this; 360 panoramas use their own projection.",
+            "r_viewProjection", &["Regular", "Panini", "Fisheye", "Equirectangular"], usize::from(self.video.view_projection.min(3)));
+        if self.video.view_projection != 0 {
+            rows.slider(ProjectionStrength, "Projection strength",
+                "0 is regular perspective; 1 is the full selected projection. Raise FOV to compensate for cropping.",
+                "r_viewProjectionStrength", self.video.view_projection_strength, 0.0, 1.0, 0.05);
+        }
         rows.slider(ZoomFov, "Zoom FOV",
             "Field of view while the zoom bind is held.",
             "cg_zoomFov", self.japro_zoom_fov, 10.0, 90.0, 0.5);
@@ -138,6 +148,8 @@ impl App {
             Alpha => "cg_thirdPersonAlpha",
             SpecialCam => "cg_thirdPersonSpecialCam",
             Fov => "cg_fov",
+            Projection => "r_viewProjection",
+            ProjectionStrength => "r_viewProjectionStrength",
             ZoomFov => "cg_zoomFov",
             DrawGun => "cg_drawGun",
             GunX => "cg_gunX",

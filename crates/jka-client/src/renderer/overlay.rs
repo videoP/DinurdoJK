@@ -2556,6 +2556,8 @@ impl Renderer {
         &mut self,
         view_proj: Mat4,
         dynamic_crosshair_world: Option<[f32; 3]>,
+        projection: Option<super::view_projection::Lens>,
+        depth_m: Option<f32>,
     ) {
         let _unicode_scope = ui::UnicodeFallbackScope::enter_with_requests(
             self.ui_jura_metrics.clone(), Some(self.ui_unicode_worker.requests.clone()));
@@ -2571,6 +2573,12 @@ impl Renderer {
         // and aim angles arrive as one LatestViewState sample, so this projection uses
         // the exact camera that produced that hit rather than a previous-frame point.
         let tail_start = self.ui_transient_vertices.len();
+        ui::build_depth_meter_vertices(&mut self.ui_transient_vertices, &self.ui_state,
+            depth_m, self.config.width, self.config.height);
+        let remap = |ndc: Vec3| projection.map_or(ndc, |lens| {
+            let p = lens.forward([ndc.x, ndc.y]);
+            Vec3::new(p[0], p[1], ndc.z)
+        });
         // Projected player names and the late-latched crosshair are screen-space
         // CG_Draw2D, even though their vertices are appended after HUD publishing.
         // Check the snapshot boolean once; no cvar lookup in the render loop.
@@ -2580,7 +2588,7 @@ impl Renderer {
             let rocket_screen = self.ui_state.rocket_lock.and_then(|lock| {
                 let clip = view_proj * Vec3::from_array(crate::scene::render_position(lock.target)).extend(1.0);
                 if clip.w <= 0.001 { return None; }
-                let ndc = clip.truncate() / clip.w;
+                let ndc = remap(clip.truncate() / clip.w);
                 ((0.0..=1.0).contains(&ndc.z) && ndc.x.abs() <= 1.15 && ndc.y.abs() <= 1.15)
                     .then(|| [(ndc.x * 0.5 + 0.5) * self.config.width.max(1) as f32,
                               (0.5 - ndc.y * 0.5) * self.config.height.max(1) as f32])
@@ -2594,7 +2602,7 @@ impl Renderer {
                     .filter(|_| self.ui_state.crosshair.effective_dynamic_mode() != 0) {
                     let clip = view_proj * Vec3::from_array(anchor).extend(1.0);
                     if clip.w > 0.001 {
-                        let ndc = clip.truncate() / clip.w;
+                        let ndc = remap(clip.truncate() / clip.w);
                         if (0.0..=1.0).contains(&ndc.z) && ndc.x.abs() <= 1.15 && ndc.y.abs() <= 1.15 {
                             let x = (ndc.x * 0.5 + 0.5) * self.config.width.max(1) as f32;
                             let y = (0.5 - ndc.y * 0.5) * self.config.height.max(1) as f32;
@@ -2615,7 +2623,7 @@ impl Renderer {
                     let project = |position: [f32; 3]| {
                         let clip = view_proj * Vec3::from_array(position).extend(1.0);
                         if clip.w <= 0.001 { return None; }
-                        let ndc = clip.truncate() / clip.w;
+                        let ndc = remap(clip.truncate() / clip.w);
                         if !ndc.is_finite() { return None; }
                         Some([(ndc.x * 0.5 + 0.5) * self.config.width.max(1) as f32,
                               (0.5 - ndc.y * 0.5) * self.config.height.max(1) as f32])
@@ -2637,7 +2645,7 @@ impl Renderer {
                     let project = |position: [f32; 3]| {
                         let clip = view_proj * Vec3::from_array(position).extend(1.0);
                         if clip.w <= 0.001 { return None; }
-                        let ndc = clip.truncate() / clip.w;
+                        let ndc = remap(clip.truncate() / clip.w);
                         if !(0.0..=1.0).contains(&ndc.z) { return None; }
                         Some([(ndc.x * 0.5 + 0.5) * self.config.width.max(1) as f32,
                               (0.5 - ndc.y * 0.5) * self.config.height.max(1) as f32])
@@ -2654,7 +2662,7 @@ impl Renderer {
                     if clip.w <= 0.001 {
                         continue;
                     }
-                    let ndc = clip.truncate() / clip.w;
+                    let ndc = remap(clip.truncate() / clip.w);
                     if !(0.0..=1.0).contains(&ndc.z) || ndc.x.abs() > 1.15 || ndc.y.abs() > 1.15 {
                         continue;
                     }

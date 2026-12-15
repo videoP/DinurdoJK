@@ -3,6 +3,7 @@
 //! This initial integration uses scissored final-depth receiver reconstruction
 //! and multiplicative scene-color blending, not a new deferred G-buffer.
 mod bake;
+mod reef_batch;
 use crate::renderer::screen_slang;
 use crate::renderer::static_ao::types::StaticAoRenderTriangle;
 use crate::renderer::{
@@ -21,6 +22,7 @@ use std::{
 
 const MAX_FIELDS: usize = 512;
 const MAX_INSTANCES: usize = 512;
+pub(in crate::renderer) const MAX_REEF_CASTERS: usize = 128;
 const STRENGTH: f32 = 0.8;
 const GLM_STRENGTH: f32 = 0.9;
 
@@ -35,6 +37,8 @@ enum AssetId {
     Glm {
         parts: Vec<usize>,
     },
+    /// A reusable reef template, independent of the visible colony or LOD.
+    Reef { triangles: usize },
     /// An inline BSP model's compiled opaque triangles (pointer identity).
     Inline {
         triangles: usize,
@@ -58,6 +62,14 @@ pub(in crate::renderer) struct InlineAoCaster {
     pub(in crate::renderer) triangles: GlmTriangles,
     /// Row-major 3x4 compiled-to-posed render-space transform (`rt_transform`).
     pub(in crate::renderer) transform: [f32; 12],
+}
+pub(in crate::renderer) struct ReefAoCaster {
+    pub triangles: GlmTriangles,
+    pub matrix: Mat4,
+    pub strength: f32,
+}
+impl ReefAoCaster {
+    fn id(&self)->AssetId { AssetId::Reef { triangles: Arc::as_ptr(&self.triangles) as usize } }
 }
 struct Md3Instance {
     model: Arc<Model>,
@@ -99,6 +111,7 @@ struct Pipeline {
     sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
     stride: u64,
+    reef: Option<reef_batch::Batch>,
 }
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -360,8 +373,8 @@ fn start(id: AssetId, source: AssetSource, directory: PathBuf) -> Option<Pending
                             .collect()
                     }
                 }
-                (AssetId::Inline { .. }, AssetSource::Inline(triangles)) => {
-                    rverbose!(2, "AO FIELDS: inline BSP model ({} triangles)", triangles.len());
+                (AssetId::Inline { .. } | AssetId::Reef { .. }, AssetSource::Inline(triangles)) => {
+                    rverbose!(2, "AO FIELDS: {} ({} triangles)", if matches!(&worker_id, AssetId::Reef { .. }) { "reef template" } else { "inline BSP model" }, triangles.len());
                     triangles
                         .iter()
                         .map(|&positions| StaticAoRenderTriangle { positions })
@@ -561,6 +574,7 @@ impl Pipeline {
             sampler,
             uniforms,
             stride,
+            reef: None,
         }
     }
     fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue, field: bake::Field) -> GpuField {
@@ -636,6 +650,19 @@ impl AoFields {
         self.pipeline = None;
     }
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_reef(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, encoder:&mut wgpu::CommandEncoder,
+        casters:&[ReefAoCaster], depth:&wgpu::TextureView, color:&wgpu::TextureView, resolve:Option<&wgpu::TextureView>,
+        vp:Mat4, size:(u32,u32), format:wgpu::TextureFormat, samples:u32) {
+        if casters.is_empty() || !casters.iter().any(|c|self.entries.get(&c.id()).is_some_and(|e|e.gpu.is_some())) { return; }
+        // The normal late AO pass owns the cache, pipeline lifetime and worker.
+        // A target change is picked up there before fields can be reused here.
+        let Some(pipe)=self.pipeline.as_mut().filter(|p|p.format==format && p.samples==samples) else { return; };
+        if pipe.reef.is_none() { pipe.reef=Some(reef_batch::Batch::new(device,&pipe.field_layout,format,samples)); }
+        if let Some(batch)=pipe.reef.as_ref() {
+            batch.draw(device,queue,encoder,&self.entries,casters,depth,color,resolve,vp,size);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -643,6 +670,7 @@ impl AoFields {
         encoder: &mut wgpu::CommandEncoder,
         surfaces: &[DynamicModelSurface],
         inline: &[InlineAoCaster],
+        reef: &[ReefAoCaster],
         depth: &wgpu::TextureView,
         color: &wgpu::TextureView,
         vp: Mat4,
@@ -654,7 +682,7 @@ impl AoFields {
             return;
         }
         let instances = instances(surfaces, inline);
-        if instances.is_empty() {
+        if instances.is_empty() && reef.is_empty() {
             return;
         }
         // A format/MSAA change rebuilds bind groups with the new layout.
@@ -763,6 +791,15 @@ impl AoFields {
                 if missing.is_none() || prefer_glm {
                     missing = Some((id, i.source));
                 }
+            }
+        }
+        // The reef's early pass uses the same resident fields; only schedule
+        // missing templates after ordinary model/mover requests have priority.
+        for caster in reef {
+            let id=caster.id();
+            if let Some(entry)=self.entries.get_mut(&id) { entry.seen=self.generation; }
+            else if missing.is_none() && self.pending.is_none() {
+                missing=Some((id,AssetSource::Inline(Arc::clone(&caster.triangles))));
             }
         }
         if let Some((id, source)) = missing {
