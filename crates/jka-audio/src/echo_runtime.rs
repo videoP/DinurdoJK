@@ -257,7 +257,7 @@ pub struct Diagnostics {
 
 const AMBIENCE_CACHE_LIMIT: usize = 72;
 const MAX_RECORDING_BYTES: usize = 2 * 1024 * 1024;
-/// Recordings packed in `DinurdoJK/shared/echofieldassets.pk3`, numbered from 1.
+/// Recordings packed in `DinurdoJK/shared/dinurdo-assets.pk4`, numbered from 1.
 const RECORDING_ROOT: &str = "sound/japro";
 const MAX_RECORDINGS_PER_SET: usize = 16;
 /// Recordings are leveled to the procedural buffers' peak.
@@ -329,7 +329,10 @@ impl AmbienceBank {
                 Vec::new()
             } else {
                 (1..=MAX_RECORDINGS_PER_SET)
-                    .map(|index| format!("{RECORDING_ROOT}/{set}/{set}_{index:02}.ogg"))
+                    .map(|index| {
+                        let folder = if set == "rain" { "" } else { "water/" };
+                        format!("{RECORDING_ROOT}/{folder}{set}/{set}_{index:02}.ogg")
+                    })
                     .take_while(|path| reader.contains_qpath(path))
                     .collect()
             };

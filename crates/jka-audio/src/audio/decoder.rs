@@ -1,15 +1,26 @@
 //! Shared packet decoder for game assets, streaming music and Studio media.
 //! Decode with the same Symphonia codec family formerly used indirectly.
-use std::{io::ErrorKind, num::{NonZeroU16, NonZeroU32}};
+use std::{io::ErrorKind, sync::OnceLock, num::{NonZeroU16, NonZeroU32}};
 use symphonia::core::{
     audio::SampleBuffer,
-    codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL},
+    codecs::{CodecRegistry, Decoder, DecoderOptions, CODEC_TYPE_NULL},
     errors::Error,
     formats::{FormatOptions, FormatReader},
     io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
     probe::Hint,
 };
+
+/// Symphonia's enabled codecs plus Opus (libopus), which 0.5 has no decoder for.
+fn codecs() -> &'static CodecRegistry {
+    static CODECS: OnceLock<CodecRegistry> = OnceLock::new();
+    CODECS.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_all::<symphonia_adapter_libopus::OpusDecoder>();
+        registry
+    })
+}
 
 /// Pull decoded interleaved f32 PCM a packet at a time. No resampling or gain.
 /// Rate and channel count must remain constant for a single audio asset.
@@ -35,7 +46,7 @@ impl PcmDecoder {
         let track = format.default_track().filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
             .ok_or("no supported audio track")?;
         let track_id = track.id;
-        let decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())
+        let decoder = codecs().make(&track.codec_params, &DecoderOptions::default())
             .map_err(|e| e.to_string())?;
         let mut result = Self {
             format, decoder, track: track_id,

@@ -170,25 +170,25 @@ pub const MAX_RIVER_LOOP_VOICES: usize = 16;
 /// (emitter, qpath), so overlapping layer banks would collapse two voices.
 pub const RIVER_LOOP_BANKS: [&[&str]; 7] = [
     // Quiet broad water: small waves (upstream still_01..03).
-    &["sound/japro/still/still_01.ogg", "sound/japro/still/still_02.ogg", "sound/japro/still/still_03.ogg"],
+    &["sound/japro/water/still/still_01.ogg", "sound/japro/water/still/still_02.ogg", "sound/japro/water/still/still_03.ogg"],
     // Gentle current: small streams.
-    &["sound/japro/flow/flow_01.ogg", "sound/japro/flow/flow_02.ogg"],
+    &["sound/japro/water/flow/flow_01.ogg", "sound/japro/water/flow/flow_02.ogg"],
     // Riffles / moderate flow: brooklet.
-    &["sound/japro/flow/flow_04.ogg"],
+    &["sound/japro/water/flow/flow_04.ogg"],
     // Fast but relatively smooth current.
-    &["sound/japro/flow/flow_07.ogg"],
+    &["sound/japro/water/flow/flow_07.ogg"],
     // Violent whitewater and crashing falls: both strong recordings.
-    &["sound/japro/flow/flow_03.ogg", "sound/japro/flow/flow_08.ogg"],
+    &["sound/japro/water/flow/flow_03.ogg", "sound/japro/water/flow/flow_08.ogg"],
     // Gentle drop arrivals / small cascades, not major waterfalls.
-    &["sound/japro/flow/flow_05.ogg", "sound/japro/flow/flow_06.ogg"],
+    &["sound/japro/water/flow/flow_05.ogg", "sound/japro/water/flow/flow_06.ogg"],
     // Aeration / eddies: original still_06 and still_07, renumbered in PK3.
-    &["sound/japro/still/still_04.ogg", "sound/japro/still/still_05.ogg"],
+    &["sound/japro/water/still/still_04.ogg", "sound/japro/water/still/still_05.ogg"],
 ];
 pub const RIVER_DRIP_PATHS: [&str; 8] = [
-    "sound/japro/drip/drip_01.ogg", "sound/japro/drip/drip_02.ogg",
-    "sound/japro/drip/drip_03.ogg", "sound/japro/drip/drip_04.ogg",
-    "sound/japro/drip/drip_05.ogg", "sound/japro/drip/drip_06.ogg",
-    "sound/japro/drip/drip_07.ogg", "sound/japro/drip/drip_08.ogg",
+    "sound/japro/water/drip/drip_01.ogg", "sound/japro/water/drip/drip_02.ogg",
+    "sound/japro/water/drip/drip_03.ogg", "sound/japro/water/drip/drip_04.ogg",
+    "sound/japro/water/drip/drip_05.ogg", "sound/japro/water/drip/drip_06.ogg",
+    "sound/japro/water/drip/drip_07.ogg", "sound/japro/water/drip/drip_08.ogg",
 ];
 fn is_river_loop_qpath(qpath: &str) -> bool {
     RIVER_LOOP_BANKS.iter().any(|bank| bank.contains(&qpath))
@@ -853,8 +853,19 @@ fn decode_sound_limited(bytes: Vec<u8>, gapless_mp3: bool, max_samples: usize) -
     let mp3 = bytes.starts_with(b"ID3") || bytes.first() == Some(&0xff)
         && bytes.get(1).is_some_and(|b| b & 0xe0 == 0xe0);
     let flac = bytes.starts_with(b"fLaC");
-    let vorbis = bytes.starts_with(b"OggS");
-    let hint = if flac { Some("flac") } else if vorbis { Some("ogg") } else if wav { Some("wav") } else if mp3 { Some("mp3") } else { None };
+    let ogg = bytes.starts_with(b"OggS");
+    // The identification packet is alone on the first page. Opus output
+    // starts with `pre_skip` priming samples, trimmed here (the decoder
+    // adapter does not), so it is opened without Symphonia's gapless trim.
+    let opus_pre_skip = ogg.then(|| {
+        let head = 27 + usize::from(*bytes.get(26)?);
+        let id = bytes.get(head..head + 12)?;
+        id.starts_with(b"OpusHead").then(|| usize::from(u16::from_le_bytes([id[10], id[11]])))
+    }).flatten();
+    let vorbis = ogg && opus_pre_skip.is_none();
+    // Room for codec priming/padding that is trimmed after decoding.
+    let slack = if vorbis { 8192 } else { opus_pre_skip.map_or(0, |n| n + 8192) };
+    let hint = if flac { Some("flac") } else if ogg { Some("ogg") } else if wav { Some("wav") } else if mp3 { Some("mp3") } else { None };
     let mut decoder = PcmDecoder::open(Cursor::new(bytes), hint, vorbis || gapless_mp3)?;
     let sample_rate = decoder.sample_rate();
     let channels = usize::from(decoder.channels().get());
@@ -863,11 +874,15 @@ fn decode_sound_limited(bytes: Vec<u8>, gapless_mp3: bool, max_samples: usize) -
     while let Some(first) = decoder.next_sample()? {
         let sample = if channels == 2 { (first + decoder.next_sample()?.ok_or("incomplete stereo frame")?) * 0.5 } else { first };
         if !sample.is_finite() { return Err("non-finite sound sample".into()); }
-        if samples.len() == max_samples + if vorbis { 8192 } else { 0 } { return Err("decoded SFX size limit".into()); }
+        if samples.len() == max_samples + slack { return Err("decoded SFX size limit".into()); }
         samples.push(sample);
-        if samples.len() > max_samples.max(MAX_SOUND_BYTES / 2) + if vorbis { 8192 } else { 0 } {
+        if samples.len() > max_samples.max(MAX_SOUND_BYTES / 2) + slack {
             return Err("decoded sound exceeds sample limit".into());
         }
+    }
+    if let Some(pre_skip) = opus_pre_skip {
+        samples.drain(..pre_skip.min(samples.len()));
+        samples.truncate(expected_frames.unwrap() as usize);
     }
     if samples.is_empty() { return Err("empty sound".into()); }
     // Symphonia can return the complete final Vorbis transform block despite
@@ -4854,7 +4869,9 @@ impl AudioBackend {
     pub fn clear_water_sounds(&mut self) {
         let mut i = 0;
         while i < self.voices.len() {
-            if self.voices[i].request.qpath.starts_with("sound/japro/water/") {
+            let qpath = self.voices[i].request.qpath.as_str();
+            // River loops and drips share the folder but belong to the river mixer.
+            if qpath.starts_with("sound/japro/water/") && !is_river_loop_qpath(qpath) && !RIVER_DRIP_PATHS.contains(&qpath) {
                 let v = self.voices.remove(i);
                 self.retire(v.player, v.wet_player, &v.gains);
             } else { i += 1; }
@@ -5269,7 +5286,7 @@ fn sound_spatialization_mode(
         SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => p,
         SoundOrigin::Local => unreachable!(),
     };
-    let mut spatial = if request.qpath == "sound/japro/water/ambience/surf_far.flac" {
+    let mut spatial = if request.qpath == "sound/japro/water/ambience/surf_far.ogg" {
         spatialize_with_attenuation(origin, listener, separation, jk2, f32::MAX, 0.0, false)
     } else { spatialize_detail_mode(origin, listener, request.channel, separation, jk2) };
     spatial.stereo = spatial.stereo.map(|gain| gain * volume);
@@ -5413,7 +5430,7 @@ mod tests {
         use super::*;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let mut assets = SoundAssets::new(AssetSearchPath::open(&path).unwrap());
-        let qpath = "sound/japro/rainloop_00.mp3";
+        let qpath = "sound/japro/rain/rainloop_00.mp3";
         let bytes = assets.load_bytes(qpath).unwrap();
         let raw = decode_sound(bytes.clone()).unwrap();
         let gapless = decode_sound_with_gapless(bytes, true).unwrap();

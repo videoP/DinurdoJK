@@ -3,14 +3,14 @@
 const PERIOD: f32 = 0.1;
 
 const WIND: [[&str; 3]; 3] = [
-    ["sound/fishing/reel_audio/wind_slow_0.wav", "sound/fishing/reel_audio/wind_slow_1.wav", "sound/fishing/reel_audio/wind_slow_2.wav"],
-    ["sound/fishing/reel_audio/wind_mid_0.wav", "sound/fishing/reel_audio/wind_mid_1.wav", "sound/fishing/reel_audio/wind_mid_2.wav"],
-    ["sound/fishing/reel_audio/wind_fast_0.wav", "sound/fishing/reel_audio/wind_fast_1.wav", "sound/fishing/reel_audio/wind_fast_2.wav"],
+    ["sound/japro/fishing/reel_audio/wind_slow_0.wav", "sound/japro/fishing/reel_audio/wind_slow_1.wav", "sound/japro/fishing/reel_audio/wind_slow_2.wav"],
+    ["sound/japro/fishing/reel_audio/wind_mid_0.wav", "sound/japro/fishing/reel_audio/wind_mid_1.wav", "sound/japro/fishing/reel_audio/wind_mid_2.wav"],
+    ["sound/japro/fishing/reel_audio/wind_fast_0.wav", "sound/japro/fishing/reel_audio/wind_fast_1.wav", "sound/japro/fishing/reel_audio/wind_fast_2.wav"],
 ];
 const PAYOUT: [[&str; 3]; 3] = [
-    ["sound/fishing/reel_audio/payout_slow_0.wav", "sound/fishing/reel_audio/payout_slow_1.wav", "sound/fishing/reel_audio/payout_slow_2.wav"],
-    ["sound/fishing/reel_audio/payout_mid_0.wav", "sound/fishing/reel_audio/payout_mid_1.wav", "sound/fishing/reel_audio/payout_mid_2.wav"],
-    ["sound/fishing/reel_audio/payout_fast_0.wav", "sound/fishing/reel_audio/payout_fast_1.wav", "sound/fishing/reel_audio/payout_fast_2.wav"],
+    ["sound/japro/fishing/reel_audio/payout_slow_0.wav", "sound/japro/fishing/reel_audio/payout_slow_1.wav", "sound/japro/fishing/reel_audio/payout_slow_2.wav"],
+    ["sound/japro/fishing/reel_audio/payout_mid_0.wav", "sound/japro/fishing/reel_audio/payout_mid_1.wav", "sound/japro/fishing/reel_audio/payout_mid_2.wav"],
+    ["sound/japro/fishing/reel_audio/payout_fast_0.wav", "sound/japro/fishing/reel_audio/payout_fast_1.wav", "sound/japro/fishing/reel_audio/payout_fast_2.wav"],
  ];
 
 pub(super) fn clip_path(inward: bool, metres_per_second: f32, time: f32) -> &'static str {

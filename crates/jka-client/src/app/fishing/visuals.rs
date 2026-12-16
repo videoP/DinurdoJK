@@ -64,7 +64,7 @@ impl Meshes {
         let mut vfs = AssetSearchPath::open_game(base, game).map_err(|e| e.to_string())?;
         vfs.set_allow_asset_overrides(allow_overrides);
         let rod = super::rod::Rod::load(&mut vfs)?;
-        let bobber = load_mesh(&mut vfs, "models/fishing/tidewater/bobber.bin",true)?;
+        let bobber = load_mesh(&mut vfs, "models/japro/fishing/tidewater/bobber.bin",true)?;
         let fish = SPECIES.iter().map(|species| load_mesh(&mut vfs, species.mesh,false)).collect::<Result<Vec<_>, _>>()?;
         let line = Arc::new((0..48u32).flat_map(|i| {let a=i*2;[a,a+1,a+2,a+1,a+3,a+2,a+2,a+1,a,a+2,a+3,a+1]}).collect());
         Ok(Self { rod, bobber, lure:sinking_lure(), fish, line })
