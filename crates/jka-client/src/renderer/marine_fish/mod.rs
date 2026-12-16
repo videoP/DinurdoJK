@@ -7,6 +7,11 @@ use crate::ocean::{OCEAN_UNITS_PER_METER as U, OceanSurface, upstream_coast::Sou
 const MAX_SIDE: usize = 1025;
 const MAX_FISH: usize = 384; // Per density tier, per authored water body.
 const DENSITY_TIERS: usize = 4;
+// Every tile of water gets its own set of species; larger surfaces grow the tiles.
+const TILE_METERS: f32 = 80.0;
+const MAX_TILES_SIDE: usize = 12;
+// How far a school can wander outside the tile that owns it.
+const TILE_MARGIN_METERS: f32 = 60.0;
 const KINDS: usize = 21 * 4;
 const STEP: f32 = 1.0 / 30.0;
 const TAU: f32 = std::f32::consts::TAU;
@@ -35,6 +40,20 @@ impl HabitatKey {
         Some(Self { slot, origin, size, cell, plane: s.plane_height })
     }
 }
+// Over water deeper than their authored band, open-water species stay in the top layer.
+const DEEP_SWIM_METERS: f32 = 20.0;
+// Chance per tile and density tier that a species with no in-band water spawns over
+// deeper water instead. Reef, bottom and nursery species never do.
+fn deep_water_chance(name: &str) -> f32 {
+    match name {
+        "bait" | "jack" => 0.35,
+        "needlefish" => 0.30,
+        "silverside" | "barracuda" => 0.25,
+        "yellowtail" | "eagleRay" => 0.20,
+        "turtle" | "tarpon" => 0.15,
+        _ => 0.0,
+    }
+}
 struct Habitat { key: HabitatKey, bed: Vec<f32> }
 impl Habitat {
     fn column(&self, p: Vec3, sp: Species, length: f32) -> Option<(f32,f32)> {
@@ -50,6 +69,7 @@ impl Habitat {
             floor=floor.max(h);
         }}
         if -floor/U < sp.min_depth { return None; }
+        if deep_water_chance(sp.name) > 0.0 { floor=floor.max(-DEEP_SWIM_METERS*U); }
         let lo=self.key.plane+floor+(if sp.mode=="glide" {0.04} else {0.18+length*0.35})*U;
         let hi=self.key.plane+(sp.ceiling.min(-0.15)-length*0.20)*U;
         (lo<hi).then_some((lo,hi))
@@ -110,7 +130,9 @@ impl Gpu {
     }
 }
 struct Population {
-    habitat: Habitat, fish: Vec<Fish>, snapshot: Vec<Fish>, active: Vec<bool>,
+    habitat: Arc<Habitat>,
+    // Home-sampling range in habitat cells: [min x, max x, min z, max z].
+    tile: [f32; 4], fish: Vec<Fish>, snapshot: Vec<Fish>, active: Vec<bool>,
     // Contiguous group endpoints and cumulative tier boundaries. A density edit
     // selects a prefix of complete groups; hidden groups retain their state.
     group_ends: Vec<usize>, tier_ends: [usize; DENSITY_TIERS],
@@ -124,13 +146,36 @@ fn density_group_count(tier_ends: &[usize; DENSITY_TIERS], density: f32) -> usiz
     base + ((tier_ends[full] - base) as f32 * fraction).ceil() as usize
 }
 impl Population {
-    fn new(habitat: Habitat) -> Self {
-        let mut p=Self { habitat, fish:Vec::new(),snapshot:Vec::new(),active:Vec::new(),group_ends:Vec::new(),tier_ends:[0; DENSITY_TIERS] };
-        p.seed(); p
+    fn tiles(habitat: Habitat) -> Vec<Self> {
+        let habitat=Arc::new(habitat);
+        let key=habitat.key;
+        let span=key.size.map(|n|(n-3) as f32);
+        let side=span.map(|v|((v*key.cell/(TILE_METERS*U)).ceil() as usize).clamp(1,MAX_TILES_SIDE));
+        let step=[span[0]/side[0] as f32,span[1]/side[1] as f32];
+        let mut tiles=Vec::new();
+        for z in 0..side[1] { for x in 0..side[0] {
+            let tile=[1.0+x as f32*step[0],1.0+(x+1) as f32*step[0],1.0+z as f32*step[1],1.0+(z+1) as f32*step[1]];
+            let mut p=Self::empty(Arc::clone(&habitat),tile);
+            p.seed((z*MAX_TILES_SIDE+x) as u32);
+            if !p.fish.is_empty() { tiles.push(p); }
+        }}
+        // Keep a record of a fishless surface so it is not requested again.
+        if tiles.is_empty() { tiles.push(Self::empty(habitat,[0.0;4])); }
+        tiles
     }
-    fn seed(&mut self) {
+    fn empty(habitat: Arc<Habitat>, tile: [f32;4]) -> Self {
+        Self { habitat, tile, fish:Vec::new(),snapshot:Vec::new(),active:Vec::new(),group_ends:Vec::new(),tier_ends:[0; DENSITY_TIERS] }
+    }
+    fn near(&self, eye: Vec3) -> bool {
+        let k=&self.habitat.key;
+        let at=|axis:usize,cells:f32|k.origin[axis]+cells*k.cell;
+        let dx=(at(0,self.tile[0])-eye.x).max(eye.x-at(0,self.tile[1])).max(0.0);
+        let dz=(at(1,self.tile[2])-eye.z).max(eye.z-at(1,self.tile[3])).max(0.0);
+        dx.hypot(dz) < (65.0+TILE_MARGIN_METERS)*U
+    }
+    fn seed(&mut self, tile_id: u32) {
         self.fish.clear(); self.group_ends.clear(); let h=&self.habitat;
-        let mut rng=Rng(h.key.origin[0].to_bits().rotate_left(11)^h.key.origin[1].to_bits().rotate_left(23)^(h.key.slot as u32).wrapping_mul(83492791));
+        let mut rng=Rng(h.key.origin[0].to_bits().rotate_left(11)^h.key.origin[1].to_bits().rotate_left(23)^(h.key.slot as u32).wrapping_mul(83492791)^tile_id.wrapping_mul(2654435761));
         // Upstream homes are hand-authored around its reef/bay. For BSP maps,
         // search the corresponding depth bands in the real water footprint.
         // Build deterministic additional populations in the existing background
@@ -145,12 +190,17 @@ impl Population {
                 let count=match sp.mode {"bait"=>64,"fry"=>32,"school"=>24,"mill"|"hover"=>16,"forage"=>8,"pair"=>2,"patrol"=>6,"jumper"=>8,_=>1};
                 if self.fish.len()-tier_start+count>MAX_FISH {continue;}
                 let mut home=None;
-                for _ in 0..160 {
-                    let p=Vec3::new(h.key.origin[0]+rng.range(1.0,(h.key.size[0]-2) as f32)*h.key.cell,h.key.plane,h.key.origin[1]+rng.range(1.0,(h.key.size[1]-2) as f32)*h.key.cell);
-                    let Some((lo,hi))=h.column(p,sp,sp.length[1]) else{continue};
-                    let depth=(h.key.plane-lo)/U+if sp.mode=="glide" {0.04}else{0.18+sp.length[1]*0.35};
-                    if depth<sp.band[0]||depth>sp.band[1] {continue;}
-                    home=Some(Vec3::new(p.x,(lo+hi)*0.5,p.z));break;
+                // Prefer the authored depth band; only then consider deeper water.
+                for deep in [false,true] {
+                    if home.is_some() || (deep && rng.next()>=deep_water_chance(sp.name)) {break;}
+                    for _ in 0..160 {
+                        let p=Vec3::new(h.key.origin[0]+rng.range(self.tile[0],self.tile[1])*h.key.cell,h.key.plane,h.key.origin[1]+rng.range(self.tile[2],self.tile[3])*h.key.cell);
+                        let Some((lo,hi))=h.column(p,sp,sp.length[1]) else{continue};
+                        // For open-water species this saturates at DEEP_SWIM_METERS.
+                        let depth=(h.key.plane-lo)/U+if sp.mode=="glide" {0.04}else{0.18+sp.length[1]*0.35};
+                        if depth<sp.band[0]||(!deep&&depth>sp.band[1]) {continue;}
+                        home=Some(Vec3::new(p.x,(lo+hi)*0.5,p.z));break;
+                    }
                 }
                 let Some(home)=home else{continue};
                 let group=self.fish.len(); let heading=rng.heading();
@@ -252,7 +302,7 @@ impl Population {
 }
 #[derive(Default)]
 pub(super) struct MarineFish {
-    source:Option<Arc<Source>>, pending:Option<(Arc<Source>,usize,mpsc::Receiver<Result<Population,String>>)>,
+    source:Option<Arc<Source>>, pending:Option<(Arc<Source>,usize,mpsc::Receiver<Result<Vec<Population>,String>>)>,
     populations:Vec<Population>, failed:Vec<usize>,
     gpu:Option<Gpu>, draws:Vec<(usize,u32,u32)>, upload:Vec<Instance>, acc:f32,
     wire_enabled:bool,
@@ -272,7 +322,7 @@ impl MarineFish {
         if let Some(result)=completed {
             let (src,slot,_)=self.pending.take().unwrap();
             if Arc::ptr_eq(&src,source) {
-                match result {Ok(population)=>{eprintln!("Marine fish habitat {slot}: {} fish at 1x, {} at 4x",population.enabled_count(1.0),population.enabled_count(4.0));self.populations.push(population);},Err(e)=>{self.failed.push(slot);eprintln!("Marine fish habitat unavailable: {e}");}}
+                match result {Ok(tiles)=>{eprintln!("Marine fish habitat {slot}: {} fish at 1x, {} at 4x, {} tiles",tiles.iter().map(|p|p.enabled_count(1.0)).sum::<usize>(),tiles.iter().map(|p|p.enabled_count(4.0)).sum::<usize>(),tiles.len());self.populations.extend(tiles);},Err(e)=>{self.failed.push(slot);eprintln!("Marine fish habitat unavailable: {e}");}}
             }
         }
         // Load each authored surface once in the background, nearest first. Never discard a population
@@ -288,19 +338,19 @@ impl MarineFish {
                 if let Some(key)=HabitatKey::new(slot,s) {
                     let src=Arc::clone(source);let (tx,rx)=mpsc::channel();
                     match std::thread::Builder::new().name("marine-fish-habitat".into()).spawn(move||{
-                        let result=src.marine_fish_bed(slot,key.plane,key.origin,key.size,key.cell).map(|bed|Population::new(Habitat{key,bed}));let _=tx.send(result);
+                        let result=src.marine_fish_bed(slot,key.plane,key.origin,key.size,key.cell).map(|bed|Population::tiles(Habitat{key,bed}));let _=tx.send(result);
                     }) {Ok(_)=>self.pending=Some((Arc::clone(source),slot,rx)),Err(e)=>{self.failed.push(slot);eprintln!("Marine fish habitat worker: {e}");}}
                 }else{self.failed.push(slot);}
             }
         }
         self.acc=(self.acc+dt).min(0.10);while self.acc>=STEP {
-            for p in &mut self.populations {p.simulate(eye,STEP,density);} self.acc-=STEP;
+            for p in self.populations.iter_mut().filter(|p|p.near(eye)) {p.simulate(eye,STEP,density);} self.acc-=STEP;
         }
         let mut batches:[Vec<Instance>;KINDS]=std::array::from_fn(|_|Vec::new());
         let rows=vp.transpose();
         let planes=[rows.w_axis+rows.x_axis,rows.w_axis-rows.x_axis,rows.w_axis+rows.y_axis,rows.w_axis-rows.y_axis,rows.z_axis,rows.w_axis-rows.z_axis];
         let px_scale=rows.y_axis.truncate().length()*height as f32*0.5;
-        for f in self.populations.iter().flat_map(|p|p.fish[..p.enabled_count(density)].iter()) {
+        for f in self.populations.iter().filter(|p|p.near(eye)).flat_map(|p|p.fish[..p.enabled_count(density)].iter()) {
             let dist=f.p.distance(eye);if dist>(45.0+f.length)*U{continue;}
             let r=0.7*f.length*U;
             if planes.iter().any(|p|p.dot(f.p.extend(1.0)) < -r*p.truncate().length()){continue;}

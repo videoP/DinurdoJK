@@ -124,7 +124,7 @@ impl App {
                 for (index,action) in keybinds::FISHING_CONTROL_ACTIONS.iter().enumerate(){
                     let binding=self.bindings.display_for_fishing(action.command);
                     let cycle=action.command=="fish_cycle";
-                    self.controls_bind_row(rows,keybinds::fishing_selection(index),&title(action.label),if cycle{"Cycle tackle while the line is stowed. Defaults to your normal saber style bind."}else{"Overrides the normal key only while fishing; wheel pulses or hold a key."},&binding,binding=="UNBOUND",if cycle{"Inherit"}else{"Clear"});
+                    self.controls_bind_row(rows,keybinds::fishing_selection(index),&title(action.label),if cycle{"Cycle bobber or lure while the line is stowed. Independent fishing-only binding."}else{"Overrides the normal key only while fishing; wheel pulses or hold a key."},&binding,binding=="UNBOUND","Clear");
                 }
                 "Fishing-only inputs replace the usual key action while the rod is equipped."
             }

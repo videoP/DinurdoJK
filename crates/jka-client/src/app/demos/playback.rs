@@ -1318,6 +1318,7 @@ impl App {
             );
             if let Some((_,_,shoulder))=fishing_view {
                 super::super::fishing::fishing_shoulder_view(self.map_collision.as_mut(),&mut view,shoulder,sample.client_num);
+                self.fishing.aim_landing_view(&sample,&mut view);
             }
             self.log_spectator_camera_debug(&sample, &view);
             self.camera.position = glam::Vec3::from_array(scene::render_position(view.origin));
@@ -1975,6 +1976,7 @@ impl App {
             // cg_fovViewmodel is a separate authored horizontal 4:3 FOV.
             playback.view_weapon = self.view_weapon;
             playback.fishing_active = (playback.local || playback.live) && self.fishing.active();
+            playback.player_presenter.set_fishing_portrait(playback.fishing_active && self.fishing.portrait_requested());
             playback.player_presenter.set_remote_fishing_owners(if playback.live {self.remote_fishing.mask()}else{0});
             let sling_owner=if playback.local {Some(0)} else if playback.live {connection_client_num.map(|n|n as u16)} else {None};
             playback.player_presenter.set_fish_sling(sling_owner.map(|n|(n,self.fishing.sling())),

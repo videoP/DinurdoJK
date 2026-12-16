@@ -228,6 +228,8 @@ pub struct PlayerPresenter {
     grapple_hands: HashMap<u16, [f32; 3]>,
     fishing_owner: Option<u16>,
     fishing_hand: Option<SaberGrip>,
+    fishing_portrait: bool,
+    fishing_portrait_hand: Option<[f32;3]>,
     remote_fishing_owners:u32,
     remote_fishing_hands: HashMap<u16,(SaberGrip,[f32;3],i32)>,
     fish_sling_local: Option<(u16,crate::profile_wire::FishSling)>,

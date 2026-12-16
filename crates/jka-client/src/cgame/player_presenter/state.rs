@@ -143,6 +143,7 @@ impl PlayerPresenter {
         self.last_gpu.clear();
         self.fishing_owner = None;
         self.fishing_hand = None;
+        self.fishing_portrait=false;self.fishing_portrait_hand=None;
         self.remote_fishing_owners=0;
         self.remote_fishing_hands.clear();
         self.fish_sling_local=None;self.fish_sling_remote=false;self.fish_sling_anchors.clear();
@@ -304,6 +305,7 @@ impl PlayerPresenter {
             grapple_hands: HashMap::new(),
             fishing_owner: None,
             fishing_hand: None,
+            fishing_portrait:false,fishing_portrait_hand:None,
             remote_fishing_owners:0,
             remote_fishing_hands:HashMap::new(),
             fish_sling_local:None,fish_sling_remote:false,fish_sling_anchors:HashMap::new(),

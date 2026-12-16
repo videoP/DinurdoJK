@@ -224,7 +224,7 @@ pub struct Bindings {
 impl Default for Bindings {
     fn default() -> Self {
         let mut bindings = Self { map: HashMap::new(), spectator_map: HashMap::new(), demo_map: HashMap::new(), fishing_map: HashMap::new() };
-        for (key,action) in [(BindKey::Mouse(1),"fish_cast"),(BindKey::Mouse(2),"fish_retrieve"),(BindKey::WheelUp,"fish_reel"),(BindKey::WheelDown,"fish_payout")] {bindings.set_fishing(key,action);}
+        for (key,action) in [(BindKey::Mouse(1),"fish_cast"),(BindKey::Mouse(2),"fish_retrieve"),(BindKey::WheelUp,"fish_reel"),(BindKey::WheelDown,"fish_payout"),(BindKey::Mouse(3),"fish_cycle")] {bindings.set_fishing(key,action);}
         // Mirrors the stock MP mpdefault.cfg, which jaPRO also runs on (it ships no
         // default binds of its own). Commands this client does not implement yet
         // (+strafe, +lookup/+lookdown, +left/+right, +mlook,
@@ -345,10 +345,7 @@ impl Bindings {
     }
 
     pub fn get_fishing(&self,key:BindKey)->Option<&str>{
-        self.fishing_map.get(&key).map(String::as_str).or_else(||{
-            (!self.fishing_map.values().any(|v|v=="fish_cycle")
-                && self.get(key).is_some_and(|v|v.trim().eq_ignore_ascii_case("saberAttackCycle"))).then_some("fish_cycle")
-        })
+        self.fishing_map.get(&key).map(String::as_str)
     }
     pub fn set_fishing(&mut self,key:BindKey,command:impl Into<String>){
         let command=command.into();
@@ -362,10 +359,7 @@ impl Bindings {
     pub fn fishing_sorted(&self)->Vec<(BindKey,String)>{let mut entries:Vec<_>=self.fishing_map.iter().map(|(k,v)|(*k,v.clone())).collect();entries.sort_by_key(|(k,_)|key_name(*k));entries}
     pub fn display_for_fishing(&self,command:&str)->String{
         let keys=self.fishing_sorted().into_iter().filter_map(|(k,v)|(v==command).then(||key_name(k))).collect::<Vec<_>>();
-        if keys.is_empty()&&command=="fish_cycle"{
-            let inherited=self.display_for_command("saberAttackCycle");
-            if inherited=="UNBOUND"{inherited}else{format!("{inherited} (inherited)")}
-        }else if keys.is_empty(){"UNBOUND".into()}else{keys.join(" OR ")}
+        if keys.is_empty(){"UNBOUND".into()}else{keys.join(" OR ")}
     }
     pub fn get_demo(&self, key: BindKey) -> Option<&str> {
         self.demo_map.get(&key).map(String::as_str)
@@ -576,7 +570,7 @@ impl Bindings {
             out.push_str(&escape_cfg(&command));
             out.push_str("\"\n");
         }
-        out.push_str("\n// Contextual fishing binds; normal bindings are unchanged.\nunbindfishall\n");
+        out.push_str("\n// Fishing binds v2: explicit actions; normal bindings are unchanged.\nunbindfishall\n");
         for (key,command) in self.fishing_sorted(){out.push_str(&format!("bindfish {} \"{}\"\n",key_name(key),escape_cfg(&command)));}
         out.push_str("\n// Demo-only action overrides; missing actions inherit gameplay/spectator binds.\nunbinddemoall\n");
         for (key, command) in self.demo_sorted() {
@@ -592,6 +586,11 @@ impl Bindings {
 
 fn apply_cfg(bindings: &mut Bindings, text: &str) -> bool {
     let mut saw_bindings = false;
+    // Older saved configs omitted fish_cycle when using the saber-style
+    // fallback. Install the single MOUSE3 default once, without overwriting fishing keys.
+    // A v2 config with no cycle assignment is intentionally unbound.
+    let legacy_fishing = text.lines().any(|line| line.trim() == "// Contextual fishing binds; normal bindings are unchanged.");
+    let mut cleared_fishing = false;
     let text = crate::config::strip_cfg_comments(text);
     for raw in text.lines() {
         let words = split_command_words(raw.trim());
@@ -603,7 +602,7 @@ fn apply_cfg(bindings: &mut Bindings, text: &str) -> bool {
             saw_bindings = true;
             continue;
         }
-        if words[0].eq_ignore_ascii_case("unbindfishall"){bindings.clear_fishing();saw_bindings=true;continue;}
+        if words[0].eq_ignore_ascii_case("unbindfishall"){bindings.clear_fishing();cleared_fishing=true;saw_bindings=true;continue;}
         if words[0].eq_ignore_ascii_case("bindfish") && words.len()>=3 {
             if let Some(key)=parse_key(&words[1]){bindings.set_fishing(key,words[2..].join(" "));saw_bindings=true;}
             continue;
@@ -637,6 +636,11 @@ fn apply_cfg(bindings: &mut Bindings, text: &str) -> bool {
                 bindings.set_spectator(key, words[2..].join(" "));
                 saw_bindings = true;
             }
+        }
+    }
+    if cleared_fishing && legacy_fishing && !bindings.fishing_map.values().any(|v|v=="fish_cycle") {
+        if !bindings.fishing_map.contains_key(&BindKey::Mouse(3)) {
+            bindings.set_fishing(BindKey::Mouse(3),"fish_cycle");
         }
     }
     saw_bindings
@@ -1134,6 +1138,46 @@ mod tests {
         bindings.unbind_demo_command("demo_pause");
         assert!(!bindings.demo_has_override("demo_pause"));
         assert!(bindings.display_for_demo_command("demo_pause").starts_with("Inherit Normal (+speed)"));
+    }
+
+    #[test]
+    fn fishing_cycle_is_explicit_and_clear_survives_reload() {
+        let mut binds=Bindings::default();
+        let middle=BindKey::Mouse(3);
+        let l=BindKey::Keyboard(KeyCode::KeyL);
+        assert_eq!(binds.get_fishing(middle),Some("fish_cycle"));
+        assert_eq!(binds.get_fishing(l),None);
+        assert!(!binds.display_for_fishing("fish_cycle").contains("inherit"));
+        binds.unbind_fishing_command("fish_cycle");
+        assert_eq!(binds.get_fishing(middle),None);
+        assert_eq!(binds.get(middle),Some("saberAttackCycle"));
+        assert_eq!(binds.display_for_fishing("fish_cycle"),"UNBOUND");
+        let mut cfg=String::new();binds.write_cfg(&mut cfg);
+        let mut loaded=Bindings::default();assert!(apply_cfg(&mut loaded,&cfg));
+        assert_eq!(loaded.get_fishing(middle),None);
+        assert_eq!(loaded.get_fishing(l),None);
+        assert_eq!(loaded.get(middle),Some("saberAttackCycle"));
+    }
+    #[test]
+    fn legacy_fishing_cycle_migrates_without_overwriting_custom_actions() {
+        let mut binds=Bindings::default();
+        let cfg="unbindall\nbind K saberAttackCycle\nbind L saberAttackCycle\n// Contextual fishing binds; normal bindings are unchanged.\nunbindfishall\nbindfish K fish_reel\n";
+        assert!(apply_cfg(&mut binds,cfg));
+        assert_eq!(binds.get_fishing(BindKey::Keyboard(KeyCode::KeyK)),Some("fish_reel"));
+        assert_eq!(binds.get_fishing(BindKey::Keyboard(KeyCode::KeyL)),None);
+        assert_eq!(binds.get_fishing(BindKey::Mouse(3)),Some("fish_cycle"));
+        binds.set(BindKey::Keyboard(KeyCode::KeyJ),"saberAttackCycle");
+        assert_eq!(binds.get_fishing(BindKey::Keyboard(KeyCode::KeyJ)),None);
+        let cfg="unbindfishall\nbindfish J fish_cycle\n";
+        assert!(apply_cfg(&mut binds,cfg));
+        assert_eq!(binds.get_fishing(BindKey::Keyboard(KeyCode::KeyJ)),Some("fish_cycle"));
+        assert_eq!(binds.get_fishing(BindKey::Keyboard(KeyCode::KeyL)),None);
+        assert_eq!(binds.get_fishing(BindKey::Mouse(3)),None);
+        assert!(apply_cfg(&mut binds,"unbindfishall\n"));
+        assert_eq!(binds.get_fishing(BindKey::Keyboard(KeyCode::KeyL)),None);
+        assert_eq!(binds.get_fishing(BindKey::Mouse(3)),None);
+        assert!(apply_cfg(&mut binds,"// Contextual fishing binds; normal bindings are unchanged.\nunbindfishall\nbindfish MOUSE3 fish_reel\n"));
+        assert_eq!(binds.get_fishing(BindKey::Mouse(3)),Some("fish_reel"));
     }
 
     #[test]
