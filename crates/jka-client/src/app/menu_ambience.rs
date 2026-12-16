@@ -5,7 +5,7 @@ use jka_assets::pk3::AssetSearchPath;
 use std::{sync::Arc, time::Instant};
 
 const RAIN_LOOPS: [&str; 2] = [
-    "sound/japro/rainloop_00.mp3",
+    "sound/japro/rain/rainloop_00.mp3",
     "sound/ambience/outdoor/rainy_lp.wav",
 ];
 

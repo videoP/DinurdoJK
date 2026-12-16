@@ -1018,11 +1018,11 @@ impl SoundPresenter {
     /// Keep the authored five-sample pool and JKA fallback order unchanged.
     pub fn play_weather_thunder(&mut self, volume: f32, sample: Option<u8>) {
         const BUNDLED: [&str; 5] = [
-            "sound/japro/thunder_00.mp3",
-            "sound/japro/thunder_01.mp3",
-            "sound/japro/thunder_02.mp3",
-            "sound/japro/thunder_03.mp3",
-            "sound/japro/thunder_04.mp3",
+            "sound/japro/thunder/thunder_00.mp3",
+            "sound/japro/thunder/thunder_01.mp3",
+            "sound/japro/thunder/thunder_02.mp3",
+            "sound/japro/thunder/thunder_03.mp3",
+            "sound/japro/thunder/thunder_04.mp3",
         ];
         const STOCK: [&str; 3] = [
             "sound/ambience/thunder2.wav",

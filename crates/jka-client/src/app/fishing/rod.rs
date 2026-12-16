@@ -6,7 +6,7 @@ use glam::{Mat3,Quat,Vec2,Vec3};
 use jka_assets::{md3,pk3::AssetSearchPath};
 use std::sync::Arc;
 
-const MODEL: &str = "models/fishing/custom/rod.md3";
+const MODEL: &str = "models/japro/fishing/custom/rod.md3";
 const BEND_START: f32 = 0.65;
 const ROD_LENGTH: f32 = 2.13;
 struct RodVertex { p: Vec3, n: Vec3, uv: [f32;2], rough: f32, metal: f32 }
@@ -47,10 +47,10 @@ impl Rod {
         if model.frames.len()!=1 || model.surfaces.is_empty() {return Err("expected a single-frame fishing rod MD3".into());}
         let tag=|name:&str|model.tags.first().and_then(|tags|tags.iter().find(|t|t.name==name)).map(|t|render(t.origin)/U).ok_or_else(||format!("rod MD3 missing {name}"));
         let tip=tag("tag_line")?;let grip=tag("tag_grip")?;let pivot=tag("tag_crank")?;
-        let albedo=Arc::new(texture(vfs,"models/fishing/custom/rod.jpg",true)?);
-        let normal=texture(vfs,"models/fishing/custom/rod_normal.png",false)?;
-        let rough=texture(vfs,"models/fishing/custom/rod_roughness.png",false)?;
-        let metal=texture(vfs,"models/fishing/custom/rod_metallic.png",false)?;
+        let albedo=Arc::new(texture(vfs,"models/japro/fishing/custom/rod.jpg",true)?);
+        let normal=texture(vfs,"models/japro/fishing/custom/rod_normal.png",false)?;
+        let rough=texture(vfs,"models/japro/fishing/custom/rod_roughness.png",false)?;
+        let metal=texture(vfs,"models/japro/fishing/custom/rod_metallic.png",false)?;
         let mut surfaces=Vec::with_capacity(model.surfaces.len());
         for src in &model.surfaces {
             let part=if src.name.starts_with("rigid_"){Part::Rigid}else if src.name.starts_with("flex_"){Part::Flex}else if src.name.starts_with("crank_"){Part::Crank}else if src.name.starts_with("spool_"){Part::Spool}else{return Err(format!("unknown rod surface {}",src.name));};

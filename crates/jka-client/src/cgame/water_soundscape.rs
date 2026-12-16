@@ -19,33 +19,33 @@ impl Default for WaterSoundSettings {
 }
 struct ClipDef { kind: &'static str, path: &'static str, lufs: f32 }
 const BANK: &[ClipDef] = &[
-    ClipDef { kind: "under_reef", path: "sound/japro/water/underwater/under_reef.flac", lufs: -23.0 },
-    ClipDef { kind: "surf_far", path: "sound/japro/water/ambience/surf_far.flac", lufs: -23.0 },
-    ClipDef { kind: "pier_lap", path: "sound/japro/water/ambience/pier_lap.flac", lufs: -30.7 },
-    ClipDef { kind: "step_water", path: "sound/japro/water/wading/step_water_01.flac", lufs: -17.5 },
-    ClipDef { kind: "step_water", path: "sound/japro/water/wading/step_water_02.flac", lufs: -16.0 },
-    ClipDef { kind: "step_water", path: "sound/japro/water/wading/step_water_03.flac", lufs: -19.5 },
-    ClipDef { kind: "step_water", path: "sound/japro/water/wading/step_water_04.flac", lufs: -23.0 },
-    ClipDef { kind: "step_water", path: "sound/japro/water/wading/step_water_05.flac", lufs: -14.9 },
-    ClipDef { kind: "swim", path: "sound/japro/water/swimming/swim_01.flac", lufs: -18.5 },
-    ClipDef { kind: "swim", path: "sound/japro/water/swimming/swim_02.flac", lufs: -21.2 },
-    ClipDef { kind: "swim", path: "sound/japro/water/swimming/swim_03.flac", lufs: -15.6 },
-    ClipDef { kind: "swim", path: "sound/japro/water/swimming/swim_04.flac", lufs: -23.2 },
-    ClipDef { kind: "uw_swim", path: "sound/japro/water/underwater/uw_swim_01.flac", lufs: -16.0 },
-    ClipDef { kind: "uw_swim", path: "sound/japro/water/underwater/uw_swim_02.flac", lufs: -23.9 },
-    ClipDef { kind: "uw_swim", path: "sound/japro/water/underwater/uw_swim_03.flac", lufs: -25.6 },
-    ClipDef { kind: "uw_swim", path: "sound/japro/water/underwater/uw_swim_04.flac", lufs: -18.6 },
-    ClipDef { kind: "submerge", path: "sound/japro/water/transitions/submerge_01.flac", lufs: -24.7 },
-    ClipDef { kind: "submerge", path: "sound/japro/water/transitions/submerge_02.flac", lufs: -26.6 },
-    ClipDef { kind: "emerge", path: "sound/japro/water/transitions/emerge_01.flac", lufs: -18.8 },
-    ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_01.flac", lufs: -19.0 },
-    ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_02.flac", lufs: -18.0 },
-    ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_03.flac", lufs: -14.1 },
-    ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_04.flac", lufs: -15.5 },
+    ClipDef { kind: "under_reef", path: "sound/japro/water/underwater/under_reef.ogg", lufs: -23.0 },
+    ClipDef { kind: "surf_far", path: "sound/japro/water/ambience/surf_far.ogg", lufs: -23.0 },
+    ClipDef { kind: "pier_lap", path: "sound/japro/water/ambience/pier_lap.ogg", lufs: -30.7 },
+    ClipDef { kind: "step_water", path: "sound/japro/water/wading/step_water_01.ogg", lufs: -17.5 },
+    ClipDef { kind: "step_water", path: "sound/japro/water/wading/step_water_02.ogg", lufs: -16.0 },
+    ClipDef { kind: "step_water", path: "sound/japro/water/wading/step_water_03.ogg", lufs: -19.5 },
+    ClipDef { kind: "step_water", path: "sound/japro/water/wading/step_water_04.ogg", lufs: -23.0 },
+    ClipDef { kind: "step_water", path: "sound/japro/water/wading/step_water_05.ogg", lufs: -14.9 },
+    ClipDef { kind: "swim", path: "sound/japro/water/swimming/swim_01.ogg", lufs: -18.5 },
+    ClipDef { kind: "swim", path: "sound/japro/water/swimming/swim_02.ogg", lufs: -21.2 },
+    ClipDef { kind: "swim", path: "sound/japro/water/swimming/swim_03.ogg", lufs: -15.6 },
+    ClipDef { kind: "swim", path: "sound/japro/water/swimming/swim_04.ogg", lufs: -23.2 },
+    ClipDef { kind: "uw_swim", path: "sound/japro/water/underwater/uw_swim_01.ogg", lufs: -16.0 },
+    ClipDef { kind: "uw_swim", path: "sound/japro/water/underwater/uw_swim_02.ogg", lufs: -23.9 },
+    ClipDef { kind: "uw_swim", path: "sound/japro/water/underwater/uw_swim_03.ogg", lufs: -25.6 },
+    ClipDef { kind: "uw_swim", path: "sound/japro/water/underwater/uw_swim_04.ogg", lufs: -18.6 },
+    ClipDef { kind: "submerge", path: "sound/japro/water/transitions/submerge_01.ogg", lufs: -24.7 },
+    ClipDef { kind: "submerge", path: "sound/japro/water/transitions/submerge_02.ogg", lufs: -26.6 },
+    ClipDef { kind: "emerge", path: "sound/japro/water/transitions/emerge_01.ogg", lufs: -18.8 },
+    ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_01.ogg", lufs: -19.0 },
+    ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_02.ogg", lufs: -18.0 },
+    ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_03.ogg", lufs: -14.1 },
+    ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_04.ogg", lufs: -15.5 },
 ];
-const REEF: &str = "sound/japro/water/underwater/under_reef.flac";
-const FAR: &str = "sound/japro/water/ambience/surf_far.flac";
-const LAP: &str = "sound/japro/water/ambience/pier_lap.flac";
+const REEF: &str = "sound/japro/water/underwater/under_reef.ogg";
+const FAR: &str = "sound/japro/water/ambience/surf_far.ogg";
+const LAP: &str = "sound/japro/water/ambience/pier_lap.ogg";
 fn db(v: f32) -> f32 { 10.0_f32.powf(v / 20.0) }
 fn gain(target: f32, lufs: f32) -> f32 { db(target - lufs) }
 fn distance(a: [f32;3], b: [f32;3]) -> f32 { a.iter().zip(b).map(|(a,b)| (a-b).powi(2)).sum::<f32>().sqrt() }

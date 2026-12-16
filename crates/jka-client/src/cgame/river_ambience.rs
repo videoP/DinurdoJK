@@ -454,9 +454,9 @@ mod tests {
 
     #[test]
     fn violent_bank_has_only_03_and_08() {
-        assert_eq!(RIVER_LOOP_BANKS[3], &["sound/japro/flow/flow_07.ogg"]);
+        assert_eq!(RIVER_LOOP_BANKS[3], &["sound/japro/water/flow/flow_07.ogg"]);
         assert_eq!(RIVER_LOOP_BANKS[4], &[
-            "sound/japro/flow/flow_03.ogg", "sound/japro/flow/flow_08.ogg",
+            "sound/japro/water/flow/flow_03.ogg", "sound/japro/water/flow/flow_08.ogg",
         ]);
     }
 

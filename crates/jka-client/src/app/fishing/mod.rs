@@ -166,7 +166,7 @@ fn contents(world:&mut impl TraceWorld,p:Vec3)->i32{world.point_contents(scene::
 struct Water {height:f32,depth:f32}
 #[derive(Clone,Copy)]
 enum Sound{Ready,Cast,Out,Plop,Bail,Splash,Flop,Snap,Reel,Drag,Strain}
-impl Sound{fn path(self)->&'static str{match self{Self::Ready|Self::Cast=>"sound/fishing/rod_swish.ogg",Self::Out=>"sound/fishing/line_out.ogg",Self::Plop=>"sound/fishing/plop.ogg",Self::Bail=>"sound/fishing/bail_click.ogg",Self::Splash=>"sound/fishing/fish_splash.ogg",Self::Flop=>"sound/fishing/fish_flop.ogg",Self::Snap=>"sound/fishing/line_snap.ogg",Self::Reel=>"sound/fishing/reel_wind.ogg",Self::Drag=>"sound/fishing/reel_drag.ogg",Self::Strain=>"sound/fishing/line_strain.ogg"}}}
+impl Sound{fn clips(self)->&'static [&'static str]{match self{Self::Ready|Self::Cast=>&["sound/japro/fishing/rod_swish_01.ogg","sound/japro/fishing/rod_swish_02.ogg","sound/japro/fishing/rod_swish_03.ogg","sound/japro/fishing/rod_swish_04.ogg","sound/japro/fishing/rod_swish_05.ogg"],Self::Out=>&["sound/japro/fishing/line_out_01.ogg"],Self::Plop=>&["sound/japro/fishing/plop_01.ogg","sound/japro/fishing/plop_02.ogg"],Self::Bail=>&["sound/japro/fishing/bail_click_01.ogg","sound/japro/fishing/bail_click_02.ogg","sound/japro/fishing/bail_click_03.ogg","sound/japro/fishing/bail_click_04.ogg"],Self::Splash=>&["sound/japro/fishing/fish_splash_01.ogg","sound/japro/fishing/fish_splash_02.ogg","sound/japro/fishing/fish_splash_03.ogg","sound/japro/fishing/fish_splash_04.ogg","sound/japro/fishing/fish_splash_05.ogg"],Self::Flop=>&["sound/japro/fishing/fish_flop_01.ogg","sound/japro/fishing/fish_flop_02.ogg","sound/japro/fishing/fish_flop_03.ogg","sound/japro/fishing/fish_flop_04.ogg"],Self::Snap=>&["sound/japro/fishing/line_snap_01.ogg","sound/japro/fishing/line_snap_02.ogg","sound/japro/fishing/line_snap_03.ogg","sound/japro/fishing/line_snap_04.ogg"],Self::Reel=>&["sound/japro/fishing/reel_wind.ogg"],Self::Drag=>&["sound/japro/fishing/reel_drag.ogg"],Self::Strain=>&["sound/japro/fishing/line_strain.ogg"]}}}
 const SOUNDS:[Sound;11]=[Sound::Ready,Sound::Cast,Sound::Out,Sound::Plop,Sound::Bail,Sound::Splash,Sound::Flop,Sound::Snap,Sound::Reel,Sound::Drag,Sound::Strain];
 pub(super) struct Fishing{
     chase_camera:chase_camera::ChaseCamera,
@@ -652,7 +652,7 @@ impl App{
         self.fishing.mesh = Some(meshes);
         self.fishing.trophies.request=self.latest_request_id;
         self.fishing.pose = pose(State::Idle);
-        self.fishing.request=self.latest_request_id;self.fishing.set(State::Idle);self.fishing.last=None;self.fishing.rng.0=self.fishing.rng.0.wrapping_add(self.latest_request_id as u32).wrapping_add(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.subsec_nanos()));if let Some(sound)=self.game_session.as_mut().and_then(|s|s.sound_presenter.as_mut()){for s in SOUNDS{let _=sound.register_test_sound(s.path());}sound.play_local_sound(&[Sound::Ready.path()]);}self.publish_transient_ui();}
+        self.fishing.request=self.latest_request_id;self.fishing.set(State::Idle);self.fishing.last=None;self.fishing.rng.0=self.fishing.rng.0.wrapping_add(self.latest_request_id as u32).wrapping_add(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.subsec_nanos()));if let Some(sound)=self.game_session.as_mut().and_then(|s|s.sound_presenter.as_mut()){for s in SOUNDS{for c in s.clips(){let _=sound.register_test_sound(c);}}sound.play_local_sound(&[Sound::Ready.clips()[0]]);}self.publish_transient_ui();}
     pub(super) fn fishing_context_press(&mut self,key:crate::keybinds::BindKey,source:crate::keybinds::BindKey,repeat:bool)->bool {
         // Consume autorepeat/repress while the original fishing-owned key is
         // still held, even after stow. Its eventual release is consumed too.
@@ -741,7 +741,10 @@ impl App{
                 // Important one-shots (strain, snap, splash, etc.) retain the
                 // existing path and are submitted after the reel cue.
                 for s in f.sounds.drain(..){
-                    if !matches!(&s,Sound::Reel|Sound::Drag){sound.play_local_sound(&[s.path()]);}
+                    if !matches!(&s,Sound::Reel|Sound::Drag){let clips=s.clips();
+                        // Vary between the recorded takes of each cue.
+                        let take=(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.subsec_nanos()) as usize/1000)%clips.len();
+                        sound.play_local_sound(&[clips[take]]);}
                 }
             }else{f.sounds.clear();}
             let cast=f.cast_signal.take();

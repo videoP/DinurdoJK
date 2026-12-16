@@ -409,6 +409,7 @@ fn validate_vorbis(bytes: &[u8]) -> Result<u64, String> {
     let mut frames = None;
     let mut rate = 0u32;
     let mut channels = 0u8;
+    let mut pre_skip = 0u64;
     while at < bytes.len() {
         let header = bytes.get(at..at + 27).ok_or("truncated Ogg page")?;
         if &header[..4] != b"OggS" || header[4] != 0 {
@@ -428,15 +429,22 @@ fn validate_vorbis(bytes: &[u8]) -> Result<u64, String> {
             .get(table_end..table_end + size)
             .ok_or("truncated Ogg body")?;
         if at == 0 {
+            let opus = body.len() >= 19 && body.starts_with(b"OpusHead") && body[18] == 0;
             if header[5] & 2 == 0
-                || body.len() < 30
-                || &body[..7] != b"\x01vorbis"
-                || body[7..11] != [0; 4]
+                || !opus
+                    && (body.len() < 30 || &body[..7] != b"\x01vorbis" || body[7..11] != [0; 4])
             {
-                return Err("expected Vorbis identification header".into());
+                return Err("expected Vorbis or Opus identification header".into());
             }
-            channels = body[11];
-            rate = u32::from_le_bytes(body[12..16].try_into().unwrap());
+            if opus {
+                // Opus always decodes at 48 kHz; granules include the pre-skip.
+                channels = body[9];
+                pre_skip = u64::from(u16::from_le_bytes([body[10], body[11]]));
+                rate = 48_000;
+            } else {
+                channels = body[11];
+                rate = u32::from_le_bytes(body[12..16].try_into().unwrap());
+            }
         }
         if header[5] & 4 != 0 {
             frames = Some(u64::from_le_bytes(header[6..14].try_into().unwrap()));
@@ -446,7 +454,7 @@ fn validate_vorbis(bytes: &[u8]) -> Result<u64, String> {
         }
         at = table_end + size;
     }
-    let frames = frames.ok_or("missing Ogg end page")?;
+    let frames = frames.ok_or("missing Ogg end page")?.saturating_sub(pre_skip);
     if !(8000..=192000).contains(&rate)
         || !(1..=2).contains(&channels)
         || frames == 0
