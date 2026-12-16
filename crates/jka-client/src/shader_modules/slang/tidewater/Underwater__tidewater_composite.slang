@@ -16,6 +16,21 @@ float3 postSceneSample(float2 uv);
 [[vk::binding(16,1)]] Texture2D<float4> postScene;
 float3 postSceneSample(float2 uv) { return postScene.SampleLevel(smpLinearClamp,uv,0.0).rgb; }
 #endif
+// DinurdoJK: fog distance. The scene colour is already MSAA-resolved, so a silhouette pixel holds
+// background colour too; fogging it at the nearest sample (_uwDepthAt) leaves a bright outline.
+// Take the farthest sample (reversed depth: the minimum).
+float _uwFogDepthAt(float2 uv) {
+#if TW_DEPTH_SAMPLES > 1
+	uint w, h, n;
+	underwaterDepth.GetDimensions( w, h, n );
+	let p = (int2)(clamp( uv, (float2)(0.0), (float2)(0.9999) ) * float2( float( w ), float( h ) ));
+	var d = 1.0;
+	for ( var i = 0; i < TW_DEPTH_SAMPLES; i++ ) { d = min( d, underwaterDepth.Load( p, i ) ); }
+	return d;
+#else
+	return _uwDepthAt( uv );
+#endif
+}
 float _uwMed(int2 pc, int dy, int2 mSize) {
 	return underwaterMediumTex.Load(int3(int2(pc.x, clamp( pc.y + dy, 0, mSize.y - 1 )), 0)).r;
 }
@@ -66,7 +81,7 @@ float4 underwaterComposite(float2 uv, float2 pixel, float3 skyIrradiance) {
 
 	if ( under && underwaterParams.enabled > 0.5 ) {
 		// scene distance along this pixel
-		let d = _uwDepthAt( uv );
+		let d = _uwFogDepthAt( uv );
 		let vz = underwaterViewZ( d );
 		let ray = underwaterViewRay( uv );
 		// the water between the eye and the lens is clipped away: the medium starts at the lens

@@ -259,6 +259,9 @@ impl PlayerPresenter {
         self.fishing_hand = None;
     }
 
+    pub(crate) fn set_fishing_portrait(&mut self,enabled:bool){self.fishing_portrait=enabled;self.fishing_portrait_hand=None;}
+    pub(crate) fn fishing_portrait_hand(&self)->Option<[f32;3]>{self.fishing_portrait_hand}
+
     pub(crate) fn set_remote_fishing_owners(&mut self,mask:u32){self.remote_fishing_owners=mask;self.remote_fishing_hands.clear();}
     pub(crate) fn remote_fishing_hands(&self)->&HashMap<u16,(SaberGrip,[f32;3],i32)>{&self.remote_fishing_hands}
     pub(crate) fn set_fish_sling(&mut self, local:Option<(u16,crate::profile_wire::FishSling)>, remote:bool){
@@ -291,6 +294,7 @@ impl PlayerPresenter {
         self.grapple_owners.clear();
         self.grapple_hands.clear();
         self.fishing_hand = None;
+        self.fishing_portrait_hand=None;
         self.remote_fishing_hands.clear();
         self.fish_sling_anchors.clear();
         // Network missiles identify grapple owners in jaPRO / JA+. Reusing
@@ -1425,6 +1429,7 @@ impl PlayerPresenter {
         let remote_fishing=entity.entity_type==ET_PLAYER && entity.number<32 && entity.state.field_i32("eFlags").unwrap_or(0)&EF_DEAD==0
             && self.remote_fishing_owners & (1u32<<entity.number)!=0 && submit_geometry;
         let fishing_owner=local_fishing||remote_fishing;
+        let portrait=local_fishing && entity.state.field_i32("eFlags").unwrap_or(0)&EF_DEAD==0 && self.fishing_portrait && model.humanoid && jk2_version.is_none() && local_emote.is_none();
         // Preserve model slot 1 before applying CG_General's source-instance
         // mutations. The detached Ghoul2 copy is made after slot 2/3 are
         // removed but before slot 1 is removed for weapon-arm/waist severs.
@@ -1653,7 +1658,7 @@ impl PlayerPresenter {
             } else {
                 bg_g2_player_angles(
                     &angle_entity, current_time, angle_render_origin,
-                    entity.angles, frametime, model_scale, ci_legs, ci_torso,
+                    if portrait {[0.0,entity.angles[1],0.0]}else{entity.angles}, frametime, model_scale, ci_legs, ci_torso,
                     look_angles, Some(&motion_matrix), &mut runtime.player_angles,
                 )?
             };
@@ -1780,7 +1785,15 @@ impl PlayerPresenter {
         // Keep that exact taunt instance masked after the clip ends; only this
         // animation input copy changes, never Pmove or the received entity.
         if fishing_owner {let _=runtime.emote_taunt.animation_state(&entity.state,true);}
-        let emote_animation_state = runtime.emote_taunt.animation_state(&entity.state, local_emote.is_some()&&!fishing_owner);
+        let mut emote_animation_state = runtime.emote_taunt.animation_state(&entity.state, local_emote.is_some()&&!fishing_owner);
+        // Native off-hand hold pose, upper body only. This is a presentation
+        // copy: no Force power, animation event, or usercmd is sent to the server.
+        let portrait_anim=if portrait {jka_assets::animation::animation_index("BOTH_FORCEGRIP_HOLD")
+            .map(|i|i as i32).filter(|&i|animations.get(i).is_some_and(|a|a.num_frames>0))}else{None};
+        if let Some(anim)=portrait_anim {
+            let state=emote_animation_state.get_or_insert_with(||entity.state.clone());
+            if let Some(field)=jka_protocol::gamestate::ENTITY_FIELDS.iter().position(|(name,_)|*name=="torsoAnim") {state.fields[field]=anim as u32;}
+        }
         let animation_update = if let Some(version) = jk2_version.filter(|_| jk2_body) {
             runtime.animation.update_jk2_body(
                 version,
@@ -2194,6 +2207,11 @@ impl PlayerPresenter {
                         transform_jka_model_vector([m[0][i], m[1][i], m[2][i]], render_axis))),
                 });
             if local_fishing {self.fishing_hand=grip;}
+            if portrait_anim.is_some() {
+                self.fishing_portrait_hand=saber_hand_bolt_matrix_timed(&mut self.perf,&model,&pose,"*l_hand")
+                    .ok().flatten().map(|m|crate::scene::render_position(transform_jka_model_point(
+                        [m[0][3],m[1][3],m[2][3]],render_axis,render_origin)));
+            }
             if remote_fishing {if let Some(grip)=grip{self.remote_fishing_hands.insert(entity.number,(grip,entity.angles,current_time));}}
         }
         if entity.entity_type == ET_PLAYER {

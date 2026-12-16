@@ -116,9 +116,9 @@ impl Fishing{
         let Some(meshes)=self.mesh.take() else { self.draws=Arc::default(); return; };let eye=cam.position/U;let mut draws=Vec::with_capacity(3);
         meshes.rod.draw(frame,first_person,&mut draws);
         if self.out(){
-            // Landed fish is a moving attachment to the rendered tip. Compute
+            // Landed fish attaches to the left hand in the portrait, otherwise the tip. Compute
             // once here so the line and mouth share the same per-frame endpoint.
-            let bobber=if self.state==State::Landing{self.landed_hook(frame.tip,motion.t)}else{motion.bobber};
+            let bobber=if self.state==State::Landing{self.presentation_hook(frame.tip,motion.t)}else{motion.bobber};
             let fight=self.fight.as_ref();
             let chord=frame.tip.distance(bobber);
             let direction=(bobber-frame.tip).normalize_or_zero();
@@ -129,7 +129,7 @@ impl Fishing{
                 // Quadratic control-point sag (the midpoint deflects half this
                 // amount). Deliberately readable slack, almost straight at load.
                 (extra*(chord+extra)*1.5).sqrt().min(5.0)+0.08*(1.0-f.tension/0.3).clamp(0.0,1.0)
-            }else if self.state==State::Landing{0.0}else if self.state==State::Floating{let extra=(motion.line_out-chord).max(0.0);(extra*(chord+extra)*1.5).sqrt().min(5.0)+0.02}else{motion.line_out*if self.state==State::Flying{0.03}else if self.state==State::Retrieving{0.028}else{0.07}+0.02};
+            }else if self.state==State::Landing{if self.portrait_hook.is_some(){0.16}else{0.0}}else if self.state==State::Floating{let extra=(motion.line_out-chord).max(0.0);(extra*(chord+extra)*1.5).sqrt().min(5.0)+0.02}else{motion.line_out*if self.state==State::Flying{0.03}else if self.state==State::Retrieving{0.028}else{0.07}+0.02};
             // Gravity projected normal to the line avoids doubling back along
             // a vertical leader; near vertical, slack bows slightly sideways.
             let gravity=-Vec3::Y+direction*direction.y;

@@ -31,14 +31,19 @@ float3 postSceneSample( float2 uv ) {
 	return twPostScene.SampleLevel( smpLinearClamp, uv, 0.0 ).rgb;
 }
 
-// Reversed depth; under MSAA the nearest sample, as the host scene copy resolves it.
+// Reversed depth. Under MSAA: which 0 (fog distance) is the farthest sample, as the resolved
+// colour of a silhouette pixel holds background too and fogging it at the nearest leaves a bright
+// outline; which 1 (lens classification) is the nearest, as the host scene copy resolves it.
 float postDepthLoad( float2 uv, int which ) {
 #if TW_DEPTH_SAMPLES > 1
 	uint w, h, n;
 	twPostDepth.GetDimensions( w, h, n );
 	let p = (int2)(clamp( uv, (float2)(0.0), (float2)(0.9999) ) * float2( float( w ), float( h ) ));
-	var d = 0.0;
-	for ( var i = 0; i < TW_DEPTH_SAMPLES; i++ ) { d = max( d, twPostDepth.Load( p, i ) ); }
+	var d = twSelect( 0.0, 1.0, which == 0 );
+	for ( var i = 0; i < TW_DEPTH_SAMPLES; i++ ) {
+		let s = twPostDepth.Load( p, i );
+		d = twSelect( max( d, s ), min( d, s ), which == 0 );
+	}
 	return d;
 #else
 	uint w, h;

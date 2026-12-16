@@ -26,7 +26,7 @@ impl Fishing {
     pub(in crate::app) fn reset_trophies(&mut self){self.trophies=Default::default();if !self.active(){self.mesh=None;}}
     pub(super) fn release_catch(&mut self){
         let Some((species,kg))=self.catch.take()else{return};
-        let position=self.landed_hook(self.tip,self.t)-Vec3::Y*(fish_length_cm(species,kg)*0.005);
+        let position=self.presentation_hook(self.tip,self.t)-Vec3::Y*(fish_length_cm(species,kg)*0.005);
         self.spawn_drop(species,kg,position);
         self.set(State::Idle);self.say("Fish released");
     }
@@ -126,14 +126,27 @@ impl App {
         let carried=slots.iter().filter(|&&w|w!=0).count();
         let catch=self.fishing.catch.filter(|_|self.fishing.state==State::Landing);
         let ready=self.fishing.t>=0.8;
+        let portrait=catch.is_some();
         let mut open=true;
         let mut catch_action=None;
         let mut drop_slot=None;
         egui::Window::new("Fish Inventory")
             .id(egui::Id::new("jka_fish_inventory"))
             .open(&mut open).collapsible(false).resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO)
-            .default_width(365.0).show(root.ctx(),|ui|{
+            .anchor(if portrait{egui::Align2::RIGHT_CENTER}else{egui::Align2::CENTER_CENTER},if portrait{egui::vec2(-16.0,0.0)}else{egui::Vec2::ZERO})
+            .default_width(if portrait{280.0}else{365.0}).show(root.ctx(),|ui|{
+                if let Some((species,kg))=catch {
+                    ui.label(egui::RichText::new("YOUR CATCH").weak());
+                    ui.heading(SPECIES[species].name);
+                    ui.horizontal(|ui|{ui.strong(format!("{kg:.2} kg"));ui.separator();ui.strong(format!("{:.1} cm",fish_length_cm(species,kg)));});
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui|{
+                        if ui.add_enabled(ready&&carried<slots.len(),egui::Button::new("Sling on back")).clicked(){catch_action=Some(true);}
+                        if ui.add_enabled(ready,egui::Button::new("Release")).clicked(){catch_action=Some(false);}
+                    });
+                    if carried==slots.len(){ui.label("Back full — drop a fish first.");}
+                    ui.add_space(8.0);
+                }
                 ui.heading(format!("On back · {carried} / {}",slots.len()));
                 ui.separator();
                 for (i,word) in slots.into_iter().enumerate(){
@@ -150,16 +163,7 @@ impl App {
                         });
                     });
                 }
-                ui.add_space(8.0);ui.separator();ui.heading("On rod");
-                if let Some((species,kg))=catch{
-                    ui.strong(SPECIES[species].name);
-                    ui.label(format!("{kg:.2} kg · {:.1} cm",fish_length_cm(species,kg)));
-                    ui.horizontal(|ui|{
-                        if ui.add_enabled(ready&&carried<slots.len(),egui::Button::new("Sling on back")).clicked(){catch_action=Some(true);}
-                        if ui.add_enabled(ready,egui::Button::new("Release")).clicked(){catch_action=Some(false);}
-                    });
-                    if carried==slots.len(){ui.label("Back full — drop a fish first.");}
-                }else{ui.label(egui::RichText::new("No fish on the rod").weak());}
+                if !portrait{ui.add_space(8.0);ui.label(egui::RichText::new("No fish on the rod").weak());}
                 ui.separator();ui.label(egui::RichText::new("Session only · Escape to close").weak());
             });
         if let Some((i,word))=drop_slot{
@@ -173,7 +177,7 @@ impl App {
                 if self.fishing.drop_sling_slot(i,word,position){self.request_userinfo_send();self.publish_transient_ui();}
             }
         }
-        if let Some(sling)=catch_action{self.fishing_catch_command(sling);}
+        if let Some(sling)=catch_action{self.fishing_catch_command(sling);if self.fishing.catch.is_none(){open=false;}}
         if !open{self.set_overlay(OverlayMode::None);}
     }
     pub(in crate::app) fn fishing_catch_command(&mut self,sling:bool){

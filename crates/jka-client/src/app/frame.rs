@@ -404,7 +404,8 @@ impl App {
                 frontend_scene_camera(self.camera)
             } else {
                 let mut camera = self.camera;
-                camera.set_presentation_fov(self.japro_effective_fov(Instant::now()));
+                let base_fov=self.japro_effective_fov(Instant::now());
+                camera.set_presentation_fov(self.fishing_presentation_fov().unwrap_or(base_fov));
                 if let Some(playback) = self.game_session.as_ref() {
                     // Render space is Y-up: landing dip and stair smoothing move a
                     // player-owned eye vertically. Demo freecam has no player owner;

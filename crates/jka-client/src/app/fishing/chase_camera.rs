@@ -1,6 +1,6 @@
 //! Fishing-only camera orientation. Aim and usercmd angles remain authoritative
 //! for the rod and player. Only the presentation camera receives these angles.
-use super::{Fishing, State, Tackle, U};
+use super::{Fishing, State, Tackle, U, mechanics::Rng};
 use crate::{app::DemoCameraSample, camera::{ThirdPersonSettings, ThirdPersonViewOutput, angle_vectors}};
 use glam::Vec3;
 use jka_movement::{TraceQuery, TraceWorld};
@@ -17,10 +17,14 @@ impl Default for Settings {
 }
 #[derive(Clone, Copy)]
 struct Tracking { anchor: f32, yaw: f32, pitch: f32, time: f64 }
+#[derive(Clone, Copy)]
+struct LandingShot { yaw: f32, pitch: f32, range: f32, shoulder: f32, vert: f32, fov: f32 }
 #[derive(Default)]
 pub(super) struct ChaseCamera {
     pub settings: Settings,
     tracking: Option<Tracking>,
+    landing: Option<LandingShot>,
+    landing_engaged: bool,
     engaged: bool,
 }
 fn angle_delta(a: f32, b: f32) -> f32 { (a-b+180.0).rem_euclid(360.0)-180.0 }
@@ -32,6 +36,20 @@ fn approach(current: f32, desired: f32, dead_zone: f32, speed: f32, dt: f32) -> 
 impl ChaseCamera {
     pub(super) fn reorient(&mut self) { self.tracking=None; }
     pub(super) fn engaged(&self)->bool { self.engaged }
+    pub(super) fn clear_landing(&mut self) { self.landing=None; }
+    pub(super) fn landing_fov(&self)->Option<f32>{if self.landing_engaged {self.landing.map(|s|s.fov)}else{None}}
+    pub(super) fn begin_landing(&mut self,rng:&mut Rng,view_yaw:f32,fish_cm:f32){
+        // Near the extended left hand, with modest randomized angle/height.
+        // A large fish gets more room without shrinking the actual mesh.
+        let large=((fish_cm-65.0).max(0.0)*0.20).min(38.0);
+        let yaw_bias=12.0+24.0*rng.next();
+        let pitch=-3.0+7.0*rng.next();
+        let range=42.0+6.0*rng.next()+large;
+        let vert=-3.0+5.0*rng.next();
+        let fov=94.0+8.0*rng.next();
+        self.tracking=None;
+        self.landing=Some(LandingShot{yaw:(view_yaw+180.0+yaw_bias).rem_euclid(360.0),pitch,range,shoulder:0.0,vert,fov});
+    }
     fn angles(&mut self,sample:&DemoCameraSample,target:Option<Vec3>)->([f32;3],bool) {
         let time=sample.damp_time_ms;
         let reset=self.tracking.is_none_or(|t|sample.teleported || time<t.time);
@@ -59,7 +77,6 @@ impl ChaseCamera {
 }
 impl Fishing {
     fn camera_target(&self)->Option<Vec3>{
-        if self.state==State::Landing {return Some(self.landed_hook(self.tip,self.t));}
         if !matches!(self.state,State::Floating|State::Fighting|State::Retrieving){return None;}
         let Some(water)=self.water else{return Some(self.bobber)};
         // Approximate the surface intersection from the chord; the existing
@@ -75,13 +92,47 @@ impl Fishing {
             Some(tip.lerp(endpoint,t))
         }else{Some(Vec3::new(endpoint.x,h,endpoint.z))}
     }
+    // After the existing collision solver and shoulder trace, frame the
+    // player and the settled catch together. Coordinates are renderer Y-up.
+    pub(in crate::app) fn aim_landing_view(&self,sample:&DemoCameraSample,view:&mut ThirdPersonViewOutput){
+        if !self.chase_camera.landing_engaged || self.state!=State::Landing{return;}
+        let Some((species,kg))=self.catch else{return;};
+        let head=Vec3::from_array(sample.eye_position);
+        let hook=self.presentation_hook(self.tip,1.0);
+        let fish=(hook-Vec3::Y*(super::fish_length_cm(species,kg)*0.005))*U;
+        let target=(head-Vec3::Y*(0.12*U)).lerp(fish,0.46);
+        let origin=Vec3::from_array(crate::scene::render_position(view.origin));
+        let d=target-origin;
+        let h=Vec3::new(d.x,0.0,d.z).length();
+        if d.is_finite() && h>1.0 {
+            // Look slightly toward screen-right, leaving the face and fish
+            // on the left of the inventory panel.
+            view.angles=[(-d.y).atan2(h).to_degrees(),(-d.z).atan2(d.x).to_degrees()-9.0,0.0];
+        }
+    }
     /// Returns the optional fishing-only view parameters and whether the
     /// ordinary chase damping state should be reset at the mode boundary.
     pub(in crate::app) fn camera_params(&mut self, sample:&DemoCameraSample, allowed:bool, mut settings:ThirdPersonSettings)->(Option<(ThirdPersonSettings,[f32;3],f32)>,bool){
         let enabled=allowed && self.active() && self.chase_camera.settings.enabled;
         let changed=self.chase_camera.engaged!=enabled;
         self.chase_camera.engaged=enabled;
-        if !enabled {self.chase_camera.reorient();return (None,changed);}
+        let landing=enabled && self.portrait_requested();
+        let landing_changed=landing!=self.chase_camera.landing_engaged;
+        self.chase_camera.landing_engaged=landing;
+        if !enabled {self.chase_camera.reorient();return (None,changed||landing_changed);}
+        if landing {
+            if self.chase_camera.landing.is_none(){
+                let mut rng=self.rng;
+                let length=self.catch.map_or(0.0,|(i,kg)|super::fish_length_cm(i,kg));
+                self.chase_camera.begin_landing(&mut rng,sample.view_angles[1],length);
+            }
+            if let Some(shot)=self.chase_camera.landing {
+                settings.angle=0.0;settings.pitch_offset=0.0;settings.range=shot.range;
+                settings.horz_offset=0.0;settings.vert_offset=shot.vert;
+                settings.camera_damp=1.0;settings.target_damp=1.0;settings.special_cam=false;
+                return (Some((settings,[shot.pitch,shot.yaw,0.0],shot.shoulder)),changed||landing_changed||sample.teleported);
+            }
+        }
         let target=self.camera_target();
         let (angles,reset)=self.chase_camera.angles(sample,target);
         let config=self.chase_camera.settings;
@@ -89,7 +140,7 @@ impl Fishing {
         settings.horz_offset=0.0; // shoulder is collision-traced separately
         settings.vert_offset=8.0;settings.camera_damp=1.0;settings.target_damp=1.0;
         settings.special_cam=false;
-        (Some((settings,angles,config.shoulder)),changed||reset)
+        (Some((settings,angles,config.shoulder)),changed||landing_changed||reset)
     }
 }
 /// The stock horizontal offset is applied after collision. Trace the fishing
