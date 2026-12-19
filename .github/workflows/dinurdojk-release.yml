@@ -43,6 +43,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Fetch pinned asset pack (not tracked in git)
+        shell: bash
+        run: python3 scripts/fetch_assets.py || python scripts/fetch_assets.py
+
       # MAJOR.MINOR come from Cargo.toml; the patch number is the number of
       # commits, so every push is a newer version. Applied to this runner's
       # checkout only (never committed), before anything reads the version.
@@ -213,7 +217,7 @@ jobs:
             if (-not (Test-Path $helper)) { throw "Missing $helper. Commit your local build helpers first." }
           }
           if (-not (Test-Path 'assets/dinurdo-assets.pk4')) {
-            throw 'Missing committed assets/dinurdo-assets.pk4 for the signed ZIP.'
+            throw 'Missing assets/dinurdo-assets.pk4 (scripts/fetch_assets.py should have downloaded it).'
           }
           # All notices are tracked files. Fail NOW, before 30 minutes of Cargo.
           foreach ($name in @('FFmpeg-GPL-3.0.txt', 'FFmpeg-SOURCE-NOTICE.txt',
@@ -603,6 +607,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Fetch pinned asset pack (not tracked in git)
+        shell: bash
+        run: python3 scripts/fetch_assets.py || python scripts/fetch_assets.py
+
       - name: Stamp version and check release eligibility
         id: release
         shell: bash
@@ -821,6 +829,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Fetch pinned asset pack (not tracked in git)
+        shell: bash
+        run: python3 scripts/fetch_assets.py || python scripts/fetch_assets.py
+
       - name: Stamp version and check release eligibility
         id: release
         shell: bash
@@ -1020,6 +1032,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Fetch pinned asset pack (not tracked in git)
+        shell: bash
+        run: python3 scripts/fetch_assets.py || python scripts/fetch_assets.py
 
       - name: Stamp the same version on publication checkout
         shell: bash

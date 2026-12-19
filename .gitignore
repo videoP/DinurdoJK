@@ -31,6 +31,8 @@
 # Keep the Anny v1 authoring tool reproducible; generated data stays local.
 /tools/*
 !/tools/
+!/tools/shorebreak-replay.ps1
+!/tools/shorebreak-replay.py
 !/tools/spirv-link-lab/
 /tools/spirv-link-lab/__pycache__/
 /tools/spirv-link-lab/native/build/
@@ -51,3 +53,10 @@
 /crates/jka-client/target/gamma-audit/
 /deliverables/
 /audio-results/
+
+# Asset packs exceed GitHub's 100 MB file limit: hosted on the rolling `assets-latest` release,
+# pinned by assets/dinurdo-assets.pk4.sha256 (scripts/publish-assets.ps1, scripts/fetch_assets.py).
+/assets/*.pk4
+!/scripts/pk4_merge.py
+!/scripts/fetch_assets.py
+!/scripts/publish-assets.ps1
