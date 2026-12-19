@@ -1349,6 +1349,7 @@ impl ApplicationHandler<UserEvent> for App {
                     .distance_cull
                     .unwrap_or(crate::camera::DEFAULT_DISTANCE_CULL);
                 self.map_authored_sun = map.sun;
+                self.map_authored_sky_light = map.authored_sky_light;
                 // Do not apply gameplay map profiles to Studio workspaces or
                 // speculative frontend scenery. Restore/apply after the new
                 // authored sun is known, before the clock and first upload.

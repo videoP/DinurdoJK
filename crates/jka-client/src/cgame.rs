@@ -29,6 +29,7 @@ pub(crate) mod sound_tables;
 pub(crate) mod ambient_sets;
 pub mod stringed;
 mod md3_lod;
+mod static_impostor;
 pub mod entity_presenter;
 pub mod event_debug;
 pub mod event_presenter;
@@ -1252,6 +1253,11 @@ impl ClientGameState {
 
     pub(crate) fn set_combat_style_player(&mut self, bits: u32) {
         self.combat_style_player = bits;
+    }
+
+    /// The snapshot's viewer is a detached free spectator (OpenJK: spectator team without PMF_FOLLOW).
+    pub(crate) fn viewer_is_free_spectator(&self) -> bool {
+        self.current_snapshot.as_ref().is_some_and(|snapshot| crate::japro_cg::is_free_spectator(&snapshot.player_state))
     }
 
     fn combat_viewer(&self) -> Option<crate::japro_cg::StyleViewer> {

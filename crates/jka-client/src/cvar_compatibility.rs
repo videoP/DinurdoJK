@@ -35,6 +35,7 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", marine_fish: false", "")
         .replace(", marine_fish: true", "")
         .replace(", marine_fish_density: 1.0", "")
+        .replace(", reflected_light: 1.0, reflected_light_reach: 20.0", "")
         // These fields were added after the frozen Debug layout. Project them
         // out for legacy fixtures; promoted defaults and live A/B setters are
         // checked by the headless runtime test. Ghoul2's intentional default
@@ -105,19 +106,22 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", sky_world_light_isolation: false", "")
         .replace(", sky_world_gain_mode: 2", "")
         .replace(", sky_world_lighting_strength: 1.0", "")
+        .replace(", relight_sun_color_mode: 1, relight_sky_color_mode: 0, relight_sky_color: [1.0, 1.0, 1.0], baked_live_world_shadows: false", "")
         .replace(", relight_time: 15.0", "")
         .replace(", baked_sun_cache: false", "")
-        .replace(", baked_sun_angular_diameter: 0.53", "")
+        .replace(", baked_sun_angular_diameter: -1.0", "")
+        .replace(", baked_moon_angular_diameter: -1.0", "")
         .replace(", baked_sun_aa: 1", "")
         .replace(", baked_sun_aa: 3", "")
         .replace(", lightmap_signal: 0, sun_receiver_normals: 1, sun_terminator: false", "")
         .replace(", sun_shadow_strength: 0.3", "")
         .replace(", sun_shadow_strength: 0.6", "")
-        .replace(", sun_lighting: false", "")
+        .replace(", sun_lighting: 0.0", "")
+        .replace(", sun_lighting: 1.0", "")
         .replace(", baked_sun_shadow_map: true", "")
         .replace(", baked_sun_edge_softness: 2.5", "")
         .replace(", baked_sun_direct_limit: 0.48", "")
-        .replace(", baked_indirect_scale: 1.0", "")
+        .replace(", baked_indirect_scale: 0.0", "")
         .replace(", baked_indirect_saturation: 1.0", "")
         .replace(", baked_indirect_power: 1.0", "")
         .replace(", baked_indirect_highlight_preserve: 1.0", "")
@@ -182,6 +186,7 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta r_bakedSunCache ")
                     && !line.starts_with("seta r_bakedSunAA ")
                     && !line.starts_with("seta r_bakedSunAngularDiameter ")
+                    && !line.starts_with("seta r_bakedMoonAngularDiameter ")
                     && !line.starts_with("seta r_sunShadowStrength ")
                     && !line.starts_with("seta r_sunLighting ")
                     && !line.starts_with("seta r_bakedSunShadowMap ")
@@ -219,6 +224,9 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta r_cloudBackend ")
                     && !line.starts_with("seta r_cloudPortalDepth ")
                     && !line.starts_with("seta r_relightTime ")
+                    && !line.starts_with("seta r_relightSunColorMode ")
+                    && !line.starts_with("seta r_relightSkyColorMode ")
+                    && !line.starts_with("seta r_relightSkyColor ")
                     && !line.starts_with("seta r_worldFlares ")
                     && !line.starts_with("seta r_saberFlares ")
                     && !line.starts_with("seta r_md3AutoLod ")
@@ -781,7 +789,7 @@ fn baked_sun_removal_loads_and_archives_without_changing_legacy_fixtures() {
     assert!(video.baked_sun_removal_auto);
     assert!(video.baked_sun_cache);
     assert_eq!(video.sun_shadow_strength, 0.85);
-    assert!(video.sun_lighting);
+    assert!(video.sun_lighting > 0.0);
     config::save_video_settings(
         &path, video,
         &crate::keybinds::Bindings::default(),
@@ -792,7 +800,7 @@ fn baked_sun_removal_loads_and_archives_without_changing_legacy_fixtures() {
     assert!(saved.contains("seta r_bakedSunRemoval \"0.750\""));
     assert!(saved.contains("seta r_bakedSunCache \"1\""));
     assert!(saved.contains("seta r_sunShadowStrength \"0.850\""));
-    assert!(saved.contains("seta r_sunLighting \"1\""));
+    assert!(saved.contains("seta r_sunLighting \"1.000\""));
 }
 
 #[test]
@@ -822,16 +830,21 @@ fn baked_sun_aa_cvar_loads_and_archives() {
     let fixture = Fixture::new();
     let path = fixture.0.join("baked-sun-aa.cfg");
     assert_eq!(crate::ui::VideoSettings::default().baked_sun_aa, 3);
-    fs::write(&path, "seta r_bakedSunAA \"3\"\n").unwrap();
-    let video = config::load_video_settings(&path);
-    assert_eq!(video.baked_sun_aa, 3);
-    config::save_video_settings(
-        &path, video,
-        &crate::keybinds::Bindings::default(),
-        &config::ClientPresentationSettings::default(),
-        &config::AudioSettings::default(),
-    ).unwrap();
-    assert!(fs::read_to_string(&path).unwrap().contains("seta r_bakedSunAA \"3\""));
+    for mode in [3, 4, 5] {
+        let line = format!("seta r_bakedSunAA \"{mode}\"");
+        fs::write(&path, format!("{line}\n")).unwrap();
+        let video = config::load_video_settings(&path);
+        assert_eq!(video.baked_sun_aa, mode);
+        config::save_video_settings(
+            &path, video,
+            &crate::keybinds::Bindings::default(),
+            &config::ClientPresentationSettings::default(),
+            &config::AudioSettings::default(),
+        ).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains(line.as_str()));
+        assert_eq!(config::load_video_settings(&path).baked_sun_aa, mode);
+    }
+    fs::write(&path, "seta r_bakedSunAA 6\n").unwrap();
     assert_eq!(config::load_video_settings(&path).baked_sun_aa, 3);
 }
 

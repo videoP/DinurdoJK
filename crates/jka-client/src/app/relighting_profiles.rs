@@ -31,6 +31,10 @@ const LIGHTING_CVARS: &[&str] = &[
     "r_sunPitch",
     "r_sunIntensity",
     "r_sunColor",
+    "r_relightSunColorMode",
+    "r_relightSkyColorMode",
+    "r_relightSkyColor",
+    "r_bakedLiveWorldShadows",
     "r_sunVisibility",
     "r_sunLighting",
     "r_sunShadowStrength",
@@ -41,6 +45,8 @@ const LIGHTING_CVARS: &[&str] = &[
     "r_bakedSunRemovalContour",
     "r_bakedSunCache",
     "r_bakedSunAA",
+    "r_bakedSunAngularDiameter",
+    "r_bakedMoonAngularDiameter",
     "r_bakedSunShadowMap",
     "r_bakedSunEdgeSoftness",
     "r_bakedSunDirectLimit",
@@ -79,6 +85,7 @@ fn profile_definition(def: &super::commands::registry::CvarDefinition) -> bool {
     (LIGHTING_CVARS.contains(&name)
         || name.starts_with("r_cloud")
         || name.starts_with("r_blueSky")
+        || name.starts_with("r_ponlai")
         || matches!(name, "r_blueCloudQuality" | "r_blueCloudImpostors"))
         && def.runtime.entry.latch == crate::console::LatchScope::None
         && def.config.archive.is_some()
@@ -134,7 +141,7 @@ fn values_match(current: &Values, saved: &Values) -> bool {
             (clock && match name.as_str() {
                 "r_sunYaw" => locks & VideoSettings::SUN_LOCK_YAW != 0,
                 "r_sunPitch" => locks & VideoSettings::SUN_LOCK_PITCH != 0,
-                "r_sunIntensity" => locks & VideoSettings::SUN_LOCK_INTENSITY != 0,
+                "r_sunIntensity" => true,
                 "r_blueSkyMoonElevation" | "r_blueSkyMoonAzimuth" | "r_blueSkyMoonCustom" => true,
                 _ => false,
             }) || current.get(name) == Some(value)
@@ -323,7 +330,7 @@ impl App {
             if !matches!(
                 name.as_str(),
                 "r_relightMap" | "r_environmentMode" | "r_relightTime" | "r_relightMatchSystemTime"
-                    | "r_sunTimeLocks" | "r_skySunCustom"
+                    | "r_sunTimeLocks" | "r_skySunCustom" | "r_relightSunColorMode"
             ) {
                 self.set_console_cvar(name, value)?;
             }
@@ -332,7 +339,7 @@ impl App {
         // saved time-lock mask afterward so absolute overrides and automatic
         // axes both survive profile load. skySunCustom goes last because the
         // time/lock setters enable the visual sun while editing.
-        for name in ["r_sunTimeLocks", "r_skySunCustom", "r_relightMatchSystemTime"] {
+        for name in ["r_sunTimeLocks", "r_skySunCustom", "r_relightMatchSystemTime", "r_relightSunColorMode"] {
             if let Some(value) = values.get(name) {
                 self.set_console_cvar(name, value)?;
             }

@@ -597,7 +597,7 @@ impl SurfaceSpritePipelineRecipe {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: depth_format(),
                 depth_write_enabled: Some(depth_write && !wireframe),
-                depth_compare: Some(camera_depth_compare()),
+                depth_compare: Some(if wireframe { wgpu::CompareFunction::Always } else { camera_depth_compare() }),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),

@@ -25,6 +25,7 @@ pub(in crate::renderer) mod shadow_coverage;
 pub(in crate::renderer) mod state;
 pub(in crate::renderer) mod sun;
 pub(in crate::renderer) mod upload;
+pub(in crate::renderer) mod water_caustics;
 
 // Staged RC compute core; renderer integration follows separately.
 #[allow(dead_code)]

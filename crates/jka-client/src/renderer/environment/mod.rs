@@ -16,4 +16,5 @@ pub(in crate::renderer) mod blue_water_scene;
 pub(in crate::renderer) mod ponlai;
 pub(in crate::renderer) mod ponlai_host;
 pub(in crate::renderer) mod ponlai_relight;
+pub(in crate::renderer) mod relight_sky;
 pub(in crate::renderer) mod ponlai_bloom;

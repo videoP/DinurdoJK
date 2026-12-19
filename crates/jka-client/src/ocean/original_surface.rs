@@ -1136,10 +1136,11 @@ impl OceanGpu {
         ninja_load: impl FnOnce(bool) -> Result<super::NinjaOceanAssets,String>,
         vortices: &[jka_movement::SailingVortex],
         vortex_load: impl FnOnce() -> Result<super::NinjaVortexAssets, String>,
+        shore_timer: &mut dyn super::ShoreTimer,
     ) {
         if self.settings.backend == 4 {
             self.prepare_tidewater(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
-                sky_faces, sky_environment, sky_light, seconds, camera_water_surface, ninja_load);
+                sky_faces, sky_environment, sky_light, seconds, camera_water_surface, ninja_load, shore_timer);
             return;
         }
         if self.settings.backend == 3 {
@@ -2392,6 +2393,14 @@ impl OceanGpu {
             blue.surface_waves.group(&blue.field),
             &pools,
         ) > 0
+    }
+
+    /// The opaque depth copy `capture_original_scene` writes (single-sample Depth32Float, reversed Z, taken before
+    /// the water surface), from the same backend it picks.
+    pub fn opaque_scene_depth(&self) -> Option<&wgpu::TextureView> {
+        if let Some(lakes) = &self.lakes { return Some(&lakes.scene.depth); }
+        if let Some(tidewater) = &self.tidewater { return Some(&tidewater.scene.depth); }
+        self.blue_water.as_ref().and_then(|blue| blue.original_surface.as_ref()).map(|renderer| &renderer.scene.depth)
     }
 
     /// Capture the lit scene after opaque caustics and aerial lighting.

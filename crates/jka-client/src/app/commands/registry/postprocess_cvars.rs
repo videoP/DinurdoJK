@@ -860,35 +860,6 @@ app_cvars! {
 
 
     // Legacy command/config adapter. No independently archived direct-shadow bit.
-    APP_R_CAPSULESHADOWGEOMETRY {
-        runtime: CvarDef::new(
-            "r_capsuleShadowGeometry", "0", "0..2",
-            "Skeletal shadow/AO geometry: 0 capsules, 1 lowest-detail authored mesh, 2 current raster LOD mesh.",
-            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(app.video.capsule_shadow_geometry.to_string()),
-            |app, value| App::cvar_set_capsuleshadowgeometry(app, APP_R_CAPSULESHADOWGEOMETRY.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_capsuleshadowgeometry, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Ok(mode @ 0..=2) = value.parse::<u8>() { settings.capsule_shadow_geometry = mode; }
-            }),
-            archive: Some((910, |state| state.video.capsule_shadow_geometry.to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: [
-            impl App {
-                fn cvar_set_capsuleshadowgeometry(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let Ok(mode @ 0..=2) = value.parse::<u8>() else { return Err(format!("{name}: expected 0, 1 or 2")); };
-                    self.video.capsule_shadow_geometry = mode;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
-
     APP_R_CAPSULESHADOWMAXLIGHTS {
         runtime: CvarDef::new(
             "r_capsuleShadowMaxLights", "2", "1..4",
@@ -918,29 +889,26 @@ app_cvars! {
         ]
     }
 
-    APP_R_CAPSULESHADOWINFLATE {
+    APP_R_CHARACTERSHADOWMAPSIZE {
         runtime: CvarDef::new(
-            "r_capsuleShadowInflate", "1.15", "0.75..2.0",
-            "Radius multiplier on cached capsule fits. 1 restores original radii.",
+            "r_characterShadowMapSize", "256", "32..1024",
+            "Realistic shadows: tile resolution for the nearest characters (any size; farther ones step down to 1/2 and 1/4). The atlas is this times the tile grid from r_characterShadowMaxTiles.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(app.video.capsule_shadow_inflate.to_string()),
-            |app, value| App::cvar_set_capsuleshadowinflate(app, APP_R_CAPSULESHADOWINFLATE.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_capsuleshadowinflate, None),
+            |app: &App| CvarValue::String(app.video.character_shadow_map_size.to_string()),
+            |app, value| App::cvar_set_charactershadowmapsize(app, APP_R_CHARACTERSHADOWMAPSIZE.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_charactershadowmapsize, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                if let Ok(v) = value.parse::<f32>() {
-                    if v.is_finite() { settings.capsule_shadow_inflate = v.clamp(0.75, 2.0); }
-                }
+                if let Ok(size @ 32..=1024) = value.trim().parse::<u16>() { settings.character_shadow_map_size = size; }
             }),
-            archive: Some((905, |state| state.video.capsule_shadow_inflate.to_string())),
+            archive: Some((917, |state| state.video.character_shadow_map_size.to_string())),
             ..CvarBinding::NONE
         },
         implementations: [
             impl App {
-                fn cvar_set_capsuleshadowinflate(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let v = value.parse::<f32>().ok().filter(|v| v.is_finite())
-                        .ok_or_else(|| format!("{name}: expected a finite number"))?;
-                    self.video.capsule_shadow_inflate = v.clamp(0.75, 2.0);
+                fn cvar_set_charactershadowmapsize(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let Ok(size @ 32..=1024) = value.trim().parse::<u16>() else { return Err(format!("{name}: expected 32 to 1024")); };
+                    self.video.character_shadow_map_size = size;
                     self.sync_post_effects();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -950,29 +918,59 @@ app_cvars! {
         ]
     }
 
-    APP_R_CAPSULESHADOWEXTEND {
+    APP_R_SHADOWMAPSIZE {
         runtime: CvarDef::new(
-            "r_capsuleShadowExtend", "0.2", "0.0..1.0",
-            "Extend each capsule endpoint by this fraction of its original world-space radius. 0 restores original endpoints.",
+            "r_shadowMapSize", "2048", "512|1024|2048|4096",
+            "Sun cascaded shadow map resolution per cascade (4 cascades, 150 m). Used by Realtime relighting and the cascade shadow modes; GPU memory is about 224 MiB at 2048, 56 MiB at 1024, 900 MiB at 4096. Recaptures shadows on change.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(app.video.capsule_shadow_extend.to_string()),
-            |app, value| App::cvar_set_capsuleshadowextend(app, APP_R_CAPSULESHADOWEXTEND.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_capsuleshadowextend, None),
+            |app: &App| CvarValue::String(app.video.shadow_map_size.to_string()),
+            |app, value| App::cvar_set_shadowmapsize(app, APP_R_SHADOWMAPSIZE.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_shadowmapsize, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                if let Ok(v) = value.parse::<f32>() {
-                    if v.is_finite() { settings.capsule_shadow_extend = v.clamp(0.0, 1.0); }
-                }
+                if let Ok(size @ (512 | 1024 | 2048 | 4096)) = value.trim().parse::<u32>() { settings.shadow_map_size = size; }
             }),
-            archive: Some((906, |state| state.video.capsule_shadow_extend.to_string())),
+            archive: Some((9170, |state| state.video.shadow_map_size.to_string())),
             ..CvarBinding::NONE
         },
         implementations: [
             impl App {
-                fn cvar_set_capsuleshadowextend(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let v = value.parse::<f32>().ok().filter(|v| v.is_finite())
-                        .ok_or_else(|| format!("{name}: expected a finite number"))?;
-                    self.video.capsule_shadow_extend = v.clamp(0.0, 1.0);
+                fn cvar_set_shadowmapsize(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let Ok(size @ (512 | 1024 | 2048 | 4096)) = value.trim().parse::<u32>() else {
+                        return Err(format!("{name}: expected 512, 1024, 2048 or 4096"));
+                    };
+                    self.video.shadow_map_size = size;
+                    self.render_command(RenderCommand::SetShadowMapSize(size));
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_CHARACTERSHADOWSOFTNESS {
+        runtime: CvarDef::new(
+            "r_characterShadowSoftness", "1", "0..4",
+            "Realistic shadows: penumbra width multiplier. 0 = hard edges, 1 = default growth with occluder distance, 2 = twice as soft.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.character_shadow_softness.to_string()),
+            |app, value| App::cvar_set_charactershadowsoftness(app, APP_R_CHARACTERSHADOWSOFTNESS.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_charactershadowsoftness, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.trim().parse::<f32>() {
+                    if v.is_finite() { settings.character_shadow_softness = v.clamp(0.0, 4.0); }
+                }
+            }),
+            archive: Some((918, |state| state.video.character_shadow_softness.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_charactershadowsoftness(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let v = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("{name}: expected a number from 0 to 4"))?;
+                    self.video.character_shadow_softness = v.clamp(0.0, 4.0);
                     self.sync_post_effects();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -982,29 +980,55 @@ app_cvars! {
         ]
     }
 
-    APP_R_CAPSULESHADOWMINSOFTNESS {
+    APP_R_CHARACTERSHADOWMAXTILES {
         runtime: CvarDef::new(
-            "r_capsuleShadowMinSoftness", "0.75", "0.75..12",
-            "Minimum sun and lamp capsule penumbra radius in world units. A nonzero floor hides hard proxy edges.",
+            "r_characterShadowMaxTiles", "64", "1..64",
+            "Realistic shadows: full-size atlas slots. A slot holds one near tile, four 1/2 tiles or sixteen 1/4 tiles (one per character and light, nearest first); characters that do not fit cast no shadow. Sizes the atlas once, so joins never reallocate it.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(app.video.capsule_shadow_min_softness.to_string()),
-            |app, value| App::cvar_set_capsuleshadowminsoftness(app, APP_R_CAPSULESHADOWMINSOFTNESS.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_capsuleshadowminsoftness, None),
+            |app: &App| CvarValue::String(app.video.character_shadow_max_tiles.to_string()),
+            |app, value| App::cvar_set_charactershadowmaxtiles(app, APP_R_CHARACTERSHADOWMAXTILES.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_charactershadowmaxtiles, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                if let Ok(v) = value.parse::<f32>() {
-                    if v.is_finite() { settings.capsule_shadow_min_softness = v.clamp(0.75, 12.0); }
-                }
+                if let Ok(count @ 1..=64) = value.trim().parse::<u8>() { settings.character_shadow_max_tiles = count; }
             }),
-            archive: Some((909, |state| state.video.capsule_shadow_min_softness.to_string())),
+            archive: Some((919, |state| state.video.character_shadow_max_tiles.to_string())),
             ..CvarBinding::NONE
         },
         implementations: [
             impl App {
-                fn cvar_set_capsuleshadowminsoftness(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    let v = value.parse::<f32>().ok().filter(|v| v.is_finite())
-                        .ok_or_else(|| format!("{name}: expected a finite number"))?;
-                    self.video.capsule_shadow_min_softness = v.clamp(0.75, 12.0);
+                fn cvar_set_charactershadowmaxtiles(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let Ok(count @ 1..=64) = value.trim().parse::<u8>() else { return Err(format!("{name}: expected 1 to 64")); };
+                    self.video.character_shadow_max_tiles = count;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_CHARACTERSHADOWBLURQUALITY {
+        runtime: CvarDef::new(
+            "r_characterShadowBlurQuality", "0", "0..2",
+            "Realistic shadows: penumbra gather taps. 0 = low (9 search, 16 gather), 1 = medium (16, 25), 2 = high (16, 36).",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.character_shadow_blur_quality.to_string()),
+            |app, value| App::cvar_set_charactershadowblurquality(app, APP_R_CHARACTERSHADOWBLURQUALITY.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_charactershadowblurquality, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(q @ 0..=2) = value.trim().parse::<u8>() { settings.character_shadow_blur_quality = q; }
+            }),
+            archive: Some((920, |state| state.video.character_shadow_blur_quality.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_charactershadowblurquality(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let Ok(q @ 0..=2) = value.trim().parse::<u8>() else { return Err(format!("{name}: expected 0, 1 or 2")); };
+                    self.video.character_shadow_blur_quality = q;
                     self.sync_post_effects();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -1045,33 +1069,6 @@ app_cvars! {
             }
         ]
     }
-
-    APP_R_CAPSULESHADOWDEBUG {
-        runtime: CvarDef::new(
-            "r_capsuleShadowDebug", "0", "0..1",
-            "Show the actual animated shadow capsules as x-ray wireframes. Works even with capsule shadows off. Session only.",
-            CvarType::String, CvarFlags::NONE, LatchScope::None,
-            |app: &App| CvarValue::String(bool_value(app.video.capsule_shadow_debug)),
-            |app, value| App::cvar_set_capsuleshadowdebug(app, APP_R_CAPSULESHADOWDEBUG.entry.name, &value.to_string()),
-        ).with_text_setter(App::cvar_set_capsuleshadowdebug, None),
-        config: CvarBinding {
-            default: Some(|state| u8::from(state.video.capsule_shadow_debug).to_string()),
-            ..CvarBinding::NONE
-        },
-        implementations: [
-            impl App {
-                fn cvar_set_capsuleshadowdebug(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.capsule_shadow_debug = Self::parse_cvar_bool(name, value)?;
-                    self.sync_post_effects();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-
-
 
     APP_R_AMBIENTOCCLUSION {
         runtime: CvarDef::new("r_ambientOcclusion", "0", "0..3",

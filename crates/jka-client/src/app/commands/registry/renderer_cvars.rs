@@ -1580,26 +1580,52 @@ app_cvars! {
         }]
     }
 
-    // Compatibility action, not an additional archived master toggle.
     APP_R_WORLDGI {
-        runtime: CvarDef::new("r_worldGI", "0", "0|1", "Environmental indirect lighting from sun/moon, sky and enabled map lamps. Only active with relighting enabled. Cached relighting uses the sparse RNM disk bake; Live uses realtime surfels. Method 4 has independent realtime history.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |_app: &App| CvarValue::String(bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD))),
-            |app, value| app.set_gi_source("r_worldGI", &value.to_string(), crate::renderer::GI_WORLD))
-            .with_text_setter(|app, name, value| app.set_gi_source(name, value, crate::renderer::GI_WORLD), None),
+        runtime: CvarDef::new("r_worldGI", "0", "0..10", "Strength of environmental indirect lighting from sun/moon, sky and enabled map lamps. 0 = off. Only active with relighting enabled. 1 = unscaled. Cached relighting uses the sparse RNM disk bake and multiplies it at the receiver (no rebake); Live scales the sun, sky and lamp input of the realtime surfels. Dynamic GI is not scaled.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::String(App::gi_cvar_value(crate::renderer::GI_WORLD)),
+            |app, value| app.set_gi_cvar("r_worldGI", &value.to_string(), crate::renderer::GI_WORLD))
+            .with_text_setter(|app, name, value| app.set_gi_cvar(name, value, crate::renderer::GI_WORLD), None),
         config: CvarBinding {
             load_video: Some(|_settings, _name, value, _context| {
-                if let Some(on) = parse_bool(value) {
-                    crate::renderer::set_gi_source_enabled(crate::renderer::GI_WORLD, on);
-                }
+                App::load_gi_cvar(value, crate::renderer::GI_WORLD);
             }),
-            archive: Some((17990, |_state| bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_WORLD)))),
+            archive: Some((17990, |_state| App::gi_cvar_value(crate::renderer::GI_WORLD))),
             ..CvarBinding::NONE
         },
         implementations: [impl App {
-            fn set_gi_source(&mut self, name: &str, value: &str, source: u8) -> Result<(), String> {
-                let on = Self::parse_cvar_bool(name, value)?;
-                crate::renderer::set_gi_source_enabled(source, on);
-                self.finish_gi_source_change();
+            /// r_worldGI / r_dynamicGI are strengths: 0 disables the source.
+            fn gi_cvar_value(source: u8) -> String {
+                if !crate::renderer::gi_source_enabled(source) { return "0".into(); }
+                if source == crate::renderer::GI_WORLD { crate::renderer::world_gi_strength() }
+                else { crate::renderer::dynamic_gi_strength() }.to_string()
+            }
+
+            fn apply_gi_strength(v: f32, source: u8) {
+                if v <= 0.0 { return; }
+                if source == crate::renderer::GI_WORLD { crate::renderer::set_world_gi_strength(v); }
+                else { crate::renderer::set_dynamic_gi_strength(v); }
+            }
+
+            fn load_gi_cvar(value: &str, source: u8) {
+                if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
+                    Self::apply_gi_strength(v, source);
+                    crate::renderer::set_gi_source_enabled(source, v > 0.0);
+                }
+            }
+
+            fn set_gi_cvar(&mut self, name: &str, value: &str, source: u8) -> Result<(), String> {
+                let v = value.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("{name}: expected a number from 0 to 10"))?;
+                let on = v > 0.0;
+                Self::apply_gi_strength(v, source);
+                if on == crate::renderer::gi_source_enabled(source) {
+                    // Strength-only change (slider drag): no source transition to report.
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                } else {
+                    crate::renderer::set_gi_source_enabled(source, on);
+                    self.finish_gi_source_change();
+                }
                 Ok(())
             }
 
@@ -1616,18 +1642,18 @@ app_cvars! {
     }
 
     APP_R_DYNAMICGI {
-        runtime: CvarDef::new("r_dynamicGI", "0", "0|1", "Indirect illumination from transient gameplay lights in Baked or Live relighting only. Method 4 has independent realtime history and idles without transient emitters; methods 3 and 5 are experimental. Cached World GI uses method 4 for the dynamic companion.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |_app: &App| CvarValue::String(bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC))),
-            |app, value| app.set_gi_source("r_dynamicGI", &value.to_string(), crate::renderer::GI_DYNAMIC))
-            .with_text_setter(|app, name, value| app.set_gi_source(name, value, crate::renderer::GI_DYNAMIC), None),
+        runtime: CvarDef::new("r_dynamicGI", "0", "0..10", "Strength of indirect illumination from transient gameplay lights in Baked or Live relighting only. 0 = off, 1 = unscaled. Method 4 has independent realtime history and idles without transient emitters; methods 3 and 5 are experimental. Cached World GI uses method 4 for the dynamic companion.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::String(App::gi_cvar_value(crate::renderer::GI_DYNAMIC)),
+            |app, value| app.set_gi_cvar("r_dynamicGI", &value.to_string(), crate::renderer::GI_DYNAMIC))
+            .with_text_setter(|app, name, value| app.set_gi_cvar(name, value, crate::renderer::GI_DYNAMIC), None),
         config: CvarBinding {
             default: Some(|_| "0".into()),
             load_video: Some(|_settings, _name, value, _context| {
-                if let Some(on) = parse_bool(value) {
-                    crate::renderer::set_gi_source_enabled(crate::renderer::GI_DYNAMIC, on);
+                {
+                    App::load_gi_cvar(value, crate::renderer::GI_DYNAMIC);
                 }
             }),
-            archive: Some((17991, |_state| bool_value(crate::renderer::gi_source_enabled(crate::renderer::GI_DYNAMIC)))),
+            archive: Some((17991, |_state| App::gi_cvar_value(crate::renderer::GI_DYNAMIC))),
             ..CvarBinding::NONE
         },
         implementations: []
@@ -1810,22 +1836,6 @@ app_cvars! {
         config: CvarBinding {
             load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<i32>() { crate::renderer::set_world_gi_bake_fps(v); } }),
             archive: Some((17995, |_state| crate::renderer::world_gi_bake_fps().to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: []
-    }
-
-    APP_R_WORLDGISTRENGTH {
-        runtime: CvarDef::new("r_worldGIStrength", "1", "0..16", "Live multiplier for cached BSP World GI diffuse contribution. 1 = physical bake, 0 = no contribution. No rebake.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |_app| CvarValue::String(crate::renderer::world_gi_strength().to_string()),
-            |app, value| {
-                let v = value.to_string().parse::<f32>().map_err(|_| "r_worldGIStrength: expected a finite number".to_owned())?;
-                if !v.is_finite() { return Err("r_worldGIStrength: expected a finite number".to_owned()); }
-                crate::renderer::set_world_gi_strength(v); app.mark_config_dirty(); app.publish_ui(); Ok(())
-            }),
-        config: CvarBinding {
-            load_video: Some(|_settings, _name, value, _context| { if let Ok(v) = value.parse::<f32>() { crate::renderer::set_world_gi_strength(v); } }),
-            archive: Some((17996, |_state| crate::renderer::world_gi_strength().to_string())),
             ..CvarBinding::NONE
         },
         implementations: []
@@ -2197,7 +2207,7 @@ app_cvars! {
     }
 
     APP_R_DYNAMICSHADOWS {
-        runtime: CvarDef::new("cg_shadows", "", "0..2", "Entity shadows (OpenJK name): 0 off, 1 vanilla blob drop shadow, 2 static/rigid shadow maps with skeletal capsule shadows. Also accepts off|blob|realistic; legacy entity and CSM names select 2. Relighting can retain internal static visibility when Off or Blob is selected.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_dynamicshadows(app)), |app, value| App::cvar_set_r_dynamicshadows(app, APP_R_DYNAMICSHADOWS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_dynamicshadows, None),
+        runtime: CvarDef::new("cg_shadows", "", "0..2", "Entity shadows (OpenJK name): 0 off, 1 vanilla blob drop shadow, 2 static/rigid shadow maps with per-character shadow-map tiles. Also accepts off|blob|realistic; legacy entity and CSM names (and the old 3) select 2. Relighting can retain internal static visibility when Off or Blob is selected.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_dynamicshadows(app)), |app, value| App::cvar_set_r_dynamicshadows(app, APP_R_DYNAMICSHADOWS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_dynamicshadows, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
                     if let Some(mode) = DynamicShadowsMode::from_config(value) {
@@ -2398,18 +2408,22 @@ app_cvars! {
     }
 
     APP_R_SUNLIGHTING {
-        runtime: CvarDef::new("r_sunLighting", "", "0|1", "Add live directional sunlight to BSP lightmaps after baked-sun removal. Independent of removal strength and its cache. Use CSM sun shadows for occlusion. Enabled by default; Relighting Off still preserves authored lighting.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(if app.video.sun_lighting { "1".into() } else { "0".into() }), |app, value| App::cvar_set_r_sunlighting(app, APP_R_SUNLIGHTING.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_sunlighting, None),
+        runtime: CvarDef::new("r_sunLighting", "", "0..4", "Multiplier on relit direct sunlight, on top of the time-of-day intensity. 0 = no sunlight, 1 = default. Relighting Off still preserves authored lighting.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(format!("{:.3}", app.video.sun_lighting)), |app, value| App::cvar_set_r_sunlighting(app, APP_R_SUNLIGHTING.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_sunlighting, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                if let Some(v) = parse_bool(value) { settings.sun_lighting = v; }
+                if let Ok(v) = value.parse::<f32>() {
+                    if v.is_finite() { settings.sun_lighting = v.clamp(0.0, 4.0); }
+                }
             }),
-            archive: Some((26046, |state| if state.video.sun_lighting { "1".into() } else { "0".into() })),
+            archive: Some((26046, |state| format!("{:.3}", state.video.sun_lighting))),
             ..CvarBinding::NONE
         },
         implementations: [
             impl App {
                 fn cvar_set_r_sunlighting(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.sun_lighting = parse_bool(value).ok_or_else(|| format!("{name}: expected 0|1"))?;
+                    let scale = value.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+                        .ok_or_else(|| format!("{name}: expected a number from 0 to 4"))?;
+                    self.video.sun_lighting = scale.clamp(0.0, 4.0);
                     self.sync_post_effects();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -2465,12 +2479,39 @@ app_cvars! {
         } ]
     }
 
-    APP_R_BAKEDSUNANGULARDIAMETER {
-        runtime: CvarDef::new("r_bakedSunAngularDiameter", "", "0..4 degrees", "Cached sun/moon full angular diameter, in degrees. 0 = hard directional source; 0.53 = realistic celestial disc. Finite-disc visibility integration; changes rebake static sunlight only. No runtime CSM changes.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(format!("{:.2}", app.video.baked_sun_angular_diameter)), |app, value| App::cvar_set_r_bakedsunangulardiameter(app, APP_R_BAKEDSUNANGULARDIAMETER.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunangulardiameter, None),
+    APP_R_BAKEDMOONANGULARDIAMETER {
+        runtime: CvarDef::new("r_bakedMoonAngularDiameter", "", "-1, or 0..4 degrees", "Cached moon full angular diameter, in degrees. -1 = follow r_blueSkyMoonSize (size 1 = 0.53); 0 = hard directional source. Used by the static bake while the moon is the key light.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(format!("{:.2}", app.video.baked_moon_angular_diameter)), |app, value| App::cvar_set_r_bakedmoonangulardiameter(app, APP_R_BAKEDMOONANGULARDIAMETER.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedmoonangulardiameter, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(v) = value.trim().parse::<f32>() {
-                    if v.is_finite() { settings.baked_sun_angular_diameter = (v.clamp(0.0, 4.0)*100.0).round()/100.0; }
+                    if v.is_finite() { settings.baked_moon_angular_diameter = if v < 0.0 { -1.0 } else { (v.min(4.0)*100.0).round()/100.0 }; }
+                }
+            }),
+            archive: Some((26051, |state| format!("{:.2}", state.video.baked_moon_angular_diameter))),
+            ..CvarBinding::NONE
+        },
+        implementations: [ impl App {
+            fn cvar_set_r_bakedmoonangulardiameter(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let v=Self::parse_cvar_finite(name,value)?;
+                let diameter=if v < 0.0 { -1.0 } else { (v.min(4.0)*100.0).round()/100.0 };
+                if self.video.baked_moon_angular_diameter != diameter {
+                    self.video.baked_moon_angular_diameter=diameter;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                }
+                self.console_status=if diameter < 0.0 { "BAKED MOON ANGULAR DIAMETER: follows moon size".to_owned() } else { format!("BAKED MOON ANGULAR DIAMETER: {diameter:.2} degrees") };
+                Ok(())
+            }
+        } ]
+    }
+
+    APP_R_BAKEDSUNANGULARDIAMETER {
+        runtime: CvarDef::new("r_bakedSunAngularDiameter", "", "-1, or 0..4 degrees", "Cached sun full angular diameter, in degrees. -1 = follow r_blueSkySunSize (size 1 = 0.53); 0 = hard directional source. Finite-disc visibility integration; changes rebake static sunlight only. No runtime CSM changes.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(format!("{:.2}", app.video.baked_sun_angular_diameter)), |app, value| App::cvar_set_r_bakedsunangulardiameter(app, APP_R_BAKEDSUNANGULARDIAMETER.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunangulardiameter, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.trim().parse::<f32>() {
+                    if v.is_finite() { settings.baked_sun_angular_diameter = if v < 0.0 { -1.0 } else { (v.min(4.0)*100.0).round()/100.0 }; }
                 }
             }),
             archive: Some((26051, |state| format!("{:.2}", state.video.baked_sun_angular_diameter))),
@@ -2478,14 +2519,15 @@ app_cvars! {
         },
         implementations: [ impl App {
             fn cvar_set_r_bakedsunangulardiameter(&mut self, name: &str, value: &str) -> Result<(), String> {
-                let diameter=(Self::parse_cvar_finite(name,value)?.clamp(0.0,4.0)*100.0).round()/100.0;
+                let v=Self::parse_cvar_finite(name,value)?;
+                let diameter=if v < 0.0 { -1.0 } else { (v.min(4.0)*100.0).round()/100.0 };
                 if self.video.baked_sun_angular_diameter != diameter {
                     self.video.baked_sun_angular_diameter=diameter;
                     self.sync_post_effects();
                     self.mark_config_dirty();
                     self.publish_ui();
                 }
-                self.console_status=format!("BAKED SUN/MOON ANGULAR DIAMETER: {diameter:.2} degrees");
+                self.console_status=if diameter < 0.0 { "BAKED SUN ANGULAR DIAMETER: follows sun size".to_owned() } else { format!("BAKED SUN ANGULAR DIAMETER: {diameter:.2} degrees") };
                 Ok(())
             }
         } ]
@@ -2493,11 +2535,11 @@ app_cvars! {
 
 
     APP_R_BAKEDSUNAA {
-        runtime: CvarDef::new("r_bakedSunAA", "", "0..3", "Static direct-light bake AA (sun/moon and local lights): 0 center samples, 1 chart-aware visibility edge filter, 2 adaptive 2x2 subluxel tracing, 3 adaptive 4x4 subluxel tracing (default; local lights and cached sunlight refine mixed cells to 8x8). Local rectangular emitter visibility is refined in modes 2/3. Cached sunlight retains bounded fine runtime edge tiles.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(app.video.baked_sun_aa.to_string()), |app, value| App::cvar_set_r_bakedsunaa(app, APP_R_BAKEDSUNAA.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunaa, None),
+        runtime: CvarDef::new("r_bakedSunAA", "", "0..5", "Static direct-light bake AA: 0 center samples, 1 chart-aware edge filter, 2 adaptive 2x2, 3 adaptive 4x4 to 8x8 with retained fine runtime tiles (default). 4 resolved: target 2x final cached lightmap density with 4x4 edge integration. 5 resolved: target up to 8x density with 8x8 edge integration. Resolved modes never retain runtime detail tiles; density is limited by existing texture budgets. Applies to sun/moon and local-light receiver AA; rebakes.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(app.video.baked_sun_aa.to_string()), |app, value| App::cvar_set_r_bakedsunaa(app, APP_R_BAKEDSUNAA.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_bakedsunaa, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(mode) = value.trim().parse::<u8>() {
-                    if mode <= 3 { settings.baked_sun_aa = mode; }
+                    if mode <= 5 { settings.baked_sun_aa = mode; }
                 }
             }),
             archive: Some((26049, |state| state.video.baked_sun_aa.to_string())),
@@ -2506,15 +2548,15 @@ app_cvars! {
         implementations: [ impl App {
             fn cvar_set_r_bakedsunaa(&mut self, name: &str, value: &str) -> Result<(), String> {
                 let mode = value.trim().parse::<u8>()
-                    .map_err(|_| format!("{name}: expected 0, 1, 2 or 3"))?;
-                if mode > 3 { return Err(format!("{name}: expected 0, 1, 2 or 3")); }
+                    .map_err(|_| format!("{name}: expected 0 through 5"))?;
+                if mode > 5 { return Err(format!("{name}: expected 0 through 5")); }
                 if self.video.baked_sun_aa != mode {
                     self.video.baked_sun_aa = mode;
                     self.sync_post_effects();
                     self.mark_config_dirty();
                     self.publish_ui();
                 }
-                self.console_status = format!("BAKED LIGHTING AA: {mode} ({})", ["original", "edge filter", "adaptive 2x2", "adaptive 4x4"][mode as usize]);
+                self.console_status = format!("BAKED LIGHTING AA: {mode} ({})", ["original", "edge filter", "adaptive 2x2", "adaptive tiles", "resolved 2x", "resolved 8x"][mode as usize]);
                 Ok(())
             }
         } ]
@@ -3682,6 +3724,29 @@ app_cvars! {
             fn cvar_set_r_hmmmaterialscale(&mut self, name: &str, value: &str) -> Result<(), String> {
                 let v = (App::parse_cvar_finite(name, value).map(|v| v.clamp(0.0, 2.0)))?;
                 self.video.hmm.material_scale_bits = v.to_bits();
+                self.mark_config_dirty();
+                if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_HMMHEIGHTFROMNORMAL {
+        runtime: CvarDef::new("r_hmmHeightFromNormal", "0", "0..1", "With r_hmm 2, a material that has an authored tangent-space normal map (its normalMap, or a _normal/_norm/_n companion) but no authored height gets its relief integrated from that normal map instead of embossed from the diffuse image. Authored heights still win; with no usable authored normal the diffuse-derived height is used. Amplitude follows r_hmmGlobalScale and r_hmmMaterialScale. Applies on map load or vid_restart.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart,
+            |app| CvarValue::String(u8::from(app.video.hmm.height_from_normal).to_string()),
+            |app, value| App::cvar_set_r_hmmheightfromnormal(app, APP_R_HMMHEIGHTFROMNORMAL.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_hmmheightfromnormal, Some(|name, value| (value.trim().parse::<u8>().ok().filter(|v| *v <= 1).ok_or_else(|| format!("{name}: expected 0 or 1"))).map(|v| v.to_string()))),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| { if let Some(v) = value.parse::<u8>().ok().filter(|v| *v <= 1) { settings.hmm.height_from_normal = v != 0; } }),
+            apply_latched: Some(|settings, value| { if let Some(v) = value.parse::<u8>().ok().filter(|v| *v <= 1) { settings.hmm.height_from_normal = v != 0; } }),
+            archive: Some((38206, |state| u8::from(state.video.hmm.height_from_normal).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_hmmheightfromnormal(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let v = (value.trim().parse::<u8>().ok().filter(|v| *v <= 1).ok_or_else(|| format!("{name}: expected 0 or 1")))?;
+                self.video.hmm.height_from_normal = v != 0;
                 self.mark_config_dirty();
                 if self.map_prepare_restart_required() { self.console_status = "HMM: RUN VID_RESTART TO REBUILD WORLD GEOMETRY".into(); }
                 self.publish_ui();

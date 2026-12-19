@@ -1028,7 +1028,6 @@ pub struct VisibilityDebugPolicy {
     pub draw_triggers: bool,
     pub draw_clip_brushes: bool,
     pub cull_debug: CullDebugMode,
-    pub capsule_shadow_debug: bool,
 }
 
 #[derive(Clone)]
@@ -1062,6 +1061,13 @@ pub struct RenderSnapshot {
     /// High-rate subframe updates mirror this into `LatestViewState`.
     pub dynamic_crosshair_world: Option<[f32; 3]>,
     pub player_position: Option<Vec3>,
+    /// The viewed player's eye (renderer space) and aim as renderer yaw/pitch radians
+    /// (latest input when it is the local player). The Tidewater dive lamp rides on it
+    /// only in third person (cg_thirdPerson / spectator mode); None in first person and outside gameplay.
+    pub player_view: Option<([f32; 3], [f32; 2])>,
+    /// Detached free-fly spectator (or free demo camera): no player body is in the water, so fish do not
+    /// flee the camera and the Tidewater lens does not wet.
+    pub free_spectator: bool,
     pub vanilla_wake_mode: u8,
     pub vanilla_wake_contacts: Arc<Vec<crate::ocean::interaction::VanillaWakeContact>>,
     pub ocean_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
@@ -1072,6 +1078,9 @@ pub struct RenderSnapshot {
     /// by areaportals/doors. `None` for solo/offline scenes with no snapshot.
     pub area_mask: Option<[u8; 32]>,
     pub dynamic_models: Arc<Vec<DynamicModelSurface>>,
+    /// misc_model_static billboards for the instanced impostor pass (cgame/static_impostor.rs,
+    /// renderer/models/static_impostors.rs). None outside gameplay and in Render Studio.
+    pub static_impostors: Option<Arc<StaticImpostorFrame>>,
     /// Per-player immersion history sampled on CGame snapshot transitions.
     pub player_water: Arc<std::collections::HashMap<u16, crate::water_wetness::WaterProfile>>,
     /// Players outlined through walls while spectating or watching demos.
@@ -1113,6 +1122,40 @@ pub struct RenderSnapshot {
     pub(crate) ninja_blood: Option<crate::ninja_blood::BloodScene>,
     pub(crate) ninja_fire: Option<crate::ninja_fire_debug::FireScene>,
     pub(crate) ninja_fog: Option<crate::ninja_fog_debug::Placement>,
+}
+
+/// One model's impostor bake (`crate::impostor`, spherical grid): albedo (sRGB, a = coverage) and normal + depth
+/// atlases of the same size and mip count. `key` is the bake's content hash.
+pub struct StaticImpostorAtlas {
+    pub key: u64,
+    pub albedo: Arc<crate::materials::TextureData>,
+    /// RGBA8 levels packed like `albedo.rgba`: rgb = model-space normal * 0.5 + 0.5, a = depth toward the eye.
+    pub normal: Arc<[u8]>,
+}
+
+/// One billboard placement. Model space is renderer space (Y up) as baked.
+#[derive(Clone, Copy)]
+pub struct StaticImpostorInstance {
+    /// Index into the frame's `atlases`.
+    pub atlas: u32,
+    /// The bake centre in world (renderer) space.
+    pub centre: [f32; 3],
+    /// Bounding radius of the bake in model units.
+    pub radius: f32,
+    /// Model-to-world columns (renderer space): rotation times the placement scale.
+    pub axes: [[f32; 3]; 3],
+    /// JKA lighting origin (the placement origin), for the classic light grid like the prop's meshes.
+    pub lighting_origin: [f32; 3],
+    /// The prop's surfaces take authored (classic) lighting.
+    pub authored_lighting: bool,
+}
+
+pub struct StaticImpostorFrame {
+    pub atlases: Vec<Arc<StaticImpostorAtlas>>,
+    pub instances: Vec<StaticImpostorInstance>,
+    /// False while the presenter still drew these props as CPU quads (the pass not ready yet): the renderer then
+    /// only prepares (pipelines, atlases) and draws nothing.
+    pub draw: bool,
 }
 
 #[derive(Clone)]
@@ -1162,13 +1205,12 @@ pub struct PostEffects {
     pub halation: bool,
     pub ssao: bool,
     pub ao_fields: bool,
-    pub capsule_shadow_geometry: u8,
+    pub character_shadow_map_size: u16,
+    pub character_shadow_softness: f32,
+    pub character_shadow_max_tiles: u8,
+    pub character_shadow_blur_quality: u8,
     pub capsule_shadow_max_lights: u8,
-    pub capsule_shadow_inflate: f32,
-    pub capsule_shadow_extend: f32,
-    pub capsule_shadow_min_softness: f32,
     pub capsule_shadow_direct_strength: f32,
-    pub capsule_shadow_debug: bool,
     pub static_bsp_ao: bool,
     pub static_bsp_ao_texel: u32,
     pub static_bsp_ao_samples: u32,
@@ -1195,6 +1237,7 @@ pub struct PostEffects {
     pub sun_intensity: f32,
     pub sun_shadow_strength: f32,
     pub sun_lighting: bool,
+    pub sun_light_scale: f32,
     pub sun_color: [f32; 3],
     pub sun_visibility: SunVisibilityMode,
     pub entity_sun_lighting: bool,
@@ -1209,6 +1252,7 @@ pub struct PostEffects {
     pub baked_sky_method: u8,
     /// Apparent full angular diameter in degrees, cached sun/moon only.
     pub baked_sun_angular_diameter: f32,
+    pub baked_moon_angular_diameter: f32,
     /// Session diagnostics: lightmap signal view 0..11, receiver normals 0..2,
     /// shadow-terminator ray origins.
     pub lightmap_signal: u8,
@@ -1219,6 +1263,9 @@ pub struct PostEffects {
     pub sky_world_light_isolation: bool,
     pub sky_world_gain_mode: u8,
     pub sky_world_lighting_strength: f32,
+    pub relight_sun_color_mode: u8,
+    pub relight_sky_color_mode: u8,
+    pub relight_sky_color: [f32; 3],
     pub baked_sun_shadow_map: bool,
     pub baked_sun_edge_softness: f32,
     pub baked_sun_direct_limit: f32,
@@ -1663,6 +1710,8 @@ pub enum RenderCommand {
     },
     SetCascadedShadows(DynamicShadowsMode),
     SetCullDebug(CullDebugMode),
+    /// `r_shadowMapSize`: sun cascade array edge in texels.
+    SetShadowMapSize(u32),
     SetPlanarReflectionDebug(PlanarReflectionDebugMode),
     SetPuddleDebug(u32),
     SetPuddleSkyBlend {
@@ -1727,6 +1776,7 @@ pub enum RenderCommand {
         chat_lines: Vec<ui::UiChatLine>,
         console_notify_lines: Vec<ui::UiConsoleNotifyLine>,
         center_print: Option<ui::UiCenterPrint>,
+        fishing: Option<ui::fishing::View>,
         demo_timeline: Option<ui::DemoTimelineUi>,
         prediction_debug: Option<ui::PredictionDebugUi>,
         crosshair_target: ui::UiCrosshairTarget,

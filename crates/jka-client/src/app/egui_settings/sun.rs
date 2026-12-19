@@ -21,7 +21,9 @@ impl App {
             v.sky_sun_custom != d.sky_sun_custom,
             v.sun_time_locks != d.sun_time_locks,
             differs(v.relight_time, d.relight_time),
+            differs(v.sun_lighting, d.sun_lighting),
             v.relight_match_system_time != d.relight_match_system_time,
+            v.relight_sun_color_mode != d.relight_sun_color_mode,
             v.fast_sky != d.fast_sky,
             v.sky_fractal_override != d.sky_fractal_override,
             s.moon_custom != e.moon_custom,
@@ -58,7 +60,6 @@ impl App {
             flags.extend([
                 differs(v.sun_yaw, d.sun_yaw),
                 differs(v.sun_pitch, d.sun_pitch),
-                differs(v.sun_intensity, d.sun_intensity),
                 v.sun_color != d.sun_color,
             ]);
         }
@@ -79,8 +80,10 @@ impl App {
         }
         v.relight_time = d.relight_time;
         v.relight_match_system_time = d.relight_match_system_time;
+        v.relight_sun_color_mode = d.relight_sun_color_mode;
         v.sky_sun_custom = d.sky_sun_custom;
         v.sun_time_locks = d.sun_time_locks;
+        v.sun_lighting = d.sun_lighting;
         // r_fastsky also needs its dedicated render-thread command.
         let reset_fastsky = v.fast_sky != d.fast_sky;
         v.sky_fractal_override = d.sky_fractal_override;

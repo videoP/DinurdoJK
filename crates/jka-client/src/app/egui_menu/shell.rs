@@ -75,7 +75,6 @@ impl App {
                     | OverlayMode::StrafeTrails
                     | OverlayMode::RaceGhosts
                     | OverlayMode::Telemarks
-                    | OverlayMode::FishInventory
             ))
             && self.video_confirmation.is_none()
             && (self.overlay == OverlayMode::Console && self.console_hl2
@@ -132,6 +131,7 @@ impl App {
     /// logical key, so those events are handed back to the legacy handlers.
     pub(in crate::app) fn route_egui_window_event(&mut self, event: &WindowEvent) -> bool {
         if self.native_update_notice_event(event) { return true; }
+        if self.native_fish_inventory_event(event) { return true; }
         if self.asset_mapping.is_some() {
             if self.overlay == OverlayMode::Console && !self.console_hl2 {
                 // Classic console takes keyboard input and pointer selection
@@ -409,12 +409,6 @@ impl App {
             {
                 return false;
             }
-            if self.overlay == OverlayMode::FishInventory
-                && event.state == ElementState::Pressed && !event.repeat
-                && self.bindings.get_resolved(crate::keybinds::bind_key_for_code(code),self.spectator_binding_context())
-                    .is_some_and(|b|b.trim().eq_ignore_ascii_case("fish_inventory")) {
-                return false;
-            }
             if (self.overlay == OverlayMode::DevRadial && self.key_bound_to_dev(code))
                 || (self.overlay == OverlayMode::EmoteRadial && !self.emote_radial_search.pinned
                     && self.key_bound_to_emote(code))
@@ -660,10 +654,6 @@ impl App {
         }
         if painted_overlay == OverlayMode::StrafeTrails {
             self.egui_strafe_trails(ui);
-            return;
-        }
-        if painted_overlay == OverlayMode::FishInventory {
-            self.egui_fish_inventory(ui);
             return;
         }
         if painted_overlay == OverlayMode::Telemarks {

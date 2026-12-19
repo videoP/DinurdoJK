@@ -1,7 +1,7 @@
-//! Independent UE-style capsule shadows: model-space cached fits, half-resolution
-//! tiled visibility and a depth-tested receiver mask. Optional indexed mesh BVH. No shadow-map rendering.
-mod mesh_query;
-use mesh_query::MeshQueries;
+//! Realistic character shadows: per-character shadow-map tiles (Godot
+//! proposal #5841 per-object shadows) with image-space-gathered penumbrae
+//! (HPG 2009), half-resolution tiled visibility and a depth-tested receiver
+//! mask. Cached capsule fits only bound each character (tile fit, screen tiles).
 use crate::renderer::world::types::WorldGpu;
 use crate::renderer::{
     DynamicModelAlphaMode, DynamicModelRenderer, DynamicModelSurface, EntityDlight, EntitySunRelight,
@@ -19,9 +19,10 @@ use std::{
 const MAX_GROUPS: usize = 64;
 const MAX_CAPSULES: usize = 24;
 const MAX_ASSETS: usize = 256;
-// 32 MiB hard cap; indices are encoded as exact numeric f32 values in the
-// shared two-vec4 shape stream. Only mesh mode can grow beyond capsule capacity.
-const MAX_SHAPE_RECORDS: usize = 1_048_576;
+// Former capsule shape defaults; now they only size each character's bounds.
+const FIT_INFLATE: f32 = 1.15;
+const FIT_EXTEND: f32 = 0.2;
+const MIN_SOFTNESS: f32 = 0.75;
 const DIRECT_RANGE: f32 = 128.0; // lightgrid + lamp light
 const SUN_RANGE: f32 = 512.0;
 // Cone growth per unit along each light (penumbra). The sun is nearly a
@@ -30,12 +31,75 @@ const SUN_RANGE: f32 = 512.0;
 // Restore the local-light profile from the original combined integrator.
 const GRID_CONE: f32 = 0.12;
 const CONE_GROWTH_LIMIT: f32 = DIRECT_RANGE;
-// Retain the efficient V4 world receiver/filter for capsule geometry.
-// All geometries now use the same independent light selector.
-const CAPSULE_DIRECT_REFERENCE_V4: bool = true;
 const MAX_DIRECT_LIGHTS: usize = 4;
 const CACHE_VERSION: u32 = 2; // Dominant-bone V3 fit layout is unchanged.
 const TILE: u32 = 8; // 8x8 half-res pixels = 16x16 full-res.
+// One atlas of square full-size slots (r_characterShadowMaxTiles). A slot
+// holds one full tile, four 1/2 tiles or sixteen 1/4 tiles (buddy split).
+pub(in crate::renderer) const MAX_MAP_TILES: usize = 64;
+// Most tile draws per frame: 64 characters (the shader's 64-bit group mask)
+// times their selected lights. Sizes the tile buffer and light cameras.
+pub(in crate::renderer) const MAX_MAP_DRAWS: usize = MAX_GROUPS * MAX_DIRECT_LIGHTS;
+/// Quadtree (buddy) packing of the slots: level 0 is a whole slot, level 1 a
+/// quarter of one (1/2 resolution), level 2 a sixteenth (1/4 resolution).
+/// Rebuilt every frame from the same nearest-first order, so a stable scene
+/// keeps stable tile positions.
+struct SlotPacker {
+    tile: u32,
+    free: [Vec<[u32; 2]>; 3],
+}
+impl SlotPacker {
+    fn new(config: MapConfig) -> Self {
+        let columns = config.columns();
+        // Reversed so pop() hands out slots in row-major order.
+        let slots = (0..config.budget() as u32).rev()
+            .map(|i| [(i % columns) * config.tile, (i / columns) * config.tile]).collect();
+        Self { tile: config.tile, free: [slots, Vec::new(), Vec::new()] }
+    }
+    fn alloc(&mut self, level: usize) -> Option<[u32; 2]> {
+        if let Some(origin) = self.free[level].pop() { return Some(origin); }
+        if level == 0 { return None; }
+        let parent = self.alloc(level - 1)?;
+        let step = self.tile >> level;
+        // Keep child 0; queue the other three in pop order 1, 2, 3.
+        for child in (1..4u32).rev() {
+            self.free[level].push([parent[0] + (child & 1) * step, parent[1] + (child >> 1) * step]);
+        }
+        Some(parent)
+    }
+}
+/// r_characterShadowMapSize / Softness / MaxTiles / BlurQuality.
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::renderer) struct MapConfig {
+    pub tile: u32,
+    pub max_tiles: usize,
+    pub softness: f32,
+    pub quality: u8,
+}
+impl MapConfig {
+    fn budget(self) -> usize { self.max_tiles.clamp(1, MAX_MAP_TILES) }
+    fn columns(self) -> u32 { (self.budget() as f32).sqrt().ceil() as u32 }
+    /// Sized from the cvars, never from the live tile count, so players
+    /// joining or leaving never reallocate the atlas (no create_texture hitch).
+    fn atlas(self) -> [u32; 2] {
+        let columns = self.columns();
+        [columns * self.tile, (self.budget() as u32).div_ceil(columns) * self.tile]
+    }
+    /// Concentric-grid side for the parameter search and the gather.
+    fn taps(self) -> [f32; 2] {
+        match self.quality { 0 => [3.0, 4.0], 1 => [4.0, 5.0], _ => [4.0, 6.0] }
+    }
+}
+// Penumbra radius per unit of occluder distance (ISG eq. 8 with D >> d):
+// the capsule path's sun cone, and its wide lamp/lightgrid cone.
+const MAP_SUN_GROWTH: f32 = 0.03;
+const MAP_LOCAL_GROWTH: f32 = GRID_CONE;
+// World padding around the fitted caster bounds (capsules are a fit, not a hull).
+const MAP_PAD: f32 = 4.0;
+// Image-space gathering: parameter-search radius in world units and the
+// largest kernel radius in half-resolution pixels.
+const ISG_SEARCH_WORLD: f32 = 16.0;
+const ISG_MAX_RADIUS: f32 = 32.0;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Fit {
@@ -88,6 +152,34 @@ struct CameraData {
     csm_params: [f32; 4], // valid, sky admission, depth bias, normal bias
 }
 
+/// One character tile. params: near, far, perspective (0/1), penumbra growth.
+/// atlas: texel origin x/y, size, world texel size (per unit of view depth
+/// when perspective).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MapTile {
+    view_proj: [[f32; 4]; 4],
+    params: [f32; 4],
+    atlas: [f32; 4],
+}
+/// region: dispatched half-res rectangle; params: search world radius,
+/// maximum kernel radius (half-res pixels), search and gather grid sides.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct IsgParams {
+    region: [u32; 4],
+    params: [f32; 4],
+}
+/// This frame's character shadow-map tiles.
+pub(in crate::renderer) struct MapFrame {
+    tiles: Vec<MapTile>,
+    /// Per group, tile index + 1 for each of its lights (0 = capsules).
+    group_tiles: Vec<[u32; 4]>,
+    /// Entity drawn into each tile, with that tile's light view-projection.
+    casters: Vec<(u16, Mat4)>,
+    config: MapConfig,
+}
+
 /// Existing static world CSM only: never schedule a new shadow pass for capsules.
 pub(in crate::renderer) struct CapsuleSunCascades {
     pub matrices: [Mat4; 4],
@@ -104,11 +196,13 @@ pub(in crate::renderer) struct CapsuleFrame {
     pub(in crate::renderer) direct_caster_entities: HashSet<u16>,
     contact_lights: HashMap<u16, ([DirectLight; MAX_DIRECT_LIGHTS], usize)>,
     mode: u8,
-    debug: bool,
-    mesh: bool,
+    group_entities: Vec<u16>,
+    group_growth: Vec<[f32; MAX_DIRECT_LIGHTS]>,
+    maps: Option<MapFrame>,
 }
 impl CapsuleFrame {
     pub(in crate::renderer) fn has_draws(&self) -> bool { !self.groups.is_empty() }
+    pub(in crate::renderer) fn map_tiles(&self) -> usize { self.maps.as_ref().map_or(0, |m| m.tiles.len()) }
 }
 struct FitSource<'a> {
     key: &'a Arc<str>,
@@ -131,15 +225,7 @@ struct Gpu {
     samples: u32,
     width: u32,
     height: u32,
-    evaluate_layout: wgpu::BindGroupLayout,
-    composite_layout: wgpu::BindGroupLayout,
-    debug_layout: wgpu::BindGroupLayout,
-    evaluate: [Option<wgpu::ComputePipeline>; 2],
-    composite: [Option<wgpu::RenderPipeline>; 2],
-    debug_pipeline: Option<wgpu::RenderPipeline>,
     camera: wgpu::Buffer,
-    capsules: wgpu::Buffer,
-    shape_capacity: usize,
     groups: wgpu::Buffer,
     tiles: wgpu::Buffer,
     // Indirect draw args (6 vertices, shadowed-tile count) followed by the
@@ -147,16 +233,14 @@ struct Gpu {
     // only those tiles.
     active: wgpu::Buffer,
     targets: Option<ReceiverTargets>,
-    query_layout: Option<wgpu::BindGroupLayout>,
-    queries: Option<MeshQueries>,
     receiver_pipelines: [Option<ReceiverPipeline>; 6],
+    maps: Option<MapsGpu>,
+    maps_failed: bool,
 }
 pub(in crate::renderer) struct CapsuleShadows {
     directory: PathBuf,
     assets: HashMap<(Vec<Arc<str>>, u64), Asset>,
-    mesh_orders: Vec<MeshOrder>,
     shape_scratch: Vec<Capsule>,
-    mesh_queries: bool,
     gpu: Option<Gpu>,
     // Contact opacity only: no temporal filtering of the actual sun shadow.
     contact_history: HashMap<u16, ContactHistory>,
@@ -187,22 +271,6 @@ struct ContactHistory {
     updated: std::time::Instant,
 }
 
-/// r_capsuleShadowDebug light log: at most once per second, first 4 groups.
-fn debug_log_due(group: usize) -> bool {
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    if group >= 4 {
-        return false;
-    }
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if group == 0 {
-        if last.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
-            return false;
-        }
-        *last = Some(std::time::Instant::now());
-        return true;
-    }
-    last.is_some_and(|t| t.elapsed().as_secs_f32() < 0.01)
-}
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -392,271 +460,161 @@ fn transform(s: &Ghoul2GpuSkinning, bone: u32, p: [f32; 3]) -> Option<Vec3> {
         + Vec3::from_array(s.axis[2]) * q.z;
     Some(Vec3::from_array(scene::render_position(w.to_array())))
 }
-// Exact weighted Ghoul2 bone skinning for the submitted indexed triangles.
-// This is a CPU reference path; it does not read the GPU vertex buffer back.
-fn mesh_vertex(s: &Ghoul2GpuSkinning, v: &crate::renderer::Ghoul2GpuVertex) -> Option<Vec3> {
-    let n = v.weight_count.clamp(1, 4) as usize;
-    let mut q = [Vec3::ZERO; 4];
-    for i in 0..n {
-        let b = s.bones.get(v.bone_indices[i] as usize)?;
-        let row = |r: [f32; 4]| r[0]*v.position[0]+r[1]*v.position[1]+r[2]*v.position[2]+r[3];
-        q[i] = Vec3::new(row(b.row0), row(b.row1), row(b.row2));
+/// Godot proposal #5841 / UE inset shadows: each nearby character gets one
+/// tight tile per selected light, drawn once, instead of entering every
+/// overlapping cascade or lamp face. Characters are tiled nearest first and
+/// their lights (sunlight first, then by weight) take the remaining slots.
+/// The tile draw covers every pose group of the entity (weapons), so those
+/// groups fold into the primary one. A character past the budget, and a light
+/// without a tile (a lamp inside the character), cast no character shadow.
+fn assign_map_tiles(
+    frame: &mut CapsuleFrame, eye: Vec3, config: MapConfig, view_proj: Mat4, width: u32, height: u32,
+) -> Option<MapFrame> {
+    let mut entities: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+    for (i, (&entity, g)) in frame.group_entities.iter().zip(&frame.groups).enumerate() {
+        if g.span[3] > 0 && g.params[0] >= 0.001 { entities.entry(entity).or_default().push(i); }
     }
-    let w = v.weights;
-    let mut p = match n {
-        1 => q[0],
-        2 => (q[0]-q[1])*w[0]+q[1],
-        3 => q[0]*w[0]+q[1]*w[1]+q[2]*(1.0-w[0]-w[1]),
-        _ => q[0]*w[0]+q[1]*w[1]+q[2]*w[2]+q[3]*(1.0-w[0]-w[1]-w[2]),
-    };
-    if v.jiggle_weight > 0.0 {
-        if let Some(o) = s.jiggle_offsets.get(v.jiggle_region as usize) {
-            let mut weight = v.jiggle_weight;
-            if v.jiggle_coord.abs() < 2.0 {
-                let bottom = s.jiggle_offsets[0][3]; let top = s.jiggle_offsets[1][3];
-                weight *= smoothstep(-0.70+bottom, -0.15+bottom, v.jiggle_coord);
-                if top < 0.0 { weight *= 1.0-smoothstep(0.65+top, 1.0+top, v.jiggle_coord); }
-            }
-            p += Vec3::new(o[0],o[1],o[2])*weight;
-        }
-    }
-    if s.bulge_height != 0.0 {
-        let b = s.bones.get(v.bone_indices[0] as usize)?;
-        let row = |r: [f32; 4]| r[0]*v.normal[0]+r[1]*v.normal[1]+r[2]*v.normal[2];
-        p += Vec3::new(row(b.row0),row(b.row1),row(b.row2)).try_normalize().unwrap_or(Vec3::ZERO)*s.bulge_height;
-    }
-    let w = Vec3::from_array(s.origin)+Vec3::from_array(s.axis[0])*p.x+Vec3::from_array(s.axis[1])*p.y+Vec3::from_array(s.axis[2])*p.z;
-    let p = Vec3::from_array(scene::render_position(w.to_array()));
-    p.is_finite().then_some(p)
-}
-#[derive(Clone, Copy)]
-struct MeshTriangle { a: Vec3, b: Vec3, c: Vec3 }
-// A pose changes positions, never the index connectivity. Keep just the
-// spatial partition, shared by casters using the same ordered
-// surfaces. Weak indices prevent address reuse without retaining any mesh.
-struct MeshSource<'a> {
-    skin: &'a Ghoul2GpuSkinning,
-    vertices: &'a [crate::renderer::Ghoul2GpuVertex],
-    indices: &'a Arc<Vec<u32>>,
-}
-
-struct MeshOrder {
-    sources: Vec<(Weak<Vec<u32>>, usize)>,
-    triangles: Vec<[usize; 3]>,
-    nodes: Vec<MeshNode>,
-}
-
-// Preorder layout. Even temporarily collapsed faces keep their original
-// leaf slots, so removing one never shifts every subsequent spatial split.
-#[derive(Clone, Copy)]
-enum MeshNode {
-    Branch { escape: usize },
-    Leaf { first: usize, count: usize },
-}
-
-#[derive(Clone, Copy)]
-struct MeshBounds { lo: Vec3, hi: Vec3 }
-
-impl MeshBounds {
-    const EMPTY: Self = Self { lo: Vec3::splat(f32::INFINITY), hi: Vec3::splat(f32::NEG_INFINITY) };
-
-    fn include(&mut self, p: Vec3) {
-        self.lo = self.lo.min(p);
-        self.hi = self.hi.max(p);
-    }
-
-    fn merge(&mut self, other: Self) {
-        self.lo = self.lo.min(other.lo);
-        self.hi = self.hi.max(other.hi);
-    }
-
-    fn area(self) -> f32 {
-        let d = (self.hi - self.lo).max(Vec3::ZERO);
-        d.x * d.y + d.x * d.z + d.y * d.z
-    }
-}
-
-impl MeshOrder {
-    fn matches(&self, sources: &[MeshSource<'_>]) -> bool {
-        self.sources.len() == sources.len() && self.sources.iter().zip(sources).all(
-            |((indices, count), src)| {
-                indices.as_ptr() == Arc::as_ptr(src.indices) && *count == src.vertices.len()
-            },
-        )
-    }
-
-    fn gather(&self, points: &[Vec3], mut emit: impl FnMut(MeshTriangle)) -> (MeshBounds, usize) {
-        let mut bounds = MeshBounds::EMPTY;
-        let mut valid = 0;
-        for &[i, j, k] in &self.triangles {
-            let (a, b, c) = (points[i], points[j], points[k]);
-            if (b - a).cross(c - a).length_squared() > 1e-10 {
-                bounds.include(a);
-                bounds.include(b);
-                bounds.include(c);
-                valid += 1;
-                emit(MeshTriangle { a, b, c });
+    let mut order: Vec<(f32, u16, Vec<usize>, Vec3, Vec3)> = entities.into_iter().map(|(entity, groups)| {
+        let (lo, hi) = groups.iter().fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(lo, hi), &i| {
+                let g = &frame.groups[i];
+                (lo.min(Vec3::new(g.low[0], g.low[1], g.low[2])), hi.max(Vec3::new(g.high[0], g.high[1], g.high[2])))
+            });
+        (((lo + hi) * 0.5).distance_squared(eye), entity, groups, lo - Vec3::splat(MAP_PAD), hi + Vec3::splat(MAP_PAD))
+    }).collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = MapFrame { tiles: Vec::new(), group_tiles: vec![[0; 4]; frame.groups.len()], casters: Vec::new(), config };
+    let mut packer = SlotPacker::new(config);
+    for (_, entity, groups, lo, hi) in order {
+        let primary = groups.iter().copied()
+            .max_by(|&a, &b| frame.groups[a].params[0].total_cmp(&frame.groups[b].params[0]))
+            .unwrap();
+        let g = frame.groups[primary];
+        let count = if lo.is_finite() && hi.is_finite() { g.span[3] as usize } else { 0 };
+        let wanted = tile_level(config, lo, hi, view_proj, width, height);
+        let mut slots = [0u32; 4];
+        for k in 0..count {
+            let index = out.tiles.len();
+            if index >= MAX_MAP_DRAWS { break; }
+            // Full slots exhausted: fall back to a smaller tile, then none.
+            let Some((level, origin)) = (wanted..=max_level(config))
+                .find_map(|level| packer.alloc(level).map(|o| (level, o))) else { break };
+            let growth = frame.group_growth[primary][k] * config.softness;
+            let res = config.tile >> level;
+            if let Some(tile) = map_tile(g.lights[k], lo, hi, origin, growth, res) {
+                out.casters.push((entity, Mat4::from_cols_array_2d(&tile.view_proj)));
+                out.tiles.push(tile);
+                slots[k] = index as u32 + 1;
             } else {
-                emit(MeshTriangle { a: Vec3::NAN, b, c });
+                // Lamp inside the character: return the space.
+                packer.free[level].push(origin);
             }
         }
-        (bounds, valid)
+        if slots == [0; 4] {
+            // No tile: no tile-list bits, no lights, no shadow.
+            for &i in &groups {
+                frame.groups[i].params[0] = 0.0;
+                frame.groups[i].span[3] = 0;
+            }
+            continue;
+        }
+        let mut rect = g.rect;
+        for &i in &groups {
+            if i == primary { continue; }
+            let other = &mut frame.groups[i];
+            rect = [rect[0].min(other.rect[0]), rect[1].min(other.rect[1]), rect[2].max(other.rect[2]), rect[3].max(other.rect[3])];
+            // Covered by the primary's tiles: no tile-list bits, no lights.
+            other.params[0] = 0.0;
+            other.span[3] = 0;
+        }
+        let p = &mut frame.groups[primary];
+        p.span[3] = count as u32;
+        p.rect = rect;
+        p.low = lo.extend(p.low[3]).to_array();
+        p.high = hi.extend(p.high[3]).to_array();
+        out.group_tiles[primary] = slots;
     }
-
-    fn build(sources: &[MeshSource<'_>], points: &[Vec3], software_tree: bool) -> Self {
-        let mut triangles = Vec::new();
-        let mut seen = HashSet::new();
-        let mut base = 0;
-        for src in sources {
-            seen.clear();
-            for t in src.indices.chunks_exact(3) {
-                let local = [t[0] as usize, t[1] as usize, t[2] as usize];
-                if local.iter().any(|&i| i >= src.vertices.len()) { continue; }
-                // Ignore reverse-winding duplicates within this surface only.
-                let mut key = local;
-                key.sort_unstable();
-                if seen.insert(key) {
-                    triangles.push(local.map(|i| base + i));
-                }
-            }
-            base += src.vertices.len();
-        }
-        // Pay the binned surface-area heuristic once, when a topology is
-        // first seen. Median splits alone can produce heavily overlapping
-        // boxes on a dense model with a few widely separated extremities.
-        let mut nodes = Vec::new();
-        fn partition(tris: &mut [[usize; 3]], points: &[Vec3], first: usize,
-                     nodes: &mut Vec<MeshNode>, depth: u32) {
-            if tris.len() <= 4 {
-                nodes.push(MeshNode::Leaf { first, count: tris.len() });
-                return;
-            }
-            const BINS: usize = 8;
-            let center = |t: &[usize; 3]| {
-                let p = (points[t[0]] + points[t[1]] + points[t[2]]) / 3.0;
-                if p.is_finite() { p } else { Vec3::ZERO }
-            };
-            let mut centers = MeshBounds::EMPTY;
-            for t in tris.iter() { centers.include(center(t)); }
-            let extent = centers.hi - centers.lo;
-            let axis = if extent.x >= extent.y && extent.x >= extent.z { 0 }
-                else if extent.y >= extent.z { 1 } else { 2 };
-            let mut mid = 0;
-            if depth < 24 && extent[axis] > 1e-6 {
-                let scale = BINS as f32 / extent[axis];
-                let bin = |t: &[usize; 3]| {
-                    (((center(t)[axis] - centers.lo[axis]) * scale) as usize).min(BINS - 1)
-                };
-                let mut boxes = [MeshBounds::EMPTY; BINS];
-                let mut counts = [0usize; BINS];
-                for t in tris.iter() {
-                    let i = bin(t);
-                    counts[i] += 1;
-                    for &v in t {
-                        if points[v].is_finite() { boxes[i].include(points[v]); }
-                    }
-                }
-                let mut right_area = [0.0; BINS];
-                let mut right = MeshBounds::EMPTY;
-                for i in (1..BINS).rev() {
-                    right.merge(boxes[i]);
-                    right_area[i] = right.area();
-                }
-                let mut left = MeshBounds::EMPTY;
-                let (mut n, mut cut, mut best) = (0, 0, f32::INFINITY);
-                for i in 0..BINS - 1 {
-                    n += counts[i];
-                    left.merge(boxes[i]);
-                    let cost = left.area() * n as f32 + right_area[i + 1] * (tris.len() - n) as f32;
-                    if n != 0 && n != tris.len() && cost < best {
-                        best = cost;
-                        cut = i + 1;
-                    }
-                }
-                for i in 0..tris.len() {
-                    if bin(&tris[i]) < cut {
-                        tris.swap(mid, i);
-                        mid += 1;
-                    }
-                }
-            }
-            if mid == 0 || mid == tris.len() {
-                mid = tris.len() / 2;
-                tris.select_nth_unstable_by(mid, |a, b| center(a)[axis].total_cmp(&center(b)[axis]));
-            }
-            let node = nodes.len();
-            nodes.push(MeshNode::Branch { escape: 0 });
-            let (a, b) = tris.split_at_mut(mid);
-            partition(a, points, first, nodes, depth + 1);
-            partition(b, points, first + mid, nodes, depth + 1);
-            nodes[node] = MeshNode::Branch { escape: nodes.len() };
-        }
-        if software_tree && !triangles.is_empty() {
-            partition(&mut triangles, points, 0, &mut nodes, 0);
-        }
-        Self {
-            sources: sources.iter().map(|s| (Arc::downgrade(s.indices), s.vertices.len())).collect(),
-            triangles,
-            nodes,
-        }
-    }
+    (!out.tiles.is_empty()).then_some(out)
 }
 
-// Store nodes together, followed by leaf data. Misses no longer stride across
-// two triangle records per face. Escape and packed leaf addresses are exact
-// f32 integers under MAX_SHAPE_RECORDS. The two low bits hold count minus one.
-fn append_mesh_bvh(nodes: &[MeshNode], tris: &[MeshTriangle], out: &mut Vec<Capsule>) {
-    let start = out.len();
-    out.resize(start + nodes.len(), Capsule::zeroed());
-    // Reverse preorder refits both children before their parent.
-    for (i, &node) in nodes.iter().enumerate().rev() {
-        let mut bounds = MeshBounds::EMPTY;
-        let (escape, leaf) = match node {
-            MeshNode::Branch { escape } => {
-                let left = out[start + i + 1];
-                let right = out[left.a[3] as usize];
-                for child in [left, right] {
-                    bounds.merge(MeshBounds {
-                        lo: Vec3::new(child.a[0], child.a[1], child.a[2]),
-                        hi: Vec3::new(child.b[0], child.b[1], child.b[2]),
-                    });
-                }
-                (start + escape, 0)
-            }
-            MeshNode::Leaf { first, count } => {
-                let address = out.len();
-                let mut valid = 0;
-                for t in &tris[first..first + count] {
-                    if t.a.x.is_nan() { continue; }
-                    bounds.include(t.a);
-                    bounds.include(t.b);
-                    bounds.include(t.c);
-                    out.push(Capsule { a: t.a.extend(0.0).to_array(), b: (t.b - t.a).extend(0.0).to_array() });
-                    out.push(Capsule { a: (t.c - t.a).extend(0.0).to_array(), b: [0.0; 4] });
-                    valid += 1;
-                }
-                (start + i + 1, if valid == 0 { 0 } else { address * 4 + valid - 1 })
-            }
-        };
-        // Empty leaves advance to the next header with no payload. Keep
-        // their inverted bounds finite on GPU, neutral in their parent.
-        if bounds.lo.x > bounds.hi.x {
-            bounds = MeshBounds { lo: Vec3::splat(1e20), hi: Vec3::splat(-1e20) };
-        }
-        out[start + i] = Capsule {
-            a: bounds.lo.extend(escape as f32).to_array(),
-            b: bounds.hi.extend(leaf as f32).to_array(),
-        };
-    }
+/// Distance LOD: whole steps of the slot (level 0, 1, 2 = 1, 1/2, 1/4
+/// resolution) by the character's projected height, so its texel grid only
+/// changes at a step. Smaller tiles share a slot (SlotPacker).
+fn tile_level(config: MapConfig, lo: Vec3, hi: Vec3, view_proj: Mat4, width: u32, height: u32) -> usize {
+    let px = clipped_rect(lo, hi, view_proj, width, height).map_or(0.0, |(_, y0, _, y1)| (y1 - y0).max(0.0));
+    let tile = config.tile as f32;
+    let level = if px >= tile * 0.5 { 0 } else if px >= tile * 0.25 { 1 } else { 2 };
+    level.min(max_level(config))
 }
+/// Smallest tile kept at 16 texels or more (r_characterShadowMapSize 32: 1/2).
+fn max_level(config: MapConfig) -> usize {
+    (0..=2).rev().find(|&level| config.tile >> level >= 16).unwrap_or(0)
+}
+
+/// Light camera fitted to one character. Directional: orthographic, a
+/// world-anchored light view with a quantized square extent and a texel-
+/// snapped center, so animation does not swim the texel grid. Positional:
+/// a perspective cone around the bounding sphere; none if the lamp is inside.
+fn map_tile(light: DirectLight, lo: Vec3, hi: Vec3, origin: [u32; 2], growth: f32, res: u32) -> Option<MapTile> {
+    let center = (lo + hi) * 0.5;
+    let radius = ((hi - lo) * 0.5).length().max(1.0);
+    let res = res as f32;
+    let origin = origin.map(|o| o as f32);
+    let up = |forward: Vec3| if forward.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
+    let source = Vec3::new(light.source[0], light.source[1], light.source[2]);
+    if light.source[3] == 1.0 {
+        let to = center - source;
+        let dist = to.length();
+        if !dist.is_finite() || dist <= radius * 1.05 + 1.0 { return None; }
+        let forward = to / dist;
+        let half = (radius / dist).asin();
+        let near = (dist - radius).max(1.0);
+        let far = dist + radius;
+        let view = Mat4::look_to_rh(source, forward, up(forward));
+        let proj = Mat4::perspective_rh(2.0 * half, 1.0, near, far);
+        return Some(MapTile {
+            view_proj: (proj * view).to_cols_array_2d(),
+            params: [near, far, 1.0, growth],
+            atlas: [origin[0], origin[1], res, 2.0 * half.tan() / res],
+        });
+    }
+    let toward = source.try_normalize()?;
+    let forward = -toward;
+    let view = Mat4::look_to_rh(Vec3::ZERO, forward, up(forward));
+    let (mut a, mut b) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for i in 0..8 {
+        let corner = Vec3::new(
+            if i & 1 == 0 { lo.x } else { hi.x },
+            if i & 2 == 0 { lo.y } else { hi.y },
+            if i & 4 == 0 { lo.z } else { hi.z },
+        );
+        let v = view.transform_point3(corner);
+        a = a.min(v);
+        b = b.max(v);
+    }
+    let extent = ((b.x - a.x).max(b.y - a.y) / 8.0).ceil() * 8.0 + 2.0;
+    let texel = extent / res;
+    let cx = ((a.x + b.x) * 0.5 / texel).round() * texel;
+    let cy = ((a.y + b.y) * 0.5 / texel).round() * texel;
+    // View space looks down -Z: the caster spans [-b.z, -a.z] in front.
+    let near = -b.z - 1.0;
+    let far = -a.z + 1.0;
+    let half = extent * 0.5;
+    let proj = Mat4::orthographic_rh(cx - half, cx + half, cy - half, cy + half, near, far);
+    Some(MapTile {
+        view_proj: (proj * view).to_cols_array_2d(),
+        params: [near, far, 0.0, growth],
+        atlas: [origin[0], origin[1], res, texel],
+    })
+}
+
 impl CapsuleShadows {
-    pub(in crate::renderer) fn new(base: &Path, device: &wgpu::Device) -> Self {
+    pub(in crate::renderer) fn new(base: &Path) -> Self {
         Self {
             directory: jka_assets::pk3::dinurdojk_cache_directory(base).join("capsule_ao"),
             assets: HashMap::new(),
-            mesh_orders: Vec::new(),
             shape_scratch: Vec::new(),
-            mesh_queries: mesh_query::supported(device),
             gpu: None,
             contact_history: HashMap::new(),
             lamp_memo: Default::default(),
@@ -664,9 +622,7 @@ impl CapsuleShadows {
         }
     }
     pub(in crate::renderer) fn reset_world(&mut self) {
-        self.mesh_orders.clear();
         self.shape_scratch = Vec::new();
-        if let Some(gpu) = &mut self.gpu { gpu.queries = None; }
         self.lamp_memo = Default::default();
         self.contact_history.clear();
         self.stats = Default::default();
@@ -678,8 +634,14 @@ impl CapsuleShadows {
         self.shape_scratch = Vec::new();
         if let Some(gpu) = &mut self.gpu {
             gpu.targets = None;
-            gpu.queries = None;
+            if let Some(maps) = &mut gpu.maps { maps.atlas = None; maps.filtered = None; }
         }
+    }
+
+    /// False once the Slang-only character-map pipelines were rejected; the
+    /// renderer then stops preparing, so no casters are excluded.
+    pub(in crate::renderer) fn maps_usable(&self) -> bool {
+        self.gpu.as_ref().is_none_or(|g| !g.maps_failed)
     }
 
     // Called only after the last frame consumer and queue.write_buffer's
@@ -695,47 +657,6 @@ impl CapsuleShadows {
         self.reset_world();
         self.gpu = None;
         self.assets.clear();
-    }
-
-    fn mesh_order<'a>(
-        orders: &'a mut Vec<MeshOrder>, uncached: &'a mut Option<MeshOrder>,
-        sources: &[MeshSource<'_>], points: &mut Vec<Vec3>, stats: &mut CapsulePrepareStats,
-        software_tree: bool,
-    ) -> &'a MeshOrder {
-        points.clear();
-        for src in sources {
-            points.extend(src.vertices.iter().map(|v| mesh_vertex(src.skin, v).unwrap_or(Vec3::NAN)));
-        }
-        if let Some(i) = orders.iter().position(|o| o.matches(sources)) {
-            if !software_tree || !orders[i].nodes.is_empty() || orders[i].triangles.is_empty() {
-                return &orders[i];
-            }
-            // This topology first appeared in a hardware slot. A crowd now
-            // needs a software tree, which both paths can reuse from here on.
-            orders.swap_remove(i);
-        }
-        stats.mesh_builds += 1;
-        let order = MeshOrder::build(sources, points, software_tree);
-        // A full binary tree has fewer than two nodes per face. Bound both
-        // arrays by their actual retained capacity, including vector slack.
-        const MAX_BYTES: usize = 16 * 1024 * 1024;
-        let bytes = |o: &MeshOrder| {
-            o.triangles.capacity() * std::mem::size_of::<[usize; 3]>()
-                + o.nodes.capacity() * std::mem::size_of::<MeshNode>()
-                + o.sources.capacity() * std::mem::size_of::<(Weak<Vec<u32>>, usize)>()
-        };
-        let mut total = bytes(&order);
-        if total > MAX_BYTES { return uncached.insert(order); }
-        orders.retain(|o| {
-            if o.sources.iter().any(|(i, _)| i.strong_count() == 0) { return false; }
-            total += bytes(o);
-            true
-        });
-        while total > MAX_BYTES || orders.len() >= MAX_ASSETS {
-            total -= bytes(&orders.remove(0));
-        }
-        orders.push(order);
-        orders.last().unwrap()
     }
 
     fn asset(&mut self, skins: &[FitSource<'_>], bone_count: usize) -> &[Fit] {
@@ -791,12 +712,9 @@ impl CapsuleShadows {
         mapped_sun: Option<Vec3>,
         max_lights: u8,
         mode: u8,
-        geometry: u8,
-        inflate: f32,
-        extend: f32,
-        min_softness: f32,
         direct_strength: f32,
-        debug: bool,
+        maps: MapConfig,
+        eye: Vec3,
         view_proj: Mat4,
         width: u32,
         height: u32,
@@ -837,17 +755,13 @@ impl CapsuleShadows {
             direct_caster_entities: HashSet::new(),
             contact_lights: HashMap::new(),
             mode,
-            debug,
-            mesh: geometry != 0,
+            group_entities: Vec::new(),
+            group_growth: Vec::new(),
+            maps: None,
         };
         // Per-light BSP/PVS facts shared by every character and frame.
         let mut lamp_memo = std::mem::take(&mut self.lamp_memo);
-        self.stats = CapsulePrepareStats { geometry, ..Default::default() };
-        if !frame.mesh {
-            if let Some(gpu) = &mut self.gpu { gpu.queries = None; }
-        }
-        let mut points = Vec::new();
-        let mut triangles = Vec::new();
+        self.stats = CapsulePrepareStats::default();
         let (mut casters, mut fit_ms, mut light_ms) = (0u32, 0.0f64, 0.0f64);
         for ((entity_num, _, _), mut skins) in poses {
             if frame.groups.len() >= MAX_GROUPS {
@@ -859,7 +773,7 @@ impl CapsuleShadows {
             // Use authored LOD 0 independent of camera distance. Unsupported
             // presenters retain their actual submitted geometry as fallback.
             let s = skins[0];
-            let fit_sources: Vec<FitSource<'_>> = if frame.mesh { Vec::new() } else if let Some(proxy) = skins
+            let fit_sources: Vec<FitSource<'_>> = if let Some(proxy) = skins
                 .iter()
                 .find_map(|s| s.capsule_proxy.as_ref().filter(|p| !p.lowest && !p.meshes.is_empty()))
             {
@@ -890,55 +804,7 @@ impl CapsuleShadows {
                 .iter()
                 .map(|a| Vec3::from_array(*a).length())
                 .fold(0.0f32, f32::max);
-            let mut uncached = None;
-            let nodes: &[MeshNode];
-            let mut mesh_records = 0;
-            let mut query_vertices = 0;
-            if frame.mesh {
-                let started = std::time::Instant::now();
-                let proxy = if geometry == 1 {
-                    skins.iter().find_map(|s| {
-                        s.capsule_proxy.as_ref().filter(|p| p.lowest && !p.meshes.is_empty())
-                    })
-                } else { None };
-                let sources: Vec<_> = if let Some(proxy) = proxy {
-                    proxy.meshes.iter().map(|m| MeshSource {
-                        skin: s, vertices: &m.vertices, indices: &m.indices,
-                    }).collect()
-                } else {
-                    skins.iter().map(|skin| MeshSource {
-                        skin, vertices: &skin.vertices, indices: &skin.indices,
-                    }).collect()
-                };
-                let use_query = self.mesh_queries && frame.groups.len() < mesh_query::MAX_INSTANCES;
-                let order = Self::mesh_order(
-                    &mut self.mesh_orders, &mut uncached, &sources, &mut points, &mut self.stats, !use_query,
-                );
-                let (bounds, valid) = if use_query {
-                    mesh_query::gather(order, &points, &mut frame.capsules)
-                } else {
-                    triangles.clear();
-                    triangles.reserve(order.triangles.len());
-                    order.gather(&points, |t| triangles.push(t))
-                };
-                nodes = &order.nodes;
-                self.stats.mesh_ms += started.elapsed().as_secs_f64() * 1000.0;
-                self.stats.mesh_triangles += valid as u32;
-                if valid == 0 { continue; }
-                (low, high) = (bounds.lo, bounds.hi);
-                base_low = low;
-                base_high = high;
-                // The first eight visible casters can each address a separate
-                // instance via a ray mask. Further casters keep the software BVH.
-                if use_query {
-                    query_vertices = 3 * valid;
-                    mesh_records = query_vertices.div_ceil(2);
-                } else {
-                    mesh_records = nodes.len() + 2 * valid;
-                }
-                if mesh_records > MAX_SHAPE_RECORDS.saturating_sub(start) { continue; }
-            } else {
-                nodes = &[];
+            {
                 let fit_started = std::time::Instant::now();
                 let fits = self.asset(&fit_sources, s.bones.len());
                 fit_ms += fit_started.elapsed().as_secs_f64() * 1000.0;
@@ -953,7 +819,7 @@ impl CapsuleShadows {
                         .map(|r| Vec3::new(r[0], r[1], r[2]).length())
                         .fold(0.0f32, f32::max);
                     let base_r = f.radius * scale * bone_scale;
-                    let r = base_r * inflate;
+                    let r = base_r * FIT_INFLATE;
                     if !a.is_finite()
                         || !b.is_finite()
                         || !r.is_finite()
@@ -967,18 +833,18 @@ impl CapsuleShadows {
                     base_high = base_high.max(a.max(b) + Vec3::splat(base_r));
                     // Keep disk fits immutable. Extend the animated spine at both ends;
                     // a degenerate spine is a sphere and remains one.
-                    let delta = (b - a).try_normalize().unwrap_or(Vec3::ZERO) * (base_r * extend);
+                    let delta = (b - a).try_normalize().unwrap_or(Vec3::ZERO) * (base_r * FIT_EXTEND);
                     let (a, b) = (a - delta, b + delta);
                     low = low.min(a.min(b) - Vec3::splat(r));
                     high = high.max(a.max(b) + Vec3::splat(r));
-                    // Preserve the padding/layout for the debug wireframe; no proximity mask.
+                    // CPU only: the fits bound the character (tile fit, screen tiles).
                     frame.capsules.push(Capsule {
                         a: a.extend(r).to_array(),
                         b: b.extend(base_r).to_array(),
                     });
                 }
             }
-            if !frame.mesh && start == frame.capsules.len() {
+            if start == frame.capsules.len() {
                 continue;
             }
             // A valid proxy owns the direct shadow even when its light weight
@@ -1002,8 +868,8 @@ impl CapsuleShadows {
             // Contact grounding uses the same light selection at a fixed reference
             // strength. The user's direct-shadow multiplier must not darken it.
             let base = if mode != 0 { 0.65 } else { 0.0 };
-            let v4_direct = CAPSULE_DIRECT_REFERENCE_V4 && !frame.mesh && mode != 0;
             let mut lights = [DirectLight::zeroed(); MAX_DIRECT_LIGHTS];
+            let mut growth = [MAP_LOCAL_GROWTH; MAX_DIRECT_LIGHTS];
             let mut light_count = 0usize;
             let light_started = std::time::Instant::now();
             if base > 0.0 {
@@ -1099,13 +965,10 @@ impl CapsuleShadows {
                         candidates[1..].sort_by(|a,b| b.2.params[0].total_cmp(&a.2.params[0]).then_with(|| a.1.cmp(&b.1)));
                     }
                 }
-                for (_, _, light) in candidates.into_iter().take(budget) {
+                for (_, index, light) in candidates.into_iter().take(budget) {
                     lights[light_count] = light;
+                    if index == usize::MAX - 1 { growth[light_count] = MAP_SUN_GROWTH; }
                     light_count += 1;
-                }
-                if debug && debug_log_due(frame.groups.len()) {
-                    println!("[CAPSULE LIGHTS] entity {} sun {:.2} grid {:.2} lamp_score {:.3} lamp_budget {:.3}: {:?}", entity_num, sun_l, grid_l, lamp_sum, lamp_budget,
-                        lights[..light_count].iter().map(|l| (l.source, l.params)).collect::<Vec<_>>());
                 }
             }
             light_ms += light_started.elapsed().as_secs_f64() * 1000.0;
@@ -1116,7 +979,7 @@ impl CapsuleShadows {
                 light.params[0] *= direct_strength;
             }
             let direct = lights[..light_count].iter().map(|l| l.params[0]).sum::<f32>();
-            if direct < 0.001 && !debug {
+            if direct < 0.001 {
                 frame.capsules.truncate(start);
                 continue;
             }
@@ -1127,7 +990,7 @@ impl CapsuleShadows {
                 for light in &lights[..light_count] {
                     let source = Vec3::from_array([light.source[0],light.source[1],light.source[2]]);
                     let range = light.params[1];
-                    let pad = Vec3::splat(20.0f32.max(min_softness).max(range.min(CONE_GROWTH_LIMIT)*GRID_CONE));
+                    let pad = Vec3::splat(20.0f32.max(MIN_SOFTNESS).max(range.min(CONE_GROWTH_LIMIT)*GRID_CONE));
                     if light.source[3] == 1.0 {
                         // All points in the padded caster box project away
                         // from the source. Bound each normalized direction
@@ -1172,38 +1035,21 @@ impl CapsuleShadows {
                 frame.capsules.truncate(start);
                 continue;
             }
-            // The independent list is the sole direct-light source.
-            // params.w is a one-hot instance mask only for hardware queries.
-            let span_count = if frame.mesh {
-                let started = std::time::Instant::now();
-                let count = if query_vertices != 0 {
-                    debug_assert_eq!(frame.capsules.len() - start, mesh_records);
-                    self.stats.query_casters += 1;
-                    query_vertices
-                } else {
-                    frame.capsules.reserve(mesh_records);
-                    append_mesh_bvh(nodes, &triangles, &mut frame.capsules);
-                    nodes.len()
-                };
-                self.stats.mesh_ms += started.elapsed().as_secs_f64() * 1000.0;
-                count
-            } else {
-                frame.capsules.len() - start
-            };
             frame.groups.push(Group {
                 rect,
                 light: [0.0; 4],
-                params: [direct, 0.0, 0.0, if query_vertices != 0 {
-                    (1u32 << frame.groups.len()) as f32
-                } else { 0.0 }],
-                span: [start as u32, span_count as u32, u32::from(v4_direct), light_count as u32],
-                low: low.extend(min_softness).to_array(),
+                params: [direct, 0.0, 0.0, 0.0],
+                span: [start as u32, (frame.capsules.len() - start) as u32, 0, light_count as u32],
+                low: low.extend(MIN_SOFTNESS).to_array(),
                 high: high.extend(0.0).to_array(),
                 grid: [0.0; 4],
                 weights: [0.0; 4],
                 lights,
             });
+            frame.group_entities.push(entity_num);
+            frame.group_growth.push(growth);
         }
+        frame.maps = assign_map_tiles(&mut frame, eye, maps, view_proj, width, height);
         self.lamp_memo = lamp_memo;
         self.stats.casters = casters;
         self.stats.fit_ms = fit_ms;
@@ -1316,6 +1162,7 @@ impl CapsuleShadows {
         relit_world: bool,
         sun_depth: &wgpu::TextureView,
         sun_sky: &wgpu::TextureView,
+        map_cameras: Option<&crate::renderer::lighting::entity_shadows::EntityShadowState>,
     ) {
         if width == 0 || height == 0 {
             return;
@@ -1323,22 +1170,17 @@ impl CapsuleShadows {
         if self.gpu.as_ref().is_none_or(|g| {
             g.format != format || g.samples != samples || g.width != width || g.height != height
         }) {
-            self.gpu = Some(Gpu::new(device, format, samples, width, height, self.mesh_queries));
+            self.gpu = Some(Gpu::new(device, format, samples, width, height));
         }
         let g = self.gpu.as_mut().unwrap();
         // Compiler changes invalidate only the lazily built PSOs. Keep the
         // receiver/half-res textures, buffers and per-model asset cache.
         if g.shader_input_mode != shader_input_mode {
             g.shader_input_mode = shader_input_mode;
-            g.evaluate = Default::default();
-            g.composite = Default::default();
-            g.debug_pipeline = None;
             g.receiver_pipelines = Default::default();
+            g.maps = None;
+            g.maps_failed = false;
         }
-        let v4_reference = CAPSULE_DIRECT_REFERENCE_V4 && !frame.mesh && frame.mode != 0;
-        // Bind the authored map only if a matched source in the new list needs it.
-        // The original V4 comparison path never samples it.
-        let sun_map = if v4_reference && !frame.groups.iter().any(|g| g.lights[..g.span[3] as usize].iter().any(|l| l.source[3] >= 2.0)) { None } else { sun_map };
         let current_csm = current_csm.filter(|_| frame.groups.iter().any(|g| g.lights[..g.span[3] as usize].iter().any(|l| l.source[3] >= 2.0 && l.params[0] > 0.001)));
         let tiles = TileList::new(frame, width, height);
         let origin = tiles
@@ -1351,7 +1193,7 @@ impl CapsuleShadows {
             tile: [tiles.cols, tiles.rows, origin[0], origin[1]],
             sun_view_proj: sun_map.map_or(Mat4::IDENTITY, |(m, _)| m).to_cols_array_2d(),
             sun: if let Some(csm) = current_csm { csm.toward.extend(1.0).to_array() } else {
-                sun_map.map_or([0.0; 4], |(_, toward)| toward.extend(if frame.debug && !v4_reference { 2.0 } else { 1.0 }).to_array())
+                sun_map.map_or([0.0; 4], |(_, toward)| toward.extend(1.0).to_array())
             },
             screen: [width as f32, height as f32, if relit_world { 1.0 } else { 0.0 }, 0.0],
             csm_view_proj: current_csm.map_or([Mat4::IDENTITY.to_cols_array_2d(); 4], |c| c.matrices.map(|m| m.to_cols_array_2d())),
@@ -1361,34 +1203,48 @@ impl CapsuleShadows {
             csm_params: current_csm.map_or([0.0; 4], |c| [1.0, if c.sky_admission { 1.0 } else { 0.0 }, crate::renderer::BEVY_CSM_SHADOW_DEPTH_BIAS, crate::renderer::BEVY_CSM_SHADOW_NORMAL_BIAS]),
         };
         queue.write_buffer(&g.camera, 0, bytemuck::bytes_of(&camera));
-        if frame.capsules.len() > g.shape_capacity {
-            let record_size = std::mem::size_of::<Capsule>();
-            let limits = device.limits();
-            let max_records = ((limits.max_buffer_size.min(u64::from(limits.max_storage_buffer_binding_size))) / record_size as u64) as usize;
-            if frame.capsules.len() > max_records { return; }
-            g.shape_capacity = frame.capsules.len().next_power_of_two().min(MAX_SHAPE_RECORDS).min(max_records);
-            g.capsules = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("skeletal shadow shape stream"),
-                size: (g.shape_capacity * std::mem::size_of::<Capsule>()) as u64,
-                usage: g.capsules.usage(),
-                mapped_at_creation: false,
-            });
-        }
-        queue.write_buffer(&g.capsules, 0, bytemuck::cast_slice(&frame.capsules));
         if let Some(b) = tiles.bounds.filter(|_| frame.mode != 0) {
-            let slot = usize::from(frame.mesh);
-            let use_queries = frame.mesh && self.mesh_queries;
-            if use_queries {
-                let layout = g.query_layout.get_or_insert_with(|| mesh_query::layout(device));
-                let queries = g.queries.get_or_insert_with(|| MeshQueries::new(device, layout));
-                profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleBuild, false);
-                queries.build(device, encoder, &g.capsules, &frame.groups);
-                profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleBuild, true);
-            }
-            g.ensure_mode(device, frame.mesh);
+            // Tiles are the only occluder. A rejected Slang pipeline turns
+            // `maps_usable` off; the next frame keeps no exclusion list.
+            let Some((mf, cameras)) = frame.maps.as_ref().zip(map_cameras).filter(|_| g.ensure_maps(device)) else { return; };
             g.ensure_mask(device, models, rt_models);
             if g.targets.is_none() {
                 g.targets = Some(ReceiverTargets::new(device, samples, width, height));
+            }
+            // Draw each tiled character once per light into its own atlas
+            // tile (entity-filtered depth-only model draws).
+            {
+                let m = g.maps.as_mut().unwrap();
+                m.ensure_targets(device, width, height, mf.config.atlas());
+                queue.write_buffer(&m.tiles, 0, bytemuck::cast_slice(&mf.tiles));
+                queue.write_buffer(&m.group_tiles, 0, bytemuck::cast_slice(&mf.group_tiles));
+                for (i, (_, view_proj)) in mf.casters.iter().enumerate() {
+                    cameras.write_camera(queue, i, *view_proj);
+                }
+                profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleMapAtlas, false);
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("Character shadow-map atlas"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &m.atlas.as_ref().unwrap().1,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                    for (i, (entity, _)) in mf.casters.iter().enumerate() {
+                        let tile = &mf.tiles[i];
+                        pass.set_viewport(tile.atlas[0], tile.atlas[1], tile.atlas[2], tile.atlas[2], 0.0, 1.0);
+                        pass.set_scissor_rect(tile.atlas[0] as u32, tile.atlas[1] as u32, tile.atlas[2] as u32, tile.atlas[2] as u32);
+                        let only = HashSet::from([*entity]);
+                        models.draw_character_map_shadow(&mut pass, &cameras.cameras[i].1, &only);
+                    }
+                }
+                profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleMapAtlas, true);
             }
             let targets = g.targets.as_ref().unwrap();
             queue.write_buffer(&g.groups, 0, bytemuck::cast_slice(&frame.groups));
@@ -1444,10 +1300,6 @@ impl CapsuleShadows {
                     resource: wgpu::BindingResource::TextureView(depth),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: g.capsules.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
                     binding: 3,
                     resource: g.groups.as_entire_binding(),
                 },
@@ -1468,18 +1320,30 @@ impl CapsuleShadows {
                     resource: wgpu::BindingResource::TextureView(sun_sky),
                 },
             ];
-            entries.push(wgpu::BindGroupEntry {
+            // Tile matrices, per-group tile slots and the atlas feed both
+            // passes, with an image-space gather in between.
+            let m = g.maps.as_ref().unwrap();
+            {
+                entries.push(wgpu::BindGroupEntry { binding: 12, resource: m.tiles.as_entire_binding() });
+                entries.push(wgpu::BindGroupEntry { binding: 13, resource: m.group_tiles.as_entire_binding() });
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(&m.atlas.as_ref().unwrap().1),
+                });
+            }
+            let mut evaluate_entries = entries.clone();
+            evaluate_entries.push(wgpu::BindGroupEntry {
                 binding: 10,
                 resource: g.active.as_entire_binding(),
             });
-            entries.push(wgpu::BindGroupEntry {
+            evaluate_entries.push(wgpu::BindGroupEntry {
                 binding: 6,
                 resource: wgpu::BindingResource::TextureView(&targets.half),
             });
             let evaluate = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Capsule half resolution input/output"),
-                layout: &g.evaluate_layout,
-                entries: &entries,
+                layout: &m.evaluate_layout,
+                entries: &evaluate_entries,
             });
             profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleEvaluate, false);
             {
@@ -1487,25 +1351,58 @@ impl CapsuleShadows {
                     label: Some("Capsule tiled visibility"),
                     ..Default::default()
                 });
-                pass.set_pipeline(g.evaluate[slot].as_ref().unwrap());
+                pass.set_pipeline(&m.evaluate);
                 pass.set_bind_group(0, &evaluate, &[]);
-                if let Some(queries) = &g.queries { pass.set_bind_group(1, &queries.bind, &[]); }
                 pass.dispatch_workgroups(end_x - origin[0], end_y - origin[1], 1);
             }
             profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleEvaluate, true);
-            entries.pop();
-            entries.pop();
+            // The composite reads the gathered result in place of the raw one.
+            let composite_half;
+            {
+                let filtered = &m.filtered.as_ref().unwrap().1;
+                let [search_n, gather_n] = mf.config.taps();
+                let (half_w, half_h) = (width.div_ceil(2), height.div_ceil(2));
+                let params = IsgParams {
+                    region: [origin[0] * TILE, origin[1] * TILE, (end_x * TILE).min(half_w), (end_y * TILE).min(half_h)],
+                    params: [ISG_SEARCH_WORLD, ISG_MAX_RADIUS, search_n, gather_n],
+                };
+                queue.write_buffer(&m.params, 0, bytemuck::bytes_of(&params));
+                let gather = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Character map image-space gather"),
+                    layout: &m.gather_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: g.camera.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 10, resource: g.active.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&targets.half) },
+                        wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::Sampler(&m.sampler) },
+                        wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(filtered) },
+                        wgpu::BindGroupEntry { binding: 18, resource: m.params.as_entire_binding() },
+                    ],
+                });
+                profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleGather, false);
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("Character map image-space gather"),
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&m.gather);
+                    pass.set_bind_group(0, &gather, &[]);
+                    pass.dispatch_workgroups(end_x - origin[0], end_y - origin[1], 1);
+                }
+                profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleGather, true);
+                composite_half = filtered;
+            }
             entries.push(wgpu::BindGroupEntry {
                 binding: 11,
                 resource: g.active.as_entire_binding(),
             });
             entries.push(wgpu::BindGroupEntry {
                 binding: 7,
-                resource: wgpu::BindingResource::TextureView(&targets.half),
+                resource: wgpu::BindingResource::TextureView(composite_half),
             });
             let composite = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Capsule bilateral composite"),
-                layout: &g.composite_layout,
+                layout: &m.composite_layout,
                 entries: &entries,
             });
             profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleComposite, false);
@@ -1523,48 +1420,11 @@ impl CapsuleShadows {
                 ..Default::default()
             });
             pass.set_scissor_rect(x, y, x1 - x, y1 - y);
-            pass.set_pipeline(g.composite[slot].as_ref().unwrap());
+            pass.set_pipeline(&m.composite);
             pass.set_bind_group(0, &composite, &[]);
-            if let Some(queries) = &g.queries { pass.set_bind_group(1, &queries.bind, &[]); }
             pass.draw_indirect(&g.active, 0);
             drop(pass);
             profiler.write_encoder_timestamp(encoder, GpuPass::CapsuleComposite, true);
-        }
-        if frame.debug && !frame.mesh {
-            if g.debug_pipeline.is_none() {
-                g.debug_pipeline =
-                    Some(Gpu::create_debug_pipeline(device, format, &g.debug_layout, g.shader_input_mode));
-            }
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Capsule debug"),
-                layout: &g.debug_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: g.camera.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: g.capsules.as_entire_binding(),
-                    },
-                ],
-            });
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Capsule debug wireframe"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(g.debug_pipeline.as_ref().unwrap());
-            pass.set_bind_group(0, &bind, &[]);
-            pass.draw(0..136, 0..frame.capsules.len() as u32);
         }
     }
 }
@@ -1675,16 +1535,10 @@ impl TileList {
     }
 }
 use crate::slang_runtime::Stage;
-use crate::renderer::world::shader_input::{prepare_capsule_stage, log_slang_fallback, SlangFallback, record_compiler};
+use crate::renderer::world::shader_input::{prepare_capsule_stage, record_compiler};
 
 const RECEIVER_SLANG: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/capsule_receiver.slang"));
 const CAPSULE_SLANG: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/capsule_shadows.slang"));
-const DEBUG_SLANG: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/capsule_shadows_debug.slang"));
-// Actual Gpu::new layouts. The last binding is different in each pass,
-// and the debug layout deliberately omits binding 1.
-const EVALUATE_BINDINGS: &[&[u32]] = &[&[0,1,2,3,4,5,6,8,9,10]];
-const COMPOSITE_BINDINGS: &[&[u32]] = &[&[0,1,2,3,4,5,7,8,9,11]];
-const DEBUG_BINDINGS: &[&[u32]] = &[&[0,2]];
 
 // Native module validation and driver PSO validation are separate. A rejected
 // PSO must not be installed in the live pass. No mixed stages on fallback.
@@ -1702,26 +1556,6 @@ fn native_pipeline<T>(device:&wgpu::Device, compute:bool, build:impl FnOnce()->T
     if let Some(error)=validation.or(internal) {return Err(error.to_string());}
     Ok(result)
 }
-fn select_pipeline<T>(mode:u8, label:&str, entries:&[(&str,&str)],
-    native:impl FnOnce()->Result<T,String>, fallback:impl FnOnce()->T)->T {
-    if mode==5 {
-        match native() {
-            Ok(pipeline)=>{
-                for &(vs,fs) in entries { record_compiler(true,vs,fs,"capsule native Slang"); }
-                eprintln!("[CAPSULE SHADER] {label}: Slang {entries:?}");
-                return pipeline;
-            }
-            Err(error)=>log_slang_fallback(SlangFallback::Failed,&format!("capsule {label}: {error}")),
-        }
-    }
-    let pipeline=fallback();
-    if mode==5 {
-        for &(vs,fs) in entries { record_compiler(false,vs,fs,"pipeline fallback"); }
-        eprintln!("[CAPSULE SHADER] {label}: WGSL/Naga fallback {entries:?}");
-    }
-    pipeline
-}
-
 struct ReceiverTargets {
     _receiver: wgpu::Texture,
     receiver: wgpu::TextureView,
@@ -1772,7 +1606,6 @@ impl Gpu {
         samples: u32,
         width: u32,
         height: u32,
-        mesh_queries: bool,
     ) -> Self {
         let buffer = |label, size, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -1786,13 +1619,6 @@ impl Gpu {
             "capsule camera",
             std::mem::size_of::<CameraData>() as u64,
             wgpu::BufferUsages::UNIFORM,
-        );
-        let capsules = buffer(
-            "capsule shapes",
-            (MAX_GROUPS * MAX_CAPSULES * std::mem::size_of::<Capsule>()) as u64,
-            wgpu::BufferUsages::STORAGE | if mesh_queries {
-                wgpu::BufferUsages::BLAS_INPUT
-            } else { wgpu::BufferUsages::empty() },
         );
         let groups = buffer(
             "capsule groups",
@@ -1809,120 +1635,43 @@ impl Gpu {
             (4 + u64::from(width.div_ceil(TILE * 2)) * u64::from(height.div_ceil(TILE * 2))) * 4,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
         );
-        let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty,
-            count: None,
-        };
-        let uniform = wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let storage = wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only: true },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        };
-        let texture = |sample_type, multisampled| wgpu::BindingType::Texture {
-            sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled,
-        };
-        let sun_array = wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Depth,
-            view_dimension: wgpu::TextureViewDimension::D2Array,
-            multisampled: false,
-        };
-        let common = |stage| {
-            vec![
-                entry(0, stage, uniform),
-                entry(
-                    1,
-                    stage,
-                    texture(wgpu::TextureSampleType::Depth, samples > 1),
-                ),
-                entry(2, stage, storage),
-                entry(3, stage, storage),
-                entry(
-                    4,
-                    stage,
-                    texture(
-                        wgpu::TextureSampleType::Float { filterable: false },
-                        samples > 1,
-                    ),
-                ),
-                entry(5, stage, storage),
-                entry(8, stage, sun_array),
-                entry(9, stage, sun_array),
-            ]
-        };
-        let mut evaluate_entries = common(wgpu::ShaderStages::COMPUTE);
-        evaluate_entries.push(entry(
-            6,
-            wgpu::ShaderStages::COMPUTE,
-            wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly,
-                format: wgpu::TextureFormat::Rgba16Float,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            },
-        ));
-        evaluate_entries.push(entry(
-            10,
-            wgpu::ShaderStages::COMPUTE,
-            wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-        ));
-        let evaluate_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("capsule evaluate layout"),
-            entries: &evaluate_entries,
-        });
-        let mut composite_entries = common(wgpu::ShaderStages::FRAGMENT);
-        composite_entries.push(entry(
-            7,
-            wgpu::ShaderStages::FRAGMENT,
-            texture(wgpu::TextureSampleType::Float { filterable: false }, false),
-        ));
-        // The tile-quad vertex stage reads the camera (screen size) and list.
-        composite_entries[0].visibility = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
-        composite_entries.push(entry(11, wgpu::ShaderStages::VERTEX, storage));
-        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("capsule composite layout"),
-            entries: &composite_entries,
-        });
-        let debug_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("capsule debug layout"),
-            entries: &[
-                entry(0, wgpu::ShaderStages::VERTEX, uniform),
-                entry(2, wgpu::ShaderStages::VERTEX, storage),
-            ],
-        });
         Self {
             shader_input_mode: 0,
             format,
             samples,
             width,
             height,
-            evaluate_layout,
-            composite_layout,
-            debug_layout,
-            evaluate: Default::default(),
-            composite: Default::default(),
-            debug_pipeline: None,
             camera,
-            capsules,
-            shape_capacity: MAX_GROUPS * MAX_CAPSULES,
             groups,
             tiles,
             active,
             targets: None,
-            query_layout: None,
-            queries: None,
             receiver_pipelines: Default::default(),
+            maps: None,
+            maps_failed: false,
+        }
+    }
+    /// The pipelines are native Slang only. On any rejection the session
+    /// stops excluding characters from the ordinary entity casters.
+    fn ensure_maps(&mut self, device: &wgpu::Device) -> bool {
+        if self.maps.is_some() { return true; }
+        if self.maps_failed { return false; }
+        let result = if self.shader_input_mode == 5 {
+            MapsGpu::new(device, self.format, self.samples, self.width, self.height)
+        } else {
+            Err(format!("needs Slang shader input (mode 5), current {}", self.shader_input_mode))
+        };
+        match result {
+            Ok(maps) => {
+                eprintln!("[CAPSULE SHADER] character shadow maps: Slang evaluate/gather/composite");
+                self.maps = Some(maps);
+                true
+            }
+            Err(error) => {
+                eprintln!("[CAPSULE SHADER] character shadow maps unavailable, using ordinary entity shadow casters: {error}");
+                self.maps_failed = true;
+                false
+            }
         }
     }
     // Track the actual accepted vertex stage on the main PSO, including a
@@ -1941,7 +1690,7 @@ impl Gpu {
                 let (stage,raw)=if !skin && models.rt_prepared && rt_models.is_some() {(rt_models.unwrap().vertex.clone(),2)}
                     else {(ordinary.clone(),0)};
                 if self.receiver_pipelines[slot].as_ref().is_some_and(|p|p.stage==stage && p.raw==raw) {continue;}
-                let layout=if skin {&models.skin_pipeline_layout}else{&models.pipeline_layout};
+                let layout=if skin {&models.lit_skin_pipeline_layout}else{&models.lit_pipeline_layout};
                 let entry=if i==0 {"fs_capsule_receiver"}else{"fs_capsule_receiver_alpha"};
                 let build=|fs:&wgpu::ShaderModule|crate::renderer::studio_entity_mask::capsule_pipeline(device,layout,&stage.module,fs,skin,self.samples,wgpu::ColorWrites::ALL,i!=0,if !stage.slang && skin{Some(stage.source_material)}else{None},raw!=0);
                 let result=if stage.slang {
@@ -1982,6 +1731,8 @@ impl Gpu {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0,camera,&[]);
                 pass.set_bind_group(1,&models.fallback_bind_group,&[]);
+                // The shared accepted vertex stage may read the tidewater receiver.
+                pass.set_bind_group(4,&models.lighting_bind_group,&[]);
                 if !skin {
                     pass.set_vertex_buffer(0,vertices.slice(..));
                     pass.set_index_buffer(indices.slice(..),wgpu::IndexFormat::Uint32);
@@ -2005,77 +1756,176 @@ impl Gpu {
             }
         }
     }
-    fn ensure_mode(&mut self,device:&wgpu::Device,mesh:bool) {
-        let slot=usize::from(mesh);if self.evaluate[slot].is_some(){return;}
-        let query_layout = self.query_layout.as_ref().filter(|_| mesh);
-        let queries = query_layout.is_some();
-        let group_count = if queries { 2 } else { 1 };
-        let evaluate_bindings: &[&[u32]] = &[EVALUATE_BINDINGS[0], &[0]];
-        let composite_bindings: &[&[u32]] = &[COMPOSITE_BINDINGS[0], &[0]];
-        let slang_query;
-        let slang = if queries {
-            // Select the existing SPIR-V 1.4 ray-query compiler path only
-            // for mesh variants using the additional acceleration structure.
-            slang_query = format!("// DJK_RAY_QUERY\n#define DJK_MESH_QUERY 1\n{CAPSULE_SLANG}");
-            slang_query.as_str()
-        } else { CAPSULE_SLANG };
-        let defines=BTreeMap::from([
-            ("DJK_SAMPLE_COUNT".into(), self.samples.to_string()),
-            ("DJK_MESH_ENABLED".into(), mesh.to_string()),
-            ("DJK_V4_REFERENCE".into(), (CAPSULE_DIRECT_REFERENCE_V4 && !mesh).to_string()),
-        ]);
-        // Create the legacy module only on the compatibility path. Do not
-        // compile WGSL eagerly when all native stages succeed.
-        let fallback=std::cell::OnceCell::new();
-        let wgsl=||fallback.get_or_init(||{
-            let mut src=include_str!("capsule_shadows.wgsl").to_string();
-            if mesh { src=src.replace("const MESH_ENABLED:bool = false;", "const MESH_ENABLED:bool = true;"); }
-            if queries {
-                src.insert_str(0, include_str!("capsule_shadows/mesh_query.wgsl"));
-                src = src.replace("// DJK_MESH_QUERY_CALL",
-                    "if g.params.w>0.0 {return mesh_query_hit(p,d,reach,u32(g.params.w));}");
-            }
-            if CAPSULE_DIRECT_REFERENCE_V4 && !mesh { src=src.replace("const V4_REFERENCE:bool = false;", "const V4_REFERENCE:bool = true;"); }
-            if self.samples>1 {
-                src=src.replace("var depth_tex:texture_depth_2d;","var depth_tex:texture_depth_multisampled_2d;").replace("var receiver_tex: texture_2d<f32>","var receiver_tex: texture_multisampled_2d<f32>").replace("const SAMPLE_COUNT:u32 = 1u;",&format!("const SAMPLE_COUNT:u32 = {}u;",self.samples)).replace("textureLoad(depth_tex,q,0)","textureLoad(depth_tex,q,i32(i))").replace("textureLoad(receiver_tex,q,0)","textureLoad(receiver_tex,q,i32(i))");
-            }
-            device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("capsule tiled visibility WGSL fallback"),source:wgpu::ShaderSource::Wgsl(src.into())})
+}
+
+const MAPS_EVALUATE_BINDINGS: &[u32] = &[0,1,3,4,5,6,8,9,10,12,13,14];
+const MAPS_COMPOSITE_BINDINGS: &[u32] = &[0,1,3,4,5,7,8,9,11,12,13,14];
+const MAPS_GATHER_BINDINGS: &[u32] = &[0,10,15,16,17,18];
+
+/// Character shadow-map GPU state: layouts, the evaluate/gather/composite
+/// pipelines, and the lazily allocated atlas and gathered half-res result.
+struct MapsGpu {
+    evaluate_layout: wgpu::BindGroupLayout,
+    composite_layout: wgpu::BindGroupLayout,
+    gather_layout: wgpu::BindGroupLayout,
+    evaluate: wgpu::ComputePipeline,
+    composite: wgpu::RenderPipeline,
+    gather: wgpu::ComputePipeline,
+    tiles: wgpu::Buffer,
+    group_tiles: wgpu::Buffer,
+    params: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    atlas: Option<(wgpu::Texture, wgpu::TextureView)>,
+    filtered: Option<(wgpu::Texture, wgpu::TextureView)>,
+}
+
+impl MapsGpu {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, width: u32, height: u32) -> Result<Self, String> {
+        let _ = (width, height);
+        let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
+        let uniform = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None };
+        let storage = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None };
+        let read_write = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None };
+        let texture = |sample_type, multisampled| wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled };
+        let sun_array = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false };
+        let half_write = wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: wgpu::TextureFormat::Rgba16Float,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        };
+        let common = |stage| vec![
+            entry(0, stage, uniform),
+            entry(1, stage, texture(wgpu::TextureSampleType::Depth, samples > 1)),
+            entry(3, stage, storage),
+            entry(4, stage, texture(wgpu::TextureSampleType::Float { filterable: false }, samples > 1)),
+            entry(5, stage, storage),
+            entry(8, stage, sun_array),
+            entry(9, stage, sun_array),
+            entry(12, stage, storage),
+            entry(13, stage, storage),
+            entry(14, stage, texture(wgpu::TextureSampleType::Depth, false)),
+        ];
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let mut evaluate_entries = common(compute);
+        evaluate_entries.push(entry(6, compute, half_write));
+        evaluate_entries.push(entry(10, compute, read_write));
+        let evaluate_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("character map evaluate layout"), entries: &evaluate_entries,
         });
-        let evaluate_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("capsule evaluate pipeline layout"),bind_group_layouts:&[Some(&self.evaluate_layout),query_layout][..group_count],immediate_size:0});
-        let composite_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("capsule composite pipeline layout"),bind_group_layouts:&[Some(&self.composite_layout),query_layout][..group_count],immediate_size:0});
-        let build_evaluate=|shader:&wgpu::ShaderModule|{
-            let layout=&evaluate_layout;
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("capsule half-res visibility"),layout:Some(layout),module:shader,entry_point:Some("cs_evaluate"),compilation_options:Default::default(),cache:crate::pipeline_cache::get().as_ref()})
+        let mut composite_entries = common(fragment);
+        composite_entries[0].visibility = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+        composite_entries.push(entry(7, fragment, texture(wgpu::TextureSampleType::Float { filterable: false }, false)));
+        composite_entries.push(entry(11, wgpu::ShaderStages::VERTEX, storage));
+        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("character map composite layout"), entries: &composite_entries,
+        });
+        let gather_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("character map gather layout"),
+            entries: &[
+                entry(0, compute, uniform),
+                entry(10, compute, read_write),
+                entry(15, compute, texture(wgpu::TextureSampleType::Float { filterable: true }, false)),
+                entry(16, compute, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                entry(17, compute, half_write),
+                entry(18, compute, uniform),
+            ],
+        });
+        let defines = BTreeMap::from([
+            ("DJK_SAMPLE_COUNT".into(), samples.to_string()),
+        ]);
+        let cache = crate::pipeline_cache::get();
+        let layout = |label, group: &wgpu::BindGroupLayout| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label), bind_group_layouts: &[Some(group)], immediate_size: 0,
+        });
+        let evaluate_pipeline_layout = layout("character map evaluate pipeline layout", &evaluate_layout);
+        let gather_pipeline_layout = layout("character map gather pipeline layout", &gather_layout);
+        let composite_pipeline_layout = layout("character map composite pipeline layout", &composite_layout);
+        let compute_pipeline = |label, layout: &wgpu::PipelineLayout, entry: &str, bindings: &[u32]| -> Result<wgpu::ComputePipeline, String> {
+            let cs = prepare_capsule_stage(device, CAPSULE_SLANG, entry, Stage::Compute, &defines, &[bindings], (8, 8, 1))?;
+            let pipeline = native_pipeline(device, true, || device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label), layout: Some(layout), module: &cs, entry_point: Some(entry),
+                compilation_options: Default::default(), cache: cache.as_ref(),
+            }))?;
+            record_compiler(true, "(compute)", entry, "capsule native Slang");
+            Ok(pipeline)
         };
-        let evaluate=select_pipeline(self.shader_input_mode,"half-res evaluate",&[("(compute)","cs_evaluate")],||{
-            let cs=prepare_capsule_stage(device,slang,"cs_evaluate",Stage::Compute,&defines,&evaluate_bindings[..group_count],(8,8,1))?;
-            native_pipeline(device,true,||build_evaluate(&cs))
-        },||build_evaluate(wgsl()));
-        let build_composite=|vs:&wgpu::ShaderModule,fs:&wgpu::ShaderModule|{
-            let layout=&composite_layout;
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("capsule depth-aware composite"),layout:Some(layout),vertex:wgpu::VertexState{module:vs,entry_point:Some("vs_tiles"),compilation_options:Default::default(),buffers:&[]},primitive:Default::default(),depth_stencil:None,multisample:Default::default(),fragment:Some(wgpu::FragmentState{module:fs,entry_point:Some("fs_composite"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:self.format,blend:Some(wgpu::BlendState{color:wgpu::BlendComponent{src_factor:wgpu::BlendFactor::Zero,dst_factor:wgpu::BlendFactor::Src,operation:wgpu::BlendOperation::Add},alpha:wgpu::BlendComponent{src_factor:wgpu::BlendFactor::Zero,dst_factor:wgpu::BlendFactor::One,operation:wgpu::BlendOperation::Add}}),write_mask:wgpu::ColorWrites::COLOR})]}),multiview_mask:None,cache:crate::pipeline_cache::get().as_ref()})
-        };
-        let composite=select_pipeline(self.shader_input_mode,"bilateral composite",&[("vs_tiles","fs_composite")],||{
-            // The tile-quad vertex has no mode specialization.
-            let vs=prepare_capsule_stage(device,CAPSULE_SLANG,"vs_tiles",Stage::Vertex,&BTreeMap::new(),COMPOSITE_BINDINGS,(1,1,1))?;
-            let fs=prepare_capsule_stage(device,slang,"fs_composite",Stage::Fragment,&defines,&composite_bindings[..group_count],(1,1,1))?;
-            native_pipeline(device,false,||build_composite(&vs,&fs))
-        },||build_composite(wgsl(),wgsl()));
-        self.evaluate[slot]=Some(evaluate);self.composite[slot]=Some(composite);
-    }
-    fn create_debug_pipeline(device:&wgpu::Device,format:wgpu::TextureFormat,layout:&wgpu::BindGroupLayout,mode:u8)->wgpu::RenderPipeline {
-        let pl=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("capsule debug layout"),bind_group_layouts:&[Some(layout)],immediate_size:0});
-        let build=|vs:&wgpu::ShaderModule,fs:&wgpu::ShaderModule| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("capsule debug wireframe"),layout:Some(&pl),vertex:wgpu::VertexState{module:vs,entry_point:Some("vs_main"),compilation_options:Default::default(),buffers:&[]},primitive:wgpu::PrimitiveState{topology:wgpu::PrimitiveTopology::LineList,..Default::default()},depth_stencil:None,multisample:Default::default(),fragment:Some(wgpu::FragmentState{module:fs,entry_point:Some("fs_main"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format,blend:None,write_mask:wgpu::ColorWrites::COLOR})]}),multiview_mask:None,cache:crate::pipeline_cache::get().as_ref()})
-        };
-        select_pipeline(mode,"debug wireframe",&[("vs_main","fs_main")],||{
-            let defines=BTreeMap::new();
-            let vs=prepare_capsule_stage(device,DEBUG_SLANG,"vs_main",Stage::Vertex,&defines,DEBUG_BINDINGS,(1,1,1))?;
-            let fs=prepare_capsule_stage(device,DEBUG_SLANG,"fs_main",Stage::Fragment,&defines,DEBUG_BINDINGS,(1,1,1))?;
-            native_pipeline(device,false,||build(&vs,&fs))
-        },||{
-            let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("capsule debug wireframe WGSL fallback"),source:wgpu::ShaderSource::Wgsl(include_str!("capsule_shadows_debug.wgsl").into())});
-            build(&shader,&shader)
+        let evaluate = compute_pipeline("character map half-res visibility", &evaluate_pipeline_layout, "cs_evaluate", MAPS_EVALUATE_BINDINGS)?;
+        let gather = compute_pipeline("character map image-space gather", &gather_pipeline_layout, "cs_gather", MAPS_GATHER_BINDINGS)?;
+        let vs = prepare_capsule_stage(device, CAPSULE_SLANG, "vs_tiles", Stage::Vertex, &defines, &[MAPS_COMPOSITE_BINDINGS], (1, 1, 1))?;
+        let fs = prepare_capsule_stage(device, CAPSULE_SLANG, "fs_composite", Stage::Fragment, &defines, &[MAPS_COMPOSITE_BINDINGS], (1, 1, 1))?;
+        let composite = native_pipeline(device, false, || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("character map depth-aware composite"),
+            layout: Some(&composite_pipeline_layout),
+            vertex: wgpu::VertexState { module: &vs, entry_point: Some("vs_tiles"), compilation_options: Default::default(), buffers: &[] },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fs,
+                entry_point: Some("fs_composite"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add },
+                        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+                    }),
+                    write_mask: wgpu::ColorWrites::COLOR,
+                })],
+            }),
+            multiview_mask: None,
+            cache: cache.as_ref(),
+        }))?;
+        record_compiler(true, "vs_tiles", "fs_composite", "capsule native Slang");
+        let buffer = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        Ok(Self {
+            evaluate_layout,
+            composite_layout,
+            gather_layout,
+            evaluate,
+            composite,
+            gather,
+            tiles: buffer("character map tiles", (MAX_MAP_DRAWS * std::mem::size_of::<MapTile>()) as u64, wgpu::BufferUsages::STORAGE),
+            group_tiles: buffer("character map group tiles", (MAX_GROUPS * 16) as u64, wgpu::BufferUsages::STORAGE),
+            params: buffer("character map gather params", std::mem::size_of::<IsgParams>() as u64, wgpu::BufferUsages::UNIFORM),
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("character map gather bilinear"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+            atlas: None,
+            filtered: None,
         })
+    }
+
+    /// Caster atlas (Depth16Unorm: 8 MiB at the default 8x8 grid of 256
+    /// slots) and one half-resolution RGBA16F target; both are released with
+    /// the capsule targets. The atlas is rebuilt only when its cvar-derived
+    /// size changes.
+    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32, atlas: [u32; 2]) {
+        let texture = |label, size: wgpu::Extent3d, format, usage| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label), size, mip_level_count: 1, sample_count: 1,
+                dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            (texture, view)
+        };
+        if self.atlas.as_ref().is_none_or(|(t, _)| [t.width(), t.height()] != atlas) {
+            self.atlas = Some(texture("character shadow-map atlas",
+                wgpu::Extent3d { width: atlas[0], height: atlas[1], depth_or_array_layers: 1 },
+                wgpu::TextureFormat::Depth16Unorm,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING));
+        }
+        if self.filtered.is_none() {
+            self.filtered = Some(texture("character map gathered visibility",
+                wgpu::Extent3d { width: width.div_ceil(2), height: height.div_ceil(2), depth_or_array_layers: 1 },
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING));
+        }
     }
 }

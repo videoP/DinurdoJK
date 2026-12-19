@@ -390,7 +390,7 @@ impl DynamicModelRenderer {
                         if self.entity_dlights_rt_per_pixel {
                             &[]
                         } else {
-                            self.entity_dlights.as_slice()
+                            &self.entity_dlights[self.entity_dlights_fold_start.min(self.entity_dlights.len())..]
                         },
                     ),
                     _ => None,

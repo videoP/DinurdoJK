@@ -25,6 +25,9 @@ impl App {
         self.video.sky_world_light_isolation = d.sky_world_light_isolation;
         self.video.sky_world_gain_mode = d.sky_world_gain_mode;
         self.video.sky_world_lighting_strength = d.sky_world_lighting_strength;
+        self.video.relight_sun_color_mode = d.relight_sun_color_mode;
+        self.video.relight_sky_color_mode = d.relight_sky_color_mode;
+        self.video.relight_sky_color = d.relight_sky_color;
         self.baked_sun_debug_view = 0;
         self.sun_ray_until = None;
         self.sync_added_map_lights();

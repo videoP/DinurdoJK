@@ -1,7 +1,7 @@
 //! Environment fog.
 use crate::renderer::{
     bevy_cascade_bounds, weather, DynamicShadowsMode, FroxelUniform, Mat4, Renderer, Vec3,
-    WeatherOcclusionCache, SHADOW_CASCADES, SHADOW_MAP_SIZE,
+    WeatherOcclusionCache, SHADOW_CASCADES,
 };
 
 impl Renderer {
@@ -66,7 +66,7 @@ impl Renderer {
             shadow_view_proj: std::array::from_fn(|index| matrices[index].to_cols_array_2d()),
             split_depths: bevy_cascade_bounds(),
             shadow_params: [
-                SHADOW_MAP_SIZE as f32,
+                self.shadow_resources.size as f32,
                 0.0006,
                 if self.cascaded_shadows_enabled && shadow_matrices.is_some()
                     && self.cascaded_shadow_mode != DynamicShadowsMode::CascadedShadowMapsEntities {

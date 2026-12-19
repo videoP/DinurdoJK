@@ -9,195 +9,111 @@ struct Frame {
     float4 sun;
     float4 sun_color;
     float4 wind;
+    float4 lamp_pos;
+    float4 lamp_dir;
+    float4 lamp_color;
 };
 
 struct Out {
     float4 clip : SV_Position;
     [[vk::location(0)]] float3 world : TEXCOORD0;
-    [[vk::location(1)]] float3 local : TEXCOORD1;
-    [[vk::location(2)]] float3 normal : TEXCOORD2;
-    [[vk::location(3)]] float4 data : TEXCOORD3;
-    [[vk::location(4)]] nointerpolation float2 colors : TEXCOORD4;
-    [[vk::location(5)]] nointerpolation float3 info : TEXCOORD5;
+    [[vk::location(1)]] float3 normal : TEXCOORD1;
+    [[vk::location(2)]] float4 data : TEXCOORD2;
+    [[vk::location(3)]] nointerpolation float fade : TEXCOORD3;
+};
+
+struct OutR {
+    float4 clip : SV_Position;
+    [[vk::location(0)]] float3 world : TEXCOORD0;
+    [[vk::location(1)]] float3 normal : TEXCOORD1;
+    [[vk::location(2)]] float4 data : TEXCOORD2;
+    [[vk::location(3)]] float4 trueClip : TEXCOORD3;
+};
+
+struct OutI {
+    float4 clip : SV_Position;
+    [[vk::location(0)]] float3 world : TEXCOORD0;
+    [[vk::location(1)]] nointerpolation float4 origin_scale : TEXCOORD1;
+    [[vk::location(2)]] nointerpolation float4 q : TEXCOORD2;
+    [[vk::location(3)]] nointerpolation float4 bounds : TEXCOORD3;
+    [[vk::location(4)]] nointerpolation float4 stretch : TEXCOORD4;
+    [[vk::location(5)]] float2 quad : TEXCOORD5;
+};
+
+struct ImpSample {
+    float4 albedo;
+    float3 normal;
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<Frame> frame : register(b0, space0);
 
-[[vk::binding(1, 0)]] Texture3D<float4> reefNoise : register(t1, space0);
+[[vk::binding(1, 0)]] SamplerState smpCoral : register(s1, space0);
 
-[[vk::binding(2, 0)]] SamplerState smpLinearRepeat : register(s2, space0);
+[[vk::binding(2, 0)]] Texture2DArray<float4> coralAlbedo : register(t2, space0);
+
+[[vk::binding(3, 0)]] Texture2DArray<float4> coralNormal : register(t3, space0);
+
+[[vk::binding(4, 0)]] Texture2DArray<float4> coralMaterial : register(t4, space0);
 
 static const float PI = 3.141592653589793;
 
-float sat(float x);
+[[vk::binding(0, 2)]] Texture2D<float> opaqueDepth : register(t0, space2);
 
-uint3 pcg3(uint3 v0);
+[[vk::binding(5, 0)]] Texture2DArray<float4> impAlbedo : register(t5, space0);
 
-float u32ToUnit(uint h);
+[[vk::binding(6, 0)]] Texture2DArray<float4> impNormal : register(t6, space0);
 
-uint3 ihash3(int3 p);
+static const float IMP_GRID = 8.0;
 
-float interleavedGradientNoise(float2 px);
+static const float IMP_PAD = 1.04;
 
-uint _mxRotl(uint x, uint k);
+static const float IMP_TILE = 32.0;
 
-uint _mxFinal(uint a0, uint b0, uint c0);
+float pow2(float x);
 
-uint mxHash3(int x, int y, int z);
+float pow4(float x);
 
-float _gradDot3(uint h, float3 p);
-
-float3 _fade3(float3 t);
-
-uint _h3(int3 i);
-
-float perlin3(float3 p);
-
-float mx_noise_float3(float3 p);
-
-float mx_cell_noise_float3(float3 p);
-
-float2 mx_worley_noise_vec2_2(float2 p, float jitter);
-
-float3 reefUnpackColor(float f);
+float pow5(float x);
 
 float3 rotateQ(float4 q, float3 v);
 
-float3 bumpNormal(float3 P, float3 N, float height);
+bool fadedOut(float2 pixel, float fade);
 
-float reefPixel(float3 P);
+Out place(float3 pos, float3 normal, float4 data, float4 origin_scale, float4 q, float4 stretch_flex);
 
-float reefFade(float spacing, float px);
-
-float3 reefHue(float3 c, float n, float amount);
-
-float reefPolyps(float3 p, float spacing);
-
-float2 reefCells(float3 p, float size);
-
-float4 reefVol(float3 p);
+float3 diveLamp(float3 P, float3 N);
 
 float4 lit(float3 c, float3 N, float3 thin, float ao, float3 world);
 
+float4 coralShade(float4 D, float3 N, float3 world, float2 uvDx, float2 uvDy, float3 dPx, float3 dPy, bool front, bool masked, float3 direct, float3 ambient);
 
-float sat(float x) {
-return clamp( x, 0.0, 1.0 );
+float3 coralGlow(float4 D, float2 uvDx, float2 uvDy);
+
+float3 refractedImage(float3 P, float level);
+
+bool hiddenByOpaque(float4 clip, float4 trueClip);
+
+float3 rotateQInv(float4 q, float3 v);
+
+float3 impWeights(float2 f);
+
+ImpSample impTile(float2 tile, float3 eyeO, float3 rayO, float3 centre, float R, int layer, float2 gx, float2 gy);
+
+ImpSample impBlend(ImpSample a, ImpSample b, float wa);
+
+
+float pow2(float x) {
+return x * x;
 }
 
 
-uint3 pcg3(uint3 v0) {
-var v = v0 * 1664525u + 1013904223u;
-	v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-	v ^= v >> uint3( 16u );
-	v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-	return v;
+float pow4(float x) {
+let y = x * x; return y * y;
 }
 
 
-float u32ToUnit(uint h) {
-return float( h >> 8u ) * ( 1.0 / 16777216.0 ) + ( 0.5 / 16777216.0 );
-}
-
-
-uint3 ihash3(int3 p) {
-return pcg3( asuint( p ) );
-}
-
-
-float interleavedGradientNoise(float2 px) {
-return frac( 52.9829189 * frac( dot( px, float2( 0.06711056, 0.00583715 ) ) ) );
-}
-
-
-uint _mxRotl(uint x, uint k) {
-return ( x << k ) | ( x >> ( 32u - k ) );
-}
-
-
-uint _mxFinal(uint a0, uint b0, uint c0) {
-var a = a0; var b = b0; var c = c0;
-	c ^= b; c -= _mxRotl( b, 14u );
-	a ^= c; a -= _mxRotl( c, 11u );
-	b ^= a; b -= _mxRotl( a, 25u );
-	c ^= b; c -= _mxRotl( b, 16u );
-	a ^= c; a -= _mxRotl( c, 4u );
-	b ^= a; b -= _mxRotl( a, 14u );
-	c ^= b; c -= _mxRotl( b, 24u );
-	return c;
-}
-
-
-uint mxHash3(int x, int y, int z) {
-let s = 0xdeadbeefu + ( 3u << 2u ) + 13u; return _mxFinal( s + uint( x ), s + uint( y ), s + uint( z ) );
-}
-
-
-float _gradDot3(uint h, float3 p) {
-let hh = h & 15u;
-	let u = djk_select( p.y, p.x, hh < 8u );
-	let v = djk_select( djk_select( p.z, p.x, hh == 12u || hh == 14u ), p.y, hh < 4u );
-	return djk_select( u, - u, ( hh & 1u ) != 0u ) + djk_select( v, - v, ( hh & 2u ) != 0u );
-}
-
-
-float3 _fade3(float3 t) {
-return t * t * t * ( t * ( t * 6.0 - 15.0 ) + 10.0 );
-}
-
-
-uint _h3(int3 i) {
-return mxHash3( i.x, i.y, i.z );
-}
-
-
-float perlin3(float3 p) {
-let fl = floor( p );
-	let i = int3( fl );
-	let f = p - fl;
-	let u = _fade3( f );
-	let n000 = _gradDot3( _h3( i ), f );
-	let n100 = _gradDot3( _h3( i + int3( 1, 0, 0 ) ), f - float3( 1.0, 0.0, 0.0 ) );
-	let n010 = _gradDot3( _h3( i + int3( 0, 1, 0 ) ), f - float3( 0.0, 1.0, 0.0 ) );
-	let n110 = _gradDot3( _h3( i + int3( 1, 1, 0 ) ), f - float3( 1.0, 1.0, 0.0 ) );
-	let n001 = _gradDot3( _h3( i + int3( 0, 0, 1 ) ), f - float3( 0.0, 0.0, 1.0 ) );
-	let n101 = _gradDot3( _h3( i + int3( 1, 0, 1 ) ), f - float3( 1.0, 0.0, 1.0 ) );
-	let n011 = _gradDot3( _h3( i + int3( 0, 1, 1 ) ), f - float3( 0.0, 1.0, 1.0 ) );
-	let n111 = _gradDot3( _h3( i + int3( 1, 1, 1 ) ), f - float3( 1.0, 1.0, 1.0 ) );
-	let x0 = lerp( lerp( n000, n100, u.x ), lerp( n010, n110, u.x ), u.y );
-	let x1 = lerp( lerp( n001, n101, u.x ), lerp( n011, n111, u.x ), u.y );
-	return lerp( x0, x1, u.z ) * 0.982;
-}
-
-
-float mx_noise_float3(float3 p) {
-return perlin3( p );
-}
-
-
-float mx_cell_noise_float3(float3 p) {
-let i = int3( floor( p ) ); return float( mxHash3( i.x, i.y, i.z ) ) / float( 0xffffffffu );
-}
-
-
-float2 mx_worley_noise_vec2_2(float2 p, float jitter) {
-let i = int2( floor( p ) );
-	let f = frac( p );
-	var d1 = 1e9; var d2 = 1e9;
-	for ( var y = -1; y <= 1; y++ ) { for ( var x = -1; x <= 1; x++ ) {
-		let c = int2( x, y );
-		let h = ihash3( int3( i + c, 0 ) );
-		let o = float2( float( c.x ), float( c.y ) ) + ( float2( u32ToUnit( h.x ), u32ToUnit( h.y ) ) - 0.5 ) * jitter + 0.5 - f;
-		let d = dot( o, o );
-		if (( d < d1 )) { d2 = d1; d1 = d; } else if (( d < d2 )) { d2 = d; }
-	} }
-	return sqrt( float2( d1, d2 ) );
-}
-
-
-float3 reefUnpackColor(float f) {
-let u = uint( f + 0.5 ); 
-	let c = float3( float( ( u >> 16u ) & 255u ), float( ( u >> 8u ) & 255u ), float( u & 255u ) ) / 255.0;
-	return pow( c, float3( 2.2 ) );
+float pow5(float x) {
+let y = x * x; return y * y * x;
 }
 
 
@@ -206,71 +122,24 @@ return v + cross( q.xyz, cross( q.xyz, v ) + v * q.w ) * 2.0;
 }
 
 
-float3 bumpNormal(float3 P, float3 N, float height) {
-let dpx = ddx( P ); let dpy = ddy( P );
-	let dhdx = ddx( height ); let dhdy = ddy( height );
-	let r1 = cross( dpy, N ); let r2 = cross( N, dpx );
-	let det = dot( dpx, r1 );
-	let grad = sign( det ) * ( dhdx * r1 + dhdy * r2 );
-	return normalize( abs( det ) * N - grad );
-}
-
-
-float reefPixel(float3 P) {
-return length( fwidth( P ) ) * 0.7;
-}
-
-
-float reefFade(float spacing, float px) {
-return 1.0 - smoothstep( 0.25, 0.6, px / spacing );
-}
-
-
-float3 reefHue(float3 c, float n, float amount) {
-return c * ( float3( 1.0 ) + float3( n, n * 0.5, n * -0.5 ) * amount );
-}
-
-
-float reefPolyps(float3 p, float spacing) {
-let q = p * ( PI / spacing );
-	let w = q + sin( q.yzx * 0.47 ) * 1.4 + sin( q.zxy * 0.29 + 1.7 ) * 1.1;
-	return abs( sin( w.x ) * sin( w.y ) * sin( w.z ) );
-}
-
-
-float2 reefCells(float3 p, float size) {
-let q = p / size;
-	let h = mx_cell_noise_float3( floor( q ) );
-	let c = float3( h, frac( h * 7.13 ), frac( h * 3.71 ) ) * 0.3 + 0.35;
-	return float2( length( frac( q ) - c ), h );
-}
-
-
-float4 reefVol(float3 p) {
-return ( textureSampleLevel( reefNoise, smpLinearRepeat, p, 0.0 ) - 0.5 ) * 2.55;
+bool fadedOut(float2 pixel, float fade) {
+return fade > 0.0 && frac( 52.9829189 * frac( dot( pixel, float2( 0.06711056, 0.00583715 ) ) ) ) < fade;
 }
 
 
 [shader("vertex")]
 Out vs([[vk::location(0)]] float3 pos : TEXCOORD0, [[vk::location(1)]] float3 normal : TEXCOORD1, [[vk::location(2)]] float4 data : TEXCOORD2, [[vk::location(3)]] float4 origin_scale : TEXCOORD3, [[vk::location(4)]] float4 q : TEXCOORD4, [[vk::location(5)]] float4 colors_info : TEXCOORD5, [[vk::location(6)]] float4 stretch_flex : TEXCOORD6) {
+return place( pos, normal, data, origin_scale, q, stretch_flex );
+}
+
+
+Out place(float3 pos, float3 normal, float4 data, float4 origin_scale, float4 q, float4 stretch_flex) {
 Out o = (Out)0;
- let seed=colors_info.z; let scale=stretch_flex.xyz * origin_scale.w;
- var p=pos*scale; o.local=p; o.data=data; o.colors=colors_info.xy;
- o.info=float3(seed,colors_info.w,origin_scale.w);
+ let scale=stretch_flex.xyz * origin_scale.w;
+ let p=pos*scale;
+ o.data=data; o.fade=stretch_flex.w;
  o.normal=normalize(rotateQ(q, normal/scale));
- let flex=stretch_flex.w;
- if (flex < 0.0) {
-   let w=pos*3.1+seed*17.0;
-   let off=float3(sin(w.y*1.7+w.z),sin(w.z*1.3+w.x*1.1)*0.6,sin(w.x*1.9+w.y*0.7));
-   p+=off*(-flex*origin_scale.w*(data.x*0.8+0.2));
- }
- var world=rotateQ(q,p)+origin_scale.xyz;
- if (flex > 0.0) {
-   let ph=frame.eye_time.w*1.7+seed*40.0+data.w*12.0;
-   let surge=frame.wind.xy*sin(frame.eye_time.w*0.7-dot(world.xz,frame.wind.xy)*0.35);
-   let d=(surge+float2(sin(ph),cos(ph*0.77))*0.06)*flex*data.x*data.x;
-   world+=float3(d.x,-dot(d,d)/(max(world.y-origin_scale.y,0.1)*2.0),d.y);
- }
+ let world=rotateQ(q,p)+origin_scale.xyz;
  o.world=world; o.clip=mul(float4(world*40.0,1.0), frame.view_proj); return o;
 }
 
@@ -281,11 +150,245 @@ return float4(1.0, 0.75, 0.12, 1.0);
 }
 
 
+float3 diveLamp(float3 P, float3 N) {
+if ((frame.lamp_pos.w <= 0.0)) { return float3(0.0); }
+ let d=frame.lamp_pos.xyz-P; let dist=max(length(d),1e-4); let L=d/dist;
+ let x=dist/frame.lamp_pos.w;
+ let cone=smoothstep(frame.lamp_dir.w,frame.lamp_color.w,dot(-L,frame.lamp_dir.xyz));
+ return frame.lamp_color.rgb*(max(dot(N,L),0.0)*cone*exp(-3.0*x*x));
+}
+
+
 float4 lit(float3 c, float3 N, float3 thin, float ao, float3 world) {
 let diffuse=max(dot(N,frame.sun.xyz),0.0);
- let directMod=reefDirect(world,N);
- let ambientMod=reefAmbient(world,N);
- return float4(max(c*(0.28+0.22*ao)*ambientMod+ (c*diffuse+thin)*frame.sun_color.rgb*frame.sun.w*directMod,float3(0.0)),1.0);
+ let lamp=c*diveLamp(world,N);
+ let directMod=reefDirect(world*40.0,N);
+ let ambientMod=reefAmbient(world*40.0,N);
+ return float4(max(c*(0.28+0.22*ao)*ambientMod+ (c*diffuse+thin)*frame.sun_color.rgb*frame.sun.w*directMod+lamp,float3(0.0)),1.0);
+}
+
+
+float4 coralShade(float4 D, float3 N, float3 world, float2 uvDx, float2 uvDy, float3 dPx, float3 dPy, bool front, bool masked, float3 direct, float3 ambient) {
+let layer = int( D.x + 0.5 );
+ let s0 = textureSampleGrad( coralAlbedo, smpCoral, D.zw, layer, uvDx, uvDy );
+ let pbr = frame.sun_color.w > 0.5;
+ 
+ let cut = djk_select( 1.0, s0.a, masked );
+ let metal = djk_select( s0.a, 0.0, masked );
+ if (( !pbr )) {
+  let c = lit( s0.rgb * lerp( 0.6, 1.0, D.y ), N, float3( 0.0 ), D.y, world );
+  return float4( c.rgb, cut );
+ }
+ let nxy = textureSampleGrad( coralNormal, smpCoral, D.zw, layer, uvDx, uvDy ).xy * 2.0 - 1.0;
+ let mtl = textureSampleGrad( coralMaterial, smpCoral, D.zw, layer, uvDx, uvDy );
+ let r1 = cross( dPy, N ); let r2 = cross( N, dPx );
+ let det = dot( dPx, r1 );
+ let invDet = djk_select( 0.0, 1.0 / det, abs( det ) > 1e-24 );
+ let gu = ( r1 * uvDx.x + r2 * uvDy.x ) * invDet;
+ let gv = ( r1 * uvDx.y + r2 * uvDy.y ) * invDet;
+ let Tn = gu * rsqrt( max( dot( gu, gu ), 1e-30 ) );
+ let Bn = -gv * rsqrt( max( dot( gv, gv ), 1e-30 ) );
+ let n = normalize( ( Tn * nxy.x + Bn * nxy.y ) * djk_select( -1.0, 1.0, front ) + N * sqrt( max( 1.0 - dot( nxy, nxy ), 0.0 ) ) );
+ let occ = D.y;
+ let c = lit( s0.rgb * lerp( 0.6, 1.0, occ ), n, float3( 0.0 ), occ, world );
+ let V = normalize( frame.eye_time.xyz - world );
+ let L = frame.sun.xyz;
+ let H = normalize( L + V );
+ let rough = clamp( mtl.a, 0.02, 1.0 );
+ let ndl = max( dot( n, L ), 0.0 );
+ let ndv = max( dot( n, V ), 1e-4 );
+ let a2 = pow4( rough );
+ let nh = max( dot( n, H ), 0.0 );
+ let dd = nh * nh * ( a2 - 1.0 ) + 1.0;
+ let ggx = a2 / max( PI * dd * dd, 1e-5 );
+ let k = pow2( rough + 1.0 ) / 8.0;
+ let vis = 0.25 / ( ( ndv * ( 1.0 - k ) + k ) * ( ndl * ( 1.0 - k ) + k ) );
+ 
+ let f0 = lerp( float3( 0.04 ), s0.rgb, metal );
+ let fres = f0 + ( float3( 1.0 ) - f0 ) * pow5( 1.0 - clamp( dot( H, V ), 0.0, 1.0 ) );
+ 
+ let spec = ggx * vis * fres * ndl * PI * frame.sun_color.rgb * frame.sun.w * direct;
+ return float4( c.rgb + spec + mtl.rgb, cut );
+}
+
+
+float3 coralGlow(float4 D, float2 uvDx, float2 uvDy) {
+return textureSampleGrad( coralMaterial, smpCoral, D.zw, int( D.x + 0.5 ), uvDx, uvDy ).rgb;
+}
+
+
+[shader("fragment")]
+float4 fs_glow_hard(Out input) : SV_Target0 {
+return float4( coralGlow( input.data, ddx( input.data.zw ), ddy( input.data.zw ) ), 1.0 );
+}
+
+
+[shader("fragment")]
+float4 fs_glow_soft(Out input) : SV_Target0 {
+if (( fadedOut( input.clip.xy, input.fade ) )) { discard; }
+ let uvDx = ddx( input.data.zw ); let uvDy = ddy( input.data.zw );
+ let glow = coralGlow( input.data, uvDx, uvDy );
+ if (( textureSampleGrad( coralAlbedo, smpCoral, input.data.zw, int( input.data.x + 0.5 ), uvDx, uvDy ).a < 0.5 )) { discard; }
+ return float4( glow, 1.0 );
+}
+
+
+float3 refractedImage(float3 P, float level) {
+let E = frame.eye_time.xyz;
+ let a = E.y - level; let b = level - P.y;
+ let dxz = P.xz - E.xz; let D = length( dxz );
+ if (( a <= 0.0 || b <= 0.0 || D < 1e-4 )) { return P; }
+ var lo = 0.0; var hi = D;
+ for ( var i = 0; i < 14; i++ ) {
+  let x = 0.5 * ( lo + hi );
+  let f = x * rsqrt( x * x + a * a ) - 1.333 * ( D - x ) * rsqrt( ( D - x ) * ( D - x ) + b * b );
+  if (( f > 0.0 )) { hi = x; } else { lo = x; }
+ }
+ let x = 0.5 * ( lo + hi ) / D;
+ return float3( E.x + dxz.x * x, level, E.z + dxz.y * x );
+}
+
+
+[shader("vertex")]
+OutR vs_refracted([[vk::location(0)]] float3 pos : TEXCOORD0, [[vk::location(1)]] float3 normal : TEXCOORD1, [[vk::location(2)]] float4 data : TEXCOORD2, [[vk::location(3)]] float4 origin_scale : TEXCOORD3, [[vk::location(4)]] float4 q : TEXCOORD4, [[vk::location(5)]] float4 colors_info : TEXCOORD5, [[vk::location(6)]] float4 stretch_flex : TEXCOORD6) {
+let o = place( pos, normal, data, origin_scale, q, stretch_flex );
+ OutR r = (OutR)0;
+ r.world = o.world; r.normal = o.normal; r.data = o.data; r.trueClip = o.clip;
+ r.clip = mul(float4( refractedImage( o.world, colors_info.x ) * 40.0, 1.0 ), frame.view_proj);
+ return r;
+}
+
+
+bool hiddenByOpaque(float4 clip, float4 trueClip) {
+let dims = float2( textureDimensions( opaqueDepth ) );
+ let ndc = trueClip.xyz / trueClip.w;
+ let px = clamp( int2( ( ndc.xy * float2( 0.5, -0.5 ) + 0.5 ) * dims ), int2( 0 ), int2( dims ) - 1 );
+ let d = textureLoad( opaqueDepth, px, 0 );
+ let behind = ndc.z + max( fwidth( ndc.z ), d * 1e-4 ) < d;
+ let s = textureLoad( opaqueDepth, int2( clip.xy ), 0 );
+ let blocked = s > clip.z + max( fwidth( clip.z ), clip.z * 1e-4 );
+ return behind || blocked;
+}
+
+
+[shader("fragment")]
+float4 fs_glow_hard_copy(OutR input) : SV_Target0 {
+let hidden = hiddenByOpaque( input.clip, input.trueClip );
+ let glow = coralGlow( input.data, ddx( input.data.zw ), ddy( input.data.zw ) );
+ if (( hidden )) { discard; }
+ return float4( glow, 1.0 );
+}
+
+
+[shader("fragment")]
+float4 fs_glow_soft_copy(OutR input) : SV_Target0 {
+let hidden = hiddenByOpaque( input.clip, input.trueClip );
+ let uvDx = ddx( input.data.zw ); let uvDy = ddy( input.data.zw );
+ let glow = coralGlow( input.data, uvDx, uvDy );
+ if (( hidden || textureSampleGrad( coralAlbedo, smpCoral, input.data.zw, int( input.data.x + 0.5 ), uvDx, uvDy ).a < 0.5 )) { discard; }
+ return float4( glow, 1.0 );
+}
+
+
+[shader("vertex")]
+OutI vs_impostor(uint vi : SV_VulkanVertexID, [[vk::location(3)]] float4 origin_scale : TEXCOORD3, [[vk::location(4)]] float4 q : TEXCOORD4, [[vk::location(5)]] float4 bounds : TEXCOORD5, [[vk::location(6)]] float4 stretch : TEXCOORD6) {
+OutI o = (OutI)0;
+ let corner = float2( float( ( 0x16u >> vi ) & 1u ), float( ( 0x34u >> vi ) & 1u ) ) * 2.0 - 1.0;
+ let scale = stretch.xyz * origin_scale.w;
+ let centre = origin_scale.xyz + rotateQ( q, float3( 0.0, bounds.x, 0.0 ) * scale );
+ let R = bounds.y * IMP_PAD * max( scale.x, max( scale.y, scale.z ) );
+ let eye = frame.eye_time.xyz;
+ let back = normalize( eye - centre );
+ let side = djk_select( float3( 0.0, 1.0, 0.0 ), float3( 0.0, 0.0, 1.0 ), abs( back.y ) > 0.99 );
+ let right = normalize( cross( side, back ) );
+ let up = cross( back, right );
+ let p = centre + ( right * corner.x + up * corner.y ) * R;
+ let ray = normalize( eye - p );
+ 
+ let t = min( dot( centre + back * R - p, back ) / dot( ray, back ), max( length( eye - p ) - 0.2, 0.0 ) );
+ let front = p + ray * t;
+ o.world = front; o.clip = mul(float4( front * 40.0, 1.0 ), frame.view_proj);
+ o.origin_scale = origin_scale; o.q = q; o.bounds = bounds; o.stretch = stretch;
+ o.quad = corner * 0.5;
+ return o;
+}
+
+
+float3 rotateQInv(float4 q, float3 v) {
+return rotateQ( float4( -q.xyz, q.w ), v );
+}
+
+
+float3 impWeights(float2 f) {
+let r = float3( 1.0 - max( f.x, f.y ), abs( f.x - f.y ), min( f.x, f.y ) );
+ return r / ( r.x + r.y + r.z );
+}
+
+
+ImpSample impTile(float2 tile, float3 eyeO, float3 rayO, float3 centre, float R, int layer, float2 gx, float2 gy) {
+let g = tile / ( IMP_GRID - 1.0 );
+ let x = g.x - g.y; let z = -1.0 + g.x + g.y;
+ let n = normalize( float3( x, 1.0 - abs( x ) - abs( z ), z ) );
+ let upHint = djk_select( float3( 0.0, 1.0, 0.0 ), float3( 0.0, 0.0, 1.0 ), abs( n.y ) > 0.99 );
+ let r = normalize( cross( n, -upHint ) );
+ let u = normalize( cross( r, n ) );
+ let along = dot( rayO, n );
+ let hit = eyeO + rayO * ( dot( centre - eyeO, n ) / along ) - centre;
+ let hitF = eyeO + rayO * ( dot( centre + n * R - eyeO, n ) / along ) - centre - n * R;
+ let uv = float2( dot( hit, r ), dot( hit, u ) ) / ( 2.0 * R ) + 0.5;
+ let uvF = float2( dot( hitF, r ), dot( hitF, u ) ) / ( 2.0 * R ) + 0.5;
+ let edge = 0.5 / IMP_TILE;
+ let depth = textureSampleGrad( impNormal, smpCoral, ( tile + clamp( uv, float2( edge ), float2( 1.0 - edge ) ) ) / IMP_GRID, layer, gx, gy ).a * 2.0 - 1.0;
+ let uv2 = uv + depth * ( uvF - uv );
+ let at = ( tile + clamp( uv2, float2( edge ), float2( 1.0 - edge ) ) ) / IMP_GRID;
+ let inside = all( uv2 >= float2( 0.0 ) ) && all( uv2 <= float2( 1.0 ) ) && along < 0.0;
+ ImpSample s = (ImpSample)0;
+ s.albedo = djk_select( float4( 0.0 ), textureSampleGrad( impAlbedo, smpCoral, at, layer, gx, gy ), inside );
+ s.normal = djk_select( float3( 0.0, 1.0, 0.0 ), textureSampleGrad( impNormal, smpCoral, at, layer, gx, gy ).rgb * 2.0 - 1.0, inside );
+ return s;
+}
+
+
+ImpSample impBlend(ImpSample a, ImpSample b, float wa) {
+ImpSample o = (ImpSample)0;
+ let ra = a.albedo.a * wa; let rb = b.albedo.a * ( 1.0 - wa );
+ let total = ra + rb;
+ if (( total <= 0.0 )) { return o; }
+ let ka = ra / total; let kb = rb / total;
+ o.albedo = float4( a.albedo.rgb * ka + b.albedo.rgb * kb, a.albedo.a * wa + b.albedo.a * ( 1.0 - wa ) );
+ let n = a.normal * ka + b.normal * kb;
+ o.normal = n * rsqrt( max( dot( n, n ), 1e-10 ) );
+ return o;
+}
+
+
+[shader("fragment")]
+float4 fs_impostor(OutI input) : SV_Target0 {
+    reefPrepare(input.world*40.0);
+let scale = input.stretch.xyz * input.origin_scale.w;
+ let R = input.bounds.y * IMP_PAD;
+ let centre = float3( 0.0, input.bounds.x, 0.0 );
+ let eyeO = rotateQInv( input.q, frame.eye_time.xyz - input.origin_scale.xyz ) / scale;
+ let rayO = rotateQInv( input.q, input.world - input.origin_scale.xyz ) / scale - eyeO;
+ 
+ let dir = normalize( max( normalize( eyeO - centre ), float3( -1.0, 0.0, -1.0 ) ) );
+ let oct = dir / ( abs( dir.x ) + abs( dir.y ) + abs( dir.z ) );
+ let grid = ( float2( oct.x + oct.z, oct.z - oct.x ) + 1.0 ) * 0.5 * ( IMP_GRID - 1.0 );
+ let t0 = clamp( floor( grid ), float2( 0.0 ), float2( IMP_GRID - 2.0 ) );
+ let f = clamp( grid - t0, float2( 0.0 ), float2( 1.0 ) );
+ let w = impWeights( f );
+ let t1 = t0 + djk_select( float2( 0.0, 1.0 ), float2( 1.0, 0.0 ), f.x >= f.y );
+ let t2 = t0 + float2( 1.0, 1.0 );
+ let layer = int( input.bounds.w + 0.5 );
+ 
+ let gx = ddx( input.quad ) / IMP_GRID; let gy = ddy( input.quad ) / IMP_GRID;
+ let a = impTile( t0, eyeO, rayO, centre, R, layer, gx, gy );
+ let b = impTile( t1, eyeO, rayO, centre, R, layer, gx, gy );
+ let c = impTile( t2, eyeO, rayO, centre, R, layer, gx, gy );
+ let s = impBlend( impBlend( a, b, w.x / max( w.x + w.y, 1e-4 ) ), c, ( w.x + w.y ) / ( w.x + w.y + w.z ) );
+ if (( s.albedo.a < 0.5 || fadedOut( input.clip.xy, input.stretch.w ) )) { discard; }
+ let N = normalize( rotateQ( input.q, s.normal / scale ) );
+ return lit( s.albedo.rgb, N, float3( 0.0 ), 1.0, input.world );
 }
 
 
@@ -293,262 +396,9 @@ let diffuse=max(dot(N,frame.sun.xyz),0.0);
 float4 fs_hard(Out input, bool front : SV_IsFrontFace) : SV_Target0 {
     reefPrepare(input.world*40.0);
 let N=normalize(input.normal);
-
-	
-	let c1 = reefUnpackColor( input.colors.x );
-	let c2 = reefUnpackColor( input.colors.y );
-	let L = input.local; let D = input.data;
-	let seed = input.info.x; let stype = floor( input.info.y + 0.5 );
-	let t = D.x; let ao = D.y; let part = D.z; let rnd = D.w;
-	let px = reefPixel( input.world );
-	let P = L + seed * 17.0;
-	let A = reefVol( P * 0.4 ); 
-	let B = reefVol( P * 1.25 + 0.37 ); 
-	let n1 = A.x; let n2 = B.x; 
-	let base = reefHue( c1, n1, 0.18 ) * ( 1.0 + n2 * 0.12 );
-	var albedo = base;
-	var occl = ao;
-	var height = 0.0;
-	var rough = 0.8;
-	var spec = 0.3;
-	
-	var thin = djk_select( djk_select( 0.0, 0.3, stype == 10.0 || stype == 18.0 || stype == 19.0 ), 0.55, stype == 15.0 || stype == 20.0 );
-
-	
-	let turf = lerp( float3(0.1119324278369056, 0.08437621154414882, 0.03433980680868217), float3(0.16826940018969075, 0.10702310297826761, 0.06124605423161761), smoothstep( -0.3, 0.4, n2 ) );
-	let up = sat( N.y );
-
-	if (( stype == 0.0 )) {
-
-		
-		
-		
-		let n3 = A.y; let n4 = B.y;
-		
-		
-		var speck = 0.0; var grainF = 0.0;
-		let fs = reefFade( 0.04, px );
-		if (( fs > 0.001 )) {
-			speck = reefVol( P * 3.2 + 0.71 ).x * fs;
-			let fg = reefFade( 0.012, px );
-			if (( fg > 0.001 )) {
-				let gv = reefVol( P * 12.0 + 1.7 );
-				grainF = ( gv.x + gv.y * 0.5 ) * fg;
-			}
-		}
-		let turfC = lerp( float3(0.14412847085805777, 0.10702310297826761, 0.05780543019106723), float3(0.238397573812271, 0.17464740365558504, 0.07618538148130785), smoothstep( -0.4, 0.4, n2 + speck * 0.6 ) );
-		var c = lerp( base, turfC, smoothstep( -0.3, 0.3, n1 + up * 0.3 ) * 0.7 );
-		
-		c = lerp( c, float3(0.39157247774972326, 0.3419144249086609, 0.24620132670783548), smoothstep( 0.82, 0.97, up ) * smoothstep( -0.1, 0.3, A.z ) * 0.55 );
-		
-		let cca = smoothstep( 0.05, 0.3, n3 * 0.7 + n4 * 0.5 ) * ( 1.0 - up * 0.5 );
-		c = lerp( c, c2 * ( 0.88 + speck * 0.2 + grainF * 0.25 ), cca * 0.8 );
-		
-		let col = smoothstep( 0.18, 0.26, B.z + A.w * 0.25 );
-		let colC = lerp( lerp( float3(0.39157247774972326, 0.2788942634768104, 0.06480326669290577), float3(0.25415209433082675, 0.14412847085805777, 0.06480326669290577), smoothstep( -0.3, 0.3, A.w ) ), float3(0.1946178304415758, 0.20155625379439707, 0.06847816984440017), smoothstep( 0.2, 0.5, A.x ) );
-		let colPol = reefPolyps( P, 0.006 ) * reefFade( 0.006, px ) * col;
-		c = lerp( c, colC * ( 0.8 + colPol * 0.35 + grainF * 0.2 ), col * 0.75 );
-		
-		let sp = smoothstep( 0.3, 0.38, B.w + A.z * 0.3 ) * ( 1.0 - up * 0.7 );
-		let spC = lerp( lerp( float3(0.5271151257058131, 0.13286832155381798, 0.02518685962736163), float3(0.39157247774972326, 0.042311410620809675, 0.0295568344378088), smoothstep( -0.2, 0.2, A.y ) ), lerp( float3(0.1946178304415758, 0.042311410620809675, 0.2232279573168085), float3(0.5775804404296506, 0.35153259950043936, 0.02518685962736163), smoothstep( 0.1, 0.3, B.y ) ), smoothstep( 0.2, 0.4, A.w ) );
-		c = lerp( c, spC, sp * 0.9 );
-		
-		let pc = reefCells( P, 0.03 );
-		let pitR = pc.y * 0.16 + 0.06;
-		let pit = ( 1.0 - smoothstep( pitR, pitR + 0.08, pc.x ) ) * step( 0.55, frac( pc.y * 5.3 ) ) * smoothstep( 0.0, 0.3, - A.w ) * reefFade( 0.045, px );
-		let rc = reefCells( P, 0.08 );
-		let recruit = ( 1.0 - smoothstep( 0.2, 0.3, rc.x ) ) * step( 0.93, rc.y );
-		c = lerp( c, lerp( float3(0.39157247774972326, 0.3049873140698863, 0.06480326669290577), float3(0.43415363617474895, 0.1946178304415758, 0.08021982031446832), frac( rc.y * 11.3 ) ), recruit * 0.9 );
-		
-		let r3 = ( 1.0 - abs( n3 ) ) * 2.0 - 1.0;
-		let r4 = ( 1.0 - abs( n4 ) ) * 2.0 - 1.0;
-		let grain = speck * 1.4;
-		let cav = smoothstep( -0.9, 0.2, r4 + grain * 0.4 + grainF * 0.3 );
-		c = c * ( 0.88 + speck * 0.25 + grainF * 0.3 ) * ( 1.0 - pit * lerp( 0.35, 0.7, pc.y ) ) * lerp( 0.72, 1.0, cav );
-		albedo = c;
-		height = n1 * 0.04 + r3 * 0.016 + r4 * 0.008 + grain * 0.003 + grainF * 0.0018 + col * 0.003
-			+ colPol * 0.0008 + sp * 0.002 + recruit * 0.004 - pit * 0.008;
-		occl = occl * ( 1.0 - pit * 0.5 ) * lerp( 0.65, 1.0, cav );
-		rough = 0.95;
-
-	} else if (( stype == 1.0 )) {
-
-		
-		let fz = reefFade( 0.006, px );
-		let cup = reefCells( P, 0.0055 );
-		let rim = smoothstep( 0.3, 0.55, cup.x ) * fz;
-		let lump = B.z * reefFade( 0.05, px );
-		let tone = lerp( base, c2, smoothstep( 0.0, 0.3, n1 + n2 * 0.4 ) * 0.7 ) * ( 0.9 + lump * 0.15 );
-		albedo = lerp( tone * 0.7, tone * 1.12, rim + ( 1.0 - fz ) * 0.5 );
-		height = rim * 0.0018 + n2 * 0.004 + lump * 0.004 + n1 * 0.01;
-		rough = 0.78;
-
-	} else if (( stype == 2.0 || stype == 3.0 )) {
-
-		
-		
-		let wide = stype == 3.0;
-		let freq = djk_select( 52.0, 28.0, wide ) * lerp( 0.85, 1.15, frac( seed * 7.3 ) );
-		let q = P * freq;
-		let wq = q + reefVol( q * 0.03875 + seed ).xyz * 0.9;
-		let mn = mx_noise_float3( wq );
-		let aa = max( px * freq * 2.2, 1e-4 ); 
-		let width = djk_select( 0.075, 0.12, wide );
-		let ridge = lerp( 0.55, smoothstep( width - aa, width + aa, abs( mn ) ), reefFade( 1.0 / freq, px ) );
-		let valley = lerp( c2, base * 0.55, 0.35 );
-		let top = base * 1.15;
-		let groove = smoothstep( 0.3, 0.34, abs( mn ) ) * ( 1.0 - smoothstep( 0.36, 0.4, abs( mn ) ) ) * reefFade( 0.5 / freq, px ) * djk_select( 0.7, 1.0, wide );
-		albedo = lerp( valley, top, ridge ) * ( 1.0 - groove * 0.25 );
-		height = ridge * djk_select( 0.0035, 0.006, wide ) - groove * 0.001 + n1 * 0.006;
-		rough = 0.7;
-
-	} else if (( stype == 4.0 )) {
-
-		
-		let pit = reefPolyps( P, 0.004 ) * reefFade( 0.004, px );
-		let knob = reefPolyps( P + 3.3, 0.025 ) * reefFade( 0.025, px );
-		let tone = lerp( base, c2, smoothstep( 0.1, 0.4, n1 ) * 0.5 );
-		albedo = tone * ( 0.74 + pit * 0.22 + knob * 0.28 );
-		height = pit * 0.0008 + knob * 0.006 + n2 * 0.008 + B.z * 0.004;
-		rough = 0.75;
-
-	} else if (( stype == 5.0 )) {
-
-		
-		
-		let fz = reefFade( 0.005, px );
-		let bump = reefPolyps( P, 0.005 ) * fz;
-		let rough2 = reefVol( P * 4.75 ).x * reefFade( 0.04, px );
-		let tip = smoothstep( 0.6, 1.0, part ) * smoothstep( 0.9, 1.0, t );
-		let mott = lerp( base, base * float3( 1.1, 0.95, 0.8 ), smoothstep( -0.3, 0.4, n2 ) );
-		albedo = lerp( mott, c2, tip * 0.8 ) * ( 0.84 + bump * 0.2 + rough2 * 0.14 );
-		height = bump * 0.0016 + rough2 * 0.0025 + n2 * 0.002;
-		rough = 0.8;
-
-	} else if (( stype == 6.0 || stype == 9.0 )) {
-
-		
-		let fzv = reefVol( P * 18.0 );
-		let fz = fzv.x * reefFade( 0.008, px ) + fzv.y * reefFade( 0.03, px ) * 0.6;
-		let tip = smoothstep( 0.5, 1.0, part );
-		albedo = lerp( base, c2, tip * 0.6 ) * ( 0.88 + fz * 0.25 );
-		height = fz * 0.002;
-		rough = 0.95;
-
-	} else if (( stype == 7.0 )) {
-
-		
-		let edge = smoothstep( 0.86, 1.0, t ) * ( part * 0.5 + 0.5 );
-		let mott = lerp( base, base * float3( 1.1, 1.0, 0.75 ), smoothstep( -0.3, 0.3, n2 ) );
-		let pore = reefPolyps( P, 0.003 ) * reefFade( 0.003, px );
-		albedo = lerp( mott, c2, edge * 0.85 ) * ( 0.92 + pore * 0.12 );
-		height = n2 * 0.004 + B.z * 0.002 + pore * 0.0004;
-		rough = 0.6;
-
-	} else if (( stype == 8.0 )) {
-
-		
-		let r = length( L.xz );
-		let ridges = sin( r * 260.0 + n1 * 3.0 ) * reefFade( 0.025, px ) * part;
-		let margin = smoothstep( 0.85, 1.0, t );
-		albedo = lerp( base * lerp( 0.55, 1.0, part ), c2, margin * 0.7 ) * ( 1.0 + ridges * 0.08 );
-		height = ridges * 0.0012;
-		rough = 0.7;
-
-	} else if (( stype == 10.0 )) {
-
-		
-		let fz = reefVol( P * 27.0 ).x * reefFade( 0.006, px );
-		albedo = lerp( base, c2, smoothstep( 0.6, 1.0, t ) * 0.5 ) * ( 0.85 + fz * 0.25 );
-		height = fz * 0.001;
-		rough = 0.95;
-
-	} else if (( stype == 11.0 )) {
-
-		
-		let fz = reefFade( 0.008, px );
-		let pc = reefCells( P, 0.009 );
-		let pore = ( 1.0 - smoothstep( 0.1, 0.25, pc.x ) ) * fz;
-		let inner = part;
-		albedo = base * ( 1.0 - pore * 0.45 ) * lerp( 1.0, 0.3, inner );
-		height = pore * -0.0015 + n2 * 0.004;
-		occl = ao * lerp( 1.0, 0.45, inner );
-		rough = 0.92;
-
-	} else if (( stype == 12.0 )) {
-
-		
-		let band = ( sin( t * 40.0 ) * 0.5 + 0.5 ) * part * 0.15;
-		albedo = lerp( c2, c1, part ) + band * 0.02;
-		rough = 0.35;
-		spec = 1.0;
-
-	} else if (( stype == 13.0 )) {
-
-		
-		albedo = lerp( c1, c2, smoothstep( 0.6, 1.0, t ) * part );
-		rough = 0.6;
-		spec = 0.6;
-
-	} else if (( stype == 14.0 )) {
-
-		
-		let bleached = lerp( float3(0.6583748172794485, 0.6038273388553378, 0.5028864580325687), float3(0.4851499400560704, 0.4178850708481375, 0.31398871337571754), n2 * 0.5 + 0.5 );
-		let turfed = lerp( turf, c2, smoothstep( 0.2, 0.6, n1 ) * 0.6 );
-		albedo = lerp( turfed, bleached, part );
-		height = reefPolyps( P, 0.004 ) * 0.0008 * reefFade( 0.004, px );
-		rough = 0.9;
-
-	} else if (( stype == 18.0 )) {
-
-		
-		let r = reefFade( 0.004, px );
-		let ridges = sin( ( L.x + L.z ) * 700.0 + n1 * 4.0 ) * r;
-		let edgeK = smoothstep( 0.82, 1.0, t );
-		albedo = lerp( base * ( 0.9 + ridges * 0.08 ), c2, edgeK * 0.75 );
-		height = ridges * 0.0007 + n2 * 0.002;
-		rough = 0.7;
-
-	} else if (( stype == 19.0 )) {
-
-		
-		let lime = smoothstep( 0.0, 0.6, n2 + t * 0.4 ) * 0.35;
-		let tuft = part;
-		albedo = lerp( base, c2, lime + tuft * 0.2 ) * lerp( 0.85, 1.05, rnd );
-		rough = 0.85;
-
-	} else if (( stype == 20.0 )) {
-
-		
-		let leaf = djk_select( 0.0, 1.0, part > 0.5 && part < 1.5 );
-		let bladder = djk_select( 0.0, 1.0, part > 1.5 );
-		let tone = base * lerp( 0.8, 1.15, rnd ) * lerp( 0.75, 1.05, t );
-		albedo = lerp( lerp( tone * 0.6, tone, leaf ), float3(0.39157247774972326, 0.1946178304415758, 0.0295568344378088), bladder * 0.7 );
-		rough = 0.55;
-		spec = 0.45;
-
-	} else {
-
-		
-		let aged = lerp( base, float3(0.25415209433082675, 0.20155625379439707, 0.06480326669290577), 0.6 );
-		let tip = smoothstep( 0.5, 1.0, t ) * ( frac( rnd * 13.7 ) * 0.7 + 0.3 );
-		albedo = lerp( base * lerp( 0.55, 1.0, smoothstep( 0.0, 0.4, t ) ), aged, tip );
-		rough = 0.6;
-
-	}
-
-	
-	
-	let colonyK = djk_select( 0.0, 1.0, stype > 0.5 && stype < 9.5 );
-	let edge = t + n2 * 0.03;
-	let deadBase = ( 1.0 - smoothstep( 0.0, 0.06, edge ) ) * colonyK;
-	let margin = smoothstep( 0.04, 0.07, edge ) * ( 1.0 - smoothstep( 0.07, 0.12, edge ) ) * colonyK;
-	albedo = lerp( albedo, turf, deadBase * 0.9 ) * ( 1.0 + margin * 0.25 );
-	
-
-    let normal = bumpNormal(input.world, N, height);
-    let back = sat(dot(-N, frame.sun.xyz))*0.8+0.2;
-    return lit(albedo * lerp(0.6,1.0,occl), normal, albedo * thin * back, occl, input.world*40.0);
+ let uvDx=ddx(input.data.zw); let uvDy=ddy(input.data.zw);
+ let dPx=ddx(input.world); let dPy=ddy(input.world);
+ return coralShade( input.data, N, input.world, uvDx, uvDy, dPx, dPy, front, false, reefDirect( input.world*40.0, N ), reefAmbient( input.world*40.0, N ) );
 }
 
 
@@ -556,62 +406,9 @@ let N=normalize(input.normal);
 float4 fs_soft(Out input, bool front : SV_IsFrontFace) : SV_Target0 {
     reefPrepare(input.world*40.0);
 let N=normalize(input.normal)*djk_select(-1.0,1.0,front);
-
-	let c1 = reefUnpackColor( input.colors.x );
-	let c2 = reefUnpackColor( input.colors.y );
-	let L = input.local; let D = input.data;
-	let seed = input.info.x; let stype = floor( input.info.y + 0.5 ); let sc = input.info.z;
-	let t = D.x; let part = D.z; let rnd = D.w;
-	let px = reefPixel( input.world );
-	let dither = interleavedGradientNoise( input.clip.xy + frac( frame.eye_time.w * 7.3 ) * 97.0 );
-	var mask = 1.0;
-	var fanAlbedo = float3( 0.0 );
-	if (( stype == 16.0 )) {
-
-		
-		
-		
-		let q = L.xy + seed * 3.1;
-		let cell = 0.007;
-		let resolve = smoothstep( 0.3, 1.0, px / cell );
-		let rel = L.xy - float2( 0.0, sc * 0.06 );
-		let r = length( rel ) / sc;
-		let th = atan2( rel.x, rel.y );
-		let forks = djk_select( djk_select( 20.0, 10.0, r < 0.48 ), 5.0, r < 0.22 );
-		let wv = reefVol( float3( r * 0.75, seed * 1.1, q.x * 0.5 ) );
-		let vv = abs( frac( th * forks / PI + wv.x * 0.35 ) - 0.5 ) * 2.0;
-		let veinW = lerp( 0.12, 0.035, r );
-		let vein = 1.0 - smoothstep( veinW, veinW + 0.03, vv );
-		var strand = djk_select( 0.0, 1.0, dither < 0.72 );
-		if (( resolve < 0.98 )) {
-			let net = mx_worley_noise_vec2_2( float2( q.x, q.y * 0.55 ) / cell, 0.9 );
-			let edge = sqrt( net.y ) - sqrt( net.x );
-			strand = djk_select( 0.0, 1.0, edge < 0.16 || dither < resolve * 0.72 );
-		}
-		mask = djk_select( 0.0, 1.0, strand > 0.5 || vein > 0.5 || part > 0.5 || t < 0.05 );
-		let tone = wv.y * 0.5 + 0.5;
-		
-		let col = lerp( c1 * lerp( 0.8, 1.1, tone ), c2, vein * 0.35 );
-		fanAlbedo = lerp( col, float3( dot( col, float3( 0.3, 0.5, 0.2 ) ) ), resolve * 0.45 ) * lerp( 1.0, 0.7, resolve );
-
-	} else {
-
-		
-		
-		let a = abs( part );
-		let stem = part > 3.0;
-		let k = t * 150.0 - a * 2.4 + rnd * 5.0;
-		let lines = frac( k );
-		let reach = 0.55 + frac( floor( k ) * 0.618 + rnd ) * 0.45;
-		let pin = lines < 0.32 && a < reach;
-		let resolve = smoothstep( 0.3, 1.0, px / ( sc * 0.0045 ) );
-		let edge = a < lerp( 1.0, 0.75, resolve );
-		let solid = stem || a < 0.07 || pin || ( dither < resolve && edge );
-		mask = djk_select( 0.0, 1.0, solid );
-		fanAlbedo = lerp( c1, c2, a * 0.5 ) * lerp( 0.8, 1.1, rnd ) * lerp( 1.0, 0.8, resolve );
-
-	}
-
-    if ((mask < 0.5)) { discard; }
-    return lit(fanAlbedo, N, fanAlbedo * (sat(dot(-N, frame.sun.xyz))*0.4+0.05), 1.0, input.world*40.0);
+ let uvDx=ddx(input.data.zw); let uvDy=ddy(input.data.zw);
+ let dPx=ddx(input.world); let dPy=ddy(input.world);
+ let cs = coralShade( input.data, N, input.world, uvDx, uvDy, dPx, dPy, front, true, reefDirect( input.world*40.0, N ), reefAmbient( input.world*40.0, N ) );
+ if (( cs.a < 0.5 || fadedOut( input.clip.xy, input.fade ) )) { discard; }
+ return float4( cs.rgb, 1.0 );
 }

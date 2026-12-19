@@ -87,7 +87,9 @@ impl Inputs {
         // Blue Water even with zero added airglow. Fade in a night-only EV offset;
         // retain upstream standalone exposure and all physical lighting inputs.
         let night_offset=if day.engine.is_some(){-2.0*day.night_visibility}else{0.};
-        let mut look=super::display_state::FrozenLook::new(&day,shares,&state,key_lift,self.sky_fill,self.exposure_offset+night_offset)?;
+        let sunset_offset=if day.engine.is_some_and(|e|e.sun_experiments&8!=0){low_sun_exposure_hold(day.elevation)}else{0.};
+        let mut look=super::display_state::FrozenLook::new(&day,shares,&state,key_lift,self.sky_fill,self.exposure_offset+night_offset+sunset_offset)?;
+
         look.sea_haze=super::display_state::SeaHaze::new(&haze,self.band_push,f64::from(scale)).map_err(|e|eprintln!("[PONLAI] sea haze: {e}")).ok();
         // LightShafts.ts `update`'s fogVisibility: the haze's transmittance toward the flare's body
         // from the eye (VolumetricHaze.ts `transmittance`)
@@ -120,4 +122,19 @@ impl Inputs {
         assert_eq!(r.view.pre_exposure,4.);assert_eq!(r.state.get("clouds.camXZ"),Some(&[2.,4.][..]));
         assert_eq!(r.look.sky_fill,1.);assert_eq!(r.look.offset,0.);assert_eq!(r.state.get("clouds.evolve"),Some(&[2.5][..]));assert_eq!(r.key.scene_digest,[0;32]);
     }
+}
+
+/// r_ponlaiSunsetHazeAB bit 2 (sun_experiments 8). JKA display calibration, NOT upstream: the incident
+/// meter exposes for a level white card, whose light falls with the sun's sine, so near the horizon it
+/// opens the exposure while the sky about the sun stays bright and clips white. Hold the sky's EV down
+/// by LOW_SUN_HOLD stops while the sun is low (measured at costadelsol, sun 3.5 degrees: -2 shows the
+/// disc, -3 the disc and an orange horizon, about Blue Water's dusk level), easing out to the upstream
+/// exposure by 8 degrees (from 2 at full hold; from 12 it dulled a still-blue sky at 7 degrees) and,
+/// after sunset, into the night offset by -6 degrees. Exposing for the
+/// sky's geometric mean instead (upstream's sky share at 1) was measured brighter, not darker: a
+/// sunset sky's mean is dim and the band about the sun lies many stops over it.
+const LOW_SUN_HOLD:f64=-3.0;
+fn low_sun_exposure_hold(elevation:f64)->f64{
+    let s=|a:f64,b:f64,x:f64|{let t=((x-a)/(b-a)).clamp(0.,1.);t*t*(3.-2.*t)};
+    LOW_SUN_HOLD*(1.-s(2.,8.,elevation))*s(-6.,-1.,elevation)
 }

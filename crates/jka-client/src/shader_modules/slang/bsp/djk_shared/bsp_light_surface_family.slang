@@ -52,7 +52,12 @@ let fully_realtime = (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 
     if (static_receiver && (lighting_settings.baked_sun_debug_mode.w & (1u<<11u))!=0u) return unshadowed;
     if (ENABLE_TIDEWATER_LIGHTING && lighting_settings.baked_sun_debug_mode.x == 0u && (!static_receiver || tw_static_unhooked)) {
         // A separated/realtime remainder is indirect; an unseparated lightmap is direct by policy.
-        let separated = !static_receiver && (fully_realtime || (!cached_vertex && !composed_lightmap_receiver(input)));
+        // The lightmap is only separated when remove_baked_sun took a sun out (removal strength)
+        // or a runtime sun is added back below; with neither (vanilla lighting) the baked sun is
+        // still in it and keeps the direct term (caustics, as an unhooked lightmap gets).
+        let sun_taken_out = lighting_settings.baked_sun_direction_strength.w > 0.0
+            || (ENABLE_RUNTIME_CELESTIAL && lighting_settings.runtime_sun_radiance.w >= 0.5);
+        let separated = !static_receiver && (fully_realtime || (!cached_vertex && !composed_lightmap_receiver(input) && sun_taken_out));
         unshadowed *= separated ? twAmbient(input.world_position, input.world_normal) : twDirect(input.world_position, input.world_normal);
     }
     var remaining = unshadowed;

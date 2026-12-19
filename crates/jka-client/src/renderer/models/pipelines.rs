@@ -40,7 +40,7 @@ impl DynamicModelRenderer {
         for mode in self.draws.iter().map(|draw|draw.alpha_mode) {
             let slot=&mut self.studio_capture_pipelines[mode.index()];
             if slot.is_none() {
-                let layout=if mode==DynamicModelAlphaMode::Glass {&self.glass_pipeline_layout}else{&self.pipeline_layout};
+                let layout=if mode==DynamicModelAlphaMode::Glass {&self.glass_pipeline_layout}else{&self.lit_pipeline_layout};
                 *slot=Some(create_dynamic_model_pipeline_inner(device,layout,&self.shader,
                     self.fx_sprite_surface_format,self.fx_sprite_samples,mode,
                     self.legacy_fog_compiled,self.model_wet_compiled,false,false,true));
@@ -117,7 +117,7 @@ impl DynamicModelRenderer {
         if skin {
             let key = PipelineJobKey::new("ghoul2-model", index as u32, config);
             let device = device.clone();
-            let layout = if alpha_mode == DynamicModelAlphaMode::Glass { self.glass_skin_pipeline_layout.clone() } else { self.skin_pipeline_layout.clone() };
+            let layout = if alpha_mode == DynamicModelAlphaMode::Glass { self.glass_skin_pipeline_layout.clone() } else { self.lit_skin_pipeline_layout.clone() };
             let shader = self.skin_shader.clone();
             let legacy_fog = self.legacy_fog_compiled;
             let model_wet = self.model_wet_compiled;
@@ -137,7 +137,7 @@ impl DynamicModelRenderer {
         } else {
             let key = PipelineJobKey::new("dynamic-model", index as u32, config);
             let device = device.clone();
-            let layout = if alpha_mode == DynamicModelAlphaMode::Glass { self.glass_pipeline_layout.clone() } else { self.pipeline_layout.clone() };
+            let layout = if alpha_mode == DynamicModelAlphaMode::Glass { self.glass_pipeline_layout.clone() } else { self.lit_pipeline_layout.clone() };
             let shader = self.shader.clone();
             let legacy_fog = self.legacy_fog_compiled;
             let model_wet = self.model_wet_compiled;
@@ -171,7 +171,7 @@ impl DynamicModelRenderer {
         let config = pipeline_hash(&(surface_format, samples, self.legacy_fog_compiled, self.model_wet_compiled, self.tidewater_receiver.generation().is_some()));
         let key = PipelineJobKey::new("ghoul2-model-source", alpha_mode.index() as u32, config);
         let device = device.clone();
-        let layout = if alpha_mode == DynamicModelAlphaMode::Glass { self.glass_skin_pipeline_layout.clone() } else { self.skin_pipeline_layout.clone() };
+        let layout = if alpha_mode == DynamicModelAlphaMode::Glass { self.glass_skin_pipeline_layout.clone() } else { self.lit_skin_pipeline_layout.clone() };
         let shader = self.skin_shader.clone();
         let legacy_fog = self.legacy_fog_compiled;
         let model_wet = self.model_wet_compiled;
@@ -204,7 +204,7 @@ impl DynamicModelRenderer {
         if skin {
             let key = PipelineJobKey::new("ghoul2-model-glow", index as u32, config);
             let device = device.clone();
-            let layout = if alpha_mode == DynamicModelAlphaMode::Glass { self.glass_skin_pipeline_layout.clone() } else { self.skin_pipeline_layout.clone() };
+            let layout = if alpha_mode == DynamicModelAlphaMode::Glass { self.glass_skin_pipeline_layout.clone() } else { self.lit_skin_pipeline_layout.clone() };
             let shader = self.skin_shader.clone();
             let legacy_fog = self.legacy_fog_compiled;
             let model_wet = self.model_wet_compiled;
@@ -225,7 +225,7 @@ impl DynamicModelRenderer {
         } else {
             let key = PipelineJobKey::new("dynamic-model-glow", index as u32, config);
             let device = device.clone();
-            let layout = if alpha_mode == DynamicModelAlphaMode::Glass { self.glass_pipeline_layout.clone() } else { self.pipeline_layout.clone() };
+            let layout = if alpha_mode == DynamicModelAlphaMode::Glass { self.glass_pipeline_layout.clone() } else { self.lit_pipeline_layout.clone() };
             let shader = self.shader.clone();
             let legacy_fog = self.legacy_fog_compiled;
             let model_wet = self.model_wet_compiled;
@@ -433,7 +433,7 @@ impl DynamicModelRenderer {
                     self.planar_model_pipelines[index] = Some(pipeline);
                 } else {
                     let device = device.clone();
-                    let layout = self.pipeline_layout.clone();
+                    let layout = self.lit_pipeline_layout.clone();
                     let shader = self.shader.clone();
                     let legacy_fog = self.legacy_fog_compiled;
                     let model_wet = self.model_wet_compiled;
@@ -457,7 +457,7 @@ impl DynamicModelRenderer {
                     *pipeline = Some(ready);
                 } else {
                     let device = device.clone();
-                    let layout = self.skin_pipeline_layout.clone();
+                    let layout = self.lit_skin_pipeline_layout.clone();
                     let shader = self.skin_shader.clone();
                     let legacy_fog = self.legacy_fog_compiled;
                     let model_wet = self.model_wet_compiled;
@@ -477,7 +477,7 @@ impl DynamicModelRenderer {
                     if let Some(ready) = jobs.take_ready(key) {
                         self.camera_portal_model_pipelines[index] = Some(ready);
                     } else {
-                        let device = device.clone(); let layout = self.pipeline_layout.clone();
+                        let device = device.clone(); let layout = self.lit_pipeline_layout.clone();
                         let shader = self.shader.clone(); let fog = self.legacy_fog_compiled;
                         let wet = self.model_wet_compiled;
                         jobs.request(key, "camera portal MD3 variant", move || {
@@ -495,7 +495,7 @@ impl DynamicModelRenderer {
                     let key = PipelineJobKey::new(kind, index as u32, config);
                     if let Some(ready) = jobs.take_ready(key) { *pipeline = Some(ready); }
                     else {
-                        let device = device.clone(); let layout = self.skin_pipeline_layout.clone();
+                        let device = device.clone(); let layout = self.lit_skin_pipeline_layout.clone();
                         let shader = self.skin_shader.clone(); let fog = self.legacy_fog_compiled;
                         let wet = self.model_wet_compiled;
                         jobs.request(key, "camera portal Ghoul2 variant", move || {
@@ -793,6 +793,7 @@ impl DynamicModelRenderer {
         surface_format: wgpu::TextureFormat,
         samples: u32,
     ) {
+        self.ensure_static_impostor_wire(jobs, device, surface_format, samples);
         let config = pipeline_hash(&(surface_format, samples));
         if !self.draws.is_empty() && self.wireframe_pipeline.is_none() {
             let key = PipelineJobKey::new("dynamic-wireframe", 0, config);
@@ -882,14 +883,35 @@ impl DynamicModelRenderer {
         reverse_z: bool,
         unclipped_depth: bool,
     ) {
-        let slot = usize::from(reverse_z);
+        self.ensure_entity_shadow_slot(jobs, device, usize::from(reverse_z), reverse_z, unclipped_depth, crate::renderer::depth_format());
+    }
+
+    /// cg_shadows 3 character atlas: forward-Z, 16-bit depth (slot 2).
+    pub(in crate::renderer) fn ensure_character_map_pipelines(
+        &mut self,
+        jobs: &mut PipelineJobManager,
+        device: &wgpu::Device,
+        unclipped_depth: bool,
+    ) {
+        self.ensure_entity_shadow_slot(jobs, device, 2, false, unclipped_depth, wgpu::TextureFormat::Depth16Unorm);
+    }
+
+    fn ensure_entity_shadow_slot(
+        &mut self,
+        jobs: &mut PipelineJobManager,
+        device: &wgpu::Device,
+        slot: usize,
+        reverse_z: bool,
+        unclipped_depth: bool,
+        format: wgpu::TextureFormat,
+    ) {
         if self.entity_shadow_pipelines[slot].is_some() {
             return;
         }
         let key = PipelineJobKey::new(
             "entity-shadow",
             slot as u32,
-            pipeline_hash(&(reverse_z, unclipped_depth)),
+            pipeline_hash(&(reverse_z, unclipped_depth, format)),
         );
         if let Some(pipelines) = jobs.take_ready::<[wgpu::RenderPipeline; 4]>(key) {
             self.entity_shadow_pipelines[slot] = Some(pipelines);
@@ -920,6 +942,7 @@ impl DynamicModelRenderer {
                     false,
                     reverse_z,
                     unclipped_depth,
+                    format,
                     "JKA entity shadow pipeline",
                 ),
                 create_entity_shadow_pipeline(
@@ -930,6 +953,7 @@ impl DynamicModelRenderer {
                     true,
                     reverse_z,
                     unclipped_depth,
+                    format,
                     "JKA entity shadow alpha-test pipeline",
                 ),
                 create_entity_shadow_pipeline(
@@ -940,6 +964,7 @@ impl DynamicModelRenderer {
                     false,
                     reverse_z,
                     unclipped_depth,
+                    format,
                     "JKA Ghoul2 entity shadow pipeline",
                 ),
                 create_entity_shadow_pipeline(
@@ -950,6 +975,7 @@ impl DynamicModelRenderer {
                     true,
                     reverse_z,
                     unclipped_depth,
+                    format,
                     "JKA Ghoul2 entity shadow alpha-test pipeline",
                 ),
             ]
@@ -1860,7 +1886,7 @@ pub(in crate::renderer) fn create_world_wireframe_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format(),
             depth_write_enabled: Some(false),
-            depth_compare: Some(camera_depth_compare()),
+            depth_compare: Some(wgpu::CompareFunction::Always),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),

@@ -403,6 +403,10 @@ pub struct Shader {
     /// q3map/q3map2 authored area-emitter intensity. Zero means this shader
     /// is not a surface light.
     pub surface_light: f32,
+    /// Q3Map2 hemispherical light (intensity, iteration count).
+    pub sky_light: Option<(f32, u32)>,
+    /// Explicit compiler light chromaticity (peak normalized at use).
+    pub light_rgb: Option<[f32; 3]>,
     /// Optional image used by q3map to derive the emitter chromaticity.
     pub light_image: Option<String>,
     /// Optional q3map area-light subdivision size in map units.
@@ -1394,6 +1398,21 @@ fn parse_shader_directive(
                 .filter(|value| value.is_finite())
                 .unwrap_or(0.0)
                 .max(0.0);
+        }
+        "q3map_skylight" => {
+            let v = numbers(args)?;
+            if v.len() < 2 || v.iter().any(|x| !x.is_finite()) {
+                return Err("expected q3map_skylight intensity iterations".into());
+            }
+            // q3map2 ParseShaderFile: value_maximize(value, 0), value_maximize(iterations, 2).
+            shader.sky_light = Some((v[0].max(0.0), v[1].max(2.0) as u32));
+        }
+        "q3map_lightrgb" => {
+            let v = numbers(args)?;
+            if v.len() != 3 || v.iter().any(|x| !x.is_finite()) {
+                return Err("expected q3map_lightRGB r g b".into());
+            }
+            shader.light_rgb = Some([v[0].max(0.0), v[1].max(0.0), v[2].max(0.0)]);
         }
         "q3map_lightimage" => shader.light_image = args.first().cloned(),
         "q3map_lightsubdivide" => {

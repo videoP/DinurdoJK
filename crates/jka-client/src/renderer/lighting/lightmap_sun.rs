@@ -621,7 +621,9 @@ struct Key {
 fn needs_static_replacement_sun(
     cache: bool, debug_mode: u32, csm: bool, relighting_mode: u8, sun_override: bool,
 ) -> bool {
-    cache && debug_mode == 0 && csm && !(sun_override && relighting_mode >= 2)
+    cache && debug_mode == 0
+        && (csm || (sun_override && relighting_mode == 1))
+        && !(sun_override && relighting_mode >= 2)
 }
 
 /// Only replacement sunlight depends on the player's sun direction. Sky
@@ -1276,6 +1278,12 @@ impl LocalPathScratch {
     }
 }
 
+/// Deterministic centered integration points; shared by CPU evaluation and
+/// GPU receiver prefetch so cache keys use identical floating-point offsets.
+fn aa_offset(index:usize, grid:usize) -> f32 {
+    (index as f32 + 0.5) / grid as f32 - 0.5
+}
+
 /// Bake one fixture at one resolution. Irradiance (including emitter shape,
 /// falloff and normal response) is distinct from visibility. Only a bounded,
 /// contribution-ranked set of cells is allowed to generate retained detail.
@@ -1367,14 +1375,22 @@ fn bake_local_layer(
         }).collect();
     }
     let detailed=work.iter().filter(|(_,r)|r.is_some()).count();
+    let resolved_grid = super::cached_world_layout::resolved_aa_grid(aa);
     let work_len=work.len();
     let refine_done=AtomicU32::new(0);
-    let updates: Vec<_>=work.par_chunks(if path_mode && batch.is_some(){8192}else if batch.is_some(){2048}else{32}).map(|chunk| {
+    // Bound each dense AA batch to at most 32768 receiver sub-samples;
+    // keep the old paths' chunk policy and GPU batch behavior unchanged.
+    let chunk_size = if let Some(grid) = resolved_grid {
+        if batch.is_some() { 32768 / (grid * grid) } else { 32 }
+    } else if path_mode && batch.is_some(){8192}else if batch.is_some(){2048}else{32};
+    let updates: Vec<_>=work.par_chunks(chunk_size).map(|chunk| {
         let mut cached=HashMap::<(usize,u32,u32),(f32,f32)>::new();
         if let Some(batch)=batch {
-            for phase in 0..2 {
+            let phases = if resolved_grid.is_some() {1} else {2};
+            for phase in 0..phases {
                 let mut points=Vec::new();let mut keys=Vec::new();
                 for &(i,reference) in chunk {
+                    if resolved_grid.is_some() && cancel.load(Ordering::Relaxed) {break;}
                     let mut sample=|dx:f32,dy:f32,reference:usize| {
                         let k=(i,dx.to_bits(),dy.to_bits());
                         if let Some(&v)=cached.get(&k){return v.1;}
@@ -1387,7 +1403,10 @@ fn bake_local_layer(
                         if phase==0 {for y in 0..4 {for x in 0..4 {sample((x as f32+0.5)*0.25-0.5,(y as f32+0.5)*0.25-0.5,reference);}}}
                         else {crate::renderer::static_ao::adaptive_density::refine_edge((score(i)/color_max.max(1e-8)*0.015625).max(1e-8),0.015625,|[dx,dy]|[sample(dx,dy,reference)],|_,_|{});}
                     } else if phase==0 && aa>=2 && visibility(i).is_some() {
-                        for dy in [-0.25,0.25] {for dx in [-0.25,0.25] {sample(dx,dy,ids[i]);}}
+                        let grid = resolved_grid.unwrap_or(2);
+                        for y in 0..grid { for x in 0..grid {
+                            sample(aa_offset(x,grid),aa_offset(y,grid),ids[i]);
+                        }}
                     }
                 }
                 for (k,v) in keys.into_iter().zip(batch(&points)){cached.insert(k,v);}
@@ -1416,6 +1435,20 @@ fn bake_local_layer(
             }
             let center=visibility(i)?;
             let incident=traced[i].0;
+            if let Some(grid)=resolved_grid {
+                // The dense lightmap owns the complete answer. Integrate actual
+                // fixture energy (visibility, distance, cosine and falloff)
+                // on the final texel footprint rather than emitting an RGB tile.
+                let fallback=traced[i].1.max(0.0);
+                let mut sum=0.0;
+                for y in 0..grid { for x in 0..grid {
+                    if cancel.load(Ordering::Relaxed) {return None;}
+                    let dx=aa_offset(x,grid); let dy=aa_offset(y,grid);
+                    sum+=subluxel_receiver_owned(receivers,ids,size,i,dx,dy,terminator,ids[i],true)
+                        .map_or(fallback,|hit|eval(i,dx,dy,hit).1.max(0.0));
+                }}
+                return Some((i,sum/(grid*grid) as f32,None));
+            }
             let value=if aa==1 {
                 let [w,h]=size.map(|s|s as usize);
                 let x=(i%w) as i32; let y=(i/w) as i32;
@@ -1784,7 +1817,9 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     }
     let toward = -Vec3::from_array(key.direction).normalize_or_zero();
     let distance_profile = key.bake_sun && key.angular_diameter_cdeg != 0 && key.cloud_coverage_steps == 0;
-    let shared_contours = key.bake_sun && key.cloud_coverage_steps == 0 && (distance_profile || key.aa == 3);
+    let resolved_grid = super::cached_world_layout::resolved_aa_grid(key.aa);
+    let shared_contours = key.bake_sun && key.cloud_coverage_steps == 0
+        && (distance_profile || key.aa == 3 || resolved_grid.is_some());
     let half_tangent=(f32::from(key.angular_diameter_cdeg)*0.005).to_radians().tan();
     let sun_directions=sun_sample_directions(toward,key.cloud_coverage_steps,key.angular_diameter_cdeg);
     let fallback_directions=sun_fallback_directions(toward,half_tangent);
@@ -2402,7 +2437,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
         // GPU/CPU lightmap mutation or per-ray atomic overhead is introduced.
         let edge_pages: Vec<_> = samples.par_iter().zip(&pages).zip(&key.sizes).zip(&page_ids)
             .map(|(((receiver_samples, flux), &size), ids)| {
-                let edges=sun_edge_indices(receivers, ids, receiver_samples, flux, size, toward, retain_fine);
+                let edges=sun_edge_indices(receivers, ids, receiver_samples, flux, size, toward, retain_fine || resolved_grid.is_some());
                 let work=if retain_fine { adaptive_sun_work(receivers,ids,size,&edges) }
                     else { edges.into_iter().map(|i|(i,None)).collect() };
                 (ids, work)
@@ -2523,6 +2558,39 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                         let sample=receiver_samples[i]?;
                         let facing=Vec3::from_array(sample.normal).dot(toward).max(0.0);
                         if facing <= 0.0 { return None; }
+                        if let Some(grid)=resolved_grid {
+                            // Use the validated straight-contour solver where
+                            // available. Corners, thin occluders and ambiguous
+                            // geometry fall back to the true sub-texel rays.
+                            // Both paths collapse the samples to one visibility
+                            // integral on the final lightmap grid.
+                            let reference=ids[i];
+                            if let (Some(profile),Some(owner))=(profiles.get(page),receivers.get(reference).map(|t|t.owner)) {
+                                if let Some(resolved)=profile.resolve_grid(i,owner,grid,cancel,
+                                    |sx,sy| subluxel_receiver_owned(receivers,ids,size,i,
+                                        aa_offset(sx,grid),aa_offset(sy,grid),key.terminator,reference,false),
+                                    hard_sun,
+                                    |hit,hard| if distance_profile {soften_flux(profile,i,reference,hit,hard)} else {hard}) {
+                                    if cancel.load(Ordering::Relaxed) {return None;}
+                                    shared_cells.fetch_add(u64::from(resolved.analytic),Ordering::Relaxed);
+                                    shared_rays.fetch_add(resolved.hard_rays as u64,Ordering::Relaxed);
+                                    shared_saved.fetch_add((grid*grid-resolved.hard_rays) as u64,Ordering::Relaxed);
+                                    return Some((i,facing*resolved.mean_visibility.clamp(0.0,1.0),None));
+                                }
+                            }
+                            let fallback=(flux[i]/facing).clamp(0.0,1.0);
+                            let mut sum=0.0;
+                            for sy in 0..grid { for sx in 0..grid {
+                                if cancel.load(Ordering::Relaxed) {return None;}
+                                let hit=subluxel_receiver_owned(receivers,ids,size,i,
+                                    aa_offset(sx,grid),aa_offset(sy,grid),key.terminator,reference,true);
+                                sum+=hit.map_or(fallback,|hit| {
+                                    let subf=Vec3::from_array(hit.normal).dot(toward).max(0.0);
+                                    if subf>0.0 {(fine_sun_flux(i,reference,hit)/subf).clamp(0.0,1.0)} else {0.0}
+                                });
+                            }}
+                            return Some((i,facing*(sum/(grid*grid) as f32).clamp(0.0,1.0),None));
+                        }
                         // Reconstruct true geometry on demand; never allocate a
                         // high-resolution page of positions or normals. The
                         // shared AO subdivision is retained as the dense
@@ -2558,6 +2626,14 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                         flux[i]=value;
                         if let Some(fine)=fine { fine_cells.push((i,fine)); }
                     }
+                    if resolved_grid.is_some() {
+                        // Fill the original one-luxel gutter *after* the final
+                        // resolve, rather than filtering stale pilot values.
+                        for (i,sample) in receiver_samples.iter().enumerate() {
+                            if sample.is_none() { flux[i]=-1.0; }
+                        }
+                        fill_chart_border(&mut flux[..receiver_samples.len()],size);
+                    }
                 }
             });
         if retain_fine && !cancel.load(Ordering::Relaxed) {
@@ -2581,7 +2657,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     // authoritative: a vertex-colored sibling must not receive another sky
     // multiplier over an already composed lightmap. Stages share a geometry
     // range, so classify that range once before tracing any vertex.
-    if key.aa==3 && shared_contours && !sun_disk_hit {
+    if (key.aa==3 || resolved_grid.is_some()) && shared_contours && !sun_disk_hit {
         rverbose!(2, "[WorldLighting] shared AA/penumbra: {} analytic cells, {} hard validation/fallback rays, {} spatial hard rays avoided (excludes contour construction and other fallback work)",
             shared_cells.load(Ordering::Relaxed),shared_rays.load(Ordering::Relaxed),shared_saved.load(Ordering::Relaxed));
     }
@@ -2984,8 +3060,8 @@ impl Renderer {
     /// Common frame-boundary entry: commands only change inputs. Old results
     /// cannot be used after a sun/material change, even while a worker finishes.
     pub(in crate::renderer) fn sync_static_sun_lightmaps(&mut self) {
-        // The cached static illumination needs flux/occlusion from the same
-        // direction as the runtime CSM. Only its DIRECTION is part of the key;
+        // Cached static illumination needs flux/occlusion even when moving
+        // shadows are Off or Blob. Only its DIRECTION is part of the key;
         // moving the intensity slider must not re-raytrace static geometry.
         let sun = if self.sun_override {
             self.relit_celestial()
@@ -3011,7 +3087,13 @@ impl Renderer {
         // and the clear-sky penumbra path is kept. No rebake on cloud edits.
         let cloud_coverage_steps = 0u8;
         let angular_diameter_cdeg = if bake_sun && cached_texel != 0 {
-            (self.baked_sun_angular_diameter.clamp(0.0,4.0)*100.0).round() as u16
+            let (stored, size) = if self.sun_override && self.blue_water_night() {
+                (self.baked_moon_angular_diameter, self.blue_water_environment.moon_size)
+            } else {
+                (self.baked_sun_angular_diameter, self.blue_water_environment.sun_size)
+            };
+            let diameter = crate::ui::VideoSettings::shadow_diameter(stored, size);
+            (diameter.clamp(0.0,4.0)*100.0).round() as u16
         } else {0};
         let light_sources = self.added_map_light_sources();
         let light_strengths = self.added_map_light_strengths;
@@ -3166,7 +3248,7 @@ impl Renderer {
         state.source_sizes = base.clone();
         let generated = if cached_texel != 0 {
             let triangles = world.static_ao_source.as_ref().map_or(state.geometry.as_ref().unwrap().receivers.as_slice(), |source| source.lightmap_triangles.as_slice());
-            super::cached_world_layout::direct_sizes(triangles, &base, cached_texel, &self.device.limits())
+            super::cached_world_layout::direct_sizes(triangles, &base, cached_texel, aa, &self.device.limits())
         } else { base.clone() };
         let key = Key {
             run,
@@ -3578,6 +3660,9 @@ mod tests {
 
     #[test]
     fn sky_and_local_cache_keys_ignore_live_sun_edits_but_baked_sun_does_not() {
+        assert!(needs_static_replacement_sun(true, 0, false, 1, true),
+            "Baked static sunlight must not depend on player shadows");
+        assert!(!needs_static_replacement_sun(true, 0, false, 2, true));
         assert!(needs_static_replacement_sun(true, 0, true, 1, true),
             "Baked relighting recomputes replacement sunlight when its direction changes");
         assert!(!needs_static_replacement_sun(true, 0, true, 2, true),

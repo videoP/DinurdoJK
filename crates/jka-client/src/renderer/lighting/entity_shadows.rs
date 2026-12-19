@@ -5,7 +5,7 @@ use crate::renderer::{
     BEVY_CSM_OVERLAP_PROPORTION, BEVY_CSM_SHADOW_DEPTH_BIAS, BEVY_CSM_SHADOW_NORMAL_BIAS,
     ENTITY_SHADOW_CAMERAS, ENTITY_SHADOW_MAX_STRENGTH,
     ENTITY_SHADOW_MIN_ELEVATION, ENTITY_SHADOW_RADIUS, ENTITY_SHADOW_SMOOTHING_SECONDS,
-    SHADOW_CASCADES, SHADOW_MAP_SIZE,
+    SHADOW_CASCADES,
 };
 
 /// Conservative light-space footprint of the live caster pass. Empty regions
@@ -241,7 +241,7 @@ impl Renderer {
         // Bias the window toward where the camera is looking; characters behind
         // the viewer cast onto nothing visible.
         let centre = camera.position + camera.forward() * (radius * 0.45);
-        let texel_size = (2.0 * radius) / SHADOW_MAP_SIZE as f32;
+        let texel_size = (2.0 * radius) / self.shadow_resources.size as f32;
         let centre_right = centre.dot(right);
         let centre_up = centre.dot(light_up);
         let snapped_centre = centre
@@ -268,7 +268,7 @@ impl Renderer {
     ) {
         let direction = self.entity_shadow.direction;
         let forward = camera.forward();
-        let texel_size = (2.0 * ENTITY_SHADOW_RADIUS) / SHADOW_MAP_SIZE as f32;
+        let texel_size = (2.0 * ENTITY_SHADOW_RADIUS) / self.shadow_resources.size as f32;
         let receiver = ShadowReceiverUniform {
             dynamic_coverage: [[0;4]; SHADOW_CASCADES],
             view_proj: std::array::from_fn(|index| {
@@ -289,7 +289,7 @@ impl Renderer {
                 if enabled { 1.0 } else { 0.0 },
             ],
             params: [
-                SHADOW_MAP_SIZE as f32,
+                self.shadow_resources.size as f32,
                 0.00025,
                 ENTITY_SHADOW_MAX_STRENGTH * self.entity_shadow.strength,
                 0.0,
@@ -407,7 +407,7 @@ impl Renderer {
                 if enabled { 1.0 } else { 0.0 },
             ],
             params: [
-                SHADOW_MAP_SIZE as f32,
+                self.shadow_resources.size as f32,
                 0.00035,
                 // Non-explicit relighting darkens the existing lightmap with
                 // CSM. Match that contrast to the overcast static lightmap.

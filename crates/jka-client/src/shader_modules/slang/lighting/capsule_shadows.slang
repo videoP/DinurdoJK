@@ -1,20 +1,11 @@
-// Native Slang translation of capsule_shadows.wgsl (V5). Keep both in sync.
-// Direct shadows: a sun term gated per receiver by the cached authored-sun
-// map, and a lightgrid + lamp term that takes over where the sun is blocked.
+// Realistic (cg_shadows 2) character shadows. Each nearby character is a
+// shadow-map tile per selected light (Godot proposal #5841 per-object
+// shadows); penumbrae come from image space gathering (Robison & Shirley,
+// HPG 2009). Lights: sunlight gated per receiver by the authored-sun map,
+// plus independent lamp/lightgrid sources. Native Slang only.
 #ifndef DJK_SAMPLE_COUNT
 #define DJK_SAMPLE_COUNT 1
 #endif
-#ifndef DJK_MESH_ENABLED
-#define DJK_MESH_ENABLED false
-#endif
-#ifndef DJK_V4_REFERENCE
-#define DJK_V4_REFERENCE false
-#endif
-#ifdef DJK_MESH_QUERY
-[[vk::binding(0,1)]] RaytracingAccelerationStructure mesh_scene;
-#endif
-static const bool V4_REFERENCE = DJK_V4_REFERENCE;
-static const bool MESH_ENABLED = DJK_MESH_ENABLED;
 static const uint SAMPLE_COUNT = DJK_SAMPLE_COUNT;
 static const uint TILE = 8;
 // sun_view_proj/sun: the cached authored-sun map (shadow + sky layer 4) and
@@ -22,7 +13,6 @@ static const uint TILE = 8;
 struct CameraData { column_major float4x4 inv_view_proj; float4 eye; column_major float4x4 view_proj; uint4 tile;
     column_major float4x4 sun_view_proj; float4 sun; float4 screen;
     column_major float4x4 csm_view_proj[4]; float4 csm_texel_sizes; float4 csm_splits; float4 csm_forward; float4 csm_params; };
-struct Capsule { float4 a; float4 b; };
 // light: toward the sun (or the grid light without a sun), w unused.
 // params: any direct, unused, sun reach, unused. grid: toward the
 // lightgrid + lamp light, w = its reach. weights: x sun, z grid where the
@@ -44,7 +34,6 @@ uint2 depth_dims() { uint w,h; depth_tex.GetDimensions(w,h); return uint2(w,h); 
 float load_depth(int2 q,uint i) { return depth_tex.Load(int3(q,0)); }
 float4 load_receiver(int2 q,uint i) { return receiver_tex.Load(int3(q,0)); }
 #endif
-[[vk::binding(2,0)]] StructuredBuffer<Capsule> capsules;
 [[vk::binding(3,0)]] StructuredBuffer<Group> groups;
 [[vk::binding(5,0)]] StructuredBuffer<uint2> tile_masks;
 [[vk::binding(6,0)]] [vk::image_format("rgba16f")] RWTexture2D<float4> half_out;
@@ -111,36 +100,6 @@ float3 receiver_normal(int2 q, float3 p, Receiver r) {
     let n=raw/nl;
     return (dot(n,camera.eye.xyz-p)<0.0 ? -n : n);
 }
-float3 closest_on_segment(float3 p, float3 a, float3 b) {
-    let ab=b-a;return a+ab*clamp(dot(p-a,ab)/max(dot(ab,ab),1e-6),0.0,1.0);
-}
-// soft: minimum cone radius and its growth per unit along the light. The
-// sun has slow cone growth with a configurable softness floor; the grid light is
-// an area/bounce estimate (wide, faint).
-float direct_occ(float3 p, float3 l, float3 a, float3 b, float r, float reach, float2 soft, float fade_start) {
-    // Preserve V3 integrator 1's finite-spine penumbra. Reject axial misses
-    // before solving closest points. Allow an actual world receiver inside a
-    // fitted capsule (e.g. a foot on the floor) to receive its contact shadow.
-    let ab=b-a;let q=a-p;let ll=dot(ab,ab);let dl=dot(ab,l);
-    let qa=dot(q,l);let qb=qa+dl;
-    if (max(qa,qb)<-r || min(qa,qb)>reach+r) {return 0.0;}
-    let denom=max(ll-dl*dl,0.0);
-    var s=clamp((dl*qa-dot(ab,q))/max(denom,1e-6),0.0,1.0);
-    if (ll>1e-6 && denom<=ll*1e-5 && abs(dl)>1e-6) {
-        let near=max(0.0,min(qa,qb));let far=min(reach,max(qa,qb));
-        if (far>near) {s=clamp(((near+far)*0.5-qa)/dl,0.0,1.0);}
-    }
-    var t=clamp(qa+dl*s,0.0,reach);
-    s=clamp(dot(l*t-q,ab)/max(ll,1e-6),0.0,1.0);
-    let v=q+ab*s;let along=dot(v,l);t=clamp(along,0.0,reach);
-    if (along < -r || along>reach+r) {return 0.0;}
-    let cone=max(soft.x,t*soft.y);
-    let off=v-l*t;let dd=dot(off,off);
-    if (dd>=(r+cone)*(r+cone)) {return 0.0;}
-    let penumbra=1.0-smoothstep(max(r-cone,0.0),r+cone,sqrt(dd));
-    let coverage=min(1.0,r*r/(cone*cone));
-    return penumbra*coverage*(1.0-smoothstep(reach*fade_start,reach,max(along,0.0)));
-}
 uint2 tile_mask(int2 q) {
     let tile=uint2(q)/(TILE*2u);
     return tile_masks[tile.y*camera.tile.x+tile.x];
@@ -162,14 +121,6 @@ bool direct_bounds(Group g, float3 p, float3 l, float reach, float2 soft) {
         }
     }
     return true;
-}
-bool in_sun_bounds(Group g, float3 p) {
-    return g.params.x>0.0 && g.weights.x>0.0
-        && direct_bounds(g,p,g.light.xyz,g.params.z,float2(g.low.w,g.weights.y));
-}
-bool in_grid_bounds(Group g, float3 p) {
-    return g.params.x>0.0 && g.weights.z>0.0
-        && direct_bounds(g,p,g.grid.xyz,g.grid.w,float2(g.low.w,g.weights.w));
 }
 // Per-light ray bounds reject unrelated directions before capsule work.
 bool light_ray(Group g, DirectLight light, float3 p, out float3 dir, out float reach, out float attenuation) {
@@ -197,27 +148,10 @@ uint2 candidate_mask(float3 p, uint2 mask) {
         var bits=mask[word];
         while (bits!=0u) {
             let bit=uint(firstbitlow(bits));bits=bits&(bits-1u);
-            let g=groups[word*32u+bit];
-            if (g.span.w>0u) {
-                if (any_direct_light(g,p)) {candidate[word]|=1u<<bit;}
-                continue;
-            }
-            if (in_sun_bounds(g,p)) {candidate[word]|=1u<<bit;continue;}
-            if (!in_grid_bounds(g,p)) {continue;}
-            candidate[word]|=1u<<bit;
+            if (any_direct_light(groups[word*32u+bit],p)) {candidate[word]|=1u<<bit;}
         }
     }
     return candidate;
-}
-// Only model surfaces need protection against intersecting their own fitted
-// proxies. Suppress a local capsule smoothly, never the entire caster, so
-// other limbs and other characters can still cast shadows on the receiver.
-// World receivers keep the exact V4 ground-contact behavior.
-float model_proxy_weight(float3 p, float3 n, float3 a, float3 b, float r) {
-    let v=closest_on_segment(p,a,b)-p;
-    let outside=smoothstep(r*0.85,r*1.2,length(v));
-    let above=smoothstep(-0.1*r,0.25*r,dot(n,v)+r);
-    return outside*above;
 }
 // Static authored-sun visibility of the receiver, from the map-wide cached
 // shadow + sky-admission layer (same test as the world shader's
@@ -262,278 +196,105 @@ float receiver_sun(float3 p, float3 n) {
     }
     return sum*0.2;
 }
-// Debug: x 0.3 outside the map; y dims on a failed sky test, z on a failed
-// caster test (center texel only).
-float3 sun_debug_terms(float3 p, float3 toward) {
-    let clip=mul(camera.sun_view_proj,float4(p+toward*1.5,1.0));
-    if (clip.w<=0.0) {return float3(0.3);}
+// Occluders are per-character shadow-map tiles; a light without a tile
+// casts no character shadow. Penumbrae come from image space gathering
+// (Robison & Shirley, HPG 2009, sec. 3.1): a parameter search for the
+// occluder-distance-driven penumbra radius, then a cross bilateral gather of
+// the hard shadow.
+// params: near, far, perspective, penumbra growth per unit occluder distance.
+// atlas: texel origin, size, world texel size (per unit view depth if perspective).
+struct MapTile { column_major float4x4 view_proj; float4 params; float4 atlas; };
+// region: dispatched half-res rectangle; params: search radius (world),
+// largest kernel radius (half-res pixels), search and gather grid sides.
+struct IsgParams { uint4 region; float4 params; };
+[[vk::binding(12,0)]] StructuredBuffer<MapTile> map_tiles;
+[[vk::binding(13,0)]] StructuredBuffer<uint4> group_maps;
+[[vk::binding(14,0)]] Texture2D<float> map_atlas;
+[[vk::binding(15,0)]] Texture2D<float4> isg_raw;
+[[vk::binding(16,0)]] SamplerState isg_linear;
+[[vk::binding(17,0)]] [vk::image_format("rgba16f")] RWTexture2D<float4> isg_out;
+[[vk::binding(18,0)]] ConstantBuffer<IsgParams> isg_params;
+// Hard visibility of one receiver in one tile: x 2x2 bilinear PCF occlusion,
+// y mean occluder distance along the light, z world texel size there.
+float3 map_occlusion(MapTile t, float3 p, float3 n, float3 toward) {
+    let perspective=t.params.z>0.5;
+    var texel=t.atlas.w;
+    if (perspective) {texel*=max(mul(t.view_proj,float4(p,1.0)).w,1.0);}
+    // Normal offset of 1.5 texels plus half a texel toward the light.
+    let q=p+n*(1.5*texel)+toward*(0.5*texel);
+    let clip=mul(t.view_proj,float4(q,1.0));
+    if (clip.w<=1e-4) {return float3(0.0,0.0,texel);}
     let ndc=clip.xyz/clip.w;
-    if (any(abs(ndc.xy)>=float2(0.995)) || ndc.z<=0.0 || ndc.z>=1.0) {return float3(0.3);}
-    uint w,h,layers;sun_depth.GetDimensions(w,h,layers);
-    let dims=int2(int(w),int(h));
-    let loc=clamp(int2(floor((ndc.xy*float2(0.5,-0.5)+float2(0.5))*float2(dims))),int2(0),dims-int2(1));
-    let sky=sun_sky.Load(int4(loc,SUN_LAYER,0));
-    let caster=sun_depth.Load(int4(loc,SUN_LAYER,0));
-    let sky_ok=sky>0.000001 && sky>=0.5+atan(ndc.z)/3.14159265358979323846-0.0005;
-    let caster_ok=ndc.z+0.00035>=caster;
-    return float3(1.0,sky_ok ? 1.0 : 0.3,caster_ok ? 1.0 : 0.3);
-}
-// Threaded BVH over actual posed model triangles; same packed shape stream.
-// Same parallel-slab rule as the WGSL fallback.
-bool mesh_box(float3 p,float3 inv_d,float3 lo,float3 hi,float reach) {
-    let a=lo-0.0001-p;
-    let b=hi+0.0001-p;
-    let x=a*inv_d; let y=b*inv_d;
-    let entry=min(x,y);
-    let parallel_exit=select(max(a,-b)<=float3(0.0),float3(reach),float3(-1.0));
-    let exit_t=select(inv_d==float3(0.0),parallel_exit,max(x,y));
-    return max(max(0.0,entry.x),max(entry.y,entry.z))<=min(min(reach,exit_t.x),min(exit_t.y,exit_t.z));
-}
-float mesh_triangle(float3 p,float3 d,float3 a,float3 e1,float3 e2,float reach) {
-    let h=cross(d,e2); let det=dot(e1,h);
-    if(abs(det)<1e-7) return reach;
-    let inv=1.0/det; let s=p-a; let u=dot(s,h)*inv;
-    if(u<0.0 || u>1.0) return reach;
-    let q=cross(s,e1); let v=dot(d,q)*inv;
-    if(v<0.0 || u+v>1.0) return reach;
-    let t=dot(e2,q)*inv;
-    return t>0.015 && t<reach ? t : reach;
-}
-float mesh_trace(Group g,float3 p,float3 d,float3 inv_d,float reach,float opaque_end) {
-#ifdef DJK_MESH_QUERY
-    if(g.params.w>0.0) {
-        if(reach<=0.015) return reach;
-        RayDesc ray;
-        ray.Origin=p; ray.Direction=d; ray.TMin=0.015; ray.TMax=reach;
-        RayQuery<RAY_FLAG_NONE> query;
-        query.TraceRayInline(mesh_scene, 0u, uint(g.params.w), ray);
-        // All geometry is opaque. Keep the closest hit for the range fade.
-        while(query.Proceed()) {}
-        if(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT) return query.CommittedRayT();
-        return reach;
+    if (any(abs(ndc.xy)>=float2(1.0)) || ndc.z<=0.0) {return float3(0.0,0.0,texel);}
+    let near=t.params.x;let far=t.params.y;
+    let receiver=perspective ? clip.w : near+ndc.z*(far-near);
+    let size=t.atlas.z;
+    let pos=t.atlas.xy+(ndc.xy*float2(0.5,-0.5)+float2(0.5))*size-float2(0.5);
+    let base=floor(pos);let f=pos-base;
+    let lo=int2(t.atlas.xy);let hi=lo+int2(int(size))-int2(1);
+    var occ=0.0;var dsum=0.0;
+    for(uint k=0u;k<4u;k++) {
+        let o=int2(int(k&1u),int(k>>1u));
+        let z=map_atlas.Load(int3(clamp(int2(base)+o,lo,hi),0));
+        if (z>=0.99999) {continue;}
+        let occluder=perspective ? near*far/(far-z*(far-near)) : near+z*(far-near);
+        let d=receiver-occluder;
+        if (d<=0.0) {continue;}
+        let w=(o.x==1 ? f.x : 1.0-f.x)*(o.y==1 ? f.y : 1.0-f.y);
+        occ+=w;dsum+=d*w;
     }
-#endif
-    uint cursor=g.span.x; let end=cursor+g.span.y; float hit=reach;
-    while(cursor<end) {
-        let node=capsules[cursor]; let escape=uint(node.a.w); let leaf=uint(node.b.w);
-        if(!mesh_box(p,inv_d,node.a.xyz,node.b.xyz,hit)) {cursor=escape;continue;}
-        if (leaf==0u) {cursor+=1u;continue;}
-        // Contiguous node headers precede the triangle origins and edges.
-        let first=leaf>>2u;
-        let count=(leaf&3u)+1u;
-        for(uint k=0u;k<count;k++) {
-            let v=capsules[first+2u*k]; let w=capsules[first+1u+2u*k];
-            hit=mesh_triangle(p,d,v.a.xyz,v.b.xyz,w.a.xyz,hit);
-            // All closer hits give the same saturated smoothstep weight.
-            if (hit<reach && hit<=opaque_end) {return hit;}
-        }
-        cursor=escape;
-    }
-    return hit;
+    return float3(occ,occ>0.0 ? dsum/occ : 0.0,texel);
 }
-float3 mesh_tangent(float3 d) {
-    return normalize(cross(d,abs(d.y)>0.9 ? float3(1,0,0) : float3(0,1,0)));
-}
-float mesh_direct(Group g,float3 p,float3 n,float3 d,float reach,float2 soft,float fade_start,bool model) {
-    let along=clamp(dot((g.low.xyz+g.high.xyz)*0.5-p,d),0.0,reach);
-    let radius=max(soft.x,along*soft.y);
-    let flat_axis=abs(d)<float3(1e-7);
-    let inv_d=select(flat_axis,float3(0.0),1.0/select(flat_axis,float3(1.0),d));
-    if(!mesh_box(p,inv_d,g.low.xyz-radius,g.high.xyz+radius,reach)) return 0.0;
-    let u=mesh_tangent(d); let v=cross(d,u);
-    float sum=0.0;
-    for(uint i=0u;i<13u;i++) {
-        float3 offset=float3(0.0);
-        if(i!=0u) {
-            let outer=i>6u;
-            let angle=float((i-1u)%6u)*1.0471975512+(outer ? 0.5235987756 : 0.0);
-            offset=(u*cos(angle)+v*sin(angle))*radius*(outer ? 0.95 : 0.5);
-        }
-        if(model) offset-=n*min(dot(offset,n),0.0);
-        let hit=mesh_trace(g,p+offset,d,inv_d,reach,reach*fade_start);
-        sum+=1.0-smoothstep(reach*fade_start,reach,hit);
-    }
-    return sum/13.0;
-}
-// Evaluate the original finite-spine/union kernel once per contributing
-// source. The world and smooth-model paths share the same light semantics.
-float multi_direct(Group g,float3 p,float3 sample_p,float3 n,bool model) {
-    var darkness=0.0;
-    for(uint k=0u;k<g.span.w;k++) {
-        let light=g.lights[k];float3 dir;float reach,att;
-        if (!light_ray(g,light,p,dir,reach,att)) {continue;}
-        let facing=smoothstep(0.0,0.15,dot(n,dir));
-        if (facing<=0.0) {continue;}
-        var weight=light.params.x*att;
-        var fade_start=0.65;
-        if (light.source.w>=2.0) {
-            let mapped=camera.sun.w>=0.5 && dot(camera.sun.xyz,dir)>0.98;
-            // Match WGSL: modulate contribution, never switch the reach.
-            if (mapped) {weight*=receiver_sun(p,n);}
-            else if (camera.screen.z>0.5) {continue;} // no matching relit visibility
-            fade_start=(128.0*0.65)/reach;
-        }
-        if (weight<=0.001) {continue;}
-        var occ=0.0;
-        if(MESH_ENABLED) {
-            occ=facing*mesh_direct(g,sample_p,n,dir,reach,float2(g.low.w,0.12),fade_start,model);
-        } else {
-            for(uint i=0u;i<g.span.y && occ<0.999;i++) {
-                let c=capsules[g.span.x+i];let r=c.a.w;let a=c.a.xyz;let b=c.b.xyz;
-                let proxy=model ? model_proxy_weight(p,n,a,b,r) : 1.0;
-                if (proxy<=0.0) {continue;}
-                let d=clamp(proxy*facing*direct_occ(sample_p,dir,a,b,r,reach,float2(g.low.w,0.12),fade_start),0.0,1.0);
-                occ=occ+(1.0-occ)*d;
-            }
-        }
-        darkness+=occ*weight;
-    }
-    return clamp(darkness,0.0,1.0);
-}
-float evaluate(int2 q, float3 p, Receiver receiver, uint2 candidate) {
-    if (all(candidate==uint2(0u))) {return 1.0;}
-    let n=receiver_normal(q,p,receiver);var visibility=1.0;
-    // Normal-directed origin bias only on models; never lift the floor.
-    let sample_p=p+n*(receiver.kind==1u ? 0.5 : 0.0);
-    var sun_vis=-1.0;
+// Per selected light: range fade, facing and authored-sun admission. x
+// weighted map darkness, y that darkness times the penumbra radius (world).
+float2 evaluate_maps(int2 q, float3 p, Receiver receiver, uint2 candidate) {
+    if (all(candidate==uint2(0u))) {return float2(0.0);}
+    let n=receiver_normal(q,p,receiver);
+    let model=receiver.kind==1u;
+    let sample_p=p+n*(model ? 0.5 : 0.0);
+    var map_dark=0.0;var penumbra=0.0;
     for(uint word=0u;word<2u;word++) {
         var bits=candidate[word];
         while (bits!=0u) {
             let bit=uint(firstbitlow(bits));bits=bits&(bits-1u);
-            let g=groups[word*32u+bit];
-            // Sun shadow where the sun reaches the receiver, the grid/lamp
-            // shadow where it is blocked, blended by its sun visibility. The
-            // sun loop runs first; evaluate admission before either loop.
-            let v4_direct=g.span.z!=0u;
-            // In reference mode the primary direction is the original V4
-            // lightgrid/relight selector, not necessarily the authored sun.
-            let sun_fade_start=(v4_direct ? 0.65 : 0.9);
-            let sun_facing=smoothstep(0.0,0.15,dot(n,g.light.xyz));
-            let grid_facing=smoothstep(0.0,0.15,dot(n,g.grid.xyz));
-            let sun_candidate=sun_facing>0.0 && in_sun_bounds(g,p);
-            let want_grid=grid_facing>0.0 && in_grid_bounds(g,p);
-            var sun_w=0.0;var grid_w=0.0;
-            if (v4_direct) {
-                sun_w=g.weights.x;
-            } else if (sun_candidate || want_grid) {
-                // Preserve the existing authored-sun admission policy when
-                // the cache is ready. Without it, retain both light shares.
-                let mapped=camera.sun.w>=0.5;
-                if (mapped) {
-                    if (sun_vis<0.0) {sun_vis=receiver_sun(p,n);}
-                    sun_w=g.weights.x*sun_vis;
-                    grid_w=g.weights.z*(1.0-sun_vis);
-                } else {
-                    sun_w=g.weights.x;
-                    grid_w=g.high.w;
+            let index=word*32u+bit;
+            let g=groups[index];
+            let slots=group_maps[index];
+            for(uint k=0u;k<g.span.w;k++) {
+                let light=g.lights[k];float3 dir;float reach,att;
+                if (!light_ray(g,light,p,dir,reach,att)) {continue;}
+                let facing=smoothstep(0.0,0.15,dot(n,dir));
+                if (facing<=0.0) {continue;}
+                var weight=light.params.x*att;
+                var fade_start=0.65;
+                if (light.source.w>=2.0) {
+                    let mapped=camera.sun.w>=0.5 && dot(camera.sun.xyz,dir)>0.98;
+                    if (mapped) {weight*=receiver_sun(p,n);}
+                    else if (camera.screen.z>0.5) {continue;}
                 }
-            }
-            if (g.span.w>0u) {sun_w=0.0;grid_w=0.0;}
-            let do_sun=sun_candidate && (sun_w>0.001 || (v4_direct && sun_w>0.0));
-            var direct=0.0;var grid=0.0;
-            if(MESH_ENABLED) {
-                if(do_sun) direct=sun_facing*mesh_direct(g,sample_p,n,g.light.xyz,g.params.z,float2(g.low.w,g.weights.y),sun_fade_start,receiver.kind==1u);
-            } else if (do_sun) {
-                for(uint i=0u;i<g.span.y && direct<0.999;i++) {
-                    let c=capsules[g.span.x+i];let r=c.a.w;let a=c.a.xyz;let b=c.b.xyz;
-                    var weight=1.0;
-                    if (receiver.kind==1u) {weight=model_proxy_weight(p,n,a,b,r);}
-                    if (weight<=0.0) {continue;}
-                    let d=clamp(weight*sun_facing*direct_occ(sample_p,g.light.xyz,a,b,r,g.params.z,float2(g.low.w,g.weights.y),sun_fade_start),0.0,1.0);
-                    direct=direct+(1.0-direct)*d;
+                if (weight<=0.001) {continue;}
+                let slot=slots[k];
+                if (slot==0u) {continue;}
+                let t=map_tiles[slot-1u];
+                let hit=map_occlusion(t,sample_p,n,dir);
+                if (hit.x>0.0) {
+                    let dark=hit.x*facing*weight*(1.0-smoothstep(reach*fade_start,reach,hit.y));
+                    map_dark+=dark;
+                    penumbra+=dark*max(hit.z,hit.y*t.params.w);
                 }
-            }
-            if (want_grid && grid_w>0.001) {
-                if(MESH_ENABLED) {
-                    if(want_grid) grid=grid_facing*mesh_direct(g,sample_p,n,g.grid.xyz,g.grid.w,float2(g.low.w,g.weights.w),0.65,receiver.kind==1u);
-                } else {
-                    for(uint i=0u;i<g.span.y && grid<0.999;i++) {
-                        let c=capsules[g.span.x+i];let r=c.a.w;let a=c.a.xyz;let b=c.b.xyz;
-                        var weight=1.0;
-                        if (receiver.kind==1u) {weight=model_proxy_weight(p,n,a,b,r);}
-                        if (weight<=0.0) {continue;}
-                        let d=clamp(weight*grid_facing*direct_occ(sample_p,g.grid.xyz,a,b,r,g.grid.w,float2(g.low.w,g.weights.w),0.65),0.0,1.0);
-                        grid=grid+(1.0-grid)*d;
-                    }
-                }
-            }
-            // Both weights partition the same receiver illumination. Blend
-            // their darkness, rather than multiplying two full-color masks.
-            var multi=0.0;
-            if (g.span.w>0u) {multi=multi_direct(g,p,sample_p,n,receiver.kind==1u);}
-            visibility*=1.0-clamp(direct*sun_w+grid*grid_w+multi,0.0,1.0);
-            if (visibility<=0.001) {return 0.0;}
-        }
-    }
-    return clamp(visibility,0.0,1.0);
-}
-// V4 world-only evaluator: original per-capsule union, without model bias,
-// extra sun admission or local-light splitting. The direct_occ helper has
-// the same finite-spine equation as V4 at its original range and softness.
-float evaluate_v4_world(int2 q,float3 p,Receiver r,uint2 candidate) {
-    if (all(candidate==uint2(0u))) {return 1.0;}
-    let n=receiver_normal(q,p,r);var visibility=1.0;
-    for(uint word=0u;word<2u;word++) {
-        var bits=candidate[word];
-        while (bits!=0u) {
-            let bit=uint(firstbitlow(bits));bits=bits&(bits-1u);
-            let g=groups[word*32u+bit];
-            let facing=smoothstep(0.0,0.15,dot(n,g.light.xyz));
-            var direct=0.0;
-            if (g.span.w==0u && g.params.x>0.0 && facing>0.0) {
-                for(uint i=0u;i<g.span.y && direct<0.999;i++) {
-                    let c=capsules[g.span.x+i];let radius=c.a.w;let a=c.a.xyz;let b=c.b.xyz;
-                    let d=clamp(facing*direct_occ(p,g.light.xyz,a,b,radius,g.params.z,float2(g.low.w,0.12),0.65),0.0,1.0);
-                    direct=direct+(1.0-direct)*d;
-                }
-            }
-            var multi=0.0;
-            if (g.span.w>0u) {multi=multi_direct(g,p,p,n,false);}
-            visibility*=1.0-clamp(direct*g.params.x+multi,0.0,1.0);
-            if (visibility<=0.001) {return 0.0;}
-        }
-    }
-    return clamp(visibility,0.0,1.0);
-}
-// Preserve V4's world representative even when a player is visible in the
-// same 2x2 block. Pack independent (visibility, distance) pairs in RG and BA.
-// Zero distance is an invalid sentinel; real visible receivers have positive depth/distance.
-float evaluate_half_v4(uint2 h,int2 q0,uint2 mask) {
-    var q=q0;var r=receiver_at(q,0u);
-    var mq=q0;Receiver mr=(Receiver)0;mr.kind=1u;
-    if (r.coverage<1.0) {
-        mr=receiver_at(q0,1u);
-        for(uint k=1u;k<4u;k++) {
-            let next=q0+int2(int(k&1u),int(k>>1u));
-            let other=receiver_at(next,0u);
-            if (other.depth>r.depth) {q=next;r=other;}
-            if (mr.depth<=0.0) {
-                let model=receiver_at(next,1u);
-                if (model.depth>0.0) {mq=next;mr=model;}
             }
         }
     }
-    var world_pair=float2(1.0,0.0);var model_pair=float2(1.0,0.0);
-    if (r.depth>0.0) {
-        let p=world_pos(q,r.depth);
-        world_pair=float2(evaluate_v4_world(q,p,r,candidate_mask(p,mask)),clamp(length(p-camera.eye.xyz),0.0001,65504.0));
-    }
-    if (mr.depth>0.0) {
-        let p=world_pos(mq,mr.depth);
-        model_pair=float2(evaluate(mq,p,mr,candidate_mask(p,mask)),clamp(length(p-camera.eye.xyz),0.0001,65504.0));
-    }
-    half_out[int2(h)]=float4(world_pair,model_pair);
-    return min(world_pair.x,model_pair.x);
+    return float2(map_dark,penumbra);
 }
-// Visibility of one half-resolution pixel; -1 outside any group's tiles.
-float evaluate_half(uint2 h) {
-    if (any(h>=out_dims())) {return -1.0;}
+// Raw half-resolution input of the gather: (map darkness, darkness x
+// penumbra radius, eye distance, receiver kind).
+// Zero distance marks no receiver.
+void evaluate_half_maps(uint2 h) {
+    if (any(h>=out_dims())) {return;}
     let q0=int2(h*2u);
     let mask=tile_mask(q0);
-    if (all(mask==uint2(0u))) {half_out[int2(h)] = V4_REFERENCE ? float4(1,0,1,0) : float4(1,0,0,0);return -1.0;}
-    if (V4_REFERENCE) {return evaluate_half_v4(h,q0,mask);}
-    // Both model and world receivers participate. Store the representative
-    // receiver class with the half-resolution result for bilateral rejection.
+    if (all(mask==uint2(0u))) {half_out[int2(h)]=float4(0.0);return;}
     var q=q0;var r=receiver_at(q,2u);
     if (r.depth<=0.0) {
         for(uint k=1u;k<4u;k++) {
@@ -541,31 +302,124 @@ float evaluate_half(uint2 h) {
             if (other.depth>r.depth) {q=next;r=other;}
         }
     }
-    if (r.depth<=0.0) {half_out[int2(h)] = float4(1,0,0,0);return 1.0;}
+    if (r.depth<=0.0) {half_out[int2(h)]=float4(0.0);return;}
     let p=world_pos(q,r.depth);
-    let v=evaluate(q,p,r,candidate_mask(p,mask));
-    let dist=clamp(length(p-camera.eye.xyz),0.0,65504.0);
-    half_out[int2(h)] = float4(v,dist,1.0,float(r.kind));
-    return v;
+    let e=evaluate_maps(q,p,r,candidate_mask(p,mask));
+    let dist=clamp(length(p-camera.eye.xyz),0.0001,65504.0);
+    half_out[int2(h)]=float4(e.x,e.y,dist,float(r.kind));
 }
-// One workgroup is one 16x16 composite tile. Append the tile to the
-// composite's indirect list only if it holds shadow (any tile under debug).
-groupshared uint tile_shadowed;
+// Shirley-Chiu concentric map of cell i of an n x n grid onto the unit disk
+// (the paper's sampling pattern).
+float2 isg_disk(uint i, uint n) {
+    let a=(float(i%n)+0.5)/float(n)*2.0-1.0;
+    let b=(float(i/n)+0.5)/float(n)*2.0-1.0;
+    float r;float phi;
+    if (abs(a)>abs(b)) {r=a;phi=0.78539816339*(b/a);}
+    else {r=b;phi=1.57079632679-0.78539816339*(a/b);}
+    return r*float2(cos(phi),sin(phi));
+}
+// The images are continuous textures, point sampled with bilinear
+// interpolation (sec. 3), clamped to this frame's evaluated rectangle.
+float4 isg_tap(float2 x, float2 dims) {
+    let lo=float2(isg_params.region.xy)+float2(0.5);
+    let hi=max(float2(isg_params.region.zw)-float2(0.5),lo);
+    return isg_raw.SampleLevel(isg_linear,clamp(x,lo,hi)/dims,0.0);
+}
+// Unprojected points at a fixed NDC depth lie on a plane, so a world point
+// on the view ray of half-res position x is affine in x before normalizing.
+struct IsgRays { float3 origin; float3 dx; float3 dy; };
+float3 isg_plane(float2 x) {
+    let uv=x*2.0/camera.screen.xy;
+    let w=mul(camera.inv_view_proj,float4(uv.x*2.0-1.0,1.0-uv.y*2.0,0.5,1.0));
+    return w.xyz/w.w-camera.eye.xyz;
+}
+float3 isg_world(IsgRays rays, float2 offset, float dist) {
+    return camera.eye.xyz+normalize(rays.origin+rays.dx*offset.x+rays.dy*offset.y)*dist;
+}
+float4 isg_pixel(uint2 h, float2 dims) {
+    let raw=isg_raw.Load(int3(int2(h),0));
+    if (raw.z<=0.0) {return float4(1.0,0.0,0.0,0.0);}
+    let kind=raw.w>=0.5 ? 1.0 : 0.0;
+    let x0=float2(h)+float2(0.5);
+    IsgRays rays;
+    rays.origin=isg_plane(x0);
+    rays.dx=isg_plane(x0+float2(1.0,0.0))-rays.origin;
+    rays.dy=isg_plane(x0+float2(0.0,1.0))-rays.origin;
+    let p0=isg_world(rays,float2(0.0),raw.z);
+    // World size of one half-res pixel at the receiver (eq. 5/9 projection).
+    let footprint=max(length(isg_world(rays,float2(1.0,0.0),raw.z)-p0),1e-4);
+    let max_px=isg_params.params.y;
+    // Parameter search (eq. 5-7): Gaussian world-distance range function
+    // times inShadow, over the penumbra estimates of shadowed taps; the sum
+    // starts at the shaded point itself.
+    let search_px=clamp(isg_params.params.x/footprint,1.0,max_px);
+    let search_world=search_px*footprint;
+    let sigma_search=2.0*search_world*search_world;
+    var sw=0.0;var sd=0.0;
+    if (raw.x>0.001) {sw=1.0;sd=raw.y/raw.x;}
+    let search_n=uint(isg_params.params.z);
+    for(uint i=0u;i<search_n*search_n;i++) {
+        let offset=isg_disk(i,search_n)*search_px;
+        let t=isg_tap(x0+offset,dims);
+        if (t.x<=0.001 || t.z<=0.0) {continue;}
+        let l=isg_world(rays,offset,t.z)-p0;
+        let r=exp(-dot(l,l)/sigma_search);
+        sw+=r;sd+=r*(t.y/t.x);
+    }
+    var shade=0.0;
+    if (sw>1e-4) {
+        // Penumbra radius (eq. 8 via the per-light growth) projected to
+        // the gather support (eq. 9). Sub-pixel support keeps the hard result.
+        let support=(sd/sw)/footprint;
+        if (support<0.75) {
+            shade=raw.x;
+        } else {
+            let radius=min(support,max_px);
+            let gather_world=radius*footprint;
+            let sigma_gather=2.0*gather_world*gather_world;
+            var sum=raw.x;var weights=1.0;
+            let gather_n=uint(isg_params.params.w);
+            for(uint i=0u;i<gather_n*gather_n;i++) {
+                let offset=isg_disk(i,gather_n)*radius;
+                let t=isg_tap(x0+offset,dims);
+                if (t.z<=0.0) {continue;}
+                let l=isg_world(rays,offset,t.z)-p0;
+                let w=exp(-dot(l,l)/sigma_gather);
+                sum+=w*t.x;weights+=w;
+            }
+            shade=sum/weights;
+        }
+    }
+    let v=1.0-clamp(shade,0.0,1.0);
+    return float4(v,raw.z,1.0,kind);
+}
+groupshared uint isg_shadowed;
 [shader("compute")]
 [numthreads(8,8,1)]
-void cs_evaluate(uint3 invocation : SV_DispatchThreadID, uint3 group : SV_GroupID, uint local : SV_GroupIndex) {
-    if (local==0u) {tile_shadowed=0u;}
+void cs_gather(uint3 invocation : SV_DispatchThreadID, uint3 group : SV_GroupID, uint local : SV_GroupIndex) {
+    if (local==0u) {isg_shadowed=0u;}
     GroupMemoryBarrierWithGroupSync();
-    let v=evaluate_half(invocation.xy+camera.tile.zw*TILE);
-    if (v>=0.0 && (V4_REFERENCE || v<0.999 || camera.sun.w>1.5)) {InterlockedOr(tile_shadowed,1u);}
+    let h=invocation.xy+camera.tile.zw*TILE;
+    uint w,hh;isg_raw.GetDimensions(w,hh);
+    if (all(h<uint2(w,hh))) {
+        let v=isg_pixel(h,float2(float(w),float(hh)));
+        isg_out[int2(h)]=v;
+        if (v.z>0.5 && v.x<0.999) {InterlockedOr(isg_shadowed,1u);}
+    }
     GroupMemoryBarrierWithGroupSync();
-    if (local==0u && tile_shadowed!=0u) {
+    if (local==0u && isg_shadowed!=0u) {
         uint slot;InterlockedAdd(active_out[1],1u,slot);
         let tile=group.xy+camera.tile.zw;
         active_out[4u+slot]=tile.x|(tile.y<<16u);
     }
 }
-// Two triangles per shadowed 16x16 tile from the evaluate pass list.
+// One workgroup is one 16x16 composite tile; cs_evaluate writes the raw
+// gather input and cs_gather appends shadowed tiles to the indirect list.
+[shader("compute")]
+[numthreads(8,8,1)]
+void cs_evaluate(uint3 invocation : SV_DispatchThreadID) {
+    evaluate_half_maps(invocation.xy+camera.tile.zw*TILE);
+}
 [shader("vertex")]
 float4 vs_tiles(uint v : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID) : SV_Position {
     const float2 corner[6] = {float2(0,0),float2(1,0),float2(0,1),float2(0,1),float2(1,0),float2(1,1)};
@@ -590,18 +444,15 @@ float composite_receiver(int2 q, float2 pos, Receiver r, uint2 mask) {
         let offset=int2(int(k&1u),int(k>>1u));
         let h=clamp(base+offset,int2(0),dims-int2(1));
         let tap=half_in.Load(int3(h,0));
-        var pair=tap.xy;var valid=tap.z;
-        if (V4_REFERENCE) {
-            if (r.kind==1u) {pair=tap.zw;}
-            valid=pair.y>0.0 ? 1.0 : 0.0;
-        } else if (tap.w!=float(r.kind)) {continue;}
+        let pair=tap.xy;let valid=tap.z;
+        if (tap.w!=float(r.kind)) {continue;}
         let b=lerp(float2(1.0)-f,f,float2(offset));
         let w=b.x*b.y*valid*(1.0-smoothstep(tolerance*0.25,tolerance,abs(pair.y-dist)));
         weights+=w;sum+=pair.x*w;
     }
     if (weights>0.0001) {return sum/weights;}
-    if (V4_REFERENCE && r.kind==0u) {return evaluate_v4_world(q,p,r,candidate);}
-    return evaluate(q,p,r,candidate);
+    // Missing tap: the hard (ungathered) result at full resolution.
+    return 1.0-clamp(evaluate_maps(q,p,r,candidate).x,0.0,1.0);
 }
 [shader("fragment")]
 float4 fs_composite(float4 pos : SV_Position) : SV_Target0 {
@@ -610,7 +461,7 @@ float4 fs_composite(float4 pos : SV_Position) : SV_Target0 {
     // Most of a character's screen bounds receive no shadow. When all four
     // half-resolution results around this pixel were evaluated and fully lit,
     // skip the receiver loads and the color read-modify-write entirely.
-    if (!V4_REFERENCE && camera.sun.w<1.5) {
+    {
         let half_coord=pos.xy*0.5-float2(0.5);
         let base=int2(floor(half_coord));let dims=int2(half_dims());
         var lit=true;
@@ -632,11 +483,6 @@ float4 fs_composite(float4 pos : SV_Position) : SV_Target0 {
         }
     }
     let shade=clamp(1.0-darkness,0.0,1.0);
-    // r_capsuleShadowDebug: tint receivers the authored sun cannot reach.
-    if (camera.sun.w>1.5) {
-        let t=sun_debug_terms(world_pos(q,r.depth),camera.sun.xyz);
-        return float4(shade*t.x,shade*t.y,shade*t.z,1.0);
-    }
-    if (!V4_REFERENCE && shade>=0.999) {discard;}
+    if (shade>=0.999) {discard;}
     return float4(float3(shade),1.0);
 }

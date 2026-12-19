@@ -14,6 +14,10 @@ use crate::renderer::Renderer;
 const SLANG: &str = include_str!("ponlai_relight.slang");
 const WGSL: &str = include_str!("ponlai_relight.wgsl");
 
+/// Moonlit sky fill per unit of the engine's moon intensity, in the night-fill units
+/// (r_blueSkyNightSky 1 = 1). Tuned by eye.
+const MOON_SKY_FILL: f64 = 0.75;
+
 /// `PonlaiSeaHaze` (WaterMaterial__depthFull.slang), floats: the four side faces' world-to-view
 /// matrices (capture.rs SEA_HAZE_FACES), their projection, then slices; grid + far; switches;
 /// sigma + band push; layer + light read; ground; enabled.
@@ -137,12 +141,22 @@ impl PonlaiRelight {
         // Undo the panorama's storage exposure, then convert once at the adapter.
         let scale = crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY / (11.0 / 16.0);
         let read = cube.environment_read * scale;
-        let night_fill = look.engine.map_or(0.0, |v| (v.night_sky * look.night_visibility) as f32);
+        let airglow = look.engine.map_or(0.0, |v| (v.night_sky * look.night_visibility) as f32);
+        // Upstream scatters its sky from a physically scaled moon (~2.5e-6 of the sun) and
+        // only its display exposure makes that visible. The map's moonlight is the engine's
+        // moon, so the sky light on the map has to come from that same moon.
+        let moon_fill = look.engine.map_or(0.0, |v| {
+            let up = ((look.moon_dir[1] + 0.02) / 0.27).clamp(0.0, 1.0);
+            (MOON_SKY_FILL * v.moon_intensity.max(0.0) * up * up * (3.0 - 2.0 * up) * look.night_visibility) as f32
+        });
+        let night_fill = airglow + moon_fill;
         params[4..8].copy_from_slice(&read.to_le_bytes());
         params[8..12].copy_from_slice(&night_fill.to_le_bytes());
         queue.write_buffer(&self.params, 0, &params);
         // The seen panorama: the same store and read as the source (sky_bake `panorama_read`).
+        // Reflected by water, so it stays matched to the drawn sky: no moon fill.
         params[..4].copy_from_slice(&sea_face.to_le_bytes());
+        params[8..12].copy_from_slice(&airglow.to_le_bytes());
         queue.write_buffer(&self.sea_params, 0, &params);
         let storage = self.map.texture.create_view(&Default::default());
         let sea_storage = self.sea_map.texture.create_view(&Default::default());
@@ -279,23 +293,33 @@ impl Renderer {
         }
     }
 
-    /// The environment the relight readers sample: Ponlai's while it is the sky (none until its
-    /// first cube is filtered), else the Blue Water atmosphere's.
+    /// The single lighting-only source shared by BSP, vertex and GI consumers.
     pub(in crate::renderer) fn relight_environment(&self) -> Option<&EnvironmentMap> {
-        if self.sky_backend == 2 { return self.ponlai_relight.ready().map(|r| &r.map); }
+        if self.uses_resolved_sky_slot() { return self.relight_sky.environment(); }
+        if self.sky_backend == 2 { return self.ponlai_relight.environment(); }
         self.blue_water_sky.as_ref().map(|a| a.sky.environment())
     }
 
-    /// The celestial key the relight readers take with `relight_environment`.
-    pub(in crate::renderer) fn relight_sky_light(&self) -> Option<CelestialLight> {
-        if self.sky_backend == 2 { return self.ponlai_relight.ready().map(|r| r.light); }
-        self.blue_water_sky.as_ref().map(|a| a.sky.light())
+    pub(in crate::renderer) fn native_relight_sky_light(&self) -> Option<CelestialLight> {
+        match self.sky_backend {
+            2 => self.ponlai_relight.light(),
+            1 => self.blue_water_sky.as_ref().map(|a| a.sky.light()),
+            _ => None,
+        }
     }
 
-    /// Whether the relight environment holds what `key` (`cached_relight_environment_key`) names.
+    pub(in crate::renderer) fn relight_sky_light(&self) -> Option<CelestialLight> {
+        if self.uses_resolved_sky_slot() { self.relight_sky.light() } else { self.native_relight_sky_light() }
+    }
+
     pub(in crate::renderer) fn relight_environment_current(&self, key: u64) -> bool {
+        if self.uses_resolved_sky_slot() { return self.relight_sky.current(key); }
+        self.native_relight_environment_current(key)
+    }
+
+    pub(in crate::renderer) fn native_relight_environment_current(&self, key: u64) -> bool {
         if self.sky_backend == 2 { return self.ponlai_relight.ready().is_some_and(|r| r.key == key); }
-        self.blue_water_sky.as_ref().is_some_and(|a|
+        self.sky_backend == 1 && self.blue_water_sky.as_ref().is_some_and(|a|
             a.cached_relight_environment_key == Some(key) && a.sky.environment().generation != 0)
     }
 

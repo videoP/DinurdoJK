@@ -121,7 +121,7 @@ impl Gpu {
     fn pipeline(device:&wgpu::Device,layout:&wgpu::PipelineLayout,shader:&wgpu::ShaderModule,format:wgpu::TextureFormat,samples:u32,wire:bool)->wgpu::RenderPipeline {
         const V:[wgpu::VertexAttribute;3]=wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x4];
         const I:[wgpu::VertexAttribute;4]=wgpu::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4,6=>Float32x4];
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("Tidewater procedural fish"),layout:Some(layout),vertex:wgpu::VertexState{module:shader,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:40,step_mode:wgpu::VertexStepMode::Vertex,attributes:&V}),Some(wgpu::VertexBufferLayout{array_stride:64,step_mode:wgpu::VertexStepMode::Instance,attributes:&I})]},fragment:Some(wgpu::FragmentState{module:shader,entry_point:Some(if wire {"fs_wire"} else {"fs"}),compilation_options:Default::default(),targets:&[Some(format.into())]}),primitive:wgpu::PrimitiveState{cull_mode:None,polygon_mode:if wire {wgpu::PolygonMode::Line}else{wgpu::PolygonMode::Fill},..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:super::depth_format(),depth_write_enabled:Some(!wire),depth_compare:Some(super::camera_depth_compare()),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:samples,..Default::default()},multiview_mask:None,cache:crate::pipeline_cache::get().as_ref()})
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("Tidewater procedural fish"),layout:Some(layout),vertex:wgpu::VertexState{module:shader,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:40,step_mode:wgpu::VertexStepMode::Vertex,attributes:&V}),Some(wgpu::VertexBufferLayout{array_stride:64,step_mode:wgpu::VertexStepMode::Instance,attributes:&I})]},fragment:Some(wgpu::FragmentState{module:shader,entry_point:Some(if wire {"fs_wire"} else {"fs"}),compilation_options:Default::default(),targets:&[Some(format.into())]}),primitive:wgpu::PrimitiveState{cull_mode:None,polygon_mode:if wire {wgpu::PolygonMode::Line}else{wgpu::PolygonMode::Fill},..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:super::depth_format(),depth_write_enabled:Some(!wire),depth_compare:Some(if wire {wgpu::CompareFunction::Always} else {super::camera_depth_compare()}),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:samples,..Default::default()},multiview_mask:None,cache:crate::pipeline_cache::get().as_ref()})
     }
     fn ensure_wire(&mut self, device:&wgpu::Device) {
         if self.wire.is_none() && device.features().contains(wgpu::Features::POLYGON_MODE_LINE) {
@@ -221,7 +221,7 @@ impl Population {
         let groups = density_group_count(&self.tier_ends, density);
         if groups == 0 { 0 } else { self.group_ends[groups - 1] }
     }
-    fn simulate(&mut self, eye:Vec3, dt:f32, density:f32) {
+    fn simulate(&mut self, eye:Vec3, dt:f32, density:f32, scared:bool) {
         let count = self.enabled_count(density);
         let h=&self.habitat;
         // Upstream Fish.update: activate by horizontal group-centre distance + radius.
@@ -266,7 +266,7 @@ impl Population {
             if matches!(sp.mode,"bait"|"patrol") {
                 for o in &self.snapshot {if SPECIES[o.sp].mode=="bait" && o.p.distance(f.p)<30.0*U {bait_center+=o.p;bait_n+=1.0;}}
                 if bait_n>0.0 {bait_center/=bait_n;
-                    if sp.mode=="bait" && bait_center.distance(eye)<12.0*U {
+                    if scared && sp.mode=="bait" && bait_center.distance(eye)<12.0*U {
                         let a=time*0.8+seed*TAU;goal=bait_center+Vec3::new(a.cos(),(seed-0.5)*0.5,a.sin())*1.1*U;want=sp.cruise*1.4;
                     }else if sp.mode=="patrol"&&bait_center.distance(f.p)<30.0*U {
                         let a=time*0.35*spin+seed*TAU;let dash=(time*0.4+seed*11.0).sin()>0.8;
@@ -277,7 +277,7 @@ impl Population {
             let delta=goal-f.p;let arrive=(delta.length()/(0.3*U).max(scale*4.0)).min(1.0);
             let mut steer=(delta.normalize_or_zero()*want*arrive-f.v/scale)*sp.w_goal+sep*sp.w_sep;
             if n>0.0 {steer+=(ali/n-f.v/scale)*sp.w_ali+(coh/n)*sp.w_coh;}
-            let away=f.p-eye;let flee=away.length()<sp.flee*U;
+            let away=f.p-eye;let flee=scared && away.length()<sp.flee*U;
             if flee {let k=1.0-away.length()/(sp.flee*U);let d=away.normalize_or_zero();steer+=Vec3::new(d.x,d.y*0.4,d.z)*(k*k*12.0+k*3.0)*sp.accel;}
             if let Some((lo,hi))=h.column(f.p,sp,f.length){
                 let mut depth=f.depth;
@@ -313,7 +313,7 @@ impl MarineFish {
     }
     pub(super) fn pause(&mut self) { self.draws.clear();self.acc=0.0; }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, source:Option<&Arc<Source>>, surfaces:&[OceanSurface], eye:Vec3, vp:Mat4, height:u32, dt:f32,_time:f32, sun:crate::scene::DirectionalSun, format:wgpu::TextureFormat,samples:u32,wire:bool,density:f32) {
+    pub(super) fn prepare(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, source:Option<&Arc<Source>>, surfaces:&[OceanSurface], eye:Vec3, vp:Mat4, height:u32, dt:f32,_time:f32, sun:crate::scene::DirectionalSun, format:wgpu::TextureFormat,samples:u32,wire:bool,density:f32,scared:bool) {
         self.draws.clear();self.wire_enabled=wire;
         let Some(source)=source else{self.clear();return};
         let same=self.source.as_ref().is_some_and(|s|Arc::ptr_eq(s,source));
@@ -344,7 +344,7 @@ impl MarineFish {
             }
         }
         self.acc=(self.acc+dt).min(0.10);while self.acc>=STEP {
-            for p in self.populations.iter_mut().filter(|p|p.near(eye)) {p.simulate(eye,STEP,density);} self.acc-=STEP;
+            for p in self.populations.iter_mut().filter(|p|p.near(eye)) {p.simulate(eye,STEP,density,scared);} self.acc-=STEP;
         }
         let mut batches:[Vec<Instance>;KINDS]=std::array::from_fn(|_|Vec::new());
         let rows=vp.transpose();

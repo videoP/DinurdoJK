@@ -121,6 +121,7 @@ pub(in crate::renderer) fn create_gamma_post_bind_group(
     color_lut_view: &wgpu::TextureView,
     color_lut_sampler: &wgpu::Sampler,
     jk2_gamma_lut_view: &wgpu::TextureView,
+    ponlai_grade_lut_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA gamma-only post bind group"),
@@ -149,6 +150,10 @@ pub(in crate::renderer) fn create_gamma_post_bind_group(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(jk2_gamma_lut_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(ponlai_grade_lut_view),
             },
         ],
     })

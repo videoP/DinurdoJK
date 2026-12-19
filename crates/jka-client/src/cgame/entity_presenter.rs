@@ -12,6 +12,7 @@ use turret::TurretState;
 
 use super::{
     md3_lod,
+    static_impostor,
     item_presenter::{cg_item, item_cone_origin, ItemDraw, ItemInput, IT_WEAPON},
     weapon_fx::{WeaponFx, DEMP2_SHELL_MODEL, DEMP2_SHELL_SHADER},
     sound_tables::{
@@ -337,6 +338,26 @@ pub struct EntityPresenter {
     md3_models: HashMap<String, Arc<Md3Asset>>,
     md3_chains: HashMap<String, Md3Chain>,
     md3_worker: md3_lod::Worker,
+    /// misc_model_static billboard bakes (static_impostor.rs) and their results per model path: requested once
+    /// per map; None while baking, or for a model that does not qualify or failed.
+    impostor_worker: static_impostor::Worker,
+    static_billboards: HashMap<String, Option<Arc<static_impostor::Billboard>>>,
+    /// Per static prop index: the billboard quad last emitted, kept while its bake, origin and view tile hold.
+    /// Bounded by the map's prop count; cleared with the static models.
+    static_billboard_quads: HashMap<usize, (usize, [f32; 3], u32, DynamicModelSurface)>,
+    /// Entity MD3s (`present_md3`) drawn as billboards this frame; `present_static_models` merges them into the
+    /// impostor frame. Emptied every frame.
+    entity_billboards: Vec<EntityBillboard>,
+    /// Per entity number: the billboard quad last emitted, kept while its bake, origin, axis and view tile hold.
+    /// At most one per entity number (1024); cleared with the static models.
+    entity_billboard_quads: HashMap<u16, (usize, [f32; 3], [[f32; 3]; 3], u32, DynamicModelSurface)>,
+    /// r_impostorSkipLods 2: a prop with a billboard keeps LOD0 until the billboard takes over.
+    static_skip_lods: bool,
+    /// The renderer's instanced impostor pass is ready (static_impostors_ready) and this frame is not a Render
+    /// Studio one: billboards go out as instances instead of CPU quads.
+    static_impostor_pass: bool,
+    /// This frame's billboard instances (taken by the session for the render snapshot).
+    static_impostor_frame: Option<Arc<crate::renderer::StaticImpostorFrame>>,
     md3_lod_view: Option<Ghoul2PresentationView>,
     entity_pvs_enabled: bool,
     entity_area_mask: Option<[u8; 32]>,
@@ -453,6 +474,10 @@ struct StaticProp {
     /// `RadiusFromBounds` of the frame-0 bounds scaled by the model scale; 0
     /// when the model has no bounds, which disables the frustum test.
     radius: f32,
+    /// Lower-case model path: its `static_billboards` entry (the far LOD), if it has one.
+    model_key: String,
+    /// Placement axis rows scaled by the placement scale (JKA), for the billboard.
+    axis: [[f32; 3]; 3],
 }
 
 
@@ -670,6 +695,14 @@ impl EntityPresenter {
             md3_models: HashMap::new(),
             md3_chains: HashMap::new(),
             md3_worker: md3_lod::Worker::new(),
+            impostor_worker: static_impostor::Worker::new(),
+            static_billboards: HashMap::new(),
+            static_billboard_quads: HashMap::new(),
+            entity_billboards: Vec::new(),
+            entity_billboard_quads: HashMap::new(),
+            static_skip_lods: false,
+            static_impostor_pass: false,
+            static_impostor_frame: None,
             md3_lod_view: None,
             entity_pvs_enabled: true,
             entity_area_mask: None,
@@ -928,6 +961,11 @@ impl EntityPresenter {
         }
         self.static_model_source = models;
         self.static_props = None;
+        // Billboards are per map: a custom map may ship another model under a stock path (the disk cache keys
+        // by content, so a model seen before is not re-baked).
+        self.static_billboards.clear();
+        self.static_billboard_quads.clear();
+        self.entity_billboard_quads.clear();
         // Static GPU source data belongs to this BSP's MD3 registration set.
         // Do not retain it forever while changing maps/mods.
         self.static_md3_meshes.clear();
@@ -939,7 +977,72 @@ impl EntityPresenter {
     /// the props are architecture that must keep shadowing, so culled ones stay
     /// in the list as shadow-only (`raster_visible = false`); that also keeps the
     /// RT scene signature stable while the camera turns.
+    /// The misc_model_static props, then this frame's entity billboards (queued by `present_md3`, which runs
+    /// first) merged into the same impostor frame. Over the layer cap an entity billboard becomes a CPU quad.
     pub fn present_static_models(
+        &mut self,
+        view: Option<Ghoul2PresentationView>,
+    ) -> Vec<DynamicModelSurface> {
+        self.drain_billboard_bakes();
+        let mut draws = self.present_static_props(view);
+        let mut entities = std::mem::take(&mut self.entity_billboards);
+        if entities.is_empty() { return draws; }
+        let (mut atlases, mut instances) = match self.static_impostor_frame.take() {
+            Some(frame) => match Arc::try_unwrap(frame) {
+                Ok(frame) => (frame.atlases, frame.instances),
+                Err(frame) => (frame.atlases.clone(), frame.instances.clone()),
+            },
+            None => (Vec::new(), Vec::new()),
+        };
+        // By model, so the same models get layers each frame.
+        entities.sort_by(|a, b| a.model_key.cmp(&b.model_key));
+        let pass = self.static_impostor_pass;
+        for entry in &entities {
+            let atlas = match atlases.iter().position(|a| Arc::ptr_eq(a, &entry.billboard.atlas)) {
+                Some(atlas) => atlas,
+                None if atlases.len() >= crate::renderer::STATIC_IMPOSTOR_MAX_LAYERS => {
+                    // Without the pass `present_md3` already drew the quad.
+                    if let (true, Some(view)) = (pass, view) {
+                        let tile = static_impostor::tile(&entry.billboard, entry.origin, entry.axis, view.camera_position());
+                        draws.push(static_impostor::surface(&entry.billboard, entry.origin, entry.axis, tile, &entry.template));
+                    }
+                    continue;
+                }
+                None => { atlases.push(Arc::clone(&entry.billboard.atlas)); atlases.len() - 1 }
+            };
+            let mut instance = static_impostor::instance(&entry.billboard, entry.origin, entry.axis, &entry.template);
+            instance.atlas = atlas as u32;
+            instances.push(instance);
+        }
+        self.static_impostor_frame = (!instances.is_empty())
+            .then(|| Arc::new(crate::renderer::StaticImpostorFrame { atlases, instances, draw: pass }));
+        draws
+    }
+
+    /// Finished billboard bakes into `static_billboards` (shared by the static props and entity MD3s).
+    fn drain_billboard_bakes(&mut self) {
+        while let Some((key, billboard)) = self.impostor_worker.pop() {
+            if let Some(slot) = self.static_billboards.get_mut(&key) { *slot = billboard; }
+        }
+    }
+
+    /// The billboard of MD3 `model`, requesting its bake on first use (once per map): None while it bakes, or
+    /// for a model that does not qualify (static_impostor::MIN_TRIANGLES) or failed.
+    fn billboard_for(&mut self, model: &str) -> Option<Arc<static_impostor::Billboard>> {
+        let key = model.to_ascii_lowercase();
+        if let Some(slot) = self.static_billboards.get(&key) { return slot.clone(); }
+        // The bake reads the model at the identity placement (renderer space = the billboard's model space).
+        let identity = ItemDraw { model: model.to_owned(), origin: [0.0; 3],
+            axis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgba: [1.0; 4], custom_shader: None };
+        let mut base_layers = Vec::new();
+        let job = self.present_md3_ref_entity_layers(1023, &identity, Some(0), Some(&mut base_layers)).ok()
+            .and_then(|base| static_impostor::job(&key, &base, &base_layers));
+        if let Some(job) = job { self.impostor_worker.queue(job); }
+        self.static_billboards.insert(key, None);
+        None
+    }
+
+    fn present_static_props(
         &mut self,
         view: Option<Ghoul2PresentationView>,
     ) -> Vec<DynamicModelSurface> {
@@ -961,7 +1064,8 @@ impl EntityPresenter {
         let Some(props) = self.static_props.as_ref() else { return Vec::new() };
         let mut chosen = std::mem::take(&mut self.static_lod_scratch);
         chosen.clear();
-        let mut lod_counts = [0usize; 3];
+        let mut lod_counts = [0usize; 4];
+        let billboards = &self.static_billboards;
         let mut candidates = std::mem::take(&mut self.static_candidate_scratch);
         let tree_started = self.occlusion_stats.then(Instant::now);
         let (tree_tested, tree_pruned) = if self.static_md3_bvh {
@@ -988,6 +1092,20 @@ impl EntityPresenter {
                         && view.distance_to(prop.origin) - prop.radius > distance_cull)
             });
             if culled { return u8::MAX; }
+            // Past the last MD3 LOD the billboard (static_impostor.rs PROJECTED). It follows r_lodscale only:
+            // r_lodbias stays within the MD3 LODs, so a biased single-LOD prop is not a billboard up close.
+            let billboard = billboards.get(&prop.model_key).is_some_and(Option::is_some);
+            if billboard && view.is_some_and(|view| {
+                let projected = view.projected_radius(prop.origin, prop.lod_radius);
+                projected != 0.0 && projected * self.md3_lod_scale.clamp(0.0, 20.0) <= static_impostor::PROJECTED
+            }) {
+                lod_counts[3] += 1;
+                return STATIC_BILLBOARD;
+            }
+            if billboard && self.static_skip_lods {
+                lod_counts[0] += 1;
+                return 0;
+            }
             let lod = md3_lod_for_view(
                 view, prop.origin, prop.lod_radius, prop.lod_count,
                 self.md3_lod_scale, self.md3_lod_bias, false,
@@ -1028,6 +1146,51 @@ impl EntityPresenter {
             }
             draws.push(surface);
         }
+        // Billboards after the meshes, grouped by model so each model's quads share one texture run.
+        if let Some(view) = view {
+            let mut far: Vec<usize> = chosen.iter().enumerate()
+                .filter(|(_, &lod)| lod == STATIC_BILLBOARD).map(|(i, _)| i).collect();
+            far.sort_by(|&a, &b| props[a].model_key.cmp(&props[b].model_key));
+            // Instances always go out while any prop is a billboard, so the renderer readies the pass; it draws
+            // them only once the presenter stops drawing the quads (`draw`).
+            // At most STATIC_IMPOSTOR_MAX_LAYERS models (the renderer's array layers; `far` is sorted by model, so
+            // the same ones each frame): the props of further models keep their CPU quads (`overflow`).
+            let mut atlases: Vec<Arc<crate::renderer::StaticImpostorAtlas>> = Vec::new();
+            let mut instances = Vec::with_capacity(far.len());
+            let mut overflow = Vec::new();
+            for &index in &far {
+                let prop = &props[index];
+                let (Some(Some(billboard)), Some(template)) = (self.static_billboards.get(&prop.model_key), prop.surfaces.first()) else { continue };
+                // The glow layers are not in the bake: they stay mesh over the billboard (JKA authored glow).
+                draws.extend(prop.surfaces.iter().filter(|surface| surface.authored_glow).cloned());
+                let atlas = match atlases.last() {
+                    Some(last) if Arc::ptr_eq(last, &billboard.atlas) => atlases.len() - 1,
+                    _ if atlases.len() >= crate::renderer::STATIC_IMPOSTOR_MAX_LAYERS => { overflow.push(index); continue }
+                    _ => { atlases.push(Arc::clone(&billboard.atlas)); atlases.len() - 1 }
+                };
+                let mut instance = static_impostor::instance(billboard, prop.origin, prop.axis, template);
+                instance.atlas = atlas as u32;
+                instances.push(instance);
+            }
+            let pass = self.static_impostor_pass;
+            self.static_impostor_frame = (!instances.is_empty()).then(|| Arc::new(crate::renderer::StaticImpostorFrame { atlases, instances, draw: pass }));
+            if pass { far = overflow; }
+            for index in far {
+                let prop = &props[index];
+                let (Some(Some(billboard)), Some(template)) = (self.static_billboards.get(&prop.model_key), prop.surfaces.first()) else { continue };
+                let tile = static_impostor::tile(billboard, prop.origin, prop.axis, view.camera_position());
+                let bake = Arc::as_ptr(billboard) as usize;
+                let quad = match self.static_billboard_quads.get(&index) {
+                    Some((b, o, t, quad)) if *b == bake && *o == prop.origin && *t == tile => quad.clone(),
+                    _ => {
+                        let quad = static_impostor::surface(billboard, prop.origin, prop.axis, tile, template);
+                        self.static_billboard_quads.insert(index, (bake, prop.origin, tile, quad.clone()));
+                        quad
+                    }
+                };
+                draws.push(quad);
+            }
+        }
         if self.rt_rigid_casters_enabled || self.ao_fields_enabled {
             // Keep LOD0 casters for lower raster LODs and nearby offscreen props.
             for (prop, &lod) in props.iter().zip(&chosen) {
@@ -1054,10 +1217,10 @@ impl EntityPresenter {
         self.static_candidate_scratch = candidates;
         if (self.md3_lod_debug || self.occlusion_stats) && self.md3_static_report_at
             .is_none_or(|instant| instant.elapsed().as_secs_f32() >= 1.0) {
-            println!("MD3 STATIC A/B: BVH={} total_props={} candidates={} nodes_tested={} nodes_pruned={} props_pruned={} broadphase_us={} visible_LODs=[{},{},{}] submitted_surfaces={} total_present_us={} (MD3 Hi-Z NOT wired)",
+            println!("MD3 STATIC A/B: BVH={} total_props={} candidates={} nodes_tested={} nodes_pruned={} props_pruned={} broadphase_us={} visible_LODs=[{},{},{}] billboards={} submitted_surfaces={} total_present_us={} (MD3 Hi-Z NOT wired)",
                 u8::from(self.static_md3_bvh), props.len(), candidate_count,
                 tree_tested, tree_pruned, hierarchy_skipped_props, tree_us,
-                lod_counts[0], lod_counts[1], lod_counts[2], draws.len(),
+                lod_counts[0], lod_counts[1], lod_counts[2], lod_counts[3], draws.len(),
                 present_started.map(|t| t.elapsed().as_micros()).unwrap_or(0));
             self.md3_static_report_at = Some(Instant::now());
         }
@@ -1103,6 +1266,8 @@ impl EntityPresenter {
                 }
             };
             surfaces_total += surfaces.len();
+            let model_key = placement.model.to_ascii_lowercase();
+            self.billboard_for(&placement.model);
             let repeated = frequencies.get(&placement.model.to_ascii_lowercase())
                 .is_some_and(|count| *count >= 2);
             let gpu_surfaces = if repeated {
@@ -1182,6 +1347,8 @@ impl EntityPresenter {
                 pvs_clusters,
                 radius,
                 layers,
+                model_key,
+                axis,
             });
         }
         self.static_visibility_tree = if self.static_md3_bvh {
@@ -1341,6 +1508,8 @@ impl EntityPresenter {
         rt_rigid_casters_enabled: bool,
     ) -> (Vec<DynamicModelSurface>, Vec<InlineModelInstance>, EntityDispatchSummary) {
         self.rt_rigid_casters_enabled = rt_rigid_casters_enabled;
+        self.entity_billboards.clear();
+        self.drain_billboard_bakes();
         // Authored MD3 material animation uses the same CGame clock as FX,
         // including demo seek, instead of monotonic time since map load.
         self.md3_shader_seconds = Some(time as f32 * 0.001);
@@ -2513,7 +2682,22 @@ impl EntityPresenter {
         let raster_visible = entity.state.field_i32("isPortalEnt").unwrap_or(0) != 0
             || self.entity_md3_visible(&base.model, frame, entity.origin, axis, scale);
         if !raster_visible && !self.rt_rigid_casters_enabled { return Ok(Vec::new()); }
-        let asset = self.select_md3(qpath, entity.origin, frame, scale.abs(), None, false)?;
+        // Past the last MD3 LOD a rigid entity MD3 is drawn as its billboard, like a misc_model_static
+        // (present_static_props, same rule): only in the baked pose (frame 0), untinted (no customRGBA), at a
+        // positive scale and not as a portal entity. LOD0 is then built for the template and the RT/AO casters.
+        let billboard = (raster_visible && frame == 0 && color == [1.0; 4] && scale > 0.0
+            && entity.state.field_i32("isPortalEnt").unwrap_or(0) == 0)
+            .then(|| self.billboard_for(qpath)).flatten();
+        let far = billboard.is_some() && self.md3_lod_view.is_some_and(|view| {
+            // TaystJK RadiusFromBounds, as select_md3.
+            let radius = base.model.frames.first().map_or(0.0, |f| ((f.maxs[0] - f.mins[0]).powi(2)
+                + (f.maxs[1] - f.mins[1]).powi(2) + (f.maxs[2] - f.mins[2]).powi(2)).sqrt() * 0.5 * scale);
+            let projected = view.projected_radius(entity.origin, radius);
+            projected != 0.0 && projected * self.md3_lod_scale.clamp(0.0, 20.0) <= static_impostor::PROJECTED
+        });
+        // r_impostorSkipLods 2: a model with a billboard keeps LOD0 until the billboard takes over.
+        let forced = (far || (billboard.is_some() && self.static_skip_lods)).then_some(0);
+        let asset = self.select_md3(qpath, entity.origin, frame, scale.abs(), forced, false)?;
         let frame = frame.min(asset.model.frames.len().saturating_sub(1));
 
         let mut draws = Vec::with_capacity(asset.surfaces.len());
@@ -2577,6 +2761,31 @@ impl EntityPresenter {
         }
         if !raster_visible {
             for draw in &mut draws { draw.raster_visible = false; }
+        }
+        if let (true, Some(billboard), Some(template)) = (far, billboard, draws.first().cloned()) {
+            let axis: [[f32; 3]; 3] = axis.map(|row| row.map(|c| c * scale));
+            let rt = self.rt_rigid_casters_enabled;
+            // The glow layers are not in the bake: they stay mesh over the billboard (JKA authored glow). RT and
+            // AO keep the LOD0 casters, as for the static billboards.
+            let casters = rt || self.ao_fields_enabled;
+            draws.retain(|draw| draw.authored_glow || (casters && (rt || draw.rt_rigid.is_some())));
+            for draw in draws.iter_mut().filter(|draw| !draw.authored_glow) { draw.raster_visible = false; }
+            // Without the instanced pass the CPU quad; the instance goes out either way so the renderer readies it.
+            if let (false, Some(view)) = (self.static_impostor_pass, self.md3_lod_view) {
+                let tile = static_impostor::tile(&billboard, entity.origin, axis, view.camera_position());
+                let bake = Arc::as_ptr(&billboard) as usize;
+                let quad = match self.entity_billboard_quads.get(&entity.number) {
+                    Some((b, o, a, t, quad)) if *b == bake && *o == entity.origin && *a == axis && *t == tile => quad.clone(),
+                    _ => {
+                        let quad = static_impostor::surface(&billboard, entity.origin, axis, tile, &template);
+                        self.entity_billboard_quads.insert(entity.number, (bake, entity.origin, axis, tile, quad.clone()));
+                        quad
+                    }
+                };
+                draws.push(quad);
+            }
+            self.entity_billboards.push(EntityBillboard { model_key: qpath.to_ascii_lowercase(), billboard,
+                origin: entity.origin, axis, template });
         }
         Ok(draws)
     }
@@ -3196,6 +3405,17 @@ impl EntityPresenter {
         let (mins, maxs) = md3_world_bounds(frame.mins, frame.maxs, origin, axis, scale);
         vis.box_visible(vis.cluster_at(view.jka_position()), mins, maxs, self.entity_area_mask.as_ref())
     }
+
+    /// See `static_impostor_pass`.
+    pub fn set_static_impostor_pass(&mut self, enabled: bool) { self.static_impostor_pass = enabled; }
+
+    /// This frame's billboard instances for the renderer's impostor pass, if any prop is a billboard.
+    pub fn take_static_impostors(&mut self) -> Option<Arc<crate::renderer::StaticImpostorFrame>> {
+        self.static_impostor_frame.take()
+    }
+
+    /// r_impostorSkipLods 2 (see `static_skip_lods`).
+    pub fn set_impostor_skip_lods(&mut self, skip: bool) { self.static_skip_lods = skip; }
 
     pub fn update_md3_lod_view(&mut self, view: Option<Ghoul2PresentationView>) {
         self.md3_lod_view = view;
@@ -4025,6 +4245,16 @@ fn md3_shader_is_color_depth_noop(shader: &Shader) -> bool {
         })
 }
 
+/// An entity MD3 drawn as its billboard this frame (`present_md3`): JKA `origin`, `axis` rows scaled by the model
+/// scale, and the LOD0 surface that supplies the lighting origin and flags.
+struct EntityBillboard {
+    model_key: String,
+    billboard: Arc<static_impostor::Billboard>,
+    origin: [f32; 3],
+    axis: [[f32; 3]; 3],
+    template: DynamicModelSurface,
+}
+
 fn entity_color(entity: &PresentedEntity) -> [f32; 4] {
     let mut rgba = [0i32; 4];
     let mut any = false;
@@ -4217,6 +4447,9 @@ fn invulnerability_sphere_transform(
     angles[0] += 180.0; // PITCH
     Some((origin, angles_to_axis(angles)))
 }
+
+/// `static_lod_scratch` value of a prop drawn as its billboard (static_impostor.rs).
+const STATIC_BILLBOARD: u8 = u8::MAX - 1;
 
 /// TaystJK rd-vanilla/tr_mesh.cpp R_ComputeLOD: project bounding radius,
 /// scale 0..20, truncate projected level, clamp, apply r_lodbias, clamp again.

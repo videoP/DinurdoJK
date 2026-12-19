@@ -532,6 +532,64 @@ app_cvars! {
         implementations:[impl App {fn cvar_set_bluesky_moon_custom(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.moon_custom=parse_bool(value).ok_or_else(||format!("{name} expects 0/1"))?; app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     // One saved strength, routed to the bake or live pass by the relighting mode.
+    APP_R_RELIGHTSUNCOLORMODE {
+        runtime: CvarDef::new("r_relightSunColorMode", "1", "0..2", "Sun color source: 0 automatic (sky-driven), 1 authored map q3map_sun, 2 custom r_sunColor. Setting r_sunColor selects custom.",
+            CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.video.relight_sun_color_mode as i32),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.relight_sun_color_mode = value as u8;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.parse::<u8>() { settings.relight_sun_color_mode = v.min(2); }
+        }), archive: Some((37000, |state| state.video.relight_sun_color_mode.to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_RELIGHTSKYCOLORMODE {
+        runtime: CvarDef::new("r_relightSkyColorMode", "0", "0..2", "Relight sky color source: 0 automatic, 1 authored map, 2 custom.",
+            CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.video.relight_sky_color_mode as i32),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.relight_sky_color_mode = value as u8;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.parse::<u8>() { settings.relight_sky_color_mode = v.min(2); }
+        }), archive: Some((37002, |state| state.video.relight_sky_color_mode.to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_RELIGHTSKYCOLOR {
+        runtime: CvarDef::new("r_relightSkyColor", "1 1 1", "R G B", "Custom relight sky RGB; independent of sky display.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.relight_sky_color.map(|x| x.to_string()).join(" ")),
+            |app, value| {
+                let color = parse_vec3(&value.to_string()).ok_or_else(|| "Expected R G B".to_owned())?;
+                if color.iter().any(|v| !v.is_finite()) { return Err("Expected finite RGB".into()); }
+                app.video.relight_sky_color = color.map(|v| v.clamp(0.0,1.0));
+                app.video.relight_sky_color_mode = 2;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.relight_sky_color = v.map(|x| x.clamp(0.0,1.0)); }
+        }), archive: Some((37003, |state| state.video.relight_sky_color.map(|x| x.to_string()).join(" "))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_BAKEDLIVEWORLDSHADOWS {
+        runtime: CvarDef::new("r_bakedLiveWorldShadows", "0", "0..1", "Baked relighting with Realistic shadows: 0 world shadows stay baked, only players/models cast live shadows; 1 world shadows within 150 m are drawn live by the shadow maps (slower).",
+            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.baked_live_world_shadows)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.baked_live_world_shadows = value != 0;
+                app.sync_cascaded_shadows(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.parse::<u8>() { settings.baked_live_world_shadows = v != 0; }
+        }), archive: Some((37004, |state| u8::from(state.video.baked_live_world_shadows).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
     APP_R_BLUESKYWORLDLIGHTING {
         runtime:CvarDef::new("r_blueSkyWorldLighting","1","0..1","World day/night sky lighting strength: 0 off, 1 full. Baked composes the adjustment into cached lighting; Realtime uses live sky shading and CSM shadows. Lighting is independent of the visible sky and r_fastsky.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(app.video.sky_world_lighting_strength.to_string()),|app,value|App::cvar_set_bluesky_world_lighting(app,APP_R_BLUESKYWORLDLIGHTING.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_world_lighting,None),
@@ -557,16 +615,22 @@ app_cvars! {
         implementations:[impl App {fn cvar_set_bluesky_night_sky(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.night_sky=App::parse_cvar_finite(name,value)?.clamp(0.0,1.0) as f32; app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAISUNSETHAZEAB {
-        runtime:CvarDef::new("r_ponlaiSunsetHazeAB","0","0|1","Ponlai: experimental low-sun atmospheric radiance balance (warm haze and luminous, less saturated solar disc).",CvarType::String,CvarFlags::NONE,LatchScope::None,
-            |app:&App|CvarValue::String(u8::from(app.video.blue_water_environment.ponlai_sunset_haze_ab).to_string()),|app,value|App::cvar_set_ponlai_sunset_haze_ab(app,APP_R_PONLAISUNSETHAZEAB.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_sunset_haze_ab,None),
-        config:CvarBinding::NONE,
-        implementations:[impl App {fn cvar_set_ponlai_sunset_haze_ab(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.ponlai_sunset_haze_ab=parse_bool(value).ok_or_else(||format!("{name} expects 0/1"))?;app.sync_post_effects();app.publish_ui();Ok(())}}]
+        runtime:CvarDef::new("r_ponlaiSunsetHazeAB","0","0|1|2|3","Ponlai sunset (bits): 1 experimental low-sun haze balance (warm haze, luminous solar disc); 2 low-sun exposure hold (the sky darkens up to 3 stops as the sun nears the horizon, so the sun and the glow round it stay visible; the map is unchanged); 3 both.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+            |app:&App|CvarValue::String(app.video.blue_water_environment.ponlai_sunset_haze_ab.to_string()),|app,value|App::cvar_set_ponlai_sunset_haze_ab(app,APP_R_PONLAISUNSETHAZEAB.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_sunset_haze_ab,None),
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.trim().parse::<u8>() {settings.blue_water_environment.ponlai_sunset_haze_ab=v.min(3);}}),archive:Some((27379,|state|state.video.blue_water_environment.ponlai_sunset_haze_ab.to_string())),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_sunset_haze_ab(app:&mut Self,name:&str,value:&str)->Result<(),String>{let v=match value.trim(){"true"=>1,"false"=>0,v=>v.parse::<u8>().ok().filter(|v|*v<=3).ok_or_else(||format!("{name} expects 0..3"))?};app.video.blue_water_environment.ponlai_sunset_haze_ab=v;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAIFRAMEGRADE {
         runtime:CvarDef::new("r_ponlaiFrameGrade","1","0|1","Ponlai: grade the whole frame (map, water, sky) with upstream's display grade on a float scene (1), or only the sky dome (0).",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(u8::from(app.video.blue_water_environment.ponlai_frame_grade).to_string()),|app,value|App::cvar_set_ponlai_frame_grade(app,APP_R_PONLAIFRAMEGRADE.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_frame_grade,None),
         config:CvarBinding {load_video:Some(|settings,name,value,_context| {if let Ok(v)=parse_bool(value).ok_or_else(||format!("{name} expects 0/1")) {settings.blue_water_environment.ponlai_frame_grade=v;}}),archive:Some((27376,|state|u8::from(state.video.blue_water_environment.ponlai_frame_grade).to_string())),..CvarBinding::NONE},
         implementations:[impl App {fn cvar_set_ponlai_frame_grade(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.ponlai_frame_grade=parse_bool(value).ok_or_else(||format!("{name} expects 0/1"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+    }
+    APP_R_PONLAIEXPOSURE {
+        runtime:CvarDef::new("r_ponlaiExposure","0","-8..8","Ponlai: upstream's exposure offset in stops, added to the sky's metered exposure (negative = darker sky, ocean reflections and sun). The map is not exposed by Ponlai and is unchanged.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+            |app:&App|CvarValue::String(app.video.blue_water_environment.ponlai_exposure.to_string()),|app,value|App::cvar_set_ponlai_exposure(app,APP_R_PONLAIEXPOSURE.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_exposure,None),
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.trim().parse::<f32>() {if v.is_finite() {settings.blue_water_environment.ponlai_exposure=v.clamp(-8.0,8.0);}}}),archive:Some((27378,|state|state.video.blue_water_environment.ponlai_exposure.to_string())),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_exposure(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.ponlai_exposure=App::parse_cvar_finite(name,value)?.clamp(-8.0,8.0) as f32;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_BLUESKYSUNSIZE {
         runtime:CvarDef::new("r_blueSkySunSize","1","0.1..30","Apparent size of the Blue Water sun disc and corona (1 upstream); sunlight unchanged",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
@@ -703,6 +767,20 @@ app_cvars! {
             archive: Some((36376, |state| i32::from(state.video.relight_match_system_time).to_string())),
             ..CvarBinding::NONE
         },
+        implementations: []
+    }
+    APP_R_SKYTIMESCALE {
+        runtime: CvarDef::new("r_skyTimeScale", "0", "0..10000",
+            "Realtime Relighting only: plays the time of day at this rate (1 = real time, 10 = 10x, 60 = one hour per minute), moving the sun and moon along the r_relightTime arc and wrapping 27 -> 3. 0 stops and holds the current hour. Not archived.",
+            CvarType::Float { min: 0.0, max: 10000.0 }, CvarFlags::NONE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.sky_time_scale),
+            |app, value| {
+                let CvarValue::Float(scale) = value else { unreachable!() };
+                app.sky_time_scale = if scale.is_finite() { scale.clamp(0.0, 10000.0) } else { 0.0 };
+                app.sky_time_play_pending = 0.0;
+                Ok(())
+            }),
+        config: CvarBinding::NONE,
         implementations: []
     }
 

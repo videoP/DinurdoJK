@@ -168,7 +168,6 @@ impl Renderer {
             || self.ocean_enabled
             || (self.native_sky_surface_visible() && self.blue_water_environment.filmic)
             || self.tone_mapping_enabled
-            || self.ponlai_frame_grade_wanted()
             || self.glow_mode.enabled()
             || self.halation_enabled
             || self.ssao_enabled
@@ -206,7 +205,10 @@ impl Renderer {
             || self.overbright_bits != 0
             || legacy2_precision_post
             || rain_lens_copy
-            || self.plan_has_rivers;
+            || self.plan_has_rivers
+            // r_ponlaiFrameGrade: the compact pass applies the grade (post_gamma); the full
+            // and rain-only passes apply it themselves when they run for other reasons.
+            || self.ponlai_frame_grade_wanted();
         let use_post = compact_post_reason || full_post_effects;
         // Gamma and color LUTs affect only the final image. Keep the fast BSP
         // shaders/frame recorder and reuse one compact post pass for both.

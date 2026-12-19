@@ -2,6 +2,7 @@
 
 float3 remove_baked_sun(float3 lightmap, float flux, VertexOut input) {
 if ((!ENABLE_BAKED_SUN_RELIGHT)) { return lightmap; }
+    if (lighting_settings.baked_indirect_adjust.x <= 0.0 && lighting_settings.baked_sun_debug_mode.x == 0u) { return float3(0.0); }
     
     if ((lighting_settings.baked_sun_debug_mode.y != 0u && input.baked_sun_fit.z == 4.0 && input.shell_kind == 0u)) { return baked_indirect_tone(lightmap); }
     if ((input.baked_sun_fit.z == 4.0)) { return sample_authored_baked_sun(lightmap, input); }

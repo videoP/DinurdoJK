@@ -17,10 +17,6 @@ pub(in crate::ui) fn build_center_print(
         return;
     }
 
-    if let Some(fight) = &print.fishing_fight {
-        build_fishing_fight(out, ui, fight, w, h, print.y_fraction);
-        return;
-    }
     let lines = center_print_lines(&print.text);
     if lines.is_empty() {
         return;
@@ -38,38 +34,6 @@ pub(in crate::ui) fn build_center_print(
         font.draw_centered(out, &line, w as f32 * 0.5, top, line_h, [1.0, 1.0, 1.0, alpha]);
         top += line_step;
     }
-}
-
-// Native 2D HUD geometry; no new texture, shader or pipeline.
-fn build_fishing_fight(
-    out: &mut Vec<UiVertex>, ui: &UiSnapshot, fight: &crate::ui::UiFishingFight,
-    w: u32, h: u32, y_fraction: f32,
-) {
-    use crate::ui::geometry::rect;
-    let scale=(h as f32/480.0).min(w as f32/360.0);
-    let cx=w as f32*0.5;
-    let top=h as f32*y_fraction-38.0*scale;
-    let x=cx-105.0*scale;
-    let width=210.0*scale;
-    let font=HudFont::new(ui,w,h);
-    let white=[1.0,1.0,1.0,1.0];
-    let tension=fight.tension;
-    let color=if tension>0.85 {[1.0,0.25,0.18,1.0]} else if tension>=0.3 {[0.35,1.0,0.44,1.0]} else {[1.0,0.82,0.25,1.0]};
-    rect(out,x-9.0*scale,top-5.0*scale,width+18.0*scale,81.0*scale,[0.02,0.03,0.04,0.78],w,h);
-    font.draw_centered(out,&format!("Fish on! {:.1}m | line {:.1}m",fight.distance,fight.line_length),cx,top,13.0*scale,white);
-    font.draw_centered(out,&format!("Tension {:.0}%",tension*100.0),cx,top+15.0*scale,10.0*scale,color);
-    let y=top+28.0*scale;
-    // Tidewater band 0.30..0.85; line breaks above 1.0. Show 20% overrun.
-    for (lo,hi,c) in [(0.0,0.3,[0.68,0.48,0.12,1.0]),(0.3,0.85,[0.12,0.53,0.22,1.0]),(0.85,1.0,[0.7,0.27,0.12,1.0]),(1.0,1.2,[0.64,0.08,0.08,1.0])] {
-        rect(out,x+width*lo/1.2,y,width*(hi-lo)/1.2,8.0*scale,c,w,h);
-    }
-    let marker=x+width*tension.clamp(0.0,1.2)/1.2;
-    rect(out,marker-1.5*scale,y-2.0*scale,3.0*scale,12.0*scale,white,w,h);
-    font.draw_centered(out,&format!("Fish stamina {:.0}%",fight.stamina*100.0),cx,top+39.0*scale,10.0*scale,white);
-    rect(out,x,top+51.0*scale,width,4.0*scale,[0.21,0.22,0.24,1.0],w,h);
-    rect(out,x,top+51.0*scale,width*fight.stamina.clamp(0.0,1.0),4.0*scale,[0.30,0.66,0.95,1.0],w,h);
-    let hint=if tension>0.85 {"Lower rod / pay out line"} else if tension<0.3 {"Lift rod / reel in slack"} else if fight.paying_out {"Line paying out"} else if fight.reeling {"Reeling - keep tension in green"} else {"Move rod or reel to maintain tension"};
-    font.draw_centered(out,hint,cx,top+59.0*scale,11.0*scale,color);
 }
 
 pub(in crate::ui) fn build_follow_indicator(

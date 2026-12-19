@@ -9,7 +9,7 @@ use crate::cgame::player_presenter::{
     player_model_key,
     record_motion_pose_eval, record_pose_eval, presented_entity_velocity, reset_remote_player_saber_attachment,
     smooth_ghoul2_pose, smooth_head_look_yaw, source_dismember_surface_set, suppressed_during_intermission,
-    transform_jka_model_point, transform_jka_model_vector, saber_hand_bolt_matrix_timed, SaberGrip, update_weapon_attachment, viewer_style_from, weapon_world_model,
+    transform_jka_model_point, transform_jka_model_vector, saber_hand_bolt_matrix_timed, SaberGrip, FishAnchor, update_weapon_attachment, viewer_style_from, weapon_world_model,
     swim_tilt, move_lean::MoveLeanState, Arc, ClientGameState, DismemberPart, DismemberSourceSnap, DynamicModelAlphaMode,
     DynamicModelSurface, EntityPlayerState, FootstepStages, ForcedPlayerModels, Ghoul2Animator, CloakState, CloakVisual,
     Ghoul2PresentationView, HashMap, HashSet, Instant, Matrix3x4, ModelResolution, PlayerAngleState,
@@ -267,7 +267,7 @@ impl PlayerPresenter {
     pub(crate) fn set_fish_sling(&mut self, local:Option<(u16,crate::profile_wire::FishSling)>, remote:bool){
         self.fish_sling_local=local;self.fish_sling_remote=remote;self.fish_sling_anchors.clear();
     }
-    pub(crate) fn fish_sling_anchors(&self)->&HashMap<u16,([f32;3],[f32;3],crate::profile_wire::FishSling)>{&self.fish_sling_anchors}
+    pub(crate) fn fish_sling_anchors(&self)->&HashMap<u16,FishAnchor>{&self.fish_sling_anchors}
     pub(crate) fn fishing_hand(&self) -> Option<SaberGrip> {
         self.fishing_hand
     }
@@ -1786,11 +1786,15 @@ impl PlayerPresenter {
         // animation input copy changes, never Pmove or the received entity.
         if fishing_owner {let _=runtime.emote_taunt.animation_state(&entity.state,true);}
         let mut emote_animation_state = runtime.emote_taunt.animation_state(&entity.state, local_emote.is_some()&&!fishing_owner);
-        // Native off-hand hold pose, upper body only. This is a presentation
-        // copy: no Force power, animation event, or usercmd is sent to the server.
-        let portrait_anim=if portrait {jka_assets::animation::animation_index("BOTH_FORCEGRIP_HOLD")
-            .map(|i|i as i32).filter(|&i|animations.get(i).is_some_and(|a|a.num_frames>0))}else{None};
-        if let Some(anim)=portrait_anim {
+        // Keep the stock braced torso while carrying a rod. The off-hand
+        // hold is reserved for the catch portrait. Legs and network state
+        // stay untouched, including on clients watching a remote cast.
+        let fishing_anim=if fishing_owner && model.humanoid && jk2_version.is_none()
+            && local_emote.is_none() && e_flags&EF_DEAD==0 {
+            jka_assets::animation::animation_index(if portrait{"BOTH_FORCEGRIP_HOLD"}else{"BOTH_STAND2"})
+                .map(|i|i as i32).filter(|&i|animations.get(i).is_some_and(|a|a.num_frames>0))
+        }else{None};
+        if let Some(anim)=fishing_anim {
             let state=emote_animation_state.get_or_insert_with(||entity.state.clone());
             if let Some(field)=jka_protocol::gamestate::ENTITY_FIELDS.iter().position(|(name,_)|*name=="torsoAnim") {state.fields[field]=anim as u32;}
         }
@@ -2207,7 +2211,7 @@ impl PlayerPresenter {
                         transform_jka_model_vector([m[0][i], m[1][i], m[2][i]], render_axis))),
                 });
             if local_fishing {self.fishing_hand=grip;}
-            if portrait_anim.is_some() {
+            if portrait && fishing_anim.is_some() {
                 self.fishing_portrait_hand=saber_hand_bolt_matrix_timed(&mut self.perf,&model,&pose,"*l_hand")
                     .ok().flatten().map(|m|crate::scene::render_position(transform_jka_model_point(
                         [m[0][3],m[1][3],m[2][3]],render_axis,render_origin)));
@@ -2444,8 +2448,19 @@ impl PlayerPresenter {
             if slots.iter().any(|&w|w!=0) {
                 if let Some(m)=model_bolt_matrix_timed(&mut self.perf,&model.glm,&model.gla,&pose,"*back").ok().flatten(){
                     let p=crate::scene::render_position(transform_jka_model_point([m[0][3],m[1][3],m[2][3]],render_axis,render_origin));
-                    let forward=crate::scene::render_position(render_axis[0]);
-                    self.fish_sling_anchors.insert(entity.number,(p,forward,slots));
+                    // Use the signed bolt axis closest to the model's forward.
+                    // Back tag axes can differ across player models.
+                    let body=glam::Vec3::from_array(crate::scene::render_position(render_axis[0])).normalize_or_zero();
+                    let mut forward=body;
+                    let mut best=0.5;
+                    for i in 0..3 {
+                        let axis=transform_jka_model_vector([m[0][i],m[1][i],m[2][i]],render_axis);
+                        let axis=glam::Vec3::from_array(crate::scene::render_position(axis)).normalize_or_zero();
+                        let dot=axis.dot(body);
+                        if dot.abs()>best {best=dot.abs();forward=axis*dot.signum();}
+                    }
+                    let speed=glam::Vec3::from_array(presented_entity_velocity(entity)).length();
+                    self.fish_sling_anchors.insert(entity.number,FishAnchor{point:p,forward:forward.to_array(),speed,slots});
                 }
             }
         }

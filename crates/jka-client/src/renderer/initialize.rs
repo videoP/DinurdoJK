@@ -245,6 +245,9 @@ impl Renderer {
         if bc_compression_supported {
             required_features |= bc_compression_feature;
         }
+        // The reef issues one multi_draw_indexed_indirect per pipeline with per-mesh first_instance; without this
+        // feature it keeps its per-mesh draw_indexed loop.
+        required_features |= adapter_features & wgpu::Features::INDIRECT_FIRST_INSTANCE;
         if timestamp_supported {
             required_features |= timestamp_feature | timestamp_encoder_feature;
             if timestamp_inside_passes {
@@ -934,6 +937,8 @@ impl Renderer {
                     uniform_entry(20, wgpu::ShaderStages::FRAGMENT),
                 ];
         shadow_receiver_layout_entries.extend(super::lighting::shadow_resources::TidewaterReceiverBinding::layout_entries(21));
+        // Reflected water light (water_caustics.slang).
+        shadow_receiver_layout_entries.extend(super::lighting::water_caustics::WaterCausticsBinding::layout_entries(32, wgpu::ShaderStages::FRAGMENT));
         let shadow_receiver_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA cascaded-shadow receiver layout"),
             entries: &shadow_receiver_layout_entries,
@@ -1683,6 +1688,7 @@ impl Renderer {
                 texture_3d_entry(3),
                 sampler_entry(4),
                 texture_entry(5), // JK2MV gamma/overbright LUT
+                texture_3d_entry(6), // Ponlai frame-grade LUT
             ],
         });
         let gamma_post_shader = create_shader_module_timed(
@@ -2115,10 +2121,11 @@ impl Renderer {
         });
         let gamma_post_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("JKA gamma-only post uniform"),
-            contents: bytemuck::bytes_of(&GammaPostUniform {
+            // GammaPostUniform, then the per-frame GammaPonlaiGrade (off).
+            contents: &[bytemuck::bytes_of(&GammaPostUniform {
                 values: [gamma, 0.0, 0.0, 0.0],
                 flags: [0.0; 4],
-            }),
+            }), bytemuck::bytes_of(&<super::uniforms::GammaPonlaiGrade as bytemuck::Zeroable>::zeroed())].concat(),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let bloom_bind_groups = create_bloom_bind_groups(
@@ -2184,6 +2191,7 @@ impl Renderer {
             &color_lut_view,
             &color_lut_sampler,
             &jk2_gamma_lut_view,
+            &ponlai_grade_lut_view,
         );
         let gpu_profiler = GpuProfiler::new(
             &device,
@@ -2482,7 +2490,7 @@ impl Renderer {
         } else {
             rverbose!(1, "[RENDER INIT] phases: {}", phases());
         }
-        let capsule_shadows = super::lighting::capsule_shadows::CapsuleShadows::new(base, &device);
+        let capsule_shadows = super::lighting::capsule_shadows::CapsuleShadows::new(base);
         let mut renderer = Self {
             model_frame_log: crate::model_frame_log::ModelFrameLog::new(
                 jka_assets::pk3::game_write_directory(base, game).join("hitch"),
@@ -2595,6 +2603,8 @@ impl Renderer {
             authored_ocean_definitions: Vec::new(),
             water_boxes: Vec::new(),
             camera_water_surface: NO_WATER_SURFACE,
+            dive_lamp_view: None,
+            free_spectator: false,
             camera_water: Default::default(),
             eye_wave_slot: None,
             eye_wave_offset: 0.0,
@@ -2814,13 +2824,13 @@ impl Renderer {
             ao_fields_enabled: false,
             ao_fields: super::ao_fields::AoFields::new(base),
             capsule_shadow_mode: 0,
-            capsule_shadow_geometry: 0,
+            character_shadow_cameras: None,
+            character_shadow_map_size: 256,
+            character_shadow_softness: 1.0,
+            character_shadow_max_tiles: 64,
+            character_shadow_blur_quality: 0,
             capsule_shadow_max_lights: 2,
-            capsule_shadow_inflate: 1.15,
-            capsule_shadow_extend: 0.2,
-            capsule_shadow_min_softness: 0.75,
             capsule_shadow_direct_strength: 1.25,
-            capsule_shadow_debug: false,
             capsule_shadows,
             static_bsp_ao_enabled: false,
             static_bsp_ao_texel: 4,
@@ -2850,6 +2860,7 @@ impl Renderer {
             sun_intensity: 250.0,
             sun_shadow_strength: 0.6,
             sun_lighting: false,
+            sun_light_scale: 1.0,
             sun_color: [1.0, 1.0, 1.0],
             sun_visibility: SunVisibilityMode::SkyPortals,
             entity_sun_lighting: false,
@@ -2857,7 +2868,8 @@ impl Renderer {
             baked_sun_removal_auto: false,
             baked_sun_removal_contour: false,
             baked_sun_cache: true,
-            baked_sun_angular_diameter: 0.53,
+            baked_sun_angular_diameter: -1.0,
+            baked_moon_angular_diameter: -1.0,
             baked_sun_aa: 3,
             baked_local_method: 3,
             baked_sky_method: 1,
@@ -2868,6 +2880,9 @@ impl Renderer {
             sky_world_light_isolation: true,
             sky_world_gain_mode: 2,
             sky_world_lighting_strength: 1.0,
+            relight_sun_color_mode: 0,
+            relight_sky_color_mode: 0,
+            relight_sky_color: [1.0; 3],
             sun_bake_deferred: false,
             baked_sun_debug_mode: 0,
             baked_sun_shadow_map: true,
@@ -2892,6 +2907,7 @@ impl Renderer {
             ponlai_cached_sky: None,
             ponlai_host: None,
             ponlai_relight: Default::default(),
+            relight_sky: Default::default(),
             ponlai_bloom: Default::default(),
             ponlai_shadow_pipelines: None,
             ponlai_shadow_pending: None,

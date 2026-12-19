@@ -86,11 +86,10 @@ impl App {
                 text: print.text.clone(),
                 alpha,
                 y_fraction: print.y_fraction,
-                fishing_fight: None,
             })
         });
 
-        (chat_lines, self.fishing_hud().or(center_print))
+        (chat_lines, center_print)
     }
 
     pub(in crate::app) fn console_notify_ui_snapshot(&self) -> Vec<ui::UiConsoleNotifyLine> {

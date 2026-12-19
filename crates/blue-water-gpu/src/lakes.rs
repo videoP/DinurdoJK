@@ -185,7 +185,7 @@ fn lake_render_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: Some(!wireframe),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+            depth_compare: Some(if wireframe { wgpu::CompareFunction::Always } else { wgpu::CompareFunction::GreaterEqual }),
             stencil: Default::default(),
             bias: Default::default(),
         }),

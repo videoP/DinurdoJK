@@ -1058,6 +1058,10 @@ pub struct HmmSettings {
     pub threads: u8,
     /// Weight of the per-material relief table (0 = uniform upstream relief).
     pub material_scale_bits: u32,
+    /// r_hmmHeightFromNormal (needs mode 2): materials with an authored normal
+    /// map and no authored height get relief integrated from that normal map
+    /// instead of the Rend2 diffuse-derived height.
+    pub height_from_normal: bool,
 }
 impl Default for HmmSettings {
     fn default() -> Self {
@@ -1072,6 +1076,7 @@ impl Default for HmmSettings {
             seam_fade_bits: 4.0_f32.to_bits(),
             threads: 0,
             material_scale_bits: 1.0_f32.to_bits(),
+            height_from_normal: false,
         }
     }
 }

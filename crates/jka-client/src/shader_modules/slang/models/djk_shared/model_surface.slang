@@ -8,7 +8,7 @@ float4 model_surface_color(VertexOut input, float4 tex) {
     twModelPixel = input.clip_position.xy;
 #endif
     return fogged(
-        model_wet_color_with_water(studio_light_color(shaded_color(input, tex), tex * input.color, input.normal, input.world_position), input.normal, input.world_position, immersion_wetness(input)),
+        model_wet_color_with_water(studio_light_color(shaded_color(input, tex), forward_light_albedo(input, tex), input.normal, input.world_position), input.normal, input.world_position, immersion_wetness(input)),
         input.world_position,
         false
     );

@@ -57,6 +57,32 @@ pub fn under_water_plane(volumes: &[WaterVolume], min: [f32; 3], max: [f32; 3], 
     })
 }
 
+/// Length of the eye-to-point segment that lies under a flat water plane at `top`
+/// (any units, y up). Zero when both ends are above it; the whole segment when both are below.
+pub fn path_under_plane(eye: [f32; 3], point: [f32; 3], top: f32) -> f32 {
+    let (e, p) = (eye[1] - top, point[1] - top);
+    if e > 0.0 && p > 0.0 {
+        return 0.0;
+    }
+    let length = (0..3).map(|i| (point[i] - eye[i]).powi(2)).sum::<f32>().sqrt();
+    if e <= 0.0 && p <= 0.0 {
+        return length;
+    }
+    length * (-e.min(p) / (e - p).abs())
+}
+
+/// Water the eye-to-point segment passes through: the part under the plane of a volume that
+/// holds the lower end (the eye when submerged, the point when it lies in water seen from above
+/// or from below). Zero for a point in air seen through air, e.g. a beach.
+pub fn water_path_length(eye: [f32; 3], point: [f32; 3], volumes: &[WaterVolume], masks: &OceanMasks) -> f32 {
+    let low = if eye[1] <= point[1] { eye } else { point };
+    volumes
+        .iter()
+        .filter(|v| v.contains(low, masks))
+        .map(|v| path_under_plane(eye, point, v.maximum[1]))
+        .fold(0.0, f32::max)
+}
+
 pub struct WaterCull<'a> {
     eye: [f32; 3],
     /// Squared radial cut while submerged; `None` above water.
@@ -122,6 +148,18 @@ mod tests {
         assert!(masks.push_surface(0, &triangles));
         let volume = WaterVolume { minimum: [0.0, -20000.0, 0.0], maximum: [20000.0, 0.0, 20000.0], mask_slot: Some(0) };
         (masks, volume)
+    }
+
+    #[test]
+    fn water_path_counts_only_the_segment_under_the_plane() {
+        let masks = OceanMasks::default();
+        // Eye 300 above, point 100 below, straight down: the 100 under the plane.
+        assert!((path_under_plane([0.0, 300.0, 0.0], [0.0, -100.0, 0.0], 0.0) - 100.0).abs() < 1e-3);
+        // Both under: the whole segment. Both above: none (a beach).
+        assert!((path_under_plane([0.0, -10.0, 0.0], [300.0, -10.0, 400.0], 0.0) - 500.0).abs() < 1e-3);
+        assert_eq!(path_under_plane([0.0, 50.0, 0.0], [300.0, 80.0, 0.0], 0.0), 0.0);
+        assert_eq!(water_path_length([0.0, 50.0, 0.0], [300.0, 80.0, 0.0], &[sea()], &masks), 0.0);
+        assert!((water_path_length([0.0, -10.0, 0.0], [0.0, -110.0, 0.0], &[sea()], &masks) - 100.0).abs() < 1e-3);
     }
 
     #[test]

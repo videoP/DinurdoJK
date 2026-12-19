@@ -94,11 +94,19 @@ impl Renderer {
         overcast_direct_fraction(self.relight_cloud_coverage_steps())
     }
 
+    /// No original RGB survives a zero residual contribution. Keep diagnostic
+    /// views available, and leave authored direction recovery for sky gain alone.
+    pub(in crate::renderer) fn authored_sun_removal_needed(&self) -> bool {
+        self.baked_indirect_scale > 0.0 || self.baked_sun_debug_mode != 0
+            || self.lightmap_signal != 0
+    }
+
     /// Preserve the user's subtraction setting as a minimum. A cloud-covered
     /// relit sky cannot retain the hard, authored sunlight that was baked under
     /// clear conditions; remove progressively more of that original direct sun
     /// before adding the soft replacement. Do not mutate the archived cvar.
     pub(in crate::renderer) fn effective_baked_sun_removal(&self) -> f32 {
+        if !self.authored_sun_removal_needed() { return 0.0; }
         if self.baked_sun_removal_contour {
             return self.world.as_ref().and_then(|world| world.sun_bake.contour_masks.as_ref()).map_or(0.0, |_| super::original_sun::CONTOUR_MASK_SCALE);
         }
@@ -147,14 +155,38 @@ impl Renderer {
     /// authored world light and its shadow/ambient reconstruction.
     pub(in crate::renderer) fn active_sun(&self) -> DirectionalSun {
         if self.sun_override || self.sky_sun_custom {
-            return DirectionalSun::from_q3_angles(
-                self.sun_color,
+            let mut sun = DirectionalSun::from_q3_angles(
+                self.resolved_sun_color(),
                 self.sun_intensity,
                 self.sun_yaw,
                 self.sun_pitch,
             );
+            // Authored is the map's sun: q3map_sun position and intensity as well as hue.
+            if self.relight_sun_color_mode == 1 {
+                if let Some(map) = self.world.as_ref().and_then(|w| w.sun) {
+                    sun.direction = map.direction;
+                    sun.intensity = map.intensity;
+                }
+            }
+            return sun;
         }
         self.authored_sun()
+    }
+
+    /// The one sun color (visual and lighting), by r_relightSunColorMode:
+    /// Authored = the map's q3map_sun hue (and position, in `active_sun`), Custom = r_sunColor. Automatic is
+    /// the map hue for Vanilla; native skies keep r_sunColor as their visual
+    /// input and tint illumination in `relit_sun`. No map sun -> r_sunColor.
+    pub(in crate::renderer) fn resolved_sun_color(&self) -> [f32; 3] {
+        let authored = self.world.as_ref().and_then(|w| w.sun).map(|s| {
+            let peak = s.color.into_iter().fold(0.0f32, f32::max);
+            if peak > 1e-6 { s.color.map(|c| (c / peak).clamp(0.0, 1.0)) } else { [1.0; 3] }
+        });
+        match self.relight_sun_color_mode {
+            1 => authored.unwrap_or(self.sun_color),
+            0 if self.sky_backend == 0 => authored.unwrap_or(self.sun_color),
+            _ => self.sun_color,
+        }
     }
 
     /// Original map sun for world lighting when Relight world is disabled.
@@ -187,8 +219,16 @@ impl Renderer {
             // Both sky backends share the sun's horizon. `direction` is
             // light travel, so positive Y is below the horizon.
             // Fade across the horizon instead of instantaneously popping.
-            sun.intensity *= (-sun.direction[1] / 0.035).clamp(0.0, 1.0);
-            self.ponlai_solar_tint(&mut sun);
+            sun.intensity *= (-sun.direction[1] / 0.035).clamp(0.0, 1.0) * self.sun_light_scale;
+            // active_sun already carries the resolved color. Automatic on a
+            // native sky lights with that sky's own solar hue.
+            if self.relight_sun_color_mode == 0 && self.sky_backend != 0 {
+                if let Some(light) = self.native_relight_sky_light().filter(|l| !l.night) {
+                    sun.color = light.color.to_array();
+                }
+            }
+            let peak = sun.color.into_iter().fold(0.0f32, f32::max);
+            if peak > 1e-8 { sun.color = sun.color.map(|c| c.max(0.0) / peak); }
         }
         sun
     }

@@ -420,6 +420,9 @@ pub(in crate::renderer) fn create_targets(
         .as_ref()
         .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
     let scene_color = |label, (width, height): (u32, u32)| {
+        let replay = if std::env::var_os("DJK_SHOREBREAK_REPLAY").is_some() {
+            wgpu::TextureUsages::COPY_SRC
+        } else { wgpu::TextureUsages::empty() };
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -431,7 +434,7 @@ pub(in crate::renderer) fn create_targets(
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: color_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | replay,
             view_formats: color_view_formats,
         })
     };

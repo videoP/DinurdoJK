@@ -21,5 +21,6 @@ pub(in crate::renderer) mod settings;
 pub(in crate::renderer) mod types;
 pub(in crate::renderer) mod upload;
 pub(in crate::renderer) mod reef;
+mod reef_impostor;
 pub(in crate::renderer) mod variants;
 pub(in crate::renderer) mod videos;

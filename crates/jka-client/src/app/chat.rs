@@ -74,10 +74,83 @@ fn append_chat_body(bytes: &mut Vec<u8>, message: &str) {
     bytes.extend(crate::cgame::unicode_chat_wire_bytes(&message[..end]));
 }
 
+/// jaPRO `CG_Say_f` chat tokens, resolved from the local player's state when
+/// the message is sent. Each whole whitespace-separated word that equals a
+/// token (case-insensitive) is replaced; anything else is sent untouched.
+/// This must run before the TaystJK `%` wire substitution above.
+#[derive(Default)]
+pub(in crate::app) struct ChatMacros {
+    pub health: i32,
+    pub armor: i32,
+    pub force: i32,
+    pub weapon: i32,
+    pub ammo: i32,
+    pub ping: i32,
+    pub jump_speeds: String,
+}
+
+/// jaPRO `%W%`: weapon_t names, anything unlisted (incl. 3) is the saber.
+fn chat_weapon_name(weapon: i32) -> &'static str {
+    match weapon {
+        1 => "Stun baton",
+        2 => "Melee",
+        4 => "Pistol",
+        5 => "E11",
+        6 => "Sniper",
+        7 => "Bowcaster",
+        8 => "Repeater",
+        9 => "Demp2",
+        10 => "Flechette",
+        11 => "Rocket",
+        12 => "Thermal",
+        13 => "Tripmine",
+        14 => "Detpack",
+        15 => "Concussion rifle",
+        16 => "Bryar",
+        _ => "Saber",
+    }
+}
+
+impl ChatMacros {
+    fn expand_word(&self, word: &str) -> Option<String> {
+        if !(word.len() >= 3 && word.starts_with('%') && word.ends_with('%')) {
+            return None;
+        }
+        let token = word[1..word.len() - 1].to_ascii_uppercase();
+        Some(match token.as_str() {
+            "H" => self.health.to_string(),
+            "S" => self.armor.to_string(),
+            "F" => self.force.to_string(),
+            "W" => chat_weapon_name(self.weapon).to_owned(),
+            "A" => self.ammo.to_string(),
+            "P" => self.ping.to_string(),
+            "T" => chrono::Local::now().format("%-I:%M %p").to_string(),
+            "T2" => chrono::Local::now().format("%H:%M").to_string(),
+            "J" => self.jump_speeds.clone(),
+            _ => return None,
+        })
+    }
+
+    pub(in crate::app) fn expand_words<'a>(&self, words: impl Iterator<Item = &'a str>) -> Vec<String> {
+        words.map(|word| self.expand_word(word).unwrap_or_else(|| word.to_owned())).collect()
+    }
+
+    pub(in crate::app) fn expand(&self, message: &str) -> String {
+        if !message.contains('%') {
+            return message.to_owned();
+        }
+        self.expand_words(message.split(' ')).join(" ")
+    }
+}
+
 /// Match the server's ConcatArgs interpretation, then cap the message before
 /// encoding so server-side byte truncation cannot split a Unicode character.
 /// Recipient names stay in the legacy encoding, like other name lookups.
-pub(in crate::app) fn forwarded_chat_command_bytes(line: &str) -> Option<Vec<u8>> {
+/// `macros` is the jaPRO `CG_Say_f` token source for console `say`/`tell`.
+pub(in crate::app) fn forwarded_chat_command_bytes(
+    line: &str,
+    macros: Option<&ChatMacros>,
+) -> Option<Vec<u8>> {
     let args = jka_protocol::commands::tokenize(line.as_bytes());
     let verb = std::str::from_utf8(args.first()?).ok()?;
     let first_body = match verb.to_ascii_lowercase().as_str() {
@@ -93,8 +166,12 @@ pub(in crate::app) fn forwarded_chat_command_bytes(line: &str) -> Option<Vec<u8>
         bytes.push(b'"');
     }
     bytes.extend_from_slice(b" \"");
-    let message = args[first_body..].iter()
-        .map(|arg| std::str::from_utf8(arg)).collect::<Result<Vec<_>, _>>().ok()?.join(" ");
+    let words = args[first_body..].iter()
+        .map(|arg| std::str::from_utf8(arg)).collect::<Result<Vec<_>, _>>().ok()?;
+    let message = match macros {
+        Some(macros) => macros.expand_words(words.iter().copied()).join(" "),
+        None => words.join(" "),
+    };
     append_chat_body(&mut bytes, &message);
     bytes.push(b'"');
     Some(bytes)
@@ -110,6 +187,31 @@ fn taystjk_last_attacker_slot(had_damage_feedback: bool, attacker: i32) -> Optio
 }
 
 impl App {
+    /// Snapshot of the values behind the jaPRO chat tokens. jaPRO reads the
+    /// predicted playerState; `live_player_state` is that presented state.
+    pub(in crate::app) fn chat_macros(&self) -> ChatMacros {
+        let Some(ps) = self.live_player_state() else {
+            return ChatMacros::default();
+        };
+        let hud = self.hud_state_from_player_state(ps);
+        ChatMacros {
+            health: hud.health,
+            armor: hud.armor,
+            force: hud.force_power.unwrap_or(0),
+            // Presented player states carry JKA weapon_t, also under JK2.
+            weapon: ps.field_i32("weapon").unwrap_or(0),
+            ammo: hud.ammo.unwrap_or(0),
+            ping: self
+                .game_session
+                .as_ref()
+                .and_then(|session| session.client_game.current_snapshot())
+                .map_or(0, |snapshot| snapshot.ping),
+            jump_speeds: self
+                .speedometer
+                .ground_speeds_text(self.japro_cg.speedometer.jumps),
+        }
+    }
+
     pub(in crate::app) fn paste_into(
         target: &mut String,
         max_len: usize,
@@ -357,6 +459,12 @@ impl App {
         self.chat_input_selected = false;
         self.chat_cursor = 0;
         let message = std::mem::take(&mut self.chat_input);
+        // jaPRO CG_Say_f: %H% %S% %F% %W% %A% %P% %T% %T2% %J% tokens.
+        let message = if message.contains('%') {
+            self.chat_macros().expand(&message)
+        } else {
+            message
+        };
         if !message.is_empty() {
             // Port TaystJK Message_Key rather than feeding chat through the
             // generic unquoted command path. Do not trim the field: the stock
@@ -407,14 +515,29 @@ mod tests {
     fn unicode_chat_forwarding_caps_console_and_explicit_commands() {
         use super::forwarded_chat_command_bytes;
         let body = format!("{}Ж", "a".repeat(148));
-        assert_eq!(forwarded_chat_command_bytes(&format!("say \"{body}\"")),
+        assert_eq!(forwarded_chat_command_bytes(&format!("say \"{body}\""), None),
             Some(format!("say \"{}\"", "a".repeat(148)).into_bytes()));
-        assert_eq!(forwarded_chat_command_bytes("tell \"a b\" Привет"),
+        assert_eq!(forwarded_chat_command_bytes("tell \"a b\" Привет", None),
             Some("tell \"a b\" \"Привет\"".as_bytes().to_vec()));
-        assert_eq!(forwarded_chat_command_bytes("say_team \"你好\""),
+        assert_eq!(forwarded_chat_command_bytes("say_team \"你好\"", None),
             Some("say_team \"你好\"".as_bytes().to_vec()));
-        assert!(forwarded_chat_command_bytes("name Жук").is_none());
-        assert!(forwarded_chat_command_bytes("tell 5").is_none());
+        assert!(forwarded_chat_command_bytes("name Жук", None).is_none());
+        assert!(forwarded_chat_command_bytes("tell 5", None).is_none());
+    }
+
+    #[test]
+    fn japro_chat_tokens_expand_whole_words_only() {
+        use super::{forwarded_chat_command_bytes, ChatMacros};
+        let macros = ChatMacros {
+            health: 75, armor: 30, force: 60, weapon: 5, ammo: 120, ping: 42,
+            jump_speeds: "700 750".to_owned(),
+        };
+        assert_eq!(macros.expand("hp %h% sh %S% fp %F% %W% %a% %P%ms %J% 100%"),
+            "hp 75 sh 30 fp 60 E11 120 %P%ms 700 750 100%");
+        assert_eq!(forwarded_chat_command_bytes("say \"%H%/%S% %W%\"", Some(&macros)),
+            Some(b"say \"%H%/%S% E11\"".to_vec()));
+        assert_eq!(forwarded_chat_command_bytes("say %H% %W%", Some(&macros)),
+            Some(b"say \"75 E11\"".to_vec()));
     }
 
     #[test]

@@ -92,21 +92,23 @@ fn fish_mesh(mesh:&Mesh,f:&Species,kg:f32,t:f32,eye:Vec3,hook:Vec3)->Vec<Dynamic
 }
 // The upstream fish meshes face +Z. Anchor the animated mouth to the same
 // world position used by the line solver. The tail, not the mouth, wiggles.
-fn fighting_fish_mesh(mesh:&Mesh,f:&Species,kg:f32,t:f32,velocity:Vec3,stamina:f32,surge:f32,slack:f32,hook:Vec3,tip:Vec3)->Vec<DynamicModelVertex>{
+fn fighting_fish_mesh(mesh:&Mesh,f:&Species,kg:f32,beat:f32,velocity:Vec3,stamina:f32,surge:f32,shake:f32,bank:f32,hook:Vec3,tip:Vec3)->Vec<DynamicModelVertex>{
     let length=(kg.max(0.001)*1000.0/f.lw[0]).powf(1.0/f.lw[1])/100.0;
     let horizontal=Vec3::new(velocity.x,0.0,velocity.z);
     let fallback=Vec3::new(hook.x-tip.x,0.0,hook.z-tip.z).normalize_or_zero();
     let forward=if horizontal.length_squared()>0.0025{horizontal.normalize_or_zero()}else if fallback.length_squared()>0.5{fallback}else{Vec3::Z};
-    let yaw=forward.x.atan2(forward.z)+slack*0.32*(t*13.0).sin();
-    let basis=Mat3::from_quat(Quat::from_rotation_y(yaw)*Quat::from_rotation_x((-velocity.y*0.25).clamp(-0.25,0.25)));
+    let yaw=forward.x.atan2(forward.z)+shake*0.38*(beat*0.58).sin();
+    let basis=Mat3::from_quat(Quat::from_rotation_y(yaw)*Quat::from_rotation_x((-velocity.y*0.30).clamp(-1.0,1.0))*
+        Quat::from_rotation_z(bank+0.85*(1.0-stamina*3.0).max(0.0)+shake*0.23*beat.sin()));
     let anchor=Vec3::from_array(f.anchor);
     let energy=stamina.clamp(0.0,1.0);
-    let amp=0.025+0.075*energy+0.055*surge+0.065*slack;
+    let amp=0.035+0.10*energy+0.082*surge+0.078*shake;
     mesh.verts.iter().map(|v|{
         let mut p=v.p-anchor;
         let tail=(-p.z).clamp(0.0,1.0);
-        let phase=t*std::f32::consts::TAU*(2.2+2.8*energy+surge)-tail*5.0;
+        let phase=beat-tail*5.0;
         p.x+=phase.sin()*amp*tail*tail;
+        p.y+=phase.cos()*0.045*tail*surge;
         vertex(hook+basis*p*length,basis*v.n,v.color,false)
     }).collect()
 }
@@ -115,10 +117,40 @@ impl Fishing{
         let motion=&frame.motion;
         let Some(meshes)=self.mesh.take() else { self.draws=Arc::default(); return; };let eye=cam.position/U;let mut draws=Vec::with_capacity(3);
         meshes.rod.draw(frame,first_person,&mut draws);
+        if self.state==State::Broken {
+            // The fragment still attached to the tip recoils, then hangs loose.
+            let t=motion.t;
+            let spring=(-t*11.0).exp();
+            let end=frame.tip.lerp(motion.bobber,0.74*spring)
+                -Vec3::Y*(0.46*(1.0-spring))+frame.basis.x_axis*(t*24.0).sin()*(-t*6.0).exp()*0.65;
+            let mut line=Vec::with_capacity(98);
+            for i in 0..=48 {
+                let u=i as f32/48.0;
+                let wave=(t*35.0-u*7.0).sin()*(-t*5.0).exp()*0.26;
+                let p=frame.tip.lerp(end,u)+frame.basis.x_axis*wave*(u*std::f32::consts::PI).sin();
+                let w=(eye-p).cross(end-frame.tip).normalize_or_zero()*0.0015*eye.distance(p).max(1.0);
+                for sign in [-1.0,1.0] {
+                    let mut vert=vertex(p+w*sign,eye-p,[0.86,0.91,0.97],false);
+                    vert.color[3]=((0.78-t)*4.0).clamp(0.0,1.0);
+                    line.push(vert);
+                }
+            }
+            draws.push(surface(line,Arc::clone(&meshes.line),"Fishing line recoil",true,frame.tip));
+        }
         if self.out(){
             // Landed fish attaches to the left hand in the portrait, otherwise the tip. Compute
             // once here so the line and mouth share the same per-frame endpoint.
             let bobber=if self.state==State::Landing{self.presentation_hook(frame.tip,motion.t)}else{motion.bobber};
+            if let Some(bite)=self.bite.as_ref().filter(|b|b.phase!=super::Phase::Wait) {
+                if let Some(mesh)=meshes.fish.get(bite.species) {
+                    let angle=self.t*2.15;
+                    let velocity=super::horizontal(bobber-self.fish_pos)*2.0
+                        +Vec3::new(-angle.sin(),0.0,angle.cos())*0.35;
+                    let verts=fighting_fish_mesh(mesh,&SPECIES[bite.species],bite.kg,motion.t*14.0,
+                        velocity,0.65,0.0,0.0,0.18,self.fish_pos,frame.tip);
+                    draws.push(surface(verts,Arc::clone(&mesh.indices),"Fishing approach",false,self.fish_pos));
+                }
+            }
             let fight=self.fight.as_ref();
             let chord=frame.tip.distance(bobber);
             let direction=(bobber-frame.tip).normalize_or_zero();
@@ -138,19 +170,22 @@ impl Fishing{
             let mut line=Vec::with_capacity(98);
             for i in 0..=48{
                 let t=i as f32/48.0;let s=1.0-t;
-                let vibration=(motion.t*std::f32::consts::TAU*10.0-t*18.0).sin()*strain*0.035*(std::f32::consts::PI*t).sin();
+                let vibration=(motion.t*std::f32::consts::TAU*10.0-t*18.0).sin()*strain*0.054*(std::f32::consts::PI*t).sin();
                 let p=frame.tip*s*s+c*2.0*s*t+bobber*t*t+sideways*vibration;
                 let tangent=(c-frame.tip)*2.0*s+(bobber-c)*2.0*t+Vec3::X*1e-6;
                 let to=eye-p;
-                let thickness:f32=if fight.is_some(){0.00095}else{0.0006};
+                let thickness:f32=if fight.is_some(){0.00120}else{0.0008};
                 let w=(tangent.normalize_or_zero().cross(to)+Vec3::Y*1e-6).normalize_or_zero()*thickness.max(to.length()*thickness);
-                for sign in [-1.0,1.0]{line.push(vertex(p+w*sign,to,[0.69,0.72,0.75],false));}
+                // A shaded edge and glint keep monofilament legible against pale sky reflections.
+                line.push(vertex(p-w,to,[0.095,0.145,0.16],false));
+                line.push(vertex(p+w,to,[0.70+strain*0.28,0.76+strain*0.16,0.78+strain*0.1],false));
             }
             draws.push(surface(line,Arc::clone(&meshes.line),"Tidewater line",true,frame.origin));
             if self.state==State::Landing{if let Some((i,kg))=self.catch{if let Some(mesh)=meshes.fish.get(i){draws.push(surface(fish_mesh(mesh,&SPECIES[i],kg,motion.t,eye,bobber),Arc::clone(&mesh.indices),"Tidewater landed fish",false,bobber));}}}
             else if let Some(f)=fight {
                 if let Some(mesh)=meshes.fish.get(f.species){
-                    let verts=fighting_fish_mesh(mesh,&SPECIES[f.species],f.kg,motion.t,f.velocity,f.stamina,f.surge,f.slack_risk(),bobber,frame.tip);
+                    let verts=fighting_fish_mesh(mesh,&SPECIES[f.species],f.kg,f.beat,f.facing+Vec3::Y*f.velocity.y,f.stamina,f.surge,
+                        if f.action==super::Move::Shake{1.0}else{f.slack_risk()},f.bank,bobber,frame.tip);
                     draws.push(surface(verts,Arc::clone(&mesh.indices),"Tidewater hooked fish",false,bobber));
                 }
             }

@@ -28,7 +28,17 @@ impl Fishing {
         let Some((species,kg))=self.catch.take()else{return};
         let position=self.presentation_hook(self.tip,self.t)-Vec3::Y*(fish_length_cm(species,kg)*0.005);
         self.spawn_drop(species,kg,position);
+        if let Some(drop)=self.trophies.drops.last_mut() {
+            drop.velocity=horizontal(self.land_from-position).clamp_length_max(2.4)*1.6+Vec3::Y*1.3;
+        }
         self.set(State::Idle);self.say("Fish released");
+    }
+    pub(super) fn escape_fish(&mut self,species:usize,kg:f32,position:Vec3,velocity:Vec3){
+        let away=horizontal(position-self.tip).normalize_or_zero();
+        let direction=(away+horizontal(velocity)*0.4).normalize_or_zero();
+        if self.trophies.drops.len()>=MAX_DROPS{self.trophies.drops.remove(0);}
+        self.trophies.drops.push(DropFish{species,kg,position,velocity:direction*1.65-Vec3::Y*0.55,
+            yaw:direction.x.atan2(direction.z),age:DROP_LIFE-0.8,grounded:false,wet:true,next_hop:0.0});
     }
     fn spawn_drop(&mut self,species:usize,kg:f32,position:Vec3){
         if self.trophies.drops.len()>=MAX_DROPS{self.trophies.drops.remove(0);}
@@ -58,7 +68,12 @@ impl DropFish {
     fn tick(&mut self,world:&mut impl TraceWorld,map:&water::WaterMap<'_>,dt:f32)->bool{
         self.age+=dt;
         if self.age>=DROP_LIFE{return false}
-        if self.wet {self.position+=self.velocity*dt;return true}
+        if self.wet {
+            let next=self.position+self.velocity*dt;
+            let hit=trace(world,self.position,next,SOLID|BAD_LIQUID);
+            if hit.fraction<1.0 || hit.start_solid!=0 {return false}
+            self.position=next;return true
+        }
         let length=fish_length_cm(self.species,self.kg)*0.01;
         let radius=(length*0.12).clamp(0.025,0.16);
         if self.grounded && self.age>=self.next_hop && self.age<4.5 {
@@ -83,7 +98,8 @@ impl DropFish {
             water::ReleaseContact::Water(p)=>{
                 // Local release only: swim a short distance and fade rather
                 // than injecting into the independent procedural fish schools.
-                self.position=p;self.velocity=Vec3::new(self.yaw.cos()*0.55,-0.4,self.yaw.sin()*0.55);
+                self.yaw=self.velocity.x.atan2(self.velocity.z);
+                self.position=p;self.velocity=Vec3::new(self.yaw.sin()*1.15,-0.5,self.yaw.cos()*1.15);
                 self.age=self.age.max(DROP_LIFE-0.8);self.wet=true;
             },
         }
@@ -101,7 +117,7 @@ impl DropFish {
     }
 }
 impl App {
-    fn fish_inventory_valid(&self)->bool{
+    pub(super) fn fish_inventory_valid(&self)->bool{
         let local=self.net.is_none()&&self.local_server.is_some()&&self.game_session.as_ref().is_some_and(|s|s.local&&s.phase==SessionPhase::Playing);
         (local||self.fishing_network_allowed()) && !self.front_end && self.loading.is_none()
             && self.current_player_state().is_some_and(|p|{
@@ -117,68 +133,20 @@ impl App {
             self.fishing.say("Finish retrieving the line before opening Fish Inventory");
             self.publish_transient_ui();return;
         }
+        // set_overlay releases held controls through their original bindings,
+        // including a reel held continuously through the landing.
         self.set_overlay(OverlayMode::FishInventory);
     }
-    pub(in crate::app) fn egui_fish_inventory(&mut self,root:&mut egui::Ui){
-        if self.overlay!=OverlayMode::FishInventory{return}
-        if !self.fish_inventory_valid(){self.set_overlay(OverlayMode::None);return;}
-        let slots=self.fishing.sling();
-        let carried=slots.iter().filter(|&&w|w!=0).count();
-        let catch=self.fishing.catch.filter(|_|self.fishing.state==State::Landing);
-        let ready=self.fishing.t>=0.8;
-        let portrait=catch.is_some();
-        let mut open=true;
-        let mut catch_action=None;
-        let mut drop_slot=None;
-        egui::Window::new("Fish Inventory")
-            .id(egui::Id::new("jka_fish_inventory"))
-            .open(&mut open).collapsible(false).resizable(false)
-            .anchor(if portrait{egui::Align2::RIGHT_CENTER}else{egui::Align2::CENTER_CENTER},if portrait{egui::vec2(-16.0,0.0)}else{egui::Vec2::ZERO})
-            .default_width(if portrait{280.0}else{365.0}).show(root.ctx(),|ui|{
-                if let Some((species,kg))=catch {
-                    ui.label(egui::RichText::new("YOUR CATCH").weak());
-                    ui.heading(SPECIES[species].name);
-                    ui.horizontal(|ui|{ui.strong(format!("{kg:.2} kg"));ui.separator();ui.strong(format!("{:.1} cm",fish_length_cm(species,kg)));});
-                    ui.add_space(5.0);
-                    ui.horizontal(|ui|{
-                        if ui.add_enabled(ready&&carried<slots.len(),egui::Button::new("Sling on back")).clicked(){catch_action=Some(true);}
-                        if ui.add_enabled(ready,egui::Button::new("Release")).clicked(){catch_action=Some(false);}
-                    });
-                    if carried==slots.len(){ui.label("Back full — drop a fish first.");}
-                    ui.add_space(8.0);
-                }
-                ui.heading(format!("On back · {carried} / {}",slots.len()));
-                ui.separator();
-                for (i,word) in slots.into_iter().enumerate(){
-                    ui.push_id(i,|ui|{
-                        ui.horizontal(|ui|{
-                            ui.label(format!("{}.",i+1));
-                            if let Some((species,q))=profile_wire::unpack_fish(word){
-                                let spec=&SPECIES[species];let kg=lerp(spec.kg[0],spec.kg[1],q);
-                                ui.vertical(|ui|{ui.strong(spec.name);ui.label(format!("~{:.2} kg · {:.1} cm",kg,fish_length_cm(species,kg)));});
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                                    if ui.button("Drop").clicked(){drop_slot=Some((i,word));}
-                                });
-                            }else{ui.label(egui::RichText::new("Empty slot").weak());}
-                        });
-                    });
-                }
-                if !portrait{ui.add_space(8.0);ui.label(egui::RichText::new("No fish on the rod").weak());}
-                ui.separator();ui.label(egui::RichText::new("Session only · Escape to close").weak());
-            });
-        if let Some((i,word))=drop_slot{
+    pub(super) fn drop_carried_fish(&mut self,i:usize,word:u16){
             // The player centre is a collision-safe fallback even in first
             // person, when the rendered back attachment may not be available.
             let location=self.current_player_state().and_then(|p|Some((p.field_i32("clientNum")? as u16,
                 Vec3::from_array(scene::render_position([p.field_f32("origin[0]")?,p.field_f32("origin[1]")?,p.field_f32("origin[2]")?]))/U)));
             if let Some((client,origin))=location{
                 let position=self.game_session.as_ref().and_then(|s|s.player_presenter.fish_sling_anchors().get(&client))
-                    .map(|(p,_,_)|Vec3::from_array(*p)/U).filter(|p|p.is_finite()&&p.distance(origin)<1.5).unwrap_or(origin+Vec3::Y*0.25);
+                    .map(|anchor|Vec3::from_array(anchor.point)/U).filter(|p|p.is_finite()&&p.distance(origin)<1.5).unwrap_or(origin+Vec3::Y*0.25);
                 if self.fishing.drop_sling_slot(i,word,position){self.request_userinfo_send();self.publish_transient_ui();}
             }
-        }
-        if let Some(sling)=catch_action{self.fishing_catch_command(sling);if self.fishing.catch.is_none(){open=false;}}
-        if !open{self.set_overlay(OverlayMode::None);}
     }
     pub(in crate::app) fn fishing_catch_command(&mut self,sling:bool){
         if self.fishing.state!=State::Landing || self.fishing.t<0.8{return}
@@ -196,6 +164,9 @@ impl App {
         self.publish_transient_ui();
     }
     pub(in crate::app) fn tick_fishing_trophies(&mut self,now:Instant){
+        if self.overlay==OverlayMode::FishInventory && !self.fish_inventory_valid(){
+            self.set_overlay(OverlayMode::None);
+        }
         let online=self.fishing_network_allowed();
         let local=self.net.is_none()&&self.local_server.is_some()&&self.game_session.as_ref().is_some_and(|s|s.local&&s.phase==SessionPhase::Playing);
         let valid_player=!self.fishing.trophies.has_local()||self.current_player_state().is_none_or(|p|{
@@ -209,11 +180,17 @@ impl App {
             self.fishing.reset_trophies();
             if had_sling{self.request_userinfo_send();}
         }
+        if let Some(splash)=self.fishing.spray.take_splash() {
+            if (local||online) && !self.front_end && self.loading.is_none() {
+                self.play_water_splashes(&[splash]);
+            }
+        }
         let f=&mut self.fishing;
         f.trophies.draws.clear();
         if !(local||online)||self.front_end||self.loading.is_some(){return}
         // Remote receivers already opt into fishing and have loaded the meshes.
-        if !f.trophies.has_local() && !online{return}
+        if !f.trophies.has_local() && !online && !f.spray.active(){f.trophies.last=None;return}
+        let mut released=false;
         let elapsed=f.trophies.last.replace(now).map_or(0.0,|last|now.saturating_duration_since(last).as_secs_f32());
         if !f.trophies.drops.is_empty(){
             if let Some(world)=self.map_collision.as_mut(){
@@ -221,27 +198,60 @@ impl App {
                 let map=water::WaterMap{sheets:self.map_mark_surfaces.as_deref(),oceans:&self.authored_oceans,footprints,promoted:&self.promoted_oceans};
                 f.trophies.acc=(f.trophies.acc+elapsed).min(0.1);
                 while f.trophies.acc>=STEP {
-                    f.trophies.drops.retain_mut(|d|d.tick(world,&map,STEP));f.trophies.acc-=STEP;
+                    let spray=&mut f.spray;
+                    f.trophies.drops.retain_mut(|d|{
+                        let wet=d.wet;
+                        let keep=d.tick(world,&map,STEP);
+                        if !wet && d.wet {
+                            spray.emit(d.position,0.46+0.1*d.kg.sqrt(),d.velocity,Vec3::Y);
+                            released=true;
+                        }
+                        keep
+                    });f.trophies.acc-=STEP;
                 }
             }else{f.trophies.drops.clear();}
         }else{f.trophies.acc=0.0;}
+        if let Some(session)=self.game_session.as_mut(){
+            if released {if let Some(sound)=session.sound_presenter.as_mut(){sound.play_local_effect(Sound::Splash.clips());}}
+            if f.spray.active(){
+                let wakes=jka_river::river_ninja::wake_enabled().then_some((&mut session.water_impacts.ripples,session.cgame_time));
+                f.spray.draw(elapsed,self.camera.position/U,&mut f.trophies.draws,wakes);
+            }
+        }
         if let Some(mesh)=f.mesh.as_ref(){
             for drop in &f.trophies.drops{drop.draw(mesh,&mut f.trophies.draws);}
         }
         let Some(session)=self.game_session.as_ref()else{return};
         let Some(mesh)=f.mesh.as_ref().or_else(||self.remote_fishing.trophy_meshes())else{return};
-        for (&_owner,&(point,forward,slots)) in session.player_presenter.fish_sling_anchors(){
-            let forward=horizontal(Vec3::from_array(forward)).normalize_or_zero();
+        for (&owner,anchor) in session.player_presenter.fish_sling_anchors(){
+            let normal=Vec3::from_array(anchor.forward);
+            let forward=horizontal(normal).normalize_or_zero();
             if forward.length_squared()<0.5{continue}
             let right=forward.cross(Vec3::Y);
-            let basis=Mat3::from_cols(right,forward,Vec3::Y);
-            let count=slots.iter().filter(|&&w|w!=0).count();
-            for (index,word) in slots.into_iter().filter(|&w|w!=0).enumerate(){
-                let Some((species,q))=profile_wire::unpack_fish(word)else{continue};
-                let Some(spec)=SPECIES.get(species)else{continue};
-                let kg=lerp(spec.kg[0],spec.kg[1],q);
-                let p=Vec3::from_array(point)/U-forward*0.13+right*((index as f32-(count.saturating_sub(1) as f32)*0.5)*0.15)-Vec3::Y*(0.04*(index%2) as f32);
-                mesh.draw_trophy(species,kg,p,basis,true,0.0,1.0,&mut f.trophies.draws);
+            let up=right.cross(normal).normalize_or_zero();
+            let time=session.cgame_time as f32*0.001;
+            let movement=(anchor.speed/250.0).clamp(0.0,1.0);
+            let packed=anchor.slots.map(|word|{
+                let (species,q)=profile_wire::unpack_fish(word)?;
+                let range=SPECIES.get(species)?.kg;
+                let kg=lerp(range[0],range[1],q);
+                let length=(fish_length_cm(species,kg)*0.01).min(1.05);
+                Some((species,kg,(0.055+length*0.13).clamp(0.09,0.185)))
+            });
+            let mut x=-0.5*packed.iter().flatten().map(|a|a.2).sum::<f32>();
+            for (i,(species,kg,width)) in packed.into_iter().flatten().enumerate(){
+                let offset=x+width*0.5;
+                x+=width;
+                let stagger=(i%2) as f32;
+                let phase=time*7.5+owner as f32+i as f32*0.55;
+                let sway=movement*phase.sin()*0.075;
+                let p=Vec3::from_array(anchor.point)/U-normal*(0.06+width*0.48+stagger*0.04)
+                    +right*offset+up*(0.045-stagger*0.085);
+                let basis=Mat3::from_cols(right,forward,Vec3::Y)
+                    *Mat3::from_rotation_x(-0.095-movement*(0.09+0.06*phase.cos()))
+                    *Mat3::from_rotation_y(-offset*0.4+sway)
+                    *Mat3::from_rotation_z(0.20+0.05*stagger);
+                mesh.draw_trophy(species,kg,p,basis,true,sway*0.22,1.0,&mut f.trophies.draws);
             }
         }
     }

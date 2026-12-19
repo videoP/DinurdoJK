@@ -358,7 +358,8 @@ impl Bindings {
     }
     pub fn fishing_sorted(&self)->Vec<(BindKey,String)>{let mut entries:Vec<_>=self.fishing_map.iter().map(|(k,v)|(*k,v.clone())).collect();entries.sort_by_key(|(k,_)|key_name(*k));entries}
     pub fn display_for_fishing(&self,command:&str)->String{
-        let keys=self.fishing_sorted().into_iter().filter_map(|(k,v)|(v==command).then(||key_name(k))).collect::<Vec<_>>();
+        let mut keys=self.fishing_map.iter().filter_map(|(&k,v)|(v==command).then(||key_name(k))).collect::<Vec<_>>();
+        keys.sort_unstable();
         if keys.is_empty(){"UNBOUND".into()}else{keys.join(" OR ")}
     }
     pub fn get_demo(&self, key: BindKey) -> Option<&str> {

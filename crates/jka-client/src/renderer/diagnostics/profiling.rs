@@ -1,7 +1,7 @@
 //! Diagnostics profiling.
 use crate::renderer::{mpsc, Receiver, TryRecvError};
 
-pub(in crate::renderer) const GPU_PASS_COUNT: usize = 72;
+pub(in crate::renderer) const GPU_PASS_COUNT: usize = 85;
 
 pub(in crate::renderer) const GPU_QUERY_COUNT: u32 = (GPU_PASS_COUNT * 2) as u32;
 
@@ -140,6 +140,25 @@ pub(in crate::renderer) enum GpuPass {
     CapsuleEvaluate = 69,
     CapsuleComposite = 70,
     CapsuleBuild = 71,
+    // cg_shadows 3: character shadow-map atlas and the image-space gather.
+    CapsuleMapAtlas = 72,
+    CapsuleGather = 73,
+    // Tidewater ShoreBreak. Crests, grid, particles and exit are nested in
+    // OceanPrepare; ribbon in OceanSurface; the spray phases in World.
+    // Diagnostic only, never part of the frame-time fallback sum.
+    ShoreCrests = 74,
+    ShoreGrid = 75,
+    ShoreParticles = 76,
+    ShoreExit = 77,
+    ShoreRibbon = 78,
+    ShoreSprayVolume = 79,
+    ShoreSand = 80,
+    ShoreResolve = 81,
+    ShoreDroplets = 82,
+    // Coral reef in the world pass: the coral meshes (hard + soft runs), then the octahedral impostors.
+    // Nested in World; diagnostic only, never part of the frame-time fallback sum.
+    ReefMeshes = 83,
+    ReefImpostors = 84,
 }
 
 impl GpuPass {
@@ -222,6 +241,19 @@ impl GpuPass {
         Self::CapsuleEvaluate,
         Self::CapsuleComposite,
         Self::CapsuleBuild,
+        Self::CapsuleMapAtlas,
+        Self::CapsuleGather,
+        Self::ShoreCrests,
+        Self::ShoreGrid,
+        Self::ShoreParticles,
+        Self::ShoreExit,
+        Self::ShoreRibbon,
+        Self::ShoreSprayVolume,
+        Self::ShoreSand,
+        Self::ShoreResolve,
+        Self::ShoreDroplets,
+        Self::ReefMeshes,
+        Self::ReefImpostors,
     ];
 
     pub(in crate::renderer) fn label(self) -> &'static str {
@@ -297,8 +329,45 @@ impl GpuPass {
             Self::CapsuleEvaluate => "capsule_evaluate",
             Self::CapsuleComposite => "capsule_composite",
             Self::CapsuleBuild => "capsule_build",
+            Self::CapsuleMapAtlas => "capsule_map_atlas",
+            Self::CapsuleGather => "capsule_gather",
             Self::RcSplitSecondary => "rc_split_secondary",
+            Self::ShoreCrests => "shore_crests",
+            Self::ShoreGrid => "shore_grid",
+            Self::ShoreParticles => "shore_particles",
+            Self::ShoreExit => "shore_exit",
+            Self::ShoreRibbon => "shore_ribbon",
+            Self::ShoreSprayVolume => "shore_spray_volume",
+            Self::ShoreSand => "shore_sand",
+            Self::ShoreResolve => "shore_resolve",
+            Self::ShoreDroplets => "shore_droplets",
+            Self::ReefMeshes => "reef_meshes",
+            Self::ReefImpostors => "reef_impostors",
         }
+    }
+
+    fn shore(phase: crate::ocean::ShorePhase) -> Self {
+        use crate::ocean::ShorePhase as P;
+        match phase {
+            P::Crests => Self::ShoreCrests,
+            P::Grid => Self::ShoreGrid,
+            P::Particles => Self::ShoreParticles,
+            P::Exit => Self::ShoreExit,
+            P::Ribbon => Self::ShoreRibbon,
+            P::SprayVolume => Self::ShoreSprayVolume,
+            P::Sand => Self::ShoreSand,
+            P::Resolve => Self::ShoreResolve,
+            P::Droplets => Self::ShoreDroplets,
+        }
+    }
+}
+
+impl crate::ocean::ShoreTimer for GpuProfiler {
+    fn encoder(&mut self, encoder: &mut wgpu::CommandEncoder, phase: crate::ocean::ShorePhase, end: bool) {
+        self.write_encoder_timestamp(encoder, GpuPass::shore(phase), end);
+    }
+    fn pass(&mut self, pass: &mut wgpu::RenderPass<'_>, phase: crate::ocean::ShorePhase, end: bool) {
+        self.write_render_pass_timestamp(pass, GpuPass::shore(phase), end);
     }
 }
 

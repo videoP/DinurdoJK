@@ -111,6 +111,9 @@ pub(in crate::renderer) struct EntityDlight {
     pub(in crate::renderer) color: Vec3,
     pub(in crate::renderer) radius: f32,
     pub(in crate::renderer) radial_exponent: Option<f32>,
+    /// Runtime spot cone (renderer-space direction). The fold weighs the light by the
+    /// cone at the lighting origin, so a beam that misses the model adds nothing.
+    pub(in crate::renderer) spot: Option<crate::fx::system::FxSpotLight>,
 }
 
 /// MAX_DLIGHTS (tr_types.h); the Legacy BSP dlight masks share the cap.
@@ -142,7 +145,17 @@ pub(in crate::renderer) fn add_entity_dlights(
         } else {
             Vec3::ZERO
         };
-        let weight = if let Some(exponent) = dlight.radial_exponent {
+        let cone = dlight.spot.map_or(1.0, |spot| {
+            let direction = Vec3::from_array(spot.direction).normalize_or_zero();
+            let inner = spot.inner_cone_cos.clamp(-1.0, 1.0);
+            let outer = spot.outer_cone_cos.clamp(-1.0, inner);
+            let cosine = direction.dot(-toward);
+            if !(inner - outer > 1.0e-5) { return if cosine >= inner { 1.0 } else { 0.0 }; }
+            let t = ((cosine - outer) / (inner - outer)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        });
+        if cone <= 0.0 { continue; }
+        let weight = cone * if let Some(exponent) = dlight.radial_exponent {
             let ratio = distance / dlight.radius.max(1.0);
             (1.0 - ratio * ratio).max(0.0).powf(exponent) * 255.0
         } else {
@@ -426,11 +439,10 @@ pub(in crate::renderer) struct DynamicGpuTexture {
     /// The surface's `$bumpmap`, kept alive for as long as its bind group. Not
     /// registered with baked brightness: it is linear, which `register` skips.
     pub(in crate::renderer) _normal_image: Option<GpuImage>,
-    /// Preserve the original albedo sampler when rebinding map-owned volume data.
-    pub(in crate::renderer) clamp: bool,
+    /// Material only (albedo, sampler, entity lighting uniform, `$bumpmap`).
+    /// Shared lighting lives in `DynamicModelRenderer::lighting_bind_group`, so a
+    /// map or lighting change never touches this.
     pub(in crate::renderer) bind_group: wgpu::BindGroup,
-    /// Depth passes must not bind the cascade texture they are writing.
-    pub(in crate::renderer) caster_bind_group: wgpu::BindGroup,
 }
 
 #[derive(Clone)]
@@ -526,12 +538,15 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) celestial_shadow_view: wgpu::TextureView,
     pub(in crate::renderer) celestial_shadow_sampler: wgpu::Sampler,
     pub(in crate::renderer) celestial_shadow_uniform: wgpu::Buffer,
-    pub(in crate::renderer) celestial_fallback_view: wgpu::TextureView,
     pub(in crate::renderer) cloud_shadow_view: wgpu::TextureView,
     pub(in crate::renderer) cloud_shadow_sampler: wgpu::Sampler,
     pub(in crate::renderer) cloud_shadow_uniform: wgpu::Buffer,
     pub(in crate::renderer) tidewater_receiver: crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding,
-    pub(in crate::renderer) fallback_caster_bind_group: wgpu::BindGroup,
+    pub(in crate::renderer) water_caustics: crate::renderer::lighting::water_caustics::WaterCausticsBinding,
+    /// Group 4 for every lit model pass: slots 4..=30, the shared per-frame
+    /// lighting resources. Rebuilt only by `rebind_model_lighting`.
+    pub(in crate::renderer) lighting_layout: wgpu::BindGroupLayout,
+    pub(in crate::renderer) lighting_bind_group: wgpu::BindGroup,
     pub(in crate::renderer) entity_ambient_lighting: EntityAmbientLightingMode,
     /// Set by the renderer each frame before `prepare`; None keeps the stock
     /// lightgrid sample untouched.
@@ -539,6 +554,10 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// Runtime dynamic lights folded into classic entity lighting, set by the
     /// renderer each frame before `prepare`. Empty while dynamic lights are off.
     pub(in crate::renderer) entity_dlights: Vec<EntityDlight>,
+    /// First `entity_dlights` entry the classic fold takes. In Forward+ the runtime
+    /// lights ahead of it are lit per pixel by `studio_light_color` instead (the
+    /// capsule shadows still read the whole list); 0 otherwise.
+    pub(in crate::renderer) entity_dlights_fold_start: usize,
     pub(in crate::renderer) studio_lights: Vec<crate::renderer::TransientLight>,
     pub(in crate::renderer) studio_environment: Option<crate::renderer::StudioSceneLighting>,
     /// The RT model receivers light this frame's RT-prepared models per pixel,
@@ -558,10 +577,14 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) legacy_fog_compiled: bool,
     /// ENABLE_MODEL_WET in the model pipelines (see `set_model_wet`).
     pub(in crate::renderer) model_wet_compiled: bool,
+    /// Slim layout: camera + material only. For pipelines that never read model
+    /// lighting (depth prepasses, entity shadows, FX sprites/ropes, glass masks).
     pub(in crate::renderer) pipeline_layout: wgpu::PipelineLayout,
-    /// Group 2 = shared opaque-scene snapshot; used only by Glass pipelines.
+    /// Camera, material and group 4 lighting: the lit MD3 pipelines.
+    pub(in crate::renderer) lit_pipeline_layout: wgpu::PipelineLayout,
+    /// Group 2 = shared opaque-scene snapshot, group 4 = lighting; Glass only.
     pub(in crate::renderer) glass_pipeline_layout: wgpu::PipelineLayout,
-    /// Group 3 = shared opaque-scene snapshot; used only by Glass pipelines.
+    /// Group 3 = shared opaque-scene snapshot, group 4 = lighting; Glass only.
     pub(in crate::renderer) glass_skin_pipeline_layout: wgpu::PipelineLayout,
     pub(in crate::renderer) shader: wgpu::ShaderModule,
     pub(in crate::renderer) wireframe_pipeline: Option<wgpu::RenderPipeline>,
@@ -623,6 +646,8 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) fx_zero_alpha_discard: bool,
     pub(in crate::renderer) skin_layout: wgpu::BindGroupLayout,
     pub(in crate::renderer) skin_pipeline_layout: wgpu::PipelineLayout,
+    /// Camera, material, skin and group 4 lighting: the lit Ghoul2 pipelines.
+    pub(in crate::renderer) lit_skin_pipeline_layout: wgpu::PipelineLayout,
     pub(in crate::renderer) skin_shader: wgpu::ShaderModule,
     pub(in crate::renderer) skin_gore_gpu: Option<super::skin_gore::SkinGoreGpu>,
     pub(in crate::renderer) skin_wireframe_pipeline: Option<wgpu::RenderPipeline>,
@@ -655,7 +680,7 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// [md3 opaque, md3 mask, skin opaque, skin mask]. Index 0 is forward-Z (Entity
     /// map and legacy CSM), 1 is reverse-Z (Bevy CSM). Each is built lazily the
     /// first time it draws, so modes that never need it never compile it.
-    pub(in crate::renderer) entity_shadow_pipelines: [Option<[wgpu::RenderPipeline; 4]>; 2],
+    pub(in crate::renderer) entity_shadow_pipelines: [Option<[wgpu::RenderPipeline; 4]>; 3],
     pub(in crate::renderer) repeat_sampler: wgpu::Sampler,
     pub(in crate::renderer) clamp_sampler: wgpu::Sampler,
     /// 1x1 linear (128, 128, 255): tangent space's own +Z. Bound as the normal
@@ -705,6 +730,9 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) skin_instance_entities: Vec<u16>,
     /// DLSS active: entity prepass writes motion vectors (see motion.rs).
     pub(in crate::renderer) object_motion: bool,
+    /// This frame's misc_model_static billboards (RenderSnapshot::static_impostors) and their instanced pass.
+    pub(in crate::renderer) static_impostor_frame: Option<Arc<crate::renderer::StaticImpostorFrame>>,
+    pub(in crate::renderer) static_impostors: Option<super::static_impostors::StaticImpostorPass>,
     pub(in crate::renderer) motion: super::motion::ObjectMotion,
     pub(in crate::renderer) motion_layout: wgpu::BindGroupLayout,
     pub(in crate::renderer) skin_motion_pipeline_layout: wgpu::PipelineLayout,

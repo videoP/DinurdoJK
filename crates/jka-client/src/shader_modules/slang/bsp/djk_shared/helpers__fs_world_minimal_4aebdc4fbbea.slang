@@ -27,6 +27,20 @@ if (((camera.render_flags.y & (3u << 24u)) != 0u)) {
     
     
     if (((material_flags() & MATERIAL_FLAG_EXPLICIT_LIGHTMAP) != 0u)) { source_sample.a = 1.0; }
+    // Reflected water light on the lighting term; flat normal from screen
+    // derivatives, taken before any material branch so they stay uniform.
+    var minimal_caustic = float3(0.0);
+    if (ENABLE_WATER_CAUSTICS) {
+        let caustic_p = input.world_ao.xyz;
+        var caustic_n = cross(ddx(caustic_p), ddy(caustic_p));
+        if (dot(caustic_n, camera.camera_pos_time.xyz - caustic_p) < 0.0) { caustic_n = -caustic_n; }
+        minimal_caustic = water_caustic_light(caustic_p, caustic_n);
+        if (((material_flags() & MATERIAL_FLAG_EXPLICIT_LIGHTMAP) != 0u && input.lightmap_uv.x >= 0.0)) {
+            source_sample = float4(source_sample.rgb + minimal_caustic, source_sample.a);
+        } else if (((material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u && (material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u)) {
+            stage_color = float4(stage_color.rgb + minimal_caustic, stage_color.a);
+        }
+    }
     float4 base = (float4)0;
     if ((encoded_modulation_stage())) {
         base = legacy_encoded_modulate(source_sample, stage_color);
@@ -39,7 +53,7 @@ if (((camera.render_flags.y & (3u << 24u)) != 0u)) {
         discard;
     }
     if (((material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) != 0u && input.lightmap_uv.x >= 0.0)) {
-        let lightmap_color = textureSample(lightmap_texture, lightmap_sampler, input.lightmap_uv).rgb;
+        let lightmap_color = textureSample(lightmap_texture, lightmap_sampler, input.lightmap_uv).rgb + minimal_caustic;
         base = float4(implicit_lightmap_rgb(base.rgb, lightmap_color), base.a);
     }
     if (ENABLE_FORWARD_CLOUD_SHADOWS) {

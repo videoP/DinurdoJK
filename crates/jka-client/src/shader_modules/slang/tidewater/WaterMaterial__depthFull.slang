@@ -5,6 +5,24 @@
 #ifndef TW_WHALE_WATER
 #define TW_WHALE_WATER 0
 #endif
+// DinurdoJK water variants (tidewater.rs WaterVariant). Each 0 compiles a feature out of `fs`;
+// the defaults (all 1) are the always-ready fallback that switches everything at runtime.
+// TW_SHOREBREAK 0: no ShoreBreak surf shading (only drawn where no shore field covers the pixel).
+// TW_POOL_CLIP 0: no footprint discard (sky-extended pools), so early depth testing stays on.
+// TW_PONLAI_SEA 0: Tidewater's own sea lighting only (r_tidewaterPonlaiSea off).
+// TW_SSR 0: no screen-space reflection march (r_hybridSSR off).
+#ifndef TW_SHOREBREAK
+#define TW_SHOREBREAK 1
+#endif
+#ifndef TW_POOL_CLIP
+#define TW_POOL_CLIP 1
+#endif
+#ifndef TW_PONLAI_SEA
+#define TW_PONLAI_SEA 1
+#endif
+#ifndef TW_SSR
+#define TW_SSR 1
+#endif
 // Source: src/ocean/WaterMaterial.js:151-741; entry points: vs, fs; stage: render.
 // Dependencies: WaterSurface.js:26-395; CDLOD.js:19-98; SeaDetail.js:20-84; MeshShader.js:44-387.
 // EXTERNAL: replace zero sky stubs; whaleMarks are inactive (all strengths zero), do not port whale gameplay.
@@ -240,39 +258,101 @@ float2 whaleWater( float2 xz ) {
 #endif
 #include "djk_shared/tw_ocean_79c94119.slang"
 
+#include "djk_shared/tw_surface_attenuation_7ea8f757.slang"
+#include "djk_shared/tw_shore_field.slang"
+#include "djk_shared/tw_shore_foam.slang"
+#include "djk_shared/tw_sb_surface.slang"
 // ---- cdlod
 
 struct CdlodVertex { float2 worldXZ; float spacing; float morphK; float lod; float size;};
 
-// Morph in world space on the LOD's own vertex lattice (spacing h). Quarter nodes of a
-// partially subdivided parent carry the parent's LOD, so their extra vertices first snap
-// onto that lattice; every node covering a point then computes the same position.
-float2 cdlodSnapped( float4 node, float2 grid ) {
-	let h = cdlod.morph[ int( node.w ) ].z;
-	let p = node.xy + grid * node.z;
-	return floor( p / h + 1e-3 ) * h;
+// cdlod.rs break band (twDjkClip.params.w = extra levels, 0 off). Extra levels
+// where a crest is breaking now: brkProfile's crest weight of the two break slices,
+// from just before the lip throws (tn -0.8..BRK_TE) until it has landed and gone
+// (brkProfile fades it over tn 0.6..BRK_TEND), inside the strip around the landing
+// contour (cells[n*n] = x shoreward, y seaward reach in metres, cdlod.rs
+// break_reach) and breakEdge's 48%. Elsewhere 0: the regular mesh.
+float cdlodBreakLevels( float2 p ) {
+	let e = twDjkClip.params.w;
+	if ( e <= 0. || shoreGrid.domain.w <= 0. ) { return 0.; }
+	let uv = abs( sweUV( p ) - .5 );
+	if ( max( uv.x, uv.y ) >= .48 ) { return 0.; }
+	ShoreSample s;
+	float4 wa, wb;
+	if ( !beachFrame( p, s, wa, wb ) ) { return 0.; }
+	let reach = cells[ uint( shoreGrid.domain.w * shoreGrid.domain.w ) ];
+	let sea = SB_LANDING - s.xz.y;
+	let strip = smoothstep( -reach.x, .5 - reach.x, sea ) * ( 1. - smoothstep( reach.y - .5, reach.y, sea ) );
+	if ( strip <= 0. ) { return 0.; }
+	let t = frame.time;
+	let z = s.xz.y;
+	let crest = brkProfile( s.a, z, t ).z * smoothstep( -.8, BRK_TE, brkTn( s.a, t ) )
+		+ brkProfile( s.b, z, t ).z * smoothstep( -.8, BRK_TE, brkTn( s.b, t ) );
+	return e * saturate( crest ) * strip;
 }
 
-CdlodVertex cdlodMorph( float4 node, float2 grid, float3 viewPos, float y0 ) {
-	let lod = int( node.w );
-	let m = cdlod.morph[ lod ];
+// Morph parameters of LOD `lod`: (start, 1 / span, vertex spacing, -). Break-band
+// levels (lod < 0): range r0 / 2^-lod, morph over its outer 17%.
+float4 cdlodLevel( int lod ) {
+	var m = cdlod.morph[ max( 0, lod ) ];
+	if ( lod < 0 ) {
+		let r = ( m.x + 1. / m.y ) * exp2( float( lod ) );
+		m = float4( .83 * r, 1. / ( .17 * r ), m.z * exp2( float( lod ) ), 0. );
+	}
+	return m;
+}
+
+// Place a point on LOD `lod`'s vertex lattice and morph it toward the next coarser
+// lattice, continuing level by level while a level is fully collapsed. The distance
+// is divided by 2^n (n = cdlodBreakLevels); a break-band level j < 0 also collapses
+// while n < -j, at any distance, so its nodes fold onto the regular mesh until a
+// crest breaks there. Every node covering a point computes the same position.
+CdlodVertex cdlodPlace( float2 p, int lod, float3 viewPos, float y0 ) {
+	var m = cdlodLevel( lod );
 	let h = m.z;
-	let p = node.xy + grid * node.z;
-	let idx = floor( p / h + 1e-3 );
-	let snapped = idx * h;
-	let dist = length( viewPos - float3( snapped.x, y0, snapped.y ) );
-	let morphK = clamp( ( dist - m.x ) * m.y, 0.0, 1.0 );
-	let odd = frac( idx * 0.5 ) * 2.0;
+	var w = floor( p / h + 1e-3 ) * h;
+	let n = cdlodBreakLevels( w );
+	let dist = length( viewPos - float3( w.x, y0, w.y ) ) * exp2( -n );
+	var spacing = h;
+	var morphK = 0.;
+	for ( int j = lod; j < lod + 4; j++ ) {
+		if ( j != lod ) { m = cdlodLevel( j ); }
+		var k = clamp( ( dist - m.x ) * m.y, 0.0, 1.0 );
+		if ( j < 0 ) { k = max( k, saturate( float( -j ) - n ) ); }
+		if ( j == lod ) { morphK = k; }
+		spacing = m.z * ( k + 1.0 );
+		if ( k <= 0. ) { break; }
+		let odd = frac( round( w / m.z ) * 0.5 ) * 2.0;
+		w -= odd * m.z * k;
+		// A partly collapsed level leaves every coarser level uncollapsed.
+		if ( k < 1. ) { break; }
+	}
 	CdlodVertex o = {};
-	o.worldXZ = snapped - odd * h * morphK;
-	o.spacing = h * ( morphK + 1.0 );
+	o.worldXZ = w;
+	o.spacing = spacing;
 	o.morphK = morphK;
-	o.lod = node.w;
-	o.size = node.z;
+	o.lod = float( lod );
 	return o;
 }
 
-#include "djk_shared/tw_surface_attenuation_7ea8f757.slang"
+// node.w = lod + 8 + 32 * edges (cdlod.rs node_array). Quarter nodes of a partially
+// subdivided parent carry the parent's LOD, so their extra vertices first snap onto
+// that lattice. A vertex on an edge whose neighbour is coarser (edges, 4 bits each:
+// -x, +x, -z, +z) is placed as that neighbour's vertex, closing the T-junctions the
+// break band's LOD bias leaves.
+CdlodVertex cdlodMorph( float4 node, float2 grid, float3 viewPos, float y0 ) {
+	let packed = int( node.w );
+	let lod = ( packed & 31 ) - 8;
+	let edges = packed >> 5;
+	int coarser = 0;
+	if ( grid.x <= 0. ) { coarser = max( coarser, edges & 15 ); }
+	if ( grid.x >= 1. ) { coarser = max( coarser, ( edges >> 4 ) & 15 ); }
+	if ( grid.y <= 0. ) { coarser = max( coarser, ( edges >> 8 ) & 15 ); }
+	if ( grid.y >= 1. ) { coarser = max( coarser, ( edges >> 12 ) & 15 ); }
+	var o = cdlodPlace( node.xy + grid * node.z, lod + coarser, viewPos, y0 );
+	o.size = node.z;
+	return o;
+}
 
 #include "djk_shared/tw_seaDetail_9ab15d07.slang"
 
@@ -362,15 +442,20 @@ WaterSurfaceVertex waterSurfaceVertex( float4 node, float2 grid ) {
 
 	disp *= waterSurface.amplitude;
 
-	var extra = (float3)(0.0);
+	let fftHeight = disp.y;
+	let beach = shoreDisplacement(worldXZ,disp);
 	var shoreN = float3( 0.0, 1.0, 0.0 );
-	var shoreFoam = 0.0;
+	if (beach.y < 0.999 || abs(beach.x) > 0.001) {
+		let gradient = beachVertex(worldXZ+disp.xz,beach,fftHeight,disp.y);
+		shoreN = float3(-gradient.x,1.0,-gradient.y);
+	}
+	var shoreFoam = 0.;
 	var swash = 0.0;
-	var surfMask = (float2)(0.0); // clear plunging face, whitewater roller relief (m)
+	var surfMask = float2(1.0-beach.y, beach.w);
 
 
 
-	var total = disp + extra;
+	var total = disp;
 	var y = frame.seaLevel + total.y;
 
 
@@ -405,15 +490,8 @@ struct WaterSurfaceFrag {
 // (clear face of a plunging wave, whitewater roller relief, from the vertex stage)
 WaterSurfaceFrag waterSurfaceFragment( float2 lagXZ, float footprint, float depth, float vertexFoam, float3 shoreN, float shoreFoam, float extraFoam, float4 simState, float2 surfMask, float3 P ) {
 	var d = (float4)(0.0);
-	var foamSum = 0.0;
-	// the clear concave face of a plunging wave overhangs the trough: the foam carried by the
-	// (depth-averaged, world-space) shore simulation below it is not on the face
-	let face = 0.0;
-	// (some of it stays: the lace of the previous wave is drawn up the face)
-	let simFoam = 0.0;
-	foamSum += simFoam;
-	// bubbles mixed into the water (milky, turquoise, hides the bottom): surf and wake
-	var aeration = 0.0;
+	let foamSum = simState.x;
+	let aeration = simState.x*simState.y;
 
 	// world-space gusts / slicks modulate the short wind waves (non-repeating dark and bright patches)
 	let det = seaDetailSample( lagXZ );
@@ -447,18 +525,19 @@ WaterSurfaceFrag waterSurfaceFragment( float2 lagXZ, float footprint, float dept
 	float3 normal = {};
 	var baseNormal = float3( 0.0, 1.0, 0.0 );
 
-	normal = normalize( float3( - slopes.x, 1.0, - slopes.y ) );
+	slopes *= 1.0-0.90*surfMask.x;
+	normal = normalize( shoreN + float3( -slopes.x, 0.0, -slopes.y ) );
 
 	// whitecaps: persistent (per vertex) + fresh where the surface is compressed right now;
 	// more of them inside gusts, plus windrow lines in fresh wind
 	let fresh = sat( ( ocean.foamBias - 0.15 - jac ) * 2.0 );
 	var whitecaps = vertexFoam + fresh;
 	whitecaps = whitecaps * lerp( 0.5, 1.5, det.gust ) + det.streak * 0.5;
-	let coverage = sat( ( foamSum + whitecaps ) * waterSurface.foamCoverage );
+	let coverage = sat( whitecaps*(1.0-surfMask.x) * waterSurface.foamCoverage );
 
 	// foam pattern: an irregular bubbly mat thresholded by coverage, so foam grows, tears into
 	// lace and dissolves naturally
-	let fuv = lagXZ * waterSurface.foamScale;
+	let fuv = lagXZ * waterSurface.foamScale + surfMask.x*float2(det.gust,rough)*0.08;
 	let p1 = waterFoamTex.Sample( smpAniso4Repeat, fuv );
 	// second layer at another scale, rotated, to break repetition
 	let r2 = float2( fuv.x * 0.8 - fuv.y * 0.6, fuv.x * 0.6 + fuv.y * 0.8 );
@@ -470,13 +549,14 @@ WaterSurfaceFrag waterSurfaceFragment( float2 lagXZ, float footprint, float dept
 	// at distance the pattern averages out -> use coverage directly
 	let twFar = smoothstep( 0.15, 1.2, footprint );
 	var foam = lerp( detail, coverage * 0.85, twFar );
+	foam = max(foam*(1.-surfMask.x),foamSum);
 
 	WaterSurfaceFrag o = {};
 
 
 	o.normal = normal;
 	o.foam = foam;
-	o.coverage = coverage;
+	o.coverage = sat(coverage + foamSum);
 	o.slopes = slopes;
 	o.jacobian = jac;
 	o.rough = rough;
@@ -781,34 +861,56 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 	// (5-tap PCF: the waves break up any penumbra detail the contact-hardening filter would add)
 	let keyShadow = sunShadow( pos, float3( 0.0, 1.0, 0.0 ), twIn.pixel );
 	var sunLight = frame.sunColor * keyShadow;
+#if TW_PONLAI_SEA
 	let ponlaiSea = frame.ponlaiSea.x > 0.5;
+#else
+	let ponlaiSea = false;
+#endif
 	let keyChroma = frame.ponlaiSea.z;
 
 
 
-	// water film thickness at this pixel and the distance to the swash front (ShoreWaves.swashEdge):
-	// the sheet ends exactly on its analytic leading edge, not on the mesh triangles
-	let groundH = -500.0;
-	var thickness = 10.0;
-	var frontD = 1e3;
-	var swTau = 0.0;
-	var swRt = 0.0;
-
-	// the foam line riding the swash front, per pixel: a dense bubbly bead right at the edge while
-	// the sheet runs up, a thinning lace behind it; weaker in the backwash (it sinks into the sand)
-	let uprush = smoothstep( 0.46, 0.32, swTau );
-	let bead = smoothstep( -0.01, 0.05, frontD ) * smoothstep( 0.6, 0.12, frontD );
-	let trail = smoothstep( -0.01, 0.25, frontD ) * smoothstep( 2.2, 0.3, frontD );
-	// patchy along the front (dense bunches and thin stretches), not an even white rope (only where
-	// the edge foam below can be non-zero: it is weighted by the run-up and the shallow depth)
-	var edgePatch = 1.0;
-
-	let edgeFoam = ( bead * lerp( 0.45, 1.1, uprush ) * lerp( 0.35, 1.0, edgePatch ) + trail * lerp( 0.12, 0.4, uprush ) * edgePatch ) * smoothstep( 0.0, 1.0, swRt ) * smoothstep( 0.4, -0.2, vDepth );
-	// the meniscus: the last decimetre of the advancing sheet bends down to the sand
-	let lipW = ( 1.0 - smoothstep( 0.0, 0.14, frontD ) ) * uprush;
-
-	let simState = (float4)(0.0);
-	let surf = waterSurfaceFragment( lagXZ, footprint, vDepth, twIn.vs.vFoam, twIn.vs.vShoreN, twIn.vs.vShoreFoam + edgeFoam, simState.x, simState, twIn.vs.vSurfMask, pos );
+	// A dry cell carries the bed elevation in VIEW. Clip on fluid thickness,
+	// independent of CDLOD interpolation and the height of the next crest.
+#if TW_SHOREBREAK
+	let shore = shoreAt(pos.xz);
+#else
+	// What shoreAt returns outside the shore field (the open-water variant is drawn only there).
+	let shore = float4( 0.0, 1.0, 0.0, -20.0 );
+#endif
+	let wetBand = smoothstep(.75,.98,1.-shore.y);
+	float4 swash = float4(10.,0.,0.,0.);
+	float4 crestGeom = float4(0.,0.,0.,0.);
+	float4 simState = float4(0.,0.,0.,0.);
+	float4 sunPath=0., section=0.;
+	float3 faceN = float3(0.,1.,0.);
+	float clear=1.,turb=0.,shoreZ=-40.,crestFoam=0.,edgeCoverage=1.;
+	float2 bankDir=float2(0.,1.),flowUV=pos.xz;
+#if TW_SHOREBREAK
+	if(shore.y<1.) {
+		swash=uSweView.SampleLevel(smpLinearClamp,sweUV(pos.xz),0);
+		if(shore.w>=0.) {
+			float edge=.0009+sb_vnoise(pos.xz*41.)*.0016*(1.-smoothstep(.012,.03,footprint))
+				+sb_vnoise(pos.xz*7.)*.0018*(1.-smoothstep(.07,.2,footprint));
+			edgeCoverage=smoothstep(max(.00015,edge-.0007),edge+max(.0025,fwidth(swash.x)),swash.x);
+			if(edgeCoverage<.001) discard;
+		}
+		crestGeom=beachCrest(pos.xz,vHeight-swash.w,faceN,clear,bankDir,shoreZ,crestFoam,sunPath,section);
+		if(shore.z>.0001 || crestFoam>0.) {
+			simState=surfaceFoam(float3(pos.x,vHeight,pos.z),frame.time,crestFoam,bankDir,shoreZ,flowUV,turb);
+			float sweFoam=1.-(1.-simState.x)/max(1.-simState.w,1.e-3);
+			simState.x=1.-(1.-saturate(sweFoam)*clear)*(1.-simState.w);
+			simState.y*=clear;
+			turb=clamp(turb,0.,2.)*clear;
+		}
+	}
+#endif
+	let thickness=lerp(10.,swash.x,wetBand);
+	let frontD=thickness*6.;
+	let uprush=smoothstep(.1,.6,dot(swash.yz,bankDir));
+	let lipW=(1.-smoothstep(0.,.14,frontD))*uprush;
+	let faceBlend=smoothstep(.05,.18,vHeight-swash.w)*smoothstep(.12,.7,crestGeom.y)*smoothstep(.04,.20,length(faceN.xz));
+	let surf = waterSurfaceFragment(lagXZ, footprint, vDepth, twIn.vs.vFoam, lerp(normalize(twIn.vs.vShoreN),faceN,.48*faceBlend), 0., 0., simState, twIn.vs.vSurfMask, pos);
 	var foam = surf.foam;
 	// the whale's churned white water and flat fluke-print slick (WhaleWater.js)
 	#if TW_WHALE_WATER
@@ -847,14 +949,15 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 	let sigmaUnres = sqrt( mss * unresolved * roughVar );
 
 	var outCol = (float3)(0.0);
-	var ssrW = 0.0;
-	var dbgPath = 0.0;
-	var dbgScene = (float3)(0.0);
-	var dbgSrc = (float3)(0.0); // which image the seabed came from (debug view 12)
-	var dbgRefr = (float3)(0.0); // refraction image at the end point: coverage, depth > 0, behind (13)
 
 	if ( ! viewFromBelow ) {
 
+#if TW_SHOREBREAK
+		float surfWeight=max(frame.shoreFullSea,1.-shore.y);
+#else
+		float surfWeight=0.;
+#endif
+		if (surfWeight<1.) {
 		// ================= ABOVE WATER =================
 		// near the leading edge the surface bends down to meet the sand like a rounded bead
 		// (meniscus), tilting the normal toward dry land
@@ -902,15 +1005,16 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		// objects (pier, boat, hills, village) reflected from the screen; only rays close to the
 		// horizon can hit anything, so steep reflections skip the march entirely
 		// (looking down, F is tiny: the reflection can't be seen, skip the march)
+#if TW_SSR
 		if ( Rraw.y < 0.45 && F > 0.05 && mat.ssr > 0.5 ) {
 			let Rv = normalize( ( mul( float4( Rraw, 0.0 ), frame.view ) ).xyz );
 			// (rays toward the camera get no weight: see facing in _waterSSR)
 			if ( Rv.z < 0.5 ) {
 				let r = _waterSSR( posV, Rv, pos.y, Rraw.y );
 				reflCol = lerp( reflCol, r.rgb, r.a );
-				ssrW = r.a;
 			}
 		}
+#endif
 
 
 		reflCol *= mat.reflectionStrength;
@@ -969,9 +1073,6 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 			Lt = max( pos.y - _djkSeabedHeightAt( pos + Tv * min( L1 * 0.5 + L0 * 0.5, 200.0 ), surfViewZ, bedH ), 0.0 ) / tDown;
 		}
 		let Lter = clamp( Lt, 0.0, 400.0 );
-		// thin breaking crests: the refracted ray leaves through the back of the wave into the sky
-		let crestT = 1e4;
-		let thruCrest = crestT < Lter;
 
 		// project the refracted end point to the screen
 		let pEnd = pos + Tv * min( Lter, 80.0 );
@@ -982,30 +1083,13 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		var uvF = screenUV;
 		var dR = 0.0;
 		var sceneCol = (float3)(0.0);
-		var found = false;
-		if ( ! found ) {
-			// nothing under the water there (shallows above the clip height, off screen): the opaque copy,
-			// where the refracted sample lies behind the water surface, else the unrefracted pixel
-			let dO = _waterSceneDepthAt( uvR );
-			let valid = onScreen && ! isSky( dO ) && surfViewZ + viewDepth( dO ) > WATER_BEHIND;
-			uvF = twSelect( screenUV, uvR, valid );
-			dR = twSelect( _waterSceneDepthAt( screenUV ), dO, valid );
-			sceneCol = waterSceneColor.SampleLevel( smpLinearClamp, uvF, 0.0 ).rgb;
-		} else {
-			// Thin water (the swash film on the sand): the refraction offset is a few pixels at most and
-			// nothing can stand between the film and the sand, so the opaque pass's own image of the sand
-			// is the right one: it has the wet swash sand and its ripples, which the refraction image
-			// draws as plain seabed and leaves out altogether above its clip height (0.4 m). Switching
-			// between the two there drew a hard straight line across the wet sand along that height.
-			let filmW = 1.0 - smoothstep( 0.04, 0.3, thickness );
-			if ( filmW > 0.0 ) {
-				let dO = _waterSceneDepthAt( uvR );
-				let uvO = twSelect( screenUV, uvR, onScreen && ! isSky( dO ) && surfViewZ + viewDepth( dO ) > WATER_BEHIND );
-				sceneCol = lerp( sceneCol, waterSceneColor.SampleLevel( smpLinearClamp, uvO, 0.0 ).rgb, filmW );
-			}
-		}
-		// (a branch: select() would evaluate the sky for every pixel)
-		if ( thruCrest ) { sceneCol = skyReflectionRadiance( normalize( float3( Tv.x, max( abs( Tv.y ), 0.03 ), Tv.z ) ) ); }
+		// nothing under the water there (shallows above the clip height, off screen): the opaque copy,
+		// where the refracted sample lies behind the water surface, else the unrefracted pixel
+		let dO = _waterSceneDepthAt( uvR );
+		let valid = onScreen && ! isSky( dO ) && surfViewZ + viewDepth( dO ) > WATER_BEHIND;
+		uvF = twSelect( screenUV, uvR, valid );
+		dR = twSelect( _waterSceneDepthAt( screenUV ), dO, valid );
+		sceneCol = waterSceneColor.SampleLevel( smpLinearClamp, uvF, 0.0 ).rgb;
 
 		// Objects in front of the sea floor (pylons, rocks, reef) shorten the path.
 		// DinurdoJK: zero opaque depth means no geometry. Reconstructing it with
@@ -1022,10 +1106,7 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 				pathLen = min( pathLen, qDist );
 			}
 		}
-		pathLen = min( clamp( pathLen, 0.0, 400.0 ), crestT );
-		dbgPath = pathLen;
-		dbgScene = sceneCol;
-		dbgSrc = twSelect( float3( 1.0, 0.0, 0.0 ), float3( 0.0, 1.0, 0.0 ), found );
+		pathLen = clamp( pathLen, 0.0, 400.0 );
 
 		// bubbles mixed into the water (the surf behind breakers, wakes): a strong scatterer, the water
 		// turns milky turquoise and the bottom disappears (WaterSurface.fragment aeration)
@@ -1116,6 +1197,17 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 			let sandC = waterSceneColor.SampleLevel( smpLinearClamp, screenUV, 0.0 ).rgb * ( 1.0 - 0.3 * contact );
 			outCol = lerp( sandC, shaded, edgeAA );
 		}
+		}
+#if TW_SHOREBREAK
+		if(surfWeight>0.) {
+			float4 shoreFoam=simState;
+			shoreFoam.xy=max(shoreFoam.xy,float2(foam,foam)*shore.y);
+			float3 sbCol=shoreBreakSurface(float3(pos.x,vHeight,pos.z),Nview,V,twIn.pixel,flowUV,turb,
+				shoreFoam,crestGeom,swash,max(0.,vHeight-shore.w),shore.z,clear,shoreZ,
+				float2(1.,1.)*(mss*unresolved*roughVar*shore.y),shore.y,keyShadow,crestFoam,edgeCoverage,bankDir,section,sunPath);
+			outCol=lerp(outCol,sbCol,surfWeight);
+		}
+#endif
 		// the haze over the sea (r_tidewaterPonlaiSea), from the camera's height over the sea: upstream's
 		// medium lies on its sea (Ponlai y = 0), the fog layer's ground with it
 		if ( ponlaiSea && twPonlaiHazeParams.flags.x > 0.5 ) {
@@ -1163,43 +1255,7 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 
 	}
 
-	// debug views: 1 = back faces red, 2 = normals, 3 = foam, 7 = the seabed seen through, 12 = its source
-	let dbg = mat.debugMode;
-	var res = min( outCol, (float3)(16000.0) );
-	if ( dbg == 1 ) {
-		res = twSelect( float3( 50.0, 0.0, 0.0 ), res, twIn.front );
-	} else if ( dbg == 2 ) {
-		res = Nview * 0.5 + 0.5;
-	} else if ( dbg == 3 ) {
-		res = (float3)(foam);
-	} else if ( dbg == 4 ) {
-		let nanN = Nup.x != Nup.x || Nup.y != Nup.y || Nup.z != Nup.z;
-		let nanL = lagXZ.x != lagXZ.x || lagXZ.y != lagXZ.y;
-		let big = length( surf.slopes ) > 4.0;
-		res = float3( twSelect( 0.0, 1.0, nanN ), twSelect( 0.0, 1.0, nanL ), twSelect( 0.0, 1.0, big ) ) + 0.05;
-	} else if ( dbg == 10 ) {
-		res = (float3)(ssrW);
-	} else if ( dbg == 6 ) {
-		res = float3( dbgPath * 0.02, 0.0, 0.0 );
-	} else if ( dbg == 9 ) {
-		let sceneDepthC = _waterSceneDepthAt( screenUV );
-		let dz = - viewDepth( sceneDepthC );
-		res = float3( sceneDepthC * 100.0, - dz * 0.02, - posV.z * 0.02 );
-	} else if ( dbg == 8 ) {
-		res = float3( 0.0, vDepth * 0.02, 0.0 );
-	} else if ( dbg == 7 ) {
-		res = dbgScene;
-	} else if ( dbg == 13 ) {
-		res = dbgRefr;
-	} else if ( dbg == 12 ) {
-		// green: the refraction image, red: the opaque copy (nothing below the water there in the image)
-		res = dbgSrc;
-	} else if ( dbg == 11 ) {
-		// surf foam sources: whitewater of the breaking wave (r), foam carried by the shore sim (g), clear plunging face (b)
-		res = float3( twIn.vs.vShoreFoam, simState.x, twIn.vs.vSurfMask.x );
-	} else if ( dbg == 5 ) {
-		res = float3( frac( lagXZ.x * 0.1 ), frac( vHeight ), frac( lagXZ.y * 0.1 ) );
-	}
+	let res = min( outCol, (float3)(16000.0) );
 	r.color = float4( res, 1.0 );
 	// camera velocity for TAA (default: static), plus the water mask (SceneRenderer) for the
 	// underwater pass: whether the visible surface is seen from below
@@ -1308,8 +1364,17 @@ struct FragOut {
 	// premultiplied: opaque outputs overwrite, blended ones weight their motion by coverage
 	let a = twSelect( 1.0, r.color.a, false ) * 1.0;
 	// DinurdoJK: promoted pools that are not open sea keep to their footprint.
+#if TW_POOL_CLIP
 	if ( twDjkClipped( vs.worldPos ) ) { discard; }
+#endif
 	return twOut;
+}
+
+// ShoreBreak WaterSurface.FRAG_BACK, depth-only in the host projection.
+[shader("fragment")] void fs_back(VSOut vs) {
+	if (twDjkClipped(vs.worldPos)) discard;
+	let coast=shoreAt(vs.worldPos.xz);
+	if (vs.worldPos.y-frame.seaLevel-coast.w<.0012) discard;
 }
 
 // DinurdoJK: Tidewater's scene.waterMask target as its own pass (the host ocean pass has a
@@ -1331,6 +1396,8 @@ struct FragOut {
 	let nearSurface = abs( camH ) < 1.5;
 	let viewFromBelow = twSelect( camH < 0.0, ! front, nearSurface && ! folded );
 	if ( twDjkClipped( vs.worldPos ) ) { discard; }
+	let coast = shoreAt(vs.worldPos.xz);
+	if (coast.y < 1. && coast.w >= 0. && uSweView.SampleLevel(smpLinearClamp,sweUV(vs.worldPos.xz),0).x < .0001) { discard; }
 	return float4( twSelect( 0.0, 1.0, viewFromBelow ), 1.0, 0.0, 1.0 );
 }
 

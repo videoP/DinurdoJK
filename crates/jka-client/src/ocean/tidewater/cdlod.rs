@@ -35,7 +35,8 @@ impl Default for CdlodConfig {
 impl CdlodConfig {
     /// App.js:176, with no `G` URL override. Matches WP1's 12-element morph ABI.
     pub fn ocean() -> Self {
-        Self { grid_size: 32, min_y: -25.0, max_y: 25.0, ..Self::default() }
+        // DinurdoJK: 8192 leaves room for r_tidewaterBreakDetail 3 near the camera.
+        Self { grid_size: 32, min_y: -25.0, max_y: 25.0, max_instances: 8192, ..Self::default() }
     }
 }
 
@@ -46,6 +47,16 @@ pub type HeightBounds<'a> = dyn Fn(f64, f64, f64, f64) -> (f64, f64) + 'a;
 struct Bounds { min: DVec3, max: DVec3 }
 
 pub struct Cdlod {
+    /// DinurdoJK break band (r_tidewaterBreakDetail): in the strip where
+    /// ShoreBreak crests can break (`zone_reach` metres shoreward, seaward of
+    /// the landing contour) nodes are placed for a LOD distance divided by
+    /// 2^zone_levels (continuing below LOD 0). The shader folds them onto the
+    /// regular mesh except where a crest is breaking now (cdlodBreakLevels).
+    /// Everywhere else the upstream tree is unchanged. Camera pool only; None
+    /// or 0 is the upstream tree.
+    pub zone: Option<std::sync::Arc<super::shoreline::BreakZone>>,
+    pub zone_levels: u32,
+    pub zone_reach: [f32; 2],
     config: CdlodConfig,
     far_range_factor: f64,
     pub ranges: Vec<f64>,
@@ -58,7 +69,11 @@ pub struct Cdlod {
     pub vertices: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
     /// Only the active prefix of the upstream fixed-capacity nodeArray.
-    /// Each entry: (origin x, origin z, size, lod), tightly packed 16 bytes.
+    /// Each entry: (origin x, origin z, size, packed), tightly packed 16 bytes.
+    /// packed = lod + 8 + 32 * edges (DinurdoJK): edges holds, 4 bits each for
+    /// -x, +x, -z, +z, how many levels coarser the neighbour across that edge
+    /// is. The shader places those edge vertices as the neighbour's (stitching),
+    /// so the band's bias needs no transition ring.
     pub node_array: Vec<[f32; 4]>,
     pub lod_counts: Vec<usize>,
     cam: DVec3,
@@ -107,7 +122,7 @@ impl Cdlod {
                 }
             }
         }
-        Self { config, far_range_factor: config.range_factor, ranges, u_morph, u_spacing, morph, vertices, indices,
+        Self { zone: None, zone_levels: 0, zone_reach: [0.0; 2], config, far_range_factor: config.range_factor, ranges, u_morph, u_spacing, morph, vertices, indices,
             node_array: Vec::with_capacity(config.max_instances), lod_counts: vec![0; config.levels],
             cam: DVec3::ZERO, frustum: [DVec4::ZERO; 6] }
     }
@@ -150,13 +165,13 @@ impl Cdlod {
         if let Some(root) = self.config.fixed_root {
             let n = (root.size / root_size).ceil() as usize;
             for j in 0..n { for i in 0..n {
-                self.select(root.x + i as f64 * root_size, root.z + j as f64 * root_size, root_size, top, height_bounds);
+                self.select(root.x + i as f64 * root_size, root.z + j as f64 * root_size, root_size, top as i32, height_bounds);
             }}
         } else {
             let cx = (camera.x / root_size).floor();
             let cz = (camera.z / root_size).floor();
             for j in -1..=1 { for i in -1..=1 {
-                self.select((cx + i as f64) * root_size, (cz + j as f64) * root_size, root_size, top, height_bounds);
+                self.select((cx + i as f64) * root_size, (cz + j as f64) * root_size, root_size, top as i32, height_bounds);
             }}
         }
         // Front-to-back order, based on the f32-rounded node array (not centers).
@@ -170,6 +185,43 @@ impl Cdlod {
             };
             distance(a).partial_cmp(&distance(b)).unwrap_or(std::cmp::Ordering::Equal)
         });
+        if self.zone.is_some() && self.zone_levels > 0 { self.stitch(); }
+    }
+
+    /// DinurdoJK: record per edge how many levels coarser the neighbour is.
+    /// Quadtree nodes are aligned, so a coarser neighbour covers the whole
+    /// edge, and its size is >= this node's (a quarter keeps its parent's
+    /// lod at the child's size). Culled neighbours count as not coarser.
+    fn stitch(&mut self) {
+        let key = |x: f32, z: f32, s: f32| (x.to_bits(), z.to_bits(), s.to_bits());
+        let anchor = match self.config.fixed_root {
+            Some(r) => (r.x, r.z),
+            None => {
+                let root = self.config.leaf_size * 2.0_f64.powi(self.config.levels as i32 - 1);
+                (((self.cam.x / root).floor() - 1.0) * root, ((self.cam.z / root).floor() - 1.0) * root)
+            }
+        };
+        let top = self.config.leaf_size * 2.0_f64.powi(self.config.levels as i32 - 1);
+        let lods: std::collections::HashMap<_, i32> = self.node_array.iter()
+            .map(|n| (key(n[0], n[1], n[2]), unpack_lod(n[3]))).collect();
+        for n in &mut self.node_array {
+            let (x, z, size, lod) = (f64::from(n[0]), f64::from(n[1]), f64::from(n[2]), unpack_lod(n[3]));
+            let mut edges = 0u32;
+            for (e, (px, pz)) in [(x - size * 0.25, z + size * 0.5), (x + size * 1.25, z + size * 0.5),
+                (x + size * 0.5, z - size * 0.25), (x + size * 0.5, z + size * 1.25)].into_iter().enumerate() {
+                let mut s = size;
+                while s <= top {
+                    let ox = anchor.0 + ((px - anchor.0) / s).floor() * s;
+                    let oz = anchor.1 + ((pz - anchor.1) / s).floor() * s;
+                    if let Some(&l) = lods.get(&key(ox as f32, oz as f32, s as f32)) {
+                        edges |= ((l - lod).clamp(0, 15) as u32) << (4 * e);
+                        break;
+                    }
+                    s *= 2.0;
+                }
+            }
+            n[3] = (lod + 8 + 32 * edges as i32) as f32;
+        }
     }
 
     /// DinurdoJK: open sea to the horizon past the 3x3 roots (upstream's eye stays
@@ -189,7 +241,7 @@ impl Cdlod {
             for j in -1..=1 { for i in -1..=1 {
                 if i == 0 && j == 0 { continue; }
                 let (x, z) = (x0 + f64::from(i) * size, z0 + f64::from(j) * size);
-                if self.intersects_box(self.bounds(x, z, size, None)) { self.add(x, z, size, top); }
+                if self.intersects_box(self.bounds(x, z, size, None)) { self.add(x, z, size, top as i32); }
             }}
             x0 -= size;
             z0 -= size;
@@ -213,12 +265,16 @@ impl Cdlod {
         };
         Bounds { min: DVec3::new(x, a, z), max: DVec3::new(x + size, b, z + size) }
     }
+    /// DinurdoJK: the vertical term is the camera's height over the still plane
+    /// (y = 0), the distance cdlodMorph morphs by (y0 = 0), not the box's
+    /// +-25 m wave bounds. With those, a camera above 25 m kept LOD 0 nodes
+    /// under it while their LOD 1 neighbours were already morphing to LOD 2,
+    /// and the innermost seam showed as a hard square.
     fn intersects_sphere(&self, b: Bounds, r: f64) -> bool {
         let c = self.cam;
         let dx = (b.min.x - c.x).max(0.0).max(c.x - b.max.x);
-        let dy = (b.min.y - c.y).max(0.0).max(c.y - b.max.y);
         let dz = (b.min.z - c.z).max(0.0).max(c.z - b.max.z);
-        dx * dx + dy * dy + dz * dz <= r * r
+        dx * dx + c.y * c.y + dz * dz <= r * r
     }
     fn intersects_box(&self, b: Bounds) -> bool {
         for p in &self.frustum {
@@ -229,17 +285,38 @@ impl Cdlod {
         }
         true
     }
-    fn add(&mut self, x: f64, z: f64, size: f64, lod: usize) {
+    fn add(&mut self, x: f64, z: f64, size: f64, lod: i32) {
         if self.node_array.len() >= self.config.max_instances { return; }
-        self.node_array.push([x as f32, z as f32, size as f32, lod as f32]);
-        self.lod_counts[lod] += 1;
+        self.node_array.push([x as f32, z as f32, size as f32, (lod + 8) as f32]);
+        self.lod_counts[lod.max(0) as usize] += 1;
     }
-    fn select(&mut self, x: f64, z: f64, size: f64, lod: usize, height_bounds: Option<&HeightBounds<'_>>) -> bool {
+    /// Range of LOD `lod`; break-zone levels (< 0) halve LOD 0's per level.
+    fn range(&self, lod: i32) -> f64 {
+        if lod >= 0 { self.ranges[lod as usize] } else { self.ranges[0] * 2.0_f64.powi(lod) }
+    }
+    /// Box test against LOD distance `r`. In the break strip the shader divides
+    /// the distance by up to 2^zone_levels where a crest is breaking
+    /// (cdlodBreakLevels); a box touching the strip takes the full bias, so the
+    /// finer nodes are there.
+    fn within(&self, b: Bounds, r: f64) -> bool {
+        let Some(zone) = self.zone.as_ref().filter(|_| self.zone_levels > 0) else {
+            return self.intersects_sphere(b, r);
+        };
+        let c = self.cam;
+        let dx = (b.min.x - c.x).max(0.0).max(c.x - b.max.x);
+        let dz = (b.min.z - c.z).max(0.0).max(c.z - b.max.z);
+        let d = (dx * dx + c.y * c.y + dz * dz).sqrt();
+        let [shore, sea] = self.zone_reach.map(|v| v + BREAK_PAD);
+        let band = zone.overlaps(b.min.x, b.min.z, b.max.x, b.max.z, shore, sea);
+        (if band { d * 0.5_f64.powi(self.zone_levels as i32) } else { d }) <= r
+    }
+    fn select(&mut self, x: f64, z: f64, size: f64, lod: i32, height_bounds: Option<&HeightBounds<'_>>) -> bool {
         let b = self.bounds(x, z, size, height_bounds);
-        if !self.intersects_sphere(b, self.ranges[lod]) { return false; }
+        if !self.within(b, self.range(lod)) { return false; }
         // True here is deliberate: a culled child must not trigger a coarse fallback.
         if !self.intersects_box(b) { return true; }
-        if lod == 0 || !self.intersects_sphere(b, self.ranges[lod - 1]) {
+        let finest = if self.zone.is_some() { -(self.zone_levels as i32) } else { 0 };
+        if lod <= finest || !self.within(b, self.range(lod - 1)) {
             self.add(x, z, size, lod);
             return true;
         }
@@ -254,6 +331,11 @@ impl Cdlod {
         true
     }
 }
+/// Margin on the break strip for the shader's slice frame against the CPU's
+/// cell-centre distances (metres).
+const BREAK_PAD: f32 = 0.5;
+/// Lod of a packed node (see `node_array`).
+fn unpack_lod(w: f32) -> i32 { (w as i32 & 31) - 8 }
 fn pack_vec4(values: &[[f32; 4]]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(values.len() * 16);
     for v in values { for f in v { bytes.extend_from_slice(&f.to_le_bytes()); } }

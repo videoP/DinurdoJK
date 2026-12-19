@@ -266,7 +266,10 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {{
     lighting_settings.baked_indirect_curve=parameters.curve;
     // Subtract each original luxel BEFORE resampling, matching normal filtering.
     let at=(vec2<f32>(id.xy)+0.5)*vec2<f32>(textureDimensions(source))/vec2<f32>(dims)-0.5;
-    let base=filtered_source(at);
+    let cached=parameters.authored_ambient.w>0.5;
+    let discard_authored=cached && parameters.adjust.x<=0.0 && parameters.smoothing.y==0.0;
+    var base=vec4(0.0);
+    if !discard_authored {{ base=filtered_source(at); }}
     if parameters.authored_ambient.w < -0.5 && parameters.smoothing.y == 0.0 {{
         let diffuse=cached_sky_diffuse(vec2<i32>(id.xy));
         let packed=diffuse/(vec3(1.0)+diffuse);
@@ -275,15 +278,17 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {{
         textureStore(corrected,vec2<i32>(id.xy),base);
         return;
     }}
-    let cached=parameters.authored_ambient.w>0.5;
     // Only the retained authored term receives the cached sky gain.
     var residual_gain=vec3<f32>(1.0);
-    if cached {{ residual_gain=sky_world_gain(vec2<i32>(id.xy)); }}
+    if cached && !discard_authored {{ residual_gain=sky_world_gain(vec2<i32>(id.xy)); }}
+    var indirect=vec3(0.0);
+    if !discard_authored && (cached || parameters.sun.w>0.0 || parameters.curve.z>0.0) {{
+        indirect=baked_indirect_tone(base.rgb)*residual_gain;
+    }}
     var result=base;
-    if cached {{ result=vec4(baked_indirect_tone(base.rgb)*residual_gain,0.0); }}
+    if cached {{ result=vec4(indirect,0.0); }}
     if parameters.sun.w>0.0 {{
         let incident=max(textureLoad(sun_flux,vec2<i32>(id.xy),0).r,0.0);
-        let indirect=baked_indirect_tone(base.rgb)*residual_gain;
         if parameters.sun.w<1.5 {{
             result=vec4(indirect+parameters.sun.rgb*incident,incident);
         }} else {{
@@ -308,7 +313,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {{
     // Vanilla sky similarly preserves promoted lights irrespective of toggle.
     let keep_local=cached || parameters.smoothing.w>0.5 || parameters.sky.y>1.5;
     if parameters.curve.z > 0.0 {{
-        if parameters.sun.w <= 0.0 {{ result = vec4(baked_indirect_tone(base.rgb)*residual_gain,0.0); }}
+        if parameters.sun.w <= 0.0 {{ result = vec4(indirect,0.0); }}
         let uv=(vec2<f32>(id.xy)+0.5)/vec2<f32>(dims);
         for (var i=0u;i<u32(parameters.curve.z);i+=1u) {{ local += local_colors[i].rgb*sample_local_chart(uv,i32(i)); }}
         if !keep_local {{ result = vec4(result.rgb + local, result.a); }}

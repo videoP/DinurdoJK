@@ -570,9 +570,9 @@ impl DynamicModelRenderer {
                 }
                 let device = device.clone();
                 let layout = if skin {
-                    self.skin_pipeline_layout.clone()
+                    self.lit_skin_pipeline_layout.clone()
                 } else {
-                    self.pipeline_layout.clone()
+                    self.lit_pipeline_layout.clone()
                 };
                 let format = format;
                 let fog = self.legacy_fog_compiled;

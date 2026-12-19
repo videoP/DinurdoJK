@@ -109,9 +109,9 @@ struct ModelCelestialShadows {
     cascade_texel_sizes: vec4<f32>, bevy_params: vec4<f32>,
     dynamic_coverage: array<vec4<u32>, 4>,
 }
-@group(1) @binding(7) var model_celestial_depth: texture_depth_2d_array;
-@group(1) @binding(8) var model_celestial_sampler: sampler_comparison;
-@group(1) @binding(9) var<uniform> model_celestial: ModelCelestialShadows;
+@group(4) @binding(7) var model_celestial_depth: texture_depth_2d_array;
+@group(4) @binding(8) var model_celestial_sampler: sampler_comparison;
+@group(4) @binding(9) var<uniform> model_celestial: ModelCelestialShadows;
 
 fn model_celestial_cascade(world: vec3<f32>, normal: vec3<f32>, index: i32) -> f32 {
     let settings = model_celestial;
@@ -158,9 +158,9 @@ struct ModelIrradianceVolumeSettings {
     falloff_intensity: vec4<f32>,
     volume_enabled_pad: vec4<f32>,
 };
-@group(1) @binding(4) var entity_irradiance_volume: texture_3d<f32>;
-@group(1) @binding(5) var<uniform> entity_irradiance_info: ModelIrradianceVolumeSettings;
-@group(1) @binding(6) var entity_irradiance_sampler: sampler;
+@group(4) @binding(4) var entity_irradiance_volume: texture_3d<f32>;
+@group(4) @binding(5) var<uniform> entity_irradiance_info: ModelIrradianceVolumeSettings;
+@group(4) @binding(6) var entity_irradiance_sampler: sampler;
 
 fn model_irradiance_sample(world_position: vec3<f32>, normal_in: vec3<f32>) -> vec4<f32> {
     // No map / missing lightgrid: preserve the previous unlit model baseline,
@@ -215,8 +215,8 @@ fn model_irradiance_volume_light(world_position: vec3<f32>, normal_in: vec3<f32>
 // Additive diffuse indirect lighting from the live surfel transport. Same
 // Bevy/Source face layout as the baked volume, but alpha means coverage, not
 // authored sunlight. Never subtract sun or apply sky gain to this contribution.
-@group(1) @binding(10) var entity_indirect_probes: texture_3d<f32>;
-@group(1) @binding(11) var<uniform> entity_indirect_info: ModelIrradianceVolumeSettings;
+@group(4) @binding(10) var entity_indirect_probes: texture_3d<f32>;
+@group(4) @binding(11) var<uniform> entity_indirect_info: ModelIrradianceVolumeSettings;
 fn model_indirect_probe_light(world_position: vec3<f32>, normal_in: vec3<f32>) -> vec3<f32> {
     if entity_indirect_info.volume_enabled_pad.x < 0.5 || entity_lighting.values.x != 2u || entity_lighting.values.w != 0u { return vec3<f32>(0.0); }
     let probe = (entity_indirect_info.light_from_world * vec4<f32>(world_position,1.0)).xyz;

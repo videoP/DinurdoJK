@@ -1,4 +1,5 @@
-//! WP14: AirHaze.js and LensDroplets.js. No spray or guarded refraction.
+//! WP14: AirHaze.js, plus ShoreBreak's wet-glass drain (main-CIxRMmyv.js `drainGlass`) as the lens.
+//! No spray or guarded refraction.
 //! (Delivered as `post_effects.rs`; renamed beside WP13's module of that name.)
 use super::*;
 use crate::pipeline_jobs::{hash_config, PipelineJobKey, PipelineJobManager};
@@ -8,6 +9,12 @@ const HAZE_JOB: &str = "tidewater-air-haze";
 const LENS_JOB: &str = "tidewater-lens-droplets";
 const HAZE_OFF: u16 = 128;
 const LENS_OFF: u16 = 256;
+/// ShoreBreak wet-glass film constants (`KT`, `YT.update`, `$T.render` in main-CIxRMmyv.js), metres / seconds.
+const LENS_DRAIN: f32 = 0.94;
+const LENS_IMMERSED: f32 = 0.022;
+const LENS_EXIT: f32 = -0.014;
+const LENS_GAIN_EDGE: f32 = 0.013;
+const LENS_GAIN_RANGE: f32 = 0.065;
 
 /// Current main-scene CSM. Use the live receiver uniform and array, not a
 /// guessed shadow matrix or a second shadow render.
@@ -170,46 +177,55 @@ impl HazeTargets {
     }
 }
 
-struct LensPipelines { blur: Fullscreen, draw: Fullscreen, format: wgpu::TextureFormat }
+struct LensPipelines { draw: Fullscreen, format: wgpu::TextureFormat }
 impl LensPipelines {
     fn build(device:&wgpu::Device,g0:&wgpu::BindGroupLayout,format:wgpu::TextureFormat)->Result<Self,String> {
         optional(device,||Ok(Self { format,
-            blur:Fullscreen::build(device,g0,"Tidewater lens half source",source!("Post__tidewater_copy"),&[(10,Texture)],format,1)?,
-            draw:Fullscreen::build(device,g0,"Tidewater lens droplets",source!("LensDroplets"),&[(0,Uniform),(1,Texture),(2,Texture)],format,1)?,
+            draw:Fullscreen::build(device,g0,"Tidewater lens drain",source!("LensDroplets"),&[(0,Uniform),(1,Texture)],format,1)?,
         }))
     }
 }
-struct LensTargets { key: ((u32,u32),wgpu::TextureFormat), sharp:wgpu::TextureView, blurred:wgpu::TextureView, params:wgpu::Buffer }
+struct LensTargets { key: ((u32,u32),wgpu::TextureFormat), sharp:wgpu::TextureView, params:wgpu::Buffer }
+/// ShoreBreak's wet-glass film (`YT.update`, `$T.render`): leaving the water opens a sheet that drains off the
+/// glass for `LENS_DRAIN` seconds. Spray-hit drops are not ported (no camera spray source in this renderer).
 pub(super) struct Lens {
-    enabled: bool, was_under: bool, wet:f32, age:f32, seed:f32, pool:Option<(usize,f32)>,
+    enabled: bool, free_spectator: bool, immersed: bool,
+    /// Seconds since the eye left the water; infinite when there is no drain to show.
+    age:f32, depth:f32, seed:f32, pool:Option<(usize,f32)>,
     rng: Option<crate::fx::template::Rng>, targets:Option<LensTargets>,
 }
 impl Lens {
-    fn new()->Self { Self{enabled:false,was_under:false,wet:0.0,age:100.0,seed:0.0,pool:None,rng:None,targets:None} }
-    fn reset(&mut self){self.was_under=false;self.wet=0.0;self.age=100.0;self.pool=None;self.targets=None;}
-    pub(super) fn update(&mut self,dt:f32,under:Option<bool>,slot:usize,plane:f32){
+    fn new()->Self { Self{enabled:false,free_spectator:false,immersed:false,age:f32::INFINITY,depth:0.0,seed:0.0,pool:None,rng:None,targets:None} }
+    fn reset(&mut self){self.immersed=false;self.age=f32::INFINITY;self.depth=0.0;self.pool=None;self.targets=None;}
+    /// ShoreBreak gain: ramps in as the eye clears the surface.
+    fn gain(&self)->f32 { let x=((LENS_GAIN_EDGE-self.depth)/LENS_GAIN_RANGE).clamp(0.0,1.0); x*x*(3.0-2.0*x) }
+    fn draining(&self)->bool { self.age<LENS_DRAIN }
+    /// `depth`: metres the eye is below the surface (negative above). Strict thresholds with hysteresis, as upstream.
+    pub(super) fn update(&mut self,dt:f32,depth:Option<f32>,slot:usize,plane:f32){
         if !self.enabled { return; }
         if self.pool!=Some((slot,plane)) { self.reset(); self.pool=Some((slot,plane)); }
-        let Some(under)=under else { self.reset(); return; };
-        // LensDroplets.js:33-56. Strict eye < CPU height; no .35m offset.
-        if under { self.wet=0.0; } else {
-            if self.was_under {
-                self.wet=1.0; self.age=0.0;
-                let rng=self.rng.get_or_insert_with(||crate::fx::template::Rng::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64));
-                self.seed=rng.flrand(0.0,1.0).min(1.0-f32::EPSILON)*97.0;
-            }
-            self.age+=dt; self.wet=(self.wet-dt/9.0).max(0.0);
+        let Some(depth)=depth else { self.reset(); return; };
+        // A detached spectator has no body in the water: never wet the lens, and forget any pending drain.
+        if self.free_spectator { self.reset(); self.pool=Some((slot,plane)); return; }
+        // A long hitch restarts the film (upstream: gap > 0.6 s).
+        let dt = if dt>0.6 { self.reset(); self.pool=Some((slot,plane)); 0.0 } else { dt };
+        self.depth=depth;
+        self.age+=dt;
+        if depth>LENS_IMMERSED { self.immersed=true; self.age=f32::INFINITY; }
+        else if self.immersed && depth<LENS_EXIT {
+            self.immersed=false; self.age=0.0;
+            let rng=self.rng.get_or_insert_with(||crate::fx::template::Rng::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64));
+            self.seed=rng.flrand(0.0,1.0).min(1.0-f32::EPSILON)*73.0;
         }
-        self.was_under=under;
-        if self.wet<=0.001 { self.targets=None; }
+        if !self.draining() { self.targets=None; }
     }
-    fn source(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,size:(u32,u32),format:wgpu::TextureFormat)->Option<wgpu::TextureView>{
-        if !self.enabled || self.wet<=0.001 {self.targets=None;return None;}
+    fn source(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,size:(u32,u32),format:wgpu::TextureFormat,light:[f32;2])->Option<wgpu::TextureView>{
+        if !self.enabled || !self.draining() || self.gain()<=0.001 {self.targets=None;return None;}
         let key=(size,format);
         if self.targets.as_ref().map(|t|t.key)!=Some(key){self.targets=Some(LensTargets{key,
-            sharp:target(device,"Tidewater lens sharp",size,format),blurred:target(device,"Tidewater lens blurred",reduced(size,2),format),params:uniform(device,"Tidewater lens params",16)});}
+            sharp:target(device,"Tidewater lens sharp",size,format),params:uniform(device,"Tidewater lens params",32)});}
         let t=self.targets.as_ref().unwrap();
-        queue.write_buffer(&t.params,0,bytemuck::cast_slice(&[self.wet,self.age,self.seed,size.0.max(1) as f32/size.1.max(1) as f32]));
+        queue.write_buffer(&t.params,0,bytemuck::cast_slice(&[self.age,self.seed,size.0.max(1) as f32/size.1.max(1) as f32,self.gain(),light[0],light[1],0.0,0.0]));
         Some(t.sharp.clone())
     }
 }
@@ -234,10 +250,10 @@ impl Effects {
             if self.lens_pipelines.is_none() && self.lens_failed!=Some(output_format){
                 let key=PipelineJobKey::new(LENS_JOB,0,hash_config(&(self.identity,output_format)));
                 if let Some(result)=jobs.take_ready::<Result<LensPipelines,String>>(key){match result{Ok(p)=>self.lens_pipelines=Some(p),Err(e)=>{self.lens_failed=Some(output_format);eprintln!("[TIDEWATER] lens disabled: {e}");}}}
-                else if !jobs.is_compiling(key){let d=device.clone();let g=p.group0.clone();jobs.request(key,"Tidewater lens droplets",move||LensPipelines::build(&d,&g,output_format));}
+                else if !jobs.is_compiling(key){let d=device.clone();let g=p.group0.clone();jobs.request(key,"Tidewater lens drain",move||LensPipelines::build(&d,&g,output_format));}
             }
         }
-        (haze && self.haze_pipelines.is_some()) || (lens && self.lens_pipelines.is_some() && (self.lens.was_under || self.lens.wet>0.001))
+        (haze && self.haze_pipelines.is_some()) || (lens && self.lens_pipelines.is_some() && (self.lens.immersed || self.lens.draining()))
     }
 }
 impl TidewaterRenderer {
@@ -262,15 +278,21 @@ impl OceanGpu {
     /// Late final-post source, only when there is water on the lens.
     pub(crate) fn tidewater_lens_source(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,size:(u32,u32),format:wgpu::TextureFormat)->Option<wgpu::TextureView>{
         if self.backend()!=4 || self.settings.tidewater.ab&LENS_OFF!=0{return None;}
-        let r=self.tidewater.as_mut()?;r.post.as_ref()?;
+        let r=self.tidewater.as_mut()?;let post=r.post.as_ref()?;
         if r.haze_lens.lens_pipelines.as_ref()?.format!=format{return None;}
-        r.haze_lens.lens.source(device,queue,size,format)
+        // Sun direction in camera space (glassSun.transformDirection(matrixWorldInverse)); the camera basis is cam_world.
+        let (l,m)=(Vec3::from_array(post.sun_dir),post.params.cam_world);
+        let light=[l.dot(Vec3::new(m[0][0],m[0][1],m[0][2])),l.dot(Vec3::new(m[1][0],m[1][1],m[1][2]))];
+        r.haze_lens.lens.source(device,queue,size,format,light)
+    }
+    /// A free-fly spectator has no body in the water: no lens drain.
+    pub(crate) fn set_free_spectator(&mut self,free:bool){
+        if let Some(r)=self.tidewater.as_mut(){r.haze_lens.lens.free_spectator=free;}
     }
     pub(crate) fn draw_tidewater_lens(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,output:&wgpu::TextureView){
         let Some(r)=self.tidewater.as_ref() else{return;};
         let (Some(p),Some(t))=(&r.haze_lens.lens_pipelines,&r.haze_lens.lens.targets) else{return;};
         let g0=&r.res.sim_group0;use wgpu::BindingResource::TextureView as V;
-        p.blur.draw(device,encoder,"Tidewater lens half source",&t.blurred,g0,&[V(&t.sharp)]);
-        p.draw.draw(device,encoder,"Tidewater lens droplets",output,g0,&[t.params.as_entire_binding(),V(&t.sharp),V(&t.blurred)]);
+        p.draw.draw(device,encoder,"Tidewater lens drain",output,g0,&[t.params.as_entire_binding(),V(&t.sharp)]);
     }
-}
+}

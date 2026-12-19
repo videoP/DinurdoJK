@@ -235,11 +235,17 @@ impl Source {
         let mut heights = vec![f32::NAN; n * n];
         for j in 0..n {
             let cy = origin[1] + j as i32;
-            for i in 0..n {
+            // Copy contiguous rows of the cached tiles. Both renderers request
+            // moving windows here, so avoid a hash lookup per individual cell.
+            let mut i = 0;
+            while i < n {
                 let cx = origin[0] + i as i32;
                 let tile = &state.tiles[&(slot, cell.to_bits(), [tile_of(cx), tile_of(cy)])];
                 let (lx, ly) = (cx.rem_euclid(NINJA_TILE) as usize, cy.rem_euclid(NINJA_TILE) as usize);
-                heights[j * n + i] = tile[ly * NINJA_TILE as usize + lx];
+                let len = (n - i).min(NINJA_TILE as usize - lx);
+                let start = ly * NINJA_TILE as usize + lx;
+                heights[j*n+i..j*n+i+len].copy_from_slice(&tile[start..start+len]);
+                i += len;
             }
         }
         Some(CoastPatch { level: self.ninja_level(slot, plane), heights })

@@ -1058,7 +1058,15 @@ impl SoundPresenter {
 
     /// `S_StartLocalSound(sfx, CHAN_LOCAL_SOUND)`: a head-locked interface sound.
     pub fn play_local_sound(&mut self, candidates: &[&str]) -> bool {
-        const CHAN_LOCAL_SOUND: i32 = 8;
+        self.play_local_channel(candidates, 8)
+    }
+
+    /// CHAN_AUTO keeps short effects independent of subsequent interface clicks.
+    pub(crate) fn play_local_effect(&mut self, candidates: &[&str]) -> bool {
+        self.play_local_channel(candidates, 0)
+    }
+
+    fn play_local_channel(&mut self, candidates: &[&str], channel:i32) -> bool {
         if self.backend.is_none() {
             return false;
         }
@@ -1067,7 +1075,7 @@ impl SoundPresenter {
                 Ok(sound) => {
                     if let Some(backend) = &mut self.backend {
                         backend.play(
-                            SoundRequest { qpath: (*qpath).to_owned(), entity: 1023, channel: CHAN_LOCAL_SOUND, origin: SoundOrigin::Local },
+                            SoundRequest { qpath: (*qpath).to_owned(), entity: 1023, channel, origin: SoundOrigin::Local },
                             sound,
                         );
                         return true;

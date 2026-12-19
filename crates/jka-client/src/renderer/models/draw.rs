@@ -407,7 +407,7 @@ impl DynamicModelRenderer {
             if let Some((skin, gore)) = skin_gore {
                 if self.skin_gore_gpu.is_none() {
                     self.skin_gore_gpu = super::skin_gore::SkinGoreGpu::new(device, queue,
-                        &self.camera_layout, &self.texture_layout, &self.skin_layout);
+                        &self.camera_layout, &self.texture_layout, &self.skin_layout, &self.lighting_layout);
                 }
                 if let Some(gpu) = self.skin_gore_gpu.as_mut() {
                     if gpu.pipeline.is_none() {
@@ -465,7 +465,7 @@ impl DynamicModelRenderer {
                         grid,
                         origin,
                         self.entity_sun_relight,
-                        &self.entity_dlights,
+                        &self.entity_dlights[self.entity_dlights_fold_start.min(self.entity_dlights.len())..],
                     ),
                     _ => None,
                 }
@@ -938,6 +938,9 @@ impl DynamicModelRenderer {
     ) {
         let (vertices, indices) = self.prepared_dynamic_buffers();
         pass.set_bind_group(0, camera, &[]);
+        // Group 4 is bound once for the lit pipelines; the slim FX sprite
+        // pipelines below leave it unbound, so it is set again afterwards.
+        let mut lighting_bound = false;
         for alpha_mode in DYNAMIC_MODEL_ALPHA_ORDER {
             if alpha_mode == DynamicModelAlphaMode::Glass
                 || dynamic_model_writes_depth(alpha_mode) != depth_writing_phase { continue; }
@@ -950,6 +953,10 @@ impl DynamicModelRenderer {
                     if draw.alpha_mode != alpha_mode { continue; }
                     if !bound {
                         pass.set_pipeline(pipeline);
+                        if !lighting_bound {
+                            pass.set_bind_group(4, &self.lighting_bind_group, &[]);
+                            lighting_bound = true;
+                        }
                         pass.set_vertex_buffer(0, vertices.slice(..));
                         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                         bound = true;
@@ -983,6 +990,7 @@ impl DynamicModelRenderer {
                 let Some(pipeline) = pipeline else { continue; };
                 if current_fx_pipeline != Some(draw.rope) {
                     pass.set_pipeline(pipeline);
+                    lighting_bound = false;
                     pass.set_bind_group(0, camera, &[]);
                     pass.set_vertex_buffer(0, self.fx_sprite_instance_buffer.slice(..));
                     current_fx_pipeline = Some(draw.rope);
@@ -1014,6 +1022,10 @@ impl DynamicModelRenderer {
                 let Some(mesh) = self.ghoul2_meshes.get(&draw.mesh_key) else { continue; };
                 if current_source != Some(draw.source_material) {
                     pass.set_pipeline(pipeline);
+                    if !lighting_bound {
+                        pass.set_bind_group(4, &self.lighting_bind_group, &[]);
+                        lighting_bound = true;
+                    }
                     pass.set_bind_group(2, &self.skin_bind_group, &[]);
                     current_source = Some(draw.source_material);
                     current_mesh = None;
@@ -1071,6 +1083,10 @@ impl DynamicModelRenderer {
         // Only billboard FX sprites split around the water; the pre-water
         // phase draws nothing else.
         let sprites_only = self.fx_water_split.get() == super::types::FxWaterSplit::SubmergedOnly;
+        // Group 4 (shared model lighting) is bound once per run of lit pipelines.
+        // The slim FX sprite / resident pipelines have no group 4, so they clear
+        // the flag and the next lit pipeline binds it again.
+        let mut lighting_bound = false;
         if !self.draws.is_empty() && !sprites_only {
             let (vertex_buffer, index_buffer) = self.prepared_dynamic_buffers();
             let mut cpu_buffers_bound = false;
@@ -1098,10 +1114,10 @@ impl DynamicModelRenderer {
                     && super::bundles::eligible_pass(self.rt_prepared, excluded_entity, authored_glow_only)
                 {
                     if let Some((bundle, represented_draws, last_texture)) = self.model_bundles.executable(
-                        alpha_mode, camera, pipeline, vertex_buffer, index_buffer,
+                        alpha_mode, camera, &self.lighting_bind_group, pipeline, vertex_buffer, index_buffer,
                     ) {
                         super::bundles::execute_and_restore_model_state(
-                            pass, bundle, camera, pipeline, vertex_buffer, index_buffer, last_texture,
+                            pass, bundle, camera, &self.lighting_bind_group, pipeline, vertex_buffer, index_buffer, last_texture,
                         );
                         if capture_calls {
                             calls.bundle_executes += 1;
@@ -1114,9 +1130,10 @@ impl DynamicModelRenderer {
                             calls.set_pipeline += 1;
                             calls.set_vertex_buffer += 1;
                             calls.set_index_buffer += 1;
-                            calls.set_bind_group += 2;
+                            calls.set_bind_group += 3;
                         }
                         cpu_buffers_bound = true;
+                        lighting_bound = true;
                         continue;
                     }
                 }
@@ -1160,6 +1177,11 @@ impl DynamicModelRenderer {
                     };
                 if capture_calls { calls.set_pipeline += 1; }
                 pass.set_pipeline(pipeline);
+                if !lighting_bound {
+                    if capture_calls { calls.set_bind_group += 1; }
+                    pass.set_bind_group(4, &self.lighting_bind_group, &[]);
+                    lighting_bound = true;
+                }
                 if alpha_mode == DynamicModelAlphaMode::Glass {
                     let Some(glass) = self.glass_bind_group.as_ref() else { continue; };
                     pass.set_bind_group(2, glass, &[]);
@@ -1191,6 +1213,10 @@ impl DynamicModelRenderer {
             }
         }
 
+        // misc_model_static billboards with the opaque/alpha-tested models (static_impostors.rs).
+        if depth_writing_phase && !sprites_only && legacy_effects.is_none() && !studio_capture && !authored_glow_only {
+            self.draw_static_impostors(pass, camera);
+        }
         if legacy_effects != Some(true) {
             let has_fx_sprites_in_phase = self.fx_sprite_draws.iter().any(|draw| {
                 dynamic_model_writes_depth(draw.alpha_mode) == depth_writing_phase
@@ -1237,6 +1263,7 @@ impl DynamicModelRenderer {
                         if let Some(pipeline) = pipeline {
                             if capture_calls { calls.set_pipeline += 1; }
                             pass.set_pipeline(pipeline);
+                            lighting_bound = false;
                             let mut current_texture = None;
                             for (draw, instances) in fx_runs(self.fx_sprite_draws.iter().skip(draw_range.start).take(draw_range.end - draw_range.start).filter(|draw| {
                                 draw.alpha_mode == alpha_mode
@@ -1280,6 +1307,7 @@ impl DynamicModelRenderer {
                                 let Some(pipeline) = pipeline else { continue; };
                                 if capture_calls { calls.set_pipeline += 1; }
                                 pass.set_pipeline(pipeline);
+                                lighting_bound = false;
                                 current_pipeline_rope = Some(draw.rope);
                                 current_texture = None;
                             }
@@ -1331,6 +1359,7 @@ impl DynamicModelRenderer {
                         let Some(pipeline) = resident.pipeline(draw.alpha_mode) else { continue; };
                         if !last_pipeline.is_some_and(|mode| mode == draw.alpha_mode) {
                             pass.set_pipeline(pipeline);
+                            lighting_bound = false;
                             last_pipeline = Some(draw.alpha_mode);
                             last_texture = None;
                             if capture_calls { calls.set_pipeline += 1; }
@@ -1389,6 +1418,11 @@ impl DynamicModelRenderer {
                     };
                     if capture_calls { calls.set_pipeline += 1; }
                     pass.set_pipeline(pipeline);
+                    if !lighting_bound {
+                        if capture_calls { calls.set_bind_group += 1; }
+                        pass.set_bind_group(4, &self.lighting_bind_group, &[]);
+                        lighting_bound = true;
+                    }
                     if capture_calls { calls.set_bind_group += 1; }
                     pass.set_bind_group(2, &self.skin_bind_group, &[]);
                     if alpha_mode == DynamicModelAlphaMode::Glass {
@@ -1459,6 +1493,11 @@ impl DynamicModelRenderer {
                             pass.set_bind_group(0, camera, &[]);
                             pass.set_bind_group(2, &self.skin_bind_group, &[]);
                             if capture_calls { calls.set_pipeline += 1; calls.set_bind_group += 2; }
+                            if !lighting_bound {
+                                pass.set_bind_group(4, &self.lighting_bind_group, &[]);
+                                lighting_bound = true;
+                                if capture_calls { calls.set_bind_group += 1; }
+                            }
                             bound = true;
                         }
                         let texture_group = draw.texture_key.as_ref()
@@ -1545,6 +1584,11 @@ impl DynamicModelRenderer {
         camera: &'a wgpu::BindGroup,
         mask: u32,
     ) {
+        // Dynamic classes (players, entities, effects) stay depth-tested: players
+        // can spawn FX and models, so showing them through walls would be a wallhack.
+        if mask & crate::renderer::DynamicWireframeClass::Entity.mask_bit() != 0 {
+            self.draw_static_impostors_wire(pass, camera);
+        }
         if let Some(pipeline) = &self.wireframe_pipeline {
             let mut bound = false;
             for draw in self
@@ -1648,6 +1692,7 @@ impl DynamicModelRenderer {
         pass: &mut wgpu::RenderPass<'a>,
         camera: &'a wgpu::BindGroup,
     ) {
+        self.draw_static_impostors_prepass(pass, camera);
         // DLSS: entities write their own motion vectors instead of keeping
         // the world's (models/motion.rs).
         let motion = self.object_motion.then(|| {
@@ -1732,6 +1777,15 @@ impl DynamicModelRenderer {
         self.draw_depth_only_filtered(pass,camera,[(md3,skin),(md3_mask,skin_mask)],Some(entities));
     }
 
+    /// cg_shadows 3 atlas tiles: the Depth16Unorm slot of `ensure_character_map_pipelines`.
+    pub(in crate::renderer) fn draw_character_map_shadow<'a>(
+        &'a self, pass: &mut wgpu::RenderPass<'a>, camera: &'a wgpu::BindGroup,
+        entities: &std::collections::HashSet<u16>,
+    ) {
+        let Some([md3,md3_mask,skin,skin_mask]) = self.entity_shadow_pipelines[2].as_ref() else { return; };
+        self.draw_depth_only_filtered(pass,camera,[(md3,skin),(md3_mask,skin_mask)],Some(entities));
+    }
+
     fn draw_depth_only_filtered<'a>(
         &'a self, pass: &mut wgpu::RenderPass<'a>, camera: &'a wgpu::BindGroup,
         pipelines: [(&'a wgpu::RenderPipeline, &'a wgpu::RenderPipeline); 2],
@@ -1774,7 +1828,7 @@ impl DynamicModelRenderer {
                         pass.set_pipeline(pipeline);
                         // Opaque depth never samples the texture; one bind keeps
                         // the layout satisfied without per-draw state changes.
-                        pass.set_bind_group(1, &self.fallback_caster_bind_group, &[]);
+                        pass.set_bind_group(1, &self.fallback_bind_group, &[]);
                         bound = true;
                     }
                     if masked {
@@ -1782,7 +1836,7 @@ impl DynamicModelRenderer {
                             .texture_key
                             .as_ref()
                             .and_then(|key| self.textures.get(key))
-                            .map_or(&self.fallback_caster_bind_group, |texture| &texture.caster_bind_group);
+                            .map_or(&self.fallback_bind_group, |texture| &texture.bind_group);
                         pass.set_bind_group(1, bind_group, &[]);
                     }
                     pass.draw_indexed(indices, draw.base_vertex, 0..1);
@@ -1804,7 +1858,7 @@ impl DynamicModelRenderer {
                     };
                     if !bound {
                         pass.set_pipeline(pipeline);
-                        pass.set_bind_group(1, &self.fallback_caster_bind_group, &[]);
+                        pass.set_bind_group(1, &self.fallback_bind_group, &[]);
                         pass.set_bind_group(2, &self.skin_bind_group, &[]);
                         if let Some(group) = skin_motion {
                             pass.set_bind_group(3, group, &[]);
@@ -1816,7 +1870,7 @@ impl DynamicModelRenderer {
                             .texture_key
                             .as_ref()
                             .and_then(|key| self.textures.get(key))
-                            .map_or(&self.fallback_caster_bind_group, |texture| &texture.caster_bind_group);
+                            .map_or(&self.fallback_bind_group, |texture| &texture.bind_group);
                         pass.set_bind_group(1, bind_group, &[]);
                     }
                     pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));

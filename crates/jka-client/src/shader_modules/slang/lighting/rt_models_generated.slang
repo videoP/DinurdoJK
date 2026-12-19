@@ -190,21 +190,21 @@ static const bool ENABLE_MODEL_WET = DJK_ENABLE_MODEL_WET;
 
 static const float3 MODEL_WET_LUMA = float3(0.2126, 0.7152, 0.0722);
 
-[[vk::binding(7, 1)]] Texture2DArray<float> model_celestial_depth : register(t7, space1);
+[[vk::binding(7, 4)]] Texture2DArray<float> model_celestial_depth : register(t7, space4);
 
-[[vk::binding(8, 1)]] SamplerComparisonState model_celestial_sampler : register(s8, space1);
+[[vk::binding(8, 4)]] SamplerComparisonState model_celestial_sampler : register(s8, space4);
 
-[[vk::binding(9, 1)]] ConstantBuffer<ModelCelestialShadows> model_celestial : register(b9, space1);
+[[vk::binding(9, 4)]] ConstantBuffer<ModelCelestialShadows> model_celestial : register(b9, space4);
 
-[[vk::binding(4, 1)]] Texture3D<float4> entity_irradiance_volume : register(t4, space1);
+[[vk::binding(4, 4)]] Texture3D<float4> entity_irradiance_volume : register(t4, space4);
 
-[[vk::binding(5, 1)]] ConstantBuffer<ModelIrradianceVolumeSettings> entity_irradiance_info : register(b5, space1);
+[[vk::binding(5, 4)]] ConstantBuffer<ModelIrradianceVolumeSettings> entity_irradiance_info : register(b5, space4);
 
-[[vk::binding(6, 1)]] SamplerState entity_irradiance_sampler : register(s6, space1);
+[[vk::binding(6, 4)]] SamplerState entity_irradiance_sampler : register(s6, space4);
 
-[[vk::binding(10, 1)]] Texture3D<float4> entity_indirect_probes : register(t10, space1);
+[[vk::binding(10, 4)]] Texture3D<float4> entity_indirect_probes : register(t10, space4);
 
-[[vk::binding(11, 1)]] ConstantBuffer<ModelIrradianceVolumeSettings> entity_indirect_info : register(b11, space1);
+[[vk::binding(11, 4)]] ConstantBuffer<ModelIrradianceVolumeSettings> entity_indirect_info : register(b11, space4);
 
 [[vk::binding(8, 3)]] RaytracingAccelerationStructure rt_shadow_scene : register(t8, space3);
 

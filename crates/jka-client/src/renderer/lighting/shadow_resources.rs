@@ -65,13 +65,13 @@ pub(in crate::renderer) struct StaticSkySnapshot {
 }
 
 impl StaticSkySnapshot {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, size: u32) -> Self {
     // Keep static sky admission separate from moving sky surfaces. Ordinary
     // static caster depth lives directly in the receiver array; it is never
     // copied each frame or overwritten by the moving-caster layers.
     let static_sky_depth = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("JKA static CSM cached sky admission"),
-        size: wgpu::Extent3d { width: SHADOW_MAP_SIZE, height: SHADOW_MAP_SIZE,
+        size: wgpu::Extent3d { width: size, height: size,
             depth_or_array_layers: SHADOW_CASCADES as u32 },
         mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
         format: depth_format(),
@@ -95,6 +95,8 @@ impl StaticSkySnapshot {
 
 pub(in crate::renderer) struct ShadowResources {
     pub(in crate::renderer) _texture: wgpu::Texture,
+    /// Full CSM array edge (`r_shadowMapSize`); the texture is 1x1 while parked.
+    pub(in crate::renderer) size: u32,
     pub(in crate::renderer) _array_view: wgpu::TextureView,
     pub(in crate::renderer) layer_views: Vec<wgpu::TextureView>,
     /// Static sky admission, restored only when moving sky surfaces affect it.
@@ -130,6 +132,8 @@ pub(in crate::renderer) struct ShadowResources {
     /// Forward cloud shadows (group 3 bindings 18..=20), shared with models.
     pub(in crate::renderer) forward_cloud: ForwardCloudBinding,
     pub(in crate::renderer) tidewater_receiver: TidewaterReceiverBinding,
+    /// Reflected water light (group 3 bindings 32..=35), shared with models.
+    pub(in crate::renderer) water_caustics: super::water_caustics::WaterCausticsBinding,
     pub(in crate::renderer) caster_buffers: Vec<wgpu::Buffer>,
     pub(in crate::renderer) caster_bind_groups: Vec<wgpu::BindGroup>,
     pub(in crate::renderer) pipeline: wgpu::RenderPipeline,
@@ -260,7 +264,21 @@ impl ForwardCloudBinding {
 
 impl ShadowResources {
     pub(in crate::renderer) fn parked(&self) -> bool {
-        self._texture.width() < SHADOW_MAP_SIZE
+        self._texture.width() == 1
+    }
+
+    /// `r_shadowMapSize`. Returns true when the arrays were recreated (same
+    /// rebind duty as `set_parked`); a parked array takes the size on unpark.
+    pub(in crate::renderer) fn set_size(&mut self, device: &wgpu::Device, size: u32) -> bool {
+        if self.size == size {
+            return false;
+        }
+        self.size = size;
+        if self.parked() {
+            return false;
+        }
+        self.recreate_arrays(device, size);
+        true
     }
 
     /// Swap between full-size and 1x1 arrays. Returns true when the views
@@ -270,8 +288,13 @@ impl ShadowResources {
         if self.parked() == parked {
             return false;
         }
+        self.recreate_arrays(device, if parked { 1 } else { self.size });
+        true
+    }
+
+    fn recreate_arrays(&mut self, device: &wgpu::Device, size: u32) {
         let (texture, array_view, layer_views, sky_texture, sky_array_view, sky_layer_views) =
-            create_shadow_arrays(device, if parked { 1 } else { SHADOW_MAP_SIZE });
+            create_shadow_arrays(device, size);
         self._texture = texture;
         self._array_view = array_view;
         self.layer_views = layer_views;
@@ -286,12 +309,11 @@ impl ShadowResources {
         self.live_layers_initialized = 0;
         self.live_layers_occupied = 0;
         self.original_sun_cache = None;
-        true
     }
 
     pub(in crate::renderer) fn ensure_sky_snapshot(&mut self, device: &wgpu::Device) {
         if self.sky_snapshot.is_none() {
-            self.sky_snapshot = Some(StaticSkySnapshot::new(device));
+            self.sky_snapshot = Some(StaticSkySnapshot::new(device, self.size));
         }
     }
 }
@@ -662,6 +684,7 @@ pub(in crate::renderer) fn create_shadow_resources(
     });
     let forward_cloud = ForwardCloudBinding::new(device);
     let tidewater_receiver = TidewaterReceiverBinding::new(device);
+    let water_caustics = super::water_caustics::WaterCausticsBinding::new(device);
     let receiver_bind_group = create_shadow_receiver_bind_group(
         device,
         receiver_layout,
@@ -675,6 +698,7 @@ pub(in crate::renderer) fn create_shadow_resources(
         &weather_surface_buffer,
         &forward_cloud,
         &tidewater_receiver,
+        &water_caustics,
     );
     /*let receiver_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA cascaded sun shadow receiver bind group"),
@@ -722,6 +746,7 @@ pub(in crate::renderer) fn create_shadow_resources(
     }
     ShadowResources {
         _texture: texture,
+        size: SHADOW_MAP_SIZE,
         _array_view: array_view,
         layer_views,
         sky_snapshot: None,
@@ -749,6 +774,7 @@ pub(in crate::renderer) fn create_shadow_resources(
         weather_surface_buffer,
         receiver_bind_group,
         forward_cloud,
+        water_caustics,
         tidewater_receiver,
         caster_buffers,
         caster_bind_groups,

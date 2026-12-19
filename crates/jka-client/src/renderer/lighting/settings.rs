@@ -260,6 +260,45 @@ impl Renderer {
             &forward.view, &forward.sampler, &forward.uniform);
     }
 
+    /// Reflected water light compiled into the world shaders
+    /// (water_caustics.slang): r_waterReflectedLight on, the Slang route without
+    /// hardware RT (the RT receivers use the stub), and a map with water.
+    /// Settings- and map-derived only; sunset is a uniform gate, not a variant.
+    pub(in crate::renderer) fn water_caustics_active(&self) -> bool {
+        self.ocean_settings.reflected_light > 0.0 && self.shader_input_mode == 5
+            && !self.hardware_rt_requested() && self.shadow_resources.water_caustics.has_field()
+    }
+
+    /// Per frame: shares the binding with the models and writes the uniform from
+    /// the relit celestial light (sun or moon), or the map's authored sun with
+    /// Relighting off. A map without an authored sun has no sunlight to reflect.
+    pub(in crate::renderer) fn sync_water_caustics(&mut self) {
+        let world_active = self.world.as_ref().is_some_and(|w| w.active_pipeline_variant.water_caustics);
+        let wanted = world_active || self.water_caustics_active();
+        if wanted {
+            // Tidewater's own caustic maps while it runs, else the generator's.
+            let tidewater = self.ocean.as_ref().filter(|_| self.ocean_enabled)
+                .and_then(crate::ocean::OceanGpu::tidewater_lighting)
+                .map(|lighting| (lighting.caustics_fine.clone(), lighting.caustics_broad.clone(), lighting.generation()));
+            let tidewater = tidewater.as_ref().map(|(fine, broad, generation)| (fine, broad, *generation));
+            if self.shadow_resources.water_caustics.select_source(&self.device, tidewater) {
+                self.rebuild_weather_surface_receiver_bind_group();
+            }
+        }
+        let light = wanted
+            .then(|| self.relit_celestial())
+            .filter(|_| self.sun_override || self.world.as_ref().is_some_and(|w| w.sun.is_some()))
+            .filter(|light| light.intensity > 0.0)
+            .map(|light| {
+                let scale = light.intensity / 255.0;
+                (light.direction, light.color.map(|c| c.max(0.0) * scale))
+            });
+        let (strength, reach) = (self.ocean_settings.reflected_light, self.ocean_settings.reflected_light_reach);
+        self.shadow_resources.water_caustics.write(&self.queue, light, strength, reach);
+        let binding = &self.shadow_resources.water_caustics;
+        self.dynamic_model_renderer.install_water_caustics(&self.device, binding);
+    }
+
     pub(in crate::renderer) fn sync_entity_cloud_shadow_sun(&mut self) {
         // Forward cloud shadows shade models in their own shader; the facing
         // code is only for the screen-space scene-light pass.

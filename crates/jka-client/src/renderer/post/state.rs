@@ -375,6 +375,22 @@ impl Renderer {
         );
     }
 
+    /// The compact output pass's Ponlai frame grade (zero turns it off). Same source and
+    /// gate as `write_post_uniform`'s tone mapping 6.
+    pub(in crate::renderer) fn write_gamma_ponlai_grade(&self) {
+        let grade = if self.ponlai_frame_grade_wanted() && !crate::renderer::collision_world_only() {
+            self.ponlai_cached_sky.as_ref().and_then(|sky| sky.frame_grade())
+        } else {
+            None
+        };
+        let uniform = crate::renderer::uniforms::GammaPonlaiGrade {
+            enabled: [if grade.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            grade: grade.unwrap_or([[0.0; 4]; 14]),
+        };
+        self.queue.write_buffer(&self.gamma_post_buffer, crate::renderer::uniforms::GAMMA_PONLAI_OFFSET,
+            bytemuck::bytes_of(&uniform));
+    }
+
     pub(in crate::renderer) fn write_post_uniform(
         &self,
         view_proj: Mat4,
@@ -882,6 +898,7 @@ impl Renderer {
             &self.color_lut_view,
             &self.color_lut_sampler,
             &self.jk2_gamma_lut_view,
+            &self.ponlai_grade_lut_view,
         );
     }
 

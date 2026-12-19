@@ -255,6 +255,21 @@ float4 shade_surface(VertexOut vertex) {
             }
         }
     }
+    // Sunlight reflected by the water below (water_caustics.slang) adds to the
+    // same light: the explicit $lightmap stage or the vertex lighting.
+    if (ENABLE_WATER_CAUSTICS && classic_flags == 0u) {
+        let caustic_explicit = explicit_lightmap_stage && input.lightmap_uv.x >= 0.0;
+        let caustic_vertex = !explicit_lightmap_stage && (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u
+            && (material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u;
+        if (caustic_explicit || caustic_vertex) {
+            let caustic = water_caustic_light(input.world_position, input.world_normal);
+            if (caustic_explicit) {
+                source_sample = float4(source_sample.rgb + caustic, source_sample.a);
+            } else {
+                stage_color = float4(stage_color.rgb + caustic, stage_color.a);
+            }
+        }
+    }
     float4 base = (float4)0;
     if ((encoded_modulation_stage() && !relight_vertex_lit)) {
         base = legacy_encoded_modulate(source_sample, stage_color);
@@ -377,6 +392,9 @@ float4 shade_surface(VertexOut vertex) {
         }
         if (ENABLE_FORWARD_CLOUD_SHADOWS && classic_flags == 0u) {
             lightmap_color *= forward_cloud_gain(input.world_position, input.world_normal);
+        }
+        if (ENABLE_WATER_CAUSTICS && classic_flags == 0u) {
+            lightmap_color += water_caustic_light(input.world_position, input.world_normal);
         }
         if ((classic_lightmap_only)) {
             base = float4(lightmap_color, base.a);

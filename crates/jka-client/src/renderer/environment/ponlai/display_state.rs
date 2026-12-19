@@ -194,7 +194,10 @@ impl FrozenLook {
         let grade=State::new(day.elevation,night.display,cloud,shares[3],rising)?;
         let keys=super::exposure_keys::keys_at(day.elevation,night.exposure,shares,rising);
         let key_color:[f64;3]=state.get("sky.keyColor").ok_or("missing Ponlai display key colour")?.try_into().map_err(|_|"invalid Ponlai display key colour")?;
-        let (_,lifted_key_y)=state.lifted_key(key_lift)?;
+        // Metering.ts `cardKey`: max(liftKeyWorld(sunDir).y, 0), the lifted direction's height with no
+        // horizon cut (unlike KeyLift.ts liftedKeyHeight, which the ambient bounce takes): a sun just
+        // under the horizon still lifts to the shading rows' 18 degrees on the white card.
+        let lifted_key_y=state.lifted_key(key_lift)?.0[1].max(0.);
         let key_dir:[f64;3]=state.get("sky.keyDir").ok_or("missing Ponlai key direction")?.try_into().map_err(|_|"invalid Ponlai key direction")?;
         let key_is_moon=state.get("sky.keyIsMoon").and_then(|v|v.first()).copied().ok_or("missing Ponlai moon-key flag")?>0.;
         let sun_color:[f64;3]=state.get("sky.sunColor").ok_or("missing Ponlai sun colour")?.try_into().map_err(|_|"invalid Ponlai sun colour")?;

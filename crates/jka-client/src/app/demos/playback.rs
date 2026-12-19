@@ -435,6 +435,7 @@ impl GameSession {
         self.timeline = None;
         self.eof = false;
         self.player_position = None;
+        self.player_view = None;
         self.presented_player_state = None;
         self.audio_followed_entity = None;
         self.demo_spectator_camera_mode = None;
@@ -584,6 +585,7 @@ impl GameSession {
         self.audio_followed_entity = self.presented_player_state()
             .and_then(crate::cgame::presented_player_state_entity);
         self.player_position = Some(glam::Vec3::from_array(sample.player_position));
+        self.player_view = None;
         if let Some(timeline) = &mut self.timeline {
             timeline.seek(now, f64::from(target));
             timeline.rate = rate;
@@ -1773,6 +1775,7 @@ impl App {
             .as_ref()
             .and_then(|net| u16::try_from(net.session().client_num()).ok());
         let world_debug_allowed = self.world_visibility_debug_allowed();
+        let studio_scene = self.studio_demo_scene_active();
         let (advance, sample, debug_lines) = {
             let playback = self
                 .game_session
@@ -1847,8 +1850,6 @@ impl App {
             playback
                 .player_presenter
                 .set_skinning_mode(self.video.ghoul2_skinning);
-            playback.player_presenter.set_capsule_proxy_enabled(
-                world_debug_allowed && self.video.capsule_shadow_debug, self.video.capsule_shadow_geometry);
             playback
                 .player_presenter
                 .set_early_frustum_cull(self.video.ghoul2_early_cull);
@@ -1860,6 +1861,11 @@ impl App {
             );
             playback.entity_presenter.set_entity_pvs_enabled(self.video.pvs_mode != crate::ui::PvsMode::Off);
             playback.entity_presenter.set_md3_geometry_cache(self.video.md3_geometry_cache);
+            playback.entity_presenter.set_impostor_skip_lods(self.video.ocean_settings.reef.skip_lods >= 2);
+            // The instanced billboard pass once the renderer has it ready; CPU quads otherwise and in Render Studio
+            // (its frames do not carry the impostor list).
+            playback.entity_presenter.set_static_impostor_pass(
+                crate::renderer::static_impostors_ready() && !studio_scene);
             playback.entity_presenter.set_md3_lod_settings(
                 ghoul2_view, self.video.lod_scale, self.video.ghoul2_lod_bias,
                 self.video.md3_auto_lod, self.video.md3_lod_debug,
@@ -1976,6 +1982,9 @@ impl App {
             // cg_fovViewmodel is a separate authored horizontal 4:3 FOV.
             playback.view_weapon = self.view_weapon;
             playback.fishing_active = (playback.local || playback.live) && self.fishing.active();
+            playback.fishing_wake=if playback.fishing_active && self.video.water_wake!=0 {
+                self.fishing.surface_actor()
+            }else{None};
             playback.player_presenter.set_fishing_portrait(playback.fishing_active && self.fishing.portrait_requested());
             playback.player_presenter.set_remote_fishing_owners(if playback.live {self.remote_fishing.mask()}else{0});
             let sling_owner=if playback.local {Some(0)} else if playback.live {connection_client_num.map(|n|n as u16)} else {None};

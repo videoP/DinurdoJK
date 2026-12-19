@@ -42,7 +42,7 @@ fn studio_alpha_gpu_preserves_light_coverage_and_normal_rendering() {
                 let depth=device.create_texture(&wgpu::TextureDescriptor {format:depth_format(),sample_count:samples,usage:wgpu::TextureUsages::RENDER_ATTACHMENT,..desc});
                 let depth_view=depth.create_view(&Default::default());
                 let pipelines:Vec<_>=draws.iter().map(|(mode,_,_)|create_dynamic_model_pipeline_inner(
-                    &device,&renderer.pipeline_layout,&renderer.shader,format,samples,*mode,false,false,false,false,capture)).collect();
+                    &device,&renderer.lit_pipeline_layout,&renderer.shader,format,samples,*mode,false,false,false,false,capture)).collect();
                 let buffers:Vec<_>=draws.iter().map(|(_,color,z)| {
                     let vertices=[[-1.0,-1.0],[1.0,-1.0],[1.0,1.0],[-1.0,-1.0],[1.0,1.0],[-1.0,1.0]].map(|p|
                         DynamicModelVertex { foliage_wind: 0.0,position:[p[0],p[1],*z],normal:[0.0,0.0,1.0],uv:[0.5;2],color:*color,depth_hack:0.0,water_wetness:0.0});
@@ -56,7 +56,7 @@ fn studio_alpha_gpu_preserves_light_coverage_and_normal_rendering() {
                         depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment {view:&depth_view,
                             depth_ops:Some(wgpu::Operations {load:wgpu::LoadOp::Clear(crate::renderer::camera_depth_clear()),store:wgpu::StoreOp::Store}),stencil_ops:None}),
                         timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
-                    pass.set_bind_group(0,&camera,&[]);pass.set_bind_group(1,&renderer.fallback_bind_group,&[]);
+                    pass.set_bind_group(0,&camera,&[]);pass.set_bind_group(1,&renderer.fallback_bind_group,&[]);pass.set_bind_group(4,&renderer.lighting_bind_group,&[]);
                     for (pipeline,buffer) in pipelines.iter().zip(&buffers) {pass.set_pipeline(pipeline);pass.set_vertex_buffer(0,buffer.slice(..));pass.draw(0..6,0..1);}
                 }
                 let readback=device.create_buffer(&wgpu::BufferDescriptor {label:None,size:256*4,usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false});

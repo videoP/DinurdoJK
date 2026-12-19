@@ -754,6 +754,9 @@ impl GameSession {
         self.weapon_fx.disturb_ninja_blood(followed_entity.iter().chain(&self.presented_entities)
             .filter(|entity| !self.client_game.duel_hides_actor(i32::from(entity.number))));
         self.player_position = Some(glam::Vec3::from_array(sample.player_position));
+        // Third person only (cg_thirdPerson / spectator mode): the dive lamp then sits at
+        // the eye; first person and free-fly use the camera itself.
+        self.player_view = sample_third_person.then_some((sample.eye_position, sample.view_angles));
         // Presentation records, once per entity rather than once per model
         // surface. Explicit identity also covers first/third-person prediction.
         let actors = Arc::make_mut(&mut self.grass_actors);
@@ -794,6 +797,10 @@ impl GameSession {
             });
         }
         }
+        let fishing_wake=self.fishing_wake.map(|mut fish| {
+            fish.time_ms=target_server_time;
+            fish
+        });
         // River contact uses packed CG_ClipMoveToEntities shapes. Fog also
         // accepts presented inline geometry and point tracks for missiles.
         if ninja_requested {
@@ -852,6 +859,17 @@ impl GameSession {
                 let (world, sheets) = self.weapon_fx.liquid_queries();
                 self.water_impacts.track_projectiles(super::water_impacts::Liquid { world, sheets },
                     &self.presented_entities, target_server_time, &self.client_game);
+                if let Some(fish)=fishing_wake {
+                    // Use a moving primitive at the mean water plane. Ninja
+                    // uses JKA Z-up map units and bounds, not the render pose.
+                    let [x,y,z]=scene::jka_position(fish.origin);
+                    let z=z-12.0;
+                    records.push(ActorSample{
+                        id:fish.id,kind:ActorKind::Impact,continuity:fish.continuity,time_ms:target_server_time,
+                        origin_map:[x,y,z],mins_map:[x-9.,y-9.,z-10.],maxs_map:[x+9.,y+9.,z+10.],
+                        velocity_map_s:fish.velocity.map(scene::jka_position),river_bones:None,
+                    });
+                }
                 self.water_impacts.ripples.append_samples(target_server_time, records);
                 records.extend_from_slice(&self.water_impacts.probes);
             } else {
@@ -862,7 +880,15 @@ impl GameSession {
             self.water_impacts.clear();
         }
         // Ninja-only capture must not activate native ocean or river wakes.
-        self.ocean_actors = if native_actors { Arc::clone(&self.grass_actors) } else if self.ocean_actors.is_empty() { Arc::clone(&self.ocean_actors) } else { Arc::new(Vec::new()) };
+        if let Some(fish)=fishing_wake.filter(|_|native_actors) {
+            // Vanilla, lake and ocean wake paths share the water-only list.
+            let water=Arc::make_mut(&mut self.ocean_actors);
+            water.clear();
+            water.extend_from_slice(&self.grass_actors);
+            if water.len()<64 {water.push(fish);}
+        }else{
+            self.ocean_actors = if native_actors { Arc::clone(&self.grass_actors) } else if self.ocean_actors.is_empty() { Arc::clone(&self.ocean_actors) } else { Arc::new(Vec::new()) };
+        }
         self.update_race_timer(target_server_time);
         // CG_AddLagometerFrameInfo: cg.time - cg.latestSnapshotTime, where the latest
         // snapshot is the newest one received, not just the newest one read.
@@ -1449,6 +1475,7 @@ impl GameSession {
         }
         // CG_DrawMiscStaticModels: client-placed map props, culled to the view.
         dynamic_models.extend(self.entity_presenter.present_static_models(ghoul2_view));
+        self.static_impostors = self.entity_presenter.take_static_impostors();
         if let Some(blob_shadows) = self.player_presenter.finish_blob_shadow_frame() {
             dynamic_models.push(blob_shadows);
         }

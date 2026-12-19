@@ -13,7 +13,7 @@ pub(super) struct Settings {
     pub shoulder: f32,
 }
 impl Default for Settings {
-    fn default() -> Self { Self { enabled: true, pitch: 15.0, range: 120.0, shoulder: 24.0 } }
+    fn default() -> Self { Self { enabled: true, pitch: 21.0, range: 54.0, shoulder: 22.0 } }
 }
 #[derive(Clone, Copy)]
 struct Tracking { anchor: f32, yaw: f32, pitch: f32, time: f64 }
@@ -31,7 +31,7 @@ fn angle_delta(a: f32, b: f32) -> f32 { (a-b+180.0).rem_euclid(360.0)-180.0 }
 fn approach(current: f32, desired: f32, dead_zone: f32, speed: f32, dt: f32) -> f32 {
     let error=desired-current;
     let outside=error.signum()*(error.abs()-dead_zone).max(0.0);
-    current+(outside*(1.0-(-2.0*dt).exp())).clamp(-speed*dt,speed*dt)
+    current+(outside*(1.0-(-3.25*dt).exp())).clamp(-speed*dt,speed*dt)
 }
 impl ChaseCamera {
     pub(super) fn reorient(&mut self) { self.tracking=None; }
@@ -64,19 +64,27 @@ impl ChaseCamera {
             // Very close targets should not spin the camera when they cross
             // the player. Let the user reorient explicitly if needed.
             if delta.is_finite() && horizontal>0.65*U {
-                let desired_yaw=angle_delta((-delta.z).atan2(delta.x).to_degrees(),state.anchor).clamp(-50.0,50.0);
-                state.yaw=approach(state.yaw,desired_yaw,12.0,28.0,dt);
-                let target_pitch=(-delta.y).atan2(horizontal).to_degrees();
-                let desired_pitch=(self.settings.pitch+0.55*(target_pitch-self.settings.pitch)).clamp((self.settings.pitch-10.0).max(0.0),(self.settings.pitch+12.0).min(50.0));
-                state.pitch=approach(state.pitch,desired_pitch,4.0,14.0,dt);
+                let desired_yaw=angle_delta((-delta.z).atan2(delta.x).to_degrees(),state.anchor).clamp(-68.0,68.0);
+                state.yaw=approach(state.yaw,desired_yaw,4.0,45.0,dt);
+                // Aim from the elevated focus point. As the fish comes under
+                // the rod, pitch down smoothly to keep the near water visible.
+                let water_pitch=(23.0-delta.y).atan2(horizontal).to_degrees();
+                let near=1.0-(horizontal/(10.0*U)).min(1.0);
+                let desired_pitch=(self.settings.pitch+(water_pitch-21.0)*(0.55+near*0.22))
+                    .clamp(5.0,53.0);
+                state.pitch=approach(state.pitch,desired_pitch,1.8,30.0,dt);
             }
         }
-        // With no target (idle/windup/flick/flight), retain the last framing.
+        // Recover the cast framing after tracking a fish alongside the pier.
+        if target.is_none() {
+            state.pitch=approach(state.pitch,self.settings.pitch,0.25,32.0,dt);
+        }
         ([state.pitch,state.anchor+state.yaw,0.0],reset)
     }
 }
 impl Fishing {
     fn camera_target(&self)->Option<Vec3>{
+        if self.state==State::Flying {return Some(self.bobber);}
         if !matches!(self.state,State::Floating|State::Fighting|State::Retrieving){return None;}
         let Some(water)=self.water else{return Some(self.bobber)};
         // Approximate the surface intersection from the chord; the existing
@@ -85,6 +93,11 @@ impl Fishing {
         let h=water.height;
         let tip=self.tip;
         let endpoint=self.bobber;
+        if let Some(f)=&self.fight {
+            // Modest lead keeps lateral cuts in view without steering the rod.
+            let lead=super::horizontal(f.velocity)*0.28;
+            return Some(super::horizontal(endpoint)+Vec3::Y*endpoint.y.max(h-0.22)+lead);
+        }
         if self.tackle==Tackle::Bobber && self.state==State::Floating {
             Some(Vec3::new(endpoint.x,h,endpoint.z))
         }else if tip.y>h && endpoint.y<h {
@@ -138,7 +151,7 @@ impl Fishing {
         let config=self.chase_camera.settings;
         settings.angle=0.0;settings.pitch_offset=0.0;settings.range=config.range;
         settings.horz_offset=0.0; // shoulder is collision-traced separately
-        settings.vert_offset=8.0;settings.camera_damp=1.0;settings.target_damp=1.0;
+        settings.vert_offset=23.0;settings.camera_damp=1.0;settings.target_damp=1.0;
         settings.special_cam=false;
         (Some((settings,angles,config.shoulder)),changed||landing_changed||reset)
     }

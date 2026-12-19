@@ -8,7 +8,12 @@ use wgpu::hal::djk_shader_progress::{self as progress, Origin};
 pub(in crate::renderer) const MD3: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3.slang"));
 pub(in crate::renderer) const SKIN: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin.slang"));
 const CAMERA: &[u32] = &[0,1,2,3,4];
-const MATERIAL: &[u32] = &[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25];
+/// Group 1: the per-texture material. Shared model lighting is group 4.
+const MATERIAL: &[u32] = &[0,1,2,3];
+/// Group 4: shared model lighting (model_lighting_resources.slang, tidewater_receiver.slang).
+const LIGHTING: &[u32] = &[4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30];
+/// A group the pipeline layout leaves empty so the lighting group keeps index 4.
+const NONE: &[u32] = &[];
 const BONES: &[u32] = &[0,1];
 const GLASS: &[u32] = &[0,1,2,3,4,5,6,7];
 const FIXTURE: &[u32] = &[0,1,2];
@@ -35,14 +40,14 @@ pub(in crate::renderer) fn model(skin: bool, variant: Variant) -> Recipe<'static
     let tidewater = variant.tidewater();
     let variant = match variant { OrdinaryTidewater => Ordinary, EncodedTidewater => Encoded, GlassTidewater => Glass, v => v };
     let mut recipe = match (skin, variant) {
-        (false, Ordinary | Motion) => Recipe { tidewater: false, vertex: MD3, fragment: MD3, groups: &[CAMERA,MATERIAL] },
-        (true, Ordinary) => Recipe { tidewater: false, vertex: SKIN, fragment: SKIN, groups: &[CAMERA,MATERIAL,BONES] },
-        (false, Glass) => Recipe { tidewater: false, vertex: MD3, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3_glass.slang")), groups: &[CAMERA,MATERIAL,GLASS] },
-        (true, Glass) => Recipe { tidewater: false, vertex: SKIN, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_glass.slang")), groups: &[CAMERA,MATERIAL,BONES,GLASS] },
-        (false, Encoded) => Recipe { tidewater: false, vertex: MD3, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3_encoded.slang")), groups: &[CAMERA,MATERIAL] },
-        (true, Encoded) => Recipe { tidewater: false, vertex: SKIN, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_encoded.slang")), groups: &[CAMERA,MATERIAL,BONES] },
-        (true, Gore) => Recipe { tidewater: false, vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,GORE] },
-        (true, Motion) => Recipe { tidewater: false, vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,MOTION] },
+        (false, Ordinary | Motion) => Recipe { tidewater: false, vertex: MD3, fragment: MD3, groups: &[CAMERA,MATERIAL,NONE,NONE,LIGHTING] },
+        (true, Ordinary) => Recipe { tidewater: false, vertex: SKIN, fragment: SKIN, groups: &[CAMERA,MATERIAL,BONES,NONE,LIGHTING] },
+        (false, Glass) => Recipe { tidewater: false, vertex: MD3, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3_glass.slang")), groups: &[CAMERA,MATERIAL,GLASS,NONE,LIGHTING] },
+        (true, Glass) => Recipe { tidewater: false, vertex: SKIN, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_glass.slang")), groups: &[CAMERA,MATERIAL,BONES,GLASS,LIGHTING] },
+        (false, Encoded) => Recipe { tidewater: false, vertex: MD3, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3_encoded.slang")), groups: &[CAMERA,MATERIAL,NONE,NONE,LIGHTING] },
+        (true, Encoded) => Recipe { tidewater: false, vertex: SKIN, fragment: include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_encoded.slang")), groups: &[CAMERA,MATERIAL,BONES,NONE,LIGHTING] },
+        (true, Gore) => Recipe { tidewater: false, vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,GORE,LIGHTING] },
+        (true, Motion) => Recipe { tidewater: false, vertex:SKIN, fragment:SKIN, groups:&[CAMERA,MATERIAL,BONES,MOTION,LIGHTING] },
         (false, Gore) => unreachable!("SkinGore only uses Ghoul2"),
         _ => unreachable!("normalized variant"),
     };

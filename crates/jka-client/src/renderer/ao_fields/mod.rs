@@ -25,6 +25,20 @@ const MAX_INSTANCES: usize = 512;
 pub(in crate::renderer) const MAX_REEF_CASTERS: usize = 128;
 const STRENGTH: f32 = 0.8;
 const GLM_STRENGTH: f32 = 0.9;
+/// Distance LOD: a field has full strength out to `FADE_START` of its range, fades to nothing at the range,
+/// and costs no pass work beyond it. Range follows r_lodscale (5 = the reference below, clamped 0.25x..2x).
+const FADE_START: f32 = 0.6;
+const MODEL_RANGE_UNITS: f32 = 2048.0;
+pub(in crate::renderer) fn range_scale(lod_scale: f32) -> f32 {
+    if lod_scale.is_finite() { (lod_scale / 5.0).clamp(0.25, 2.0) } else { 1.0 }
+}
+/// Model/mover field range in game units for the current r_lodscale.
+pub(in crate::renderer) fn model_range_units(lod_scale: f32) -> f32 { MODEL_RANGE_UNITS * range_scale(lod_scale) }
+/// 1 inside `FADE_START * range`, smoothly 0 at `range`.
+pub(in crate::renderer) fn distance_fade(distance: f32, range: f32) -> f32 {
+    let t = ((distance / range.max(1e-3) - FADE_START) / (1.0 - FADE_START)).clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum AssetId {
@@ -674,6 +688,9 @@ impl AoFields {
         depth: &wgpu::TextureView,
         color: &wgpu::TextureView,
         vp: Mat4,
+        eye: Vec3,
+        range: f32,
+        water: (&[crate::ocean::WaterVolume], &crate::ocean::OceanMasks, f32),
         size: (u32, u32),
         format: wgpu::TextureFormat,
         samples: u32,
@@ -758,6 +775,16 @@ impl AoFields {
                     continue;
                 }
                 let f = &gpu.field;
+                // Distance LOD: nearest point of the field's bounding sphere to the eye, plus the
+                // water crossed on the way (clearer water adds less; air and beaches add none).
+                let center = i.matrix.transform_point3((f.min + f.max) * 0.5);
+                let radius = (f.max - f.min).length() * 0.5 * i.matrix.x_axis.truncate().length().max(1e-3);
+                let in_water = crate::ocean::optics::water_path_length(eye.to_array(), center.to_array(), water.0, water.1);
+                let distance = ((center - eye).length() - radius).max(0.0) + in_water * water.2;
+                let fade = distance_fade(distance, range);
+                if fade <= 0.0 {
+                    continue;
+                }
                 let Some(scissor) = rect(f.min, f.max, vp * i.matrix, size) else {
                     continue;
                 };
@@ -772,7 +799,7 @@ impl AoFields {
                         f.dims[0] as f32,
                         f.dims[1] as f32,
                         f.dims[2] as f32,
-                        if glm { GLM_STRENGTH } else { STRENGTH },
+                        (if glm { GLM_STRENGTH } else { STRENGTH }) * fade,
                     ],
                     // GLM: finer, less detached receiver bias. Rigid fields
                     // preserve the original half-voxel bias and shader behavior.

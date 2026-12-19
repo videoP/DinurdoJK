@@ -58,8 +58,8 @@ impl crate::renderer::Renderer {
     /// Static relighting owns its environment independently of the visible sky
     /// backend. Quantize the direction to avoid restarting on tiny sun drift;
     /// cloud motion is frozen in the GI snapshot, not part of its identity.
-    pub(in crate::renderer) fn cached_relight_environment_key(&self) -> Option<u64> {
-        if !self.sun_override || !matches!(self.relighting_mode, 1 | 2) || self.sky_world_lighting_strength <= 0.0 {
+    pub(in crate::renderer) fn native_relight_environment_key(&self) -> Option<u64> {
+        if self.sky_backend == 0 || !self.sun_override || !matches!(self.relighting_mode, 1 | 2) || self.sky_world_lighting_strength <= 0.0 {
             return None;
         }
         // Ponlai's environment is its displayed cube's (ponlai_relight): its key, 0 until filtered.
@@ -102,8 +102,10 @@ impl crate::renderer::Renderer {
     pub(in crate::renderer) fn ensure_native_atmosphere(&mut self, camera: &Camera) {
         use crate::pipeline_jobs::{hash_config, PipelineJobKey};
         let sky_visible = self.native_sky_surface_visible();
-        let relighting_environment = self.sun_override && self.sky_world_lighting_strength > 0.0;
-        let requested = sky_visible || relighting_environment || self.blue_water_environment.world_lighting > 0.0
+        // Vanilla owns authored lighting. Blue Water may still be requested by
+        // explicitly selected Blue Water clouds/weather, but never by Vanilla relighting.
+        let relighting_environment = self.sky_backend != 0 && self.sun_override && self.sky_world_lighting_strength > 0.0;
+        let requested = sky_visible || relighting_environment || (self.sky_backend != 0 && self.blue_water_environment.world_lighting > 0.0)
             || self.blue_water_environment.weather_backend == 1
             || (self.clouds_enabled)
             // Water may still need the environment map when Shitter hides the

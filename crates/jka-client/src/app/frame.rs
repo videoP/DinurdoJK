@@ -311,7 +311,6 @@ impl App {
                 draw_triggers: self.video.draw_triggers,
                 draw_clip_brushes: self.video.draw_clip_brushes,
                 cull_debug: self.video.cull_debug,
-                capsule_shadow_debug: self.video.capsule_shadow_debug,
             },
             window_focused: self.window_focused,
             window_hidden: !self.window_focused && (self.window_occluded
@@ -430,6 +429,23 @@ impl App {
                 .flatten(),
             player_position: demo_player_position
                 .or_else(|| self.local_server.as_ref().map(LocalServer::world_position)),
+            player_view: if isolated_preview || profile_scene || self.front_end { None } else {
+                self.game_session.as_ref().and_then(|session| session.player_view)
+                    .or_else(|| self.local_server.as_ref().and_then(|server| {
+                        let view = server.view();
+                        let policy = PlayerViewPolicyState::from_entity_view(server.entity_view(), view.legs_timer);
+                        rendering_third_person(self.third_person, self.first_person_lightsaber, policy).then(|| {
+                            let [x, y, z] = view.origin;
+                            (crate::scene::render_position([x, y, z + view.view_height as f32]), view.view_angles)
+                        })
+                    }))
+                    .map(|(eye, angles)| (eye, input_view_rotation
+                        .unwrap_or([angles[1].to_radians(), -angles[0].to_radians()])))
+            },
+            free_spectator: !isolated_preview && !profile_scene && !self.front_end
+                && (self.spectator_broadcast.free_active()
+                    || (self.demo_playback_active() && self.demo_view_mode == DemoViewMode::Free)
+                    || self.game_session.as_ref().is_some_and(|session| session.client_game.viewer_is_free_spectator())),
             vanilla_wake_mode: if isolated_preview || self.front_end || self.loading.is_some() { 0 } else { self.video.water_wake },
             vanilla_wake_contacts: self.game_session.as_ref().map_or_else(
                 || Arc::new(Vec::new()), |s| s.water_wake.normal_contacts()),
@@ -444,6 +460,8 @@ impl App {
                 .and_then(|playback| playback.current_snapshot.as_ref())
                 .map(|snapshot| snapshot.area_mask),
             dynamic_models,
+            static_impostors: if studio_demo || profile_scene || isolated_preview || self.front_end { None }
+                else { self.game_session.as_ref().and_then(|s| s.static_impostors.clone()) },
             player_water: if isolated_preview {
                 Arc::new(Default::default())
             } else {
@@ -896,6 +914,7 @@ impl App {
             chat_lines,
             console_notify_lines,
             center_print,
+            fishing: self.fishing_view(),
             demo_timeline,
             prediction_debug,
             crosshair_target,

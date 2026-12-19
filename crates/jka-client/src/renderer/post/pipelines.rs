@@ -496,16 +496,16 @@ pub(in crate::renderer) fn create_wireframe_pipeline(
             unclipped_depth: false,
             conservative: false,
         },
-        // Wireframe is a depth-tested overlay; it must not reveal occluded geometry.
+        // r_showtris shows everything submitted across the PVS, so map lines are
+        // not depth tested (only player wireframes are, to avoid a wallhack).
         // The world render pass still has a Depth32Float attachment, so wgpu
-        // requires this pipeline to declare the same depth format even though
-        // we intentionally ignore depth for the overlay. Compare Always makes
-        // every line pass while disabling writes leaves the existing depth
-        // buffer untouched.
+        // requires this pipeline to declare the same depth format. Compare
+        // Always makes every line pass while disabling writes leaves the
+        // existing depth buffer untouched.
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format(),
             depth_write_enabled: Some(false),
-            depth_compare: Some(super::super::camera_depth_compare()),
+            depth_compare: Some(wgpu::CompareFunction::Always),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),

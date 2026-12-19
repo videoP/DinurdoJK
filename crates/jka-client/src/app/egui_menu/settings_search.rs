@@ -147,6 +147,8 @@ impl App {
         let &(_, item) = results.get(index)?;
         let target = if item.section == Some(VideoSection::Lighting) {
             self.lighting_search_target(item.label)
+        } else if item.section == Some(VideoSection::Sun) {
+            self.sky_search_target(item.label)
         } else { item.label };
         self.open_search_item(SearchItem { label: target, ..item });
         Some(target)

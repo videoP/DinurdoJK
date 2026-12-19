@@ -1,6 +1,7 @@
 #ifndef TW_SHARED_71BFF362A677
 #define TW_SHARED_71BFF362A677
 // ---- underwater
+#include "tw_shore_field.slang"
 
 struct UnderwaterLongWaves { float height; float2 slope; float foam;};
 
@@ -21,7 +22,12 @@ UnderwaterLongWaves underwaterLongWaves( float2 xz, float texel ) {
 		}
 	}
 
+	let beach = shoreAt(xz);
 	var foam = 0.0;
+	if (beach.z > 0.) foam = saturate(uSweFoam.SampleLevel(smpLinearClamp,sweUV(xz),0).r)*beach.z;
+	h = shoreHeight(beach,h);
+	slope *= shoreFFTWeight(beach);
+	if (beach.y < 0.999 || abs(beach.x) > 0.001) { slope += shoreSlope(xz); }
 
 
 	// waves only exist over water: none over dry land
@@ -42,6 +48,7 @@ float underwaterMeanLevel( float2 xz ) {
 		h += oceanDisplacement.SampleLevel( smpLinearRepeat, float3(xz / ocean.sizes[ c ].x, float(c)), 3.0 ).y;
 	}
 
-	return frame.seaLevel + h;
+	let beach = shoreAt(xz);
+	return frame.seaLevel + shoreHeight(beach,h);
 }
 #endif

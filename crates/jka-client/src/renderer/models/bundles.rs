@@ -9,6 +9,9 @@ const MIN_DRAWS: usize = 32;
 #[derive(Clone, PartialEq, Eq)]
 struct Resources {
     camera: wgpu::BindGroup,
+    /// Shared model lighting (group 4). Replaced on map/lighting installs, which
+    /// no longer touch the per-texture groups, so it must be part of the key.
+    lighting: wgpu::BindGroup,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     pipeline: wgpu::RenderPipeline,
@@ -70,6 +73,7 @@ impl Slot {
         encoder.set_vertex_buffer(0, resources.vertices.slice(..));
         encoder.set_index_buffer(resources.indices.slice(..), wgpu::IndexFormat::Uint32);
         encoder.set_bind_group(0, &resources.camera, &[]);
+        encoder.set_bind_group(4, &resources.lighting, &[]);
         let mut bound_texture = None;
         for command in &self.commands {
             if bound_texture != Some(&command.texture) {
@@ -87,12 +91,14 @@ impl Slot {
     fn executable(
         &self,
         camera: &wgpu::BindGroup,
+        lighting: &wgpu::BindGroup,
         pipeline: &wgpu::RenderPipeline,
         vertices: &wgpu::Buffer,
         indices: &wgpu::Buffer,
     ) -> Option<(&wgpu::RenderBundle, u32, &wgpu::BindGroup)> {
         let resources = self.resources.as_ref()?;
         if &resources.camera != camera
+            || &resources.lighting != lighting
             || &resources.pipeline != pipeline
             || &resources.vertices != vertices
             || &resources.indices != indices
@@ -139,13 +145,14 @@ impl ModelBundles {
         &self,
         alpha: DynamicModelAlphaMode,
         camera: &wgpu::BindGroup,
+        lighting: &wgpu::BindGroup,
         pipeline: &wgpu::RenderPipeline,
         vertices: &wgpu::Buffer,
         indices: &wgpu::Buffer,
     ) -> Option<(&wgpu::RenderBundle, u32, &wgpu::BindGroup)> {
         self.slots
             .get(slot_index(alpha)?)?
-            .executable(camera, pipeline, vertices, indices)
+            .executable(camera, lighting, pipeline, vertices, indices)
     }
 }
 
@@ -171,6 +178,7 @@ pub(super) fn execute_and_restore_model_state<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     bundle: &'a wgpu::RenderBundle,
     camera: &'a wgpu::BindGroup,
+    lighting: &'a wgpu::BindGroup,
     pipeline: &'a wgpu::RenderPipeline,
     vertices: &'a wgpu::Buffer,
     indices: &'a wgpu::Buffer,
@@ -181,6 +189,7 @@ pub(super) fn execute_and_restore_model_state<'a>(
     pass.set_vertex_buffer(0, vertices.slice(..));
     pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
     pass.set_bind_group(0, camera, &[]);
+    pass.set_bind_group(4, lighting, &[]);
     pass.set_bind_group(1, last_texture, &[]);
 }
 
@@ -236,6 +245,7 @@ impl DynamicModelRenderer {
             self.perf_bundles.eligible_draws += slot.scratch.len() as u32;
             let resources = Resources {
                 camera: camera.clone(),
+                lighting: self.lighting_bind_group.clone(),
                 vertices: self.vertex_buffer.clone(),
                 indices: self.index_buffer.clone(),
                 pipeline: pipeline.clone(),

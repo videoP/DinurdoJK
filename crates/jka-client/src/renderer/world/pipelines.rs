@@ -1085,7 +1085,7 @@ pub(in crate::renderer) fn create_ocean_native_mesh_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format(),
             depth_write_enabled: Some(!wireframe),
-            depth_compare: Some(camera_depth_compare()),
+            depth_compare: Some(if wireframe { wgpu::CompareFunction::Always } else { camera_depth_compare() }),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -2875,6 +2875,7 @@ pub(in crate::renderer) fn create_entity_shadow_pipeline(
     alpha_test: bool,
     reverse_z: bool,
     unclipped_depth: bool,
+    format: wgpu::TextureFormat,
     label: &'static str,
 ) -> wgpu::RenderPipeline {
     let skin = vertex_layout.array_stride == std::mem::size_of::<crate::renderer::Ghoul2GpuVertex>() as u64;
@@ -2898,7 +2899,7 @@ pub(in crate::renderer) fn create_entity_shadow_pipeline(
         // Same depth convention and bias as `create_shadow_pipeline`, so entities
         // and BSP casters agree inside one cascade layer.
         depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format(),
+            format,
             depth_write_enabled: Some(true),
             depth_compare: Some(if reverse_z {
                 wgpu::CompareFunction::GreaterEqual

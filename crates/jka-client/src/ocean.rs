@@ -62,7 +62,16 @@ pub mod upstream_coast;
 mod lake_noise;
 mod lakes;
 mod tidewater;
-pub(crate) use tidewater::{TidewaterFog, TidewaterLighting, TidewaterHookParams};
+pub(crate) use tidewater::{TidewaterFog, TidewaterLighting, TidewaterHookParams, AB_SHORE_NO_RIBBON, AB_SHORE_NO_SPRAY};
+
+/// Tidewater ShoreBreak GPU phases, timed by the renderer's profiler
+/// (`r_gpuTimings 1`, printed by `r_perfTrace 1` as `[JKA SHORE PERF]`).
+#[derive(Clone, Copy)]
+pub(crate) enum ShorePhase { Crests, Grid, Particles, Exit, Ribbon, SprayVolume, Sand, Resolve, Droplets }
+pub(crate) trait ShoreTimer {
+    fn encoder(&mut self, encoder: &mut wgpu::CommandEncoder, phase: ShorePhase, end: bool);
+    fn pass(&mut self, pass: &mut wgpu::RenderPass<'_>, phase: ShorePhase, end: bool);
+}
 pub(crate) mod lake_wakes;
 mod ninja_lake;
 mod wake_foam;
@@ -1560,6 +1569,11 @@ pub struct OceanSettings {
     pub marine_fish: bool,
     /// Persistent school population multiplier (1 = original population).
     pub marine_fish_density: f32,
+    /// Sunlight mirrored by BSP water onto the geometry and models above it
+    /// (r_waterReflectedLight). 0 off, 1 = water's physical reflectance.
+    pub reflected_light: f32,
+    /// r_waterReflectedLightReach: farthest reflected-light travel, in metres.
+    pub reflected_light_reach: f32,
     /// Runtime only: first published map/server ocean; never archived.
     pub(crate) tidewater_authored: Option<OceanAuthoring>,
     /// Original Blue Water depth/fetch/surf model. Independent of the r_coastal shallow-bank solver.
@@ -1834,6 +1848,8 @@ impl Default for OceanSettings {
             tidewater: TidewaterSettings::default(),
             marine_fish: false,
             marine_fish_density: 1.0,
+            reflected_light: 1.0,
+            reflected_light_reach: 20.0,
             tidewater_authored: None,
             blue_water_coast: false,
             blue_water_coast_shelter: false,
@@ -2046,6 +2062,26 @@ impl OceanSettings {
         self.surface_cull_depth()
     }
 
+    /// Water clarity factor for LOD: 1 when the water's visibility reaches
+    /// `WATER_LOD_REFERENCE_METRES` (about Tidewater clarity 1 and clearer), down to
+    /// `WATER_LOD_MIN` for murky water. A metre of water along the view then counts as
+    /// `1 / factor` metres of LOD distance (see `water_lod_extra`); air counts as 1. Follows
+    /// the active backend's own absorption cull distance; 1 when that is disabled.
+    pub fn water_lod_scale(self, tidewater_ready: bool) -> f32 {
+        const WATER_LOD_REFERENCE_METRES: f32 = 150.0;
+        const WATER_LOD_MIN: f32 = 0.2;
+        let metres = self.underwater_cull_distance_for_medium(tidewater_ready) / OCEAN_UNITS_PER_METER;
+        if metres.is_finite() && metres > 0.0 {
+            (metres / WATER_LOD_REFERENCE_METRES).clamp(WATER_LOD_MIN, 1.0)
+        } else { 1.0 }
+    }
+
+    /// Extra LOD distance per unit of water crossed (`1 / water_lod_scale - 1`), so an
+    /// object's LOD distance is its distance plus its water path times this.
+    pub fn water_lod_extra(self, tidewater_ready: bool) -> f32 {
+        1.0 / self.water_lod_scale(tidewater_ready) - 1.0
+    }
+
     /// Underwater mode 5 fog density. Native/Hybrid Transparency (Hybrid's is
     /// copied into `blue_water_optics` when resolved for GPU) scales the fog
     /// distance and with it the cull distance. Lakes use their underwater
@@ -2069,10 +2105,13 @@ impl OceanSettings {
             // Source water's fog end (source_water.wgsl) below the displaced
             // surface; the trough adds the amplitude.
             3 => (self.lake.opaque_depth * 0.3048 + self.lake.amplitude * 0.0254) * OCEAN_UNITS_PER_METER,
-            // Tidewater: the bed through the surface (down and back up the view
-            // ray) at the extinction of the current clarity, cut at 0.2% of a
-            // doubled scene, plus the crest, as the Ninja surface.
-            4 => ((2.0f32 / 0.002).ln() / (2.0 * tidewater::min_extinction(&self))
+            // Tidewater: the water shader attenuates the bed once, along the
+            // refracted view ray (WaterMaterial `Tview`, path >= the vertical
+            // depth); the light reaching the bed is not attenuated there. Cut at
+            // 0.2% of a doubled scene over the vertical depth, plus the crest.
+            // r_tidewaterPonlaiSea fades the bed with Ponlai's own absorption
+            // (`floorSeen`), whatever the clarity: the clearer of the two decides.
+            4 => ((2.0f32 / 0.002).ln() / tidewater::bed_extinction(&self)
                 + tidewater::CREST_METRES)
                 * OCEAN_UNITS_PER_METER,
             2 if self.ninja_requested() => self.ninja_surface_cull_depth().unwrap_or_else(|| self.optics.cull_distance()),
@@ -2284,6 +2323,8 @@ impl OceanSettings {
         self.hybrid_fast_foam = if self.hybrid_fast_foam.is_finite() {
             self.hybrid_fast_foam.clamp(0.0, 3.0)
         } else { 1.0 };
+        self.reflected_light = if self.reflected_light.is_finite() { self.reflected_light.clamp(0.0, 8.0) } else { 1.0 };
+        self.reflected_light_reach = if self.reflected_light_reach.is_finite() { self.reflected_light_reach.clamp(2.0, 60.0) } else { 20.0 };
         self.lake = self.lake.sanitize();
         self.tidewater = self.tidewater.sanitize();
         self.tidewater_authored = self.tidewater_authored.map(OceanAuthoring::sanitize);

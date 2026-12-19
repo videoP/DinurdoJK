@@ -207,6 +207,11 @@ static const bool ENABLE_RUNTIME_CELESTIAL = DJK_ENABLE_RUNTIME_CELESTIAL;
 #endif
 static const bool ENABLE_FORWARD_CLOUD_SHADOWS = DJK_ENABLE_FORWARD_CLOUD_SHADOWS;
 #include "djk_shared/forward_cloud_shadows.slang"
+#ifndef DJK_ENABLE_WATER_CAUSTICS
+#define DJK_ENABLE_WATER_CAUSTICS false
+#endif
+static const bool ENABLE_WATER_CAUSTICS = DJK_ENABLE_WATER_CAUSTICS;
+#include "djk_shared/water_caustics.slang"
 #include "djk_shared/tidewater_receiver.slang"
 
 #ifndef DJK_ENABLE_STATIC_BSP_AO

@@ -1,6 +1,7 @@
 #ifndef TW_SHARED_FAF26CDD2DAC
 #define TW_SHARED_FAF26CDD2DAC
 // ---- waterQueryHeight
+#include "tw_shore_field.slang"
 
 float3 waterQueryDispAt( float2 x0, float depth ) {
 	var d = (float3)(0.0);
@@ -10,7 +11,7 @@ float3 waterQueryDispAt( float2 x0, float depth ) {
 	d += oceanDisplacement.SampleLevel( smpLinearRepeat, float3(x0 / ocean.sizes[ 3 ].x, float(3)), 2.0 ).xyz * waterSurfaceCascadeAttenuation( 3, depth );
 
 	d *= waterSurface.amplitude;
-
+	shoreDisplacement(x0,d);
 
 	return d;
 }

@@ -84,6 +84,7 @@ fn pixels(
             let (bundle, count, last_texture) = slot
                 .executable(
                     &resources.camera,
+                    &resources.lighting,
                     &resources.pipeline,
                     &resources.vertices,
                     &resources.indices,
@@ -94,6 +95,7 @@ fn pixels(
                 &mut pass,
                 bundle,
                 &resources.camera,
+                &resources.lighting,
                 &resources.pipeline,
                 &resources.vertices,
                 &resources.indices,
@@ -104,6 +106,7 @@ fn pixels(
             pass.set_vertex_buffer(0, resources.vertices.slice(..));
             pass.set_index_buffer(resources.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.set_bind_group(0, &resources.camera, &[]);
+            pass.set_bind_group(4, &resources.lighting, &[]);
             for command in commands {
                 pass.set_bind_group(1, &command.texture, &[]);
                 pass.draw_indexed(command.indices.clone(), command.base_vertex, 0..1);
@@ -202,9 +205,11 @@ fn model_bundles_preserve_pixels_live_updates_and_resource_invalidation() {
         let (camera_buffer, camera) = uniform([0.0; 4], &camera_layout);
         let (color_buffer, red) = uniform([1.0, 0.0, 0.0, 1.0], &material_layout);
         let (_, green) = uniform([0.0, 1.0, 0.0, 1.0], &material_layout);
+        let (_, lighting) = uniform([0.0; 4], &material_layout);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[Some(&camera_layout), Some(&material_layout)],
+            // Group 4 stands in for the shared model lighting group.
+            bind_group_layouts: &[Some(&camera_layout), Some(&material_layout), None, None, Some(&material_layout)],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -280,6 +285,7 @@ fn model_bundles_preserve_pixels_live_updates_and_resource_invalidation() {
         };
         let mut resources = Resources {
             camera,
+            lighting,
             vertices: vertex_buffer(),
             indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -369,6 +375,7 @@ fn model_bundles_preserve_pixels_live_updates_and_resource_invalidation() {
         assert!(slot
             .executable(
                 &resources.camera,
+                &resources.lighting,
                 &resources.pipeline,
                 &resources.vertices,
                 &resources.indices
@@ -393,6 +400,16 @@ fn model_bundles_preserve_pixels_live_updates_and_resource_invalidation() {
             Update::Built
         );
         resources.camera = uniform([0.0; 4], &camera_layout).1;
+        assert_eq!(
+            plan(&mut slot, &device, &resources, &commands),
+            Update::Changed
+        );
+        assert_eq!(
+            plan(&mut slot, &device, &resources, &commands),
+            Update::Built
+        );
+        // A lighting install replaces group 4 while every texture group stays.
+        resources.lighting = uniform([0.0; 4], &material_layout).1;
         assert_eq!(
             plan(&mut slot, &device, &resources, &commands),
             Update::Changed

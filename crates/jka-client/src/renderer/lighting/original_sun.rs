@@ -5,7 +5,7 @@
 use crate::renderer::{
     aabb_intersects_shadow_frustum, draw_world_batch_secondary, BlendMode,
     DrawClass, Mat4, Renderer, ShadowCasterUniform, Vec3, Vec4, SHADOW_CASCADES,
-    SHADOW_MAP_SIZE, TcGen,
+    TcGen,
 };
 use crate::renderer::lighting::shadow_resources::OriginalSunShadowCache;
 
@@ -1008,7 +1008,7 @@ mod calibration_tests {
 /// Full-map orthographic reverse-Z projection. Excludes skybox-only geometry
 /// from the receiver bounds; sky geometry still renders to the sky-admission
 /// slice and the special sky vertex shader handles its depth separately.
-fn map_sun_projection(world: &super::super::world::types::WorldGpu, sun_travel: Vec3) -> Option<(Mat4, f32)> {
+fn map_sun_projection(world: &super::super::world::types::WorldGpu, sun_travel: Vec3, map_size: u32) -> Option<(Mat4, f32)> {
     if !sun_travel.is_finite() || sun_travel.length_squared() < 0.5 {
         return None;
     }
@@ -1047,7 +1047,7 @@ fn map_sun_projection(world: &super::super::world::types::WorldGpu, sun_travel: 
     let height = (lmax.y - lmin.y).max(64.0) + 64.0;
     let diameter = width.max(height);
     let depth = (lmax.z - lmin.z).max(64.0) + 64.0;
-    let texel = diameter / SHADOW_MAP_SIZE as f32;
+    let texel = diameter / map_size as f32;
     let center = Vec3::new(
         ((lmin.x + lmax.x) * 0.5 / texel).round() * texel,
         ((lmin.y + lmax.y) * 0.5 / texel).round() * texel,
@@ -1102,7 +1102,7 @@ impl Renderer {
             cache.map_identity == world.remap_asset_hash && cache.direction == sun.direction
         });
         if cache_valid { return; }
-        let Some((matrix, texel_size)) = map_sun_projection(world, Vec3::from_array(sun.direction)) else {
+        let Some((matrix, texel_size)) = map_sun_projection(world, Vec3::from_array(sun.direction), self.shadow_resources.size) else {
             self.shadow_resources.original_sun_cache = None;
             self.update_lighting_settings();
             log::warn!("BakedSun: authored-sun visibility unavailable for map hash {}; shadow-map subtraction is fail-closed", world.remap_asset_hash);
@@ -1183,6 +1183,6 @@ impl Renderer {
         });
         self.update_lighting_settings();
         println!("[BAKED SUN] cached authored-sun shadow & sky map, size {}x{}, world texel {:.2}u, direction {:?}",
-            SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, texel_size, sun.direction);
+            self.shadow_resources.size, self.shadow_resources.size, texel_size, sun.direction);
     }
 }

@@ -1288,7 +1288,7 @@ fn server_from_info(
 ) -> ServerEntry {
     let text = |key: &[u8]| -> String {
         info.get(key)
-            .map(|value| String::from_utf8_lossy(value).into_owned())
+            .map(decode_wire_text)
             .unwrap_or_default()
     };
     let number = |key: &[u8]| -> u32 { text(key).parse().unwrap_or(0) };
@@ -1408,16 +1408,31 @@ pub fn format_openjk_server_status(status: &ServerStatus) -> String {
 fn parse_status_response(address: SocketAddr, packet: &[u8]) -> Option<ServerStatus> {
     const PREFIX: &[u8] = b"\xff\xff\xff\xffstatusResponse\n";
     let body = packet.strip_prefix(PREFIX)?;
-    let text = String::from_utf8_lossy(body);
-    let mut lines = text.lines();
+    // Decode per line: one player's UTF-8 name must not change how another
+    // player's Latin-1 name is read.
+    let mut lines = body
+        .split(|&byte| byte == b'\n')
+        .map(|line| decode_wire_text(line.strip_suffix(b"\r").unwrap_or(line)));
     let info = lines.next()?;
-    let fields = parse_info_string(info);
-    let players = lines.filter_map(parse_status_player).collect();
+    let fields = parse_info_string(&info);
+    let players = lines.filter_map(|line| parse_status_player(&line)).collect();
     Some(ServerStatus {
         address,
         fields,
         players,
     })
+}
+
+/// Server-supplied text (hostname, player names) is a byte string, not UTF-8.
+/// Vanilla JKA/OpenJK and most mods send one Latin-1 glyph per byte, which the
+/// byte-indexed UI font draws as-is; `from_utf8_lossy` turned every accented
+/// byte into U+FFFD. Valid UTF-8 (newer clients/servers) is kept; anything
+/// else maps each byte to the char of the same value.
+fn decode_wire_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => bytes.iter().map(|&byte| char::from(byte)).collect(),
+    }
 }
 
 fn parse_info_string(info: &str) -> Vec<(String, String)> {

@@ -36,7 +36,8 @@ pub enum Control {
     /// `fraction` 0..1 along the track; `text` is the formatted value.
     /// `lock` adds a padlock at the row's right end: locked (`Some(true)`)
     /// means the value follows something else, so the track is inert.
-    Slider { fraction: f32, text: String, lock: Option<bool> },
+    /// `stop` is the track fraction of a segmented slider's detent.
+    Slider { fraction: f32, text: String, lock: Option<bool>, stop: Option<f32> },
     /// Read-only state text.
     Status { text: String, tone: Tone },
     /// Single-line text field; `action` is an optional button beside it.
@@ -1423,7 +1424,7 @@ fn draw_control(p: &mut Painter, v: &SettingsView, il: &ItemLayout, i: usize, co
                 p.fill([b[0], b[1] + b[3] - 2.0 * s, b[2], 2.0 * s], c.cyan);
             }
         }
-        Control::Slider { fraction, text, lock } => {
+        Control::Slider { fraction, text, lock, stop } => {
             let (Some(track), Some(value)) = (il.parts.first().copied(), il.parts.get(1).copied()) else { return };
             if let (Some(locked), Some(rect)) = (*lock, il.parts.get(2).copied()) {
                 padlock(p, rect, locked, enabled, v.hover == Some(Hit::Lock(i)));
@@ -1435,6 +1436,11 @@ fn draw_control(p: &mut Painter, v: &SettingsView, il: &ItemLayout, i: usize, co
             p.outline(inset(track, -1.0, -1.0), 1.0, alpha(c.faint, 0.35));
             if enabled {
                 p.hgradient([track[0], track[1], track[2] * f, track[3]], alpha(c.cyan, 0.45), c.cyan);
+            }
+            if let Some(stop) = *stop {
+                let x = track[0] + track[2] * stop;
+                p.fill([x - 1.0 * s, track[1] - 4.0 * s, 2.0 * s, track[3] + 8.0 * s],
+                    if enabled { alpha(c.cyan, 0.8) } else { alpha(c.faint, 0.5) });
             }
             let knob = [track[0] + track[2] * f, track[1] + track[3] * 0.5];
             if active {
@@ -1907,7 +1913,7 @@ mod tests {
                 row("Switch", Control::Switch(true)),
                 row("Choice", Control::Segmented { options: vec!["Off".into(), "On".into()], selected: 0 }),
                 row("Drop", Control::Dropdown { options: vec!["A".into(), "B".into(), "C".into()], selected: 1 }),
-                row("Slide", Control::Slider { fraction: 0.5, text: "0.50".into(), lock: None }),
+                row("Slide", Control::Slider { fraction: 0.5, text: "0.50".into(), lock: None, stop: None }),
                 item(ItemKind::Buttons(vec![ButtonView { label: "Go".into(), primary: true, enabled: true }])),
             ],
             join: false,

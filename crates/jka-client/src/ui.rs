@@ -109,6 +109,7 @@ pub(crate) mod movement_components;
 mod inspector;
 mod loading;
 pub(crate) mod update_notice;
+pub(crate) mod fishing;
 pub(crate) mod loading_layout;
 mod scoreboard;
 mod broadcast;
@@ -430,18 +431,6 @@ pub struct UiCenterPrint {
     pub alpha: f32,
     /// Legacy CGame virtual-screen Y as a 0..1 screen-height fraction.
     pub y_fraction: f32,
-    /// Local fishing fight meter, transported with transient centerprint updates.
-    pub fishing_fight: Option<UiFishingFight>,
-}
-
-#[derive(Debug, Clone)]
-pub struct UiFishingFight {
-    pub tension: f32,
-    pub stamina: f32,
-    pub distance: f32,
-    pub reeling: bool,
-    pub paying_out: bool,
-    pub line_length: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1995,6 +1984,7 @@ pub struct UiSnapshot {
     pub chat_anim: UiChatAnim,
     pub console_notify_lines: Vec<UiConsoleNotifyLine>,
     pub center_print: Option<UiCenterPrint>,
+    pub(crate) fishing: Option<fishing::View>,
     pub follow_name: Option<String>,
     /// TaystJK/OpenJK `cg_drawTimer` elapsed level time, preformatted as M:SS.
     pub game_timer: Option<String>,
@@ -2172,6 +2162,7 @@ impl Default for UiSnapshot {
             chat_anim: UiChatAnim::default(),
             console_notify_lines: Vec::new(),
             center_print: None,
+            fishing: None,
             follow_name: None,
             game_timer: None,
             mini_scores: None,

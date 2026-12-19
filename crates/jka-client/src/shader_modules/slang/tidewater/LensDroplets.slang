@@ -1,103 +1,69 @@
 // DJK_ROW_MAJOR
-// LensDroplets.js:68-157. Final-image adapter, after TAA and bloom.
-#include "djk_shared/tw_wgsl_compat.slang"
+// ShoreBreak wet-glass drain (main-CIxRMmyv.js `drainGlass`, QT). Final-image adapter, after TAA and bloom.
+// Upstream uv has y up (water drains toward y = 0); this fullscreen uv has y down, so work in uvp = (u, 1 - v).
 #include "djk_shared/tw_post_fullscreen.slang"
-struct LensParams { float wet; float age; float seed; float aspect; };
+struct LensParams { float elapsed; float seed; float aspect; float gain; float2 light; float2 pad; };
 [[vk::binding(2,0)]] SamplerState smpLinearClamp;
 [[vk::binding(0,1)]] ConstantBuffer<LensParams> lensParams;
 [[vk::binding(1,1)]] Texture2D<float4> lensSharpTex;
-[[vk::binding(2,1)]] Texture2D<float4> lensBlurredTex;
-float3 lensSharp(float2 uv) { return lensSharpTex.SampleLevel(smpLinearClamp,uv,0.0).rgb; }
-float3 lensBlurred(float2 uv) { return lensBlurredTex.SampleLevel(smpLinearClamp,uv,0.0).rgb; }
-// integer hash (pcg2d) of the float bits: no transcendentals (18 cells x 2 hashes per pixel)
-float2 lensHash2(float2 p) {
-	var v = asuint(p) * 1664525u + 1013904223u;
-	v.x += v.y * 1664525u; v.y += v.x * 1664525u;
-	v = v ^ ( v >> (uint2)(16u) );
-	v.x += v.y * 1664525u; v.y += v.x * 1664525u;
-	v = v ^ ( v >> (uint2)(16u) );
-	return (float2)(v >> (uint2)(8u)) / 16777216.0;
+static const float LENS_DRAIN = 0.94; // KT: seconds the sheet takes to clear
+float3 lensScene(float2 p) { return lensSharpTex.SampleLevel(smpLinearClamp,float2(p.x,1.0-p.y),0.0).rgb; }
+float runNoise(float x) {
+	let i = floor(x); let f = frac(x);
+	var n = frac((i + float2(0.0,1.0)) * 0.1031);
+	n *= n + 33.33;
+	n = frac(n * (n + n));
+	return lerp(n.x,n.y,f*f*(3.0-2.0*f)) - 0.5;
+}
+// A falling contact line opens patches of clear glass. Thickness gradients turn the image at the meniscus
+// and in narrow rivulets.
+float3 drainGlass(float3 scene, float2 uv) {
+	uint tw; uint th; lensSharpTex.GetDimensions(tw,th);
+	let H = float(th);
+	let t = lensParams.elapsed;
+	let y = uv.y + t*(0.59+1.77*t);
+	let x = (uv.x-0.5)*lensParams.aspect;
+	let seed = lensParams.seed;
+	// The retreating edge sticks to different points on the housing.
+	// Low-frequency bends stay on the glass, finer ripples move with the film.
+	let curve = runNoise(uv.y*2.61+x*4.7+seed);
+	let wrinkle = runNoise(4.1*y-3.75*x+seed*0.72);
+	let a = x+0.112*curve+0.038*wrinkle+0.024*runNoise(7.52*y+3.83*x);
+	let u = a+seed;
+	let slow = runNoise(u*5.1);
+	let v = runNoise(u*14.8+wrinkle*0.53);
+	let trail = runNoise(u*28.6+0.37*curve+y*2.47);
+	let channel = slow+0.5*v+0.24*trail+0.22*curve;
+	let bead = runNoise(6.26*y+u*8.54);
+	let pinch = 0.49*wrinkle+0.33*bead-0.52*uv.y;
+	let gutter = smoothstep(0.08,0.68,channel+pinch*smoothstep(0.03,0.46,t));
+	let front = 1.17-1.59*t-2.46*t*t+0.49*channel+0.52*gutter
+		-0.22*exp(-11.0*x*x)*smoothstep(0.04,0.28,t);
+	let h = front-uv.y;
+	let rim = exp(-abs(h)*32.0);
+	let sheet = smoothstep(-0.037,0.067,h);
+	let wake = gutter*smoothstep(-0.89,-0.075,h)*smoothstep(0.0,0.15,t);
+	let depth = sheet*(0.48+0.18*channel+0.20*wrinkle+0.13*bead)+0.22*rim+0.16*wake;
+	// Upstream slope is per pixel with y up; the screen y axis here runs the other way (sign of d(uv.y)/dy).
+	let slope = float2(ddx(depth), ddy(depth)*sign(ddy(uv.y)))*H;
+	let activeArea = (1.0-smoothstep(0.48,LENS_DRAIN,t))*smoothstep(0.0,0.047,t)*lensParams.gain;
+	let f = clamp(0.75*sheet+0.68*rim+0.51*wake,0.0,1.0)*activeArea;
+	if ( f < 0.001 ) { return scene; }
+	let scale = float2(1.0/lensParams.aspect,1.0);
+	let bend = 0.0046*slope*rsqrt(1.0+0.009*dot(slope,slope));
+	let p = uv+scale*(bend+float2(0.027*channel+0.014*bead,-0.019*depth));
+	let aperture = scale*(0.0025+0.006*rim+0.0035*sheet);
+	var col = lensScene(p)*0.28
+		+0.18*lensScene(p+aperture*float2(0.84,0.31))
+		+0.18*lensScene(p+aperture*float2(-0.84,-0.31))
+		+0.18*lensScene(p+aperture*float2(-0.31,0.84))
+		+0.18*lensScene(p+aperture*float2(0.31,-0.84));
+	col *= 1.0+clamp(dot(bend,lensParams.light)*3.3,-0.13,0.15);
+	col += float3(0.48,0.72,0.93)*rim*0.067;
+	return lerp(scene,col,f);
 }
 
-struct LensAcc { float2 n2; float cover; float trail; };
-
-// one layer of droplets (clinging, or sliding: heavy drops that start sliding after a delay)
-void lensLayer(float2 p, float cell, float rMin, float rMax, float density, bool slide, inout LensAcc acc) {
-	let wet = lensParams.wet; let age = lensParams.age; let seed = lensParams.seed;
-	let c0 = floor( p / cell );
-	for ( var j = -1; j <= 1; j++ ) {
-		for ( var i = -1; i <= 1; i++ ) {
-			let c = c0 + float2(float( i ), float( j ));
-			let h = lensHash2( c + seed );
-			// no drop in this cell: it adds nothing (skip the outline math, most cells are empty)
-			if ( h.x >= density ) { continue; }
-			let h2 = lensHash2( c + seed + 17.3 );
-			var center = ( c + ( (float2)(0.2) + h2 * 0.6 ) ) * cell;
-			// evaporation shrinks drops; big ones last longer
-			let life = clamp( wet * 1.6 - h2.y * 0.6, 0.0, 1.0 );
-			let r = lerp( rMin, rMax, h.y * h.y ) * sqrt( life );
-			if ( slide ) {
-				// heavy drops start sliding after a delay and accelerate
-				let t0 = h2.x * 3.0 + 0.4;
-				let s = max( age - t0, 0.0 );
-				let dy = s * s * ( r * 3.5 );
-				center.y += dy;
-				// wet streak above a sliding drop
-				let dxT = abs( p.x - center.x );
-				let above = center.y - p.y;
-				let tr = smoothstep( r * 0.45, 0.0, dxT ) * smoothstep( 0.0, 0.01, above ) * smoothstep( dy + 0.01, 0.0, above );
-				acc.trail = max( acc.trail, tr * life );
-			}
-			// irregular outline: a few lobes, sliding drops stretched vertically
-			let d = ( p - center ) * float2(1.0, twSelect( 1.0, 0.8, slide ));
-			// outside the largest outline (wobble <= 1.18): no coverage, skip the lobes
-			let rB = max( r * 1.18, 1e-4 );
-			if ( dot( d, d ) >= rB * rB ) { continue; }
-			let ang = atan2( d.y, d.x );
-			let wobble = 1.0 + sin( ang * 3.0 + h.x * 40.0 ) * 0.12 + sin( ang * 5.0 + h2.y * 30.0 ) * 0.06;
-			let q = d / max( r * wobble, 1e-4 );
-			let rq = dot( q, q );
-			let a = smoothstep( 1.0, 0.7, rq );
-			if ( a > acc.cover ) {
-				acc.n2 = q;
-				acc.cover = a;
-			}
-		}
-	}
+[shader("fragment")] float4 fs(FSIn v):SV_Target0 {
+	let scene = lensSharpTex.SampleLevel(smpLinearClamp,v.uv,0.0).rgb;
+	return float4(drainGlass(scene,float2(v.uv.x,1.0-v.uv.y)),1.0);
 }
-
-float3 lensDroplets(float2 uv) {
-	var col = lensSharp( uv );
-	let wet = lensParams.wet;
-	if ( wet > 0.001 ) {
-		let aspect = lensParams.aspect;
-		let p = float2(uv.x * aspect, uv.y); // y grows downward on screen
-
-		// ---- droplets (two layers: clinging small drops, sliding large drops)
-		LensAcc acc;
-		acc.n2 = (float2)(0.0); // droplet normal (xy) of the drop covering this pixel
-		acc.cover = 0.0; // soft coverage (drops are twOut of focus)
-		acc.trail = 0.0;
-		lensLayer( p, 0.05, 0.003, 0.011, wet * 0.5, false, acc );
-		lensLayer( p, 0.13, 0.01, 0.026, wet * 0.22, true, acc );
-
-		if ( acc.cover > 0.001 ) {
-			let n2 = acc.n2;
-			let r2 = min( dot( n2, n2 ), 1.0 );
-			let nz = sqrt( max( 1.0 - r2, 0.0 ) );
-			// a drop is a strong fisheye lens: the image inside is inverted and blurred
-			let off = n2 * -0.05 * ( 1.0 - nz * 0.5 );
-			let inside = lensBlurred( uv + float2(off.x / aspect, off.y) );
-			let edge = smoothstep( 0.45, 1.0, r2 );
-			let highlight = smoothstep( 0.3, 0.0, length( n2 - float2(-0.3, -0.4) ) ) * 0.35;
-			let dropCol = inside * lerp( 1.04, 0.7, edge ) + inside * highlight;
-			col = lerp( col, dropCol, acc.cover );
-		}
-
-		// wet trails: slight blur and darkening
-		col = lerp( col, lensBlurred( uv ) * 0.9, acc.trail * 0.6 );
-	}
-	return col;
-}
-
-[shader("fragment")] float4 fs(FSIn v):SV_Target0 { return float4(lensDroplets(v.uv),1.0); }

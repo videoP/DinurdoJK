@@ -2387,6 +2387,7 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
     weather_surface_buffer: &wgpu::Buffer,
     forward_cloud: &crate::renderer::lighting::shadow_resources::ForwardCloudBinding,
     tidewater_receiver: &super::shadow_resources::TidewaterReceiverBinding,
+    water_caustics: &super::water_caustics::WaterCausticsBinding,
 ) -> wgpu::BindGroup {
     let [a, b, c, d, e, f, g, h] = shadow_receiver_entries(
         shadow_array_view, shadow_sampler, sky_array_view, receiver_buffer,
@@ -2400,6 +2401,7 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
             wgpu::BindGroupEntry { binding: 20, resource: forward_cloud.uniform.as_entire_binding() },
     ];
     entries.extend(tidewater_receiver.entries(21));
+    entries.extend(water_caustics.entries(32));
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA cascaded sun/weather receiver bind group"), layout, entries: &entries,
     })

@@ -81,12 +81,36 @@ pub(super) fn roll(i:usize,deep:f32,rng:&mut Rng)->f32 {
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(super) enum Outcome{Fighting,Caught,Snapped,Escaped}
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Move { Rest, Run, Cut, Circle, Dive, Rush, Shake, Rise, Air }
+#[derive(Clone, Copy, PartialEq)]
+enum Style { Dart, Sprint, Dive, Jump, Heavy }
+fn style(species: usize) -> Style {
+    match SPECIES[species].name {
+        "Tarpon" | "Mahi-mahi" | "Houndfish" | "Striped mullet" => Style::Jump,
+        "Crevalle jack" | "Great barracuda" | "Blackfin tuna" => Style::Sprint,
+        "Nassau grouper" | "Stoplight parrotfish" => Style::Heavy,
+        "Hogfish" | "Red snapper" | "Yellowtail snapper" => Style::Dive,
+        _ => Style::Dart,
+    }
+}
+// Normalized loads. Even a locked reel leaves a margin before line failure.
+const REEL_STALL:f32=0.82;
+const BRAKE:f32=0.88;
+const BREAK_TIME: f32 = 1.05;
+#[derive(Clone,Copy,PartialEq)]
+enum Finish { Fresh, Surfacing, Turning, Spent }
+// Accumulated loss of hook contact, in seconds at minimal slack.
+const ESCAPE_TIME: f32 = 1.85;
+const SLACK_GRACE: f32 = 0.22;
 pub(super) struct Fight {
     pub species:usize,pub kg:f32,pub distance:f32,pub tension:f32,pub stamina:f32,pub surge:f32,
-    power:f32, stamina_max:f32,max_distance:f32,slack:f32,overload:f32,next_surge:f32,surge_t:f32,
-    pub splashed:bool,
+    power:f32, stamina_max:f32,max_distance:f32,slack:f32,overload:f32,pub action:Move, pub side:f32, pub counter:f32,
+    last_pitch:Option<f32>, pump:f32, recovery:f32, pub bank:f32, pub beat:f32,
+
     pub line_length:f32, pub line_rate:f32, pub velocity:Vec3,
-    heading:f32, turn_time:f32,
+    reach:f32, turn_time:f32, finish:Finish, jump_delay:f32, run_delay:f32,
+    pub pull_side:f32, pub shake:f32, pub effort:f32, pub facing:Vec3,
     /// Depth at the strike; surface bobbers start shallow, jigs can hook deep.
     pub preferred_depth:f32,
     surface_y:Option<f32>,
@@ -94,9 +118,11 @@ pub(super) struct Fight {
 impl Fight {
     pub fn new(species:usize,kg:f32,distance:f32,rng:&mut Rng)->Self{
         let f=&SPECIES[species]; Self{species,kg,distance,tension:0.3,stamina:1.0,surge:0.0,
-        power:((0.25+0.75*f.fight)*(kg/3.5).powf(0.55)).min(2.2),stamina_max:(f.stamina*(kg/f.kg[1]).max(0.15).powf(0.35)*1.7).max(5.0),
-        max_distance:60.0_f32.max(distance+40.0),slack:0.0,overload:0.0,next_surge:1.2+rng.next()*2.0,surge_t:0.0,splashed:false,
-        line_length:(distance-0.12).max(0.1),line_rate:0.0,velocity:Vec3::ZERO,heading:0.0,turn_time:0.0,preferred_depth:0.12,surface_y:None}
+        power:((0.45+0.65*f.fight)*(kg/3.5).powf(0.48)).min(2.6),stamina_max:(f.stamina*(kg/f.kg[1]).max(0.15).powf(0.35)*1.7).max(5.0),
+        max_distance:60.0_f32.max(distance+40.0),slack:0.0,overload:0.0,action:Move::Cut,side:if rng.next()<0.5{-1.0}else{1.0},counter:0.0,
+        last_pitch:None,pump:0.0,recovery:0.0,bank:0.0,beat:0.0,
+        line_length:(distance-0.12).max(0.1),line_rate:0.0,velocity:Vec3::ZERO,reach:distance,turn_time:1.65,finish:Finish::Fresh,jump_delay:1.5,run_delay:0.0,
+        pull_side:0.0,shake:0.0,effort:0.0,facing:Vec3::ZERO,preferred_depth:0.12,surface_y:None}
     }
     // Effective rod + line compliance, in metres per normalized breaking load.
     fn compliance(&self)->f32 { 0.45 + self.line_length*0.009 }
@@ -105,62 +131,209 @@ impl Fight {
     }
     pub fn start_line(&mut self, tip:Vec3,fish:Vec3) {
         self.distance=tip.distance(fish);
+        self.facing=super::horizontal(fish-tip).normalize_or_zero();
         self.line_length=(self.distance-0.3*self.compliance()).max(0.15);
-        self.heading=(fish.z-tip.z).atan2(fish.x-tip.x);
     }
     pub fn retain_paid_line(&mut self,paid:f32,tip:Vec3,fish:Vec3){
         self.line_length=self.line_length.max(paid).min(self.max_distance);
         self.tension=self.load_at(tip,fish);
     }
+    // Only player aim contributes to technique. Camera tracking and cosmetic
+    // tip oscillation must never pump the rod on the player's behalf.
+    pub fn steer(&mut self, dt:f32, aim:Vec3, radial:Vec3, winding:bool) {
+        self.reach=super::horizontal(radial).length();
+        let pitch=aim.y.clamp(-1.0,1.0).asin();
+        let change=(pitch-self.last_pitch.replace(pitch).unwrap_or(pitch)).clamp(-dt*2.5,dt*2.5);
+        let side=super::horizontal(radial).normalize_or_zero().cross(Vec3::Y);
+        let angle=super::horizontal(aim).normalize_or_zero().dot(side);
+        let technique=match self.action {
+            Move::Cut | Move::Circle => smooth(0.04,0.42,-self.side*angle),
+            Move::Dive => smooth(0.05,0.58,pitch),
+            Move::Rush if winding => 1.0,
+            _ => 0.0,
+        };
+        self.counter+=(technique-self.counter)*super::easing(7.0,dt);
+        if (0.3..=0.8).contains(&self.tension) && change>0.0 {
+            self.pump=(self.pump+change).min(0.7);
+        }
+        self.recovery=if winding {(-change).clamp(0.0,self.pump)}else{0.0};
+        self.pump=(self.pump-self.recovery-dt*0.08).max(0.0);
+    }
+    fn choose_move(&mut self, depth:f32, rng:&mut Rng) {
+        let kind=style(self.species);
+        let roll=rng.next();
+        let close=self.reach<8.0;
+        let can_jump=self.jump_delay<=0.0 && self.preferred_depth<1.25 && depth>0.45;
+        // Finish a surface charge with a broadside turn, even when exhausted.
+        if self.finish==Finish::Surfacing {
+            self.finish=Finish::Turning;
+            self.action=Move::Circle;
+            self.turn_time=1.8;
+            self.side= -self.side;
+            return;
+        }
+        if self.finish==Finish::Turning { self.finish=Finish::Spent; }
+
+        // Big fish turn the opening cut into a sustained outward run. Without
+        // this, jumpers could alternate leaps and rests for the entire fight
+        // without ever testing the brake. Further runs fade with exhaustion.
+        let strength=smooth(1.25,2.5,self.power);
+        if strength>0.0 && self.stamina>0.42 && self.run_delay<=0.0 {
+            self.action=Move::Run;
+            self.turn_time=2.3+1.25*strength*self.stamina;
+            self.run_delay=self.turn_time+4.0+rng.next()*3.0;
+            return;
+        }
+        if self.action!=Move::Rest && rng.next()<0.45+0.42*(1.0-self.stamina) {
+            self.action=Move::Rest;
+            self.turn_time=0.36+rng.next()*0.48+0.88*(1.0-self.stamina);
+            return;
+        }
+        if rng.next()<0.67 { self.side= -self.side; }
+        self.action=if self.slack>0.4 {Move::Shake}
+            else if can_jump && roll < if kind==Style::Jump{0.62}else if close{0.36}else{0.19} {Move::Rise}
+            else if close && roll<0.66 {Move::Circle}
+            else if depth>0.85 && roll<0.64 && matches!(kind,Style::Dive|Style::Heavy) {Move::Dive}
+            else if roll>0.9 && self.distance>4.0 {Move::Rush}
+            else if roll>0.76 || (kind==Style::Dart && roll<0.30) {Move::Shake}
+            else if roll>0.50 || kind==Style::Sprint {Move::Run}
+            else {Move::Cut};
+        self.turn_time=match self.action {
+            Move::Shake=>0.95, Move::Rush=>0.82, Move::Rise=>1.6,
+            Move::Circle=>1.55+rng.next()*1.1,
+            _=>1.35+rng.next()*0.9+if kind==Style::Heavy{0.45}else{0.0},
+        };
+    }
+
+    fn advance_move(&mut self,dt:f32,fish_depth:f32,depth:f32,rng:&mut Rng) {
+        self.jump_delay-=dt;
+        self.run_delay-=dt;
+        self.turn_time-=dt;
+        if self.action==Move::Air {return}
+        if self.finish==Finish::Fresh && self.stamina<0.42 && self.reach<6.5 && fish_depth<1.6 {
+            self.finish=Finish::Surfacing;
+            self.action=if depth>0.45 && self.jump_delay<=0.0 {Move::Rise}else{Move::Shake};
+            self.turn_time=1.55;
+        }else if self.turn_time<=0.0 {self.choose_move(depth,rng);}
+        if self.action==Move::Rise && fish_depth<=self.surface_clearance(depth)+0.07 {
+            self.action=Move::Air;
+            self.jump_delay=4.8;
+            self.velocity.y=2.9+0.95*self.stamina+1.25*smooth(0.2,6.0,self.kg);
+        }
+    }
+
+    // The handle can take up loose line freely. Once taut, outward thrust
+    // and actual line extension both resist winding. Lowering the rod can
+    // only recover an earlier loaded lift, and cannot bypass a stalled reel.
+    fn wind_distance(&self,rate:f32,dt:f32,load:f32,thrust:f32)->f32 {
+        if rate<=0.0 {return rate*dt}
+        let contact=smooth(0.02,0.30,load);
+        let resistance=load.max(contact*thrust);
+        let leverage=1.0-smooth(0.28,REEL_STALL,resistance);
+        let weight=smooth(0.38,1.85,self.power);
+        let crank=rate*dt*(1.0-0.78*weight*contact);
+        (crank+self.recovery*1.24)*leverage
+    }
+    pub fn break_risk(&self)->f32 { (self.overload/BREAK_TIME).clamp(0.0,1.0) }
     /// Reel is signed metres/second: positive winds in, negative pays out.
     /// The target is an independently moving fish, not a point attached to the rod.
     pub fn propose(&mut self,dt:f32,reel:f32,free_spool:bool,tip:Vec3,fish:Vec3,surface:f32,depth:f32,rng:&mut Rng)->Vec3 {
         self.surface_y=Some(surface);
         let tired=1.0-self.stamina;
-        self.next_surge-=dt;
-        if self.next_surge<=0.0&&self.surge_t<=0.0 {
-            self.surge_t=0.8+rng.next()*1.2*(1.0-tired*0.6);
-            self.next_surge=(2.0+rng.next()*3.0)*(1.0+tired);
-        }
-        self.surge_t-=dt;
-        self.surge+=((if self.surge_t>0.0{1.0}else{0.0})-self.surge)*(1.0-(-dt*6.0).exp());
+        let clearance=self.surface_clearance(depth);
+        self.advance_move(dt,surface-fish.y,depth,rng);
+        let final_turn=matches!(self.finish,Finish::Surfacing|Finish::Turning);
+        let energy=if final_turn{self.stamina.max(0.64)}else{self.stamina};
+        let active=!matches!(self.action,Move::Rest|Move::Rush);
+        self.surge+=((if active{1.0}else{0.0})-self.surge)*super::easing(5.0,dt);
+        self.beat+=dt*(6.0+13.0*energy+12.0*self.surge);
+        let away=super::horizontal(fish-tip).normalize_or_zero();
+        let across=away.cross(Vec3::Y)*self.side;
+        let toward=(tip-fish).normalize_or_zero();
+        let power=(0.78+0.98*self.power)*(0.43+0.57*energy)*(1.0-0.32*self.counter);
+        let shake=if self.action==Move::Shake{(self.beat*0.67).sin()}else{0.0};
+        let drive=match self.action {
+            Move::Cut=>across*1.35+away*0.42,
+            Move::Circle=>across*1.48+away*0.25,
+            Move::Shake=>across*shake*1.45+away*(0.28+0.44*shake.abs()),
+            Move::Rush=>-away*0.92+across*0.4,
+            Move::Run=>away*1.12+across*0.44,
+            Move::Rest=>away*0.09+across*0.23,
+            Move::Dive=>away*0.55+across*0.55,
+            Move::Rise|Move::Air=>away*0.21+across*0.98,
+        };
+        let mut swim=(drive*power).clamp_length_max(3.75);
+        // A strong run can peel line even with a closed brake. With light
+        // drag there must still be enough spool travel to ride out the run.
+        swim-=away*(swim.dot(away)-2.55).max(0.0);
+        let load=self.load_at(tip,fish);
+        let outward=if self.action==Move::Air{self.velocity}else{swim};
+        let pull=(-outward.dot(toward)).max(0.0);
+        let thrust=pull*0.51+if self.action==Move::Dive{power*0.23}else{0.0};
+        self.effort+=(energy*self.surge-self.effort)*super::easing(5.0,dt);
+        self.shake=shake*smooth(0.03,0.38,load);
+        let lateral=drive.dot(away.cross(Vec3::Y)).clamp(-1.0,1.0);
+        self.pull_side+=(lateral*energy-self.pull_side)*super::easing(5.0,dt);
         let old=self.line_length;
         if free_spool {
             // Only one brake update per simulation step. The next fish move
             // can still increase load; never reset the line to the chord.
             self.line_length=light_drag_length(old,tip.distance(fish),self.max_distance,self.compliance(),dt);
         }else{
-            self.line_length=(old-reel.clamp(-super::HOLD_REEL_RATE,super::HOLD_REEL_RATE)*dt).clamp(0.15,self.max_distance);
-            // Normal drag still gives on strong runs.
-            let drag=(self.load_at(tip,fish)-0.90).max(0.0)*self.compliance();
-            self.line_length=(self.line_length+drag.min(0.40*dt)).min(self.max_distance);
+            let rate=reel.clamp(-super::HOLD_REEL_RATE,super::HOLD_REEL_RATE);
+            let wind=self.wind_distance(rate,dt,load,thrust);
+            self.line_length=(old-wind).clamp(0.15,self.max_distance);
+            let slip=(self.load_at(tip,fish)-BRAKE).max(0.0)*self.compliance();
+            // The closed brake has limited slip. A sustained run can
+            // stretch the line faster than the brake can pay it out.
+            self.line_length=(self.line_length+slip.min(0.36*dt)).min(self.max_distance);
         }
         self.line_rate=(old-self.line_length)/dt;
-        let pull=self.power*(0.40+0.85*self.surge)*(1.0-0.65*tired);
-        self.turn_time-=dt;
-        if self.turn_time<=0.0 {
-            let away=(fish.z-tip.z).atan2(fish.x-tip.x);
-            // Occasional inward runs create slack; most runs are outward or lateral.
-            self.heading=away+(rng.next()-0.5)*if rng.next()<0.22{6.2}else{3.2};
-            self.turn_time=0.65+rng.next()*1.8;
-        }
-        // Peak swim speed stays within the available payout + drag range;
-        // big fish still run for longer and resist more strongly.
-        let swim=Vec3::new(self.heading.cos(),0.0,self.heading.sin())*(pull*1.6).min(2.15);
-        let toward=(tip-fish).normalize_or_zero();
         let tension=self.load_at(tip,fish).min(1.6);
-        // Taut line physically pulls the fish toward the rod; tired fish yield more.
-        let traction=toward*tension*(0.75+2.4*tired)/(0.8+self.power*0.40);
-        let clearance=self.surface_clearance(depth);
-        // A fish hooked deep initially fights deep, but can be pumped upward
-        // by the same geometric line traction as a shallow-water fish.
-        let dive=(self.preferred_depth+0.6*self.surge).clamp(clearance,(depth-0.04).max(clearance));
-        let target_y=surface-dive;
-        let v=swim+traction+Vec3::Y*((target_y-fish.y)*2.0).clamp(-1.0,1.0);
-        self.velocity=self.velocity.lerp(v,1.0-(-dt*7.0).exp());
+        // Retain lateral momentum under load. Even a tiring fish can circle
+        // a taut line, especially during the last pass in front of the angler.
+        let traction=toward*tension*(1.26+1.10*tired+0.66*self.counter+0.58*self.pump)
+            /(0.93+self.power*0.19);
+        let dive=match self.action {
+            Move::Dive=>self.preferred_depth+1.35,
+            Move::Rise=>-0.35,
+            Move::Circle|Move::Shake if self.preferred_depth<1.1=>0.015,
+            Move::Cut if self.preferred_depth<0.65=>clearance*0.48,
+            _=>self.preferred_depth,
+        }.clamp(-0.35,(depth-0.04).max(clearance));
+        let v=swim+traction+Vec3::Y*((surface-dive-fish.y)*3.0).clamp(-1.7,2.05);
+        let previous=self.velocity;
+        if self.action==Move::Air {
+            self.velocity+=traction*dt-Vec3::Y*(9.81*dt);
+        } else {
+            self.velocity=self.velocity.lerp(v,super::easing(6.0,dt));
+        }
+        // Cap yaw rate so a reversal curves the body through the turn
+        // instead of flipping the mesh as its velocity crosses zero.
+        let direction=super::horizontal(self.velocity).normalize_or_zero();
+        if self.facing.length_squared()<0.5 {self.facing=direction;}
+        if direction.length_squared()>0.5 && self.action!=Move::Air {
+            let delta=self.facing.cross(direction).y.atan2(self.facing.dot(direction));
+            self.facing=glam::Quat::from_rotation_y(delta.clamp(-5.5*dt,5.5*dt))*self.facing;
+        }
+        let turn=previous.cross(self.velocity).y/dt;
+        self.bank+=(turn.clamp(-1.0,1.0)*0.55-self.bank)*super::easing(6.0,dt);
         let mut next=fish+self.velocity*dt;
-        next.y=next.y.clamp(surface-(depth-0.02).max(clearance),surface-clearance);
-        if reel>0.03&&tension>0.30{self.preferred_depth=(self.preferred_depth-dt*0.6).max(clearance);}
+        if self.action==Move::Air && next.y<=surface && self.velocity.y<0.0 {
+            self.action=Move::Rest;
+            self.turn_time=if self.finish==Finish::Surfacing{0.24}else{0.82};
+            self.velocity.y= -1.5;
+        }
+        if self.action!=Move::Air {
+            // Submerge gradually after a leap or a surface strike.
+            let cover=if matches!(self.action,Move::Cut|Move::Circle|Move::Shake|Move::Rise){
+                (clearance*0.14).min(0.035)
+            }else{clearance};
+            let limit=(surface-cover).max((fish.y-dt*1.35).min(surface));
+            next.y=next.y.clamp(surface-(depth-0.02).max(clearance),limit);
+        }
+        let lift=self.line_rate.max(0.0)*0.68+self.pump*0.55+self.counter*0.35;
+        if tension>0.22 {self.preferred_depth=(self.preferred_depth-dt*lift).max(clearance);}
         next
     }
     pub fn surface_clearance(&self,depth:f32)->f32{
@@ -171,44 +344,53 @@ impl Fight {
     // Presentation cues use the same normalized load as the fight, not a
     // separate cosmetic meter. A warning starts before the breaking threshold.
     pub fn strain(&self)->f32 {
-        smooth(0.77,1.05,self.tension).max((self.overload/0.50).clamp(0.0,1.0))
+        (0.65*smooth(0.74,1.0,self.tension)+0.35*self.break_risk()).max(self.break_risk())
     }
     pub fn slack_risk(&self)->f32 {
-        smooth(0.45,2.6,self.slack)
+        (self.slack/ESCAPE_TIME).clamp(0.0,1.0)
     }
     pub fn bend_target(&self)->f32 {
         // Almost straight at zero load; pronounced flex even in the safe band.
         (0.012+0.48*self.tension.clamp(0.0,1.1)+0.045*self.surge*self.tension.clamp(0.0,1.0)).min(0.57)
     }
-    pub fn resolve(&mut self,dt:f32,tip:Vec3,fish:Vec3,hand:Vec3,rng:&mut Rng)->Outcome {
+    pub fn resolve(&mut self,dt:f32,tip:Vec3,fish:Vec3,hand:Vec3,_rng:&mut Rng)->Outcome {
         self.distance=tip.distance(fish);
         let target=self.load_at(tip,fish);
         self.tension+=(target-self.tension)*(1.0-(-dt*12.0).exp());
-        // Only controlled pressure tires a fish. Slack gives it a chance to
-        // recover; pulling too hard does not provide free stamina damage.
-        let in_band=(0.35..=0.75).contains(&self.tension);
-        if in_band {self.stamina=(self.stamina-dt/self.stamina_max).max(0.0);}
-        else if self.tension<0.25 {self.stamina=(self.stamina+dt*0.06).min(1.0);}
+        // Use the same excess line as the rendered sag. A large belly is
+        // already loose even while the filtered rod tension is relaxing.
+        let excess=(self.line_length-self.distance).max(0.0);
+        let loose=excess>0.01 || (target<0.18 && self.tension<0.18);
+        if loose {
+            // Allow a brief turn or jump. Once contact has been lost for
+            // longer, excess line and head shakes accelerate hook loss.
+            let belly=smooth(0.04,1.10,excess);
+            let shaking=if self.action==Move::Shake {0.55}else{0.0};
+            let grace=(SLACK_GRACE-self.slack).clamp(0.0,dt);
+            let exposed=dt-grace;
+            let severity=1.4*belly+0.65*smooth(1.1,2.0,excess)+shaking;
+            self.slack+=dt+exposed*severity;
+            self.stamina=(self.stamina+exposed*(0.045+0.065*belly)).min(1.0);
+            self.pump=0.0;
+        } else if target>=0.25 && self.tension>=0.25 {
+            // A flick of the rod cannot erase repeated losses of contact.
+            self.slack=(self.slack-dt*1.05).max(0.0);
+        }
+        if !loose && (0.30..=0.80).contains(&self.tension) {
+            let work=0.88-0.56*smooth(0.48,1.85,self.power)+0.86*self.counter+1.35*self.pump;
+            self.stamina=(self.stamina-dt*work/self.stamina_max).max(0.0);
+        }
         self.overload=if self.tension>1.0{self.overload+dt}else{(self.overload-dt*0.75).max(0.0)};
         // A short overload can be recovered from; there is time to see/hear
         // the rod strain before the line gives way.
-        if self.overload>0.50{return Outcome::Snapped}
-        self.slack=if self.tension<0.18{self.slack+dt}
-            else{(self.slack-dt*if self.tension>=0.25{1.5}else{0.4}).max(0.0)};
+        if self.overload>=BREAK_TIME{return Outcome::Snapped}
         if self.distance>self.max_distance+1.0{return Outcome::Escaped}
-        // Give the player a short grace period. Once slack persists, a fish
-        // can shake the hook loose. Integrate a per-second hazard so changing
-        // the physics step does not change the probability per second.
-        if self.tension<0.18 && self.slack>0.55 {
-            let panic=self.slack_risk();
-            let hazard=(0.25+2.5*panic)*(0.65+0.7*self.stamina+0.45*self.surge);
-            if self.slack>=3.5 || rng.next()<1.0-(-hazard*dt).exp(){return Outcome::Escaped}
-        }
+        if self.slack>=ESCAPE_TIME{return Outcome::Escaped}
         let horizontal=Vec3::new(fish.x-hand.x,0.0,fish.z-hand.z).length();
         // A close fish is not automatically landed. First exhaust it with
         // controlled pressure, then bring it close on a taut, safe line.
         // The horizontal reach exception permits landing off elevated piers.
-        if self.stamina<=0.12 && (0.25..=0.85).contains(&self.tension) && self.line_length<=self.distance+0.1 &&
+        if !loose && self.finish==Finish::Spent && !matches!(self.action,Move::Air|Move::Rise) && self.stamina<=0.12 && (0.25..=0.85).contains(&self.tension) && self.line_length<=self.distance+0.1 &&
             (self.distance<1.2 || (horizontal<2.4 && self.surface_y.is_none_or(|y|y-fish.y<=1.2))) {
             Outcome::Caught
         }else{Outcome::Fighting}
@@ -220,6 +402,32 @@ pub(super) enum Phase{Wait,Nibble,Take}
 pub(super) struct Bite{pub phase:Phase,t:f32,pulse:f32,nibbles:u32,pub species:usize,pub kg:f32}
 impl Bite{
     pub fn new(h:[f32;5],hour:f32,rng:&mut Rng)->Self{Self{phase:Phase::Wait,t:delay(h,hour,rng),pulse:0.0,nibbles:0,species:0,kg:0.0}}
+    // Preserve the rolled species whenever its size range fits. Otherwise use
+    // the closest size class so a large debug fish has believable proportions.
+    pub fn force_weight(&mut self,kg:f32) {
+        let distance=|s:&Species| (kg-kg.clamp(s.kg[0],s.kg[1])).abs();
+        if distance(&SPECIES[self.species])>0.0 {
+            if let Some((i,_))=SPECIES.iter().enumerate().min_by(|(_,a),(_,b)|distance(a).total_cmp(&distance(b))){
+                self.species=i;
+            }
+        }
+        self.kg=kg;
+    }
+    pub fn entice(&mut self,dt:f32,speed:f32,jig:bool) {
+        if self.phase==Phase::Wait {
+            // Intermittent jig lifts and slow float retrieves attract attention.
+            let movement=smooth(0.04,0.55,speed.abs());
+            self.t-=dt*movement*if jig{1.25}else{0.35};
+        }
+    }
+    pub fn approaching(&self)->bool {self.phase==Phase::Nibble && self.pulse<0.0}
+    pub fn approach(&self)->f32 {
+        // Enter once from outside. Between tentative bites the fish makes
+        // shorter excursions, closing again before the next contact.
+        if self.phase==Phase::Take {return 1.0}
+        if self.pulse<0.0 {return smooth(-2.4,0.0,self.pulse)}
+        1.0-0.48*smooth(0.8,1.7,self.pulse)*smooth(0.0,0.45,self.t)
+    }
     // (bite splash, missed bite)
     pub fn step(&mut self,dt:f32,h:[f32;5],hour:f32,deep:f32,dip:&mut f32,rng:&mut Rng)->(bool,bool){
         // The initial contact may have only a provisional shallow depth. If
@@ -228,10 +436,10 @@ impl Bite{
             self.t=delay(h,hour,rng);
         }
         self.t-=dt;
-        match self.phase{Phase::Nibble=>{*dip=(self.pulse.min(1.0)*std::f32::consts::PI).sin().max(0.0)*0.45;self.pulse+=dt*3.2},Phase::Take=>*dip+=(1.4-*dip)*(1.0-(-dt*14.0).exp()),Phase::Wait=>*dip=(*dip-dt*3.0).max(0.0)}
+        match self.phase{Phase::Nibble=>{*dip=(self.pulse.clamp(0.0,1.0)*std::f32::consts::PI).sin().max(0.0)*0.45;self.pulse+=dt*3.2},Phase::Take=>*dip+=(1.4-*dip)*(1.0-(-dt*14.0).exp()),Phase::Wait=>*dip=(*dip-dt*3.0).max(0.0)}
         if self.t>0.0{return(false,false)}
         match self.phase{
-            Phase::Wait=>{let Some(i)=pick(h,hour,deep,rng)else{self.t=8.0;return(false,false)};self.species=i;self.kg=roll(i,deep,rng);self.phase=Phase::Nibble;self.nibbles=1+(rng.next()*3.0).floor() as u32;self.t=0.7+rng.next()*0.8;self.pulse=0.0;},
+            Phase::Wait=>{let Some(i)=pick(h,hour,deep,rng)else{self.t=8.0;return(false,false)};self.species=i;self.kg=roll(i,deep,rng);self.phase=Phase::Nibble;self.nibbles=1+(rng.next()*3.0).floor() as u32;self.t=1.45+rng.next()*0.8;self.pulse=-2.4;},
             Phase::Nibble=>{self.nibbles-=1;self.pulse=0.0;if self.nibbles>0{self.t=0.6+rng.next()*1.0;}else{self.phase=Phase::Take;self.t=2.4-SPECIES[self.species].fight*0.5;return(true,false)}},
             Phase::Take=>{*self=Self::new(h,hour,rng);return(false,true)}
         }(false,false)
@@ -300,7 +508,60 @@ mod line_tests {
         f.tension=0.55;f.line_rate=1.3;
         assert!(f.resolve(1.0/60.0,tip,fish,tip,&mut r)==Outcome::Fighting);
         f.stamina=0.1;
+        assert!(f.resolve(1.0/60.0,tip,fish,tip,&mut r)==Outcome::Fighting);
+        f.finish=Finish::Spent;
         assert!(f.resolve(1.0/60.0,tip,fish,tip,&mut r)==Outcome::Caught);
+    }
+    #[test]
+    fn tired_fish_surfaces_and_turns_before_landing() {
+        let mut r=Rng(3);
+        let mut f=Fight::new(17,20.0,4.0,&mut r);
+        f.stamina=0.1;
+        f.jump_delay=0.0;
+        f.advance_move(0.016,0.1,3.0,&mut r);
+        assert!(f.action==Move::Air && f.finish==Finish::Surfacing);
+        f.action=Move::Rest;
+        f.choose_move(3.0,&mut r);
+        assert!(f.action==Move::Circle && f.finish==Finish::Turning);
+        f.choose_move(3.0,&mut r);
+        assert!(f.finish==Finish::Spent);
+    }
+    #[test]
+    fn debug_weight_selects_a_matching_size_and_preserves_exact_mass() {
+        let mut r=Rng(5);
+        let mut b=Bite::new([1.0;5],12.0,&mut r);
+        b.force_weight(25.25);
+        assert_eq!(b.kg,25.25);
+        let [lo,hi]=SPECIES[b.species].kg;
+        assert!((lo..=hi).contains(&b.kg));
+    }
+    #[test]
+    fn heavy_opening_run_breaks_an_untended_line_but_light_drag_saves_it() {
+        for release in [false,true] {
+            let mut rng=Rng(51);
+            let tip=Vec3::Y*2.0;
+            let mut fish=Vec3::new(20.0,-0.12,0.0);
+            let mut f=Fight::new(17,25.0,tip.distance(fish),&mut rng);
+            f.start_line(tip,fish);
+            let mut outcome=Outcome::Fighting;
+            for _ in 0..300 {
+                let dt=1.0/60.0;
+                fish=f.propose(dt,0.0,release,tip,fish,0.0,5.0,&mut rng);
+                outcome=f.resolve(dt,tip,fish,Vec3::ZERO,&mut rng);
+                if outcome!=Outcome::Fighting {break}
+            }
+            assert!(outcome==if release{Outcome::Fighting}else{Outcome::Snapped});
+        }
+    }
+    #[test]
+    fn reel_stalls_before_break_and_still_allows_payout() {
+        let mut rng=Rng(3);
+        let mut f=Fight::new(17,24.0,8.0,&mut rng);
+        f.recovery=0.02;
+        assert_eq!(f.wind_distance(1.3,0.02,0.86,0.0),0.0);
+        assert_eq!(f.wind_distance(1.3,0.02,0.45,1.0),0.0);
+        assert!(f.wind_distance(-0.7,0.02,1.2,1.0)<0.0);
+        assert!(f.wind_distance(1.3,0.02,0.0,1.0)>0.0);
     }
     #[test]
     fn prolonged_slack_and_overload_fail_without_free_fatigue() {
@@ -323,7 +584,9 @@ mod line_tests {
         for _ in 0..24 {assert!(f.resolve(1.0/60.0,tip,fish,tip,&mut r)==Outcome::Fighting);}
         assert!(f.slack>0.35);
         f.line_length=10.0-0.55*f.compliance();f.tension=0.55;
-        for _ in 0..30 {assert!(f.resolve(1.0/60.0,tip,fish,tip,&mut r)==Outcome::Fighting);}
+        f.resolve(1.0/60.0,tip,fish,tip,&mut r);
+        assert!(f.slack>0.35);
+        for _ in 0..45 {assert!(f.resolve(1.0/60.0,tip,fish,tip,&mut r)==Outcome::Fighting);}
         assert!(f.slack<0.001);
         let safe_bend=f.bend_target();
         f.tension=0.92;
@@ -332,16 +595,49 @@ mod line_tests {
         assert!(f.bend_target()<safe_bend*0.1);
     }
     #[test]
-    fn prolonged_slack_escape_has_seeded_variation_and_a_limit() {
+    fn excess_line_accelerates_escape_and_restores_fish_energy() {
+        let mut rng=Rng(4);
+        for (extra,escaped) in [(0.03,false),(1.0,true)] {
+            let mut f=Fight::new(1,1.0,10.0,&mut rng);
+            f.line_length=10.0+extra;
+            f.stamina=0.4;
+            let mut outcome=Outcome::Fighting;
+            for _ in 0..60 {
+                outcome=f.resolve(1.0/60.0,Vec3::ZERO,Vec3::X*10.0,Vec3::ZERO,&mut rng);
+                if outcome!=Outcome::Fighting {break}
+            }
+            assert_eq!(outcome==Outcome::Escaped,escaped);
+            assert!(f.stamina>0.4);
+        }
+    }
+    #[test]
+    fn prolonged_slack_escape_has_a_predictable_limit() {
         let mut ticks=Vec::new();
         for seed in 1..33 {
             let mut r=Rng(seed);let mut f=Fight::new(1,1.0,10.0,&mut r);
             f.line_length=11.0;f.tension=0.0;
             let mut escaped=0;
             for i in 1..=220 {if f.resolve(1.0/60.0,Vec3::ZERO,Vec3::X*10.0,Vec3::ZERO,&mut r)==Outcome::Escaped{escaped=i;break;}}
-            assert!((33..=211).contains(&escaped));ticks.push(escaped);
+            assert!((53..=59).contains(&escaped));ticks.push(escaped);
         }
-        assert!(ticks.iter().any(|&n|n!=ticks[0]));
+        assert!(ticks.iter().all(|&n|n==ticks[0]));
+    }
+    #[test]
+    fn opposing_a_cut_builds_control_and_a_pump_only_recovers_earned_line() {
+        let mut r=Rng(11);
+        let mut f=Fight::new(1,1.0,10.0,&mut r);
+        f.side=1.0;
+        f.tension=0.55;
+        for _ in 0..30 {
+            f.steer(1.0/60.0,(Vec3::X-Vec3::Z).normalize(),Vec3::X,false);
+        }
+        assert!(f.counter>0.9);
+        f.steer(1.0/60.0,Vec3::X,Vec3::X,true);
+        assert_eq!(f.recovery,0.0);
+        f.steer(1.0/60.0,(Vec3::X+Vec3::Y).normalize(),Vec3::X,false);
+        let earned=f.pump;
+        f.steer(1.0/60.0,Vec3::X,Vec3::X,true);
+        assert!(f.recovery>0.0 && f.recovery<=earned);
     }
     #[test]
     fn fish_is_not_attached_to_moving_tip() {

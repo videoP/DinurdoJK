@@ -93,7 +93,7 @@ commands! {
         CommandResult::Handled
     }
 
-    cmd_fishing_hints ["fishing_hints"] ("fishing_hints <0|1>", "Optional plain-text fight hints. Off by default.", CommandScope::Always) |self, command| {
+    cmd_fishing_hints ["fishing_hints"] ("fishing_hints <0|1>", "Show tackle controls and the line counter. Use 0 to hide the HUD during fights.", CommandScope::Always) |self, command| {
         match command.split_whitespace().nth(1) {
             Some("0")=>self.set_fishing_hints(false),Some("1")=>self.set_fishing_hints(true),
             _=>self.push_console_line("Usage: fishing_hints 0 or 1"),

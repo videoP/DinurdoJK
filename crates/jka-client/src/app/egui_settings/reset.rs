@@ -743,19 +743,21 @@ impl App {
                     .unwrap_or(defaults.sun_pitch);
                 self.set_sun_pitch(pitch);
             }
-            ui::ENV_ROW_SUN_INTENSITY => {
-                let intensity = self
-                    .map_sun_editor_values()
-                    .map(|v| v.2)
-                    .unwrap_or(defaults.sun_intensity);
-                self.set_sun_intensity(intensity);
-            }
+            ui::ENV_ROW_SUN_INTENSITY => self.set_sun_light_scale(defaults.sun_lighting),
             ui::ENV_ROW_SUN_COLOR => {
                 let color = self
                     .map_sun_editor_values()
                     .map(|v| v.3)
                     .unwrap_or(defaults.sun_color);
-                self.set_sun_color(color);
+                // Reset returns the color to the time source; keep the map color
+                // as the starting point for a later edit.
+                self.video.sun_color = color;
+                if self.video.relight_sun_color_mode == 2 {
+                    self.video.relight_sun_color_mode = 0;
+                }
+                self.sync_post_effects();
+                self.mark_config_dirty();
+                self.publish_ui();
             }
             ui::ENV_ROW_CLOUDS => {
                 self.video.set_cloud_model(defaults.cloud_model());

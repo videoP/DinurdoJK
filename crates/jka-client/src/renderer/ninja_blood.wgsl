@@ -11,6 +11,8 @@ struct BloodUniform {
     liquid: vec4<f32>,
     cloud_centre: vec4<f32>, // world XYZ, local waterline Y
     cloud_shape: vec4<f32>,  // horizontal radius, vertical radius, inverse field width and height
+    sun_directed: vec4<f32>, // relit runtime sun share of the light grid sample
+    sun_direction: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> blood: BloodUniform;
 @group(0) @binding(1) var blood_velocity_density: texture_2d<f32>;
@@ -97,7 +99,7 @@ fn blood_cloud_fragment(input: BloodVertex) -> BloodCloudFragment {
     }
     let opacity = min(1.0 - exp(-optical_depth * 1.8 / expansion), 0.88) * blood.pigment.w;
     if opacity < 0.007 { discard; }
-    let light = clamp(blood.ambient.rgb + 0.65 * blood.directed.rgb, vec3<f32>(0.4), vec3<f32>(1.2));
+    let light = clamp(blood.ambient.rgb + 0.65 * (blood.directed.rgb + blood.sun_directed.rgb), vec3<f32>(0.05), vec3<f32>(1.2));
     let clip = blood.view_proj * vec4<f32>(eye + first * ray, 1.0);
     return BloodCloudFragment(vec4<f32>(blood.pigment.rgb * light, opacity), clamp(clip.z / clip.w, 0.0, 1.0));
 }
@@ -122,7 +124,7 @@ fn blood_fragment(input: BloodVertex, @builtin(front_facing) front: bool) -> @lo
         let edge = 1.0 - smoothstep(0.38, 0.5, max(abs(offset.x), abs(offset.y)));
         let opacity = min(max(density, 0.0) * 3.0 / expansion, 0.78) * blood.pigment.w * edge;
         if opacity < 0.005 { discard; }
-        let illumination = clamp(blood.ambient.rgb + 0.65 * blood.directed.rgb, vec3<f32>(0.2), vec3<f32>(1.2));
+        let illumination = clamp(blood.ambient.rgb + 0.65 * (blood.directed.rgb + blood.sun_directed.rgb), vec3<f32>(0.05), vec3<f32>(1.2));
         return vec4<f32>(blood.pigment.rgb * illumination, opacity);
     }
     let vertex_normal = normalize(cross(blood.bitangent.xyz, blood.tangent.xyz));
@@ -153,6 +155,17 @@ fn blood_fragment(input: BloodVertex, @builtin(front_facing) front: bool) -> @lo
             let h = normalize(view + l);
             let spec = min(1.0, pow(max(0.0, dot(n, h)), 850.0) * pow(20.0, wetness) * 0.5);
             color += vec3<f32>(spec) * blood.directed.rgb;
+        }
+    }
+    if dot(blood.sun_direction.xyz, blood.sun_direction.xyz) > 0.0 {
+        let sl = normalize(blood.sun_direction.xyz);
+        let sun_ndotl = max(dot(n, sl), 0.0);
+        color += pigment * blood.sun_directed.rgb * sun_ndotl;
+        let view = normalize(blood.eye.xyz - input.world);
+        if dot(view + sl, view + sl) > 1e-8 && sun_ndotl > 0.0 {
+            let h = normalize(view + sl);
+            let spec = min(1.0, pow(max(0.0, dot(n, h)), 850.0) * pow(20.0, wetness) * 0.5);
+            color += vec3<f32>(spec) * blood.sun_directed.rgb;
         }
     }
     return vec4<f32>(color, opacity);

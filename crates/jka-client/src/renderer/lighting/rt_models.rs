@@ -84,6 +84,7 @@ impl Renderer {
         let device = self.device.clone();
         let camera_layout = self.camera_layout.clone();
         let texture_layout = self.dynamic_model_renderer.texture_layout.clone();
+        let model_lighting_layout = self.dynamic_model_renderer.lighting_layout.clone();
         let receiver_layout = rt.receiver_layout.clone();
         self.pipeline_jobs
             .request(job_key, "RT dynamic-model receiver pipelines", move || {
@@ -95,6 +96,7 @@ impl Renderer {
                         Some(&texture_layout),
                         Some(&lights_layout),
                         Some(&receiver_layout),
+                        Some(&model_lighting_layout),
                     ],
                     immediate_size: 0,
                 });
@@ -538,6 +540,11 @@ mod tests {
                     sampler_entry(1),
                     uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
                     texture_entry(3),
+                ],
+            });
+            let model_lighting = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[
                     crate::renderer::texture_3d_entry(4),
                     uniform_entry(5, wgpu::ShaderStages::FRAGMENT),
                     sampler_entry(6),
@@ -553,7 +560,7 @@ mod tests {
             let scene = create_ray_traced_shadow_receiver_layout(&device);
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
-                bind_group_layouts: &[Some(&camera), Some(&texture), Some(&lights), Some(&scene)],
+                bind_group_layouts: &[Some(&camera), Some(&texture), Some(&lights), Some(&scene), Some(&model_lighting)],
                 immediate_size: 0,
             });
             for map in [false, true] {

@@ -53,40 +53,64 @@ pub(in crate::scene) fn authored_sky_light<'a>(
     assets: &mut jka_assets::pk3::AssetSearchPath,
     warnings: &mut Vec<String>,
 ) -> Option<[f32; 3]> {
+    let strength = |s: &Shader| s.surface_light * 0.75 + s.sky_light.map_or(0.0, |(v, n)| {
+        // CreateSkyLights: 4*(n-1)^2 equal-photon ring lights plus the zenith.
+        // Match their total cosine-weighted flux on a horizontal receiver;
+        // use the continuous hemisphere for the runtime's bounded ray budget.
+        if n < 2 { return 0.0; }
+        let n = f64::from(n);
+        let m = n - 1.0;
+        let step = std::f64::consts::FRAC_PI_2 / n;
+        let sum_sin = (m * step * 0.5).sin().powi(2) / (step * 0.5).sin();
+        v * ((4.0 * m * sum_sin + 1.0) / (4.0 * m * m + 1.0)) as f32
+    });
     let (name, shader) = shader_names
         .filter_map(|name| library.get(name).map(|shader| (name, shader)))
-        .filter(|(_, shader)| shader.sky && shader.surface_light > 0.0)
-        .max_by(|a, b| a.1.surface_light.total_cmp(&b.1.surface_light))?;
-    let radiance = q3map2_area_radiance(name, shader, assets);
-    if radiance.is_none() {
-        let image = shader.light_image.as_deref().unwrap_or(name);
-        warnings.push(format!("sky surfacelight image {image} for {name} not found; no authored sky light"));
-    }
-    radiance
+        .filter(|(_, shader)| shader.sky && (shader.surface_light > 0.0 || shader.sky_light.is_some()))
+        .max_by(|a, b| strength(a.1).total_cmp(&strength(b.1)))?;
+    // Integrate the authored directional sky distribution with the existing
+    // cosine-weighted sky-openness rays. Iterations remain metadata: the
+    // runtime receiver sampling budget, not the compiler's light count, wins.
+    let color = q3map2_light_color(name, shader, assets).unwrap_or_else(|| {
+        warnings.push(format!("sky light image for {name} missing; using neutral compiler light"));
+        [1.0; 3]
+    });
+    Some(color.map(|c| c * strength(shader) / 255.0))
 }
 
-/// q3map2 area-light radiance of one `q3map_surfacelight` shader in engine
-/// light units; see `authored_sky_light` for the derivation. The same exact
-/// area-light path lights from sky and non-sky emitter surfaces.
-fn q3map2_area_radiance(
-    name: &str,
-    shader: &Shader,
-    assets: &mut jka_assets::pk3::AssetSearchPath,
-) -> Option<[f32; 3]> {
-    let image = shader.light_image.as_deref().unwrap_or(name);
-    let color = crate::materials::texture_lookup_candidates(image).iter().find_map(|candidate| {
-        let asset = assets.read(candidate, 64 * 1024 * 1024).ok()??;
-        let data = crate::materials::decode_texture_data(candidate, &asset.bytes, false, false).ok()?;
-        let texels = data.width as usize * data.height as usize;
-        let mut sum = [0.0f64; 3];
-        for pixel in data.rgba.get(..texels * 4)?.chunks_exact(4) {
-            for (total, &byte) in sum.iter_mut().zip(pixel) { *total += f64::from(byte); }
-        }
-        let max = sum.iter().copied().fold(0.0, f64::max);
-        Some(if max > 0.0 { sum.map(|c| (c / max) as f32) } else { [1.0; 3] })
-    })?;
-    let scale = 0.75 * shader.surface_light / 255.0;
-    Some(color.map(|c| c * scale))
+fn q3map2_light_color(name: &str, shader: &Shader,
+    assets: &mut jka_assets::pk3::AssetSearchPath) -> Option<[f32; 3]> {
+    let normalize = |rgb: [f32; 3]| {
+        let max = rgb.into_iter().fold(0.0f32, f32::max);
+        if max > 0.0 { rgb.map(|c| c / max) } else { [0.0; 3] }
+    };
+    // q3map2 LoadShaderImages: a zero-length q3map_lightRGB falls back to the image average.
+    if let Some(rgb) = shader.light_rgb.filter(|rgb| rgb.iter().any(|&c| c > 0.0)) { return Some(normalize(rgb)); }
+    let image_color = |image: &str, assets: &mut jka_assets::pk3::AssetSearchPath| {
+        if image.eq_ignore_ascii_case("$whiteimage") { return Some([1.0; 3]); }
+        crate::materials::texture_lookup_candidates(image).iter().find_map(|candidate| {
+            let asset = assets.read(candidate, 64 * 1024 * 1024).ok()??;
+            let data = crate::materials::decode_texture_data(candidate, &asset.bytes, false, false).ok()?;
+            let texels = data.width as usize * data.height as usize;
+            let mut sum = [0.0f64; 3];
+            for pixel in data.rgba.get(..texels * 4)?.chunks_exact(4) {
+                for (total, &byte) in sum.iter_mut().zip(pixel) { *total += f64::from(byte); }
+            }
+            Some(normalize(sum.map(|c| (c / texels.max(1) as f64) as f32)))
+        })
+    };
+    // q3map2: lightImagePath is q3map_lightImage, else skyParms "<base>_up";
+    // only when that fails does it fall back to the shader image.
+    shader.light_image.as_deref().and_then(|image| image_color(image, assets))
+        .or_else(|| shader.sky_box.as_ref().and_then(|base| image_color(&format!("{base}_up"), assets)))
+        .or_else(|| image_color(name, assets))
+}
+
+/// q3map2 area-light radiance in engine light units.
+fn q3map2_area_radiance(name: &str, shader: &Shader,
+    assets: &mut jka_assets::pk3::AssetSearchPath) -> Option<[f32; 3]> {
+    let color = q3map2_light_color(name, shader, assets)?;
+    Some(color.map(|c| c * (0.75 * shader.surface_light / 255.0)))
 }
 
 /// Emitted radiance of non-sky `q3map_surfacelight` shaders, indexed by BSP

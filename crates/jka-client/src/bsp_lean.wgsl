@@ -112,6 +112,9 @@ override ENABLE_STATIC_BSP_AO_ATLAS: bool = false;
 // Slang strips the night-only relight paths with this; WGSL keeps the uniform test.
 override ENABLE_RUNTIME_CELESTIAL: bool = true;
 override ENABLE_FORWARD_CLOUD_SHADOWS: bool = false;
+// Reflected water light: Slang only (water_caustics.slang); declared so the shared
+// constant list stays valid for the WGSL route.
+override ENABLE_WATER_CAUSTICS: bool = false;
 override ENABLE_DELUXE: bool = true; // directional baked lighting (deluxemap / lightgrid) on PBR surfaces
 override ENABLE_DELUXE_SPECULAR: bool = true; // GGX lobe from the baked light direction
 override ENABLE_PLANAR_DEBUG: bool = true; // r_planarDebug views
@@ -908,6 +911,7 @@ fn legacy_separate_fog(world_position: vec3<f32>, fog_row: f32) -> vec4<f32> {
 
 fn remove_baked_sun(lightmap: vec3<f32>, flux: f32, input: VertexOut) -> vec3<f32> {
     if (!ENABLE_BAKED_SUN_RELIGHT) { return lightmap; }
+    if lighting_settings.baked_indirect_adjust.x <= 0.0 && lighting_settings.baked_sun_debug_mode.x == 0u { return vec3<f32>(0.0); }
     // A change-triggered compute pass already subtracted each original luxel.
     if (lighting_settings.baked_sun_debug_mode.y != 0u && input.baked_sun_fit.z == 4.0 && input.shell_kind == 0u) { return baked_indirect_tone(lightmap); }
     if (input.baked_sun_fit.z == 4.0) { return sample_authored_baked_sun(lightmap, input); }

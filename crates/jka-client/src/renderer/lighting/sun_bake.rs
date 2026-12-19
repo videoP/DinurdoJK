@@ -632,8 +632,10 @@ impl Renderer {
         if auto_find {
             self.find_baked_sun_direction();
         }
-        let desired = self.baked_sun_removal_auto || self.baked_sun_removal_contour
-            || requested(self.effective_baked_sun_removal(), self.baked_sun_debug_mode);
+        let desired = self.authored_sun_removal_needed()
+            && (self.baked_sun_removal_auto || self.baked_sun_removal_contour
+                || requested(self.effective_baked_sun_removal(), self.baked_sun_debug_mode)
+                || self.lightmap_signal == 15);
         let worker_override = 0;
         let Some(world) = self.world.as_mut() else {
             return;
@@ -672,7 +674,7 @@ impl Renderer {
         }
         // Switching Auto/Contour Guided is a one-shot alpha reinstallation,
         // never a retrace, per-frame pixel branch or new world shader variant.
-        let switch = self.world.as_ref().is_some_and(|world| {
+        let switch = desired && self.world.as_ref().is_some_and(|world| {
             let bake = &world.sun_bake;
             let use_contour = self.baked_sun_removal_contour && self.baked_sun_debug_mode != 2
                 && bake.contour_masks.is_some();

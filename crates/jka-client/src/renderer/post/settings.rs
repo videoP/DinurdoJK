@@ -113,17 +113,16 @@ impl Renderer {
         }
         self.ao_fields_enabled = ao_fields_enabled;
         self.capsule_shadow_mode = if self.thermal_vision == 0 {
-            u8::from(self.cascaded_shadow_mode == crate::renderer::DynamicShadowsMode::Realistic)
+            u8::from(self.cascaded_shadow_mode.character_maps())
         } else {
             0
         };
-        self.capsule_shadow_geometry = effects.capsule_shadow_geometry.min(2);
+        self.character_shadow_map_size = u32::from(effects.character_shadow_map_size.clamp(32, 1024));
+        self.character_shadow_softness = if effects.character_shadow_softness.is_finite() { effects.character_shadow_softness.clamp(0.0, 4.0) } else { 1.0 };
+        self.character_shadow_max_tiles = effects.character_shadow_max_tiles.clamp(1, 64);
+        self.character_shadow_blur_quality = effects.character_shadow_blur_quality.min(2);
         self.capsule_shadow_max_lights = effects.capsule_shadow_max_lights.clamp(1, 4);
-        self.capsule_shadow_inflate = if effects.capsule_shadow_inflate.is_finite() && effects.capsule_shadow_inflate > 0.0 { effects.capsule_shadow_inflate.clamp(0.75, 2.0) } else { 1.15 };
-        self.capsule_shadow_extend = if effects.capsule_shadow_extend.is_finite() { effects.capsule_shadow_extend.clamp(0.0, 1.0) } else { 0.2 };
-        self.capsule_shadow_min_softness = if effects.capsule_shadow_min_softness.is_finite() && effects.capsule_shadow_min_softness > 0.0 { effects.capsule_shadow_min_softness.clamp(0.75, 12.0) } else { 0.75 };
         self.capsule_shadow_direct_strength = if effects.capsule_shadow_direct_strength.is_finite() { effects.capsule_shadow_direct_strength.clamp(0.0, 3.0) } else { 1.25 };
-        self.capsule_shadow_debug = effects.capsule_shadow_debug && self.thermal_vision == 0 && self.capsule_shadow_geometry == 0;
         self.static_bsp_ao_enabled = effects.static_bsp_ao;
         let old_bake_key = (
             self.static_bsp_ao_samples,
@@ -191,8 +190,9 @@ impl Renderer {
         self.sun_pitch = effects.sun_pitch.clamp(-90.0, 90.0);
         self.sun_intensity = effects.sun_intensity.max(0.0);
         self.sun_shadow_strength = effects.sun_shadow_strength.clamp(0.0, 1.0);
-        let old_sun_lighting = self.sun_lighting;
+        let old_sun_lighting = (self.sun_lighting, self.sun_light_scale);
         self.sun_lighting = effects.sun_lighting;
+        self.sun_light_scale = effects.sun_light_scale.clamp(0.0, 4.0);
         self.sun_color = effects.sun_color.map(|channel| channel.clamp(0.0, 1.0));
         self.sun_visibility = effects.sun_visibility;
         self.entity_sun_lighting = effects.entity_sun_lighting;
@@ -201,8 +201,9 @@ impl Renderer {
         self.baked_sun_removal_auto = effects.baked_sun_removal_auto;
         self.baked_sun_removal_contour = effects.baked_sun_removal_contour;
         self.baked_sun_cache = effects.baked_sun_cache;
-        self.baked_sun_angular_diameter = if effects.baked_sun_angular_diameter.is_finite() { effects.baked_sun_angular_diameter.clamp(0.0, 4.0) } else { 0.53 };
-        self.baked_sun_aa = effects.baked_sun_aa.min(3);
+        self.baked_sun_angular_diameter = if effects.baked_sun_angular_diameter.is_finite() { effects.baked_sun_angular_diameter.clamp(-1.0, 4.0) } else { -1.0 };
+        self.baked_moon_angular_diameter = if effects.baked_moon_angular_diameter.is_finite() { effects.baked_moon_angular_diameter.clamp(-1.0, 4.0) } else { -1.0 };
+        self.baked_sun_aa = effects.baked_sun_aa.min(5);
         self.baked_local_method = effects.baked_local_method.min(7);
         self.baked_sky_method = effects.baked_sky_method.min(2);
         self.lightmap_signal = effects.lightmap_signal.min(15);
@@ -212,6 +213,10 @@ impl Renderer {
         self.sky_world_light_isolation = effects.sky_world_light_isolation;
         self.sky_world_gain_mode = effects.sky_world_gain_mode.min(2);
         self.sky_world_lighting_strength = effects.sky_world_lighting_strength.clamp(0.0, 1.0);
+        let old_relight_sun_color_mode = self.relight_sun_color_mode;
+        self.relight_sun_color_mode = effects.relight_sun_color_mode.min(2);
+        self.relight_sky_color_mode = effects.relight_sky_color_mode.min(2);
+        self.relight_sky_color = effects.relight_sky_color.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 });
         // Worker-count changes affect the next bake; do not cancel an active bake.
         let old_baked_sun_shadow_map = self.baked_sun_shadow_map;
         self.baked_sun_shadow_map = effects.baked_sun_shadow_map;
@@ -241,9 +246,10 @@ impl Renderer {
             || old_indirect != (self.baked_indirect_scale, self.baked_indirect_saturation,
                 self.baked_indirect_power, self.baked_indirect_highlight_preserve,
                 self.baked_sun_edge_softness, self.baked_sun_direct_limit)
+            || old_relight_sun_color_mode != self.relight_sun_color_mode
             || previous_sun != current_sun
             || old_relighting_mode != self.relighting_mode
-            || old_sun_lighting != self.sun_lighting;
+            || old_sun_lighting != (self.sun_lighting, self.sun_light_scale);
         // Defer the lighting uniform upload until AFTER the new sky and moon
         // settings are installed. Otherwise the first slider change writes the
         // previous moon intensity, and moon-only changes may never upload it.

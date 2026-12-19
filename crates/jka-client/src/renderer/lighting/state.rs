@@ -259,8 +259,34 @@ impl Renderer {
     /// refdef->dlights. Call after `set_transient_lights` and before the dynamic
     /// model prepare. `rt_per_pixel` is true when the RT model receivers will
     /// light this frame's models per pixel, which already includes these lights.
+    /// Forward+ only: this frame's runtime lights for the models' per-pixel loop
+    /// (`studio_light_color`, up to 32), `lead` first so the dive lamp is never cut. Their
+    /// intensity carries the world's Forward+ scale (mode gain 2.43 and surface scale 0.35,
+    /// 1/pi for exponent lights) so a model and the ground beside it take the same light.
+    /// The models' falloff is (1 - d/r)^2, the world's default. Empty in every other mode,
+    /// where `sync_entity_dlights` folds the lights instead.
+    pub(in crate::renderer) fn model_forward_lights(&self, lead: Option<&TransientLight>) -> Vec<TransientLight> {
+        if !self.runtime_transient_lights_enabled()
+            || self.dynamic_lights_mode != DynamicLightsMode::PerPixelForwardPlus {
+            return Vec::new();
+        }
+        let brightness = self.dynamic_light_brightness;
+        lead.into_iter()
+            .chain(self.transient_lights.iter().filter(|light| Some(*light) != lead))
+            .take(32)
+            .map(|light| TransientLight {
+                intensity: light.intensity.max(0.0) * brightness
+                    * if light.radial_exponent.is_some() { 0.318_309_9 } else { 2.43 * 0.35 },
+                blade_segments: None,
+                ..light.clone()
+            })
+            .collect()
+    }
+
     pub(in crate::renderer) fn sync_entity_dlights(&mut self, rt_per_pixel: bool) {
         let enabled=self.runtime_transient_lights_enabled();
+        // Forward+: models take the runtime lights per pixel (`model_forward_lights`).
+        let per_pixel=enabled && !rt_per_pixel && self.dynamic_lights_mode==DynamicLightsMode::PerPixelForwardPlus;
         let baked=self.baked_local_lightmap_active();
         let brightness=self.dynamic_light_brightness;
         let models=&mut self.dynamic_model_renderer;
@@ -268,9 +294,10 @@ impl Renderer {
         if enabled {
             models.entity_dlights.extend(self.transient_lights.iter().take(MAX_ENTITY_DLIGHTS).map(|light| EntityDlight {
                 position:Vec3::from_array(light.position),color:Vec3::from_array(light.color)*(light.intensity.max(0.0)*brightness),radius:light.radius.max(0.0),
-                radial_exponent: light.radial_exponent,
+                radial_exponent: light.radial_exponent, spot: light.spot,
             }));
         }
+        models.entity_dlights_fold_start=if per_pixel {models.entity_dlights.len()} else {0};
         if baked && !rt_per_pixel {
             if let Some(world)=self.world.as_ref() {
                 // Existing classic entity lighting remains live; static world
@@ -281,9 +308,9 @@ impl Renderer {
                         // add_entity_dlights adds 16 r^2 / d^2 grid units; this
                         // radius makes that exactly photons / d^2 (q3map units).
                         EntityDlight {position:Vec3::from_array(light.position),color:Vec3::from_array(light.color),
-                            radius:(light.intensity.max(0.0)*255.0/16.0).sqrt(), radial_exponent: None}
+                            radius:(light.intensity.max(0.0)*255.0/16.0).sqrt(), radial_exponent: None, spot: None}
                     } else {
-                        EntityDlight {position:Vec3::from_array(light.position),color:Vec3::from_array(light.color)*light.intensity.max(0.0)*0.35,radius:light.radius.max(0.0), radial_exponent: None}
+                        EntityDlight {position:Vec3::from_array(light.position),color:Vec3::from_array(light.color)*light.intensity.max(0.0)*0.35,radius:light.radius.max(0.0), radial_exponent: None, spot: None}
                     }));
             }
         }

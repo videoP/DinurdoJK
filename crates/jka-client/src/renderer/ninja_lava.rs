@@ -1015,7 +1015,7 @@ enum LavaPipelineKind {
     Surface,
     /// Authored-glow source: same geometry and emissive, no depth write.
     Glow,
-    /// r_showtris: depth-tested lines, no depth write.
+    /// r_showtris: lines that ignore depth, no depth write.
     Wire,
 }
 
@@ -1028,7 +1028,7 @@ fn lava_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &
         LavaPipelineKind::Glow => ("Ninja lava authored-glow source", "lava_glow_fragment", false,
             super::camera_depth_compare(), wgpu::PolygonMode::Fill),
         LavaPipelineKind::Wire => ("Ninja lava wireframe", "lava_wire_fragment", false,
-            super::camera_depth_compare(), wgpu::PolygonMode::Line),
+            wgpu::CompareFunction::Always, wgpu::PolygonMode::Line),
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),

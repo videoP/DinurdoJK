@@ -150,6 +150,17 @@ float4 disintegration_shaded_color(VertexOut input, float4 tex) {
     // Ghoul2 Source material and classic paths retain their original input alpha.
     return shaded_color(input, tex);
 }
+
+// Albedo for the per-pixel runtime lights (studio_light_color). The classic vertex colour
+// already holds the folded light-grid lighting, so in game (no studio environment) the
+// classic path uses the draw tint instead: a lamp on a dark player is not darkened twice.
+float4 forward_light_albedo(VertexOut input, float4 tex) {
+    let draw = skin_draws[input.draw_index];
+    if (entity_lighting.values.w == 0u && !ENABLE_SOURCE_MATERIAL && draw.params.y != 0u && draw.color.a > -3.0) {
+        return tex * float4(draw.color.rgb, input.color.a);
+    }
+    return tex * input.color;
+}
 float4 model_capture_alpha(float4 color) { return color; }
 #else
 
@@ -159,6 +170,8 @@ float4 shaded_color(VertexOut input, float4 tex) {
 float4 disintegration_shaded_color(VertexOut input, float4 tex) {
     return lit_color(input.normal, input.world_position, tex) * float4(input.color.rgb, 1.0);
 }
+// MD3 classic lighting is baked into the vertex colour on the CPU; no unlit tint is kept.
+float4 forward_light_albedo(VertexOut input, float4 tex) { return tex * input.color; }
 float immersion_wetness(VertexOut input) { return input.water_wetness; }
 float4 model_capture_alpha(float4 color) {
     return float4(color.rgb, select(CAPTURE_OPAQUE_ALPHA, 1.0, color.a));

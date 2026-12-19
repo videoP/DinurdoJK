@@ -28,7 +28,7 @@ pub(in crate::renderer) struct SkinGoreGpu {
 impl SkinGoreGpu {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue,
         camera: &wgpu::BindGroupLayout, texture: &wgpu::BindGroupLayout,
-        skin: &wgpu::BindGroupLayout,
+        skin: &wgpu::BindGroupLayout, lighting: &wgpu::BindGroupLayout,
     ) -> Option<Self> {
         let art = crate::cgame::skin_gore::assets()?;
         let image_entry = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
@@ -48,7 +48,7 @@ impl SkinGoreGpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label:Some("SkinGore Ghoul2 overlay pipeline layout"),
-            bind_group_layouts:&[Some(camera),Some(texture),Some(skin),Some(&layout)],
+            bind_group_layouts:&[Some(camera),Some(texture),Some(skin),Some(&layout),Some(lighting)],
             immediate_size:0,
         });
         let fallback_probe = device.create_texture(&wgpu::TextureDescriptor {

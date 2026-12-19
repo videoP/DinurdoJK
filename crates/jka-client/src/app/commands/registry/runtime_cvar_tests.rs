@@ -420,10 +420,11 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
         event_loop.create_proxy(),
     )
     .unwrap();
-    assert_eq!(app.console_cvar_value("r_worldGIStrength").as_deref(), Some("1"));
-    app.set_console_cvar("r_worldGIStrength", "8.2").unwrap();
-    app.execute_command_line("reset r_worldGIStrength");
-    assert_eq!(app.console_cvar_value("r_worldGIStrength").as_deref(), Some("1"));
+    assert_eq!(app.console_cvar_value("r_worldGI").as_deref(), Some("0"));
+    app.set_console_cvar("r_worldGI", "8.2").unwrap();
+    assert_eq!(app.console_cvar_value("r_worldGI").as_deref(), Some("8.2"));
+    app.execute_command_line("reset r_worldGI");
+    assert_eq!(app.console_cvar_value("r_worldGI").as_deref(), Some("0"));
     assert_eq!(app.console_cvar_value("r_cloudCoverage").as_deref(), Some("0.300"));
     // Replay the frozen legacy matrix with its original starting coverage.
     app.set_console_cvar("r_cloudCoverage", "0.600").unwrap();
@@ -759,10 +760,10 @@ fn relighting_master_preserves_edits_and_round_trips_through_canonical_cvar() {
     for (name, value) in [("r_sunYaw", "123"), ("r_skyWorldLightIsolation", "1"), ("r_sunLighting", "1"), ("r_bakedSunRemoval", "0.75"), ("r_bakedSunRemovalAuto", "1"), ("r_bakedLocalGlow", "1")] {
         app.set_console_cvar(name, value).unwrap();
     }
-    assert!(!app.video.effective_relighting().sun_lighting);
+    assert!(app.video.effective_relighting().sun_lighting == 0.0);
     app.set_console_cvar("r_relightMap", "1").unwrap();
     assert_eq!(app.video.sun_yaw, 123.0);
-    assert!(app.video.effective_relighting().sun_lighting);
+    assert!(app.video.effective_relighting().sun_lighting > 0.0);
     for backend in ["0", "1"] {
         app.set_console_cvar("r_skyBackend", backend).unwrap();
         app.set_console_cvar("r_fastsky", "1").unwrap();
@@ -774,7 +775,7 @@ fn relighting_master_preserves_edits_and_round_trips_through_canonical_cvar() {
     app.set_console_cvar("r_relightMap", "0").unwrap();
     assert!(app.set_console_cvar("r_lightmapSignal", "11").is_err());
     let off = app.video.effective_relighting();
-    assert!(!off.sun_lighting && off.added_map_light_sources() == 0);
+    assert!(off.sun_lighting == 0.0 && off.added_map_light_sources() == 0);
     assert_eq!(off.baked_sun_removal, 0.0);
     assert!(!off.baked_sun_removal_auto);
     assert!(app.video.baked_sun_removal_auto);
@@ -785,7 +786,7 @@ fn relighting_master_preserves_edits_and_round_trips_through_canonical_cvar() {
     assert!(!text.contains("seta r_sunOverride "));
     let restored = crate::config::load_video_settings(&path);
     assert!(!restored.sun_override);
-    assert!(restored.sun_lighting);
+    assert!(restored.sun_lighting > 0.0);
     assert_eq!(restored.baked_sun_removal, 0.75);
     assert!(restored.baked_sun_removal_auto);
     assert_eq!(restored.sun_yaw, 123.0);

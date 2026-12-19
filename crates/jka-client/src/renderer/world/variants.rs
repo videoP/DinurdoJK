@@ -74,6 +74,9 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     /// Blue Water cloud shadows sampled in the world pass (bindings 18..=20 of
     /// group 3) instead of the screen-space scene-light pass and its prepass.
     pub(in crate::renderer) forward_cloud_shadows: bool,
+    /// Reflected water light added to the world's light (bindings 32..=35 of
+    /// group 3, water_caustics.slang).
+    pub(in crate::renderer) water_caustics: bool,
     pub(in crate::renderer) tidewater_lighting: bool,
     /// An r_planarDebug view is selected.
     pub(in crate::renderer) planar_debug: bool,
@@ -262,7 +265,7 @@ impl MaterialFragmentKey {
                 | MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_DYNAMIC_RECEIVER | MATERIAL_FLAG_OPAQUE_STAGE;
             keep_w |= MATERIAL_FLAG_BAKED_ADDITIVE;
         }
-        if variant.forward_cloud_shadows {
+        if variant.forward_cloud_shadows || variant.water_caustics {
             keep |= MATERIAL_FLAG_VERTEX_LIT;
         }
         if variant.map_light_simulation || variant.source_map_world {
@@ -539,6 +542,7 @@ impl WorldShaderVariantKey {
         ));
         constants.push(("ENABLE_RUNTIME_CELESTIAL", f64::from(u8::from(self.runtime_celestial))));
         constants.push(("ENABLE_FORWARD_CLOUD_SHADOWS", f64::from(u8::from(self.forward_cloud_shadows))));
+        constants.push(("ENABLE_WATER_CAUSTICS", f64::from(u8::from(self.water_caustics))));
         // The stock BSP shaders intentionally do not declare the experimental
         // ray-query override. Only the lazily-created RT shader receives it, so
         // selecting any raster shadow mode keeps the normal WGSL/layout exactly

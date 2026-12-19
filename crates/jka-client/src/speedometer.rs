@@ -322,6 +322,22 @@ fn over_ratio(speed: f32, wishspeed: f32) -> f32 {
 }
 
 impl Speedometer {
+    /// jaPRO `CG_Say_f` `%J%`: `cg.lastGroundSpeeds[0..=cg_speedometerJumps]`
+    /// with the unset (zero) entries skipped, each as a whole number.
+    pub fn ground_speeds_text(&self, jumps: i32) -> String {
+        let limit = jumps.clamp(0, GROUND_SPEEDS as i32 - 1) as usize;
+        let mut out = String::new();
+        for &speed in &self.last_ground_speeds[..=limit] {
+            if speed != 0.0 {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&format!("{speed:.0}"));
+            }
+        }
+        out
+    }
+
     /// Step the readout by one rendered frame. `None` when nothing is enabled.
     pub fn update(&mut self, settings: &Settings, input: &Input) -> Option<Ui> {
         // CG_AddSpeedGraphFrameInfo runs every frame, drawn or not.

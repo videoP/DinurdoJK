@@ -53,12 +53,13 @@ fn ninja_grass(pass: usize) -> &'static str {
 }
 
 /// Dynamic lights on models under hardware ray tracing: camera, material, local
-/// lights and the RT receiver group (rt_models.rs).
+/// lights, the RT receiver group and the shared model lighting group (rt_models.rs).
 pub(crate) const RT_MODEL_GROUPS: &[&[u32]] = &[
     CAMERA,
-    &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    &[0, 1, 2, 3],
     &[0, 1, 2, 4, 5, 17],
     &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17],
+    &[4, 5, 6, 7, 8, 9, 10, 11],
 ];
 
 /// Source of both RT model stages; the map-light choice is baked per pipeline.
@@ -135,6 +136,8 @@ pub(crate) enum ScreenShader {
     /// Blades from the compact instance buffer, and from GPU-prepared instances.
     Grass,
     Reef,
+    /// The reef's glow replay tested against the ocean's pre-surface depth copy (group 2).
+    ReefGlowCopy,
     GrassPrepared,
     GrassShadow,
     /// The alpha-tested tuft caster.
@@ -197,7 +200,8 @@ impl ScreenShader {
             // The third group is `ocean::optics::layout`.
             GlassWorld => (slang!("passes/glass_world_generated"), &[CAMERA, SURFACE, &[0, 1, 2, 3, 4, 5, 6, 7]]),
             GlassWorldMask => (slang!("passes/glass_world_generated"), &[CAMERA]),
-            Reef => (slang!("effects/reef_generated"), &[&[0, 1, 2], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]),
+            Reef => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]),
+            ReefGlowCopy => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], &[0]]),
             Grass => (slang!("effects/grass_generated"), &[CAMERA, GRASS, RECEIVER, &[0]]),
             GrassPrepared => (slang!("effects/grass_prepared_generated"), &[CAMERA, GRASS, RECEIVER, &[0]]),
             GrassShadow => (slang!("effects/grass_shadow_generated"), &[&[0], &[0]]),
@@ -207,7 +211,7 @@ impl ScreenShader {
             NinjaGrassShadow => (ninja_grass(2), &[&[0], &[0], NINJA_GRASS]),
             Post => (slang!("post_ui/post_generated"), &[POST, &[0, 1]]),
             RtTaa => (slang!("post_ui/rt_taa_generated"), &[POST, &[0, 1, 2]]),
-            Gamma => (slang!("post_ui/post_gamma"), &[&[0, 1, 2, 3, 4, 5]]),
+            Gamma => (slang!("post_ui/post_gamma"), &[&[0, 1, 2, 3, 4, 5, 6]]),
             Bloom => (slang!("post_ui/bloom"), &[&[0, 1, 2, 3]]),
             Dof => (slang!("post_ui/dof"), &[&[0, 1, 2, 3]]),
             SsaoTemporal => (slang!("post_ui/ssao_temporal"), &[&[0, 1, 2, 3]]),

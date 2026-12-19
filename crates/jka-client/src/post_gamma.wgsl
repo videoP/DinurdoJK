@@ -1,6 +1,8 @@
 struct GammaSettings {
     values: vec4<f32>, // gamma, LUT strength, vignette, manual exposure EV
     flags: vec4<f32>, // x: HDR scene, y: LUT headroom, z: output overbright, w: JK2 SDR LUT mode
+    ponlai: vec4<f32>, // x: 1 applies Ponlai's frame grade
+    ponlai_grade: array<vec4<f32>, 14>, // post.wgsl PostSettings.ponlai_grade layout
 };
 
 @group(0) @binding(0) var scene_texture: texture_2d<f32>;
@@ -9,6 +11,8 @@ struct GammaSettings {
 @group(0) @binding(3) var color_lut_texture: texture_3d<f32>;
 @group(0) @binding(4) var color_lut_sampler: sampler;
 @group(0) @binding(5) var jk2_gamma_lut: texture_2d<f32>;
+// Ponlai's display-grade colour LUT (vendor/ponlai/grade.rgba16f).
+@group(0) @binding(6) var ponlai_grade_lut: texture_3d<f32>;
 const JK2_GAMMA_LUT_SIZE: f32 = 1024.0;
 
 fn jk2_gamma_lut_rgb(linear: vec3<f32>) -> vec3<f32> {
@@ -21,6 +25,37 @@ fn jk2_gamma_lut_rgb(linear: vec3<f32>) -> vec3<f32> {
 }
 
 const COLOR_LUT_SIZE: f32 = 33.0;
+
+// Ponlai's display grade (r_ponlaiFrameGrade), the same function as post.wgsl `ponlai_frame_grade`
+// (tone mapping 6), so the compact pass grades the frame without the full post shader.
+fn ponlai_grade_desaturate(rgb: vec3<f32>) -> vec3<f32> {
+    let g = settings.ponlai_grade;
+    let balance = mat3x3<f32>(g[0].xyz, g[1].xyz, g[2].xyz);
+    let b = balance * rgb;
+    let cool = smoothstep(g[3].z, g[3].w, (b.z - b.x) / max(max(max(b.x, b.y), b.z) - min(min(b.x, b.y), b.z), 0.000001));
+    return rgb + (vec3<f32>(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722))) - rgb) * (g[3].x * mix(1.0, cool, g[3].y));
+}
+
+fn ponlai_frame_grade(input: vec3<f32>) -> vec3<f32> {
+    let g = settings.ponlai_grade;
+    let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+    var rgb = ponlai_grade_desaturate(max(input, vec3<f32>(0.0)));
+    rgb *= exp2(min(log2(max(dot(rgb, luma), 0.000001)) - log2(g[12].x), 0.0) * g[12].y);
+    let tone_in = mat3x3<f32>(g[4].xyz, g[5].xyz, g[6].xyz);
+    let tone_out = mat3x3<f32>(g[7].xyz, g[8].xyz, g[9].xyz);
+    let x = max(tone_in * rgb, vec3<f32>(0.0));
+    let n = g[10];
+    let d = g[11];
+    let curve = clamp((((x * n.x + vec3<f32>(n.y)) * x + vec3<f32>(n.z)) * x) / ((((x * d.x + vec3<f32>(d.y)) * x + vec3<f32>(d.z)) * x) + vec3<f32>(1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let y = clamp(tone_out * curve, vec3<f32>(0.0), vec3<f32>(1.0));
+    let graded = textureSampleLevel(ponlai_grade_lut, color_lut_sampler, sqrt(max(y, vec3<f32>(0.0))) * 0.96875 + vec3<f32>(0.015625), 0.0).rgb;
+    rgb = graded * graded;
+    let l = dot(rgb, luma);
+    rgb = mix(rgb, vec3<f32>(l), g[13].x * smoothstep(g[13].y, g[13].z, l) * g[12].z);
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let code = mix(rgb * 4.5, pow(max(rgb, vec3<f32>(0.018)), vec3<f32>(0.45)) * 1.099 - vec3<f32>(0.099), step(vec3<f32>(0.018), rgb));
+    return select(pow((code + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), code / 12.92, code <= vec3<f32>(0.04045));
+}
 
 // @djk-include post/fullscreen.wgsl#VertexOut
 
@@ -59,6 +94,9 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     ).rgb;
     let gamma = max(settings.values.x, 0.05);
     var corrected = color * exp2(settings.values.w);
+    if (settings.ponlai.x > 0.5) {
+        corrected = ponlai_frame_grade(corrected);
+    }
     // JK2MV applies gamma/overbright in encoded display space. Reproduce that
     // via a precomputed transfer lookup rather than six full-screen pow calls.
     // The CPU selects the transfer by output policy, not scene precision.

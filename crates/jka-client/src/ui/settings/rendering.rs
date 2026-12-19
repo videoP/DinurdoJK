@@ -536,6 +536,13 @@ impl DynamicShadowsMode {
         match self { Self::Off | Self::Blob => self, _ => Self::Realistic }
     }
 
+    /// Realistic (cg_shadows 2) character shadow maps. Baked relighting without
+    /// live world shadows sends Realistic as CascadedShadowMapsEntities; the
+    /// characters still use their own tiles (excluded from the CSM casters).
+    pub fn character_maps(self) -> bool {
+        matches!(self, Self::Realistic | Self::CascadedShadowMapsEntities)
+    }
+
     pub fn has_static_cascades(self) -> bool {
         matches!(self, Self::CascadedShadowMaps | Self::Realistic)
     }
@@ -555,6 +562,7 @@ impl DynamicShadowsMode {
     pub fn cg_shadows_value(self) -> &'static str {
         match self.menu_mode() { Self::Off => "0", Self::Blob => "1", _ => "2" }
     }
+
 
     pub fn is_csm(self) -> bool {
         matches!(self, Self::CascadedShadowMaps | Self::CascadedShadowMapsEntities | Self::Realistic)

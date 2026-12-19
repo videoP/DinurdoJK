@@ -1155,7 +1155,7 @@ impl Renderer {
                     else { [0.0; 3] },
                 direction: if compose_sun { sun.direction } else { [0.0; 3] },
                 strength: if !compose_sun
-                    || self.cascaded_shadow_mode == crate::renderer::DynamicShadowsMode::CascadedShadowMapsEntities {
+                    || !self.cascaded_shadow_mode.has_static_cascades() {
                     0.0
                 } else { self.sun_shadow_strength * overcast_direct },
                 // The legacy/indirect mode must soften moving and static

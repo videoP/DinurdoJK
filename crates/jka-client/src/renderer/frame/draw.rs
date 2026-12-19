@@ -286,7 +286,8 @@ impl Renderer {
             Some(key) => {
                 if !self.relight_environment_current(key) { return; }
                 // Field borrows only: the preview below is borrowed mutably.
-                let map = if self.sky_backend == 2 { self.ponlai_relight.environment() }
+                let map = if self.uses_resolved_sky_slot() { self.relight_sky.environment() }
+                    else if self.sky_backend == 2 { self.ponlai_relight.environment() }
                     else { self.blue_water_sky.as_ref().map(|a| a.sky.environment()) };
                 let Some(map) = map else { return; };
                 Some((key, map))
@@ -306,7 +307,7 @@ impl Renderer {
                     .map(|rgb| SkySource::Uniform(world.remap_asset_hash, rgb));
                 let sky = if let Some((key, atmosphere)) = environment {
                     Some(SkySource::Atmosphere(key, atmosphere))
-                } else { authored.or_else(|| world.primary_skybox.and_then(|indices| {
+                } else if self.sun_override { None } else { authored.or_else(|| world.primary_skybox.and_then(|indices| {
                     let [Some(rt), Some(bk), Some(lf), Some(ft), Some(up), Some(dn)] =
                         indices.map(|i| world.textures.get(i).map(|im| &im.view)) else { return None };
                     let id = indices.iter().fold(world.remap_asset_hash, |h, &i| h.rotate_left(7) ^ i as u64);
@@ -462,6 +463,7 @@ impl Renderer {
         // Authored HUD stages are evaluated together after late-latching the
         // transient vertex stream in rebuild_player_name_tail.
         prepare_laps.lap("frame entry + early state");
+        self.tick_relight_sky();
         self.sync_frame_baked_lighting(competitive_mask & probe::SUN_BAKE_SYNC == 0, &mut prepare_laps);
         if self.asset_preview_mode {
             if preparation_only {
@@ -475,7 +477,7 @@ impl Renderer {
             return self.render_asset_preview(camera, dynamic_models);
         }
         self.dynamic_model_renderer.set_studio_environment(None,&self.queue);
-        self.dynamic_model_renderer.set_studio_lights(&[],&self.queue);
+        // The models' studio light slots carry the Forward+ runtime lights (set below).
         self.dynamic_model_renderer
             .set_companion_excluded_entity(companion_scene.map(|view| view.target_entity));
         if companion_scene.is_some() && self.world.is_some() {
@@ -703,9 +705,12 @@ impl Renderer {
             self.dynamic_model_renderer.lightning_gpu.as_mut()
                 .map(|gpu| gpu.impact_lights(dynamic_models)).unwrap_or_default()
         } else { Vec::new() };
+        // r_tidewaterDiveLamp: one camera spot light under Tidewater water (the reef shades it itself).
+        let dive_lamp = self.dive_lamp(camera.position, camera.forward());
         if self.runtime_transient_lights_enabled() {
             self.ninja_fire.append_lights(&mut impact_lights);
             self.ninja_lava.append_lights(&mut impact_lights);
+            impact_lights.extend(dive_lamp.map(|lamp| lamp.transient(self.dynamic_light_brightness)));
         }
         if impact_lights.is_empty() {
             self.set_transient_lights(transient_lights);
@@ -715,6 +720,10 @@ impl Renderer {
             combined.extend(impact_lights);
             self.set_transient_lights(&combined);
         }
+        // Forward+: players and other models take these lights per pixel; empty otherwise.
+        let dive_transient = dive_lamp.map(|lamp| lamp.transient(self.dynamic_light_brightness));
+        let model_lights = self.model_forward_lights(dive_transient.as_ref());
+        self.dynamic_model_renderer.set_studio_lights(&model_lights, &self.queue);
 
         // Snowflow state advances only when new brushes/window movement/relaxation
         // require it. This is deliberately before the fast-path early return.
@@ -856,8 +865,16 @@ impl Renderer {
         let rc_mode = if rc_shaded {
             32 | (if live_world_gi { 4 | 16 } else { 0 }) | (if dynamic_gi { 2 } else { 0 })
         } else { rc_debug };
+        // r_worldGI strength for live GI. Transport is linear, so it scales the
+        // world lane's sources (sun/moon, sky, lamps); transient Dynamic GI
+        // lights are not scaled.
+        let live_gi_strength = if rc_shaded && live_world_gi { crate::renderer::world_gi_strength() } else { 1.0 };
         let rc_lamps = if rc_shaded && live_world_gi {
-            self.rc_lamps(Some(camera.position.to_array()))
+            let mut lamps = self.rc_lamps(Some(camera.position.to_array()));
+            for lamp in &mut lamps {
+                lamp.rgb = lamp.rgb.map(|c| c * live_gi_strength);
+            }
+            lamps
         } else {
             Vec::new()
         };
@@ -1724,6 +1741,8 @@ impl Renderer {
                 dof_frame_active,
             );
             post_feature_mask = self.ensure_post_specialized(mask).then_some(mask);
+        } else if plan.use_post {
+            self.write_gamma_ponlai_grade();
         }
         if self.ssao_enabled {
             self.write_ssao_temporal_uniform(view_proj, inv_view_proj, camera_pos_time);
@@ -1759,6 +1778,7 @@ impl Renderer {
                 render_width,
                 render_height,
                 shadow_direction,
+                self.shadow_resources.size,
             );
             // Static CSM baking: capture enlarged projections once, then keep
             // the exact cached light matrix while the new camera frustum fits.
@@ -2304,9 +2324,11 @@ impl Renderer {
         self.dynamic_model_renderer.entity_sun_relight = self.entity_sun_relight();
         self.sync_entity_cloud_shadow_sun();
         self.sync_forward_cloud_binding();
-        self.dynamic_model_renderer.retire_sky_world(&self.queue,
-            self.sun_override && self.blue_water_sky.is_some()
-                && self.sky_world_lighting_strength > 0.0);
+        self.sync_water_caustics();
+        let model_sky_enabled = self.sun_override && self.relight_environment().is_some()
+            && self.sky_world_lighting_strength > 0.0;
+        self.dynamic_model_renderer.retire_sky_world(&self.queue, model_sky_enabled);
+        self.sync_vanilla_model_sky();
         let ray_traced_shadows = self.hardware_rt_active();
         // Mirrors the draw_phase calls below: the RT receivers (which add these
         // lights per pixel) are bound only in the ocean-split branch.
@@ -2331,7 +2353,10 @@ impl Renderer {
             .and_then(|w| w.sun_bake.baked_direction())
             .map(|sun| -Vec3::from_array(sun.direction).normalize_or_zero());
         let capsule_started = Instant::now();
-        let prepare_capsules = local_occlusion_visible && (self.capsule_shadow_mode != 0 || self.capsule_shadow_debug)
+        // A rejected Slang map pipeline leaves characters to the ordinary
+        // entity shadow casters (no exclusion list) rather than no shadow.
+        let prepare_capsules = local_occlusion_visible && self.capsule_shadow_mode != 0
+            && self.capsule_shadows.maps_usable()
             && competitive_mask & probe::SHADOW_PASSES == 0;
         let capsule_frame = if prepare_capsules {
             let relight = self.entity_sun_relight();
@@ -2345,14 +2370,19 @@ impl Renderer {
             let transient_count = if self.runtime_transient_lights_enabled() {
                 self.transient_lights.len().min(self.dynamic_model_renderer.entity_dlights.len()).min(crate::renderer::MAX_ENTITY_DLIGHTS)
             } else { 0 };
-            let lamp_sources = if self.cascaded_shadow_mode == DynamicShadowsMode::Realistic { self.baked_local_sources } else { 0 };
+            let lamp_sources = if self.cascaded_shadow_mode.character_maps() { self.baked_local_sources } else { 0 };
             self.capsule_shadows.prepare(
                 dynamic_models, self.world.as_ref(), relight, self.sun_override, sun,
                 &self.dynamic_model_renderer.entity_dlights, transient_count, lamp_sources,
                 capsule_mapped_sun, self.capsule_shadow_max_lights,
-                self.capsule_shadow_mode, self.capsule_shadow_geometry, self.capsule_shadow_inflate, self.capsule_shadow_extend,
-                self.capsule_shadow_min_softness, self.capsule_shadow_direct_strength,
-                self.capsule_shadow_debug, view_proj, render_width, render_height,
+                self.capsule_shadow_mode, self.capsule_shadow_direct_strength,
+                crate::renderer::lighting::capsule_shadows::MapConfig {
+                    tile: self.character_shadow_map_size,
+                    max_tiles: usize::from(self.character_shadow_max_tiles),
+                    softness: self.character_shadow_softness,
+                    quality: self.character_shadow_blur_quality,
+                },
+                camera.position, view_proj, render_width, render_height,
             )
         } else {
             None
@@ -2381,6 +2411,8 @@ impl Renderer {
             ray_traced_shadows && self.dynamic_lights_mode == DynamicLightsMode::RayTracedHardware,
             self.glow_mode.authored(),
         );
+        self.dynamic_model_renderer.prepare_static_impostors(&mut self.pipeline_jobs, &self.device, &self.queue,
+            self.baked_brightness.upload_gamma(), entity_light_grid);
         self.dynamic_model_renderer.perf_prepare.capsule_prepare_ms = capsule_prepare_ms;
         self.dynamic_model_renderer.perf_prepare.blob_marks_ms = blob_marks_ms;
         self.dynamic_model_renderer.perf_prepare.capsule = if prepare_capsules {
@@ -2641,6 +2673,8 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("JKA frame encoder"),
             });
+        // r_waterReflectedLight without Tidewater: this frame's caustic maps.
+        self.shadow_resources.water_caustics.encode(&self.queue, &mut encoder, self.weather_wind);
         // Timestamp only admitted foreground bake work. Keep the existing
         // two-frame queue bound and the unrestricted hidden/unpaced path.
         if cached_active {
@@ -2684,6 +2718,8 @@ impl Renderer {
         // structures consume the shared skinned vertex buffer. The following
         // dynamic-caster build then reconstructs deforming BLASes/TLAS before
         // the first ray-querying world pass.
+        let rc_relight_key = self.cached_relight_environment_key().filter(|&k| self.relight_environment_current(k));
+        let rc_shared_slot = self.uses_resolved_sky_slot();
         let rc_celestial = (rc_active || cached_active).then(|| self.relit_celestial());
         let rc_night = (rc_active || cached_active) && self.sun_override && self.blue_water_night();
         let mut rc_output = None;
@@ -2728,7 +2764,7 @@ impl Renderer {
         let mut ocean_query_encoded = false;
         let mut ocean_sun = self.active_sun();
         self.ponlai_solar_tint(&mut ocean_sun);
-        let cached_relight_environment_key = self.cached_relight_environment_key();
+        let cached_relight_environment_key = self.native_relight_environment_key();
         // Only these small values must survive the mutable live-river call.
         // Borrow geometry and masks in each consumer's scope instead.
         let ocean_environment = self.world.as_ref()
@@ -2971,7 +3007,9 @@ impl Renderer {
         // Valid direct capsule proxies own their entity shadows, even if unlit.
         // Unsupported CPU skinning, absent proxies, and rigid models keep
         // the existing map path. Do not double-shadow capsule casters.
-        let map_entities: std::collections::HashSet<u16> = if self.cascaded_shadow_mode == DynamicShadowsMode::Realistic {
+        // Entity cascades exist for moving casters: include the models too.
+        let map_entities: std::collections::HashSet<u16> = if matches!(self.cascaded_shadow_mode,
+            DynamicShadowsMode::Realistic | DynamicShadowsMode::CascadedShadowMapsEntities) {
             dynamic_models.iter().filter(|m| m.raster_visible && !m.portal_only
                 && matches!(m.alpha_mode, crate::renderer::DynamicModelAlphaMode::Opaque | crate::renderer::DynamicModelAlphaMode::Mask)
                 && !capsule_frame.as_ref().is_some_and(|f| f.direct_caster_entities.contains(&m.entity_num)))
@@ -3086,8 +3124,8 @@ impl Renderer {
                                 origin: wgpu::Origin3d { x: 0, y: 0, z: cascade as u32 },
                                 aspect: wgpu::TextureAspect::DepthOnly,
                             },
-                            wgpu::Extent3d { width: crate::renderer::SHADOW_MAP_SIZE,
-                                height: crate::renderer::SHADOW_MAP_SIZE, depth_or_array_layers: 1 },
+                            wgpu::Extent3d { width: self.shadow_resources.size,
+                                height: self.shadow_resources.size, depth_or_array_layers: 1 },
                         );
                     }
                     if inline_sky_casters {
@@ -3598,13 +3636,18 @@ impl Renderer {
                         use crate::renderer::lighting::radiance_cascades::sky_bake::SkySource;
                         let authored = world.authored_sky_light
                             .map(|rgb| SkySource::Uniform(world.remap_asset_hash, rgb));
-                        let rc_sky = authored.or_else(|| world.primary_skybox.and_then(|indices| {
+                        let rc_sky = if self.sun_override { rc_relight_key.and_then(|key| {
+                            let map = if rc_shared_slot { self.relight_sky.environment() }
+                                else if self.sky_backend == 2 { self.ponlai_relight.environment() }
+                                else { self.blue_water_sky.as_ref().map(|a| a.sky.environment()) };
+                            map.map(|m| SkySource::Atmosphere(key, m))
+                        }) } else { authored.or_else(|| world.primary_skybox.and_then(|indices| {
                             let [Some(rt), Some(bk), Some(lf), Some(ft), Some(up), Some(dn)] =
                                 indices.map(|index| world.textures.get(index).map(|image| &image.view)) else { return None };
                             let identity = indices.iter().fold(world.remap_asset_hash, |hash, &index|
                                 hash.rotate_left(7) ^ index as u64);
                             Some(SkySource::Faces(identity, [rt, bk, lf, ft, up, dn]))
-                        }));
+                        })) };
                         // Relit celestial key has the exact day/night and cloud
                         // attenuation conventions used by ordinary live lighting.
                         self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::RcTrace, false);
@@ -3617,11 +3660,14 @@ impl Renderer {
                             ][usize::from(stage)];
                             profiler.write_encoder_timestamp(encoder, pass, end);
                         };
-                        let rc_sky_scale = if self.sun_override { self.sky_world_lighting_strength } else { 1.0 };
+                        let rc_sky_scale = live_gi_strength * if self.sun_override { self.sky_world_lighting_strength * 0.5 } else { 1.0 };
+                        let rc_celestial = rc_celestial.map(|mut sun| { sun.intensity *= live_gi_strength; sun });
                         rc_output = preview.record(&self.device, &self.queue, &mut encoder,
                             Some((&self.targets.ao_depth_view, &normals.view)), view_proj.inverse().to_cols_array_2d(),
                             scene, rt, None, rc_mode, camera_pos_time,
-                            rc_celestial, rc_night, &self.transient_lights, &rc_lamps, self.dynamic_light_brightness, rc_sky, rc_sky_scale, entity_probes_enabled, None, None, &mut rc_timer);
+                            rc_celestial, rc_night, &self.transient_lights, &rc_lamps,
+                            // r_dynamicGI strength: brightness only scales the transient GI lights.
+                            self.dynamic_light_brightness * if rc_shaded { crate::renderer::dynamic_gi_strength() } else { 1.0 }, rc_sky, rc_sky_scale, entity_probes_enabled, None, None, &mut rc_timer);
                         if rc_shaded && rc_output.is_some() {
                             if let Some(world) = self.world.as_ref() {
                                 rc_forward_group = preview.forward_group(&self.device, &self.lighting_layout,
@@ -4655,21 +4701,43 @@ impl Renderer {
                 self.marine_fish.prepare(&self.device, &self.queue, self.upstream_shore_source.as_ref(),
                     &world.ocean_surfaces, camera.position, view_proj, render_height, frame_delta, frame_time,
                     sun, flare_scene_format, self.msaa_samples, self.wireframe_mask & ui::wireframe::FISH != 0,
-                    self.ocean_settings.marine_fish_density);
+                    self.ocean_settings.marine_fish_density, !self.free_spectator);
             } else { self.marine_fish.clear(); }
         } else { self.marine_fish.pause(); }
-        let reef_visible = self.ocean_enabled && self.ocean_settings.reef.enabled && !collision_world_only
+        let reef_visible = self.ocean_enabled && self.ocean_settings.reef.enabled() && !collision_world_only
             && !competitive_no_world && !frame_probe.skip_legacy_world_effects
             && competitive_mask & probe::GRASS == 0 && self.thermal_vision == 0 && !self.shader_complexity_enabled;
+        // Set where the ocean copies the opaque scene before its surface, eye above water: the reef glow then tests
+        // against that copy, since the scene depth it would test against holds the water surface.
+        let mut reef_glow_over_water = false;
         let reef_ao_active = reef_visible && self.ao_fields_enabled && local_occlusion_visible && optical_volumes.is_some();
+        // Each metre of water between the eye and a coral or model counts as 1 + this metres of LOD distance.
+        let reef_tidewater_ready = self.ocean.as_ref().is_some_and(|gpu| gpu.tidewater_medium_ready());
+        let reef_water_extra = self.ocean_settings.water_lod_extra(reef_tidewater_ready);
+        // The reef's default draw distance: how far the underwater medium lets you see, in metres.
+        let reef_visibility = Some(self.ocean_settings.underwater_cull_distance_for_medium(reef_tidewater_ready)
+            / crate::ocean::OCEAN_UNITS_PER_METER).filter(|m| m.is_finite() && *m > 0.0).map_or(110.0, |m| m.min(400.0));
         if reef_visible {
             let reef_sun = self.relit_celestial();
+            // The authored corals' emissive replays into the JKA glow source when it exists.
+            let reef_glow_source = if self.glow_mode.authored() {
+                self.targets.authored_glow.as_ref().map(|t| (t._texture.format(), if t.msaa_view.is_some() { self.msaa_samples } else { 1 }))
+            } else { None };
             if let Some(world) = self.world.as_mut() {
                 if let Some(reef) = world.reef.as_mut() {
                     reef.prepare_frame(&self.device, &self.queue, flare_scene_format, self.msaa_samples,
                         self.ocean_settings.reef, view_proj, camera.position, camera_pos_time[3], reef_sun,
                         world.visibility.as_ref(), world.last_cluster.flatten(), self.pvs_mode != PvsMode::Off, world.view_contents_collision.as_mut(),
-                        self.wireframe_mask & ui::wireframe::REEF != 0, &self.shadow_resources.tidewater_receiver, reef_ao_active);
+                        self.wireframe_mask & ui::wireframe::REEF != 0, &self.shadow_resources.tidewater_receiver, reef_ao_active,
+                        self.pbr_enabled && crate::renderer::PBR_PROFILE_MATERIALS,
+                        reef_glow_source, (self.bsp_model_lod_scale, self.bsp_model_lod_bias, reef_water_extra, reef_visibility), dive_lamp,
+                        self.ocean_settings.blue_water_waves.height);
+                    // Above water the glow tests against the ocean's pre-surface depth copy (see draw_glow).
+                    if self.camera_water_surface <= crate::renderer::NO_WATER_SURFACE {
+                        if let Some(depth) = self.ocean.as_ref().and_then(|ocean| ocean.opaque_scene_depth()) {
+                            reef.prepare_glow_copy(&self.device, depth);
+                        }
+                    }
                 }
             }
         }
@@ -4710,7 +4778,8 @@ impl Renderer {
         // Moving models share one live sky gain in Baked and Realtime. The
         // fullscreen sky pass skips those pixels to avoid a second application.
         let sky_world_baked = false;
-        let model_sky_world = self.sun_override && self.sky_world_lighting_strength > 0.0;
+        let model_sky_world = self.sky_backend != 0 && model_sky_enabled;
+        let model_sky_shared_slot = rc_shared_slot;
         // r_skyWorldGainMode calibration; also needs &self, so read before any field borrow below.
         let sky_gain = self.sky_gain_calibration();
         let blue_water_moon_csm_active = shadow_matrices.is_some()
@@ -4946,7 +5015,7 @@ impl Renderer {
                     && !(crate::renderer::collision_world_only() && self.world.is_some()));
                 // Ponlai's key names its own environment; the atmosphere's is not relit by it.
                 if atmosphere.cached_relight_environment_key != cached_relight_environment_key
-                    && cached_relight_environment_key.is_some() && self.sky_backend != 2 {
+                    && cached_relight_environment_key.is_some() && self.sky_backend == 1 {
                     atmosphere.sky.refresh_environment();
                     atmosphere.force_relight_environment_update();
                 }
@@ -4996,6 +5065,8 @@ impl Renderer {
                 } else { 1.0 };
                 if let Some(ocean) = self.ocean.as_mut().filter(|gpu| gpu.backend() != 0) {
                     ocean.tidewater_exposure = ocean_exposure;
+                    ocean.prepare_shorebreak_source(&mut self.pipeline_jobs, &self.device, self.upstream_shore_source.as_ref());
+                    ocean.prepare_tidewater_water_variants(&mut self.pipeline_jobs, &self.device);
                     ocean.tidewater_sky_lift = if self.sky_backend == 2 { self.ponlai_relight.water_sky_lift() } else { 1.0 };
                     ocean.tidewater_haze = if self.sky_backend == 2 && self.ocean_settings.tidewater.ponlai_sea {
                         self.ponlai_relight.sea_haze().map(|(view, params)| (view.clone(), *params))
@@ -5057,7 +5128,8 @@ impl Renderer {
                         self.river_ninja_entities.as_deref().map(Vec::as_slice).unwrap_or(&[]),
                         |coast| super::super::live_river::load_ninja_ocean_assets(&self.device,&self.queue,&self.base,self.detail_texture_game.as_deref(),coast),
                         &self.ocean_vortices,
-                        || super::super::live_river::load_ninja_vortex_assets(&self.device, &self.queue, &self.base, self.detail_texture_game.as_deref()));
+                        || super::super::live_river::load_ninja_vortex_assets(&self.device, &self.queue, &self.base, self.detail_texture_game.as_deref()),
+                        &mut self.gpu_profiler);
                     self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::OceanPrepare, true);
                     if let Some(started) = native_prepare_started {
                         info.ocean.native_cpu.prepare_ms += started.elapsed().as_secs_f64() * 1000.0;
@@ -6889,7 +6961,12 @@ impl Renderer {
             // Reefs are depth-writing receivers: submit before the water/optics scene copy.
             if reef_visible {
                 if let Some(reef) = world.reef.as_ref() {
+                    self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::ReefMeshes, false);
                     reef.draw(&mut pass);
+                    self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::ReefMeshes, true);
+                    self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::ReefImpostors, false);
+                    reef.draw_impostors(&mut pass);
+                    self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::ReefImpostors, true);
                     // Keep reef lines in the submerged scene: the ocean depth
                     // and refraction composite must see them, just like coral.
                     if self.wireframe_mask & ui::wireframe::REEF != 0 {
@@ -7200,13 +7277,14 @@ impl Renderer {
                             model_sky_world.then_some((&self.dynamic_model_renderer.entity_lighting_buffer,
                                 crate::renderer::models::types::ENTITY_SKY_WORLD_OFFSET,
                                 self.sky_world_lighting_strength, self.sky_world_light_isolation)),
-                            sky_gain, if self.sky_backend == 2 { self.ponlai_relight.environment() } else { None },
+                            sky_gain, if model_sky_shared_slot { self.relight_sky.environment() }
+                                else if self.sky_backend == 2 { self.ponlai_relight.environment() } else { None },
                             Some(&mut self.gpu_profiler));
-                        self.dynamic_model_renderer.sky_world_refreshed = model_sky_lit;
+                        if self.sky_backend != 0 { self.dynamic_model_renderer.sky_world_refreshed = model_sky_lit; }
                         self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterClouds, true);
                     }
                 } else {
-                    self.dynamic_model_renderer.sky_world_refreshed = false;
+                    if self.sky_backend != 0 { self.dynamic_model_renderer.sky_world_refreshed = false; }
                 }
                 // Light submerged receivers before atmospheric scattering is added.
                 if let Some(ocean) = self.ocean.as_ref().filter(|gpu| gpu.backend() != 0) {
@@ -7254,6 +7332,9 @@ impl Renderer {
                 if let Some(ocean) = self.ocean.as_ref().filter(|gpu| gpu.backend() != 0 && native_capture_needed) {
                     self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterSceneCapture, false);
                     ocean.capture_original_scene(&self.device, &mut encoder, color_view, &self.targets.depth_view);
+                    reef_glow_over_water = reef_visible && self.camera_water_surface <= crate::renderer::NO_WATER_SURFACE
+                        && world.reef.as_ref().and_then(|reef| reef.glow_copy_view())
+                            .zip(ocean.opaque_scene_depth()).is_some_and(|(bound, copied)| bound == copied);
                     self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterSceneCapture, true);
                 }
                 let optical_ocean = self
@@ -7825,7 +7906,15 @@ impl Renderer {
                 }
                 if let Some(ocean) = self.ocean.as_ref().filter(|gpu| self.ocean_settings.surface_pixels
                     && gpu.backend() != 0 && !hybrid_godot_surface) {
-                    let (drawn, horizon_only, horizon_triangles) = ocean.draw_original_surfaces(&mut pass, ocean_drawn, coast_adaptive);
+                    let (mut drawn, horizon_only, horizon_triangles) = ocean.draw_original_surfaces(&mut pass, ocean_drawn, coast_adaptive);
+                    // Tidewater ShoreBreak lip, directly after the water as before.
+                    if ocean.tidewater_spray_active()
+                        && self.ocean_settings.tidewater.ab & crate::ocean::AB_SHORE_NO_RIBBON == 0 {
+                        use crate::ocean::{ShorePhase, ShoreTimer};
+                        self.gpu_profiler.pass(&mut pass, ShorePhase::Ribbon, false);
+                        drawn += ocean.draw_tidewater_shore(&mut pass, ocean_drawn);
+                        self.gpu_profiler.pass(&mut pass, ShorePhase::Ribbon, true);
+                    }
                     // Distance modes run the expensive original fragment only
                     // nearby, feathered over the genuine reduced far image.
                     ocean.draw_original_near_detail(&mut pass, ocean_drawn);
@@ -7903,13 +7992,14 @@ impl Renderer {
                             model_sky_world.then_some((&self.dynamic_model_renderer.entity_lighting_buffer,
                                 crate::renderer::models::types::ENTITY_SKY_WORLD_OFFSET,
                                 self.sky_world_lighting_strength, self.sky_world_light_isolation)),
-                            sky_gain, if self.sky_backend == 2 { self.ponlai_relight.environment() } else { None },
+                            sky_gain, if model_sky_shared_slot { self.relight_sky.environment() }
+                                else if self.sky_backend == 2 { self.ponlai_relight.environment() } else { None },
                             Some(&mut self.gpu_profiler));
-                        self.dynamic_model_renderer.sky_world_refreshed = model_sky_lit;
+                        if self.sky_backend != 0 { self.dynamic_model_renderer.sky_world_refreshed = model_sky_lit; }
                         self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::BlueWaterClouds, true);
                     }
                 } else {
-                    self.dynamic_model_renderer.sky_world_refreshed = false;
+                    if self.sky_backend != 0 { self.dynamic_model_renderer.sky_world_refreshed = false; }
                 }
                 // The unsplit water path formerly attributed aerial compositing
                 // to BlueWaterClouds; time it in the same bucket as the split path.
@@ -8550,8 +8640,16 @@ impl Renderer {
                 && self.ocean_settings.blue_water_underwater_mode != 4
                 && (self.ocean_settings.blue_water_underwater_mode != 3
                     || self.camera_water_surface > crate::renderer::NO_WATER_SURFACE);
-            if native_spindrift || native_weather || lake_ninja_active || lake_source_active || blue_underwater_active {
+            let tidewater_spray = render_ocean && self.ocean_settings.surface_pixels
+                && self.ocean_settings.tidewater.ab & crate::ocean::AB_SHORE_NO_SPRAY == 0
+                && self.ocean.as_ref().is_some_and(|gpu| gpu.tidewater_spray_active());
+            if tidewater_spray || native_spindrift || native_weather || lake_ninja_active || lake_source_active || blue_underwater_active {
                 drop(pass);
+                if tidewater_spray {
+                    if let Some(ocean) = self.ocean.as_mut() {
+                        ocean.draw_tidewater_spray(&self.device, &mut encoder, color_view, resolve_target, &self.targets.depth_view, &mut self.gpu_profiler);
+                    }
+                }
                 if native_spindrift {
                     let flash = self.blue_water_sky.as_ref().map_or(0.0, |sky| sky.flash());
                     if let Some(ocean) = self.ocean.as_mut() {
@@ -9297,6 +9395,12 @@ impl Renderer {
                             draw_fluid_patches(&mut glow_pass, &self.ninja_slime, &self.live_rivers, water, &self.camera_bind_group, world, true);
                         }
                     }
+                    // Authored corals' emissive maps. Last: it rebinds groups 0 and 1.
+                    if reef_visible {
+                        if let Some(reef) = self.world.as_ref().and_then(|w| w.reef.as_ref()) {
+                            reef.draw_glow(&mut glow_pass, reef_glow_over_water);
+                        }
+                    }
                 }
             }
             // BSP shader complexity: real per-pixel accumulation of estimated stage cost.
@@ -9623,10 +9727,28 @@ impl Renderer {
             self.ao_fields.draw(
                 &self.device, &self.queue, &mut encoder, dynamic_models, &inline_casters, reef_casters,
                 &self.targets.depth_view, scene_output, view_proj,
+                camera.position, crate::renderer::ao_fields::model_range_units(self.bsp_model_lod_scale),
+                // Water crossed between the eye and the model counts extra toward its LOD distance.
+                (&self.water_boxes[..], self.world.as_ref().map_or(&crate::ocean::OceanMasks::default(), |w| &*w.ocean_masks), reef_water_extra),
                 (render_width, render_height), flare_scene_format, self.msaa_samples,
             );
         }
         if let Some(frame) = capsule_frame.as_ref().filter(|frame| frame.has_draws()) {
+            // cg_shadows 3: depth-only entity pipelines and one light camera
+            // per atlas tile. A pipeline still compiling skips the tile draws.
+            if frame.map_tiles() > 0 {
+                // Same as entity_shadow_unclipped_depth(); a field read here
+                // because scene_output still borrows self mutably.
+                let unclipped = self.device.features().contains(wgpu::Features::DEPTH_CLIP_CONTROL);
+                self.dynamic_model_renderer.ensure_character_map_pipelines(
+                    &mut self.pipeline_jobs, &self.device, unclipped);
+                if self.character_shadow_cameras.is_none() {
+                    self.character_shadow_cameras = Some(crate::renderer::lighting::entity_shadows::EntityShadowState::with_count(
+                        &self.device, &self.camera_layout, crate::renderer::lighting::capsule_shadows::MAX_MAP_DRAWS,
+                        &self.weather.rain.gpu.wind_noise_view, &self.weather.rain.gpu.wind_noise_sampler));
+                }
+            }
+            let map_cameras = self.character_shadow_cameras.as_ref().filter(|_| frame.map_tiles() > 0);
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::CapsuleShadows, false);
             self.capsule_shadows.draw(
                 &self.device, &self.queue, &mut encoder, &mut self.gpu_profiler, scene_output,
@@ -9641,6 +9763,7 @@ impl Renderer {
                         .all(|(cached, rendered)| cached.is_some_and(|c| c.generation == *rendered))),
                 self.sun_override, &self.shadow_resources._array_view,
                 &self.shadow_resources.sky_array_view,
+                map_cameras,
             );
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::CapsuleShadows, true);
         }

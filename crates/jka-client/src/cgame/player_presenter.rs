@@ -220,6 +220,14 @@ pub(crate) struct SaberGrip {
     pub(crate) axes: [[f32; 3]; 3],
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FishAnchor {
+    pub point: [f32;3],
+    pub forward: [f32;3],
+    pub speed:f32,
+    pub slots:crate::profile_wire::FishSling,
+}
+
 pub struct PlayerPresenter {
     /// This frame's force-power FX requests (drained by the caller).
     fx_requests: Vec<PlayerFxRequest>,
@@ -234,7 +242,7 @@ pub struct PlayerPresenter {
     remote_fishing_hands: HashMap<u16,(SaberGrip,[f32;3],i32)>,
     fish_sling_local: Option<(u16,crate::profile_wire::FishSling)>,
     fish_sling_remote: bool,
-    fish_sling_anchors: HashMap<u16,([f32;3],[f32;3],crate::profile_wire::FishSling)>,
+    fish_sling_anchors: HashMap<u16,FishAnchor>,
     /// TaystJK cent->breathPuffTime, separate per client, in server milliseconds.
     breath_puff_times: HashMap<u16, i32>,
     /// Per-entity S_GetVoiceVolume > 0, sampled from the existing audio backend.

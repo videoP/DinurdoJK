@@ -157,16 +157,29 @@ struct SliderRange {
     step: f32,
     current: f32,
     logarithmic: bool,
+    /// Segmented track: this value sits at the middle of the track and is a
+    /// detent, with `min..pivot` and `pivot..max` each linear over one half.
+    pivot: Option<f32>,
 }
 
 impl SliderRange {
     // Shifted exponential/logarithmic pair: unlike a pure logarithmic slider,
     // this retains a true zero and both endpoints. Only the UI track is warped.
     const LOG_SPAN: f32 = 1000.0;
+    /// Track fraction on each side of a segmented slider's detent that snaps to it.
+    const DETENT: f32 = 0.025;
 
     fn fraction(self, value: f32) -> f32 {
         if self.max <= self.min {
             return 0.0;
+        }
+        if let Some(pivot) = self.pivot {
+            let value = value.clamp(self.min, self.max);
+            return if value <= pivot {
+                0.5 * (value - self.min) / (pivot - self.min)
+            } else {
+                0.5 + 0.5 * (value - pivot) / (self.max - pivot)
+            };
         }
         let t = (value - self.min) / (self.max - self.min);
         if self.logarithmic {
@@ -184,12 +197,23 @@ impl SliderRange {
         if self.logarithmic && fraction >= 1.0 {
             return self.max;
         }
-        let t = if self.logarithmic {
-            (fraction * Self::LOG_SPAN.ln_1p()).exp_m1() / Self::LOG_SPAN
+        let mut value = if let Some(pivot) = self.pivot {
+            if (fraction - 0.5).abs() <= Self::DETENT {
+                return pivot;
+            }
+            if fraction < 0.5 {
+                self.min + (pivot - self.min) * fraction * 2.0
+            } else {
+                pivot + (self.max - pivot) * (fraction - 0.5) * 2.0
+            }
         } else {
-            fraction
+            let t = if self.logarithmic {
+                (fraction * Self::LOG_SPAN.ln_1p()).exp_m1() / Self::LOG_SPAN
+            } else {
+                fraction
+            };
+            self.min + (self.max - self.min) * t
         };
-        let mut value = self.min + (self.max - self.min) * t;
         if self.step > 0.0 {
             value = (value / self.step).round() * self.step;
         }
@@ -437,10 +461,10 @@ impl Rows {
     pub(in crate::app) fn slider(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str,
         value: f32, min: f32, max: f32, step: f32) {
         let decimals = step_decimals(step);
-        let range = SliderRange { min, max, step, current: value, logarithmic: false };
+        let range = SliderRange { min, max, step, current: value, logarithmic: false, pivot: None };
         let fraction = range.fraction(value);
         let text = format!("{value:.decimals$}");
-        self.row(id, label, help, cvar, Control::Slider { fraction, text, lock: None });
+        self.row(id, label, help, cvar, Control::Slider { fraction, text, lock: None, stop: None });
         if let Some(slot) = self.ranges.last_mut() {
             *slot = Some(range);
         }
@@ -460,6 +484,18 @@ impl Rows {
         {
             range.logarithmic = true;
             *fraction = range.fraction(range.current);
+        }
+    }
+
+    /// Split the last slider's track in two at `pivot` (strictly inside its
+    /// range): each side gets half the track and `pivot` is a detent.
+    pub(in crate::app) fn segmented_last(&mut self, pivot: f32) {
+        if let (Some(Some(range)), Some(Item { kind: ItemKind::Row { control: Control::Slider { fraction, stop, .. }, .. }, .. })) =
+            (self.ranges.last_mut(), self.items.last_mut())
+        {
+            range.pivot = Some(pivot);
+            *fraction = range.fraction(range.current);
+            *stop = Some(0.5);
         }
     }
 
@@ -1584,7 +1620,8 @@ impl App {
         }
         // A console/config value may be finer than the UI step. Still let the
         // logarithmic slider explicitly reach its exact endpoints.
-        let unchanged = if range.logarithmic && (value == range.min || value == range.max) {
+        let unchanged = if (range.logarithmic && (value == range.min || value == range.max))
+            || range.pivot == Some(value) {
             value == range.current
         } else {
             (value - range.current).abs() < (range.step * 0.5).max(1e-5)

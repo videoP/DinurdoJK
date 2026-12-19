@@ -14,6 +14,7 @@
 
 pub(super) mod algorithm;
 mod cache;
+mod normal;
 mod project;
 mod simplify;
 mod source;
@@ -38,6 +39,10 @@ const MAX_QUALITY: u8 = 2;
 const PARALLAX_SCALE: [f32; 2] = [0.06, -0.03];
 /// Version of the generated-height synthesis, part of its cache key.
 const GENERATED_HEIGHT_KIND: &str = "generated-rend2-v1";
+/// Version of the normal-map integration (hmm/normal.rs), part of its cache key.
+/// Bump with any change to its constants or algorithm; max_tex_size is already
+/// in every settings hash, and the content hash covers the normal's pixels.
+const AUTHORED_NORMAL_KIND: &str = "authored-normal-integrated-v1";
 
 fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
@@ -152,15 +157,95 @@ struct Height {
 
 enum Found {
     Ready(Arc<SourceEntry>),
+    /// A mesh found through the in-memory alias of an integrated normal map.
+    ReadyNormal(Arc<SourceEntry>),
     Height(Height),
     Missing(&'static str),
+}
+
+/// r_hmmHeightFromNormal state and its map-preparation counters.
+#[derive(Default)]
+struct NormalSource {
+    enabled: bool,
+    /// Largest integration grid edge: r_hmmMaxTexSize, capped by the integrator.
+    max_size: u32,
+    integrated: usize,
+    flat: usize,
+    /// Authored normal maps that were unreadable, undecodable or not normals.
+    rejected: usize,
+    /// Integration only (decode, scale, solve), separate from meshing.
+    ms: f64,
+}
+
+/// Relief from an authored normal-only map (r_hmmHeightFromNormal, r_hmm 2).
+/// `None` when the material has no usable authored normal, so the caller runs the
+/// Rend2 fallback unchanged. Never uses a Rend2-generated normal: the bytes are
+/// read from the asset providers, not from the registered textures.
+fn height_from_normal(
+    stage: &MaterialStage,
+    base: usize,
+    textures: &Textures,
+    assets: &mut AssetSearchPath,
+    resolver: &mut Resolver,
+    normal: &mut NormalSource,
+) -> Option<Found> {
+    let (name, bytes) = textures.read_authored_normal(assets, base, stage.enhancements.authored_normal.as_deref())?;
+    let (found, alias) = resolver.alias(&name, AUTHORED_NORMAL_KIND, &bytes);
+    if let Some(entry) = found {
+        rverbose!(1, "[HMM] normal source {name}: mesh cache hit, no integration");
+        return Some(Found::ReadyNormal(entry));
+    }
+    let started = std::time::Instant::now();
+    // Linear data: no sRGB decode, no mip chain.
+    let Ok(image) = crate::materials::decode_texture_data_with_color_space(&name, &bytes, false, false, false) else {
+        normal.rejected += 1;
+        rverbose!(1, "[HMM] normal source {name}: undecodable, using the Rend2 height");
+        return None;
+    };
+    let texels = image.width as usize * image.height as usize;
+    let Some(rgba) = image.rgba.get(..texels.checked_mul(4)?) else {
+        normal.rejected += 1;
+        return None;
+    };
+    let plane = |channel: usize| rgba.chunks_exact(4).map(|pixel| pixel[channel]).collect::<Vec<u8>>();
+    let limit = normal.max_size.min(normal::INTEGRATION_LIMIT);
+    let (x_plane, width, height) = source::prepare_heightmap(plane(0), image.width, image.height, limit);
+    let (y_plane, _, _) = source::prepare_heightmap(plane(1), image.width, image.height, limit);
+    let Some(integrated) = normal::integrate(&x_plane, &y_plane, width, height) else {
+        normal.rejected += 1;
+        rverbose!(1, "[HMM] normal source {name}: not a usable normal map, using the Rend2 height");
+        return None;
+    };
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    normal.ms += ms;
+    normal.integrated += 1;
+    normal.flat += usize::from(integrated.flat);
+    rverbose!(
+        1,
+        "[HMM] normal source {name}: integrated {}x{} -> {}x{} in {ms:.1} ms, peak {:.2} texels{}",
+        image.width,
+        image.height,
+        width,
+        height,
+        integrated.peak_texels,
+        if integrated.flat { " (flat)" } else { "" }
+    );
+    Some(Found::Height(Height {
+        resource: name,
+        kind: AUTHORED_NORMAL_KIND,
+        samples: integrated.samples,
+        width,
+        height,
+        alias: Some(alias),
+    }))
 }
 
 /// Upstream `preparesourcemesh`: find the material's height image. JKA has no
 /// TEX_DEPTH slot; heights come from the PBR material's height texture when
 /// r_pbr loaded it, otherwise from the same `_nh` (alpha) / `_height` (red)
-/// companions read here without registering them, otherwise (r_hmm 2) from the
-/// Rend2 generated-normal height of the diffuse image.
+/// companions read here without registering them, otherwise (r_hmm 2 with
+/// r_hmmHeightFromNormal) from the integrated authored normal map, otherwise
+/// (r_hmm 2) from the Rend2 generated-normal height of the diffuse image.
 fn find_height(
     stage: &MaterialStage,
     base: usize,
@@ -168,6 +253,7 @@ fn find_height(
     assets: &mut AssetSearchPath,
     resolver: &mut Resolver,
     generate: bool,
+    normal: &mut NormalSource,
 ) -> Found {
     if let Some(index) = stage.enhancements.height_texture {
         let (channel, kind) = if stage.enhancements.height_from_alpha { (3, "authored-alpha") } else { (0, "authored-red") };
@@ -207,6 +293,11 @@ fn find_height(
     if !generate {
         return Found::Missing("no height map (r_hmm 2 generates one)");
     }
+    if normal.enabled {
+        if let Some(found) = height_from_normal(stage, base, textures, assets, resolver, normal) {
+            return found;
+        }
+    }
     match textures.generated_height(base) {
         Some((samples, width, height)) => Found::Height(Height {
             resource: textures.images[base].label.clone(),
@@ -231,8 +322,17 @@ pub(super) fn material_sources(
     let options = options(settings);
     let mut resolver = Resolver::new(root, options);
     let mut rejected = BTreeMap::<&'static str, usize>::new();
-    let mut by_image = BTreeMap::<(usize, bool), Option<Request>>::new();
+    // Keyed by the diffuse, whether a PBR height was loaded, and (r_hmmHeightFromNormal
+    // only) the stage's explicit normal path: two shaders can share a diffuse and
+    // name different normal maps, and those must not share one relief mesh.
+    let mut by_image = BTreeMap::<(usize, bool, Option<String>), Option<Request>>::new();
+    let mut normal = NormalSource {
+        enabled: settings.height_from_normal && settings.mode >= 2,
+        max_size: settings.max_tex_size,
+        ..NormalSource::default()
+    };
     let (mut eligible, mut from_pbr, mut from_companion, mut generated) = (0, 0, 0, 0);
+    let (mut from_normal, mut from_normal_cached) = (0, 0);
     let requests = materials
         .iter()
         .map(|material| {
@@ -255,7 +355,11 @@ pub(super) fn material_sources(
                 return None;
             }
             eligible += 1;
-            let key = (base, stage.enhancements.height_texture.is_some());
+            let key = (
+                base,
+                stage.enhancements.height_texture.is_some(),
+                normal.enabled.then(|| stage.enhancements.authored_normal.clone()).flatten(),
+            );
             if let Some(request) = by_image.get(&key) {
                 return request.as_ref().map(|request| match request {
                     Request::Ready(entry) => Request::Ready(Arc::clone(entry)),
@@ -263,9 +367,13 @@ pub(super) fn material_sources(
                     Request::Failed => Request::Failed,
                 });
             }
-            let request = match find_height(stage, base, textures, assets, &mut resolver, settings.mode >= 2) {
+            let request = match find_height(stage, base, textures, assets, &mut resolver, settings.mode >= 2, &mut normal) {
                 Found::Ready(entry) => {
                     from_companion += 1;
+                    Some(Request::Ready(entry))
+                }
+                Found::ReadyNormal(entry) => {
+                    from_normal_cached += 1;
                     Some(Request::Ready(entry))
                 }
                 Found::Missing(reason) => {
@@ -275,6 +383,7 @@ pub(super) fn material_sources(
                 Found::Height(height) => {
                     match height.kind {
                         GENERATED_HEIGHT_KIND => generated += 1,
+                        AUTHORED_NORMAL_KIND => from_normal += 1,
                         _ if height.alias.is_some() => from_companion += 1,
                         _ => from_pbr += 1,
                     }
@@ -313,6 +422,12 @@ pub(super) fn material_sources(
         materials.len(),
         sources.iter().flatten().count()
     );
+    if normal.enabled {
+        println!(
+            "[HMM] height from normal: {from_normal} materials integrated from authored normals ({} unique maps, {} flat, {} rejected), {from_normal_cached} from the mesh cache; {:.0} ms integration",
+            normal.integrated, normal.flat, normal.rejected, normal.ms
+        );
+    }
     if !rejected.is_empty() {
         println!("[HMM] materials skipped: {}", format_counts(&rejected));
     }

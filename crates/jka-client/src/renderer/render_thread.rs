@@ -273,8 +273,6 @@ fn enforce_visibility_debug_policy(
             renderer.debug_volumes.entities_enabled = false;
         }
         renderer.set_cull_debug(if policy.world_allowed { policy.cull_debug } else { crate::ui::CullDebugMode::Off });
-        renderer.capsule_shadow_debug = policy.world_allowed && policy.capsule_shadow_debug
-            && renderer.thermal_vision == 0 && renderer.capsule_shadow_geometry == 0;
     }
     *previous = Some(policy);
 }
@@ -512,6 +510,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetPbrSettings { .. } => "SetPbrSettings",
         RenderCommand::SetCascadedShadows(..) => "SetCascadedShadows",
         RenderCommand::SetCullDebug(..) => "SetCullDebug",
+        RenderCommand::SetShadowMapSize(..) => "SetShadowMapSize",
         RenderCommand::SetFoliageWind(..) => "SetFoliageWind",
         RenderCommand::SetLavaPromotion(..) => "SetLavaPromotion",
         RenderCommand::SetPom(..) => "SetPom",
@@ -963,13 +962,12 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         halation: video.halation,
         ssao: video.ssao,
         ao_fields: video.ao_fields,
-        capsule_shadow_geometry: video.capsule_shadow_geometry,
+        character_shadow_map_size: video.character_shadow_map_size,
+        character_shadow_softness: video.character_shadow_softness,
+        character_shadow_max_tiles: video.character_shadow_max_tiles,
+        character_shadow_blur_quality: video.character_shadow_blur_quality,
         capsule_shadow_max_lights: video.capsule_shadow_max_lights,
-        capsule_shadow_inflate: video.capsule_shadow_inflate,
-        capsule_shadow_extend: video.capsule_shadow_extend,
-        capsule_shadow_min_softness: video.capsule_shadow_min_softness,
         capsule_shadow_direct_strength: video.capsule_shadow_direct_strength,
-        capsule_shadow_debug: video.capsule_shadow_debug,
         static_bsp_ao: video.static_bsp_ao,
         static_bsp_ao_texel: video.static_bsp_ao_texel,
         static_bsp_ao_samples: video.static_bsp_ao_samples,
@@ -993,7 +991,8 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         sun_pitch: video.sun_pitch,
         sun_intensity: video.sun_intensity,
         sun_shadow_strength: video.sun_shadow_strength,
-        sun_lighting: effective_lighting.sun_lighting,
+        sun_lighting: effective_lighting.sun_lighting > 0.0,
+        sun_light_scale: effective_lighting.sun_lighting,
         sun_color: video.sun_color,
         sun_visibility: video.sun_visibility,
         entity_sun_lighting: video.effective_entity_sun_lighting(),
@@ -1005,6 +1004,7 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         baked_local_method: crate::renderer::BAKED_LOCAL_METHOD,
         baked_sky_method: crate::renderer::BAKED_SKY_METHOD,
         baked_sun_angular_diameter: video.baked_sun_angular_diameter,
+        baked_moon_angular_diameter: video.baked_moon_angular_diameter,
         lightmap_signal: video.lightmap_signal,
         sun_receiver_normals: video.sun_receiver_normals,
         sun_terminator: video.sun_terminator,
@@ -1012,6 +1012,9 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         sky_world_light_isolation: effective_lighting.sky_world_light_isolation,
         sky_world_gain_mode: effective_lighting.sky_world_gain_mode,
         sky_world_lighting_strength: effective_lighting.sky_world_lighting_strength,
+        relight_sun_color_mode: effective_lighting.relight_sun_color_mode,
+        relight_sky_color_mode: effective_lighting.relight_sky_color_mode,
+        relight_sky_color: effective_lighting.relight_sky_color,
         baked_sun_shadow_map: video.baked_sun_shadow_map,
         baked_sun_edge_softness: video.baked_sun_edge_softness,
         baked_sun_direct_limit: video.baked_sun_direct_limit,
@@ -1166,6 +1169,7 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         video.deluxe_mapping,
         video.deluxe_specular,
     );
+    renderer.set_shadow_map_size(video.shadow_map_size);
     renderer.request_cascaded_shadows(video.effective_shadow_mode());
     renderer.set_cull_debug(video.cull_debug);
     renderer.foliage_wind_enabled = video.foliage_wind;
@@ -1397,7 +1401,7 @@ pub(in crate::renderer) fn render_thread_main(
     // sample cannot tell a ~3ms cascade frame from a ~0.04ms idle frame, and
     // either one read alone gives the wrong answer about what the ocean costs.
     // Accumulate min/avg/max across the trace window for those passes instead.
-    const TRACE_GPU_PASSES: [GpuPass; 9] = [
+    const TRACE_GPU_PASSES: [GpuPass; 18] = [
         GpuPass::Frame,
         GpuPass::OceanSim,
         GpuPass::CoastalSim,
@@ -1410,6 +1414,16 @@ pub(in crate::renderer) fn render_thread_main(
         GpuPass::RiverDraw,
         // Native ocean prepare (Coast fluid sim ticks on some frames only).
         GpuPass::OceanPrepare,
+        // Tidewater ShoreBreak, slots 9..=17 ([JKA SHORE PERF]).
+        GpuPass::ShoreCrests,
+        GpuPass::ShoreGrid,
+        GpuPass::ShoreParticles,
+        GpuPass::ShoreExit,
+        GpuPass::ShoreRibbon,
+        GpuPass::ShoreSprayVolume,
+        GpuPass::ShoreSand,
+        GpuPass::ShoreResolve,
+        GpuPass::ShoreDroplets,
     ];
     let mut trace_gpu_sum = [0.0_f64; TRACE_GPU_PASSES.len()];
     let mut trace_gpu_min = [f64::INFINITY; TRACE_GPU_PASSES.len()];
@@ -2310,6 +2324,9 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::SetCascadedShadows(mode)) => {
                         renderer.request_cascaded_shadows(mode);
                     }
+                    Ok(RenderCommand::SetShadowMapSize(size)) => {
+                        renderer.set_shadow_map_size(size);
+                    }
                     Ok(RenderCommand::SetCullDebug(mode)) => {
                         renderer.set_cull_debug(mode);
                     }
@@ -2469,6 +2486,7 @@ pub(in crate::renderer) fn render_thread_main(
                         chat_lines,
                         console_notify_lines,
                         center_print,
+                        fishing,
                         demo_timeline,
                         prediction_debug,
                         crosshair_target,
@@ -2500,6 +2518,7 @@ pub(in crate::renderer) fn render_thread_main(
                             chat_lines,
                             console_notify_lines,
                             center_print,
+                            fishing,
                             demo_timeline,
                             prediction_debug,
                             crosshair_target,
@@ -3056,6 +3075,7 @@ pub(in crate::renderer) fn render_thread_main(
                 if let Some(capture) = renderer.studio_capture_queue.pop_front() {
                     return renderer.render_studio_capture(capture);
                 }
+                renderer.dynamic_model_renderer.static_impostor_frame = None;
                 if let Some(scene) = snapshot.studio_scene.as_ref().filter(|_|
                     renderer.studio_world_viewport.is_some() || renderer.studio_export_size.is_some()) {
                     return renderer.render_studio_scene(scene);
@@ -3067,7 +3087,11 @@ pub(in crate::renderer) fn render_thread_main(
                 }
                 if let Some(ocean)=renderer.ocean.as_mut(){
                     ocean.set_fishing_wave_request(if preparation_only{None}else{snapshot.fishing_wave});
+                    ocean.set_free_spectator(snapshot.free_spectator);
                 }
+                renderer.dive_lamp_view = snapshot.player_view;
+                renderer.free_spectator = snapshot.free_spectator;
+                renderer.dynamic_model_renderer.static_impostor_frame = snapshot.static_impostors.clone();
                 renderer.render(
                     &frame_camera,
                     snapshot.player_position,
@@ -4179,6 +4203,18 @@ pub(in crate::renderer) fn render_thread_main(
                         trace_gpu_max[slot],
                     )
                 });
+            if trace_gpu_n[9..18].iter().any(|n| *n > 0) {
+                let shore_avg: f64 = (9..18)
+                    .filter(|&slot| trace_gpu_n[slot] > 0)
+                    .map(|slot| trace_gpu_sum[slot] / trace_gpu_n[slot] as f64)
+                    .sum();
+                println!(
+                    "[JKA SHORE PERF] avg/min/max_ms crests={} grid={} particles={} exit={} ribbon={} spray_volume={} sand={} resolve={} droplets={} sum_avg={:.4} frame={}",
+                    gpu_window[9], gpu_window[10], gpu_window[11], gpu_window[12], gpu_window[13],
+                    gpu_window[14], gpu_window[15], gpu_window[16], gpu_window[17],
+                    shore_avg, gpu_window[0],
+                );
+            }
             if !renderer.live_rivers.is_empty() {
                 println!(
                     "[JKA RIVER PERF] avg/min/max_ms sim={} solve={} draw={} frame={} paused={}",

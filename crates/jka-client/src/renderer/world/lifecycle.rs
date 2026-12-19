@@ -198,6 +198,13 @@ impl Renderer {
         // Start the pure-CPU weather heightfield solve immediately so it overlaps
         // GPU/world upload. First rain enable should normally only upload the
         // already-computed field instead of stalling the render thread.
+        // Reflected water light reads the water brushes and the same blockers
+        // (for open sky over the water) before rain takes them.
+        let water_field = crate::renderer::lighting::water_caustics::build_field(
+            &map.water_brush_bounds, map.weather_occlusion.as_ref());
+        if self.shadow_resources.water_caustics.install(&self.device, &self.queue, water_field) {
+            self.rebuild_weather_surface_receiver_bind_group();
+        }
         let weather_occlusion = map.weather_occlusion.take();
         self.weather.rain.start_map_occlusion(weather_occlusion);
         self.inspector_vertex_range = None;
@@ -377,7 +384,7 @@ impl Renderer {
             &self.grass_renderer,
             &self.surface_sprite_effect_renderer,
             self.ocean_enabled,
-            self.ocean_settings.reef.enabled,
+            self.ocean_settings.reef.enabled(),
             self.compress_pbr_companions(),
             self.picmip,
             if self.bc_compression_supported { self.texture_compression } else { 0 },
@@ -418,6 +425,9 @@ impl Renderer {
         self.shadow_resources.last_csm_mode = None;
         self.rc_cached_preview = None;
         self.world_gi_status = None;
+        if let Some(reef) = world.reef.as_mut() {
+            reef.load_assets(&self.base, self.detail_texture_game.as_deref());
+        }
         self.world = Some(world);
         self.install_promoted_rivers(&river_plans, river_mode);
         self.write_material_enhancement_settings();
@@ -700,6 +710,9 @@ impl Renderer {
         self.inspector_entity_num = None;
         self.surface_deformation.clear(&self.queue);
         self.weather.rain.start_map_occlusion(None);
+        if self.shadow_resources.water_caustics.install(&self.device, &self.queue, None) {
+            self.rebuild_weather_surface_receiver_bind_group();
+        }
         let scene_format_before_fog = self.scene_format();
         self.weather
             .fog

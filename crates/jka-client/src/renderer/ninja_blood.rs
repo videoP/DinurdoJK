@@ -86,6 +86,9 @@ struct BloodUniform {
     liquid: [f32; 4],
     cloud_centre: [f32; 4],
     cloud_shape: [f32; 4],
+    // Relit runtime sun share, as the model path's classic_sun_directed/direction.
+    sun_directed: [f32; 4],
+    sun_direction: [f32; 4],
 }
 impl NinjaBloodState {
     fn set_scene(&mut self, scene: Option<BloodScene>) {
@@ -252,6 +255,8 @@ impl Renderer {
             return;
         };
         let target = (format, self.msaa_samples, super::depth_format());
+        // Same sun swap the model path applies when no relit grid is cached.
+        let relight = self.entity_sun_relight();
         let result = (|| -> Result<(), String> {
             let gpu = self.ninja_blood.gpu.as_mut().expect("blood GPU initialized");
             gpu.active_pipeline = gpu.pipelines.iter().position(|(t, _, _)| *t == target);
@@ -371,7 +376,7 @@ impl Renderer {
                     |v: [f32; 3]| Vec3::from_array(crate::scene::render_position(v));
                 let centre = render_vector(pool.origin);
                 let lighting = light_grid
-                    .and_then(|g| g.sample_classic_entity_light(pool.origin))
+                    .and_then(|g| super::sample_entity_classic_light(g, pool.origin, relight))
                     .unwrap_or_default();
                 let wetness = 1.0 - (scene.time_ms.saturating_sub(pool.last_ink_ms).max(0) as f32
                     / 10_000.0).clamp(0.0, 1.0);
@@ -404,6 +409,8 @@ impl Renderer {
                     cloud_shape: [cloud_radius, cloud_height,
                         crate::ninja_fire_debug::CM_PER_MAP_UNIT / gpu.desc.extent_cm[0],
                         crate::ninja_fire_debug::CM_PER_MAP_UNIT / gpu.desc.extent_cm[1]],
+                    sun_directed: (Vec3::from_array(lighting.sun_directed) / 255.0).extend(0.0).to_array(),
+                    sun_direction: Vec3::from_array(lighting.sun_direction).extend(0.0).to_array(),
                 };
                 slot.distance2 = camera.position.distance_squared(centre);
                 self.queue

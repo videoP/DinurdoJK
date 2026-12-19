@@ -2,6 +2,8 @@
 //! No server entity, weapon ID, persistent inventory, or ocean shader changes.
 //! Slung trophies are session-only appearance data; dropped fish are local FX.
 mod mechanics;
+mod spray;
+mod interface;
 mod species;
 mod visuals;
 mod water;
@@ -13,7 +15,7 @@ mod reel_audio;
 mod chase_camera;
 pub(in crate::app) use chase_camera::shoulder_view as fishing_shoulder_view;
 pub(super) use remote::RemoteFishing;
-use self::mechanics::{Bite,Fight,Outcome,Phase,Rng};
+use self::mechanics::{Bite,Fight,Outcome,Phase,Rng,Move};
 use self::species::SPECIES;
 use super::{App,OverlayMode,SessionPhase};
 use crate::{camera::Camera,cgame::player_presenter::SaberGrip,renderer::DynamicModelSurface,scene};
@@ -33,29 +35,28 @@ const EMPTY_SPOOL_LIMIT:f32=60.0;
 const LURE_SINK_RATE:f32=1.5;
 struct Species {name:&'static str,kg:[f32;2],lw:[f32;2],habitat:[f32;5],fight:f32,stamina:f32,time:u8,rarity:f32,anchor:[f32;3],mesh:&'static str}
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
-enum State{#[default] Stowed,Idle,Windup,Flick,Flying,Floating,Fighting,Retrieving,Landing}
+enum State{#[default] Stowed,Idle,Windup,Flick,Flying,Floating,Fighting,Retrieving,Landing,Broken}
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
 enum Tackle{#[default] Bobber,SinkingLure}
 impl Tackle{fn name(self)->&'static str{match self{Self::Bobber=>"Surface bobber",Self::SinkingLure=>"Sinking lure"}}}
 #[derive(Clone,Copy)]
 struct Pose {elev:f32,side:f32,hand:Vec3}
 fn pose(s:State)->Pose{let (elev,side,hand)=match s{
-    State::Stowed=>(-0.9,0.35,[0.3,-0.62,-0.25]),State::Idle=>(0.46,0.22,[0.15,-0.05,-0.45]),
+    State::Broken=>(0.72,0.15,[0.18,-0.12,-0.4]),State::Stowed=>(-0.9,0.35,[0.3,-0.62,-0.25]),State::Idle=>(0.46,0.22,[0.21,-0.16,-0.42]),
     State::Windup=>(2.0,0.12,[0.22,-0.08,-0.2]),State::Flick=>(0.16,0.14,[0.18,-0.12,-0.55]),
-    State::Flying=>(0.24,0.02,[0.17,-0.1,-0.56]),State::Floating|State::Retrieving=>(0.4,0.18,[0.15,-0.06,-0.46]),
-    State::Fighting=>(0.9,0.12,[0.14,-0.03,-0.43]),State::Landing=>(0.85,0.3,[0.16,-0.08,-0.46])};Pose{elev,side,hand:Vec3::from_array(hand)}}
-/// Keep the animated saber attachment origin, but do not inherit the stock
-/// weapon pose's wrist rotation. In weapon-down poses that rotation points
-/// the rod sideways; it also rotates the fishing pitch axis and reel roll.
+    State::Flying=>(0.24,0.02,[0.17,-0.1,-0.56]),State::Floating|State::Retrieving=>(0.4,0.18,[0.20,-0.15,-0.44]),
+    State::Fighting=>(0.68,0.16,[0.19,-0.14,-0.42]),State::Landing=>(0.85,0.3,[0.16,-0.08,-0.46])};Pose{elev,side,hand:Vec3::from_array(hand)}}
+/// Keep the animated grip and a small amount of wrist roll. In weapon-down
+/// poses inheriting the complete orientation would point the rod sideways.
 #[derive(Clone, Copy)]
-struct RodHand { origin: Vec3 }
+struct RodHand { origin: Vec3, wrist: Vec3 }
 impl RodHand {
     fn from_saber(grip: SaberGrip) -> Option<Self> {
         let origin = Vec3::from_array(grip.origin) / U;
         if !origin.is_finite() || !grip.axes.iter().all(|axis| Vec3::from_array(*axis).is_finite()) {
             return None;
         }
-        Some(Self { origin })
+        Some(Self { origin, wrist:Vec3::from_array(grip.axes[0]).normalize_or_zero() })
     }
 }
 /// Model axes: +Y along the shaft, -Z toward the hanging reel, +X across
@@ -110,14 +111,18 @@ impl RodMotion {
             // Use the live Ghoul2 grip position, with a dedicated fishing
             // pose. Rotating about tag_grip keeps the handle in the hand.
             let basis = third_person_rod_basis(cam.yaw, cam.pitch, self.elev, self.side);
+            // Let the reel roll slightly with the wrist, limiting influence
+            // from stowed weapon animations and keeping tag_grip seated.
+            let roll=hand.wrist.dot(basis.z_axis)*0.18;
+            let basis=basis*Mat3::from_rotation_y(roll);
             return (hand.origin-basis*grip, basis);
         }
-        let fwd = cam.forward();
-        let right = Vec3::new(cam.yaw.sin(),0.0,cam.yaw.cos());
-        let cb = Mat3::from_cols(right,right.cross(fwd).normalize_or_zero(),-fwd);
-        let y = (Quat::from_rotation_y(self.side)*Quat::from_rotation_x(self.elev)*-Vec3::Z).normalize();
-        let z = (Vec3::Y-y*y.y).normalize_or_zero();
-        let basis = cb * Mat3::from_cols(y.cross(z).normalize_or_zero(),y,z);
+        let (sy,cy)=cam.yaw.sin_cos();
+        let right=Vec3::new(sy,0.0,cy);
+        let fwd=cam.forward();
+        let cb=Mat3::from_cols(right,right.cross(fwd).normalize_or_zero(),-fwd);
+        // Rotate the whole grip through the overhead cast in first person too.
+        let basis=cb*Mat3::from_rotation_y(self.side)*Mat3::from_rotation_x(self.elev-std::f32::consts::FRAC_PI_2);
         (cam.position/U+cb*self.hand_offset-basis*grip,basis)
     }
 }
@@ -175,12 +180,14 @@ pub(super) struct Fishing{
     auto_retrieve:bool,empty_reel_rate:f32,reel_audio_cooldown:f32,holster_wait:Option<Instant>,
     state:State,t:f32,acc:f32,cast_signal:Option<f32>,network_cast_sent:bool,pose:Pose,power:f32,bobber:Vec3,vel:Vec3,tip:Vec3,tip_old:Vec3,origin:Vec3,basis:Mat3,
     bend:f32,bend_vel:f32,bend_dir:Vec3,load:f32,bail:f32,rotor:f32,crank:f32,crank_rate:f32,spool:f32,last_out:f32,line_out:f32,
-    dip:f32,water:Option<Water>,water_poll:f32,wet_target:Vec3,fish_pos:Vec3,wander:f32,land_from:Vec3,view_yaw_deg:f32,catch:Option<(usize,f32)>,bite:Option<Bite>,fight:Option<Fight>,rng:Rng,
+    dip:f32,water:Option<Water>,water_poll:f32,wet_target:Vec3,fish_pos:Vec3,land_from:Vec3,view_yaw_deg:f32,catch:Option<(usize,f32)>,bite:Option<Bite>,fight:Option<Fight>,rng:Rng,
     down:bool,wheel_metres:f32,primary_owners:std::collections::HashSet<String>,secondary_owners:std::collections::HashSet<String>,
     trophies:trophies::Trophies,
+    pub(in crate::app) force_kg:f32, forced_catch:bool,
+    best:[f32;SPECIES.len()], new_best:bool, spray:spray::Spray,
     hints:bool,strain_warned:bool,sounds:Vec<Sound>,sound_t:f32,report:Option<String>,notice:&'static str,notice_t:f32,request:u64,mesh:Option<visuals::Meshes>,draws:Arc<Vec<DynamicModelSurface>>,last:Option<Instant>,previous_motion:Option<RodMotion>,
 }
-impl Default for Fishing{fn default()->Self{Self{chase_camera:Default::default(),portrait_hook:None,catch_popup_shown:false,shutter_played:false,tackle:Tackle::default(),cast_id:0,wave_sample:None,wave_offset:0.0,wave_normal:Vec3::Y,auto_retrieve:false,empty_reel_rate:0.0,reel_audio_cooldown:0.0,holster_wait:None,state:State::Stowed,t:0.0,acc:0.0,cast_signal:None,network_cast_sent:false,pose:pose(State::Stowed),power:0.0,bobber:Vec3::ZERO,vel:Vec3::ZERO,tip:Vec3::ZERO,tip_old:Vec3::ZERO,origin:Vec3::ZERO,basis:Mat3::IDENTITY,bend:0.0,bend_vel:0.0,bend_dir:-Vec3::Z,load:0.0,bail:0.0,rotor:0.0,crank:0.0,crank_rate:0.0,spool:0.0,last_out:0.0,line_out:0.0,dip:0.0,water:None,water_poll:0.0,wet_target:Vec3::ZERO,fish_pos:Vec3::ZERO,wander:0.0,land_from:Vec3::ZERO,view_yaw_deg:0.0,catch:None,bite:None,fight:None,rng:Rng(12345),down:false,wheel_metres:0.0,primary_owners:Default::default(),secondary_owners:Default::default(),trophies:Default::default(),hints:false,strain_warned:false,sounds:Vec::new(),sound_t:0.0,report:None,notice:"",notice_t:0.0,request:0,mesh:None,draws:Arc::default(),last:None,previous_motion:None}}}
+impl Default for Fishing{fn default()->Self{Self{force_kg:0.0,forced_catch:false,best:[0.0;SPECIES.len()],new_best:false,spray:Default::default(),chase_camera:Default::default(),portrait_hook:None,catch_popup_shown:false,shutter_played:false,tackle:Tackle::default(),cast_id:0,wave_sample:None,wave_offset:0.0,wave_normal:Vec3::Y,auto_retrieve:false,empty_reel_rate:0.0,reel_audio_cooldown:0.0,holster_wait:None,state:State::Stowed,t:0.0,acc:0.0,cast_signal:None,network_cast_sent:false,pose:pose(State::Stowed),power:0.0,bobber:Vec3::ZERO,vel:Vec3::ZERO,tip:Vec3::ZERO,tip_old:Vec3::ZERO,origin:Vec3::ZERO,basis:Mat3::IDENTITY,bend:0.0,bend_vel:0.0,bend_dir:-Vec3::Z,load:0.0,bail:0.0,rotor:0.0,crank:0.0,crank_rate:0.0,spool:0.0,last_out:0.0,line_out:0.0,dip:0.0,water:None,water_poll:0.0,wet_target:Vec3::ZERO,fish_pos:Vec3::ZERO,land_from:Vec3::ZERO,view_yaw_deg:0.0,catch:None,bite:None,fight:None,rng:Rng(12345),down:false,wheel_metres:0.0,primary_owners:Default::default(),secondary_owners:Default::default(),trophies:Default::default(),hints:true,strain_warned:false,sounds:Vec::new(),sound_t:0.0,report:None,notice:"",notice_t:0.0,request:0,mesh:None,draws:Arc::default(),last:None,previous_motion:None}}}
 impl Fishing{
     pub(super) fn active(&self)->bool{self.state!=State::Stowed}
     pub(super) fn draws(&self)->&[DynamicModelSurface]{&self.draws}
@@ -202,9 +209,10 @@ impl Fishing{
     }
     pub(super) fn stop(&mut self){
         let camera_settings=self.chase_camera.settings;let rng=self.rng;let hints=self.hints;let tackle=self.tackle;let cast_id=self.cast_id.wrapping_add(1);
+        let best=self.best;let force_kg=self.force_kg;
         let trophies=std::mem::take(&mut self.trophies);
         let mesh=if trophies.has_local() {self.mesh.take()} else {None};
-        *self=Self::default();self.rng=rng;self.hints=hints;self.tackle=tackle;self.cast_id=cast_id;self.trophies=trophies;self.mesh=mesh;self.chase_camera.settings=camera_settings;
+        *self=Self::default();self.best=best;self.force_kg=force_kg;self.rng=rng;self.hints=hints;self.tackle=tackle;self.cast_id=cast_id;self.trophies=trophies;self.mesh=mesh;self.chase_camera.settings=camera_settings;
     }
     pub(super) fn wave_request(&self)->Option<crate::ocean::FishingWaveRequest>{
         if !matches!(self.state,State::Floating|State::Fighting|State::Retrieving){return None;}
@@ -274,9 +282,9 @@ impl Fishing{
                                 fight.retain_paid_line(self.line_out,self.tip,self.bobber);
                                 if let Some(w)=self.water{fight.preferred_depth=(w.height+self.wave_offset-self.bobber.y).max(0.12);}
                                 self.fight=Some(fight);self.wheel_metres=0.0;
-                                self.bite=None;self.fish_pos=self.bobber;self.wet_target=self.bobber;self.water_poll=0.0;self.wander=0.0;
+                                self.bite=None;self.fish_pos=self.bobber;self.wet_target=self.bobber;self.water_poll=0.0;
                                 self.set(State::Fighting);self.notice_t=0.0;
-                                self.report=Some("[fishing] Fish hooked - reel in/out and move the rod to manage tension".into());
+                                self.report=None;
                             }
                             Some((Phase::Nibble,_,_))=>self.say("Not yet - wait for it to pull under"),
                             _=>{}, // holding cast now winds the empty line normally
@@ -328,8 +336,32 @@ impl Fishing{
         let h=mechanics::lure_habitat(water_depth,lure_depth);
         let deep=mechanics::deep_lure_bias(lure_depth,water_depth);
         let Some(b)=self.bite.as_mut()else{return;};
+        b.entice(dt,self.empty_reel_rate,self.tackle==Tackle::SinkingLure);
+        let was_waiting=b.phase==Phase::Wait;
+        let old_dip=self.dip;
+        let approaching=b.approaching();
         let (splash,miss)=b.step(dt,h,hour,deep,&mut self.dip,&mut self.rng);
-        if splash{self.sounds.push(Sound::Splash);}
+        if was_waiting && b.phase==Phase::Nibble {
+            self.forced_catch=self.force_kg>0.0;
+            if self.forced_catch {
+                b.force_weight(self.force_kg);
+            }
+        }
+        if b.phase!=Phase::Wait {
+            let surface=self.water.map_or(self.bobber.y,|w|w.height+self.wave_offset);
+            let length=fish_length_cm(b.species,b.kg)*0.01;
+            let angle=self.t*2.15;
+            let radius=(1.0-b.approach())*(0.52+length*0.45);
+            self.fish_pos=self.bobber+Vec3::new(angle.cos(),0.0,angle.sin())*radius;
+            self.fish_pos.y=self.bobber.y.min(surface-(0.05+length*0.1).min(water_depth*0.6));
+            if !approaching && b.approaching() && surface-self.fish_pos.y<0.45 {
+                self.spray.emit(horizontal(self.fish_pos)+Vec3::Y*surface,0.12,Vec3::ZERO,self.wave_normal);
+            }
+            if surface-self.fish_pos.y<0.45 && (splash || (old_dip<0.18 && self.dip>=0.18)) {
+                self.spray.emit(horizontal(self.bobber)+Vec3::Y*surface,if splash{0.65}else{0.16},Vec3::ZERO,self.wave_normal);
+                self.sounds.push(if splash{Sound::Splash}else{Sound::Plop});
+            }else if splash{self.sounds.push(Sound::Bail);}
+        }
         if miss{
             // Bite::step resets its internal timer on a miss. Discard it
             // instead of letting the same cast attract another fish.
@@ -341,20 +373,31 @@ impl Fishing{
         if outcome==Outcome::Fighting{return}
         let Some(f)=self.fight.take() else{return};
         self.dip=0.0;self.notice_t=0.0;
+        let surface=self.water.map_or(self.bobber.y,|w|w.height+self.wave_offset);
+        if surface-self.bobber.y<0.5 {
+            self.spray.emit(horizontal(self.bobber)+Vec3::Y*surface,0.6+f.kg.sqrt()*0.085,f.velocity,self.wave_normal);
+            self.sounds.push(Sound::Splash);
+        }
+        if outcome!=Outcome::Caught {
+            self.escape_fish(f.species,f.kg,horizontal(self.bobber)+Vec3::Y*self.bobber.y.min(surface),f.velocity);
+        }
         match outcome {
             Outcome::Caught=>{
+                self.new_best=!self.forced_catch && f.kg>self.best[f.species];
+                if self.new_best {self.best[f.species]=f.kg;}
                 self.catch=Some((f.species,f.kg));self.land_from=self.bobber;
-                self.set(State::Landing);let mut shot_rng=self.rng;self.chase_camera.begin_landing(&mut shot_rng,self.view_yaw_deg,fish_length_cm(f.species,f.kg));self.sounds.extend([Sound::Splash,Sound::Flop]);
+                self.set(State::Landing);let mut shot_rng=self.rng;self.chase_camera.begin_landing(&mut shot_rng,self.view_yaw_deg,fish_length_cm(f.species,f.kg));self.sounds.push(Sound::Flop);
                 self.report=Some(format!("[fishing] Caught {} - {:.2} kg / {:.1} cm",SPECIES[f.species].name,f.kg,fish_length_cm(f.species,f.kg)));
             }
             Outcome::Snapped=>{
-                self.set(State::Idle);self.say("Snap! The line broke");self.notice_t=5.0;
+                self.set(State::Broken);self.bend_vel=-5.6;self.wheel_metres=0.0;self.say("Line snapped - excess tension");self.notice_t=5.0;
                 self.report=Some("[fishing] Line snapped (excess tension)".into());self.sounds.push(Sound::Snap);
             }
             Outcome::Escaped=>{
                 self.line_out=f.line_length;
-                self.begin_auto_retrieval("Fish escaped - slack line or spool limit");
-                self.report=Some("[fishing] Fish escaped (slack line or spool limit)".into());
+                let reason=if f.slack_risk()>=1.0{"Fish escaped - slack line"}else{"Fish escaped - spool empty"};
+                self.begin_auto_retrieval(reason);
+                self.report=Some(format!("[fishing] {reason}"));
             }
             Outcome::Fighting=>{}
         }
@@ -362,7 +405,11 @@ impl Fishing{
     fn motion(&self) -> RodMotion {
         let mut elev=self.pose.elev+(self.t*1.3).sin()*0.012+self.crank.sin()*0.006*self.crank_rate.min(1.0);
         let mut side=self.pose.side+(self.t*0.9+1.7).sin()*0.01;
-        if let Some(f)=&self.fight{elev-=0.12*f.surge;side+=0.025*(self.t*1.1+f.surge*2.0).sin();}
+        if let Some(f)=&self.fight {
+            let contact=(f.tension/0.38).clamp(0.0,1.0);
+            elev-=0.09*f.effort*contact;
+            side-=0.12*f.pull_side*contact;
+        }
         RodMotion { state:self.state,elev,side,hand_offset:self.pose.hand,bend:self.bend,load:self.load,
             bend_dir:self.bend_dir,crank:self.crank,bobber:self.bobber,line_out:self.line_out,dip:self.dip,t:self.t }
     }
@@ -375,7 +422,13 @@ impl Fishing{
         if let Some(f)=&self.fight {
             let strain=f.strain();
             let phase=motion.t*std::f32::consts::TAU;
-            motion.bend=(motion.bend+strain*(0.023*(phase*9.0).sin()+0.010*(phase*13.0).sin())).clamp(0.0,0.61);
+            // Short sharp beats travel up the taut line. Deflect just the
+            // flexible blank and recompute its guide, leaving the hand still.
+            let pulse=f.beat.sin()*f.effort*f.tension.min(1.0);
+            let tremor=strain*(0.025*(phase*9.0).sin()+0.014*(phase*13.0).sin());
+            motion.bend=(motion.bend+0.036*pulse+0.072*f.shake+tremor).clamp(0.0,0.60);
+            let kick=0.43*f.shake+0.12*pulse+0.22*f.pull_side;
+            motion.bend_dir=(motion.bend_dir+Vec3::X*kick).normalize_or_zero();
         }
         let (grip,rest_tip) = self.mesh.as_ref().map_or((Vec3::Y*0.405,Vec3::Y*2.13), |m|(m.rod.grip,m.rod.tip));
         let (origin,basis) = motion.transform(aim,hand,grip);
@@ -383,14 +436,24 @@ impl Fishing{
         RodFrame { motion,origin,basis,tip:origin+basis*tip }
     }
     fn update(&mut self,world:&mut impl TraceWorld,water_map:&water::WaterMap<'_>,cam:Camera,hand:Option<RodHand>,hour:f32,dt:f32){
+        self.spray.cooldown-=dt;
+        if self.state==State::Broken && self.t>=0.78 {
+            self.set(State::Idle);self.water=None;self.reset_wave();
+        }
         self.t+=dt;if self.state!=State::Retrieving{self.notice_t=(self.notice_t-dt).max(0.0);}self.sound_t-=dt;
-        let wave_delta=self.advance_wave(dt);self.empty_reel_rate=0.0;
+        let wave_delta=self.advance_wave(dt);
         let eye=cam.position/U;let fwd=cam.forward();self.view_yaw_deg=cam.yaw.to_degrees();
         if self.state==State::Windup{self.power=(self.power+dt/1.1).min(1.0)}
         if self.state==State::Floating {
             self.advance_bite(dt,hour);
+            if self.bite.as_ref().is_some_and(|b|b.phase!=Phase::Wait) {
+                // Keep the inspecting fish on the water side of walls and piers.
+                let hit=trace(world,self.bobber,self.fish_pos,SOLID|BAD_LIQUID);
+                if hit.fraction<1.0 || hit.start_solid!=0 {self.fish_pos=self.bobber;}
+            }
         }else if self.fight.is_none(){self.dip=(self.dip-dt*4.0).max(0.0)}
 
+        self.empty_reel_rate=0.0;
         let target=pose(if self.state==State::Flick&&self.t<0.06{State::Windup}else{self.state});let k=easing(if self.state==State::Flick{28.0}else if self.state==State::Windup{7.0}else{5.0},dt);
         self.pose.elev+=(target.elev-self.pose.elev)*k;self.pose.side+=(target.side-self.pose.side)*k;self.pose.hand=self.pose.hand.lerp(target.hand,k);
         let grip=self.mesh.as_ref().map_or(Vec3::Y*0.405,|m|m.rod.grip);
@@ -411,14 +474,14 @@ impl Fishing{
         // strain/splash timer. Manual payout and automatic drag use the same
         // ratchet, and wheel notches are audible even without a held button.
         let strain=self.fight.as_ref().map_or(0.0,Fight::strain);
-        let slack=self.fight.as_ref().map_or(0.0,Fight::slack_risk);
+
         if strain<0.10 {self.strain_warned=false;}
         if strain>0.28 && !self.strain_warned {
             // First warning bypasses the other cue cooldown.
-            self.strain_warned=true;self.sounds.push(Sound::Strain);self.sound_t=0.65;
+            self.strain_warned=true;self.sounds.push(Sound::Strain);self.sound_t=0.92-0.58*strain;
         }else if self.sound_t<=0.0 {
-            if strain>0.28{self.sounds.push(Sound::Strain);self.sound_t=0.65;}
-            else if slack>0.55{self.sounds.push(Sound::Splash);self.sound_t=0.85;}
+            if strain>0.28{self.sounds.push(Sound::Strain);self.sound_t=0.92-0.58*strain;}
+
         }
         if self.state==State::Flick&&self.t>0.09{let reach=22.0*(0.35+0.65*self.power);let h=horizontal(fwd);let d=horizontal(eye+h.normalize_or_zero()*reach-self.tip).normalize_or_zero()*h.length()+Vec3::Y*(fwd.y.max(-0.2)+0.35);self.bobber=self.tip;self.vel=d.normalize_or_zero()*(7.0+13.0*self.power);self.cast_id=self.cast_id.wrapping_add(1);self.reset_wave();self.wheel_metres=0.0;self.water=None;self.bite=None;self.dip=0.0;self.water_poll=0.0;self.set(State::Flying);self.sounds.extend([Sound::Cast,Sound::Out]);
             // A wall between the eye and the rod tip must not be bypassed.
@@ -435,6 +498,7 @@ impl Fishing{
                         self.line_out=self.tip.distance(self.bobber).clamp(0.15,EMPTY_SPOOL_LIMIT);
                         self.bite=Some(Bite::new(mechanics::lure_habitat(w.depth,0.0),hour,&mut self.rng));
                         self.set(State::Floating); self.notice_t=0.0;
+                        self.spray.emit(self.bobber,0.88+0.26*self.power,Vec3::ZERO,Vec3::Y);
                         self.sounds.extend([Sound::Plop,Sound::Bail]);
                     }
                     water::Contact::Ground(point)=>{
@@ -505,7 +569,9 @@ impl Fishing{
                     let w=self.water.unwrap_or(Water{height:self.bobber.y+0.05,depth:2.0});
                     let surface=w.height+self.wave_offset;
                     let depth=(w.depth+self.wave_offset).max(0.08);
-                    let wave_fish=self.bobber+Vec3::Y*wave_delta;
+                    f.steer(dt,fwd,self.bobber-hand.map_or(eye,|h|h.origin),rate>0.0);
+                    let airborne=f.action==Move::Air;
+                    let wave_fish=if airborne{self.bobber}else{self.bobber+Vec3::Y*wave_delta};
                     let next=f.propose(dt,rate,free,self.tip,wave_fish,surface,depth,&mut self.rng);
                     // Only commit accepted fish positions; collision and visible line
                     // endpoint now use the same position as tension physics.
@@ -520,8 +586,18 @@ impl Fishing{
                     }else{f.velocity=Vec3::ZERO;}
                     self.fish_pos=self.bobber;
                     let outcome=f.resolve(dt,self.tip,self.bobber,hand.map_or(eye,|h|h.origin),&mut self.rng);
-                    if f.surge>0.6&&!f.splashed{self.sounds.push(Sound::Splash)}
-                    if f.surge>0.6{f.splashed=true}else if f.surge<0.3{f.splashed=false}
+                    let breach=airborne!=(f.action==Move::Air);
+                    let near=surface-self.bobber.y<f.surface_clearance(depth)+0.09;
+                    if breach || (near && !airborne && self.spray.cooldown<=0.0 && f.velocity.length()>0.18) {
+                        let thrash=matches!(f.action,Move::Shake|Move::Circle|Move::Rise) || f.effort>0.50;
+                        let size=(fish_length_cm(f.species,f.kg)*0.01).clamp(0.2,1.45);
+                        let strength=if breach{if airborne{1.45}else{1.03}}else if thrash{0.50+size*0.32}else{0.18+size*0.09};
+                        self.spray.emit(horizontal(self.bobber)+Vec3::Y*surface,strength,f.velocity,self.wave_normal);
+                        if breach || (thrash && self.sound_t<=0.0) {
+                            self.sounds.push(Sound::Splash); self.sound_t=0.72;
+                        }
+                        self.spray.cooldown=if thrash{0.16}else{0.25};
+                    }
                     self.finish_fight(outcome);
                 }
             },
@@ -577,43 +653,6 @@ impl Fishing{
         if self.notice_t<=0.0{self.say("Empty line - no fish caught")}
         self.notice_t=5.0;
     }
-    fn hud(&self)->String{
-        if !self.active(){return String::new()}
-        let message=self.hud_message();
-        if self.state==State::Landing{return message}
-        // The payout length, not the straight-line distance to the fish.
-        // Flying uses the chord estimate; floating/retrieval track the spool.
-        let length=if self.out(){self.fight.as_ref().map_or(self.line_out,|f|f.line_length)}else{0.0};
-        let line=format!("Line: {:.1} m",length.max(0.0));
-        if message.is_empty(){line}else{format!("{message}\n{line}")}
-    }
-    fn hud_message(&self)->String{
-        // A bite and an active fight are higher priority than transient hints.
-        match self.state {
-            State::Fighting=>{
-                if !self.hints{return String::new()}
-                let Some(f)=&self.fight else{return String::new()};
-                if f.tension>0.80 {"Ease off".into()}
-                else if f.tension<0.25 {"Take up slack".into()}
-                else {String::new()}
-            },
-            State::Landing=>String::new(),
-            State::Floating if self.bite.as_ref().is_some_and(|b|b.phase==Phase::Take)=>"^3! STRIKE NOW !^7\nCast / strike to hook; reel in or let line out".into(),
-            State::Retrieving if self.auto_retrieve=>format!("{} - reeling in",self.notice),
-            State::Retrieving=>if self.notice_t>0.0{format!("{}\nHold reel to retrieve",self.notice)}else{"Empty line - hold reel to retrieve".into()},
-            _ if self.notice_t>0.0=>self.notice.into(),
-            State::Stowed=>String::new(),
-            State::Idle=>format!("{} | Hold cast to charge | fishing to stow",self.tackle.name()),
-            State::Windup=>format!("Cast power {}% | release to cast",(self.power*100.0) as u32),
-            State::Flick|State::Flying=>"Casting...".into(),
-            State::Floating=>match self.bite.as_ref().map(|b|b.phase){
-                Some(Phase::Nibble)=>"Nibble! Wait for STRIKE NOW".into(),
-                _ if self.water.is_some_and(|w|w.depth<0.25)=>"Too shallow for bites - hold reel to retrieve".into(),
-                _=>if self.tackle==Tackle::SinkingLure{"Sinking lure - reel in / hold payout to sink freely\nCast / strike when STRIKE NOW appears".into()}else{"Waiting for a bite - reel slowly or leave bobber out\nCast / strike when STRIKE NOW appears".into()},
-            },
-        }
-    }
-
 }
 fn set_camera_number(dst:&mut f32,value:Option<&str>,min:f32,max:f32)->Result<String,&'static str>{
     if let Some(value)=value{let v=value.parse::<f32>().map_err(|_|"Expected a finite number")?;if !v.is_finite(){return Err("Expected a finite number")}*dst=v.clamp(min,max);}
@@ -641,6 +680,7 @@ impl App{
         // until release so a held reel button cannot become a weapon attack.
         if let Some(session)=self.game_session.as_mut(){
             session.fishing_active=false;
+            session.fishing_wake=None;
             session.fishing_attachment=None;
             session.player_presenter.set_fishing_owner(None);
             session.player_presenter.set_fishing_portrait(false);
@@ -751,7 +791,11 @@ impl App{
                     if !matches!(&s,Sound::Reel|Sound::Drag){let clips=s.clips();
                         // Vary between the recorded takes of each cue.
                         let take=(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.subsec_nanos()) as usize/1000)%clips.len();
-                        sound.play_local_sound(&[clips[take]]);}
+                        if matches!(s,Sound::Snap|Sound::Strain|Sound::Splash|Sound::Plop|Sound::Flop) {
+                            if !sound.play_local_effect(&[clips[take]]) && !sound.play_local_effect(clips) && matches!(s,Sound::Snap) {
+                                sound.play_local_effect(Sound::Bail.clips());
+                            }
+                        }else{sound.play_local_sound(&[clips[take]]);}}
                 }
             }else{f.sounds.clear();}
             let cast=f.cast_signal.take();
@@ -760,7 +804,7 @@ impl App{
             if let Some(report)=report{self.push_console_line(report);}
             self.publish_transient_ui();
         }
-        if self.fishing.network_cast_sent && matches!(self.fishing.state,State::Idle|State::Landing) {
+        if self.fishing.network_cast_sent && matches!(self.fishing.state,State::Idle|State::Landing|State::Broken) {
             self.live_input.queue_emote_stop();self.fishing.network_cast_sent=false;
         }
         let frame=self.fishing.render_rod_frame(aim,hand);
@@ -787,7 +831,7 @@ impl App{
                 None=>Ok(u8::from(settings.enabled).to_string()),_=>Err("Use 0 or 1"),
             },
             "fishing_camera_pitch"|"cg_fishingcamerapitch"=>set_camera_number(&mut settings.pitch,value,0.0,38.0),
-            "fishing_camera_range"|"cg_fishingcamerarange"=>set_camera_number(&mut settings.range,value,64.0,280.0),
+            "fishing_camera_range"|"cg_fishingcamerarange"=>set_camera_number(&mut settings.range,value,36.0,280.0),
             "fishing_camera_offset"|"cg_fishingcameraoffset"=>set_camera_number(&mut settings.shoulder,value,-64.0,64.0),
             _=>Err("Unknown fishing camera setting"),
         };
@@ -796,13 +840,6 @@ impl App{
     pub(super) fn set_fishing_hints(&mut self,enabled:bool){
         self.fishing.hints=enabled;
         self.publish_transient_ui();
-    }
-    pub(super) fn fishing_hud(&self)->Option<crate::ui::UiCenterPrint>{
-        if !self.fishing.active(){return None}
-        let text=self.fishing.hud();
-        if text.is_empty(){return None}
-        // Landed catches are managed by the actual inventory GUI, not centerprint.
-        Some(crate::ui::UiCenterPrint{text,alpha:1.0,y_fraction:0.66,fishing_fight:None})
     }
     pub(in crate::app) fn fishing_presentation_fov(&self)->Option<f32>{
         if self.fishing.state==State::Landing{self.fishing.chase_camera.landing_fov()}else{None}
@@ -828,7 +865,7 @@ mod tests {
         assert!(f.state==State::Floating && f.fight.is_none());
         f.action(true,false,None);
         f.bite.as_mut().unwrap().phase=Phase::Take;
-        assert!(f.hud().contains("STRIKE NOW")); // not hidden by nibble hint
+        assert!(f.hud(|_|"KEY".into()).unwrap().title=="STRIKE NOW"); // not hidden by nibble hint
         f.action(true,true,None);
         assert!(f.state==State::Fighting && f.down && f.fight.is_some());
         f.action(true,false,None);
@@ -845,7 +882,7 @@ mod tests {
         assert_eq!(f.reel_rate(STEP),HOLD_REEL_RATE);
         assert!(f.fight.is_none());
         f.finish_retrieval();
-        assert!(f.state==State::Idle && f.hud().contains("no fish caught"));
+        assert!(f.state==State::Idle && f.hud(|_|String::new()).unwrap().title.contains("no fish caught"));
     }
     #[test]
     fn steps_are_fifteen_centimetres_for_wheel_and_keyboard() {
@@ -876,7 +913,7 @@ mod tests {
         f.action(true,true,None);
         f.finish_fight(Outcome::Caught);
         assert!(f.state==State::Landing && f.catch.is_some());
-        assert!(f.hud().is_empty());
+        assert!(f.hud(|_|String::new()).is_none());
         f.action(true,true,None);
         f.action(true,false,None);
         f.action(true,true,None);
@@ -885,22 +922,25 @@ mod tests {
         assert!(f.state==State::Idle && f.catch.is_none());
     }
     #[test]
-    fn fight_shows_only_paid_out_line_by_default_and_hints_survive_stow() {
+    fn fight_uses_paid_out_line_and_hints_survive_stow() {
         let mut f=floating(Phase::Take);f.action(true,true,None);
         let fight=f.fight.as_mut().unwrap();fight.line_length=12.3;fight.distance=9.0;
-        assert_eq!(f.hud(),"Line: 12.3 m");
-        f.hints=true;f.fight.as_mut().unwrap().tension=0.95;
-        assert_eq!(f.hud(),"Ease off\nLine: 12.3 m");
-        f.stop();assert!(f.hints && f.hud().is_empty());
+        let hud=f.hud(|_|"KEY".into()).unwrap();
+        assert_eq!(hud.line,12.3);
+        assert_eq!(hud.title,"LINE OUT");
+        assert!(hud.detail.is_empty());
+        f.hints=false;
+        assert!(f.hud(|_|String::new()).is_none());
+        f.stop();assert!(!f.hints && f.hud(|_|String::new()).is_none());
     }
     #[test]
     fn both_tackle_types_show_paid_out_line() {
         let mut f=floating(Phase::Wait);
         for tackle in [Tackle::Bobber,Tackle::SinkingLure] {
             f.tackle=tackle;f.line_out=18.7;
-            assert!(f.hud().ends_with("Line: 18.7 m"));
+            assert_eq!(f.hud(|_|String::new()).unwrap().line,18.7);
         }
-        f.set(State::Idle);assert!(f.hud().ends_with("Line: 0.0 m"));
+        f.set(State::Idle);assert_eq!(f.hud(|_|String::new()).unwrap().line,0.0);
     }
     #[test]
     fn portrait_hook_is_shared_and_cleared_on_release() {
@@ -944,7 +984,7 @@ mod tests {
             assert!(f.bite.is_none() && f.fight.is_none() && f.dip==0.0);
             assert_eq!(f.line_out,10.0);
             assert_eq!(f.wheel_metres,0.0);
-            assert!(f.hud().contains("It took the bait and ran"));
+            assert!(f.hud(|_|String::new()).unwrap().title.contains("It took the bait and ran"));
             assert_eq!(f.reel_rate(STEP),HOLD_REEL_RATE);
             // Repeated bite updates and attempted strikes cannot hook a fish
             // until retrieval finishes and a new cast contacts water.
@@ -964,7 +1004,7 @@ mod tests {
             f.action(true,true,None);f.action(true,false,None);
             f.finish_fight(Outcome::Escaped);
             assert!(f.state==State::Retrieving && f.auto_retrieve && !f.down);
-            assert!(f.line_out>0.0 && f.hud().contains("reeling in"));
+            assert!(f.line_out>0.0 && f.hud(|_|String::new()).unwrap().detail.contains("Reeling in"));
             assert_eq!(f.reel_rate(STEP),HOLD_REEL_RATE);
             f.action(false,true,None);
             f.contextual_action("fish_payout",true,"wheel".into(),true);
@@ -981,15 +1021,15 @@ mod tests {
     fn snapped_line_does_not_retrieve() {
         let mut f=floating(Phase::Take);f.action(true,true,None);f.action(true,false,None);
         f.finish_fight(Outcome::Snapped);
-        assert!(f.state==State::Idle && !f.auto_retrieve);
+        assert!(f.state==State::Broken && !f.auto_retrieve);
     }
     #[test]
     fn failure_result_survives_retrieval() {
         let mut f=floating(Phase::Take);
         f.action(true,true,None);
         f.finish_fight(Outcome::Escaped);
-        assert!(f.state==State::Retrieving && f.hud().contains("Fish escaped"));
+        assert!(f.state==State::Retrieving && f.hud(|_|String::new()).unwrap().title.contains("Fish escaped"));
         f.finish_retrieval();
-        assert!(f.hud().contains("Fish escaped"));
+        assert!(f.hud(|_|String::new()).unwrap().title.contains("Fish escaped"));
     }
 }

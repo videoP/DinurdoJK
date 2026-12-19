@@ -15,6 +15,61 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use wgpu::util::DeviceExt;
 
+/// Everything group 4 binds. Slot 7 is the live celestial cascade array.
+///
+/// Shadow-caster and depth-only passes (prepass, entity shadows, DLSS motion)
+/// use the slim material-only pipeline layouts and never bind group 4, so no
+/// pass renders into the cascade array while it is bound: the per-texture
+/// "caster" bind group that existed for that reason is gone.
+struct LightingInputs<'a> {
+    irradiance_view: &'a wgpu::TextureView,
+    irradiance_info: &'a wgpu::Buffer,
+    volume_sampler: &'a wgpu::Sampler,
+    celestial_sampler: &'a wgpu::Sampler,
+    celestial_uniform: &'a wgpu::Buffer,
+    indirect_probe_view: &'a wgpu::TextureView,
+    indirect_probe_info: &'a wgpu::Buffer,
+    cloud_view: &'a wgpu::TextureView,
+    cloud_sampler: &'a wgpu::Sampler,
+    cloud_uniform: &'a wgpu::Buffer,
+    tidewater_receiver: &'a crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding,
+    water_caustics: &'a crate::renderer::lighting::water_caustics::WaterCausticsBinding,
+}
+
+impl LightingInputs<'_> {
+    fn bind_group(
+        &self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout,
+        celestial: &wgpu::TextureView, label: &str,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 4,
+                    resource: wgpu::BindingResource::TextureView(self.irradiance_view) },
+                wgpu::BindGroupEntry { binding: 5,
+                    resource: self.irradiance_info.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6,
+                    resource: wgpu::BindingResource::Sampler(self.volume_sampler) },
+                wgpu::BindGroupEntry { binding: 7,
+                    resource: wgpu::BindingResource::TextureView(celestial) },
+                wgpu::BindGroupEntry { binding: 8,
+                    resource: wgpu::BindingResource::Sampler(self.celestial_sampler) },
+                wgpu::BindGroupEntry { binding: 9,
+                    resource: self.celestial_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10,
+                    resource: wgpu::BindingResource::TextureView(self.indirect_probe_view) },
+                wgpu::BindGroupEntry { binding: 11, resource: self.indirect_probe_info.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12,
+                    resource: wgpu::BindingResource::TextureView(self.cloud_view) },
+                wgpu::BindGroupEntry { binding: 13,
+                    resource: wgpu::BindingResource::Sampler(self.cloud_sampler) },
+                wgpu::BindGroupEntry { binding: 14, resource: self.cloud_uniform.as_entire_binding() },
+            ].into_iter().chain(self.tidewater_receiver.entries(15)).chain(self.water_caustics.entries(26)).collect::<Vec<_>>(),
+        })
+    }
+}
+
 impl DynamicModelRenderer {
     pub(in crate::renderer) fn new(
         image_cache: Arc<crate::renderer::image_cache::DeviceImages>,
@@ -26,6 +81,9 @@ impl DynamicModelRenderer {
     ) -> Self {
         let device = &image_cache.device;
         let queue = &image_cache.queue;
+        // Group 1: the per-texture material. Everything shared and per-frame
+        // lives in `lighting_layout` (group 4), so a texture load builds four
+        // entries and a lighting change rebuilds two groups, not one per texture.
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA dynamic model texture layout"),
             entries: &[
@@ -36,6 +94,13 @@ impl DynamicModelRenderer {
                 // shaders, which simply do not declare it: wgpu only requires a
                 // shader's bindings to be a subset of its layout.
                 texture_entry(3),
+            ],
+        });
+        // Group 4: shared model lighting (model_lighting_resources.slang and
+        // studio_lighting.wgsl). Binding numbers are the ones the shaders declare.
+        let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("JKA dynamic model lighting layout"),
+            entries: &[
                 texture_3d_entry(4),
                 uniform_entry(5, wgpu::ShaderStages::FRAGMENT),
                 sampler_entry(6),
@@ -48,7 +113,9 @@ impl DynamicModelRenderer {
                 texture_entry(12),
                 sampler_entry(13),
                 uniform_entry(14, wgpu::ShaderStages::FRAGMENT),
-            ].into_iter().chain(crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding::layout_entries(15)).collect::<Vec<_>>(),
+            ].into_iter().chain(crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding::layout_entries(15))
+                // Reflected water light (model_lighting_resources.slang).
+                .chain(crate::renderer::lighting::water_caustics::WaterCausticsBinding::layout_entries(26, wgpu::ShaderStages::FRAGMENT)).collect::<Vec<_>>(),
         });
         let entity_lighting_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("JKA dynamic model entity lighting uniform"),
@@ -61,9 +128,20 @@ impl DynamicModelRenderer {
             )),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        // Slim layouts (material only) serve every pipeline whose shader never
+        // reads model lighting: depth prepasses, entity shadows, motion, FX sprites
+        // and ropes, glass coverage masks. They need no group 4 at draw time.
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("JKA dynamic model pipeline layout"),
             bind_group_layouts: &[Some(camera_layout), Some(&texture_layout)],
+            immediate_size: 0,
+        });
+        // Lit layouts add the shared lighting group at index 4. Groups 2 and 3
+        // are holes where the pipeline has no skin or glass group; every draw
+        // path binds group 4 once per pass (`lighting_bind_group`).
+        let lit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("JKA dynamic model lit pipeline layout"),
+            bind_group_layouts: &[Some(camera_layout), Some(&texture_layout), None, None, Some(&lighting_layout)],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -110,12 +188,21 @@ impl DynamicModelRenderer {
             ],
             immediate_size: 0,
         });
-        // Glass variants also sample the shared opaque-scene snapshot. Every
-        // other pipeline keeps the original layouts so no draw path has to
-        // bind a group it does not read.
+        let lit_skin_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("JKA Ghoul2 GPU skinning lit pipeline layout"),
+            bind_group_layouts: &[
+                Some(camera_layout),
+                Some(&texture_layout),
+                Some(&skin_layout),
+                None,
+                Some(&lighting_layout),
+            ],
+            immediate_size: 0,
+        });
+        // Glass variants also sample the shared opaque-scene snapshot.
         let glass_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("JKA dynamic model glass pipeline layout"),
-            bind_group_layouts: &[Some(camera_layout), Some(&texture_layout), Some(glass_layout)],
+            bind_group_layouts: &[Some(camera_layout), Some(&texture_layout), Some(glass_layout), None, Some(&lighting_layout)],
             immediate_size: 0,
         });
         let glass_skin_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -125,6 +212,7 @@ impl DynamicModelRenderer {
                 Some(&texture_layout),
                 Some(&skin_layout),
                 Some(glass_layout),
+                Some(&lighting_layout),
             ],
             immediate_size: 0,
         });
@@ -232,6 +320,7 @@ impl DynamicModelRenderer {
             usage: wgpu::BufferUsages::UNIFORM, mapped_at_creation: false,
         });
         let tidewater_receiver = crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding::new(device);
+        let water_caustics = crate::renderer::lighting::water_caustics::WaterCausticsBinding::new(device);
         let fallback_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("JKA dynamic model white fallback"),
             layout: &texture_layout,
@@ -252,25 +341,24 @@ impl DynamicModelRenderer {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&flat_normal.view),
                 },
-                wgpu::BindGroupEntry { binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&irradiance_volume_view) },
-                wgpu::BindGroupEntry { binding: 5,
-                    resource: irradiance_volume_info_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6,
-                    resource: wgpu::BindingResource::Sampler(&clamp_sampler) },
-                wgpu::BindGroupEntry { binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&celestial_shadow_view) },
-                wgpu::BindGroupEntry { binding: 8,
-                    resource: wgpu::BindingResource::Sampler(&celestial_shadow_sampler) },
-                wgpu::BindGroupEntry { binding: 9,
-                    resource: celestial_shadow_uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&indirect_probe_view) },
-                wgpu::BindGroupEntry { binding: 11, resource: indirect_probe_info.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&white.view) },
-                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&clamp_sampler) },
-                wgpu::BindGroupEntry { binding: 14, resource: cloud_shadow_uniform.as_entire_binding() },
-            ].into_iter().chain(tidewater_receiver.entries(15)).collect::<Vec<_>>(),
+            ],
         });
+        let lighting_inputs = LightingInputs {
+            irradiance_view: &irradiance_volume_view,
+            irradiance_info: &irradiance_volume_info_buffer,
+            volume_sampler: &clamp_sampler,
+            celestial_sampler: &celestial_shadow_sampler,
+            celestial_uniform: &celestial_shadow_uniform,
+            indirect_probe_view: &indirect_probe_view,
+            indirect_probe_info: &indirect_probe_info,
+            cloud_view: &white.view,
+            cloud_sampler: &clamp_sampler,
+            cloud_uniform: &cloud_shadow_uniform,
+            tidewater_receiver: &tidewater_receiver,
+            water_caustics: &water_caustics,
+        };
+        let lighting_bind_group = lighting_inputs.bind_group(
+            device, &lighting_layout, &celestial_shadow_view, "JKA dynamic model lighting");
         let vertex_capacity = 4096;
         let index_capacity = 4096;
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -413,22 +501,22 @@ impl DynamicModelRenderer {
             irradiance_fallback_info_buffer,
             fallback_white_view: white.view.clone(),
             celestial_shadow_view,
-            celestial_fallback_view: celestial_fallback.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default()
-            }),
-            fallback_caster_bind_group: fallback_bind_group.clone(),
+            lighting_layout,
+            lighting_bind_group,
             celestial_shadow_sampler,
             celestial_shadow_uniform,
             cloud_shadow_view: white.view.clone(),
             cloud_shadow_sampler: clamp_sampler.clone(),
             cloud_shadow_uniform,
             tidewater_receiver,
+            water_caustics,
             entity_ambient_lighting: EntityAmbientLightingMode::default(),
             entity_sun_relight: None,
             entity_dlights: Vec::new(),
             studio_lights: Vec::new(),
             studio_environment:None,
             entity_dlights_rt_per_pixel: false,
+            entity_dlights_fold_start: 0,
             model_brightness: 1.0,
             entity_legacy_fog: EntityLegacyFog::default(),
             entity_weather: EntityWeather::default(),
@@ -439,6 +527,8 @@ impl DynamicModelRenderer {
             legacy_fog_compiled: false,
             model_wet_compiled: true,
             pipeline_layout,
+            lit_pipeline_layout,
+            lit_skin_pipeline_layout,
             glass_pipeline_layout,
             glass_skin_pipeline_layout,
             shader,
@@ -502,7 +592,7 @@ impl DynamicModelRenderer {
             rain_prepass_mask_pipeline,
             skin_rain_prepass_pipeline,
             skin_rain_prepass_mask_pipeline,
-            entity_shadow_pipelines: [None, None],
+            entity_shadow_pipelines: [None, None, None],
             repeat_sampler,
             clamp_sampler,
             flat_normal,
@@ -542,6 +632,8 @@ impl DynamicModelRenderer {
             skin_gore_gpu: None,
             skin_instance_entities: Vec::new(),
             object_motion: false,
+            static_impostor_frame: None,
+            static_impostors: None,
             motion: Default::default(),
             motion_layout,
             skin_motion_pipeline_layout,
@@ -1021,7 +1113,10 @@ impl DynamicModelRenderer {
             } else {
                 &self.repeat_sampler
             };
-            let mut entries = vec![
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("JKA dynamic model texture {}", texture.label)),
+                layout: &self.texture_layout,
+                entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::TextureView(&image.view),
@@ -1042,40 +1137,13 @@ impl DynamicModelRenderer {
                                 .map_or(&self.flat_normal.view, |normal| &normal.view),
                         ),
                     },
-                    wgpu::BindGroupEntry { binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.irradiance_volume_view) },
-                    wgpu::BindGroupEntry { binding: 5,
-                        resource: self.irradiance_volume_info_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6,
-                        resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
-                    wgpu::BindGroupEntry { binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&self.celestial_shadow_view) },
-                    wgpu::BindGroupEntry { binding: 8,
-                        resource: wgpu::BindingResource::Sampler(&self.celestial_shadow_sampler) },
-                    wgpu::BindGroupEntry { binding: 9,
-                        resource: self.celestial_shadow_uniform.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.indirect_probe_view) },
-                    wgpu::BindGroupEntry { binding: 11, resource: self.indirect_probe_info.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&self.cloud_shadow_view) },
-                    wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&self.cloud_shadow_sampler) },
-                    wgpu::BindGroupEntry { binding: 14, resource: self.cloud_shadow_uniform.as_entire_binding() },
-                ];
-            entries.extend(self.tidewater_receiver.entries(15));
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("JKA dynamic model texture {}", texture.label)),
-                layout: &self.texture_layout, entries: &entries,
-            });
-            entries[7].resource = wgpu::BindingResource::TextureView(&self.celestial_fallback_view);
-            let caster_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("model caster material"), layout: &self.texture_layout, entries: &entries,
+                ],
             });
             entry.insert(DynamicGpuTexture {
                 binding_id,
                 _image: image,
                 _normal_image: normal_image,
-                clamp: texture.clamp,
                 bind_group,
-                caster_bind_group,
             });
         }
         self.frame_texture_keys
@@ -1128,6 +1196,14 @@ impl DynamicModelRenderer {
         self.rebind_model_lighting(device);
     }
 
+    /// Share the world receiver's reflected water light. Rebinds only when its
+    /// views change (map install / unload), not per frame.
+    pub(in crate::renderer) fn install_water_caustics(&mut self, device: &wgpu::Device, binding: &crate::renderer::lighting::water_caustics::WaterCausticsBinding) {
+        if self.water_caustics.generation() == binding.generation() { return; }
+        self.water_caustics = binding.clone();
+        self.rebind_model_lighting(device);
+    }
+
     /// Install additive GI without replacing the authored lightgrid volume.
     pub(in crate::renderer) fn install_indirect_probe_volume(&mut self, device: &wgpu::Device, volume: Option<(&wgpu::TextureView, &wgpu::Buffer)>) {
         let (view, info) = volume.unwrap_or((&self.irradiance_fallback_view, &self.irradiance_fallback_info_buffer));
@@ -1148,77 +1224,26 @@ impl DynamicModelRenderer {
         }
     }
 
+    /// Rebuilds the one shared lighting group. Per-texture material groups hold
+    /// no lighting resource and are untouched, so a map or lighting change no
+    /// longer rebuilds a bind group per texture.
     fn rebind_model_lighting(&mut self, device: &wgpu::Device) {
-        let layout = &self.texture_layout;
-        let lighting_buffer = &self.entity_lighting_buffer;
-        let irradiance_view = &self.irradiance_volume_view;
-        let irradiance_info = &self.irradiance_volume_info_buffer;
-        let indirect_probe_view = &self.indirect_probe_view;
-        let indirect_probe_info = &self.indirect_probe_info;
-        let volume_sampler = &self.clamp_sampler;
-        let repeat_sampler = &self.repeat_sampler;
-        let clamp_sampler = &self.clamp_sampler;
-        let flat_normal = &self.flat_normal.view;
-        let celestial_sampler = &self.celestial_shadow_sampler;
-        let celestial_uniform = &self.celestial_shadow_uniform;
-        let cloud_view = &self.cloud_shadow_view;
-        let cloud_sampler = &self.cloud_shadow_sampler;
-        let cloud_uniform = &self.cloud_shadow_uniform;
-        let tidewater_receiver = &self.tidewater_receiver;
-        let rebind = |image: &wgpu::TextureView, normal: &wgpu::TextureView,
-                      sampler: &wgpu::Sampler, celestial: &wgpu::TextureView, label: &str| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0,
-                        resource: wgpu::BindingResource::TextureView(image) },
-                    wgpu::BindGroupEntry { binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler) },
-                    wgpu::BindGroupEntry { binding: 2,
-                        resource: lighting_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3,
-                        resource: wgpu::BindingResource::TextureView(normal) },
-                    wgpu::BindGroupEntry { binding: 4,
-                        resource: wgpu::BindingResource::TextureView(irradiance_view) },
-                    wgpu::BindGroupEntry { binding: 5,
-                        resource: irradiance_info.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6,
-                        resource: wgpu::BindingResource::Sampler(volume_sampler) },
-                    wgpu::BindGroupEntry { binding: 7,
-                        resource: wgpu::BindingResource::TextureView(celestial) },
-                    wgpu::BindGroupEntry { binding: 8,
-                        resource: wgpu::BindingResource::Sampler(celestial_sampler) },
-                    wgpu::BindGroupEntry { binding: 9,
-                        resource: celestial_uniform.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(indirect_probe_view) },
-                    wgpu::BindGroupEntry { binding: 11, resource: indirect_probe_info.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(cloud_view) },
-                    wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(cloud_sampler) },
-                    wgpu::BindGroupEntry { binding: 14, resource: cloud_uniform.as_entire_binding() },
-                ].into_iter().chain(tidewater_receiver.entries(15)).collect::<Vec<_>>(),
-            })
+        let inputs = LightingInputs {
+            irradiance_view: &self.irradiance_volume_view,
+            irradiance_info: &self.irradiance_volume_info_buffer,
+            volume_sampler: &self.clamp_sampler,
+            celestial_sampler: &self.celestial_shadow_sampler,
+            celestial_uniform: &self.celestial_shadow_uniform,
+            indirect_probe_view: &self.indirect_probe_view,
+            indirect_probe_info: &self.indirect_probe_info,
+            cloud_view: &self.cloud_shadow_view,
+            cloud_sampler: &self.cloud_shadow_sampler,
+            cloud_uniform: &self.cloud_shadow_uniform,
+            tidewater_receiver: &self.tidewater_receiver,
+            water_caustics: &self.water_caustics,
         };
-        self.fallback_bind_group = rebind(
-            &self.fallback_white_view, flat_normal, clamp_sampler, &self.celestial_shadow_view,
-            "JKA dynamic model white fallback (volume rebound)");
-        self.fallback_caster_bind_group = rebind(
-            &self.fallback_white_view, flat_normal, clamp_sampler, &self.celestial_fallback_view,
-            "model caster fallback");
-        for material in self.textures.values_mut() {
-            // Preserve per-texture wrap mode by persisting the original sampler
-            // selection; a map swap changes only the shared volume bindings.
-            let sampler = if material.clamp { clamp_sampler } else { repeat_sampler };
-            material.bind_group = rebind(
-                &material._image.view,
-                material._normal_image.as_ref().map_or(flat_normal, |n| &n.view),
-                sampler,
-                &self.celestial_shadow_view,
-                "JKA dynamic model texture (volume rebound)");
-            material.caster_bind_group = rebind(&material._image.view,
-                material._normal_image.as_ref().map_or(flat_normal, |n| &n.view),
-                sampler, &self.celestial_fallback_view, "model caster material");
-        }
+        self.lighting_bind_group = inputs.bind_group(
+            device, &self.lighting_layout, &self.celestial_shadow_view, "JKA dynamic model lighting (rebound)");
     }
 
     pub(in crate::renderer) fn set_entity_ambient_lighting(

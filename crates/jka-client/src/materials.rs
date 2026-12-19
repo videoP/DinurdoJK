@@ -94,6 +94,9 @@ pub struct StageEnhancements {
     pub specular_reflectance: Option<[f32; 3]>,
     /// Authored Rend2 parallaxDepth. Zero means use the renderer default.
     pub parallax_depth: f32,
+    /// The shader stage's explicit `normalMap` path, kept even when r_pbr is off
+    /// and no normal texture is loaded. HMM reads it for r_hmmHeightFromNormal.
+    pub authored_normal: Option<String>,
 }
 
 impl Default for StageEnhancements {
@@ -112,6 +115,7 @@ impl Default for StageEnhancements {
             roughness_override: None,
             specular_reflectance: None,
             parallax_depth: 0.0,
+            authored_normal: None,
         }
     }
 }
@@ -1701,23 +1705,53 @@ impl Textures {
         for (suffixes, alpha) in [(NORMAL_HEIGHT_SUFFIXES, true), (HEIGHT_SUFFIXES, false)] {
             for suffix in suffixes {
                 let candidates = texture_lookup_candidates(&format!("{stem}{suffix}"));
-                // Same provider precedence as Textures::decode.
-                if !assets.asset_overrides_allowed() {
-                    for name in &candidates {
-                        if let Ok(Some(asset)) = assets.read_stock(name, MAX_TEXTURE_FILE_BYTES) {
-                            return Some((name.clone(), asset.bytes, alpha));
-                        }
-                    }
-                }
-                for name in &candidates {
-                    if let Ok(Some(asset)) = assets.read(name, MAX_TEXTURE_FILE_BYTES) {
-                        return Some((name.clone(), asset.bytes, alpha));
-                    }
+                if let Some((name, bytes)) = read_unregistered_asset(assets, &candidates) {
+                    return Some((name, bytes, alpha));
                 }
             }
         }
         None
     }
+
+    /// Raw bytes of a material's authored tangent-space normal map for HMM, never
+    /// registered or retained and independent of r_pbr: the stage's explicit
+    /// `normalMap` first, then the `_normal`/`_norm`/`_n` companion of the base
+    /// image (the renderer's own order; `_nh` is an authored height and is read by
+    /// `read_height_companion`). An explicit path that cannot be read falls through
+    /// to the companion, as the renderer does. Rend2-generated normals are never
+    /// returned. Returns the resolved asset name and its bytes.
+    pub(crate) fn read_authored_normal(
+        &self,
+        assets: &mut AssetSearchPath,
+        base_index: usize,
+        explicit: Option<&str>,
+    ) -> Option<(String, Vec<u8>)> {
+        if let Some(found) = explicit.and_then(|path| read_unregistered_asset(assets, &texture_lookup_candidates(path))) {
+            return Some(found);
+        }
+        let base = self.images.get(base_index)?;
+        let stem = companion_stem(&base.label).to_owned();
+        NORMAL_SUFFIXES.iter().find_map(|suffix| {
+            read_unregistered_asset(assets, &texture_lookup_candidates(&format!("{stem}{suffix}")))
+        })
+    }
+}
+
+/// First readable candidate, with the same provider precedence as Textures::decode.
+fn read_unregistered_asset(assets: &mut AssetSearchPath, candidates: &[String]) -> Option<(String, Vec<u8>)> {
+    if !assets.asset_overrides_allowed() {
+        for name in candidates {
+            if let Ok(Some(asset)) = assets.read_stock(name, MAX_TEXTURE_FILE_BYTES) {
+                return Some((name.clone(), asset.bytes));
+            }
+        }
+    }
+    for name in candidates {
+        if let Ok(Some(asset)) = assets.read(name, MAX_TEXTURE_FILE_BYTES) {
+            return Some((name.clone(), asset.bytes));
+        }
+    }
+    None
 }
 
 pub fn decode_texture_data(
@@ -2826,6 +2860,7 @@ fn stage_enhancements(
         roughness_override: source.and_then(|stage| stage.roughness),
         specular_reflectance: source.and_then(|stage| stage.specular_reflectance),
         parallax_depth: source.and_then(|stage| stage.parallax_depth).unwrap_or(0.0),
+        authored_normal: source.and_then(|stage| stage.normal_map.clone()),
     }
 }
 

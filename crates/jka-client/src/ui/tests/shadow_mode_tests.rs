@@ -41,3 +41,8 @@ fn removed_rt_sun_modes_migrate_to_csm() {
     }
     assert_eq!(DynamicLightsMode::from_config("ray_traced"), Some(DynamicLightsMode::RayTracedHardware));
 }
+
+#[test]
+fn old_cg_shadows_three_loads_as_realistic() {
+    assert_eq!(DynamicShadowsMode::from_config("3").map(DynamicShadowsMode::menu_mode), Some(DynamicShadowsMode::Realistic));
+}

@@ -70,6 +70,7 @@ mod ninja_fog_debug;
 mod fx;
 mod grass;
 mod foliage;
+mod impostor;
 mod items;
 mod japro_cg;
 mod jump_shade;

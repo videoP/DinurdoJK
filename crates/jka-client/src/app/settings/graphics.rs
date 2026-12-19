@@ -415,23 +415,23 @@ impl App {
         let noon_intensity = authored.map_or(defaults.sun_intensity, |sun| sun.2);
         let noon_yaw = authored.map_or(defaults.sun_yaw, |sun| sun.0);
         let arc = relighting_celestial_arc(hour, noon_yaw);
-        let daylight = (arc.sun_elevation.to_radians().sin() / 60_f32.to_radians().sin()).clamp(0.0, 1.0);
-        (arc.sun_yaw, arc.sun_elevation, noon_intensity * daylight)
+        // The relit sun follows the sky that draws it: under the Ponlai sky (r_skyBackend 2) its
+        // height is upstream DayCycle.ts `sunElevation` (noon 52 degrees,
+        // asin(sin 52 cos((h - 12) / 24 tau))), so an hour shows upstream's sky for that hour; the
+        // map's arc keeps the yaw. Otherwise the artistic arc (noon 60 degrees).
+        let (elevation, noon_elevation) = if self.video.sky_backend == 2 {
+            const NOON: f32 = 52.0;
+            ((NOON.to_radians().sin() * ((hour - 12.0) / 24.0 * std::f32::consts::TAU).cos()).asin().to_degrees(), NOON)
+        } else {
+            (arc.sun_elevation, 60.0)
+        };
+        let daylight = (elevation.to_radians().sin() / noon_elevation.to_radians().sin()).clamp(0.0, 1.0);
+        (arc.sun_yaw, elevation, noon_intensity * daylight)
     }
 
-    pub(in crate::app) fn set_sun_time_lock(&mut self, bit: u8, locked: bool) {
-        let bit = bit & 7;
-        if locked { self.video.sun_time_locks |= bit; }
-        else { self.video.sun_time_locks &= !bit; }
-        if locked {
-            let hour = self.relight_clock_effective.unwrap_or(self.video.relight_time);
-            self.apply_relighting_celestial_time(hour);
-        }
-        self.video.sky_sun_custom = true;
-        self.touch_sun_ray();
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
+    fn manual_sun_intensity(&self) -> f32 {
+        let noon = self.map_sun_editor_values().map_or(crate::ui::VideoSettings::default().sun_intensity, |sun| sun.2);
+        noon * (self.video.sun_pitch.to_radians().sin() / 60_f32.to_radians().sin()).clamp(0.0, 1.0)
     }
 
     /// The relit sun follows the sky that draws it (Ponlai's DayCycle sun, else the artistic arc):
@@ -452,18 +452,62 @@ impl App {
         if self.video.sun_time_locks & crate::ui::VideoSettings::SUN_LOCK_PITCH != 0 {
             self.video.sun_pitch = pitch;
         }
-        if self.video.sun_time_locks & crate::ui::VideoSettings::SUN_LOCK_INTENSITY != 0 {
-            self.video.sun_intensity = intensity;
-        }
+        // A hand-placed sun has no hour: its brightness follows its elevation.
+        self.video.sun_intensity = if self.video.sun_time_locks & crate::ui::VideoSettings::SUN_LOCK_PITCH != 0 {
+            intensity
+        } else {
+            self.manual_sun_intensity()
+        };
         // Leave manually overridden moon angles alone; Blue Water derives
         // automatic lunar angles from the effective sun and selected phase.
         self.video.sky_sun_custom = true;
         self.sun_custom_initialized = true;
     }
 
+    /// Sky page sun and moon source; see `VideoSettings::relight_time_source`.
+    pub(in crate::app) fn set_relighting_time_source(&mut self, source: usize) {
+        if source == self.video.relight_time_source() { return; }
+        let follow = crate::ui::VideoSettings::SUN_LOCK_YAW | crate::ui::VideoSettings::SUN_LOCK_PITCH;
+        self.video.relight_match_system_time = source == 1;
+        self.relight_clock_effective = None;
+        if source == 3 {
+            // Hold the moon where it is: phase and sun edits should not move it.
+            if !self.video.blue_water_environment.moon_custom {
+                let (elevation, azimuth) = self.automatic_moon();
+                let moon = &mut self.video.blue_water_environment;
+                (moon.moon_elevation, moon.moon_azimuth, moon.moon_custom) = (elevation, azimuth, true);
+            }
+            self.leave_authored_sun_position();
+            self.video.sun_time_locks &= !follow;
+            self.video.sun_intensity = self.manual_sun_intensity();
+            self.video.sky_sun_custom = true;
+            self.sun_custom_initialized = true;
+        } else {
+            self.video.relight_sun_color_mode = u8::from(source == 0);
+            self.video.blue_water_environment.moon_custom = false;
+            self.video.sun_time_locks |= follow;
+            if source != 0 {
+                let hour = if source == 1 {
+                    use chrono::Timelike;
+                    let now = chrono::Local::now();
+                    let hour = system_clock_relighting_hour(now.hour(), now.minute());
+                    self.relight_clock_effective = Some(hour);
+                    hour
+                } else {
+                    self.video.relight_time
+                };
+                self.apply_relighting_celestial_time(hour);
+            }
+        }
+        self.sync_post_effects();
+        self.mark_config_dirty();
+        self.publish_ui();
+    }
+
     /// Manual adjustment takes back control from Match system time.
     pub(in crate::app) fn set_relighting_time(&mut self, hour: f32) {
         if !hour.is_finite() { return; }
+        if self.video.relight_sun_color_mode == 1 { self.video.relight_sun_color_mode = 0; }
         let hour = hour.clamp(3.0, 27.0);
         self.video.relight_time = hour;
         self.video.relight_match_system_time = false;
@@ -478,6 +522,7 @@ impl App {
     pub(in crate::app) fn set_relighting_match_system_time(&mut self, enabled: bool) {
         if self.video.relight_match_system_time == enabled { return; }
         self.video.relight_match_system_time = enabled;
+        if enabled && self.video.relight_sun_color_mode == 1 { self.video.relight_sun_color_mode = 0; }
         // In Baked, toggling does NOT rebuild the current map's lighting.
         // In Realtime, changing the source should be effective immediately.
         self.relight_clock_effective = None;
@@ -523,6 +568,30 @@ impl App {
         // authored sun is assigned. Avoid sending a redundant earlier bake.
         if !at_map_load {
             self.sync_post_effects();
+            self.publish_ui();
+        }
+    }
+
+    /// `r_skyTimeScale` playback in Realtime: advances the transient effective hour
+    /// (never the archived r_relightTime) along the 3..27 arc, applied at ~30 Hz.
+    pub(in crate::app) fn tick_relighting_time_play(&mut self, dt_seconds: f32) {
+        self.sky_time_play_pending += dt_seconds.clamp(0.0, 0.25);
+        if self.sky_time_play_pending < 1.0 / 30.0 {
+            return;
+        }
+        let advance = self.sky_time_play_pending * self.sky_time_scale / 3600.0;
+        self.sky_time_play_pending = 0.0;
+        let mut hour = self.relight_clock_effective.unwrap_or(self.video.relight_time) + advance;
+        if !(3.0..27.0).contains(&hour) {
+            hour = 3.0 + (hour - 3.0).rem_euclid(24.0);
+        }
+        self.apply_relighting_celestial_time(hour);
+        self.relight_clock_effective = Some(hour);
+        self.sync_post_effects();
+        // The menu only needs the moving sun at a low rate; the OS-clock poll
+        // timer is idle while playback overrides it.
+        if self.relight_clock_last_poll.elapsed() >= std::time::Duration::from_millis(250) {
+            self.relight_clock_last_poll = Instant::now();
             self.publish_ui();
         }
     }
@@ -574,7 +643,21 @@ impl App {
         }
     }
 
+    /// Moving the sun while Authored leaves it for Custom, starting from the
+    /// map's position so the untouched axis does not jump.
+    fn leave_authored_sun_position(&mut self) {
+        if self.video.relight_sun_color_mode != 1 { return; }
+        if let Some((yaw, pitch, _, _)) = self.map_sun_editor_values() {
+            self.video.sun_yaw = yaw;
+            self.video.sun_pitch = pitch;
+            self.video.sun_time_locks &= !(crate::ui::VideoSettings::SUN_LOCK_YAW | crate::ui::VideoSettings::SUN_LOCK_PITCH);
+        }
+        if let Some(sun) = self.map_authored_sun { self.video.sun_intensity = sun.intensity; }
+        self.video.relight_sun_color_mode = 0;
+    }
+
     pub(in crate::app) fn set_sun_yaw(&mut self, yaw: f32) {
+        self.leave_authored_sun_position();
         self.video.sun_yaw = yaw.rem_euclid(360.0);
         self.video.sun_time_locks &= !crate::ui::VideoSettings::SUN_LOCK_YAW;
         self.video.sky_sun_custom = true;
@@ -586,8 +669,10 @@ impl App {
     }
 
     pub(in crate::app) fn set_sun_pitch(&mut self, pitch: f32) {
+        self.leave_authored_sun_position();
         self.video.sun_pitch = pitch.clamp(-90.0, 90.0);
         self.video.sun_time_locks &= !crate::ui::VideoSettings::SUN_LOCK_PITCH;
+        self.video.sun_intensity = self.manual_sun_intensity();
         self.video.sky_sun_custom = true;
         self.sun_custom_initialized = true;
         self.touch_sun_ray();
@@ -606,8 +691,18 @@ impl App {
         self.publish_ui();
     }
 
+    pub(in crate::app) fn set_sun_light_scale(&mut self, scale: f32) {
+        self.video.sun_lighting = scale.clamp(0.0, 4.0);
+        self.sync_post_effects();
+        self.mark_config_dirty();
+        self.publish_ui();
+    }
+
     pub(in crate::app) fn set_sun_color(&mut self, color: [f32; 3]) {
         self.video.sun_color = color.map(|channel| channel.clamp(0.0, 1.0));
+        // Editing the color overrides what the time source would pick.
+        self.leave_authored_sun_position();
+        self.video.relight_sun_color_mode = 2;
         self.video.sky_sun_custom = true;
         self.sun_custom_initialized = true;
         self.sync_post_effects();
@@ -819,13 +914,12 @@ impl App {
             halation: self.video.halation,
             ssao: self.video.ssao,
             ao_fields: self.video.ao_fields,
-            capsule_shadow_geometry: self.video.capsule_shadow_geometry,
+            character_shadow_map_size: self.video.character_shadow_map_size,
+            character_shadow_softness: self.video.character_shadow_softness,
+            character_shadow_max_tiles: self.video.character_shadow_max_tiles,
+            character_shadow_blur_quality: self.video.character_shadow_blur_quality,
             capsule_shadow_max_lights: self.video.capsule_shadow_max_lights,
-            capsule_shadow_inflate: self.video.capsule_shadow_inflate,
-            capsule_shadow_extend: self.video.capsule_shadow_extend,
-            capsule_shadow_min_softness: self.video.capsule_shadow_min_softness,
             capsule_shadow_direct_strength: self.video.capsule_shadow_direct_strength,
-            capsule_shadow_debug: self.video.capsule_shadow_debug,
             static_bsp_ao: self.video.static_bsp_ao,
             static_bsp_ao_texel: self.video.static_bsp_ao_texel,
             static_bsp_ao_samples: self.video.static_bsp_ao_samples,
@@ -849,7 +943,8 @@ impl App {
             sun_pitch: self.video.sun_pitch,
             sun_intensity: self.video.sun_intensity,
             sun_shadow_strength: self.video.sun_shadow_strength,
-            sun_lighting: effective.sun_lighting,
+            sun_lighting: effective.sun_lighting > 0.0,
+            sun_light_scale: effective.sun_lighting,
             sun_color: self.video.sun_color,
             sun_visibility: self.video.sun_visibility,
             entity_sun_lighting: self.video.effective_entity_sun_lighting(),
@@ -861,6 +956,7 @@ impl App {
             baked_local_method: self.bench_bake_methods().0,
             baked_sky_method: self.bench_bake_methods().1,
             baked_sun_angular_diameter: self.video.baked_sun_angular_diameter,
+            baked_moon_angular_diameter: self.video.baked_moon_angular_diameter,
             lightmap_signal: self.video.lightmap_signal,
             sun_receiver_normals: self.video.sun_receiver_normals,
             sun_terminator: self.video.sun_terminator,
@@ -868,6 +964,9 @@ impl App {
             sky_world_light_isolation: effective.sky_world_light_isolation,
             sky_world_gain_mode: effective.sky_world_gain_mode,
             sky_world_lighting_strength: effective.sky_world_lighting_strength,
+            relight_sun_color_mode: effective.relight_sun_color_mode,
+            relight_sky_color_mode: effective.relight_sky_color_mode,
+            relight_sky_color: effective.relight_sky_color,
             baked_sun_shadow_map: self.video.baked_sun_shadow_map,
             baked_sun_edge_softness: self.video.baked_sun_edge_softness,
             baked_sun_direct_limit: self.video.baked_sun_direct_limit,
@@ -1041,6 +1140,7 @@ impl App {
     }
 
     pub(in crate::app) fn sync_cascaded_shadows(&self) {
+        self.render_command(RenderCommand::SetShadowMapSize(self.video.shadow_map_size));
         self.render_command(RenderCommand::SetCascadedShadows(
             self.video.effective_shadow_mode(),
         ));

@@ -1155,6 +1155,10 @@ pub struct App {
     relight_clock_effective: Option<f32>,
     /// Avoid touching the OS clock at render-frame frequency.
     relight_clock_last_poll: Instant,
+    /// `r_skyTimeScale`: simulated hours advance at this multiple of real time (Realtime only).
+    sky_time_scale: f32,
+    /// Real seconds played but not yet applied to the sun (applied at ~30 Hz).
+    sky_time_play_pending: f32,
     /// OpenJK/TaystJK renderer world-effect state shared by `/r_we` and
     /// CS_EFFECTS strings beginning with `*`. User weather cvars remain
     /// untouched; this is a presentation override layered on top.
@@ -1267,6 +1271,7 @@ pub struct App {
     map_distance_cull: f32,
     /// Strongest q3map sun referenced by the current map's sky shaders.
     map_authored_sun: Option<scene::DirectionalSun>,
+    map_authored_sky_light: Option<[f32; 3]>,
     /// Keeps Map shader <-> Custom useful for A/B: seed from the map only the
     /// first time Custom is selected, then preserve the user's custom values.
     sun_custom_initialized: bool,

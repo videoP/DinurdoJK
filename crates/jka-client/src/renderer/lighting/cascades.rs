@@ -1,7 +1,7 @@
 //! Lighting cascades.
 use crate::renderer::{
     Camera, Mat4, Vec3, Vec4, BEVY_CSM_FIRST_FAR_BOUND, BEVY_CSM_MAXIMUM_DISTANCE,
-    BEVY_CSM_MINIMUM_DISTANCE, BEVY_CSM_OVERLAP_PROPORTION, SHADOW_CASCADES, SHADOW_MAP_SIZE,
+    BEVY_CSM_MINIMUM_DISTANCE, BEVY_CSM_OVERLAP_PROPORTION, SHADOW_CASCADES,
 };
 
 pub(in crate::renderer) fn bevy_cascade_bounds() -> [f32; SHADOW_CASCADES] {
@@ -15,6 +15,7 @@ pub(in crate::renderer) fn bevy_cascade_shadow_matrices(
     width: u32,
     height: u32,
     light_direction: Vec3,
+    map_size: u32,
 ) -> (
     [Mat4; SHADOW_CASCADES],
     [f32; SHADOW_CASCADES],
@@ -58,7 +59,7 @@ pub(in crate::renderer) fn bevy_cascade_shadow_matrices(
         let body_diagonal = corners[0].distance_squared(corners[6]);
         let far_plane_diagonal = corners[4].distance_squared(corners[6]);
         let cascade_diameter = body_diagonal.max(far_plane_diagonal).sqrt().ceil();
-        let cascade_texel_size = cascade_diameter / SHADOW_MAP_SIZE as f32;
+        let cascade_texel_size = cascade_diameter / map_size as f32;
         let near_plane_center = Vec3::new(
             (0.5 * (min.x + max.x) / cascade_texel_size).floor() * cascade_texel_size,
             (0.5 * (min.y + max.y) / cascade_texel_size).floor() * cascade_texel_size,

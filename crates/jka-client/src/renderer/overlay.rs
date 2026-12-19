@@ -33,6 +33,10 @@ fn ui_user_shader_draw_index(source: f32) -> Option<usize> {
 }
 
 fn ui_shader_material_index(source: f32) -> Option<usize> {
+    // Every shader tag is >= ENEMY_INFO_SHADER_SOURCE (512); ordinary texture
+    // sources are small. Reject those first: this runs per UI triangle every
+    // frame, and the fract() tests below are library calls on baseline x86-64.
+    if !(source >= ui::ENEMY_INFO_SHADER_SOURCE) { return None; }
     if source == ui::ENEMY_INFO_SHADER_SOURCE { return Some(ENEMY_INFO_SHADER_INDEX); }
     if let Some(index) = ui_user_shader_draw_index(source) {
         return Some(USER_SHADER_INDEX_BASE + index);
@@ -1426,9 +1430,15 @@ impl Renderer {
             hud.force_powers_active & (1 << 14) != 0);
         // The vehicle HUD lives in the same stable batch as the status HUD.
         let vehicle_changed = self.ui_state.vehicle_hud.as_ref() != vehicle_hud;
-        let hud_changed = self.ui_state.hud != hud || vehicle_changed;
+        // `time_ms` advances with every snapshot. The stable prefix reads it
+        // only as flash phases (retail armor blink /400, JK2 tics /100), so
+        // compare it by 100 ms bucket; every 400 ms phase change is also a
+        // bucket change. The combat tail reads `ui_state.hud` each frame.
+        let prefix_key = |hud: Option<ui::HudState>| hud.map(|mut hud| { hud.time_ms /= 100; hud });
+        let hud_changed = prefix_key(self.ui_state.hud) != prefix_key(hud) || vehicle_changed;
         let movement_changed = self.ui_state.movement_hud != movement_hud;
         if !hud_changed && !movement_changed {
+            self.ui_state.hud = hud;
             return;
         }
         if vehicle_changed {
@@ -1462,6 +1472,7 @@ impl Renderer {
         chat_lines: Vec<ui::UiChatLine>,
         console_notify_lines: Vec<ui::UiConsoleNotifyLine>,
         center_print: Option<ui::UiCenterPrint>,
+        fishing: Option<ui::fishing::View>,
         demo_timeline: Option<ui::DemoTimelineUi>,
         prediction_debug: Option<ui::PredictionDebugUi>,
         crosshair_target: ui::UiCrosshairTarget,
@@ -1492,6 +1503,7 @@ impl Renderer {
         self.ui_state.chat_lines = chat_lines;
         self.ui_state.console_notify_lines = console_notify_lines;
         self.ui_state.center_print = center_print;
+        self.ui_state.fishing = fishing;
         self.ui_state.demo_timeline = demo_timeline;
         self.ui_state.prediction_debug = prediction_debug;
         self.ui_state.crosshair_target = crosshair_target;

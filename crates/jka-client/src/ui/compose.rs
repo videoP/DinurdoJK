@@ -239,6 +239,7 @@ pub fn build_transient_vertices(
     if width <= 1 || height <= 1 || ui.video.skip_ui || ui.loading.is_some() {
         return;
     }
+    super::fishing::build(out, ui, width, height);
     let gameplay_overlay = ui.video.draw_2d && matches!(
         ui.mode,
         OverlayMode::None

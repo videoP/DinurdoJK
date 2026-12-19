@@ -24,6 +24,7 @@ impl Renderer {
             &self.shadow_resources.weather_surface_buffer,
             &self.shadow_resources.forward_cloud,
             &self.shadow_resources.tidewater_receiver,
+            &self.shadow_resources.water_caustics,
         );
         if let Some(rt) = self.ray_traced_shadows.as_mut() {
             rt.receiver_bind_group = create_rt_receiver_bind_group(
@@ -150,6 +151,18 @@ impl Renderer {
         }
         self.rebuild_weather_surface_receiver_bind_group();
         self.rebuild_world_froxel_bind_group();
+    }
+
+    /// `r_shadowMapSize`: recreate the sun cascade arrays at the new edge and
+    /// rebind like parking does. Cached cascades and the authored-sun map recapture.
+    pub(in crate::renderer) fn set_shadow_map_size(&mut self, size: u32) {
+        let size = size.clamp(512, 4096).next_power_of_two().min(self.device.limits().max_texture_dimension_2d);
+        if !self.shadow_resources.set_size(&self.device, size) {
+            return;
+        }
+        self.rebuild_weather_surface_receiver_bind_group();
+        self.rebuild_world_froxel_bind_group();
+        self.update_lighting_settings();
     }
 
     pub(in crate::renderer) fn ensure_weather_occlusion(&mut self) {

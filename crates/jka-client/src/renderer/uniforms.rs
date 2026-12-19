@@ -206,6 +206,7 @@ pub(in crate::renderer) struct CloudHistoryKey {
     pub(in crate::renderer) sun_pitch: f32,
     pub(in crate::renderer) sun_intensity: f32,
     pub(in crate::renderer) sun_color: [f32; 3],
+    pub(in crate::renderer) sun_color_mode: u8,
     pub(in crate::renderer) clouds: bool,
     pub(in crate::renderer) cloud_type: CloudType,
     pub(in crate::renderer) quality: f32,
@@ -239,6 +240,7 @@ impl CloudHistoryKey {
             sun_pitch: effects.sun_pitch,
             sun_intensity: effects.sun_intensity,
             sun_color: effects.sun_color,
+            sun_color_mode: effects.relight_sun_color_mode,
             clouds: effects.clouds,
             cloud_type: effects.cloud_type,
             quality: effects.cloud_quality,
@@ -423,6 +425,19 @@ pub(in crate::renderer) struct GammaPostUniform {
     // headroom, z: overbright bits, w: JK2 SDR LUT mode.
     pub(in crate::renderer) flags: [f32; 4],
 }
+
+/// Ponlai's frame grade for the compact output pass (post_gamma `ponlai`, `ponlai_grade`),
+/// written per frame at `GAMMA_PONLAI_OFFSET` of the gamma buffer, after `GammaPostUniform`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(in crate::renderer) struct GammaPonlaiGrade {
+    /// x: 1 applies the grade (post.wgsl tone mapping 6 order: after exposure, before gamma).
+    pub(in crate::renderer) enabled: [f32; 4],
+    /// Same layout as `PostUniform::ponlai_grade` (bsp_display `frame_grade`).
+    pub(in crate::renderer) grade: [[f32; 4]; 14],
+}
+
+pub(in crate::renderer) const GAMMA_PONLAI_OFFSET: u64 = std::mem::size_of::<GammaPostUniform>() as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

@@ -25,6 +25,8 @@ struct Frame {
 	float time;
 	float dt;
 	float seaLevel;
+	float shoreFullSea;
+	float shoreLod; // DinurdoJK ShoreBreak LOD flags: 1 lip ribbon, 2 crest light column (r_tidewaterAB 8192/16384 clear them)
 	float3 sunDir;
 	float night;
 	float3 sunColor;

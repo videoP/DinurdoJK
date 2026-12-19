@@ -117,6 +117,9 @@ pub(in crate::app) struct GameSession {
     /// Dedupes snapshot/prediction damage transitions.
     pub(in crate::app) extension_last_damage: Option<(i32, i32, i32)>,
     pub(in crate::app) player_position: Option<glam::Vec3>,
+    /// Presented player's eye (renderer space) and JKA view angles (degrees): the local
+    /// player, or the followed one when spectating. Feeds the Tidewater dive lamp.
+    pub(in crate::app) player_view: Option<([f32; 3], [f32; 3])>,
     /// Client-only spawned thick fluid contact; never synthesize server events.
     pub(super) thick_fluid_contact: Option<(i32, Option<crate::river_runtime::FluidKind>)>,
     pub(super) ninja_fire_river_wet: Option<(u64, i32, crate::river_runtime::RiverAudioContact)>,
@@ -139,6 +142,7 @@ pub(in crate::app) struct GameSession {
     /// Live per-frame client-only viewmodel controls; independent of server snapshots.
     pub(in crate::app) view_weapon: crate::camera::ViewWeaponSettings,
     pub(in crate::app) fishing_active: bool,
+    pub(in crate::app) fishing_wake: Option<crate::ocean::interaction::ActorSample>,
     /// Render-space player eye, JKA view angles, and full animated saber grip.
     pub(in crate::app) fishing_attachment: Option<([f32; 3], [f32; 3], crate::cgame::player_presenter::SaberGrip)>,
     /// cg_fov on the 4:3 baseline, sampled before the session presents weapons.
@@ -262,6 +266,8 @@ pub(in crate::app) struct GameSession {
     /// OpenJK CGame 2D effect stages (currently CG_SaberClashFlare).
     pub(in crate::app) screen_fx: Arc<Vec<crate::fx::draw::ScreenFxDraw>>,
     pub(in crate::app) dynamic_models: Arc<Vec<DynamicModelSurface>>,
+    /// This frame's misc_model_static billboards for the renderer's impostor pass.
+    pub(in crate::app) static_impostors: Option<Arc<crate::renderer::StaticImpostorFrame>>,
     pub(in crate::app) client_perf: ClientFramePerf,
     /// CG_Mover inline BSP models for the current presentation frame.
     pub(in crate::app) inline_models: Arc<Vec<crate::renderer::InlineModelInstance>>,

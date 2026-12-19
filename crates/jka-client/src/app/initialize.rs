@@ -71,6 +71,7 @@ impl App {
         // GI strength is a process-global live cvar. Start from its neutral
         // default before restoring any explicit archived value for this config.
         crate::renderer::set_world_gi_strength(1.0);
+        crate::renderer::set_dynamic_gi_strength(1.0);
         let mut video = config::load_video_settings(&config_path);
         // These cvars keep real, independently archived values. Restore the
         // global renderer switches (especially RGB565/D16) before the first
@@ -833,6 +834,8 @@ impl App {
             video,
             relight_clock_effective: None,
             relight_clock_last_poll: Instant::now() - std::time::Duration::from_secs(2),
+            sky_time_scale: 0.0,
+            sky_time_play_pending: 0.0,
             world_effects: {
                 let mut effects = crate::world_effects::LegacyWorldEffects::default();
                 let _ = effects.set_weather_type(video.weather_type);
@@ -888,6 +891,7 @@ impl App {
             triangles: 0,
             map_distance_cull: crate::camera::DEFAULT_DISTANCE_CULL,
             map_authored_sun: None,
+            map_authored_sky_light: None,
             sun_custom_initialized,
             latest_request_id: 0,
             latest_prepare_options: scene::MapPrepareOptions {

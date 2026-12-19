@@ -283,6 +283,15 @@ pub struct StyleViewer {
     pub free_spectator: bool,
 }
 
+/// OpenJK free spectator: `persistant[PERS_TEAM] == TEAM_SPECTATOR` without `PMF_FOLLOW`.
+/// Pass the snapshot playerState: a predicted spectator state can keep a stale PMF_FOLLOW after unfollowing.
+pub(crate) fn is_free_spectator(ps: &jka_protocol::server::PlayerState) -> bool {
+    const PMF_FOLLOW: i32 = 4096;
+    const PERS_TEAM: usize = 3;
+    const TEAM_SPECTATOR: i32 = 3;
+    ps.persistant[PERS_TEAM] == TEAM_SPECTATOR && ps.field_i32("pm_flags").unwrap_or(0) & PMF_FOLLOW == 0
+}
+
 pub(crate) fn viewer_style_from(
     ps: &jka_protocol::server::PlayerState,
     japro: bool,
@@ -291,9 +300,6 @@ pub(crate) fn viewer_style_from(
     plugin_disable: i32,
     style_player: u32,
 ) -> crate::japro_cg::StyleViewer {
-    const PMF_FOLLOW: i32 = 4096;
-    const PERS_TEAM: usize = 3;
-    let pm_flags = ps.field_i32("pm_flags").unwrap_or(0);
     crate::japro_cg::StyleViewer {
         japro,
         japlus,
@@ -305,7 +311,7 @@ pub(crate) fn viewer_style_from(
         duel_index: ps.field_i32("duelIndex").unwrap_or(-1),
         racemode: japro && ps.stats[crate::japro_cg::STAT_RACEMODE] != 0,
         coop_race: ps.stats[crate::japro_cg::STAT_MOVEMENTSTYLE] == crate::japro_cg::MV_COOP_JKA,
-        free_spectator: ps.persistant[PERS_TEAM] == 3 /* TEAM_SPECTATOR */ && pm_flags & PMF_FOLLOW == 0,
+        free_spectator: is_free_spectator(ps),
     }
 }
 

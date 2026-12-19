@@ -57,6 +57,11 @@ fn bake(original: &[u8], table: &[u8; 256]) -> Vec<u8> {
 }
 
 impl BakedBrightness {
+    /// The gamma colour textures are baked with at upload, when baking is on.
+    pub(super) fn upload_gamma(&self) -> Option<f32> {
+        self.enabled.then_some(self.gamma)
+    }
+
     pub(super) fn overrides_output(&self) -> bool {
         self.enabled || self.busy
     }

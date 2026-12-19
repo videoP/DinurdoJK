@@ -210,7 +210,12 @@ impl App {
 
         // Zero clock work in the default/manual and Baked paths. Only the
         // Realtime opt-in samples the OS clock, and never at render FPS.
-        self.sync_relighting_system_clock(false, false);
+        // r_skyTimeScale > 0 plays the Realtime hour and overrides the OS clock.
+        if self.sky_time_scale > 0.0 && self.video.environment_mode == 1 {
+            self.tick_relighting_time_play(dt.as_secs_f32());
+        } else {
+            self.sync_relighting_system_clock(false, false);
+        }
 
         if self.sun_ray_sent {
             self.sync_sun_ray();

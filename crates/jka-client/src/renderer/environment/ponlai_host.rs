@@ -97,7 +97,9 @@ struct SelectionKey { hour: u32, moon: u32, slang: bool, clouds: bool, stops: i3
     weather: u8, wind: [u32;2], cover: u32, fog: u8, moon_at: [i32;2], size: u32,
     /// Upstream debug tunables (clouds, decked-sky haze).
     tune: u64,
-    sun: [u32;3], sun_color: [u32;3], sun_intensity: u32, moon_intensity: u32, night_sky: u32, sun_size: u32, moon_size: u32, sun_experiments: u8 }
+    sun: [u32;3], sun_color: [u32;3], sun_intensity: u32, moon_intensity: u32, night_sky: u32, sun_size: u32, moon_size: u32, sun_experiments: u8,
+    /// r_ponlaiExposure (stops).
+    exposure: u32 }
 #[derive(Default)]
 pub(in crate::renderer) struct Selection {
     observed: Option<(SelectionKey, std::time::Instant)>,
@@ -140,8 +142,10 @@ impl crate::renderer::Renderer {
             tune:ponlai_tune(&env.ponlai_tune).digest(),
             sun:sun.direction.map(|v|(-v).to_bits()), sun_color:sun.color.map(f32::to_bits),
             sun_intensity:sun.intensity.to_bits(),moon_intensity:env.effective_moon_intensity().to_bits(),night_sky:env.night_sky.to_bits(),sun_size:env.sun_size.to_bits(),moon_size:env.moon_size.to_bits(),
-            // Bits 0/1 are the approved disc and sunlight fixes; bit 2 is the new haze A/B.
-            sun_experiments:3|(u8::from(env.ponlai_sunset_haze_ab)<<2)};
+            // Bits 0/1 are the approved disc and sunlight fixes; bit 2 is the haze A/B (sky-dome
+            // shader), bit 3 the low-sun exposure hold (frozen_request.rs).
+            sun_experiments:3|((env.ponlai_sunset_haze_ab&3)<<2),
+            exposure:env.ponlai_exposure.to_bits()};
         let now=std::time::Instant::now();
         if self.ponlai_selection.observed.map(|(k,_)|k)!=Some(key) {
             // A new P from the meter is not a settings edit: full capture, no quiet period or preview.
@@ -219,7 +223,7 @@ impl crate::renderer::Renderer {
         let input=Inputs {hour:f32::from_bits(key.hour),lunar_phase:f64::from(f32::from_bits(key.moon)),scene_time:0.,
             wind_axis:[-h.cos(),-h.sin()],displacement:[0.;2],gust_time:0.,
             eye:glam::Vec3::ZERO,medium:Medium::default(),atmosphere:View::default(),measured_ev:self.ponlai_selection.last_ev,
-            sky_fill:1.,exposure_offset:0.,cube_size:size,cloud_view_size:[view;2],haze_subsamples:4,
+            sky_fill:1.,exposure_offset:f64::from(f32::from_bits(key.exposure)),cube_size:size,cloud_view_size:[view;2],haze_subsamples:4,
             light_taps:6,band_push:0.,day_fog:key.fog&1!=0,sea_fog:key.fog&2!=0,
             moon:[f64::from(key.moon_at[0])/100.,f64::from(key.moon_at[1])/100.],
             cloud_cover:if !key.clouds {Some(0.)} else {(cover>=0.).then_some(f64::from(cover))},

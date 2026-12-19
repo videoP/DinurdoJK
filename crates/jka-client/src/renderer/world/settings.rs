@@ -620,6 +620,7 @@ impl Renderer {
             // light the night-only relight paths are compiled out.
             runtime_celestial: self.runtime_celestial_enabled() && !source_map,
             forward_cloud_shadows: !debug_maps && self.forward_cloud_shadows_active(),
+            water_caustics: !debug_maps && self.water_caustics_active(),
             tidewater_lighting: self.ocean_enabled && !debug_maps && self.shader_input_mode == 5 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some(),
             planar_debug: self.planar_reflection_debug_mode != PlanarReflectionDebugMode::Off,
             deluxe: self.deluxe_shader_enabled(),
@@ -777,6 +778,7 @@ impl Renderer {
         let dynamic_light_debug = self.dynamic_light_debug;
         let sky_debug = self.sky_debug_shader_needed();
         let forward_cloud_shadows = self.forward_cloud_shadows_active();
+        let water_caustics = self.water_caustics_active();
         let cached_world_gi = self.material_map_debug == 0 && self.ray_tracing_supported
             && crate::renderer::cached_world_gi_requested(self.sun_override, self.relighting_mode);
         let live_gi = self.material_map_debug == 0 && self.ray_tracing_supported
@@ -798,6 +800,7 @@ impl Renderer {
                     || key.material_map_debug != self.material_map_debug
                     || key.sky_debug != sky_debug
                     || (key.forward_cloud_shadows != forward_cloud_shadows && key.material_map_debug == 0)
+                    || (key.water_caustics != water_caustics && key.material_map_debug == 0)
                     || key.tidewater_lighting != (self.material_map_debug == 0 && self.shader_input_mode == 5 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some())
                     || key.cached_world_gi != cached_world_gi
                     || key.live_gi != live_gi

@@ -73,6 +73,7 @@ impl App {
         self.triangles = 0;
         self.map_distance_cull = crate::camera::DEFAULT_DISTANCE_CULL;
         self.map_authored_sun = None;
+        self.map_authored_sky_light = None;
         self.map_authored_oceans.clear();
         self.authored_oceans.clear();
         self.authored_ocean_preview = false;
@@ -139,6 +140,7 @@ impl App {
         self.triangles = 0;
         self.map_distance_cull = crate::camera::DEFAULT_DISTANCE_CULL;
         self.map_authored_sun = None;
+        self.map_authored_sky_light = None;
         self.map_authored_oceans.clear();
         self.authored_oceans.clear();
         self.authored_ocean_preview = false;

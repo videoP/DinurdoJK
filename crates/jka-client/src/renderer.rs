@@ -191,8 +191,11 @@ pub(crate) fn world_gi_bake_fps()->i32 { WORLD_GI_BAKE_FPS.load(std::sync::atomi
 // Live receiver controls; deliberately excluded from bake/cache keys.
 static WORLD_GI_STRENGTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
 static WORLD_GI_DEBUG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static DYNAMIC_GI_STRENGTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+pub(crate) fn dynamic_gi_strength() -> f32 { f32::from_bits(DYNAMIC_GI_STRENGTH.load(std::sync::atomic::Ordering::Relaxed)) }
+pub(crate) fn set_dynamic_gi_strength(v: f32) { if v.is_finite() { DYNAMIC_GI_STRENGTH.store(v.clamp(0.0, 10.0).to_bits(), std::sync::atomic::Ordering::Relaxed); } }
 pub(crate) fn world_gi_strength() -> f32 { f32::from_bits(WORLD_GI_STRENGTH.load(std::sync::atomic::Ordering::Relaxed)) }
-pub(crate) fn set_world_gi_strength(v: f32) { if v.is_finite() { WORLD_GI_STRENGTH.store(v.clamp(0.0, 16.0).to_bits(), std::sync::atomic::Ordering::Relaxed); } }
+pub(crate) fn set_world_gi_strength(v: f32) { if v.is_finite() { WORLD_GI_STRENGTH.store(v.clamp(0.0, 10.0).to_bits(), std::sync::atomic::Ordering::Relaxed); } }
 pub(crate) fn world_gi_debug() -> u32 { WORLD_GI_DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 pub(crate) fn set_world_gi_debug(v: u32) { WORLD_GI_DEBUG.store(v.min(3), std::sync::atomic::Ordering::Relaxed); }
 static WORLD_GI_BOUNCES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(8);
@@ -409,6 +412,7 @@ pub(crate) fn ponlai_sun_toward(hour: f32) -> [f64; 3] {
     if clock.set_engine_hour(hour).is_err() { return [0.0, 1.0, 0.0]; }
     clock.snapshot().sun_dir
 }
+mod dive_lamp;
 mod ninja_blood;
 mod ninja_fire;
 mod ninja_fog;
@@ -440,6 +444,7 @@ pub(crate) mod light_bench;
 mod live_river;
 mod fluid_spawn;
 mod models;
+pub(crate) use models::static_impostors::{static_impostors_ready, MAX_LAYERS as STATIC_IMPOSTOR_MAX_LAYERS};
 mod neon_menu;
 pub(crate) mod screen_slang;
 mod overlay;
@@ -497,7 +502,7 @@ pub use api::{
     FxGpuSpriteInstance, FxGpuSprites, FxGpuResidentSprites, FxGpuResidentFrame, Ghoul2GpuBone, Ghoul2GpuSkinning, Ghoul2GpuVertex, Ghoul2SkinGore, GlmAoGroup, GlmAoSource,
     InlineModelInstance, InspectorEntityHint, PostEffects, RayTracedRigidInstance, RenderCommand, SunBakeStage,
     BakedSunAutoStatus, BakedSunDirectionStatus,
-    RenderSnapshot, VisibilityDebugPolicy, FrontendSceneToken, TileCostCommand, ScreenshotFormat, SourceMaterialParams, SpectatorHighlight,
+    RenderSnapshot, StaticImpostorAtlas, StaticImpostorFrame, StaticImpostorInstance, VisibilityDebugPolicy, FrontendSceneToken, TileCostCommand, ScreenshotFormat, SourceMaterialParams, SpectatorHighlight,
     StudioSourceFrame, StudioSceneFrame, StudioSceneLighting,
     SpectatorHighlightTeam, TransientLight,
     PBR_PROFILE_COMPANION_SAMPLER_TRILINEAR, PBR_PROFILE_MATERIALS, PBR_PROFILE_PARALLAX_OCCLUSION,
@@ -1236,6 +1241,11 @@ struct Renderer {
     water_boxes: Vec<crate::ocean::WaterVolume>,
     /// Top of the water volume the camera is inside, or NO_WATER_SURFACE.
     camera_water_surface: f32,
+    /// RenderSnapshot::player_view for this frame (the dive lamp's player eye and aim).
+    dive_lamp_view: Option<([f32; 3], [f32; 2])>,
+    /// RenderSnapshot::free_spectator: the camera is a detached free-fly spectator. Fish keep their
+    /// routine instead of fleeing it, and the Tidewater lens stays dry.
+    free_spectator: bool,
     /// This frame's camera/water classification (`classify_camera_water`).
     camera_water: CameraWater,
     /// Hybrid only: promoted pool under the eye, and how far its rasterized surface
@@ -1539,13 +1549,14 @@ struct Renderer {
     ao_fields_enabled: bool,
     ao_fields: ao_fields::AoFields,
     capsule_shadow_mode: u8,
-    capsule_shadow_geometry: u8,
+    /// Light cameras for those tiles (camera-layout bind groups).
+    character_shadow_cameras: Option<lighting::entity_shadows::EntityShadowState>,
+    character_shadow_map_size: u32,
+    character_shadow_softness: f32,
+    character_shadow_max_tiles: u8,
+    character_shadow_blur_quality: u8,
     capsule_shadow_max_lights: u8,
-    capsule_shadow_inflate: f32,
-    capsule_shadow_extend: f32,
-    capsule_shadow_min_softness: f32,
     capsule_shadow_direct_strength: f32,
-    capsule_shadow_debug: bool,
     capsule_shadows: lighting::capsule_shadows::CapsuleShadows,
     /// 0 = half-res AO, 1 = full-res AO.
     static_bsp_ao_enabled: bool,
@@ -1583,6 +1594,8 @@ struct Renderer {
     sun_intensity: f32,
     sun_shadow_strength: f32,
     sun_lighting: bool,
+    /// r_sunLighting: multiplier on the relit direct sun.
+    sun_light_scale: f32,
     sun_color: [f32; 3],
     sun_visibility: SunVisibilityMode,
     entity_sun_lighting: bool,
@@ -1594,6 +1607,7 @@ struct Renderer {
     baked_local_method: u8,
     baked_sky_method: u8,
     baked_sun_angular_diameter: f32,
+    baked_moon_angular_diameter: f32,
     /// Session diagnostics: r_lightmapSignal, r_bakedSunNormals, r_bakedSunTerminator.
     lightmap_signal: u8,
     sun_receiver_normals: u8,
@@ -1603,6 +1617,10 @@ struct Renderer {
     sky_world_light_isolation: bool,
     sky_world_gain_mode: u8,
     sky_world_lighting_strength: f32,
+    /// Sun color source: 0 Automatic, 1 Authored (q3map_sun), 2 Custom (sun_color).
+    relight_sun_color_mode: u8,
+    relight_sky_color_mode: u8,
+    relight_sky_color: [f32; 3],
     /// UI drag guard: live sky and CSM remain responsive; static sun ray jobs wait.
     sun_bake_deferred: bool,
     /// 0 off, 1 removal amount, 2 authored-sun visibility.
@@ -1634,6 +1652,7 @@ struct Renderer {
     ponlai_host: Option<environment::ponlai::host::Host>,
     /// Ponlai's environment and key for the relight readers, from the displayed cube.
     ponlai_relight: environment::ponlai_relight::Slot,
+    relight_sky: environment::relight_sky::Slot,
     /// Ponlai's physical bloom over its frame grade (r_glow bloom/combined).
     ponlai_bloom: environment::ponlai_bloom::Slot,
     ponlai_shadow_pipelines: Option<(environment::ponlai::cloud_runtime::ShaderLanguage,environment::ponlai::bsp_shadow::Pipelines)>,

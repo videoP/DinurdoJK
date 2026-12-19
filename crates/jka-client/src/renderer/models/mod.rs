@@ -17,3 +17,4 @@ pub(in crate::renderer) mod lightning_gpu;
 pub(in crate::renderer) mod legacy_blend;
 
 pub(in crate::renderer) mod native;
+pub(in crate::renderer) mod static_impostors;

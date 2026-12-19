@@ -14,14 +14,34 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         description: "Procedural marine population multiplier: changes the number of persistent groups, not fish per school. 1 = original density; 4 = up to four times as many groups. Applies live.",
         kind: CvarType::Float { min: 0.25, max: 4.0 }, field: ocean_settings.marine_fish_density, archive: 38202
     }
+    APP_R_WATERREFLECTEDLIGHT {
+        name: "r_waterReflectedLight", default: "1",
+        range: "0..8", description: "Sunlight reflected by map water onto the walls, ceilings and models above it, as moving caustics. Works with stock water and every water renderer, with Relighting off (the map's sun) or on (the relit sun or moon). 0 off; 1 is water's physical reflectance at the sun's angle. Covered water reflects nothing. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 8.0 }, field: ocean_settings.reflected_light, archive: 39245
+    }
+    APP_R_WATERREFLECTEDLIGHTREACH {
+        name: "r_waterReflectedLightReach", default: "20",
+        range: "2..60", description: "How high above the water reflected light reaches, in metres (r_waterReflectedLight). Applies live.",
+        kind: CvarType::Float { min: 2.0, max: 60.0 }, field: ocean_settings.reflected_light_reach, archive: 39246
+    }
     APP_R_REEF {
-        name: "r_reef", default: "0",
-        range: "0|1", description: "Procedural reef decorations. First enable requires a map reload to prepare the reef.",
-        kind: CvarType::Bool, field: ocean_settings.reef.enabled, archive: 39200
+        name: "r_reef", default: "1",
+        range: "0..10", description: "Coral reef density on submerged seabed. 0 is off (the reef is neither prepared nor drawn), 1 the regular density, 5 as dense as the reef used to be. The first enable needs a map reload to prepare the reef; after that it applies live.",
+        kind: CvarType::Float { min: 0.0, max: 10.0 }, field: ocean_settings.reef.density, archive: 39200
+    }
+    APP_R_REEFDISTANCE {
+        name: "r_reefDistance", default: "0",
+        range: "0..400", description: "Coral draw distance in metres. 0 draws corals as far as the water clarity lets you see (out to 110 m of air above water). Corals fade out over the last 15% of the range. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 400.0 }, field: ocean_settings.reef.distance, archive: 39250
+    }
+    APP_R_IMPOSTORSKIPLODS {
+        name: "r_impostorSkipLods", default: "0",
+        range: "0..2", description: "Skip the intermediate LOD meshes: 0 uses every LOD, 1 takes corals straight from the full mesh to their impostor, 2 also misc_model_static MD3s that have a billboard. Applies live.",
+        kind: CvarType::Int { min: 0, max: 2 }, field: ocean_settings.reef.skip_lods, archive: 39251
     }
     APP_R_REEFMINDEPTH {
         name: "r_reefMinDepth", default: "1.5",
-        range: "0..300", description: "Minimum reef attachment depth in metres (live).",
+        range: "0..300", description: "Minimum reef attachment depth in metres below the surf zone (live). Corals also keep out of the depth where the waves break (wave height / 0.78), so with flat water this is the shallowest coral and higher swell pushes the reef deeper.",
         kind: CvarType::Float { min: 0.0, max: 300.0 }, field: ocean_settings.reef.min_depth, archive: 39237
     }
     APP_R_REEFMAXDEPTH {
@@ -69,141 +89,6 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "0|1", description: "Allow reef spawning on Other materials (including metal).",
         kind: CvarType::Bool, field: ocean_settings.reef.other, archive: 39207
     }
-    APP_R_REEFBOULDERDENSITY {
-        name: "r_reefBoulderDensity", default: "1",
-        range: "0..2", description: "Independent Star coral boulders density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.boulder_density, archive: 39210
-    }
-    APP_R_REEFLOBESDENSITY {
-        name: "r_reefLobesDensity", default: "1",
-        range: "0..2", description: "Independent Lobed star coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.lobes_density, archive: 39211
-    }
-    APP_R_REEFBRAINDENSITY {
-        name: "r_reefBrainDensity", default: "1",
-        range: "0..2", description: "Independent Brain coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.brain_density, archive: 39212
-    }
-    APP_R_REEFBRAINWIDEDENSITY {
-        name: "r_reefBrainWideDensity", default: "1",
-        range: "0..2", description: "Independent Wide-groove brain coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.brain_wide_density, archive: 39213
-    }
-    APP_R_REEFSTARLETDENSITY {
-        name: "r_reefStarletDensity", default: "1",
-        range: "0..2", description: "Independent Starlet coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.starlet_density, archive: 39214
-    }
-    APP_R_REEFKNOBBYDENSITY {
-        name: "r_reefKnobbyDensity", default: "1",
-        range: "0..2", description: "Independent Mustard hill coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.knobby_density, archive: 39215
-    }
-    APP_R_REEFPILLARDENSITY {
-        name: "r_reefPillarDensity", default: "1",
-        range: "0..2", description: "Independent Pillar coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.pillar_density, archive: 39216
-    }
-    APP_R_REEFELKHORNDENSITY {
-        name: "r_reefElkhornDensity", default: "1",
-        range: "0..2", description: "Independent Elkhorn coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.elkhorn_density, archive: 39217
-    }
-    APP_R_REEFSTAGHORNDENSITY {
-        name: "r_reefStaghornDensity", default: "1",
-        range: "0..2", description: "Independent Staghorn coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.staghorn_density, archive: 39218
-    }
-    APP_R_REEFFINGERDENSITY {
-        name: "r_reefFingerDensity", default: "1",
-        range: "0..2", description: "Independent Finger coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.finger_density, archive: 39219
-    }
-    APP_R_REEFFIREDENSITY {
-        name: "r_reefFireDensity", default: "1",
-        range: "0..2", description: "Independent Fire coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.fire_density, archive: 39220
-    }
-    APP_R_REEFPLATEDENSITY {
-        name: "r_reefPlateDensity", default: "1",
-        range: "0..2", description: "Independent Plate coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.plate_density, archive: 39221
-    }
-    APP_R_REEFRODDENSITY {
-        name: "r_reefRodDensity", default: "1",
-        range: "0..2", description: "Independent Sea rods density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.rod_density, archive: 39222
-    }
-    APP_R_REEFWHIPDENSITY {
-        name: "r_reefWhipDensity", default: "1",
-        range: "0..2", description: "Independent Sea whips density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.whip_density, archive: 39223
-    }
-    APP_R_REEFFANDENSITY {
-        name: "r_reefFanDensity", default: "1",
-        range: "0..2", description: "Independent Sea fans density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.fan_density, archive: 39224
-    }
-    APP_R_REEFPLUMEDENSITY {
-        name: "r_reefPlumeDensity", default: "1",
-        range: "0..2", description: "Independent Sea plumes density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.plume_density, archive: 39225
-    }
-    APP_R_REEFLETTUCEDENSITY {
-        name: "r_reefLettuceDensity", default: "1",
-        range: "0..2", description: "Independent Lettuce coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.lettuce_density, archive: 39226
-    }
-    APP_R_REEFWALLPLATEDENSITY {
-        name: "r_reefWallPlateDensity", default: "1",
-        range: "0..2", description: "Independent Wall plates density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.wall_plate_density, archive: 39227
-    }
-    APP_R_REEFWIREDENSITY {
-        name: "r_reefWireDensity", default: "1",
-        range: "0..2", description: "Independent Wire coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.wire_density, archive: 39228
-    }
-    APP_R_REEFBLACKCORALDENSITY {
-        name: "r_reefBlackCoralDensity", default: "1",
-        range: "0..2", description: "Independent Black coral density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.black_coral_density, archive: 39229
-    }
-    APP_R_REEFBARRELDENSITY {
-        name: "r_reefBarrelDensity", default: "1",
-        range: "0..2", description: "Independent Barrel sponges density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.barrel_density, archive: 39230
-    }
-    APP_R_REEFTUBEDENSITY {
-        name: "r_reefTubeDensity", default: "1",
-        range: "0..2", description: "Independent Tube sponges density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.tube_density, archive: 39231
-    }
-    APP_R_REEFVASEDENSITY {
-        name: "r_reefVaseDensity", default: "1",
-        range: "0..2", description: "Independent Vase sponges density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.vase_density, archive: 39232
-    }
-    APP_R_REEFROPEDENSITY {
-        name: "r_reefRopeDensity", default: "1",
-        range: "0..2", description: "Independent Rope sponges density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.rope_density, archive: 39233
-    }
-    APP_R_REEFEARDENSITY {
-        name: "r_reefEarDensity", default: "1",
-        range: "0..2", description: "Independent Elephant ear sponges density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.ear_density, archive: 39234
-    }
-    APP_R_REEFBARRELDEEPDENSITY {
-        name: "r_reefBarrelDeepDensity", default: "1",
-        range: "0..2", description: "Independent Deep barrel sponges density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.barrel_deep_density, archive: 39235
-    }
-    APP_R_REEFFANDEEPDENSITY {
-        name: "r_reefFanDeepDensity", default: "1",
-        range: "0..2", description: "Independent Deep sea fans density multiplier; 0 hides this type.",
-        kind: CvarType::Float { min: 0.0, max: 2.0 }, field: ocean_settings.reef.fan_deep_density, archive: 39236
-    }
     APP_R_TIDEWATERLODRANGE {
         name: "r_tidewaterLodRange", default: "2.5",
         range: "1..2.5", description: "Tidewater: distant CDLOD range factor. Lower selects coarse nodes sooner; nearest three levels and outer coverage remain unchanged.",
@@ -219,6 +104,21 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "0..1", description: "Tidewater: more whitecaps form at less compression and persist longer. Changes the foam simulation, not the wave spectrum.",
         kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.tidewater.whitecaps, archive: 38193
     }
+    APP_R_TIDEWATERSHOREBREAK {
+        name: "r_tidewaterShoreBreak", default: "1",
+        range: "0|1", description: "Break incoming Tidewater waves along mapped shores, with spray, foam and backwash.",
+        kind: CvarType::Bool, field: ocean_settings.tidewater.shore_break, archive: 38211
+    }
+    APP_R_TIDEWATERSHORESTRENGTH {
+        name: "r_tidewaterShoreStrength", default: "1",
+        range: "0..3", description: "Scale the height of incoming breakers and the energy of the wash. Zero disables surf.",
+        kind: CvarType::Float { min: 0.0, max: 3.0 }, field: ocean_settings.tidewater.shore_strength, archive: 38212
+    }
+    APP_R_TIDEWATERSHOREFULLSEA {
+        name: "r_tidewaterShoreFullSea", default: "0",
+        range: "0|1", description: "Apply ShoreBreak shading in the shallows (0) or across the entire Tidewater ocean (1). Both use the same FFT waves.",
+        kind: CvarType::Bool, field: ocean_settings.tidewater.shore_full_sea, archive: 38213
+    }
     APP_R_TIDEWATERMAPAUTHORING {
         name: "r_tidewaterMapAuthoring", default: "1",
         range: "0|1", description: "Tidewater: use the first real map/server-authored ocean's heading, amplitude, wind chop and foam. Does not overwrite archived controls.",
@@ -231,8 +131,8 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_TIDEWATERAB {
         name: "r_tidewaterAB", default: "0",
-        range: "0..511", description: "Tidewater A/B bits (0 = all on): 1 caustic/light-map producers off, 2 horizon extension off, 4 seabed refraction trace off, 8 waterline post off, 16 Godot medium instead of Tidewater's, 32 shafts off, 64 marine snow off, 128 sea haze off, 256 lens droplets off.",
-        kind: CvarType::Int { min: 0, max: 511 }, field: ocean_settings.tidewater.ab, archive: 38199
+        range: "0..65535", description: "Tidewater A/B bits (0 = all on): 1 caustic/light-map producers off, 2 horizon extension off, 4 seabed refraction trace off, 8 waterline post off, 16 Godot medium instead of Tidewater's, 32 shafts off, 64 marine snow off, 128 sea haze off, 256 lens droplets off. ShoreBreak cost attribution: 512 break-zone mesh detail off (r_tidewaterBreakDetail 0), 1024 back-face exit pass off, 2048 lip ribbon off, 4096 whitewater spray off. ShoreBreak LODs off (full detail everywhere): 8192 lip ribbon distance LOD, 16384 crest light-column distance LOD, 32768 back-face exit pass over all water within 50 m instead of only the shore field's.",
+        kind: CvarType::Int { min: 0, max: 65535 }, field: ocean_settings.tidewater.ab, archive: 38199
     }
     APP_R_TIDEWATERCAUSTICS {
         name: "r_tidewaterCaustics", default: "0",
@@ -253,6 +153,36 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         name: "r_tidewaterSnowDensity", default: "1",
         range: "0..4", description: "Marine snow particle density relative to the new 6000-instance default. 0 disables the draw, 1 is default, 2 restores the original 12000 instances. r_tidewaterAB bit 64 overrides this to off. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 4.0 }, field: ocean_settings.tidewater.snow_density, archive: 38205
+    }
+    APP_R_TIDEWATERDIVELAMP {
+        name: "r_tidewaterDiveLamp", default: "1",
+        range: "0..10", description: "Tidewater: a dive lamp held by the camera while it is underwater (GLSL Studies ribbed-wreck torch). Near surfaces keep their colour and the water turns them blue with distance. 0 off, 1 upstream strength. The world and models need dynamic lights on; the reef always takes it. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 10.0 }, field: ocean_settings.tidewater.dive_lamp, archive: 39242
+    }
+    APP_R_TIDEWATERDIVELAMPRANGE {
+        name: "r_tidewaterDiveLampRange", default: "8",
+        range: "1..50", description: "Tidewater dive lamp reach in metres (r_tidewaterDiveLamp). Applies live.",
+        kind: CvarType::Float { min: 1.0, max: 50.0 }, field: ocean_settings.tidewater.dive_lamp_range, archive: 39243
+    }
+    APP_R_TIDEWATERDIVELAMPCONE {
+        name: "r_tidewaterDiveLampCone", default: "32.5",
+        range: "5..85", description: "Tidewater dive lamp beam width: degrees from the view direction where the beam ends. Full strength inside 40% of it (25 = 10 degrees full, fading out by 25). Applies live.",
+        kind: CvarType::Float { min: 5.0, max: 85.0 }, field: ocean_settings.tidewater.dive_lamp_cone, archive: 39244
+    }
+    APP_R_TIDEWATERBREAKDETAIL {
+        name: "r_tidewaterBreakDetail", default: "1",
+        range: "0..3", description: "Tidewater ShoreBreak: negative LOD bias, in levels, for the ocean mesh where a wave is breaking now (following its crest from just before the lip throws until it has landed, in a seaward strip sized from the breaker height). Each level doubles the density there at any distance: 0 off, 1 2x, 2 4x, 3 8x. Calm water and the rest of the ocean keep the regular mesh. r_tidewaterAB bit 512 overrides this to 0. Applies live.",
+        kind: CvarType::Int { min: 0, max: 3 }, field: ocean_settings.tidewater.break_detail, archive: 39247
+    }
+    APP_R_TIDEWATERFFTRATE {
+        name: "r_tidewaterFftRate", default: "48",
+        range: "0..240", description: "Tidewater wave FFT updates per second (0 = every frame). Between updates the last field is shown; it is computed for the time it appears. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 240.0 }, field: ocean_settings.tidewater.fft_rate, archive: 39248
+    }
+    APP_R_TIDEWATERFFTSPREAD {
+        name: "r_tidewaterFftSpread", default: "1",
+        range: "0|1", description: "Tidewater: 1 spreads each FFT update over the frames of its period (row transforms, then columns and mips half a period later) for an even frame cost; 0 runs it in one frame. Ignored with r_tidewaterFftRate 0.",
+        kind: CvarType::Bool, field: ocean_settings.tidewater.fft_spread, archive: 39249
     }
     APP_R_TIDEWATERPONLAISEA {
         name: "r_tidewaterPonlaiSea", default: "0",
@@ -1253,6 +1183,19 @@ app_cvars! {
             }
         }]
     }
+    APP_CG_FISHINGFORCEKG {
+        runtime: CvarDef::new("cg_fishingForceKg", "0", "0..200",
+            "Debug weight in kg for the next fish to approach the bait. 0 restores normal rolls. Session only, excluded from personal bests.",
+            CvarType::Float { min: 0.0, max: 200.0 }, CvarFlags::NONE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.fishing.force_kg),
+            |app, value| {
+                let CvarValue::Float(kg)=value else { unreachable!() };
+                app.fishing.force_kg=kg;
+                Ok(())
+            }),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
     APP_CG_WATERIMPACTSTRENGTH {
         runtime: CvarDef::new("cg_waterImpactStrength", "1", "0..4",
             "Bullet and explosion ripples on water and lava (lava/slime require Enhanced water wake), through the same wake as players: 1 = the japro sailing strengths, 0 off, up to 4x. Needs cg_waterwake.",
@@ -1282,7 +1225,7 @@ app_cvars! {
     }
     APP_R_OCEANTYPE {
         runtime: CvarDef::new("r_oceanType", "4", "0..5",
-            "Water promotion: 0 stock JKA, 1 Godot ocean, 2 legacy alias for Hybrid, 3 Hybrid ocean, 4 lakes/ponds (Source water, no FFT), 5 Tidewater open ocean.",
+            "Water promotion: 0 stock JKA, 1 Godot ocean, 2 legacy alias for Hybrid, 3 Hybrid ocean, 4 lakes/ponds (Source water, no FFT), 5 Tidewater ocean with optional ShoreBreak surf.",
             CvarType::Int { min: 0, max: 5 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(i32::from(app.ocean_type())),
             |app, value| {

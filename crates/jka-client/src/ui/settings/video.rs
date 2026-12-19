@@ -377,13 +377,18 @@ pub struct VideoSettings {
     pub halation: bool,
     pub ssao: bool,
     pub ao_fields: bool,
-    pub capsule_shadow_geometry: u8,
+    /// Realistic character shadow tile resolution (32..1024) for the nearest characters.
+    pub character_shadow_map_size: u16,
+    /// Sun cascade (CSM) array edge in texels, power of two 512..4096.
+    pub shadow_map_size: u32,
+    /// Realistic character shadow penumbra width multiplier; 0 is hard.
+    pub character_shadow_softness: f32,
+    /// Realistic character shadow tile budget (1..64); also sizes the atlas.
+    pub character_shadow_max_tiles: u8,
+    /// Realistic character shadow gather taps: 0 low, 1 medium, 2 high.
+    pub character_shadow_blur_quality: u8,
     pub capsule_shadow_max_lights: u8,
-    pub capsule_shadow_inflate: f32,
-    pub capsule_shadow_extend: f32,
-    pub capsule_shadow_min_softness: f32,
     pub capsule_shadow_direct_strength: f32,
-    pub capsule_shadow_debug: bool,
     /// 0 = half-resolution realtime AO, 1 = full-resolution realtime AO.
     pub static_bsp_ao: bool,
     /// World units per atlas AO texel (STATIC_BSP_AO_TEXELS).
@@ -430,7 +435,8 @@ pub struct VideoSettings {
     pub sun_pitch: f32,
     pub sun_intensity: f32,
     pub sun_shadow_strength: f32,
-    pub sun_lighting: bool,
+    /// Multiplier on the relit direct sunlight (r_sunLighting); 0 turns it off.
+    pub sun_lighting: f32,
     /// Unnormalized RGB chosen by the user; renderer normalizes it like q3map.
     pub sun_color: [f32; 3],
     /// Controls whether direct shader-sun light requires an authored sky portal.
@@ -442,10 +448,13 @@ pub struct VideoSettings {
     /// Separate contour-guided direct + conservative bounce removal mode.
     pub baked_sun_removal_contour: bool,
     pub baked_sun_cache: bool,
-    /// Bake-only static sunlight shadow-edge AA. 0=legacy, 1=edge filter, 2=2x2, 3=4x4.
+    /// Static direct lighting AA. 0=single, 1=filter, 2=2x2, 3=adaptive tiles,
+    /// 4=resolved 2x density/4x4 edge AA, 5=resolved 8x target/8x8 edge AA.
     pub baked_sun_aa: u8,
-    /// Apparent full angular diameter in degrees, cached sun/moon only.
+    /// Apparent full angular diameters in degrees, cached sun/moon only;
+    /// negative follows the body's size.
     pub baked_sun_angular_diameter: f32,
+    pub baked_moon_angular_diameter: f32,
     /// Session-only r_lightmapSignal: composed-lightmap signal debug view 0..11.
     pub lightmap_signal: u8,
     /// Session-only r_bakedSunNormals: 0 authored, 1 shared-edge, 2 auto-smooth.
@@ -461,6 +470,12 @@ pub struct VideoSettings {
     pub sky_world_gain_mode: u8,
     /// Shared sky-world adjustment: 0 off, 1 full, delivered by the active mode.
     pub sky_world_lighting_strength: f32,
+    /// Sun color source: 0 Automatic (sky-driven), 1 Authored (q3map_sun), 2 Custom (r_sunColor).
+    pub relight_sun_color_mode: u8,
+    pub relight_sky_color_mode: u8,
+    pub relight_sky_color: [f32; 3],
+    /// Baked: Realistic also draws world shadows live within the cascade range (150 m).
+    pub baked_live_world_shadows: bool,
     pub baked_sun_shadow_map: bool,
     pub baked_sun_edge_softness: f32,
     pub baked_sun_direct_limit: f32,
@@ -1064,13 +1079,13 @@ impl Default for VideoSettings {
             halation: false,
             ssao: false,
             ao_fields: false,
-            capsule_shadow_geometry: 0,
+            character_shadow_map_size: 256,
+            shadow_map_size: 2048,
+            character_shadow_softness: 1.0,
+            character_shadow_max_tiles: 64,
+            character_shadow_blur_quality: 0,
             capsule_shadow_max_lights: 2,
-            capsule_shadow_inflate: 1.15,
-            capsule_shadow_extend: 0.2,
-            capsule_shadow_min_softness: 0.75,
             capsule_shadow_direct_strength: 1.25,
-            capsule_shadow_debug: false,
             static_bsp_ao: false,
             static_bsp_ao_texel: 4,
             static_bsp_ao_samples: 32,
@@ -1099,14 +1114,15 @@ impl Default for VideoSettings {
             sun_pitch: 57.04725,
             sun_intensity: 250.0,
             sun_shadow_strength: 0.6,
-            sun_lighting: true,
+            sun_lighting: 1.0,
             sun_color: [1.0, 1.0, 1.0],
             sun_visibility: SunVisibilityMode::SkyPortals,
             baked_sun_removal: 0.0,
             baked_sun_removal_auto: true,
             baked_sun_removal_contour: false,
             baked_sun_cache: true,
-            baked_sun_angular_diameter: 0.53,
+            baked_sun_angular_diameter: -1.0,
+            baked_moon_angular_diameter: -1.0,
             baked_sun_aa: 3,
             lightmap_signal: 0,
             sun_receiver_normals: 1,
@@ -1114,10 +1130,14 @@ impl Default for VideoSettings {
             sky_world_light_isolation: true,
             sky_world_gain_mode: 2,
             sky_world_lighting_strength: 1.0,
+            relight_sun_color_mode: 1,
+            relight_sky_color_mode: 0,
+            relight_sky_color: [1.0; 3],
+            baked_live_world_shadows: false,
             baked_sun_shadow_map: true,
             baked_sun_edge_softness: 2.5,
             baked_sun_direct_limit: 0.48,
-            baked_indirect_scale: 1.0,
+            baked_indirect_scale: 0.0,
             relight_ambient_auto: true,
             relight_ambient: 0.025,
             baked_indirect_saturation: 1.0,
@@ -1352,6 +1372,20 @@ impl VideoSettings {
     pub const SUN_LOCK_PITCH: u8 = 2;
     pub const SUN_LOCK_INTENSITY: u8 = 4;
 
+    /// Baked sun or moon angular diameter in degrees for a stored override (negative: follow size).
+    pub fn shadow_diameter(stored: f32, size: f32) -> f32 {
+        if stored < 0.0 { (0.53 * size).clamp(0.0, 4.0) } else { stored.min(4.0) }
+    }
+
+    /// Sun and moon source: 0 Authored (map), 1 system clock, 2 Custom time, 3 Fully custom.
+    pub fn relight_time_source(&self) -> usize {
+        let follow = Self::SUN_LOCK_YAW | Self::SUN_LOCK_PITCH;
+        if self.relight_sun_color_mode == 1 { 0 }
+        else if self.sun_time_locks & follow != follow { 3 }
+        else if self.relight_match_system_time { 1 }
+        else { 2 }
+    }
+
     /// 0 Off, 1 Baked (cached), 2 Live.
     pub fn active_relighting_mode(&self) -> u8 {
         if !self.sun_override { 0 } else { self.relighting_mode.clamp(1, 2) }
@@ -1372,9 +1406,6 @@ impl VideoSettings {
         }
     }
 
-    /// World relighting needs CSM's sunlight visibility, including the static
-    /// bake when the player's quality preset has shadows Off. Resolve this at
-    /// render time instead of overwriting the user's saved shadow preference.
     /// Canonical archived AO selection; renderer receives derived flags.
     pub fn ambient_occlusion_mode(&self) -> u8 {
         if self.ssao { 3 } else if self.static_bsp_ao { if self.ao_fields { 2 } else { 1 } } else { 0 }
@@ -1388,12 +1419,18 @@ impl VideoSettings {
 
     /// Baked uses entity cascades plus the static lightmap compositor unless
     /// nearby world casters were explicitly requested; Realtime needs world CSM.
+    /// Off/Blob do not force live cascades: the composed baked sun does not
+    /// need them since the receiver gates zero-split shadow uniforms.
     pub fn effective_shadow_mode(&self) -> DynamicShadowsMode {
-        if self.dynamic_shadows.menu_mode() == DynamicShadowsMode::Realistic {
+        let baked = self.sun_override && self.active_relighting_mode() < 2;
+        if self.dynamic_shadows.menu_mode() == DynamicShadowsMode::Realistic
+            && (!baked || self.baked_live_world_shadows) {
             DynamicShadowsMode::Realistic
         } else if self.sun_override {
             if self.active_relighting_mode() >= 2 {
                 DynamicShadowsMode::CascadedShadowMaps
+            } else if self.dynamic_shadows.menu_mode() != DynamicShadowsMode::Realistic {
+                self.dynamic_shadows
             } else {
                 DynamicShadowsMode::CascadedShadowMapsEntities
             }
@@ -1445,11 +1482,10 @@ impl VideoSettings {
         } else { 0.0 };
         if self.active_relighting_mode() >= 2 {
             // Live: the fullscreen sky pass supplies the sky gain.
-            effective.blue_water_environment.world_lighting = effective.sky_world_lighting_strength;
+            effective.blue_water_environment.world_lighting = if self.sky_backend == 0 { 0.0 } else { effective.sky_world_lighting_strength };
             // Sky display does not select the lighting delivery. The sun
-            // comes from the shared explicit-sun path;
-            // the atmosphere gain only takes over toward dusk/night.
-            effective.sun_lighting = true;
+            // comes from the shared explicit-sun path (scaled by
+            // r_sunLighting); the atmosphere gain only takes over toward dusk/night.
             if self.active_relighting_mode() == 2 {
                 // Do not bake/remove authored sun or lamps. Sky visibility
                 // is independent of those controls. No fullscreen sky gain
@@ -1463,7 +1499,7 @@ impl VideoSettings {
         }
         if !self.sun_override {
             effective.baked_sun_cache = false;
-            effective.sun_lighting = false;
+            effective.sun_lighting = 0.0;
             effective.baked_sun_removal = 0.0;
             effective.baked_sun_removal_auto = false;
             effective.baked_sun_removal_contour = false;
@@ -1500,12 +1536,20 @@ mod relighting_tests {
     }
 
     #[test]
-    fn relighting_auto_enables_effective_csm_after_minimal_and_restores_saved_shadows_when_off() {
+    fn baked_forces_entity_csm_and_live_retains_world_csm() {
         let mut video = VideoSettings::default();
         video.dynamic_shadows = DynamicShadowsMode::Off; // Minimal preset.
         video.sun_override = true;
         video.relighting_mode = 1;
+        assert_eq!(video.effective_shadow_mode(), DynamicShadowsMode::Off);
+        video.dynamic_shadows = DynamicShadowsMode::Blob;
+        assert_eq!(video.effective_shadow_mode(), DynamicShadowsMode::Blob);
+        video.dynamic_shadows = DynamicShadowsMode::Realistic;
         assert_eq!(video.effective_shadow_mode(), DynamicShadowsMode::CascadedShadowMapsEntities);
+        video.baked_live_world_shadows = true;
+        assert_eq!(video.effective_shadow_mode(), DynamicShadowsMode::Realistic);
+        video.baked_live_world_shadows = false;
+        video.dynamic_shadows = DynamicShadowsMode::Off;
         video.relighting_mode = 2;
         assert_eq!(video.effective_shadow_mode(), DynamicShadowsMode::CascadedShadowMaps);
         video.sun_override = false;
@@ -1568,7 +1612,7 @@ mod relighting_tests {
     #[test]
     fn relighting_gate_preserves_edits_and_original_shadow_sources() {
         let mut saved = VideoSettings::default();
-        saved.sun_lighting = true;
+        saved.sun_lighting = 1.0;
         saved.baked_sun_removal = 0.8;
         saved.baked_indirect_scale = 0.4;
         saved.baked_indirect_saturation = 0.3;
@@ -1582,7 +1626,7 @@ mod relighting_tests {
         saved.dynamic_shadows = DynamicShadowsMode::CascadedShadowMapsEntities;
         assert_eq!(saved.effective_shadow_mode(), DynamicShadowsMode::Realistic);
         let off = saved.effective_relighting();
-        assert!(!off.sun_lighting && !saved.effective_entity_sun_lighting());
+        assert!(off.sun_lighting == 0.0 && !saved.effective_entity_sun_lighting());
         assert_eq!(off.baked_sun_removal, 0.0);
         assert_eq!((off.baked_indirect_scale, off.baked_indirect_saturation, off.baked_indirect_power), (1.0, 1.0, 1.0));
         assert_eq!(off.baked_indirect_highlight_preserve, 0.0);
@@ -1596,7 +1640,7 @@ mod relighting_tests {
         saved.sun_override = true;
         assert_eq!(saved.effective_shadow_mode(), DynamicShadowsMode::Realistic);
         let on = saved.effective_relighting();
-        assert!(on.sun_lighting && on.emissive_area_lights != 0 && on.map_light_simulation);
+        assert!(on.sun_lighting > 0.0 && on.emissive_area_lights != 0 && on.map_light_simulation);
         assert_eq!(on.added_map_light_sources(), crate::materials::SHADER_LIGHT_GLOW | crate::materials::ADDED_MAP_LIGHT_AUTHORED);
         assert_eq!(on.baked_sun_removal, 0.8);
         assert_eq!((on.baked_indirect_scale, on.baked_indirect_saturation, on.baked_indirect_power), (0.4, 0.3, 2.5));
