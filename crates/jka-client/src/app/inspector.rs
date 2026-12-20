@@ -513,7 +513,9 @@ impl App {
                     || (self.video.depth_of_field_strength > 0.001 && self.video.dof_mode == ui::DofMode::On && self.video.dof_autofocus))
                 && matches!(
                     self.overlay,
-                    OverlayMode::None | OverlayMode::Chat | OverlayMode::Vgs
+                    // Console still draws the gameplay HUD; dropping the scan
+                    // here snapped a dynamic crosshair back to screen centre.
+                    OverlayMode::None | OverlayMode::Chat | OverlayMode::Console | OverlayMode::Vgs
                 )))
             && session_supports_crosshair;
         if !active {

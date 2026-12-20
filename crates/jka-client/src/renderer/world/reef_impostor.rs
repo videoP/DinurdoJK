@@ -16,6 +16,8 @@ pub(super) struct Atlases {
     pub albedo: Vec<u8>,
     pub normal: Vec<u8>,
     pub layers: u32,
+    /// `impostor::outlines` of every layer in order (the fitted cards, reef.wgsl impOutline).
+    pub outlines: Vec<[f32; 4]>,
 }
 
 /// Start the bake. `pack`: corals.bin; `albedo` / `normal`: the coral DDS arrays (BC3 sRGB, BC5).
@@ -98,8 +100,9 @@ fn run(pack: &[u8], meshes: &[(usize, usize, usize)], albedo: &[u8], normal: &[u
         }
     }
     // BC3, layer-major: albedo levels 0.., normal/depth levels 1.. (half the albedo's resolution).
-    let mut atlases = Atlases { albedo: Vec::new(), normal: Vec::new(), layers: baked.len() as u32 };
+    let mut atlases = Atlases { albedo: Vec::new(), normal: Vec::new(), layers: baked.len() as u32, outlines: Vec::new() };
     for b in &baked {
+        atlases.outlines.extend(impostor::outlines(b, &PARAMS));
         for (m, level) in b.albedo.iter().enumerate() {
             let side = (b.size >> m) as usize;
             atlases.albedo.extend(impostor::bc3(level, side, side));

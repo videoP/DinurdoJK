@@ -24,6 +24,7 @@ pub(crate) use menu_look::{default_fx_placements, default_prop_placements, menu_
 mod geometry;
 mod hmm;
 mod lighting;
+pub(crate) mod glow_estimate;
 mod memory;
 mod lightmaps;
 use lightmaps::{overbright_rgb, shift_lightmap_rgba};
@@ -1716,6 +1717,28 @@ pub struct BakedSunEncoding {
     pub samples: u32,
 }
 
+impl BakedSunEncoding {
+    /// q3map2 defaults when the BSP carries no `_q3map2_cmdline` profile.
+    pub const LINEAR: Self = Self {
+        exposure: 0.0, gamma: 1.0, compensate: 1.0, brightness: 1.0, deviance: 0.0, samples: 1,
+    };
+
+    /// Inverse of Q3Map2's exposed or default linear output transform. Input is
+    /// the file bytes (before the GPU's sRGB decode), output is compiler photon units.
+    pub fn compiled_photons(&self, rgb: [u8; 3]) -> Vec3 {
+        let encoded = Vec3::new(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32) * (self.compensate / 255.0);
+        let peak = encoded.max_element();
+        if peak <= 0.0 { return Vec3::ZERO; }
+        // With zero exposure, unsaturated bytes retain compiler units directly.
+        // Saturated bytes provide a lower bound; their clipped energy is unrecoverable.
+        let gamma_rgb = if self.exposure > 0.0 {
+            let raw_peak = -self.exposure * (1.0 - peak.min(254.5 / 255.0)).ln();
+            encoded / peak * (raw_peak / 255.0)
+        } else { encoded };
+        Vec3::new(gamma_rgb.x.powf(self.gamma), gamma_rgb.y.powf(self.gamma), gamma_rgb.z.powf(self.gamma)) * 255.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LegacyDlightSurface {
     /// 0 = reject, 1 = bounds + planar face test, 2 = bounds-only test.
@@ -1974,6 +1997,8 @@ pub struct PreparedMap {
     /// Emitter shapes of fixtures in `static_bake_lights`, keyed by the
     /// fixture lamp's position bits.
     pub static_lamp_pieces: Vec<([u32; 3], LampShape)>,
+    /// r_glowLightEstimate 2 gains: (position bits, promotion mask, gain).
+    pub static_glow_grid_gains: Vec<([u32; 3], u32, f32)>,
     /// Global q3map2 source-.map lighting controls. Compiled BSPs keep zeroes.
     pub source_map_lighting: SourceMapLighting,
     pub sun: Option<DirectionalSun>,

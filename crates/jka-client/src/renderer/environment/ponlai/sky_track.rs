@@ -9,6 +9,9 @@ pub(super) fn tables()->&'static Value {
     static DATA:OnceLock<Value>=OnceLock::new();
     DATA.get_or_init(||serde_json::from_str(include_str!("../../../../../../vendor/ponlai/sky-look.json")).expect("Ponlai look export"))
 }
+/// JKA calibration: the display's metered EV over the cycle's base exposure at night (log2 of 2^EV / exposure),
+/// measured at costadelsol 18.98 h (sun -11.5 degrees): EV 22 (P 19) against 25 * 2^12.41.
+const MOON_NIGHT_METER_STOPS:f64=4.95;
 fn num(v:&Value)->f64{v.as_f64().expect("Ponlai look number")}
 fn rgb(v:&Value)->Rgb{std::array::from_fn(|i|num(&v[i]))}
 fn mix(a:f64,b:f64,t:f64)->f64{a+(b-a)*t}
@@ -137,7 +140,13 @@ impl FrameState {
         a!("engine.skyControls",controls);
         let mut land=land_sky(t,e,rising,cloud);let clouded=weather::clouded_high_sun(e,shares,12.);if clouded>0.{let row=&t["cloudLightTint"];for i in 0..3{land[i]=num(&row[i]);}land[3]=num(&row[3])*clouded;}
         let overcast=smooth(0.65,0.98,w.coverage);let base_exposure=day.exposure*(1.+3.7*overcast*day.daylight*(1.-0.7*w.rain))*(1.+overcast*day.overcast_adaptation);let night_level=day.night_sky_level.min(1.);
-        let moon_color=scale([0.04,0.041,0.043],0.32*day.moon_visibility*night_level*w.direct_visibility);let star_visibility=day.night_visibility*n.stars*(1.-0.22*day.moon_visibility)*night_level*w.ambient_gain;
+        // Upstream (SkyTrack.ts) holds the disc's display through `nightSkyLevel` = nightSky*nightGain/the cycle's
+        // base exposure, which its comment says "follows the metered exposure". Through the blue hour it does not:
+        // from -1 to -7 degrees the base exposure rises about one stop while the meter rises about ten, so the
+        // disc (and its glow) clipped white over the twilight horizon. Hold the disc to the display it has at night
+        // against the display's own metered EV: never brighter than night, unchanged at night.
+        let moon_level=night_level*day.engine.and_then(|v|v.display_ev).map_or(1.,|ev|(day.exposure*2_f64.powf(MOON_NIGHT_METER_STOPS-ev)).min(1.));
+        let moon_color=scale([0.04,0.041,0.043],0.32*day.moon_visibility*moon_level*w.direct_visibility);let star_visibility=day.night_visibility*n.stars*(1.-0.22*day.moon_visibility)*night_level*w.ambient_gain;
         let key=scale(key_above,w.direct_visibility);let key= mix3(key,[luma(key);3],overcast*mix(num(&t["keyDeckWhite"]),1.,w.rain));let solar_display=scale(solar,w.direct_visibility);
         let sun_share=if luma(key_above)>0.{(luma(key_above)-luma(moon_key_above)).max(0.)/luma(key_above)}else{0.};let deck_day=weather::overcast_deck_light(e);let seen_night=2_f64.powf(-w.seen_night*n.display);let floor_sun=1.-overcast_share*sun_share*(1.-weather::overcast_floor_sun(e));
         let row=|k:&str|->f64{(0..4).map(|i|shares[i]*tune.cloud(i,k)).sum()};let base=row("base");let thickness=(row("top")-base).max(100.);let middle=(base+thickness/2.)/1000.;let k=0.75*(1.-0.8)*thickness*0.6*w.density*(0.019/0.9);let transmission=if k>1e-6{((1.+k)/(1.+k*(1.-0.92))).ln()/(k*0.92)}else{1.};

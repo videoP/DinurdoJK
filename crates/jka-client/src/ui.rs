@@ -165,7 +165,7 @@ pub(crate) use hud::layout::{enemy_info_icon_rect, hud_stock_rect, hud_offset_to
 pub(crate) use hud::movement::visible_jka_chars;
 use hud::movement::{
     build_lagometer, build_movement_keys, build_race_timer, build_speedometer, build_strafe_helper,
-    center_print_lines, icon_cell_uv, movement_keys_origin, ICON_CROSSHAIR_BASE, ICON_FORCE_BASE,
+    center_print_layout, icon_cell_uv, movement_keys_origin, ICON_CROSSHAIR_BASE, ICON_FORCE_BASE,
     TEAM_ICON_TEXTURE_SOURCE,
 };
 pub use hud::movement::{icon_name, ICON_NAMES, TEAM_ICON_CELL, TEAM_ICON_COLUMNS};
@@ -229,7 +229,7 @@ pub use settings::rendering::{
     VIDEO_ROW_DRAW_FPS, VIDEO_ROW_DRAW_MAP_MODELS, VIDEO_ROW_DRAW_TRIGGERS,
     VIDEO_ROW_DYNAMIC_LIGHTS, VIDEO_ROW_DYNAMIC_LIGHT_DEBUG, VIDEO_ROW_DYNAMIC_SHADOWS,
     VIDEO_ROW_EMISSIVE_AREA_LIGHTS, VIDEO_ROW_PROMOTE_FX_LIGHTS,
-    VIDEO_ROW_PROMOTE_SHADER_ADDITIVE, VIDEO_ROW_PROMOTE_SHADER_EMISSIVE,
+    VIDEO_ROW_PROMOTE_SHADER_ADDITIVE, VIDEO_ROW_PROMOTE_SHADER_EMISSIVE, VIDEO_ROW_GLOW_LIGHT_ESTIMATE,
     VIDEO_ROW_PROMOTE_SHADER_GLOW,
     VIDEO_ROW_BAKED_LOCAL_GLOW, VIDEO_ROW_BAKED_LOCAL_ADDITIVE, VIDEO_ROW_BAKED_LOCAL_EMISSIVE, VIDEO_ROW_BAKED_LOCAL_SURFACELIGHT, VIDEO_ROW_BAKED_LOCAL_FX, VIDEO_ROW_BAKED_LOCAL_FLARES,
     VIDEO_ROW_ENTITY_AMBIENT_LIGHTING, VIDEO_ROW_FLARES,
@@ -254,7 +254,7 @@ pub use settings::rendering::{
 pub use settings::video::{
     static_bsp_ao_texel_value, PlayerBlobShadowSettings, VideoSettings, STATIC_BSP_AO_TEXELS,
 };
-pub(crate) use settings::video::OPENJK_R_MODES;
+pub(crate) use settings::video::{MAP_LIGHT_GAINS, MAP_LIGHT_GAIN_LABELS, OPENJK_R_MODES, SNOW_CLOUD_COLOR_DEFAULT, SNOW_CLOUD_COLOR_UE, SNOW_SKY_COLOR_DEFAULT, SNOW_SUN_COLOR_DEFAULT, SNOW_GROUND_COLOR_DEFAULT, SNOW_GROUND_COLOR_UE};
 pub use text::{
     build_world_player_label_vertices, fallback_font_rgba, parse_fontdat, ProportionalFont,
     UiVertex,

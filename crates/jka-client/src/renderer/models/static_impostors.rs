@@ -31,8 +31,14 @@ struct P { @location(0) d: f32, @location(1) m: vec2f, @location(2) r: vec4f };
 @fragment fn fs_wireframe() -> @location(0) vec4f { discard; return vec4f(0.0); }
 ";
 const CAMERA: &[u32] = &[0, 1, 2, 3, 4];
-/// Group 1: the material slots of model_camera.slang / model_lighting_interface.slang plus the two atlases.
-const MATERIAL: &[u32] = &[0, 1, 2, 5, 6];
+/// Group 1: the material slots of model_camera.slang / model_lighting_interface.slang plus the two atlases and
+/// the fitted-card data.
+const MATERIAL: &[u32] = &[0, 1, 2, 5, 6, 7];
+/// The card's triangles: a fan over the eight corners vs_impostor fits per placement.
+/// float4s of fitted-card data per layer: cgame/static_impostor.rs PARAMS (16 x 16 views, 4 mips) at
+/// `impostor::outline_stride` (9) each; model_impostor.slang IMP_STRIDE.
+const OUTLINE_LEN: usize = 16 * 16 * 9;
+const CARD_INDICES: [u16; 18] = [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5, 0, 5, 6, 0, 6, 7];
 const NONE: &[u32] = &[];
 const LIGHTING: &[u32] = &[4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30];
 /// Atlas layers kept at most (about 2.8 MB each at 512x512 with mips, albedo + normal). The presenter sends at most
@@ -76,6 +82,7 @@ struct Arrays {
     bind_group: wgpu::BindGroup,
     _albedo: wgpu::Texture,
     _normal: wgpu::Texture,
+    _outline: wgpu::Buffer,
 }
 
 pub(in crate::renderer) struct StaticImpostorPass {
@@ -93,6 +100,7 @@ pub(in crate::renderer) struct StaticImpostorPass {
     frame: u64,
     scratch: Vec<GpuInstance>,
     dummy: wgpu::TextureView,
+    card_indices: wgpu::Buffer,
 }
 
 impl StaticImpostorPass {
@@ -113,6 +121,8 @@ impl StaticImpostorPass {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None } },
                 tex(5, wgpu::TextureViewDimension::D2Array),
                 tex(6, wgpu::TextureViewDimension::D2Array),
+                wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::VERTEX, count: None,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None } },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -128,8 +138,11 @@ impl StaticImpostorPass {
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
         }).create_view(&Default::default());
+        let card_indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("JKA static impostor card indices"), contents: bytemuck::cast_slice(&CARD_INDICES), usage: wgpu::BufferUsages::INDEX,
+        });
         Self { material_layout, layout, fallback, color: None, prepass: None, wire: None, arrays: None, instances: None,
-            count: 0, draw: false, frame: 0, scratch: Vec::new(), dummy }
+            count: 0, draw: false, frame: 0, scratch: Vec::new(), dummy, card_indices }
     }
 }
 
@@ -239,7 +252,7 @@ impl DynamicModelRenderer {
     /// their classic lighting. Runs whether or not the frame draws them, so the pass is ready when the presenter
     /// switches from quads.
     pub(in crate::renderer) fn prepare_static_impostors(&mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device,
-        queue: &wgpu::Queue, gamma: Option<f32>, classic_grid: Option<&scene::ClassicEntityLightGrid>) {
+        queue: &wgpu::Queue, gamma: Option<f32>, classic_grid: Option<&scene::ClassicEntityLightGrid>, render_height: u32) {
         let Some(frame) = self.static_impostor_frame.clone().filter(|f| !f.instances.is_empty()) else {
             if let Some(pass) = self.static_impostors.as_mut() { pass.count = 0; }
             return;
@@ -323,6 +336,20 @@ impl DynamicModelRenderer {
             let normal_tex = make("JKA static impostor normal", wgpu::TextureFormat::Rgba8Unorm, &normal);
             let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
             let (albedo_view, normal_view) = (view(&albedo_tex), view(&normal_tex));
+            // Fitted-card data per layer in layer order; a layer without it gets the full square (supports at the
+            // tile border, the whole depth range).
+            let stride = OUTLINE_LEN;
+            let mut outline: Vec<[f32; 4]> = Vec::with_capacity(stride * layers.len());
+            for layer in &layers {
+                if layer.atlas.outline.len() == stride { outline.extend_from_slice(&layer.atlas.outline); continue; }
+                let (a, d) = (1.0f32, std::f32::consts::SQRT_2);
+                for k in 0..stride {
+                    outline.push(if k % 9 == 8 { [-1.0, 1.0, 0.0, 0.0] } else { [a, d, a, d] });
+                }
+            }
+            let outline_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("JKA static impostor outlines"), contents: bytemuck::cast_slice(&outline), usage: wgpu::BufferUsages::STORAGE,
+            });
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("JKA static impostor material"),
                 layout: &pass.material_layout,
@@ -332,10 +359,11 @@ impl DynamicModelRenderer {
                     wgpu::BindGroupEntry { binding: 2, resource: self.entity_lighting_buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&albedo_view) },
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&normal_view) },
+                    wgpu::BindGroupEntry { binding: 7, resource: outline_buffer.as_entire_binding() },
                 ],
             });
             let index = layers.iter().enumerate().map(|(i, l)| (l.atlas.key, i as u32)).collect();
-            pass.arrays = Some(Arrays { layers, index, size, mips, gamma, bind_group, _albedo: albedo_tex, _normal: normal_tex });
+            pass.arrays = Some(Arrays { layers, index, size, mips, gamma, bind_group, _albedo: albedo_tex, _normal: normal_tex, _outline: outline_buffer });
         }
         let Some(arrays) = pass.arrays.as_mut() else { return };
         let now = pass.frame;
@@ -367,7 +395,8 @@ impl DynamicModelRenderer {
                 centre_radius: [instance.centre[0], instance.centre[1], instance.centre[2], instance.radius],
                 axis0: [a0[0], a0[1], a0[2], *layer as f32],
                 axis1: [a1[0], a1[1], a1[2], if encoded { 1.0 } else { 0.0 }],
-                axis2: [a2[0], a2[1], a2[2], 0.0],
+                // axis2.w: the render height in pixels (vs_impostor's mip estimate for the fitted card).
+                axis2: [a2[0], a2[1], a2[2], render_height as f32],
                 ambient: [ambient[0], ambient[1], ambient[2], direction[0]],
                 directed: [directed[0], directed[1], directed[2], direction[1]],
                 sun_directed: [sun_directed[0], sun_directed[1], sun_directed[2], direction[2]],
@@ -396,7 +425,8 @@ impl DynamicModelRenderer {
         pass.set_bind_group(1, &arrays.bind_group, &[]);
         pass.set_bind_group(4, &self.lighting_bind_group, &[]);
         pass.set_vertex_buffer(0, instances.slice(..));
-        pass.draw(0..6, 0..p.count);
+        pass.set_index_buffer(p.card_indices.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..CARD_INDICES.len() as u32, 0, 0..p.count);
     }
 
     /// Called by `ensure_wireframe_pipelines` (wireframe on): readies the billboard line pipeline for its target.
@@ -416,7 +446,7 @@ impl DynamicModelRenderer {
         }
     }
 
-    /// r_showtris entities: each billboard as its two triangles.
+    /// r_showtris entities: each billboard as its fitted card's triangles.
     pub(in crate::renderer) fn draw_static_impostors_wire<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, camera: &'a wgpu::BindGroup) {
         let Some(p) = self.static_impostors.as_ref().filter(|p| p.draw && p.count > 0) else { return };
         let (Some((_, pipeline, true)), Some(arrays), Some(instances)) = (p.wire.as_ref(), p.arrays.as_ref(), p.instances.as_ref()) else { return };
@@ -425,7 +455,8 @@ impl DynamicModelRenderer {
         pass.set_bind_group(1, &arrays.bind_group, &[]);
         pass.set_bind_group(4, &self.lighting_bind_group, &[]);
         pass.set_vertex_buffer(0, instances.slice(..));
-        pass.draw(0..6, 0..p.count);
+        pass.set_index_buffer(p.card_indices.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..CARD_INDICES.len() as u32, 0, 0..p.count);
     }
 
     /// The billboards in the entity depth prepass.
@@ -437,6 +468,7 @@ impl DynamicModelRenderer {
         pass.set_bind_group(1, &arrays.bind_group, &[]);
         pass.set_bind_group(4, &self.lighting_bind_group, &[]);
         pass.set_vertex_buffer(0, instances.slice(..));
-        pass.draw(0..6, 0..p.count);
+        pass.set_index_buffer(p.card_indices.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..CARD_INDICES.len() as u32, 0, 0..p.count);
     }
 }

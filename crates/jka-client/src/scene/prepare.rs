@@ -2594,6 +2594,8 @@ pub(in crate::scene) fn prepare_internal(
     } else { None };
 
     let baked_sun_encoding = crate::scene::source::baked_sun_encoding(&bsp, &used_shader_names, &library);
+    let static_glow_grid_gains = crate::scene::glow_estimate::lightgrid_gains(bsp.light_grid.as_ref(),
+        &static_bake_lights, baked_sun_encoding, options.map_overbright_bits, options.overbright_bits);
     Ok(PreparedMap {
         river_plans: Arc::new(river_plans),
         river_promotion_mode: options.river_promotion,
@@ -2661,6 +2663,7 @@ pub(in crate::scene) fn prepare_internal(
         lights,
         static_bake_lights,
         static_lamp_pieces,
+        static_glow_grid_gains,
         source_map_lighting,
         baked_sun_encoding,
         sun,

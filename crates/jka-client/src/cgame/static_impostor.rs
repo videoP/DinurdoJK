@@ -152,7 +152,8 @@ fn run(job: &Job) -> Option<(Arc<Billboard>, bool)> {
         srgb: true,
     };
     let texture = Arc::new(texture);
-    let atlas = Arc::new(StaticImpostorAtlas { key, albedo: Arc::clone(&texture), normal: baked.normal.concat().into() });
+    let outline = impostor::outlines(&baked, &PARAMS).into();
+    let atlas = Arc::new(StaticImpostorAtlas { key, albedo: Arc::clone(&texture), normal: baked.normal.concat().into(), outline });
     Some((Arc::new(Billboard { texture, atlas, corners: baked.corners, centre, radius }), cached))
 }
 

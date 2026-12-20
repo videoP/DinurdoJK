@@ -174,6 +174,17 @@ fn live_receiver(m: MaterialFragmentKey) -> bool {
     m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
 }
 
+/// Host mirror of the weather-ground branch of `ninja_snow_receiver_active`
+/// (private BSP Slang templates): opaque dynamic receivers, not lightmap stages.
+fn snow_ground_receiver(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
+    v.snow_ground && v.surface_deformation
+        && u32::from(m.vertex_recipe.surface_material) != crate::renderer::MATERIAL_SNOW
+        && m.tc_gen != 1
+        && m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
+        && m.flags & MATERIAL_FLAG_EXPLICIT_LIGHTMAP == 0
+        && (m.flags & MATERIAL_FLAG_OPAQUE_STAGE != 0 || m.flags_w & MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE != 0)
+}
+
 fn cached_receiver(m: MaterialFragmentKey) -> bool {
     m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
         && (m.flags & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP) != 0 || m.tc_gen == 1)
@@ -204,7 +215,8 @@ pub(in crate::renderer) fn effective_stage_variant(
     m: MaterialFragmentKey,
 ) -> WorldShaderVariantKey {
     v = v.base_pass_key();
-    let ninja_capable_snow = v.surface_deformation && m.vertex_recipe.surface_material == 14;
+    let ground = snow_ground_receiver(v, m);
+    let ninja_capable_snow = (v.surface_deformation && m.vertex_recipe.surface_material == 14) || ground;
     if !ninja_capable_snow && !(v.cached_world_gi && cached_receiver(m))
         && !(v.live_gi && live_receiver(m)) && m.flags & MATERIAL_FLAGS_PBR == 0 {
         disable_pbr_features(&mut v);
@@ -215,9 +227,10 @@ pub(in crate::renderer) fn effective_stage_variant(
     if m.flags & MATERIAL_FLAG_PLANAR_REFLECTION == 0 && m.tc_gen != 3 {
         v.planar_reflections = false;
     }
-    if m.vertex_recipe.surface_material != 14 {
+    if m.vertex_recipe.surface_material != 14 && !ground {
         v.surface_deformation = false;
     }
+    v.snow_ground = ground;
     if !baked_relight_live(m) {
         v.baked_sun_relight = false;
     }
@@ -260,6 +273,7 @@ fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u8) -> Wor
     v.detail_textures_enabled &= features & SPECIALIZED_DETAIL != 0;
     v.planar_reflections &= features & SPECIALIZED_PLANAR != 0;
     v.surface_deformation &= features & SPECIALIZED_DEFORMATION != 0;
+    v.snow_ground &= v.surface_deformation;
     v.baked_sun_relight &= features & SPECIALIZED_RELIGHT != 0;
     v.cached_world_gi &= features & SPECIALIZED_CACHED_GI != 0;
     v
@@ -285,7 +299,8 @@ fn ordinary_specialized_features(
         return None;
     }
     let mut features = specialized_feature_bits(v);
-    let snow = v.surface_deformation && u32::from(m.vertex_recipe.surface_material) == crate::renderer::MATERIAL_SNOW;
+    let snow = (v.surface_deformation && u32::from(m.vertex_recipe.surface_material) == crate::renderer::MATERIAL_SNOW)
+        || snow_ground_receiver(v, m);
     let gi_receiver = m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
         && (v.live_gi || v.irradiance_volume || (v.cached_world_gi && cached_receiver(m)));
     if !cached_receiver(m) { features &= !SPECIALIZED_CACHED_GI; }

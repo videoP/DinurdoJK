@@ -118,8 +118,10 @@ fn hv_build_lighting_cache(@builtin(global_invocation_id) gid: vec3<u32>) {
         let radial = length(to_point);
         let ray = to_point / max(radial, 1.0e-4);
         if (settings.sun_direction_enabled.w > 0.5) {
-            let intensity = clamp(settings.sun_color_intensity.w / 250.0, 0.0, 2.0);
-            light += settings.sun_color_intensity.rgb * shadow_visibility(world, radial) * (0.42 * intensity);
+            // The instance bridge supplies ninja_host_sun() (colour, intensity).
+            let host_sun = ninja_host_sun();
+            let intensity = clamp(host_sun.w / 250.0, 0.0, 2.0);
+            light += host_sun.rgb * shadow_visibility(world, radial) * (0.42 * intensity);
         }
         // Project using the host view that built the local-light clusters.
         let clip = nv.view_proj * vec4<f32>(world, 1.0);

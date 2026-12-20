@@ -179,8 +179,17 @@ pub fn snow_world_slang(_template: crate::SnowWorldSlang) -> Option<&'static str
     None
 }
 
+/// Public builds keep the legacy JKA weather snow.
+pub fn snow_blizzard_assets() -> Option<crate::SnowBlizzardAssets> {
+    None
+}
+
 pub fn snow_drift_volume_wgsl() -> &'static str {
-    "fn ninja_snow_dust_density(world: vec3<f32>, ground_y: f32, center: vec2<f32>, extent: f32, game_time: f32, sky_rgb: vec3<f32>) -> NinjaSnowDustSample { return NinjaSnowDustSample(0.0, vec3<f32>(0.0), vec3<f32>(0.0)); }"
+    "fn ninja_snow_dust_sample(world_cm: vec3<f32>, component_cm: vec3<f32>, ground_cm: f32, world_ddx_cm: vec3<f32>, world_ddy_cm: vec3<f32>, time: f32, sky_distant_lum: vec3<f32>, wind_pan: vec4<f32>) -> NinjaSnowDustSample { return NinjaSnowDustSample(0.0, vec3<f32>(0.0), vec3<f32>(0.0)); }"
+}
+
+pub fn snow_trail_volume_wgsl() -> &'static str {
+    "fn ninja_snow_trail_sample(world_cm: vec3<f32>, box_centre_cm: vec3<f32>, ground_cm: f32, world_ddx_cm: vec3<f32>, world_ddy_cm: vec3<f32>, time: f32, sky_distant_lum: vec3<f32>, wind_pan: vec2<f32>) -> NinjaSnowTrailSample { return NinjaSnowTrailSample(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0)); }"
 }
 
 pub struct SnowField(std::convert::Infallible);
@@ -188,7 +197,8 @@ impl SnowField {
     pub fn new(_device: &wgpu::Device, _profile: crate::SnowProfile, _images: [&wgpu::TextureView; 4]) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
     pub fn view(&self) -> &wgpu::TextureView { match self.0 {} }
     pub fn painter_view(&self) -> &wgpu::TextureView { match self.0 {} }
-    pub fn step(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _contacts: &[crate::SnowContact], _origin_cm: [f32; 2], _previous_origin_cm: [f32; 2], _time: f32, _delta: f64, _reset: bool) -> Result<bool, String> { match self.0 {} }
+    pub fn set_direct_velocity(&mut self, _velocity: [f32; 2]) { match self.0 {} }
+    pub fn step(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _contacts: &[crate::SnowContact], _tracks: Option<crate::SnowTracks<'_>>, _origin_cm: [f32; 2], _previous_origin_cm: [f32; 2], _time: f32, _delta: f64, _reset: bool) -> Result<bool, String> { match self.0 {} }
 }
 
 // Blood remains unavailable without both the private solver and its exact material.

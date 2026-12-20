@@ -45,21 +45,59 @@ pub(in crate::renderer) fn source_enabled(light: &scene::DynamicLight, mask: u32
     source_bits(light, mask & AUTHORED != 0) & mask != 0
 }
 
-/// Gain is applied to linear emitted RGB, not radius, geometry or shadow
-/// power. A source with overlapping promotion reasons uses the maximum
+/// Gain is applied to linear emitted RGB and lamp-shadow power, not radius
+/// or geometry. A source with overlapping promotion reasons uses the maximum
 /// enabled gain, not their sum; authored precedence remains unchanged.
 /// Keep non-illuminating (shadow-only) entries and ordinary point lights
 /// unchanged. Called on copies so toggling gain never compounds.
-pub(in crate::renderer) fn scaled_source(mut light: scene::DynamicLight, mask: u32, strengths: [u8; 4]) -> scene::DynamicLight {
-    if !source_enabled(&light, mask) { return light; }
+/// `estimate` is the r_glowLightEstimate per-fixture gain; it only applies to
+/// shader-promoted sources (authored q3map lamps already carry their value).
+pub(in crate::renderer) fn scaled_source(mut light: scene::DynamicLight, mask: u32, strengths: [u8; 4], estimate: f32) -> scene::DynamicLight {
+    if let Some(gain) = source_gain(&light, mask, strengths, estimate) {
+        if gain != 1.0 {
+            light.color = light.color.map(|c| c * gain);
+            // Lamp-shadow receiver strength (GPU shape.y) follows the lamp.
+            light.shadow_power *= shadow_gain(gain);
+        }
+    }
+    light
+}
+
+/// Bake-side gain: scales photons rather than RGB, so a q3map2 area lamp's
+/// envelope (sqrt(photons), as `piece_light` and q3map2 derive it) grows with
+/// it. Scaling only RGB would cut a 50x lamp off at its 1x envelope.
+/// The runtime keeps `scaled_source`: its smooth conversion maps photons to
+/// a quarter-envelope peak that does not change with photons.
+pub(in crate::renderer) fn scaled_bake_source(mut light: scene::DynamicLight, mask: u32, strengths: [u8; 4], estimate: f32) -> scene::DynamicLight {
+    let Some(gain) = source_gain(&light, mask, strengths, estimate) else { return light; };
+    if gain == 1.0 { return light; }
+    light.intensity *= gain;
+    light.shadow_power *= shadow_gain(gain);
+    if light.falloff == scene::DynamicLightFalloff::InverseSquare
+        && light.emitter_normal.iter().any(|v| v.abs() > 1e-6) {
+        light.radius = (light.intensity * 255.0).max(0.0).sqrt().clamp(64.0, 16384.0);
+    }
+    light
+}
+
+/// Zero power would switch `local_shadow_importance` to its point-light
+/// fallback; a lamp fitted to zero light keeps a negligible positive power.
+pub(in crate::renderer) fn shadow_gain(gain: f32) -> f32 { gain.max(1.0e-4) }
+
+/// Strength step times estimate; None when the source adds no light (its
+/// shadow-only uses then keep their authored power).
+pub(in crate::renderer) fn source_gain(light: &scene::DynamicLight, mask: u32, strengths: [u8; 4], estimate: f32) -> Option<f32> {
+    if !source_enabled(light, mask) { return None; }
     let reasons = if light.shader_promotion_mask == 0 { AUTHORED }
         else { light.shader_promotion_mask & crate::materials::SHADER_LIGHT_ALL };
-    let mut gain = 0u8;
+    let mut step = 0u8;
     for (i, value) in strengths.into_iter().enumerate() {
-        if reasons & mask & (1 << i) != 0 { gain = gain.max(value); }
+        if reasons & mask & (1 << i) != 0 { step = step.max(value); }
     }
-    if gain != 1 { light.color = light.color.map(|c| c * f32::from(gain)); }
-    light
+    let gains = crate::ui::MAP_LIGHT_GAINS;
+    let strength = gains[usize::from(step).min(gains.len() - 1)];
+    let estimate = if light.shader_promotion_mask != 0 && estimate.is_finite() { estimate.max(0.0) } else { 1.0 };
+    Some(strength * estimate)
 }
 
 fn shadow_bits(light: &scene::DynamicLight, authored_enabled: bool) -> u32 {
@@ -416,13 +454,25 @@ mod tests {
             falloff:scene::DynamicLightFalloff::Smooth,surface_lighting:true,emitter_normal:[0.0,1.0,0.0],emitter_two_sided:false,
             angle_attenuation:true,angle_scale:0.0,extra_distance:0.0,shader_promotion_mask:crate::materials::SHADER_LIGHT_GLOW | crate::materials::SHADER_LIGHT_ADDITIVE};
         let mask = crate::materials::SHADER_LIGHT_GLOW | crate::materials::SHADER_LIGHT_ADDITIVE;
-        assert_eq!(scaled_source(l,mask,[1,1,0,0]), l);
-        let bright = scaled_source(l,mask,[2,3,0,0]);
-        assert_eq!(bright.color,[0.75,1.5,3.0]);
-        assert_eq!((bright.radius,bright.intensity,bright.shadow_power),(l.radius,l.intensity,l.shadow_power));
+        assert_eq!(scaled_source(l,mask,[1,1,0,0],1.0), l);
+        // Step 3 is 5x; the highest enabled reason wins, gains never add.
+        let bright = scaled_source(l,mask,[2,3,0,0],1.0);
+        assert_eq!(bright.color,[1.25,2.5,5.0]);
+        assert_eq!((bright.radius,bright.intensity,bright.shadow_power),(l.radius,l.intensity,l.shadow_power*5.0));
+        // The per-fixture estimate multiplies promoted sources only.
+        assert_eq!(scaled_source(l,mask,[1,0,0,0],4.0).color,[1.0,2.0,4.0]);
         l.shader_promotion_mask = 0;
-        assert_eq!(scaled_source(l,AUTHORED,[0,0,0,2]).color,[0.5,1.0,2.0]);
-        assert_eq!(scaled_source(l,0,[0;4]), l);
+        assert_eq!(scaled_source(l,AUTHORED,[0,0,0,2],4.0).color,[0.5,1.0,2.0]);
+        assert_eq!(scaled_source(l,0,[0;4],1.0), l);
+    }
+    #[test]
+    fn bake_gain_scales_photons_and_area_envelope() {
+        let l = scene::DynamicLight {position:[0.0;3],color:[1.0;3],radius:64.0,intensity:4.0,shadow_power:1.0,
+            falloff:scene::DynamicLightFalloff::InverseSquare,surface_lighting:true,emitter_normal:[0.0,1.0,0.0],emitter_two_sided:false,
+            angle_attenuation:true,angle_scale:0.0,extra_distance:4.0,shader_promotion_mask:crate::materials::SHADER_LIGHT_GLOW};
+        let bright = scaled_bake_source(l,crate::materials::SHADER_LIGHT_GLOW,[6,0,0,0],1.0);
+        assert_eq!((bright.color,bright.intensity),(l.color,200.0));
+        assert!((bright.radius - (200.0_f32*255.0).sqrt()).abs() < 1e-3);
     }
     #[test]
     fn world_flare_provenance_does_not_enable_other_source_classes() {
@@ -551,15 +601,16 @@ impl crate::renderer::Renderer {
             let pieces = if quad.is_some() || (camera.is_none() && light.falloff != DynamicLightFalloff::InverseSquare) {
                 &[][..]
             } else { shape.map_or(&[][..], |p| p.pieces.as_slice()) };
-            let whole = pieces.is_empty().then_some((*light,quad));
-            whole.into_iter().chain(pieces.iter().map(|piece| (piece_light(light,piece),None)))
+            let estimate = self.glow_estimate_gain(world, *index, light);
+            let whole = pieces.is_empty().then_some((*light,quad,estimate));
+            whole.into_iter().chain(pieces.iter().map(move |piece| (piece_light(light,piece),None,estimate)))
         });
-        let flickering = flickering.copied().filter(|_| camera.is_some()).map(|light| (light,None));
+        let flickering = flickering.copied().filter(|_| camera.is_some()).map(|light| (light,None,1.0));
         let mut lamps: Vec<_> = pieced
             .chain(flickering)
-            .filter(|(light,_)| light.surface_lighting && source_enabled(light, mask))
-            .filter_map(|(light,quad)| {
-                let light = scaled_source(light, mask, self.added_map_light_strengths);
+            .filter(|(light,_,_)| light.surface_lighting && source_enabled(light, mask))
+            .filter_map(|(light,quad,estimate)| {
+                let light = scaled_source(light, mask, self.added_map_light_strengths, estimate);
                 let area = light.emitter_normal.iter().any(|v| v.abs() > 1e-6);
                 let intensity = match light.falloff {
                     DynamicLightFalloff::Smooth => light.intensity,

@@ -72,16 +72,19 @@ impl App {
     /// Sky page, Sky section: how much the sky lights the relit world, and in what color.
     pub(super) fn sky_light_rows(&self, rows: &mut Rows, developer: bool) {
         let v = &self.video;
-        if !v.sun_override { return; }
         let d = VideoSettings::default();
         let mode = v.active_relighting_mode();
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_baked_field(|v| v.sky_world_lighting_strength = n) }),
-            "Sky world lighting",
-            "World brightness from the sky, including the sky light World GI bounces. 0% off, 100% full. Baked updates cached lighting; Realtime uses live lighting with live CSM, or cached sky gain with room protection.",
-            "", v.sky_world_lighting_strength, 0.0, 1.0, 0.01);
-        rows.set_default(Some(Value::Number(d.sky_world_lighting_strength)));
-        rows.display_last(&format!("{:.0}%", v.sky_world_lighting_strength * 100.0));
-        if mode == 1 || mode == 2 {
+        if v.sun_override {
+            rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_baked_field(|v| v.sky_world_lighting_strength = n) }),
+                "Sky world lighting",
+                "World brightness from the sky, including the sky light World GI bounces. 0% off, 100% full. Baked updates cached lighting; Realtime uses live lighting with live CSM, or cached sky gain with room protection.",
+                "", v.sky_world_lighting_strength, 0.0, 1.0, 0.01);
+            rows.set_default(Some(Value::Number(d.sky_world_lighting_strength)));
+            rows.display_last(&format!("{:.0}%", v.sky_world_lighting_strength * 100.0));
+        }
+        // With relighting Off the sky light color still drives the snow light
+        // (r_snowGroundLight), so its source and color stay editable.
+        if !v.sun_override || mode == 1 || mode == 2 {
             // Sun color source lives with Sun color on the Sky page.
             let authored_sky = self.map_authored_sky_light.map(|rgb| {
                 let peak = rgb.into_iter().fold(0.0f32, f32::max);
@@ -130,7 +133,7 @@ impl App {
             } else { rows.note(if v.sky_backend == 0 { "This map defines no sky light color; its skybox's average is used." }
                 else { "Automatic sky radiance varies by direction; no single RGB swatch." }, Tone::Faint); }
         }
-        if developer {
+        if developer && v.sun_override {
             self.sky_illumination_developer_rows(rows);
         }
     }

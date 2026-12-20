@@ -290,7 +290,9 @@ void launch(uint id,int kind,float4 wave,float4 o,float uDtS,float lod) {
       fph = min(patchiness(pos.xz, bseed) * 1.25, 1.0);
     }
     if(kind==K_FSHEET||kind==K_FDROP||kind==K_LIPDROP||kind==K_VEIL){
-      pos.y+=clamp(swState(o,pos.xz).w,-.22,.32);
+      // The mesh shrinks with front exposure, even when H stays constant.
+      // Keep births attached to the local crest instead of the unit profile.
+      pos.y=pos.y*b.str+swState(o,pos.xz).w;
       if(kind==K_LIPDROP){
         vel.x+=.28*g2;
         vel.z+=.22*g1;
@@ -369,6 +371,16 @@ void launch(uint id,int kind,float4 wave,float4 o,float uDtS,float lod) {
           rad*=.83;
         }
       }
+    }
+    // Rates already scale with swell energy. Scale the footprint of the
+    // airborne spray too, since subpixel coverage falls with radius squared.
+    // Dome radii already follow sqrt(H), and settled foam stays unchanged.
+    bool feather=kind==K_FSHEET || kind==K_FDROP || kind==K_LIPDROP || kind==K_VEIL;
+    if(hasEvt && (feather || rebound || kind==K_JETD)) {
+        float size=clamp(sqrt(hs*b.str),.55,1.55);
+        if(kind!=K_DOME) rad*=lerp(.72,1.85,(size-.55));
+        float lift=feather ? clamp(1.18*size,.75,1.48) : .96+.16*size;
+        vel.y+=max(vel.y,0.)*(lift-1.);
     }
     // Explore compensates for lower emission density in the distance.
     if (lod < .999) {

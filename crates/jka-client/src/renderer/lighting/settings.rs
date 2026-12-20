@@ -185,13 +185,16 @@ impl Renderer {
 
     /// One authoritative mask; neither shadow sources nor legacy masters may
     /// activate illumination. Skip expensive GPU/PSO work for unchanged state.
-    pub(in crate::renderer) fn set_added_map_light_sources(&mut self, sources: u32, strengths: [u8; 4]) {
+    pub(in crate::renderer) fn set_added_map_light_sources(&mut self, sources: u32, strengths: [u8; 4], estimate: u8) {
         let sources = sources & crate::materials::ADDED_MAP_LIGHT_ALL;
-        let strengths = strengths.map(|v| v.min(3));
+        let strengths = strengths.map(|v| v.min(crate::ui::MAP_LIGHT_GAINS.len() as u8 - 1));
+        let estimate = estimate.min(super::glow_estimate::MODE_LIGHTMAP_FIT);
         let mask_changed = self.added_map_light_sources_mask != sources;
-        if !mask_changed && self.added_map_light_strengths == strengths { return; }
+        if !mask_changed && self.added_map_light_strengths == strengths && self.glow_light_estimate == estimate { return; }
         self.added_map_light_sources_mask = sources;
         self.added_map_light_strengths = strengths;
+        // Mode 3 starts its per-map fit job from poll_glow_fit.
+        self.glow_light_estimate = estimate;
         if let Some(world) = &mut self.world {
             world.local_shadows.selection_position = None;
         }

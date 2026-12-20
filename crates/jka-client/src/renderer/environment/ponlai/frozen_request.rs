@@ -60,7 +60,10 @@ impl Inputs {
         }
         let mut clock=DayCycle::default();clock.set_engine_hour(self.hour).map_err(str::to_owned)?;
         clock.set_phase(self.lunar_phase).map_err(str::to_owned)?;
-        let day=if let Some(engine)=self.engine {
+        // The display EV the capture is pre-exposed for (P + 3): it keys the cube already (pre_exposure_bits).
+        let display_ev=self.measured_ev.filter(|v|v.is_finite()).map(|ev|f64::from(pre_exposure_stops(Some(ev))+3));
+        let day=if let Some(mut engine)=self.engine {
+            engine.display_ev=display_ev;
             clock.set_engine_moon(self.moon[0],self.moon[1]).map_err(str::to_owned)?;
             clock.snapshot_engine(Some(engine))
         } else {

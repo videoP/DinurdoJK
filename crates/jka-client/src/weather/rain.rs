@@ -129,6 +129,12 @@ pub(crate) struct WeatherSurfaceEnvironment<'a> {
     /// The map has a real skybox for the water to mirror.
     pub has_sky: bool,
     pub wake: &'a [WakeEvent],
+    /// `r_snowGroundLight` while snow ground is active, else 0 (wind.z).
+    pub snow_light_mode: u32,
+    /// Snow ground sky color, RGB8 (occlusion_size.w; 0 = neutral).
+    pub snow_sky_rgb8: u32,
+    /// `r_snowGroundColor` RGB8 (wind.w as an exact float integer; 0 = UE color).
+    pub snow_color_rgb8: u32,
 }
 
 #[repr(C)]
@@ -339,6 +345,13 @@ impl RainSystem {
             uv = [0.0; 4];
         }
         (self.gpu.sky_cover_view.clone(), uv)
+    }
+    /// CPU copy of the map weather field, once built.
+    pub(crate) fn occlusion_ready(&self) -> bool {
+        matches!(self.occlusion, WeatherOcclusionCache::Ready(_))
+    }
+    pub(crate) fn cpu_field(&self) -> Option<&CpuField> {
+        self.cpu_field.as_ref()
     }
     pub(crate) fn native_sheltered(&self,position:[f32;3])->bool {
         self.cpu_field.as_ref().is_some_and(|field|field.exposure_at(position)<0.15)
@@ -814,7 +827,8 @@ impl RainSystem {
                     self.puddle_debug_mode as f32,
                 ],
                 occlusion_uv,
-                occlusion_size: [width, height, active, 0],
+                // .w: snow ground sky color RGB8 (otherwise unused).
+                occlusion_size: [width, height, active, environment.snow_sky_rgb8],
                 look: {
                     let high = self.puddle_quality.is_high();
                     [
@@ -842,7 +856,10 @@ impl RainSystem {
                     environment.sun_color[2].max(0.0),
                     if environment.has_sky { 1.0 } else { 0.0 },
                 ],
-                wind: [environment.wind[0], environment.wind[1], 0.0, 0.0],
+                // .z: r_snowGroundLight mode (otherwise unused).
+                // .w: snow ground color RGB8, < 2^24 so exact as f32 (otherwise unused).
+                wind: [environment.wind[0], environment.wind[1], environment.snow_light_mode as f32,
+                    environment.snow_color_rgb8 as f32],
                 wake_info: [
                     environment.wake.len().min(WAKE_MAX_EVENTS) as f32,
                     WAKE_LIFETIME,

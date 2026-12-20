@@ -10,6 +10,13 @@ extern crate self as naval_render;
 pub mod camera {
     pub const DEFAULT_FOV_Y_DEGREES: f32 = 52.0;
 }
+/// The shared sky environment source calls blue-water-render's native registry (Slang stages).
+/// Nothing this crate builds has a Slang mapping, so its layouts come straight from the device.
+pub mod native {
+    pub fn bind_group_layout(device: &wgpu::Device, desc: &wgpu::BindGroupLayoutDescriptor<'_>) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(desc)
+    }
+}
 #[path = "../../../vendor/blue-water-sea-and-sky/ocean/src/geometry.rs"]
 pub mod geometry;
 pub mod foam_texture;

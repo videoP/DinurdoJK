@@ -88,6 +88,10 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     /// Snow shells / Snowflow / stock footprint stamps compiled in: footprints are
     /// not Off and the loaded map has snow surfaces.
     pub(in crate::renderer) surface_deformation: bool,
+    /// JKA snow weather ground (`r_snowGround`): surface deformation also stays
+    /// compiled into opaque non-snow receivers, which the shader paints with
+    /// MI_Snow_Composite by sky exposure. Material-side only; no WGSL constant.
+    pub(in crate::renderer) snow_ground: bool,
     /// r_dynamicLightDebug receiver view.
     pub(in crate::renderer) dynamic_light_debug: bool,
     /// 0 uses the authored material, 1 shows the normal map, 2 shows height.
@@ -235,6 +239,11 @@ impl MaterialFragmentKey {
         if variant.surface_deformation {
             keep |= MATERIAL_FLAG_OPAQUE_STAGE;
             keep_w |= MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE;
+            if variant.snow_ground {
+                // ninja_snow_receiver_active's weather-ground branch.
+                keep |= MATERIAL_FLAG_DYNAMIC_RECEIVER;
+                fix_tc_gen = true;
+            }
         }
         if variant.pbr || variant.pom {
             keep |= MATERIAL_FLAGS_PBR | MATERIAL_FLAG_DYNAMIC_RECEIVER;

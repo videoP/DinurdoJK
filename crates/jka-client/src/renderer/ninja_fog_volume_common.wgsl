@@ -14,9 +14,6 @@ struct NinjaVolumeParams {
     frame: vec4<u32>,                       // frame index, HVOL downsample
 };
 
-// r.VolumetricFog.GridPixelSize at runtime in the demo (Fog_Mist sets 5).
-const NINJA_VOLUME_GRID_PIXEL_SIZE: f32 = 5.0;
-
 fn nv_world_ray(uv: vec2<f32>) -> vec3<f32> {
     // Reversed-Z: unproject on the far plane, as froxel_fog.wgsl world_ray.
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);

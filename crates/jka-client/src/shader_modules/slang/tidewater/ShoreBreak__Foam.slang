@@ -140,7 +140,11 @@ void main(uint3 id:SV_DispatchThreadID) {
   viewOut.Store(p,float4(h,vel,w));
   float3 a=brkProfile(q.a,xz.y,time), b=brkProfile(q.b,xz.y,time);
   float keep=min(brkSweFoamKeep(q.a,xz,time),brkSweFoamKeep(q.b,xz,time));
-  mask=max(mask,edgeWeight*smoothstep(-10.,-5.,xz.y));
+  // Keep the FFT moving under the developing shoulder. Transfer the
+  // remaining displacement by the time the crest starts to pitch.
+  float approach=smoothstep(-SB_PROBE_DISTANCE,-3.,xz.y-SB_LANDING);
+  float depthFade=1.-smoothstep(1.2,1.55,-B);
+  mask=lerp(edgeWeight*approach*depthFade,mask,smoothstep(-.55,-.32,B));
   float eta=w+a.x+b.x;
   if(B<0.) eta=max(eta,B+min(.0015,-B));
   field.Store(p,float4(eta*mask,1.-mask,keep*mask,B));

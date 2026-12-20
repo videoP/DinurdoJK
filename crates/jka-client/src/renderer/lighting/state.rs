@@ -376,7 +376,8 @@ impl Renderer {
             // Merged area fixtures are lit as their pieces: the first takes
             // the fixture's slot, the rest follow all primaries.
             let pieces = self.runtime_lamp_pieces(world, index, light).unwrap_or(&[]);
-            let scaled = super::lightmap_local::scaled_source(*light, self.added_map_light_sources(), self.added_map_light_strengths);
+            let scaled = super::lightmap_local::scaled_source(*light, self.added_map_light_sources(), self.added_map_light_strengths,
+                self.glow_estimate_gain(world, index, light));
             let light = &scaled;
             let piece_lights: Vec<_> = pieces.iter().map(|piece| super::lightmap_local::piece_light(light, piece)).collect();
             let first_piece = piece_lights.first();

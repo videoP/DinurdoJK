@@ -25,7 +25,7 @@ impl StudioHudSettings {
     pub fn preset(name:&str)->Self {
         let mut hud=Self::default();
         let keys: &[&str] = match name {
-            "Gameplay"=> &["core","crosshair","race_timer","game_timer","speedometer","strafe_helper","movement_keys","follow","score","mini_scores","enemy_info","crosshair_name","player_names"],
+            "Gameplay"=> &["core","crosshair","race_timer","game_timer","speedometer","strafe_helper","movement_keys","follow","score","mini_scores","enemy_info","crosshair_name","player_names","chat"],
             "Race"=> &["race_timer","speedometer","strafe_helper","movement_keys"],
             _=> &[],
         };

@@ -171,10 +171,95 @@ impl App {
         if current.uses_footprints() {
             self.footprint_row(rows, &d);
         }
+        if current == WeatherType::Snow {
+            self.snow_ground_rows(rows, &d);
+        }
         if matches!(current, WeatherType::Fog | WeatherType::HeavyRainFog | WeatherType::LightFog) {
             rows.note("Legacy r_we particle-cloud mode, kept for compatibility. Use the Fog section above for rendered fog.", Tone::Dim);
         }
         ("Weather".to_owned(), "Shared world wind, fog, precipitation and atmospheric effects.".to_owned())
+    }
+
+    /// Fluid Ninja snow: cloud color, weather light, ground coverage, light and color.
+    fn snow_ground_rows(&self, rows: &mut Rows, d: &VideoSettings) {
+        let v = &self.video;
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.set_baked_field(|v| v.snow_flake_density = n.clamp(0.0, 2.0));
+            }), "Snowflake density",
+            "How many snowflakes fall. 100% is the Fluid Ninja blizzard's rate; the snow ground, clouds and haze are unaffected.",
+            "r_snowFlakeDensity", v.snow_flake_density, 0.0, 2.0, 0.01);
+        rows.display_last(&percent(v.snow_flake_density));
+        rows.reset_by(&percent(d.snow_flake_density), act(|app, _| app.set_baked_field(|v| v.snow_flake_density = VideoSettings::default().snow_flake_density)));
+        rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                app.set_baked_field(|v| v.snow_cloud_color = rgb);
+                app.publish_ui();
+            }), "Snow cloud color",
+            "Color of the low snow clouds blowing over the ground and the snowdust veil. Replaces their hue and keeps their brightness; white is neutral. Presets: default white-blue, the UE demo's cyan.",
+            "r_snowCloudColor", v.snow_cloud_color, &[u::SNOW_CLOUD_COLOR_DEFAULT, u::SNOW_CLOUD_COLOR_UE, [1.0, 1.0, 1.0]]);
+        rows.reset_by(&crate::ui::color_picker::hex(d.snow_cloud_color), act(|app, _| {
+            app.set_baked_field(|v| v.snow_cloud_color = u::SNOW_CLOUD_COLOR_DEFAULT);
+            app.publish_ui();
+        }));
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.set_baked_field(|v| v.snow_light_strength = n.clamp(0.0, 1.0));
+            }), "Snow weather light",
+            "How far snow shifts the sun and sky toward the colors below. Snow ground, flakes and snow clouds share this light; with relighting Baked or Live the map is relit with it too (Baked recomposes once when snow starts or stops). 0% keeps the scene's own light.",
+            "r_snowLightStrength", v.snow_light_strength, 0.0, 1.0, 0.01);
+        rows.display_last(&percent(v.snow_light_strength));
+        rows.reset_by(&percent(d.snow_light_strength), act(|app, _| app.set_baked_field(|v| v.snow_light_strength = VideoSettings::default().snow_light_strength)));
+        if v.snow_light_strength > 0.0 {
+            rows.subsettings(|rows| {
+                rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                        app.set_baked_field(|v| v.snow_sun_color = rgb);
+                        app.publish_ui();
+                    }), "Snow sun color",
+                    "Sun color while it snows. Default: the UE Snow level's sun.",
+                    "r_snowSunColor", v.snow_sun_color, &[u::SNOW_SUN_COLOR_DEFAULT, [1.0, 1.0, 1.0], [1.0, 0.9, 0.75]]);
+                rows.reset_by(&crate::ui::color_picker::hex(d.snow_sun_color), act(|app, _| {
+                    app.set_baked_field(|v| v.snow_sun_color = u::SNOW_SUN_COLOR_DEFAULT);
+                    app.publish_ui();
+                }));
+                rows.slider(act(|app, value| if let Value::Number(n) = value {
+                        app.set_baked_field(|v| v.snow_sun_scale = n.clamp(0.0, 2.0));
+                    }), "Snow sun intensity",
+                    "Sun brightness while it snows, relative to the scene's sun.",
+                    "r_snowSunScale", v.snow_sun_scale, 0.0, 2.0, 0.01);
+                rows.display_last(&percent(v.snow_sun_scale));
+                rows.reset_by(&percent(d.snow_sun_scale), act(|app, _| app.set_baked_field(|v| v.snow_sun_scale = VideoSettings::default().snow_sun_scale)));
+                rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                        app.set_baked_field(|v| v.snow_sky_color = rgb);
+                        app.publish_ui();
+                    }), "Snow sky color",
+                    "Sky light color while it snows; the sky light keeps its brightness. Default: the UE Snow level's blue sky light.",
+                    "r_snowSkyColor", v.snow_sky_color, &[u::SNOW_SKY_COLOR_DEFAULT, [0.75, 0.85, 1.0], [1.0, 1.0, 1.0]]);
+                rows.reset_by(&crate::ui::color_picker::hex(d.snow_sky_color), act(|app, _| {
+                    app.set_baked_field(|v| v.snow_sky_color = u::SNOW_SKY_COLOR_DEFAULT);
+                    app.publish_ui();
+                }));
+            });
+        }
+        rows.cvar_switch("Snow ground",
+            "Ground open to the sky becomes Fluid Ninja snow while it snows; it fades softly into the map texture under cover. Needs the Ninja build.",
+            "r_snowGround", v.snow_ground);
+        rows.reset_by(on_off(d.snow_ground), act(|app, _| app.set_baked_field(|v| v.snow_ground = VideoSettings::default().snow_ground)));
+        if !v.snow_ground { return; }
+        rows.subsettings(|rows| {
+            rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                    app.set_baked_field(|v| v.snow_ground_color = rgb);
+                    app.publish_ui();
+                }), "Snow color",
+                "Color of undisturbed snow. Trails and thin snow keep the Fluid Ninja density shading relative to it. Presets: default white-blue, the UE demo's snow color.",
+                "r_snowGroundColor", v.snow_ground_color, &[u::SNOW_GROUND_COLOR_DEFAULT, u::SNOW_GROUND_COLOR_UE, [0.8, 0.8, 0.8]]);
+            rows.reset_by(&crate::ui::color_picker::hex(d.snow_ground_color), act(|app, _| {
+                app.set_baked_field(|v| v.snow_ground_color = u::SNOW_GROUND_COLOR_DEFAULT);
+                app.publish_ui();
+            }));
+            rows.cvar_choice("Snow light",
+                "Map light keeps the lightmap's color. Sun & sky keeps its brightness and colors the snow with the snow sun color where sunlit and the snow sky color in shade (the Snow weather light above); Reflection adds a sky sheen. Overcast colors the whole map with the sky light and dims sunlit areas while it snows. Works with relighting Off, Baked or Live.",
+                "r_snowGroundLight", &[("0", "Map light"), ("1", "Sun & sky"), ("2", "Sun & sky + reflection"), ("3", "Overcast")],
+                &v.snow_ground_light.to_string());
+            rows.reset_by("Map light", act(|app, _| app.set_baked_field(|v| v.snow_ground_light = 0)));
+        });
     }
 
     /// Footprints, shared by Weather and Surface.

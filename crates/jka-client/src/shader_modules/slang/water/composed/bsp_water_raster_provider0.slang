@@ -7081,6 +7081,14 @@ struct NinjaSnowShading {
     float3 color_scale;
     float3 normal;
     float roughness;
+    // Weather ground: absolute snow colour and its cover (0 on authored snow);
+    // layer weights the snow normal/roughness over the material (1 on authored snow).
+    float3 color;
+    float cover;
+    float layer;
+    // Weather ground: the composite's unlit emissive and UE Specular input.
+    float3 emissive;
+    float specular;
 };
 
 
@@ -7106,7 +7114,7 @@ bool ninja_snow_receiver_active(uint shell_kind, uint material_word, uint tc_gen
 }
 float4 ninja_snow_apply_albedo(float4 base, NinjaSnowShading snow) {
     
-    return float4(base.rgb * snow.color_scale, base.a);
+    return float4(lerp(base.rgb * snow.color_scale, snow.color, snow.cover), base.a);
 }
 bool xz_inside_bounds(float2 position, float4 bounds) {
     return position.x >= bounds.x && position.y >= bounds.y && position.x <= bounds.z && position.y <= bounds.w;

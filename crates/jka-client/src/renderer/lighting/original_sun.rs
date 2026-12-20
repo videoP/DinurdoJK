@@ -476,19 +476,9 @@ fn median_f32(values: &mut [f32]) -> f32 {
     if values.len() % 2 == 0 { (values[mid - 1] + values[mid]) * 0.5 } else { values[mid] }
 }
 
-/// Inverse of Q3Map2's exposed or default linear output transform. Input is
-/// the file bytes (before the GPU's sRGB decode), output is compiler photon units.
+/// Compiler photon units of a lightmap texel (`BakedSunEncoding::compiled_photons`).
 fn compiled_lightmap_photons(pixel: &[u8], encoding: crate::scene::BakedSunEncoding) -> Vec3 {
-    let encoded = Vec3::new(pixel[0] as f32, pixel[1] as f32, pixel[2] as f32) * (encoding.compensate / 255.0);
-    let peak = encoded.max_element();
-    if peak <= 0.0 { return Vec3::ZERO; }
-    // With zero exposure, unsaturated bytes retain compiler units directly.
-    // Saturated bytes provide a lower bound; their clipped energy is unrecoverable.
-    let gamma_rgb = if encoding.exposure > 0.0 {
-        let raw_peak = -encoding.exposure * (1.0 - peak.min(254.5 / 255.0)).ln();
-        encoded / peak * (raw_peak / 255.0)
-    } else { encoded };
-    Vec3::new(gamma_rgb.x.powf(encoding.gamma), gamma_rgb.y.powf(encoding.gamma), gamma_rgb.z.powf(encoding.gamma)) * 255.0
+    encoding.compiled_photons([pixel[0], pixel[1], pixel[2]])
 }
 
 /// Recover the compiler's filtered visibility only near a traced shadow edge.

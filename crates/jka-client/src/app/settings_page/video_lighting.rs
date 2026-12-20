@@ -288,23 +288,29 @@ impl App {
         let v = &self.video;
         rows.choice(step(u::VIDEO_ROW_EMISSIVE_AREA_LIGHTS, usize::from(v.emissive_area_lights)), "Shader source: authored surfacelight",
             "Use mapper-authored q3map_surfacelight fixtures for added direct light and World GI (surfel methods). This is an individual source category, not a master switch.",
-            "r_emissiveAreaLights", &["Off", "1×", "2×", "3×"], usize::from(v.emissive_area_lights));
-        rows.reset_by(["Off", "1×", "2×", "3×"][usize::from(d.emissive_area_lights)], vreset(u::VIDEO_ROW_EMISSIVE_AREA_LIGHTS));
+            "r_emissiveAreaLights", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.emissive_area_lights));
+        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.emissive_area_lights)], vreset(u::VIDEO_ROW_EMISSIVE_AREA_LIGHTS));
         rows.disable_last(!relit);
         rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_GLOW, usize::from(v.promote_shader_glow)), "Shader source: glow stages",
             "Surfaces with the JKA glow marker emit light. Texture colour/energy and actual BSP surface geometry determine the light.",
-            "r_promoteShaderGlow", &["Off", "1×", "2×", "3×"], usize::from(v.promote_shader_glow));
-        rows.reset_by(["Off", "1×", "2×", "3×"][usize::from(d.promote_shader_glow)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_GLOW));
+            "r_promoteShaderGlow", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.promote_shader_glow));
+        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.promote_shader_glow)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_GLOW));
         rows.disable_last(!relit);
         rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE, usize::from(v.promote_shader_additive)), "Shader source: additive stages",
             "Visible additive emission stages emit light. GL_ONE GL_ONE or SRC_ALPHA ONE: broader than glow, useful for legacy emissive materials never tagged for Dynamic Glow.",
-            "r_promoteShaderAdditive", &["Off", "1×", "2×", "3×"], usize::from(v.promote_shader_additive));
-        rows.reset_by(["Off", "1×", "2×", "3×"][usize::from(d.promote_shader_additive)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE));
+            "r_promoteShaderAdditive", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.promote_shader_additive));
+        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.promote_shader_additive)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE));
         rows.disable_last(!relit);
         rows.choice(step(u::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE, usize::from(v.promote_shader_emissive)), "Shader source: emissive maps",
             "Emissive companion textures emit light. _emissive/_emission/_emit/_glow maps; mostly-black masks are energy/coverage weighted so the surface is not a full-white emitter.",
-            "r_promoteShaderEmissive", &["Off", "1×", "2×", "3×"], usize::from(v.promote_shader_emissive));
-        rows.reset_by(["Off", "1×", "2×", "3×"][usize::from(d.promote_shader_emissive)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE));
+            "r_promoteShaderEmissive", &crate::ui::MAP_LIGHT_GAIN_LABELS, usize::from(v.promote_shader_emissive));
+        rows.reset_by(crate::ui::MAP_LIGHT_GAIN_LABELS[usize::from(d.promote_shader_emissive)], vreset(u::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE));
+        rows.disable_last(!relit);
+        const ESTIMATES: [&str; 4] = ["Texture", "Area floor", "Lightgrid fit", "Lightmap fit"];
+        rows.choice(step(u::VIDEO_ROW_GLOW_LIGHT_ESTIMATE, usize::from(v.glow_light_estimate)), "Shader source strength estimate",
+            "How glow, additive and emissive sources get their strength. Texture: brightness x surface area, so tiny bulbs are weak. Area floor: every fixture emits at least like a 32x32 panel. Lightgrid fit / Lightmap fit: measure the authored light around the fixture in the BSP lightgrid or original lightmap; fixtures without a reliable fit keep Texture. Strength steps above multiply the result.",
+            "r_glowLightEstimate", &ESTIMATES, usize::from(v.glow_light_estimate.min(3)));
+        rows.reset_by(ESTIMATES[usize::from(d.glow_light_estimate.min(3))], vreset(u::VIDEO_ROW_GLOW_LIGHT_ESTIMATE));
         rows.disable_last(!relit);
     }
 

@@ -11,7 +11,7 @@ macro_rules! slang {
 }
 
 /// The in-process compiler takes one source with no include path.
-fn compose(source: &str) -> String {
+pub(in crate::renderer) fn compose(source: &str) -> String {
     source
         .replace("#include \"full_compat.slang\"", slang!("bsp/full_compat"))
         // Private in a private build, an identity stub otherwise.

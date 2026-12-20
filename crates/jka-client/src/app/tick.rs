@@ -211,10 +211,16 @@ impl App {
         // Zero clock work in the default/manual and Baked paths. Only the
         // Realtime opt-in samples the OS clock, and never at render FPS.
         // r_skyTimeScale > 0 plays the Realtime hour and overrides the OS clock.
-        if self.sky_time_scale > 0.0 && self.video.environment_mode == 1 {
+        let sky_time_playing = self.sky_time_scale > 0.0 && self.video.environment_mode == 1;
+        if sky_time_playing {
             self.tick_relighting_time_play(dt.as_secs_f32());
         } else {
             self.sync_relighting_system_clock(false, false);
+        }
+        // Skies draw live while the hour plays and bake once it holds.
+        if self.sky_time_playing_sent != sky_time_playing {
+            self.sky_time_playing_sent = sky_time_playing;
+            self.render_command(crate::renderer::RenderCommand::SetSkyTimePlaying(sky_time_playing));
         }
 
         if self.sun_ray_sent {
@@ -303,6 +309,9 @@ impl App {
 
             if let Some(server) = &mut self.local_server {
                 server.set_idrive(self.network.idrive);
+                // r_snowGround: the renderer keeps non-snow contacts only while
+                // snow weather ground is active.
+                server.set_snow_ground_contacts(self.video.snow_ground && jka_ninja::INCLUDED);
                 server.set_mouse_input_settings(self.mouse_input);
                 match server.update(dt, &self.movement_keys, (0.0, 0.0), local_cmd) {
                     Ok(stamps) => deformation_stamps = stamps,

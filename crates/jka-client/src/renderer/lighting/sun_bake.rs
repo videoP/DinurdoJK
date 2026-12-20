@@ -70,6 +70,9 @@ pub(in crate::renderer) struct SunBakeSelection {
 
 pub(in crate::renderer) struct SunBake {
     source: Option<Arc<Source>>,
+    /// Same inputs without the LDR-page requirement: the glow fit also reads
+    /// external HDR (rgba16f) lightmaps. Shares `source`'s Arc when both exist.
+    glow_source: Option<Arc<Source>>,
     pending: Option<Pending>,
     direction_pending: Option<DirectionPending>,
     direction_status: crate::renderer::BakedSunDirectionStatus,
@@ -101,8 +104,8 @@ impl SunBake {
         surface_ids: &[u32],
         surfaces: &[scene::LegacyDlightSurface],
     ) -> Self {
-        let source = ao
-            .filter(|_| lightmaps.iter().any(|image| image.rgba16f.is_none()))
+        let any_ldr = lightmaps.iter().any(|image| image.rgba16f.is_none());
+        let glow_source = ao
             .map(|ao| {
                 Arc::new(Source {
                     cache: ao.cache.clone(),
@@ -116,6 +119,7 @@ impl SunBake {
                     encoding,
                 })
             });
+        let source = glow_source.clone().filter(|_| any_ldr);
         let mask_sizes = source.as_ref().map_or_else(Vec::new, |source| {
             source
                 .lightmaps
@@ -126,6 +130,7 @@ impl SunBake {
         let supported = source.is_some();
         Self {
             source,
+            glow_source,
             pending: None,
             direction_pending: None,
             direction_status: if supported {
@@ -189,6 +194,30 @@ impl SunBake {
 
     pub(in crate::renderer) fn has_masks(&self) -> bool {
         self.masks.is_some()
+    }
+
+    /// r_glowLightEstimate 3: fit promoted fixtures against this map's
+    /// original lightmaps (BSP, external LDR or external HDR) on a
+    /// low-priority thread. None without a static AO world source.
+    pub(in crate::renderer) fn spawn_glow_fit(
+        &self, fixtures: Vec<(usize, scene::DynamicLight)>,
+    ) -> Option<(mpsc::Receiver<std::collections::HashMap<usize, f32>>, Arc<AtomicBool>)> {
+        let source = Arc::clone(self.glow_source.as_ref()?);
+        let (tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        std::thread::Builder::new().name("jka-glow-fit".into()).spawn(move || {
+            lower_priority();
+            // Own small below-normal pool, like the baked-sun job, so the fit
+            // never competes with the game on the global rayon pool.
+            let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(2)
+                .thread_name(|index| format!("jka-glow-fit-{index}"))
+                .start_handler(|_| lower_priority()).build() else { return; };
+            let gains = pool.install(|| super::glow_estimate::lightmap_fit_gains(&source.vertices, &source.batches,
+                &source.lightmaps, source.encoding.unwrap_or(scene::BakedSunEncoding::LINEAR), &fixtures, &flag));
+            if !flag.load(Ordering::Relaxed) { let _ = tx.send(gains); }
+        }).ok()?;
+        Some((rx, cancelled))
     }
 
     fn active_mask(&self) -> Option<&[Vec<u8>]> {

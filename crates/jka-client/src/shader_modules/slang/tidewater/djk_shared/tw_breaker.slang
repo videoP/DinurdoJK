@@ -24,25 +24,43 @@ void extendFront(inout float4 a,inout float4 b) {
     if(a.w<=0.) a.xy=b.xy;
     if(b.w<=0.) b.xy=a.xy;
 }
+static const float FRONT_TIME_TOLERANCE=.8;
+bool sameFront(float4 a,float4 b) {
+    return abs(a.x-b.x)<FRONT_TIME_TOLERANCE;
+}
 float4 coastWave(float4 a,float4 b,float f) {
-    if(abs(a.x-b.x)<.8) return lerp(a,b,f);
-    // Unrelated fronts. Both have zero support where their clocks switch.
+    if(sameFront(a,b)) return lerp(a,b,f);
+    // Only possible for an excess track when more than two distinct
+    // arrivals overlap. Never synthesize an impact between distant clocks.
     float4 w=f<.5 ? a : b;
     w.w*=smoothstep(0.,.5,abs(f-.5));
     w.z=lerp(a.z,b.z,f);
     return w;
 }
-// An oblique FFT front crosses the probes at different times. When one
-// probe has already advanced, the same event is stored in its second slot.
-// Match by impact epoch before interpolating geometry or seeding particles.
+float frontAgreement(float4 a,float4 b) {
+    return min(a.w,b.w)*max(0.,FRONT_TIME_TOLERANCE-abs(a.x-b.x));
+}
+// Compare both complete assignments. A weak tail must not steal the
+// stronger match, even if its clock happens to be a little closer.
 void alignFronts(inout BreakSlice a, inout BreakSlice b) {
-    float d=abs(a.wave.x-b.wave.x);
-    float da=abs(a.tail.x-b.wave.x);
-    float db=abs(b.tail.x-a.wave.x);
-    if(da<min(d,.8) && da<=db && a.tail.w>0. && b.wave.w>0.) {
+    float direct=frontAgreement(a.wave,b.wave)+frontAgreement(a.tail,b.tail);
+    float crossMatch=frontAgreement(a.tail,b.wave)+frontAgreement(a.wave,b.tail);
+    // Reserve one slot per side if neither dominant arrival has a
+    // counterpart. A faint overlapping tail cannot justify cutting both
+    // crests to zero. Keep the actual clocks so even the lip and spray
+    // crossfade without inventing an intermediate impact.
+    float4 left=a.wave.w>=a.tail.w ? a.wave : a.tail;
+    float4 right=b.wave.w>=b.tail.w ? b.wave : b.tail;
+    if(left.w>0. && right.w>0. && !sameFront(left,right)
+       && max(direct,crossMatch)<.25*FRONT_TIME_TOLERANCE*min(left.w,right.w)) {
+        a.wave=left;
+        b.tail=right;
+        b.wave=float4(left.xy,right.z,0.);
+        a.tail=float4(right.xy,left.z,0.);
+        return;
+    }
+    if(crossMatch>direct) {
         float4 tmp=b.wave; b.wave=b.tail; b.tail=tmp;
-    } else if(db<min(d,.8) && b.tail.w>0. && a.wave.w>0.) {
-        float4 tmp=a.wave; a.wave=a.tail; a.tail=tmp;
     }
     extendFront(a.wave,b.wave);
     extendFront(a.tail,b.tail);
@@ -50,6 +68,7 @@ void alignFronts(inout BreakSlice a, inout BreakSlice b) {
 struct BreakHistory {
     float4 probe; // sample, shoreward gradient, minimum, last trigger
     float4 events; // two impact epochs and heights
+    float4 visibleWave, visibleTail; // filtered epoch, H, sample time, exposure
 };
 float breakEdge(float2 p, float4 grid) {
     float2 q = abs((p-grid.xy)/(grid.z*grid.w)-0.5);
@@ -58,6 +77,12 @@ float breakEdge(float2 p, float4 grid) {
 #include "tw_sb_noise.slang"
 #define G_ACC 9.81
 #define SB_LANDING (-1.90)
+static const float SB_PROBE_DISTANCE=11.;
+float brkBirth(float apex,float tn) {
+  // Use the same approach distance for all sizes. The first table knot
+  // can already be inshore of the probe for a very small swell.
+  return smoothstep(-SB_PROBE_DISTANCE,-5.,apex-SB_LANDING)*smoothstep(-6.,-5.,tn);
+}
 float2 shoreTangent(float2 n) { return float2(n.y,-n.x); }
 #define BRK_HREF 0.45
 #define BRK_TB (-.61)
@@ -291,12 +316,6 @@ float2 brkApex(Brk b, BrkStage g, float tn) {
   float atLaunch=smoothstep(-1.12,BRK_TE,tn)*(1.-smoothstep(BRK_TE,.52,tn));
   return float2(b.zI+g.za*k+atLaunch*correction,g.ya*b.s);
 }
-void brkTransport(Brk b, float tn, out BrkStage g, out float2 A) {
-  // Tidewater supplies the offshore propagation. Follow the Explore
-  // table through the FFT handoff instead of sampling Nice's travel LUT.
-  g=brkStage(tn);
-  A=brkApex(b,g,tn);
-}
 float brkCrestZ(Brk b, float t) {
   float tn = brkTn(b, t);
   return brkApex(b, brkStage(tn), tn).x;
@@ -361,8 +380,7 @@ float brkFrontXi(BrkStage g, float h) {
 float3 brkProfileSection(float4 params, BrkStage g, float apex, float tn, float z) {
   if (params.y <= 0.0 || tn < (-6) || tn > BRK_TEND) return (float3)(0.0);
   float2 e = brkShape(g, (z - apex) / params.x);
-  float birth=smoothstep(-18.0,-11.0,apex);
-  birth=1.0;
+  float birth=brkBirth(apex,tn);
   float amp = birth * (1.0 - smoothstep(0.6, BRK_TEND, tn)) * params.y;
   float fade = 1.0 - smoothstep(-1.0, 0.1, z);
   float k = amp * fade;
@@ -390,18 +408,9 @@ float3 brkProfileS(Brk b, BrkStage g, float2 A, float tn, float z) {
 }
 float3 brkProfile(Brk b, float z, float t) {
   float tn = brkTn(b, t);
-  if(tn>BRK_TEND || b.str<=0.)return (float3)(0.);
-  float3 result = (float3)(0.0);
-  if(tn < -3.0) {
-    BrkStage g = brkStage(-3.0); float2 A = (float2)(0.0); brkTransport(b,tn,g,A);
-    float2 e=brkShape(g,(z-A.x)/b.s);
-    result = float3(e.x*b.s*b.str,e.y*b.str,0.0);
-  } else
-  {
+  if(tn < -6. || tn>BRK_TEND || b.str<=0.)return (float3)(0.);
   BrkStage g = sectionStage(b,tn);
-  result = brkProfileS(b, g, brkApex(b, g, tn), tn, z);
-  }
-  return result;
+  return brkProfileS(b, g, brkApex(b, g, tn), tn, z);
 }
 float brkArrival(Brk b, float t) { return (t - b.ti + b.D) / b.rs; }
 float brkWhitecapOnset(Brk b) { return lerp(-0.85, -0.30, smoothstep(0.3, 0.9, b.spill)) - 0.45 * (1.0 - smoothstep(0.35, 0.6, b.s)); }

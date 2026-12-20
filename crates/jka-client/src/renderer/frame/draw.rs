@@ -730,9 +730,18 @@ impl Renderer {
         // Its 2048^2 relax pass only ever shades authored snow, so maps without
         // snow surfaces skip it entirely.
         prepare_laps.lap("transient lights");
-        if self.surface_deformation_shader_needed() {
-            self.surface_deformation
-                .prepare_frame(&self.device, &self.queue, self.weather_server_time_ms, player_position, camera.position);
+        // JKA snow weather's drift volumes also run the Stage 2 sim
+        // (`weather_composite`), on maps with or without snow surfaces.
+        let snowflow = self.surface_deformation_shader_needed();
+        if snowflow || self.surface_deformation.weather_composite() {
+            // Stage 2 DirectVelocity (authored (0, .4) sim UV) follows the weather wind.
+            let (heading, strength) = self.weather_wind.ue_heading(self.snow_wind_seconds());
+            self.surface_deformation.set_ninja_direct_velocity(
+                heading.map(|d| d * super::super::ninja_snow_volume::STAGE2_DIRECT_SPEED * strength));
+            let actors = self.river_ninja_entities.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+            self.surface_deformation.prepare_frame(
+                &self.device, &self.queue, self.weather_server_time_ms, player_position, camera.position, snowflow, actors,
+            );
         }
         prepare_laps.lap("snow");
         self.update_world_videos();
@@ -1101,10 +1110,10 @@ impl Renderer {
         let sky_normals_active = rc_screen || self.realtime_sky_normals_active();
         let mut plan = self.frame_plan;
         let ninja_fog_active = self.prepare_ninja_fog(!collision_world_only && !competitive_no_world);
-        // Ninja fog renders its own UE-style volume, so snow dust keeps its
-        // solo froxel pipeline instead of the fog-combined variant.
-        let ninja_snow_dust_active = self.prepare_ninja_snow_drift(
-            !collision_world_only && !competitive_no_world, false,
+        // The Fluid Ninja Snow level volume (snowdust and height fog) is its
+        // own UE volumetric fog instance, like the Ninja fog.
+        let ninja_snow_dust_active = self.prepare_ninja_snow_volume(
+            !collision_world_only && !competitive_no_world, camera.position,
         );
         let ninja_snow_berms_active = self.prepare_ninja_snow_berms(
             !collision_world_only && !competitive_no_world,
@@ -2412,7 +2421,7 @@ impl Renderer {
             self.glow_mode.authored(),
         );
         self.dynamic_model_renderer.prepare_static_impostors(&mut self.pipeline_jobs, &self.device, &self.queue,
-            self.baked_brightness.upload_gamma(), entity_light_grid);
+            self.baked_brightness.upload_gamma(), entity_light_grid, render_height);
         self.dynamic_model_renderer.perf_prepare.capsule_prepare_ms = capsule_prepare_ms;
         self.dynamic_model_renderer.perf_prepare.blob_marks_ms = blob_marks_ms;
         self.dynamic_model_renderer.perf_prepare.capsule = if prepare_capsules {
@@ -3990,14 +3999,9 @@ impl Renderer {
                         timestamp_writes: None,
                     });
                     if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-                    let snow_pass = self.ninja_snow_drift.pass(false);
-                    pass.set_pipeline(snow_pass.map_or(&self.weather.fog.resources.pipeline, |(pipeline, _)| pipeline));
+                    pass.set_pipeline(&self.weather.fog.resources.pipeline);
                     if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
                     pass.set_bind_group(0, bind_group, &[]);
-                    if let Some((_, material)) = snow_pass {
-                        if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                        pass.set_bind_group(1, material, &[]);
-                    }
                     pass.dispatch_workgroups(
                         weather::FROXEL_X.div_ceil(8),
                         weather::FROXEL_Y.div_ceil(8),
@@ -4011,6 +4015,15 @@ impl Renderer {
         }
         if ninja_fog_active {
             self.encode_ninja_fog_volume(
+                &mut encoder,
+                unjittered_view_proj,
+                previous_unjittered_view_proj,
+                self.camera_history_valid,
+                camera.position,
+            );
+        }
+        if ninja_snow_dust_active {
+            self.encode_ninja_snow_volume(
                 &mut encoder,
                 unjittered_view_proj,
                 previous_unjittered_view_proj,
@@ -4695,7 +4708,13 @@ impl Renderer {
         } else {
             self.config.format
         };
-        if self.ocean_settings.marine_fish && optical_volumes.is_some() && !frame_probe.skip_legacy_world_effects && !competitive_no_world {
+        // r_tidewaterFrozen: from above, the slush hides everything under the surface (the water
+        // shader paints the cover over all of it), so the fish and the reef stop until the eye goes
+        // under (`camera_water_surface`, refreshed above whenever the ocean renders).
+        let hidden_under_ice = self.ocean_enabled && self.ocean_settings.backend == 4
+            && self.ocean_settings.tidewater.frozen > 0.0
+            && self.camera_water_surface <= crate::renderer::NO_WATER_SURFACE;
+        if self.ocean_settings.marine_fish && !hidden_under_ice && optical_volumes.is_some() && !frame_probe.skip_legacy_world_effects && !competitive_no_world {
             let sun = self.relit_celestial();
             if let Some(world) = self.world.as_ref() {
                 self.marine_fish.prepare(&self.device, &self.queue, self.upstream_shore_source.as_ref(),
@@ -4704,7 +4723,7 @@ impl Renderer {
                     self.ocean_settings.marine_fish_density, !self.free_spectator);
             } else { self.marine_fish.clear(); }
         } else { self.marine_fish.pause(); }
-        let reef_visible = self.ocean_enabled && self.ocean_settings.reef.enabled() && !collision_world_only
+        let reef_visible = self.ocean_enabled && self.ocean_settings.reef.enabled() && !collision_world_only && !hidden_under_ice
             && !competitive_no_world && !frame_probe.skip_legacy_world_effects
             && competitive_mask & probe::GRASS == 0 && self.thermal_vision == 0 && !self.shader_complexity_enabled;
         // Set where the ocean copies the opaque scene before its surface, eye above water: the reef glow then tests
@@ -4731,7 +4750,7 @@ impl Renderer {
                         self.wireframe_mask & ui::wireframe::REEF != 0, &self.shadow_resources.tidewater_receiver, reef_ao_active,
                         self.pbr_enabled && crate::renderer::PBR_PROFILE_MATERIALS,
                         reef_glow_source, (self.bsp_model_lod_scale, self.bsp_model_lod_bias, reef_water_extra, reef_visibility), dive_lamp,
-                        self.ocean_settings.blue_water_waves.height);
+                        self.ocean_settings.blue_water_waves.height, render_height);
                     // Above water the glow tests against the ocean's pre-surface depth copy (see draw_glow).
                     if self.camera_water_surface <= crate::renderer::NO_WATER_SURFACE {
                         if let Some(depth) = self.ocean.as_ref().and_then(|ocean| ocean.opaque_scene_depth()) {
@@ -4749,6 +4768,10 @@ impl Renderer {
         if let Some(host) = self.ponlai_host.as_mut().filter(|_| self.sky_backend == 2 && self.fast_sky == 0) {
             host.tick(&self.device, &self.queue, &mut self.pipeline_jobs, ponlai_target, &mut self.ponlai_cached_sky,
                 self.blue_water_environment.ponlai_night_grade());
+        }
+        // While the time of day changes the live Ponlai sky draws this camera (live.rs).
+        if !preparation_only && self.sky_backend == 2 && self.fast_sky == 0 {
+            self.tick_ponlai_live(camera, render_width, render_height);
         }
         // Ponlai owns the BSP sky only when its published cube and target pipeline
         // are both compatible. First-generation and resize must not mask vanilla sky.
@@ -5010,6 +5033,7 @@ impl Renderer {
                 );
                 // r_cloudShadows 0: no ground-map march at all, and no receiver reads the stale map.
                 atmosphere.clouds.set_ground_shadows(self.cloud_shadows_enabled);
+                atmosphere.time_live = self.sun_bake_deferred;
                 // Authored JKA sky polygons also receive the cached cloud panorama (clouds only).
                 atmosphere.set_vanilla_sky_surfaces((self.sky_backend == 0 || self.sky_backend == 2) && self.fast_sky == 0
                     && !(crate::renderer::collision_world_only() && self.world.is_some()));
@@ -6098,7 +6122,7 @@ impl Renderer {
                         active_pipeline_variant,
                         view_proj,
                         snow_deform_center,
-                        ninja_snow,
+                        ninja_snow || self.surface_deformation.weather_ground(),
                         self.draw_bsp_model_surfaces,
                         &mut current_pipeline,
                     );
@@ -6483,7 +6507,7 @@ impl Renderer {
                     active_pipeline_variant,
                     view_proj,
                     snow_deform_center,
-                    ninja_snow,
+                    ninja_snow || self.surface_deformation.weather_ground(),
                     self.draw_bsp_model_surfaces,
                     &mut current_pipeline,
                 );
@@ -9846,6 +9870,16 @@ impl Renderer {
         let dlss_resolved_this_frame = dlss_command_buffers.is_some();
         if ninja_fog_active && plan.use_post {
             self.ninja_fog.encode_apply(
+                &self.device,
+                &mut encoder,
+                &self.targets.scene_view,
+                &self.targets.depth_view,
+                &self.targets.linear_depth_view,
+                self.world.as_ref().and_then(|world| world.froxel_bind_group.as_ref()),
+            );
+        }
+        if ninja_snow_dust_active && plan.use_post {
+            self.ninja_snow_volume.encode_apply(
                 &self.device,
                 &mut encoder,
                 &self.targets.scene_view,

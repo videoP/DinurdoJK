@@ -133,6 +133,7 @@ const STUDIO_HUD_ITEMS: &[(crate::ui::HudElementId,&str)] = &[
     (crate::ui::HudElementId::MovementKeys,"movement_keys"),
     (crate::ui::HudElementId::StrafeGuide,"strafe_helper"),
     (crate::ui::HudElementId::Follow,"follow"),
+    (crate::ui::HudElementId::Chat,"chat"),
 ];
 
 /// HUD geometry in Studio's persisted 1280x720 reference coordinates.

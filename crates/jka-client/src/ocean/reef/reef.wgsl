@@ -211,6 +211,12 @@ const IMP_GRID: f32 = 8.0;
 // capture radius / bounding radius, and the normal atlas' texels per view (bake_coral_impostors.py PAD, TILE / 2)
 const IMP_PAD: f32 = 1.04;
 const IMP_TILE: f32 = 32.0;
+// The fitted card (crate::impostor outlines, reef_impostor.rs PARAMS): the albedo atlas' texels per view and
+// mips, and the float4s per view: two per mip (supports along k * 45 degrees), one for the depth range.
+const IMP_ALBEDO_TILE: f32 = 64.0;
+const IMP_MIPS: u32 = 4u;
+const IMP_STRIDE: u32 = 9u;
+@group(0) @binding(7) var<storage, read> impOutline: array<vec4f>;
 // Instance (reef.rs): origin_scale and q as the meshes; bounds = (centre height, bounding radius in mesh units,
 // water level, atlas layer); stretch.xyz as the meshes, stretch.w the end-of-range fade.
 struct OutI {
@@ -221,11 +227,19 @@ struct OutI {
  @location(3) @interpolate(flat) bounds: vec4f,
  @location(4) @interpolate(flat) stretch: vec4f,
  @location(5) quad: vec2f,
+ // Per coral, from vs_impostor (constant over the quad): the eye in mesh space, the three views (grid cells t0,
+ // t1 in tiles, t2 in blend.xy), boimp's two blend factors (blend.z = a vs b, blend.w = a+b vs c) and each view's
+ // direction.
+ @location(6) @interpolate(flat) eyeO: vec3f,
+ @location(7) @interpolate(flat) tiles: vec4f,
+ @location(8) @interpolate(flat) blend: vec4f,
+ @location(9) @interpolate(flat) n0: vec3f,
+ @location(10) @interpolate(flat) n1: vec3f,
+ @location(11) @interpolate(flat) n2: vec3f,
 };
 @vertex fn vs_impostor(@builtin(vertex_index) vi: u32, @location(3) origin_scale: vec4f, @location(4) q: vec4f,
  @location(5) bounds: vec4f, @location(6) stretch: vec4f) -> OutI {
  var o: OutI;
- let corner = vec2f( f32( ( 0x16u >> vi ) & 1u ), f32( ( 0x34u >> vi ) & 1u ) ) * 2.0 - 1.0;
  let scale = stretch.xyz * origin_scale.w;
  let centre = origin_scale.xyz + rotateQ( q, vec3f( 0.0, bounds.x, 0.0 ) * scale );
  let R = bounds.y * IMP_PAD * max( scale.x, max( scale.y, scale.z ) );
@@ -234,6 +248,31 @@ struct OutI {
  let side = select( vec3f( 0.0, 1.0, 0.0 ), vec3f( 0.0, 0.0, 1.0 ), abs( back.y ) > 0.99 );
  let right = normalize( cross( side, back ) );
  let up = cross( back, right );
+ // The view selection depends only on the eye direction to the centre: once per coral, not per pixel.
+ let eyeO = rotateQInv( q, eye - origin_scale.xyz ) / scale;
+ let dir = normalize( max( normalize( eyeO - vec3f( 0.0, bounds.x, 0.0 ) ), vec3f( -1.0, 0.0, -1.0 ) ) );
+ let oct = dir / ( abs( dir.x ) + abs( dir.y ) + abs( dir.z ) );
+ let grid = ( vec2f( oct.x + oct.z, oct.z - oct.x ) + 1.0 ) * 0.5 * ( IMP_GRID - 1.0 );
+ let t0 = clamp( floor( grid ), vec2f( 0.0 ), vec2f( IMP_GRID - 2.0 ) );
+ let f = clamp( grid - t0, vec2f( 0.0 ), vec2f( 1.0 ) );
+ let w = impWeights( f );
+ let t1 = t0 + select( vec2f( 0.0, 1.0 ), vec2f( 1.0, 0.0 ), f.x >= f.y );
+ let t2 = t0 + vec2f( 1.0, 1.0 );
+ let wab = w.x / max( w.x + w.y, 1e-4 ); let s2 = ( w.x + w.y ) / ( w.x + w.y + w.z );
+ o.eyeO = eyeO;
+ o.tiles = vec4f( t0, t1 );
+ o.blend = vec4f( t2, wab, s2 );
+ o.n0 = impViewNormal( t0 ); o.n1 = impViewNormal( t1 ); o.n2 = impViewNormal( t2 );
+ // The fitted card: corner vi of the octagon around everything the blended views can show (impCard).
+ var card = ImpCard( vec4f( -1e9 ), vec4f( -1e9 ), false );
+ let layer = u32( bounds.w + 0.5 );
+ let D = distance( eye, centre );
+ let mip = impCardMip( D, R );
+ let cO = vec3f( 0.0, bounds.x, 0.0 ); let RO = bounds.y * IMP_PAD;
+ if ( wab > 0.0 && s2 > 0.0 ) { impCardView( &card, t0, o.n0, layer, mip, cO, RO, origin_scale, q, scale, eye, centre, back, right, up, R, D ); }
+ if ( wab < 1.0 && s2 > 0.0 ) { impCardView( &card, t1, o.n1, layer, mip, cO, RO, origin_scale, q, scale, eye, centre, back, right, up, R, D ); }
+ if ( s2 < 1.0 ) { impCardView( &card, t2, o.n2, layer, mip, cO, RO, origin_scale, q, scale, eye, centre, back, right, up, R, D ); }
+ let corner = impCardCorner( card, vi );
  let p = centre + ( right * corner.x + up * corner.y ) * R;
  let ray = normalize( eye - p );
  // boimp keeps the point in front of the camera's near plane; here a fifth of a metre short of the eye
@@ -244,18 +283,87 @@ struct OutI {
  o.quad = corner * 0.5;
  return o;
 }
+// The fitted card (instead of boimp's full square; after the cutout card of Unreal's ImpostorBaker, kept per view
+// and mip so it stays exact). A pixel survives fs_impostor only where some blended view's uv2 (the eye ray's point
+// at the baked depth, projected along the view) reads coverage, so the eye ray passes through that view's prism:
+// its covered outline (impostor::outlines, at the mip the fetches can reach) extruded over its depth range. Each
+// prism's 16 corners are projected from the eye onto the card's plane and bounded along eight directions
+// (k * 45 degrees in right/up); the octagon of those supports, clipped to boimp's square, is the card. Too close
+// to project (a corner near or behind the eye's plane) keeps the square.
+struct ImpCard { lo: vec4f, hi: vec4f, square: bool };
+// The coarsest mip any of the card's fetches can use: the card's smallest screen scale is at least
+// f * D / (D^2 + 2 R^2) (f: pixels per unit at unit depth), the quad spans the albedo tile over 2R; +1 for trilinear.
+fn impCardMip( D: f32, R: f32 ) -> u32 {
+ let height = frame.wind.x;
+ let vp = frame.view_proj;
+ let py = length( vec3f( vp[0].y, vp[1].y, vp[2].y ) ) / max( length( vec3f( vp[0].w, vp[1].w, vp[2].w ) ), 1e-12 );
+ let f = 0.5 * height * py;
+ if ( f <= 0.0 ) { return IMP_MIPS - 1u; }
+ let lod = log2( IMP_ALBEDO_TILE * ( D * D + 2.0 * R * R ) / max( 2.0 * R * f * D, 1e-12 ) );
+ return u32( clamp( ceil( lod + 0.1 ), 0.0, f32( IMP_MIPS - 1u ) ) );
+}
+// Corner i of the octagon with supports h (lines i and i + 1, directions i * 45 degrees).
+fn impOctCorner( h: array<f32, 8>, i: u32 ) -> vec2f {
+ let a = f32( i ) * 0.7853981634; let b = a + 0.7853981634;
+ var hv = h;
+ let hi = hv[i & 7u]; let hj = hv[( i + 1u ) & 7u];
+ return vec2f( hi * sin( b ) - hj * sin( a ), hj * cos( a ) - hi * cos( b ) ) * 1.4142135624;
+}
+fn impCardView( card: ptr<function, ImpCard>, tile: vec2f, n: vec3f, layer: u32, mip: u32, cO: vec3f, RO: f32,
+ origin_scale: vec4f, q: vec4f, scale: vec3f, eye: vec3f, centre: vec3f, back: vec3f, right: vec3f, up: vec3f, R: f32, D: f32 ) {
+ let view = ( layer * u32( IMP_GRID * IMP_GRID ) + u32( tile.y ) * u32( IMP_GRID ) + u32( tile.x ) ) * IMP_STRIDE;
+ let s0 = impOutline[view + mip * 2u]; let s1 = impOutline[view + mip * 2u + 1u];
+ if ( s0.x + s1.x < 0.0 ) { return; }
+ let zr = impOutline[view + IMP_STRIDE - 1u];
+ let h = array<f32, 8>( s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w );
+ let upHint = select( vec3f( 0.0, 1.0, 0.0 ), vec3f( 0.0, 0.0, 1.0 ), abs( n.y ) > 0.99 );
+ let r = normalize( cross( n, -upHint ) );
+ let u = normalize( cross( r, n ) );
+ for ( var i = 0u; i < 8u; i++ ) {
+  let c = impOctCorner( h, i );
+  for ( var k = 0u; k < 2u; k++ ) {
+   let P = cO + ( r * c.x + u * c.y + n * select( zr.x, zr.y, k == 1u ) ) * RO;
+   let Pw = origin_scale.xyz + rotateQ( q, P * scale );
+   let along = dot( eye - Pw, back );
+   if ( along < 0.05 * D ) { (*card).square = true; return; }
+   let Q = eye + ( Pw - eye ) * ( D / along ) - centre;
+   let x = dot( Q, right ) / R; let y = dot( Q, up ) / R;
+   let s = vec4f( x, ( x + y ) * 0.7071067812, y, ( y - x ) * 0.7071067812 );
+   (*card).lo = max( (*card).lo, s ); (*card).hi = max( (*card).hi, -s );
+  }
+ }
+}
+fn impCardCorner( card: ImpCard, vi: u32 ) -> vec2f {
+ var lo = card.lo; var hi = card.hi;
+ if ( card.square ) { lo = vec4f( 1.0, 1.4142135624, 1.0, 1.4142135624 ); hi = lo; }
+ // Nothing covered in any blended view: a point (fs_impostor would discard every pixel).
+ if ( lo.x + hi.x < 0.0 ) { return vec2f( 0.0 ); }
+ let limit = vec4f( 1.0, 1.4142135624, 1.0, 1.4142135624 );
+ lo = min( lo, limit ); hi = min( hi, limit );
+ var h = array<f32, 8>( lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w );
+ // No line beyond its neighbours' corner, so consecutive corners outline the octagon.
+ for ( var it = 0; it < 2; it++ ) {
+  for ( var i = 0u; i < 8u; i++ ) { h[i] = min( h[i], ( h[( i + 7u ) & 7u] + h[( i + 1u ) & 7u] ) * 0.7071067812 ); }
+ }
+ return impOctCorner( h, vi & 7u );
+}
 fn rotateQInv( q: vec4f, v: vec3f ) -> vec3f { return rotateQ( vec4f( -q.xyz, q.w ), v ); }
 fn impWeights( f: vec2f ) -> vec3f {
  let r = vec3f( 1.0 - max( f.x, f.y ), abs( f.x - f.y ), min( f.x, f.y ) );
  return r / ( r.x + r.y + r.z );
 }
-struct ImpSample { albedo: vec4f, normal: vec3f };
-// One view: where the eye ray crosses the view's plane through the centre, moved by the baked depth toward the
-// plane at +R; uv outside the view is empty (boimp's tile bounds). tile: grid cell; gx, gy: atlas gradients.
-fn impTile( tile: vec2f, eyeO: vec3f, rayO: vec3f, centre: vec3f, R: f32, layer: i32, gx: vec2f, gy: vec2f ) -> ImpSample {
+// The view direction of grid cell `tile` (hemispherical grid).
+fn impViewNormal( tile: vec2f ) -> vec3f {
  let g = tile / ( IMP_GRID - 1.0 );
  let x = g.x - g.y; let z = -1.0 + g.x + g.y;
- let n = normalize( vec3f( x, 1.0 - abs( x ) - abs( z ), z ) );
+ return normalize( vec3f( x, 1.0 - abs( x ) - abs( z ), z ) );
+}
+// One view's hit: its atlas coordinate and whether it lands inside the view.
+struct ImpHit { at: vec2f, inside: bool };
+// One view: where the eye ray crosses the view's plane through the centre, moved by the baked depth toward the
+// plane at +R; uv outside the view is empty (boimp's tile bounds). tile: grid cell, n: its direction; gx, gy:
+// atlas gradients. Only the depth is fetched here; albedo and normal by the caller (the normal after the cut).
+fn impHit( tile: vec2f, n: vec3f, eyeO: vec3f, rayO: vec3f, centre: vec3f, R: f32, layer: i32, gx: vec2f, gy: vec2f ) -> ImpHit {
  let upHint = select( vec3f( 0.0, 1.0, 0.0 ), vec3f( 0.0, 0.0, 1.0 ), abs( n.y ) > 0.99 );
  let r = normalize( cross( n, -upHint ) );
  let u = normalize( cross( r, n ) );
@@ -268,49 +376,58 @@ fn impTile( tile: vec2f, eyeO: vec3f, rayO: vec3f, centre: vec3f, R: f32, layer:
  let depth = textureSampleGrad( impNormal, smpCoral, ( tile + clamp( uv, vec2f( edge ), vec2f( 1.0 - edge ) ) ) / IMP_GRID, layer, gx, gy ).a * 2.0 - 1.0;
  let uv2 = uv + depth * ( uvF - uv );
  let at = ( tile + clamp( uv2, vec2f( edge ), vec2f( 1.0 - edge ) ) ) / IMP_GRID;
- let inside = all( uv2 >= vec2f( 0.0 ) ) && all( uv2 <= vec2f( 1.0 ) ) && along < 0.0;
- var s: ImpSample;
- s.albedo = select( vec4f( 0.0 ), textureSampleGrad( impAlbedo, smpCoral, at, layer, gx, gy ), inside );
- s.normal = select( vec3f( 0.0, 1.0, 0.0 ), textureSampleGrad( impNormal, smpCoral, at, layer, gx, gy ).rgb * 2.0 - 1.0, inside );
- return s;
+ var h: ImpHit;
+ h.at = at;
+ h.inside = all( uv2 >= vec2f( 0.0 ) ) && all( uv2 <= vec2f( 1.0 ) ) && along < 0.0;
+ return h;
 }
-// boimp weighted_props: colour and normal weighted by coverage, coverage by the view weight.
-fn impBlend( a: ImpSample, b: ImpSample, wa: f32 ) -> ImpSample {
- var o: ImpSample;
- let ra = a.albedo.a * wa; let rb = b.albedo.a * ( 1.0 - wa );
- let total = ra + rb;
- if ( total <= 0.0 ) { return o; }
- let ka = ra / total; let kb = rb / total;
- o.albedo = vec4f( a.albedo.rgb * ka + b.albedo.rgb * kb, a.albedo.a * wa + b.albedo.a * ( 1.0 - wa ) );
- let n = a.normal * ka + b.normal * kb;
- o.normal = n * inverseSqrt( max( dot( n, n ), 1e-10 ) );
- return o;
+fn impAlbedoAt( h: ImpHit, layer: i32, gx: vec2f, gy: vec2f ) -> vec4f {
+ if ( !h.inside ) { return vec4f( 0.0 ); }
+ return textureSampleGrad( impAlbedo, smpCoral, h.at, layer, gx, gy );
+}
+fn impNormalAt( h: ImpHit, layer: i32, gx: vec2f, gy: vec2f ) -> vec3f {
+ if ( !h.inside ) { return vec3f( 0.0, 1.0, 0.0 ); }
+ return textureSampleGrad( impNormal, smpCoral, h.at, layer, gx, gy ).rgb * 2.0 - 1.0;
 }
 @fragment fn fs_impostor(input:OutI)->@location(0) vec4f {
  let scale = input.stretch.xyz * input.origin_scale.w;
  let R = input.bounds.y * IMP_PAD;
  let centre = vec3f( 0.0, input.bounds.x, 0.0 );
- let eyeO = rotateQInv( input.q, frame.eye_time.xyz - input.origin_scale.xyz ) / scale;
+ let eyeO = input.eyeO;
  let rayO = rotateQInv( input.q, input.world - input.origin_scale.xyz ) / scale - eyeO;
- // the three views around the eye direction (hemispherical: below the horizon clamps to it)
- let dir = normalize( max( normalize( eyeO - centre ), vec3f( -1.0, 0.0, -1.0 ) ) );
- let oct = dir / ( abs( dir.x ) + abs( dir.y ) + abs( dir.z ) );
- let grid = ( vec2f( oct.x + oct.z, oct.z - oct.x ) + 1.0 ) * 0.5 * ( IMP_GRID - 1.0 );
- let t0 = clamp( floor( grid ), vec2f( 0.0 ), vec2f( IMP_GRID - 2.0 ) );
- let f = clamp( grid - t0, vec2f( 0.0 ), vec2f( 1.0 ) );
- let w = impWeights( f );
- let t1 = t0 + select( vec2f( 0.0, 1.0 ), vec2f( 1.0, 0.0 ), f.x >= f.y );
- let t2 = t0 + vec2f( 1.0, 1.0 );
  let layer = i32( input.bounds.w + 0.5 );
  // the quad spans one view per 2R like the tiles, so its gradients pick the mip (continuous across view changes)
  let gx = dpdx( input.quad ) / IMP_GRID; let gy = dpdy( input.quad ) / IMP_GRID;
- let a = impTile( t0, eyeO, rayO, centre, R, layer, gx, gy );
- let b = impTile( t1, eyeO, rayO, centre, R, layer, gx, gy );
- let c = impTile( t2, eyeO, rayO, centre, R, layer, gx, gy );
- let s = impBlend( impBlend( a, b, w.x / max( w.x + w.y, 1e-4 ) ), c, ( w.x + w.y ) / ( w.x + w.y + w.z ) );
- if ( s.albedo.a < 0.5 || fadedOut( input.clip.xy, input.stretch.w ) ) { discard; }
- let N = normalize( rotateQ( input.q, s.normal / scale ) );
- return lit( s.albedo.rgb, N, vec3f( 0.0 ), 1.0, input.world );
+ // boimp weighted_props over the three views, as two blends: (a, b) by wab, then that and c by s2. A view whose
+ // weight in the result is exactly zero is not fetched (its terms are multiplied by zero), and the normals are
+ // fetched only after the coverage cut: the same result with fewer fetches.
+ let wab = input.blend.z; let s2 = input.blend.w;
+ var ha: ImpHit; var hb: ImpHit; var hc: ImpHit;
+ var a = vec4f( 0.0 ); var b = vec4f( 0.0 ); var c = vec4f( 0.0 );
+ if ( wab > 0.0 && s2 > 0.0 ) { ha = impHit( input.tiles.xy, input.n0, eyeO, rayO, centre, R, layer, gx, gy ); a = impAlbedoAt( ha, layer, gx, gy ); }
+ if ( wab < 1.0 && s2 > 0.0 ) { hb = impHit( input.tiles.zw, input.n1, eyeO, rayO, centre, R, layer, gx, gy ); b = impAlbedoAt( hb, layer, gx, gy ); }
+ if ( s2 < 1.0 ) { hc = impHit( input.blend.xy, input.n2, eyeO, rayO, centre, R, layer, gx, gy ); c = impAlbedoAt( hc, layer, gx, gy ); }
+ let ra = a.a * wab; let rb = b.a * ( 1.0 - wab ); let t1 = ra + rb;
+ var ka = 0.0; var kb = 0.0; var ab = vec4f( 0.0 );
+ if ( t1 > 0.0 ) { ka = ra / t1; kb = rb / t1; ab = vec4f( a.rgb * ka + b.rgb * kb, a.a * wab + b.a * ( 1.0 - wab ) ); }
+ let r1 = ab.a * s2; let rc = c.a * ( 1.0 - s2 ); let t2 = r1 + rc;
+ if ( t2 <= 0.0 ) { discard; }
+ let k1 = r1 / t2; let kc = rc / t2;
+ let coverage = ab.a * s2 + c.a * ( 1.0 - s2 );
+ if ( coverage < 0.5 || fadedOut( input.clip.xy, input.stretch.w ) ) { discard; }
+ let albedo = ab.rgb * k1 + c.rgb * kc;
+ var nab = vec3f( 0.0 );
+ if ( t1 > 0.0 ) {
+  var n = vec3f( 0.0 );
+  if ( ka > 0.0 ) { n += impNormalAt( ha, layer, gx, gy ) * ka; }
+  if ( kb > 0.0 ) { n += impNormalAt( hb, layer, gx, gy ) * kb; }
+  nab = n * inverseSqrt( max( dot( n, n ), 1e-10 ) );
+ }
+ var n = nab * k1;
+ if ( kc > 0.0 ) { n += impNormalAt( hc, layer, gx, gy ) * kc; }
+ let normal = n * inverseSqrt( max( dot( n, n ), 1e-10 ) );
+ let N = normalize( rotateQ( input.q, normal / scale ) );
+ return lit( albedo, N, vec3f( 0.0 ), 1.0, input.world );
 }
 @fragment fn fs_hard(input:Out,@builtin(front_facing) front:bool)->@location(0) vec4f {
  let N=normalize(input.normal);

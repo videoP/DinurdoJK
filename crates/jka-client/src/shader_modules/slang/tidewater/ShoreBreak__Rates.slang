@@ -23,8 +23,15 @@ float rate(int k,float4 wave,Brk b,float tau) {
     }
     if(k==K_VEIL) return 800.*E*gpulse(tau+VEIL_LEAD,.06);
     if(k==K_SPRAY) return 1825.*E*(gpulse(tau+.01,.07)+(tau>.2?.6*boilEnvG(tau,.5,.12):0.));
-    if(k==K_FSHEET || k==K_FDROP) return (k==K_FSHEET?1230.:2650.)*featherPatch(x,tau,b.seed)*hs*b.str;
-    if(k==K_LIPDROP) return frame.time>b.tb+.08 && tau<0.?1660.*hs*b.str:0.;
+    // Follow the curling sheet's scaled clock. Integrate the same number
+    // of particles per crest even when its flight lasts longer.
+    if(k==K_FSHEET || k==K_FDROP)
+        return (k==K_FSHEET?1230.:2650.)*featherPatch(x,tau/b.rs,b.seed)*hs*b.str/b.rs;
+    if(k==K_LIPDROP) {
+        float phase=tau/b.rs;
+        float detach=smoothstep(BRK_TE,BRK_TE+.09,phase)*(1.-smoothstep(-.07,0.,phase));
+        return 1660.*hs*b.str*detach/b.rs;
+    }
     if(k==K_BOIL) return 2550.*E*(1.+1.2*(1.-P))*smoothstep(.3,.55,hs)*boilEnvG(tau,.5+.6*(1.-P),.12*P);
     if(k==K_BORE) return 3400.*E*(2.-P)*smoothstep(.1,.3,tau)*(1.-smoothstep(1.5,2.3,tau));
     float jm=jetMask(x,b.seed)*hasJetG(b.seed)*P;
@@ -47,12 +54,12 @@ void main(uint3 id:SV_DispatchThreadID) {
     // BORE_BG is integrated once per bin, including between events. The
     // boreFront search in launch rejects births without a moving wet front.
     bool ambient=k==K_BORE && edge%2==0;
-    bool tracked=max(u.w,v.w)>0. && abs(u.x-v.x)<=.8;
+    bool tracked=max(u.w,v.w)>0. && sameFront(u,v);
     if(!ambient && !tracked) return;
     float4 w=.5*(u+v);
     Brk e=brkAt(w);
     float tau=frame.time-e.ti;
-    tracked=tracked && tau>=-1. && tau<=2.4;
+    tracked=tracked && tau>=-max(1.,.75*e.rs) && tau<=2.4;
     if(!ambient && !tracked) return;
     float dt=clamp(frame.dt,0.,.1);
     float seed=float(frame.frameIndex%9973u)*.6180339+.123;

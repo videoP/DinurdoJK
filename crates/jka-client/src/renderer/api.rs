@@ -1131,6 +1131,8 @@ pub struct StaticImpostorAtlas {
     pub albedo: Arc<crate::materials::TextureData>,
     /// RGBA8 levels packed like `albedo.rgba`: rgb = model-space normal * 0.5 + 0.5, a = depth toward the eye.
     pub normal: Arc<[u8]>,
+    /// `crate::impostor::outlines` of the bake: the impostor pass's fitted cards.
+    pub outline: Arc<[[f32; 4]]>,
 }
 
 /// One billboard placement. Model space is renderer space (Y up) as baked.
@@ -1329,6 +1331,28 @@ pub struct PostEffects {
     /// 0..1 toxic atmospheric treatment for the selected legacy acid-rain cloud.
     pub legacy_acid_rain: f32,
     pub rain_glass: bool,
+    /// `r_snowDrift`: Fluid Ninja Snow snowdust placement, 0..2.
+    pub snow_drift: u8,
+    /// `r_snowHaze`: Fluid Ninja Snow level height fog while snowing.
+    pub snow_haze: bool,
+    /// `r_snowGround`: exposed ground becomes the Fluid Ninja snow composite while snowing.
+    pub snow_ground: bool,
+    /// `r_snowGroundLight` 0..3, see `VideoSettings::snow_ground_light`.
+    pub snow_ground_light: u8,
+    /// `r_snowGroundColor`, linear RGB.
+    pub snow_ground_color: [f32; 3],
+    /// `r_snowCloudColor`, linear RGB.
+    pub snow_cloud_color: [f32; 3],
+    /// `r_snowFlakeDensity` 0..2: falling snowflake count multiplier.
+    pub snow_flake_density: f32,
+    /// `r_snowLightStrength` 0..1: how far snow weather shifts the sun and sky.
+    pub snow_light_strength: f32,
+    /// `r_snowSunColor`, linear RGB.
+    pub snow_sun_color: [f32; 3],
+    /// `r_snowSunScale`: sun intensity multiplier while it snows.
+    pub snow_sun_scale: f32,
+    /// `r_snowSkyColor`, linear RGB.
+    pub snow_sky_color: [f32; 3],
     pub puddle_quality: PuddleQuality,
     pub puddle_scatter: f32,
     pub rain_grade: f32,
@@ -1578,6 +1602,8 @@ pub enum RenderCommand {
     SetSunRayPreview { enabled: bool, debug_mode: u8 },
     /// Pause expensive static-sun re-tracing while UI sliders are held.
     SetRelightBakeDeferred(bool),
+    /// r_skyTimeScale is playing the sky hour.
+    SetSkyTimePlaying(bool),
     SetPvsMode(PvsMode),
     SetFacePlaneCull(bool),
     SetWorldFlares { mode: u8, enhanced_intensity: f32, enhanced_core: f32, enhanced_wash: f32, enhanced_locality: f32 },
@@ -1694,7 +1720,8 @@ pub enum RenderCommand {
         vertex_light: bool,
         lightmap_only: bool,
     },
-    SetAddedMapLightSources(u32, [u8; 4]),
+    /// Sources, strength steps, r_glowLightEstimate mode.
+    SetAddedMapLightSources(u32, [u8; 4], u8),
     SetLampShadowSources(u32),
     SetLampShadowDebug(u8),
     SetEntityAmbientLighting(EntityAmbientLightingMode),

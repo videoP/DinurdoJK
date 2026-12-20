@@ -6,6 +6,7 @@ use naga_oil::compose::{
 use std::collections::HashMap;
 #[path = "../../../vendor/blue-water-sea-and-sky/shared/render/src/aerial.rs"]
 pub mod aerial;
+pub mod native;
 pub mod relay;
 pub use aerial::*;
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -76,24 +77,26 @@ impl PipelineRegistry {
 }
 pub fn compute_recipe(layouts: Vec<wgpu::BindGroupLayout>, entry: &'static str) -> PipelineRecipe {
     Box::new(move |build| {
-        let layout = build
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = native::pipeline_layout(
+            build.device,
+            &wgpu::PipelineLayoutDescriptor {
                 label: Some(entry),
                 bind_group_layouts: &layouts.iter().map(Some).collect::<Vec<_>>(),
                 immediate_size: 0,
-            });
+            },
+        );
         Pipeline::Compute(
-            build
-                .device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            native::compute_pipeline(
+                build.device,
+                &wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
                     layout: Some(&layout),
                     module: build.module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
                     cache: build.cache,
-                }),
+                },
+            ),
         )
     })
 }
@@ -172,7 +175,7 @@ impl<'a> RenderContext<'a> {
                 source: file.source,
                 file_path: file.path,
                 shader_type: ShaderType::Wgsl,
-                shader_defs: defs,
+                shader_defs: defs.clone(),
                 ..Default::default()
             })
             .map_err(|error| std::io::Error::other(error.emit_to_string(&composer)))?;
@@ -182,6 +185,7 @@ impl<'a> RenderContext<'a> {
                 label: Some(label),
                 source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
             });
+        native::record_module(&module, path, defs.iter().map(|(k, v)| (k.as_str(), v)));
         let id = self.registry.pipelines.len();
         self.registry.pipelines.push(recipe(PipelineBuild {
             device: self.device,

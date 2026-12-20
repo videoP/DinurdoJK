@@ -260,6 +260,7 @@ pub(in crate::renderer) fn build_world(
         lights: dynamic_lights,
         static_bake_lights,
         static_lamp_pieces,
+        static_glow_grid_gains,
         source_map_lighting,
         baked_sun_encoding,
         sun,
@@ -2712,6 +2713,11 @@ pub(in crate::renderer) fn build_world(
             .find(|(_, light)| light.position.map(f32::to_bits) == key)
             .map(|(index, _)| (*index, pieces)))
         .collect();
+    let glow_grid_gains: std::collections::HashMap<usize, f32> = static_glow_grid_gains.into_iter()
+        .filter_map(|(key, mask, gain)| static_bake_sources.iter()
+            .find(|(_, light)| light.position.map(f32::to_bits) == key && light.shader_promotion_mask == mask)
+            .map(|(index, _)| (*index, gain)))
+        .collect();
     let light_clusters = dynamic_lights.iter().enumerate().map(|(index, light)| {
         let vis = visibility.as_ref()?;
         // Area-fixture pieces sit across the fixture, away from its centre.
@@ -3204,6 +3210,10 @@ pub(in crate::renderer) fn build_world(
         runtime_light_count,
         static_bake_sources,
         lamp_pieces,
+        glow_grid_gains,
+        glow_fit: Default::default(),
+        lamp_shadow_gains: Vec::new(),
+        lamp_shadow_gains_key: None,
         light_clusters,
         light_pvs_cluster: std::cell::Cell::new(None),
         lamp_shadow_group_by_light,

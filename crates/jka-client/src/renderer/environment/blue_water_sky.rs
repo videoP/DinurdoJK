@@ -228,6 +228,8 @@ pub(in crate::renderer) struct AtmosphereRenderer {
     /// flat-BSP world). The cached cloud panorama then composites clouds only
     /// over the authored sky stages instead of replacing the whole sky.
     vanilla_sky_surfaces: bool,
+    /// The sky time is changing (sky slider held, r_skyTimeScale playing): draw live, bake on hold.
+    pub time_live: bool,
     clouds_active: bool,
     key: (u32, u32, u32, wgpu::TextureFormat),
     baked: BakedSkyCube,
@@ -259,6 +261,8 @@ impl AtmosphereRenderer {
         config: AtmosphereConfig,
         settings: crate::blue_water_environment::Settings,
     ) -> Self {
+        // Before any sky or cloud object exists: the vendor crates record modules and layouts for it.
+        super::blue_water_slang::install();
         let key = config.target;
         let quality = settings.quality();
         let cache = crate::pipeline_cache::get();
@@ -337,7 +341,7 @@ impl AtmosphereRenderer {
                     label: Some("baked Blue Water cube layout"),
                     bind_group_layouts: &[None, Some(&sky_layout)], immediate_size: 0,
                 });
-                ::blue_water_render::Pipeline::Render(build.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                let desc = wgpu::RenderPipelineDescriptor {
                     label: Some("baked Blue Water cubemap"), layout: Some(&layout),
                     vertex: wgpu::VertexState {
                         module: build.module, entry_point: Some("cube_vertex"),
@@ -355,7 +359,14 @@ impl AtmosphereRenderer {
                     primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
                     depth_stencil: None, multisample: Default::default(),
                     multiview_mask: None, cache: build.cache,
-                }))
+                };
+                // Slang stages; the composed WGSL descriptor is only the loader's fallback.
+                let slang = super::blue_water_slang::host_cube();
+                ::blue_water_render::Pipeline::Render(crate::renderer::models::native::render(build.device,
+                    crate::renderer::models::native::Recipe {
+                        tidewater: false, vertex: &slang, fragment: &slang,
+                        groups: &[&[], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]],
+                    }, &desc))
             }),
         ).expect("baked Blue Water cubemap pipeline");
         let mut baked_skies = (0..6).map(|_| Sky::new_deferred(
@@ -411,6 +422,7 @@ impl AtmosphereRenderer {
             preview_strike: None,
             show_atmosphere: true,
             vanilla_sky_surfaces: false,
+            time_live: false,
             clouds_active: false,
             key,
             baked,
@@ -495,7 +507,9 @@ impl AtmosphereRenderer {
         debug_assert_eq!(self.config.cloud_quality, settings.cloud_quality);
         // The cache depends on the clouds, not the sky display: the Blue Water sky draws it with the
         // clear-sky faces, the authored JKA sky gets the clouds only (premultiplied over its stages).
-        let panorama_mode = settings.cloud_impostors && clouds_enabled
+        // While the sky time changes the clouds march live too (upstream draws both live); the
+        // frozen panorama is rebuilt once the time holds.
+        let panorama_mode = settings.cloud_impostors && clouds_enabled && !self.time_live
             && (show_atmosphere || self.vanilla_sky_surfaces) && settings.cloud_debug == 0 && settings.cloud_composite;
         if self.clouds.panorama_enabled() != panorama_mode || self.settings.cloud_panorama_rays != settings.cloud_panorama_rays || self.settings.cloud_panorama_size != settings.cloud_panorama_size {
             self.panorama_cap = settings.cloud_panorama_rays;
@@ -786,7 +800,7 @@ impl AtmosphereRenderer {
     /// The probe is encoded after the ocean's current camera/boundary writes and before this march.
     pub fn render_image(
         &mut self,
-        _device: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         probe: Option<&wgpu::TextureView>,
@@ -798,6 +812,16 @@ impl AtmosphereRenderer {
         }
         if self.clouds.panorama_enabled() && self.baked.panorama_pipeline.is_some()
             && self.baked.panorama_clouds_only == !self.show_atmosphere && self.clouds.panorama_display().is_some() {
+            self.baked.active = true;
+            self.baked.live = false;
+            self.baked.write_camera(queue, self.frame_host_vp, [self.key.0, self.key.1]);
+            return;
+        }
+        // Slider held or r_skyTimeScale playing: draw the dome live, bake nothing. The first
+        // frame after the time holds re-bakes (its key changed) and the cube takes over.
+        self.baked.live = self.show_atmosphere && self.time_live && self.last_scene.is_some();
+        if self.baked.live {
+            self.baked.ensure_live_pipeline(device);
             self.baked.active = true;
             self.baked.write_camera(queue, self.frame_host_vp, [self.key.0, self.key.1]);
             return;
@@ -1119,6 +1143,12 @@ struct BakedSkyCube {
     picmip: u32,
     bake_pipeline: wgpu::RenderPipeline,
     display_pipeline: wgpu::RenderPipeline,
+    /// The same BSP sky draw evaluating the dome per pixel (`SKY_LIVE`), as upstream's live dome.
+    live_pipeline: Option<wgpu::RenderPipeline>,
+    pipeline_layout: wgpu::PipelineLayout,
+    key: (u32, u32, u32, wgpu::TextureFormat),
+    /// This frame draws `live_pipeline`: the sky time is changing, so nothing is baked.
+    live: bool,
     display_layout: wgpu::BindGroupLayout,
     panorama_pipeline: Option<wgpu::RenderPipeline>,
     /// `panorama_pipeline` draws clouds only (authored JKA sky) rather than the cached sky + clouds.
@@ -1242,14 +1272,27 @@ impl BakedSkyCube {
             label: Some("Blue Water baked sky BSP pipeline layout"),
             bind_group_layouts: &[Some(&layout), Some(sky.bind_group_layout())], immediate_size: 0,
         });
+        let display_pipeline = Self::sky_pipeline(device, &pipeline_layout, key, false);
+        Self {
+            _texture: texture, faces, _down_texture: down_texture, down_face, face_array,
+            face_size, picmip,
+            bake_pipeline, display_pipeline, live_pipeline: None, pipeline_layout, key, live: false, display_layout: layout, panorama_pipeline: None, panorama_clouds_only: false, screen_camera, portal_camera,
+            screen_group, portal_group, last_key: None, active: false, bake_skies,
+        }
+    }
+    /// The BSP sky draw: the baked faces, or (`live`) the dome per pixel. Same layout and states.
+    fn sky_pipeline(device: &wgpu::Device, pipeline_layout: &wgpu::PipelineLayout,
+                    key: (u32, u32, u32, wgpu::TextureFormat), live: bool) -> wgpu::RenderPipeline {
+        let mut defs = vec![("SKY_SDR", ::blue_water_sky::host_shader_defs::sdr_scene(key.3))];
+        if live { defs.push(("SKY_LIVE", ::blue_water_sky::host_shader_defs::flag())); }
         let shader = ::blue_water_sky::shaders::shader_module_with(
             device, include_str!("blue_water_sky_cached.wgsl"),
-            "jka/blue_water_sky_cached.wgsl", &[],
-            &[("SKY_SDR", ::blue_water_sky::host_shader_defs::sdr_scene(key.3))],
+            "jka/blue_water_sky_cached.wgsl", &[], &defs,
         );
-        let display_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Blue Water baked cubemap BSP sky"),
-            layout: Some(&pipeline_layout),
+        let cache = crate::pipeline_cache::get();
+        let desc = wgpu::RenderPipelineDescriptor {
+            label: Some(if live { "Blue Water live BSP sky" } else { "Blue Water baked cubemap BSP sky" }),
+            layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader, entry_point: Some("sky_mask"),
                 compilation_options: Default::default(),
@@ -1278,13 +1321,19 @@ impl BakedSkyCube {
                 stencil: Default::default(), bias: Default::default(),
             }),
             multisample: wgpu::MultisampleState { count: key.2, ..Default::default() },
-            multiview_mask: None, cache: crate::pipeline_cache::get().as_ref(),
-        });
-        Self {
-            _texture: texture, faces, _down_texture: down_texture, down_face, face_array,
-            face_size, picmip,
-            bake_pipeline, display_pipeline, display_layout: layout, panorama_pipeline: None, panorama_clouds_only: false, screen_camera, portal_camera,
-            screen_group, portal_group, last_key: None, active: false, bake_skies,
+            multiview_mask: None, cache: cache.as_ref(),
+        };
+        // Slang stages, as the panorama; the WGSL descriptor above is only the loader's fallback.
+        let slang = super::blue_water_slang::host_sky(live, key.3 != wgpu::TextureFormat::Rgba16Float);
+        crate::renderer::models::native::render(device, crate::renderer::models::native::Recipe {
+            tidewater: false, vertex: &slang, fragment: &slang,
+            groups: &[&[0, 1, 2, 3], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]],
+        }, &desc)
+    }
+    /// Built on first live use, not at load: most sessions never change the sky time.
+    fn ensure_live_pipeline(&mut self, device: &wgpu::Device) {
+        if self.live_pipeline.is_none() {
+            self.live_pipeline = Some(Self::sky_pipeline(device, &self.pipeline_layout, self.key, true));
         }
     }
     fn ensure_panorama_pipeline(&mut self, device: &wgpu::Device, key: (u32,u32,u32,wgpu::TextureFormat), clouds: &wgpu::BindGroupLayout, clouds_only: bool) {
@@ -1429,12 +1478,12 @@ impl BakedSkyCube {
     }
     fn bind<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, sky: &'a Sky) {
         pass.set_bind_group(1, sky.bind_group(), &[]);
-        pass.set_pipeline(&self.display_pipeline);
+        pass.set_pipeline(self.live_pipeline.as_ref().filter(|_| self.live).unwrap_or(&self.display_pipeline));
         pass.set_bind_group(0, &self.screen_group, &[]);
     }
     fn bind_portal<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, sky: &'a Sky) {
         pass.set_bind_group(1, sky.bind_group(), &[]);
-        pass.set_pipeline(&self.display_pipeline);
+        pass.set_pipeline(self.live_pipeline.as_ref().filter(|_| self.live).unwrap_or(&self.display_pipeline));
         pass.set_bind_group(0, &self.portal_group, &[]);
     }
 }

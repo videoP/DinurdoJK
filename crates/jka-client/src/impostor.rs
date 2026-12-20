@@ -388,6 +388,73 @@ pub fn bake(model: &Model, params: &Params) -> Baked {
     Baked { size: size as u32, albedo, normal, corners }
 }
 
+// ---------------------------------------------------------------- fitted cards
+/// float4s per view in `outlines`: two per mip (the 8 supports) and one for the depth range.
+pub fn outline_stride(params: &Params) -> usize { params.mips as usize * 2 + 1 }
+
+/// The data the impostor shaders fit their card with (a fitted card instead of the full square, after Unreal's
+/// ImpostorBaker cutout card: there one hull over every view's alpha; here kept per view and per mip, so the
+/// card can be fitted to the three views a frame blends and stays exact). Per view (`gy * views + gx`), per
+/// mip: the supports of what a filtered fetch can read as covered (texels with alpha > 0, one ring of the
+/// neighbouring tiles included since filtering reads across the tile border, each grown by one texel for the
+/// bilinear and anisotropic footprint) along the eight directions k * 45 degrees in tile coordinates
+/// (x along `right`, y along `down`, -1..1 across the tile), clipped to the tile; then (min, max) of the
+/// baked depth (-1..1) over the tile and the band filtering can reach. An empty mip has supports -4.
+pub fn outlines(baked: &Baked, params: &Params) -> Vec<[f32; 4]> {
+    let (views, tile, mips) = (params.views as usize, params.tile as usize, params.mips as usize);
+    let size = baked.size as usize;
+    let diag = std::f32::consts::FRAC_1_SQRT_2;
+    let mut out = Vec::with_capacity(views * views * outline_stride(params));
+    for index in 0..views * views {
+        let (gx, gy) = (index % views, index / views);
+        for m in 0..mips {
+            let (level, t) = (size >> m, (tile >> m).max(1));
+            let alpha = baked.albedo.get(m).map(|l| &l[..]).unwrap_or(&[]);
+            let mut h = [-4.0f32; 8];
+            for ty in -1..=t as i64 {
+                for tx in -1..=t as i64 {
+                    let (ax, ay) = (gx as i64 * t as i64 + tx, gy as i64 * t as i64 + ty);
+                    if ax < 0 || ay < 0 || ax >= level as i64 || ay >= level as i64 { continue; }
+                    if alpha.get((ay as usize * level + ax as usize) * 4 + 3).copied().unwrap_or(0) == 0 { continue; }
+                    let texel = 2.0 / t as f32;
+                    let (x0, y0) = (tx as f32 * texel - 1.0 - texel, ty as f32 * texel - 1.0 - texel);
+                    let (x1, y1) = (x0 + 3.0 * texel, y0 + 3.0 * texel);
+                    for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+                        let s = [x, (x + y) * diag, y, (y - x) * diag];
+                        for k in 0..4 { h[k] = h[k].max(s[k]); h[k + 4] = h[k + 4].max(-s[k]); }
+                    }
+                }
+            }
+            if h[0] + h[4] >= 0.0 {
+                for k in 0..8 { h[k] = h[k].min(if k % 2 == 0 { 1.0 } else { std::f32::consts::SQRT_2 }); }
+                // No line beyond its neighbours' corner (the octagon is unchanged), so the shaders' consecutive
+                // line intersections are its corners.
+                for _ in 0..2 {
+                    for k in 0..8 { h[k] = h[k].min((h[(k + 7) % 8] + h[(k + 1) % 8]) * diag); }
+                }
+            }
+            out.push([h[0], h[1], h[2], h[3]]);
+            out.push([h[4], h[5], h[6], h[7]]);
+        }
+        // Depth: the coarsest mip's filter reaches 2^mips level-0 texels past the tile.
+        let band = 1i64 << mips;
+        let depth = baked.normal.first().map(|l| &l[..]).unwrap_or(&[]);
+        let (mut lo, mut hi) = (1.0f32, -1.0f32);
+        for ty in -band..tile as i64 + band {
+            for tx in -band..tile as i64 + band {
+                let (ax, ay) = (gx as i64 * tile as i64 + tx, gy as i64 * tile as i64 + ty);
+                if ax < 0 || ay < 0 || ax >= size as i64 || ay >= size as i64 { continue; }
+                let Some(&b) = depth.get((ay as usize * size + ax as usize) * 4 + 3) else { continue };
+                let z = b as f32 / 255.0 * 2.0 - 1.0;
+                lo = lo.min(z); hi = hi.max(z);
+            }
+        }
+        if lo > hi { (lo, hi) = (-1.0, 1.0); }
+        out.push([lo - 2.0 / 255.0, hi + 2.0 / 255.0, 0.0, 0.0]);
+    }
+    out
+}
+
 // ---------------------------------------------------------------- BC3 (import_corals.py's encoder)
 fn bc4_block(v: &[f32; 16]) -> [u8; 8] {
     let e0 = v.iter().copied().fold(f32::MIN, f32::max).round();

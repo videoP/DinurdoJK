@@ -74,6 +74,18 @@ def _array_arguments(source):
     return source
 
 
+def _array_returns(source):
+    """`return array<T, N>(...);` needs the array in a local first."""
+    pattern = re.compile(r"return\s+(?=array<)")
+    while (match := pattern.search(source)):
+        close = translator.end_bal(source, source.index("<", match.end()), "<", ">")
+        end = translator.end_bal(source, source.index("(", close))
+        array = source[match.end():end + 1]
+        source = (source[:match.start()] + f"let djk_return = {array};\n    return djk_return"
+                  + source[end + 1:])
+    return source
+
+
 def _runtime_array_wrappers(source):
     """`struct W { items: array<T> }` bound as storage is the array itself."""
     pattern = r"\bstruct\s+(\w+)\s*\{\s*(\w+)\s*:\s*(array<[\w<> ]+>)\s*,?\s*\}\s*;?"
@@ -97,6 +109,12 @@ def _single_struct_storage(source):
         source = re.sub(rf"(var<storage,\s*\w+>\s*{name}\s*:\s*){struct}\b",
                         lambda m: m[1] + f"array<{struct}>", source)
         source = re.sub(rf"\b{name}\.", f"{name}[0].", source)
+    # A single vector or scalar too (Blue Water's sky_mean: `var<storage, read_write> m: vec4<f32>`).
+    pattern = r"var<storage,\s*(?:read|read_write)>\s*(\w+)\s*:\s*((?:vec[234]<\w+>|[fiu]32))\s*;"
+    for name, value in re.findall(pattern, source):
+        source = re.sub(rf"(var<storage,\s*\w+>\s*{name}\s*:\s*){re.escape(value)}\s*;",
+                        lambda m: m[1] + f"array<{value}>;", source)
+        source = re.sub(rf"(?<![\w.]){name}\b(?!\s*(?:\[|:))", f"{name}[0]", source)
     return source
 
 
@@ -269,7 +287,7 @@ def port(source, label, header, entries=None):
     # WGSL's phony assignment is a plain call statement.
     source = re.sub(r"(?m)^([ \t]*)_\s*=\s*(?=\w+\()", r"\1", source)
     source, inout = _pointer_parameters(_workgroup_count(source))
-    source = _single_struct_storage(_runtime_array_wrappers(_array_arguments(source)))
+    source = _single_struct_storage(_runtime_array_wrappers(_array_arguments(_array_returns(source))))
     if entries is None:
         entries = []
         for stage in ("compute", "fragment", "vertex"):

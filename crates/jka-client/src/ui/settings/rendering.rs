@@ -1153,6 +1153,8 @@ pub const VIDEO_ROW_DYNAMIC_LIGHT_DEBUG: usize = 97;
 pub const VIDEO_ROW_PROMOTE_SHADER_GLOW: usize = 99;
 pub const VIDEO_ROW_PROMOTE_SHADER_ADDITIVE: usize = 100;
 pub const VIDEO_ROW_PROMOTE_SHADER_EMISSIVE: usize = 101;
+/// r_glowLightEstimate (strength estimate for shader-promoted lamps).
+pub const VIDEO_ROW_GLOW_LIGHT_ESTIMATE: usize = 123;
 /// Separate from the standard RBSP flare switch (VIDEO_ROW_FLARES).
 pub const VIDEO_ROW_SABER_FLARES: usize = 102;
 

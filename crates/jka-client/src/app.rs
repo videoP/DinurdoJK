@@ -1159,6 +1159,8 @@ pub struct App {
     sky_time_scale: f32,
     /// Real seconds played but not yet applied to the sun (applied at ~30 Hz).
     sky_time_play_pending: f32,
+    /// Last SetSkyTimePlaying sent: r_skyTimeScale plays the Realtime hour.
+    sky_time_playing_sent: bool,
     /// OpenJK/TaystJK renderer world-effect state shared by `/r_we` and
     /// CS_EFFECTS strings beginning with `*`. User weather cvars remain
     /// untouched; this is a presentation override layered on top.

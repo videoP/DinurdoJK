@@ -417,7 +417,7 @@ mod ninja_blood;
 mod ninja_fire;
 mod ninja_fog;
 mod ninja_hvol;
-mod ninja_snow_drift;
+mod ninja_snow_volume;
 mod ninja_snow_berm;
 mod ninja_lava;
 mod ninja_lava_steam;
@@ -1206,7 +1206,7 @@ struct Renderer {
     ninja_blood: ninja_blood::NinjaBloodState,
     ninja_fire: ninja_fire::NinjaFireState,
     ninja_fog: ninja_fog::NinjaFogState,
-    ninja_snow_drift: ninja_snow_drift::NinjaSnowDustState,
+    ninja_snow_volume: ninja_snow_volume::NinjaSnowVolumeState,
     ninja_snow_berms: ninja_snow_berm::NinjaSnowBermState,
     ninja_lava: ninja_lava::NinjaLavaState,
     ninja_slime: ninja_lava::NinjaLavaState,
@@ -1621,8 +1621,14 @@ struct Renderer {
     relight_sun_color_mode: u8,
     relight_sky_color_mode: u8,
     relight_sky_color: [f32; 3],
-    /// UI drag guard: live sky and CSM remain responsive; static sun ray jobs wait.
+    /// The time of day is changing (a relight slider is held, or r_skyTimeScale plays): live sky and CSM
+    /// remain responsive; static sun bakes, GI solves and relit caches wait for it to hold.
+    /// Always `relight_slider_held || sky_time_playing`.
     sun_bake_deferred: bool,
+    /// UI drag guard from the settings page (RenderCommand::SetRelightBakeDeferred).
+    relight_slider_held: bool,
+    /// r_skyTimeScale plays the Realtime hour: skies draw live rather than re-baking.
+    sky_time_playing: bool,
     /// 0 off, 1 removal amount, 2 authored-sun visibility.
     baked_sun_debug_mode: u32,
     baked_sun_shadow_map: bool,
@@ -1860,6 +1866,9 @@ struct Renderer {
     dynamic_light_brightness: f32,
     added_map_light_sources_mask: u32,
     added_map_light_strengths: [u8; 4],
+    /// r_glowLightEstimate: 0 texture stats, 1 area floor, 2 lightgrid fit,
+    /// 3 lightmap fit (see lighting::glow_estimate).
+    glow_light_estimate: u8,
     baked_local_sources: u32,
     baked_local_shadows: bool,
     // Set by r_lampShadowDebug command; consumed on the next shadow-selection

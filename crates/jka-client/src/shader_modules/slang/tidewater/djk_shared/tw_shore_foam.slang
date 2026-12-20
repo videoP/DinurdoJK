@@ -27,7 +27,8 @@ float4 crestGeometry(ShoreSample q, float4 waveA, float4 waveB, float3 uSunDir, 
   BrkStage g = sectionStage(b,tn);
   float2 A = brkApex(b, g, tn);
   crestOffset=xz.y-A.x;
-  float amp = smoothstep(-23.0, -13.0, A.x) * (1.0 - smoothstep(0.6, BRK_TEND, tn)) * b.str;
+  float birth=brkBirth(A.x,tn);
+  float amp = birth * (1.0 - smoothstep(0.6, BRK_TEND, tn)) * b.str;
   float2 sh0 = brkShape(g, (xz.y - A.x) / b.s);
   float eta0 = sh0.x * b.s * amp * (1.0 - smoothstep(-1.0, 0.1, xz.y));
   aux.z = max(-sh0.y * amp * (1.0 - smoothstep(-1.0, 0.1, xz.y)), 0.0);
@@ -88,7 +89,7 @@ float4 crestGeometry(ShoreSample q, float4 waveA, float4 waveB, float3 uSunDir, 
   float horizon=(ya-eta0)*crestOffset/(.033+crestOffset*crestOffset);
   sunPath=float4(min(3.,lightColumn/run),shadeLip,liveLip*smoothstep(.12,.67,b.style),horizon);
   float retire=1.-smoothstep(.51,BRK_TEND,tn);
-  float support=(1.0-smoothstep(1.45,2.48,bestD))*retire*b.str;
+  float support=(1.0-smoothstep(1.45,2.48,bestD))*retire*b.str*birth;
   sunPath*=support;
   aux.z *= support;
   float xi = (xz.y - A.x) / b.s;

@@ -36,6 +36,7 @@ rain_sim.wgsl
 renderer/ninja_fire_hvol.wgsl
 renderer/ninja_fog_hvol.wgsl
 renderer/ninja_lava_steam_hvol.wgsl
+renderer/ninja_snow_hvol.wgsl
 renderer/ui_gamma_composite.wgsl
 screen_fx.wgsl
 screen_fx_scene_gamma.wgsl

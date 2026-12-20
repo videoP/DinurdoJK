@@ -104,6 +104,16 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "0..1", description: "Tidewater: more whitecaps form at less compression and persist longer. Changes the foam simulation, not the wave spectrum.",
         kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.tidewater.whitecaps, archive: 38193
     }
+    APP_R_TIDEWATERFROZEN {
+        name: "r_tidewaterFrozen", default: "0",
+        range: "0..1", description: "Tidewater frozen ocean (GLSL Studies pancake ice). 0 off, compiled out of the water shader. Above 0, grease-ice slush covers the whole sea, calms it (short waves, wind sea, chop and whitecaps) and dims the light under the water (no sun shafts or caustics there). The value is the pancake floe coverage: floes gather in patches that grow with it, 1 everywhere. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.tidewater.frozen, archive: 38206
+    }
+    APP_R_TIDEWATERFROZENFLOESCALE {
+        name: "r_tidewaterFrozenFloeScale", default: "3",
+        range: "0.25..10", description: "Tidewater frozen ocean: pancake floe size over the GLSL Studies original (1: 0.3-1.6 m floes in a 6 m repeating tile; 3: 1-5 m floes, 18 m tile). Applies live.",
+        kind: CvarType::Float { min: 0.25, max: 10.0 }, field: ocean_settings.tidewater.floe_scale, archive: 38207
+    }
     APP_R_TIDEWATERSHOREBREAK {
         name: "r_tidewaterShoreBreak", default: "1",
         range: "0|1", description: "Break incoming Tidewater waves along mapped shores, with spray, foam and backwash.",

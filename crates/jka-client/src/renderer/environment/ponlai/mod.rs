@@ -24,6 +24,7 @@ pub mod bloom;
 pub mod cache_jobs;
 pub mod cache_owner;
 pub mod host;
+pub mod live;
 pub mod frozen_shadow;
 pub mod frozen_request;
 pub mod bsp_shadow;

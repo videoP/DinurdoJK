@@ -279,6 +279,11 @@ impl App {
                 self.sync_added_map_lights();
                 self.mark_config_dirty();
             }
+            ui::VIDEO_ROW_GLOW_LIGHT_ESTIMATE => {
+                self.video.glow_light_estimate = defaults.glow_light_estimate;
+                self.sync_added_map_lights();
+                self.mark_config_dirty();
+            }
             ui::VIDEO_ROW_MAP_LIGHT_SIMULATION => {
                 self.video.map_light_simulation = defaults.map_light_simulation;
                 self.sync_map_light_simulation();

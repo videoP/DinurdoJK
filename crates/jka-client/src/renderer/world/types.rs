@@ -582,6 +582,14 @@ pub(in crate::renderer) struct AnimatedBatches {
 }
 
 impl WorldGpu {
+    /// `dynamic_lights[index]` with its lamp-shadow power at the strength the
+    /// light is drawn with (see `lighting::glow_estimate::sync_glow_estimates`).
+    pub(in crate::renderer) fn lamp_shadow_light(&self, index: usize) -> scene::DynamicLight {
+        let mut light = self.dynamic_lights[index];
+        if let Some(&gain) = self.lamp_shadow_gains.get(index) { light.shadow_power *= gain; }
+        light
+    }
+
     /// Number the distinct `(pipeline, fragment)` keys of every world batch and
     /// rebuild each variant's slot table. Call after batches are created or
     /// their keys change, and after a variant is inserted.
@@ -793,6 +801,15 @@ pub(in crate::renderer) struct WorldGpu {
     /// Real-time emitter pieces of merged area fixtures, by `dynamic_lights`
     /// index: `[x, y, z, area fraction]` (scene::lighting::fixture_pieces).
     pub(in crate::renderer) lamp_pieces: std::collections::HashMap<usize, scene::LampShape>,
+    /// r_glowLightEstimate 2 (lightgrid fit) gains by `dynamic_lights` index.
+    pub(in crate::renderer) glow_grid_gains: std::collections::HashMap<usize, f32>,
+    /// r_glowLightEstimate 3 (lightmap fit) background job and its gains.
+    pub(in crate::renderer) glow_fit: crate::renderer::lighting::glow_estimate::GlowFit,
+    /// Lamp-shadow power gain by `dynamic_lights` index (strength step times
+    /// glow estimate), for shadow selection and capsule shadows; empty = 1.
+    pub(in crate::renderer) lamp_shadow_gains: Vec<f32>,
+    /// (sources, strengths, estimate mode, fit generation) of `lamp_shadow_gains`.
+    pub(in crate::renderer) lamp_shadow_gains_key: Option<(u32, [u8; 4], u8, u32)>,
     /// BSP clusters each `dynamic_lights` entry's influence box touches
     /// (None = unknown, fail open). A light none of whose clusters is in the
     /// camera's PVS cannot reach a visible surface; upload_light_buffer

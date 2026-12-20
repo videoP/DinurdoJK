@@ -45,6 +45,9 @@ def typ(t):
  if t=='sampler':return 'SamplerState'
  if t=='sampler_comparison':return 'SamplerComparisonState'
  if re.fullmatch(r'\w+',t):return ident(t)
+ # A fixed-size array as a value type (a function's return): Slang's T[N].
+ m=re.fullmatch(r'array<(.+),(\d+)u?>',t)
+ if m:return f'{typ(m[1])}[{m[2]}]'
  raise ValueError('unsupported type '+t)
 
 def decl(n,t):

@@ -3,7 +3,7 @@
 use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
 use super::{Atmosphere,Medium,cloud_runtime::{CloudGpu,ShaderLanguage},cloud_schedule::{MapUpdate,Settle,FrozenView},capture::{Capture,CaptureKey,Cube,FaceCamera},night_assets::NightAssets,sky_bake::{SkyBake,Products},sky_track::FrameState,dome_inputs::DomeInputs,haze_state::HazeState,haze_gpu::{HazeGpu,FaceRest,SunMaps,CloudShadowState}};
 fn completion(queue:&wgpu::Queue)->Arc<AtomicBool>{let flag=Arc::new(AtomicBool::new(false));let copy=flag.clone();queue.on_submitted_work_done(move||copy.store(true,Ordering::Release));flag}
-pub struct Prepared {atmo:Atmosphere,cloud:CloudGpu,night:NightAssets,bake:SkyBake,capture:Capture,haze:HazeGpu,flight:Option<Arc<AtomicBool>>}
+pub struct Prepared {pub(super) atmo:Atmosphere,pub(super) cloud:CloudGpu,pub(super) night:NightAssets,pub(super) bake:SkyBake,pub(super) capture:Capture,pub(super) haze:HazeGpu,pub(super) flight:Option<Arc<AtomicBool>>}
 impl Prepared {
     /// Call on pipeline worker, on cache miss only. Reuse after finish/abandon.
     pub fn new(device:&wgpu::Device,queue:&wgpu::Queue,language:ShaderLanguage)->Result<Self,String>{
@@ -11,7 +11,7 @@ impl Prepared {
         let cloud=CloudGpu::new(device,queue,8,8,language)?;
         let bake=SkyBake::new(device,language)?;let capture=Capture::new(device,language)?;let haze=HazeGpu::new(device,language)?;
         let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Ponlai static maps and moon")});
-        cloud.maps.encode_maps(device,&mut encoder)?;let night=NightAssets::new(device,queue,&mut encoder)?;
+        cloud.maps.encode_maps(device,&mut encoder)?;let night=NightAssets::new(device,queue,&mut encoder,language)?;
         queue.submit([encoder.finish()]);Ok(Self{atmo,cloud,night,bake,capture,haze,flight:Some(completion(queue))})
     }
 }
@@ -22,6 +22,13 @@ pub(crate) fn request_prepared(manager:&mut crate::pipeline_jobs::PipelineJobMan
     let key=crate::pipeline_jobs::PipelineJobKey::new("ponlai-native",0,match language{ShaderLanguage::Wgsl=>0,ShaderLanguage::SlangExperimental=>1});
     let device=device.clone();let queue=queue.clone();
     manager.request(key,"Ponlai sky and clouds",move||Prepared::new(&device,&queue,language));key
+}
+/// The live sky's own set (live.rs), on its own job slot: a live frame and a frozen capture
+/// generating at the same time each keep their textures.
+pub(crate) fn request_live_prepared(manager:&mut crate::pipeline_jobs::PipelineJobManager,device:&wgpu::Device,queue:&wgpu::Queue,language:ShaderLanguage)->crate::pipeline_jobs::PipelineJobKey{
+    let key=crate::pipeline_jobs::PipelineJobKey::new("ponlai-live",0,match language{ShaderLanguage::Wgsl=>0,ShaderLanguage::SlangExperimental=>1});
+    let device=device.clone();let queue=queue.clone();
+    manager.request(key,"Ponlai live sky",move||Prepared::new(&device,&queue,language));key
 }
 pub(crate) fn take_prepared(manager:&mut crate::pipeline_jobs::PipelineJobManager,key:crate::pipeline_jobs::PipelineJobKey)->Option<Result<Prepared,String>>{
     if manager.is_failed(key){return Some(Err("Ponlai pipeline worker failed".into()));}

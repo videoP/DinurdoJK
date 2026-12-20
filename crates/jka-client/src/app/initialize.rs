@@ -836,6 +836,7 @@ impl App {
             relight_clock_last_poll: Instant::now() - std::time::Duration::from_secs(2),
             sky_time_scale: 0.0,
             sky_time_play_pending: 0.0,
+            sky_time_playing_sent: false,
             world_effects: {
                 let mut effects = crate::world_effects::LegacyWorldEffects::default();
                 let _ = effects.set_weather_type(video.weather_type);

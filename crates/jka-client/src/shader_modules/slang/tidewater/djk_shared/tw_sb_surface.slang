@@ -128,7 +128,10 @@ float3 shadeWaterFull(float shoreZ, float shadow, WIn s, float2 fragXY, float2 s
   float silt = clamp(s.silt * uSilt.w, 0.0, 1.0);
   float thinSheet=clamp(s.swash,0.,1.)*(1.-smoothstep(.018,.086,bedDepth));
   float clearSheet=thinSheet*(1.-smoothstep(.03,.75,max(s.foam,aer*.73+silt)));
-  float opticalDepth=thick;
+  // A grazing back-face hit can disappear in one pixel. Keep the bed
+  // path for the body until the exit also contributes to transmission.
+  // Sky pixels may have infinite depth under reversed Z.
+  float opticalDepth=clamp(dScene-s.viewZ,0.,20.);
   float rimLight=crest.w*smoothstep(.04,.61,crest.y)*(1.-smoothstep(.09,.73,crest.x))
     *(1.-smoothstep(.04,.57,max(aer,s.foam)))*(1.-smoothstep(.022,.29,crest.z));
   float sunward=-dot(V.xz,L.xz)*rsqrt(max(.025,dot(V.xz,V.xz)*dot(L.xz,L.xz)));
@@ -143,7 +146,7 @@ float3 shadeWaterFull(float shoreZ, float shadow, WIn s, float2 fragXY, float2 s
     float hB = max(s.P.y - sbBed(Pb.xz), 0.0);
     Pb = s.P + Tr * (hB / ty);
     float sPath = length(Pb - s.P);
-    opticalDepth=lerp(thick,min(thick,sPath),thinSheet);
+    opticalDepth=lerp(opticalDepth,min(opticalDepth,sPath),thinSheet);
     float3 Lbed = (float3)(-1.0);
     float nearW = smoothstep(-6.0, -4.5, shoreZ);
     if (nearW > 0.0) {
@@ -218,6 +221,7 @@ float3 shadeWaterFull(float shoreZ, float shadow, WIn s, float2 fragXY, float2 s
     float filmWindow=rimLight*(1.-sunPath.y)*exp(-1.6*sunPath.x);
     confidence*=1.-(.91-.81*filmWindow)*smoothstep(.12,.53,crest.w);
     body=lerp(body,sheet,confidence);
+    opticalDepth=lerp(opticalDepth,min(opticalDepth,thick),confidence);
   }
   float skyLum = dot(skyAmbient(N), float3(0.2126, 0.7152, 0.0722));
   float3 lit = uSunColor * 0.25 + float3(skyLum);

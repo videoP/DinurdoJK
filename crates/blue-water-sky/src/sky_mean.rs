@@ -17,7 +17,7 @@ impl SkyMeanSampler {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let output_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let output_layout = naval_render::native::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
             label: Some("Blue Water sky mean output"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -44,12 +44,12 @@ impl SkyMeanSampler {
             "naval-sky/shaders/sky_mean.wgsl",
         );
         let environment_layout = environment_bind_group_layout(device);
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = naval_render::native::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
             label: Some("Blue Water sky mean"),
             bind_group_layouts: &[Some(&environment_layout), Some(&output_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = naval_render::native::compute_pipeline(device, &wgpu::ComputePipelineDescriptor {
             label: Some("Blue Water original sky mean"),
             layout: Some(&layout),
             module: &shader,

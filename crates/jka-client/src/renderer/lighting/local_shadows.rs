@@ -157,7 +157,7 @@ impl Renderer {
         let relevant=nearest.iter().filter(|(_,d)|*d<=768.0).count();
         println!("[LAMP DEBUG] candidates within 768 units={relevant}; nearest {} below (including disabled sources):",max_rows.min(nearest.len()));
         for (index,distance) in nearest.into_iter().take(max_rows) {
-            let light=world.dynamic_lights[index];
+            let light=world.lamp_shadow_light(index);
             let baked=enabled_bake[index];
             let is_area=light.emitter_normal.iter().any(|v|v.abs()>1e-6);
             let promote=self.added_map_light_sources();
@@ -692,10 +692,17 @@ pub(in crate::renderer) fn local_shadow_importance(
         // outdoor PVS can admit thousands of these lamps per character.
         if distance_sq >= reach * reach { return 0.0; }
         let normal=Vec3::from_array(light.emitter_normal);
-        let toward_player = delta.normalize_or_zero();
+        // Best emitter cosine over the player's height (TaystJK bg_public.h
+        // DEFAULT_MINS_2 -24 / DEFAULT_MAXS_2 40; renderer Y is up), not its
+        // origin alone: beside a floor or wall-base fixture the origin sits
+        // level with the lamp point, so a single-point cosine fell to zero
+        // and dropped the shadow while the upper body was still lit.
         let emission=if normal.length_squared()>1e-6 {
-            let cosine=normal.normalize().dot(toward_player);
-            if light.emitter_two_sided {cosine.abs()} else {cosine.max(0.0)}
+            let normal=normal.normalize();
+            [-24.0_f32, 0.0, 40.0].into_iter().map(|height| {
+                let cosine=normal.dot((delta + Vec3::Y * height).normalize_or_zero());
+                if light.emitter_two_sided {cosine.abs()} else {cosine.max(0.0)}
+            }).fold(0.0_f32, f32::max)
         } else {1.0};
         let window=(1.0-distance_sq/(reach*reach)).max(0.0);
         return emission*light.shadow_power/(distance_sq+4096.0)*window*window
@@ -858,7 +865,7 @@ pub(in crate::renderer) fn select_relevant_shadow_lights_memo(
     let mut focus_cluster: Option<Option<usize>> = None;
     let mut candidates = Vec::new();
     for (slot, &index) in memo.eligible.iter().enumerate() {
-        let light = world.dynamic_lights[index];
+        let light = world.lamp_shadow_light(index);
         let score = local_shadow_importance(
             light,
             focus,

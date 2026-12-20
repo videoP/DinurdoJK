@@ -16,6 +16,7 @@ pub const HUD_ELEMENTS: &[(&str, &str)] = &[
     ("crosshair_name", "Crosshair name"),
     ("player_names", "Player names"),
     ("player_names_cinematic", "Cinematic player names"),
+    ("chat", "Chat"),
 ];
 
 pub fn studio_hud_key(key: &str) -> bool {

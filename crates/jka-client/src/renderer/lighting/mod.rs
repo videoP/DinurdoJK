@@ -7,6 +7,7 @@ pub(in crate::renderer) mod legacy_dlight_lists;
 pub(in crate::renderer) mod legacy_dlights;
 pub(in crate::renderer) mod local_shadows;
 pub(in crate::renderer) mod original_sun;
+pub(in crate::renderer) mod glow_estimate;
 pub(in crate::renderer) mod sun_bake;
 mod sun_direction_fit;
 mod sun_bake_cache;

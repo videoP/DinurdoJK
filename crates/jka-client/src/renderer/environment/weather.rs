@@ -82,7 +82,8 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn update_weather_surface_uniform(&self) {
-        let sun = self.active_sun();
+        // The snow ground lights with the shared snow sun; rain keeps the scene sun.
+        let sun = if self.surface_deformation.weather_ground() { self.snow_sun() } else { self.active_sun() };
         let wind = self
             .weather_wind
             .at(self.weather.rain.surface_wetness_last_time);
@@ -99,8 +100,28 @@ impl Renderer {
                     .as_ref()
                     .is_some_and(|world| world.primary_skybox.is_some()),
                 wake: self.weather.rain.wake.events(),
+                snow_light_mode: if self.surface_deformation.weather_ground() {
+                    u32::from(self.ninja_snow_volume.ground_light)
+                } else { 0 },
+                snow_sky_rgb8: self.snow_ground_sky_rgb8(),
+                snow_color_rgb8: {
+                    let [r, g, b] = self.ninja_snow_volume.ground_color
+                        .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u32);
+                    (r | (g << 8) | (b << 16)).max(1)
+                },
             },
         );
+    }
+
+    /// Sky color for `r_snowGroundLight`, peak-normalized RGB8 (0 = none):
+    /// the shared snow sky (the relighting sky color resolver, which needs no
+    /// relighting, shifted by the snow weather light).
+    pub(in crate::renderer) fn snow_ground_sky_rgb8(&self) -> u32 {
+        let Some(rgb) = self.snow_sky_rgb() else { return 0; };
+        let peak = rgb.into_iter().fold(0.0f32, f32::max);
+        if !(peak > 1e-6) { return 0; }
+        let [r, g, b] = rgb.map(|c| ((c.max(0.0) / peak) * 255.0).round() as u32);
+        (r | (g << 8) | (b << 16)).max(1)
     }
 
     /// Feeds everyone who may wade (the local player and any player models in the
@@ -488,7 +509,7 @@ impl Renderer {
             | weather::WeatherOcclusionCache::Building(_)
             | weather::WeatherOcclusionCache::Unavailable => None,
         };
-        let sun = self.active_sun();
+        let sun = self.snow_sun();
         self.weather.snow.prepare_frame(
             &self.queue,
             camera,

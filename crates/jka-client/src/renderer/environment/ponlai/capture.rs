@@ -105,6 +105,8 @@ impl Capture {
         Ok(Self{dome,active:None,pending:None})
     }
     pub fn resources(&self)->impl Iterator<Item=(u32,u32,&'static str,&'static str,&'static str)>+'_ {self.dome.resources()}
+    /// The dome's raster pass (mirrored, three MRTs), for the live sky's per-frame draw.
+    pub(super) fn dome(&self)->&RasterPass{&self.dome}
     pub fn active(&self)->Option<&Cube>{self.active.as_ref()}
     /// Transfer the published result to the gameplay display owner.
     pub fn take_active(&mut self)->Option<Cube>{self.active.take()}
@@ -154,20 +156,7 @@ impl Capture {
     pub(super) fn freeze_background(&self,encoder:&mut wgpu::CommandEncoder,state:&super::sky_track::FrameState)->Result<(),String>{
         let p=self.pending.as_ref().ok_or("no pending Ponlai capture")?;
         if !p.irradiance_encoded||p.next!=0{return Err("invalid Ponlai background freeze".into());}
-        let scalar=|name|state.get(name).and_then(|v|v.first()).copied().filter(|v|v.is_finite()).ok_or_else(||format!("invalid Ponlai background {name}"));
-        let night:[f64;3]=state.get("sky.displayNightAmbient").ok_or("missing Ponlai night ambient")?.try_into().map_err(|_|"invalid Ponlai night ambient")?;
-        let ambient=scalar("sky.displayAmbientGain")?;
-        let day=scalar("sky.daySky")?.max(0.)*scalar("sky.grade.daylight")?.clamp(0.,1.);
-        let illum=scalar("sky.sunIlluminance")?/16.;
-        let pre=f64::from(f32::from_bits(p.cube.key.pre_exposure_bits));
-        if night.iter().any(|v|!v.is_finite()){return Err("nonfinite Ponlai night ambient".into());}
-        let engine_floor=scalar("engine.skyControls")?;
-        let rgb=background_rgb(night,ambient,day,illum,pre);
-        let rgb:[f64;3]=std::array::from_fn(|i|(rgb[i]+[0.006,0.0105,0.02][i]*engine_floor*pre).clamp(0.,65504.));
-        if rgb.iter().any(|v|!v.is_finite()){return Err("nonfinite Ponlai background".into());}
-        let attachments=[Some(wgpu::RenderPassColorAttachment{view:&p.cube.down,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color{r:rgb[0],g:rgb[1],b:rgb[2],a:1.}),store:wgpu::StoreOp::Store}})];
-        let _pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("Ponlai diffuse lower background"),color_attachments:&attachments,..Default::default()});
-        Ok(())
+        clear_background(encoder,&p.cube.down,state,f64::from(f32::from_bits(p.cube.key.pre_exposure_bits)))
     }
     pub fn next_camera(&self)->Option<(u32,FaceCamera)>{let p=self.pending.as_ref()?;let face=*VISIBLE_FACES.get(p.next as usize)?;Some((face,FaceCamera::new(face,p.cube.key.size,p.eye).ok()?))}
     /// Install only a validated completed disk capture for the current desired key.
@@ -201,6 +190,23 @@ impl Capture {
         self.active=Some(self.pending.take().unwrap().cube);true
     }
 }
+
+/// Clear the independent lower background (Capture::freeze_background) into `target`, at pre-exposure `pre`.
+pub(super) fn clear_background(encoder:&mut wgpu::CommandEncoder,target:&wgpu::TextureView,state:&super::sky_track::FrameState,pre:f64)->Result<(),String>{
+        let scalar=|name|state.get(name).and_then(|v|v.first()).copied().filter(|v|v.is_finite()).ok_or_else(||format!("invalid Ponlai background {name}"));
+        let night:[f64;3]=state.get("sky.displayNightAmbient").ok_or("missing Ponlai night ambient")?.try_into().map_err(|_|"invalid Ponlai night ambient")?;
+        let ambient=scalar("sky.displayAmbientGain")?;
+        let day=scalar("sky.daySky")?.max(0.)*scalar("sky.grade.daylight")?.clamp(0.,1.);
+        let illum=scalar("sky.sunIlluminance")?/16.;
+                if night.iter().any(|v|!v.is_finite()){return Err("nonfinite Ponlai night ambient".into());}
+        let engine_floor=scalar("engine.skyControls")?;
+        let rgb=background_rgb(night,ambient,day,illum,pre);
+        let rgb:[f64;3]=std::array::from_fn(|i|(rgb[i]+[0.006,0.0105,0.02][i]*engine_floor*pre).clamp(0.,65504.));
+        if rgb.iter().any(|v|!v.is_finite()){return Err("nonfinite Ponlai background".into());}
+        let attachments=[Some(wgpu::RenderPassColorAttachment{view:target,depth_slice:None,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color{r:rgb[0],g:rgb[1],b:rgb[2],a:1.}),store:wgpu::StoreOp::Store}})];
+        let _pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("Ponlai diffuse lower background"),color_attachments:&attachments,..Default::default()});
+        Ok(())
+    }
 
 fn background_rgb(night:[f64;3],ambient:f64,day:f64,illum:f64,pre:f64)->[f64;3]{
     let body=[0.0045,0.0125,0.0140];

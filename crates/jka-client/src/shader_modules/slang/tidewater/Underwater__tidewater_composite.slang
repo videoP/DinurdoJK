@@ -136,7 +136,8 @@ float4 underwaterComposite(float2 uv, float2 pixel, float3 skyIrradiance) {
 		}
 
 		let T = exp( - sigT * dist );
-		result = base * T + inSun + inAmb + extra;
+		// r_tidewaterFrozen: everything below lit through the slush (the water's own shader undoes it for the cover)
+		result = ( base * T + inSun + inAmb + extra ) * underwaterParams.iceLight;
 	}
 
 	// meniscus contact line and bright rim

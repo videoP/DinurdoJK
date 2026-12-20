@@ -1857,6 +1857,19 @@ pub fn promote_lightmap_to_float(image: &mut TextureData) {
     image.mip_level_count = 1;
 }
 
+/// Inverse of `f32_to_f16_bits` (IEEE half; infinities and NaN saturate to
+/// the half maximum, which lightmap data never contains).
+pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let fraction = f32::from(bits & 0x3ff);
+    match exponent {
+        0 => sign * fraction * 2f32.powi(-24),
+        31 => sign * 65504.0,
+        _ => sign * (1.0 + fraction / 1024.0) * 2f32.powi(exponent - 15),
+    }
+}
+
 pub(crate) fn f32_to_f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;

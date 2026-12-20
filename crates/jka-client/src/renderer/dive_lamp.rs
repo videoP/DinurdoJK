@@ -109,6 +109,8 @@ impl super::Renderer {
             }
             _ => (camera_position, camera_forward),
         };
-        DiveLamp::new(eye, forward, tidewater.dive_lamp, tidewater.dive_lamp_range, tidewater.dive_lamp_cone)
+        // r_tidewaterFrozen: the underwater composites dim the scene by the light under the
+        // slush; the lamp is below it, so it is raised by the same factor to stay as bright.
+        DiveLamp::new(eye, forward, tidewater.dive_lamp / tidewater.ice_light(), tidewater.dive_lamp_range, tidewater.dive_lamp_cone)
     }
 }

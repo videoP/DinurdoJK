@@ -104,6 +104,11 @@ impl Host {
             self.cube=Some((cube,w.request.look.clone()));
         }}
     }
+    /// The immutable map-shadow snapshot of the wanted capture (the live sky's haze reads it).
+    pub fn sun(&self)->Option<&FrozenSun>{self.wanted.as_ref().map(|w|&w.sun)}
+    pub fn sun_maps(sun:&FrozenSun)->SunMaps<'_>{sun.borrow()}
+    /// The wanted capture is generated and shown: nothing pending, the display's cube is its.
+    pub fn settled(&self,display:&Display)->bool{!self.busy()&&self.wanted.as_ref().is_some_and(|w|display.key()==Some(&w.request.key))}
     /// A capture is being prepared or generated (disk lookup included).
     pub fn busy(&self)->bool{self.build.is_some()||self.pending.is_some()||self.owner.lookup_pending()}
     /// The in-flight capture is a drag preview.

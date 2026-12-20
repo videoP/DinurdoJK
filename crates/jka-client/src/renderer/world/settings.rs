@@ -627,6 +627,7 @@ impl Renderer {
             deluxe_specular: self.deluxe_shader_enabled() && self.effective_deluxe_specular() > 0.0,
             detail_textures_enabled: self.detail_textures_enabled,
             surface_deformation: self.surface_deformation_shader_needed(),
+            snow_ground: self.surface_deformation.weather_ground(),
             dynamic_light_debug: self.dynamic_light_debug,
             material_specialization: !debug_maps && self.fragment_shader_mode >= 1,
             minimal_entries: !debug_maps && self.fragment_shader_mode == 2,
@@ -661,7 +662,8 @@ impl Renderer {
     /// Snow shell, Snowflow and footprint shading only ever touch authored snow
     /// surfaces, so a map without any keeps all of it compiled out.
     pub(in crate::renderer) fn surface_deformation_shader_needed(&self) -> bool {
-        self.map_has_snow_surfaces && self.surface_deformation.mode() != FootprintMode::Off
+        (self.map_has_snow_surfaces && self.surface_deformation.mode() != FootprintMode::Off)
+            || self.surface_deformation.weather_ground()
     }
 
     /// r_footprints. The persistent Snowflow field is only allocated while
@@ -677,14 +679,43 @@ impl Renderer {
         }
     }
 
+    /// JKA snow weather paints exposed ground with the composite receiver; the
+    /// world variant follows through `surface_deformation_shader_needed`.
+    pub(in crate::renderer) fn set_weather_snow_ground(&mut self, enabled: bool) {
+        if self.surface_deformation.set_weather_ground(&self.queue, enabled) {
+            // The surface bind groups switch between Snowflow and Ninja views
+            // with the effective mode even when the sim already ran for drift.
+            self.sync_surface_deformation_resources();
+            if let Some(mut world) = self.world.take() {
+                self.rebuild_world_surface_bind_groups(&mut world);
+                self.world = Some(world);
+            }
+        }
+    }
+
+    /// JKA snow weather's drift volumes need the Stage 2 sim running.
+    pub(in crate::renderer) fn set_weather_snow_sim(&mut self, enabled: bool) {
+        if self.surface_deformation.set_weather_composite(enabled) && self.sync_surface_deformation_resources() {
+            if let Some(mut world) = self.world.take() {
+                self.rebuild_world_surface_bind_groups(&mut world);
+                self.world = Some(world);
+            }
+        }
+    }
+
     pub(in crate::renderer) fn sync_surface_deformation_resources(&mut self) -> bool {
         let snow = self.surface_deformation_shader_needed();
         let ninja = self.surface_deformation.mode().ninja_profile();
         let changed = self.surface_deformation.set_field_enabled(&self.device, snow && ninja.is_none());
+        // The footprint receivers' profile wins; otherwise JKA snow weather's
+        // drift volumes may ask for the Stage 2 (Composite) sim on its own.
+        let profile = ninja.filter(|_| snow).or_else(|| {
+            self.surface_deformation.weather_composite().then_some(jka_ninja::SnowProfile::Composite)
+        });
         let ninja_changed = self.surface_deformation.set_ninja_enabled(
             &self.device,
             &self.queue,
-            if snow { ninja } else { None },
+            profile,
             |profile| {
                 let shader = jka_ninja::snow_material_wgsl(profile)
                     .ok_or("Fluid Ninja snow is unavailable in this build")?;
@@ -796,6 +827,7 @@ impl Renderer {
                     || key.area_lights != area_lights
                     || key.planar_debug != planar_debug
                     || key.surface_deformation != surface_deformation
+                    || key.snow_ground != self.surface_deformation.weather_ground()
                     || key.dynamic_light_debug != dynamic_light_debug
                     || key.material_map_debug != self.material_map_debug
                     || key.sky_debug != sky_debug

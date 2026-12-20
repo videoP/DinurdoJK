@@ -71,7 +71,8 @@ impl Renderer {
             || self.weather.rain.puddle_quality != effects.puddle_quality
             || (self.weather.rain.puddle_scatter - effects.puddle_scatter).abs() > 0.0005
             || self.weather.snow.enabled != effects.snow
-            || (self.weather.snow.density_scale - effects.snow_density_scale).abs() > 0.0005;
+            || (self.weather.snow.density_scale - effects.snow_density_scale).abs() > 0.0005
+            || (self.weather.snow.flake_density - effects.snow_flake_density).abs() > 0.0005;
         let new_cloud_resolution = effects.cloud_render_resolution;
         let cloud_resolution_changed = self.cloud_render_resolution != new_cloud_resolution;
         // Anything that changes what the cloud history holds. Built from the
@@ -355,6 +356,18 @@ impl Renderer {
             1=>Some(self.blue_water_environment.rain),2=>Some(0.0),_=>None,
         };
         self.weather.rain.glass_enabled = effects.rain_glass;
+        self.ninja_snow_volume.placement = super::super::ninja_snow_volume::SnowDriftPlacement::from_cvar(effects.snow_drift);
+        self.ninja_snow_volume.haze = effects.snow_haze;
+        self.ninja_snow_volume.ground = effects.snow_ground;
+        self.ninja_snow_volume.ground_light = effects.snow_ground_light.min(3);
+        self.ninja_snow_volume.ground_color = effects.snow_ground_color;
+        self.ninja_snow_volume.cloud_color = effects.snow_cloud_color;
+        self.ninja_snow_volume.light = super::super::ninja_snow_volume::SnowLightShift {
+            strength: effects.snow_light_strength,
+            sun_color: effects.snow_sun_color,
+            sun_scale: effects.snow_sun_scale,
+            sky_color: effects.snow_sky_color,
+        };
         self.weather.rain.intensity = effects.rain_intensity;
         self.weather.rain.density_scale = if effects.rain_density_scale.is_finite() {
             effects.rain_density_scale.clamp(0.0, crate::world_effects::MAX_PARTICLE_CLOUDS as f32)
@@ -371,6 +384,9 @@ impl Renderer {
             1.0
         };
         self.weather.snow.frozen = effects.snow_frozen;
+        self.weather.snow.flake_density = if effects.snow_flake_density.is_finite() {
+            effects.snow_flake_density.clamp(0.0, 2.0)
+        } else { 1.0 };
         self.weather.atmosphere.set_override(crate::world_effects::AtmosphereOverride {
             sand_layers: if self.blue_water_environment.weather_backend==0 {effects.legacy_sand_layers}else{0},
             space_dust_count: if self.blue_water_environment.weather_backend==0 {effects.legacy_space_dust_count}else{0},

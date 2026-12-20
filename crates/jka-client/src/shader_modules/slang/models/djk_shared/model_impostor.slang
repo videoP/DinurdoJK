@@ -14,16 +14,20 @@
 static const float IMP_VIEWS = 16.0;   // static_impostor.rs PARAMS.views
 static const float IMP_PAD = 1.04;     // PARAMS.pad
 static const float IMP_TILE = 32.0;    // PARAMS.tile
+static const uint IMP_MIPS = 4u;       // PARAMS.mips
+static const uint IMP_STRIDE = 9u;     // crate::impostor::outline_stride
 
 [[vk::binding(5, 1)]] Texture2DArray<float4> impostor_albedo : register(t5, space1);
 [[vk::binding(6, 1)]] Texture2DArray<float4> impostor_normal : register(t6, space1);
+// crate::impostor::outlines per layer (static_impostors.rs): the fitted cards.
+[[vk::binding(7, 1)]] StructuredBuffer<float4> impostor_outline : register(t7, space1);
 
 // renderer/models/static_impostors.rs GpuInstance.
 struct ImpostorIn {
     [[vk::location(0)]] float4 centre_radius : TEXCOORD0;   // bake centre (world), bounding radius (model units)
     [[vk::location(1)]] float4 axis0 : TEXCOORD1;           // model-to-world columns; axis0.w: atlas layer
     [[vk::location(2)]] float4 axis1 : TEXCOORD2;           // axis1.w: 1 = JK2 encoded entity light
-    [[vk::location(3)]] float4 axis2 : TEXCOORD3;
+    [[vk::location(3)]] float4 axis2 : TEXCOORD3;           // axis2.w: render height in pixels
     [[vk::location(4)]] float4 ambient : TEXCOORD4;         // classic light, 0..255; .w: direction.x
     [[vk::location(5)]] float4 directed : TEXCOORD5;        // .w: direction.y
     [[vk::location(6)]] float4 sun_directed : TEXCOORD6;    // .w: direction.z
@@ -35,7 +39,8 @@ struct ImpostorOut {
     [[vk::location(0)]] float3 world_position : TEXCOORD0;
     // Model space, relative to the bake centre: the quad point (interpolated) and the eye (constant).
     [[vk::location(1)]] float3 object_position : TEXCOORD1;
-    [[vk::location(2)]] nointerpolation float3 object_eye : TEXCOORD2;
+    // .w: the bounding radius (model units).
+    [[vk::location(2)]] nointerpolation float4 object_eye : TEXCOORD2;
     [[vk::location(3)]] nointerpolation float4 axis0 : TEXCOORD3;
     [[vk::location(4)]] nointerpolation float4 axis1 : TEXCOORD4;
     [[vk::location(5)]] nointerpolation float4 axis2 : TEXCOORD5;
@@ -43,9 +48,13 @@ struct ImpostorOut {
     [[vk::location(7)]] nointerpolation float4 directed : TEXCOORD7;
     [[vk::location(8)]] nointerpolation float4 sun_directed : TEXCOORD8;
     [[vk::location(9)]] nointerpolation float4 sun_direction : TEXCOORD9;
-    [[vk::location(10)]] nointerpolation float radius : TEXCOORD10;
     // The quad across its 2R span (-0.5..0.5): its screen gradients pick the atlas mip.
-    [[vk::location(11)]] float2 quad : TEXCOORD11;
+    [[vk::location(10)]] float2 quad : TEXCOORD10;
+    // Per placement, from vs_impostor (constant over the quad): the three views (grid cells t0, t1 in tiles, t2 in
+    // blend.xy) and boimp's two blend factors (blend.z = a vs b, blend.w = a+b vs c). The views' directions stay
+    // per pixel: wgpu allows 15-16 inter-stage variables and this struct is at 13.
+    [[vk::location(11)]] nointerpolation float4 tiles : TEXCOORD11;
+    [[vk::location(12)]] nointerpolation float4 blend : TEXCOORD12;
 };
 
 // World offset to model space: the columns are orthogonal (rotation times per-axis scale).
@@ -56,7 +65,6 @@ float3 impostor_to_object(float3 w, float3 a0, float3 a1, float3 a2) {
 [shader("vertex")]
 ImpostorOut vs_impostor(ImpostorIn input, uint vi : SV_VertexID) {
     ImpostorOut o;
-    let corner = float2(float((0x16u >> vi) & 1u), float((0x34u >> vi) & 1u)) * 2.0 - 1.0;
     let centre = input.centre_radius.xyz;
     let scale = max(length(input.axis0.xyz), max(length(input.axis1.xyz), length(input.axis2.xyz)));
     let R = input.centre_radius.w * IMP_PAD * scale;
@@ -65,6 +73,30 @@ ImpostorOut vs_impostor(ImpostorIn input, uint vi : SV_VertexID) {
     let side = abs(back.y) > 0.99 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
     let right = normalize(cross(side, back));
     let up = cross(back, right);
+    let eyeO = impostor_to_object(eye - centre, input.axis0.xyz, input.axis1.xyz, input.axis2.xyz);
+    o.object_eye = float4(eyeO, input.centre_radius.w);
+    // The view selection depends only on the eye direction to the centre: once per placement, not per pixel.
+    let grid = impostor_grid(normalize(eyeO));
+    let t0 = clamp(floor(grid), float2(0.0), float2(IMP_VIEWS - 2.0));
+    let f = clamp(grid - t0, float2(0.0), float2(1.0));
+    let w = impostor_weights(f);
+    let t1 = t0 + (f.x >= f.y ? float2(1.0, 0.0) : float2(0.0, 1.0));
+    let t2 = t0 + float2(1.0, 1.0);
+    let wab = w.x / max(w.x + w.y, 1e-4);
+    let s2 = (w.x + w.y) / (w.x + w.y + w.z);
+    o.tiles = float4(t0, t1);
+    o.blend = float4(t2, wab, s2);
+    // The fitted card: corner vi of the octagon around everything the blended views can show.
+    ImpostorCard card;
+    card.lo = float4(-1e9); card.hi = float4(-1e9); card.square = false;
+    let D = distance(eye, centre);
+    let layer = uint(input.axis0.w + 0.5);
+    let mip = impostor_card_mip(D, R, input.axis2.w);
+    let RO = input.centre_radius.w * IMP_PAD;
+    if (wab > 0.0 && s2 > 0.0) { impostor_card_view(card, t0, layer, mip, RO, input, eye, centre, back, right, up, R, D); }
+    if (wab < 1.0 && s2 > 0.0) { impostor_card_view(card, t1, layer, mip, RO, input, eye, centre, back, right, up, R, D); }
+    if (s2 < 1.0) { impostor_card_view(card, t2, layer, mip, RO, input, eye, centre, back, right, up, R, D); }
+    let corner = impostor_card_corner(card, vi);
     let p = centre + (right * corner.x + up * corner.y) * R;
     let ray = normalize(eye - p);
     // boimp keeps the point in front of the camera's near plane; here 8 units (a fifth of a metre) short of the eye.
@@ -73,13 +105,85 @@ ImpostorOut vs_impostor(ImpostorIn input, uint vi : SV_VertexID) {
     o.clip_position = mul(camera.view_proj, float4(front, 1.0));
     o.world_position = front;
     o.object_position = impostor_to_object(front - centre, input.axis0.xyz, input.axis1.xyz, input.axis2.xyz);
-    o.object_eye = impostor_to_object(eye - centre, input.axis0.xyz, input.axis1.xyz, input.axis2.xyz);
     o.axis0 = input.axis0; o.axis1 = input.axis1; o.axis2 = input.axis2;
     o.ambient = input.ambient; o.directed = input.directed;
     o.sun_directed = input.sun_directed; o.sun_direction = input.sun_direction;
-    o.radius = input.centre_radius.w;
     o.quad = corner * 0.5;
     return o;
+}
+
+// The fitted card (instead of boimp's full square; after the cutout card of Unreal's ImpostorBaker, kept per view
+// and mip so it stays exact), as reef.wgsl's coral cards. A pixel survives impostor_surface only where some
+// blended view's uv2 (the eye ray's point at the baked depth, projected along the view) reads coverage, so the eye
+// ray passes through that view's prism: its covered outline (crate::impostor::outlines, at the mip the fetches can
+// reach) extruded over its depth range. Each prism's 16 corners are projected from the eye onto the card's plane
+// and bounded along eight directions (k * 45 degrees in right/up); the octagon of those supports, clipped to
+// boimp's square, is the card. Too close to project (a corner near or behind the eye's plane) keeps the square.
+struct ImpostorCard { float4 lo; float4 hi; bool square; };
+
+// The coarsest mip any of the card's fetches can use: the card's smallest screen scale is at least
+// f * D / (D^2 + 2 R^2) (f: pixels per unit at unit depth), the quad spans one tile over 2R; +1 for trilinear.
+uint impostor_card_mip(float D, float R, float height) {
+    let ry = float3(mul(camera.view_proj, float4(1.0, 0.0, 0.0, 0.0)).y, mul(camera.view_proj, float4(0.0, 1.0, 0.0, 0.0)).y, mul(camera.view_proj, float4(0.0, 0.0, 1.0, 0.0)).y);
+    let rw = float3(mul(camera.view_proj, float4(1.0, 0.0, 0.0, 0.0)).w, mul(camera.view_proj, float4(0.0, 1.0, 0.0, 0.0)).w, mul(camera.view_proj, float4(0.0, 0.0, 1.0, 0.0)).w);
+    let f = 0.5 * height * length(ry) / max(length(rw), 1e-12);
+    if (f <= 0.0) { return IMP_MIPS - 1u; }
+    let lod = log2(IMP_TILE * (D * D + 2.0 * R * R) / max(2.0 * R * f * D, 1e-12));
+    return uint(clamp(ceil(lod + 0.1), 0.0, float(IMP_MIPS - 1u)));
+}
+
+// Corner i of the octagon with supports h (lines i and i + 1, directions i * 45 degrees).
+float2 impostor_oct_corner(float h[8], uint i) {
+    let a = float(i) * 0.7853981634;
+    let b = a + 0.7853981634;
+    let hi = h[i & 7u];
+    let hj = h[(i + 1u) & 7u];
+    return float2(hi * sin(b) - hj * sin(a), hj * cos(a) - hi * cos(b)) * 1.4142135624;
+}
+
+void impostor_card_view(inout ImpostorCard card, float2 tile, uint layer, uint mip, float RO, ImpostorIn input,
+    float3 eye, float3 centre, float3 back, float3 right, float3 up, float R, float D) {
+    let view = (layer * uint(IMP_VIEWS * IMP_VIEWS) + uint(tile.y) * uint(IMP_VIEWS) + uint(tile.x)) * IMP_STRIDE;
+    let s0 = impostor_outline[view + mip * 2u];
+    let s1 = impostor_outline[view + mip * 2u + 1u];
+    if (s0.x + s1.x < 0.0) { return; }
+    let zr = impostor_outline[view + IMP_STRIDE - 1u];
+    float h[8] = { s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w };
+    let n = impostor_view_normal(tile);
+    let upHint = abs(n.y) > 0.99 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+    let r = normalize(cross(upHint, n));
+    let u = cross(r, n);
+    for (uint i = 0u; i < 8u; i++) {
+        let c = impostor_oct_corner(h, i);
+        for (uint k = 0u; k < 2u; k++) {
+            let P = (r * c.x + u * c.y + n * (k == 1u ? zr.y : zr.x)) * RO;
+            let Pw = centre + input.axis0.xyz * P.x + input.axis1.xyz * P.y + input.axis2.xyz * P.z;
+            let along = dot(eye - Pw, back);
+            if (along < 0.05 * D) { card.square = true; return; }
+            let Q = eye + (Pw - eye) * (D / along) - centre;
+            let x = dot(Q, right) / R;
+            let y = dot(Q, up) / R;
+            let s = float4(x, (x + y) * 0.7071067812, y, (y - x) * 0.7071067812);
+            card.lo = max(card.lo, s);
+            card.hi = max(card.hi, -s);
+        }
+    }
+}
+
+float2 impostor_card_corner(ImpostorCard card, uint vi) {
+    let limit = float4(1.0, 1.4142135624, 1.0, 1.4142135624);
+    var lo = card.square ? limit : card.lo;
+    var hi = card.square ? limit : card.hi;
+    // Nothing covered in any blended view: a point (impostor_surface would discard every pixel).
+    if (lo.x + hi.x < 0.0) { return float2(0.0); }
+    lo = min(lo, limit);
+    hi = min(hi, limit);
+    float h[8] = { lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w };
+    // No line beyond its neighbours' corner, so consecutive corners outline the octagon.
+    for (int it = 0; it < 2; it++) {
+        for (uint i = 0u; i < 8u; i++) { h[i] = min(h[i], (h[(i + 7u) & 7u] + h[(i + 1u) & 7u]) * 0.7071067812); }
+    }
+    return impostor_oct_corner(h, vi & 7u);
 }
 
 // crate::impostor view_basis for the spherical grid: the view direction of grid cell `tile`.
@@ -105,11 +209,13 @@ float3 impostor_weights(float2 f) {
     return r / (r.x + r.y + r.z);
 }
 
-struct ImpostorSample { float4 albedo; float3 normal; };
+// One view's hit: its atlas coordinate and whether it lands inside the view.
+struct ImpostorHit { float3 at; bool inside; };
 
 // One view: where the eye ray crosses the view's plane through the centre, moved by the baked depth toward the
-// plane at +R; uv outside the view is empty (boimp's tile bounds).
-ImpostorSample impostor_tile(float2 tile, float3 eyeO, float3 rayO, float R, float layer, float2 gx, float2 gy) {
+// plane at +R; uv outside the view is empty (boimp's tile bounds). Only the depth is fetched here; albedo and
+// normal by the caller (the normal after the coverage cut).
+ImpostorHit impostor_hit(float2 tile, float3 eyeO, float3 rayO, float R, float layer, float2 gx, float2 gy) {
     let n = impostor_view_normal(tile);
     let upHint = abs(n.y) > 0.99 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
     let r = normalize(cross(upHint, n));
@@ -122,57 +228,69 @@ ImpostorSample impostor_tile(float2 tile, float3 eyeO, float3 rayO, float R, flo
     let edge = 0.5 / IMP_TILE;
     let depth = impostor_normal.SampleGrad(base_sampler, float3((tile + clamp(uv, float2(edge), float2(1.0 - edge))) / IMP_VIEWS, layer), gx, gy).a * 2.0 - 1.0;
     let uv2 = uv + depth * (uvF - uv);
-    let at = float3((tile + clamp(uv2, float2(edge), float2(1.0 - edge))) / IMP_VIEWS, layer);
-    let inside = all(uv2 >= float2(0.0)) && all(uv2 <= float2(1.0)) && along < 0.0;
-    ImpostorSample s;
-    s.albedo = inside ? impostor_albedo.SampleGrad(base_sampler, at, gx, gy) : float4(0.0);
-    s.normal = inside ? impostor_normal.SampleGrad(base_sampler, at, gx, gy).rgb * 2.0 - 1.0 : float3(0.0, 1.0, 0.0);
-    return s;
+    ImpostorHit h;
+    h.at = float3((tile + clamp(uv2, float2(edge), float2(1.0 - edge))) / IMP_VIEWS, layer);
+    h.inside = all(uv2 >= float2(0.0)) && all(uv2 <= float2(1.0)) && along < 0.0;
+    return h;
 }
 
-// boimp weighted_props: colour and normal weighted by coverage, coverage by the view weight.
-ImpostorSample impostor_blend(ImpostorSample a, ImpostorSample b, float wa) {
-    ImpostorSample o;
-    o.albedo = float4(0.0);
-    o.normal = float3(0.0, 1.0, 0.0);
-    let ra = a.albedo.a * wa;
-    let rb = b.albedo.a * (1.0 - wa);
-    let total = ra + rb;
-    if (total <= 0.0) { return o; }
-    let ka = ra / total;
-    let kb = rb / total;
-    o.albedo = float4(a.albedo.rgb * ka + b.albedo.rgb * kb, a.albedo.a * wa + b.albedo.a * (1.0 - wa));
-    let n = a.normal * ka + b.normal * kb;
-    o.normal = n * rsqrt(max(dot(n, n), 1e-10));
-    return o;
+float4 impostor_albedo_at(ImpostorHit h, float2 gx, float2 gy) {
+    return h.inside ? impostor_albedo.SampleGrad(base_sampler, h.at, gx, gy) : float4(0.0);
 }
 
-// The three views around the eye direction, blended; discards below coverage 0.5. Returns the world normal in
-// `world_normal`.
+float3 impostor_normal_at(ImpostorHit h, float2 gx, float2 gy) {
+    return h.inside ? impostor_normal.SampleGrad(base_sampler, h.at, gx, gy).rgb * 2.0 - 1.0 : float3(0.0, 1.0, 0.0);
+}
+
+// The three views around the eye direction, blended (boimp weighted_props, as two blends: a and b by blend.z,
+// then that and c by blend.w); discards below coverage 0.5. Returns the world normal in `world_normal`. A view
+// whose weight in the result is exactly zero is not fetched (its terms are multiplied by zero), and the normals
+// are fetched only after the cut: the same result with fewer fetches.
 float4 impostor_surface(ImpostorOut input, out float3 world_normal) {
-    let R = input.radius * IMP_PAD;
-    let eyeO = input.object_eye;
+    let R = input.object_eye.w * IMP_PAD;
+    let eyeO = input.object_eye.xyz;
     let rayO = input.object_position - eyeO;
-    let grid = impostor_grid(normalize(eyeO));
-    let t0 = clamp(floor(grid), float2(0.0), float2(IMP_VIEWS - 2.0));
-    let f = clamp(grid - t0, float2(0.0), float2(1.0));
-    let w = impostor_weights(f);
-    let t1 = t0 + (f.x >= f.y ? float2(1.0, 0.0) : float2(0.0, 1.0));
-    let t2 = t0 + float2(1.0, 1.0);
     let layer = input.axis0.w;
     let gx = ddx(input.quad) / IMP_VIEWS;
     let gy = ddy(input.quad) / IMP_VIEWS;
-    let a = impostor_tile(t0, eyeO, rayO, R, layer, gx, gy);
-    let b = impostor_tile(t1, eyeO, rayO, R, layer, gx, gy);
-    let c = impostor_tile(t2, eyeO, rayO, R, layer, gx, gy);
-    let s = impostor_blend(impostor_blend(a, b, w.x / max(w.x + w.y, 1e-4)), c, (w.x + w.y) / (w.x + w.y + w.z));
-    if (s.albedo.a < 0.5) { discard; }
+    let wab = input.blend.z;
+    let s2 = input.blend.w;
+    ImpostorHit ha, hb, hc;
+    ha.inside = false; hb.inside = false; hc.inside = false;
+    ha.at = float3(0.0); hb.at = float3(0.0); hc.at = float3(0.0);
+    float4 a = float4(0.0), b = float4(0.0), c = float4(0.0);
+    if (wab > 0.0 && s2 > 0.0) { ha = impostor_hit(input.tiles.xy, eyeO, rayO, R, layer, gx, gy); a = impostor_albedo_at(ha, gx, gy); }
+    if (wab < 1.0 && s2 > 0.0) { hb = impostor_hit(input.tiles.zw, eyeO, rayO, R, layer, gx, gy); b = impostor_albedo_at(hb, gx, gy); }
+    if (s2 < 1.0) { hc = impostor_hit(input.blend.xy, eyeO, rayO, R, layer, gx, gy); c = impostor_albedo_at(hc, gx, gy); }
+    let ra = a.a * wab;
+    let rb = b.a * (1.0 - wab);
+    let t1 = ra + rb;
+    float ka = 0.0, kb = 0.0;
+    float4 ab = float4(0.0);
+    if (t1 > 0.0) { ka = ra / t1; kb = rb / t1; ab = float4(a.rgb * ka + b.rgb * kb, a.a * wab + b.a * (1.0 - wab)); }
+    let r1 = ab.a * s2;
+    let rc = c.a * (1.0 - s2);
+    let t2 = r1 + rc;
+    if (t2 <= 0.0) { discard; }
+    let k1 = r1 / t2;
+    let kc = rc / t2;
+    if (ab.a * s2 + c.a * (1.0 - s2) < 0.5) { discard; }
+    float3 nab = float3(0.0, 1.0, 0.0);
+    if (t1 > 0.0) {
+        float3 n = float3(0.0);
+        if (ka > 0.0) { n += impostor_normal_at(ha, gx, gy) * ka; }
+        if (kb > 0.0) { n += impostor_normal_at(hb, gx, gy) * kb; }
+        nab = n * rsqrt(max(dot(n, n), 1e-10));
+    }
+    float3 nn = nab * k1;
+    if (kc > 0.0) { nn += impostor_normal_at(hc, gx, gy) * kc; }
+    let local = nn * rsqrt(max(dot(nn, nn), 1e-10));
     // Normals take the inverse transpose: the columns over their squared lengths.
-    let n = s.normal.x * input.axis0.xyz / dot(input.axis0.xyz, input.axis0.xyz)
-        + s.normal.y * input.axis1.xyz / dot(input.axis1.xyz, input.axis1.xyz)
-        + s.normal.z * input.axis2.xyz / dot(input.axis2.xyz, input.axis2.xyz);
+    let n = local.x * input.axis0.xyz / dot(input.axis0.xyz, input.axis0.xyz)
+        + local.y * input.axis1.xyz / dot(input.axis1.xyz, input.axis1.xyz)
+        + local.z * input.axis2.xyz / dot(input.axis2.xyz, input.axis2.xyz);
     world_normal = normalize(n);
-    return s.albedo;
+    return float4(ab.rgb * k1 + c.rgb * kc, 1.0);
 }
 
 // renderer/models/types.rs classic_vertex_illumination, per pixel from the baked normal.

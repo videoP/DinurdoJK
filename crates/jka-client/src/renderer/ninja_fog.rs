@@ -13,19 +13,53 @@ use super::ninja_hvol as hvol;
 const HVOL_CACHE_SIZE: [u32; 3] = [256, 120, 256];
 
 // UE 5.6 volumetric fog at the demo's settings: Epic shadow scalability
-// (BaseScalability.ini ShadowQuality@3) and the Fog_Mist ExponentialHeightFog
-// component (queried from the level: VolumetricFogDistance 12000,
-// VolumetricFogScatteringDistribution .1, NearFadeInDistance 0).
-const VOLUME_GRID_PIXEL_SIZE: u32 = 5;
+// (BaseScalability.ini ShadowQuality@3). Grid pixel size, distance and phase
+// come from each demo level (VolumeConfig); NearFadeInDistance is 0 in both.
 const VOLUME_GRID_SIZE_Z: u32 = 128;
 const VOLUME_DEPTH_DISTRIBUTION_SCALE: f64 = 32.0;
 const VOLUME_HISTORY_WEIGHT: f32 = 0.9;
 const VOLUME_HISTORY_MISS_SUPERSAMPLE_COUNT: u32 = 4;
-const VOLUME_FOG_DISTANCE_CM: f64 = 12_000.0;
-const VOLUME_PHASE_G: f32 = 0.1;
 // UE's default GNearClippingPlane (cm).
 const VOLUME_NEAR_CLIP_CM: f64 = 10.0;
 pub(in crate::renderer) const VOLUME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// One demo level's volumetric fog: r.VolumetricFog.GridPixelSize and its
+/// ExponentialHeightFog VolumetricFogDistance / VolumetricFogScatteringDistribution.
+#[derive(Clone, Copy)]
+pub(in crate::renderer) struct VolumeConfig {
+    pub(in crate::renderer) grid_pixel_size: u32,
+    pub(in crate::renderer) fog_distance_cm: f64,
+    pub(in crate::renderer) phase_g: f32,
+}
+
+/// Fog_Mist level (queried): GridPixelSize 5, distance 12000, distribution .1.
+const FOG_MIST_VOLUME: VolumeConfig = VolumeConfig { grid_pixel_size: 5, fog_distance_cm: 12_000.0, phase_g: 0.1 };
+
+/// Apply-pass constants: the grid pixel size and, when enabled, the level's
+/// analytic ExponentialHeightFog (HeightFogCommon.ush FogStruct), in map units.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(in crate::renderer) struct VolumeApply {
+    /// x GridPixelSize, y analytic height fog enabled.
+    pub(in crate::renderer) grid: [f32; 4],
+    /// ExponentialFogParameters: collapsed density 0, falloff 0, MaxObserverHeight, StartDistance.
+    pub(in crate::renderer) fog_parameters: [f32; 4],
+    /// ExponentialFogParameters2: collapsed density 1, falloff 1, density 1, height 1.
+    pub(in crate::renderer) fog_parameters2: [f32; 4],
+    /// ExponentialFogParameters3: density 0, height 0, 0, FogCutoffDistance.
+    pub(in crate::renderer) fog_parameters3: [f32; 4],
+    /// ComputeInscatteringColor result, MinFogOpacity.
+    pub(in crate::renderer) fog_color: [f32; 4],
+}
+
+/// The view a volume instance renders this frame.
+pub(in crate::renderer) struct VolumeView {
+    pub(in crate::renderer) unjittered_view_proj: Mat4,
+    pub(in crate::renderer) previous_unjittered_view_proj: Mat4,
+    pub(in crate::renderer) camera_history_valid: bool,
+    pub(in crate::renderer) camera_position: Vec3,
+    pub(in crate::renderer) viewport: [u32; 2],
+}
 
 pub(in crate::renderer) fn volume_composite_target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     wgpu::ColorTargetState {
@@ -79,8 +113,8 @@ struct FogBoneVelocities {
     previous: [[f32; 3]; FOG_BONE_SLOTS.len()],
 }
 
-/// UE's three volumetric fog stages for this volume.
-struct VolumePipelines {
+/// UE's three volumetric fog stages for one volume instance.
+pub(in crate::renderer) struct VolumePipelines {
     scatter: wgpu::ComputePipeline,
     scatter_layout: wgpu::BindGroupLayout,
     integrate: wgpu::ComputePipeline,
@@ -89,13 +123,15 @@ struct VolumePipelines {
     apply_layout: wgpu::BindGroupLayout,
     depth_multisampled: bool,
     params: wgpu::Buffer,
+    apply_uniform: wgpu::Buffer,
     linear: wgpu::Sampler,
     hvol: Option<hvol::Pipeline>,
+    config: VolumeConfig,
 }
 
 /// Resolution-dependent volume textures. Light scattering is ping-ponged:
 /// one slot is written while the other is this frame's history.
-struct VolumeTarget {
+pub(in crate::renderer) struct VolumeTarget {
     grid: [u32; 3],
     viewport: [u32; 2],
     _scattering: [wgpu::TextureView; 2],
@@ -143,11 +179,11 @@ fn temporal_random(frame_number: u32) -> [f32; 4] {
 
 /// RenderUtils.h CalculateGridZParams with VolumetricFog.cpp's near plane
 /// (max(NearClippingDistance, VolumetricFogStartDistance)), in map units.
-fn grid_z_params() -> [f32; 3] {
+fn grid_z_params(config: &VolumeConfig) -> [f32; 3] {
     let near_offset = 0.095 * 100.0;
     let s = VOLUME_DEPTH_DISTRIBUTION_SCALE;
     let n = (VOLUME_NEAR_CLIP_CM + near_offset) / f64::from(CM_PER_MAP_UNIT);
-    let f = VOLUME_FOG_DISTANCE_CM / f64::from(CM_PER_MAP_UNIT);
+    let f = config.fog_distance_cm / f64::from(CM_PER_MAP_UNIT);
     let o = (f - n * (f64::from(VOLUME_GRID_SIZE_Z) / s).exp2()) / (f - n);
     let b = (1.0 - o) / n;
     [b as f32, o as f32, s as f32]
@@ -218,7 +254,7 @@ impl Renderer {
             .ready
             .as_ref()
             .is_some_and(|fog| {
-                fog.volume.depth_multisampled != (self.msaa_samples > 1)
+                fog.volume.depth_multisampled() != (self.msaa_samples > 1)
                     || fog.game_ms.zip(self.weather_server_time_ms)
                         .is_some_and(|(previous, now)| now < previous)
             })
@@ -367,8 +403,17 @@ impl FogGpu {
             &renderer.weather.fog.resources.layout,
             &layout,
             renderer.scene_format(),
-            blue_noise,
+            blue_noise.map(|blue_noise| HvolSource {
+                blue_noise,
+                source: volume_shader_source(&[
+                    include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/renderer/ninja_fog_hvol.wgsl")),
+                    hvol::STAGE_WGSL,
+                ].join("\n")),
+                cache_size: HVOL_CACHE_SIZE,
+            }),
             renderer.msaa_samples > 1,
+            FOG_MIST_VOLUME,
+            volume_shader_source(include_str!("ninja_fog_volume.wgsl")),
         );
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("JKA Ninja fog volume uniform"),
@@ -650,15 +695,30 @@ fn upload_ground(
     texture.create_view(&Default::default())
 }
 
+/// An instance's Heterogeneous Volume output: the complete `ninja_hvol`
+/// module (host lighting, material bridge and material, instance prelude,
+/// `hvol::STAGE_WGSL`), its jitter texture and lighting-cache size.
+pub(in crate::renderer) struct HvolSource {
+    pub(in crate::renderer) blue_noise: wgpu::TextureView,
+    pub(in crate::renderer) source: String,
+    pub(in crate::renderer) cache_size: [u32; 3],
+}
+
 impl VolumePipelines {
-    fn new(
+    /// `scatter_source` is the complete LightScatteringCS module (host
+    /// lighting, the instance's material bridge and material, the stage).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::renderer) fn new(
         device: &wgpu::Device,
         froxel_layout: &wgpu::BindGroupLayout,
         material_layout: &wgpu::BindGroupLayout,
         scene_format: wgpu::TextureFormat,
-        blue_noise: Option<wgpu::TextureView>,
+        hvol: Option<HvolSource>,
         depth_multisampled: bool,
+        config: VolumeConfig,
+        scatter_source: String,
     ) -> Self {
+        use wgpu::util::DeviceExt;
         let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -722,6 +782,16 @@ impl VolumePipelines {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: fragment,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<VolumeApply>() as u64),
+                    },
+                    count: None,
+                },
             ],
         });
         let module = |label, source: String| {
@@ -730,8 +800,7 @@ impl VolumePipelines {
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             })
         };
-        let scatter_module = module("JKA Ninja fog light scattering",
-            volume_shader_source(include_str!("ninja_fog_volume.wgsl")));
+        let scatter_module = module("JKA Ninja fog light scattering", scatter_source);
         let integrate_module = module(
             "JKA Ninja fog final integration",
             format!("{VOLUME_COMMON_WGSL}\n{}", include_str!("ninja_fog_integrate.wgsl")),
@@ -801,6 +870,13 @@ impl VolumePipelines {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let mut apply_constants = VolumeApply::zeroed();
+        apply_constants.grid[0] = config.grid_pixel_size as f32;
+        let apply_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("JKA Ninja fog apply constants"),
+            contents: bytemuck::bytes_of(&apply_constants),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         // LightScatteringHistorySampler / SharedIntegratedLightScatteringSampler: bilinear clamp.
         let linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("JKA Ninja fog volume sampler"),
@@ -811,17 +887,33 @@ impl VolumePipelines {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let hvol = blue_noise.map(|blue_noise| {
-            let source = volume_shader_source(&[include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/renderer/ninja_fog_hvol.wgsl")), hvol::STAGE_WGSL].join("\n"));
-            hvol::Pipeline::new(device, froxel_layout, material_layout, scene_format, blue_noise, source, HVOL_CACHE_SIZE)
+        let hvol = hvol.map(|hv| {
+            hvol::Pipeline::new(device, froxel_layout, material_layout, scene_format, hv.blue_noise, hv.source, hv.cache_size)
         });
-        Self { scatter, scatter_layout, integrate, integrate_layout, apply, apply_layout, depth_multisampled, params, linear, hvol }
+        Self {
+            scatter, scatter_layout, integrate, integrate_layout, apply, apply_layout, depth_multisampled,
+            params, apply_uniform, linear, hvol, config,
+        }
     }
 
-    fn create_target(&self, device: &wgpu::Device, viewport: [u32; 2]) -> VolumeTarget {
+    pub(in crate::renderer) fn has_hvol(&self) -> bool {
+        self.hvol.is_some()
+    }
+
+    pub(in crate::renderer) fn depth_multisampled(&self) -> bool {
+        self.depth_multisampled
+    }
+
+    /// Replace the apply constants; the grid pixel size is always this instance's.
+    pub(in crate::renderer) fn write_apply(&self, queue: &wgpu::Queue, mut apply: VolumeApply) {
+        apply.grid[0] = self.config.grid_pixel_size as f32;
+        queue.write_buffer(&self.apply_uniform, 0, bytemuck::bytes_of(&apply));
+    }
+
+    pub(in crate::renderer) fn create_target(&self, device: &wgpu::Device, viewport: [u32; 2]) -> VolumeTarget {
         let grid = [
-            viewport[0].div_ceil(VOLUME_GRID_PIXEL_SIZE),
-            viewport[1].div_ceil(VOLUME_GRID_PIXEL_SIZE),
+            viewport[0].div_ceil(self.config.grid_pixel_size),
+            viewport[1].div_ceil(self.config.grid_pixel_size),
             VOLUME_GRID_SIZE_Z,
         ];
         let volume = |label| {
@@ -893,75 +985,154 @@ impl Renderer {
         camera_history_valid: bool,
         camera_position: Vec3,
     ) {
-        let viewport = [
-            self.targets._scene_texture.width().max(1),
-            self.targets._scene_texture.height().max(1),
-        ];
+        let view = VolumeView {
+            unjittered_view_proj,
+            previous_unjittered_view_proj,
+            camera_history_valid,
+            camera_position,
+            viewport: [
+                self.targets._scene_texture.width().max(1),
+                self.targets._scene_texture.height().max(1),
+            ],
+        };
         let Some(froxel_group) = self.world.as_ref().and_then(|world| world.froxel_bind_group.as_ref()) else {
             return;
         };
         let Some(gpu) = self.ninja_fog.ready.as_mut() else { return };
-        if gpu.group.is_none() {
-            return;
-        }
-        if gpu.target.as_ref().is_none_or(|target| target.viewport != viewport) {
-            gpu.target = Some(gpu.volume.create_target(&self.device, viewport));
-        }
-        let frame = gpu.frame_number;
-        gpu.frame_number = gpu.frame_number.wrapping_add(1);
-        let target = gpu.target.as_mut().expect("volume target");
-        target.encoded = false;
-        let history_valid = target.history_valid && camera_history_valid;
-        let mut jitter = [[0.0; 4]; 4];
-        for (offset, value) in jitter.iter_mut().enumerate() {
-            *value = temporal_random(frame.wrapping_sub(offset as u32));
-        }
-        let [b, o, s] = grid_z_params();
-        let params = VolumeParams {
-            unjittered_inv_view_proj: unjittered_view_proj.inverse().to_cols_array_2d(),
-            prev_view_proj: previous_unjittered_view_proj.to_cols_array_2d(),
-            view_proj: unjittered_view_proj.to_cols_array_2d(),
-            jitter,
-            grid: [target.grid[0], target.grid[1], target.grid[2], VOLUME_HISTORY_MISS_SUPERSAMPLE_COUNT],
-            grid_z: [b, o, s, if history_valid { VOLUME_HISTORY_WEIGHT } else { 0.0 }],
-            view: [
-                camera_position.x,
-                camera_position.y,
-                camera_position.z,
-                (VOLUME_FOG_DISTANCE_CM / f64::from(CM_PER_MAP_UNIT)) as f32,
-            ],
-            // VolumetricFogNearFadeInDistance 0 => UE's 1e8 inverse.
-            misc: [viewport[0] as f32, viewport[1] as f32, 100_000_000.0, VOLUME_PHASE_G],
-            frame: [frame, hvol::DOWNSAMPLE, 0, 0],
-        };
-        self.queue.write_buffer(&gpu.volume.params, 0, bytemuck::bytes_of(&params));
-        let write = target.write_slot;
-        let material_group = gpu.group.as_ref().expect("material group");
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("JKA Ninja fog light scattering"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&gpu.volume.scatter);
-            pass.set_bind_group(0, froxel_group, &[]);
-            pass.set_bind_group(1, material_group, &[]);
-            pass.set_bind_group(2, &target.scatter_groups[write], &[]);
-            pass.dispatch_workgroups(target.grid[0].div_ceil(4), target.grid[1].div_ceil(4), target.grid[2].div_ceil(4));
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("JKA Ninja fog final integration"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&gpu.volume.integrate);
-            pass.set_bind_group(0, &target.integrate_groups[write], &[]);
-            pass.dispatch_workgroups(target.grid[0].div_ceil(8), target.grid[1].div_ceil(8), 1);
-        }
-        target.write_slot = 1 - write;
-        target.history_valid = true;
-        target.encoded = true;
+        let Some(material_group) = gpu.group.as_ref() else { return };
+        encode_volume(
+            &self.device,
+            &self.queue,
+            encoder,
+            "JKA Ninja fog",
+            &gpu.volume,
+            &mut gpu.target,
+            &mut gpu.frame_number,
+            froxel_group,
+            material_group,
+            &view,
+        );
     }
+}
 
+/// LightScatteringCS and FinalIntegrationCS for one volume instance.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::renderer) fn encode_volume(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    volume: &VolumePipelines,
+    target_slot: &mut Option<VolumeTarget>,
+    frame_number: &mut u32,
+    froxel_group: &wgpu::BindGroup,
+    material_group: &wgpu::BindGroup,
+    view: &VolumeView,
+) {
+    let viewport = view.viewport;
+    if target_slot.as_ref().is_none_or(|target| target.viewport != viewport) {
+        *target_slot = Some(volume.create_target(device, viewport));
+    }
+    let frame = *frame_number;
+    *frame_number = frame.wrapping_add(1);
+    let target = target_slot.as_mut().expect("volume target");
+    target.encoded = false;
+    let history_valid = target.history_valid && view.camera_history_valid;
+    let mut jitter = [[0.0; 4]; 4];
+    for (offset, value) in jitter.iter_mut().enumerate() {
+        *value = temporal_random(frame.wrapping_sub(offset as u32));
+    }
+    let config = &volume.config;
+    let [b, o, s] = grid_z_params(config);
+    let params = VolumeParams {
+        unjittered_inv_view_proj: view.unjittered_view_proj.inverse().to_cols_array_2d(),
+        prev_view_proj: view.previous_unjittered_view_proj.to_cols_array_2d(),
+        view_proj: view.unjittered_view_proj.to_cols_array_2d(),
+        jitter,
+        grid: [target.grid[0], target.grid[1], target.grid[2], VOLUME_HISTORY_MISS_SUPERSAMPLE_COUNT],
+        grid_z: [b, o, s, if history_valid { VOLUME_HISTORY_WEIGHT } else { 0.0 }],
+        view: [
+            view.camera_position.x,
+            view.camera_position.y,
+            view.camera_position.z,
+            (config.fog_distance_cm / f64::from(CM_PER_MAP_UNIT)) as f32,
+        ],
+        // VolumetricFogNearFadeInDistance 0 => UE's 1e8 inverse.
+        misc: [viewport[0] as f32, viewport[1] as f32, 100_000_000.0, config.phase_g],
+        frame: [frame, hvol::DOWNSAMPLE, 0, 0],
+    };
+    queue.write_buffer(&volume.params, 0, bytemuck::bytes_of(&params));
+    let write = target.write_slot;
+    {
+        let label = format!("{label} light scattering");
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(&label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&volume.scatter);
+        pass.set_bind_group(0, froxel_group, &[]);
+        pass.set_bind_group(1, material_group, &[]);
+        pass.set_bind_group(2, &target.scatter_groups[write], &[]);
+        pass.dispatch_workgroups(target.grid[0].div_ceil(4), target.grid[1].div_ceil(4), target.grid[2].div_ceil(4));
+    }
+    {
+        let label = format!("{label} final integration");
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(&label),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&volume.integrate);
+        pass.set_bind_group(0, &target.integrate_groups[write], &[]);
+        pass.dispatch_workgroups(target.grid[0].div_ceil(8), target.grid[1].div_ceil(8), 1);
+    }
+    target.write_slot = 1 - write;
+    target.history_valid = true;
+    target.encoded = true;
+}
+
+/// CombineVolumetricFog of one encoded volume onto the HDR scene. Returns
+/// whether it drew.
+pub(in crate::renderer) fn encode_volume_apply(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    volume: &VolumePipelines,
+    target: Option<&VolumeTarget>,
+    scene_view: &wgpu::TextureView,
+    scene_depth_view: &wgpu::TextureView,
+) -> bool {
+    let Some(target) = target.filter(|target| target.encoded) else { return false };
+    // The scene depth target can be rebuilt independently of the
+    // viewport, so this small group is created per frame.
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("JKA Ninja fog apply bind group"),
+        layout: &volume.apply_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: volume.params.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&target.integrated) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&volume.linear) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(scene_depth_view) },
+            wgpu::BindGroupEntry { binding: 4, resource: volume.apply_uniform.as_entire_binding() },
+        ],
+    });
+    let label = format!("{label} apply");
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(&label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: scene_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(&volume.apply);
+    pass.set_bind_group(0, &group, &[]);
+    pass.draw(0..3, 0..1);
+    true
 }
 
 impl NinjaFogState {
@@ -981,46 +1152,38 @@ impl NinjaFogState {
             return;
         }
         let Some(gpu) = self.ready.as_ref() else { return };
-        let Some(target) = gpu.target.as_ref().filter(|target| target.encoded) else { return };
-        // The scene depth target can be rebuilt independently of the
-        // viewport, so this small group is created per frame.
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("JKA Ninja fog apply bind group"),
-            layout: &gpu.volume.apply_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: gpu.volume.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&target.integrated) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&gpu.volume.linear) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(scene_depth_view) },
-            ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("JKA Ninja fog apply"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: scene_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&gpu.volume.apply);
-        pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
-        drop(pass);
-        if let (Some(pipeline), Some(target), Some(lights), Some(material)) = (
-            &gpu.volume.hvol, &target.hvol, froxel_group, &gpu.group,
-        ) {
-            pipeline.encode(device, encoder, &gpu.volume.params, target, lights, material,
+        if !encode_volume_apply(device, encoder, "JKA Ninja fog", &gpu.volume, gpu.target.as_ref(),
+            scene_view, scene_depth_view)
+        {
+            return;
+        }
+        if let (Some(lights), Some(material)) = (froxel_group, &gpu.group) {
+            encode_volume_hvol(device, encoder, &gpu.volume, gpu.target.as_ref(), lights, material,
                 linear_depth_view, scene_view);
         }
     }
 }
 
-const VOLUME_COMMON_WGSL: &str = include_str!("ninja_fog_volume_common.wgsl");
+/// The instance's HVOL output (if it has one), marched and composited onto
+/// the HDR scene after the volumetric fog apply.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::renderer) fn encode_volume_hvol(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    volume: &VolumePipelines,
+    target: Option<&VolumeTarget>,
+    froxel_group: &wgpu::BindGroup,
+    material_group: &wgpu::BindGroup,
+    linear_depth_view: &wgpu::TextureView,
+    scene_view: &wgpu::TextureView,
+) {
+    if let (Some(pipeline), Some(target)) = (&volume.hvol, target.and_then(|target| target.hvol.as_ref())) {
+        pipeline.encode(device, encoder, &volume.params, target, froxel_group, material_group,
+            linear_depth_view, scene_view);
+    }
+}
+
+pub(in crate::renderer) const VOLUME_COMMON_WGSL: &str = include_str!("ninja_fog_volume_common.wgsl");
 
 /// LightScatteringCS module: host froxel lighting library, the Ninja material
 /// bridge and private material, then the UE-stage entry point.
@@ -1045,7 +1208,7 @@ pub(in crate::renderer) fn image_view(
 }
 
 /// The TEXTUREGROUP_World mip chain for the authored fog textures.
-fn world_group_image_view(
+pub(in crate::renderer) fn world_group_image_view(
     assets: &mut AssetSearchPath,
     device: &wgpu::Device,
     queue: &wgpu::Queue,

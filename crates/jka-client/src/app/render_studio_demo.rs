@@ -2144,6 +2144,36 @@ impl App {
     }
 }
 
+/// Recorded `chat`/`tchat` lines visible at this source's demo time. Same
+/// index entries and fade as demo seeking (`restore_demo_transients` and
+/// `transient_ui_snapshot`): ages come from demo time only, so scrubbing and
+/// export frames are deterministic.
+fn studio_chat_lines(session:&GameSession,fade_time:f32)->Vec<crate::ui::UiChatLine> {
+    let Some(index)=session.demo_index.as_ref() else {return Vec::new()};
+    let Some(first)=index.first_active_server_time else {return Vec::new()};
+    let now_ms=session.cgame_time.saturating_sub(first);
+    let fade_ms=f64::from(fade_time.max(0.5))*1000.0;
+    let start=now_ms.saturating_sub(fade_ms.ceil() as i32);
+    let visible:Vec<_>=index.transient_notices.iter()
+        .filter(|entry| matches!(entry.kind,super::DemoConsoleKind::Chat|super::DemoConsoleKind::TeamChat)
+            && entry.elapsed_ms>=start && entry.elapsed_ms<=now_ms)
+        .collect();
+    let skip=visible.len().saturating_sub(super::chat_anim::KEEP_LINES);
+    visible[skip..].iter().filter_map(|entry| {
+        let age_ms=f64::from(now_ms-entry.elapsed_ms);
+        if age_ms>=fade_ms {return None;}
+        let alpha=if age_ms<=fade_ms-1_000.0 {1.0} else {((fade_ms-age_ms)/1_000.0) as f32};
+        Some(crate::ui::UiChatLine {
+            text:entry.text.clone(),
+            alpha:alpha.clamp(0.0,1.0),
+            enter:(age_ms/220.0).clamp(0.0,1.0) as f32,
+            team:entry.kind==super::DemoConsoleKind::TeamChat,
+            flags:0,
+            original:None,
+        })
+    }).collect()
+}
+
 /// One native HUD snapshot per recorded source, independent of the editor
 /// and gameplay state. Only replay-authoritative player data may be displayed.
 /// Studio and export both use this exact snapshot inside StudioSourceFrame.
@@ -2244,6 +2274,14 @@ fn studio_hud_for_source(
                 }
             }
         }
+    }
+    if flags.enabled("chat") {
+        // Stock classic chat box, not the gameplay chat style/cfg.
+        ui.chat_settings=crate::ui::ChatSettings {
+            style:0,font_override:Some(crate::ui::ChatFont::Classic),
+            ..crate::ui::ChatSettings::default()
+        };
+        ui.chat_lines=studio_chat_lines(session,ui.chat_settings.fade_time);
     }
     if let Some(ps)=ps {
         let game=&session.client_game;

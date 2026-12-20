@@ -136,10 +136,12 @@ pub fn shader_module(
     defs: &[(&str, ShaderDefValue)],
 ) -> wgpu::ShaderModule {
     let module = compose(source, file_path, defs).unwrap_or_else(|report| panic!("{report}"));
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(file_path),
         source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
-    })
+    });
+    naval_render::native::record_module(&module, file_path, defs.iter().map(|(k, v)| (*k, v)));
+    module
 }
 
 #[cfg(test)]

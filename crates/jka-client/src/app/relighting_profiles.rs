@@ -61,6 +61,7 @@ const LIGHTING_CVARS: &[&str] = &[
     "r_promoteShaderGlow",
     "r_promoteShaderAdditive",
     "r_promoteShaderEmissive",
+    "r_glowLightEstimate",
     "r_emissiveAreaLights",
     "r_bakedLocalGlow",
     "r_bakedLocalAdditive",

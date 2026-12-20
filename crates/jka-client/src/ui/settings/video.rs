@@ -19,6 +19,13 @@ pub struct PlayerBlobShadowSettings {
 
 /// Stock OpenJK `r_mode` indices from shared/sdl/sdl_window.cpp.
 /// Keep these numeric IDs unchanged for compatibility with existing cfgs.
+/// Added map-light strength steps (r_promoteShader*, r_emissiveAreaLights):
+/// index 0 is off. Logarithmic, so a tiny glow fixture can reach lamp level.
+pub(crate) const MAP_LIGHT_GAINS: [f32; 7] = [0.0, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0];
+pub(crate) const MAP_LIGHT_GAIN_LABELS: [&str; 7] = ["Off", "1×", "2×", "5×", "10×", "25×", "50×"];
+/// Highest valid strength index.
+pub(crate) const MAP_LIGHT_GAIN_MAX: u8 = MAP_LIGHT_GAINS.len() as u8 - 1;
+
 pub(crate) const OPENJK_R_MODES: [[u32; 2]; 13] = [
     [320, 240], [400, 300], [512, 384], [640, 480], [800, 600],
     [960, 720], [1024, 768], [1152, 864], [1280, 1024],
@@ -518,6 +525,34 @@ pub struct VideoSettings {
     /// Rain on the camera's own lens: the RainyGlass droplet/rivulet refraction
     /// pass over the finished scene (`weather/rain_glass.rs`).
     pub rain_glass: bool,
+    /// Fluid Ninja Snow snowdust placement (`r_snowDrift`): 0 off, 1 BSP snow
+    /// surfaces, 2 ground open to the sky while snowing.
+    pub snow_drift: u8,
+    /// Fluid Ninja Snow level height fog while snowing (`r_snowHaze`).
+    pub snow_haze: bool,
+    /// Exposed ground becomes MI_Snow_Composite while snowing (`r_snowGround`).
+    pub snow_ground: bool,
+    /// Light on the snow ground (`r_snowGroundLight`): 0 map light, 1 sun/sky
+    /// tint on snow, 2 = 1 plus sky reflection, 3 overcast tint on the whole map.
+    pub snow_ground_light: u8,
+    /// Undisturbed snow albedo, linear RGB (`r_snowGroundColor`). The snow
+    /// layer keeps UE's density blend as a gain over MI_Snow_Composite Color 1.
+    pub snow_ground_color: [f32; 3],
+    /// Snowdust and ground swirl colour, linear RGB (`r_snowCloudColor`). It
+    /// replaces the hue of the Fluid Ninja volume materials and keeps their brightness.
+    pub snow_cloud_color: [f32; 3],
+    /// Falling snowflake count multiplier, 0..2 (`r_snowFlakeDensity`).
+    pub snow_flake_density: f32,
+    /// Snow weather light (`r_snowLightStrength` 0..1): how far the sun and sky
+    /// move toward the snow colours below while JKA snow weather is on. Every
+    /// snow part reads the result; with relighting on, so does the map.
+    pub snow_light_strength: f32,
+    /// Sun colour while it snows, linear RGB (`r_snowSunColor`).
+    pub snow_sun_color: [f32; 3],
+    /// Sun intensity multiplier while it snows (`r_snowSunScale`).
+    pub snow_sun_scale: f32,
+    /// Sky light colour while it snows, linear RGB (`r_snowSkyColor`).
+    pub snow_sky_color: [f32; 3],
     pub puddle_quality: PuddleQuality,
     /// How readily rain collects in scattered puddles on large flat ground, 0..1.
     pub puddle_scatter: f32,
@@ -620,6 +655,9 @@ pub struct VideoSettings {
     pub promote_shader_glow: u8,
     pub promote_shader_additive: u8,
     pub promote_shader_emissive: u8,
+    /// r_glowLightEstimate: how a promoted lamp's strength is estimated.
+    /// 0 texture stats, 1 area floor, 2 lightgrid fit, 3 lightmap fit.
+    pub glow_light_estimate: u8,
     pub rt_samples: u32,
     /// 0 = stock JKA 1 - d^2/r^2, 1 = windowed inverse-square.
     pub dynamic_light_falloff: u32,
@@ -1168,6 +1206,17 @@ impl Default for VideoSettings {
             rain: false,
             rain_intensity: RainIntensity::Rain,
             rain_glass: true,
+            snow_drift: 2,
+            snow_haze: true,
+            snow_ground: true,
+            snow_ground_light: 0,
+            snow_ground_color: SNOW_GROUND_COLOR_DEFAULT,
+            snow_cloud_color: SNOW_CLOUD_COLOR_DEFAULT,
+            snow_flake_density: 1.0,
+            snow_light_strength: 1.0,
+            snow_sun_color: SNOW_SUN_COLOR_DEFAULT,
+            snow_sun_scale: 1.0,
+            snow_sky_color: SNOW_SKY_COLOR_DEFAULT,
             puddle_quality: PuddleQuality::High,
             puddle_scatter: 0.8,
             rain_grade: 0.5,
@@ -1251,6 +1300,7 @@ impl Default for VideoSettings {
             promote_shader_glow: 0,
             promote_shader_additive: 0,
             promote_shader_emissive: 0,
+            glow_light_estimate: 0,
             rt_samples: 2,
             dynamic_light_falloff: 0,
             rt_trace_rate: 2,
@@ -1444,7 +1494,7 @@ impl VideoSettings {
     pub fn added_map_light_strengths(&self) -> [u8; 4] {
         if !self.sun_override { return [0; 4]; }
         [self.promote_shader_glow, self.promote_shader_additive,
-            self.promote_shader_emissive, self.emissive_area_lights].map(|v| v.min(3))
+            self.promote_shader_emissive, self.emissive_area_lights].map(|v| v.min(MAP_LIGHT_GAIN_MAX))
     }
 
     pub fn added_map_light_sources(&self) -> u32 {
@@ -1682,3 +1732,18 @@ pub const STATIC_BSP_AO_TEXELS: [u32; 4] = [1, 2, 4, 8];
 pub fn static_bsp_ao_texel_value(value: u32) -> u32 {
     *STATIC_BSP_AO_TEXELS.iter().min_by_key(|&&v| v.abs_diff(value)).unwrap_or(&4)
 }
+
+/// `r_snowGroundColor` default: white with a little blue.
+pub const SNOW_GROUND_COLOR_DEFAULT: [f32; 3] = [0.62, 0.66, 0.72];
+/// MI_Snow_Composite Color 1, the UE snow color (`r_snowGroundColor` preset).
+pub const SNOW_GROUND_COLOR_UE: [f32; 3] = [0.330083, 0.578744, 0.708333];
+/// `r_snowCloudColor` default: the snow ground default's hue at full brightness.
+pub const SNOW_CLOUD_COLOR_DEFAULT: [f32; 3] = [0.86, 0.92, 1.0];
+/// MI_HVOL_SIM_trail4_gray Albedo after HV SampleAlbedo saturation: the UE cyan
+/// (`r_snowCloudColor` preset).
+pub const SNOW_CLOUD_COLOR_UE: [f32; 3] = [0.727633, 1.0, 1.0];
+/// `r_snowSunColor` default: the Snow level's "Light Source" DirectionalLight
+/// colour 203/231/255, linear.
+pub const SNOW_SUN_COLOR_DEFAULT: [f32; 3] = [0.597, 0.799, 1.0];
+/// `r_snowSkyColor` default: the UE Snow level's blue sky light (the Sky page preset).
+pub const SNOW_SKY_COLOR_DEFAULT: [f32; 3] = [0.5, 0.75, 1.0];

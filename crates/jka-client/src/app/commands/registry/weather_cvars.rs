@@ -662,6 +662,273 @@ app_cvars! {
         ]
     }
 
+    APP_R_SNOWDRIFT {
+        runtime: CvarDef::new(
+                "r_snowDrift",
+                "",
+                "0..2",
+                "Fluid Ninja snowdust blowing along the ground: 0 off, 1 on snow surfaces, 2 on any ground open to the sky while it snows.",
+                CvarType::String,
+                CvarFlags::ARCHIVE,
+                LatchScope::None,
+                |app| CvarValue::String(App::cvar_get_r_snowdrift(app)),
+                |app, value| App::cvar_set_r_snowdrift(app, APP_R_SNOWDRIFT.entry.name, &value.to_string()),
+            )
+            .with_text_setter(App::cvar_set_r_snowdrift, None),
+        config: CvarBinding {
+                load_video: Some(|settings, _name, value, _context| {
+                    settings.snow_drift = value.trim().parse::<u8>().ok().filter(|v| *v <= 2).unwrap_or(settings.snow_drift)
+                }),
+                archive: Some((87, |state| state.video.snow_drift.to_string())),
+                ..CvarBinding::NONE
+            },
+        implementations: [
+            impl App {
+                fn cvar_get_r_snowdrift(&self) -> String {
+                    self.video.snow_drift.to_string()
+                }
+                fn cvar_set_r_snowdrift(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.snow_drift = value.trim().parse::<u8>().ok().filter(|v| *v <= 2)
+                        .ok_or_else(|| format!("{name}: expected 0, 1 or 2"))?;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_SNOWGROUND {
+        runtime: CvarDef::new(
+                "r_snowGround",
+                "",
+                "0..1",
+                "While it snows, ground open to the sky becomes the Fluid Ninja Snow composite (needs the Ninja build).",
+                CvarType::String,
+                CvarFlags::ARCHIVE,
+                LatchScope::None,
+                |app| CvarValue::String(App::cvar_get_r_snowground(app)),
+                |app, value| App::cvar_set_r_snowground(app, APP_R_SNOWGROUND.entry.name, &value.to_string()),
+            )
+            .with_text_setter(App::cvar_set_r_snowground, None),
+        config: CvarBinding {
+                load_video: Some(|settings, _name, value, _context| {
+                    settings.snow_ground = parse_bool(value).unwrap_or(settings.snow_ground)
+                }),
+                archive: Some((87, |state| u8::from(state.video.snow_ground).to_string())),
+                ..CvarBinding::NONE
+            },
+        implementations: [
+            impl App {
+                fn cvar_get_r_snowground(&self) -> String {
+                    bool_value(self.video.snow_ground)
+                }
+                fn cvar_set_r_snowground(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.snow_ground = Self::parse_cvar_bool(name, value)?;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_SNOWGROUNDLIGHT {
+        runtime: CvarDef::new(
+                "r_snowGroundLight",
+                "",
+                "0..3",
+                "Snow ground light: 0 map lightmap as is, 1 lightmap brightness tinted by the sun color (sunlit) and sky color (shade) on the snow, 2 = 1 plus sky reflection, 3 overcast: the whole map's lightmap takes the sky color and sunlit areas dim while it snows. Works with or without relighting.",
+                CvarType::String,
+                CvarFlags::ARCHIVE,
+                LatchScope::None,
+                |app| CvarValue::String(App::cvar_get_r_snowgroundlight(app)),
+                |app, value| App::cvar_set_r_snowgroundlight(app, APP_R_SNOWGROUNDLIGHT.entry.name, &value.to_string()),
+            )
+            .with_text_setter(App::cvar_set_r_snowgroundlight, None),
+        config: CvarBinding {
+                load_video: Some(|settings, _name, value, _context| {
+                    if let Some(v) = value.trim().parse::<u8>().ok().filter(|v| *v <= 3) {
+                        settings.snow_ground_light = v;
+                    }
+                }),
+                archive: Some((87, |state| state.video.snow_ground_light.to_string())),
+                ..CvarBinding::NONE
+            },
+        implementations: [
+            impl App {
+                fn cvar_get_r_snowgroundlight(&self) -> String {
+                    self.video.snow_ground_light.to_string()
+                }
+                fn cvar_set_r_snowgroundlight(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.snow_ground_light = value.trim().parse::<u8>().ok().filter(|v| *v <= 3)
+                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_SNOWGROUNDCOLOR {
+        runtime: CvarDef::new("r_snowGroundColor", "0.62 0.66 0.72", "R G B",
+            "Snow ground color (linear RGB of undisturbed snow). Trails and thin snow keep the Fluid Ninja density shading relative to it. The UE snow color is 0.330 0.579 0.708.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.snow_ground_color.map(|x| format!("{x:.3}")).join(" ")),
+            |app, value| {
+                let color = parse_vec3(&value.to_string()).ok_or_else(|| "Expected R G B".to_owned())?;
+                if color.iter().any(|v| !v.is_finite()) { return Err("Expected finite RGB".into()); }
+                app.video.snow_ground_color = color.map(|v| v.clamp(0.0, 1.0));
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.snow_ground_color = v.map(|x| x.clamp(0.0, 1.0)); }
+        }), archive: Some((87, |state| state.video.snow_ground_color.map(|x| format!("{x:.3}")).join(" "))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWCLOUDCOLOR {
+        runtime: CvarDef::new("r_snowCloudColor", "0.86 0.92 1.0", "R G B",
+            "Color of the Fluid Ninja snowdust and ground swirls (linear RGB). Replaces the materials' hue and keeps their brightness; white is neutral. The UE cyan is 0.728 1 1.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.snow_cloud_color.map(|x| format!("{x:.3}")).join(" ")),
+            |app, value| {
+                let color = parse_vec3(&value.to_string()).ok_or_else(|| "Expected R G B".to_owned())?;
+                if color.iter().any(|v| !v.is_finite()) { return Err("Expected finite RGB".into()); }
+                app.video.snow_cloud_color = color.map(|v| v.clamp(0.0, 1.0));
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.snow_cloud_color = v.map(|x| x.clamp(0.0, 1.0)); }
+        }), archive: Some((87, |state| state.video.snow_cloud_color.map(|x| format!("{x:.3}")).join(" "))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWLIGHTSTRENGTH {
+        runtime: CvarDef::new("r_snowLightStrength", "1", "0..1",
+            "How far JKA snow weather shifts the sun and sky toward r_snowSunColor, r_snowSunScale and r_snowSkyColor. Snow ground, flakes and snow clouds use the shifted light; with relighting on, the map does too (Baked recomposes once when snow starts or stops). 0 keeps the scene light.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(format!("{:.3}", app.video.snow_light_strength)),
+            |app, value| {
+                let v = value.to_string().trim().parse::<f32>().ok().filter(|v| v.is_finite())
+                    .ok_or_else(|| "Expected 0..1".to_owned())?;
+                app.video.snow_light_strength = v.clamp(0.0, 1.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.snow_light_strength = v.clamp(0.0, 1.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.snow_light_strength))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWSUNCOLOR {
+        runtime: CvarDef::new("r_snowSunColor", "0.597 0.799 1.0", "R G B",
+            "Sun color while it snows (linear RGB), blended in by r_snowLightStrength. Default: the UE Snow level's sun, 203/231/255.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.snow_sun_color.map(|x| format!("{x:.3}")).join(" ")),
+            |app, value| {
+                let color = parse_vec3(&value.to_string()).ok_or_else(|| "Expected R G B".to_owned())?;
+                if color.iter().any(|v| !v.is_finite()) { return Err("Expected finite RGB".into()); }
+                app.video.snow_sun_color = color.map(|v| v.clamp(0.0, 1.0));
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.snow_sun_color = v.map(|x| x.clamp(0.0, 1.0)); }
+        }), archive: Some((87, |state| state.video.snow_sun_color.map(|x| format!("{x:.3}")).join(" "))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWSUNSCALE {
+        runtime: CvarDef::new("r_snowSunScale", "1", "0..2",
+            "Sun intensity multiplier while it snows, blended in by r_snowLightStrength.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(format!("{:.3}", app.video.snow_sun_scale)),
+            |app, value| {
+                let v = value.to_string().trim().parse::<f32>().ok().filter(|v| v.is_finite())
+                    .ok_or_else(|| "Expected 0..2".to_owned())?;
+                app.video.snow_sun_scale = v.clamp(0.0, 2.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.snow_sun_scale = v.clamp(0.0, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.snow_sun_scale))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWSKYCOLOR {
+        runtime: CvarDef::new("r_snowSkyColor", "0.5 0.75 1.0", "R G B",
+            "Sky light color while it snows (linear RGB), blended in by r_snowLightStrength. It keeps the sky light's brightness.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.snow_sky_color.map(|x| format!("{x:.3}")).join(" ")),
+            |app, value| {
+                let color = parse_vec3(&value.to_string()).ok_or_else(|| "Expected R G B".to_owned())?;
+                if color.iter().any(|v| !v.is_finite()) { return Err("Expected finite RGB".into()); }
+                app.video.snow_sky_color = color.map(|v| v.clamp(0.0, 1.0));
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.snow_sky_color = v.map(|x| x.clamp(0.0, 1.0)); }
+        }), archive: Some((87, |state| state.video.snow_sky_color.map(|x| format!("{x:.3}")).join(" "))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWFLAKEDENSITY {
+        runtime: CvarDef::new("r_snowFlakeDensity", "1", "0..2",
+            "Falling snowflake amount for JKA snow weather (1 = the Fluid Ninja blizzard's 50000 flakes per second). Does not change the snow ground, clouds or haze.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(format!("{:.3}", app.video.snow_flake_density)),
+            |app, value| {
+                let v = value.to_string().trim().parse::<f32>().ok().filter(|v| v.is_finite())
+                    .ok_or_else(|| "Expected 0..2".to_owned())?;
+                app.video.snow_flake_density = v.clamp(0.0, 2.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.snow_flake_density = v.clamp(0.0, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.snow_flake_density))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWHAZE {
+        runtime: CvarDef::new(
+                "r_snowHaze",
+                "",
+                "0..1",
+                "Fluid Ninja Snow level height fog while it snows.",
+                CvarType::String,
+                CvarFlags::ARCHIVE,
+                LatchScope::None,
+                |app| CvarValue::String(App::cvar_get_r_snowhaze(app)),
+                |app, value| App::cvar_set_r_snowhaze(app, APP_R_SNOWHAZE.entry.name, &value.to_string()),
+            )
+            .with_text_setter(App::cvar_set_r_snowhaze, None),
+        config: CvarBinding {
+                load_video: Some(|settings, _name, value, _context| {
+                    settings.snow_haze = parse_bool(value).unwrap_or(settings.snow_haze)
+                }),
+                archive: Some((87, |state| u8::from(state.video.snow_haze).to_string())),
+                ..CvarBinding::NONE
+            },
+        implementations: [
+            impl App {
+                fn cvar_get_r_snowhaze(&self) -> String {
+                    bool_value(self.video.snow_haze)
+                }
+                fn cvar_set_r_snowhaze(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.snow_haze = Self::parse_cvar_bool(name, value)?;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
     APP_R_RAINGRADE {
         runtime: CvarDef::new(
                 "r_rainGrade",

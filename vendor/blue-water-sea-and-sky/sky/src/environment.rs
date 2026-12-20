@@ -196,7 +196,7 @@ impl EnvironmentUniforms {
 pub fn environment_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let visibility =
         wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    naval_render::native::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
         label: Some("sky environment"),
         entries: &atlas_entries(visibility),
     })

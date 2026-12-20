@@ -344,7 +344,9 @@ float occlusion(float myZ,float2 pixel) {
     float zA = T.b / (T.r + T.g);
     float f = clamp(0.5 + (myZ - zA) / 0.3, 0.0, 1.0);
     o *= exp(-pow(uOccK.x * T.r * f, uOccK.y) - uOccK.z * T.g * f);
-    o *= 1.0 - 0.8 * (1.0 - exp(-pow(uOccK.x * T.r, uOccK.y)));
+    // A droplet in front of the plume should not be dimmed by the
+    // entire integrated column of whitewater behind it.
+    o *= 1.0 - 0.8 * f * (1.0 - exp(-pow(uOccK.x * T.r, uOccK.y)));
   }
   return o;
 }

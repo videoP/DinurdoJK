@@ -604,6 +604,8 @@ struct Key {
     sky_transport: bool,
     local_sources: u32,
     local_strengths: [u8; 4],
+    /// r_glowLightEstimate mode and, in mode 3, the fit generation.
+    local_estimate: (u8, u32),
     local_method: u8,
     /// Fitted rectangle/piece geometry is part of the lamp cache identity.
     lamp_shape_hash: u64,
@@ -3060,6 +3062,7 @@ impl Renderer {
     /// Common frame-boundary entry: commands only change inputs. Old results
     /// cannot be used after a sun/material change, even while a worker finishes.
     pub(in crate::renderer) fn sync_static_sun_lightmaps(&mut self) {
+        self.poll_glow_fit();
         // Cached static illumination needs flux/occlusion even when moving
         // shadows are Off or Blob. Only its DIRECTION is part of the key;
         // moving the intensity slider must not re-raytrace static geometry.
@@ -3098,6 +3101,8 @@ impl Renderer {
         let light_sources = self.added_map_light_sources();
         let light_strengths = self.added_map_light_strengths;
         let bake_local = light_sources != 0 && self.baked_sun_debug_mode == 0 && !fully_realtime;
+        let light_estimate = if bake_local { self.glow_estimate_key() } else { (0, 0) };
+        let estimate_mode = self.glow_light_estimate;
         let debug_layers = if bake_sun && matches!(self.lightmap_signal, 7 | 8) {
             self.lightmap_signal
         } else { 0 };
@@ -3184,6 +3189,7 @@ impl Renderer {
                             0
                         }
                     && k.local_strengths == if bake_local { light_strengths } else { [0; 4] }
+                    && k.local_estimate == light_estimate
                     && k.visibility == self.sun_visibility
                     && k.models == self.draw_bsp_model_surfaces
                     && k.tinted == self.tinted_glass_enabled
@@ -3217,7 +3223,8 @@ impl Renderer {
                 .iter()
                 .copied()
                 .filter(|(_, light)| super::lightmap_local::source_enabled(light, light_sources))
-                .map(|(index, light)| (index, super::lightmap_local::scaled_source(light, light_sources, light_strengths)))
+                .map(|(index, light)| (index, super::lightmap_local::scaled_bake_source(light, light_sources, light_strengths,
+                    super::glow_estimate::fixture_gain(estimate_mode, &world.glow_grid_gains, &world.glow_fit.gains, index, &light))))
                 .take(super::lightmap_local::MAX_SOURCES.min(self.device.limits().max_texture_array_layers.saturating_sub(3) as usize))
                 .collect()
         } else {
@@ -3284,6 +3291,7 @@ impl Renderer {
                 0
             },
             local_strengths: if bake_local { light_strengths } else { [0; 4] },
+            local_estimate: light_estimate,
             local_sizes: super::lightmap_local::output_sizes(
                 &generated,
                 locals.len(),
@@ -3599,7 +3607,7 @@ impl StaticSun {
         key.run=0;
         // The adapter consumes completed RGB/flux pages, not menu switches.
         // Effective lights already include enabled-source precedence and gain.
-        key.local_sources=0; key.local_strengths=[0;4];
+        key.local_sources=0; key.local_strengths=[0;4]; key.local_estimate=(0,0);
         if !local {key.locals.clear();key.local_shapes.clear();key.local_sizes.clear();key.local_total_sizes.clear();key.lamp_shape_hash=0;}
         if !sun {key.bake_sun=false;key.sun_authored=false;key.direction=[0.0,-1.0,0.0];key.cloud_coverage_steps=0;key.angular_diameter_cdeg=0;}
         // Keep local_method even for sun-only inputs: method 2 changes the sun estimator.
@@ -3911,6 +3919,7 @@ mod tests {
             local_method: 0,
             local_sources: 0,
             local_strengths: [0; 4],
+            local_estimate: (0, 0),
             lamp_shape_hash: 0,
             local_sizes: Vec::new(),
             local_total_sizes: Vec::new(),

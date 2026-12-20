@@ -229,6 +229,8 @@ impl Renderer {
             }
             let peak = sun.color.into_iter().fold(0.0f32, f32::max);
             if peak > 1e-8 { sun.color = sun.color.map(|c| c.max(0.0) / peak); }
+            // Snow weather shifts the relit sun, so the map and the snow share it.
+            sun = self.snow_shift_sun(sun);
         }
         sun
     }

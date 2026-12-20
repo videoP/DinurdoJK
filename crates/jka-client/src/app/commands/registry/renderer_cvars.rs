@@ -7,11 +7,12 @@ use crate::ui::InlineTransformMode;
 type CvarDef = crate::console::cvars::CvarDef<App>;
 
 // Preserve legacy textual booleans while accepting the four strength steps.
+/// Index into `crate::ui::MAP_LIGHT_GAINS` (0 off .. 6 = 50x).
 fn parse_map_light_strength(value: &str) -> Option<u8> {
-    match value {
-        "2" => Some(2),
-        "3" => Some(3),
-        _ => parse_bool(value).map(u8::from),
+    match value.trim().parse::<u8>() {
+        Ok(index) if usize::from(index) < crate::ui::MAP_LIGHT_GAINS.len() => Some(index),
+        Ok(_) => None,
+        Err(_) => parse_bool(value).map(u8::from),
     }
 }
 
@@ -2105,8 +2106,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_promoteShaderGlow",
                 "",
-                "0..3",
-                "Glow-stage light strength: 0 off, 1 normal, 2 double, 3 triple.",
+                "0..6",
+                "Glow-stage light strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x, 6 = 50x.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2126,7 +2127,7 @@ app_cvars! {
                 fn cvar_get_r_promoteshaderglow(&self) -> String { self.video.promote_shader_glow.to_string() }
                 fn cvar_set_r_promoteshaderglow(&mut self, name: &str, value: &str) -> Result<(), String> {
                     self.video.promote_shader_glow = parse_map_light_strength(value)
-                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
+                        .ok_or_else(|| format!("{name}: expected 0..6"))?;
                     self.sync_added_map_lights();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -2140,8 +2141,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_promoteShaderAdditive",
                 "",
-                "0..3",
-                "Additive-stage light strength: 0 off, 1 normal, 2 double, 3 triple.",
+                "0..6",
+                "Additive-stage light strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x, 6 = 50x.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2161,7 +2162,7 @@ app_cvars! {
                 fn cvar_get_r_promoteshaderadditive(&self) -> String { self.video.promote_shader_additive.to_string() }
                 fn cvar_set_r_promoteshaderadditive(&mut self, name: &str, value: &str) -> Result<(), String> {
                     self.video.promote_shader_additive = parse_map_light_strength(value)
-                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
+                        .ok_or_else(|| format!("{name}: expected 0..6"))?;
                     self.sync_added_map_lights();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -2175,8 +2176,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_promoteShaderEmissive",
                 "",
-                "0..3",
-                "Emissive companion-map light strength: 0 off, 1 normal, 2 double, 3 triple.",
+                "0..6",
+                "Emissive companion-map light strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x, 6 = 50x.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2196,7 +2197,44 @@ app_cvars! {
                 fn cvar_get_r_promoteshaderemissive(&self) -> String { self.video.promote_shader_emissive.to_string() }
                 fn cvar_set_r_promoteshaderemissive(&mut self, name: &str, value: &str) -> Result<(), String> {
                     self.video.promote_shader_emissive = parse_map_light_strength(value)
-                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
+                        .ok_or_else(|| format!("{name}: expected 0..6"))?;
+                    self.sync_added_map_lights();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_GLOWLIGHTESTIMATE {
+        runtime: CvarDef::new(
+                "r_glowLightEstimate",
+                "0",
+                "0..3",
+                "How shader-promoted lamps (glow/additive/emissive) get their strength, for A/B: 0 texture brightness x area (q3map2-style), 1 area floor (a fixture emits at least as a 32x32 panel), 2 fit to the BSP lightgrid in front of the fixture, 3 fit to the original lightmap around the fixture (background job). Modes 2/3 recover light the mapper placed near the glow; fixtures without a reliable fit keep mode 0.",
+                CvarType::String,
+                CvarFlags::ARCHIVE,
+                LatchScope::None,
+                |app| CvarValue::String(App::cvar_get_r_glowlightestimate(app)),
+                |app, value| App::cvar_set_r_glowlightestimate(app, APP_R_GLOWLIGHTESTIMATE.entry.name, &value.to_string()),
+            )
+            .with_text_setter(App::cvar_set_r_glowlightestimate, None),
+        config: CvarBinding {
+                load_video: Some(|settings, _name, value, _context| {
+                    if let Ok(mode @ 0..=3) = value.trim().parse::<u8>() { settings.glow_light_estimate = mode; }
+                }),
+                archive: Some((10420, |state| format!("{}", state.video.glow_light_estimate))),
+                ..CvarBinding::NONE
+            },
+        implementations: [
+            impl App {
+                fn cvar_get_r_glowlightestimate(&self) -> String { self.video.glow_light_estimate.to_string() }
+                fn cvar_set_r_glowlightestimate(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.glow_light_estimate = match value.trim().parse::<u8>() {
+                        Ok(mode @ 0..=3) => mode,
+                        _ => return Err(format!("{name}: expected 0, 1, 2 or 3")),
+                    };
                     self.sync_added_map_lights();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -2245,8 +2283,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_emissiveAreaLights",
                 "",
-                "0..3",
-                "Mapper-authored q3map_surfacelight strength: 0 off, 1 normal, 2 double, 3 triple. Promotion strengths remain independent.",
+                "0..6",
+                "Mapper-authored q3map_surfacelight strength: 0 off, 1 = 1x, 2 = 2x, 3 = 5x, 4 = 10x, 5 = 25x, 6 = 50x. Promotion strengths remain independent.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2281,7 +2319,7 @@ app_cvars! {
                 fn cvar_set_r_emissivearealights(&mut self, name: &str, value: &str) -> Result<(), String> {
                     {
                         self.video.emissive_area_lights = parse_map_light_strength(value)
-                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
+                        .ok_or_else(|| format!("{name}: expected 0..6"))?;
                         self.sync_added_map_lights();
                         self.mark_config_dirty();
                         self.publish_ui();

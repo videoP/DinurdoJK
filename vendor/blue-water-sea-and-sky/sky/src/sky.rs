@@ -333,12 +333,10 @@ impl Sky {
         ctx: &mut RenderContext<'_>,
     ) -> Result<SkyPipelines, ShaderError> {
         // The passes leave group 0 (the renderer's camera) empty.
-        let none = ctx
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("sky no group"),
-                entries: &[],
-            });
+        let none = naval_render::native::bind_group_layout(
+            ctx.device,
+            &wgpu::BindGroupLayoutDescriptor { label: Some("sky no group"), entries: &[] },
+        );
         let clouds_defs: ShaderDefs = if self.clouds.is_some() {
             vec![("CLOUDS".to_owned(), ShaderDefValue::Bool(true))]
         } else {
@@ -1969,12 +1967,12 @@ fn dome_from_module(
         Some(hooks) => vec![None, Some(sky_layout), Some(hooks)],
         None => vec![None, Some(sky_layout)],
     };
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = naval_render::native::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
         label: Some("sky dome"),
         bind_group_layouts: &groups,
         immediate_size: 0,
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    naval_render::native::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
         label: Some("sky dome"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {

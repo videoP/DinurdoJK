@@ -169,6 +169,8 @@ pub(in crate::renderer) struct ReefMap {
     /// The texture arrays (DDS bytes) read at world install, uploaded once and dropped; the views outlive GPU rebuilds.
     coral_maps: Option<CoralMaps>,
     coral_views: Option<[wgpu::TextureView; 5]>,
+    /// The impostor bake's fitted-card data (`impostor::outlines` per layer), bound at group 0 binding 7.
+    impostor_outlines: Vec<[f32; 4]>,
     /// This frame's authored-glow replay is wanted (the glow source exists and r_pbr is on).
     coral_glow: bool,
     /// models/reef/corals.bin, read at world install and kept with the map: the GPU upload and the AO bake
@@ -273,7 +275,7 @@ impl ReefMap {
         if pieces.is_empty() {return None;}
         Some(Self {pieces,volumes:volumes.to_vec(),cells:BTreeMap::new(),last_cell:None,visible:Vec::new(),pending:Vec::new(),gpu:None,groups:Vec::new(),flat:Vec::new(),draws:Vec::new(),
             impostors:Vec::new(),impostor_order:Vec::new(),impostor_range:0..0,impostor_layers:Vec::new(),impostor_rx:None,impostors_ready:false,ao_casters:Vec::new(),
-            gen_rate:0.0,coral_log:(0,None),coral_maps:None,coral_views:None,coral_glow:false,pack:None,ao_templates:Vec::new(),soft_start:0})
+            gen_rate:0.0,coral_log:(0,None),coral_maps:None,coral_views:None,impostor_outlines:Vec::new(),coral_glow:false,pack:None,ao_templates:Vec::new(),soft_start:0})
     }
 
     fn generate_cell(key: (i32,i32), pieces: &[Piece], volumes: &[WaterVolume], collision: &mut CollisionWorld,
@@ -375,7 +377,7 @@ impl ReefMap {
         visibility:Option<&Visibility>, cluster:Option<usize>, pvs:bool, collision:Option<&mut CollisionWorld>,
         wireframe:bool, receiver:&TidewaterReceiverBinding, ao_enabled:bool, pbr:bool,
         glow_source:Option<(wgpu::TextureFormat,u32)>, lod:(f32,i32,f32,f32), dive_lamp:Option<crate::renderer::dive_lamp::DiveLamp>,
-        wave_height:f32) {
+        wave_height:f32, render_height:u32) {
         self.draws.clear();
         self.impostors.clear();
         self.impostor_range=0..0;
@@ -419,7 +421,8 @@ impl ReefMap {
                     let size=PARAMS.size();
                     views[3]=impostor_array(device,queue,&atlases.albedo,size,atlases.layers,PARAMS.mips,CORAL_IMPOSTOR_ALBEDO);
                     views[4]=impostor_array(device,queue,&atlases.normal,size/2,atlases.layers,NORMAL_MIPS,CORAL_IMPOSTOR_NORMAL);
-                    if let Some(g)=self.gpu.as_mut() {g.rebind(device,views);}
+                    self.impostor_outlines=atlases.outlines;
+                    if let Some(g)=self.gpu.as_mut() {g.rebind(device,views,&self.impostor_outlines);}
                     self.impostors_ready=true;
                 },
                 Err(error)=>eprintln!("[REEF] impostors: {error}; corals keep their last mesh"),
@@ -427,7 +430,7 @@ impl ReefMap {
         }
         if self.gpu.as_ref().is_none_or(|g|g.format!=format || g.samples!=samples) {
             let (Some(pack),Some(views))=(self.pack.as_ref(),self.coral_views.as_ref()) else {return;};
-            self.gpu=Some(Gpu::new(device,queue,format,samples,receiver,MAX_VISIBLE,pack,views));
+            self.gpu=Some(Gpu::new(device,queue,format,samples,receiver,MAX_VISIBLE,pack,views,&self.impostor_outlines));
         }
         let Some(g)=self.gpu.as_mut() else {return;};
         g.sync_receiver(device,receiver);
@@ -573,7 +576,8 @@ impl ReefMap {
         let f=Frame {view_proj:view_proj.to_cols_array_2d(),eye_time:[eye_m.x,eye_m.y,eye_m.z,time],
             sun:[light.x,light.y,light.z,(sun.intensity/100.0).clamp(0.0,2.0)],sun_color:[sun.color[0],sun.color[1],sun.color[2],f32::from(u8::from(pbr))],
             // sun_color.w: r_pbr, for the corals' companion maps (normal, roughness, metallic, emissive).
-            wind:[0.0;4],
+            // wind.x: the render height in pixels (vs_impostor's mip estimate for the fitted card).
+            wind:[render_height as f32,0.0,0.0,0.0],
             lamp_pos:dive_lamp.map_or([0.0;4],|l|{let p=l.position/U;[p.x,p.y,p.z,l.range/U]}),
             lamp_dir:dive_lamp.map_or([0.0,0.0,1.0,1.0],|l|[l.direction.x,l.direction.y,l.direction.z,l.outer_cos]),
             lamp_color:dive_lamp.map_or([0.0,0.0,0.0,1.0],|l|[l.rgb[0],l.rgb[1],l.rgb[2],l.inner_cos])};
@@ -652,7 +656,8 @@ impl ReefMap {
         Self::bind(pass,g);
         pass.set_pipeline(pipeline);
         pass.set_vertex_buffer(0,g.instances.slice(..));
-        pass.draw(0..6,self.impostor_range.clone());
+        pass.set_index_buffer(g.card_indices.slice(..),wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..CARD_INDICES.len() as u32,0,self.impostor_range.clone());
     }
     /// JKA authored glow: the authored corals' emissive maps into the glow source (bloom), reusing the colour
     /// pass's filtered instance ranges and LODs. Needs the pipelines `prepare_frame` built for the glow source;
@@ -692,12 +697,13 @@ impl ReefMap {
             Self::bind(pass,g);
             self.submit(pass,g,[wire,wire]);
         }
-        // Impostors: each as its two triangles (the quad vs_impostor places).
+        // Impostors: each as its fitted card (the octagon vs_impostor places).
         if let (false,Some(wire))=(self.impostor_range.is_empty(),g.wire_impostor.as_ref()) {
             Self::bind(pass,g);
             pass.set_pipeline(wire);
             pass.set_vertex_buffer(0,g.instances.slice(..));
-            pass.draw(0..6,self.impostor_range.clone());
+            pass.set_index_buffer(g.card_indices.slice(..),wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..CARD_INDICES.len() as u32,0,self.impostor_range.clone());
         }
     }
 }
@@ -758,10 +764,14 @@ fn impostor_array(device:&wgpu::Device,queue:&wgpu::Queue,bc:&[u8],size:u32,laye
         wgpu::util::TextureDataOrder::LayerMajor,&data).create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2Array),..Default::default()})
 }
 struct Mesh {indices:Range<u32>,base_vertex:i32}
+/// The impostor card's triangles: a fan over vs_impostor's eight fitted corners.
+const CARD_INDICES:[u16;18]=[0,1,2,0,2,3,0,3,4,0,4,5,0,5,6,0,6,7];
 struct Gpu {
     format:wgpu::TextureFormat,samples:u32,hard:wgpu::RenderPipeline,soft:wgpu::RenderPipeline,
     vertices:wgpu::Buffer,indices:wgpu::Buffer,instances:wgpu::Buffer,uniform:wgpu::Buffer,
     bind:wgpu::BindGroup,meshes:Vec<Mesh>,
+    /// The impostor card: a fan over the eight corners vs_impostor fits per coral.
+    card_indices:wgpu::Buffer,
     /// Group 0's layout and sampler, kept so the impostor atlases can be bound when their bake lands.
     bind_layout:wgpu::BindGroupLayout,sampler:wgpu::Sampler,
     /// Indirect args, one record per draw run entry (present when the device has INDIRECT_FIRST_INSTANCE).
@@ -779,7 +789,7 @@ struct Gpu {
     receiver_layout:wgpu::BindGroupLayout, receiver_bind:wgpu::BindGroup, receiver_generation:Option<u64>,
 }
 impl Gpu {
-    fn new(device:&wgpu::Device,_queue:&wgpu::Queue,format:wgpu::TextureFormat,samples:u32,receiver:&TidewaterReceiverBinding,capacity:usize,pack:&MeshPack,coral:&[wgpu::TextureView;5])->Self {
+    fn new(device:&wgpu::Device,_queue:&wgpu::Queue,format:wgpu::TextureFormat,samples:u32,receiver:&TidewaterReceiverBinding,capacity:usize,pack:&MeshPack,coral:&[wgpu::TextureView;5],outlines:&[[f32;4]])->Self {
         let mut vertices=Vec::<u8>::new();let mut indices=Vec::<u8>::new();let mut meshes=Vec::new();
         for mesh in 0..pack.meshes.len() {
             let base_vertex=(vertices.len()/40) as i32;let start=(indices.len()/4) as u32;
@@ -801,8 +811,12 @@ impl Gpu {
             wgpu::BindGroupLayoutEntry{binding:1,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),count:None},
             // 2-4: albedo / normal / material arrays, 5-6: impostor albedo / normal-depth atlases (sampled with binding 1)
             array_entry(2),array_entry(3),array_entry(4),array_entry(5),array_entry(6),
+            // 7: the impostors' fitted-card data (impostor::outlines), read by vs_impostor
+            wgpu::BindGroupLayoutEntry{binding:7,visibility:wgpu::ShaderStages::VERTEX,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Storage{read_only:true},has_dynamic_offset:false,min_binding_size:None},count:None},
         ]});
-        let bind=Self::bind_group(device,&layout,&uniform,&sampler,coral);
+        let outline=Self::outline_buffer(device,outlines);
+        let bind=Self::bind_group(device,&layout,&uniform,&sampler,coral,&outline);
+        let card_indices=device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("Reef impostor card indices"),contents:bytemuck::cast_slice(&CARD_INDICES),usage:wgpu::BufferUsages::INDEX});
         let receiver_layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("Reef shared Tidewater receiver layout"),entries:&TidewaterReceiverBinding::layout_entries(0)});
         let receiver_bind=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Reef shared Tidewater receiver"),layout:&receiver_layout,entries:&receiver.entries(0)});
         let pipeline_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Reef pipeline layout"),bind_group_layouts:&[Some(&layout),Some(&receiver_layout)],immediate_size:0});
@@ -821,18 +835,26 @@ impl Gpu {
             multisample:wgpu::MultisampleState{count:samples,..Default::default()},multiview_mask:None,cache:crate::pipeline_cache::get().as_ref(),
         });
         let hard=make(false);let soft=make(true);
-        Self{format,samples,hard,soft,vertices,indices,instances,uniform,bind,meshes,bind_layout:layout,sampler,shader,layout:pipeline_layout,wire:None,wire_impostor:None,impostor:None,glow:None,copy_layout,copy_pipeline_layout,glow_copy:None,copy_bind:None,receiver_layout,receiver_bind,receiver_generation:receiver.generation(),args}
+        Self{format,samples,hard,soft,vertices,indices,instances,uniform,bind,meshes,card_indices,bind_layout:layout,sampler,shader,layout:pipeline_layout,wire:None,wire_impostor:None,impostor:None,glow:None,copy_layout,copy_pipeline_layout,glow_copy:None,copy_bind:None,receiver_layout,receiver_bind,receiver_generation:receiver.generation(),args}
     }
 
-    fn bind_group(device:&wgpu::Device,layout:&wgpu::BindGroupLayout,uniform:&wgpu::Buffer,sampler:&wgpu::Sampler,coral:&[wgpu::TextureView;5])->wgpu::BindGroup {
+    /// The fitted-card data as a storage buffer (one zero record until the bake lands; no impostor draws then).
+    fn outline_buffer(device:&wgpu::Device,outlines:&[[f32;4]])->wgpu::Buffer {
+        let empty=[[0.0f32;4]];
+        let data=if outlines.is_empty() {&empty[..]} else {outlines};
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("Reef impostor outlines"),contents:bytemuck::cast_slice(data),usage:wgpu::BufferUsages::STORAGE})
+    }
+    fn bind_group(device:&wgpu::Device,layout:&wgpu::BindGroupLayout,uniform:&wgpu::Buffer,sampler:&wgpu::Sampler,coral:&[wgpu::TextureView;5],outline:&wgpu::Buffer)->wgpu::BindGroup {
         let view=|binding:u32|wgpu::BindGroupEntry{binding,resource:wgpu::BindingResource::TextureView(&coral[binding as usize-2])};
         device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Reef bindings"),layout,entries:&[
             wgpu::BindGroupEntry{binding:0,resource:uniform.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::Sampler(sampler)},
             view(2),view(3),view(4),view(5),view(6),
+            wgpu::BindGroupEntry{binding:7,resource:outline.as_entire_binding()},
         ]})
     }
-    fn rebind(&mut self,device:&wgpu::Device,coral:&[wgpu::TextureView;5]) {
-        self.bind=Self::bind_group(device,&self.bind_layout,&self.uniform,&self.sampler,coral);
+    fn rebind(&mut self,device:&wgpu::Device,coral:&[wgpu::TextureView;5],outlines:&[[f32;4]]) {
+        let outline=Self::outline_buffer(device,outlines);
+        self.bind=Self::bind_group(device,&self.bind_layout,&self.uniform,&self.sampler,coral,&outline);
     }
 
     fn sync_receiver(&mut self,device:&wgpu::Device,receiver:&TidewaterReceiverBinding) {

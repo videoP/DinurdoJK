@@ -649,6 +649,7 @@ fn minimal_key() -> WorldShaderVariantKey {
         deluxe_specular: false,
         detail_textures_enabled: false,
         surface_deformation: false,
+        snow_ground: false,
         dynamic_light_debug: false,
         material_map_debug: 0,
         material_specialization: false,

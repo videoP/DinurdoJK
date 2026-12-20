@@ -16,7 +16,7 @@ if ((!is_authored_snow(material_word) || tc_gen == 1u)) { return false; }
 
 
 float4 ninja_snow_apply_albedo(float4 base, NinjaSnowShading snow) {
-return float4(base.rgb * snow.color_scale, base.a);
+return float4(lerp(base.rgb * snow.color_scale, snow.color, snow.cover), base.a);
 }
 
 

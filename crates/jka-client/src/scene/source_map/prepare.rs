@@ -697,6 +697,7 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
         lights,
         static_bake_lights: Vec::new(),
         static_lamp_pieces: Vec::new(),
+        static_glow_grid_gains: Vec::new(),
         source_map_lighting,
         sun,
         authored_sky_light: None,

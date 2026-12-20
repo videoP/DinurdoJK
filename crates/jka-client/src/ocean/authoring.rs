@@ -162,6 +162,16 @@ impl AtmosphericWind {
         let speed = self.speed * (1.0 + self.gust * gust);
         [angle.cos() * speed, angle.sin() * speed]
     }
+
+    /// `at` as a unit direction in Unreal axes (X = map x, Y = -map z) and the
+    /// speed relative to the default wind (1 = 180 units/s). Fluid Ninja snow
+    /// ports take their authored motion as the strength-1 wind.
+    pub fn ue_heading(self, seconds: f32) -> ([f32; 2], f32) {
+        let [x, z] = self.sanitize().at(seconds);
+        let speed = (x * x + z * z).sqrt();
+        if !(speed > 1e-3) { return ([0.0; 2], 0.0); }
+        ([x / speed, -z / speed], speed / Self::default().speed)
+    }
 }
 
 /// Backward-compatible name for older ocean-authoring callers. New code should

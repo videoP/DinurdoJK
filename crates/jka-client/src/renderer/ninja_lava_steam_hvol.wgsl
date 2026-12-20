@@ -111,3 +111,6 @@ fn hv_sample(world: vec3<f32>, eye: vec3<f32>, ray_dx: vec3<f32>, ray_dy: vec3<f
     }
     return HvSample(vec3<f32>(extinction), emission, albedo);
 }
+
+// Host light for the shared ninja_hvol stage: the scene sun.
+fn ninja_host_sun() -> vec4<f32> { return settings.sun_color_intensity; }

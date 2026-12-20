@@ -74,15 +74,22 @@ pub(crate) struct SnowSystem {
     pub density_scale: f32,
     /// `r_we freeze` keeps the current particle state on screen.
     pub frozen: bool,
+    /// `r_snowFlakeDensity` 0..2: falling flake count (blizzard spawn rate or
+    /// legacy particle count). It does not change whether it is snowing.
+    pub flake_density: f32,
     /// Previous precipitation anchor. Falling flakes are carried by ordinary
     /// horizontal camera translation so the local weather volume cannot develop
     /// a sparse leading edge while the player moves through it.
     world_anchor: Option<glam::Vec3>,
+    /// FNL Snow blizzard (private Ninja build); replaces the flakes below while usable.
+    blizzard: Option<super::blizzard::BlizzardSystem>,
 }
 
 impl SnowSystem {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         camera_layout: &wgpu::BindGroupLayout,
         surface_format: wgpu::TextureFormat,
         sample_count: u32,
@@ -90,6 +97,13 @@ impl SnowSystem {
         wind_noise_view: &wgpu::TextureView,
         wind_noise_sampler: &wgpu::Sampler,
     ) -> Self {
+        let blizzard = jka_ninja::snow_blizzard_assets().and_then(|assets| {
+            super::blizzard::BlizzardSystem::new(
+                device, queue, assets, camera_layout, surface_format, sample_count, collision_view,
+            )
+            .map_err(|error| log::warn!("[NINJA SNOW] blizzard unavailable, legacy snow kept ({error})"))
+            .ok()
+        });
         Self {
             gpu: create_snow_gpu_resources(
                 device,
@@ -102,9 +116,15 @@ impl SnowSystem {
             ),
             enabled: false,
             density_scale: 1.0,
+            flake_density: 1.0,
             frozen: false,
             world_anchor: None,
+            blizzard,
         }
+    }
+
+    fn blizzard_active(&self) -> bool {
+        self.blizzard.as_ref().is_some_and(|blizzard| blizzard.usable())
     }
 
     fn world_anchor(&mut self, camera_position: glam::Vec3) -> glam::Vec3 {
@@ -149,7 +169,7 @@ impl SnowSystem {
         } else {
             1.0
         };
-        (SNOW_PARTICLES_PER_CLOUD as f32 * scale)
+        (SNOW_PARTICLES_PER_CLOUD as f32 * scale * self.flake_density.clamp(0.0, 2.0))
             .round()
             .clamp(0.0, SNOW_MAX_PARTICLES as f32) as u32
     }
@@ -161,6 +181,9 @@ impl SnowSystem {
         wind_noise_view: &wgpu::TextureView,
         wind_noise_sampler: &wgpu::Sampler,
     ) {
+        if let Some(blizzard) = self.blizzard.as_mut() {
+            blizzard.rebuild_field(device, collision_view);
+        }
         self.gpu.sim_bind_group = create_snow_sim_bind_group(
             device,
             &self.gpu.sim_layout,
@@ -180,6 +203,9 @@ impl SnowSystem {
         self.gpu.render_format = surface_format;
         self.gpu.render_samples = sample_count;
         self.gpu.render_pipeline = None;
+        if let Some(blizzard) = self.blizzard.as_mut() {
+            blizzard.set_target(surface_format, sample_count);
+        }
     }
 
     pub(crate) fn ensure_render_pipeline(
@@ -187,6 +213,12 @@ impl SnowSystem {
         jobs: &mut PipelineJobManager,
         device: &wgpu::Device,
     ) {
+        if let Some(blizzard) = self.blizzard.as_mut().filter(|blizzard| blizzard.usable()) {
+            blizzard.ensure_pipelines(jobs, device);
+            if blizzard.usable() {
+                return;
+            }
+        }
         if self.gpu.render_pipeline.is_some() {
             return;
         }
@@ -218,6 +250,14 @@ impl SnowSystem {
         sun_color: [f32; 3],
         sun_intensity: f32,
     ) {
+        if self.blizzard_active() {
+            let frozen = self.frozen;
+            let density = self.flake_density;
+            if let Some(blizzard) = self.blizzard.as_mut() {
+                blizzard.prepare(queue, camera, frame_time, previous_frame_time, frozen, occlusion, sun_color, sun_intensity, weather_wind, density);
+            }
+            return;
+        }
         let dt = if previous_frame_time > 0.0 {
             (frame_time - previous_frame_time).clamp(0.0, 0.05)
         } else {
@@ -280,8 +320,20 @@ impl SnowSystem {
         );
     }
 
-    pub(crate) fn dispatch_simulation(&self, encoder: &mut wgpu::CommandEncoder) {
-        if !self.enabled || self.frozen {
+    pub(crate) fn dispatch_simulation(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.enabled {
+            if let Some(blizzard) = self.blizzard.as_mut() {
+                blizzard.suspend();
+            }
+            return;
+        }
+        if self.blizzard_active() {
+            if let Some(blizzard) = self.blizzard.as_mut() {
+                blizzard.dispatch(encoder);
+            }
+            return;
+        }
+        if self.frozen {
             return;
         }
         let count = self.particle_count();
@@ -304,6 +356,10 @@ impl SnowSystem {
         camera_bind_group: &'a wgpu::BindGroup,
     ) {
         if !self.enabled {
+            return;
+        }
+        if let Some(blizzard) = self.blizzard.as_ref().filter(|blizzard| blizzard.usable()) {
+            blizzard.render(pass, camera_bind_group);
             return;
         }
         let Some(pipeline) = self.gpu.render_pipeline.as_ref() else {

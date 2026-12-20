@@ -9,6 +9,9 @@ struct Camera { float4x4 vp; float4x4 inverse_vp; float4 viewport_read_sdr; floa
 [[vk::binding(6,0)]] Texture2D<float4> previous_down;
 [[vk::binding(7,0)]] Texture3D<float4> grade_lut;
 [[vk::binding(8,0)]] Texture2D<float4> exposure;
+// The live sky (live.rs): screen-sized dome and cloud layer, mirrored in x like the cube capture.
+[[vk::binding(9,0)]] Texture2D<float4> live_sky;
+[[vk::binding(10,0)]] Texture2D<float4> live_cloud;
 // Same cube-face projection and horizon rule as bsp_display.wgsl.
 float4 sample_upper(Texture2DArray<float4> tex,float3 d,bool cloud){
     float3 a=abs(d);float2 uv;uint layer;
@@ -44,6 +47,16 @@ float3 composite(Texture2DArray<float4> tex,Texture2D<float4> down,float3 d,floa
     if(d.y<0.0)rgb=lerp(rgb,bg,smoothstep(0.0,0.00872654,-d.y));
     return max(rgb,0.0);
 }
+// The live dome at this pixel (cloud_blend.z): the sky, sun, moon and stars, no cloud layer (live.rs);
+// below the horizon the same fade into the background (sky_down holds the live background on the screen camera).
+float3 live_composite(float3 d,float2 pixel){
+    float3 bg=sky_down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb;
+    if(d.y<=-0.00872654)return bg;
+    float2 uv=float2(1.0-pixel.x/camera.viewport_read_sdr.x,pixel.y/camera.viewport_read_sdr.y);
+    float3 rgb=live_sky.SampleLevel(sky_sampler,uv,0.0).rgb;
+    if(d.y<0.0)rgb=lerp(rgb,bg,smoothstep(0.0,0.00872654,-d.y));
+    return max(rgb,0.0);
+}
 float3 sample_visible(float3 d){
     float3 current=composite(sky,sky_down,d,camera.current_wind);
     if(camera.cloud_blend.x>=1.0)return current;
@@ -75,7 +88,7 @@ float3 srgb_decode(float3 c){float3 s=saturate(c);return float3(s.x<=0.04045?s.x
     float2 ndc=float2(2.0*pixel.x/camera.viewport_read_sdr.x-1.0,1.0-2.0*pixel.y/camera.viewport_read_sdr.y);
     float4 a=mul(camera.inverse_vp,float4(ndc,0.75,1.0));float4 b=mul(camera.inverse_vp,float4(ndc,0.25,1.0));
     float3 direction=normalize(b.xyz/b.w-a.xyz/a.w);
-    float3 rgb=sample_visible(direction)*camera.viewport_read_sdr.z;
+    float3 rgb=(camera.cloud_blend.z>0.5?live_composite(direction,pixel.xy):sample_visible(direction))*camera.viewport_read_sdr.z;
     if(camera.viewport_read_sdr.w>0.5){
         rgb=sdr_grade(rgb*exp2(exposure.Load(int3(0,0,0)).x));
         float n=noise.Load(int3(int2(floor(pixel.xy)) & int2(63,63),0));

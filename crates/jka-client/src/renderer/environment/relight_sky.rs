@@ -15,7 +15,7 @@ pub(in crate::renderer) struct Slot {
     /// Engine-space upward diffuse irradiance for the analytic Vanilla model cube.
     vanilla_rgb: [f32; 3],
     model_key: u64,
-    direct_key: Option<[u32; 3]>,
+    direct_key: Option<[u32; 5]>,
     tint_pipeline: Option<wgpu::ComputePipeline>,
 }
 
@@ -75,6 +75,16 @@ fn authored_atlas(layout: CubeUvLayout, rgb: [f32; 3]) -> Vec<u16> {
 impl Renderer {
     pub(in crate::renderer) fn uses_resolved_sky_slot(&self) -> bool {
         self.sky_backend == 0 || self.relight_sky_color_mode != 0 || self.relight_sun_color_mode != 0
+            || (self.sun_override && self.snow_light_weight() > 0.0)
+    }
+
+    /// Chromaticity for native sky atlases: the sky colour override, shifted
+    /// by snow weather. Without an override the native hue is unknown on the
+    /// CPU, so a partial snow strength blends from neutral.
+    fn relit_native_sky_tint(&self) -> Option<[f32; 3]> {
+        let base = self.sky_color_override();
+        if self.snow_light_weight() <= 0.0 { return base; }
+        Some(self.snow_shift_sky(base.unwrap_or([1.0; 3])))
     }
 
     fn sky_color_override(&self) -> Option<[f32; 3]> {
@@ -85,7 +95,7 @@ impl Renderer {
         }
     }
 
-    fn vanilla_sky_rgb(&self) -> Option<[f32; 3]> {
+    pub(in crate::renderer) fn vanilla_sky_rgb(&self) -> Option<[f32; 3]> {
         let world = self.world.as_ref()?;
         let authored = world.authored_sky_light.unwrap_or_else(|| {
             // No compiler light directive: use the actual decoded primary sky
@@ -110,7 +120,7 @@ impl Renderer {
     pub(in crate::renderer) fn cached_relight_environment_key(&self) -> Option<u64> {
         if !self.sun_override || !matches!(self.relighting_mode, 1 | 2) || self.sky_world_lighting_strength <= 0.0 { return None; }
         if self.sky_backend == 0 {
-            let rgb = self.vanilla_sky_rgb()?;
+            let rgb = self.snow_sky_rgb()?;
             let sun = self.relit_celestial();
             let world = self.world.as_ref()?;
             return Some(hash_config(&(0x56414e494c4c4153u64, world.remap_asset_hash, rgb.map(f32::to_bits),
@@ -118,9 +128,10 @@ impl Renderer {
         }
         let base = self.native_relight_environment_key()?;
         if base == 0 || !self.uses_resolved_sky_slot() { return Some(base); }
-        let color = self.sky_color_override().map(|c| c.map(f32::to_bits));
+        let color = self.relit_native_sky_tint().map(|c| c.map(f32::to_bits));
         let solar = (self.relight_sun_color_mode != 0).then(|| self.relit_sun().color.map(f32::to_bits));
-        Some(hash_config(&(0x52454c4954474854u64, self.sky_backend, base, color, solar, self.relight_sun_color_mode)).max(1))
+        Some(hash_config(&(0x52454c4954474854u64, self.sky_backend, base, color, solar, self.relight_sun_color_mode,
+            self.snow_light_key())).max(1))
     }
 
     /// Publish an immutable lighting snapshot at a frame boundary. Vanilla
@@ -128,7 +139,10 @@ impl Renderer {
     /// small atlas transform on a new lighting key, never an atmosphere bake.
     pub(in crate::renderer) fn tick_relight_sky(&mut self) {
         if self.sun_override {
-            let direct_key = self.relit_sun().color.map(f32::to_bits);
+            let [r, g, b] = self.relit_sun().color.map(f32::to_bits);
+            // The snow light also scales intensity; refresh when it toggles.
+            let snow = self.snow_light_key();
+            let direct_key = [r, g, b, snow as u32, (snow >> 32) as u32];
             if self.relight_sky.direct_key != Some(direct_key) {
                 self.relight_sky.direct_key = Some(direct_key);
                 self.update_lighting_settings();
@@ -146,7 +160,7 @@ impl Renderer {
         let sun = self.relit_celestial();
         let toward = -Vec3::from_array(sun.direction);
         if self.sky_backend == 0 {
-            let Some(rgb) = self.vanilla_sky_rgb() else { return; };
+            let Some(rgb) = self.snow_sky_rgb() else { return; };
             let light = CelestialLight { direction: toward, color: Vec3::from_array(sun.color),
                 intensity: sun.intensity / 255.0 * crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY,
                 night: self.blue_water_night() };
@@ -166,7 +180,7 @@ impl Renderer {
         }
         let Some(base_key) = self.native_relight_environment_key() else { return; };
         if !self.native_relight_environment_current(base_key) { return; }
-        let color = self.sky_color_override();
+        let color = self.relit_native_sky_tint();
         let mut light = match self.native_relight_sky_light() { Some(light) => light, None => return };
         if !light.night { light.color = Vec3::from_array(sun.color); }
         let solar_dir = -Vec3::from_array(self.active_sun().direction);

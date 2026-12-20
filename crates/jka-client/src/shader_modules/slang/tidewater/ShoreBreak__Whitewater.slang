@@ -164,7 +164,7 @@ LipOut vs(uint vertex:SV_VertexID, uint instance:SV_InstanceID) {
     float4 wa=(instance%2==0)?a.wave:a.tail;
     float4 wz=(instance%2==0)?z.wave:z.tail;
     float t=control.drive.z;
-    if(max(wa.w,wz.w)<=0. || abs(wa.x-wz.x)>.8 || abs(wa.z-wz.z)>.4) return o;
+    if(max(wa.w,wz.w)<=0. || !sameFront(wa,wz) || abs(wa.z-wz.z)>.4) return o;
     // Cull whole segments. Sending individual vertices to the clip plane
     // makes stretched triangles across the edge of a curling sheet.
     float span=sqrt(max(wa.y,wz.y)/BRK_HREF);
@@ -256,7 +256,7 @@ float2 spillWhite(Brk b, float3 P, float t) {
   return float2(smoothstep(0.0, 0.12, age) * lower * back * dens * (1.0 - smoothstep(0.05, 0.3, tn)) * 0.9,
               (0.8 + 0.36 * clamp(n - 0.4, 0.0, 0.5)) * lerp(1.06, 0.72, smoothstep(0.15, 0.95, dd)));
 }
-float4 lipMain(LipOut i,bool gl_FrontFacing) {
+float4 lipMain(LipOut i) {
   float4 gl_FragColor=(float4)(0.);
   float3 vWorld=i.local, vNrm=i.normal;
   float4 vLip=i.lip,vLip2=i.lip2,vLip3=i.lip3;
@@ -276,6 +276,7 @@ float4 lipMain(LipOut i,bool gl_FrontFacing) {
     float3 viewDir=normalize(cameraPosition-vWorld);
     float facing=smoothstep(0.02,0.32,viewDir.z);
     float k = lerp(0.06, 0.30, foot) * cover * facing;
+    k*=smoothstep(4.,4.55,row)*(1.-smoothstep(5.8,6.,row));
     gl_FragColor = float4(float3(.018,.079,.097) * k, k);
     return gl_FragColor;
   }
@@ -288,13 +289,16 @@ float4 lipMain(LipOut i,bool gl_FrontFacing) {
   if (vLip.z<=0. || row>=4.) discard;
   sw*=.37*smoothstep(BRK_TB,BRK_TE+.055,vLip2.x)*(1.-smoothstep(.0,.125,vLip2.x));
   float tn = vLip2.x, fl = vLip2.y;
-  float born = smoothstep(BRK_TB + 0.02 * spillK, BRK_TB + lerp(0.08, 0.22, spillK), tn);
-  born*=smoothstep(BRK_TE-.044,BRK_TE+.069,tn);
+  float born = smoothstep(BRK_TB + .02*spillK,BRK_TE+.095,tn);
   float gone=1.-smoothstep(-.012,.17,tn);
   float3 V = normalize(cameraPosition - P);
   float3 N = normalize(vNrm);
-  if (!gl_FrontFacing) N = -N;
+  // The closed ribbon already accounts for the full water path in w.
+  // Shading its exit skin again puts a second Fresnel rim over the jet.
+  // Select the entry skin in local space, including when viewed from below.
   float nv0 = dot(N, V);
+  float entry=smoothstep(-.12,.045,nv0);
+  if(entry<=0.) discard;
   if (nv0 < 0.05) N = normalize(N + V * (0.05 - nv0));
   float sg = vLip.y, w = vLip.z;
   float sk = vLip3.x, lenT = vLip3.y, lenD = vLip3.z;
@@ -303,7 +307,7 @@ float4 lipMain(LipOut i,bool gl_FrontFacing) {
   float pxW = 2.0 * vViewZ / (abs(frame.proj[1][1]) * frame.resolution.y);
   float nearK = 1.0 - smoothstep(1.5, 3.5, vViewZ);
   float late = smoothstep(-0.05, 0.0, tn);
-  float wet = sg > 0.35 ? smoothstep(-0.012, -0.002, vLip.w) : 1.0;
+  float wet = lerp(1.,smoothstep(-.012,-.002,vLip.w),smoothstep(.25,.45,sg));
   float nFt = 0.6 * sb_gnoise(float2(P.x * 40.0 + b.seed * 17.0, dK * 22.0 - fl * 3.0)) + 0.4 * sb_gnoise(float2(P.x * 95.0 - b.seed * 5.0, dK * 45.0 + 3.0));
 
   float edgeTear=smoothstep(.002,.075,lenD);
@@ -479,18 +483,19 @@ float4 lipMain(LipOut i,bool gl_FrontFacing) {
   gl_FragColor = float4(emit, alpha) * (born * gone * wet);
   float3 fs = shadeFoam(normalize(lerp(N, float3(0.0, 1.0, 0.0), 0.6)), spillW,uSunDir) * swv.y;
   gl_FragColor = gl_FragColor * (1.0 - spillW) + float4(fs * spillW, spillW) * wet;
-  return gl_FragColor;
+  return gl_FragColor*entry;
 }
 [shader("fragment")]
 void fs_back(LipOut i) {
     if(any(i.world.xz<control.bounds.xy) || any(i.world.xz>control.bounds.zw)) discard;
-    if(i.lip.x>=4. || i.lip.w<.002 || i.lip.z<-.001 || breakEdge(i.world.xz,control.grid)<.5) discard;
+    if(i.lip.x>=4. || i.lip.w<.002 || i.lip.z<=0. || i.wave.w<.01) discard;
+    if(i.lip2.x<BRK_TB || i.lip2.x>.18) discard;
 }
 
 [shader("fragment")]
-float4 fs(LipOut i, bool front:SV_IsFrontFace):SV_Target0 {
+float4 fs(LipOut i):SV_Target0 {
     if(any(i.world.xz<control.bounds.xy) || any(i.world.xz>control.bounds.zw)) discard;
-    float4 col=lipMain(i,front)*i.wave.w*smoothstep(.12,.45,1./i.pos.w);
+    float4 col=lipMain(i)*i.wave.w*smoothstep(.12,.45,1./i.pos.w);
     if(col.a<.003) discard;
     col.rgb*=lerp(float3(1,1,1),frame.skyIrradiance,frame.night);
     return col;

@@ -32,6 +32,11 @@ struct NinjaFogSegment {
 
 const NINJA_CM_PER_MAP_UNIT: f32 = 2.54;
 
+// Fog_Mist renders no MaterialSetupCS height-fog medium in its volume.
+fn ninja_volume_medium(world: vec3<f32>) -> vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
 fn ninja_fog_emission_integral(optical_depth: f32, transmittance: f32) -> f32 {
     if (optical_depth < 1.0e-4) {
         return 1.0 - 0.5 * optical_depth;
@@ -119,3 +124,7 @@ fn ninja_fog_segment(
     let optical_depth = sample.extinction * metres;
     return NinjaFogSegment(optical_depth, sample.albedo * optical_depth, sample.emission * metres);
 }
+
+// Host light for the shared Ninja volume stages: the scene sun and white ambient.
+fn ninja_host_sun() -> vec4<f32> { return settings.sun_color_intensity; }
+fn ninja_host_ambient() -> vec3<f32> { return vec3<f32>(1.0); }

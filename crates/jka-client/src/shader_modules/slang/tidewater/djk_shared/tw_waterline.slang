@@ -24,6 +24,8 @@ struct UnderwaterParams {
 	float enabled;
 	float torchBeam;
 	float hasShafts;
+	// r_tidewaterFrozen: share of the light reaching the water under the slush (1 open sea)
+	float iceLight;
 };
 [[vk::binding(0, 0)]] ConstantBuffer<Frame> frame;
 [[vk::binding(1, 0)]] SamplerState smpLinearRepeat;

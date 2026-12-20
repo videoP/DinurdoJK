@@ -674,6 +674,10 @@ impl LocalPlayer {
         Ok(())
     }
 
+    pub(crate) fn set_snow_ground_contacts(&mut self, enabled: bool) {
+        self.deformation_shim.set_any_ground(enabled);
+    }
+
     pub fn take_deformation_stamps(&mut self) -> Vec<SurfaceDeformationStamp> {
         self.deformation_shim.take_pending()
     }

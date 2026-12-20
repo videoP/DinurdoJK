@@ -564,48 +564,55 @@ pub(crate) fn visible_jka_chars(value: &str) -> usize {
     visible
 }
 
-pub(in crate::ui) fn center_print_lines(value: &str) -> Vec<String> {
-    // OpenJK's CG_DrawCenterString wraps each source line at 50 characters and
-    // prefers a whitespace break when possible. Keep color escapes zero-width.
-    let mut lines = Vec::new();
-    for source in value.split('\n') {
-        let source = source.trim_end_matches('\r');
-        if source.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
-        let chars: Vec<char> = source.chars().collect();
-        let mut start = 0usize;
-        while start < chars.len() {
-            let mut index = start;
-            let mut visible = 0usize;
-            let mut last_space = None;
-            while index < chars.len() && visible < 50 {
-                if let Some((skip, _)) = crate::ui::text::color_escape_chars(&chars, index, 1.0) {
-                    index += skip;
-                    continue;
-                }
-                if chars[index].is_whitespace() {
-                    last_space = Some(index);
-                }
-                index += 1;
-                visible += 1;
-            }
-            if index >= chars.len() {
-                let tail: String = chars[start..].iter().collect();
-                lines.push(tail.trim().to_owned());
-                break;
-            }
-            let cut = last_space.filter(|space| *space > start).unwrap_or(index);
-            let head: String = chars[start..cut].iter().collect();
-            lines.push(head.trim_end().to_owned());
-            start = cut;
-            while start < chars.len() && chars[start].is_whitespace() {
-                start += 1;
-            }
+/// Port of CG_CenterPrint's line count plus CG_DrawCenterString's wrapping
+/// (TaystJK/JAPRO, identical). Returns the drawn lines and `cg.centerPrintLines`.
+///
+/// The count is deliberately not the drawn line count: the C counter `i` is
+/// never reset at '\n', so long multi-line prints over-count and sit higher.
+/// Colour escapes are real characters in both the count and the 50-column cut.
+pub(in crate::ui) fn center_print_layout(value: &str) -> (Vec<String>, usize) {
+    let chars: Vec<char> = value.chars().take(1023).collect(); // char centerPrint[1024]
+
+    let mut count = 1usize;
+    let mut i = 0usize;
+    for &c in &chars {
+        i += 1;
+        if i >= 50 {
+            i = 0;
+            count += 1;
+        } else if c == '\n' {
+            count += 1;
         }
     }
-    lines
+
+    // BG_IsWhiteSpace: space, newline, NUL.
+    let ws = |c: char| c == ' ' || c == '\n' || c == '\0';
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    loop {
+        let at = |k: usize| chars.get(start + k).copied().unwrap_or('\0');
+        let mut l = 0usize;
+        while l < 50 && at(l) != '\0' && at(l) != '\n' {
+            l += 1;
+        }
+        let mut end = l;
+        if l > 0 && !ws(at(l)) && !ws(at(l - 1)) {
+            // Cut a word: back up to the last whitespace, else keep the mid-word cut.
+            if let Some(counter) = (0..l.saturating_sub(1)).rev().find(|&k| ws(at(k))) {
+                end = counter;
+                l = counter + 1;
+            }
+        }
+        lines.push(chars[start..start + end].iter().collect());
+        if at(l) == '\n' {
+            l += 1;
+        }
+        if at(l) == '\0' {
+            break;
+        }
+        start += l;
+    }
+    (lines, count)
 }
 
 #[derive(Clone, Copy)]

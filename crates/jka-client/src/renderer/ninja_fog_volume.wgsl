@@ -5,6 +5,8 @@
 // Host integration: UE's directional/sky/local light injection is replaced by
 // the host froxel lighting terms (ambient, CSM sun, clustered local lights), so
 // map lights light the fog. Everything else follows the UE source.
+// The group 1 bridge supplies ninja_host_sun() (colour, intensity) and
+// ninja_host_ambient() (ambient hue).
 
 @group(2) @binding(0) var<uniform> nv: NinjaVolumeParams;
 @group(2) @binding(1) var nv_history: texture_3d<f32>;
@@ -19,12 +21,13 @@ fn nv_host_lighting(world: vec3<f32>, grid_coordinate: vec3<u32>) -> vec3<f32> {
     let ray = to_point / max(radial, 1.0e-4);
     let g = nv.misc.w;
     let ambient_scale = select(0.28, 1.0, settings.fog_params.w > 0.001);
-    var light = vec3<f32>(ambient_scale);
+    var light = ninja_host_ambient() * ambient_scale;
     if (settings.sun_direction_enabled.w > 0.5) {
         let sun_direction = normalize(settings.sun_direction_enabled.xyz);
-        let sun_intensity = clamp(settings.sun_color_intensity.w / 250.0, 0.0, 2.0);
+        let host_sun = ninja_host_sun();
+        let sun_intensity = clamp(host_sun.w / 250.0, 0.0, 2.0);
         let phase = phase_henyey_greenstein(dot(ray, -sun_direction), g);
-        light += settings.sun_color_intensity.rgb * phase
+        light += host_sun.rgb * phase
             * shadow_visibility(world, radial) * (0.42 * sun_intensity);
     }
     let froxel = vec3<u32>(
@@ -79,8 +82,12 @@ fn ninja_light_scattering(@builtin(global_invocation_id) gid: vec3<u32>) {
     let fade_start = 0.6;
     let slice_fade = 1.0 - clamp((view_depth / nv.view.w - fade_start) / (1.0 - fade_start), 0.0, 1.0);
     let scale = (NINJA_CM_PER_MAP_UNIT / 100.0) * slice_fade * slice_fade * slice_fade;
-    let extinction = material.extinction * scale;
-    let scattering = material.albedo * extinction;
+    // MaterialSetupCS global medium (the level's height fog, unfaded), then
+    // the voxelized material on top. Zero for instances without one.
+    let medium = ninja_volume_medium(centre);
+    let material_extinction = material.extinction * scale;
+    let extinction = material_extinction + medium.w;
+    let scattering = material.albedo * material_extinction + medium.rgb;
     let emissive = material.emission * scale;
 
     var scattering_and_extinction = vec4<f32>(lighting * scattering + emissive, extinction);

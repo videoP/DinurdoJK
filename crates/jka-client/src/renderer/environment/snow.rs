@@ -60,6 +60,8 @@ pub(in crate::renderer) struct SnowShellGpu {
     // chunk when the field centre approaches it. Runtime footsteps never rebuild
     // a chunk; the persistent Snowflow field moves its vertices on the GPU.
     pub(in crate::renderer) source: Arc<SnowSource>,
+    /// Bumped when the active source changes; stale worker results are dropped.
+    pub(in crate::renderer) generation: u64,
     pub(in crate::renderer) chunks: BTreeMap<(i32, i32), SnowShellChunk>,
     /// Cells handed to the worker pool whose result has not been collected yet.
     pub(in crate::renderer) pending: HashSet<(i32, i32)>,
@@ -83,6 +85,7 @@ pub(in crate::renderer) struct SnowSource {
 
 /// A chunk tessellated on a worker, waiting to become a GPU buffer.
 pub(in crate::renderer) struct SnowChunkBuild {
+    pub(in crate::renderer) generation: u64,
     pub(in crate::renderer) cell: (i32, i32),
     pub(in crate::renderer) vertices: Vec<GpuVertex>,
     pub(in crate::renderer) draws: Vec<SnowShellDraw>,
@@ -216,12 +219,43 @@ pub(in crate::renderer) fn create_snow_shell_gpu(
     vertices: &[GpuVertex],
     coarse_sources: &[DrawBatch],
 ) -> SnowShellGpu {
+    let snow = collect_snow_source(vertices, coarse_sources, 0.35, |source| {
+        u32::from(source.surface_material) == MATERIAL_SNOW && source.pipeline.class != DrawClass::Sky
+    });
+    let id_capacity = 1 << 16;
+    let (results_tx, results_rx) = mpsc::channel();
+    rverbose!(
+        1,
+        "Snowflow overlay: {} source triangle(s) in {} chunk cell(s); {:.0}u chunks tessellated to a {:.1}u lattice on demand within {:.0}u of the field centre",
+        snow.triangles.len(),
+        snow.cells.len(),
+        SNOW_SHELL_CHUNK_SIZE,
+        SNOW_SHELL_TESSELLATION,
+        SNOW_SHELL_DRAW_RADIUS,
+    );
+    SnowShellGpu {
+        source: Arc::new(snow),
+        generation: 0,
+        chunks: BTreeMap::new(),
+        pending: HashSet::new(),
+        results_tx,
+        results_rx: Mutex::new(results_rx),
+        legacy_dlight_surface_id_buffer: snow_id_buffer(device, id_capacity),
+        id_capacity,
+        stats: SnowShellStats::default(),
+    }
+}
+
+fn collect_snow_source(
+    vertices: &[GpuVertex],
+    coarse_sources: &[DrawBatch],
+    min_up: f32,
+    keep: impl Fn(&DrawBatch) -> bool,
+) -> SnowSource {
     let mut source_triangles = Vec::<SnowSourceTriangle>::new();
     let mut cells = HashMap::<(i32, i32), Vec<u32>>::new();
     for (coarse_batch_index, source) in coarse_sources.iter().enumerate() {
-        if u32::from(source.surface_material) != MATERIAL_SNOW
-            || source.pipeline.class == DrawClass::Sky
-        {
+        if !keep(source) {
             continue;
         }
         let start = usize::try_from(source.vertices.start).unwrap_or(usize::MAX);
@@ -237,7 +271,7 @@ pub(in crate::renderer) fn create_snow_shell_gpu(
                 + Vec3::from_array(triangle[1].normal)
                 + Vec3::from_array(triangle[2].normal))
             .normalize_or_zero();
-            if normal.y <= 0.35 {
+            if normal.y <= min_up {
                 continue;
             }
             let index = source_triangles.len() as u32;
@@ -260,30 +294,7 @@ pub(in crate::renderer) fn create_snow_shell_gpu(
         }
     }
 
-    let id_capacity = 1 << 16;
-    let (results_tx, results_rx) = mpsc::channel();
-    rverbose!(
-        1,
-        "Snowflow overlay: {} source triangle(s) in {} chunk cell(s); {:.0}u chunks tessellated to a {:.1}u lattice on demand within {:.0}u of the field centre",
-        source_triangles.len(),
-        cells.len(),
-        SNOW_SHELL_CHUNK_SIZE,
-        SNOW_SHELL_TESSELLATION,
-        SNOW_SHELL_DRAW_RADIUS,
-    );
-    SnowShellGpu {
-        source: Arc::new(SnowSource {
-            triangles: source_triangles,
-            cells,
-        }),
-        chunks: BTreeMap::new(),
-        pending: HashSet::new(),
-        results_tx,
-        results_rx: Mutex::new(results_rx),
-        legacy_dlight_surface_id_buffer: snow_id_buffer(device, id_capacity),
-        id_capacity,
-        stats: SnowShellStats::default(),
-    }
+    SnowSource { triangles: source_triangles, cells }
 }
 
 /// How far beyond the draw radius chunks are prepared, so a moving player finds
@@ -423,6 +434,9 @@ impl SnowShellGpu {
             let Ok(built) = receiver.try_recv() else {
                 break;
             };
+            if built.generation != self.generation {
+                continue;
+            }
             self.pending.remove(&built.cell);
             // The player may have moved on while the worker was busy.
             if Self::cell_distance(built.cell, center) > evict_distance {
@@ -488,6 +502,7 @@ impl SnowShellGpu {
                     break;
                 }
                 let source = Arc::clone(&self.source);
+                let generation = self.generation;
                 let results = self.results_tx.clone();
                 self.pending.insert(cell);
                 spawn_snow_shell_job(move || {
@@ -496,6 +511,7 @@ impl SnowShellGpu {
                     let build_ms = started.elapsed().as_secs_f64() * 1000.0;
                     // The shell is gone (map unloaded) when the receiver is.
                     let _ = results.send(SnowChunkBuild {
+                        generation,
                         cell,
                         vertices,
                         draws,

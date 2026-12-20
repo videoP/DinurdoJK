@@ -1,6 +1,117 @@
 // BSP surface family. Route selectors are resolved by build-time composition,
 // not by Slang or GPU execution. Keep the existing arithmetic and ordering.
 // Private-only code is injected from the Ninja repository, never stored here.
+// r_snowGroundLight (weather_surface.wind.z; sky color RGB8 in
+// occlusion_size.w). The lightmap keeps its brightness (the map's own shadows
+// and falloff); its color is replaced. Sun share = facing the active sun x CSM
+// visibility, so sunlit ground takes the sun color and shade the sky color.
+// Inputs are the active sun and sky color resolvers, not the relight bake.
+uint snow_ground_light_mode() {
+    return uint(clamp(weather_surface.wind.z, 0.0, 3.0) + 0.5);
+}
+
+float snow_light_luminance(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+// Luminance-normalized hue; neutral for black or missing colors.
+float3 snow_light_hue(float3 c) {
+    let y = snow_light_luminance(c);
+    return djk_select(float3(1.0), max(c, float3(0.0)) / y, y > 1e-4);
+}
+
+float3 snow_light_sky_hue() {
+    let packed = weather_surface.occlusion_size.w;
+    if (packed == 0u) { return float3(1.0); }
+    return snow_light_hue(float3(float(packed & 255u), float((packed >> 8u) & 255u),
+        float((packed >> 16u) & 255u)) / 255.0);
+}
+
+float snow_light_sun_share(VertexOut input, float3 normal) {
+    let travel = weather_surface.sun_direction.xyz;
+    if (travel.y >= 0.0 || weather_surface.sun_direction.w <= 0.0
+        || dot(travel, travel) < 1e-6) { return 0.0; }
+    let facing = max(dot(normalize(normal), -normalize(travel)), 0.0);
+    var visibility = 1.0;
+    if ((ENABLE_CASCADED_SHADOWS && shadow_settings.light_direction_enabled.w > 0.5)) {
+        visibility = snow_light_luminance(sun_shadow_transmission(input, normal));
+    }
+    return facing * visibility;
+}
+
+// Modes 1/2: the light on the snow layer.
+float3 snow_light_tint(VertexOut input, float3 normal, float3 light) {
+    let sun_hue = snow_light_hue(weather_surface.sun_radiance.rgb);
+    let hue = lerp(snow_light_sky_hue(), sun_hue, snow_light_sun_share(input, normal));
+    return snow_light_luminance(light) * hue;
+}
+
+// Mode 3: overcast for every lightmapped surface while snowing. The sun is
+// diffused into the sky: sky hue everywhere, sunlit areas at half their light.
+float3 snow_light_overcast(VertexOut input, float3 normal, float3 light) {
+    let sun_share = snow_light_sun_share(input, normal);
+    return snow_light_luminance(light) * (1.0 - 0.5 * sun_share) * snow_light_sky_hue();
+}
+
+// Mode 2: sky reflection, Karis' environment BRDF approximation (UE mobile
+// EnvBRDFApprox) with the sky as the environment at the lightmap's level.
+float3 snow_light_sky_reflection(VertexOut input, NinjaSnowShading snow, float3 light) {
+    let n = normalize(snow.normal);
+    let v = normalize(camera.camera_pos_time.xyz - input.world_position);
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = float4(1.0, 0.0425, 1.04, -0.04);
+    let r = clamp(snow.roughness, 0.02, 1.0) * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    let ab = float2(-1.04, 1.04) * a004 + r.zw;
+    let f0 = 0.08 * snow.specular;
+    let env_brdf = f0 * ab.x + ab.y;
+    return env_brdf * snow_light_luminance(light) * snow_light_sky_hue() * snow.cover;
+}
+
+// Weather snow ground (r_snowGround). MI_Snow_Composite is DefaultLit; UE
+// blends its attributes with the second layer (BlendMaterialAttributes) and
+// shades once. Here the map material is that layer: albedo, normal and
+// roughness arrive blended by cover, and the result is shaded with the
+// renderer's rend2 baked-light model (deluxe, else BSP light-grid direction;
+// rend2 diffuse factor and GGX lobe), independent of r_pbr. UE dielectric
+// F0 = 0.08 * Specular, weighted by the snow layer; Emissive is unlit.
+// `lit` is the lightmapped diffuse; cover 0 leaves it unchanged.
+float3 ninja_snow_ground_light(VertexOut input, float3 geometric_normal, NinjaSnowShading snow,
+    float3 lit_diffuse, float3 lightmap_color, WeatherSurfaceResponse weather) {
+    let geometric_n = normalize(geometric_normal);
+    var l = geometric_n;
+    let deluxe_sample = textureSampleLevel(deluxemap_texture, lightmap_sampler, input.lightmap_uv, 0.0);
+    let jka_direction = deluxe_sample.rgb * 2.0 - float3(1.0);
+    let renderer_direction = float3(jka_direction.x, jka_direction.z, -jka_direction.y);
+    if ((pbr_settings.deluxe.x > 0.5 && deluxe_sample.a > 0.5 && dot(renderer_direction, renderer_direction) >= 1e-5)) {
+        l = normalize(renderer_direction);
+    } else if ((static_lightgrid.origin_enabled.w > 0.5)) {
+        let jka_position = float3(input.world_position.x, -input.world_position.z, input.world_position.y);
+        let uvw = pbr_lightgrid_uvw(jka_position, static_lightgrid.origin_enabled.xyz,
+            static_lightgrid.inv_size.xyz, static_lightgrid.bounds.xyz);
+        let encoded_direction = textureSampleLevel(static_lightgrid_direction, static_lightgrid_sampler, uvw, 0.0);
+        if ((encoded_direction.a > 0.0)) {
+            l = pbr_lightgrid_direction(encoded_direction.rgb, geometric_n);
+        }
+    }
+    PbrSurface surface = (PbrSurface)0;
+    surface.geometric_n = geometric_n;
+    surface.n = normalize(snow.normal);
+    surface.specular_n = weather_reflection_normal(surface.n, weather);
+    surface.v = normalize(camera.camera_pos_time.xyz - input.world_position);
+    surface.roughness = weather_wet_roughness(snow.roughness, weather);
+    surface.metallic = 0.0;
+    surface.ao = 1.0;
+    surface.f0 = float3(0.08 * snow.specular * snow.cover);
+    surface.baked_f0 = surface.f0;
+    StaticPbrLighting initial = (StaticPbrLighting)0;
+    initial.diffuse_factor = float3(1.0);
+    initial.ibl_radiance = lightmap_color;
+    let lit = evaluate_baked_pbr_value(initial, surface, l, lightmap_color, 1.0, true, false);
+    return lit_diffuse * lit.diffuse_factor + lit.specular + snow.emissive * snow.cover;
+}
+
 // @djk-if enhanced
 float4 shade_surface(VertexOut vertex, bool front) {
 // @djk-else
@@ -19,6 +130,10 @@ float4 shade_surface(VertexOut vertex) {
     let classic_fullbright = (classic_flags & CLASSIC_FULLBRIGHT) != 0u;
     let classic_vertex_light = (classic_flags & CLASSIC_VERTEX_LIGHT) != 0u;
     let classic_lightmap_only = (classic_flags & CLASSIC_LIGHTMAP_ONLY) != 0u;
+    // r_lightmap shows the lighting this frame uses (relit lightmap, GI and
+    // lamps) on white: relighting ignores the lightmap-only bit, while
+    // fullbright and vertex light still bypass it.
+    let relight_flags = classic_flags & ~CLASSIC_LIGHTMAP_ONLY;
     let ninja_snow = ENABLE_SURFACE_DEFORMATION && !classic_lightmap_only &&
         ninja_snow_receiver_active(input.shell_kind, material_flags_w(), material_tc_gen(), material_flags());
     var snow = djk_make_NinjaSnowShading(float3(1.0), input.world_normal, 1.0);
@@ -45,6 +160,12 @@ float4 shade_surface(VertexOut vertex) {
         stage_color = float4(
             stage_color.rgb * (float3(1.0) - input.color.rgb),
             stage_color.a);
+    }
+    // r_snowGroundLight 3: opaque vertex-lit stages take the overcast too.
+    let vertex_overcast = (material_flags() & (MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)) == (MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)
+        && classic_flags == 0u && snow_ground_light_mode() == 3u;
+    if ((vertex_overcast)) {
+        stage_color = float4(snow_light_overcast(input, input.world_normal, stage_color.rgb), stage_color.a);
     }
     if (((material_flags() & MATERIAL_FLAG_ALPHA_VERTEX) != 0u)) {
         stage_color.a = stage_color.a * input.color.a;
@@ -212,13 +333,15 @@ float4 shade_surface(VertexOut vertex) {
             discard;
         }
     }
-    let relight_explicit = ENABLE_BAKED_SUN_RELIGHT && classic_flags == 0u
+    let relight_explicit = ENABLE_BAKED_SUN_RELIGHT && relight_flags == 0u
         && explicit_lightmap_stage && input.lightmap_uv.x >= 0.0;
-    let relight_vertex_overlay = ENABLE_BAKED_SUN_RELIGHT && classic_flags == 0u
+    let relight_vertex_overlay = ENABLE_BAKED_SUN_RELIGHT && relight_flags == 0u
         && (material_flags_w() & MATERIAL_FLAG_VERTEX_OVERLAY) != 0u && !explicit_lightmap_stage;
-    let relight_vertex_lit = (ENABLE_BAKED_SUN_RELIGHT && classic_flags == 0u
+    let relight_vertex_lit = (ENABLE_BAKED_SUN_RELIGHT && relight_flags == 0u
         && (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u && (material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u
         && !explicit_lightmap_stage) || relight_vertex_overlay;
+    // Vertex lighting as r_lightmap shows it: relit when relighting ran.
+    var vertex_lighting_view = input.color.rgb;
     if ((relight_explicit || relight_vertex_lit)) {
         let baked = light_bsp_surface(djk_select(input.color.rgb, source_sample.rgb, relight_explicit),
             djk_select(0.0, explicit_lightmap_flux, relight_explicit), input);
@@ -229,20 +352,23 @@ float4 shade_surface(VertexOut vertex) {
             source_sample = float4(baked, djk_select(source_sample.a, 1.0, input.baked_sun_fit.z == 4.0 || composed_lightmap_receiver(input)));
         } else {
             stage_color = float4(material.color.rgb * baked, stage_color.a);
+            vertex_lighting_view = baked;
         }
     }
     // Tidewater: authored light only; explicit/vertex relight is handled in light_bsp_surface.
-    if (ENABLE_TIDEWATER_LIGHTING && classic_flags == 0u && !relight_explicit && !relight_vertex_lit) {
+    if (ENABLE_TIDEWATER_LIGHTING && relight_flags == 0u && !relight_explicit && !relight_vertex_lit) {
         if (explicit_lightmap_stage && input.lightmap_uv.x >= 0.0) {
             source_sample.rgb *= twDirect(input.world_position, input.world_normal);
         } else if (!explicit_lightmap_stage && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX)
             && (material_flags_w() & MATERIAL_FLAG_BAKED_ADDITIVE) == 0u && !vertex_baked_pbr) {
-            stage_color.rgb *= twDirect(input.world_position, input.world_normal);
+            let direct = twDirect(input.world_position, input.world_normal);
+            stage_color.rgb *= direct;
+            vertex_lighting_view *= direct;
         }
     }
     // Blue Water cloud shadows darken the surface's light once: its explicit
     // $lightmap stage or its vertex lighting (the implicit lightmap is below).
-    if (ENABLE_FORWARD_CLOUD_SHADOWS && classic_flags == 0u) {
+    if (ENABLE_FORWARD_CLOUD_SHADOWS && relight_flags == 0u) {
         let cloud_explicit = explicit_lightmap_stage && input.lightmap_uv.x >= 0.0;
         let cloud_vertex = !explicit_lightmap_stage && (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u
             && (material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u;
@@ -252,12 +378,13 @@ float4 shade_surface(VertexOut vertex) {
                 source_sample = float4(source_sample.rgb * cloud, source_sample.a);
             } else {
                 stage_color = float4(stage_color.rgb * cloud, stage_color.a);
+                vertex_lighting_view *= cloud;
             }
         }
     }
     // Sunlight reflected by the water below (water_caustics.slang) adds to the
     // same light: the explicit $lightmap stage or the vertex lighting.
-    if (ENABLE_WATER_CAUSTICS && classic_flags == 0u) {
+    if (ENABLE_WATER_CAUSTICS && relight_flags == 0u) {
         let caustic_explicit = explicit_lightmap_stage && input.lightmap_uv.x >= 0.0;
         let caustic_vertex = !explicit_lightmap_stage && (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u
             && (material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u;
@@ -267,6 +394,7 @@ float4 shade_surface(VertexOut vertex) {
                 source_sample = float4(source_sample.rgb + caustic, source_sample.a);
             } else {
                 stage_color = float4(stage_color.rgb + caustic, stage_color.a);
+                vertex_lighting_view += caustic;
             }
         }
     }
@@ -282,7 +410,22 @@ float4 shade_surface(VertexOut vertex) {
         && input.lightmap_uv.x >= 0.0 && !relight_vertex_lit) {
         base = float4(base.rgb * relit_environment_overlay_gain(input.lightmap_uv, input.world_position, input.world_normal), base.a);
     }
-    if ((ninja_snow)) { base = ninja_snow_apply_albedo(base, snow); }
+    if ((ninja_snow)) {
+        // Vertex-lit receivers (rgbGen vertex) carry their light in the stage
+        // color; the snow layer takes it too instead of replacing it unlit.
+        var lit_snow = snow;
+        if (((material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u)) {
+            var snow_stage = stage_color.rgb;
+            let snow_mode = snow_ground_light_mode();
+            if (((snow_mode == 1u || snow_mode == 2u) && classic_flags == 0u)) {
+                snow_stage = snow_light_tint(input, input.world_normal, snow_stage);
+            } else if ((snow_mode == 3u && classic_flags == 0u && !vertex_overcast)) {
+                snow_stage = snow_light_overcast(input, input.world_normal, snow_stage);
+            }
+            lit_snow.color = snow.color * snow_stage;
+        }
+        base = ninja_snow_apply_albedo(base, lit_snow);
+    }
     let mask_alpha = djk_select(base.a, source_sample.a * material.color.a,
         (material_flags() & MATERIAL_FLAG_MASK_TEXTURE_ALPHA) != 0u);
     if ((ENABLE_ALPHA_TEST && material_alpha_rejects(mask_alpha))) {
@@ -319,8 +462,10 @@ float4 shade_surface(VertexOut vertex) {
         base = float4(weather_wet_albedo(base.rgb, weather) * weather_ripple_relief(weather) * weather_water_depth_tint(weather), base.a);
     }
     let albedo_texel = base_texel_linear(source_sample).rgb;
-    let raw_albedo = djk_select(albedo_texel, albedo_texel * snow.color_scale, ninja_snow && ninja_snow_composite_mode());
-    let albedo = djk_select(base.rgb, raw_albedo * material.color.rgb, vertex_baked_pbr);
+    let raw_albedo = djk_select(albedo_texel, ninja_snow_apply_albedo(float4(albedo_texel, 1.0), snow).rgb, ninja_snow && ninja_snow_composite_mode());
+    // r_lightmap: every added light term (GI, lamps, dlights) lands on white.
+    let albedo = djk_select(djk_select(base.rgb, raw_albedo * material.color.rgb, vertex_baked_pbr),
+        float3(1.0), classic_lightmap_only);
     let source_map_unbaked_receiver = ENABLE_SOURCE_MAP_WORLD
         && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u
         && input.lightmap_uv.x < 0.0
@@ -345,9 +490,10 @@ float4 shade_surface(VertexOut vertex) {
         shared_pbr = evaluate_pbr_surface(input, albedo, surface_uv, weather, shared_frame);
     }
     if ((ninja_snow && ENABLE_PBR)) {
-        shared_pbr.n = snow.normal;
-        shared_pbr.specular_n = weather_reflection_normal(snow.normal, weather);
-        shared_pbr.roughness = weather_wet_roughness(snow.roughness, weather);
+        // layer is 1 on authored snow; weather ground blends over the material.
+        shared_pbr.n = normalize(lerp(shared_pbr.n, snow.normal, snow.layer));
+        shared_pbr.specular_n = weather_reflection_normal(shared_pbr.n, weather);
+        shared_pbr.roughness = weather_wet_roughness(lerp(shared_pbr.roughness, snow.roughness, snow.layer), weather);
 // @djk-if irradiance
     }
     if ((irradiance_pbr_path)) {
@@ -380,22 +526,27 @@ float4 shade_surface(VertexOut vertex) {
         } else if ((classic_vertex_light)) {
             lightmap_color = djk_select(input.color.rgb, float3(1.0), classic_lightmap_only);
         }
-        if ((ENABLE_BAKED_SUN_RELIGHT && classic_flags == 0u
+        if ((ENABLE_BAKED_SUN_RELIGHT && relight_flags == 0u
             && (material_flags() & MATERIAL_FLAG_EXTRA_STATIC_LIGHTSTYLE) == 0u)) {
             lightmap_color = light_bsp_surface(lightmap_color, lightmap_sample.a, input);
             if ((lighting_settings.baked_sun_debug_mode.x != 0u)) {
                 return float4(lightmap_color, base.a);
             }
         }
-        else if (ENABLE_TIDEWATER_LIGHTING && classic_flags == 0u) {
+        else if (ENABLE_TIDEWATER_LIGHTING && relight_flags == 0u) {
             lightmap_color *= twDirect(input.world_position, input.world_normal);
         }
-        if (ENABLE_FORWARD_CLOUD_SHADOWS && classic_flags == 0u) {
+        if (ENABLE_FORWARD_CLOUD_SHADOWS && relight_flags == 0u) {
             lightmap_color *= forward_cloud_gain(input.world_position, input.world_normal);
         }
-        if (ENABLE_WATER_CAUSTICS && classic_flags == 0u) {
+        if (ENABLE_WATER_CAUSTICS && relight_flags == 0u) {
             lightmap_color += water_caustic_light(input.world_position, input.world_normal);
         }
+        let snow_light_mode = snow_ground_light_mode();
+        if ((snow_light_mode == 3u && classic_flags == 0u)) {
+            lightmap_color = snow_light_overcast(input, input.world_normal, lightmap_color);
+        }
+        let unlit_albedo = base.rgb;
         if ((classic_lightmap_only)) {
             base = float4(lightmap_color, base.a);
         } else {
@@ -407,6 +558,21 @@ float4 shade_surface(VertexOut vertex) {
             let baked = static_baked_pbr(input, albedo, surface_uv, pbr_lightmap, weather, shared_frame, shared_pbr);
             base = float4(rend2_baked_color(albedo, pbr_lightmap, baked.diffuse_factor, baked.specular, pbr_settings.values.w != 0u), base.a);
             reflection_lighting = baked.ibl_radiance;
+        }
+        // Not over the rend2 PBR branch above, which already shades the blended normal.
+        if ((ninja_snow && snow.cover > 0.0 && classic_flags == 0u
+            && !(ENABLE_PBR && ENABLE_DELUXE && has_pbr_brdf_map))) {
+            var snow_light = lightmap_color;
+            var snow_lit = base.rgb;
+            if ((snow_light_mode == 1u || snow_light_mode == 2u)) {
+                snow_light = snow_light_tint(input, vertex.world_normal, lightmap_color);
+                snow_lit = lerp(base.rgb, implicit_lightmap_rgb(unlit_albedo, snow_light), snow.cover);
+            }
+            var shaded = ninja_snow_ground_light(input, vertex.world_normal, snow, snow_lit, snow_light, weather);
+            if ((snow_light_mode == 2u)) {
+                shaded += snow_light_sky_reflection(input, snow, snow_light);
+            }
+            base = float4(shaded, base.a);
         }
     }
     if ((ENABLE_PBR && ENABLE_DELUXE && has_pbr_brdf_map && classic_flags == 0u
@@ -423,7 +589,7 @@ float4 shade_surface(VertexOut vertex) {
         return base;
     }
     if ((classic_lightmap_only && (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u && !has_lightmap)) {
-        base = float4(djk_select(input.color.rgb, float3(1.0), classic_vertex_light), base.a);
+        base = float4(djk_select(vertex_lighting_view, float3(1.0), classic_vertex_light), base.a);
     }
     // Ambient occlusion, sun shadow, reflection and dynamic receivers.
     if ((ENABLE_STATIC_BSP_AO && (camera.render_flags.y & 1u) != 0u && classic_flags == 0u
@@ -513,10 +679,10 @@ float4 shade_surface(VertexOut vertex) {
         }
 // @djk-if explicit_lightmap
 // @djk-if enhanced
-    } else if ((explicit_lightmap_stage && classic_flags == 0u
+    } else if ((explicit_lightmap_stage && relight_flags == 0u
         && (material_flags_w() & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP) != 0u)) {
 // @djk-else
-    } else if ((ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) && explicit_lightmap_stage && classic_flags == 0u
+    } else if ((ENABLE_POINT_LIGHTS || ENABLE_AREA_LIGHTS) && explicit_lightmap_stage && relight_flags == 0u
         && (material_flags_w() & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP) != 0u) {
 // @djk-endif
 // @djk-endif
@@ -537,7 +703,7 @@ float4 shade_surface(VertexOut vertex) {
     if ((ENABLE_WEATHER_SURFACE && (wetness > 0.001 || puddle > 0.001))) {
         base = float4(base.rgb + weather_surface_coat(input, weather) + weather_sun_glint(input, weather), base.a);
     }
-    if ((ENABLE_PBR && (material_flags() & MATERIAL_FLAG_EMISSIVE_MAP) != 0u)) {
+    if ((ENABLE_PBR && !classic_lightmap_only && (material_flags() & MATERIAL_FLAG_EMISSIVE_MAP) != 0u)) {
         base = float4(base.rgb + textureSample(emissive_texture, base_sampler, surface_uv).rgb, base.a);
     }
     if ((authored_portal_sampled)) {

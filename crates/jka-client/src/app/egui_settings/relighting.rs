@@ -21,6 +21,7 @@ impl App {
         self.video.promote_shader_glow = d.promote_shader_glow;
         self.video.promote_shader_additive = d.promote_shader_additive;
         self.video.promote_shader_emissive = d.promote_shader_emissive;
+        self.video.glow_light_estimate = d.glow_light_estimate;
         self.video.emissive_area_lights = d.emissive_area_lights;
         self.video.sky_world_light_isolation = d.sky_world_light_isolation;
         self.video.sky_world_gain_mode = d.sky_world_gain_mode;

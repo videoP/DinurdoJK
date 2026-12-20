@@ -14,6 +14,8 @@ use whitewater::{Spray, SprayPrograms};
 /// The break band's reach follows the patch cells in the same buffer:
 /// (shoreward, seaward, 0, 0) metres (cdlodBreakLevels in the water shader).
 const ZONE_BYTES: usize = 16;
+// BreakHistory in tw_breaker.slang, two raw and two filtered float4 records.
+const HISTORY_STRIDE: usize = 64;
 
 pub(super) struct Field {
     pub sky: wgpu::Buffer,
@@ -323,7 +325,7 @@ impl OceanGpu {
         };
         let controls = self.settings.tidewater;
         let source = source.filter(|_| {
-            controls.shore_break
+            controls.shore_break_on()
                 && controls.shore_strength > 0.0
                 && self.settings.blue_water_waves.height > 0.0
         });
@@ -673,10 +675,15 @@ impl Simulation {
         let history = buffer(
             device,
             "ShoreBreak crest history",
-            LIMIT * 32,
+            LIMIT * HISTORY_STRIDE,
             U::STORAGE | U::COPY_SRC,
         );
-        let previous = buffer(device, "ShoreBreak previous crests", LIMIT * 32, U::STORAGE);
+        let previous = buffer(
+            device,
+            "ShoreBreak previous crests",
+            LIMIT * HISTORY_STRIDE,
+            U::STORAGE,
+        );
         let slices = &field.slices;
         let flow = [texture(device, SIZE as u32), texture(device, SIZE as u32)];
         fn b(buf: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
@@ -901,7 +908,7 @@ impl Simulation {
             0,
             &self.previous,
             0,
-            u64::from(self.point_count) * 32,
+            u64::from(self.point_count) * HISTORY_STRIDE as u64,
         );
     }
 }

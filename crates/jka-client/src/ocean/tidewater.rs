@@ -147,6 +147,23 @@ pub struct TidewaterSettings {
     /// r_tidewaterFftSpread: split each update over the frames of its period
     /// (rows, then columns and mips) instead of one burst.
     pub fft_spread: bool,
+    /// r_tidewaterFrozen: 0 off (the TW_FROZEN water variant compiled out). On,
+    /// the base slush covers the whole sea, calms it (`resolved`) and dims the
+    /// light under it (ICE_LIGHT); the value is the pancake floe coverage.
+    pub frozen: f32,
+    /// r_tidewaterFrozenFloeScale: pancake floe size over the GLSL Studies
+    /// original (0.3-1.6 m floes in a 6 m tile at 1).
+    pub floe_scale: f32,
+}
+
+/// Share of the light reaching the water under a full slush cover
+/// (WaterMaterial__depthFull TW_ICE_LIGHT, the same constant).
+const ICE_LIGHT: f32 = 0.25;
+
+/// Light under the cover for r_tidewaterFrozen `frozen` (1 = open sea): the
+/// base slush covers the whole sea whenever it is on.
+pub(crate) fn ice_light(frozen: f32) -> f32 {
+    if frozen > 0.0 { ICE_LIGHT } else { 1.0 }
 }
 
 pub(crate) const DEFAULT_SNOW_COLOR: [f32; 3] = [0.9, 1.0, 0.95];
@@ -173,7 +190,7 @@ impl Default for TidewaterSettings {
         Self { shore_break: true, shore_strength: 1.0, shore_full_sea: false, fetch: 120.0, whitecaps: 0.5, map_authoring: true, source_hints: true, ab: 0, lod_range_factor: 2.5,
             water_color: DEFAULT_WATER_COLOR, scattering_color: DEFAULT_SCATTERING_COLOR,
             crest_color: DEFAULT_CREST_COLOR, caustics: 0, ninja_caustics_gain: 1.0, shafts_strength: 1.0, ponlai_sea: false, snow_density: 1.0, snow_color: DEFAULT_SNOW_COLOR,
-            dive_lamp: 1.0, dive_lamp_range: 8.0, dive_lamp_cone: 32.5, break_detail: 1, fft_rate: 48.0, fft_spread: true }
+            dive_lamp: 1.0, dive_lamp_range: 8.0, dive_lamp_cone: 32.5, break_detail: 1, fft_rate: 48.0, fft_spread: true, frozen: 0.0, floe_scale: 3.0 }
     }
 }
 
@@ -245,6 +262,28 @@ impl TidewaterSettings {
         TidewaterConditions { wind: 20.0, fetch: 900.0, chop: 1.2, swell: 1.0, whitecaps: 1.0 },
     ];
 
+    /// Light under the r_tidewaterFrozen cover (1 = open sea): both underwater
+    /// composites dim everything below the surface by it.
+    pub(crate) fn ice_light(&self) -> f32 { ice_light(self.frozen) }
+
+    /// The wave height (m) the shared controls give this sea, after the frozen calming:
+    /// the reference height over the resolved swell energy.
+    fn frozen_wave_height(&self, ocean: &super::OceanSettings) -> f32 {
+        let r = self.resolved(ocean);
+        Self::reference_waves().height * ((r.swell_scale / 0.48).max(r.local_scale)).sqrt() as f32
+    }
+
+    /// r_tidewaterShoreBreak, off while frozen (the slush calms the surf; the floes
+    /// retreat from the shore instead).
+    pub(crate) fn shore_break_on(&self) -> bool { self.shore_break && self.frozen <= 0.0 }
+
+    /// Caustic strength under the r_tidewaterFrozen slush (ours: the cover diffuses the sun,
+    /// halving the caustics' swing; the composite's ice_light dims them with the rest).
+    pub(crate) fn ice_caustics(&self) -> f32 { if self.frozen > 0.0 { 0.5 } else { 1.0 } }
+
+    /// 1 while the slush covers the sea (r_tidewaterFrozen on), else 0.
+    pub(crate) fn ice_cover(&self) -> f32 { if self.frozen > 0.0 { 1.0 } else { 0.0 } }
+
     pub fn sanitize(mut self) -> Self {
         let d = Self::default();
         self.fetch = finite(self.fetch, d.fetch, 5.0, 2000.0);
@@ -264,6 +303,8 @@ impl TidewaterSettings {
         self.dive_lamp_cone = finite(self.dive_lamp_cone, d.dive_lamp_cone, 5.0, 85.0);
         self.break_detail = self.break_detail.min(3);
         self.fft_rate = finite(self.fft_rate, d.fft_rate, 0.0, 240.0);
+        self.frozen = finite(self.frozen, d.frozen, 0.0, 1.0);
+        self.floe_scale = finite(self.floe_scale, d.floe_scale, 0.25, 10.0);
         self
     }
 
@@ -319,9 +360,19 @@ impl TidewaterSettings {
             chop = (chop * authored.wind_chop).clamp(0.0, 1.6);
             whitecaps = (whitecaps * authored.foam).clamp(0.0, 1.0);
         }
+        // r_tidewaterFrozen: grease ice damps the short waves first (Init_Spectrum
+        // shortWavesFade, exp(-l^2 k^2) on the energy: 0.5 m leaves about 30% of the
+        // amplitude at 2 m wavelength and 90% at 7 m), holds down the wind sea, the
+        // chop and the whitecaps, and lets the long swell through.
+        let frozen = self.ice_cover();
+        let lerp = |a: f64, b: f64| a + (b - a) * f64::from(frozen);
+        chop *= 1.0 - 0.6 * frozen;
+        whitecaps *= 1.0 - frozen;
         ResolvedTidewaterSettings {
             wind, wind_dir, swell_dir, fetch: self.fetch, chop, whitecaps,
-            local_scale: energy, swell_scale: 0.48 * energy,
+            local_scale: energy * lerp(1.0, 0.35), swell_scale: 0.48 * energy * lerp(1.0, 0.75),
+            short_fade: [lerp(spectrum::WaveSystem::local_default().short_waves_fade, 0.5),
+                lerp(spectrum::WaveSystem::swell_default().short_waves_fade, 0.5)],
             clarity: clarity(ocean),
             foam_gain: ocean.foam_gain,
             water_color: self.water_color, scattering_color: self.scattering_color,
@@ -339,6 +390,8 @@ struct ResolvedTidewaterSettings {
     whitecaps: f32,
     local_scale: f64,
     swell_scale: f64,
+    /// Local and swell WaveSystem short_waves_fade (r_tidewaterFrozen).
+    short_fade: [f64; 2],
     clarity: f32,
     foam_gain: f32,
     water_color: [f32; 3],
@@ -421,7 +474,8 @@ impl Frame {
     }
 }
 
-/// `MaterialParams1` (water `mat`), 96 bytes: WP1 layout plus a live crest color.
+/// `MaterialParams1` (water `mat`), 112 bytes: WP1 layout plus a live crest color and the
+/// r_tidewaterFrozen block.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct MaterialParams {
@@ -440,11 +494,16 @@ struct MaterialParams {
     ssr: f32,
     debug_mode: i32,
     hull_active: f32,
-    _pad: f32,
+    /// r_tidewaterFrozen slush coverage (TW_FROZEN).
+    frozen: f32,
     crest_color: [f32; 3],
-    _pad_crest: f32,
+    /// r_tidewaterFrozenFloeScale (TW_FROZEN).
+    floe_scale: f32,
+    /// r_tidewaterFrozen: the calmed sea's wave height (m), the floes' shore retreat.
+    wave_height: f32,
+    _pad_frozen: [f32; 3],
 }
-const _: () = assert!(std::mem::size_of::<MaterialParams>() == 96);
+const _: () = assert!(std::mem::size_of::<MaterialParams>() == 112);
 
 const MATERIAL: MaterialParams = MaterialParams {
     color: [1.0; 3],
@@ -462,9 +521,11 @@ const MATERIAL: MaterialParams = MaterialParams {
     ssr: 1.0,
     debug_mode: 0,
     hull_active: 0.0,
-    _pad: 0.0,
+    frozen: 0.0,
     crest_color: DEFAULT_CREST_COLOR,
-    _pad_crest: 0.0,
+    floe_scale: 3.0,
+    wave_height: 0.0,
+    _pad_frozen: [0.0; 3],
 };
 
 /// `WaterSurfaceParams`, 32 bytes: amplitude, slopeScale, foamCoverage,
@@ -903,8 +964,10 @@ const WV_CLIP: u8 = 2;
 const WV_PONLAI: u8 = 4;
 /// TW_SSR: r_hybridSSR's reflection march.
 const WV_SSR: u8 = 8;
+/// TW_FROZEN: r_tidewaterFrozen's slush layer (2 in a lean variant: the water shading compiled out).
+const WV_FROZEN: u8 = 16;
 /// Every bit: `Pipelines.water` itself.
-const WV_ALL: u8 = 15;
+const WV_ALL: u8 = 31;
 /// Pipeline job slots WATER_VARIANT_SLOT + bits (one compile per variant at a time).
 const WATER_VARIANT_SLOT: u32 = 2;
 
@@ -923,6 +986,9 @@ fn build_water_variant(
         ("TW_POOL_CLIP".to_owned(), flag(WV_CLIP)),
         ("TW_PONLAI_SEA".to_owned(), flag(WV_PONLAI)),
         ("TW_SSR".to_owned(), flag(WV_SSR)),
+        // A lean variant with the slush is drawn only while frozen: 2 compiles the water shading
+        // out (`Pipelines.water`, the fallback, keeps the default 1, a runtime switch).
+        ("TW_FROZEN".to_owned(), if bits & WV_FROZEN != 0 { "2" } else { "0" }.to_owned()),
     ].into();
     let ids: Vec<u32> = WATER.iter().map(|entry| entry.0).collect();
     let groups: &[&[u32]] = &[&GROUP0, &ids, &[0, 1]];
@@ -1027,7 +1093,9 @@ struct UnderwaterParams {
     enabled: f32,
     torch_beam: f32,
     has_shafts: f32,
-    _pad: [f32; 3],
+    /// r_tidewaterFrozen: `ice_light`, applied by both underwater composites.
+    ice_light: f32,
+    _pad: [f32; 2],
 }
 const _: () = assert!(std::mem::size_of::<UnderwaterParams>() == 128);
 
@@ -1516,7 +1584,7 @@ struct Slot {
     clip: wgpu::Buffer,
     material: Option<wgpu::BindGroup>,
     material_params: wgpu::Buffer,
-    last_material: Option<(bool, [f32; 3])>,
+    last_material: Option<(bool, [f32; 3], [u32; 3])>,
     fog_hint: Option<[f32; 3]>,
     nodes: wgpu::Buffer,
     count: u32,
@@ -1566,10 +1634,10 @@ pub(super) struct TidewaterRenderer {
     /// WP11/WP12 receivers off).
     lighting_wanted: bool,
     /// Lean water variants by WaterVariant bits (WV_ALL is `pipelines.water`);
-    /// at most 15 pipelines, dropped with the renderer (format / samples change).
-    water_variants: [Option<wgpu::RenderPipeline>; 16],
-    water_variant_failed: u16,
-    /// WV_PONLAI | WV_SSR as the settings ask this frame.
+    /// at most 31 pipelines, dropped with the renderer (format / samples change).
+    water_variants: [Option<wgpu::RenderPipeline>; 32],
+    water_variant_failed: u32,
+    /// WV_PONLAI | WV_SSR | WV_FROZEN as the settings ask this frame.
     water_globals: u8,
     /// FFT pacing (r_tidewaterFftRate): real seconds since the last update began,
     fft_pending: f32,
@@ -1637,7 +1705,7 @@ impl TidewaterRenderer {
             lighting_wanted: true,
             water_variants: std::array::from_fn(|_| None),
             water_variant_failed: 0,
-            water_globals: WV_ALL & !(WV_SHORE | WV_CLIP),
+            water_globals: WV_ALL & !(WV_SHORE | WV_CLIP | WV_FROZEN),
             fft_pending: 0.0,
             fft_lead: 0.0,
             fft_phase: None,
@@ -1676,7 +1744,8 @@ impl TidewaterRenderer {
         // clears accumulated foam). Clarity, SSR, chop and whitecaps are live.
         if old.is_none_or(|p| p.wind != next.wind || p.wind_dir != next.wind_dir
             || p.swell_dir != next.swell_dir || p.fetch != next.fetch
-            || p.local_scale != next.local_scale || p.swell_scale != next.swell_scale) {
+            || p.local_scale != next.local_scale || p.swell_scale != next.swell_scale
+            || p.short_fade != next.short_fade) {
             let (dir, speed) = self.fft.apply_spectrum_controls(
                 f64::from(next.wind), f64::from(next.wind_dir), f64::from(next.fetch), next.swell_scale);
             self.wind_dir = dir;
@@ -1684,6 +1753,8 @@ impl TidewaterRenderer {
             self.fft.local.scale = next.local_scale;
             self.fft.swell.scale = next.swell_scale;
             self.fft.swell.wind_direction = f64::from(next.swell_dir);
+            self.fft.local.short_waves_fade = next.short_fade[0];
+            self.fft.swell.short_waves_fade = next.short_fade[1];
             // apply_spectrum_controls writes swell.scale and queues the init;
             // pack again after the shared height and heading have been applied.
             self.fft.update_spectrum_uniforms();
@@ -2034,8 +2105,10 @@ impl OceanGpu {
         use crate::pipeline_jobs::{hash_config, PipelineJobKey};
         let Some(r) = self.tidewater.as_mut() else { return };
         r.water_globals = if self.settings.tidewater.ponlai_sea { WV_PONLAI } else { 0 }
-            | if self.settings.hybrid_ssr { WV_SSR } else { 0 };
-        let mut wanted = 0u16;
+            // the slush hides the water's reflections: no SSR variant while frozen
+            | if self.settings.hybrid_ssr && self.settings.tidewater.frozen <= 0.0 { WV_SSR } else { 0 }
+            | if self.settings.tidewater.frozen > 0.0 { WV_FROZEN } else { 0 };
+        let mut wanted = 0u32;
         for slot in r.slots.iter().flatten().filter(|s| s.ready && s.count > 0) {
             let base = r.water_globals | if slot.horizon { 0 } else { WV_CLIP };
             if !slot.surf || slot.surf_split.is_some() { wanted |= 1 << base; }
@@ -2104,7 +2177,7 @@ impl OceanGpu {
         let sea_haze = self.tidewater_haze.clone();
         let ab = self.settings.tidewater.ab;
         // r_tidewaterShoreFullSea: the surf shading over the whole pool (frame.shoreFullSea).
-        let full_sea = self.settings.tidewater.shore_break && self.settings.tidewater.shore_strength > 0.0
+        let full_sea = self.settings.tidewater.shore_break_on() && self.settings.tidewater.shore_strength > 0.0
             && self.settings.tidewater.shore_full_sea;
         let Some(r) = self.tidewater.as_mut() else { return };
         let ninja_wanted = ninja_caustics::NinjaCaustics::wanted(&self.settings.tidewater);
@@ -2247,10 +2320,16 @@ impl OceanGpu {
             slot.fog_hint = colors.fog_hint;
             // One shared material buffer would make the last pool's crest hue
             // win for every draw in the submission. Use existing slot ownership.
-            let material_key = (self.settings.hybrid_ssr, colors.crest);
+            let wave_height = if self.settings.tidewater.frozen > 0.0 {
+                self.settings.tidewater.frozen_wave_height(&self.settings)
+            } else { 0.0 };
+            let material_key = (self.settings.hybrid_ssr, colors.crest,
+                [self.settings.tidewater.frozen.to_bits(), self.settings.tidewater.floe_scale.to_bits(), wave_height.to_bits()]);
             if slot.last_material != Some(material_key) {
                 let material = MaterialParams {
-                    ssr: f32::from(material_key.0), crest_color: material_key.1, ..MATERIAL
+                    ssr: f32::from(material_key.0), crest_color: material_key.1,
+                    frozen: self.settings.tidewater.frozen, floe_scale: self.settings.tidewater.floe_scale,
+                    wave_height, ..MATERIAL
                 };
                 queue.write_buffer(&slot.material_params, 0, bytemuck::bytes_of(&material));
                 slot.last_material = Some(material_key);
@@ -2275,7 +2354,7 @@ impl OceanGpu {
             f.prev_jitter = prev_jitter;
             f.frame_index = frame;
             f.time = r.time;
-            f.shore_full_sea = f32::from(self.settings.tidewater.shore_break
+            f.shore_full_sea = f32::from(self.settings.tidewater.shore_break_on()
                 && self.settings.tidewater.shore_strength > 0. && self.settings.tidewater.shore_full_sea);
             f.dt = dt.max(0.0);
             f.sun_dir = sun_dir;
@@ -2447,14 +2526,19 @@ impl OceanGpu {
             let groups = water_query::DISPATCH_GROUPS;
             pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
         }
-        let lighting_on = r.lighting_wanted && ab & AB_NO_LIGHTING == 0;
+        // r_tidewaterFrozen: from above, the slush hides everything below the surface, so the
+        // caustic and light-map producers stop until the camera goes under (receivers take
+        // identity: the hook block stays zeroed).
+        let lighting_on = r.lighting_wanted && ab & AB_NO_LIGHTING == 0
+            && (self.settings.tidewater.frozen <= 0.0 || submerged);
         let ninja_now = ninja_wanted && submerged && r.ninja_caustics.ready();
         r.ninja_caustics.log_state(ninja_wanted, submerged);
         if let (true, Some(p), Some(lighting), Some((f, bounds, bounded))) = (lighting_on,
             r.pipelines.lighting.as_ref(), r.res.lighting.as_mut(), lighting_frames[index],
         ) {
             // r_tidewaterCaustics 1: Fluid Ninja's replace these while underwater.
-            let caustic_scale = if ninja_now { 0.0 } else { 1.0 };
+            // r_tidewaterFrozen: the cover diffuses the sun, nothing focuses it.
+            let caustic_scale = if ninja_now { 0.0 } else { self.settings.tidewater.ice_caustics() };
             lighting.encode(queue, encoder, p, &r.slots[index].as_ref().unwrap().group0, &f, plane, bounds, bounded, sea_detail_params(r.sea_offset), caustic_scale);
         }
         if let Some(ticket)=readback {
@@ -2487,12 +2571,13 @@ impl OceanGpu {
                 lens_distance: still.near,
                 proj: [p[0][0], p[1][1], still.near, still.far],
                 // WP7 Underwater.js:73,76; torch remains disabled by LocalLightParams.
-                shafts: self.settings.tidewater.shafts_strength,
+                shafts: self.settings.tidewater.shafts_strength * (1.0 - self.settings.tidewater.ice_cover()),
                 band: 9.0,
                 enabled: 1.0,
                 torch_beam: 3.0,
                 has_shafts: 0.0,
-                _pad: [0.0; 3],
+                ice_light: ice_light(self.settings.tidewater.frozen),
+                _pad: [0.0; 2],
             },
             cam_h,
             submerged,
@@ -2658,7 +2743,8 @@ impl OceanGpu {
         haze: Option<HazeInput<'_>>,
     ) -> bool {
         let ab = self.settings.tidewater.ab;
-        let shafts_strength = self.settings.tidewater.shafts_strength;
+        // r_tidewaterFrozen: the cover diffuses the sun, no beams (the pass is skipped at full cover).
+        let shafts_strength = self.settings.tidewater.shafts_strength * (1.0 - self.settings.tidewater.ice_cover());
         let Some(r) = self.tidewater.as_mut() else { return false };
         r.effects.trim(ab);
         let Some(post) = r.post.as_ref() else { return false };
@@ -2765,7 +2851,8 @@ impl OceanGpu {
         // before it is copied, so the medium attenuates them.
         if let Some(post) = r.post.as_ref().filter(|p| p.ninja_caustics) {
             r.ninja_caustics.draw(device, queue, encoder, scene, depth, r.pipelines.format, r.pipelines.samples,
-                size, post.inverse_view_projection, post.params.cam_pos, post.time, self.settings.tidewater.caustics == 2, self.settings.tidewater.ninja_caustics_gain);
+                size, post.inverse_view_projection, post.params.cam_pos, post.time, self.settings.tidewater.caustics == 2,
+                self.settings.tidewater.ninja_caustics_gain * self.settings.tidewater.ice_caustics());
         }
 
         // WP14 AirHaze after medium/shafts, before the one beauty composite.

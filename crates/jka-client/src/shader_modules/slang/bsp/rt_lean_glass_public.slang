@@ -77,6 +77,14 @@ struct NinjaSnowShading {
     float3 color_scale;
     float3 normal;
     float roughness;
+    // Weather ground: absolute snow colour and its cover (0 on authored snow);
+    // layer weights the snow normal/roughness over the material (1 on authored snow).
+    float3 color;
+    float cover;
+    float layer;
+    // Weather ground: the composite's unlit emissive and UE Specular input.
+    float3 emissive;
+    float specular;
 };
 
 struct VanillaWakePlanes {

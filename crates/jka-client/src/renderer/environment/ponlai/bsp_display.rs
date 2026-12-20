@@ -32,7 +32,11 @@ pub struct Display {target:Target,pipeline:wgpu::RenderPipeline,layout:wgpu::Bin
     display_views:Option<(wgpu::TextureView,wgpu::TextureView)>,
     previous_views:Option<(wgpu::TextureView,wgpu::TextureView)>,
     lighting_key:Option<super::capture::CaptureKey>,
-    blend:f32}
+    blend:f32,
+    /// The live sky the screen camera reads while the clock moves, with its inverse pre-exposure.
+    live:Option<(LiveViews,f32)>}
+/// The live sky's screen-sized dome, cloud layer and lower background (live.rs `Output`).
+pub struct LiveViews{pub sky:wgpu::TextureView,pub cloud:wgpu::TextureView,pub down:wgpu::TextureView}
 use std::sync::{Arc,atomic::{AtomicU8,Ordering}};
 impl Display {
     /// Create on pipeline worker; reuse across cube, time and viewport changes.
@@ -51,11 +55,14 @@ impl Display {
             wgpu::BindGroupLayoutEntry{binding:6,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
             wgpu::BindGroupLayoutEntry{binding:7,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D3,multisampled:false},count:None},
             wgpu::BindGroupLayoutEntry{binding:8,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
+            // The live sky (live.rs): its dome and cloud layer, screen-sized and mirrored in x.
+            wgpu::BindGroupLayoutEntry{binding:9,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:10,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
         ]});
         let pl=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Ponlai cached sky"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
         let module=|stage,entry|match language{
             ShaderLanguage::Wgsl=>Ok(device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Ponlai BSP display"),source:wgpu::ShaderSource::Wgsl(WGSL.into())})),
-            ShaderLanguage::SlangExperimental=>crate::renderer::world::shader_input::prepare_capsule_stage(device,SLANG,entry,stage,&Default::default(),&[&[0,1,2,3,4,5,6,7,8]],(1,1,1)),
+            ShaderLanguage::SlangExperimental=>crate::renderer::world::shader_input::prepare_capsule_stage(device,SLANG,entry,stage,&Default::default(),&[&[0,1,2,3,4,5,6,7,8,9,10]],(1,1,1)),
         };
         let vs=module(crate::slang_runtime::Stage::Vertex,"sky_mask")?;
         let fs=module(crate::slang_runtime::Stage::Fragment,"sky_color")?;
@@ -67,7 +74,7 @@ impl Display {
         let size=wgpu::Extent3d{width:64,height:64,depth_or_array_layers:1};
         let noise=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai cached sky original blue noise"),size,mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::R32Float,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
         queue.write_texture(noise.as_image_copy(),include_bytes!("../../../../../../vendor/ponlai/blue-noise.r32f"),wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(256),rows_per_image:Some(64)},size);
-        Ok(Self{target,pipeline,layout,sampler,screen:camera("Ponlai screen camera"),portal:camera("Ponlai portal camera"),groups:None,cube:None,grade,noise:noise.create_view(&Default::default()),has_clouds:false,readback:None,measured:None,hdr_exposure:None,hdr_grade:[0.;16],night_tint:[0.;4],sdr_grade:[0.;40],wind:[0.;2],current_wind:([0.;2],1.),previous_wind:([0.;2],1.),display_views:None,previous_views:None,lighting_key:None,blend:1.})
+        Ok(Self{target,pipeline,layout,sampler,screen:camera("Ponlai screen camera"),portal:camera("Ponlai portal camera"),groups:None,cube:None,grade,noise:noise.create_view(&Default::default()),has_clouds:false,readback:None,measured:None,hdr_exposure:None,hdr_grade:[0.;16],night_tint:[0.;4],sdr_grade:[0.;40],wind:[0.;2],current_wind:([0.;2],1.),previous_wind:([0.;2],1.),display_views:None,previous_views:None,lighting_key:None,blend:1.,live:None})
     }
     /// Called only for a GPU-completed capture or a validated cache upload.
     pub fn install(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,cube:Cube,look:&super::display_state::FrozenLook,tint:[f32;4],animated:bool)->Result<(),String>{
@@ -106,8 +113,43 @@ impl Display {
         let Some((view,down))=self.display_views.as_ref()else{return;};
         let (old_view,old_down)=self.previous_views.as_ref().map_or((view,down),|(v,d)|(v,d));
         let Some(grade)=self.grade.as_ref()else{return;};let Some(exposure)=grade.exposure()else{return;};
-        let make=|camera:&wgpu::Buffer|device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Ponlai cached cube camera"),layout:&self.layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:camera.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(view)},wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::Sampler(&self.sampler)},wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(&self.noise)},wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(down)},wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(old_view)},wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(old_down)},wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(grade.grade_lut())},wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(exposure)}]});
-        self.groups=Some([make(&self.screen),make(&self.portal)]);
+        let live=self.live.as_ref().map(|(l,_)|l);
+        // The portal camera keeps the cube; the live layers there are unread placeholders.
+        let make=|camera:&wgpu::Buffer,live:Option<&LiveViews>|{
+            let (down,sky,cloud)=live.map_or((down,down,down),|l|(&l.down,&l.sky,&l.cloud));
+            device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Ponlai cached cube camera"),layout:&self.layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:camera.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(view)},wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::Sampler(&self.sampler)},wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(&self.noise)},wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(down)},wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(old_view)},wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(old_down)},wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(grade.grade_lut())},wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(exposure)},wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(sky)},wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(cloud)}]})
+        };
+        self.groups=Some([make(&self.screen,live),make(&self.portal,None)]);
+    }
+    /// The live sky is shown (live.rs).
+    pub fn live(&self)->bool{self.live.is_some()}
+    /// Show the live sky on the screen camera, or the cube again (None). The live frame's look grades
+    /// it; a new bake's irradiance (`meter`: seconds since the last reading) advances the incident
+    /// meter, whose EV is read back for the pre-exposure and the HDR read as for a cube.
+    pub fn set_live(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,live:Option<(LiveViews,f32)>,look:Option<&super::display_state::FrozenLook>,irradiance:Option<&wgpu::TextureView>,meter:Option<f64>,tint:[f32;4],stops:i32)->Result<(),String>{
+        let Some(live)=live else{if self.live.take().is_some(){self.rebind(device);}return Ok(());};
+        if let Some(look)=look{
+            let state=look.grade.with_night_tint(tint);self.hdr_grade=state.hdr_grade();self.sdr_grade=state.sdr_grade();self.night_tint=tint;self.has_clouds=look.has_clouds;
+            if let (Some(dt),Some(irradiance))=(meter,irradiance){
+                let grade=self.grade.as_mut().ok_or("Ponlai display meter missing")?;
+                let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Ponlai live incident meter")});
+                let mut input=look.frozen_meter(irradiance);input.dt=dt;input.reset=false;
+                grade.encode_meter(device,&mut encoder,input)?;
+                let readback=self.readback.is_none().then(||device.create_buffer(&wgpu::BufferDescriptor{label:Some("Ponlai live EV readback"),size:256,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false}));
+                if let Some(readback)=readback.as_ref(){encoder.copy_texture_to_buffer(grade.exposure_texture().ok_or("Ponlai exposure missing")?.as_image_copy(),wgpu::TexelCopyBufferInfo{buffer:readback,layout:wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(256),rows_per_image:Some(1)}},wgpu::Extent3d{width:1,height:1,depth_or_array_layers:1});}
+                queue.submit([encoder.finish()]);
+                if let Some(readback)=readback{
+                    let state=Arc::new(AtomicU8::new(0));let flag=state.clone();
+                    readback.slice(..).map_async(wgpu::MapMode::Read,move|r|flag.store(if r.is_ok(){1}else{2},Ordering::Release));
+                    self.readback=Some((readback,state,stops));
+                }
+            }
+        }
+        // Rebind on a new target or a new meter reading (the exposure's ping-pong view).
+        let rebind=meter.is_some()||self.live.as_ref().is_none_or(|(old,_)|old.sky!=live.0.sky);
+        self.live=Some(live);
+        if rebind{self.rebind(device);}
+        Ok(())
     }
     /// A baseline cube with a settled meter can be replaced by a cloud-motion capture that fades in.
     pub fn can_animate(&self)->bool{self.cube.is_some()&&self.hdr_exposure.is_some()&&self.readback.is_none()}
@@ -174,7 +216,7 @@ impl Display {
     }
     pub fn update_camera(&self,queue:&wgpu::Queue,vp:glam::Mat4,size:[u32;2],portal:bool){
         let Some(cube)=self.cube.as_ref()else{return;};let mut a=[0f32;104];a[..16].copy_from_slice(&vp.to_cols_array());a[16..32].copy_from_slice(&vp.inverse().to_cols_array());a[32]=size[0].max(1) as f32;a[33]=size[1].max(1) as f32;// HDR: the exposed image the upstream display chain starts from, raw x 2^EV / 2^P (display-grade).
-        a[34]=if self.target.sdr{cube.inverse_pre_exposure()}else{self.hdr_exposure.unwrap_or(0.)*cube.inverse_pre_exposure()};a[35]=self.target.output_mode();a[36..52].copy_from_slice(&self.hdr_grade);a[52]=self.blend;a[53]=if self.has_clouds{1.}else{0.};a[56..60].copy_from_slice(&self.wind_uniform(self.current_wind));a[60..64].copy_from_slice(&self.wind_uniform(self.previous_wind));a[64..104].copy_from_slice(&self.sdr_grade);queue.write_buffer(if portal{&self.portal}else{&self.screen},0,bytemuck::cast_slice(&a));
+        let live=self.live.as_ref().filter(|_|!portal);let inverse_pre=live.map_or(cube.inverse_pre_exposure(),|(_,i)|*i);a[34]=if self.target.sdr{inverse_pre}else{self.hdr_exposure.unwrap_or(0.)*inverse_pre};a[54]=if live.is_some(){1.}else{0.};a[35]=self.target.output_mode();a[36..52].copy_from_slice(&self.hdr_grade);a[52]=self.blend;a[53]=if self.has_clouds{1.}else{0.};a[56..60].copy_from_slice(&self.wind_uniform(self.current_wind));a[60..64].copy_from_slice(&self.wind_uniform(self.previous_wind));a[64..104].copy_from_slice(&self.sdr_grade);queue.write_buffer(if portal{&self.portal}else{&self.screen},0,bytemuck::cast_slice(&a));
     }
     pub fn bind<'a>(&'a self,pass:&mut wgpu::RenderPass<'a>,portal:bool)->bool{
         let Some(groups)=self.groups.as_ref()else{return false;};pass.set_pipeline(&self.pipeline);pass.set_bind_group(0,&groups[usize::from(portal)],&[]);true

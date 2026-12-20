@@ -1,6 +1,6 @@
 //! Hud notices.
 use super::font::HudFont;
-use crate::ui::{center_print_lines, ProportionalFont, UiSnapshot, UiVertex};
+use crate::ui::{center_print_layout, ProportionalFont, UiSnapshot, UiVertex};
 
 pub(in crate::ui) fn build_center_print(
     out: &mut Vec<UiVertex>,
@@ -17,22 +17,27 @@ pub(in crate::ui) fn build_center_print(
         return;
     }
 
-    let lines = center_print_lines(&print.text);
+    let (lines, count) = center_print_layout(&print.text);
     if lines.is_empty() {
         return;
     }
     let y_scale = h as f32 / 480.0;
-    let center_y = 480.0 * print.y_fraction.clamp(0.0, 1.0) * y_scale;
+    let center_y = 480.0 * print.y_fraction.clamp(0.0, 1.0);
 
-    // CG_DrawCenterString: FONT_MEDIUM lines centred as a block around the
-    // print's height (0.78 maps the medium role onto the small font metrics).
+    // CG_DrawCenterString: y = centerPrintY - centerPrintLines * BIGCHAR_HEIGHT / 2,
+    // each line drawn at y + h, then y += h + 6. h is the line's text height in
+    // virtual units: the small-font-derived size (0.78 maps the medium role onto
+    // the small font metrics, capped at 18.72), so the spacing follows the glyphs.
+    const BIGCHAR_HEIGHT: f32 = 16.0;
     let font = HudFont::new(ui, w, h);
-    let line_step = 24.0 * 0.78 * y_scale;
-    let line_h = HudFont::legacy_line(medium_font, 0.78, y_scale).min(line_step);
-    let mut top = center_y - lines.len() as f32 * line_step * 0.5 + (line_step - line_h) * 0.5;
+    let line_h = HudFont::legacy_line(medium_font, 0.78, y_scale).min(24.0 * 0.78 * y_scale);
+    let text_h = line_h / y_scale;
+    // The C over-count can put the first line above the screen; keep the first
+    // line box fully on screen (deliberate deviation, bottom edge stays free).
+    let mut y = (center_y - count as f32 * BIGCHAR_HEIGHT * 0.5).max(2.0 - text_h);
     for line in lines {
-        font.draw_centered(out, &line, w as f32 * 0.5, top, line_h, [1.0, 1.0, 1.0, alpha]);
-        top += line_step;
+        font.draw_centered(out, &line, w as f32 * 0.5, (y + text_h) * y_scale, line_h, [1.0, 1.0, 1.0, alpha]);
+        y += text_h + 6.0;
     }
 }
 

@@ -144,7 +144,7 @@ pub fn layout(
     label: &str,
     entries: &[wgpu::BindGroupLayoutEntry],
 ) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    naval_render::native::bind_group_layout(device, &wgpu::BindGroupLayoutDescriptor {
         label: Some(label),
         entries,
     })
@@ -177,12 +177,12 @@ pub fn compute_pipeline(
     entry_point: &str,
     layouts: &[Option<&wgpu::BindGroupLayout>],
 ) -> wgpu::ComputePipeline {
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = naval_render::native::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
         label: Some(label),
         bind_group_layouts: layouts,
         immediate_size: 0,
     });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    naval_render::native::compute_pipeline(device, &wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: Some(&layout),
         module,

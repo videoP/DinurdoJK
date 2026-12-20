@@ -139,6 +139,30 @@ impl CpuField {
         exposure_from_cover(self.texel(x, z)[0], position[1])
     }
 
+    /// Highest physical top-facing surface (G) at the nearest texel and how
+    /// open it is to the sky (R against it, the rain shelter rule).
+    pub(crate) fn ground_at(&self, x: f32, z: f32) -> Option<(f32, f32)> {
+        let (u, v) = self.uv([x, 0.0, z])?;
+        let texel = self.texel((u * self.info.width as f32) as i32, (v * self.info.height as f32) as i32);
+        (texel[1] > WEATHER_NO_SURFACE_HEIGHT + 1.0).then(|| (texel[1], exposure_from_cover(texel[0], texel[1])))
+    }
+
+    /// Median height of the ground that is open to the sky.
+    pub(crate) fn open_ground_median(&self) -> Option<f32> {
+        let mut heights: Vec<f32> = self
+            .texels
+            .iter()
+            .filter(|t| t[1] > WEATHER_NO_SURFACE_HEIGHT + 1.0 && exposure_from_cover(t[0], t[1]) >= 0.5)
+            .map(|t| t[1])
+            .collect();
+        if heights.is_empty() {
+            return None;
+        }
+        let middle = heights.len() / 2;
+        let (_, median, _) = heights.select_nth_unstable_by(middle, f32::total_cmp);
+        Some(*median)
+    }
+
     /// `weather_sample_field`.
     pub(crate) fn sample(&self, position: [f32; 3]) -> FieldSample {
         let open = FieldSample { exposure: 1.0, flat_area: 0.0, basin: 0.0 };

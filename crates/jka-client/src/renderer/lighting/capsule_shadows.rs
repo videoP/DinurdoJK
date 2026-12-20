@@ -910,7 +910,8 @@ impl CapsuleShadows {
                 if lamp_sources != 0 {
                     if let Some(w) = world {
                         for index in super::local_shadows::select_relevant_shadow_lights_memo(w, center, false, false, false, 0, lamp_sources, &mut lamp_memo) {
-                            let Some(&lamp) = w.dynamic_lights.get(index) else { continue; };
+                            if index >= w.dynamic_lights.len() { continue; }
+                            let lamp = w.lamp_shadow_light(index);
                             let pos = Vec3::from_array(lamp.position);
                             let distance = pos.distance(center);
                             if !distance.is_finite() || distance <= 1e-3 || distance >= lamp.radius + DIRECT_RANGE { continue; }

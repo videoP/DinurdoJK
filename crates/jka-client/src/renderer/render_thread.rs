@@ -427,6 +427,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetCoastalDebugMesh(..) => "SetCoastalDebugMesh",
         RenderCommand::SetCoastalWater { .. } => "SetCoastalWater",
         RenderCommand::SetRelightBakeDeferred(..) => "SetRelightBakeDeferred",
+        RenderCommand::SetSkyTimePlaying(..) => "SetSkyTimePlaying",
         RenderCommand::SetSunRayPreview { .. } => "SetSunRayPreview",
         RenderCommand::SetPvsMode(..) => "SetPvsMode",
         RenderCommand::SetFacePlaneCull(..) => "SetFacePlaneCull",
@@ -1067,6 +1068,17 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         legacy_weather_frozen: false,
         legacy_acid_rain: 0.0,
         rain_glass: video.rain_glass,
+        snow_drift: video.snow_drift,
+        snow_haze: video.snow_haze,
+        snow_ground: video.snow_ground,
+        snow_ground_light: video.snow_ground_light,
+        snow_ground_color: video.snow_ground_color,
+        snow_cloud_color: video.snow_cloud_color,
+        snow_flake_density: video.snow_flake_density,
+        snow_light_strength: video.snow_light_strength,
+        snow_sun_color: video.snow_sun_color,
+        snow_sun_scale: video.snow_sun_scale,
+        snow_sky_color: video.snow_sky_color,
         puddle_quality: video.puddle_quality,
         puddle_scatter: video.puddle_scatter,
         rain_grade: video.rain_grade,
@@ -1157,7 +1169,8 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
     renderer.set_dynamic_light_falloff(video.dynamic_light_falloff);
     renderer.set_rt_trace_rate(video.rt_trace_rate);
     renderer.set_map_light_simulation(effective_lighting.map_light_simulation);
-    renderer.set_added_map_light_sources(video.added_map_light_sources(), video.added_map_light_strengths());
+    renderer.set_added_map_light_sources(video.added_map_light_sources(), video.added_map_light_strengths(),
+        video.glow_light_estimate);
     renderer.set_lamp_shadow_sources(video.baked_local_sources);
     renderer.set_entity_ambient_lighting(video.entity_ambient_lighting);
     renderer.set_local_light_shadows(video.local_light_shadows);
@@ -1925,7 +1938,12 @@ pub(in crate::renderer) fn render_thread_main(
                         renderer.upstream_shore_source = upstream_source;
                     }
                     Ok(RenderCommand::SetRelightBakeDeferred(deferred)) => {
-                        renderer.sun_bake_deferred = deferred;
+                        renderer.relight_slider_held = deferred;
+                        renderer.sun_bake_deferred = renderer.relight_slider_held || renderer.sky_time_playing;
+                    }
+                    Ok(RenderCommand::SetSkyTimePlaying(playing)) => {
+                        renderer.sky_time_playing = playing;
+                        renderer.sun_bake_deferred = renderer.relight_slider_held || renderer.sky_time_playing;
                     }
                     Ok(RenderCommand::SetSunRayPreview { enabled, debug_mode }) => {
                         renderer.debug_volumes.sun_ray_enabled = enabled;
@@ -2289,8 +2307,8 @@ pub(in crate::renderer) fn render_thread_main(
                             lightmap_only,
                         );
                     }
-                    Ok(RenderCommand::SetAddedMapLightSources(mask, strengths)) => {
-                        renderer.set_added_map_light_sources(mask, strengths);
+                    Ok(RenderCommand::SetAddedMapLightSources(mask, strengths, estimate)) => {
+                        renderer.set_added_map_light_sources(mask, strengths, estimate);
                     }
                     Ok(RenderCommand::SetLampShadowSources(sources)) => {
                         renderer.set_lamp_shadow_sources(sources);

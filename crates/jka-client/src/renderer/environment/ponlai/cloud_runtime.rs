@@ -123,8 +123,9 @@ pub struct StaticMaps { pub shape:Texture,pub synoptic:Texture,pub fibres:Textur
     flow:Texture,init:Vec<Kernel>,lic:Raster,mip:Raster }
 pub(super) struct Raster { layout:wgpu::BindGroupLayout,pipeline:wgpu::RenderPipeline }
 impl Raster {
-    pub(super) fn new(device:&wgpu::Device,label:&str,source:&str,format:wgpu::TextureFormat)->Self{
-        Self::build(device,label,source,format,None).expect("WGSL mip/raster pipeline")
+    /// The mip reduction (MIP, or MIP_SLANG on the Slang route).
+    pub(super) fn mip(device:&wgpu::Device,label:&str,format:wgpu::TextureFormat,language:ShaderLanguage)->Result<Self,String>{
+        Self::build(device,label,MIP,format,match language{ShaderLanguage::Wgsl=>None,ShaderLanguage::SlangExperimental=>Some(MIP_SLANG)})
     }
     pub(super) fn build(device:&wgpu::Device,label:&str,source:&str,format:wgpu::TextureFormat,slang:Option<&str>)->Result<Self,String>{
         let entries=[wgpu::BindGroupLayoutEntry{binding:0,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),count:None},wgpu::BindGroupLayoutEntry{binding:1,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None}];
@@ -154,7 +155,7 @@ impl StaticMaps {
         let init=["cloud-init-0-Clouds.SynopticMap","cloud-init-1-Clouds.FibreFlow","cloud-init-2-Clouds.Weather","cloud-init-3-Clouds.WeatherBounds"].iter().map(|name|Kernel::new(device,name,language)).collect::<Result<_,_>>()?;
         let lic_source=include_str!("../../../../../../vendor/ponlai/shaders/cloud-fibre-lic.frag.wgsl").replace("@group( 1 )","@group( 0 )");
         let lic_slang=match language{ShaderLanguage::Wgsl=>None,ShaderLanguage::SlangExperimental=>Some(include_str!("../../../../../../vendor/ponlai/slang/cloud-fibre-lic.frag.wgsl.slang"))};
-        let lic=Raster::build(device,"Ponlai fibre LIC",&lic_source,F::Rg8Unorm,lic_slang)?;let mip=Raster::new(device,"Ponlai fibre mip",MIP,F::Rg8Unorm);
+        let lic=Raster::build(device,"Ponlai fibre LIC",&lic_source,F::Rg8Unorm,lic_slang)?;let mip=Raster::mip(device,"Ponlai fibre mip",F::Rg8Unorm,language)?;
         Ok(Self{shape,erosion_mean,init,lic,mip,synoptic:texture2(device,"Ponlai synoptic",512,512,F::Rgba8Unorm,false,1),flow:texture2(device,"Ponlai fibre flow",1024,1024,F::Rgba16Float,false,1),fibres:texture2(device,"Ponlai streak fibres",1024,1024,F::Rg8Unorm,true,11),weather:texture2(device,"Ponlai weather",1024,1024,F::Rgba8Unorm,false,1),bounds:texture2(device,"Ponlai bounds",64,64,F::Rgba8Unorm,false,1),repeat_linear:sampler(device,"Ponlai repeat linear",A::Repeat,A::Repeat,L::Linear,M::Nearest),repeat_trilinear:sampler(device,"Ponlai repeat trilinear",A::Repeat,A::Repeat,L::Linear,M::Linear),repeat_nearest:sampler(device,"Ponlai repeat nearest",A::Repeat,A::Repeat,L::Nearest,M::Nearest)})
     }
     pub fn encode_maps(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder)->Result<(),String>{

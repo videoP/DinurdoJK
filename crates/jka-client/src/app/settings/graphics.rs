@@ -1019,6 +1019,17 @@ impl App {
             legacy_weather_frozen: legacy_atmosphere.frozen,
             legacy_acid_rain: self.world_effects.acid_rain_strength(),
             rain_glass: self.video.rain_glass,
+            snow_drift: self.video.snow_drift,
+            snow_haze: self.video.snow_haze,
+            snow_ground: self.video.snow_ground,
+            snow_ground_light: self.video.snow_ground_light,
+            snow_ground_color: self.video.snow_ground_color,
+            snow_cloud_color: self.video.snow_cloud_color,
+            snow_flake_density: self.video.snow_flake_density,
+            snow_light_strength: self.video.snow_light_strength,
+            snow_sun_color: self.video.snow_sun_color,
+            snow_sun_scale: self.video.snow_sun_scale,
+            snow_sky_color: self.video.snow_sky_color,
             puddle_quality: self.video.puddle_quality,
             puddle_scatter: self.video.puddle_scatter,
             rain_grade: self.video.rain_grade,
@@ -1108,6 +1119,7 @@ impl App {
         self.render_command(RenderCommand::SetAddedMapLightSources(
             self.video.added_map_light_sources(),
             self.video.added_map_light_strengths(),
+            self.video.glow_light_estimate,
         ));
     }
 
@@ -1375,17 +1387,22 @@ impl App {
             ui::VIDEO_ROW_BAKED_LOCAL_FX => { self.video.baked_local_sources ^= 16; self.sync_lamp_shadow_sources(); self.mark_config_dirty(); }
             ui::VIDEO_ROW_BAKED_LOCAL_FLARES => { self.video.baked_local_sources ^= 32; self.sync_lamp_shadow_sources(); self.mark_config_dirty(); }
             ui::VIDEO_ROW_PROMOTE_SHADER_GLOW => {
-                self.video.promote_shader_glow = (i32::from(self.video.promote_shader_glow) + direction).rem_euclid(4) as u8;
+                self.video.promote_shader_glow = (i32::from(self.video.promote_shader_glow) + direction).rem_euclid(crate::ui::MAP_LIGHT_GAINS.len() as i32) as u8;
                 self.sync_added_map_lights();
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_PROMOTE_SHADER_ADDITIVE => {
-                self.video.promote_shader_additive = (i32::from(self.video.promote_shader_additive) + direction).rem_euclid(4) as u8;
+                self.video.promote_shader_additive = (i32::from(self.video.promote_shader_additive) + direction).rem_euclid(crate::ui::MAP_LIGHT_GAINS.len() as i32) as u8;
                 self.sync_added_map_lights();
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_PROMOTE_SHADER_EMISSIVE => {
-                self.video.promote_shader_emissive = (i32::from(self.video.promote_shader_emissive) + direction).rem_euclid(4) as u8;
+                self.video.promote_shader_emissive = (i32::from(self.video.promote_shader_emissive) + direction).rem_euclid(crate::ui::MAP_LIGHT_GAINS.len() as i32) as u8;
+                self.sync_added_map_lights();
+                self.mark_config_dirty();
+            }
+            ui::VIDEO_ROW_GLOW_LIGHT_ESTIMATE => {
+                self.video.glow_light_estimate = (i32::from(self.video.glow_light_estimate) + direction).rem_euclid(4) as u8;
                 self.sync_added_map_lights();
                 self.mark_config_dirty();
             }
@@ -1471,7 +1488,7 @@ impl App {
                 );
             }
             ui::VIDEO_ROW_EMISSIVE_AREA_LIGHTS => {
-                self.video.emissive_area_lights = (i32::from(self.video.emissive_area_lights) + direction).rem_euclid(4) as u8;
+                self.video.emissive_area_lights = (i32::from(self.video.emissive_area_lights) + direction).rem_euclid(crate::ui::MAP_LIGHT_GAINS.len() as i32) as u8;
                 self.sync_added_map_lights();
                 self.mark_config_dirty();
             }

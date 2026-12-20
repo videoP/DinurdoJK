@@ -1120,12 +1120,10 @@ impl CloudLayer {
         ctx: &mut RenderContext<'_>,
         sky: &Sky,
     ) -> Result<CloudPipelines, ShaderError> {
-        let none = ctx
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("cloud no group"),
-                entries: &[],
-            });
+        let none = naval_render::native::bind_group_layout(
+            ctx.device,
+            &wgpu::BindGroupLayoutDescriptor { label: Some("cloud no group"), entries: &[] },
+        );
         let sky_layout = sky.bind_group_layout().clone();
         let mut add =
             |label: &str, path: &str, layouts: Vec<wgpu::BindGroupLayout>, entry: &'static str| {
@@ -2543,12 +2541,12 @@ fn composite_pipeline(
     targets: Targets,
     cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let pipeline_layout = naval_render::native::pipeline_layout(device, &wgpu::PipelineLayoutDescriptor {
         label: Some("cloud composite"),
         bind_group_layouts: &[None, Some(layouts[0]), Some(layouts[1]), Some(layouts[2])],
         immediate_size: 0,
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    naval_render::native::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
         label: Some("cloud composite"),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {

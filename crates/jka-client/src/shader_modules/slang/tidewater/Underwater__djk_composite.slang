@@ -77,7 +77,8 @@ float3 twSubmergedSceneColor( float2 uv ) {
 	let ratios = float3( 38.0 / 7.5, 38.0 / 22.0, 1.0 );
 	let transmission = exp2( -4.321928 * ratios * water / max( twDjkFog.fog.w, 1.0 ) );
 	let downwelling = exp2( -4.321928 * ratios * eyeDepth / max( twDjkFog.params.x, 1.0 ) );
-	return color * transmission + twDjkFog.fog.rgb * downwelling * ( 1.0 - transmission );
+	// r_tidewaterFrozen: everything below lit through the slush (the water's own shader undoes it for the cover)
+	return ( color * transmission + twDjkFog.fog.rgb * downwelling * ( 1.0 - transmission ) ) * underwaterParams.iceLight;
 }
 
 struct FSIn { float4 pos : SV_Position; [[vk::location(0)]] float2 uv : TEXCOORD0; [[vk::location(1)]] nointerpolation float3 sky : TEXCOORD1; };

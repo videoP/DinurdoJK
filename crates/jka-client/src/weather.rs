@@ -1,4 +1,5 @@
 mod atmosphere;
+mod blizzard;
 mod cpu_field;
 mod field;
 pub(crate) mod fog;
@@ -20,6 +21,7 @@ pub(crate) use rain::{
 };
 pub(crate) use rain_glass::RainGlassResources;
 pub(crate) use snow::SnowSystem;
+pub(crate) use cpu_field::CpuField;
 pub(crate) use wind_visuals::WindVisualSystem;
 
 const WEATHER_SURFACE_WGSL: &str = include_str!("weather_surface.wgsl");
@@ -112,6 +114,7 @@ impl WeatherSystem {
         );
         let snow = SnowSystem::new(
             device,
+            queue,
             camera_layout,
             surface_format,
             sample_count,

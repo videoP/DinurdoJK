@@ -43,6 +43,10 @@ pub mod host_shader_defs {
     pub fn sdr_scene(format: wgpu::TextureFormat) -> naga_oil::compose::ShaderDefValue {
         naga_oil::compose::ShaderDefValue::Bool(format != wgpu::TextureFormat::Rgba16Float)
     }
+    /// A defined flag for `#ifdef` in host shaders.
+    pub fn flag() -> naga_oil::compose::ShaderDefValue {
+        naga_oil::compose::ShaderDefValue::Bool(true)
+    }
 }
 
 #[cfg(test)]
