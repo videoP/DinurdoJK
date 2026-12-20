@@ -1343,6 +1343,10 @@ pub struct PostEffects {
     pub snow_ground_color: [f32; 3],
     /// `r_snowCloudColor`, linear RGB.
     pub snow_cloud_color: [f32; 3],
+    /// `r_snowDust`: the snowdust veil volume (FVOL).
+    pub snow_dust: bool,
+    /// `r_snowSwirls`: the low swirling snow volume (HVOL).
+    pub snow_swirls: bool,
     /// `r_snowFlakeDensity` 0..2: falling snowflake count multiplier.
     pub snow_flake_density: f32,
     /// `r_snowLightStrength` 0..1: how far snow weather shifts the sun and sky.

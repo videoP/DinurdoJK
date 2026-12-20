@@ -457,6 +457,7 @@ mod post;
 mod reflections;
 mod render_thread;
 mod shared_present_probe;
+mod sparse_r8;
 mod static_ao;
 mod spectator_highlight;
 mod stream_output;

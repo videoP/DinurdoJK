@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use wgpu::hal::vulkan::sparse_r8::{SparseBindTicket, SparseR8Image};
+use crate::renderer::sparse_r8::{self, SparseBindTicket, SparseR8Image};
 
 use super::types::{StaticAoAtlasFade, StaticAoJobKey};
 
@@ -84,20 +84,8 @@ fn create_sparse(device: &wgpu::Device, width: u32, height: u32) -> Result<(wgpu
         memory_flags: wgpu::hal::MemoryFlags::empty(),
         view_formats: Vec::new(),
     };
-    let (raw, sparse) = {
-        let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }.ok_or("not a Vulkan device")?;
-        if !hal.sparse_r8_enabled() {
-            return Err("sparse residency not enabled on this device".into());
-        }
-        unsafe { hal.create_sparse_r8_image(&hal_desc) }?
-    };
     let desc = r8_descriptor("static AO atlas (sparse)", width, height);
-    // WGPU treats imported textures as initialized; the first transition is
-    // from UNDEFINED, which is harmless before any block holds data.
-    let texture = unsafe {
-        device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(raw, &desc, wgpu::TextureUses::UNINITIALIZED)
-    };
-    Ok((texture, sparse))
+    sparse_r8::create_r8(device, &hal_desc, &desc)
 }
 
 impl StaticAoAtlasGpu {
@@ -260,8 +248,7 @@ impl StaticAoAtlasGpu {
                 }
             }
             if !clear.is_empty() {
-                let hal = unsafe { queue.as_hal::<wgpu::hal::api::Vulkan>() }.ok_or("not a Vulkan queue")?;
-                ticket = unsafe { sparse.bind(&hal, &[rect]) }?;
+                ticket = sparse_r8::bind(queue, sparse, &[rect])?;
             }
         }
         self.pending.push_back(PendingWrite { ticket, clear, rect, occlusion, fade });

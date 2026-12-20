@@ -8,7 +8,7 @@
 //! camera-dependent method-4 atlas. cached_bake.rs drives the RNM producer,
 //! readback, persistence, and resident receiver lifecycle.
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, io::{self, Read, Write}, path::{Path, PathBuf}};
-use wgpu::hal::vulkan::sparse_r8::{SparseBindTicket, SparseR8Image};
+use crate::renderer::sparse_r8::{self, SparseBindTicket, SparseR8Image};
 
 const MAGIC: &[u8; 8] = b"DJKGI002";
 use super::super::cache_compat;
@@ -193,12 +193,7 @@ fn descriptor(size: [u32;2]) -> wgpu::TextureDescriptor<'static> {
 fn sparse_texture(device: &wgpu::Device, size: [u32;2]) -> Result<(wgpu::Texture,SparseR8Image),String> {
     let desc=descriptor(size);
     let hal_desc=wgpu::hal::TextureDescriptor {label:desc.label,size:desc.size,mip_level_count:1,sample_count:1,dimension:desc.dimension,format:desc.format,usage:wgpu::TextureUses::RESOURCE|wgpu::TextureUses::COPY_DST,memory_flags:wgpu::hal::MemoryFlags::empty(),view_formats:Vec::new()};
-    let (raw,sparse)={
-        let hal=unsafe {device.as_hal::<wgpu::hal::api::Vulkan>()}.ok_or("not Vulkan")?;
-        unsafe {hal.create_sparse_rgba16f_image(&hal_desc)}?
-    };
-    let texture=unsafe {device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(raw,&desc,wgpu::TextureUses::UNINITIALIZED)};
-    Ok((texture,sparse))
+    sparse_r8::create_rgba16f(device,&hal_desc,&desc)
 }
 fn write_tile(queue:&wgpu::Queue,texture:&wgpu::Texture,rect:[u32;4],bytes:&[u8]) {
     let [x,y,width,height]=rect;
@@ -241,8 +236,7 @@ impl Upload {
                 for by in y/gy..=(y+h-1)/gy {for bx in x/gx..=(x+w-1)/gx {blocks.insert((bx,by));}}
             }
             clear.extend(blocks.into_iter().map(|(bx,by)| {let (x,y)=(bx*gx,by*gy);[x,y,gx.min(key.size[0]-x),gy.min(key.size[1]-y)]}));
-            let hal=unsafe{queue.as_hal::<wgpu::hal::api::Vulkan>()}.ok_or("not Vulkan queue")?;
-            ticket=unsafe{s.bind(&hal,&rects)}?;
+            ticket=sparse_r8::bind(queue,s,&rects)?;
         }
         let total=clear.len()+atlas.tiles.len();
         Ok(Self{key,texture,sparse,ticket,clear,tiles:atlas.tiles.into_iter().collect(),scratch:Vec::new(),total})

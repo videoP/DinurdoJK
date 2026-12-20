@@ -1074,6 +1074,8 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         snow_ground_light: video.snow_ground_light,
         snow_ground_color: video.snow_ground_color,
         snow_cloud_color: video.snow_cloud_color,
+        snow_dust: video.snow_dust,
+        snow_swirls: video.snow_swirls,
         snow_flake_density: video.snow_flake_density,
         snow_light_strength: video.snow_light_strength,
         snow_sun_color: video.snow_sun_color,

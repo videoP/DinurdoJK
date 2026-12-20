@@ -18,7 +18,10 @@ pub(in crate::app) struct StudioHudSettings {
     #[serde(default)] pub values: BTreeMap<String, bool>,
 }
 impl StudioHudSettings {
-    pub fn enabled(&self, key: &str) -> bool { self.values.get(key).copied().unwrap_or(false) }
+    pub fn enabled(&self, key: &str) -> bool {
+        self.values.get(key).copied()
+            .unwrap_or_else(|| jka_studio::render_studio_cfg::studio_hud_default(key))
+    }
     pub fn set(&mut self, key: &str, enabled: bool) {
         if studio_hud_key(key) { self.values.insert(key.to_owned(),enabled); }
     }

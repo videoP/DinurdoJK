@@ -154,6 +154,7 @@ impl Renderer {
         let hdr_resolve = self.hdr_enabled
             || self.blue_water_environment.weather_backend == 1;
         let rain_spatial_post = self.weather.rain.enabled && !self.weather.rain.fast_post;
+        let weather_air = self.weather.atmosphere.active() || self.weather.rain.acid_strength > 0.001;
         let rain_lens_copy = self.weather.rain.enabled
             && self.weather.rain.glass_enabled
             && self.weather.rain.fast_post;
@@ -177,8 +178,8 @@ impl Renderer {
             || fog_enabled
             || legacy_global_fog
             || blue_water_scene_prepass
-            || self.weather.snow.enabled
-            || self.weather.atmosphere.active()
+            || self.legacy_snow_density() > 0.0
+            || weather_air
             || self.ssr_enabled
             || self.reflection_debug_enabled
             || self.chromatic_aberration_strength > 0.001
@@ -196,7 +197,10 @@ impl Renderer {
         // chosen output path. It does not by itself require our post-process
         // intermediate: with gamma/effects off the world can render directly
         // into the SMAA color target before SMAA resolves to the surface.
-        let compact_post_reason = (self.ao_fields_enabled && self.world.is_some() && !self.asset_preview_mode)
+        // Snow sprites target the scene format. Only the legacy atmosphere needs
+        // spatial post here. Live snow volumes declare their own depth needs in draw.
+        let compact_post_reason = self.weather.snow.enabled
+            || (self.ao_fields_enabled && self.world.is_some() && !self.asset_preview_mode)
             || hdr_resolve
             || self.dlss_active()
             || gamma_enabled
@@ -226,8 +230,8 @@ impl Renderer {
             || fog_enabled
             || legacy_global_fog
             || blue_water_scene_prepass
-            || self.weather.snow.enabled
-            || self.weather.atmosphere.active()
+            || self.legacy_snow_density() > 0.0
+            || weather_air
             || self.ssr_enabled
             || self.reflection_debug_enabled
             || self.motion_blur_strength > 0.001
@@ -243,8 +247,8 @@ impl Renderer {
             fog_enabled,
             legacy_global_fog,
             blue_water_scene_prepass,
-            self.weather.snow.enabled,
-            self.weather.atmosphere.active(),
+            self.legacy_snow_density() > 0.0,
+            weather_air,
             self.ssr_enabled,
             self.reflection_debug_enabled,
             self.motion_blur_strength > 0.001,

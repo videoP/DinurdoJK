@@ -61,13 +61,6 @@ fn ninja_light_scattering(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Supersample if the history was outside the camera frustum.
     let samples = select(1u, nv.grid.w, history_alpha < 0.001);
 
-    var lighting = vec3<f32>(0.0);
-    for (var sample_index = 0u; sample_index < samples; sample_index = sample_index + 1u) {
-        let world = nv_cell_world(cell, nv.jitter[sample_index].xyz);
-        lighting += nv_host_lighting(world, gid);
-    }
-    lighting /= f32(samples);
-
     // VBufferA/B from VoxelizePS: the slice is rasterized at the jittered
     // slice depth (FrameJitterOffset0.z) and evaluated at pixel centres.
     let voxel_offset = vec3<f32>(0.5, 0.5, nv.jitter[0].z);
@@ -90,6 +83,16 @@ fn ninja_light_scattering(@builtin(global_invocation_id) gid: vec3<u32>) {
     let scattering = material.albedo * material_extinction + medium.rgb;
     let emissive = material.emission * scale;
 
+    // Empty snow cells and emission-only media need neither shadow maps nor
+    // clustered lights. Keep the history blend below even for empty samples.
+    var lighting = vec3<f32>(0.0);
+    if (any(scattering != vec3<f32>(0.0))) {
+        for (var sample_index = 0u; sample_index < samples; sample_index = sample_index + 1u) {
+            let world = nv_cell_world(cell, nv.jitter[sample_index].xyz);
+            lighting += nv_host_lighting(world, gid);
+        }
+        lighting /= f32(samples);
+    }
     var scattering_and_extinction = vec4<f32>(lighting * scattering + emissive, extinction);
     if (history_alpha > 0.0) {
         let history = textureSampleLevel(nv_history, nv_history_sampler, history_uv, 0.0);

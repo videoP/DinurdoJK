@@ -358,6 +358,8 @@ impl Renderer {
         self.weather.rain.glass_enabled = effects.rain_glass;
         self.ninja_snow_volume.placement = super::super::ninja_snow_volume::SnowDriftPlacement::from_cvar(effects.snow_drift);
         self.ninja_snow_volume.haze = effects.snow_haze;
+        self.ninja_snow_volume.dust = effects.snow_dust;
+        self.ninja_snow_volume.swirls = effects.snow_swirls;
         self.ninja_snow_volume.ground = effects.snow_ground;
         self.ninja_snow_volume.ground_light = effects.snow_ground_light.min(3);
         self.ninja_snow_volume.ground_color = effects.snow_ground_color;

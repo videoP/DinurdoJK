@@ -1112,7 +1112,7 @@ impl Renderer {
         let ninja_fog_active = self.prepare_ninja_fog(!collision_world_only && !competitive_no_world);
         // The Fluid Ninja Snow level volume (snowdust and height fog) is its
         // own UE volumetric fog instance, like the Ninja fog.
-        let ninja_snow_dust_active = self.prepare_ninja_snow_volume(
+        let ninja_snow_active = self.prepare_ninja_snow_volume(
             !collision_world_only && !competitive_no_world, camera.position,
         );
         let ninja_snow_berms_active = self.prepare_ninja_snow_berms(
@@ -1139,7 +1139,19 @@ impl Renderer {
             self.ninja_fire.hvol_cluster_lights = hvol_cluster_lights;
             self.update_lighting_settings();
         }
-        if ninja_fog_active || ninja_snow_dust_active || ninja_fire_volume_active || ninja_lava_steam_active || ninja_lava_haze_active {
+        // The veil and analytical haze read hardware depth directly. Keep a
+        // scene target for the blend, with linear depth only for the swirl march.
+        if ninja_snow_active && !plan.use_post {
+            plan.use_post = true;
+            plan.gamma_only_post = true;
+        }
+        if self.ninja_snow_volume.trail_active {
+            plan.needs_linear_depth = true;
+            plan.linear_depth_reasons |= 1 << 7;
+            plan.rain_only_linear_depth = false;
+            plan.hiz_early = false;
+        }
+        if ninja_fog_active || ninja_fire_volume_active || ninja_lava_steam_active || ninja_lava_haze_active {
             plan.use_post = true;
             plan.lut_post = false;
             plan.gamma_only_post = false;
@@ -1849,7 +1861,7 @@ impl Renderer {
         };
         prepare_laps.lap("shadow matrices");
         // The Ninja flame smoke and lava steam volumes' lighting caches read the same uniform.
-        if self.weather_froxels_needed() || ninja_fire_volume_active || ninja_lava_steam_active {
+        if self.weather_froxels_needed() || self.ninja_snow_volume.needs_lighting() || ninja_fire_volume_active || ninja_lava_steam_active {
             self.write_froxel_uniform(inv_view_proj, camera_pos_time, shadow_matrices.as_ref());
         }
 
@@ -3401,12 +3413,14 @@ impl Renderer {
         // pipelines. Keep the full MRT contract for native sky, thermal,
         // reflection/temporal consumers, RC, and frame-specific effects.
         const RADIAL_ONLY_REASONS: u32 = (1 << 0) | (1 << 3) | (1 << 12);
+        // Bit 7 is shared with legacy snow, which keeps its original prepass.
+        let radial_reasons = RADIAL_ONLY_REASONS | if self.ninja_snow_volume.trail_active { 1 << 7 } else { 0 };
         let radial_only_depth = plan.needs_linear_depth
             && plan.linear_depth_reasons != 0
-            && plan.linear_depth_reasons & !RADIAL_ONLY_REASONS == 0
+            && plan.linear_depth_reasons & !radial_reasons == 0
             && self.thermal_vision == 0 && !sky_normals_active
             && !self.video_depth_capture_requested()
-            && !ninja_fire_active && !ninja_snow_dust_active && !ninja_fog_active
+            && !ninja_fire_active && !ninja_fog_active
             && !ninja_lava_steam_active && !ninja_lava_haze_active
             && !self.motion_vectors_wanted()
             && self.planar_reflection_debug_mode == PlanarReflectionDebugMode::Off
@@ -3988,7 +4002,9 @@ impl Renderer {
         if ninja_fog_active {
             self.encode_ninja_fog(&mut encoder);
         }
-        if self.weather_froxels_needed() || ninja_fog_active || ninja_snow_dust_active {
+        // Ninja snow reads the lighting inputs directly. It never samples
+        // the ordinary weather grid built here.
+        if self.weather_froxels_needed() {
             if let Some(world) = &self.world {
                 if let Some(bind_group) = &world.froxel_bind_group {
                     self.gpu_profiler
@@ -4022,7 +4038,7 @@ impl Renderer {
                 camera.position,
             );
         }
-        if ninja_snow_dust_active {
+        if ninja_snow_active {
             self.encode_ninja_snow_volume(
                 &mut encoder,
                 unjittered_view_proj,
@@ -9878,13 +9894,14 @@ impl Renderer {
                 self.world.as_ref().and_then(|world| world.froxel_bind_group.as_ref()),
             );
         }
-        if ninja_snow_dust_active && plan.use_post {
+        if ninja_snow_active && plan.use_post {
             self.ninja_snow_volume.encode_apply(
                 &self.device,
                 &mut encoder,
                 &self.targets.scene_view,
                 &self.targets.depth_view,
                 &self.targets.linear_depth_view,
+                &self.shadow_resources.weather_height_view,
                 self.world.as_ref().and_then(|world| world.froxel_bind_group.as_ref()),
             );
         }

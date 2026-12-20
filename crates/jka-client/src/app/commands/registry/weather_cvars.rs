@@ -699,6 +699,78 @@ app_cvars! {
         ]
     }
 
+    APP_R_SNOWDUST {
+        runtime: CvarDef::new(
+                "r_snowDust",
+                "",
+                "0..1",
+                "While it snows, the tall Fluid Ninja snowdust veil cloud (the volume beyond the swirls). Independent of r_snowSwirls and r_snowHaze.",
+                CvarType::String,
+                CvarFlags::ARCHIVE,
+                LatchScope::None,
+                |app| CvarValue::String(App::cvar_get_r_snowdust(app)),
+                |app, value| App::cvar_set_r_snowdust(app, APP_R_SNOWDUST.entry.name, &value.to_string()),
+            )
+            .with_text_setter(App::cvar_set_r_snowdust, None),
+        config: CvarBinding {
+                load_video: Some(|settings, _name, value, _context| {
+                    settings.snow_dust = parse_bool(value).unwrap_or(settings.snow_dust)
+                }),
+                archive: Some((87, |state| u8::from(state.video.snow_dust).to_string())),
+                ..CvarBinding::NONE
+            },
+        implementations: [
+            impl App {
+                fn cvar_get_r_snowdust(&self) -> String {
+                    bool_value(self.video.snow_dust)
+                }
+                fn cvar_set_r_snowdust(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.snow_dust = Self::parse_cvar_bool(name, value)?;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_SNOWSWIRLS {
+        runtime: CvarDef::new(
+                "r_snowSwirls",
+                "",
+                "0..1",
+                "While it snows, the low Fluid Ninja snow cloud swirling over the ground around the player. Independent of r_snowDust and r_snowHaze.",
+                CvarType::String,
+                CvarFlags::ARCHIVE,
+                LatchScope::None,
+                |app| CvarValue::String(App::cvar_get_r_snowswirls(app)),
+                |app, value| App::cvar_set_r_snowswirls(app, APP_R_SNOWSWIRLS.entry.name, &value.to_string()),
+            )
+            .with_text_setter(App::cvar_set_r_snowswirls, None),
+        config: CvarBinding {
+                load_video: Some(|settings, _name, value, _context| {
+                    settings.snow_swirls = parse_bool(value).unwrap_or(settings.snow_swirls)
+                }),
+                archive: Some((87, |state| u8::from(state.video.snow_swirls).to_string())),
+                ..CvarBinding::NONE
+            },
+        implementations: [
+            impl App {
+                fn cvar_get_r_snowswirls(&self) -> String {
+                    bool_value(self.video.snow_swirls)
+                }
+                fn cvar_set_r_snowswirls(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.snow_swirls = Self::parse_cvar_bool(name, value)?;
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
     APP_R_SNOWGROUND {
         runtime: CvarDef::new(
                 "r_snowGround",

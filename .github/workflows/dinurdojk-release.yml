@@ -644,9 +644,13 @@ jobs:
         if: steps.release.outputs.build == 'true'
         run: |
           set -euo pipefail
-          brew install llvm cmake pkg-config
-          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
-          echo "PATH=$(brew --prefix llvm)/bin:$PATH" >> "$GITHUB_ENV"
+          # No `brew install`: the Intel runner has no bottles, so Homebrew
+          # compiles LLVM/Python/z3 from source (hours). Xcode ships libclang;
+          # CMake and pkg-config come preinstalled on the runner image.
+          libclang_dir="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          test -f "$libclang_dir/libclang.dylib"
+          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
+          command -v cmake
           test "$(rustc -vV | sed -n 's/^host: //p')" = '${{ matrix.rust_target }}'
           test "$(uname -m)" = '${{ matrix.arch }}'
 

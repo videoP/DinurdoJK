@@ -1880,6 +1880,7 @@ impl App {
             source.playback.japro_cg.race_timer=if hud_flags.enabled("race_timer") {
                 self.japro_cg.race_timer.max(1)
             } else {0};
+            source.playback.entity_presenter.hide_invulnerability_shell=!hud_flags.enabled("spawn_shield");
             source.playback.japro_cg.race_timer_x=self.japro_cg.race_timer_x;
             source.playback.japro_cg.race_timer_y=self.japro_cg.race_timer_y;
             source.playback.japro_cg.race_timer_size=self.japro_cg.race_timer_size;
@@ -2148,7 +2149,23 @@ impl App {
 /// index entries and fade as demo seeking (`restore_demo_transients` and
 /// `transient_ui_snapshot`): ages come from demo time only, so scrubbing and
 /// export frames are deterministic.
-fn studio_chat_lines(session:&GameSession,fade_time:f32)->Vec<crate::ui::UiChatLine> {
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+enum StudioChatKind { Public, Team, Clan, Admin }
+
+/// jaPRO G_Say sends SAY_CLAN / SAY_ADMIN (say_team_mod clan/admin) as
+/// ordinary `chat`/`lchat`, marked only by an `^1<Clan>` / `^3<Admin>` prefix
+/// before the sender's name; real team chat arrives as `tchat`/`ltchat`.
+fn studio_chat_kind(kind:super::DemoConsoleKind,text:&str)->StudioChatKind {
+    if kind==super::DemoConsoleKind::TeamChat {return StudioChatKind::Team;}
+    let plain=crate::logging::strip_jka_colors(&text.replace('\u{19}',""));
+    let plain=plain.trim_start();
+    if plain.starts_with("<Clan>") {StudioChatKind::Clan}
+    else if plain.starts_with("<Admin>") {StudioChatKind::Admin}
+    else {StudioChatKind::Public}
+}
+
+fn studio_chat_lines(session:&GameSession,fade_time:f32,
+    show:impl Fn(StudioChatKind)->bool)->Vec<crate::ui::UiChatLine> {
     let Some(index)=session.demo_index.as_ref() else {return Vec::new()};
     let Some(first)=index.first_active_server_time else {return Vec::new()};
     let now_ms=session.cgame_time.saturating_sub(first);
@@ -2156,7 +2173,8 @@ fn studio_chat_lines(session:&GameSession,fade_time:f32)->Vec<crate::ui::UiChatL
     let start=now_ms.saturating_sub(fade_ms.ceil() as i32);
     let visible:Vec<_>=index.transient_notices.iter()
         .filter(|entry| matches!(entry.kind,super::DemoConsoleKind::Chat|super::DemoConsoleKind::TeamChat)
-            && entry.elapsed_ms>=start && entry.elapsed_ms<=now_ms)
+            && entry.elapsed_ms>=start && entry.elapsed_ms<=now_ms
+            && show(studio_chat_kind(entry.kind,&entry.text)))
         .collect();
     let skip=visible.len().saturating_sub(super::chat_anim::KEEP_LINES);
     visible[skip..].iter().filter_map(|entry| {
@@ -2193,7 +2211,8 @@ fn studio_hud_for_source(
     viewport:[u32;2],
 )->Option<Arc<crate::ui::UiSnapshot>> {
     use crate::ui::{HudState,UiSnapshot,MovementHudState};
-    if !super::render_studio_cfg::HUD_ELEMENTS.iter().any(|&(key,_)| flags.enabled(key)) {
+    if !super::render_studio_cfg::HUD_ELEMENTS.iter()
+        .any(|&(key,_)| jka_studio::render_studio_cfg::studio_hud_draws(key) && flags.enabled(key)) {
         return None;
     }
     // Before borrowing the session for the HUD: these trace the map collision.
@@ -2281,7 +2300,12 @@ fn studio_hud_for_source(
             style:0,font_override:Some(crate::ui::ChatFont::Classic),
             ..crate::ui::ChatSettings::default()
         };
-        ui.chat_lines=studio_chat_lines(session,ui.chat_settings.fade_time);
+        ui.chat_lines=studio_chat_lines(session,ui.chat_settings.fade_time,|kind| match kind {
+            StudioChatKind::Public=>true,
+            StudioChatKind::Team=>flags.enabled("chat_team"),
+            StudioChatKind::Clan=>flags.enabled("chat_clan"),
+            StudioChatKind::Admin=>flags.enabled("chat_admin"),
+        });
     }
     if let Some(ps)=ps {
         let game=&session.client_game;

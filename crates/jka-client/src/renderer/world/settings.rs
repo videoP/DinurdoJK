@@ -1144,7 +1144,17 @@ impl Renderer {
         }
     }
 
-    /// Rain and snow use one atmospheric-haze policy. Fog Off/Legacy keep
+    /// The private renderer owns snow atmosphere, including the off switch.
+    /// Keep the original precipitation path for builds without Ninja.
+    pub(in crate::renderer) fn legacy_snow_density(&self) -> f32 {
+        if !jka_ninja::INCLUDED && self.weather.snow.enabled && self.weather.snow.density_scale > 0.001 {
+            self.weather.snow.density_scale
+        } else {
+            0.0
+        }
+    }
+
+    /// Rain and legacy snow use one atmospheric-haze policy. Fog Off/Legacy keep
     /// weather haze via the cheap depth-aware post, while Volumetric puts both
     /// kinds of precipitation into the shared froxel volume. Fog Off must not
     /// suppress precipitation, only its expensive fog implementation.
@@ -1159,7 +1169,7 @@ impl Renderer {
             || self.weather.fog.volumetric_effective()
             || (!self.weather_uses_2d_haze()
                 && (self.weather.rain.enabled
-                    || (self.weather.snow.enabled && self.weather.snow.density_scale > 0.001)))
+                    || self.legacy_snow_density() > 0.0))
     }
 
     /// Only run the per-pixel precipitation haze when a 2D weather effect
@@ -1167,7 +1177,7 @@ impl Renderer {
     pub(in crate::renderer) fn precipitation_2d_haze_active(&self) -> bool {
         self.weather_uses_2d_haze()
             && ((self.weather.rain.enabled && !self.weather.rain.fast_post)
-                || (self.weather.snow.enabled && self.weather.snow.density_scale > 0.001))
+                || self.legacy_snow_density() > 0.0)
     }
 
     /// Shared outdoor/shelter exposure for 2D rain/snow and legacy acid rain.

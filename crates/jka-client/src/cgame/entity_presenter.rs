@@ -379,6 +379,9 @@ pub struct EntityPresenter {
     missing_cosmetics: std::collections::HashSet<String>,
     failed_models: HashSet<String>,
     logged_unsupported: HashSet<String>,
+    /// Render Studio toggle: skip the EF_INVULNERABLE spawn-protection shell.
+    /// Gameplay and normal demo playback never set it.
+    pub hide_invulnerability_shell: bool,
     fx_materials: HashMap<String, Vec<crate::fx::draw::FxMaterial>>,
     /// True only while the renderer is actually using hardware RT shadows.
     /// Keep RT source metadata completely off the ordinary raster presentation path.
@@ -725,6 +728,7 @@ impl EntityPresenter {
             missing_cosmetics: std::collections::HashSet::new(),
             failed_models: HashSet::new(),
             logged_unsupported: HashSet::new(),
+            hide_invulnerability_shell: false,
             fx_materials: HashMap::new(),
             rt_rigid_casters_enabled: false,
             ao_fields_enabled: false,
@@ -1773,8 +1777,9 @@ impl EntityPresenter {
             {
                 continue;
             }
-            let flags = entity.state.field_i32("eFlags").unwrap_or(0);
+            let mut flags = entity.state.field_i32("eFlags").unwrap_or(0);
             if flags & (EF_NODRAW | EF_DEAD) != 0 { continue; }
+            if self.hide_invulnerability_shell { flags &= !EF_INVULNERABLE; }
             let powerups = entity.state.field_i32("powerups").unwrap_or(0);
             const SHELL_BITS: i32 = (1 << PW_YSALAMIRI)
                 | (1 << PW_FORCE_BOON)

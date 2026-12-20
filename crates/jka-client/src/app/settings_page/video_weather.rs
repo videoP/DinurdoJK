@@ -190,6 +190,18 @@ impl App {
             "r_snowFlakeDensity", v.snow_flake_density, 0.0, 2.0, 0.01);
         rows.display_last(&percent(v.snow_flake_density));
         rows.reset_by(&percent(d.snow_flake_density), act(|app, _| app.set_baked_field(|v| v.snow_flake_density = VideoSettings::default().snow_flake_density)));
+        rows.cvar_switch("Snow swirl clouds",
+            "The low snow cloud that swirls over the ground around you. Independent of the snowdust veil and the haze. Needs the Ninja build.",
+            "r_snowSwirls", v.snow_swirls);
+        rows.reset_by(on_off(d.snow_swirls), act(|app, _| app.set_baked_field(|v| v.snow_swirls = VideoSettings::default().snow_swirls)));
+        rows.cvar_switch("Snowdust veil cloud",
+            "The tall, soft snowdust cloud that hangs beyond the swirls. Independent of the swirl clouds and the haze. Needs the Ninja build.",
+            "r_snowDust", v.snow_dust);
+        rows.reset_by(on_off(d.snow_dust), act(|app, _| app.set_baked_field(|v| v.snow_dust = VideoSettings::default().snow_dust)));
+        rows.cvar_switch("Snow haze",
+            "The Fluid Ninja Snow level's height fog while it snows. Independent of the swirl and snowdust clouds. Needs the Ninja build.",
+            "r_snowHaze", v.snow_haze);
+        rows.reset_by(on_off(d.snow_haze), act(|app, _| app.set_baked_field(|v| v.snow_haze = VideoSettings::default().snow_haze)));
         rows.color(act(|app, value| if let Value::Color(rgb) = value {
                 app.set_baked_field(|v| v.snow_cloud_color = rgb);
                 app.publish_ui();

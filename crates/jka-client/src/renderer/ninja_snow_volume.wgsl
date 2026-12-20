@@ -77,7 +77,6 @@ fn ninja_snow_ground(world: vec3<f32>) -> vec2<f32> {
     let base = vec2<i32>(floor(texel));
     let f = texel - floor(texel);
     var weighted_height = 0.0;
-    var weight = 0.0;
     var coverage = 0.0;
     for (var corner = 0; corner < 4; corner = corner + 1) {
         let offset = vec2<i32>(corner & 1, corner >> 1);
@@ -85,12 +84,11 @@ fn ninja_snow_ground(world: vec3<f32>) -> vec2<f32> {
         let w = select(1.0 - f.x, f.x, offset.x == 1) * select(1.0 - f.y, f.y, offset.y == 1);
         coverage += w * tap.y;
         weighted_height += w * tap.y * tap.x;
-        weight += w * tap.y;
     }
-    if (coverage < 0.5 || weight <= 0.0) {
+    if (coverage < 0.5) {
         return vec2<f32>(0.0, 0.0);
     }
-    return vec2<f32>(weighted_height / weight, 1.0);
+    return vec2<f32>(weighted_height / coverage, 1.0);
 }
 
 // MaterialSetupCS: GlobalDensity * MatchHeightFogFactor .5 * extinction
@@ -99,9 +97,13 @@ fn ninja_volume_medium(world: vec3<f32>) -> vec4<f32> {
     if (ninja_snow.fog_first.w < 0.5) {
         return vec4<f32>(0.0);
     }
+    let exposure = weather_air_exposure(world);
+    if (exposure <= 0.0) {
+        return vec4<f32>(0.0);
+    }
     let first = ninja_snow.fog_first.x * exp2(-ninja_snow.fog_first.y * (world.y - ninja_snow.fog_first.z));
     let second = ninja_snow.fog_second.x * exp2(-ninja_snow.fog_second.y * (world.y - ninja_snow.fog_second.z));
-    let extinction = max((first + second) * 0.5, 0.0);
+    let extinction = max((first + second) * 0.5, 0.0) * exposure;
     return vec4<f32>(vec3<f32>(extinction), extinction);
 }
 

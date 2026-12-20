@@ -589,8 +589,8 @@ impl Renderer {
             // A single 2D precipitation shader handles rain and snow. Rain's
             // fast_post A/B option must not turn off snow's independent haze.
             snow_haze: [
-                if self.weather_uses_2d_haze() && self.weather.snow.enabled {
-                    self.weather.snow.density_scale.clamp(0.0, 5.0)
+                if self.weather_uses_2d_haze() {
+                    self.legacy_snow_density().clamp(0.0, 5.0)
                 } else {
                     0.0
                 },

@@ -1,3 +1,5 @@
+//! Standalone analytical height fog uses scene depth and the weather roof field.
+//! With the veil enabled, keep the two media together for correct light transport.
 //! Fluid Ninja Live Snow level volume on the UE 5.6 volumetric fog port
 //! (`ninja_fog`): the level ExponentialHeightFog (MaterialSetupCS medium plus
 //! the analytic fog beyond the volume) and the FVOL 200m passive snowdust
@@ -18,10 +20,13 @@
 //! takes the same landscape height as the snowdust.
 use super::environment::snow::{SnowSource, spawn_snow_shell_job};
 use super::ninja_fog::{
-    HvolSource, VolumeApply, VolumeConfig, VolumePipelines, VolumeTarget, VolumeView, encode_volume,
-    encode_volume_apply, encode_volume_hvol,
+    VolumeApply, VolumeConfig, VolumeParams, VolumePipelines, VolumeTarget, VolumeView,
+    encode_volume, encode_volume_apply,
 };
 use super::ninja_hvol as hvol;
+
+#[path = "ninja_snow_haze.rs"]
+mod haze;
 use super::{AssetSearchPath, Mat4, Renderer, Vec2, Vec3};
 use crate::scene::DirectionalSun;
 use crate::surface_deformation::SNOW_SHELL_CHUNK_SIZE;
@@ -155,6 +160,10 @@ fn shift_hue(rgb: [f32; 3], target: [f32; 3], weight: f32) -> [f32; 3] {
 pub(in crate::renderer) struct NinjaSnowVolumeState {
     pub(in crate::renderer) placement: SnowDriftPlacement,
     pub(in crate::renderer) haze: bool,
+    /// `r_snowDust`: the snowdust veil (FVOL).
+    pub(in crate::renderer) dust: bool,
+    /// `r_snowSwirls`: the low swirling snow (HVOL).
+    pub(in crate::renderer) swirls: bool,
     /// `r_snowGround`: exposed ground takes MI_Snow_Composite while snowing.
     pub(in crate::renderer) ground: bool,
     /// `r_snowGroundLight` 0..3.
@@ -173,11 +182,15 @@ pub(in crate::renderer) struct NinjaSnowVolumeState {
     /// (occlusion ready, light mode, sun, sky); 0 = nothing written.
     ground_uniform: u64,
     map: Option<Arc<SnowSource>>,
-    haze_height: Option<f32>,
+    // Outer None means the map's weather field has not finished building yet.
+    haze_height: Option<Option<f32>>,
+    analytical: Option<haze::Haze>,
+    analytical_active: bool,
+    veil_active: bool,
     ready: Option<Box<Gpu>>,
     failed: bool,
     active: bool,
-    trail_active: bool,
+    pub(in crate::renderer) trail_active: bool,
 }
 
 struct HeightBuild {
@@ -185,8 +198,18 @@ struct HeightBuild {
     texels: Vec<[f32; 2]>,
 }
 
+struct Swirls {
+    pipeline: hvol::Pipeline,
+    params: wgpu::Buffer,
+    target: Option<([u32; 2], hvol::Target)>,
+    frame: u32,
+}
+
 struct Gpu {
+    format: wgpu::TextureFormat,
     volume: VolumePipelines,
+    swirls: Option<Swirls>,
+    veil_haze: bool,
     target: Option<VolumeTarget>,
     frame_number: u32,
     group: wgpu::BindGroup,
@@ -286,6 +309,8 @@ impl Renderer {
     pub(in crate::renderer) fn prepare_ninja_snow_volume(&mut self, draw_world: bool, camera_position: Vec3) -> bool {
         self.ninja_snow_volume.active = false;
         self.ninja_snow_volume.trail_active = false;
+        self.ninja_snow_volume.veil_active = false;
+        self.ninja_snow_volume.analytical_active = false;
         let Some(world) = self.world.as_ref().filter(|world| draw_world && world.froxel_bind_group.is_some()) else {
             return false;
         };
@@ -305,7 +330,7 @@ impl Renderer {
         let state = &mut self.ninja_snow_volume;
         if state.map.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &source)) {
             *state = NinjaSnowVolumeState {
-                placement: state.placement, haze: state.haze, ground: state.ground,
+                placement: state.placement, haze: state.haze, dust: state.dust, swirls: state.swirls, ground: state.ground,
                 ground_light: state.ground_light, ground_color: state.ground_color,
                 cloud_color: state.cloud_color, light: state.light, ..Default::default()
             };
@@ -317,12 +342,14 @@ impl Renderer {
             SnowDriftPlacement::Outside if jka_ninja::INCLUDED && snowing => SnowDriftPlacement::Outside,
             _ => SnowDriftPlacement::Off,
         };
-        let haze_wanted = state.haze && snowing;
+        let placement = if state.dust || state.swirls { placement } else { SnowDriftPlacement::Off };
+        let haze_wanted = jka_ninja::INCLUDED && state.haze && snowing;
         let failed = state.failed;
+        let swirls = state.swirls;
         let ground = state.ground && snowing && jka_ninja::INCLUDED;
         // The HVOL drifts on the Stage 2 sim and the snow ground reads it, so
         // it runs whatever r_footprints selects.
-        self.set_weather_snow_sim((placement != SnowDriftPlacement::Off && !failed) || ground);
+        self.set_weather_snow_sim((placement != SnowDriftPlacement::Off && swirls && !failed) || ground);
         // Snow ground: the composite receiver on exposed ground. Exposure is
         // the weather occlusion field the rain shelter rule uses.
         self.set_weather_snow_ground(ground);
@@ -352,18 +379,42 @@ impl Renderer {
             state.ready = None;
             return false;
         }
-        if state.failed {
-            return false;
-        }
         if placement == SnowDriftPlacement::Outside || (haze_wanted && state.haze_height.is_none()) {
             self.ensure_weather_occlusion();
         }
+        let key = (self.scene_format(), self.msaa_samples > 1);
         let field = self.weather.rain.cpu_field();
         let state = &mut self.ninja_snow_volume;
         if haze_wanted && state.haze_height.is_none() {
-            state.haze_height = field.and_then(|field| field.open_ground_median());
+            state.haze_height = field.map(|field| field.open_ground_median());
         }
-        if state.ready.as_ref().is_some_and(|gpu| gpu.volume.depth_multisampled() != (self.msaa_samples > 1)) {
+        let haze_height = state.haze_height.flatten().filter(|_| haze_wanted);
+        // Keep the fully lit, interleaved medium when the veil needs the grid
+        // anyway. Otherwise none of the volume assets are required by haze.
+        if let Some(height) = haze_height.filter(|_| !state.dust || placement == SnowDriftPlacement::Off || state.failed) {
+            if state.analytical.as_ref().is_none_or(|gpu| gpu.key != key) {
+                state.analytical = Some(haze::Haze::new(&self.device, key));
+            }
+            let cover_uv = match &self.weather.rain.occlusion {
+                super::WeatherOcclusionCache::Ready(info) =>
+                    [info.min_xz[0], info.min_xz[1], info.inv_extent_xz[0], info.inv_extent_xz[1]],
+                _ => [0.0; 4],
+            };
+            let scale = if self.weather.fog.volumetric_density_color().3 > 0.001 { 1.0 } else { 0.28 };
+            let sun = Vec3::from_array(light_sun.color) * (0.42 * (light_sun.intensity / 250.0).clamp(0.0, 2.0));
+            state.analytical.as_ref().unwrap().prepare(&self.queue, height, camera_position.y, sky, haze::Light {
+                cover_uv, ambient: (Vec3::from_array(ambient) * scale).extend(0.0).to_array(),
+                sun: sun.extend(0.0).to_array(),
+                direction: Vec3::from_array(light_sun.direction).normalize_or_zero().extend(0.0).to_array(),
+            });
+            state.analytical_active = true;
+        }
+        if placement == SnowDriftPlacement::Off || state.failed {
+            state.ready = None;
+            state.active = state.analytical_active;
+            return state.active;
+        }
+        if state.ready.as_ref().is_some_and(|gpu| (gpu.format, gpu.volume.depth_multisampled()) != key) {
             state.ready = None;
         }
         if state.ready.is_none() {
@@ -372,7 +423,8 @@ impl Renderer {
                 Err(error) => {
                     log::warn!("[NINJA SNOW] snow volume unavailable ({error})");
                     self.ninja_snow_volume.failed = true;
-                    return false;
+                    self.ninja_snow_volume.active = self.ninja_snow_volume.analytical_active;
+                    return self.ninja_snow_volume.active;
                 }
             }
         }
@@ -415,17 +467,20 @@ impl Renderer {
                 SnowDriftPlacement::Off => {}
             }
         }
-        let drift = placement != SnowDriftPlacement::Off
+        let (dust_on, swirls_on) = (state.dust, state.swirls);
+        let drift = placement != SnowDriftPlacement::Off && (dust_on || swirls_on)
             && gpu.height_key.is_some_and(|(uploaded, _)| uploaded == placement);
-        let haze_height = state.haze_height.filter(|_| haze_wanted);
-        if !drift && haze_height.is_none() {
-            return false;
+        state.veil_active = drift && dust_on;
+        if !state.veil_active || gpu.veil_haze != haze_height.is_some() {
+            // The scattering history belongs to exactly one medium.
+            gpu.target = None;
         }
+        gpu.veil_haze = haze_height.is_some();
 
         // The Stage 2 HVOL box: the sim window, at the followed body's height
         // (the NinjaLiveComponent sits at the pawn).
         let generation = self.surface_deformation.ninja_generation();
-        let sim = self.surface_deformation.ninja_composite_output().filter(|_| drift && gpu.volume.has_hvol());
+        let sim = self.surface_deformation.ninja_composite_output().filter(|_| drift && swirls_on && gpu.swirls.is_some());
         if sim.is_some() && gpu.vd_generation != Some(generation) {
             gpu.group = gpu.inputs.group(&self.device, sim.map(|(view, ..)| view));
             gpu.vd_generation = Some(generation);
@@ -446,9 +501,9 @@ impl Renderer {
 
         let grid_origin = gpu.height_key.map_or(left, |(_, origin)| origin);
         let time = self.weather_server_time_ms.map_or(0.0, |ms| (f64::from(ms) * 0.001).rem_euclid(MATERIAL_TIME_PERIOD_S));
-        let fog = haze_height.map(HeightFog::new);
+        let fog = haze_height.filter(|_| state.veil_active).map(HeightFog::new);
         let uniform = SnowVolumeUniform {
-            component: [camera_position.x, camera_position.y, camera_position.z, if drift { 1.0 } else { 0.0 }],
+            component: [camera_position.x, camera_position.y, camera_position.z, if drift && dust_on { 1.0 } else { 0.0 }],
             height_grid: [grid_origin.x, grid_origin.y, EXTENT_UNITS, 0.0],
             time_sky: [time as f32, sky[0], sky[1], sky[2]],
             fog_first: fog.as_ref().map_or([0.0; 4], |fog| [fog.density[0], fog.falloff[0], fog.height[0], 1.0]),
@@ -464,11 +519,16 @@ impl Renderer {
             wind_trail: [pans[4], pans[5], 0.0, 0.0],
         };
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&uniform));
-        let apply = fog.as_ref().map_or_else(VolumeApply::zeroed, |fog| fog.apply(camera_position.y, sky));
-        gpu.volume.write_apply(&self.queue, apply);
-        state.active = true;
+        if state.veil_active {
+            let apply = fog.as_ref().map_or_else(VolumeApply::zeroed, |fog| fog.apply(camera_position.y, sky));
+            gpu.volume.write_apply(&self.queue, apply);
+        }
         state.trail_active = trail[3] > 0.5;
-        true
+        if let (false, Some(swirls)) = (state.trail_active, &mut gpu.swirls) {
+            swirls.target = None;
+        }
+        state.active = state.analytical_active || state.needs_lighting();
+        state.active
     }
 
     pub(in crate::renderer) fn encode_ninja_snow_volume(
@@ -482,6 +542,10 @@ impl Renderer {
         if !self.ninja_snow_volume.active {
             return;
         }
+        if let (true, Some(haze)) = (self.ninja_snow_volume.analytical_active, &self.ninja_snow_volume.analytical) {
+            haze.set_view(&self.queue, unjittered_view_proj, camera_position);
+        }
+        if !self.ninja_snow_volume.needs_lighting() { return; }
         let view = VolumeView {
             unjittered_view_proj,
             previous_unjittered_view_proj,
@@ -496,6 +560,10 @@ impl Renderer {
             return;
         };
         let Some(gpu) = self.ninja_snow_volume.ready.as_mut() else { return };
+        if let (true, Some(swirls)) = (self.ninja_snow_volume.trail_active, &mut gpu.swirls) {
+            swirls.prepare(&self.device, &self.queue, &view);
+        }
+        if !self.ninja_snow_volume.veil_active { return; }
         encode_volume(
             &self.device,
             &self.queue,
@@ -512,6 +580,10 @@ impl Renderer {
 }
 
 impl NinjaSnowVolumeState {
+    pub(in crate::renderer) fn needs_lighting(&self) -> bool {
+        self.veil_active || self.trail_active
+    }
+
     /// CombineVolumetricFog with the analytic height fog, then the Stage 2
     /// HVOL, onto the HDR scene.
     pub(in crate::renderer) fn encode_apply(
@@ -521,21 +593,44 @@ impl NinjaSnowVolumeState {
         scene_view: &wgpu::TextureView,
         scene_depth_view: &wgpu::TextureView,
         linear_depth_view: &wgpu::TextureView,
+        weather_height_view: &wgpu::TextureView,
         froxel_group: Option<&wgpu::BindGroup>,
     ) {
         if !self.active {
             return;
         }
+        if let (true, Some(haze)) = (self.analytical_active, &self.analytical) {
+            haze.draw(device, encoder, scene_view, scene_depth_view, weather_height_view);
+        }
         let Some(gpu) = self.ready.as_ref() else { return };
-        if !encode_volume_apply(device, encoder, "JKA Ninja snow volume", &gpu.volume, gpu.target.as_ref(),
+        if self.veil_active && !encode_volume_apply(device, encoder, "JKA Ninja snow volume", &gpu.volume, gpu.target.as_ref(),
             scene_view, scene_depth_view)
         {
             return;
         }
-        if let (true, Some(lights)) = (self.trail_active, froxel_group) {
-            encode_volume_hvol(device, encoder, &gpu.volume, gpu.target.as_ref(), lights, &gpu.group,
-                linear_depth_view, scene_view);
+        if let (true, Some(lights), Some(swirls)) = (self.trail_active, froxel_group, &gpu.swirls) {
+            let Some((_, target)) = &swirls.target else { return };
+            swirls.pipeline.encode(device, encoder, &swirls.params, target, lights, &gpu.group, linear_depth_view, scene_view);
         }
+    }
+}
+
+impl Swirls {
+    fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, view: &VolumeView) {
+        let size = view.viewport;
+        if self.target.as_ref().is_none_or(|(old, _)| *old != size) {
+            self.target = Some((size, self.pipeline.create_target(device, &self.params, size)));
+        }
+        let params = VolumeParams {
+            unjittered_inv_view_proj: view.unjittered_view_proj.inverse().to_cols_array_2d(),
+            view_proj: view.unjittered_view_proj.to_cols_array_2d(),
+            view: view.camera_position.extend(0.0).to_array(),
+            misc: [size[0] as f32, size[1] as f32, 0.0, 0.0],
+            frame: [self.frame, hvol::DOWNSAMPLE, 0, 0],
+            ..VolumeParams::zeroed()
+        };
+        self.frame = self.frame.wrapping_add(1);
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
     }
 }
 
@@ -582,6 +677,32 @@ fn upload_heights(queue: &wgpu::Queue, texture: &wgpu::Texture, texels: &[[f32; 
         bytemuck::cast_slice(texels),
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(TARGET as u32 * 8), rows_per_image: Some(TARGET as u32) },
         wgpu::Extent3d { width: TARGET as u32, height: TARGET as u32, depth_or_array_layers: 1 },
+    );
+    // Mip 3 is a conservative support bound for eight consecutive HVOL samples.
+    // Rebuild with the height upload so the streamed grid and its bounds agree.
+    const BLOCK: usize = 8;
+    const BORDER: usize = 3;
+    const SIDE: usize = TARGET / BLOCK;
+    let mut bounds = [[f32::MAX, f32::MIN]; SIDE * SIDE];
+    for (index, range) in bounds.iter_mut().enumerate() {
+        let x = index % SIDE * BLOCK;
+        let y = index / SIDE * BLOCK;
+        for row in y.saturating_sub(BORDER)..(y + BLOCK + BORDER).min(TARGET) {
+            let start = row * TARGET + x.saturating_sub(BORDER);
+            let end = row * TARGET + (x + BLOCK + BORDER).min(TARGET);
+            for &[height, weight] in &texels[start..end] {
+                if weight > 0.0 {
+                    range[0] = range[0].min(height);
+                    range[1] = range[1].max(height);
+                }
+            }
+        }
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 3, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        bytemuck::cast_slice(&bounds),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIDE as u32 * 8), rows_per_image: None },
+        wgpu::Extent3d { width: SIDE as u32, height: SIDE as u32, depth_or_array_layers: 1 },
     );
 }
 
@@ -710,7 +831,7 @@ impl Gpu {
         let height = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Ninja snowdust RenderTargetDI height"),
             size: wgpu::Extent3d { width: TARGET as u32, height: TARGET as u32, depth_or_array_layers: 1 },
-            mip_level_count: 1,
+            mip_level_count: 4, // Level 0 height/coverage, level 3 conservative height bounds.
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rg32Float,
@@ -805,31 +926,40 @@ impl Gpu {
             include_str!("ninja_fog_volume.wgsl"),
         ]
         .join("\n");
-        let hvol = blue_noise.map(|blue_noise| HvolSource {
-            blue_noise,
-            source: [
+        let swirls = blue_noise.map(|blue_noise| {
+            let source = [
                 host,
                 include_str!("ninja_snow_volume.wgsl"),
                 jka_ninja::snow_drift_volume_wgsl(),
                 jka_ninja::snow_trail_volume_wgsl(),
                 super::ninja_fog::VOLUME_COMMON_WGSL,
                 include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/renderer/ninja_snow_hvol.wgsl")),
-                hvol::STAGE_WGSL,
+                hvol::SNOW_STAGE_WGSL,
             ]
-            .join("\n"),
-            cache_size: HVOL_CACHE_SIZE,
+            .join("\n");
+            let groups = [HVOL_CACHE_SIZE[0].div_ceil(8), HVOL_CACHE_SIZE[2].div_ceil(8), 1];
+            let pipeline = hvol::Pipeline::with_cache_groups(device, &renderer.weather.fog.resources.layout,
+                &inputs.layout, renderer.scene_format(), blue_noise, source, HVOL_CACHE_SIZE, groups);
+            let params = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("JKA snow swirl parameters"), size: size_of::<VolumeParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            });
+            Swirls { pipeline, params, target: None, frame: 0 }
         });
         let volume = VolumePipelines::new(
             device,
             &renderer.weather.fog.resources.layout,
             &inputs.layout,
             renderer.scene_format(),
-            hvol,
+            None,
             renderer.msaa_samples > 1,
             SNOW_VOLUME,
             scatter_source,
         );
         Ok(Self {
+            format: renderer.scene_format(),
+            swirls,
+            veil_haze: false,
             volume,
             target: None,
             frame_number: 0,

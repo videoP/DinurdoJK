@@ -1025,6 +1025,8 @@ impl App {
             snow_ground_light: self.video.snow_ground_light,
             snow_ground_color: self.video.snow_ground_color,
             snow_cloud_color: self.video.snow_cloud_color,
+            snow_dust: self.video.snow_dust,
+            snow_swirls: self.video.snow_swirls,
             snow_flake_density: self.video.snow_flake_density,
             snow_light_strength: self.video.snow_light_strength,
             snow_sun_color: self.video.snow_sun_color,

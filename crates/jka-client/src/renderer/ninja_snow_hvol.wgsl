@@ -20,19 +20,54 @@ fn hv_box_resolution() -> vec3<f32> { return HV_RESOLUTION; }
 // @djk-include effects/volume.wgsl#hv_max_steps
 // @djk-include effects/volume.wgsl#hv_max_distance
 
-fn hv_support(world: vec3<f32>, pad: f32) -> bool {
-    if (ninja_snow.trail.w < 0.5) {
-        return false;
-    }
-    let ground = ninja_snow_ground(world);
-    let above = world.y - ground.x;
+fn snow_in_band(world_y: f32, ground: vec2<f32>, pad: f32) -> bool {
+    let above = world_y - ground.x;
     return ground.y > 0.5
         && above >= HV_SUPPORT_LOW_CM / NINJA_CM_PER_MAP_UNIT - pad
         && above <= HV_SUPPORT_HIGH_CM / NINJA_CM_PER_MAP_UNIT + pad;
 }
 
-fn hv_sample(world: vec3<f32>, eye: vec3<f32>, ray_dx: vec3<f32>, ray_dy: vec3<f32>) -> HvSample {
+// Columns have identical XZ on this axis-aligned box. Keep the original cell
+// centres, trilinear padding and zero writes outside the support band.
+@compute @workgroup_size(8, 8, 1)
+fn hv_build_lighting_cache(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(hv_cache_write);
+    if (any(gid.xy >= size.xz)) { return; }
+    let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(size.xz);
+    let ground = ninja_snow_ground(hv_from_uvw(vec3<f32>(uv.x, 0.5, uv.y)));
+    let pad = 2.0 * HV_HALF_EXTENT.y / f32(size.y);
+    for (var y = 0u; y < size.y; y++) {
+        let world = hv_from_uvw(vec3<f32>(uv.x, (f32(y) + 0.5) / f32(size.y), uv.y));
+        var light = vec3<f32>(0.0);
+        if (snow_in_band(world.y, ground, pad)) {
+            light = hv_cache_light(world);
+        }
+        textureStore(hv_cache_write, vec3<u32>(gid.x, y, gid.y), vec4<f32>(light, 0.0));
+    }
+}
+
+// Mip 3 stores the min/max of every covered height in an 8x8 block
+// plus a three-texel border. A radius of two leaves a texel for filtering.
+fn hv_empty_run(first: vec3<f32>, delta: vec3<f32>) -> bool {
+    let size = textureDimensions(ninja_snow_height, 3);
+    let centre = first.xz + 0.5 * delta.xz;
+    let span = ninja_snow.height_grid.z;
+    if (any(abs(delta.xz) * vec2<f32>(size) > vec2<f32>(0.5 * span))) { return false; }
+    let uv = (centre - ninja_snow.height_grid.xy) / span;
+    let block = vec2<i32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(size));
+    let bounds = textureLoad(ninja_snow_height, min(block, vec2<i32>(size) - 1), 3).xy;
+    let last_y = first.y + delta.y;
+    // Allow for rounding in the weighted height and in the jittered hit position.
+    return bounds.x > bounds.y
+        || max(first.y, last_y) < bounds.x + HV_SUPPORT_LOW_CM / NINJA_CM_PER_MAP_UNIT - 0.25
+        || min(first.y, last_y) > bounds.y + HV_SUPPORT_HIGH_CM / NINJA_CM_PER_MAP_UNIT + 0.25;
+}
+
+fn hv_march_sample(world: vec3<f32>, eye: vec3<f32>, ray_dx: vec3<f32>, ray_dy: vec3<f32>) -> HvSample {
     let ground = ninja_snow_ground(world);
+    if (!snow_in_band(world.y, ground, 0.0)) {
+        return HvSample();
+    }
     let s = ninja_snow_trail_sample(
         ninja_snow_ue_cm(world),
         ninja_snow_ue_cm(ninja_snow.trail.xyz),

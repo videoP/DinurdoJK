@@ -805,15 +805,6 @@ impl VolumePipelines {
             "JKA Ninja fog final integration",
             format!("{VOLUME_COMMON_WGSL}\n{}", include_str!("ninja_fog_integrate.wgsl")),
         );
-        let depth_source = if depth_multisampled {
-            include_str!("ninja_fog_depth_msaa.wgsl")
-        } else {
-            include_str!("ninja_fog_depth.wgsl")
-        };
-        let apply_module = module(
-            "JKA Ninja fog apply",
-            format!("{VOLUME_COMMON_WGSL}\n{depth_source}\n{}", include_str!("ninja_fog_apply.wgsl")),
-        );
         let pipeline_layout = |label, layouts: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -843,27 +834,7 @@ impl VolumePipelines {
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::get().as_ref(),
         });
-        let apply = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("JKA Ninja fog apply"),
-            layout: Some(&pipeline_layout("JKA Ninja fog apply pipeline layout", &[Some(&apply_layout)])),
-            vertex: wgpu::VertexState {
-                module: &apply_module,
-                entry_point: Some("ninja_apply_vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &apply_module,
-                entry_point: Some("ninja_apply_fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(volume_composite_target(scene_format))],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get().as_ref(),
-        });
+        let apply = apply_pipeline(device, scene_format, depth_multisampled, &apply_layout, "ninja_apply_fs", "");
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("JKA Ninja fog volume parameters"),
             size: std::mem::size_of::<VolumeParams>() as u64,
@@ -894,10 +865,6 @@ impl VolumePipelines {
             scatter, scatter_layout, integrate, integrate_layout, apply, apply_layout, depth_multisampled,
             params, apply_uniform, linear, hvol, config,
         }
-    }
-
-    pub(in crate::renderer) fn has_hvol(&self) -> bool {
-        self.hvol.is_some()
     }
 
     pub(in crate::renderer) fn depth_multisampled(&self) -> bool {
@@ -1090,6 +1057,71 @@ pub(in crate::renderer) fn encode_volume(
     target.encoded = true;
 }
 
+/// Shared scene-depth and blending contract for the volumetric and analytical paths.
+pub(in crate::renderer) fn apply_pipeline(
+    device: &wgpu::Device, scene_format: wgpu::TextureFormat, depth_multisampled: bool,
+    layout: &wgpu::BindGroupLayout, fragment: &str, extra: &str,
+) -> wgpu::RenderPipeline {
+    let depth_source = if depth_multisampled {
+        include_str!("ninja_fog_depth_msaa.wgsl")
+    } else {
+        include_str!("ninja_fog_depth.wgsl")
+    };
+    let apply_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(fragment),
+        source: wgpu::ShaderSource::Wgsl(
+            format!("{VOLUME_COMMON_WGSL}\n{depth_source}\n{}\n{extra}", include_str!("ninja_fog_apply.wgsl")).into()
+        ),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(fragment), bind_group_layouts: &[Some(layout)], immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("JKA Ninja fog apply"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &apply_module,
+            entry_point: Some("ninja_apply_vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &apply_module,
+            entry_point: Some(fragment),
+            compilation_options: Default::default(),
+            targets: &[Some(volume_composite_target(scene_format))],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: crate::pipeline_cache::get().as_ref(),
+    })
+}
+
+pub(in crate::renderer) fn draw_apply(
+    encoder: &mut wgpu::CommandEncoder, label: &str, scene_view: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline, group: &wgpu::BindGroup,
+) {
+    let label = format!("{label} apply");
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(&label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: scene_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
+}
+
 /// CombineVolumetricFog of one encoded volume onto the HDR scene. Returns
 /// whether it drew.
 pub(in crate::renderer) fn encode_volume_apply(
@@ -1115,23 +1147,7 @@ pub(in crate::renderer) fn encode_volume_apply(
             wgpu::BindGroupEntry { binding: 4, resource: volume.apply_uniform.as_entire_binding() },
         ],
     });
-    let label = format!("{label} apply");
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some(&label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: scene_view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    pass.set_pipeline(&volume.apply);
-    pass.set_bind_group(0, &group, &[]);
-    pass.draw(0..3, 0..1);
+    draw_apply(encoder, label, scene_view, &volume.apply, &group);
     true
 }
 

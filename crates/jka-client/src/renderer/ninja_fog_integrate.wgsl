@@ -13,12 +13,15 @@ fn ninja_final_integration(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var accumulated_lighting = vec3<f32>(0.0);
     var accumulated_transmittance = 1.0;
-    var previous = nv_cell_world(vec3<f32>(f32(gid.x), f32(gid.y), 0.0), vec3<f32>(0.5, 0.5, 0.0));
+    // The centre ray is invariant over the 128 slices in this column.
+    let ray = nv_world_ray((vec2<f32>(gid.xy) + 0.5) / vec2<f32>(nv.grid.xy));
+    let forward_cos = dot(ray, nv_forward());
+    var previous = nv.view.xyz + ray * (nv_depth_from_zslice(0.0) / forward_cos);
     var accumulated_depth = 0.0;
     for (var layer = 0u; layer < nv.grid.z; layer = layer + 1u) {
         let coordinate = vec3<u32>(gid.xy, layer);
         let scattering_and_extinction = textureLoad(nv_light_scattering, coordinate, 0);
-        let position = nv_cell_world(vec3<f32>(coordinate), vec3<f32>(0.5));
+        let position = nv.view.xyz + ray * (nv_depth_from_zslice(f32(layer) + 0.5) / forward_cos);
         let step_length = length(position - previous);
         previous = position;
         let transmittance = exp(-scattering_and_extinction.w * step_length);

@@ -50,8 +50,8 @@ impl Renderer {
                 },
                 self.weather.rain.intensity.shader_value(),
                 self.weather.rain.intensity.haze_strength(),
-                if self.weather.snow.enabled {
-                    self.weather.snow.density_scale
+                if !self.weather_uses_2d_haze() {
+                    self.legacy_snow_density()
                 } else {
                     0.0
                 },

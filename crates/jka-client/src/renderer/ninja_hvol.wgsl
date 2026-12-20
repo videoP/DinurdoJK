@@ -9,8 +9,8 @@
 //   fn hv_box_resolution() -> vec3<f32>      voxel counts along each local axis
 //   fn hv_max_steps() -> f32
 //   fn hv_max_distance() -> f32              map units along the view axis
-//   fn hv_support(world: vec3<f32>, pad: f32) -> bool
-//   fn hv_sample(world, eye, ray_dx, ray_dy) -> HvSample (per-cm coefficients)
+// The default hooks in ninja_hvol_default.wgsl use hv_support and hv_sample.
+// Snow supplies its own cache, empty-run test and combined march sample.
 struct HvSample {
     extinction: vec3<f32>,
     emission: vec3<f32>,
@@ -102,38 +102,27 @@ fn hv_local_light_scattering(froxel: vec3<u32>, world: vec3<f32>, depth: f32, ra
     return result;
 }
 
-@compute @workgroup_size(4, 4, 4)
-fn hv_build_lighting_cache(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let size = textureDimensions(hv_cache_write);
-    if (any(gid >= size)) {
-        return;
-    }
-    let uvw = (vec3<f32>(gid) + 0.5) / vec3<f32>(size);
-    let world = hv_from_uvw(uvw);
+fn hv_cache_light(world: vec3<f32>) -> vec3<f32> {
     var light = vec3<f32>(0.0);
-    // A trilinear sample needs its neighbouring cache points as well.
-    let pad = 2.0 * hv_box_half_extent().y / f32(size.y);
-    if (hv_support(world, pad)) {
-        let to_point = world - nv.view.xyz;
-        let radial = length(to_point);
-        let ray = to_point / max(radial, 1.0e-4);
-        if (settings.sun_direction_enabled.w > 0.5) {
-            // The instance bridge supplies ninja_host_sun() (colour, intensity).
-            let host_sun = ninja_host_sun();
-            let intensity = clamp(host_sun.w / 250.0, 0.0, 2.0);
-            light += host_sun.rgb * shadow_visibility(world, radial) * (0.42 * intensity);
-        }
-        // Project using the host view that built the local-light clusters.
-        let clip = nv.view_proj * vec4<f32>(world, 1.0);
-        if (clip.w > 0.0) {
-            let screen = clamp(clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5,
-                vec2<f32>(0.0), vec2<f32>(0.99999));
-            let cell = vec2<u32>(screen * vec2<f32>(f32(FROXEL_X), f32(FROXEL_Y)));
-            light += hv_local_light_scattering(vec3<u32>(cell, 0u), world, radial, ray)
-                / HV_ISOTROPIC_PHASE;
-        }
+    let to_point = world - nv.view.xyz;
+    let radial = length(to_point);
+    let ray = to_point / max(radial, 1.0e-4);
+    if (settings.sun_direction_enabled.w > 0.5) {
+        // The instance bridge supplies ninja_host_sun() (colour, intensity).
+        let host_sun = ninja_host_sun();
+        let intensity = clamp(host_sun.w / 250.0, 0.0, 2.0);
+        light += host_sun.rgb * shadow_visibility(world, radial) * (0.42 * intensity);
     }
-    textureStore(hv_cache_write, gid, vec4<f32>(light, 0.0));
+    // Project using the host view that built the local-light clusters.
+    let clip = nv.view_proj * vec4<f32>(world, 1.0);
+    if (clip.w > 0.0) {
+        let screen = clamp(clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5,
+            vec2<f32>(0.0), vec2<f32>(0.99999));
+        let cell = vec2<u32>(screen * vec2<f32>(f32(FROXEL_X), f32(FROXEL_Y)));
+        light += hv_local_light_scattering(vec3<u32>(cell, 0u), world, radial, ray)
+            / HV_ISOTROPIC_PHASE;
+    }
+    return light;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -180,21 +169,27 @@ fn hv_render(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
         for (var i = 0u; i < count; i++) {
             let hit = entry + step * (jitter + f32(i));
             let world = eye + ray * hit;
-            if (!hv_support(world, 0.0)) {
+            // Never move a jittered sample or change the final partial step.
+            if ((i & 7u) == 0u && i + 8u <= count && hv_empty_run(world, ray * (7.0 * step))) {
+                i += 7u;
                 continue;
             }
-            let sample = hv_sample(world, eye, ray_dx * hit, ray_dy * hit);
+            let sample = hv_march_sample(world, eye, ray_dx * hit, ray_dy * hit);
+            if (all(sample.extinction == vec3<f32>(0.0)) && all(sample.emission == vec3<f32>(0.0))) {
+                continue;
+            }
             let local_uv = 0.5 * hv_to_local(world) / half + 0.5;
             let light = textureSampleLevel(hv_cache, hv_cache_sampler, local_uv, 0.0).rgb;
             // RayMarchSingleScattering integrates only the remaining span on the last step.
             let step_cm = select(step, span - step * f32(i), i == count - 1u) * HV_CM_PER_MAP_UNIT;
             radiance += (sample.emission + light * sample.albedo * sample.extinction * HV_ISOTROPIC_PHASE)
                 * (step_cm * transmittance);
-            let absorbed = dot(transmittance * (vec3<f32>(1.0) - exp(-sample.extinction * step_cm)),
+            let attenuation = exp(-sample.extinction * step_cm);
+            let absorbed = dot(transmittance * (vec3<f32>(1.0) - attenuation),
                 vec3<f32>(0.212639, 0.715169, 0.0721923));
             depth_sum += hit * absorbed;
             depth_weight += absorbed;
-            transmittance *= exp(-sample.extinction * step_cm);
+            transmittance *= attenuation;
             if (all(transmittance < vec3<f32>(1.0e-7))) {
                 transmittance = vec3<f32>(0.0);
                 break;

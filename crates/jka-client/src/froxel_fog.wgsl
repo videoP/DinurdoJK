@@ -199,6 +199,11 @@ fn precipitation_exposure(world: vec3<f32>) -> f32 {
     if (settings.rain_params.x <= 0.5 && settings.rain_params.w <= 0.001) {
         return 0.0;
     }
+    return weather_air_exposure(world);
+}
+
+// Ninja snow shares the roof texture even when legacy precipitation is disabled.
+fn weather_air_exposure(world: vec3<f32>) -> f32 {
     if (settings.rain_occlusion.z <= 0.0 || settings.rain_occlusion.w <= 0.0) {
         return 1.0;
     }

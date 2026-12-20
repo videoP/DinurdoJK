@@ -541,6 +541,10 @@ pub struct VideoSettings {
     /// Snowdust and ground swirl colour, linear RGB (`r_snowCloudColor`). It
     /// replaces the hue of the Fluid Ninja volume materials and keeps their brightness.
     pub snow_cloud_color: [f32; 3],
+    /// Tall snowdust veil cloud (FVOL) while snowing (`r_snowDust`).
+    pub snow_dust: bool,
+    /// Low swirling snow cloud blowing over the ground (HVOL) while snowing (`r_snowSwirls`).
+    pub snow_swirls: bool,
     /// Falling snowflake count multiplier, 0..2 (`r_snowFlakeDensity`).
     pub snow_flake_density: f32,
     /// Snow weather light (`r_snowLightStrength` 0..1): how far the sun and sky
@@ -1212,6 +1216,8 @@ impl Default for VideoSettings {
             snow_ground_light: 0,
             snow_ground_color: SNOW_GROUND_COLOR_DEFAULT,
             snow_cloud_color: SNOW_CLOUD_COLOR_DEFAULT,
+            snow_dust: true,
+            snow_swirls: true,
             snow_flake_density: 1.0,
             snow_light_strength: 1.0,
             snow_sun_color: SNOW_SUN_COLOR_DEFAULT,

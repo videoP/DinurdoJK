@@ -60,7 +60,10 @@ impl History {
 
 /// The selected EffectsQuality@3 downsample (UE LightingDownsampleFactor 2).
 pub(in crate::renderer) const DOWNSAMPLE: u32 = 2;
-pub(in crate::renderer) const STAGE_WGSL: &str = include_str!("ninja_hvol.wgsl");
+pub(in crate::renderer) const STAGE_WGSL: &str = concat!(
+    include_str!("ninja_hvol.wgsl"), "\n", include_str!("ninja_hvol_default.wgsl")
+);
+pub(in crate::renderer) const SNOW_STAGE_WGSL: &str = include_str!("ninja_hvol.wgsl");
 /// Shared `NinjaVolumeParams` struct and view-ray helpers.
 pub(in crate::renderer) const COMMON_WGSL: &str = include_str!("ninja_fog_volume_common.wgsl");
 
@@ -75,6 +78,7 @@ pub(in crate::renderer) struct Pipeline {
     upsample: wgpu::Sampler,
     cache_sampler: wgpu::Sampler,
     cache_size: [u32; 3],
+    cache_groups: [u32; 3],
 }
 
 pub(in crate::renderer) struct Target {
@@ -99,6 +103,16 @@ impl Pipeline {
         blue_noise: wgpu::TextureView,
         source: String,
         cache_size: [u32; 3],
+    ) -> Self {
+        Self::with_cache_groups(device, lights, material, format, blue_noise, source, cache_size,
+            cache_size.map(|n| n.div_ceil(4)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::renderer) fn with_cache_groups(
+        device: &wgpu::Device, lights: &wgpu::BindGroupLayout, material: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat, blue_noise: wgpu::TextureView, source: String,
+        cache_size: [u32; 3], cache_groups: [u32; 3],
     ) -> Self {
         let compute = wgpu::ShaderStages::COMPUTE;
         let fragment = wgpu::ShaderStages::FRAGMENT;
@@ -225,7 +239,7 @@ impl Pipeline {
         });
         Self {
             cache_pipeline, march_pipeline, composite, cache_layout, march_layout, composite_layout,
-            blue_noise, upsample, cache_sampler, cache_size,
+            blue_noise, upsample, cache_sampler, cache_size, cache_groups,
         }
     }
 
@@ -295,7 +309,7 @@ impl Pipeline {
             ],
         });
         {
-            let [x, y, z] = self.cache_size.map(|axis| axis.div_ceil(4));
+            let [x, y, z] = self.cache_groups;
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Ninja HVOL lighting cache"),
                 timestamp_writes: None,
