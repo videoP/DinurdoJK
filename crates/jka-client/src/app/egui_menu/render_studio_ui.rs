@@ -596,6 +596,12 @@ pub(super) fn paint_pane(p: &egui::Painter, rect: Rect) {
 /// Paints a pane header strip with its caption. Returns the rectangle to the
 /// right of the caption, for tabs / tools laid out by the caller.
 pub(super) fn pane_header(p: &egui::Painter, rect: Rect, title: &str) -> Rect {
+    pane_header_reserved(p, rect, title, &[])
+}
+
+/// `pane_header` whose tools start after the widest of `reserve` (and
+/// `title`), so a caption that changes with the mode never shifts the tools.
+pub(super) fn pane_header_reserved(p: &egui::Painter, rect: Rect, title: &str, reserve: &[&str]) -> Rect {
     p.rect_filled(rect, egui::CornerRadius::ZERO, PANE_HEADER());
     p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, theme::HAIRLINE()));
     if title.is_empty() {
@@ -604,7 +610,9 @@ pub(super) fn pane_header(p: &egui::Painter, rect: Rect, title: &str) -> Rect {
     // Magenta tick before the caption, as on the console title bar.
     p.rect_filled(Rect::from_center_size(pos2(rect.left() + PAD + 1.5, rect.center().y), vec2(3.0, 13.0)),egui::CornerRadius::ZERO, theme::MAGENTA());
     let galley = p.layout_no_wrap(title.to_owned(), FontId::proportional(11.5), theme::TEXT_DIM());
-    let width = galley.size().x;
+    let width = reserve.iter()
+        .map(|t| p.layout_no_wrap((*t).to_owned(), FontId::proportional(11.5), theme::TEXT_DIM()).size().x)
+        .fold(galley.size().x, f32::max);
     p.galley(pos2(rect.left() + PAD + 9.0, rect.center().y - galley.size().y * 0.5), galley, theme::TEXT_DIM());
     Rect::from_min_max(pos2(rect.left() + PAD + 9.0 + width + 12.0, rect.top()), pos2(rect.right() - 4.0, rect.bottom()))
 }

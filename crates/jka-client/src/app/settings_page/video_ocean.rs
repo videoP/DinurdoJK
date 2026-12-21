@@ -204,7 +204,7 @@ impl App {
         use crate::ocean::{TidewaterSettings, OCEAN_UNITS_PER_METER};
         let o = &self.video.ocean_settings;
         let d = OceanSettings::default();
-        let wind = self.video.weather_wind;
+        let wind = self.effective_weather_wind();
         let default_wind = crate::ocean::AtmosphericWind::default();
         let wind_mps = wind.speed / OCEAN_UNITS_PER_METER;
         rows.section("Sea state");

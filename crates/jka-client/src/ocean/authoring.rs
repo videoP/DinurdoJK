@@ -163,6 +163,15 @@ impl AtmosphericWind {
         [angle.cos() * speed, angle.sin() * speed]
     }
 
+    /// How lively falling snow is, scaling its random motion: 1 at the default
+    /// wind and gust, toned down in calm or steady air, more in gusty wind.
+    pub fn snow_turbulence(self, seconds: f32) -> f32 {
+        let wind = self.sanitize();
+        let [x, z] = wind.at(seconds);
+        let speed = x.hypot(z) / Self::default().speed;
+        (speed.min(1.0) * (0.6 + 2.0 * wind.gust)).clamp(0.1, 2.0)
+    }
+
     /// `at` as a unit direction in Unreal axes (X = map x, Y = -map z) and the
     /// speed relative to the default wind (1 = 180 units/s). Fluid Ninja snow
     /// ports take their authored motion as the strength-1 wind.

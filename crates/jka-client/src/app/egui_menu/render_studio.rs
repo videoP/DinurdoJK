@@ -5,6 +5,8 @@
 //! its own transport bar (center), inspector (right), timeline dock (bottom).
 //! Taffy computes every pane part; `render_studio_ui` paints the chrome.
 use super::App;
+#[path="render_studio_environment.rs"]
+mod environment;
 use super::render_studio_ui::palette as theme;
 use crate::app::render_studio::{StudioBackground, StudioVideoFormat, StudioLibraryGame, StudioMediaTab, StudioMediaDrag, StudioExportSize, StudioEncoderSpeed};
 use super::render_studio_layout;
@@ -643,8 +645,9 @@ impl App {
                 egui::Rect::from_min_max(egui::pos2(viewport.right(),viewport.top()),egui::pos2(root.right(),viewport.bottom())),
             ] {p.rect_filled(band,0.0,sui::GUTTER());}
         }
-        // The pane gutters double as resizing handles. The anchor is stored
-        // on pointer-down, so resizing has no cumulative drag feedback.
+        // Layout uses the previous pass's preferences, including on release.
+        // Keep scaling through that pass, then render at the settled size.
+        let resizing = self.render_studio.panels.resize_drag.is_some();
         let separators = [
             (0u8,egui::Rect::from_min_max(
                 egui::pos2(rect(panels.library).right(),root.top()),
@@ -676,30 +679,37 @@ impl App {
                 ui.painter().rect_filled(line,egui::CornerRadius::ZERO,theme::ACCENT_DEEP());
             }
             if r.drag_started() {
-                if let Some(pos)=r.interact_pointer_pos() {
+                if let Some(pos)=ui.input(|i|i.pointer.press_origin()).or_else(||r.interact_pointer_pos()) {
                     self.render_studio.panels.resize_drag=Some((kind,
                         if kind==2 {pos.y}else{pos.x},initial));
                 }
             }
-            if r.dragged() {
-                if let (Some((drag_kind,origin,size)),Some(pos))=(
-                    self.render_studio.panels.resize_drag,r.interact_pointer_pos()) {
-                    if drag_kind==kind {
-                        let delta=if kind==2 {origin-pos.y}
-                            else if kind==1 {origin-pos.x}else{pos.x-origin};
-                        let wanted=size+delta;
-                        match kind {
-                            0=>{self.render_studio.panels.library_collapsed=false;
-                                self.render_studio.panels.library_width=Some(wanted.clamp(120.0,(width*0.55).max(120.0)));}
-                            1=>{self.render_studio.panels.inspector_collapsed=false;
-                                self.render_studio.panels.inspector_width=Some(wanted.clamp(120.0,(width*0.5).max(120.0)));}
-                            _=>self.render_studio.panels.timeline_height=Some(wanted.clamp(130.0,(height-170.0).max(130.0))),
+            if r.dragged() || r.drag_stopped() {
+                let pointer=r.interact_pointer_pos().or_else(||ui.input(|i|i.pointer.latest_pos()));
+                if let (Some((_,origin,size)),Some(pos))=(
+                    self.render_studio.panels.resize_drag.filter(|d|d.0==kind),pointer) {
+                    let wanted=match kind {
+                        0=>(size+pos.x-origin).clamp(120.0,(width*0.55).max(120.0)),
+                        1=>{
+                            let room=width-rect(panels.library).width()-260.0;
+                            (size+origin-pos.x).clamp(120.0,room.min(width*0.5).max(120.0))
                         }
-                        ui.ctx().request_repaint();
+                        _=>(size+origin-pos.y).clamp(130.0,(height-170.0).max(130.0)),
+                    };
+                    let prefs=&mut self.render_studio.panels;
+                    match kind {
+                        0=>{prefs.library_collapsed=false;prefs.library_width=Some(wanted);}
+                        1=>{prefs.inspector_collapsed=false;prefs.inspector_width=Some(wanted);}
+                        _=>prefs.timeline_height=Some(wanted),
                     }
+                    ui.ctx().request_repaint();
                 }
             }
             if r.drag_stopped(){self.render_studio.panels.resize_drag=None;}
+        }
+        if resizing && !ui.input(|i|i.pointer.any_down()) {
+            self.render_studio.panels.resize_drag=None;
+            ui.ctx().request_repaint();
         }
         let locked = self.studio_locked();
         // Clicking anywhere on the timeline returns keyboard ownership to
@@ -736,7 +746,15 @@ impl App {
         }
         self.render_studio.init_history();
         self.studio_sync_light_selection();
-        if !locked && !self.render_studio.hud_editing && self.render_studio.spatial.drag.is_none() && self.render_studio.cinematic_preview.is_none() {
+        if self.render_studio.light_ui.selection.is_some() ||
+            !self.render_studio.timeline.selected_items().is_empty() ||
+            self.render_studio.timeline.selected_demo.is_some() ||
+            self.render_studio.director_selected.is_some() || self.render_studio.selected_background ||
+            self.render_studio.audio.selected.is_some() || self.render_studio.audio.selected_track.is_some() ||
+            self.render_studio.audio.selected_demo_audio.is_some() {
+            self.render_studio.env_ui.selected=None;
+        }
+        if !locked && !self.render_studio.graphics_settings_open && !self.render_studio.hud_editing && self.render_studio.spatial.drag.is_none() && self.render_studio.cinematic_preview.is_none() {
             self.studio_keyboard_shortcuts(ui.ctx());
         }
 
@@ -753,12 +771,15 @@ impl App {
                 if sui::icon_button(ui,Icon::ChevronLeft,true,false,"Collapse media browser").clicked() {
                     self.render_studio.panels.library_collapsed=true;
                 }
+                ui.toggle_value(&mut self.render_studio.env_ui.looks,"Looks");
             });
             let body=rect(panels.library_body).shrink2(egui::vec2(8.0,6.0));
             sui::region(ui,body,"studio_library",egui::Layout::top_down(egui::Align::Min),|ui| {
-                self.egui_render_studio_media_library(ui,!has_inspector);
+                if self.render_studio.env_ui.looks {
+                    ui.add_enabled_ui(!locked,|ui|self.looks_panel(ui));
+                }else{self.egui_render_studio_media_library(ui,!has_inspector);}
             });
-            self.egui_render_studio_library_footer(ui,rect(panels.library_footer));
+            if !self.render_studio.env_ui.looks {self.egui_render_studio_library_footer(ui,rect(panels.library_footer));}
         }
 
         // ---- Program viewer -----------------------------------------------
@@ -771,7 +792,12 @@ impl App {
         // the first demo load and gaps between clips. Asset-only frames bypass
         // the world compositor via SetAssetPreviewMode; native demo frames never
         // get to fall back to a fullscreen swapchain draw.
-        let compositor = Some(pixel_viewport);
+        // Only the destination moves during a drag. Both transition sources
+        // keep rendering into their existing textures at the original size.
+        let source_size = self.render_studio_world_compositor
+            .filter(|_| resizing)
+            .map_or([pixel_viewport[2], pixel_viewport[3]], |(_, size)| size);
+        let compositor = Some((pixel_viewport, source_size));
         if self.render_studio_world_compositor != compositor {
             self.render_studio_world_compositor = compositor;
             self.render_command(crate::app::RenderCommand::SetStudioWorldViewport(compositor));
@@ -780,9 +806,20 @@ impl App {
         if demo_footage && !demo_ready {
             ui.painter().rect_filled(viewport,0.0,sui::WELL());
         }
+        let before=!locked && !ui.ctx().text_edit_focused() && !self.render_studio.graphics_settings_open &&
+            ui.input(|i|i.key_down(egui::Key::B) && !i.modifiers.command);
+        if before!=self.render_studio.env_ui.compare {self.profile_preview_key=None;}
+        self.render_studio.env_ui.compare=before;
+        if before {sui::overlay_pill(ui.painter(),viewport.center_top()+egui::vec2(0.,12.),egui::Align2::CENTER_TOP,
+            "Before environment tracks",theme::WARNING(),12.);}
         let header=rect(panels.preview_header);
-        let tools=sui::pane_header(ui.painter(),header,
-            if self.render_studio.cinematic_preview.is_some() {"SOURCE"} else {"PROGRAM"});
+        // Captions match the Shot / Scene toggle. The widest is reserved so the
+        // viewer tools stay put when the caption changes.
+        const CAPTIONS: [&str; 4] = ["SOURCE CLIP", "SCENE VIEW", "SHOT · DEMO", "SHOT · STUDIO"];
+        let tools=sui::pane_header_reserved(ui.painter(),header,
+            if self.render_studio.cinematic_preview.is_some() {CAPTIONS[0]}
+            else if self.render_studio.spatial.scene_camera.is_some() {CAPTIONS[1]}
+            else if demo_footage {CAPTIONS[2]} else {CAPTIONS[3]}, &CAPTIONS);
         // Background is a project setting in the viewer, rather than a track.
         let profile_w=330.0_f32.min(tools.width()*0.6);
         let split=tools.right()-profile_w;
@@ -803,16 +840,6 @@ impl App {
                 if demo_footage {sui::hint(ui,"Demo clips show their recorded world. This background applies to character footage.");}
             });
             self.render_studio.background_popup_open=background_open;
-            let lighting=sui::settings_button(ui,"studio_lighting_button","Lighting",!locked)
-                .on_hover_text("Ambient fill and directional sun for Render Studio character scenes");
-            let mut lighting_open=self.render_studio.scene_lighting_popup_open;
-            sui::settings_popup(&lighting,&mut lighting_open,|ui| {
-                sui::editor_style(ui);
-                ui.set_width(324.0);
-                ui.add_enabled_ui(!locked,|ui|self.egui_studio_scene_lighting_settings(ui));
-                if demo_footage {sui::hint(ui,"Recorded demo worlds keep their own BSP lighting.");}
-            });
-            self.render_studio.scene_lighting_popup_open=lighting_open;
             let w=(ui.available_width()-34.0).clamp(60.0,200.0);
             ui.add_space((ui.available_width()-w-34.0).max(0.0));
             self.egui_studio_profile_picker(ui,locked,w);
@@ -827,6 +854,7 @@ impl App {
                 ui.set_min_width(330.0);
                 sui::group_label(ui,"Keyboard & timeline shortcuts");
                 for (key,action) in [
+                    ("B (hold)","Bypass environment tracks"),("H","Clean preview"),
                     ("Space","Play / pause"), ("Left / Right","Step one frame"),
                     ("K","Split at playhead"), ("I / O","Set export IN / OUT"),
                     ("Ctrl+C / V","Copy / paste selection"), ("Del","Delete selection"),
@@ -849,15 +877,16 @@ impl App {
         let response = ui.interact(viewport,ui.make_persistent_id("studio_stage_navigation"),
             if self.render_studio.hud_editing {egui::Sense::hover()} else {egui::Sense::click_and_drag()});
         if !locked && !demo_footage {self.set_asset_preview_viewport(viewport,ui.ctx().pixels_per_point());}
-        let light_busy=if self.render_studio.hud_editing {false}else{self.egui_studio_light_overlay(ui,viewport,locked)};
-        let spatial_busy=if demo_footage || self.render_studio.hud_editing {false}else{self.egui_studio_spatial_overlay(ui,viewport,locked)};
-        let camera_busy=if self.render_studio.hud_editing {false}else{self.egui_studio_camera_handles(ui,viewport,locked)};
+        let clean=self.render_studio.env_ui.clean && !self.render_studio.hud_editing;
+        let light_busy=if clean || self.render_studio.hud_editing {false}else{self.egui_studio_light_overlay(ui,viewport,locked)};
+        let spatial_busy=if clean || demo_footage || self.render_studio.hud_editing {false}else{self.egui_studio_spatial_overlay(ui,viewport,locked)};
+        let camera_busy=if clean || self.render_studio.hud_editing {false}else{self.egui_studio_camera_handles(ui,viewport,locked)};
         let overlay_busy=light_busy||spatial_busy||camera_busy;
         if !self.render_studio.hud_editing && (!demo_footage || self.render_studio.spatial.scene_camera.is_some()) {
             self.egui_studio_preview_navigation(ui,&response,overlay_busy,locked);
         }
         self.egui_studio_hud_overlay(ui,viewport,locked);
-        self.egui_studio_viewport_hints(ui,viewport,demo_footage,demo_ready);
+        if !clean || !demo_ready && demo_footage {self.egui_studio_viewport_hints(ui,viewport,demo_footage,demo_ready);}
         ui.painter().rect_stroke(viewport,0.0,egui::Stroke::new(1.0,theme::HAIRLINE()),egui::StrokeKind::Inside);
         self.egui_studio_transport(ui,rect(panels.transport),locked);
 
@@ -1017,6 +1046,8 @@ impl App {
                 self.profile_preview_key=None;self.render_studio_update_backdrop();
                 self.refresh_studio_composite_anchors_after_history();
             }
+        } else if !typing && !ctrl && delete && self.render_studio.env_ui.selected.is_some() {
+            self.render_studio.remove_environment();
         } else if !typing && !ctrl && delete && self.render_studio.light_ui.selection.is_some() {
             self.studio_delete_light_selection();
         } else if !typing && !ctrl && delete && self.studio_director_index().is_some() {
@@ -1043,10 +1074,15 @@ impl App {
         if self.render_studio.handle_clipboard_input(ctx) {
             self.profile_preview_key=None;
         }
+        if !typing && !ctrl && ctx.input(|i|i.key_pressed(egui::Key::H)) {
+            self.render_studio.env_ui.clean=!self.render_studio.env_ui.clean;
+        }
         if !typing && play { self.render_studio.timeline.toggle_play(); }
         if !typing && split {
             let t=self.render_studio.timeline_time();
-            if let Some((track,i))=self.render_studio.audio.selected {
+            if self.render_studio.env_ui.selected.is_some() {
+                self.render_studio.split_environment(t);
+            } else if let Some((track,i))=self.render_studio.audio.selected {
                 let pair=self.render_studio.timeline.audio_tracks.get(track)
                     .and_then(|row|row.clips.get(i)).and_then(|clip|clip.split_at(t));
                 if let Some((left,right))=pair {
@@ -1102,6 +1138,33 @@ impl App {
         }
         if self.render_studio.cinematic_preview.is_some() {return;}
         let active = self.render_studio.timeline.active_actors(t);
+        if active.is_empty() && self.render_studio.timeline.demos.is_empty() && self.render_studio.timeline.clips.is_empty() && !self.studio_locked() {
+            let area=egui::Rect::from_center_size(viewport.center(),egui::vec2(viewport.width().min(410.),viewport.height().min(120.)));
+            sui::region(ui,area,"studio_welcome",egui::Layout::top_down(egui::Align::Center),|ui|{
+                ui.heading("Start a scene");
+                ui.add_space(6.);
+                for row in [["Edit a demo","Character animation"],["Race video","Cinematic scene"]] {
+                    ui.horizontal(|ui|{
+                        let width=(ui.available_width()-8.)*0.5;
+                        for title in row {
+                            if ui.add_sized([width,28.],egui::Button::new(title)).clicked(){
+                                let s=&mut self.render_studio;
+                                s.panels.library_collapsed=false;
+                                s.env_ui.looks=false;
+                                s.env_ui.race_start=title=="Race video";
+                                s.media_tab=match title {
+                                    "Character animation"=>{s.model_picker_lane=Some(0);StudioMediaTab::Jka}
+                                    "Cinematic scene"=>StudioMediaTab::Cutscenes,
+                                    _=>StudioMediaTab::Demos,
+                                };
+                                s.status=if s.env_ui.race_start {"Add a recording to start with the Race HUD"}else{"Choose footage in Media and drag it to the timeline"}.into();
+                            }
+                        }
+                    });
+                }
+            });
+            return;
+        }
         if active.is_empty() {
             sui::empty_state(&painter,viewport,Icon::Anim,"No character clip at the playhead",
                 "Drag an animation from Media onto the timeline, or move the playhead onto a clip.");
@@ -1898,7 +1961,18 @@ impl App {
         if !clip.valid() {
             self.render_studio.status="Invalid demo source path or metadata".into();return;
         }
+        let first=self.render_studio.timeline.demos.is_empty() && self.render_studio.timeline.clips.is_empty();
         self.render_studio.timeline.add_demo(clip);
+        if first {
+            if let Some(clip)=self.render_studio.timeline.demos.first_mut(){
+                if std::mem::take(&mut self.render_studio.env_ui.race_start) {
+                    let race=crate::app::render_studio_cfg::StudioHudSettings::preset("Race");
+                    for &(key,_) in crate::app::render_studio_cfg::HUD_ELEMENTS {clip.hud_overrides.insert(key.into(),race.enabled(key));}
+                }
+                let start=clip.start;
+                self.render_studio.timeline.seek(start);
+            }
+        }
         // With no animation on the timeline, stage-camera keys would show an
         // empty stage over the demo: switch them to the default demo camera.
         if self.render_studio.timeline.clips.is_empty() {
@@ -1911,7 +1985,7 @@ impl App {
             }
         }
         self.render_studio.selected_background=false;
-        self.render_studio.status="Demo footage added. Move the playhead onto it to preview the native BSP/POV here.".into();
+        self.render_studio.status="Demo footage added.".into();
         self.profile_preview_key=None;
     }
     fn render_studio_open_demo_pov(&mut self,index:usize,time:f64) {
@@ -2454,7 +2528,7 @@ impl App {
                         for row in 0..rows {
                             let y=geometry.row_y(row as f32);
                             let kind=self.render_studio.timeline.row_kind(row);
-                            let sub_row=matches!(kind,Some(StudioTrackRow::DemoSpeed(_)|StudioTrackRow::DemoAudio(_)|
+                            let sub_row=matches!(kind,Some(StudioTrackRow::EnvironmentKeys(_)|StudioTrackRow::DemoSpeed(_)|StudioTrackRow::DemoAudio(_)|
                                 StudioTrackRow::AudioVolume(_)|StudioTrackRow::Motion(_)|StudioTrackRow::Speed(_)|StudioTrackRow::Light(_, _)));
                             let lane_rect=egui::Rect::from_min_max(egui::pos2(x0,y),egui::pos2(right,y+lane_h));
                             let head=egui::Rect::from_min_max(egui::pos2(draw.left(),y),egui::pos2(x0,y+lane_h));
@@ -2466,6 +2540,9 @@ impl App {
                             let visible=actor_lane.is_none_or(|lane|self.render_studio.timeline.lane_is_visible(lane))
                                 && demo_layer.is_none_or(|layer|!self.render_studio.timeline.demo_layer_hidden(layer));
                             let label=match kind {
+                                Some(StudioTrackRow::EnvironmentGroup)=>if self.render_studio.timeline.environment_collapsed {"▶ Environment"}else{"▼ Environment"}.to_owned(),
+                                Some(StudioTrackRow::Environment(track))=>format!("{} {}",if self.render_studio.timeline.expanded_environment==Some(track) {"−"}else{"+"},track.label()),
+                                Some(StudioTrackRow::EnvironmentKeys(property))=>property.spec().1.to_owned(),
                                 Some(StudioTrackRow::Camera)=>"Camera".to_owned(),
                                 Some(StudioTrackRow::LightLayer(i))=>self.render_studio.timeline.light_layers[i].name.clone(),
                                 Some(StudioTrackRow::Light(i,j))=>self.render_studio.timeline.light_layers[i].lights[j].name.clone(),
@@ -2491,6 +2568,7 @@ impl App {
                                 Some(StudioTrackRow::DemoAudio(_)|StudioTrackRow::Audio(_)|StudioTrackRow::AudioVolume(_))=>sui::AUDIO,
                                 Some(StudioTrackRow::Character(lane)|StudioTrackRow::Motion(lane))=>studio_layer_color(lane),
                                 Some(StudioTrackRow::Speed(_))=>sui::SPEED,
+                                Some(StudioTrackRow::Environment(_)|StudioTrackRow::EnvironmentGroup|StudioTrackRow::EnvironmentKeys(_))=>sui::SCENE,
                                 Some(StudioTrackRow::Camera)=>sui::CAMERA(),
                                 Some(StudioTrackRow::LightLayer(_)|StudioTrackRow::Light(_, _))=>super::render_studio_lights::LIGHT,
                                 None=>theme::TEXT_DIM(),
@@ -3255,6 +3333,7 @@ impl App {
                                 self.render_studio.audio.demo_gain_drag=None;
                             }
                         }
+                        self.environment_lanes(ui,&geometry,locked);
                         self.egui_studio_audio_clips(ui,draw,ruler_h,lane_h,x0,right,zoom,scroll,locked);
                         // Director live shots are clips on the Camera row, under its keys.
                         self.egui_studio_light_timeline(ui,&painter,draw,x0,right,ruler_h,lane_h,zoom,scroll,locked);
@@ -3720,18 +3799,20 @@ impl App {
         sui::region(ui,left,"studio_timeline_tools",egui::Layout::left_to_right(egui::Align::Center),|ui| {
             ui.spacing_mut().item_spacing.x=4.0;
             let add=sui::button(ui,Some(Icon::Plus),"Track",ButtonKind::Normal,!locked)
-                .on_hover_text("Add a character track, demo layer or audio track (also: right-click the timeline)");
+                .on_hover_text("Add an environment, light, character, demo or audio track (also: right-click the timeline)");
             egui::Popup::menu(&add).style(sui::menu_style()).show(|ui| {
                 sui::editor_style(ui);
                 self.egui_studio_add_track_items(ui);
             });
             self.egui_studio_audio_menu(ui,locked);
             self.egui_studio_director_menu(ui,locked);
-            if sui::button(ui,Some(Icon::AddKey),"Motion key",ButtonKind::Normal,!locked)
+            // Only shown when there is an animation clip to key (demo clips take no motion keys).
+            let t=self.render_studio.timeline_time();
+            let i=self.render_studio.timeline.selected_clip
+                .filter(|&i|i<self.render_studio.timeline.clips.len())
+                .or_else(||self.render_studio.timeline.clips.iter().position(|c|t>=c.start&&t<=c.end()));
+            if i.is_some() && sui::button(ui,Some(Icon::AddKey),"Motion key",ButtonKind::Normal,!locked)
                 .on_hover_text("Add a character motion key at the playhead on the selected (or current) clip").clicked() {
-                let t=self.render_studio.timeline_time();
-                let i=self.render_studio.timeline.selected_clip.or_else(||self.render_studio.timeline.clips.iter()
-                    .position(|c|t>=c.start&&t<=c.end()));
                 if let Some(i)=i {
                     let smooth=self.render_studio.timeline.interpolation!=StudioInterpolation::Linear;
                     let clip=&mut self.render_studio.timeline.clips[i];
@@ -3933,6 +4014,7 @@ impl App {
     /// Inspector: a title card for the selection, then collapsible property
     /// sections (Premiere's Effect Controls / Resolve's Inspector).
     fn egui_render_studio_inspector(&mut self, ui:&mut egui::Ui) {
+
         let fps=self.render_studio.fps;
         if let Some(preview)=self.render_studio.cinematic_preview.as_ref() {
             let clip=&preview.clip;
@@ -3950,6 +4032,10 @@ impl App {
         let locked=self.studio_locked();
         if self.render_studio.hud_editing {
             ui.add_enabled_ui(!locked,|ui|self.egui_studio_hud_inspector(ui));
+            return;
+        }
+        if let Some(i)=self.render_studio.env_ui.selected {
+            ui.add_enabled_ui(!locked,|ui|self.environment_inspector(ui,i));
             return;
         }
         self.studio_director_sync_selection();
@@ -5195,6 +5281,11 @@ impl App {
         // EgUi's modal also receives Escape, but the raw winit handler runs
         // independently. Consume this key at the same modal boundary so it
         // cannot clear timeline selection or open the Leave Studio prompt.
+        if self.render_studio.graphics_settings_open {
+            self.render_studio.graphics_settings_open=false;
+            self.publish_ui();
+            return;
+        }
         if self.render_studio.demo_details.take().is_some() { return; }
         let ctx = self.egui_ctx.clone();
         if self.render_studio.show_new_project {
@@ -5227,7 +5318,7 @@ impl App {
         if studio.model_picker_lane.is_some() { studio.model_picker_lane = None; return; }
         if studio.show_open_project { studio.show_open_project = false; return; }
         if studio.show_save_as { studio.show_save_as = false; return; }
-        if studio.graphics_settings_open { studio.graphics_settings_open = false; return; }
+        if studio.env_ui.selected.take().is_some(){return;}
         if studio.cinematic_preview.is_some() {
             studio.cinematic_preview = None;
             self.profile_preview_key = None;
@@ -5272,7 +5363,7 @@ impl App {
                 (None,"Leave",ButtonKind::Primary,true)]);
         });
         match choice {
-            Some(1)=>{self.save_render_studio_project();self.render_studio.confirm_leave=false;self.frontend_back();}
+            Some(1)=>{if self.save_render_studio_project(){self.render_studio.confirm_leave=false;self.frontend_back();}}
             Some(2)=>{self.render_studio.confirm_leave=false;self.frontend_back();}
             Some(_)=>self.render_studio.confirm_leave=false,
             None if close=>self.render_studio.confirm_leave=false,
@@ -5284,6 +5375,7 @@ impl App {
 impl App {
     /// "Add track" menu items (header + Track button, timeline right-click).
     pub(super) fn egui_studio_add_track_items(&mut self, ui:&mut egui::Ui) {
+        self.environment_menu(ui);
         if ui.add_enabled(self.render_studio.timeline.light_layers.len()<crate::app::render_studio_lights::MAX_LAYERS,egui::Button::new("Light layer")).clicked(){self.studio_add_light_layer();ui.close();}
         let timeline=&mut self.render_studio.timeline;
         if ui.add_enabled(timeline.lanes<12,egui::Button::new("Character track")).clicked() {

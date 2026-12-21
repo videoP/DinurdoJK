@@ -49,17 +49,22 @@ impl App {
 
     /// The automatic moon position for the active sun and phase.
     pub(in crate::app) fn automatic_moon(&self) -> (f32, f32) {
+        self.automatic_moon_for(&self.video)
+    }
+
+    /// The same for other settings, such as a Render Studio frame's.
+    pub(in crate::app) fn automatic_moon_for(&self, v: &VideoSettings) -> (f32, f32) {
         let d = VideoSettings::default();
-        let custom_sun = (self.video.sun_override || self.video.sky_sun_custom)
-            && (self.video.relight_sun_color_mode != 1 || self.map_authored_sun.is_none());
+        let custom_sun = (v.sun_override || v.sky_sun_custom)
+            && (v.relight_sun_color_mode != 1 || self.map_authored_sun.is_none());
         let (sun_yaw, sun_pitch) = if custom_sun {
-            (self.video.sun_yaw, self.video.sun_pitch)
+            (v.sun_yaw, v.sun_pitch)
         } else {
             self.map_sun_editor_values().map(|(yaw, pitch, _, _)| (yaw, pitch)).unwrap_or((d.sun_yaw, d.sun_pitch))
         };
         let mut celestial = ::blue_water_sky::state::CelestialModel::default();
         celestial.set(f64::from(sun_pitch), f64::from((sun_yaw + 90.0).rem_euclid(360.0)),
-            f64::from(self.video.blue_water_environment.moon_phase));
+            f64::from(v.blue_water_environment.moon_phase));
         let (elevation, azimuth) = ::blue_water_sky::state::angles_of(celestial.moon);
         (elevation as f32, azimuth.rem_euclid(360.0) as f32)
     }
@@ -80,7 +85,29 @@ impl App {
         "World lighting mode"
     }
 
+    fn sky_mode_row(&self, rows: &mut Rows) {
+        let v = &self.video;
+        rows.section("Sky");
+        let sky_mode = if v.fast_sky != 0 { 0 } else if v.sky_fractal_override { 3 } else if v.sky_backend == 1 { 2 } else if v.sky_backend == 2 { 4 } else { 1 };
+        rows.choice(act(|app, value| if let Value::Index(k) = value {
+                app.set_cv("r_fastsky", if k == 0 { "1" } else { "0" });
+                app.video.sky_backend = match k { 2 => 1, 4 => 2, _ => 0 };
+                app.video.sky_fractal_override = k == 3;
+                app.reapply_relighting_sun_for_sky();
+                app.sync_post_effects();
+                app.mark_config_dirty();
+                app.publish_ui();
+            }),
+            "Sky mode",
+            "Which sky is drawn behind the map. Fastsky is the flat r_fastsky colour. Vanilla draws authored BSP sky stages. Realistic draws the cached atmosphere; Space replaces BSP sky faces with the fractal renderer. Clouds are chosen separately; relighting and shadows are preserved when the sky mode changes.",
+            "r_fastsky", &["Fastsky", "Vanilla", "Blue Water", "Space", "Ponlai (cached)"], sky_mode);
+    }
+
     pub(super) fn sky_rows(&self, rows: &mut Rows) -> (String, String) {
+        if self.studio_graphics_native() {
+            self.sky_mode_row(rows);
+            return ("Sky".to_owned(), "Sky mode applies to the whole Studio profile. Edit time of day, cloud coverage and moon phase on the Sky track.".to_owned());
+        }
         let v = &self.video;
         let developer = self.lighting_developer_visible();
         let d = VideoSettings::default();
@@ -98,20 +125,7 @@ impl App {
 
         self.world_lighting_rows(rows, developer);
 
-        rows.section("Sky");
-        let sky_mode = if v.fast_sky != 0 { 0 } else if v.sky_fractal_override { 3 } else if v.sky_backend == 1 { 2 } else if v.sky_backend == 2 { 4 } else { 1 };
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                app.set_cv("r_fastsky", if k == 0 { "1" } else { "0" });
-                app.video.sky_backend = match k { 2 => 1, 4 => 2, _ => 0 };
-                app.video.sky_fractal_override = k == 3;
-                app.reapply_relighting_sun_for_sky();
-                app.sync_post_effects();
-                app.mark_config_dirty();
-                app.publish_ui();
-            }),
-            "Sky mode",
-            "Which sky is drawn behind the map. Fastsky is the flat r_fastsky colour. Vanilla draws authored BSP sky stages. Realistic draws the cached atmosphere; Space replaces BSP sky faces with the fractal renderer. Clouds are chosen separately; relighting and shadows are preserved when the sky mode changes.",
-            "r_fastsky", &["Fastsky", "Vanilla", "Blue Water", "Space", "Ponlai (cached)"], sky_mode);
+        self.sky_mode_row(rows);
         if v.sky_backend == 2 && v.fast_sky == 0 {
             rows.note("Ponlai cached sky supports SDR and HDR. Choose clouds on the Clouds page and weather under Atmosphere below. SDR caches the original global grade; view-dependent local tone and full-frame effects are not included.", Tone::Dim);
         }

@@ -11,7 +11,8 @@ use super::rain::WeatherOcclusionInfo;
 /// for much larger legacy flakes. Our smaller modern flakes need more samples to
 /// preserve an equally full snow field without turning each particle into a card.
 pub(crate) const SNOW_PARTICLES_PER_CLOUD: u32 = 1_600;
-pub(crate) const SNOW_MAX_PARTICLES: u32 = SNOW_PARTICLES_PER_CLOUD * crate::world_effects::MAX_PARTICLE_CLOUDS as u32;
+/// One cloud at the densest setting; stacked clouds share this cap.
+pub(crate) const SNOW_MAX_PARTICLES: u32 = SNOW_PARTICLES_PER_CLOUD * super::SNOW_FLAKE_DENSITY_MAX as u32;
 const SNOW_COMPUTE_GROUP_SIZE: u32 = 128;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 // Keep the slow snow volume on a coarse world-space lattice so flakes do not swim with ordinary camera motion.
@@ -34,7 +35,7 @@ struct SnowSimUniform {
     spawn: [f32; 4],
     /// instantaneous weather wind X/Z, time, flutter strength.
     wind_time: [f32; 4],
-    /// stable/base weather wind X/Z, live camera Y for roof tests, reserved.
+    /// stable/base weather wind X/Z, live camera Y for roof tests, turbulence.
     /// The snow particle field itself uses the persistent world anchor.
     weather: [f32; 4],
     collision_uv: [f32; 4],
@@ -74,9 +75,13 @@ pub(crate) struct SnowSystem {
     pub density_scale: f32,
     /// `r_we freeze` keeps the current particle state on screen.
     pub frozen: bool,
-    /// `r_snowFlakeDensity` 0..2: falling flake count (blizzard spawn rate or
+    /// `r_snowFlakeDensity` 0..50: falling flake count (blizzard spawn rate or
     /// legacy particle count). It does not change whether it is snowing.
     pub flake_density: f32,
+    /// Blizzard flakes drawn per simulated flake (`r_snowFlakeBatch`).
+    pub flake_batch: u32,
+    /// Blizzard: draw only the flakes in view (`r_snowFlakeCull`).
+    pub flake_cull: bool,
     /// Previous precipitation anchor. Falling flakes are carried by ordinary
     /// horizontal camera translation so the local weather volume cannot develop
     /// a sparse leading edge while the player moves through it.
@@ -117,6 +122,8 @@ impl SnowSystem {
             enabled: false,
             density_scale: 1.0,
             flake_density: 1.0,
+            flake_batch: 1,
+            flake_cull: false,
             frozen: false,
             world_anchor: None,
             blizzard,
@@ -169,7 +176,7 @@ impl SnowSystem {
         } else {
             1.0
         };
-        (SNOW_PARTICLES_PER_CLOUD as f32 * scale * self.flake_density.clamp(0.0, 2.0))
+        (SNOW_PARTICLES_PER_CLOUD as f32 * scale * self.flake_density.clamp(0.0, super::SNOW_FLAKE_DENSITY_MAX))
             .round()
             .clamp(0.0, SNOW_MAX_PARTICLES as f32) as u32
     }
@@ -213,7 +220,11 @@ impl SnowSystem {
         jobs: &mut PipelineJobManager,
         device: &wgpu::Device,
     ) {
+        let density = self.flake_density;
+        let (batch, cull) = (self.flake_batch, self.flake_cull);
         if let Some(blizzard) = self.blizzard.as_mut().filter(|blizzard| blizzard.usable()) {
+            blizzard.set_strategy(batch, cull);
+            blizzard.reserve(device, density);
             blizzard.ensure_pipelines(jobs, device);
             if blizzard.usable() {
                 return;
@@ -294,7 +305,7 @@ impl SnowSystem {
                 angle.cos() * weather.speed,
                 angle.sin() * weather.speed,
                 camera.position.y,
-                0.0,
+                weather_wind.snow_turbulence(frame_time),
             ],
             collision_uv,
             counts: [self.particle_count(), collision_width, collision_height, 0],
@@ -320,7 +331,7 @@ impl SnowSystem {
         );
     }
 
-    pub(crate) fn dispatch_simulation(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    pub(crate) fn dispatch_simulation(&mut self, encoder: &mut wgpu::CommandEncoder, camera_bind_group: &wgpu::BindGroup) {
         if !self.enabled {
             if let Some(blizzard) = self.blizzard.as_mut() {
                 blizzard.suspend();
@@ -329,7 +340,7 @@ impl SnowSystem {
         }
         if self.blizzard_active() {
             if let Some(blizzard) = self.blizzard.as_mut() {
-                blizzard.dispatch(encoder);
+                blizzard.dispatch(encoder, camera_bind_group);
             }
             return;
         }

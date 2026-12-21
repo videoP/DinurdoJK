@@ -63,4 +63,40 @@ impl ClassicEntityLight {
         }
         self.sun_direction = toward_sun;
     }
+
+    /// `r_snowGroundLight` 3 for entities, matching the BSP `snow_light_overcast`:
+    /// the sun diffuses into the sky, so the sun share (the runtime sun after
+    /// `relight_sun`, else the baked sun inside `directed`) is halved and every
+    /// term keeps its luminance but takes the sky hue (luminance-normalized).
+    pub fn apply_overcast(&mut self, sky_hue: [f32; 3]) {
+        // The BSP path recolors the displayed lightmap value. Vertex lighting
+        // clamps each channel at 255 afterwards, so a saturated probe would hide
+        // both the dimming and the hue: first bring the brightest facing sum
+        // down to the 255 the vertex would have shown.
+        let peak = (0..3)
+            .map(|c| self.ambient[c] + self.directed[c] + self.sun_directed[c])
+            .fold(0.0_f32, f32::max);
+        if peak > 255.0 {
+            let scale = 255.0 / peak;
+            for term in [&mut self.ambient, &mut self.directed, &mut self.sun_directed, &mut self.baked_sun] {
+                *term = term.map(|c| c * scale);
+            }
+        }
+        if light_luminance(self.sun_directed) > 1e-4 {
+            self.sun_directed = self.sun_directed.map(|c| c * 0.5);
+        } else {
+            for channel in 0..3 {
+                self.directed[channel] = (self.directed[channel] - 0.5 * self.baked_sun[channel]).max(0.0);
+            }
+            self.baked_sun = self.baked_sun.map(|c| c * 0.5);
+        }
+        let tint = |rgb: [f32; 3]| {
+            let y = light_luminance(rgb);
+            sky_hue.map(|h| y * h)
+        };
+        self.ambient = tint(self.ambient);
+        self.directed = tint(self.directed);
+        self.sun_directed = tint(self.sun_directed);
+        self.baked_sun = tint(self.baked_sun);
+    }
 }

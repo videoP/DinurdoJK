@@ -848,12 +848,22 @@ impl App {
         self.publish_ui();
     }
 
+    /// Set the player's own wind; doing so selects custom wind.
     pub(in crate::app) fn set_weather_wind(&mut self, wind: crate::ocean::AtmosphericWind) {
-        let wind = wind.sanitize();
-        self.video.weather_wind = wind;
+        self.video.weather_wind = wind.sanitize();
+        self.video.weather_wind_custom = true;
+        self.apply_weather_wind();
+    }
+
+    pub(in crate::app) fn set_weather_wind_custom(&mut self, custom: bool) {
+        self.video.weather_wind_custom = custom;
+        self.apply_weather_wind();
+    }
+
+    fn apply_weather_wind(&mut self) {
         // OceanSettings retains the simulation-facing copy, but Weather is the
         // only authored/UI source. Keep every ocean instance on the same wind.
-        self.video.ocean_settings.wind = wind;
+        self.video.ocean_settings.wind = self.effective_weather_wind();
         self.sync_post_effects();
         self.render_command(RenderCommand::SetOceanSettings(self.effective_ocean_settings()));
         self.publish_authored_oceans();
@@ -862,25 +872,25 @@ impl App {
     }
 
     pub(in crate::app) fn set_weather_wind_speed(&mut self, value: f32) {
-        let mut wind = self.video.weather_wind;
+        let mut wind = self.effective_weather_wind();
         wind.speed = value;
         self.set_weather_wind(wind);
     }
 
     pub(in crate::app) fn set_weather_wind_direction(&mut self, value: f32) {
-        let mut wind = self.video.weather_wind;
+        let mut wind = self.effective_weather_wind();
         wind.direction = value.rem_euclid(360.0);
         self.set_weather_wind(wind);
     }
 
     pub(in crate::app) fn set_weather_gust_strength(&mut self, value: f32) {
-        let mut wind = self.video.weather_wind;
+        let mut wind = self.effective_weather_wind();
         wind.gust = value;
         self.set_weather_wind(wind);
     }
 
     pub(in crate::app) fn set_weather_direction_variation(&mut self, value: f32) {
-        let mut wind = self.video.weather_wind;
+        let mut wind = self.effective_weather_wind();
         wind.shift = value;
         self.set_weather_wind(wind);
     }
@@ -896,10 +906,13 @@ impl App {
         let legacy_rain = self.world_effects.rain_override();
         let legacy_snow = self.world_effects.snow_override();
         let legacy_atmosphere = self.world_effects.atmosphere_override();
-        let weather_wind = self
-            .world_effects
-            .wind_override()
-            .unwrap_or(self.video.weather_wind);
+        let weather_wind = self.effective_weather_wind();
+        // Dust and gust wisps have no place in snow weather.
+        let wind_visuals = if self.effective_weather_type() == crate::world_effects::WeatherType::Snow {
+            0.0
+        } else {
+            self.video.wind_visuals
+        };
         let effective = self.video.effective_relighting();
         let effects = PostEffects {
             view_projection: self.video.view_projection,
@@ -989,7 +1002,7 @@ impl App {
             cloud_height: self.video.cloud_height,
             cloud_thickness: self.video.cloud_thickness,
             weather_wind,
-            wind_visuals: self.video.wind_visuals,
+            wind_visuals,
             cloud_shadows: self.video.cloud_shadows,
             cloud_render_resolution: self.video.cloud_render_resolution,
             cloud_temporal: self.video.cloud_temporal,
@@ -1028,6 +1041,8 @@ impl App {
             snow_dust: self.video.snow_dust,
             snow_swirls: self.video.snow_swirls,
             snow_flake_density: self.video.snow_flake_density,
+            snow_flake_batch: self.video.snow_flake_batch,
+            snow_flake_cull: self.video.snow_flake_cull,
             snow_light_strength: self.video.snow_light_strength,
             snow_sun_color: self.video.snow_sun_color,
             snow_sun_scale: self.video.snow_sun_scale,
@@ -2048,7 +2063,7 @@ impl App {
     /// Archived values predate the links, so this must also run before the
     /// first upload, not only after an edit.
     pub(in crate::app) fn normalize_ocean_settings(&mut self) {
-        self.video.ocean_settings.wind = self.video.weather_wind;
+        self.video.ocean_settings.wind = self.effective_weather_wind();
         // A previewed map-authored ocean keeps the map's own values.
         if self.ocean_settings_target > -2 {
             self.video.ocean_settings.apply_links(false);
@@ -2079,8 +2094,9 @@ impl App {
         }
         // A map ocean keeps the map's wind (jaPRO misc_dynamic_weather, which
         // the server owns); only oceans without one take the local wind.
+        let wind = self.effective_weather_wind();
         for ocean in oceans.iter_mut().filter(|ocean| !ocean.server_wind) {
-            ocean.wind = self.video.weather_wind;
+            ocean.wind = wind;
         }
         self.render_command(RenderCommand::SetAuthoredOceans(oceans));
     }
@@ -2092,6 +2108,7 @@ impl App {
         } else {
             Vec::new()
         };
+        let mut map_wind_changed = false;
         if let Some(session) = &self.game_session {
             // jaPRO sailing prediction runs the server's own analytic ocean;
             // push each changed CS_SAILING_OCEANS string into the native BG state.
@@ -2109,6 +2126,7 @@ impl App {
                 let bytes = session.client_game.configstring(CS_WEATHER + index as u16);
                 if bytes != self.sailing_weather_states[index].as_deref() {
                     self.sailing_weather_states[index] = bytes.map(<[u8]>::to_vec);
+                    map_wind_changed = true;
                     if let Some(bytes) = bytes {
                         jka_movement::sailing_apply_weather_state(index, bytes);
                     }
@@ -2143,6 +2161,10 @@ impl App {
             self.publish_authored_oceans();
             // Blue Water/Hybrid take the map ocean through the shared settings.
             self.render_command(RenderCommand::SetOceanSettings(self.effective_ocean_settings()));
+            map_wind_changed = true;
+        }
+        if map_wind_changed && !self.video.weather_wind_custom {
+            self.sync_post_effects();
         }
         self.publish_sailing_sea();
         if let Some(net) = &self.net {
@@ -2287,15 +2309,15 @@ impl App {
                 self.set_cloud_thickness(self.video.cloud_thickness + direction as f32 * 128.0)
             }
             ui::ENV_ROW_WEATHER_WIND_SPEED => {
-                self.set_weather_wind_speed(self.video.weather_wind.speed + direction as f32 * 5.0 * 0.514_444 * crate::ocean::OCEAN_UNITS_PER_METER)
+                self.set_weather_wind_speed(self.effective_weather_wind().speed + direction as f32 * 5.0 * 0.514_444 * crate::ocean::OCEAN_UNITS_PER_METER)
             }
             ui::ENV_ROW_WEATHER_WIND_DIRECTION => self.set_weather_wind_direction(
-                self.video.weather_wind.direction + direction as f32 * 15.0,
+                self.effective_weather_wind().direction + direction as f32 * 15.0,
             ),
             ui::ENV_ROW_WEATHER_GUST_STRENGTH => self
-                .set_weather_gust_strength(self.video.weather_wind.gust + direction as f32 * 0.05),
+                .set_weather_gust_strength(self.effective_weather_wind().gust + direction as f32 * 0.05),
             ui::ENV_ROW_WEATHER_DIRECTION_VARIATION => self.set_weather_direction_variation(
-                self.video.weather_wind.shift + direction as f32 * 5.0,
+                self.effective_weather_wind().shift + direction as f32 * 5.0,
             ),
             ui::ENV_ROW_WIND_VISUALS => {
                 self.set_wind_visuals(self.video.wind_visuals + direction as f32 * 0.1)
@@ -2322,15 +2344,13 @@ impl App {
                 self.mark_config_dirty();
             }
             ui::ENV_ROW_RAIN => {
-                let current = self.effective_weather_type();
-                let current = crate::world_effects::WeatherType::ALL
-                    .iter()
-                    .position(|weather| *weather == current)
-                    .unwrap_or(0) as i32;
-                let next = (current + direction)
-                    .rem_euclid(crate::world_effects::WeatherType::ALL.len() as i32)
-                    as usize;
-                self.set_weather_type(crate::world_effects::WeatherType::ALL[next]);
+                // Step through "Map authored" (0), then every weather type.
+                let all = crate::world_effects::WeatherType::ALL;
+                let current = self.video.weather_type.map_or(0, |choice| {
+                    all.iter().position(|weather| *weather == choice).map_or(0, |index| index + 1)
+                }) as i32;
+                let next = (current + direction).rem_euclid(all.len() as i32 + 1) as usize;
+                self.set_weather_choice(next.checked_sub(1).map(|index| all[index]));
             }
             ui::ENV_ROW_RAIN_GLASS => {
                 self.video.rain_glass = !self.video.rain_glass;

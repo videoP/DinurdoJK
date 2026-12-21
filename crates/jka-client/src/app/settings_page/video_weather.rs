@@ -1,6 +1,5 @@
-//! Setup > Video > Weather, natively: weather renderer, shared wind, fog,
-//! aerial perspective and r_we weather (egui `egui_native_weather`,
-//! `egui_weather`, `egui_fog`).
+//! Setup > Video > Weather, natively: shared wind, fog, aerial perspective and
+//! r_we weather.
 use super::video::{act, env, VideoId};
 use super::video_lighting::on_off;
 use super::{Rows, Value};
@@ -36,61 +35,16 @@ impl App {
         let s = &v.blue_water_environment;
         let e = Sky::default();
 
-        rows.section("Weather renderer");
-        rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_sky_environment(|s| s.weather_backend = k.min(2) as u8) }),
-            "Weather renderer",
-            "Which weather system draws. Saved JKA weather settings are kept when switching.",
-            "", &["JKA weather", "Blue Water weather", "Off"], usize::from(s.weather_backend.min(2)));
-        rows.set_default(Some(Value::Index(usize::from(e.weather_backend.min(2)))));
-        if s.weather_backend == 1 {
-            macro_rules! sky {
-                ($label:literal, $help:literal, $field:ident, $lo:expr, $hi:expr, $step:expr) => {
-                    rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.$field = n) }),
-                        $label, $help, "", s.$field, $lo, $hi, $step);
-                    rows.set_default(Some(Value::Number(e.$field)));
-                };
-            }
-            sky!("Native rainfall", "Blue Water rain amount. Zero disables rain.", rain, 0.0, 1.0, 0.01);
-            sky!("Rain fall speed (x)", "Speed of falling rain.", rain_speed, 0.25, 4.0, 0.05);
-            sky!("Lightning strikes / minute", "Storm lightning rate. Zero disables lightning.", lightning, 0.0, 30.0, 0.1);
-            sky!("Sea fog banks", "Fog banks over the sea. They use native clouds.", fog, 0.0, 1.0, 0.01);
-            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_sky_environment(|s| s.strike_preview = on) }),
-                "Hold ground lightning preview",
-                "Freezes one ground strike in view. A seeded, branched strike 2.6 km in front of you; off resumes the natural storm. Not saved.",
-                "", s.strike_preview);
-            sky!("Haze visibility (m)", "Distance visibility of the haze. In metres.", visibility, 200.0, 100000.0, 50.0);
-        }
-
         rows.section("Wind");
         rows.note("One atmospheric wind shared by clouds, rain, grass, ocean chop, spray and foam streaks.", Tone::Faint);
-        let wind = v.weather_wind;
-        let speed = (wind.speed / KNOT).clamp(0.0, 250.0);
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_speed(n * KNOT) }),
-            "Wind speed", "Base atmospheric wind speed in knots.", "", speed, 0.0, 250.0, 1.0);
-        rows.display_last(&format!("{speed:.0} kt"));
-        rows.reset_by(&format!("{:.0} kt", (d.weather_wind.speed / KNOT).clamp(0.0, 250.0)), reset_env(u::ENV_ROW_WEATHER_WIND_SPEED));
-        let direction = wind.direction.rem_euclid(360.0);
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_direction(n) }),
-            "Wind direction", "Compass heading the wind blows toward. In degrees.", "", direction, 0.0, 360.0, 1.0);
-        rows.display_last(&format!("{direction:.0}°"));
-        rows.reset_by(&format!("{:.0}°", d.weather_wind.direction.rem_euclid(360.0)), reset_env(u::ENV_ROW_WEATHER_WIND_DIRECTION));
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_gust_strength(n) }),
-            "Gust strength", "Continuous speed variation of the wind.", "", wind.gust, 0.0, 1.0, 0.01);
-        rows.display_last(&percent(wind.gust));
-        rows.reset_by(&percent(d.weather_wind.gust), reset_env(u::ENV_ROW_WEATHER_GUST_STRENGTH));
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_direction_variation(n) }),
-            "Direction variation", "Maximum angular wandering of the wind.", "", wind.shift, 0.0, 180.0, 1.0);
-        rows.display_last(&format!("{:.0}°", wind.shift));
-        rows.reset_by(&format!("{:.0}°", d.weather_wind.shift), reset_env(u::ENV_ROW_WEATHER_DIRECTION_VARIATION));
-        rows.action(act(|app, _| {
-                let w = app.video.weather_wind;
-                let text = format!("\"windSpeed\" \"{}\"\n\"windAngle\" \"{}\"\n\"windGust\" \"{}\"\n\"windShift\" \"{}\"\n",
-                    w.speed, w.direction, w.gust, w.shift);
-                if let Err(error) = crate::clipboard::set_text(&text) {
-                    app.console_status = error;
-                }
-            }),
-            "Mapper export", "Copies the wind as map entity keys.", "Copy wind keys", false, true);
+        rows.choice(act(|app, value| if let Value::Index(k) = value { app.set_weather_wind_custom(k == 1) }),
+            "Wind source",
+            "Map authored follows the wind the map or server sets, and a default breeze where it sets none. Custom uses your own.",
+            "r_weatherWindCustom", &["Map authored", "Custom"], usize::from(v.weather_wind_custom));
+        rows.set_default(Some(Value::Index(usize::from(d.weather_wind_custom))));
+        if v.weather_wind_custom {
+            self.custom_wind_rows(rows, &d);
+        }
 
         rows.section("Fog");
         let current = FOGS.iter().position(|m| *m == v.fog_mode).unwrap_or(0);
@@ -125,27 +79,33 @@ impl App {
         rows.reset_by(on_off(e.aerial_perspective), reset_env(u::ENV_ROW_BLUE_SKY_AERIAL));
 
         rows.section("Weather");
-        rows.note("World weather authored by r_we. Direct r_we commands keep OpenJK-style additive compatibility.", Tone::Faint);
-        let current = self.effective_weather_type();
-        let labels: Vec<&str> = WeatherType::ALL.iter().map(|w| w.label()).collect();
+        rows.note("World weather, as r_we sets it.", Tone::Faint);
+        let authored = format!("Map authored ({})", self.world_effects.authored_weather_type().label());
+        let labels: Vec<&str> = std::iter::once(authored.as_str()).chain(WeatherType::ALL.iter().map(|w| w.label())).collect();
+        let selected = v.weather_type
+            .and_then(|choice| WeatherType::ALL.iter().position(|w| *w == choice))
+            .map_or(0, |index| index + 1);
         rows.dropdown(act(|app, value| if let Value::Index(k) = value {
-                if let Some(&weather) = WeatherType::ALL.get(k) {
-                    if weather != app.effective_weather_type() {
-                        app.environment_selected = u::ENV_ROW_RAIN;
-                        app.set_weather_type(weather);
-                    }
+                let choice = k.checked_sub(1).and_then(|index| WeatherType::ALL.get(index).copied());
+                if (k == 0 || choice.is_some()) && choice != app.video.weather_type {
+                    app.environment_selected = u::ENV_ROW_RAIN;
+                    app.set_weather_choice(choice);
                 }
             }),
             "Weather type",
-            "Active particle weather. Uses the same world-effect state as r_we; Clear really clears rain, snow, sand and other particle weather.",
-            "r_we", &labels, WeatherType::ALL.iter().position(|w| *w == current).unwrap_or(0));
-        rows.reset_by(WeatherType::ALL[0].label(), reset_env(u::ENV_ROW_RAIN));
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_wind_visuals(n) }),
-            "Wind visuals",
-            "Airborne dust and gust wisps. Camera-centred specks and sparse wisps; off by default, independent of Weather type. Driven by the atmospheric wind; sheltered areas are suppressed by the weather heightfield.",
-            "r_windVisuals", v.wind_visuals, 0.0, 1.0, 0.01);
-        rows.display_last(&percent(v.wind_visuals));
-        rows.reset_by(&percent(d.wind_visuals), reset_env(u::ENV_ROW_WIND_VISUALS));
+            "Active particle weather. Map authored shows what the map or server sets (named in brackets); any other choice overrides it. The settings below follow the weather on screen.",
+            "r_we", &labels, selected);
+        rows.reset_by(&authored, reset_env(u::ENV_ROW_RAIN));
+        let current = self.effective_weather_type();
+        // Snow weather has no airborne dust or gust wisps.
+        if current != WeatherType::Snow {
+            rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_wind_visuals(n) }),
+                "Wind visuals",
+                "Airborne dust and gust wisps. Camera-centred specks and sparse wisps; off by default, independent of Weather type. Driven by the atmospheric wind; sheltered areas are suppressed by the weather heightfield.",
+                "r_windVisuals", v.wind_visuals, 0.0, 1.0, 0.01);
+            rows.display_last(&percent(v.wind_visuals));
+            rows.reset_by(&percent(d.wind_visuals), reset_env(u::ENV_ROW_WIND_VISUALS));
+        }
         if current.is_rain() {
             rows.switch(env(u::ENV_ROW_RAIN_GLASS, usize::from(v.rain_glass)), "Rain on lens",
                 "Water on the camera itself. Droplets and rivulets refract the finished scene and fade out under shelter; HUD and menus stay undistorted.",
@@ -180,16 +140,52 @@ impl App {
         ("Weather".to_owned(), "Shared world wind, fog, precipitation and atmospheric effects.".to_owned())
     }
 
+    /// Wind > Custom: the player's own `r_weatherWind`.
+    fn custom_wind_rows(&self, rows: &mut Rows, d: &VideoSettings) {
+        let wind = self.video.weather_wind;
+        let speed = (wind.speed / KNOT).clamp(0.0, 250.0);
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_speed(n * KNOT) }),
+            "Wind speed", "Base atmospheric wind speed in knots.", "", speed, 0.0, 250.0, 1.0);
+        rows.display_last(&format!("{speed:.0} kt"));
+        rows.reset_by(&format!("{:.0} kt", (d.weather_wind.speed / KNOT).clamp(0.0, 250.0)), reset_env(u::ENV_ROW_WEATHER_WIND_SPEED));
+        let direction = wind.direction.rem_euclid(360.0);
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_direction(n) }),
+            "Wind direction", "Compass heading the wind blows toward. In degrees.", "", direction, 0.0, 360.0, 1.0);
+        rows.display_last(&format!("{direction:.0}°"));
+        rows.reset_by(&format!("{:.0}°", d.weather_wind.direction.rem_euclid(360.0)), reset_env(u::ENV_ROW_WEATHER_WIND_DIRECTION));
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_gust_strength(n) }),
+            "Gust strength", "Continuous speed variation of the wind.", "", wind.gust, 0.0, 1.0, 0.01);
+        rows.display_last(&percent(wind.gust));
+        rows.reset_by(&percent(d.weather_wind.gust), reset_env(u::ENV_ROW_WEATHER_GUST_STRENGTH));
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_direction_variation(n) }),
+            "Direction variation", "Maximum angular wandering of the wind.", "", wind.shift, 0.0, 180.0, 1.0);
+        rows.display_last(&format!("{:.0}°", wind.shift));
+        rows.reset_by(&format!("{:.0}°", d.weather_wind.shift), reset_env(u::ENV_ROW_WEATHER_DIRECTION_VARIATION));
+    }
+
     /// Fluid Ninja snow: cloud color, weather light, ground coverage, light and color.
     fn snow_ground_rows(&self, rows: &mut Rows, d: &VideoSettings) {
         let v = &self.video;
         rows.slider(act(|app, value| if let Value::Number(n) = value {
-                app.set_baked_field(|v| v.snow_flake_density = n.clamp(0.0, 2.0));
+                app.set_baked_field(|v| v.snow_flake_density = n.clamp(0.0, crate::weather::SNOW_FLAKE_DENSITY_MAX));
             }), "Snowflake density",
             "How many snowflakes fall. 100% is the Fluid Ninja blizzard's rate; the snow ground, clouds and haze are unaffected.",
-            "r_snowFlakeDensity", v.snow_flake_density, 0.0, 2.0, 0.01);
+            "r_snowFlakeDensity", v.snow_flake_density, 0.0, crate::weather::SNOW_FLAKE_DENSITY_MAX, 0.01);
+        rows.logarithmic_last();
         rows.display_last(&percent(v.snow_flake_density));
         rows.reset_by(&percent(d.snow_flake_density), act(|app, _| app.set_baked_field(|v| v.snow_flake_density = VideoSettings::default().snow_flake_density)));
+        const BATCHES: [u32; 4] = [1, 4, 8, 16];
+        let batch = BATCHES.iter().position(|b| *b == v.snow_flake_batch).unwrap_or(0);
+        rows.choice(act(|app, value| if let Value::Index(k) = value {
+                if let Some(&batch) = BATCHES.get(k) { app.set_baked_field(|v| v.snow_flake_batch = batch); }
+            }), "Flake batching",
+            "Optimization. Simulates one flake and draws several clustered around it, saving simulation time and memory. The number of flakes on screen stays the same.",
+            "r_snowFlakeBatch", &["Off", "4x", "8x", "16x"], batch);
+        rows.reset_by("Off", act(|app, _| app.set_baked_field(|v| v.snow_flake_batch = 1)));
+        rows.cvar_switch("Skip unseen flakes",
+            "Optimization. A small compute pass picks the flakes in view so the rest are not drawn. Flakes behind walls still count as in view.",
+            "r_snowFlakeCull", v.snow_flake_cull);
+        rows.reset_by(on_off(d.snow_flake_cull), act(|app, _| app.set_baked_field(|v| v.snow_flake_cull = VideoSettings::default().snow_flake_cull)));
         rows.cvar_switch("Snow swirl clouds",
             "The low snow cloud that swirls over the ground around you. Independent of the snowdust veil and the haze. Needs the Ninja build.",
             "r_snowSwirls", v.snow_swirls);

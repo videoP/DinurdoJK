@@ -29,6 +29,8 @@ struct EntityLightingSettings {
     float4 studio_sun_direction;
     float4 sky_world[8];
     float4 local_fogs[48];
+    // r_snowGroundLight 3: rgb sky hue (luminance-normalized), w 1 = active.
+    float4 snow_overcast;
 };
 #endif
 #if !DJK_MODEL_GLASS

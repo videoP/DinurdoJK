@@ -1,7 +1,7 @@
 //! Diagnostics profiling.
 use crate::renderer::{mpsc, Receiver, TryRecvError};
 
-pub(in crate::renderer) const GPU_PASS_COUNT: usize = 85;
+pub(in crate::renderer) const GPU_PASS_COUNT: usize = 87;
 
 pub(in crate::renderer) const GPU_QUERY_COUNT: u32 = (GPU_PASS_COUNT * 2) as u32;
 
@@ -159,6 +159,9 @@ pub(in crate::renderer) enum GpuPass {
     // Nested in World; diagnostic only, never part of the frame-time fallback sum.
     ReefMeshes = 83,
     ReefImpostors = 84,
+    // Snowfall: simulation (and the flake cull) before depth, sprites inside World.
+    SnowSim = 85,
+    SnowDraw = 86,
 }
 
 impl GpuPass {
@@ -254,6 +257,8 @@ impl GpuPass {
         Self::ShoreDroplets,
         Self::ReefMeshes,
         Self::ReefImpostors,
+        Self::SnowSim,
+        Self::SnowDraw,
     ];
 
     pub(in crate::renderer) fn label(self) -> &'static str {
@@ -281,6 +286,8 @@ impl GpuPass {
             Self::Clouds => "clouds",
             Self::OceanSurface => "ocean_surface",
             Self::RainSim => "rain_sim",
+            Self::SnowSim => "snow_sim",
+            Self::SnowDraw => "snow_draw",
             Self::RainDraw => "rain_draw",
             Self::RainHaze => "rain_haze",
             Self::RainLens => "rain_lens",
@@ -415,6 +422,7 @@ impl GpuTiming {
             GpuPass::Cluster,
             GpuPass::GrassPrepare,
             GpuPass::RainSim,
+            GpuPass::SnowSim,
             GpuPass::WeatherFog,
             GpuPass::OceanSim,
             GpuPass::CoastalSim,

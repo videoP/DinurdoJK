@@ -63,8 +63,7 @@ $commands = @(
 )
 if ($Environment) {
     $commands += @('set r_clouds "1"', 'set r_cloudBackend "1"', 'set r_skyBackend "1"',
-        'set r_blueSkyWeatherBackend "1"', 'set r_blueSkyRain "0.3"',
-        'set r_blueSkyLightning "2"', 'set r_blueSkyWorldLighting "0"',
+        'set r_blueSkyWorldLighting "0"',
         'set r_blueSkyFilmic "1"')
 }
 if ($CloudsOff) { $commands += 'set r_clouds "0"' }

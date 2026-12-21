@@ -54,10 +54,8 @@ impl Renderer {
         let legacy2_precision = self.weather.fog.legacy2_precision_active();
         // The clear sky and clouds map radiance to SDR when the scene is SDR.
         // Clouds keep their own FP16 overlay; enabling them must not change
-        // the world attachment or invalidate its pipelines. Native weather
-        // still requires a float scene for its rain/lightning composites.
+        // the world attachment or invalidate its pipelines.
         if self.hdr_enabled
-            || self.blue_water_environment.weather_backend == 1
             || self.glow_mode.enabled()
             || self.halation_enabled
             || legacy2_precision

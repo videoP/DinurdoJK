@@ -124,6 +124,20 @@ impl Renderer {
         (r | (g << 8) | (b << 16)).max(1)
     }
 
+    /// `r_snowGroundLight` 3 for lightgrid-lit models: the sky hue the BSP
+    /// `snow_light_sky_hue` decodes from `snow_ground_sky_rgb8` (luminance-
+    /// normalized, neutral when no sky color), or None when the mode is off.
+    pub(in crate::renderer) fn entity_snow_overcast(&self) -> Option<[f32; 3]> {
+        if !self.surface_deformation.weather_ground() || self.ninja_snow_volume.ground_light != 3 {
+            return None;
+        }
+        let packed = self.snow_ground_sky_rgb8();
+        if packed == 0 { return Some([1.0; 3]); }
+        let rgb = [packed & 255, (packed >> 8) & 255, (packed >> 16) & 255].map(|c| c as f32 / 255.0);
+        let y = jka_render_core::light::light_luminance(rgb);
+        Some(if y > 1e-4 { rgb.map(|c| c / y) } else { [1.0; 3] })
+    }
+
     /// Feeds everyone who may wade (the local player and any player models in the
     /// scene) to the puddle wake tracker. Runs only while puddles exist.
     pub(in crate::renderer) fn update_wake(

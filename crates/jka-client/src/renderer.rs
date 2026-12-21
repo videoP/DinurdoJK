@@ -1453,6 +1453,7 @@ struct Renderer {
     asset_preview_mode: bool,
     asset_preview_viewport: Option<[u32; 4]>,
     studio_world_viewport: Option<[u32; 4]>,
+    studio_resize_source_size: Option<[u32; 2]>,
     studio_transition_gpu: Option<StudioTransitionGpu>,
     /// Fixed Render Studio output size while exporting. Sources render at it
     /// and captures read an offscreen composite: never the window/swapchain.
@@ -1464,6 +1465,9 @@ struct Renderer {
     studio_export_shown: Option<Arc<StudioSceneFrame>>,
     /// Export/still captures, oldest first; one is rendered per render loop.
     studio_capture_queue: std::collections::VecDeque<frame::studio_scene::StudioCapture>,
+    /// Since when the front capture has waited for its scene's relight bake,
+    /// and whether the give-up warning was printed.
+    studio_capture_bake_wait: Option<(std::time::Instant, bool)>,
     /// Export readback buffers and the submitted frames mapping into them.
     studio_readback_slots: Vec<frame::studio_scene::StudioReadbackSlot>,
     studio_readbacks: std::collections::VecDeque<frame::studio_scene::PendingStudioReadback>,

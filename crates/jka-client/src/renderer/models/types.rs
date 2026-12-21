@@ -176,9 +176,15 @@ pub(in crate::renderer) fn add_entity_dlights(
 #[derive(Default)]
 pub(in crate::renderer) struct EntityLightMemo {
     last: Option<([u32; 3], Option<scene::ClassicEntityLight>)>,
+    /// `r_snowGroundLight` 3 sky hue; fixed for one prepare pass.
+    overcast: Option<[f32; 3]>,
 }
 
 impl EntityLightMemo {
+    pub(in crate::renderer) fn with_overcast(overcast: Option<[f32; 3]>) -> Self {
+        Self { last: None, overcast }
+    }
+
     /// `origin` is the JKA-space lighting origin, as `sample_entity_classic_light` takes it.
     pub(in crate::renderer) fn light(
         &mut self,
@@ -195,6 +201,10 @@ impl EntityLightMemo {
         }
         let mut light = sample_entity_classic_light(grid, origin, relight);
         if let Some(light) = light.as_mut() {
+            // Baked light only, like the BSP lightmap; dynamic lights keep their color.
+            if let Some(hue) = self.overcast {
+                light.apply_overcast(hue);
+            }
             add_entity_dlights(
                 light,
                 Vec3::from_array(scene::render_position(origin)),
@@ -366,11 +376,18 @@ pub(in crate::renderer) struct DynamicEntityLightingUniform {
     // vec4 each: mins (w = visible-plane code), maxs (w = plane distance),
     // linear rgb + depthForOpaque. Active when legacy_fog.params.w == 1.
     pub(in crate::renderer) local_fogs: [[f32;4];48],
+    // r_snowGroundLight 3: rgb = luminance-normalized sky hue, w = 1 while
+    // active. Trailing so no earlier offset moves; written by set_snow_overcast.
+    pub(in crate::renderer) snow_overcast: [f32;4],
 }
 
 /// Byte offset of `sky_world`; prefix uploads stop here and the fog upload starts after it.
 pub(in crate::renderer) const ENTITY_SKY_WORLD_OFFSET: u64 =
     std::mem::offset_of!(DynamicEntityLightingUniform, sky_world) as u64;
+
+/// Byte offset of `snow_overcast`, written separately from the leading fields.
+pub(in crate::renderer) const ENTITY_SNOW_OVERCAST_OFFSET: u64 =
+    std::mem::offset_of!(DynamicEntityLightingUniform, snow_overcast) as u64;
 
 /// Byte offset of `local_fogs`, written separately from the leading fields.
 pub(in crate::renderer) const ENTITY_LOCAL_FOG_OFFSET: u64 =
@@ -422,6 +439,7 @@ impl DynamicEntityLightingUniform {
             studio_ambient:[0.0;4], studio_sun:[0.0;4], studio_sun_direction:[0.0;4],
             sky_world: [[0.0;4];8],
             local_fogs: [[0.0;4];48],
+            snow_overcast: [0.0;4],
         }
     }
 }
@@ -551,6 +569,9 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// Set by the renderer each frame before `prepare`; None keeps the stock
     /// lightgrid sample untouched.
     pub(in crate::renderer) entity_sun_relight: Option<EntitySunRelight>,
+    /// `r_snowGroundLight` 3 sky hue while the snow ground is active, set with
+    /// `entity_sun_relight`; None leaves classic entity light untouched.
+    pub(in crate::renderer) entity_snow_overcast: Option<[f32; 3]>,
     /// Runtime dynamic lights folded into classic entity lighting, set by the
     /// renderer each frame before `prepare`. Empty while dynamic lights are off.
     pub(in crate::renderer) entity_dlights: Vec<EntityDlight>,

@@ -46,6 +46,28 @@ use std::path::PathBuf;
 
 pub(in crate::app) const DEFAULT_PROFILE: &str = "studio_default.cfg";
 
+// Only live quality controls. Keep the selected sky, grading, HUD and other
+// creative choices inherited from the profile (gameplay on first use).
+const STUDIO_HIGH: &[(&str, &str)] = &[
+    ("r_dlss", "0"),
+    ("r_fxaa", "0"),
+    ("r_smaa", "0"),
+    ("r_taa", "0"),
+    ("r_ext_texture_filter_anisotropic", "16"),
+    ("r_lodbias", "0"),
+    ("r_lodScale", "100"),
+    ("r_lodCurveError", "2500"),
+    ("r_shadowMapSize", "2048"),
+    ("r_characterShadowMapSize", "512"),
+    ("r_characterShadowBlurQuality", "2"),
+    ("r_reflectionQuality", "high"),
+    ("r_cloudRenderResolution", "full"),
+];
+
+fn studio_msaa(supported: &[u32], limit: u32) -> u32 {
+    supported.iter().copied().filter(|&n| n <= limit).max().unwrap_or(1)
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::app) struct StudioGraphicsSnapshot {
     pub values: BTreeMap<String, String>,
@@ -96,8 +118,10 @@ fn parse_profile(data: &str, valid: impl Fn(&str) -> Option<String>) -> Result<B
         let rest = line.strip_prefix("seta ").ok_or_else(|| format!("line {n}: only 'seta' is allowed"))?;
         let (key, raw) = rest.trim().split_once(char::is_whitespace)
             .ok_or_else(|| format!("line {n}: missing value"))?;
-        let canonical = valid(key).ok_or_else(|| format!("line {n}: {key} is not a Studio renderer cvar"))?;
         let value: String = serde_json::from_str(raw.trim()).map_err(|e| format!("line {n}: {e}"))?;
+        // A cvar that was removed or stopped being a Studio setting is
+        // ignored, not fatal: one retired line must not discard the profile.
+        let Some(canonical) = valid(key) else { continue };
         values.insert(canonical, value);
     }
     if values.is_empty() { return Err("profile contains no renderer settings".into()); }
@@ -125,9 +149,15 @@ impl App {
         if let Some(name) = values.keys().find(|name| !studio_graphics_cvar(name)) {
             return Err(format!("{name} is not a Studio renderer cvar"));
         }
-        let changes: Vec<_> = values.iter().filter(|(name, value)|
+        let mut changes: Vec<_> = values.iter().filter(|(name, value)|
             self.console_cvar_value(name).as_deref() != Some(value.as_str())).collect();
         if changes.is_empty() { return Ok(()); }
+        // r_textureMode and anisotropy write the same field. Apply a positive
+        // anisotropy level last so a saved trilinear base cannot erase it.
+        changes.sort_by_key(|(name, value)| {
+            name.eq_ignore_ascii_case("r_ext_texture_filter_anisotropic")
+                && value.parse::<u32>().is_ok_and(|n| n > 1)
+        });
         self.begin_settings_batch("Render Studio renderer profile");
         let mut failure = None;
         for (name, value) in changes {
@@ -157,6 +187,15 @@ impl App {
             studio_graphics_cvar(key).then(|| super::commands::registry::cvar_registry()
                 .find(key).map(|def| def.entry.name.to_owned())).flatten()
         }).map_err(|e|format!("{filename} {e}"))?;
+        // A profile can move between GPUs. Leave malformed values to the
+        // normal cvar validator, but accept a lower supported sample count.
+        if let Some(value) = parsed.get_mut("r_ext_multisample") {
+            if let Ok(n) = value.parse::<u32>() {
+                if n > 1 && n.is_power_of_two() && !self.supported_msaa.contains(&n) {
+                    *value = studio_msaa(&self.supported_msaa, n).to_string();
+                }
+            }
+        }
         let mut hud=StudioHudSettings::default();
         for &(id,_) in HUD_ELEMENTS {
             if let Some(value)=parsed.remove(&format!("studio_hud_{id}")) {
@@ -293,6 +332,25 @@ impl App {
         Ok(())
     }
 
+    pub(in crate::app) fn studio_cfg_high_quality(&mut self) -> Result<(), String> {
+        if self.render_studio.graphics_gameplay.is_none() {
+            return Err("Render Studio is not open".into());
+        }
+        let samples = studio_msaa(&self.supported_msaa, 8);
+        let mut values: BTreeMap<String, String> = STUDIO_HIGH.iter()
+            .map(|&(key, value)| (key.to_owned(), value.to_owned())).collect();
+        values.insert("r_ext_multisample".into(), samples.to_string());
+        if samples == 1 {
+            values.insert("r_smaa".into(), "1".into());
+        }
+        let previous = self.studio_graphics_snapshot();
+        if let Err(error) = self.studio_apply_graphics(&values) {
+            self.studio_apply_graphics(&previous.values)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Reset the live Studio values to the gameplay renderer settings.
     pub(in crate::app) fn studio_cfg_match_gameplay(&mut self) -> Result<(), String> {
         let values = self.render_studio.graphics_gameplay.as_ref().map(|s| s.values.clone())
@@ -331,9 +389,9 @@ impl App {
             }
         }
         if self.render_studio.graphics_profiles.is_empty() {
-            // First use: the default profile starts as a copy of gameplay.
+            // Seed only the first profile. Never upgrade an existing user CFG.
             self.render_studio.graphics_profile = DEFAULT_PROFILE.into();
-            if let Err(error) = self.studio_cfg_save() {
+            if let Err(error) = self.studio_cfg_high_quality().and_then(|_| self.studio_cfg_save()) {
                 self.render_studio.status = format!("Studio graphics profile creation failed: {error}");
             }
             return;
@@ -387,6 +445,17 @@ mod tests {
         }
     }
     #[test]
+    fn high_quality_uses_live_profile_settings_and_supported_msaa() {
+        for &(name, _) in STUDIO_HIGH {
+            assert!(studio_graphics_cvar(name), "{name}");
+        }
+        assert!(studio_graphics_cvar("r_ext_multisample"));
+        assert_eq!(studio_msaa(&[16, 4, 1, 8], 8), 8);
+        assert_eq!(studio_msaa(&[1, 4], 8), 4);
+        assert_eq!(studio_msaa(&[1], 8), 1);
+    }
+
+    #[test]
     fn renderer_filter_excludes_window_latched_and_gameplay() {
         assert!(studio_graphics_name("r_ocean"));
         assert!(studio_graphics_name("fx_countScale"));
@@ -421,5 +490,9 @@ mod tests {
         assert!(parse_profile("seta r_ocean 2; quit", valid).is_err());
         assert!(parse_profile("seta cg_fov \"90\"", valid).is_err());
         assert!(parse_profile("// only comments", valid).is_err());
+        // Retired cvars are skipped; the rest of the profile still loads.
+        let parsed = parse_profile("seta r_blueSkyFog \"0\"\nseta r_ocean \"1\"\n", valid).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parse_profile("seta r_blueSkyFog 0; quit\nseta r_ocean \"1\"", valid).is_err());
     }
 }

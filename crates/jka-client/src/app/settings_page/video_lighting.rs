@@ -129,11 +129,15 @@ impl App {
         let relit = v.sun_override;
         let mode = v.active_relighting_mode();
 
-        rows.buttons("Related settings.", &[
-            (act(|app, _| app.video_section = VideoSection::Sun).into(), "Sky / time & sun", false),
-        ]);
-        self.lighting_developer_switch(rows);
-        if !relit {
+        if self.studio_graphics_native() {
+            rows.note("Use Track > Environment for sky, time and lighting changes.", Tone::Faint);
+        } else {
+            rows.buttons("Related settings.", &[
+                (act(|app, _| app.video_section = VideoSection::Sun).into(), "Sky / time & sun", false),
+            ]);
+            self.lighting_developer_switch(rows);
+        }
+        if !relit && !self.studio_graphics_native() {
             rows.note("World lighting is Off (Sky page): relit lamps and GI are unavailable.", Tone::Faint);
         }
 

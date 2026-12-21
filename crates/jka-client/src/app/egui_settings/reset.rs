@@ -806,22 +806,7 @@ impl App {
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
-            ui::ENV_ROW_RAIN => {
-                let weather = if defaults.rain {
-                    match defaults.rain_intensity {
-                        crate::ui::RainIntensity::Light => {
-                            crate::world_effects::WeatherType::LightRain
-                        }
-                        crate::ui::RainIntensity::Rain => crate::world_effects::WeatherType::Rain,
-                        crate::ui::RainIntensity::Heavy => {
-                            crate::world_effects::WeatherType::HeavyRain
-                        }
-                    }
-                } else {
-                    crate::world_effects::WeatherType::Clear
-                };
-                self.set_weather_type(weather);
-            }
+            ui::ENV_ROW_RAIN => self.set_weather_choice(defaults.weather_type),
             ui::ENV_ROW_RAIN_INTENSITY => {
                 self.video.rain_intensity = defaults.rain_intensity;
             self.video.rain_glass = defaults.rain_glass;

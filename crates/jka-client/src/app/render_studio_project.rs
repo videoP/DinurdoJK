@@ -42,9 +42,8 @@ impl RenderStudio {
         self.demo_drag = None;
         self.selected_background = false;
         self.background_popup_open = false;
+        self.env_ui = Default::default();
         self.light_ui = Default::default();
-        self.scene_lighting_selected_key = 0;
-        self.scene_lighting_popup_open = false;
         self.spatial = Default::default();
         self.navigation = Default::default();
         self.camera_rig_runtime = Default::default();

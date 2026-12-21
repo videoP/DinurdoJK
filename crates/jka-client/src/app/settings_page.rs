@@ -27,7 +27,7 @@ mod packages;
 pub(super) mod downloads;
 mod screenshot;
 mod streamer;
-mod studio;
+pub(in crate::app) mod studio;
 mod video;
 mod video_clouds;
 mod video_color;
@@ -44,6 +44,8 @@ mod video_ocean;
 mod video_optimizations;
 mod video_physics;
 mod video_post;
+// Option order shared with the Render Studio Post processing track.
+pub(in crate::app) use video_post::{CRT_MASKS, CRT_QUALITIES, CRT_REFERENCES, CRT_SCOPES, CRT_STYLES, GLOWS};
 mod video_relighting;
 mod video_river;
 mod video_sky;
@@ -882,6 +884,9 @@ impl App {
                 _ => (String::new(), String::new()),
             }
         };
+        if studio && studio_section.is_none() && query.is_empty() {
+            rows.filter_studio_video(self.video_section);
+        }
         if let Some(editing) = &ui.text {
             if let Some(i) = rows.ids.iter().position(|id| *id == editing.id) {
                 let password = rows.texts.get(i).cloned().flatten().is_some_and(|t| t.password);
@@ -939,7 +944,7 @@ impl App {
                 }
             }
         }
-        let (preset_bar, dialog) = if video && query.is_empty() && studio_section.is_none() {
+        let (preset_bar, dialog) = if video && !studio && query.is_empty() && studio_section.is_none() {
             self.video_preset_bar(&mut rows)
         } else {
             (None, None)
@@ -956,8 +961,8 @@ impl App {
             rail_heads.push((0, "Studio profile".to_owned()));
         }
         if video {
-            rail.extend(video::rail().map(|(_, label)| label.to_owned()));
-            rail_heads.extend(video::rail_heads().into_iter().map(|(at, caption)| (at + studio_rail, caption)));
+            rail.extend(video::rail(studio).map(|(_, label)| label.to_owned()));
+            rail_heads.extend(video::rail_heads(studio).into_iter().map(|(at, caption)| (at + studio_rail, caption)));
         } else if controls {
             rail = self.controls_rail();
         } else {
@@ -989,7 +994,7 @@ impl App {
             } else if let Some(section) = studio_section {
                 studio::STUDIO_RAIL.iter().position(|(entry, _)| *entry == section)
             } else if video {
-                video::rail().position(|(entry, _)| entry == self.video_section).map(|k| k + studio_rail)
+                video::rail(studio).position(|(entry, _)| entry == self.video_section).map(|k| k + studio_rail)
             } else {
                 section.and_then(|s| sections.iter().position(|(entry, _)| *entry == s))
             },
@@ -1448,7 +1453,7 @@ impl App {
             }
             Hit::Rail(index) if studio || self.setup_selected == SETUP_TAB_VIDEO => {
                 let index = if studio { index - studio::STUDIO_RAIL.len() } else { index };
-                if let Some((section, _)) = video::rail().nth(index) {
+                if let Some((section, _)) = video::rail(studio).nth(index) {
                     self.video_section = section;
                     self.settings_page.studio = None;
                     self.settings_page.search.clear();
@@ -1870,6 +1875,15 @@ impl App {
         }
         if code == KeyCode::Escape && self.settings_page.open.take().is_some() {
             self.publish_ui();
+            return true;
+        }
+        // Native settings own Escape before the Studio workspace sees it.
+        if code == KeyCode::Escape && self.studio_graphics_native() {
+            if key.state == ElementState::Pressed && !key.repeat {
+                self.render_studio.graphics_settings_open = false;
+                self.egui_repaint_requested = true;
+                self.publish_ui();
+            }
             return true;
         }
         false

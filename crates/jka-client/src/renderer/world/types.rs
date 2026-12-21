@@ -640,8 +640,6 @@ pub(in crate::renderer) struct WorldGpu {
     /// promoting an ordinary lightmap into an FP16 GPU texture.
     /// Bit 0: legacy baked color. Bit 1: LDR lightmap samples already UNORM.
     pub(in crate::renderer) pbr_baked_color_flags: u32,
-    /// Static BSP world-geometry centre (X,Z), for deterministic weather strikes.
-    pub(in crate::renderer) weather_anchor: [f32; 2],
     /// Cube worldsize analogue: power-of-two horizontal static BSP span.
     pub(in crate::renderer) collision_mesh: Option<crate::renderer::collision_world::CollisionGpuMesh>,
     /// Shitter reuses the native BSP geometry and its current PVS selection.

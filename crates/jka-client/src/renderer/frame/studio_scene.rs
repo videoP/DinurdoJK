@@ -36,7 +36,7 @@ impl Renderer {
     ) -> Result<(), RenderError> {
         let signature = format!("{video:?}");
         if signature != self.studio_settings_signature {
-            super::super::render_thread::apply_scene_video_settings(self, video);
+            super::super::render_thread::apply_scene_settings(self, video, true);
             self.studio_settings_signature = signature;
         }
         if self.size != size {
@@ -287,7 +287,12 @@ impl Renderer {
             };
             let depth = matches!(self.screenshot_requested,
                 Some(crate::renderer::ScreenshotDestination::VideoFrame { depth: true, .. }));
-            match self.render_studio_sources(scene, winit::dpi::PhysicalSize::new(w, h), depth, true)? {
+            // The compositor samples normalized coordinates. Keep captures at
+            // native resolution even if requested while dragging a divider.
+            let [sw, sh] = self.studio_resize_source_size
+                .filter(|_| self.screenshot_requested.is_none())
+                .unwrap_or([w, h]);
+            match self.render_studio_sources(scene, winit::dpi::PhysicalSize::new(sw, sh), depth, true)? {
                 Some(textures) => (std::sync::Arc::clone(scene), textures),
                 None => return self.render_asset_preview(&scene.outgoing.camera, &[]),
             }
@@ -495,6 +500,26 @@ impl Renderer {
             self.studio_capture_results.push_back(Err("Studio export source world is not loaded".into()));
             return Ok(FrameInfo::default());
         };
+        // Baked relighting must not export a half-finished bake. Rendering
+        // the sources above advances it; hold this frame until it lands,
+        // capped so a bake that never finishes cannot stall the export.
+        const BAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+        let baking = std::iter::once(&capture.scene.outgoing).chain(capture.scene.incoming.as_ref())
+            .filter_map(|sample| self.studio_scenes.get(&sample.id)?.world.as_ref())
+            .any(|world| world.sun_bake.capture_pending() || world.static_sun.capture_pending());
+        if baking {
+            let (since, warned) = self.studio_capture_bake_wait.get_or_insert_with(|| (Instant::now(), false));
+            if since.elapsed() < BAKE_WAIT {
+                self.studio_capture_queue.push_front(capture);
+                return Ok(FrameInfo::default());
+            }
+            if !std::mem::replace(warned, true) {
+                eprintln!("Studio export: relight bake still running after {}s; exporting without it",
+                    BAKE_WAIT.as_secs());
+            }
+        } else {
+            self.studio_capture_bake_wait = None;
+        }
         let color_format = textures.color[0].format();
         if color_format != format || textures.color[0].width() != size.width || textures.color[0].height() != size.height {
             self.studio_capture_results.push_back(Err(format!(

@@ -918,10 +918,14 @@ impl Drop for RenderThread {
 }
 
 pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, video: &crate::ui::VideoSettings) {
+    apply_scene_settings(renderer, video, false);
+}
+
+pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: &crate::ui::VideoSettings, studio: bool) {
     renderer
         .dynamic_model_renderer
         .set_fx_zero_alpha_discard(video.fx_zero_alpha_discard);
-    renderer.set_msaa(video.msaa_samples);
+    if !studio { renderer.set_msaa(video.msaa_samples); }
     renderer.set_texture_filter(video.texture_filter);
     renderer.set_picmip(video.picmip);
     renderer.set_detail_textures(video.detail_textures);
@@ -1037,7 +1041,7 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         cloud_coverage: video.cloud_coverage,
         cloud_height: video.cloud_height,
         cloud_thickness: video.cloud_thickness,
-        weather_wind: video.weather_wind,
+        weather_wind: video.startup_weather_wind(),
         wind_visuals: video.wind_visuals,
         cloud_shadows: video.cloud_shadows,
         cloud_render_resolution: video.cloud_render_resolution,
@@ -1060,7 +1064,7 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         rain_density_scale: 1.0,
         rain_tint: [1.0; 3],
         rain_frozen: false,
-        snow: false,
+        snow: studio && video.weather_type == Some(crate::world_effects::WeatherType::Snow),
         snow_density_scale: 1.0,
         snow_frozen: false,
         legacy_sand_layers: 0,
@@ -1077,6 +1081,8 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         snow_dust: video.snow_dust,
         snow_swirls: video.snow_swirls,
         snow_flake_density: video.snow_flake_density,
+        snow_flake_batch: video.snow_flake_batch,
+        snow_flake_cull: video.snow_flake_cull,
         snow_light_strength: video.snow_light_strength,
         snow_sun_color: video.snow_sun_color,
         snow_sun_scale: video.snow_sun_scale,
@@ -1125,7 +1131,7 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
         video.rain_lean_post,
     );
     let mut initial_ocean_settings = video.ocean_settings;
-    initial_ocean_settings.wind = video.weather_wind;
+    initial_ocean_settings.wind = video.startup_weather_wind();
     renderer.set_ocean_settings(initial_ocean_settings);
     renderer.set_ocean_enabled(video.ocean);
     renderer.set_gpu_timings(video.gpu_timings);
@@ -1193,6 +1199,15 @@ pub(in crate::renderer) fn apply_scene_video_settings(renderer: &mut Renderer, v
     renderer.set_material_map_debug(video.material_map_debug);
     renderer.hmm_fade = [video.hmm_distance, video.hmm_fade_distance];
     renderer.set_planar_reflection_debug(video.planar_reflection_debug);
+    if studio {
+        // Fog, bloom or Ponlai grading can require FP16 even with HDR disabled.
+        // Choose after post settings determine the actual scene format.
+        let float_scene = renderer.gameplay_scene_format() == wgpu::TextureFormat::Rgba16Float;
+        let samples = renderer.supported_msaa.iter().copied()
+            .filter(|n| *n <= video.msaa_samples && (!float_scene || renderer.hdr_supported_msaa.contains(n)))
+            .max().unwrap_or(1);
+        renderer.set_msaa(samples);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1305,10 +1320,6 @@ pub(in crate::renderer) fn render_thread_main(
     });
     let mut companion_renderers: HashMap<CompanionId, CompanionRenderThread> = HashMap::new();
     // Coalesce live static-sun bake progress; no event per ray or per frame.
-    // One pending entry per native storm event; deadline in multiplayer serverTime.
-    let mut pending_server_thunder: Vec<(i64, i64, f32, u8)> = Vec::new();
-    let mut last_thunder_clock_ms: Option<i64> = None;
-    let mut last_thunder_map_hash: Option<u64> = None;
     let mut last_sun_bake_status: Option<(u32, crate::renderer::SunBakeStage)> = None;
     // This is a one-event-per-change status channel, not per-frame telemetry.
     let mut last_baked_sun_auto_status: Option<crate::renderer::BakedSunAutoStatus> = None;
@@ -1521,7 +1532,7 @@ pub(in crate::renderer) fn render_thread_main(
                         // this scene instead of hitting wgpu's fatal handler.
                         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
                         let result = block_on(init).map(|mut source| {
-                            apply_scene_video_settings(&mut source, &video);
+                            apply_scene_settings(&mut source, &video, true);
                             source.studio_settings_signature = format!("{video:?}");
                             source.apply_pending_scene_rebuild();
                             let mut ui = UiSnapshot::default();
@@ -2628,7 +2639,9 @@ pub(in crate::renderer) fn render_thread_main(
                         renderer.asset_preview_viewport = viewport;
                     }
                     Ok(RenderCommand::SetStudioWorldViewport(viewport)) => {
-                        renderer.studio_world_viewport = viewport;
+                        renderer.studio_world_viewport = viewport.map(|(rect, _)| rect);
+                        renderer.studio_resize_source_size = viewport.and_then(|([_, _, w, h], size)|
+                            (size != [w, h]).then_some(size));
                         if viewport.is_some() && renderer.stream_output.enabled() {
                             // Studio bypasses the gameplay draw path. Stop an
                             // existing game sender here, before its next frame.
@@ -3265,58 +3278,6 @@ pub(in crate::renderer) fn render_thread_main(
                 if let Some(scene)=snapshot.studio_scene.as_ref().filter(|_|renderer.studio_world_viewport.is_some()) {
                     let _=proxy.send_event(UserEvent::StudioTestScenePresented {overlap:scene.incoming.is_some()});
                 }
-                let current_map_hash = renderer.world.as_ref().map(|world| world.remap_asset_hash);
-                if last_thunder_map_hash != current_map_hash {
-                    pending_server_thunder.clear();
-                }
-                last_thunder_map_hash = current_map_hash;
-                // Clear stale audio BEFORE adding events reconstructed by a
-                // new timeline, otherwise late-join/seek thunder is discarded.
-                let server_ms = snapshot.weather_server_time_ms.map(i64::from);
-                if server_ms.is_none()
-                    || renderer.blue_water_environment.weather_backend != 1
-                    || match (last_thunder_clock_ms, server_ms) {
-                        (Some(previous), Some(now)) => now < previous || now - previous > 2000,
-                        _ => false,
-                    }
-                {
-                    pending_server_thunder.clear();
-                }
-                // Synchronized strikes use the SAME absolute serverTime for
-                // their sound on every client. No per-strike sleeping threads.
-                // The original local timer remains for offline weather.
-                for cue in &info.native_thunder {
-                    if cue.loudness <= 0.0 { continue; }
-                    if let (Some(strike_ms), Some(sample)) = (cue.strike_time_ms, cue.sample) {
-                        // Rebuilding the atmosphere must not queue the same
-                        // not-yet-heard strike a second time.
-                        if !pending_server_thunder.iter().any(|entry| entry.0 == strike_ms) {
-                            pending_server_thunder.push((
-                                strike_ms,
-                                strike_ms + (cue.delay.max(0.0) * 1000.0).round() as i64,
-                                cue.loudness as f32,
-                                sample,
-                            ));
-                        }
-                    } else {
-                        let proxy = proxy.clone();
-                        let cue = *cue;
-                        let _ = std::thread::Builder::new().name("Blue Water thunder".into()).spawn(move || {
-                            std::thread::sleep(Duration::from_secs_f64(cue.delay.clamp(0.0, 180.0)));
-                            let _ = proxy.send_event(UserEvent::BlueWaterThunder { volume: cue.loudness as f32, sample: None });
-                        });
-                    }
-                }
-                if let Some(now) = server_ms {
-                    pending_server_thunder.retain(|&(_strike, due, volume, sample)| {
-                        if now >= due {
-                            let _ = proxy.send_event(UserEvent::BlueWaterThunder { volume, sample: Some(sample) });
-                            false
-                        } else { true }
-                    });
-                }
-                last_thunder_clock_ms = server_ms;
-
                 if crate::fx::diagnostics::enabled()
                     && last_fx_diag_gpu.elapsed() >= Duration::from_secs(1)
                 {
@@ -4106,7 +4067,7 @@ pub(in crate::renderer) fn render_thread_main(
                 );
             }
             println!(
-"[JKA PERF GPU] frame={}ms rt_build={}ms world={}ms dlights={}ms dyn_models={}ms fx_sprites={}ms ocean_sim={}ms coastal_sim={}ms ocean_surface={}ms ocean_optics={}ms grass={}ms grass_prepare={}ms grass_draw={}ms rain_sim={}ms rain_draw={}ms rain_haze={}ms rain_froxel={}ms rain_lens={}ms post={}ms depth={}ms hiz={}ms cull={}ms cluster={}ms ui={}ms clouds={}ms ssr_visibility={}ms ssr_trace={}ms river_sim={}ms river_solve={}ms river_draw={}ms rc_trace={}ms rc_split_cache={}ms rc_split_rays={}ms rc_split_resolve={}ms rc_split_secondary={}ms",
+"[JKA PERF GPU] frame={}ms rt_build={}ms world={}ms dlights={}ms dyn_models={}ms fx_sprites={}ms ocean_sim={}ms coastal_sim={}ms ocean_surface={}ms ocean_optics={}ms grass={}ms grass_prepare={}ms grass_draw={}ms rain_sim={}ms rain_draw={}ms rain_haze={}ms rain_froxel={}ms rain_lens={}ms snow_sim={}ms snow_draw={}ms post={}ms depth={}ms hiz={}ms cull={}ms cluster={}ms ui={}ms clouds={}ms ssr_visibility={}ms ssr_trace={}ms river_sim={}ms river_solve={}ms river_draw={}ms rc_trace={}ms rc_split_cache={}ms rc_split_rays={}ms rc_split_resolve={}ms rc_split_secondary={}ms",
                 gpu_ms(GpuPass::Frame),
                 gpu_ms(GpuPass::RtBuild),
                 gpu_ms(GpuPass::World),
@@ -4125,6 +4086,8 @@ pub(in crate::renderer) fn render_thread_main(
                 gpu_ms(GpuPass::RainHaze),
                 gpu_ms(GpuPass::WeatherFog),
                 gpu_ms(GpuPass::RainLens),
+                gpu_ms(GpuPass::SnowSim),
+                gpu_ms(GpuPass::SnowDraw),
                 gpu_ms(GpuPass::Post),
                 gpu_ms(GpuPass::Depth),
                 gpu_ms(GpuPass::HiZ),

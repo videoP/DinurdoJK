@@ -35,7 +35,6 @@ fn lighting_snapshot_covers_saved_controls_and_excludes_unrelated_settings() {
         "r_backend",
         "r_gpuTimings",
         "r_blueSkyDiag",
-        "r_blueSkyStrikePreview",
         "r_blueCloudFreeze",
     ] {
         assert!(

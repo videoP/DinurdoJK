@@ -171,7 +171,7 @@ app_cvars! {
     }
     APP_R_BLUECLOUDALTITUDEREBASE {
         runtime: CvarDef::new("r_blueCloudAltitudeRebase", "0", "0..1",
-            "Experimental negative-altitude A/B: 0 current placement; 1 translate all resolved cloud layers once into the lowered reference. Haze/rain particles/lightning are unchanged; not a complete atmosphere fix.",
+            "Experimental negative-altitude A/B: 0 current placement; 1 translate all resolved cloud layers once into the lowered reference. Haze and weather particles are unchanged; not a complete atmosphere fix.",
             CvarType::Int { min: 0, max: 1 }, CvarFlags::NONE, LatchScope::None,
             |app: &App| CvarValue::Int(app.video.blue_water_environment.cloud_altitude_rebase as i32),
             |app, value| {
@@ -471,30 +471,6 @@ app_cvars! {
         config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.parse::<f32>() {if v.is_finite() {settings.blue_water_environment.multiple=v.clamp(0.0, 3.0) as f32;}}}),archive:Some((27314,|state|state.video.blue_water_environment.multiple.to_string())),..CvarBinding::NONE},
         implementations:[impl App {fn cvar_set_bluesky_multiple(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.multiple=App::parse_cvar_finite(name,value)?.clamp(0.0,3.0) as f32; app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
-    APP_R_BLUESKYRAIN {
-        runtime:CvarDef::new("r_blueSkyRain","","0.0..1.0","Native rainfall",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
-            |app:&App|CvarValue::String(app.video.blue_water_environment.rain.to_string()),|app,value|App::cvar_set_bluesky_rain(app,APP_R_BLUESKYRAIN.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_rain,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.parse::<f32>() {if v.is_finite() {settings.blue_water_environment.rain=v.clamp(0.0, 1.0) as f32;}}}),archive:Some((27315,|state|state.video.blue_water_environment.rain.to_string())),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_bluesky_rain(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.rain=App::parse_cvar_finite(name,value)?.clamp(0.0,1.0) as f32; app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
-    }
-    APP_R_BLUESKYRAINSPEED {
-        runtime:CvarDef::new("r_blueSkyRainSpeed","","0.25..4.0","Native rain fall speed multiplier",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
-            |app:&App|CvarValue::String(app.video.blue_water_environment.rain_speed.to_string()),|app,value|App::cvar_set_bluesky_rain_speed(app,APP_R_BLUESKYRAINSPEED.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_rain_speed,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.parse::<f32>() {if v.is_finite() {settings.blue_water_environment.rain_speed=v.clamp(0.25,4.0);}}}),archive:Some((27325,|state|state.video.blue_water_environment.rain_speed.to_string())),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_bluesky_rain_speed(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.rain_speed=App::parse_cvar_finite(name,value)?.clamp(0.25,4.0); app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
-    }
-    APP_R_BLUESKYLIGHTNING {
-        runtime:CvarDef::new("r_blueSkyLightning","","0.0..30.0","Lightning strikes / minute",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
-            |app:&App|CvarValue::String(app.video.blue_water_environment.lightning.to_string()),|app,value|App::cvar_set_bluesky_lightning(app,APP_R_BLUESKYLIGHTNING.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_lightning,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.parse::<f32>() {if v.is_finite() {settings.blue_water_environment.lightning=v.clamp(0.0, 30.0) as f32;}}}),archive:Some((27316,|state|state.video.blue_water_environment.lightning.to_string())),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_bluesky_lightning(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.lightning=App::parse_cvar_finite(name,value)?.clamp(0.0,30.0) as f32; app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
-    }
-    APP_R_BLUESKYFOG {
-        runtime:CvarDef::new("r_blueSkyFog","","0.0..1.0","Sea fog banks",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
-            |app:&App|CvarValue::String(app.video.blue_water_environment.fog.to_string()),|app,value|App::cvar_set_bluesky_fog(app,APP_R_BLUESKYFOG.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_fog,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.parse::<f32>() {if v.is_finite() {settings.blue_water_environment.fog=v.clamp(0.0, 1.0) as f32;}}}),archive:Some((27317,|state|state.video.blue_water_environment.fog.to_string())),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_bluesky_fog(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.fog=App::parse_cvar_finite(name,value)?.clamp(0.0,1.0) as f32; app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
-    }
     APP_R_BLUESKYVISIBILITY {
         runtime:CvarDef::new("r_blueSkyVisibility","","200.0..100000.0","Haze visibility (m)",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(app.video.blue_water_environment.visibility.to_string()),|app,value|App::cvar_set_bluesky_visibility(app,APP_R_BLUESKYVISIBILITY.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_visibility,None),
@@ -518,12 +494,6 @@ app_cvars! {
             |app:&App|CvarValue::String(app.video.blue_water_environment.high_genus.to_string()),|app,value|App::cvar_set_bluesky_high_genus(app,APP_R_BLUESKYHIGHGENUS.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_high_genus,None),
         config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.parse::<f32>() {if v.is_finite() {settings.blue_water_environment.high_genus=v.clamp(0.0, 3.0) as u8;}}}),archive:Some((27321,|state|state.video.blue_water_environment.high_genus.to_string())),..CvarBinding::NONE},
         implementations:[impl App {fn cvar_set_bluesky_high_genus(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.high_genus=App::parse_cvar_finite(name,value)?.clamp(0.0,3.0) as u8; app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
-    }
-    APP_R_BLUESKYWEATHERBACKEND {
-        runtime:CvarDef::new("r_blueSkyWeatherBackend","","0..2","Weather renderer",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
-            |app:&App|CvarValue::String(app.video.blue_water_environment.weather_backend.to_string()),|app,value|App::cvar_set_bluesky_weather_backend(app,APP_R_BLUESKYWEATHERBACKEND.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_weather_backend,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.parse::<f32>() {if v.is_finite() {settings.blue_water_environment.weather_backend=v.clamp(0.0, 2.0) as u8;}}}),archive:Some((27322,|state|state.video.blue_water_environment.weather_backend.to_string())),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_bluesky_weather_backend(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.weather_backend=App::parse_cvar_finite(name,value)?.clamp(0.0,2.0) as u8; app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_BLUESKYMOONCUSTOM {
         runtime:CvarDef::new("r_blueSkyMoonCustom","","0..1","Manual moon position",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
@@ -595,12 +565,6 @@ app_cvars! {
             |app:&App|CvarValue::String(app.video.sky_world_lighting_strength.to_string()),|app,value|App::cvar_set_bluesky_world_lighting(app,APP_R_BLUESKYWORLDLIGHTING.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_world_lighting,None),
         config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.parse::<f32>() {if v.is_finite() {settings.sky_world_lighting_strength=v.clamp(0.0,1.0);}}}),archive:Some((27324,|state|state.video.sky_world_lighting_strength.to_string())),..CvarBinding::NONE},
         implementations:[impl App {fn cvar_set_bluesky_world_lighting(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.sky_world_lighting_strength=App::parse_cvar_finite(name,value)?.clamp(0.0,1.0);app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
-    }
-    APP_R_BLUESKYSTRIKEPREVIEW {
-        runtime:CvarDef::new("r_blueSkyStrikePreview","0","0|1","Hold a branched ground strike in front of the camera for inspection",CvarType::String,CvarFlags::NONE,LatchScope::None,
-            |app:&App|CvarValue::String(app.video.blue_water_environment.strike_preview.to_string()),|app,value|App::cvar_set_bluesky_strike_preview(app,APP_R_BLUESKYSTRIKEPREVIEW.entry.name,&value.to_string())).with_text_setter(App::cvar_set_bluesky_strike_preview,None),
-        config:CvarBinding::NONE,
-        implementations:[impl App {fn cvar_set_bluesky_strike_preview(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.strike_preview=parse_bool(value).ok_or_else(||format!("{name} expects 0/1"))?; app.sync_post_effects();app.publish_ui();Ok(())}}]
     }
     APP_R_BLUESKYFILMIC {
         runtime:CvarDef::new("r_blueSkyFilmic","1","0|1","Sky-referenced exposure (eye adaptation, AgX, night readability); active only under the Blue Water sky",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,

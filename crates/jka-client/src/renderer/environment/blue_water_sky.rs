@@ -11,7 +11,6 @@ struct AtmosphereConfig {
     quality: u8,
     cloud_quality: u8,
     clouds: bool,
-    weather: bool,
     aerial: bool,
     // Latched r_picmip; changes cached visible sky allocation, never the
     // low-resolution Blue Water lighting environment used by water/models.
@@ -103,10 +102,9 @@ impl crate::renderer::Renderer {
         use crate::pipeline_jobs::{hash_config, PipelineJobKey};
         let sky_visible = self.native_sky_surface_visible();
         // Vanilla owns authored lighting. Blue Water may still be requested by
-        // explicitly selected Blue Water clouds/weather, but never by Vanilla relighting.
+        // explicitly selected Blue Water clouds, but never by Vanilla relighting.
         let relighting_environment = self.sky_backend != 0 && self.sun_override && self.sky_world_lighting_strength > 0.0;
         let requested = sky_visible || relighting_environment || (self.sky_backend != 0 && self.blue_water_environment.world_lighting > 0.0)
-            || self.blue_water_environment.weather_backend == 1
             || (self.clouds_enabled)
             // Water may still need the environment map when Shitter hides the
             // BSP sky; that is a real consumer, unlike the saved sky preference.
@@ -124,7 +122,6 @@ impl crate::renderer::Renderer {
             quality: settings.quality,
             cloud_quality: settings.cloud_quality,
             clouds: self.clouds_enabled,
-            weather: settings.weather_backend == 1,
             aerial: sky_visible,
             picmip: self.picmip.min(16),
         };
@@ -179,7 +176,7 @@ impl crate::renderer::Renderer {
             atmosphere.prepare(&device, &queue, &mut encoder, None, false,
                 config.target, &camera, [0.0; 2],
                 0.0, sun.direction.map(|value| -value), sea_plane, config.aerial, config.clouds, coverage,
-                wind, settings, render_scale, sun.intensity, 0.0, false);
+                wind, settings, render_scale, sun.intensity, 0.0);
             atmosphere.render_image(&device, &queue, &mut encoder, None);
             queue.submit([encoder.finish()]);
             // The view may have moved while compilation ran. First use must
@@ -199,9 +196,6 @@ pub(in crate::renderer) struct AtmosphereRenderer {
     pub sky: Sky,
     pub(in crate::renderer) cached_relight_environment_key: Option<u64>,
     pub clouds: ::blue_water_clouds::CloudLayer,
-    weather: ::blue_water_clouds::weather::Weather,
-    weather_reactive: Option<::blue_water_clouds::reactive::WeatherReactive>,
-    weather_post: ::blue_water_clouds::post::PostProcess,
     exposure: super::blue_water_exposure::NativeExposure,
     scene: super::blue_water_scene::Scene,
     settings: crate::blue_water_environment::Settings,
@@ -221,8 +215,6 @@ pub(in crate::renderer) struct AtmosphereRenderer {
     last_scene: Option<SkyScene>,
     aerial_reuse: Option<(AerialReuseKey, f32)>,
     probe: Option<wgpu::TextureView>,
-    sea_heights: Option<wgpu::TextureView>,
-    preview_strike: Option<math::Vec3>,
     show_atmosphere: bool,
     /// Authored JKA sky polygons are drawn (r_skyBackend 0, r_fastsky 0, not the
     /// flat-BSP world). The cached cloud panorama then composites clouds only
@@ -303,22 +295,6 @@ impl AtmosphereRenderer {
             clouds.shadow(),
             ::blue_water_render::MakePipelines::Deferred(&placeholders),
         );
-        let mut weather = ::blue_water_clouds::weather::Weather::new_deferred(
-            device,
-            sky.bind_group_layout(),
-            quality,
-            ::blue_water_clouds::Targets {
-                color: wgpu::TextureFormat::Rgba16Float,
-                depth: Some(crate::renderer::depth_format()),
-            },
-            &placeholders,
-        );
-        let mut weather_post = ::blue_water_clouds::post::PostProcess::new_deferred(
-            device,
-            sky.bind_group_layout(),
-            wgpu::TextureFormat::Rgba16Float,
-            &placeholders,
-        );
         let mut registry = ::blue_water_render::PipelineRegistry::default();
         let mut context = ::blue_water_render::RenderContext::new(device, &mut registry);
         context.cache = cache.as_ref();
@@ -377,8 +353,6 @@ impl AtmosphereRenderer {
             &placeholders,
         )).collect::<Vec<_>>();
         let cloud_ids = config.clouds.then(|| clouds.register_pipelines(&mut context, &sky).expect("native cloud pipelines"));
-        let weather_ids = config.weather.then(|| weather.register_pipelines(&mut context).expect("native weather pipelines"));
-        let post_ids = config.weather.then(|| weather_post.register_pipelines(&mut context).expect("native weather post"));
         let aerial_ids = config.aerial.then(|| aerial_pass.register_pipelines(&mut context).expect("native aerial pipelines"));
         drop(context);
         sky.adopt_pipelines(&registry, &sky_ids);
@@ -386,11 +360,7 @@ impl AtmosphereRenderer {
             baked_sky.adopt_pipelines(&registry, &sky_ids);
         }
         if let Some(ids) = cloud_ids { clouds.adopt_pipelines(&registry, &ids); }
-        if let Some(ids) = weather_ids { weather.adopt_pipelines(&registry, &ids); }
-        if let Some(ids) = post_ids { weather_post.adopt_pipelines(&registry, &ids); }
         if let Some(ids) = aerial_ids { aerial_pass.adopt_pipelines(&registry, &ids); }
-        let weather_reactive = config.weather.then(||
-            ::blue_water_clouds::reactive::WeatherReactive::new(device, weather.draw_layouts()));
         let scene = super::blue_water_scene::Scene::new(device, key, &sky, &clouds);
         let baked = BakedSkyCube::new(device, key, registry.render(baked_cube_id).clone(), &sky, baked_skies, config.picmip, baked_format);
         Self {
@@ -398,9 +368,6 @@ impl AtmosphereRenderer {
             sky,
             cached_relight_environment_key: None,
             clouds,
-            weather,
-            weather_reactive,
-            weather_post,
             exposure: super::blue_water_exposure::NativeExposure::new(device),
             scene,
             settings,
@@ -418,8 +385,6 @@ impl AtmosphereRenderer {
             last_scene: None,
             aerial_reuse: None,
             probe: None,
-            sea_heights: None,
-            preview_strike: None,
             show_atmosphere: true,
             vanilla_sky_surfaces: false,
             time_live: false,
@@ -474,7 +439,6 @@ impl AtmosphereRenderer {
         cloud_render_scale: f32,
         sun_intensity: f32,
         frame_dt: f32,
-        sheltered: bool,
     ) {
         // Resize/quality/features use the same worker path as first use. A
         // half-rebuilt atmosphere must never reach frame recording.
@@ -545,11 +509,10 @@ impl AtmosphereRenderer {
             self.clouds.apply(queue, &mut self.sky, &scene);
             if settings.cloud_altitude_rebase {
                 // A/B only: rebase *resolved* layers, including automatic high cloud, rain shafts and fog.
-                // Keep sky haze / weather particles unchanged to isolate the cloud-placement hypothesis.
+                // Keep sky haze unchanged to isolate the cloud-placement hypothesis.
                 self.clouds.set_layers(rebased_cloud_layers(&scene, self.clouds.tier().rain_shafts,
                     (-settings.altitude).max(0.0)));
             }
-            self.weather.apply(&scene);
             self.last_scene = Some(scene);
         }
         if self.clouds.enabled() != clouds_enabled {
@@ -617,43 +580,10 @@ impl AtmosphereRenderer {
                 || (fov / focal - 1.0).abs() > 0.2
         });
         self.last_view = Some((cloud_view.position, forward, fov));
-        let dt = if self.last_time == 0.0 {
-            0.0
-        } else {
-            frame_dt.max(0.0).min(0.25) as f64
-        };
         self.last_time = time;
-        self.weather.set_fall_speed(settings.rain_speed);
-        if settings.strike_preview && settings.weather_backend == 1 {
-            let target = *self.preview_strike.get_or_insert_with(|| {
-                let forward = math::Vec3::new(forward.x, 0.0, forward.z).normalize_or_zero();
-                cloud_view.position + forward * 2600.0
-            });
-            self.weather.force_strike(queue, target, 0.006,
-                ::blue_water_clouds::lightning::StrikeKind::Ground, 7);
-        } else if self.preview_strike.take().is_some() {
-            self.weather.clear_strike();
-        }
-        // Weather geometry uses the jittered host projection, matching scene depth.
-        let weather_view = ::blue_water_clouds::CloudView {
-            projection: sky_view.projection,
-            ..cloud_view
-        };
-        self.weather.update(
-            &mut ::blue_water_render::UploadSink::Queue(queue),
-            &weather_view,
-            dt,
-            cut,
-            sheltered,
-        );
-        let flash = self.weather.light();
-        self.sky
-            .set_lightning(flash.position, flash.intensity, flash.flash, flash.bolt);
         if let Some(profiler) = profiler.as_deref_mut() { profiler.write_encoder_timestamp(encoder, GpuPass::BlueWaterAtmoTables, false); }
         self.sky.update_tables(queue, encoder, &sky_view, 0.0);
         if let Some(profiler) = profiler.as_deref_mut() { profiler.write_encoder_timestamp(encoder, GpuPass::BlueWaterAtmoTables, true); }
-        self.weather_post
-            .update(&cloud_view, self.weather.haze(), flash);
         if clouds_enabled {
             self.clouds.encode_noise_fill(encoder);
             self.clouds.prepare(
@@ -754,9 +684,8 @@ impl AtmosphereRenderer {
             padding: 0,
         };
         // Do not retain a hidden-room/old-weather volume for the next outdoor
-        // camera. Cloud march and native lightning remain fully per-frame.
-        let can_cache_aerial = show_atmosphere && !diagnostic_skip_aerial && (!clouds_enabled || self.clouds.panorama_serving())
-            && settings.weather_backend != 1;
+        // camera. The cloud march remains fully per-frame.
+        let can_cache_aerial = show_atmosphere && !diagnostic_skip_aerial && (!clouds_enabled || self.clouds.panorama_serving());
         let aerial_key = AerialReuseKey {
             scene,
             settings: self.settings,
@@ -860,11 +789,6 @@ impl AtmosphereRenderer {
         _profiler: Option<&mut GpuProfiler>,
     ) -> bool {
         let lighting = lighting.unwrap_or(self.sky.environment());
-        let flash = if self.settings.weather_backend == 1 {
-            self.weather.light().flash
-        } else {
-            0.0
-        };
         let world_strength = self.settings.world_lighting;
         let models_lit = if let Some((buffer, offset, strength, isolation)) = model_sky {
             self.scene.model_sky_light(queue, encoder, lighting, strength, isolation, moon_light, (buffer, offset), gain);
@@ -872,7 +796,7 @@ impl AtmosphereRenderer {
         } else { false };
         let native_clouds = self.clouds_active && !self.clouds.panorama_serving();
         let scene_lighting = self.frame_camera.is_some()
-            && (world_strength > 0.0 || (self.clouds_active && shadows) || flash > 0.0);
+            && (world_strength > 0.0 || (self.clouds_active && shadows));
         // The 1x path retains the original scene-color capture. With MSAA,
         // the lighting pass blends gain into the actual samples, so the
         // nearest-sample color copy must not replace their coverage.
@@ -895,7 +819,6 @@ impl AtmosphereRenderer {
                     resolve,
                     world_strength,
                     shadows && self.clouds_active,
-                    flash,
                     moon_light,
                     moon_csm,
                     world_mask,
@@ -939,115 +862,13 @@ impl AtmosphereRenderer {
         }
         models_lit
     }
-    /// Lightning's current flash (a multiple of the sky's light), 0 without native weather.
     /// Render-space height of the cloud frame's y = 0 (sea plane minus the reference drop).
     pub(in crate::renderer) fn map_height(&self) -> f32 {
         self.map_height
     }
-    pub fn flash(&self) -> f32 {
-        if self.settings.weather_backend == 1 { self.weather.light().flash } else { 0.0 }
-    }
-    pub fn set_server_time_ms(&mut self, time: Option<i64>, anchor: [f32; 2]) {
-        // The preview deliberately retains the original diagnostic path.
-        let origin = math::Vec3::new(
-            anchor[0] / crate::ocean::OCEAN_UNITS_PER_METER,
-            0.0,
-            anchor[1] / crate::ocean::OCEAN_UNITS_PER_METER,
-        );
-        self.weather.set_server_time_ms(if self.settings.strike_preview { None } else { time }, origin);
-    }
-
-    pub fn take_thunder(&mut self) -> Vec<::blue_water_clouds::lightning::Thunder> {
-        std::mem::take(&mut self.weather.thunder)
-    }
     pub fn adapt_exposure(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
         scene: &wgpu::TextureView, state: &wgpu::Buffer, settings: &wgpu::Buffer) {
         self.exposure.encode(device, encoder, self.sky.environment(), scene, state, settings);
-    }
-    pub fn draw_weather(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        color: &wgpu::TextureView,
-        resolve: Option<&wgpu::TextureView>,
-        depth: &wgpu::TextureView,
-        motion: Option<&wgpu::TextureView>,
-    ) {
-        if self.settings.weather_backend != 1 {
-            return;
-        }
-        self.scene.copy.capture(device, encoder, color, depth);
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("original Blue Water rain splashes and lightning"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.scene.copy.color,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.scene.copy.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            crate::renderer::tile_probe_scissor_surface(&mut pass);
-            self.weather.draw(&mut pass, self.sky.bind_group());
-        }
-        if let Some(motion) = motion {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("native weather temporal rejection"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {view:motion,depth_slice:None,resolve_target:None,
-                    ops:wgpu::Operations {load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}})],
-                depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment {view:&self.scene.copy.depth,
-                    depth_ops:Some(wgpu::Operations {load:wgpu::LoadOp::Load,store:wgpu::StoreOp::Store}),stencil_ops:None}),
-                ..Default::default()
-            });
-            crate::renderer::tile_probe_scissor_surface(&mut pass);
-            self.weather.draw_reactive(&mut pass, self.sky.bind_group(),
-                &self.weather_reactive.as_ref().expect("prepared native weather").0);
-        }
-        if self.weather_post.encode(
-            device,
-            queue,
-            encoder,
-            self.sky.bind_group(),
-            &self.scene.copy.color,
-            &self.scene.copy.depth,
-            &self.scene.overlay,
-        ) {
-            self.scene
-                .blit(device, encoder, &self.scene.overlay, color, resolve, false);
-        } else {
-            self.scene.blit(
-                device,
-                encoder,
-                &self.scene.copy.color,
-                color,
-                resolve,
-                false,
-            );
-        }
-    }
-    pub fn weather_eye(&self) -> Option<[f32; 3]> {
-        self.frame_camera.as_ref().map(|camera| camera.position)
-    }
-    pub fn set_sea_heights(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, heights: Option<wgpu::TextureView>) {
-        if self.sea_heights != heights {
-            self.weather.set_sea_heights(device, heights.as_ref().map(|view|
-                (view, blue_water_gpu::rain_heights::SPAN)));
-            self.weather.upload_splash_surface(queue);
-            self.sea_heights = heights;
-        }
     }
     pub fn apply_opaque_air(
         &mut self,
@@ -1543,9 +1364,9 @@ mod native_tests {
     fn cloud_altitude_experiment_preserves_world_heights_for_all_generated_layers() {
         for altitude in [200.0f32, 0.0, -200.0, -1000.0] {
             for high_genus in [0, 1, 2, 3] {
-                for fog in [0.0, 1.0] {
+                for fog in [0.0] {
                     let settings = crate::blue_water_environment::Settings {
-                        altitude, high_genus, weather_backend: 1, rain: 1.0, fog,
+                        altitude, high_genus,
                         ..Default::default()
                     };
                     let scene = settings.scene(40.0, 0.0, 255.0, 0.5, [0.0; 2], true);
@@ -1586,13 +1407,12 @@ mod native_tests {
                 .expect("GPU device");
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             for samples in [1, 4] {
-              for (clouds, weather, aerial, format) in [
-                  (false, false, true, wgpu::TextureFormat::Rgba16Float),
-                  (false, false, true, wgpu::TextureFormat::Bgra8UnormSrgb),
-                  (true, false, false, wgpu::TextureFormat::Rgba16Float),
-                  (true, false, false, wgpu::TextureFormat::Bgra8UnormSrgb),
-                  (true, false, true, wgpu::TextureFormat::Bgra8UnormSrgb),
-                  (true, true, true, wgpu::TextureFormat::Rgba16Float),
+              for (clouds, aerial, format) in [
+                  (false, true, wgpu::TextureFormat::Rgba16Float),
+                  (false, true, wgpu::TextureFormat::Bgra8UnormSrgb),
+                  (true, false, wgpu::TextureFormat::Rgba16Float),
+                  (true, false, wgpu::TextureFormat::Bgra8UnormSrgb),
+                  (true, true, wgpu::TextureFormat::Bgra8UnormSrgb),
               ] {
                 // Odd dimensions catch aspect and rounded-up cloud/depth coordinates.
                 let key = (65, 33, samples, format);
@@ -1634,32 +1454,15 @@ mod native_tests {
                     cloud_quality: 0,
                     // Exercise the live volumetric composite, not panorama capture.
                     cloud_impostors: false,
-                    weather_backend: u8::from(weather),
-                    rain: 1.,
-                    rain_speed: 2.,
                     world_lighting: 1.0,
                     ..Default::default()
                 };
                 let config = AtmosphereConfig { target: key, quality: settings.quality, cloud_quality: settings.cloud_quality,
-                    clouds, weather, aerial, picmip: 0 };
+                    clouds, aerial, picmip: 0 };
                 let mut atmosphere = AtmosphereRenderer::build(&device, &queue, config, settings);
-                assert_eq!(atmosphere.weather_reactive.is_some(), weather);
                 for frame in 0..8 {
                     let scale = [1.0, 0.75, 0.5, 0.25][frame / 2];
                     let mut encoder = device.create_command_encoder(&Default::default());
-                    if frame == 1 && weather {
-                        // Exercise the shaped bolt draw beyond JKA's map far
-                        // plane, in addition to the ordinary cloud flash path.
-                        let target = camera.position / crate::ocean::OCEAN_UNITS_PER_METER
-                            + camera.forward() * 2600.0;
-                        atmosphere.weather.force_strike(
-                            &queue,
-                            math::Vec3::from_array(target.to_array()),
-                            0.006,
-                            ::blue_water_clouds::lightning::StrikeKind::Ground,
-                            7,
-                        );
-                    }
                     atmosphere.prepare(
                         &device,
                         &queue,
@@ -1680,7 +1483,6 @@ mod native_tests {
                         scale,
                         255.,
                         1. / 60.,
-                        false,
                     );
                     if clouds {
                         let expected = [key.0, key.1].map(|v| (v as f32 * scale).ceil());
@@ -1756,7 +1558,6 @@ mod native_tests {
                         &depth,
                         &roof,
                     );
-                    atmosphere.draw_weather(&device, &queue, &mut encoder, &color, resolve, &depth, Some(&motion));
                     queue.submit(Some(encoder.finish()));
                     device
                         .poll(wgpu::PollType::Wait {
@@ -1777,7 +1578,7 @@ mod native_tests {
                         atmosphere.prepare(&device, &queue, &mut encoder, None, false,
                             key, &camera, [0.0; 2],
                             100.0 + f32::from(debug), [0.3, 0.8, 0.2], 0.0, aerial, true, 0.5,
-                            [100.0, 45.0], settings, 0.5, 255.0, 1.0 / 60.0, false);
+                            [100.0, 45.0], settings, 0.5, 255.0, 1.0 / 60.0);
                         let uniforms = atmosphere.clouds.uniforms();
                         assert_eq!(uniforms.experiments, [f32::from(debug), f32::from(debug % 2), 2.0, 1.0]);
                         assert_eq!(uniforms.planes[1], camera.far_distance() / crate::ocean::OCEAN_UNITS_PER_METER);

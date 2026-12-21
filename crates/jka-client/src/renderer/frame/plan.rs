@@ -151,8 +151,7 @@ impl Renderer {
         // pass can resolve the float scene to the swapchain. Keep HDR out of the
         // full-post bucket so forced Unified/Advanced + r_hdr 1 pays only the
         // unavoidable 16F bandwidth and one tiny fullscreen resolve.
-        let hdr_resolve = self.hdr_enabled
-            || self.blue_water_environment.weather_backend == 1;
+        let hdr_resolve = self.hdr_enabled;
         let rain_spatial_post = self.weather.rain.enabled && !self.weather.rain.fast_post;
         let weather_air = self.weather.atmosphere.active() || self.weather.rain.acid_strength > 0.001;
         let rain_lens_copy = self.weather.rain.enabled
@@ -163,8 +162,7 @@ impl Renderer {
         // lighting or lightning; cloud rendering itself uses the depth buffer.
         let blue_water_scene_prepass = self.clouds_enabled
             && ((self.cloud_shadows_enabled && !self.forward_cloud_shadows_active())
-                || self.blue_water_environment.world_lighting > 0.0
-                || self.blue_water_environment.weather_backend == 1);
+                || self.blue_water_environment.world_lighting > 0.0);
         let other_full_post_effects = self.thermal_vision != 0
             || self.ocean_enabled
             || (self.native_sky_surface_visible() && self.blue_water_environment.filmic)

@@ -839,7 +839,7 @@ impl App {
             sky_time_playing_sent: false,
             world_effects: {
                 let mut effects = crate::world_effects::LegacyWorldEffects::default();
-                let _ = effects.set_weather_type(video.weather_type);
+                effects.force_weather(video.weather_type);
                 effects
             },
             gamma_runtime: crate::app::gamma::GammaRuntime::default(),

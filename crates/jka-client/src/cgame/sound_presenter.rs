@@ -389,9 +389,6 @@ pub struct SoundPresenter {
     music_dip_until: i32,
     /// `s_musicvolume` (after the unfocused mute).
     music_base: f32,
-    /// Local sound-pool selection only; this is not a synchronized strike clock.
-    thunder_seed: u64,
-    thunder_event_counter: u64,
 }
 
 /// `cg.soundBuffer` plus the `cgAnnouncerTime` / limit-warning flags of
@@ -416,15 +413,6 @@ fn emote_owner(connection: Option<u16>, listener: &Listener, entities: &[Present
     let origin=entities.iter().chain(followed.into_iter()).find(|entity|entity.number==id)
         .map(|entity|entity.origin).unwrap_or(listener.origin);
     (id,origin)
-}
-
-/// SplitMix64 finalizer: diffuse even coarse-resolution clock seeds and event
-/// numbers into all bits before selecting one of the five authored thunder files.
-fn thunder_sample_index(value: u64) -> usize {
-    let mut mixed = value;
-    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    ((mixed ^ (mixed >> 31)) % 5) as usize
 }
 
 impl SoundPresenter {
@@ -505,10 +493,6 @@ impl SoundPresenter {
             music_mult_time: 0,
             music_dip_until: 0,
             music_base: 0.25,
-            thunder_seed: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos() as u64),
-            thunder_event_counter: 0,
         }
     }
 
@@ -1008,50 +992,6 @@ impl SoundPresenter {
             Err(error) => {
                 self.warn_once(qpath, &error);
                 false
-            }
-        }
-    }
-
-    /// Upstream weather supplies the delay and loudness. Start each thunder
-    /// lookup at a *mixed* sample index rather than subsec_nanos % 5: Windows
-    /// clocks can quantize timestamps to 100 ns, making that remainder 0.
-    /// Keep the authored five-sample pool and JKA fallback order unchanged.
-    pub fn play_weather_thunder(&mut self, volume: f32, sample: Option<u8>) {
-        const BUNDLED: [&str; 5] = [
-            "sound/japro/thunder/thunder_00.mp3",
-            "sound/japro/thunder/thunder_01.mp3",
-            "sound/japro/thunder/thunder_02.mp3",
-            "sound/japro/thunder/thunder_03.mp3",
-            "sound/japro/thunder/thunder_04.mp3",
-        ];
-        const STOCK: [&str; 3] = [
-            "sound/ambience/thunder2.wav",
-            "sound/ambience/thunder1.mp3",
-            "sound/ambient/1shot_thunder_02.wav",
-        ];
-        self.thunder_event_counter = self.thunder_event_counter.wrapping_add(1);
-        let start = sample.map_or_else(
-            || thunder_sample_index(self.thunder_seed.wrapping_add(self.thunder_event_counter)),
-            |sample| usize::from(sample) % BUNDLED.len(),
-        );
-        for qpath in (0..BUNDLED.len())
-            .map(|offset| BUNDLED[(start + offset) % BUNDLED.len()])
-            .chain(STOCK)
-        {
-            if let Ok(sound) = self.assets.register(qpath) {
-                if let Some(backend) = &mut self.backend {
-                    backend.play_ambient(
-                        SoundRequest {
-                            qpath: qpath.to_owned(),
-                            entity: 1022,
-                            channel: 0,
-                            origin: SoundOrigin::Local,
-                        },
-                        sound,
-                        volume,
-                    );
-                }
-                break;
             }
         }
     }
@@ -3873,27 +3813,6 @@ mod tests {
         let taunt = event(EntityEvent::EV_TAUNT, 0);
         assert!(with(&|o| o.no_taunt = true, &taunt).is_none());
         assert!(with(&|o| o.no_taunt = false, &taunt).is_some());
-    }
-}
-
-#[cfg(test)]
-mod thunder_selection_tests {
-    use super::thunder_sample_index;
-
-    #[test]
-    fn thunder_selection_works_with_100ns_windows_clock_ticks() {
-        let selected: std::collections::HashSet<_> = (0..100)
-            .map(|tick| thunder_sample_index((tick * 100) as u64))
-            .collect();
-        assert_eq!(selected, (0..5).collect());
-    }
-
-    #[test]
-    fn thunder_selection_varies_across_successive_events() {
-        let selected: std::collections::HashSet<_> = (0..100)
-            .map(|event| thunder_sample_index(1_700_000_000_000_000_000 + event))
-            .collect();
-        assert_eq!(selected, (0..5).collect());
     }
 }
 

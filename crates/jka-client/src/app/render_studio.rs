@@ -466,6 +466,7 @@ pub(in crate::app) struct RenderStudioStill {
 /// transaction, so a 500-frame drag consumes one undo step, not 500.
 #[derive(Clone)]
 pub(in crate::app) struct StudioEditSnapshot {
+    environment: Vec<jka_studio::environment::Clip>,
     light_layers: Vec<super::render_studio_lights::StudioLightLayer>,
     scene_lighting: super::render_studio_lights::StudioEnvironment,
     clips: Vec<StudioAnimationClip>, demos: Vec<StudioDemoClip>, camera: Vec<StudioCameraKey>, lanes: usize,
@@ -500,7 +501,7 @@ impl StudioEditSnapshot {
             self.lanes,(&self.lane_models,&self.lane_sabers,&self.lane_char_colors,&self.lane_visible),self.in_point,self.out_point,self.interpolation,
             self.model,self.with_sabers,self.background as u8,self.background_map,self.camera_rig)+
             format!("{:?}{:?}{:?}",self.audio_tracks,self.director_shots,
-                (&self.scene_lighting,self.light_layers.iter().map(|l|(&l.name,l.enabled,&l.lights)).collect::<Vec<_>>())).as_str()
+                (&self.environment,&self.scene_lighting,self.light_layers.iter().map(|l|(&l.name,l.enabled,&l.lights)).collect::<Vec<_>>())).as_str()
     }
 }
 #[derive(Default)]
@@ -553,6 +554,7 @@ pub(in crate::app) struct StudioJk2ImportJob {
 
 #[derive(Clone)]
 pub(in crate::app) enum StudioClipboard {
+    Environment(jka_studio::environment::Clip),
     Clip(StudioAnimationClip), Camera(StudioCameraKey), Motion(StudioMotionKey),
     Group(StudioClipboardGroup),
 }
@@ -603,10 +605,9 @@ pub(in crate::app) struct StudioPanelState {
 }
 
 pub(in crate::app) struct RenderStudio {
+    pub env_ui: super::render_studio_environment::EnvironmentUi,
     pub light_ui: super::render_studio_lights::StudioLightUi,
     /// Index of the global lighting key currently being edited in the viewer.
-    pub scene_lighting_selected_key: usize,
-    pub scene_lighting_popup_open: bool,
     pub keep_demos_loaded: bool,
     /// The main-menu 3D background was unloaded on entering the Studio and
     /// must be requested again when the Studio page is left for the menu.
@@ -789,7 +790,7 @@ pub(in crate::app) struct RenderStudio {
 impl Default for RenderStudio {
     fn default() -> Self {
         Self {
-            light_ui: Default::default(), scene_lighting_selected_key:0, scene_lighting_popup_open:false,
+            env_ui: Default::default(), light_ui: Default::default(),
             keep_demos_loaded: true,
             frontend_world_released: false,
             scene_capacity: usize::MAX,
@@ -1037,7 +1038,7 @@ impl RenderStudio {
         self.timeline.lane_char_colors.get(lane).copied().flatten().unwrap_or(profile)
     }
     pub fn edit_snapshot(&self) -> StudioEditSnapshot {
-        StudioEditSnapshot {light_layers:self.timeline.light_layers.clone(),scene_lighting:self.timeline.scene_lighting.clone(),clips:self.timeline.clips.clone(),demos:self.timeline.demos.clone(),camera:self.timeline.camera.clone(),
+        StudioEditSnapshot {environment:self.timeline.environment.clone(),light_layers:self.timeline.light_layers.clone(),scene_lighting:self.timeline.scene_lighting.clone(),clips:self.timeline.clips.clone(),demos:self.timeline.demos.clone(),camera:self.timeline.camera.clone(),
             director_shots:self.timeline.director_shots.clone(),
             lanes:self.timeline.lanes,audio_tracks:self.timeline.audio_tracks.clone(),lane_models:self.timeline.lane_models.clone(),
             lane_sabers:self.timeline.lane_sabers.clone(),lane_char_colors:self.timeline.lane_char_colors.clone(),
@@ -1048,8 +1049,12 @@ impl RenderStudio {
             with_sabers:self.with_sabers,background:self.background,background_map:self.background_map.clone()}
     }
     fn apply_snapshot(&mut self,s:StudioEditSnapshot) {
+        self.timeline.environment=s.environment;
+        self.env_ui.selected=None;
+        self.env_ui.solo=None;
+        self.env_ui.drag=None;
         self.timeline.light_layers=s.light_layers;self.timeline.scene_lighting=s.scene_lighting;
-        self.scene_lighting_selected_key=0;self.light_ui=Default::default();self.spatial.camera_handle_drag=None;
+        self.light_ui=Default::default();self.spatial.camera_handle_drag=None;
         self.cinematic_preview=None;
         self.timeline.clips=s.clips;self.timeline.demos=s.demos;self.race_runtime.clear();self.timeline.camera=s.camera;self.timeline.director_shots=s.director_shots;self.timeline.lanes=s.lanes;
         self.timeline.audio_tracks=s.audio_tracks;
@@ -1135,6 +1140,10 @@ impl RenderStudio {
         pasted
     }
     pub fn copy_selection(&mut self) -> bool {
+        if let Some(c)=self.env_ui.selected.and_then(|i|self.timeline.environment.get(i)) {
+            self.clipboard=Some(StudioClipboard::Environment(c.clone()));
+            return true;
+        }
         let items=self.timeline.selected_items();
         if items.len()>1 {
             let origin=items.iter().filter_map(|&item|self.timeline.item_time(item)).fold(f64::INFINITY,f64::min);
@@ -1215,6 +1224,13 @@ impl RenderStudio {
     pub fn paste_selection_on_lane_at(&mut self, target_lane: Option<usize>, t:f64) -> bool {
         if target_lane.is_some_and(|lane|lane>=self.timeline.lanes){return false;}
         match self.clipboard.clone() {
+            Some(StudioClipboard::Environment(mut c))=>{
+                c.start=t;
+                if !c.valid(){return false}
+                self.timeline.environment.push(c);
+                self.select_environment(self.timeline.environment.len()-1);
+                true
+            }
             Some(StudioClipboard::Clip(mut c))=>{
                 c.start=t;
                 if let Some(lane)=target_lane {c.lane=lane;}
@@ -1385,6 +1401,10 @@ impl App {
     }
 
     pub(in crate::app) fn save_render_studio_project(&mut self) -> bool {
+        if self.render_studio.timeline.environment.iter().any(|clip| !clip.valid()) {
+            self.render_studio.status="Cannot save an invalid environment clip. Check its timing and keys.".into();
+            return false;
+        }
         if let Err(error) = self.studio_rehome_media_for_save() {
             self.render_studio.status = format!("Could not save timeline: {error}");
             return false;
@@ -1400,6 +1420,7 @@ impl App {
         }
         let project = StudioProject {
             version: 16,
+            environment: self.render_studio.timeline.environment.clone(),
             light_layers: self.render_studio.timeline.light_layers.clone(),
             scene_lighting: self.render_studio.timeline.scene_lighting.clone(),
             model: self.render_studio.model.clone(),
@@ -1463,6 +1484,7 @@ impl App {
             if text.len() > 1_000_000 { return Err("Project exceeds 1 MB".into()); }
             let project: StudioProject = serde_json::from_str(&text).map_err(|e| e.to_string())?;
             if project.version != 16 { return Err("This project uses an older coordinate format. Create a new Z-up Studio project.".into()); }
+            if project.environment.iter().any(|c| !c.valid()) { return Err("Invalid environment clip or keyframes".into()); }
             if !project.scene_lighting.valid() { return Err("Invalid Render Studio ambient / sun keys".into()); }
             if !super::render_studio_lights::valid_layers(&project.light_layers) { return Err("Invalid light layers or keyframes in project".into()); }
             if project.clips.len() > 500 || project.camera.len() > 500 || project.demos.len()>500 || project.director_shots.len()>500 {
@@ -1558,9 +1580,12 @@ impl App {
         })();
         match result {
             Ok((project, clips)) => {
+                self.render_studio.env_ui=Default::default();
+                self.render_studio.timeline.environment_collapsed=false;
+                self.render_studio.timeline.expanded_environment=None;
+                self.render_studio.timeline.environment=project.environment;
                 self.render_studio.timeline.light_layers=project.light_layers;
                 self.render_studio.timeline.scene_lighting=project.scene_lighting;
-                self.render_studio.scene_lighting_selected_key=0;
                 self.render_studio.light_ui=Default::default();
                 self.render_studio.cinematic_preview=None;
                 self.render_studio.timeline.clips = clips;
@@ -2900,6 +2925,28 @@ mod editor_history_tests {
         assert!(studio.actor_with_sabers(0));
         assert!(!studio.actor_with_sabers(1));
         assert!(studio.actor_with_sabers(9)); // missing/legacy entry inherits
+    }
+    #[test]
+    fn studio_environment_is_optional_and_roundtrips_in_v16() {
+        use jka_studio::environment::{Clip,Curve,Property,Track};
+        let old=serde_json::json!({"version":16,"model":"kyle/default","with_sabers":true,
+            "background":"black","background_map":"","clips":[],"camera":[]});
+        let mut project:StudioProject=serde_json::from_value(old).unwrap();
+        assert!(project.environment.is_empty());
+        assert!(serde_json::to_value(&project).unwrap().get("environment").is_none());
+        let mut curve=Curve::new(Property::Hour,12.);
+        curve.set_key(0.,12.);
+        curve.set_key(4.,16.);
+        project.environment.push(Clip{track:Track::Sky,name:"Sunset".into(),start:3.,duration:5.,
+            offset:1.,enabled:true,fade_in:0.,fade_out:1.,curves:vec![curve],world:Default::default()});
+        let saved=serde_json::to_string(&project).unwrap();
+        let loaded:StudioProject=serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.version,16);
+        let clip=&loaded.environment[0];
+        assert!(clip.valid());
+        assert_eq!(clip.curves[0].sample(clip.local(4.)),14.);
+        assert_eq!(clip.weight(7.5),0.5);
+        assert_eq!(clip.weight(8.),0.);
     }
     #[test]
     fn render_studio_sabers_project_roundtrip_and_legacy_defaults() {

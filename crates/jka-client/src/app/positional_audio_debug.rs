@@ -754,7 +754,7 @@ impl App {
         let status = egui::Color32::from_rgb(120, 230, 255);
         let echo = &self.audio.echofield_settings;
         let on = |enabled: bool| if enabled { "ON" } else { "OFF" };
-        let wind = self.world_effects.wind_override().unwrap_or(self.video.weather_wind);
+        let wind = self.effective_weather_wind();
         let eal_file = info.and_then(|info| info.eal_file.as_deref());
         vec![
             (format!(

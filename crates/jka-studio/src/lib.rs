@@ -15,6 +15,7 @@ macro_rules! eprintln {
 
 pub mod attachment;
 pub mod lens;
+pub mod environment;
 pub mod render_studio_audio;
 pub mod render_studio_auto_director;
 pub mod render_studio_camera;

@@ -377,7 +377,7 @@ impl DynamicModelRenderer {
         let encoded = super::types::jk2_encoded_entity_light();
         let classic_mode = self.entity_ambient_lighting;
         let dlights = &self.entity_dlights[self.entity_dlights_fold_start.min(self.entity_dlights.len())..];
-        let mut memo = EntityLightMemo::default();
+        let mut memo = EntityLightMemo::with_overcast(self.entity_snow_overcast);
         pass.scratch.clear();
         for instance in &frame.instances {
             let Some(Some(layer)) = layer_of.get(instance.atlas as usize) else { continue };

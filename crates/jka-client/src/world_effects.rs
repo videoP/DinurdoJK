@@ -60,7 +60,7 @@ impl ParticleCloud {
 }
 
 /// Singular user-facing weather choice. The retail `r_we` parser remains additive
-/// for map/server compatibility; the Weather settings page uses this enum to replace
+/// for map/server compatibility; the Weather settings page uses this enum to override
 /// only particle-weather clouds while keeping wind zones and other world-effect state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WeatherType {
@@ -109,21 +109,22 @@ impl WeatherType {
         }
     }
 
-    pub fn command(self) -> Option<&'static str> {
+    /// The particle cloud this choice draws.
+    fn cloud(self) -> Option<ParticleCloud> {
         match self {
             Self::Clear => None,
-            Self::LightRain => Some("lightrain"),
-            Self::Rain => Some("rain"),
-            Self::AcidRain => Some("acidrain"),
-            Self::HeavyRain => Some("heavyrain"),
-            Self::Snow => Some("snow"),
+            Self::LightRain => Some(ParticleCloud::LightRain),
+            Self::Rain => Some(ParticleCloud::Rain),
+            Self::AcidRain => Some(ParticleCloud::AcidRain),
+            Self::HeavyRain => Some(ParticleCloud::HeavyRain),
+            Self::Snow => Some(ParticleCloud::Snow),
             // Retail defaults a missing count to zero. Give the menu a useful
             // visible default while direct `r_we spacedust <count>` stays exact.
-            Self::SpaceDust => Some("spacedust 1000"),
-            Self::Sand => Some("sand"),
-            Self::Fog => Some("fog"),
-            Self::HeavyRainFog => Some("heavyrainfog"),
-            Self::LightFog => Some("light_fog"),
+            Self::SpaceDust => Some(ParticleCloud::SpaceDust(1000)),
+            Self::Sand => Some(ParticleCloud::Sand),
+            Self::Fog => Some(ParticleCloud::Fog),
+            Self::HeavyRainFog => Some(ParticleCloud::HeavyRainFog),
+            Self::LightFog => Some(ParticleCloud::LightFog),
         }
     }
 
@@ -146,6 +147,37 @@ impl WeatherType {
     pub fn from_cvar(value: &str) -> Option<Self> {
         let value = value.trim();
         Self::ALL.into_iter().find(|weather| weather.cvar_value().eq_ignore_ascii_case(value))
+    }
+
+    /// The `r_we` value of a Weather type choice; `None` is "Map authored".
+    pub fn choice_cvar_value(choice: Option<Self>) -> &'static str {
+        match choice {
+            None => "map",
+            Some(Self::Clear) => "none",
+            Some(weather) => weather.cvar_value(),
+        }
+    }
+
+    /// A live `r_we` value that names a choice. `clear` forces clear weather.
+    pub fn choice_from_cvar(value: &str) -> Option<Option<Self>> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("map") {
+            Some(None)
+        } else if value.eq_ignore_ascii_case("none") {
+            Some(Some(Self::Clear))
+        } else {
+            Self::from_cvar(value).map(Some)
+        }
+    }
+
+    /// The archived form: configs hold `clear` as the old default, which showed
+    /// the map's own weather.
+    pub fn choice_from_config(value: &str) -> Option<Option<Self>> {
+        if value.trim().eq_ignore_ascii_case("clear") {
+            Some(None)
+        } else {
+            Self::choice_from_cvar(value)
+        }
     }
 
     pub fn is_rain(self) -> bool {
@@ -194,6 +226,9 @@ pub enum ApplyResult {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LegacyWorldEffects {
     particle_clouds: Vec<ParticleCloud>,
+    /// The player's Weather type override (empty forces clear); `None` shows what
+    /// the map and server authored. Kept apart so their commands survive it.
+    forced: Option<Vec<ParticleCloud>>,
     wind_zones: Vec<WindZone>,
     weather_zones: Vec<WeatherZone>,
     frozen: bool,
@@ -211,6 +246,7 @@ impl Default for LegacyWorldEffects {
     fn default() -> Self {
         Self {
             particle_clouds: Vec::new(),
+            forced: None,
             wind_zones: Vec::new(),
             weather_zones: Vec::new(),
             frozen: false,
@@ -337,12 +373,24 @@ impl LegacyWorldEffects {
         Ok(placeholder.map_or(ApplyResult::Applied, ApplyResult::Placeholder))
     }
 
-    /// Current singular presentation choice used by the Weather settings page.
-    /// If additive retail commands created multiple clouds, the last cloud is the
-    /// presentation type while all clouds still remain active until the user picks
-    /// a new singular type or issues `r_we clear`.
+    /// The clouds that draw: the player's override, else the authored ones.
+    fn clouds(&self) -> &[ParticleCloud] {
+        self.forced.as_deref().unwrap_or(&self.particle_clouds)
+    }
+
+    /// The weather on screen. If additive retail commands created multiple
+    /// clouds, the last one is the presentation type.
     pub fn weather_type(&self) -> WeatherType {
-        self.particle_clouds.last().copied().map_or(WeatherType::Clear, |cloud| match cloud {
+        Self::type_of(self.clouds())
+    }
+
+    /// The weather the map and server authored, whatever the override.
+    pub fn authored_weather_type(&self) -> WeatherType {
+        Self::type_of(&self.particle_clouds)
+    }
+
+    fn type_of(clouds: &[ParticleCloud]) -> WeatherType {
+        clouds.last().copied().map_or(WeatherType::Clear, |cloud| match cloud {
             ParticleCloud::LightRain => WeatherType::LightRain,
             ParticleCloud::Rain => WeatherType::Rain,
             ParticleCloud::AcidRain => WeatherType::AcidRain,
@@ -356,16 +404,11 @@ impl LegacyWorldEffects {
         })
     }
 
-    /// User-facing weather selection. Unlike the retail parser this is singular:
-    /// replace particle-weather clouds, but do not destroy wind zones, weather
-    /// zones, freeze state, or other world-effect compatibility state.
-    pub fn set_weather_type(&mut self, weather: WeatherType) -> Result<ApplyResult, String> {
-        self.particle_clouds.clear();
-        self.weather_authored = true;
-        let Some(command) = weather.command() else {
-            return Ok(ApplyResult::Applied);
-        };
-        self.apply(command)
+    /// User-facing weather selection. Unlike the retail parser this is singular,
+    /// and it only overrides particle weather: wind zones, weather zones, freeze
+    /// state and the authored clouds stay. `None` returns to the authored weather.
+    pub fn force_weather(&mut self, weather: Option<WeatherType>) {
+        self.forced = weather.map(|weather| weather.cloud().into_iter().collect());
     }
 
     pub fn weather_authored(&self) -> bool {
@@ -374,7 +417,7 @@ impl LegacyWorldEffects {
 
     pub fn rain_override(&self) -> Option<RainOverride> {
         let rain: Vec<_> = self
-            .particle_clouds
+            .clouds()
             .iter()
             .copied()
             .filter(|cloud| cloud.is_rain())
@@ -402,7 +445,7 @@ impl LegacyWorldEffects {
 
     pub fn snow_override(&self) -> Option<SnowOverride> {
         let count = self
-            .particle_clouds
+            .clouds()
             .iter()
             .filter(|cloud| matches!(cloud, ParticleCloud::Snow))
             .count();
@@ -418,7 +461,7 @@ impl LegacyWorldEffects {
     pub fn atmosphere_override(&self) -> AtmosphereOverride {
         let mut sand_layers = 0u32;
         let mut space_dust_count = 0u32;
-        for cloud in &self.particle_clouds {
+        for cloud in self.clouds() {
             match *cloud {
                 ParticleCloud::Sand => sand_layers = sand_layers.saturating_add(1),
                 ParticleCloud::SpaceDust(count) if count > 0 => {
@@ -439,7 +482,7 @@ impl LegacyWorldEffects {
     /// controls whether the post-process atmosphere takes on the acid cast.
     pub fn acid_rain_strength(&self) -> f32 {
         if self
-            .particle_clouds
+            .clouds()
             .iter()
             .rev()
             .copied()
@@ -603,20 +646,23 @@ mod tests {
     }
 
     #[test]
-    fn menu_weather_selection_replaces_clouds_but_preserves_wind() {
+    fn menu_weather_selection_overrides_clouds_and_returns_to_authored() {
         let mut world = LegacyWorldEffects::default();
         world.apply("constantwind ( 100 200 0 )").unwrap();
         world.apply("rain").unwrap();
         world.apply("snow").unwrap();
         assert_eq!(world.particle_clouds().len(), 2);
 
-        world.set_weather_type(WeatherType::AcidRain).unwrap();
-        assert_eq!(world.particle_clouds(), &[ParticleCloud::AcidRain]);
-        assert_eq!(world.wind_zones().len(), 1);
+        world.force_weather(Some(WeatherType::AcidRain));
         assert_eq!(world.weather_type(), WeatherType::AcidRain);
+        assert_eq!(world.authored_weather_type(), WeatherType::Snow);
 
-        world.set_weather_type(WeatherType::Clear).unwrap();
-        assert!(world.particle_clouds().is_empty());
+        world.force_weather(Some(WeatherType::Clear));
+        assert_eq!(world.weather_type(), WeatherType::Clear);
+        assert!(world.snow_override().is_none());
+
+        world.force_weather(None);
+        assert_eq!(world.weather_type(), WeatherType::Snow);
         assert_eq!(world.wind_zones().len(), 1);
         assert_eq!(world.weather_type(), WeatherType::Clear);
     }

@@ -124,7 +124,8 @@ impl App {
         // which shows graphics pages only: other matches can't be opened there.
         let hidden = if self.render_studio.graphics_gameplay.is_some() {
             let before = results.len();
-            results.retain(|(_, item)| item.tab == SETUP_TAB_VIDEO);
+            results.retain(|(_, item)| item.tab == SETUP_TAB_VIDEO &&
+                item.section.is_some_and(|s|crate::app::settings_page::studio::visible_row(s,item.label,item.alias)));
             before - results.len()
         } else { 0 };
         results.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(b.1.label)));

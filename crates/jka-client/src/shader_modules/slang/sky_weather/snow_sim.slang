@@ -119,7 +119,7 @@ float2 snow_airflow(float2 world_xz) {
     let eddy_angle = direction_noise * TAU + sim.wind_time.z * 0.055;
     let eddy_direction = float2(cos(eddy_angle), sin(eddy_angle));
     let eddy_speed = lerp(8.0, sim.wind_time.w, strength_noise * strength_noise);
-    return authored + eddy_direction * eddy_speed;
+    return authored + eddy_direction * eddy_speed * sim.weather.w;
 }
 
 SnowParticle respawn(uint index, float generation, float2 wind_velocity) {
@@ -193,7 +193,7 @@ void cs_main(uint3 global_id : SV_DispatchThreadID, uint local_index : SV_GroupI
     let flutter = float2(
         sin(phase + particle.position_state.y * 0.011),
         cos(phase * 0.79 + particle.position_state.x * 0.006)
-    ) * lerp(7.0, 24.0, particle.misc.y);
+    ) * lerp(7.0, 24.0, particle.misc.y) * sim.weather.w;
     let lateral_target = shared_wind_velocity + flutter;
     let follow = 1.0 - exp(-dt * lerp(1.2, 2.7, seed));
     particle.velocity_seed.x = lerp(particle.velocity_seed.x, lateral_target.x, follow);

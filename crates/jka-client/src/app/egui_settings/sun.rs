@@ -70,7 +70,6 @@ impl App {
     /// struct also holds clouds and weather, so only the sky fields are copied back.
     pub(in crate::app) fn reset_sun_page(&mut self) {
         let d = VideoSettings::default();
-        let e = crate::blue_water_environment::Settings::default();
         let authored = self.map_sun_editor_values();
         let v = &mut self.video;
         v.sky_backend = d.sky_backend;
@@ -78,15 +77,37 @@ impl App {
             v.environment_mode = d.environment_mode;
             v.relighting_mode = 0;
         }
+        // r_fastsky also needs its dedicated render-thread command.
+        let reset_fastsky = v.fast_sky != d.fast_sky;
+        v.sky_fractal_override = d.sky_fractal_override;
+        reset_sky_look(v, authored);
+
+        // Reset appearance without changing the Relight map master switch.
+        if reset_fastsky { let _ = self.set_console_cvar("r_fastsky", "0"); }
+        self.relight_clock_effective = None;
+        self.sun_custom_initialized = self.video.sun_override;
+        self.baked_sun_debug_view = 0;
+        self.sun_ray_until = None;
+        self.sync_sun_ray();
+        self.sync_post_effects();
+        self.mark_config_dirty();
+        self.publish_ui();
+    }
+}
+
+/// The Sky page's look: time, sun, moon and atmosphere, but not its
+/// rendering choices (sky backend, fast sky, fractal) or the relighting
+/// switch. Shared by the page reset and the Render Studio, whose Sky track
+/// owns these values. `authored` is the map's sun (yaw, pitch, intensity, color).
+pub(in crate::app) fn reset_sky_look(v: &mut VideoSettings, authored: Option<(f32, f32, f32, [f32; 3])>) {
+        let d = VideoSettings::default();
+        let e = crate::blue_water_environment::Settings::default();
         v.relight_time = d.relight_time;
         v.relight_match_system_time = d.relight_match_system_time;
         v.relight_sun_color_mode = d.relight_sun_color_mode;
         v.sky_sun_custom = d.sky_sun_custom;
         v.sun_time_locks = d.sun_time_locks;
         v.sun_lighting = d.sun_lighting;
-        // r_fastsky also needs its dedicated render-thread command.
-        let reset_fastsky = v.fast_sky != d.fast_sky;
-        v.sky_fractal_override = d.sky_fractal_override;
         let (yaw, pitch, intensity, color) = authored.unwrap_or((d.sun_yaw, d.sun_pitch, d.sun_intensity, d.sun_color));
         v.sun_yaw = yaw;
         v.sun_pitch = pitch;
@@ -118,17 +139,4 @@ impl App {
         s.ponlai_tune.aerosol_height = e.ponlai_tune.aerosol_height;
         s.ponlai_tune.top_scale = e.ponlai_tune.top_scale;
         s.ponlai_tune.width_scale = e.ponlai_tune.width_scale;
-
-        // Reset appearance without changing the Relight map master switch.
-        if reset_fastsky { let _ = self.set_console_cvar("r_fastsky", "0"); }
-        self.relight_clock_effective = None;
-        self.sun_custom_initialized = self.video.sun_override;
-        self.baked_sun_debug_view = 0;
-        self.sun_ray_until = None;
-        self.sync_sun_ray();
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
-    }
-
 }

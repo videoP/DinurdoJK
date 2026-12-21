@@ -341,7 +341,7 @@ impl DynamicModelRenderer {
         let mut mesh_draw_indices = HashMap::<Arc<str>, Vec<u32>>::new();
         let mut rt_casters = Vec::<RayTracedSkinnedPrepared>::new();
         let mut visible_gpu_draws = 0u32;
-        let mut light_memo = EntityLightMemo::default();
+        let mut light_memo = EntityLightMemo::with_overcast(self.entity_snow_overcast);
 
         for surface in surfaces {
             // The RT compute-skinning path has no SkinGore material inputs.

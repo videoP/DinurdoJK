@@ -363,13 +363,13 @@ impl App {
                 let camera=self.asset_preview_camera();
                 let time=self.render_studio.timeline_time();
                 let timeline=&self.render_studio.timeline;
-                let environment=timeline.scene_lighting.sample(time,
-                    timeline.interpolation!=super::render_studio_timeline::StudioInterpolation::Linear).render_sample();
+                let environment=self.studio_actor_lighting_active(time)
+                    .then(|| self.studio_scene_light(time).render_sample());
                 Some(Arc::new(crate::renderer::StudioSceneFrame {
                     outgoing:crate::renderer::StudioSourceFrame {
                         id,revision:0,shot_camera:camera,camera,
                         lens: self.studio_camera_key_at(time).lens,
-                        environment:Some(environment),time:time as f32,
+                        environment,time:time as f32,
                         player_position:None,area_mask:None,
                         dynamic_models:Arc::clone(&dynamic_models),
                         inline_models:Arc::clone(&world.inline_models),
@@ -378,15 +378,13 @@ impl App {
                         vanilla_wake_mode:0,vanilla_wake_contacts:Arc::new(Vec::new()),
                         ocean_actors:Arc::new(Vec::new()),ninja_entities:None,hud:None,
                     },
-                    incoming:None,effect:0,progress:0.0,video:self.video,
+                    incoming:None,effect:0,progress:0.0,video:self.studio_scene_video(time),
                     offline_capture:self.render_studio.export.is_some() || self.render_studio.still.is_some(),
                 }))
             }),
             studio_environment: (self.profile_preview_active && !studio_demo
                 && self.frontend_page==FrontendPage::RenderStudio).then(|| {
-                let timeline=&self.render_studio.timeline;
-                timeline.scene_lighting.sample(self.render_studio.timeline_time(),
-                    timeline.interpolation!=super::render_studio_timeline::StudioInterpolation::Linear).render_sample()
+                self.studio_scene_light(self.render_studio.timeline_time()).render_sample()
             }),
             model_frame_source: self.network.model_frame_debug.then(|| {
                 let playback = self.game_session.as_ref();

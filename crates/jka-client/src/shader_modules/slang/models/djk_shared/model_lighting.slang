@@ -216,7 +216,18 @@ float3 sky_world_model_gain_with_share(float3 normal, float3 world_position, flo
     if (incidence > 0.0 && any(direct.rgb > float3(0.0))) {
         visibility = model_celestial_visibility(twModelShadow(world_position, n), n);
     }
-    let full_gain = clamp(ambient * twModelAmbient(world_position,n) + direct.rgb * incidence * visibility * twModelDirect(world_position,n), float3(0.0), float3(4.0));
+    let ambient_gain = ambient * twModelAmbient(world_position,n);
+    let direct_gain = direct.rgb * incidence * visibility * twModelDirect(world_position,n);
+    var full_gain = clamp(ambient_gain + direct_gain, float3(0.0), float3(4.0));
+#if !DJK_MODEL_GLASS
+    // r_snowGroundLight 3, as bsp snow_light_overcast: the sun diffuses into
+    // the sky (half the sunlit share), and the gain takes the sky hue.
+    let overcast = entity_lighting.snow_overcast;
+    if (overcast.w > 0.5) {
+        let y = dot(ambient_gain + 0.5 * direct_gain, float3(0.2126, 0.7152, 0.0722));
+        full_gain = clamp(y * overcast.rgb, float3(0.0), float3(4.0));
+    }
+#endif
     var share = 1.0;
     if (entity_lighting.sky_world[7].w > 0.5) {
         share = authored_share;

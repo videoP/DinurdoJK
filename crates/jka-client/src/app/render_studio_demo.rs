@@ -2137,7 +2137,7 @@ impl App {
             incoming,
             effect: blend.map_or(0, |b| b.kind as u32),
             progress: blend.map_or(0.0, |b| b.progress),
-            video: self.video,
+            video: self.studio_scene_video(time),
             offline_capture: self.render_studio.export.is_some() || self.render_studio.still.is_some(),
         }));
         self.render_command(RenderCommand::SetAssetPreviewMode(false));

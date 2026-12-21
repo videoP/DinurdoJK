@@ -463,14 +463,6 @@ impl ApplicationHandler<UserEvent> for App {
                     self.companion_target_enabled = false;
                 }
             }
-            UserEvent::BlueWaterThunder { volume, sample } => {
-                if self.renderer_restart_suspended {
-                    return;
-                }
-                if self.video.blue_water_environment.weather_backend==1 {
-                    if let Some(sound)=self.game_session.as_mut().and_then(|s|s.sound_presenter.as_mut()) {sound.play_weather_thunder(volume, sample);}
-                }
-            }
             UserEvent::SettingsUpdatePresented(serial) => self.on_settings_update_presented(serial),
             UserEvent::SettingsUpdateFinished(serial) => self.on_settings_update_finished(serial),
             UserEvent::RendererRestartLoadingPresented => {

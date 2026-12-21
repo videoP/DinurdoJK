@@ -21,6 +21,9 @@ pub(crate) use rain::{
 };
 pub(crate) use rain_glass::RainGlassResources;
 pub(crate) use snow::SnowSystem;
+
+/// Upper bound of `r_snowFlakeDensity`.
+pub(crate) const SNOW_FLAKE_DENSITY_MAX: f32 = 50.0;
 pub(crate) use cpu_field::CpuField;
 pub(crate) use wind_visuals::WindVisualSystem;
 

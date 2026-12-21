@@ -1347,8 +1347,12 @@ pub struct PostEffects {
     pub snow_dust: bool,
     /// `r_snowSwirls`: the low swirling snow volume (HVOL).
     pub snow_swirls: bool,
-    /// `r_snowFlakeDensity` 0..2: falling snowflake count multiplier.
+    /// `r_snowFlakeDensity` 0..50: falling snowflake count multiplier.
     pub snow_flake_density: f32,
+    /// `r_snowFlakeBatch` 1..16: flakes drawn per simulated flake.
+    pub snow_flake_batch: u32,
+    /// `r_snowFlakeCull`: draw only the flakes in view.
+    pub snow_flake_cull: bool,
     /// `r_snowLightStrength` 0..1: how far snow weather shifts the sun and sky.
     pub snow_light_strength: f32,
     /// `r_snowSunColor`, linear RGB.
@@ -1871,7 +1875,8 @@ pub enum RenderCommand {
     SetAssetPreviewViewport(Option<[u32; 4]>),
     /// Studio world footage is composited from a separate render texture into
     /// this editor-owned pixel rectangle, with no world outside the pane.
-    SetStudioWorldViewport(Option<[u32; 4]>),
+    /// The second array is the source resolution, held stable during pane drags.
+    SetStudioWorldViewport(Option<([u32; 4], [u32; 2])>),
     /// Render Studio export/still at a fixed output size (offscreen, window
     /// independent); `None` returns sources to the preview viewport size.
     SetStudioExportSize(Option<[u32; 2]>),
@@ -1959,7 +1964,6 @@ pub(in crate::renderer) struct WorldStagePerf {
 
 #[derive(Default)]
 pub(in crate::renderer) struct FrameInfo {
-    pub(in crate::renderer) native_thunder: Vec<blue_water_clouds::lightning::Thunder>,
     pub(in crate::renderer) patch_lod: super::world::patch_lod::PatchLodStats,
     pub(in crate::renderer) frame_ms: f64,
     pub(in crate::renderer) cpu_prepare_ms: f64,

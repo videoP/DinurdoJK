@@ -516,10 +516,13 @@ pub struct VideoSettings {
     pub cloud_shadows: bool,
     /// One authoritative atmospheric wind shared by clouds, precipitation, grass, and ocean.
     pub weather_wind: crate::ocean::AtmosphericWind,
+    /// Wind source (`r_weatherWindCustom`): false takes the map's authored wind.
+    pub weather_wind_custom: bool,
     /// Strength of camera-centred dust/motes and sparse gust wisps that make the shared atmospheric wind visible.
     pub wind_visuals: f32,
     /// Archived weather choice (`r_we`), independent of server world effects.
-    pub weather_type: crate::world_effects::WeatherType,
+    /// Weather type choice (`r_we`); `None` is "Map authored".
+    pub weather_type: Option<crate::world_effects::WeatherType>,
     pub rain: bool,
     pub rain_intensity: RainIntensity,
     /// Rain on the camera's own lens: the RainyGlass droplet/rivulet refraction
@@ -545,8 +548,12 @@ pub struct VideoSettings {
     pub snow_dust: bool,
     /// Low swirling snow cloud blowing over the ground (HVOL) while snowing (`r_snowSwirls`).
     pub snow_swirls: bool,
-    /// Falling snowflake count multiplier, 0..2 (`r_snowFlakeDensity`).
+    /// Falling snowflake count multiplier, 0..50 (`r_snowFlakeDensity`).
     pub snow_flake_density: f32,
+    /// Blizzard flakes drawn per simulated flake (`r_snowFlakeBatch`), 1 = off.
+    pub snow_flake_batch: u32,
+    /// Draw only the blizzard flakes in view (`r_snowFlakeCull`).
+    pub snow_flake_cull: bool,
     /// Snow weather light (`r_snowLightStrength` 0..1): how far the sun and sky
     /// move toward the snow colours below while JKA snow weather is on. Every
     /// snow part reads the result; with relighting on, so does the map.
@@ -911,6 +918,21 @@ impl VideoSettings {
     }
 }
 
+impl VideoSettings {
+    /// Wind where the map authors none.
+    pub const DEFAULT_WEATHER_WIND: crate::ocean::AtmosphericWind = crate::ocean::AtmosphericWind {
+        speed: 167.0,
+        direction: 220.0,
+        gust: 0.2,
+        shift: 0.0,
+    };
+
+    /// The wind before any map or server state is known.
+    pub fn startup_weather_wind(&self) -> crate::ocean::AtmosphericWind {
+        if self.weather_wind_custom { self.weather_wind } else { Self::DEFAULT_WEATHER_WIND }
+    }
+}
+
 impl Default for VideoSettings {
     fn default() -> Self {
         let mut settings = Self {
@@ -1199,14 +1221,10 @@ impl Default for VideoSettings {
             cloud_height: 4600.0,
             cloud_thickness: 1200.0,
             cloud_shadows: true,
-            weather_wind: crate::ocean::AtmosphericWind {
-                speed: 167.0,
-                direction: 220.0,
-                gust: 0.2,
-                shift: 0.0,
-            },
+            weather_wind: Self::DEFAULT_WEATHER_WIND,
+            weather_wind_custom: false,
             wind_visuals: 0.0,
-            weather_type: crate::world_effects::WeatherType::Clear,
+            weather_type: None,
             rain: false,
             rain_intensity: RainIntensity::Rain,
             rain_glass: true,
@@ -1219,6 +1237,8 @@ impl Default for VideoSettings {
             snow_dust: true,
             snow_swirls: true,
             snow_flake_density: 1.0,
+            snow_flake_batch: 1,
+            snow_flake_cull: false,
             snow_light_strength: 1.0,
             snow_sun_color: SNOW_SUN_COLOR_DEFAULT,
             snow_sun_scale: 1.0,

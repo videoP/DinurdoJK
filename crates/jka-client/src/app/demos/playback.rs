@@ -1776,6 +1776,7 @@ impl App {
             .and_then(|net| u16::try_from(net.session().client_num()).ok());
         let world_debug_allowed = self.world_visibility_debug_allowed();
         let studio_scene = self.studio_demo_scene_active();
+        let weather_wind = self.effective_weather_wind();
         let (advance, sample, debug_lines) = {
             let playback = self
                 .game_session
@@ -1901,7 +1902,7 @@ impl App {
             playback.player_presenter.set_cloth_wind(
                 self.video
                     .cloth_wind
-                    .then_some(self.video.weather_wind.sanitize()),
+                    .then_some(weather_wind),
             );
             playback.player_presenter.set_ragdoll_config(RagdollConfig {
                 physics_enabled: self.video.client_physics || self.video.breakables_enhanced,

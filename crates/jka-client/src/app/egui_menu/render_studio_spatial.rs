@@ -225,11 +225,18 @@ impl App {
     pub(super) fn egui_studio_viewer_tools(&mut self,ui:&mut egui::Ui,viewport:egui::Rect,locked:bool,demo:bool) {
         use super::render_studio_ui::{self as sui,ButtonKind,Icon};
         ui.spacing_mut().item_spacing.x=4.0;
+        if self.render_studio.cinematic_preview.is_some() && ui.button("Return to timeline").clicked(){
+            self.render_studio.cinematic_preview=None;
+            self.profile_preview_key=None;
+        }
         if let Some(preview)=self.render_studio.cinematic_preview.as_ref() {
             ui.add(egui::Label::new(egui::RichText::new(&preview.clip.label).size(12.5).color(theme::TEXT())).truncate());
             ui.label(egui::RichText::new(format!("frames {}–{} · {:.2} fps",preview.clip.first_frame,
                 preview.clip.end_frame()-1,preview.clip.fps)).size(11.5).color(theme::TEXT_FAINT()));
             return;
+        }
+        if !self.render_studio.hud_editing {
+            ui.toggle_value(&mut self.render_studio.env_ui.clean,"Clean").on_hover_text("Hide editor overlays (H). Hold B to compare the original environment.");
         }
         if demo {
             if sui::button(ui,None,if self.render_studio.hud_editing {"Done HUD"}else{"Edit HUD"},
@@ -242,7 +249,14 @@ impl App {
             }
             if self.render_studio.hud_editing {return;}
             let scene=self.render_studio.spatial.scene_camera.is_some();
-            if sui::button(ui,None,if scene {"Shot view"}else{"Scene view"},ButtonKind::Normal,!locked).clicked() {
+            // Fixed-width segmented control, as in the non-demo header, so the
+            // buttons after it never shift when the mode changes.
+            let mut mode=scene;
+            ui.add_enabled_ui(!locked,|ui| {
+                ui.allocate_ui(egui::vec2(132.0,24.0),|ui| sui::segmented(ui,&mut mode,&[(false,"Shot"),(true,"Scene")]))
+                    .response.on_hover_text("Shot: look through the exported camera.\nScene: navigate freely without changing the shot camera or its keys.");
+            });
+            if mode!=scene {
                 if scene {self.render_studio.spatial.scene_camera=None;} else if let Some(frame)=self.render_studio.scene_frame.as_ref() {
                     let shot=frame.outgoing.shot_camera;
                     let target=shot.position+shot.forward()*128.0;

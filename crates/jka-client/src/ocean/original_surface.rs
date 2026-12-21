@@ -551,7 +551,6 @@ struct SurfaceSlot {
     absorbed: bool,
     underwater: UnderwaterBindings,
     caustic_receiver: blue_water_gpu::caustics::Receiver,
-    rain: Option<blue_water_gpu::rain_heights::SurfaceRead>,
     probe_due: bool,
     probe_active: bool,
     envelope: [f32; 4],
@@ -679,7 +678,6 @@ pub(super) struct SurfaceRenderer {
     slots: [Option<SurfaceSlot>; OCEAN_MAX_SURFACES],
     underwater: UnderwaterPipelines,
     caustics: blue_water_gpu::caustics::Caustics,
-    rain_heights: Option<blue_water_gpu::rain_heights::RainHeights>,
     underwater_slot: Option<usize>,
     /// Native spindrift (`r_oceanSpindrift`), built on first use at a gale's wind.
     spindrift: Option<blue_water_fx::spindrift::Spindrift>,
@@ -911,7 +909,7 @@ impl SurfaceRenderer {
         });
         Self { config, copy_top: 0, key, pipeline, underwater, caustics, clipmap, mesh_job: None, ssr_job: None, alternate_ssr: None,
             scene, reflection_tiles, foam, reduced,
-            underwater_slot: None, rain_heights: None, spindrift: None, eye: [0.0; 2],
+            underwater_slot: None, spindrift: None, eye: [0.0; 2],
             aerial: false, map_environment, sky_faces, external_sky: None, ninja, ninja_underwater: None,
             vortex_pipeline: None, vortex: Default::default(), vortex_wanted: false,
             slots: std::array::from_fn(|_| None) }
@@ -1125,7 +1123,6 @@ impl OceanGpu {
         volumes: &super::optics::Uniform,
         godot_receiver_color: Option<&wgpu::TextureView>,
         legacy_fog: Option<([f32; 4], [f32; 4])>,
-        rain: f32,
         mesh_perf: &mut super::NativeMeshCpuStats,
         profile_cpu: bool,
         seconds: f32,
@@ -1372,7 +1369,6 @@ impl OceanGpu {
                         .caustics
                         .receiver(device, &bindings, &renderer.scene);
                 SurfaceSlot {
-                    rain: None,
                     bindings,
                     caustic_receiver,
                     underwater,
@@ -1452,7 +1448,6 @@ impl OceanGpu {
                     &renderer.scene.depth,
                     water_distance,
                 );
-                slot.rain = None;
             }
             let mut boundary = SurfaceBoundary::zeroed();
             boundary.sky_plane[0] = source.plane_height;
@@ -1537,7 +1532,7 @@ impl OceanGpu {
             appearance.windrow_coverage *= foam_scale;
             appearance.wind_stretch = native_foam_stretch(native_waves.wind_speed);
             appearance.foam_streak_mean = renderer.foam.streak_mean;
-            appearance.rain = rain;
+            appearance.rain = 0.0;
             let mut prefix =
                 renderer
                     .clipmap
@@ -2285,26 +2280,6 @@ impl OceanGpu {
         }
     }
 
-    /// Sample the same native FFT and admitted footprints used by Hybrid's sea.
-    pub fn prepare_original_rain_heights(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        weather_eye: [f32; 3],
-    ) -> Option<wgpu::TextureView> {
-        let blue = self.blue_water.as_mut()?;
-        let renderer = blue.original_surface.as_mut()?;
-        let heights = renderer.rain_heights.get_or_insert_with(||
-            blue_water_gpu::rain_heights::RainHeights::new(device, blue.surface_waves.layout()));
-        heights.begin(queue, encoder, weather_eye);
-        for (index, slot) in renderer.slots.iter_mut().enumerate().filter_map(|(i,s)|s.as_mut().filter(|s|s.ready).map(|s|(i,s))) {
-            let read = slot.rain.get_or_insert_with(|| heights.surface(device, &slot.bindings));
-            heights.encode(encoder, read, blue.shore_waves[index].as_ref().unwrap_or(&blue.surface_waves).group(&blue.field));
-        }
-        Some(heights.view.clone())
-    }
-
     /// Whether native spindrift would draw this frame (`r_oceanSpindrift`, wind at a gale's onset).
     pub fn original_spindrift_active(&self) -> bool {
         self.settings.spindrift != 0
@@ -2324,7 +2299,6 @@ impl OceanGpu {
         color: &wgpu::TextureView,
         resolve: Option<&wgpu::TextureView>,
         depth: &wgpu::TextureView,
-        flash: f32,
     ) -> bool {
         if !self.original_spindrift_active() {
             return false;
@@ -2350,7 +2324,7 @@ impl OceanGpu {
             wind_direction: parameters.wind_direction,
             time: elapsed,
             significant_height: parameters.significant_height,
-            flash,
+            flash: 0.0,
             eye: renderer.eye,
             aerial: renderer.aerial,
         };

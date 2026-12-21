@@ -808,6 +808,8 @@ pub struct StudioProject {
     pub race_overlays: Vec<StudioRaceOverlay>,
     #[serde(default)] pub director_shots: Vec<StudioDirectorShot>,
     #[serde(default)] pub audio_tracks: Vec<StudioAudioTrack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment: Vec<crate::environment::Clip>,
     #[serde(default)] pub light_layers: Vec<super::render_studio_lights::StudioLightLayer>,
     #[serde(default)] pub scene_lighting: super::render_studio_lights::StudioEnvironment,
     pub background: String, pub background_map: String,
@@ -857,7 +859,7 @@ pub enum StudioSpeedSelection {
 /// Expanded Speed rows mean actor IDs cannot be inferred from row arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StudioTrackRow {
-    Camera, LightLayer(usize), Light(usize,usize), Character(usize), Motion(usize), Speed(usize),
+    EnvironmentGroup, Environment(crate::environment::Track), EnvironmentKeys(crate::environment::Property), Camera, LightLayer(usize), Light(usize,usize), Character(usize), Motion(usize), Speed(usize),
     Demo(usize), DemoSpeed(usize), DemoAudio(usize),
     Audio(usize), AudioVolume(usize),
 }
@@ -878,6 +880,9 @@ pub struct StudioSpeedDrag {
 }
 
 pub struct StudioTimeline {
+    pub environment_collapsed: bool,
+    pub expanded_environment: Option<crate::environment::Track>,
+    pub environment: Vec<crate::environment::Clip>,
     pub light_layers: Vec<super::render_studio_lights::StudioLightLayer>,
     pub scene_lighting: super::render_studio_lights::StudioEnvironment,
     pub clips: Vec<StudioAnimationClip>, pub demos: Vec<StudioDemoClip>, pub camera: Vec<StudioCameraKey>,
@@ -926,7 +931,7 @@ pub struct StudioTimeline {
 impl Default for StudioTimeline {
     fn default() -> Self { Self {
         clips: Vec::new(), demos: Vec::new(), camera: vec![StudioCameraKey::default()], lanes: 1,
-        camera_rig: StudioCameraRig::default(), director_shots: Vec::new(), audio_tracks:Vec::new(), light_layers:Vec::new(),
+        camera_rig: StudioCameraRig::default(), director_shots: Vec::new(), audio_tracks:Vec::new(), light_layers:Vec::new(), environment:Vec::new(), environment_collapsed:false, expanded_environment:None,
         scene_lighting:Default::default(),
         selected_clip: None, selected_demo: None, selected_camera: None, selected_motion: None,
         selected_speed: None,
@@ -1141,6 +1146,7 @@ impl StudioTimeline {
     pub fn duration(&self) -> f64 {
         self.clips.iter().map(StudioAnimationClip::end).chain(self.demos.iter().map(StudioDemoClip::end))
             .chain(self.audio_tracks.iter().flat_map(|t|t.clips.iter().map(|c|c.end())))
+            .chain(self.environment.iter().map(crate::environment::Clip::end))
             .chain(self.director_shots.iter().map(StudioDirectorShot::end)).fold(
             self.light_layers.iter().flat_map(|l| &l.lights).map(|l| l.end()).fold(0.1,f64::max).max(
             self.camera.last().map_or(0.1, |k| k.time)),f64::max)
@@ -1257,9 +1263,21 @@ impl StudioTimeline {
     pub fn audio_volume_row(&self,track:usize)->Option<usize> {
         self.audio_expanded.get(track).copied().unwrap_or(false).then(||self.audio_row(track)+1)
     }
-    /// Rows in use. The slot just below them is a drop target that creates
-    /// a new track (it is only drawn while media is dragged).
-    pub fn track_count(&self)->usize {self.audio_row(self.audio_tracks.len())}
+    pub fn environment_rows(&self)->impl Iterator<Item=StudioTrackRow> + '_ {
+        use crate::environment::{Property,Track};
+        use StudioTrackRow::{EnvironmentGroup,Environment,EnvironmentKeys};
+        let header=(!self.environment.is_empty()).then_some(EnvironmentGroup);
+        header.into_iter().chain(Track::ALL.into_iter()
+            .filter(|&t|!self.environment_collapsed && self.environment.iter().any(|c|c.track==t))
+            .flat_map(move |t|{
+                let keys=Property::ALL.iter().copied().filter(move |p|
+                    self.expanded_environment==Some(t) && p.spec().0==t &&
+                    self.environment.iter().any(|c|c.track==t && c.curves.iter().any(|k|k.property==*p && !k.keys.is_empty())));
+                std::iter::once(Environment(t)).chain(keys.map(EnvironmentKeys))
+            }))
+    }
+    /// The first unused slot below the tracks is a drop target.
+    pub fn track_count(&self)->usize {self.audio_row(self.audio_tracks.len())+self.environment_rows().count()}
     /// Track for an animation dropped on the drop zone: the first empty
     /// (hidden) character track, else a new one. None at the 12-track cap.
     pub fn lane_for_drop(&mut self)->Option<usize> {
@@ -1276,6 +1294,9 @@ impl StudioTimeline {
     }
     pub fn row_kind(&self,row:usize)->Option<StudioTrackRow> {
         if row==0 {return Some(StudioTrackRow::Camera);}
+        if let Some(index)=row.checked_sub(self.audio_row(self.audio_tracks.len())) {
+            return self.environment_rows().nth(index);
+        }
         for lane in (0..self.lanes).filter(|&lane|self.lane_shown(lane)) {
             if row==self.character_row(lane) {return Some(StudioTrackRow::Character(lane));}
             if row==self.motion_row(lane) {return Some(StudioTrackRow::Motion(lane));}

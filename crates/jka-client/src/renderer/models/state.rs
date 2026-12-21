@@ -512,6 +512,7 @@ impl DynamicModelRenderer {
             water_caustics,
             entity_ambient_lighting: EntityAmbientLightingMode::default(),
             entity_sun_relight: None,
+            entity_snow_overcast: None,
             entity_dlights: Vec::new(),
             studio_lights: Vec::new(),
             studio_environment:None,
@@ -1365,6 +1366,18 @@ impl DynamicModelRenderer {
         }
         self.entity_weather = weather;
         self.write_entity_lighting(queue);
+    }
+
+    /// `r_snowGroundLight` 3: the hue for CPU classic light (EntityLightMemo)
+    /// and the relight sky gain in model_lighting.slang. Uploads only on change.
+    pub(in crate::renderer) fn set_snow_overcast(&mut self, queue: &wgpu::Queue, overcast: Option<[f32; 3]>) {
+        if overcast == self.entity_snow_overcast {
+            return;
+        }
+        self.entity_snow_overcast = overcast;
+        let packed = overcast.map_or([0.0; 4], |[r, g, b]| [r, g, b, 1.0]);
+        queue.write_buffer(&self.entity_lighting_buffer, super::types::ENTITY_SNOW_OVERCAST_OFFSET,
+            bytemuck::bytes_of(&packed));
     }
 
     /// Entity prepass input for projected cloud shadows. Called every frame but

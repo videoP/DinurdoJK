@@ -675,32 +675,6 @@ pub(in crate::renderer) fn build_world(
         }).expect("spawn map texture upload thread")
     };
     segments.lap("texture reuse + BC dispatch");
-    // Map-local, immutable storm origin. Never use the viewer's camera, or
-    // two clients at different positions will see different bolts and delays.
-    // Skip sky polygons and inline models so distant skyboxes/movers cannot
-    // displace the stable centre of the playable BSP.
-    let mut weather_min = [f32::INFINITY; 2];
-    let mut weather_max = [f32::NEG_INFINITY; 2];
-    for source in coarse_sources.iter().filter(|source| source.pipeline.class != DrawClass::Sky) {
-        if let Some(part) = vertices.get(source.vertices.start as usize..source.vertices.end as usize) {
-            for vertex in part {
-                for (slot, axis) in [0, 2].into_iter().enumerate() {
-                    let v = vertex.position[axis];
-                    if v.is_finite() {
-                        weather_min[slot] = weather_min[slot].min(v);
-                        weather_max[slot] = weather_max[slot].max(v);
-                    }
-                }
-            }
-        }
-    }
-    let weather_anchor = [0, 1].map(|axis| {
-        if weather_min[axis].is_finite() && weather_max[axis].is_finite() {
-            weather_min[axis] * 0.5 + weather_max[axis] * 0.5
-        } else { 0.0 }
-    });
-
-    segments.lap("weather anchor");
     let snow_started = Instant::now();
     let snow_shell = create_snow_shell_gpu(device, &vertices, &coarse_sources);
     let lava_faces = crate::renderer::ninja_lava::collect_lava_faces(&vertices, &coarse_sources, false, &texture_data);
@@ -3111,7 +3085,6 @@ pub(in crate::renderer) fn build_world(
             rnm_lightmaps_id: 0,
             cached_gi,
             cached_gi_neutral,
-            weather_anchor,
             collision_mesh: None,
             native_grid_draw: None,
             native_grid_draw_gray: None,

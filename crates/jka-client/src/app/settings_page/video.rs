@@ -112,17 +112,19 @@ pub(super) fn modes(options: &[(&str, &str)]) -> String {
 }
 
 /// Every rail entry, flattened.
-pub(super) fn rail() -> impl Iterator<Item = (VideoSection, &'static str)> {
+pub(super) fn rail(studio: bool) -> impl Iterator<Item = (VideoSection, &'static str)> {
     GROUPS.iter().flat_map(|(_, entries)| entries.iter().copied())
+        .filter(move |(section,_)| !studio || super::studio::visible_section(*section))
 }
 
 /// Group captions keyed by the rail index they precede.
-pub(super) fn rail_heads() -> Vec<(usize, String)> {
+pub(super) fn rail_heads(studio: bool) -> Vec<(usize, String)> {
     let mut at = 0;
-    GROUPS.iter().map(|(caption, entries)| {
+    GROUPS.iter().filter_map(|(caption, entries)| {
         let head = (at, (*caption).to_owned());
-        at += entries.len();
-        head
+        let count = entries.iter().filter(|(s,_)| !studio || super::studio::visible_section(*s)).count();
+        at += count;
+        (count > 0).then_some(head)
     }).collect()
 }
 

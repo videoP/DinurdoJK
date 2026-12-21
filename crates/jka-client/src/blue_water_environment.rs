@@ -44,14 +44,6 @@ pub struct Settings {
     pub mie: f32,
     pub mie_g: f32,
     pub multiple: f32,
-    /// 0 host weather, 1 original Blue Water rain/lightning, 2 no weather.
-    pub weather_backend: u8,
-    pub rain: f32,
-    pub rain_speed: f32,
-    pub lightning: f32,
-    /// Temporary diagnostic, deliberately not archived.
-    pub strike_preview: bool,
-    pub fog: f32,
     pub visibility: f32,
     /// Blend of the sky's ambient and celestial light over the baked world, 0 baked only.
     /// The renderer zeroes it while the JKA sky is selected.
@@ -196,12 +188,6 @@ impl Default for Settings {
             mie: 0.225,
             mie_g: 0.72,
             multiple: 1.0,
-            weather_backend: 0,
-            rain: 0.3,
-            rain_speed: 1.0,
-            lightning: 2.0,
-            strike_preview: false,
-            fog: 0.0,
             visibility: 17000.0,
             world_lighting: 0.0,
             filmic: true,
@@ -271,7 +257,6 @@ impl Settings {
         limit!(cloud_far_step_scale, 1.0, 4.0);
         self.genus = self.genus.min(7);
         self.high_genus = self.high_genus.min(3);
-        self.weather_backend = self.weather_backend.min(2);
         limit!(altitude, -1000.0, 15000.0);
         limit!(thickness, 50.0, 12000.0);
         limit!(horizon, 0.0, 1.0);
@@ -288,10 +273,6 @@ impl Settings {
         limit!(mie, 0.0, 2.0);
         limit!(mie_g, 0.0, 0.95);
         limit!(multiple, 0.0, 3.0);
-        limit!(rain, 0.0, 1.0);
-        limit!(rain_speed, 0.25, 4.0);
-        limit!(lightning, 0.0, 30.0);
-        limit!(fog, 0.0, 1.0);
         limit!(visibility, 200.0, 100000.0);
         limit!(night_sky, 0.0, 1.0);
         limit!(ponlai_night_tint_strength, 0.0, 1.0);
@@ -378,12 +359,6 @@ impl Settings {
         };
         scene.clouds.wind_speed = f64::from(wind[0] / crate::ocean::OCEAN_UNITS_PER_METER);
         scene.clouds.wind_heading = wind[1] as f64;
-        if s.weather_backend == 1 {
-            scene.weather.precipitation = s.rain as f64;
-            scene.weather.lightning = s.lightning as f64;
-            if s.strike_preview { scene.weather.lightning = 0.0; }
-            scene.clouds.fog = s.fog as f64;
-        }
         if !clouds {
             scene.clouds.coverage = 0.0;
             scene.clouds.high = None;

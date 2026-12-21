@@ -114,7 +114,7 @@ fn snow_airflow(world_xz: vec2<f32>) -> vec2<f32> {
     let eddy_angle = direction_noise * TAU + sim.wind_time.z * 0.055;
     let eddy_direction = vec2<f32>(cos(eddy_angle), sin(eddy_angle));
     let eddy_speed = mix(8.0, sim.wind_time.w, strength_noise * strength_noise);
-    return authored + eddy_direction * eddy_speed;
+    return authored + eddy_direction * eddy_speed * sim.weather.w;
 }
 
 fn respawn(index: u32, generation: f32, wind_velocity: vec2<f32>) -> SnowParticle {
@@ -199,7 +199,7 @@ fn cs_main(
     let flutter = vec2<f32>(
         sin(phase + particle.position_state.y * 0.011),
         cos(phase * 0.79 + particle.position_state.x * 0.006)
-    ) * mix(7.0, 24.0, particle.misc.y);
+    ) * mix(7.0, 24.0, particle.misc.y) * sim.weather.w;
     let lateral_target = shared_wind_velocity + flutter;
     let follow = 1.0 - exp(-dt * mix(1.2, 2.7, seed));
     particle.velocity_seed.x = mix(particle.velocity_seed.x, lateral_target.x, follow);

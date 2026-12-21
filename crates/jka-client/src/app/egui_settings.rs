@@ -15,6 +15,7 @@ pub(in crate::app) use preset_preview::preset_cvar_section;
 pub(in crate::app) use optimizations::OPTIMIZATION_CVARS;
 mod reset;
 mod sun;
+pub(in crate::app) use sun::reset_sky_look;
 mod river;
 mod river_sources;
 mod widgets;

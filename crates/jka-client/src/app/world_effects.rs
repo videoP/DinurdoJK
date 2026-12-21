@@ -2,7 +2,8 @@
 
 use crate::{
     app::App,
-    ui::RainIntensity,
+    ocean::{authoring::{parse_weather_wind, CS_WEATHER}, AtmosphericWind},
+    ui::{RainIntensity, VideoSettings},
     world_effects::{ApplyResult, WeatherType},
 };
 
@@ -10,7 +11,7 @@ impl App {
     pub(in crate::app) fn sync_echofield_weather(&mut self) {
         if !self.audio.may_use_echofield() { return; }
         let weather = self.effective_weather_type();
-        let wind = self.world_effects.wind_override().unwrap_or(self.video.weather_wind);
+        let wind = self.effective_weather_wind();
         let temperature = match weather {
             WeatherType::Snow => 0.1,
             WeatherType::Sand => 1.5,
@@ -26,7 +27,7 @@ impl App {
     }
     pub(in crate::app) fn reset_world_effects(&mut self) {
         self.world_effects = crate::world_effects::LegacyWorldEffects::default();
-        let _ = self.world_effects.set_weather_type(self.video.weather_type);
+        self.world_effects.force_weather(self.video.weather_type);
         self.sync_post_effects();
     }
 
@@ -67,27 +68,44 @@ impl App {
         self.sync_post_effects();
     }
 
-    /// World-effect state drives on-screen weather; the archived preference is
-    /// restored on startup and when leaving a server.
+    /// World-effect state drives on-screen weather: the player's Weather type
+    /// override, else what the map and server authored.
     pub(in crate::app) fn effective_weather_type(&self) -> WeatherType {
         self.world_effects.weather_type()
     }
 
-    /// Select one user-facing weather type. This uses the same world-effect state
-    /// as `r_we`, but replaces only particle weather so changing precipitation in
-    /// the menu does not accidentally erase an authored/shared wind zone.
-    pub(in crate::app) fn set_weather_type(&mut self, weather: WeatherType) {
-        if let Err(error) = self.world_effects.set_weather_type(weather) {
-            self.push_console_line(format!("^3r_we: {error}"));
-            return;
+    /// The wind every weather, water and foliage consumer uses: the player's own
+    /// when Wind is Custom, else the map's, else the default.
+    pub(in crate::app) fn effective_weather_wind(&self) -> AtmosphericWind {
+        if self.video.weather_wind_custom {
+            return self.video.weather_wind.sanitize();
         }
+        self.world_effects
+            .wind_override()
+            .or_else(|| self.map_weather_wind())
+            .unwrap_or(VideoSettings::DEFAULT_WEATHER_WIND)
+    }
 
-        self.video.weather_type = weather;
-        self.video.rain = weather.is_rain();
-        self.video.rain_intensity = match weather {
-            WeatherType::LightRain => RainIntensity::Light,
-            WeatherType::HeavyRain => RainIntensity::Heavy,
-            WeatherType::Rain | WeatherType::AcidRain => RainIntensity::Rain,
+    /// jaPRO `misc_dynamic_weather`: the server's `CS_WEATHER`, else the wind the
+    /// map's own ocean markers carry.
+    fn map_weather_wind(&self) -> Option<AtmosphericWind> {
+        self.game_session
+            .as_ref()
+            .and_then(|session| session.client_game.configstring(CS_WEATHER))
+            .and_then(parse_weather_wind)
+            .or_else(|| self.authored_oceans.iter().find(|ocean| ocean.server_wind).map(|ocean| ocean.wind))
+    }
+
+    /// Select the Weather type, `None` for "Map authored". It overrides only
+    /// particle weather, so the authored weather and wind zones survive.
+    pub(in crate::app) fn set_weather_choice(&mut self, choice: Option<WeatherType>) {
+        self.world_effects.force_weather(choice);
+        self.video.weather_type = choice;
+        self.video.rain = choice.is_some_and(WeatherType::is_rain);
+        self.video.rain_intensity = match choice {
+            Some(WeatherType::LightRain) => RainIntensity::Light,
+            Some(WeatherType::HeavyRain) => RainIntensity::Heavy,
+            Some(WeatherType::Rain | WeatherType::AcidRain) => RainIntensity::Rain,
             _ => self.video.rain_intensity,
         };
         self.sync_post_effects();

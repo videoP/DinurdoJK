@@ -50,6 +50,7 @@ mod notices;
 mod performance;
 mod race_ghost_runtime;
 mod render_studio;
+mod render_studio_environment;
 mod render_studio_project;
 mod render_studio_media;
 mod render_studio_picker;
@@ -484,7 +485,7 @@ pub struct App {
     profile_preview_active: bool,
     render_studio: RenderStudio,
     /// Last physical viewport sent to the world compositor (command dedup).
-    render_studio_world_compositor: Option<[u32; 4]>,
+    render_studio_world_compositor: Option<([u32; 4], [u32; 2])>,
     demo_entries: Vec<DemoEntry>,
     /// Play -> Demo only; Render Studio always retains the JKA catalog.
     demo_browser_jk2: bool,

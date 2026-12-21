@@ -637,7 +637,6 @@ impl Scene {
         resolve: Option<&wgpu::TextureView>,
         world: f32,
         shadows: bool,
-        flash: f32,
         moon_light: Option<([f32; 3], f32)>,
         moon_csm: Option<(&wgpu::TextureView, &wgpu::Sampler, &wgpu::Buffer)>,
         // Depth-prepass policy mask, and whether lightmapped world pixels in it
@@ -655,7 +654,6 @@ impl Scene {
         values[20..24].copy_from_slice(&camera.viewport);
         values[24] = world.clamp(0.0, 1.0);
         values[25] = u8::from(shadows) as f32;
-        values[26] = flash;
         values[27] = u8::from(moon_csm.is_some()) as f32;
         if let Some((direction, intensity)) = moon_light {
             values[28..31].copy_from_slice(&direction);
@@ -758,10 +756,8 @@ impl Scene {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
             // Modes A/B are bounded by 4; mode C normalizes tint by luma,
-            // so its upper bound is 2 / 0.0722 < 32. Flash is normally zero
-            // on SDR (native weather selects FP16), but include it if supplied.
+            // so its upper bound is 2 / 0.0722 < 32.
             let steps = if gain[0] >= 1.5 && gain[2] >= 0.5 { 5 } else { 2 };
-            let steps = steps + (1.0 + flash.max(0.0)).log2().ceil() as u32;
             for step in 0..steps {
                 pass.draw(0..3, step..step + 1);
             }

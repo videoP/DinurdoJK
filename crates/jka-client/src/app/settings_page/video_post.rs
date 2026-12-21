@@ -39,19 +39,19 @@ impl App {
 }
 
 const VISION: [&str; 7] = ["Off", "Predator", "White hot", "Black hot", "Ironbow", "Heat debug", "Photo IR"];
-const CRT_SCOPES: [CrtScope; 4] = [CrtScope::Off, CrtScope::Scene, CrtScope::SceneHud, CrtScope::Everything];
+pub(in crate::app) const CRT_SCOPES: [CrtScope; 4] = [CrtScope::Off, CrtScope::Scene, CrtScope::SceneHud, CrtScope::Everything];
 const CRT_SCOPE_LABELS: [&str; 4] = ["Off", "Scene", "Scene + HUD", "Everything"];
-const CRT_STYLES: [CrtStyle; 2] = [CrtStyle::LottesFast, CrtStyle::Lottes];
+pub(in crate::app) const CRT_STYLES: [CrtStyle; 2] = [CrtStyle::LottesFast, CrtStyle::Lottes];
 const CRT_STYLE_LABELS: [&str; 2] = ["Lottes Fast", "Lottes"];
-const CRT_REFERENCES: [CrtReferenceResolution; 4] = [
+pub(in crate::app) const CRT_REFERENCES: [CrtReferenceResolution; 4] = [
     CrtReferenceResolution::P480, CrtReferenceResolution::P600, CrtReferenceResolution::P720, CrtReferenceResolution::Native,
 ];
 const CRT_REFERENCE_LABELS: [&str; 4] = ["480p", "600p", "720p", "Native"];
-const CRT_QUALITIES: [CrtQuality; 2] = [CrtQuality::Fast, CrtQuality::Quality];
+pub(in crate::app) const CRT_QUALITIES: [CrtQuality; 2] = [CrtQuality::Fast, CrtQuality::Quality];
 const CRT_QUALITY_LABELS: [&str; 2] = ["Fast (2 tap)", "Quality (8 tap)"];
-const CRT_MASKS: [CrtMask; 4] = [CrtMask::None, CrtMask::GrilleLite, CrtMask::Grille, CrtMask::Shadow];
+pub(in crate::app) const CRT_MASKS: [CrtMask; 4] = [CrtMask::None, CrtMask::GrilleLite, CrtMask::Grille, CrtMask::Shadow];
 const CRT_MASK_LABELS: [&str; 4] = ["Off", "Grille lite", "Grille", "Shadow"];
-const GLOWS: [GlowMode; 4] = [GlowMode::Off, GlowMode::JkaAuthored, GlowMode::ModernBloom, GlowMode::JkaAndBloom];
+pub(in crate::app) const GLOWS: [GlowMode; 4] = [GlowMode::Off, GlowMode::JkaAuthored, GlowMode::ModernBloom, GlowMode::JkaAndBloom];
 const GLOW_LABELS: [&str; 4] = ["Off", "JKA Authored", "Modern Bloom", "JKA + Bloom"];
 const DOF_MODES: [DofMode; 3] = [DofMode::Off, DofMode::UnderwaterOnly, DofMode::On];
 const DOF_MODE_LABELS: [&str; 3] = ["Off", "Underwater only", "On"];

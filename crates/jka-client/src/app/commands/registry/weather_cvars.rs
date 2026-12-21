@@ -586,31 +586,31 @@ app_cvars! {
 
     APP_R_WE {
         runtime: CvarDef::new(
-            "r_we", "clear", "clear|lightrain|rain|acidrain|heavyrain|snow|spacedust|sand|fog|heavyrainfog|light_fog",
-            "Archived weather type. Also accepts legacy world-effect arguments such as wind and freeze.",
+            "r_we", "map", "map|none|clear|lightrain|rain|acidrain|heavyrain|snow|spacedust|sand|fog|heavyrainfog|light_fog",
+            "Archived weather type: map shows the map's authored weather, any other value overrides it. Also accepts legacy world-effect arguments such as wind and freeze.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(App::cvar_get_r_we(app)),
             |app, value| App::cvar_set_r_we(app, APP_R_WE.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_r_we, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                if let Some(weather) = crate::world_effects::WeatherType::from_cvar(value) {
-                    settings.weather_type = weather;
-                    settings.rain = weather.is_rain();
+                if let Some(choice) = crate::world_effects::WeatherType::choice_from_config(value) {
+                    settings.weather_type = choice;
+                    settings.rain = choice.is_some_and(crate::world_effects::WeatherType::is_rain);
                 }
             }),
-            archive: Some((87, |state| state.video.weather_type.cvar_value().to_owned())),
+            archive: Some((87, |state| crate::world_effects::WeatherType::choice_cvar_value(state.video.weather_type).to_owned())),
             ..CvarBinding::NONE
         },
         implementations: [
             impl App {
                 fn cvar_get_r_we(&self) -> String {
-                    self.video.weather_type.cvar_value().to_owned()
+                    crate::world_effects::WeatherType::choice_cvar_value(self.video.weather_type).to_owned()
                 }
                 fn cvar_set_r_we(&mut self, name: &str, value: &str) -> Result<(), String> {
                     let value = value.trim();
-                    if let Some(weather) = crate::world_effects::WeatherType::from_cvar(value) {
-                        self.set_weather_type(weather);
+                    if let Some(choice) = crate::world_effects::WeatherType::choice_from_cvar(value) {
+                        self.set_weather_choice(choice);
                         return Ok(());
                     }
                     // Keep retail r_we arguments available without archiving transient
@@ -949,19 +949,51 @@ app_cvars! {
     }
 
     APP_R_SNOWFLAKEDENSITY {
-        runtime: CvarDef::new("r_snowFlakeDensity", "1", "0..2",
+        runtime: CvarDef::new("r_snowFlakeDensity", "1", "0..50",
             "Falling snowflake amount for JKA snow weather (1 = the Fluid Ninja blizzard's 50000 flakes per second). Does not change the snow ground, clouds or haze.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(format!("{:.3}", app.video.snow_flake_density)),
             |app, value| {
                 let v = value.to_string().trim().parse::<f32>().ok().filter(|v| v.is_finite())
-                    .ok_or_else(|| "Expected 0..2".to_owned())?;
-                app.video.snow_flake_density = v.clamp(0.0, 2.0);
+                    .ok_or_else(|| "Expected 0..50".to_owned())?;
+                app.video.snow_flake_density = v.clamp(0.0, crate::weather::SNOW_FLAKE_DENSITY_MAX);
                 app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
             }),
         config: CvarBinding { load_video: Some(|settings, _, value, _| {
-            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.snow_flake_density = v.clamp(0.0, 2.0); }
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.snow_flake_density = v.clamp(0.0, crate::weather::SNOW_FLAKE_DENSITY_MAX); }
         }), archive: Some((87, |state| format!("{:.3}", state.video.snow_flake_density))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWFLAKEBATCH {
+        runtime: CvarDef::new("r_snowFlakeBatch", "1", "1..16",
+            "Blizzard optimization: simulate one flake and draw this many clustered around it (1 = simulate every flake).",
+            CvarType::Int { min: 1, max: 16 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.video.snow_flake_batch as _),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.snow_flake_batch = value.clamp(1, 16) as u32;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.trim().parse::<u32>() { settings.snow_flake_batch = v.clamp(1, 16); }
+        }), archive: Some((87, |state| state.video.snow_flake_batch.to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWFLAKECULL {
+        runtime: CvarDef::new("r_snowFlakeCull", "0", "0..1",
+            "Blizzard optimization: 1 draws only the flakes in view (a small compute pass each frame picks them).",
+            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.snow_flake_cull)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.snow_flake_cull = value != 0;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.trim().parse::<u8>() { settings.snow_flake_cull = v != 0; }
+        }), archive: Some((87, |state| u8::from(state.video.snow_flake_cull).to_string())), ..CvarBinding::NONE },
         implementations: []
     }
 
@@ -1094,7 +1126,7 @@ app_cvars! {
                             RainIntensity::Rain => crate::world_effects::WeatherType::Rain,
                             RainIntensity::Heavy => crate::world_effects::WeatherType::HeavyRain,
                         };
-                        self.set_weather_type(weather);
+                        self.set_weather_choice(Some(weather));
                     } else {
                         self.sync_post_effects();
                         self.mark_config_dirty();
@@ -1406,12 +1438,27 @@ app_cvars! {
         ]
     }
 
+    APP_R_WEATHERWINDCUSTOM {
+        runtime: CvarDef::new("r_weatherWindCustom", "0", "0..1",
+            "Wind source: 0 the map's authored wind, 1 your own r_weatherWind.",
+            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.weather_wind_custom)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.set_weather_wind_custom(value != 0); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.parse::<u8>() { settings.weather_wind_custom = v != 0; }
+        }), archive: Some((70, |state| u8::from(state.video.weather_wind_custom).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
     APP_R_WEATHERWIND {
         runtime: CvarDef::new(
                 "r_weatherWind",
                 "",
                 "speed direction gust direction_variation",
-                "Shared atmospheric wind used by clouds, rain, grass and ocean systems.",
+                "Your own atmospheric wind for clouds, rain, grass and ocean systems. Setting it selects custom wind (r_weatherWindCustom).",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,

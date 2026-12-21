@@ -351,10 +351,7 @@ impl Renderer {
         self.cloud_history_depth_reject = effects.cloud_history_depth_reject;
         self.cloud_thickness_variation = effects.cloud_thickness_variation;
         self.cloud_size = effects.cloud_size;
-        self.weather.rain.enabled = effects.rain && self.blue_water_environment.weather_backend == 0;
-        self.weather.rain.native_precipitation=match self.blue_water_environment.weather_backend {
-            1=>Some(self.blue_water_environment.rain),2=>Some(0.0),_=>None,
-        };
+        self.weather.rain.enabled = effects.rain;
         self.weather.rain.glass_enabled = effects.rain_glass;
         self.ninja_snow_volume.placement = super::super::ninja_snow_volume::SnowDriftPlacement::from_cvar(effects.snow_drift);
         self.ninja_snow_volume.haze = effects.snow_haze;
@@ -379,7 +376,7 @@ impl Renderer {
         self.weather.rain.tint = effects.rain_tint.map(|channel| channel.clamp(0.0, 1.0));
         self.weather.rain.acid_strength = effects.legacy_acid_rain.clamp(0.0, 1.0);
         self.weather.rain.frozen = effects.rain_frozen;
-        self.weather.snow.enabled = effects.snow && self.blue_water_environment.weather_backend == 0;
+        self.weather.snow.enabled = effects.snow;
         self.weather.snow.density_scale = if effects.snow_density_scale.is_finite() {
             effects.snow_density_scale.clamp(0.0, crate::world_effects::MAX_PARTICLE_CLOUDS as f32)
         } else {
@@ -387,11 +384,13 @@ impl Renderer {
         };
         self.weather.snow.frozen = effects.snow_frozen;
         self.weather.snow.flake_density = if effects.snow_flake_density.is_finite() {
-            effects.snow_flake_density.clamp(0.0, 2.0)
+            effects.snow_flake_density.clamp(0.0, crate::weather::SNOW_FLAKE_DENSITY_MAX)
         } else { 1.0 };
+        self.weather.snow.flake_batch = effects.snow_flake_batch.clamp(1, 16);
+        self.weather.snow.flake_cull = effects.snow_flake_cull;
         self.weather.atmosphere.set_override(crate::world_effects::AtmosphereOverride {
-            sand_layers: if self.blue_water_environment.weather_backend==0 {effects.legacy_sand_layers}else{0},
-            space_dust_count: if self.blue_water_environment.weather_backend==0 {effects.legacy_space_dust_count}else{0},
+            sand_layers: effects.legacy_sand_layers,
+            space_dust_count: effects.legacy_space_dust_count,
             frozen: effects.legacy_weather_frozen,
         });
         self.weather.rain.puddle_quality = effects.puddle_quality;
