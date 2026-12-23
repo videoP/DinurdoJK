@@ -1,5 +1,5 @@
 //! The live river's water body: the ported Single Layer Water base pass
-//! (river_surface.wgsl) drawn over a river-owned copy of the scene without the
+//! (river_surface.slang) drawn over a river-owned copy of the scene without the
 //! river. It replaces the old grid debug tint.
 //!
 //! Surface detail (stage 2): the shared native FFT detail texture drives the
@@ -15,10 +15,11 @@
 //! cloud shadow, thin-glass sun transmission and the GGX energy LUTs
 //! (r.Shading.EnergyConservation 0).
 use crate::river_slw::{ClassicAmbient, PreintegratedGf, SceneSun};
+use crate::shader_host::Stage;
 use blue_water_gpu::scene_copy::SceneCopy;
 use jka_water::river::{foam, material, surface, wave_advection, CENTIMETRES_PER_MAP_UNIT};
 
-pub const SHADER: &str = include_str!("river_surface.wgsl");
+pub const SHADER: &str = include_str!("slang/river_surface.slang");
 
 /// The Fluid Ninja views a water body samples while the Fluid Ninja river is built in.
 #[derive(Clone, Copy)]
@@ -28,16 +29,15 @@ pub struct NinjaViews<'a> {
     pub distance: &'a wgpu::TextureView,
     pub flow_map: &'a wgpu::TextureView,
     pub roughness_map: &'a wgpu::TextureView,
-    pub caustics: Option<&'a wgpu::TextureView>,
 }
 
-/// The live-instance material settings as WGSL constructors.
+/// The live-instance material settings as Slang constructors.
 pub fn settings_shader() -> String {
     let f = |v: f32| format!("{v:?}");
-    let v4 = |a: [f32; 4]| format!("vec4<f32>({},{},{},{})", f(a[0]), f(a[1]), f(a[2]), f(a[3]));
+    let v4 = |a: [f32; 4]| format!("float4({},{},{},{})", f(a[0]), f(a[1]), f(a[2]), f(a[3]));
     let advection = |name: &str, s: wave_advection::Settings| {
         format!(
-            "fn {name}()->RiverAdvection {{return RiverAdvection({},{});}}",
+            "RiverAdvection {name}() {{ return djk_make_RiverAdvection({},{}); }}",
             v4([
                 s.angle_degrees,
                 s.magnitude_delta,
@@ -51,8 +51,8 @@ pub fn settings_shader() -> String {
     let h = wave_advection::Height::default();
     [
         format!(
-            "fn river_motion(delta:f32)->RiverMotion {{return RiverMotion({},vec4<f32>({},{},delta,0.0));}}",
-            format!("vec4<f32>({},{},{},authored.detail.x)", f(m.low_velocity_scale), f(m.attenuation_min), f(m.attenuation_max)),
+            "RiverMotion river_motion(float delta) {{ return djk_make_RiverMotion({},float4({},{},delta,0.0)); }}",
+            format!("float4({},{},{},authored.detail.x)", f(m.low_velocity_scale), f(m.attenuation_min), f(m.attenuation_max)),
             f(m.previous_velocity_multiplier),
             f(m.wave_speed)
         ),
@@ -60,38 +60,43 @@ pub fn settings_shader() -> String {
         advection("river_detail_advection", surface::detail_advection()),
         advection("river_foam_advection", foam::advection()),
         format!(
-            "fn river_wave_height()->RiverWaveHeight {{return RiverWaveHeight({},{});}}",
+            "RiverWaveHeight river_wave_height() {{ return djk_make_RiverWaveHeight({},{}); }}",
             v4([h.low_velocity_scale, h.velocity_min, h.velocity_max, h.power]),
-            format!("vec4<f32>(authored.detail.y,{},0.0,0.0)", f(h.camera_falloff))
+            format!("float4(authored.detail.y,{},0.0,0.0)", f(h.camera_falloff))
         ),
     ]
     .join("\n")
-    + "\nfn river_foam_settings()->RiverFoamSettings {return authored.foam;}\nfn river_slw_parameters()->RiverSlwParameters {return authored.water;}"
+    + "\nRiverFoamSettings river_foam_settings() { return authored.foam; }\nRiverSlwParameters river_slw_parameters() { return authored.water; }"
 }
 
-/// The full WGSL before naga_oil resolves the Blue Water environment import.
+/// Blue Water's `naval_sky::environment` functions, copied from the vendored
+/// WGSL module the sky still builds its atlas from.
+const ENVIRONMENT: &str = include_str!("slang/environment.slang");
+
+/// The water body's composed Slang (the host adds the shared header).
 pub fn shader_source() -> String {
     [
-        "#import naval_sky::environment::{SkyEnvironment, env_irradiance, env_radiance}",
-        material::SHADER,
-        wave_advection::SHADER,
-        wave_advection::VERTEX_SHADER,
-        surface::SHADER,
-        jka_water::river::EDGE,
-        foam::SHADER,
-        jka_water::river::slw::SHADER,
+        include_str!("slang/surface_header.slang"),
+        ENVIRONMENT,
+        material::SLANG,
+        wave_advection::SLANG,
+        wave_advection::VERTEX_SLANG,
+        surface::SLANG,
+        jka_water::river::EDGE_SLANG,
+        foam::SLANG,
+        jka_water::river::slw::SLANG,
         crate::river_slw::ADAPTER_SHADER,
         &settings_shader(),
         SHADER,
-        jka_ninja::river_material_wgsl(),
+        jka_ninja::river_material_slang(),
         crate::river_composite::TRACE_SHADER,
         crate::river_composite::SHADER,
-        blue_water_gpu::underwater_optics::SHADER,
-        include_str!("river_underwater.wgsl"),
-        jka_water::river::NORMAL_CODEC,
-        include_str!("river_far.wgsl"),
+        include_str!("slang/underwater_optics.slang"),
+        include_str!("slang/river_underwater.slang"),
+        jka_water::river::NORMAL_CODEC_SLANG,
+        include_str!("slang/river_far.slang"),
         &jka_water::river::secondary::library(),
-        include_str!("river_spray.wgsl"),
+        include_str!("slang/river_spray.slang"),
     ]
     .join("\n")
 }
@@ -102,11 +107,7 @@ pub const SPRAY_NOISE_TEXTURE: &str = "textures/japro/river_spray_noise";
 /// M_SimpleSpray's normal map (linear RGB, Z rebuilt from XY).
 pub const SPRAY_NORMALS_TEXTURE: &str = "textures/japro/river_spray_normals";
 
-pub fn compose() -> Result<wgpu::naga::Module, String> {
-    blue_water_clouds::shaders::compose(&shader_source(), "jka-client/river_surface.wgsl", &[])
-}
-
-/// `RiverView` in river_surface.wgsl.
+/// `RiverView` in river_surface.slang.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ViewUniform {
@@ -114,7 +115,7 @@ pub struct ViewUniform {
     pub forward: [f32; 4],
     /// Screen right in xyz, Fluid Ninja material time in w.
     pub right: [f32; 4],
-    /// Screen up in xyz. In w, 0 = native, 1 = Ninja underwater, 2 = with caustics.
+    /// Screen up in xyz. In w, 1 = the Source underwater overlay's normal map is bound.
     pub up: [f32; 4],
     pub distortion: [f32; 4],
     pub sun_direction: [f32; 4],
@@ -126,6 +127,9 @@ pub struct ViewUniform {
     pub material_lod: [f32; 4],
     /// x = live Fluid Ninja material diagnostic selection.
     pub ninja_debug: [u32; 4],
+    /// Tidewater medium per metre (rgb), from the ocean's settings.
+    pub tidewater_absorption: [f32; 4],
+    pub tidewater_scattering: [f32; 4],
 }
 
 impl ViewUniform {
@@ -175,6 +179,8 @@ impl ViewUniform {
             time: [time, 0.0, delta, 0.0],
             material_lod: [0.0; 4],
             ninja_debug: [0; 4],
+            tidewater_absorption: [0.0; 4],
+            tidewater_scattering: [0.0; 4],
         }
     }
 }
@@ -191,9 +197,8 @@ pub(super) struct EyeState {
 }
 
 pub struct RiverSurface {
-    pub(super) module: wgpu::ShaderModule,
     pub(super) body_layout: wgpu::BindGroupLayout,
-    /// Group 1 of the water-mesh quadtree tiles (river_far.wgsl).
+    /// Group 1 of the water-mesh quadtree tiles (river_far.slang).
     far_layout: wgpu::BindGroupLayout,
     far_pipeline: Option<wgpu::RenderPipeline>,
     far_composite: Option<wgpu::RenderPipeline>,
@@ -207,9 +212,10 @@ pub struct RiverSurface {
     fused: bool,
     submerged: Option<wgpu::RenderPipeline>,
     submerged_key: Option<(wgpu::TextureFormat, u32, wgpu::TextureFormat)>,
-    submerged_inputs_layout: wgpu::BindGroupLayout,
-    submerged_inputs: Option<wgpu::BindGroup>,
-    inert_submerged_inputs: wgpu::BindGroup,
+    /// Source underwater overlay normals (group 5 of the submerged pass; a 1x1 stand-in until loaded).
+    overlay_layout: wgpu::BindGroupLayout,
+    overlay_group: wgpu::BindGroup,
+    overlay_ready: bool,
     eye_pipeline: wgpu::ComputePipeline,
     eye_write_layout: wgpu::BindGroupLayout,
     eye_read_layout: wgpu::BindGroupLayout,
@@ -236,7 +242,6 @@ pub struct RiverSurface {
     wrap_sampler: wgpu::Sampler,
     /// Bound in place of absent optional material textures.
     inert_detail: (wgpu::TextureView, wgpu::Sampler),
-    inert_volume: wgpu::TextureView,
     /// Bilinear clamp for FoamRT's cubic reconstruction edge fallback.
     foam_rt_sampler: wgpu::Sampler,
     view: wgpu::Buffer,
@@ -281,23 +286,17 @@ fn texture(filterable: bool) -> wgpu::BindingType {
         multisampled: false,
     }
 }
-fn volume_texture() -> wgpu::BindingType {
-    wgpu::BindingType::Texture {
-        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-        view_dimension: wgpu::TextureViewDimension::D3,
-        multisampled: false,
-    }
-}
 fn sampler(kind: wgpu::SamplerBindingType) -> wgpu::BindingType {
     wgpu::BindingType::Sampler(kind)
 }
 
 impl RiverSurface {
+    /// One module per entry point of the composed water body, compiled (and cached) on demand.
+    pub(crate) fn module(device: &wgpu::Device, entry: &str, stage: Stage) -> wgpu::ShaderModule {
+        crate::shader_host::module(device, &shader_source(), entry, stage)
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, String> {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("river Single Layer Water"),
-            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(compose()?)),
-        });
         use wgpu::SamplerBindingType::{Filtering, NonFiltering};
         // Only the inputs reachable from river_eye_water_at are compute-visible.
         let compute_entry = |binding, ty| {
@@ -332,7 +331,6 @@ impl RiverSurface {
                 entry(20, texture(true)),
                 entry(21, sampler(Filtering)),
                 entry(22, sampler(Filtering)),
-                entry(23, volume_texture()),
             ],
         });
         let storage = || wgpu::BindingType::Buffer {
@@ -372,9 +370,13 @@ impl RiverSurface {
                 entry(11, texture(false)),
             ],
         });
-        let submerged_inputs_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("river submerged material textures"),
-            entries: &[entry(0, texture(true)), entry(1, texture(true)), entry(2, volume_texture())],
+        let overlay_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("river Source underwater overlay"),
+            entries: &[entry(8, wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            })],
         });
         let eye_write_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding, visibility: wgpu::ShaderStages::COMPUTE,
@@ -401,7 +403,7 @@ impl RiverSurface {
         });
         let eye_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("river eye classifier"), layout: Some(&eye_pipeline_layout),
-            module: &module, entry_point: Some("classify_river_eye"),
+            module: &Self::module(device, "classify_river_eye", Stage::Compute), entry_point: Some("classify_river_eye"),
             compilation_options: Default::default(), cache: None,
         });
         let submerged_args = device.create_buffer(&wgpu::BufferDescriptor {
@@ -453,19 +455,10 @@ impl RiverSurface {
             inert.create_view(&Default::default()),
             device.create_sampler(&Default::default()),
         );
-        let inert_volume = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("river absent caustics volume"),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }).create_view(&Default::default());
-        let inert_submerged_inputs = submerged_inputs_group(
-            device, &submerged_inputs_layout, &inert_detail.0, &inert_detail.0, &inert_volume,
-        );
+        let overlay_group = overlay_group(device, &overlay_layout, &inert.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        }));
         let wrap_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("river material wrap"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -530,7 +523,6 @@ impl RiverSurface {
             ..Default::default()
         });
         Ok(Self {
-            module,
             body_layout,
             far_layout,
             far_pipeline: None,
@@ -544,9 +536,9 @@ impl RiverSurface {
             fused: false,
             submerged: None,
             submerged_key: None,
-            submerged_inputs_layout,
-            submerged_inputs: None,
-            inert_submerged_inputs,
+            overlay_layout,
+            overlay_group,
+            overlay_ready: false,
             eye_pipeline,
             eye_write_layout,
             eye_read_layout,
@@ -565,7 +557,6 @@ impl RiverSurface {
             ocean,
             wrap_sampler,
             inert_detail,
-            inert_volume,
             foam_rt_sampler,
             view,
             cpu_view: ViewUniform::default(),
@@ -619,13 +610,13 @@ impl RiverSurface {
             label: Some("river Single Layer Water"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &self.module,
+                module: &Self::module(device, "vs_block", Stage::Vertex),
                 entry_point: Some("vs_block"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &self.module,
+                module: &Self::module(device, if fused { "fs_fused" } else { "fs" }, Stage::Fragment),
                 entry_point: Some(if fused { "fs_fused" } else { "fs" }),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -660,13 +651,13 @@ impl RiverSurface {
             label: Some("river SingleLayerWaterComposite"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &self.module,
+                module: &Self::module(device, "vs_block", Stage::Vertex),
                 entry_point: Some("vs_block"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &self.module,
+                module: &Self::module(device, "fs_composite", Stage::Fragment),
                 entry_point: Some("fs_composite"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -712,8 +703,8 @@ impl RiverSurface {
         let wire = |label: &str, vertex: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], fragment: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label), layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &self.module, entry_point: Some(vertex), compilation_options: Default::default(), buffers },
-                fragment: Some(wgpu::FragmentState { module: &self.module, entry_point: Some(fragment), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::COLOR })] }),
+                vertex: wgpu::VertexState { module: &Self::module(device, vertex, Stage::Vertex), entry_point: Some(vertex), compilation_options: Default::default(), buffers },
+                fragment: Some(wgpu::FragmentState { module: &Self::module(device, fragment, Stage::Fragment), entry_point: Some(fragment), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::COLOR })] }),
                 primitive: wgpu::PrimitiveState { polygon_mode: wgpu::PolygonMode::Line, cull_mode: None, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState { format: depth_format, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
                 multisample: wgpu::MultisampleState { count: samples, ..Default::default() }, multiview_mask: None, cache: None,
@@ -739,13 +730,13 @@ impl RiverSurface {
                 label: Some(entry),
                 layout: Some(&far_layout),
                 vertex: wgpu::VertexState {
-                    module: &self.module,
+                    module: &Self::module(device, "vs_far", Stage::Vertex),
                     entry_point: Some("vs_far"),
                     compilation_options: Default::default(),
                     buffers: &[Some(crate::river_far::vertex_layout())],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &self.module,
+                    module: &Self::module(device, entry, Stage::Fragment),
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: write })],
@@ -779,8 +770,8 @@ impl RiverSurface {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&far_layout),
-                vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_far"), compilation_options: Default::default(), buffers: &[Some(crate::river_far::vertex_layout())] },
-                fragment: Some(wgpu::FragmentState { module: &self.module, entry_point: Some(fragment), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::COLOR })] }),
+                vertex: wgpu::VertexState { module: &Self::module(device, "vs_far", Stage::Vertex), entry_point: Some("vs_far"), compilation_options: Default::default(), buffers: &[Some(crate::river_far::vertex_layout())] },
+                fragment: Some(wgpu::FragmentState { module: &Self::module(device, fragment, Stage::Fragment), entry_point: Some(fragment), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::COLOR })] }),
                 primitive: wgpu::PrimitiveState { polygon_mode: wgpu::PolygonMode::Line, cull_mode: None, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState { format: depth_format, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
                 multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
@@ -808,9 +799,9 @@ impl RiverSurface {
         self.spray_pipeline = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("river whitewater sprites"),
             layout: Some(&spray_layout),
-            vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_spray"), compilation_options: Default::default(), buffers: &[] },
+            vertex: wgpu::VertexState { module: &Self::module(device, "vs_spray", Stage::Vertex), entry_point: Some("vs_spray"), compilation_options: Default::default(), buffers: &[] },
             fragment: Some(wgpu::FragmentState {
-                module: &self.module,
+                module: &Self::module(device, "fs_spray", Stage::Fragment),
                 entry_point: Some("fs_spray"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -905,8 +896,8 @@ impl RiverSurface {
                 Some(&self.body_layout),
                 None,
                 Some(&self.frame_layout),
-                Some(&self.submerged_inputs_layout),
-                None,
+                Some(&self.env_layout),
+                Some(&self.overlay_layout),
                 Some(&self.eye_read_layout),
             ],
             immediate_size: 0,
@@ -914,8 +905,8 @@ impl RiverSurface {
         self.submerged = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("river submerged optics"),
             layout: Some(&submerged_layout),
-            vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_submerged"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState { module: &self.module, entry_point: Some("fs_submerged"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            vertex: wgpu::VertexState { module: &Self::module(device, "vs_submerged", Stage::Vertex), entry_point: Some("vs_submerged"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &Self::module(device, "fs_submerged", Stage::Fragment), entry_point: Some("fs_submerged"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
             primitive: Default::default(),
             depth_stencil: Some(wgpu::DepthStencilState { format: depth_format, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
             multisample: wgpu::MultisampleState { count: samples, ..Default::default() }, multiview_mask: None, cache: None,
@@ -976,28 +967,15 @@ impl RiverSurface {
                 .is_some_and(|(key, _)| *key == (format, samples))
     }
 
-    pub fn has_ninja_underwater_inputs(&self) -> bool {
-        self.submerged_inputs.is_some()
+    /// True once the overlay's normal map is bound (`ViewUniform::up` w).
+    pub fn overlay_ready(&self) -> bool {
+        self.overlay_ready
     }
 
-    pub fn set_ninja_underwater_inputs(
-        &mut self,
-        device: &wgpu::Device,
-        noise: Option<&wgpu::TextureView>,
-        gradient: Option<&wgpu::TextureView>,
-        caustics: Option<&wgpu::TextureView>,
-    ) {
-        self.submerged_inputs = Some(submerged_inputs_group(
-            device,
-            &self.submerged_inputs_layout,
-            noise.unwrap_or(&self.inert_detail.0),
-            gradient.unwrap_or(&self.inert_detail.0),
-            caustics.unwrap_or(&self.inert_volume),
-        ));
-    }
-
-    pub fn clear_ninja_underwater_inputs(&mut self) {
-        self.submerged_inputs = None;
+    /// The coast normal array of the lakes' Source underwater overlay.
+    pub fn set_overlay_normals(&mut self, device: &wgpu::Device, normals: &wgpu::TextureView) {
+        self.overlay_group = overlay_group(device, &self.overlay_layout, normals);
+        self.overlay_ready = true;
     }
 
     pub fn set_map_sky(&mut self, device: &wgpu::Device, faces: Option<[&wgpu::TextureView; 6]>) {
@@ -1172,8 +1150,8 @@ impl RiverSurface {
     ) -> wgpu::BindGroup {
         use wgpu::util::DeviceExt;
         let origin = origin_cm.map(|v| v as f32);
-        // origin.w: 0 native, 1 fluid, 2 fluid with the optional caustics atlas.
-        let ninja_flag = ninja.map_or(0.0, |views| if views.caustics.is_some() { 2.0 } else { 1.0 });
+        // origin.w: 0 native, 1 fluid.
+        let ninja_flag = if ninja.is_some() { 1.0 } else { 0.0 };
         let inert = &self.inert_detail.0;
         let [vd, pd, distance, flow_map, roughness_map] = match &ninja {
             Some(n) => [n.velocity_density, n.pressure, n.distance, n.flow_map, n.roughness_map],
@@ -1251,7 +1229,6 @@ impl RiverSurface {
                 // Simulation buffers clamp (bilinear); material textures wrap (TA_WRAP).
                 wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::Sampler(&self.foam_rt_sampler) },
                 wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::Sampler(&self.wrap_sampler) },
-                wgpu::BindGroupEntry { binding: 23, resource: wgpu::BindingResource::TextureView(ninja.and_then(|views| views.caustics).unwrap_or(&self.inert_volume)) },
             ],
         })
     }
@@ -1306,12 +1283,13 @@ impl RiverSurface {
         self.draw_blocks(pass, river);
     }
 
-    pub fn draw_submerged<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, river: &'a crate::river_runtime::LiveRiver) {
+    pub fn draw_submerged<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, environment: Option<&'a wgpu::BindGroup>, river: &'a crate::river_runtime::LiveRiver) {
         let (Some(pipeline), Some(frame), Some(body), Some(eye)) = (&self.submerged, &self.frame, river.body_group(), river.eye_state()) else { return; };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(1, body, &[]);
         pass.set_bind_group(3, frame, &[]);
-        pass.set_bind_group(4, self.submerged_inputs.as_ref().unwrap_or(&self.inert_submerged_inputs), &[]);
+        pass.set_bind_group(4, environment.unwrap_or(&self.inert_env), &[]);
+        pass.set_bind_group(5, &self.overlay_group, &[]);
         pass.set_bind_group(6, &eye.read, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -1394,21 +1372,11 @@ impl RiverSurface {
     }
 }
 
-fn submerged_inputs_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    noise: &wgpu::TextureView,
-    gradient: &wgpu::TextureView,
-    caustics: &wgpu::TextureView,
-) -> wgpu::BindGroup {
+fn overlay_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, normals: &wgpu::TextureView) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("river submerged material textures"),
+        label: Some("river Source underwater overlay"),
         layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(noise) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(gradient) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(caustics) },
-        ],
+        entries: &[wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(normals) }],
     })
 }
 

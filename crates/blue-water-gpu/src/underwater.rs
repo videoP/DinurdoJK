@@ -245,11 +245,13 @@ mod tests {
             });
             let color = target(wgpu::TextureFormat::Rgba8Unorm);
             let color_view = color.create_view(&Default::default());
-            let depth = target(wgpu::TextureFormat::Depth32Float).create_view(&Default::default());
+            let depth_target = target(wgpu::TextureFormat::Depth32Float);
+            let depth = depth_target.create_view(&Default::default());
+            let scene_depth = target(wgpu::TextureFormat::Depth32Float);
             let distance = target(wgpu::TextureFormat::R32Float);
             let distance_view = distance.create_view(&Default::default());
-            let scene = crate::scene_copy::SceneCopy::new(&device, 16, 16, 1);
-            let bindings = UnderwaterBindings::new(&device, &pipelines, &surface, &scene.depth, &distance_view);
+            let scene_depth_view = scene_depth.create_view(&Default::default());
+            let bindings = UnderwaterBindings::new(&device, &pipelines, &surface, &scene_depth_view, &distance_view);
             let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256 * 17,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
             for case in 0..8 {
@@ -291,7 +293,7 @@ mod tests {
                         ..Default::default()
                     });
                 }
-                scene.capture(&device, &mut encoder, &color_view, &depth);
+                encoder.copy_texture_to_texture(depth_target.as_image_copy(), scene_depth.as_image_copy(), size);
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &color_view, depth_slice: None, resolve_target: None,

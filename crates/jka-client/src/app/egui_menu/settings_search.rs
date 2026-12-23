@@ -10,6 +10,9 @@ struct SearchItem {
     label: &'static str,
     hint: &'static str,
     alias: &'static str,
+    /// Position in the page sources, and that of the function around it.
+    order: u32,
+    group: u32,
 }
 
 include!(concat!(env!("OUT_DIR"), "/settings_search_index.rs"));
@@ -109,6 +112,32 @@ pub(in crate::app) struct SearchHit {
     pub preview: String,
 }
 
+/// Where an opened match should land on its page.
+pub(in crate::app) struct SearchTarget {
+    /// The setting that was picked.
+    pub wanted: &'static str,
+    /// The row to show for it: `wanted`, or the parent that reveals it.
+    pub label: &'static str,
+    /// Its cvar when known (labels can repeat on a page).
+    pub cvar: &'static str,
+    /// Rows to try, best first, while the current settings hide `label`.
+    pub nearby: Vec<&'static str>,
+}
+
+/// Rows built before `item` on its page: its own group first, nearest first.
+fn nearby(item: SearchItem) -> Vec<&'static str> {
+    let mut before: Vec<&SearchItem> = SEARCH_ITEMS.iter()
+        .filter(|other| other.tab == item.tab && other.section == item.section
+            && other.subsection == item.subsection && other.order < item.order)
+        .collect();
+    before.sort_by_key(|other| std::cmp::Reverse((other.group == item.group, other.order)));
+    let own = before.iter().take_while(|other| other.group == item.group).count();
+    let mut labels: Vec<&'static str> = before.iter().map(|other| other.label).collect();
+    // Each water renderer has its own group of rows; this picks the group.
+    if item.section == Some(VideoSection::Water) { labels.insert(own, "Water renderer"); }
+    labels
+}
+
 impl App {
     /// Matches for `query`, best first, plus how many were hidden because
     /// they cannot be opened from the current context.
@@ -142,8 +171,8 @@ impl App {
         }).collect()
     }
 
-    /// Go to match `index` for `query`; returns its label.
-    pub(in crate::app) fn open_settings_search_hit(&mut self, query: &str, index: usize) -> Option<&'static str> {
+    /// Go to the page of match `index` for `query`; returns the row to show.
+    pub(in crate::app) fn open_settings_search_hit(&mut self, query: &str, index: usize) -> Option<SearchTarget> {
         let (results, _) = self.ranked_settings_search(query);
         let &(_, item) = results.get(index)?;
         let target = if item.section == Some(VideoSection::Lighting) {
@@ -151,8 +180,13 @@ impl App {
         } else if item.section == Some(VideoSection::Sun) {
             self.sky_search_target(item.label)
         } else { item.label };
-        self.open_search_item(SearchItem { label: target, ..item });
-        Some(target)
+        self.open_search_item(item);
+        Some(SearchTarget {
+            wanted: item.label,
+            label: target,
+            cvar: if target == item.label { item.alias } else { "" },
+            nearby: nearby(item),
+        })
     }
 
     fn open_search_item(&mut self, item: SearchItem) {
@@ -160,7 +194,6 @@ impl App {
         if let Some(section) = item.section { self.video_section = section; }
         if let Some(section) = item.subsection { select_setup_section(&self.egui_ctx, section); }
         clear_query(&self.egui_ctx);
-        theme::jump_to_setting(&self.egui_ctx, item.label);
         self.egui_repaint_requested = true;
         self.publish_ui();
     }

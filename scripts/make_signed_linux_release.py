@@ -23,6 +23,8 @@ MAX_FILE = 1024 * 1024 * 1024
 MAX_MANIFEST = 16 * 1024
 # Must match updater.rs GAME_BINARY for Linux.
 INSTALLED_BINARY = 'DinurdoJK.x86_64'
+# The in-process shader compiler (scripts/fetch_slang_runtime.py).
+SLANG = ('libslang-compiler.so', 'libslang-glslang-2026.8.so')
 
 
 def version_tag() -> str:
@@ -70,7 +72,7 @@ def tar_file(output: tarfile.TarFile, name: str, data: bytes, mode: int):
     output.addfile(info, io.BytesIO(data))
 
 
-def create(binary: Path, phonon: Path, asset: Path, license_file: Path,
+def create(binary: Path, phonon: Path, slang: Path, asset: Path, license_file: Path,
            output: Path, tag: str):
     if tag != version_tag():
         raise ValueError(f'tag {tag!r} does not match Cargo version {version_tag()}')
@@ -82,6 +84,7 @@ def create(binary: Path, phonon: Path, asset: Path, license_file: Path,
     payload = {
         INSTALLED_BINARY: read_safe(binary),
         'DinurdoJK/dependencies/libphonon.so': read_safe(phonon),
+        **{f'DinurdoJK/dependencies/{name}': read_safe(slang / name) for name in SLANG},
         'DinurdoJK/shared/dinurdo-assets.pk4': read_safe(asset),
     }
     license_bytes = read_safe(license_file)
@@ -92,6 +95,7 @@ def create(binary: Path, phonon: Path, asset: Path, license_file: Path,
         'Noto-core-copyright.txt',
         'Noto-extra-copyright.txt',
         'Noto-ui-copyright.txt',
+        'Slang-LICENSE.txt',
     )}
     if sum(len(data) for data in payload.values()) > MAX_FILE:
         raise ValueError('Linux signed install payload exceeds client aggregate size limit')
@@ -111,11 +115,13 @@ def create(binary: Path, phonon: Path, asset: Path, license_file: Path,
     asset_names = {
         INSTALLED_BINARY: 'DinurdoJK-linux-x86_64',
         'DinurdoJK/dependencies/libphonon.so': 'libphonon-linux-x86_64.so',
+        'DinurdoJK/dependencies/libslang-compiler.so': 'libslang-compiler-linux-x86_64.so',
+        'DinurdoJK/dependencies/libslang-glslang-2026.8.so': 'libslang-glslang-2026.8-linux-x86_64.so',
     }
     for name, release_name in asset_names.items():
         (output / release_name).write_bytes(payload[name])
-    (output / 'release-manifest-linux-x86_64.json').write_bytes(raw)
-    (output / 'release-manifest-linux-x86_64.sig').write_bytes(signature)
+    (output / 'release-manifest-linux-x86_64-slang.json').write_bytes(raw)
+    (output / 'release-manifest-linux-x86_64-slang.sig').write_bytes(signature)
     launch = (b'#!/bin/sh\nset -eu\n'
               b'cd -- "$(dirname -- "$0")"\n'
               b'export LD_LIBRARY_PATH="$(pwd)/DinurdoJK/dependencies${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
@@ -150,7 +156,7 @@ def create(binary: Path, phonon: Path, asset: Path, license_file: Path,
                 raise ValueError('archive data verification failed')
             if name == INSTALLED_BINARY and member.mode & 0o111 == 0:
                 raise ValueError('archive lost executable permissions')
-    print(f'Signed Linux x86-64 {tag}: {archive.name}, native binary, phonon and manifest')
+    print(f'Signed Linux x86-64 {tag}: {archive.name}, native binary, phonon, Slang and manifest')
 
 
 if __name__ == '__main__':
@@ -160,13 +166,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--phonon', required=True, type=Path)
+    parser.add_argument('--slang', required=True, type=Path)
     parser.add_argument('--assets', required=True, type=Path)
     parser.add_argument('--license', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--tag', required=True)
     args = parser.parse_args()
     try:
-        create(args.binary, args.phonon, args.assets, args.license, args.out, args.tag)
+        create(args.binary, args.phonon, args.slang, args.assets, args.license, args.out, args.tag)
     except Exception as exc:
         print(f'Linux release packaging failed: {exc}', file=sys.stderr)
         sys.exit(1)

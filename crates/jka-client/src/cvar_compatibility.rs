@@ -32,9 +32,7 @@ pub(crate) fn digest(text: &str) -> String {
     // a dedicated load/archive test below.
     let projected = text
         .replace(", cloud_quality: 4", "")
-        .replace(", marine_fish: false", "")
-        .replace(", marine_fish: true", "")
-        .replace(", marine_fish_density: 1.0", "")
+        .replace(", marine_fish: 0.0", "")
         .replace(", reflected_light: 1.0, reflected_light_reach: 20.0", "")
         // These fields were added after the frozen Debug layout. Project them
         // out for legacy fixtures; promoted defaults and live A/B setters are
@@ -231,7 +229,6 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta r_saberFlares ")
                     && !line.starts_with("seta r_md3AutoLod ")
                     && !line.starts_with("seta r_marineFish ")
-                    && !line.starts_with("seta r_marineFishDensity ")
                     && !line.starts_with("seta r_oceanInteraction ")
                     && !line.starts_with("seta r_oceanInteractionStrength ")
                     && !line.starts_with("seta r_oceanInteractionFx ")
@@ -744,7 +741,6 @@ fn lake_promoted_defaults_match_console_resets_and_archive_without_overriding_sa
     let defaults = crate::ui::VideoSettings::default();
     assert!(defaults.ocean);
     assert_eq!(defaults.ocean_settings.backend, 3);
-    assert_eq!(defaults.ocean_settings.map_size, 128);
     assert_eq!(crate::app::cvar_registry().find("r_oceanType").unwrap().entry.default, "4");
     let fixture = Fixture::new();
     let path = fixture.0.join("lakes.cfg");
@@ -763,10 +759,9 @@ fn lake_promoted_defaults_match_console_resets_and_archive_without_overriding_sa
     assert!(loaded.ocean);
     assert_eq!(loaded.ocean_settings.backend, 3);
     assert_eq!(loaded.ocean_settings.lake, defaults.ocean_settings.lake);
-    assert_eq!(loaded.ocean_settings.map_size, 128);
     fs::write(&path, "seta r_oceanType \"1\"\nseta r_lakeShader \"0\"\nseta r_lakeAmplitude \"2\"\n").unwrap();
     let previous = config::load_video_settings(&path);
-    assert_eq!(previous.ocean_settings.backend, 0, "keep an explicitly saved Godot selection");
+    assert_eq!(previous.ocean_settings.backend, 3, "the removed Godot ocean (1) keeps the default");
     // A stale r_lakeShader line from older configs is ignored.
     assert_eq!(previous.ocean_settings.lake.amplitude, 2.0);
     fs::write(&path, "seta r_oceanType \"2\"\nseta r_lakeSourceStyle \"0\"\nseta r_lakeSourceCubemapFade \"50\"\nseta r_blueWaterSSR \"0\"\n").unwrap();
@@ -869,14 +864,12 @@ fn fx_fps_game_loads_and_archives_without_changing_rate() {
 fn marine_fish_opt_in_archives() {
     let fixture = Fixture::new();
     let path = fixture.0.join("marine-fish.cfg");
-    assert!(!crate::ui::VideoSettings::default().ocean_settings.marine_fish);
-    assert_eq!(crate::ui::VideoSettings::default().ocean_settings.marine_fish_density, 1.0);
-    fs::write(&path, "seta r_marineFish 1\nseta r_marineFishDensity 3.5\n").unwrap();
+    assert_eq!(crate::ui::VideoSettings::default().ocean_settings.marine_fish, 0.0);
+    fs::write(&path, "seta r_marineFish 3.5\n").unwrap();
     let settings = config::load_video_settings(&path);
-    assert!(settings.ocean_settings.marine_fish);
-    assert_eq!(settings.ocean_settings.marine_fish_density, 3.5);
+    assert_eq!(settings.ocean_settings.marine_fish, 3.5);
     config::save_video_settings(&path, settings, &crate::keybinds::Bindings::default(),
         &config::ClientPresentationSettings::default(), &config::AudioSettings::default()).unwrap();
-    assert!(fs::read_to_string(&path).unwrap().contains(r#"seta r_marineFish "1""#));
-    assert_eq!(config::load_video_settings(&path).ocean_settings.marine_fish_density, 3.5);
+    assert!(fs::read_to_string(&path).unwrap().contains(r#"seta r_marineFish "3.5""#));
+    assert_eq!(config::load_video_settings(&path).ocean_settings.marine_fish, 3.5);
 }

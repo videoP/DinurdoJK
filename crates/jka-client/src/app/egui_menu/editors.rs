@@ -188,6 +188,7 @@ impl App {
             [self.draw_score_x, self.draw_score_y],
             self.draw_scores,
         );
+        rect_ctx.set_corner_content(self.mini_scores_ui().as_ref(), self.enemy_info_ui().as_ref());
         rect_ctx.jk2_mode = self.fs_roots.active_jk2.is_some() || self.live_input.is_jk2();
         rect_ctx.flag_status_rows = if rect_ctx.jk2_mode
             && self.game_session.as_ref().is_some_and(|session| session.client_game.jk2_ctf3_active())
@@ -545,6 +546,7 @@ impl App {
                 HudElementId::Fps => crate::performance::overlay::corner(self.video.draw_fps) == 0,
                 HudElementId::KillFeed => !self.killfeed_settings.enabled,
                 HudElementId::DepthMeter => !self.hud_layout.depth_meter_enabled,
+                HudElementId::MiniScores => self.draw_scores == 0,
                 _ => false,
             };
             let label = if disabled {
@@ -660,6 +662,7 @@ impl App {
             }))
             .unwrap_or(1.0);
         let mut extension_layout_changed = false;
+        let mut score_style = None;
         egui::Area::new(egui::Id::new("jka_hud_edit_toolbar"))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 14.0))
             .order(egui::Order::Foreground)
@@ -712,6 +715,17 @@ impl App {
                                 close_editor = true;
                             }
                         });
+                        if self.hud_edit_selected == Some(HudElementId::MiniScores) {
+                            ui.horizontal(|ui| {
+                                ui.label("Style");
+                                for (value, label) in crate::app::hud::MINI_SCORE_STYLES {
+                                    let on = value.parse() == Ok(self.draw_scores);
+                                    if ui.selectable_label(on, label).clicked() && !on {
+                                        score_style = Some(value);
+                                    }
+                                }
+                            });
+                        }
                         if self.hud_edit_selected == Some(HudElementId::DepthMeter) {
                             ui.horizontal(|ui| {
                                 if ui.checkbox(&mut self.hud_layout.depth_meter_enabled, "Show Depth Meter in game").changed() {
@@ -855,6 +869,12 @@ impl App {
             self.hud_edit_chat_resize_origin = None;
             self.hud_edit_chat_resize_corner = None;
             layout_changed = true;
+        }
+        if let Some(style) = score_style {
+            match self.set_settings_cvar("cg_drawScores", style) {
+                Ok(()) => layout_changed = true,
+                Err(error) => self.console_status = error,
+            }
         }
         if reset_offscreen {
             layout_changed |= reset_offscreen_native_hud(

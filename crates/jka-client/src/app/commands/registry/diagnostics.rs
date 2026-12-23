@@ -695,6 +695,32 @@ commands! {
         }
     }
 
+    cmd_testburn ["testburn"] ("testburn <x> <y> <z>", "Visual only: a rocket-sized explosion for the grass at a map position (r_grassBurning).", CommandScope::Always) |self, command| {
+        let at: Vec<f32> = command.split_whitespace().skip(1).filter_map(|word| word.parse().ok()).collect();
+        let (Ok(position), Some(session)) = (<[f32; 3]>::try_from(at), self.game_session.as_mut()) else {
+            self.push_console_line("usage: testburn <x> <y> <z>, in a loaded game");
+            return CommandResult::Handled;
+        };
+        let impact = crate::grass::interaction::GrassImpact::explosion_at(position, session.cgame_time);
+        crate::grass::interaction::push_impact(std::sync::Arc::make_mut(&mut session.grass_impacts), impact);
+        CommandResult::Handled
+    }
+
+    cmd_testmelt ["testmelt"] ("testmelt <x> <y> <z> <weapon> [alt]", "Visual only: the hole a weapon's impact melts into weather snow at a map position (r_snowMelt). Weapons are weapon_t numbers: 5 blaster, 7 bowcaster, 11 rocket.", CommandScope::Always) |self, command| {
+        let words: Vec<f32> = command.split_whitespace().skip(1).filter_map(|word| word.parse().ok()).collect();
+        let impact = match (words.as_slice(), self.game_session.as_ref()) {
+            (&[x, y, z, weapon, ref rest @ ..], Some(session)) => crate::weather::melt_impacts::MeltImpact::at(
+                [x, y, z], session.cgame_time, weapon as i32, rest.first().is_some_and(|alt| *alt != 0.0)),
+            _ => None,
+        };
+        match (impact, self.game_session.as_mut()) {
+            (Some(impact), Some(session)) =>
+                crate::weather::melt_impacts::push(std::sync::Arc::make_mut(&mut session.snow_impacts), impact),
+            _ => self.push_console_line("usage: testmelt <x> <y> <z> <weapon 4..18> [1 = alternate fire], in a loaded game"),
+        }
+        CommandResult::Handled
+    }
+
     cmd_testgib ["testgib"] ("testgib", "Spawn a visual-only gib burst at your living local player: stock MD3s in cg_blood 2, actual posed model fragments in cg_blood 3. The player is unaffected.", CommandScope::Always) |self, command| {
         if command.split_whitespace().count() != 1 {
             self.push_console_line("usage: testgib");
@@ -1050,48 +1076,6 @@ commands! {
             Err(error) => self.push_console_line(format!("^1menuent:^7 {error}")),
         }
         CommandResult::Handled
-    }
-
-    cmd_oceanpool ["oceanpool", ] ("oceanpool [pool] [reset | amp wavelength direction speed steepness slosh windchop foam spray]", "Script the Water settings page's local pool override (1-based pool number as in the pool label). No arguments lists pools; 'reset' is RESET OCEAN DEFAULTS.", CommandScope::Always) |self, command| {
-        let words: Vec<_> = command.split_whitespace().collect();
-        match words.as_slice() {
-            [_verb] => {
-                let lines: Vec<String> = self.promoted_oceans.iter().map(|pool| {
-                    let local = self.promoted_ocean_overrides.iter().any(|(slot, _)| *slot == pool.index);
-                    format!("{} | heuristic amplitude {:.1}u variation {:.0}% | {}", pool.label(),
-                        pool.heuristic.amplitude, pool.heuristic.variation * 100.0, if local { "local override" } else { "auto" })
-                }).collect();
-                for line in lines { self.push_console_line(line); }
-                CommandResult::Handled
-            }
-            [_verb, pool, rest @ ..] => {
-                let Some(descriptor) = pool.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
-                    .and_then(|slot| self.promoted_oceans.iter().find(|p| p.index == slot)).cloned() else {
-                    self.push_console_line("^1oceanpool: no such pool (run oceanpool with no arguments)".to_owned());
-                    return CommandResult::Handled;
-                };
-                if rest == ["reset"] {
-                    self.promoted_ocean_overrides.retain(|(slot, _)| *slot != descriptor.index);
-                } else {
-                    let values: Vec<f32> = rest.iter().filter_map(|word| word.parse().ok()).collect();
-                    if values.len() != 9 || values.len() != rest.len() {
-                        self.push_console_line("usage: oceanpool <pool> reset | oceanpool <pool> amp wavelength direction speed steepness slosh windchop foam spray".to_owned());
-                        return CommandResult::Handled;
-                    }
-                    let local = self.promoted_ocean_overrides.iter().find(|(slot, _)| *slot == descriptor.index).map(|(_, s)| *s);
-                    let mut settings = crate::ocean::appearance::surface_settings(self.video.ocean_settings, &descriptor, local);
-                    let a = &mut settings.authored;
-                    (a.amplitude, a.wavelength, a.direction, a.speed, a.steepness, a.slosh, a.wind_chop, a.foam, a.spray) =
-                        (values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7], values[8]);
-                    self.promoted_ocean_overrides.retain(|(slot, _)| *slot != descriptor.index);
-                    self.promoted_ocean_overrides.push((descriptor.index, settings.sanitize()));
-                }
-                self.render_command(RenderCommand::SetPromotedOceanSettings(self.promoted_ocean_overrides.clone()));
-                self.publish_ui();
-                CommandResult::Handled
-            }
-            _ => return CommandResult::Unhandled,
-        }
     }
 
     cmd_oceanwake ["oceanwake", ] ("oceanwake ship [boat|destroyer|battleship] [m/s] [circle radius m] | strike [round|charge|aircraft] [size] | clear | reset", "Drive Blue Water's ship wake (r_oceanWake 1, native / Hybrid ocean). 'ship' sails a proxy hull ahead of the camera (radius 0: a straight run across the view); 'strike' drops an impact 60 m ahead (round: calibre m; charge: kg TNT; aircraft: m/s).", CommandScope::Always) |self, command| {

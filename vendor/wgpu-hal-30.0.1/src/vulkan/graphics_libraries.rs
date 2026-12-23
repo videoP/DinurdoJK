@@ -450,7 +450,7 @@ fn library(
         let (shader, kind) = stage.expect("intermediate stage");
         let preparation = progress.begin("Preparing pipeline piece");
         let compiled = device.compile_stage_with_identity(
-            shader, kind, &layout.binding_map, true, fragment_probe,
+            shader, kind, layout, true, fragment_probe,
         );
         progress.end(preparation, Operation::Prepare);
         let Ok(compiled) = compiled else {
@@ -479,7 +479,7 @@ fn library(
             (None, Some((stage, kind))) => {
                 let preparation = progress.begin("Preparing pipeline piece");
                 let Ok(compiled) = device.compile_stage_with_identity(
-                    stage, kind, &layout.binding_map, exact_key.is_some(), fragment_probe,
+                    stage, kind, layout, exact_key.is_some(), fragment_probe,
                 ) else {
                     return None; // The normal pipeline path reports shader errors.
                 };
@@ -756,6 +756,7 @@ pub(super) fn try_link(
             ShaderModule::Intermediate { .. } => "intermediate",
             ShaderModule::Raw(_, _, _, Some(_)) => "game-native",
             ShaderModule::Raw(..) => "other-raw",
+            ShaderModule::Logical { .. } => "logical",
         };
         let raw_hash = |module: &ShaderModule| match module {
             ShaderModule::Raw(_, hash, ..) => Some(*hash),

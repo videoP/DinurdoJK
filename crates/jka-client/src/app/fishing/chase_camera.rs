@@ -84,7 +84,10 @@ impl ChaseCamera {
 }
 impl Fishing {
     fn camera_target(&self)->Option<Vec3>{
-        if self.state==State::Flying {return Some(self.bobber);}
+        if self.state==State::Flying {
+            // Follow where the cast is going, not the loop behind the angler.
+            return Some(if self.rod.casts_line(){self.aerial.target()}else{self.bobber});
+        }
         if !matches!(self.state,State::Floating|State::Fighting|State::Retrieving){return None;}
         let Some(water)=self.water else{return Some(self.bobber)};
         // Approximate the surface intersection from the chord; the existing

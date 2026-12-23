@@ -1,9 +1,21 @@
 //! Native default live-grid output textures and stage-17 normal blur.
 //! No water optical shader or substitute material is supplied here.
 use crate::river_gpu::SurfaceFields;
+use crate::shader_host::{compute_pipeline, entry};
 use crate::texture_helpers::{rgba16_storage_texture as texture, single_mip_view as view};
 use jka_water::river::material::OUTPUT_SHADER;
 use wgpu::util::DeviceExt;
+
+/// `generate_mip` of `OUTPUT_SHADER`, also run by the river ocean.
+pub(crate) fn generate_mip_layout() -> [wgpu::BindGroupLayoutEntry; 4] {
+    let d2 = wgpu::TextureViewDimension::D2;
+    [
+        entry::uniform(0),
+        entry::sampled(7, d2),
+        entry::sampler(8),
+        entry::output(9, wgpu::TextureFormat::Rgba16Float, d2),
+    ]
+}
 
 pub struct Textures {
     pub dimensions: [u32; 2],
@@ -90,21 +102,11 @@ impl Presentation {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("native river final fields and mips"),
-            source: wgpu::ShaderSource::Wgsl(OUTPUT_SHADER.into()),
-        });
+        let output = |binding| entry::output(binding, wgpu::TextureFormat::Rgba16Float, wgpu::TextureViewDimension::D2);
         let mut passes = Vec::new();
         let mut add =
-            |entry: &str, size: [u32; 2], resources: &[(u32, wgpu::BindingResource<'_>)]| {
-                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: None,
-                    module: &shader,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
-                });
+            |entry: &str, layout: &[wgpu::BindGroupLayoutEntry], size: [u32; 2], resources: &[(u32, wgpu::BindingResource<'_>)]| {
+                let pipeline = compute_pipeline(device, OUTPUT_SHADER, entry, layout);
                 let data = [
                     size[0],
                     size[1],
@@ -144,6 +146,7 @@ impl Presentation {
         let normal0 = view(&normals, 0);
         add(
             "write_fields",
+            &[entry::uniform(0), entry::read(1), entry::read(2), output(3), output(4)],
             dimensions,
             &[
                 (1, fields.surface.as_entire_binding()),
@@ -154,6 +157,7 @@ impl Presentation {
         );
         add(
             "blur_normals",
+            &[entry::uniform(0), entry::loaded(5, wgpu::TextureViewDimension::D2), output(6)],
             dimensions,
             &[
                 (5, wgpu::BindingResource::TextureView(&grid0)),
@@ -166,6 +170,7 @@ impl Presentation {
             let output = view(&surface, mip);
             add(
                 "generate_mip",
+                &generate_mip_layout(),
                 size,
                 &[
                     (7, wgpu::BindingResource::TextureView(&input)),

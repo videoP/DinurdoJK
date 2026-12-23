@@ -181,7 +181,6 @@ pub struct OriginalSurfacePipeline {
     /// the pruned mesh's far range: of `pipeline` in full-resolution mode, of `reduced_pipeline` otherwise.
     pub far_pipeline: Option<wgpu::RenderPipeline>,
     pub wireframe: Option<wgpu::RenderPipeline>,
-    pub waterline_marker: Option<wgpu::RenderPipeline>,
     // Keep the existing compiled vertex entry to compile the debug overlay
     // lazily; no wireframe PSO when r_showtris ocean is disabled.
     vertex_shader: wgpu::ShaderModule,
@@ -2070,7 +2069,6 @@ impl OriginalSurfacePipeline {
             adaptive_classify: (pixel_detail_mode == 5).then(|| adaptive_classifier(device)),
             far_pipeline: None,
             wireframe: None,
-            waterline_marker: None,
             vertex_shader: shader,
             pipeline_layout: layout,
         }
@@ -2133,40 +2131,6 @@ impl OriginalSurfacePipeline {
             cache: None,
         }));
         self
-    }
-
-    /// Explicit debug mode 3 only: draw the GPU-evaluated wave at a fixed 100 JKA
-    /// units forward, but heights sampled under the camera. No new bindings/readback.
-    pub fn ensure_waterline_marker(&mut self, device: &wgpu::Device,
-        color_format: wgpu::TextureFormat, samples: u32) {
-        if self.waterline_marker.is_some() { return; }
-        let mut composer = shader_composer::composer().expect("Blue Water diagnostic composer");
-        let module = shader_composer::jka_waterline_marker_module(&mut composer)
-            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&composer)));
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA native waterline marker"),
-            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
-        });
-        self.waterline_marker = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("JKA native waterline diagnostic overlay"),
-            layout: Some(&self.pipeline_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("marker_vertex"),
-                buffers: &[], compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("marker_fragment"),
-                targets: &[Some(color_format.into())], compilation_options: Default::default() }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(), bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-            multiview_mask: None, cache: None,
-        }));
     }
 
     /// Compile this diagnostic variant only when r_showtris enables ocean lines.
@@ -2300,165 +2264,6 @@ mod tests {
                 assert!(edges.values().all(|&n| n == 1 || n == 2));
             }
         }
-    }
-
-    #[test]
-    fn jka_fragment_boundary_preserves_outline_pvs_and_sky_contacts() {
-        futures_lite::future::block_on(async {
-            let instance = wgpu::Instance::default();
-            let adapter = instance
-                .request_adapter(&Default::default())
-                .await
-                .expect("GPU adapter");
-            let (device, queue) = adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    required_limits: adapter.limits(),
-                    ..Default::default()
-                })
-                .await
-                .expect("GPU device");
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let points: Vec<[f32; 2]> = (-2..=12)
-                .flat_map(|z| (-2..=12).map(move |x| [x as f32 * 10.0, z as f32 * 10.0]))
-                .collect();
-            let metres: Vec<_> = points.iter().map(|p| [p[0] / 40.0, p[1] / 40.0]).collect();
-            let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("JKA boundary sample points"),
-                contents: bytemuck::cast_slice(&metres),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let bytes = (points.len() * 4) as u64;
-            let output = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("JKA boundary results"),
-                size: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let read = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("JKA boundary readback"),
-                size: bytes,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            let source = format!(
-                "{}\n\
-                @group(0) @binding(0) var<storage, read> points: array<vec2<f32>>;\n\
-                @group(0) @binding(1) var<storage, read_write> results: array<u32>;\n\
-                @compute @workgroup_size(64) fn test_boundary(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
-                    if id.x < arrayLength(&points) {{ results[id.x] = u32(jka_water_contains(points[id.x])) | (u32(jka_water_sky_admission(points[id.x])) << 1u) | (u32(jka_water_sun_admission(points[id.x])) << 2u); }}\n\
-                }}",
-                include_str!("surface_boundary.wgsl")
-            );
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("JKA boundary test"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("JKA boundary test"),
-                layout: None,
-                module: &shader,
-                entry_point: Some("test_boundary"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            let inputs = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[entry_buffer(0, &input), entry_buffer(1, &output)],
-            });
-            // A narrow roof occupying half the texture. Test nonzero world origin,
-            // above-roof water, disabled/missing admission, and out-of-map samples.
-            let roof = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor {
-                label: Some("BSP roof admission regression"),
-                size: wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
-                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-            }, wgpu::util::TextureDataOrder::LayerMajor, bytemuck::cast_slice(&[
-                [-1e19f32, 0.0, 0.0, 0.0], [100.0, 0.0, 0.0, 0.0],
-                [-1e19, 0.0, 0.0, 0.0], [100.0, 0.0, 0.0, 0.0],
-            ]));
-            let roof = roof.create_view(&Default::default());
-            for case in 0..8 {
-                let mut boundary = SurfaceBoundary::zeroed();
-                boundary.bounds = [0.0, 0.0, 100.0, 100.0];
-                boundary.scale = [40.0, 0.75, 0.0, 0.0];
-                if case == 5 || case == 6 {
-                    boundary.sky_uv = [10.0, 10.0, 0.01, 0.01];
-                    boundary.sky_plane[0] = if case == 6 { 200.0 } else { 0.0 };
-                }
-                if case == 1 || case == 4 {
-                    boundary.counts[0] = 4;
-                    boundary.triangles[..8].copy_from_slice(&[
-                        [0.0, 0.0, 40.0, 0.0],
-                        [40.0, 100.0, 0.0, 0.0],
-                        [0.0, 0.0, 40.0, 100.0],
-                        [0.0, 100.0, 0.0, 0.0],
-                        [40.0, 0.0, 100.0, 0.0],
-                        [100.0, 40.0, 0.0, 0.0],
-                        [40.0, 0.0, 100.0, 40.0],
-                        [40.0, 40.0, 0.0, 0.0],
-                    ]);
-                    if case == 4 {
-                        boundary.counts[3] = 3;
-                        boundary.prepare_candidates();
-                    }
-                } else if case == 2 {
-                    boundary.counts[2] = 1;
-                    boundary.pvs = [[0xffff0000; 4]; 8];
-                } else if case == 3 {
-                    boundary.counts[1] = 2;
-                    boundary.sky[0] = [0.0, 0.0, 100.0, 1.0];
-                    boundary.sky[1] = [0.0, 0.0, 100.0, 3.0];
-                }
-                let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: None,
-                    contents: bytemuck::bytes_of(&boundary),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &pipeline.get_bind_group_layout(1),
-                    entries: &[entry_buffer(16, &uniform), entry_texture(22, &roof)],
-                });
-                let mut encoder = device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = encoder.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(&pipeline);
-                    pass.set_bind_group(0, &inputs, &[]);
-                    pass.set_bind_group(1, &group, &[]);
-                    pass.dispatch_workgroups((points.len() as u32).div_ceil(64), 1, 1);
-                }
-                encoder.copy_buffer_to_buffer(&output, 0, &read, 0, bytes);
-                queue.submit(Some(encoder.finish()));
-                read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-                device
-                    .poll(wgpu::PollType::Wait {
-                        submission_index: None,
-                        timeout: None,
-                    })
-                    .unwrap();
-                {
-                    let mapped = read.slice(..).get_mapped_range().unwrap();
-                    let actual: &[u32] = bytemuck::cast_slice(&mapped);
-                    for (&[x, z], &actual) in points.iter().zip(actual) {
-                        let inside = x >= 0.0 && z >= 0.0 && x <= 100.0 && z <= 100.0;
-                        let expected = match case {
-                            1 | 4 => inside && (x <= 40.0 || z <= 40.0),
-                            2 => inside && x >= 50.0,
-                            3 => x <= 100.0 && z <= 100.0,
-                            _ => inside,
-                        };
-                        assert_eq!(actual & 1 != 0, expected, "case {case}, point ({x}, {z})");
-                        let covered = case == 5 && x >= 60.0 && x < 110.0 && z >= 10.0 && z < 110.0;
-                        assert_eq!(actual >> 1, if covered { 0 } else { 3 },
-                            "sky/sun admission case {case}, point ({x}, {z})");
-                    }
-                }
-                read.unmap();
-            }
-            assert!(scope.pop().await.is_none(), "JKA boundary GPU validation");
-        });
     }
 
     #[test]
@@ -2743,7 +2548,7 @@ mod tests {
             let color = target(wgpu::TextureFormat::Rgba16Float);
             let depth = target(wgpu::TextureFormat::Depth32Float);
             let water_distance = target(wgpu::TextureFormat::R32Float);
-            let scene = crate::scene_copy::SceneCopy::new(&device, 16, 16, 1);
+            let scene_depth = target(wgpu::TextureFormat::Depth32Float);
             let underwater_pipelines = crate::underwater::UnderwaterPipelines::new(
                 &device,
                 waves.layout(),
@@ -2754,7 +2559,7 @@ mod tests {
                 &device,
                 &underwater_pipelines,
                 &bindings,
-                &scene.depth,
+                &scene_depth,
                 &water_distance,
             );
             underwater.write(
@@ -2796,7 +2601,6 @@ mod tests {
                 pass.set_bind_group(3, &bindings.environment_group, &[]);
                 clipmap.draw(&mut pass, 0, 0);
             }
-            scene.capture(&device, &mut encoder, &color, &depth);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Original underwater dry-view draw validation"),

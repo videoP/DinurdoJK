@@ -397,6 +397,40 @@ type Release = unsafe extern "system" fn(
     *const vk::AllocationCallbacks<'_>,
 ) -> vk::Result;
 
+/// Calls `vkGetPipelineKeyKHR` and restores the callee-saved registers after it.
+///
+/// NVIDIA 32.0.16.2101 returns from the global key query (null create info) with
+/// the low 32 bits of `rdi` zeroed, although the Win64 ABI requires the callee to
+/// preserve it. Whether that crashes depends on what rustc keeps in `rdi` at the
+/// call site. The two empty asm blocks mark the registers as used on both sides
+/// of the call, so this function's prologue saves them and its epilogue restores
+/// them for the caller. It must stay `inline(never)`.
+#[inline(never)]
+unsafe fn call_get_key(
+    get_key: GetKey,
+    device: vk::Device,
+    info: *const PipelineInfo,
+    key: *mut Key,
+) -> vk::Result {
+    macro_rules! clobber_callee_saved {
+        () => {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            unsafe {
+                core::arch::asm!(
+                    "",
+                    out("rdi") _, out("rsi") _, out("r12") _,
+                    out("r13") _, out("r14") _, out("r15") _,
+                    options(nomem, nostack, preserves_flags),
+                )
+            }
+        };
+    }
+    clobber_callee_saved!();
+    let result = unsafe { get_key(device, info, key) };
+    clobber_callee_saved!();
+    result
+}
+
 pub(super) struct BinaryCache {
     device: vk::Device,
     create: Create,
@@ -538,7 +572,7 @@ impl BinaryCache {
             probe_fault: None,
         };
         let mut global = Key::new();
-        let result = unsafe { (api.get_key)(device, ptr::null(), &mut global) };
+        let result = unsafe { call_get_key(api.get_key, device, ptr::null(), &mut global) };
         if result != vk::Result::SUCCESS {
             eprintln!("[VK BINARY] global key query failed: {result:?}");
             return None;
@@ -850,7 +884,7 @@ impl BinaryCache {
             p_next: info.ptr(),
         };
         let key_profile = super::pipeline_cache_progress::ShaderProfile::new("vk.native_driver_key");
-        let key_result = unsafe { (self.get_key)(raw.handle(), &query, &mut key) };
+        let key_result = unsafe { call_get_key(self.get_key, raw.handle(), &query, &mut key) };
         drop(key_profile);
         if key_result != vk::Result::SUCCESS {
             progress.end(lookup, Operation::Lookup);

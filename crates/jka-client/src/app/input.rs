@@ -376,6 +376,11 @@ impl App {
             // leave a gameplay kbutton latched if its physical release is
             // consumed by UI input routing.
             self.release_all_pressed_bindings();
+            // The rod stays out under chat, console and VGS, so clear its holds too.
+            if matches!(overlay, OverlayMode::Chat | OverlayMode::Console | OverlayMode::Vgs) {
+                self.fishing_context_keys.clear();
+                self.fishing.drop_held_input();
+            }
             self.keys.clear();
             self.movement_keys.clear();
             self.mouse_buttons_down.clear();

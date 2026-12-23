@@ -339,6 +339,12 @@ pub trait TraceWorld {
     fn trace_model(&mut self, query: TraceQuery, _index: i32) -> TraceResult {
         TraceResult::clear(query.end)
     }
+    /// CG_UpdateThirdPersonCameraDamp's "get a different position for movers":
+    /// repeat `query` with the hit mover at its presented position. `None` when
+    /// `entity` is not a mover that needs it, so the first trace stands.
+    fn retrace_presented_mover(&mut self, _query: TraceQuery, _entity: i32) -> Option<TraceResult> {
+        None
+    }
 }
 
 /// Read-only projection of the full native player state and latest Pmove results.

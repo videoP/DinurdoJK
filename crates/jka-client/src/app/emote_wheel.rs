@@ -321,6 +321,7 @@ impl App {
             } else {
                 self.live_input.queue_generic_command(27);
                 self.live_input.queue_emote_stop();
+                self.live_input.note_replaced_taunt();
                 self.push_console_line(format!("^3Emote {} / {} has no permanent network ID; playing locally with a normal taunt.", emote.id, emote.variant_name));
             }
         } else {

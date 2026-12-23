@@ -267,6 +267,9 @@ impl GameSession {
         if self.grass_impacts.iter().any(|e| e.time_ms > target_server_time || target_server_time.saturating_sub(e.time_ms) >= crate::grass::interaction::IMPACT_HISTORY_MS) {
             Arc::make_mut(&mut self.grass_impacts).retain(|e| e.time_ms <= target_server_time && target_server_time.saturating_sub(e.time_ms) < crate::grass::interaction::IMPACT_HISTORY_MS);
         }
+        if !self.snow_impacts.is_empty() {
+            crate::weather::melt_impacts::expire(Arc::make_mut(&mut self.snow_impacts), target_server_time);
+        }
         self.client_perf = ClientFramePerf::default();
         self.player_presenter.begin_perf_frame();
         self.player_presenter
@@ -757,6 +760,28 @@ impl GameSession {
         // Third person only (cg_thirdPerson / spectator mode): the dive lamp then sits at
         // the eye; first person and free-fly use the camera itself.
         self.player_view = sample_third_person.then_some((sample.eye_position, sample.view_angles));
+        {
+            const EF_DEAD: i32 = 1 << 1;
+            const EF_NODRAW: i32 = 1 << 8;
+            const PW_CLOAKED: i32 = 11;
+            const DEFAULT_VIEWHEIGHT: f32 = 36.0;
+            let views = Arc::make_mut(&mut self.other_player_views);
+            views.clear();
+            // Dead, hidden and cloaked players and spectators show no lamp.
+            views.extend(self.presented_entities.iter().filter(|entity| {
+                entity.entity_type == crate::cgame::ET_PLAYER
+                    && i32::from(entity.number) != sample.client_num as i32
+                    && entity.state.field_i32("eFlags").unwrap_or(0) & (EF_DEAD | EF_NODRAW) == 0
+                    && entity.state.field_i32("powerups").unwrap_or(0) & (1 << PW_CLOAKED) == 0
+                    && !self.client_game.duel_hides_actor(i32::from(entity.number))
+                    && self.client_game.client_info(usize::from(entity.number), &self.siege_classes)
+                        .is_none_or(|info| info.team != 3)
+            }).map(|entity| {
+                let [x, y, z] = entity.origin;
+                (scene::render_position([x, y, z + DEFAULT_VIEWHEIGHT]),
+                    [entity.angles[1].to_radians(), -entity.angles[0].to_radians()])
+            }));
+        }
         // Presentation records, once per entity rather than once per model
         // surface. Explicit identity also covers first/third-person prediction.
         let actors = Arc::make_mut(&mut self.grass_actors);
@@ -768,9 +793,13 @@ impl GameSession {
         jka_river::river_ninja::set_wake_enabled(self.water_wake_mode != 0);
         jka_river::river_ninja::set_ocean_requested(self.ocean_ninja_enabled);
         let ninja_requested = jka_river::river_ninja::actor_capture_requested()
-            || fog_requested || self.ocean_ninja_enabled;
+            || fog_requested || self.ocean_ninja_enabled || jka_river::river_ninja::ground_fog_requested();
         // The followed player owns the player-following Ninja fields (Coast, lake wake).
-        jka_river::river_ninja::set_wake_owner((sample.policy.pm_type < 2).then_some(sample.client_num as u16));
+        // A rider has no record of their own: the vehicle carries the fields.
+        let ridden_vehicle = self.presented_player_state.as_ref().and_then(|ps| ps.field_i32("m_iVehicleNum"))
+            .and_then(|vehicle| u16::try_from(vehicle).ok()).filter(|vehicle| *vehicle != 0);
+        jka_river::river_ninja::set_wake_owner((sample.policy.pm_type < 2)
+            .then_some(ridden_vehicle.unwrap_or(sample.client_num as u16)));
         // Grass uses these same presentation actors even when water effects are off.
         {
         if sample.policy.pm_type < 2 && self.presented_player_state.as_ref()
@@ -780,20 +809,29 @@ impl GameSession {
                 velocity: Some(scene::render_position(sample.velocity)),
                 head_height: sample.view_height as f32, time_ms: target_server_time,
                 continuity: self.presented_player_state.as_ref().and_then(|ps| ps.field_i32("eFlags")).unwrap_or(0) & 8,
+                grounded: self.presented_player_state.as_ref().and_then(|ps| ps.field_i32("groundEntityNum"))
+                    .is_some_and(|ground| ground != jka_movement::ENTITY_NONE),
             });
         }
-        for entity in self.presented_entities.iter().filter(|e| e.entity_type == 1) {
+        // Players first: NPCs only take the slots they leave free.
+        for entity in [crate::cgame::ET_PLAYER, crate::cgame::ET_NPC].into_iter()
+            .flat_map(|kind| self.presented_entities.iter().filter(move |e| e.entity_type == kind)) {
             if actors.len() >= 64 { break; }
+            let npc = entity.entity_type == crate::cgame::ET_NPC;
+            // On a vehicle (CLASS_VEHICLE) m_iVehicleNum is its pilot, not a seat.
+            let vehicle = npc && entity.state.field_i32("NPC_class") == Some(53);
             if actors.iter().any(|a| a.id == entity.number)
                 || entity.state.field_i32("eFlags").unwrap_or(0) & 1 != 0
-                || entity.state.field_i32("m_iVehicleNum").unwrap_or(0) != 0 { continue; }
-            if self.client_game.client_info(usize::from(entity.number), &self.siege_classes).is_some_and(|info| info.team == 3) { continue; }
+                || !vehicle && entity.state.field_i32("m_iVehicleNum").unwrap_or(0) != 0 { continue; }
+            if !npc && self.client_game.client_info(usize::from(entity.number), &self.siege_classes).is_some_and(|info| info.team == 3) { continue; }
             actors.push(crate::ocean::interaction::ActorSample {
                 id: entity.number, origin: scene::render_position(entity.origin), head_height: 26.0,
                 velocity: match [entity.state.field_f32("pos.trDelta[0]"),entity.state.field_f32("pos.trDelta[1]"),entity.state.field_f32("pos.trDelta[2]")] {
                     [Some(x),Some(y),Some(z)]=>Some(scene::render_position([x,y,z])), _=>None,
                 },
                 time_ms: target_server_time, continuity: entity.state.field_i32("eFlags").unwrap_or(0) & 8,
+                // A field at 0 (the world) is not always sent.
+                grounded: entity.state.field_i32("groundEntityNum").unwrap_or(0) != jka_movement::ENTITY_NONE,
             });
         }
         }
@@ -809,8 +847,22 @@ impl GameSession {
             let records = Arc::make_mut(self.ninja_entities.get_or_insert_with(|| Arc::new(Vec::new())));
             records.clear();
             records.extend(actors.iter().map(|a| a.ninja_sample()));
+            let wake_enabled = jka_river::river_ninja::wake_enabled();
             for entity in &self.presented_entities {
                 let kind = match entity.presentation_kind() {
+                    // Rancors, vehicles and other NPCs have their own hull, not the player's.
+                    EntityPresentationKind::Npc => {
+                        if entity.state.field_i32("solid").unwrap_or(0) != 0 {
+                            if let Some(record) = records.iter_mut().find(|r| r.id == entity.number && r.kind == ActorKind::Player) {
+                                let native = crate::net::solid_entity_from_state(&entity.state, entity.origin, entity.angles, target_server_time);
+                                if let jka_movement::EntityClip::Box { mins, maxs, origin } = native.clip {
+                                    record.mins_map = std::array::from_fn(|a| origin[a] + mins[a]);
+                                    record.maxs_map = std::array::from_fn(|a| origin[a] + maxs[a]);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     EntityPresentationKind::Mover => ActorKind::Mover,
                     EntityPresentationKind::Missile => ActorKind::Missile,
                     _ => continue,
@@ -826,14 +878,21 @@ impl GameSession {
                             std::array::from_fn(|a| origin[a] + mins[a]),
                             std::array::from_fn(|a| origin[a] + maxs[a]),
                         ),
-                        jka_movement::EntityClip::InlineModel { index, origin, angles } if fog_requested => {
+                        // A brush model stirs the water only while it travels.
+                        jka_movement::EntityClip::InlineModel { index, origin, angles }
+                            if fog_requested || wake_enabled && entity.state.field_i32("pos.trType").unwrap_or(0) != 0 => {
                             let Some((mins, maxs)) = self.weapon_fx.inline_model_bounds(index as usize) else { continue };
                             let axis = crate::cgame::weapon_fx::angles_to_axis(angles);
                             let half: [f32; 3] = std::array::from_fn(|i| (maxs[i] - mins[i]) * 0.5);
                             let centre: [f32; 3] = std::array::from_fn(|i| (maxs[i] + mins[i]) * 0.5);
                             let origin = std::array::from_fn(|i| origin[i] + (0..3).map(|j| axis[j][i] * centre[j]).sum::<f32>());
                             let extent: [f32; 3] = std::array::from_fn(|i| (0..3).map(|j| axis[j][i].abs() * half[j]).sum());
-                            (ActorKind::FogMover, origin,
+                            // Beyond this size one round brush would push the whole wake window.
+                            const MAX_WAKE_RADIUS: f32 = 512.0;
+                            let wake = wake_enabled && entity.state.field_i32("pos.trType").unwrap_or(0) != 0
+                                && extent[0].hypot(extent[1]) <= MAX_WAKE_RADIUS;
+                            if !wake && !fog_requested { continue; }
+                            (if wake { ActorKind::Mover } else { ActorKind::FogMover }, origin,
                                 std::array::from_fn(|i| origin[i] - extent[i]),
                                 std::array::from_fn(|i| origin[i] + extent[i]))
                         }
@@ -852,10 +911,10 @@ impl GameSession {
                     continuity: entity.state.field_i32("eFlags").unwrap_or(0) & 8,
                     time_ms: target_server_time, origin_map: origin,
                     mins_map, maxs_map,
-                    velocity_map_s: velocity, river_bones: None });
+                    velocity_map_s: velocity, grounded: false, river_bones: None });
             }
             // japro sailing weapon ripples ride the same records.
-            if jka_river::river_ninja::wake_enabled() {
+            if wake_enabled {
                 let (world, sheets) = self.weapon_fx.liquid_queries();
                 self.water_impacts.track_projectiles(super::water_impacts::Liquid { world, sheets },
                     &self.presented_entities, target_server_time, &self.client_game);
@@ -867,7 +926,7 @@ impl GameSession {
                     records.push(ActorSample{
                         id:fish.id,kind:ActorKind::Impact,continuity:fish.continuity,time_ms:target_server_time,
                         origin_map:[x,y,z],mins_map:[x-9.,y-9.,z-10.],maxs_map:[x+9.,y+9.,z+10.],
-                        velocity_map_s:fish.velocity.map(scene::jka_position),river_bones:None,
+                        velocity_map_s:fish.velocity.map(scene::jka_position),grounded:false,river_bones:None,
                     });
                 }
                 self.water_impacts.ripples.append_samples(target_server_time, records);
@@ -1495,7 +1554,6 @@ impl GameSession {
         if let Some(reference) = self.player_presenter.physics_reference_overlay(target_server_time) {
             dynamic_models.push(reference);
         }
-        self.dynamic_models = Arc::new(dynamic_models);
         if fx_cpu_trace {
             fx_cpu_times[0] = fx_cpu_stage.elapsed().as_secs_f64() * 1000.0;
             fx_cpu_stage = Instant::now();
@@ -1565,6 +1623,11 @@ impl GameSession {
             fx_cpu_stage = Instant::now();
         }
         let mut fx_frame = self.weapon_fx.end_frame();
+        // Emitters with an attached model submit ordinary refEntities.
+        if crate::fx::render_enabled() && !fx_frame.models.is_empty() {
+            dynamic_models.extend(self.entity_presenter.present_fx_models(&fx_frame.models));
+        }
+        self.dynamic_models = Arc::new(dynamic_models);
         let shared_fx_count = fx_frame.shared_draws.as_ref().map_or(0, |draws| draws.len());
         let fx_end_frame_draws = if fx_cpu_trace { shared_fx_count + fx_frame.draws.len() } else { 0 };
         if fx_cpu_trace {

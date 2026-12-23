@@ -187,6 +187,9 @@ impl App {
         rows.cvar_switch("Team HUD tint",
             "Tint HUD artwork red or blue by your team. Team gametypes only; Siege excluded.",
             "cg_tintHud", self.video.tint_hud);
+        rows.cvar_choice("Team scores",
+            "Red and blue score readout. Plain and Coloured are one line in the upper right; Boxes sit at the top centre and also show duel scores. Move it in Edit HUD.",
+            "cg_drawScores", &crate::app::hud::MINI_SCORE_STYLES, &self.draw_scores.to_string());
         rows.action(InterfaceId::EditHud, "HUD layout",
             "Move and scale HUD components. Opens HUD Edit Mode (also /hudedit); only enabled components appear and layouts are saved separately.",
             "Edit HUD", true, !self.front_end);

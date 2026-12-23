@@ -670,6 +670,7 @@ impl MapEditor {
             }
         }
         (!indices.is_empty()).then(|| DynamicModelSurface {
+            min_light: false,
             geometry_source: crate::renderer::ModelGeometrySource::Other,
             authored_lighting: false,
             material_trace: None,

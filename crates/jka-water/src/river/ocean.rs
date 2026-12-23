@@ -1,7 +1,7 @@
 //! Selected Grid2D_OceanPatch spectrum and native Stockham FFT reference.
 //! Original algorithms Copyright Epic Games, Inc. All Rights Reserved.
 //! See ocean-reference.json; ocean-noise.g8 is extracted native source R.
-pub const SHADER: &str = include_str!("ocean.wgsl");
+pub const SHADER: &str = include_str!("slang/ocean.slang");
 pub const NOISE: &[u8; 4096] = include_bytes!("ocean-noise.g8");
 pub const SIZE: u32 = 512;
 const PI: f32 = std::f32::consts::PI;

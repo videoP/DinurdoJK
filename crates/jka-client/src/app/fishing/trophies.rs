@@ -188,7 +188,7 @@ impl App {
         let f=&mut self.fishing;
         f.trophies.draws.clear();
         if !(local||online)||self.front_end||self.loading.is_some(){return}
-        // Remote receivers already opt into fishing and have loaded the meshes.
+        // Online, the remote receiver owns the meshes for other players.
         if !f.trophies.has_local() && !online && !f.spray.active(){f.trophies.last=None;return}
         let mut released=false;
         let elapsed=f.trophies.last.replace(now).map_or(0.0,|last|now.saturating_duration_since(last).as_secs_f32());

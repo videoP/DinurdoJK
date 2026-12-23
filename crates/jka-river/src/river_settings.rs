@@ -1,10 +1,9 @@
 //! Authored material parameters. Defaults remain the selected Unreal instance.
 use jka_water::river::{foam, slw};
 
-pub const FLUID_NINJA_UNDERWATER: u8 = 2;
-/// Default optics: Fluid Ninja when the private implementation is built in,
-/// otherwise the shared Blue Water medium.
-pub const DEFAULT_UNDERWATER_OPTICS: u8 = if jka_ninja::INCLUDED { FLUID_NINJA_UNDERWATER } else { 1 };
+/// `underwater_optics` values (r_riverUnderwaterOptics).
+pub const SOURCE_UNDERWATER: u8 = 0;
+pub const TIDEWATER_UNDERWATER: u8 = 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -12,14 +11,12 @@ pub struct Settings {
     pub foam: foam::Settings,
     pub wave_amount: f32,
     pub wave_height: f32,
-    /// Hybrid/Godot-style submerged optics; distances in JKA map units.
+    /// Source underwater fog; distances in JKA map units.
     pub underwater_color: [f32; 3],
     pub underwater_visibility: f32,
     pub underwater_darkening: f32,
-    /// 0=original river visual (shared medium, no waterline tint),
-    /// 1=shared Blue Water spectral medium + waterline tint, 2=Fluid Ninja.
+    /// `SOURCE_UNDERWATER` or `TIDEWATER_UNDERWATER` (colours from the Tidewater ocean settings).
     pub underwater_optics: u8,
-    pub ninja_underwater: jka_ninja::NinjaUnderwaterSettings,
     /// Start of foam generation's depth gate, in map units. Full strength is
     /// derived using the native 150:500 ratio (60:200 map units).
     pub foam_minimum_depth: f32,
@@ -34,8 +31,7 @@ impl Default for Settings {
             underwater_color: jka_render_core::color::UNDERWATER_FOG_COLOR,
             underwater_visibility: 2304.0,
             underwater_darkening: 2304.0,
-            underwater_optics: DEFAULT_UNDERWATER_OPTICS,
-            ninja_underwater: jka_ninja::NinjaUnderwaterSettings::default(),
+            underwater_optics: SOURCE_UNDERWATER,
             foam_minimum_depth: 60.0,
         }
     }
@@ -44,23 +40,22 @@ impl Settings {
     /// Reuse the native water medium for opaque/viscous fluids. Distances
     /// remain editable through the shared river settings, scaled for density.
     /// A reserved uniform component identifies the actual fluid to the probe.
-    pub fn fluid_uniform(self, kind: crate::river_runtime::FluidKind, tint: Option<[f32; 3]>) -> [[f32; 4]; 27] {
+    pub fn fluid_uniform(self, kind: crate::river_runtime::FluidKind, tint: Option<[f32; 3]>) -> [[f32; 4]; 24] {
         let mut values = self.uniform();
         if let Some(color) = kind.thick_medium_color() {
             values[16][..3].copy_from_slice(&tint.unwrap_or(color));
             values[16][3] *= 0.125;
             values[17][0] *= 0.125;
-            values[17][1] = 1.0; // shared spectral medium, not water-specific Ninja caustics
+            values[17][1] = 0.0; // the kind below selects the shared spectral medium
             values[17][2] = kind.index() as f32;
         }
         values
     }
 
     /// RiverAuthored: SLW, foam, surface detail and submerged optics.
-    pub fn uniform(self) -> [[f32; 4]; 27] {
+    pub fn uniform(self) -> [[f32; 4]; 24] {
         let p = self.water;
         let f = self.foam;
-        let ninja = self.ninja_underwater;
         // Treat the shared River controls as edits relative to their reset
         // values. At reset the Ninja material keeps its authored coefficients,
         // texture contrast, and highlights.
@@ -139,10 +134,7 @@ impl Settings {
                 let c = jka_render_core::color::linear_color(self.underwater_color);
                 [c[0], c[1], c[2], self.underwater_visibility * 2.5]
             },
-            [self.underwater_darkening * 2.5, f32::from(self.underwater_optics.min(FLUID_NINJA_UNDERWATER)), 0.0, 0.0],
-            [ninja.distance_mult, ninja.distortion, ninja.brightness, ninja.caustics_mult],
-            [ninja.distance_color[0], ninja.distance_color[1], ninja.distance_color[2], 0.0],
-            [ninja.caustics_color[0], ninja.caustics_color[1], ninja.caustics_color[2], 0.0],
+            [self.underwater_darkening * 2.5, f32::from(self.underwater_optics.min(TIDEWATER_UNDERWATER)), 0.0, 0.0],
             [scatter[0], scatter[1], scatter[2], p.anisotropy - water_defaults.anisotropy],
             [absorb[0], absorb[1], absorb[2], 0.0],
             [
@@ -163,24 +155,17 @@ impl Settings {
 
 #[cfg(test)]
 mod underwater_optics_tests {
-    use super::Settings;
+    use super::*;
     #[test]
-    fn shared_defaults_on_and_keeps_existing_uniform_layout() {
-        let mut shared = Settings::default();
-        assert_eq!(shared.underwater_optics, super::DEFAULT_UNDERWATER_OPTICS);
-        shared.underwater_optics = 1;
-        assert_eq!(shared.uniform()[17][1], 1.0);
-        let mut original = shared;
-        original.underwater_optics = 0;
-        assert_eq!(original.uniform()[17][1], 0.0);
-        // Only the waterline tint changes: optical absorption and all
-        // hydraulic/foam parameter slots are the same in both modes.
-        let a = original.uniform();
-        let b = shared.uniform();
-        assert_eq!(&a[..17], &b[..17]);
-        assert_eq!(a[17][0], b[17][0]);
-        assert_eq!(a[17][2..], b[17][2..]);
-        assert_eq!(&a[18..], &b[18..]);
+    fn source_is_the_default_and_only_the_mode_slot_changes() {
+        let source = Settings::default();
+        assert_eq!(source.underwater_optics, SOURCE_UNDERWATER);
+        let mut tidewater = source;
+        tidewater.underwater_optics = TIDEWATER_UNDERWATER;
+        let (mut a, b) = (source.uniform(), tidewater.uniform());
+        assert_eq!((a[17][1], b[17][1]), (0.0, 1.0));
+        a[17][1] = 1.0;
+        assert_eq!(a, b);
     }
 }
 
@@ -199,7 +184,7 @@ mod thick_medium_tests {
             assert_eq!(&thick[18..], &water[18..]);
             assert_eq!(&thick[16][..3], &kind.thick_medium_color().unwrap());
             assert_eq!(thick[17][2], kind.index() as f32);
-            assert_eq!(thick[17][1], 1.0);
+            assert_eq!(thick[17][1], 0.0);
         }
     }
 }

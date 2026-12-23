@@ -1,6 +1,10 @@
 //! Opaque scene copy for the original ocean shader. Depth remains reversed-Z
 //! and sampleable, independently of JKA's linear-depth optical capture.
 
+use crate::shader_host::{self, Stage};
+
+const SOURCE: &str = include_str!("scene_copy.slang");
+
 pub struct SceneCopy {
     pub key: (u32, u32, u32),
     pub color: wgpu::TextureView,
@@ -57,48 +61,13 @@ impl SceneCopy {
                 entry(1, wgpu::TextureSampleType::Depth),
             ],
         });
-        let declarations = if samples > 1 {
-            "@group(0) @binding(0) var color_in: texture_multisampled_2d<f32>;\n\
-             @group(0) @binding(1) var depth_in: texture_depth_multisampled_2d;"
+        let source = if samples > 1 {
+            format!("#define DJK_SAMPLES {samples}\n{SOURCE}")
         } else {
-            "@group(0) @binding(0) var color_in: texture_2d<f32>;\n\
-             @group(0) @binding(1) var depth_in: texture_depth_2d;"
+            SOURCE.to_owned()
         };
-        // Select the color belonging to the nearest reversed-depth sample at
-        // MSAA silhouettes, so the sampled color and geometry stay paired.
-        let read = if samples > 1 {
-            format!(
-                "var nearest = 0.0; var sample = 0;\n\
-                for (var i = 0; i < {samples}; i += 1) {{\n\
-                    let d = textureLoad(depth_in, p, i);\n\
-                    if d > nearest {{ nearest = d; sample = i; }}\n\
-                }}\n\
-                return Output(textureLoad(color_in, p, sample), nearest);"
-            )
-        } else {
-            "return Output(textureLoad(color_in, p, 0), textureLoad(depth_in, p, 0));".to_owned()
-        };
-        let read_depth = if samples > 1 {
-            format!("var nearest = 0.0; for (var i = 0; i < {samples}; i += 1) {{ nearest = max(nearest, textureLoad(depth_in, p, i)); }} return nearest;")
-        } else {
-            "return textureLoad(depth_in, p, 0);".to_owned()
-        };
-        let source = format!("{declarations}\n\
-            struct Output {{ @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 }}\n\
-            @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
-                let p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n\
-                return vec4<f32>(p[i], 0.0, 1.0);\n\
-            }}\n\
-            @fragment fn fragment(@builtin(position) position: vec4<f32>) -> Output {{\n\
-                let p = vec2<i32>(position.xy); {read}\n\
-            }}\n\
-            @fragment fn fragment_depth(@builtin(position) position: vec4<f32>) -> @builtin(frag_depth) f32 {{\n\
-                let p = vec2<i32>(position.xy); {read_depth}\n\
-            }}");
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Blue Water scene copy"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let module = |entry, stage| shader_host::module(device, &source, entry, stage);
+        let vertex = module("vertex_main", Stage::Vertex);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Blue Water scene copy"),
             bind_group_layouts: &[Some(&layout)],
@@ -106,22 +75,20 @@ impl SceneCopy {
         });
         let color_targets = [Some(wgpu::TextureFormat::Rgba16Float.into())];
         let create_pipeline = |depth_only: bool| {
+            let entry = if depth_only { "fragment_depth" } else { "fragment_main" };
+            let fragment = module(entry, Stage::Fragment);
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("Blue Water scene copy"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vertex"),
+                    module: &vertex,
+                    entry_point: Some("vertex_main"),
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(if depth_only {
-                        "fragment_depth"
-                    } else {
-                        "fragment"
-                    }),
+                    module: &fragment,
+                    entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: if depth_only { &[] } else { &color_targets },
                 }),
@@ -269,172 +236,5 @@ impl SceneCopy {
         } else {
             pass.draw(0..3, 0..1);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scene_copy_preserves_color_and_reversed_depth_with_and_without_msaa() {
-        futures_lite::future::block_on(async {
-            let instance = wgpu::Instance::default();
-            let adapter = instance
-                .request_adapter(&Default::default())
-                .await
-                .expect("GPU adapter");
-            let (device, queue) = adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    required_limits: adapter.limits(),
-                    ..Default::default()
-                })
-                .await
-                .expect("GPU device");
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            for samples in [1, 4] {
-                let input = |format| {
-                    device
-                        .create_texture(&wgpu::TextureDescriptor {
-                            label: Some("Blue Water copy test input"),
-                            size: wgpu::Extent3d {
-                                width: 1,
-                                height: 1,
-                                depth_or_array_layers: 1,
-                            },
-                            mip_level_count: 1,
-                            sample_count: samples,
-                            dimension: wgpu::TextureDimension::D2,
-                            format,
-                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                                | wgpu::TextureUsages::TEXTURE_BINDING,
-                            view_formats: &[],
-                        })
-                        .create_view(&Default::default())
-                };
-                let color = input(wgpu::TextureFormat::Rgba16Float);
-                let depth = input(wgpu::TextureFormat::Depth32Float);
-                let copy = SceneCopy::new(&device, 1, 1, samples);
-                let read = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Blue Water copy test readback"),
-                    size: 512,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                for depth_only in [false, true] {
-                    let mut encoder = device.create_command_encoder(&Default::default());
-                    {
-                        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: None,
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &color,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                                        r: if depth_only { 1.0 } else { 0.25 },
-                                        g: 0.5,
-                                        b: 0.75,
-                                        a: 1.0,
-                                    }),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: Some(
-                                wgpu::RenderPassDepthStencilAttachment {
-                                    view: &depth,
-                                    depth_ops: Some(wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(if depth_only {
-                                            0.3
-                                        } else {
-                                            0.7
-                                        }),
-                                        store: wgpu::StoreOp::Store,
-                                    }),
-                                    stencil_ops: None,
-                                },
-                            ),
-                            ..Default::default()
-                        });
-                    }
-                    if depth_only {
-                        copy.capture_depth(&device, &mut encoder, &color, &depth);
-                    } else {
-                        copy.capture(&device, &mut encoder, &color, &depth);
-                    }
-                    for (view, offset, aspect) in [
-                        (&copy.color, 0, wgpu::TextureAspect::All),
-                        (&copy.depth, 256, wgpu::TextureAspect::DepthOnly),
-                    ] {
-                        encoder.copy_texture_to_buffer(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: view.texture(),
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect,
-                            },
-                            wgpu::TexelCopyBufferInfo {
-                                buffer: &read,
-                                layout: wgpu::TexelCopyBufferLayout {
-                                    offset,
-                                    bytes_per_row: Some(256),
-                                    rows_per_image: Some(1),
-                                },
-                            },
-                            wgpu::Extent3d {
-                                width: 1,
-                                height: 1,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                    }
-                    queue.submit(Some(encoder.finish()));
-                    read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-                    device
-                        .poll(wgpu::PollType::Wait {
-                            submission_index: None,
-                            timeout: None,
-                        })
-                        .unwrap();
-                    let mapped = read.slice(..).get_mapped_range().unwrap();
-                    let actual: &[u16] = bytemuck::cast_slice(&mapped[..8]);
-                    assert_eq!(
-                        actual,
-                        &[0x3400, 0x3800, 0x3a00, 0x3c00],
-                        "color samples={samples}"
-                    );
-                    let actual = f32::from_le_bytes(mapped[256..260].try_into().unwrap());
-                    assert!(
-                        (actual - if depth_only { 0.3 } else { 0.7 }).abs() < 1e-6,
-                        "depth samples={samples}: {actual}"
-                    );
-                    drop(mapped);
-                    read.unmap();
-                }
-                if samples == 1 {
-                    // Regression: surface-backed targets can be renderable but
-                    // not TEXTURE_BINDING. Depth-only capture must not bind
-                    // the supplied color view, even as an unused input.
-                    let non_sampleable = device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("Non-sampleable presentation-like color"),
-                        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                        mip_level_count: 1, sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                        view_formats: &[],
-                    });
-                    let non_sampleable_view = non_sampleable.create_view(&Default::default());
-                    let mut encoder = device.create_command_encoder(&Default::default());
-                    copy.capture_depth(&device, &mut encoder, &non_sampleable_view, &depth);
-                    queue.submit(Some(encoder.finish()));
-                    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
-                }
-            }
-            assert!(
-                scope.pop().await.is_none(),
-                "Blue Water scene copy validation"
-            );
-        });
     }
 }

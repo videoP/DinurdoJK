@@ -1,8 +1,10 @@
 //! Resources for the native SingleLayerWaterComposite reflection adapter.
 //! HZB inputs are the same-frame scene without water, avoiding water self hits.
-pub const HZB_SHADER: &str = include_str!("river_hzb.wgsl");
-pub const TRACE_SHADER: &str = include_str!("river_ssr.wgsl");
-pub const SHADER: &str = include_str!("river_composite.wgsl");
+use crate::shader_host::{compute_pipeline, entry};
+
+pub const HZB_SHADER: &str = include_str!("slang/river_hzb.slang");
+pub const TRACE_SHADER: &str = include_str!("slang/river_ssr.slang");
+pub const SHADER: &str = include_str!("slang/river_composite.slang");
 
 pub struct DepthPyramid {
     pub view: wgpu::TextureView,
@@ -28,10 +30,6 @@ impl DepthPyramid {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("river HZB reduction"),
-            source: wgpu::ShaderSource::Wgsl(HZB_SHADER.into()),
-        });
         let views: Vec<_> = (0..levels)
             .map(|i| {
                 texture.create_view(&wgpu::TextureViewDescriptor {
@@ -44,14 +42,12 @@ impl DepthPyramid {
         let mut passes = Vec::new();
         for i in 0..levels {
             let first = i == 0;
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("river HZB"),
-                layout: None,
-                module: &shader,
-                entry_point: Some(if first { "first" } else { "reduce" }),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            let output = entry::output(2, wgpu::TextureFormat::R32Float, wgpu::TextureViewDimension::D2);
+            let pipeline = if first {
+                compute_pipeline(device, HZB_SHADER, "first", &[entry::depth(0), output])
+            } else {
+                compute_pipeline(device, HZB_SHADER, "reduce", &[entry::loaded(1, wgpu::TextureViewDimension::D2), output])
+            };
             let input = if first { depth } else { &views[i as usize - 1] };
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("river HZB mip"),

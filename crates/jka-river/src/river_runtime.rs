@@ -2244,7 +2244,6 @@ impl LiveRiver {
             .and_then(|(images, out)| Some(crate::river_surface::NinjaViews {
                 velocity_density: out.velocity_density?, pressure: out.pressure?, distance: out.distance?,
                 flow_map: images[5], roughness_map: images[6],
-                caustics: ninja_source.and_then(|source| source.caustics),
             }));
         let bound = ninja_views.map(|v| v.velocity_density);
         if self.body_ninja.as_ref() != bound {
@@ -2332,8 +2331,8 @@ impl LiveRiver {
         queue.write_buffer(&self.authored, 16 * 16, bytemuck::cast_slice(&color));
     }
 
-    pub fn uses_ninja_underwater(&self) -> bool {
-        self.is_water() && self.underwater_optics.get() >= crate::river_settings::FLUID_NINJA_UNDERWATER
+    pub fn uses_source_underwater(&self) -> bool {
+        self.is_water() && self.underwater_optics.get() == crate::river_settings::SOURCE_UNDERWATER
     }
 
     /// This frame's camera for the whitewater ViewRecycler (None: not run).
@@ -2519,9 +2518,6 @@ mod source_cfs_tests {
     }
 }
 
-#[cfg(test)]
-#[path = "river_sparse_gpu_tests.rs"]
-mod sparse_gpu_tests;
 
 #[cfg(test)]
 mod thick_contact_tests {

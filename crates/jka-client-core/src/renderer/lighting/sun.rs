@@ -1,0 +1,438 @@
+//! Lighting sun.
+use crate::renderer::{
+    Camera, DirectionalSun, EntityAmbientLightingMode, EntitySunRelight, Renderer, Vec3,
+    FALLBACK_SUN_COLOR, FALLBACK_SUN_DIRECTION, FALLBACK_SUN_INTENSITY,
+};
+
+/// Overcast approximation for the relit (not the authored) sun. Coverage is
+/// quantized to the Cloud UI's 5% increments so moving the slider cannot queue
+/// a fresh multi-ray lightmap bake for every sub-pixel input change. The residual
+/// 8% represents weak directional light penetrating a fully overcast sky; the
+/// authored indirect light remains the diffuse sky fill.
+pub(super) fn overcast_direct_fraction(coverage_steps: u8) -> f32 {
+    let coverage = f32::from(coverage_steps.min(20)) / 20.0;
+    1.0 - 0.92 * coverage.powf(1.35)
+}
+
+/// Positive Y means the sunlight travels downward from below the horizon.
+/// Twilight starts shortly before sunset and reaches full darkness ~10 degrees
+/// below the horizon. Using the existing celestial direction keeps manual time,
+/// locked axes and system-time sampling on exactly the same schedule.
+pub(super) fn vanilla_sky_night_fraction(sun_travel_y: f32) -> f32 {
+    let t = ((sun_travel_y + 0.04) / 0.22).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How strongly the sky lights falling rain and snow, 1 in daylight. `sky_peak`
+/// is the brightest linear channel of the skybox average. In stock JKA it is
+/// 0.17 or more for day skies and 0.04 or less for night skies, where the haze
+/// follows the sky (3x: the haze colour is about a third to a half grey).
+/// `night` is the relit night fraction; its gain is the luminance of the vanilla
+/// sky's 0.0125/0.01875/0.03 night tone.
+fn sky_air_light(sky_peak: Option<f32>, night: f32) -> f32 {
+    const NIGHT_GAIN: f32 = 0.0182;
+    let sky = sky_peak.map_or(1.0, |peak| {
+        let t = ((peak - 0.04) / 0.06).clamp(0.0, 1.0);
+        let day = t * t * (3.0 - 2.0 * t);
+        let dark = (3.0 * peak).clamp(0.0, 1.0);
+        dark + (1.0 - dark) * day
+    });
+    (sky * (1.0 + (NIGHT_GAIN - 1.0) * night)).max(0.01)
+}
+
+impl Renderer {
+    /// Brightness of the rain and snow haze, following the displayed sky.
+    pub(in crate::renderer) fn precipitation_air_light(&self) -> f32 {
+        let night = if self.sun_override || self.sky_backend != 0 {
+            vanilla_sky_night_fraction(self.active_sun().direction[1])
+        } else {
+            0.0
+        };
+        let skybox = self.world.as_ref()
+            .filter(|world| self.sky_backend == 0 && world.primary_skybox.is_some())
+            .map(|world| world.sky_average.into_iter().fold(0.0, f32::max));
+        sky_air_light(skybox, night)
+    }
+
+    /// r_fastsky flat color with the same night tone as the vanilla sky shader
+    /// (`vanilla_sky_night_tone` in bsp*.wgsl: 35% desaturation, then the
+    /// 0.0125/0.01875/0.03 gain at full night). Keep the constants identical.
+    /// Gated on Relight world only: fastsky wins over the Blue Water display, so
+    /// `sky_backend` is irrelevant here. Plain clear-color math, no extra pass.
+    pub(in crate::renderer) fn fast_sky_clear(&self) -> wgpu::Color {
+        let color = crate::renderer::fast_sky_clear_color(self.fast_sky);
+        if !self.sun_override {
+            return color;
+        }
+        let night = vanilla_sky_night_fraction(self.active_sun().direction[1]);
+        if night <= 0.0 {
+            return color;
+        }
+        let luminance = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+        let night = f64::from(night);
+        let tone = |c: f64, gain: f64| {
+            (c + (luminance - c) * night * 0.35) * (1.0 + (gain - 1.0) * night)
+        };
+        wgpu::Color {
+            r: tone(color.r, 0.0125),
+            g: tone(color.g, 0.01875),
+            b: tone(color.b, 0.03),
+            a: color.a,
+        }
+    }
+
+    /// This affects authored vanilla sky only while Relight world is enabled.
+    /// With relighting off, JKA sky retains its authored RGB output.
+    pub(in crate::renderer) fn vanilla_sky_night_strength(&self) -> f32 {
+        if self.sky_backend != 0 || !self.sun_override {
+            return 0.0;
+        }
+        vanilla_sky_night_fraction(self.active_sun().direction[1])
+    }
+
+    /// r_skyWorldGainMode inputs shared by every Blue Water world-gain consumer:
+    /// [mode, authored toward-sun Y, 1, 0]. The reference is the BSP's own baked
+    /// sun (q3map_sun, else the shadow-detected direction, which is searched for
+    /// automatically). While that is pending or rejected, assume a daytime map
+    /// (60 degrees) rather than leaving the gain flat.
+    pub(in crate::renderer) fn sky_gain_calibration(&self) -> [f32; 4] {
+        let reference = self.world.as_ref().filter(|world| !world.source_map)
+            .and_then(|world| world.sun_bake.baked_direction())
+            .map(|sun| -Vec3::from_array(sun.direction).normalize_or_zero().y)
+            .filter(|y| y.is_finite());
+        let direction_known = self.world.as_ref().filter(|world| !world.source_map)
+            .and_then(|world| world.sun_bake.baked_direction())
+            .is_some_and(|sun| Vec3::from_array(sun.direction).length_squared() > 1e-6);
+        let reference = reference.filter(|_| direction_known);
+        const ASSUMED_DAY_TOWARD_SUN_Y: f32 = 0.866;
+        [f32::from(self.sky_world_gain_mode.min(2)),
+            reference.unwrap_or(ASSUMED_DAY_TOWARD_SUN_Y), 1.0,
+            1.0]
+    }
+
+    /// Only relit BSPs inherit volumetric cloud coverage. Ordinary JKA
+    /// lightmaps/CSM retain their previous lighting without this feature.
+    pub(in crate::renderer) fn relight_cloud_coverage_steps(&self) -> u8 {
+        if self.sun_override && self.baked_sun_cache && self.clouds_enabled {
+            (self.cloud_coverage.clamp(0.0, 1.0) * 20.0).round() as u8
+        } else {
+            0
+        }
+    }
+
+    pub(in crate::renderer) fn relight_direct_fraction(&self) -> f32 {
+        overcast_direct_fraction(self.relight_cloud_coverage_steps())
+    }
+
+    /// No original RGB survives a zero residual contribution. Keep diagnostic
+    /// views available, and leave authored direction recovery for sky gain alone.
+    pub(in crate::renderer) fn authored_sun_removal_needed(&self) -> bool {
+        self.baked_indirect_scale > 0.0 || self.baked_sun_debug_mode != 0
+            || self.lightmap_signal != 0
+    }
+
+    /// Preserve the user's subtraction setting as a minimum. A cloud-covered
+    /// relit sky cannot retain the hard, authored sunlight that was baked under
+    /// clear conditions; remove progressively more of that original direct sun
+    /// before adding the soft replacement. Do not mutate the archived cvar.
+    pub(in crate::renderer) fn effective_baked_sun_removal(&self) -> f32 {
+        if !self.authored_sun_removal_needed() { return 0.0; }
+        if self.baked_sun_removal_contour {
+            return self.world.as_ref().and_then(|world| world.sun_bake.contour_masks.as_ref()).map_or(0.0, |_| super::original_sun::CONTOUR_MASK_SCALE);
+        }
+        if self.baked_sun_removal_auto {
+            // Pending or low-confidence calibration must not guess: preserve the BSP.
+            return self.world.as_ref().and_then(|world| world.sun_bake.auto_strength).unwrap_or(0.0);
+        }
+        self.baked_sun_removal.max(f32::from(self.relight_cloud_coverage_steps()) / 20.0)
+    }
+
+    /// Feeds the sun-to-head beam shown while the sun angles are edited. The head
+    /// is the local player's eye (actor origin + JKA standing view height); the
+    /// camera stands in when there is no local player (demos, free camera).
+    pub(in crate::renderer) fn update_sun_ray_preview(
+        &mut self,
+        camera: &Camera,
+        player_position: Option<Vec3>,
+    ) {
+        if !self.debug_volumes.sun_ray_enabled {
+            return;
+        }
+        const STANDING_VIEW_HEIGHT: f32 = 36.0;
+        let head = player_position
+            .map(|origin| origin + Vec3::Y * STANDING_VIEW_HEIGHT)
+            .unwrap_or(camera.position);
+        let sun = if self.debug_volumes.sun_ray_authored {
+            self.world
+                .as_ref()
+                .and_then(|world| world.sun_bake.baked_direction())
+                .unwrap_or_else(|| self.active_sun())
+        } else {
+            self.active_sun()
+        };
+        let light_direction = Vec3::from_array(sun.direction);
+        self.debug_volumes.update_sun_ray(
+            &self.device,
+            &self.queue,
+            head,
+            light_direction,
+            camera.position,
+            sun.color,
+        );
+    }
+
+    /// Visual/atmospheric sun may be customized without touching the BSP's
+    /// authored world light and its shadow/ambient reconstruction.
+    pub(in crate::renderer) fn active_sun(&self) -> DirectionalSun {
+        if self.sun_override || self.sky_sun_custom {
+            let mut sun = DirectionalSun::from_q3_angles(
+                self.resolved_sun_color(),
+                self.sun_intensity,
+                self.sun_yaw,
+                self.sun_pitch,
+            );
+            // Authored is the map's sun: q3map_sun position and intensity as well as hue.
+            if self.relight_sun_color_mode == 1 {
+                if let Some(map) = self.world.as_ref().and_then(|w| w.sun) {
+                    sun.direction = map.direction;
+                    sun.intensity = map.intensity;
+                }
+            }
+            return sun;
+        }
+        self.authored_sun()
+    }
+
+    /// The one sun color (visual and lighting), by r_relightSunColorMode:
+    /// Authored = the map's q3map_sun hue (and position, in `active_sun`), Custom = r_sunColor. Automatic is
+    /// the map hue for Vanilla; native skies keep r_sunColor as their visual
+    /// input and tint illumination in `relit_sun`. No map sun -> r_sunColor.
+    pub(in crate::renderer) fn resolved_sun_color(&self) -> [f32; 3] {
+        let authored = self.world.as_ref().and_then(|w| w.sun).map(|s| {
+            let peak = s.color.into_iter().fold(0.0f32, f32::max);
+            if peak > 1e-6 { s.color.map(|c| (c / peak).clamp(0.0, 1.0)) } else { [1.0; 3] }
+        });
+        match self.relight_sun_color_mode {
+            1 => authored.unwrap_or(self.sun_color),
+            0 if self.sky_backend == 0 => authored.unwrap_or(self.sun_color),
+            _ => self.sun_color,
+        }
+    }
+
+    /// Original map sun for world lighting when Relight world is disabled.
+    pub(in crate::renderer) fn authored_sun(&self) -> DirectionalSun {
+        self.world
+            .as_ref()
+            .and_then(|world| world.sun)
+            .unwrap_or(DirectionalSun {
+                direction: FALLBACK_SUN_DIRECTION,
+                color: FALLBACK_SUN_COLOR,
+                intensity: FALLBACK_SUN_INTENSITY,
+            })
+    }
+
+    /// The installed Ponlai snapshot already computed upstream's atmospheric
+    /// key hue. Keep the host intensity, direction, and horizon fade unchanged.
+    pub(in crate::renderer) fn ponlai_solar_tint(&self, sun: &mut DirectionalSun) {
+        if self.sky_backend != 2 || sun.direction[1] >= 0.0 { return; }
+        if let Some(light) = self.ponlai_relight.light().filter(|light| !light.night) {
+            sun.color = light.color.to_array();
+        }
+    }
+
+    /// Keep the editor's authored sun for the atmosphere and GUI, but stop
+    /// injecting real-time sunlight into the BSP after it sets. This does not
+    /// alter the map's baked lightmap (which requires baked-sun removal).
+    pub(in crate::renderer) fn relit_sun(&self) -> DirectionalSun {
+        let mut sun = if self.sun_override { self.active_sun() } else { self.authored_sun() };
+        if self.sun_override {
+            // Both sky backends share the sun's horizon. `direction` is
+            // light travel, so positive Y is below the horizon.
+            // Fade across the horizon instead of instantaneously popping.
+            sun.intensity *= (-sun.direction[1] / 0.035).clamp(0.0, 1.0) * self.sun_light_scale;
+            // active_sun already carries the resolved color. Automatic on a
+            // native sky lights with that sky's own solar hue.
+            if self.relight_sun_color_mode == 0 && self.sky_backend != 0 {
+                if let Some(light) = self.native_relight_sky_light().filter(|l| !l.night) {
+                    sun.color = light.color.to_array();
+                }
+            }
+            let peak = sun.color.into_iter().fold(0.0f32, f32::max);
+            if peak > 1e-8 { sun.color = sun.color.map(|c| c.max(0.0) / peak); }
+            // Snow weather shifts the relit sun, so the map and the snow share it.
+            sun = self.snow_shift_sun(sun);
+        }
+        sun
+    }
+
+    /// Whether the runtime celestial key light (`runtime_sun_radiance.w`) can be
+    /// on. Settings-derived only: the sun or moon direction comes from the sun
+    /// editor or the map, so this changes only when those settings do.
+    pub(in crate::renderer) fn runtime_celestial_enabled(&self) -> bool {
+        self.sun_lighting || (self.sun_override && self.blue_water_night())
+    }
+
+    pub(in crate::renderer) fn blue_water_night(&self) -> bool {
+        // Relighting owns the celestial key, independently of the sky display.
+        (self.sun_override || self.sky_backend != 0) && self.active_sun().direction[1] >= 0.0
+    }
+
+    /// The direct light used by BSP Relighting, static-sun composition, and
+    /// entity-sun replacement. One celestial key light at a time. Moon intensity
+    /// uses the native Blue Water intensity units, converted to the same
+    /// reference scale as the sun editor (255 Q3 units = native 6.6).
+    pub(in crate::renderer) fn relit_celestial(&self) -> DirectionalSun {
+        let mut light = self.relit_sun();
+        if self.sun_override && self.blue_water_night() {
+            light.intensity = 0.0; // No lingering direct sunlight after sunset.
+            if let Some(toward_moon) = self.blue_water_moon_toward() {
+                light.direction = (-toward_moon).to_array();
+                light.color = [0.70, 0.82, 1.0];
+                light.intensity = self.blue_water_environment.effective_moon_intensity() * (255.0 / crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY);
+            }
+        }
+        // Clouds scatter the celestial key into the diffuse sky. Keep the
+        // original indirect lightmap (sky fill), rather than blackening the map.
+        light.intensity *= self.relight_direct_fraction();
+        light
+    }
+
+    /// Moon direction is derived from the SAME position model the Moon editor
+    /// displays. `Sky::light()` is not an authoritative moon source: it can
+    /// report the selected solar light even after sunset.
+    pub(in crate::renderer) fn blue_water_moon_toward(&self) -> Option<Vec3> {
+        if !self.blue_water_night() { return None; }
+        let (elevation, azimuth) = self.blue_water_moon_angles();
+        if elevation <= 0.0 { return None; }
+        Some(moon_vector(elevation, azimuth))
+    }
+
+    /// The Moon editor's position (degrees), without night or horizon gating.
+    pub(in crate::renderer) fn blue_water_moon_angles(&self) -> (f64, f64) {
+        let s = self.blue_water_environment.sanitize();
+        let (elevation, azimuth) = if s.moon_custom {
+            (f64::from(s.moon_elevation), f64::from(s.moon_azimuth))
+        } else {
+            let [yaw, pitch] = self.active_sun().q3_angles();
+            let mut celestial = ::blue_water_sky::state::CelestialModel::default();
+            celestial.set(f64::from(pitch), f64::from((yaw + 90.0).rem_euclid(360.0)), f64::from(s.moon_phase));
+            ::blue_water_sky::state::angles_of(celestial.moon)
+        };
+        (elevation, azimuth)
+    }
+
+    /// One existing cascade set: at night it follows the moon if moonlight is
+    /// enabled and the moon is up, otherwise it keeps the sun. No extra pass.
+    pub(in crate::renderer) fn blue_water_moon_shadow_direction(&self) -> Option<Vec3> {
+        if !(self.sun_override || self.blue_water_environment.world_lighting > 0.0)
+            || !self.cascaded_shadows_enabled
+            || self.blue_water_environment.effective_moon_intensity() <= 0.0
+        { return None; }
+        self.blue_water_moon_toward().map(|toward| -toward)
+    }
+
+    pub(in crate::renderer) fn shadow_celestial_direction(&self) -> Vec3 {
+        self.blue_water_moon_shadow_direction().unwrap_or_else(|| {
+            Vec3::from_array(self.active_sun().direction).normalize_or_zero()
+        })
+    }
+
+    /// Relit water shares the physical environment even when its dome is hidden.
+    /// Without relighting, preserve the selected sky's original water lighting.
+    pub(in crate::renderer) fn river_scene_sun(&self) -> Option<crate::river_slw::SceneSun> {
+        if self.sky_backend == 2 {
+            if let Some(light) = self.ponlai_relight.light() {
+                return crate::river_slw::SceneSun::blue_water(
+                    light.direction.to_array(), light.color.to_array(), light.intensity);
+            }
+        } else if self.sun_override || self.sky_backend == 1 {
+            if let Some(atmosphere) = &self.blue_water_sky {
+                let light = atmosphere.sky.light();
+                return crate::river_slw::SceneSun::blue_water(
+                    light.direction.to_array(),
+                    light.color.to_array(),
+                    light.intensity,
+                );
+            }
+        }
+        let sun = self.active_sun();
+        crate::river_slw::SceneSun::classic(sun.direction, sun.color, sun.intensity)
+    }
+
+    /// Sun swap for the entity lightgrid: strips the map's baked sun share out of
+    /// each probe sample and lights entities with `active_sun()` instead. None
+    /// when neither relighting nor the legacy switch is on, classic entity
+    /// lighting isn't selected, or the map has no authored sun.
+    pub(in crate::renderer) fn entity_sun_relight(&self) -> Option<EntitySunRelight> {
+        if !(self.sun_override || self.entity_sun_lighting)
+            || self.dynamic_model_renderer.entity_ambient_lighting
+                != EntityAmbientLightingMode::BspLightgridClassic
+        {
+            return None;
+        }
+        let world = self.world.as_ref()?;
+        let map_sun = world.sun?;
+        let map_toward_sun = world.entity_light_grid.as_ref()?.map_toward_sun()?;
+        let sun = self.relit_celestial();
+        let toward_sun = Vec3::from_array(sun.direction).normalize_or_zero() * -1.0;
+        if toward_sun == Vec3::ZERO {
+            return None;
+        }
+        // Radiance ratio, per channel. The floor keeps a near-zero map channel
+        // (a strongly tinted map sun) from exploding the ratio; the probe's
+        // baked share is ~0 in that channel too, so the floor costs nothing.
+        let radiance = |sun: &DirectionalSun| Vec3::from_array(sun.color) * sun.intensity;
+        let baked = radiance(&map_sun);
+        let floor = (baked.max_element() * 0.05).max(1e-4);
+        let gain = (radiance(&sun) / baked.max(Vec3::splat(floor))).min(Vec3::splat(16.0));
+        Some(EntitySunRelight {
+            map_toward_sun,
+            toward_sun: toward_sun.to_array(),
+            gain: gain.to_array(),
+        })
+    }
+
+    /// The original probes remain immutable. Model preparation samples this
+    /// one cached replacement in either relighting mode, without relighting
+    /// every player's sampled probe again on every frame.
+    pub(in crate::renderer) fn sync_entity_lightgrid_relight(&mut self) {
+        let relight = if self.sun_override { self.entity_sun_relight() } else { None };
+        if self.sun_bake_deferred && relight.is_some() { return; }
+        if let Some(grid) = self.world.as_mut().and_then(|world| world.entity_light_grid.as_mut()) {
+            grid.sync_sun_relight(relight.map(|light| (light.map_toward_sun, light.toward_sun, light.gain)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod overcast_tests {
+    use super::overcast_direct_fraction;
+
+    #[test]
+    fn overcast_attenuates_sun_without_removing_ambient_fill() {
+        assert_eq!(overcast_direct_fraction(0), 1.0);
+        assert!(overcast_direct_fraction(10) < 1.0);
+        assert!(overcast_direct_fraction(10) > overcast_direct_fraction(20));
+        assert!((overcast_direct_fraction(20) - 0.08).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod vanilla_sky_night_tests {
+    use super::vanilla_sky_night_fraction;
+
+    #[test]
+    fn daytime_preserves_original_sky_and_twilight_is_smooth() {
+        assert_eq!(vanilla_sky_night_fraction(-0.4), 0.0);
+        assert_eq!(vanilla_sky_night_fraction(-0.04), 0.0);
+        assert!((vanilla_sky_night_fraction(0.07) - 0.5).abs() < 1e-5);
+        assert_eq!(vanilla_sky_night_fraction(0.18), 1.0);
+        assert_eq!(vanilla_sky_night_fraction(0.6), 1.0);
+    }
+}
+
+/// Renderer-space direction toward the moon from the Moon editor's angles.
+pub(in crate::renderer) fn moon_vector(elevation: f64, azimuth: f64) -> Vec3 {
+    let (e, a) = ((elevation as f32).to_radians(), (azimuth as f32).to_radians());
+    Vec3::new(e.cos() * a.sin(), e.sin(), e.cos() * a.cos())
+}

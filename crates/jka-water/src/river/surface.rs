@@ -5,18 +5,9 @@
 
 use super::{material::Motion, wave_advection::Height};
 
-pub const SHADER: &str = include_str!("surface.wgsl");
-
 /// Requires native material outputs, the shared FFT texture and real foam pins.
 /// Includes fragment derivatives; use only from a fragment entry point.
-pub fn fragment_shader() -> String {
-    [
-        super::material::SHADER,
-        super::wave_advection::SHADER,
-        SHADER,
-    ]
-    .join("\n")
-}
+pub const SLANG: &str = include_str!("slang/surface.slang");
 
 /// The two advection calls use different scale/mip pins, even when their native
 /// default scales coincide. WPO's camera fade does not attenuate its normal.

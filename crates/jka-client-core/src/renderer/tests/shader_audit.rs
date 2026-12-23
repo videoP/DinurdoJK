@@ -1,0 +1,733 @@
+//! Specialization audit for the world shaders.
+//!
+//! `WorldShaderVariantKey` turns settings into WGSL `override` constants, and the
+//! pipeline cache compiles one specialized pipeline per key. That only removes a
+//! feature if the shader guards it with an override. A feature guarded by a
+//! runtime uniform test (`if (weather_surface.puddle.x > 0.001)`) is compiled into
+//! every variant and costs registers and code even while it is off. Nothing fails
+//! when that happens; the only symptom is a frame-time gap against the lean path.
+//!
+//! This audit specializes the all-features-off ("minimal") key exactly as the
+//! pipeline cache would, folds every branch decided by the constants, and reports
+//! what is left in the fragment and vertex entry points: live code size, bindings
+//! still used, and branches that still depend on a settings uniform. The
+//! settings-driven branches are checked against a reviewed allow-list, so a new
+//! feature that forgets its override fails here instead of showing up as a
+//! benchmark regression. `bsp_fast.wgsl` is analysed the same way as the
+//! reference the unified path is being compared with.
+//!
+//! Run `cargo test -p DinurdoJK --release shader_audit -- --nocapture` for the
+//! full report.
+
+use crate::material_flags::*;
+use super::{compose_world_shader, WorldShaderVariantKey};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use wgpu::naga::{
+    self, AddressSpace, Arena, BinaryOperator, Block, Expression, Function, Handle, Literal,
+    Module, ShaderStage, Statement, UnaryOperator,
+};
+
+/// Uniform/storage globals that legitimately vary per draw rather than per
+/// setting. Branches that depend only on these are not audited.
+const PER_DRAW_GLOBALS: &[&str] = &["material"];
+
+/// Locals currently holding a known constant. naga lowers `a || b` / `a && b` into
+/// a temporary local and an `if`, so conditions are often `Load(local)`.
+type Env = HashMap<Handle<naga::LocalVariable>, Value>;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Value {
+    Bool(bool),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+}
+
+fn literal(value: &Literal) -> Option<Value> {
+    match *value {
+        Literal::Bool(v) => Some(Value::Bool(v)),
+        Literal::U32(v) => Some(Value::U32(v)),
+        Literal::I32(v) => Some(Value::I32(v)),
+        Literal::F32(v) => Some(Value::F32(v)),
+        _ => None,
+    }
+}
+
+/// Constant-folds the small expression subset override-driven conditions use.
+fn eval(
+    module: &Module,
+    arena: &Arena<Expression>,
+    env: &Env,
+    handle: Handle<Expression>,
+) -> Option<Value> {
+    match &arena[handle] {
+        Expression::Literal(value) => literal(value),
+        Expression::Constant(constant) => eval(
+            module,
+            &module.global_expressions,
+            &Env::new(),
+            module.constants[*constant].init,
+        ),
+        Expression::Select {
+            condition,
+            accept,
+            reject,
+        } => match eval(module, arena, env, *condition)? {
+            Value::Bool(true) => eval(module, arena, env, *accept),
+            Value::Bool(false) => eval(module, arena, env, *reject),
+            _ => None,
+        },
+        Expression::Load { pointer } => match &arena[*pointer] {
+            Expression::LocalVariable(local) => env.get(local).copied(),
+            _ => None,
+        },
+        Expression::Unary {
+            op: UnaryOperator::LogicalNot,
+            expr,
+        } => match eval(module, arena, env, *expr)? {
+            Value::Bool(value) => Some(Value::Bool(!value)),
+            _ => None,
+        },
+        Expression::Binary { op, left, right } => {
+            let left = eval(module, arena, env, *left);
+            let right = eval(module, arena, env, *right);
+            match op {
+                BinaryOperator::LogicalAnd => {
+                    if left == Some(Value::Bool(false)) || right == Some(Value::Bool(false)) {
+                        Some(Value::Bool(false))
+                    } else if left == Some(Value::Bool(true)) && right == Some(Value::Bool(true)) {
+                        Some(Value::Bool(true))
+                    } else {
+                        None
+                    }
+                }
+                BinaryOperator::LogicalOr => {
+                    if left == Some(Value::Bool(true)) || right == Some(Value::Bool(true)) {
+                        Some(Value::Bool(true))
+                    } else if left == Some(Value::Bool(false)) && right == Some(Value::Bool(false))
+                    {
+                        Some(Value::Bool(false))
+                    } else {
+                        None
+                    }
+                }
+                BinaryOperator::And | BinaryOperator::InclusiveOr | BinaryOperator::ExclusiveOr => {
+                    match (left?, right?) {
+                        (Value::U32(a), Value::U32(b)) => Some(Value::U32(match op {
+                            BinaryOperator::And => a & b,
+                            BinaryOperator::InclusiveOr => a | b,
+                            _ => a ^ b,
+                        })),
+                        _ => None,
+                    }
+                }
+                _ => compare(*op, left?, right?),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn compare(op: BinaryOperator, left: Value, right: Value) -> Option<Value> {
+    use std::cmp::Ordering;
+    let ordering = match (left, right) {
+        (Value::U32(a), Value::U32(b)) => a.cmp(&b),
+        (Value::I32(a), Value::I32(b)) => a.cmp(&b),
+        (Value::F32(a), Value::F32(b)) => a.partial_cmp(&b)?,
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(&b),
+        _ => return None,
+    };
+    Some(Value::Bool(match op {
+        BinaryOperator::Equal => ordering == Ordering::Equal,
+        BinaryOperator::NotEqual => ordering != Ordering::Equal,
+        BinaryOperator::Less => ordering == Ordering::Less,
+        BinaryOperator::LessEqual => ordering != Ordering::Greater,
+        BinaryOperator::Greater => ordering == Ordering::Greater,
+        BinaryOperator::GreaterEqual => ordering != Ordering::Less,
+        _ => return None,
+    }))
+}
+
+fn children(expression: &Expression, out: &mut Vec<Handle<Expression>>) {
+    match expression {
+        Expression::Access { base, index } => out.extend([*base, *index]),
+        Expression::AccessIndex { base, .. } => out.push(*base),
+        Expression::Splat { value, .. } => out.push(*value),
+        Expression::Swizzle { vector, .. } => out.push(*vector),
+        Expression::Load { pointer } => out.push(*pointer),
+        Expression::Unary { expr, .. } => out.push(*expr),
+        Expression::Binary { left, right, .. } => out.extend([*left, *right]),
+        Expression::Select {
+            condition,
+            accept,
+            reject,
+        } => out.extend([*condition, *accept, *reject]),
+        Expression::Math {
+            arg,
+            arg1,
+            arg2,
+            arg3,
+            ..
+        } => {
+            out.push(*arg);
+            out.extend(arg1.iter().chain(arg2.iter()).chain(arg3.iter()).copied());
+        }
+        Expression::As { expr, .. } => out.push(*expr),
+        Expression::Derivative { expr, .. } => out.push(*expr),
+        Expression::Relational { argument, .. } => out.push(*argument),
+        Expression::Compose { components, .. } => out.extend(components.iter().copied()),
+        Expression::ImageSample {
+            image,
+            sampler,
+            coordinate,
+            array_index,
+            ..
+        } => {
+            out.extend([*image, *sampler, *coordinate]);
+            out.extend(array_index.iter().copied());
+        }
+        Expression::ImageLoad {
+            image,
+            coordinate,
+            array_index,
+            ..
+        } => {
+            out.extend([*image, *coordinate]);
+            out.extend(array_index.iter().copied());
+        }
+        Expression::ImageQuery { image, .. } => out.push(*image),
+        Expression::ArrayLength(pointer) => out.push(*pointer),
+        _ => {}
+    }
+}
+
+fn stored_locals(
+    block: &Block,
+    function: &Function,
+    out: &mut BTreeSet<Handle<naga::LocalVariable>>,
+) {
+    for statement in block.iter() {
+        match statement {
+            Statement::Store { pointer, .. } => {
+                if let Expression::LocalVariable(local) = &function.expressions[*pointer] {
+                    out.insert(*local);
+                }
+            }
+            Statement::Block(inner) => stored_locals(inner, function, out),
+            Statement::If { accept, reject, .. } => {
+                stored_locals(accept, function, out);
+                stored_locals(reject, function, out);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    stored_locals(&case.body, function, out);
+                }
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                stored_locals(body, function, out);
+                stored_locals(continuing, function, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What remains of one entry point after specialization.
+#[derive(Default)]
+struct Report {
+    live_functions: BTreeSet<String>,
+    emitted_expressions: usize,
+    /// Live expressions by function, to show where a lean-vs-fast gap sits.
+    per_function: BTreeMap<String, usize>,
+    bindings: BTreeSet<String>,
+    /// Runtime branches whose condition reads a settings uniform.
+    settings_branches: BTreeMap<String, u32>,
+    /// Runtime branches that depend only on per-draw / per-fragment data.
+    other_branches: u32,
+}
+
+struct Audit<'a> {
+    module: &'a Module,
+    visited: BTreeSet<Handle<Function>>,
+    globals: BTreeSet<Handle<naga::GlobalVariable>>,
+    report: Report,
+}
+
+impl<'a> Audit<'a> {
+    fn global_name(&self, handle: Handle<naga::GlobalVariable>) -> String {
+        self.module.global_variables[handle]
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("global{}", handle.index()))
+    }
+
+    fn is_settings_global(&self, name: &str) -> bool {
+        !PER_DRAW_GLOBALS.contains(&name)
+            && self.module.global_variables.iter().any(|(_, global)| {
+                global.name.as_deref() == Some(name)
+                    && matches!(
+                        global.space,
+                        AddressSpace::Uniform | AddressSpace::Storage { .. }
+                    )
+            })
+    }
+
+    fn collect_globals(&mut self, function: &Function, root: Handle<Expression>) {
+        let mut stack = vec![root];
+        let mut seen = BTreeSet::new();
+        while let Some(handle) = stack.pop() {
+            if !seen.insert(handle) {
+                continue;
+            }
+            let expression = &function.expressions[handle];
+            if let Expression::GlobalVariable(global) = expression {
+                self.globals.insert(*global);
+            }
+            children(expression, &mut stack);
+        }
+    }
+
+    /// `global.member` for loads through a global, e.g. `camera.render_flags`.
+    fn path(&self, function: &Function, handle: Handle<Expression>) -> Option<String> {
+        match &function.expressions[handle] {
+            Expression::GlobalVariable(global) => Some(self.global_name(*global)),
+            Expression::AccessIndex { base, index } => {
+                let base_path = self.path(function, *base)?;
+                if let Expression::GlobalVariable(global) = &function.expressions[*base] {
+                    let ty = self.module.global_variables[*global].ty;
+                    if let naga::TypeInner::Struct { members, .. } = &self.module.types[ty].inner {
+                        if let Some(name) =
+                            members.get(*index as usize).and_then(|m| m.name.as_ref())
+                        {
+                            return Some(format!("{base_path}.{name}"));
+                        }
+                    }
+                }
+                Some(base_path)
+            }
+            Expression::Access { base, .. } => self.path(function, *base),
+            _ => None,
+        }
+    }
+
+    fn dependencies(
+        &self,
+        function: &Function,
+        handle: Handle<Expression>,
+        calls: &HashMap<Handle<Expression>, String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        match &function.expressions[handle] {
+            Expression::Literal(_) | Expression::Constant(_) | Expression::ZeroValue(_) => {}
+            Expression::FunctionArgument(_) => {
+                out.insert("arg".to_owned());
+            }
+            Expression::LocalVariable(_) => {
+                out.insert("local".to_owned());
+            }
+            Expression::CallResult(_) => {
+                out.insert(format!(
+                    "callee:{}",
+                    calls.get(&handle).map_or("?", String::as_str)
+                ));
+            }
+            expression => {
+                if let Some(path) = self.path(function, handle) {
+                    out.insert(path);
+                    return;
+                }
+                let mut next = Vec::new();
+                children(expression, &mut next);
+                for child in next {
+                    self.dependencies(function, child, calls, out);
+                }
+            }
+        }
+    }
+
+    fn record_branch(
+        &mut self,
+        function: &Function,
+        name: &str,
+        condition: Handle<Expression>,
+        calls: &HashMap<Handle<Expression>, String>,
+    ) {
+        let mut deps = BTreeSet::new();
+        self.dependencies(function, condition, calls, &mut deps);
+        let settings: Vec<&String> = deps
+            .iter()
+            .filter(|dep| {
+                dep.split('.')
+                    .next()
+                    .is_some_and(|global| self.is_settings_global(global))
+            })
+            .collect();
+        if settings.is_empty() {
+            self.report.other_branches += 1;
+        } else {
+            let joined = settings
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            *self
+                .report
+                .settings_branches
+                .entry(format!("{name}: {joined}"))
+                .or_default() += 1;
+        }
+    }
+
+    fn audit_function(
+        &mut self,
+        name: &str,
+        function: &Function,
+        handle: Option<Handle<Function>>,
+    ) {
+        if let Some(handle) = handle {
+            if !self.visited.insert(handle) {
+                return;
+            }
+        }
+        self.report.live_functions.insert(name.to_owned());
+        let mut calls = HashMap::new();
+        let mut env = Env::new();
+        for (local, variable) in function.local_variables.iter() {
+            if let Some(init) = variable.init {
+                if let Some(value) = eval(self.module, &function.expressions, &env, init) {
+                    env.insert(local, value);
+                }
+            }
+        }
+        self.walk(function, name, &function.body, &mut calls, &mut env);
+    }
+
+    /// Returns true when the block always ends the path (return/discard/break).
+    fn walk(
+        &mut self,
+        function: &Function,
+        name: &str,
+        block: &Block,
+        calls: &mut HashMap<Handle<Expression>, String>,
+        env: &mut Env,
+    ) -> bool {
+        for statement in block.iter() {
+            match statement {
+                Statement::Emit(range) => {
+                    for handle in range.clone() {
+                        self.report.emitted_expressions += 1;
+                        *self.report.per_function.entry(name.to_owned()).or_default() += 1;
+                        self.collect_globals(function, handle);
+                    }
+                }
+                Statement::Block(inner) => {
+                    if self.walk(function, name, inner, calls, env) {
+                        return true;
+                    }
+                }
+                Statement::If {
+                    condition,
+                    accept,
+                    reject,
+                } => {
+                    match eval(self.module, &function.expressions, env, *condition) {
+                        Some(Value::Bool(true)) => {
+                            if self.walk(function, name, accept, calls, env) {
+                                return true;
+                            }
+                        }
+                        Some(Value::Bool(false)) => {
+                            if self.walk(function, name, reject, calls, env) {
+                                return true;
+                            }
+                        }
+                        _ => {
+                            self.record_branch(function, name, *condition, calls);
+                            self.collect_globals(function, *condition);
+                            let mut assigned = BTreeSet::new();
+                            stored_locals(accept, function, &mut assigned);
+                            stored_locals(reject, function, &mut assigned);
+                            let mut accept_env = env.clone();
+                            let mut reject_env = env.clone();
+                            let accepted =
+                                self.walk(function, name, accept, calls, &mut accept_env);
+                            let rejected =
+                                self.walk(function, name, reject, calls, &mut reject_env);
+                            // Join: a local keeps its constant when every path that
+                            // reaches the join agrees (`x && false` stores false on both).
+                            for local in &assigned {
+                                let accept_value = accept_env.get(local).copied();
+                                let reject_value = reject_env.get(local).copied();
+                                let joined = match (accepted, rejected) {
+                                    (true, false) => reject_value,
+                                    (false, true) => accept_value,
+                                    _ if accept_value == reject_value => accept_value,
+                                    _ => None,
+                                };
+                                match joined {
+                                    Some(value) => {
+                                        env.insert(*local, value);
+                                    }
+                                    None => {
+                                        env.remove(local);
+                                    }
+                                }
+                            }
+                            if accepted && rejected {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                Statement::Switch { selector, cases } => {
+                    self.collect_globals(function, *selector);
+                    let mut assigned = BTreeSet::new();
+                    for case in cases {
+                        stored_locals(&case.body, function, &mut assigned);
+                        let mut case_env = env.clone();
+                        self.walk(function, name, &case.body, calls, &mut case_env);
+                    }
+                    for local in &assigned {
+                        env.remove(local);
+                    }
+                }
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
+                    let mut assigned = BTreeSet::new();
+                    stored_locals(body, function, &mut assigned);
+                    stored_locals(continuing, function, &mut assigned);
+                    for local in &assigned {
+                        env.remove(local);
+                    }
+                    let mut body_env = env.clone();
+                    self.walk(function, name, body, calls, &mut body_env);
+                    let mut continuing_env = env.clone();
+                    self.walk(function, name, continuing, calls, &mut continuing_env);
+                    if let Some(condition) = break_if {
+                        self.collect_globals(function, *condition);
+                    }
+                }
+                Statement::Return { value } => {
+                    if let Some(value) = value {
+                        self.collect_globals(function, *value);
+                    }
+                    return true;
+                }
+                Statement::Kill | Statement::Break | Statement::Continue => return true,
+                Statement::Store { pointer, value } => {
+                    self.collect_globals(function, *pointer);
+                    self.collect_globals(function, *value);
+                    if let Expression::LocalVariable(local) = &function.expressions[*pointer] {
+                        match eval(self.module, &function.expressions, env, *value) {
+                            Some(known) => {
+                                env.insert(*local, known);
+                            }
+                            None => {
+                                env.remove(local);
+                            }
+                        }
+                    }
+                }
+                Statement::Call {
+                    function: callee,
+                    arguments,
+                    result,
+                } => {
+                    for argument in arguments {
+                        self.collect_globals(function, *argument);
+                    }
+                    let callee_name = self.module.functions[*callee]
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("fn{}", callee.index()));
+                    if let Some(result) = result {
+                        calls.insert(*result, callee_name.clone());
+                    }
+                    let module = self.module;
+                    self.audit_function(&callee_name, &module.functions[*callee], Some(*callee));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+/// The all-features-off key: what a Minimal preset on a dry, unfogged map asks for.
+/// Every field is spelled out so adding a key field forces this test to be updated.
+fn minimal_key() -> WorldShaderVariantKey {
+    WorldShaderVariantKey {
+        shader_input_mode: 0,
+        jk2_legacy_color: false,
+        pbr: false,
+        pom: false,
+        pbr_shared_material_eval: false,
+        pbr_shared_tangent_frame: false,
+        pom_mip_aware: false,
+        pom_adaptive_steps: false,
+        pbr_companion_sampler: false,
+        pbr_vertex_lightgrid: false,
+        point_lights: false,
+        lean_point_lights: false,
+        map_light_simulation: false,
+        source_map_world: false,
+        legacy_dlights: false,
+        vertex_dlights: false,
+        area_lights: false,
+        irradiance_volume: false,
+        live_gi: false,
+        cached_world_gi: false,
+        local_shadows: false,
+        cascaded_shadows: false,
+        ray_traced_shadows: false,
+
+        rt_receiver_glass: false,
+        planar_reflections: false,
+        legacy_fog: false,
+        jump_shade: false,
+        ocean: false,
+        weather_surface: false,
+        weather_debug: false,
+        classic_render_flags: false,
+        static_bsp_ao: false,
+        static_bsp_ao_atlas: false,
+        baked_sun_relight: false,
+        runtime_celestial: false,
+        forward_cloud_shadows: false,
+        water_caustics: false,
+        tidewater_lighting: false,
+        planar_debug: false,
+        deluxe: false,
+        deluxe_specular: false,
+        detail_textures_enabled: false,
+        surface_deformation: false,
+        snow_ground: false,
+        dynamic_light_debug: false,
+        material_map_debug: 0,
+        material_specialization: false,
+        minimal_entries: false,
+        program_mode: super::world::programs::WorldProgramMode::Specialized,
+        material_reduction: false,
+        sky_debug: false,
+    }
+}
+
+/// Regression: toggling the isolated OpenJK Legacy projected-dlight pass must
+/// not create a distinct *base-world* shader program. In contrast, the Legacy
+/// projected-light entry point still has the authored feature enabled.
+#[test]
+fn legacy_light_per_pass_specialization_key() {
+    let mut legacy = minimal_key();
+    legacy.legacy_dlights = true;
+    let off = legacy.base_pass_key();
+    assert_eq!(off, minimal_key());
+    assert_eq!(off.compilation_constants(), minimal_key().compilation_constants());
+    assert_ne!(legacy.compilation_constants(), off.compilation_constants());
+    assert_eq!(
+        legacy.compilation_constants().into_iter()
+            .find(|(name, _)| *name == "ENABLE_LEGACY_DLIGHTS").map(|(_, value)| value),
+        Some(1.0),
+    );
+    assert_eq!(
+        off.compilation_constants().into_iter()
+            .find(|(name, _)| *name == "ENABLE_LEGACY_DLIGHTS").map(|(_, value)| value),
+        Some(0.0),
+    );
+    // Other visual features, and in particular ray-tracing and planar
+    // reflection specialization, MUST still require distinct shaders.
+    let mut with_gi = legacy;
+    with_gi.irradiance_volume = true;
+    assert_ne!(with_gi.base_pass_key(), off);
+    let mut with_rt = legacy;
+    with_rt.ray_traced_shadows = true;
+    assert_ne!(with_rt.base_pass_key(), off);
+    let mut with_reflections = legacy;
+    with_reflections.planar_reflections = true;
+    assert_ne!(with_reflections.base_pass_key(), off);
+}
+
+/// Effective per-pass PSO identities are stricter than the user-settings key:
+/// only the *separate* Legacy additive pass may differ while the base shader
+/// remains identical. The new cache must never alias changed shaders, formats,
+/// sample counts, or blend/depth/cull state.
+#[test]
+fn world_pass_pipeline_dependencies_are_exact() {
+    use super::{WorldPassPipelineIdentity, WorldPipelinePass};
+    let minimal = minimal_key();
+    let mut legacy = minimal;
+    legacy.legacy_dlights = true;
+    let native = super::ocean_pipeline_key();
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let make = |variant, pass, key, f, msaa| {
+        WorldPassPipelineIdentity::new(variant, pass, key, f, msaa)
+    };
+    let base = WorldPipelinePass::Base { authored_fog: false };
+    assert_eq!(make(minimal, base, native, format, 1),
+               make(legacy, base, native, format, 1));
+    assert_ne!(make(minimal, WorldPipelinePass::LegacyDlight, native, format, 1),
+               make(legacy, WorldPipelinePass::LegacyDlight, native, format, 1));
+    assert_ne!(make(minimal, base, native, format, 1),
+               make(minimal, WorldPipelinePass::Reflection { authored_fog: false }, native, format, 1));
+    assert_ne!(make(minimal, base, native, format, 1),
+               make(minimal, base, native, wgpu::TextureFormat::Bgra8UnormSrgb, 1));
+    assert_ne!(make(minimal, base, native, format, 1),
+               make(minimal, base, native, format, 4));
+    let mut other_key = native;
+    other_key.depth_equal = !other_key.depth_equal;
+    assert_ne!(make(minimal, base, native, format, 1),
+               make(minimal, base, other_key, format, 1));
+    let mut gi = minimal;
+    gi.irradiance_volume = true;
+    assert_ne!(make(minimal, base, native, format, 1),
+               make(gi, base, native, format, 1));
+    let mut rt = minimal;
+    rt.ray_traced_shadows = true;
+    assert_ne!(make(minimal, base, native, format, 1),
+               make(rt, base, native, format, 1));
+    let mut deluxe = minimal;
+    deluxe.deluxe = true;
+    assert_ne!(make(minimal, base, native, format, 1),
+               make(deluxe, base, native, format, 1));
+    assert_ne!(make(minimal, base, native, format, 1),
+               make(minimal, WorldPipelinePass::Base { authored_fog: true }, native, format, 1));
+}
+
+#[test]
+fn material_fragment_key_narrows_only_compiled_out_bits() {
+    use super::MaterialFragmentKey;
+    let pbr_normal_map = 8;
+    let planar = 4096;
+    let full = MaterialFragmentKey::from_material([0, 0, 2 | pbr_normal_map | planar, 2 | 4], 0.25);
+    assert_eq!(full.alpha_func, 2);
+    let minimal = full.for_variant(minimal_key(), true);
+    // Bits that only feed compiled-out code leave both the value and the mask, so
+    // they are read from the uniform rather than fixed to a wrong constant.
+    assert_eq!(minimal.flags_mask & (pbr_normal_map | planar), 0);
+    assert_eq!(minimal.flags & (pbr_normal_map | planar), 0);
+    assert_eq!(minimal.flags_w_mask & (2 | 4), 0);
+    assert_eq!(minimal.flags & MATERIAL_FLAG_IMPLICIT_LIGHTMAP, MATERIAL_FLAG_IMPLICIT_LIGHTMAP);
+    assert_eq!(minimal.alpha_func, 2);
+    let mut pbr = minimal_key();
+    pbr.pbr = true;
+    assert_eq!(full.for_variant(pbr, true).flags & pbr_normal_map, pbr_normal_map);
+    // Opaque pipelines are compiled without the alpha test.
+    assert_eq!(full.for_variant(minimal_key(), false).alpha_func, 0);
+    // TaystJK-style classification: on Minimal only the live stage bits split
+    // PSOs; tcGen stays dynamic unless static AO or planar reads it.
+    let wall = MaterialFragmentKey::from_material([0, 0, 2 | 4 | 16777216 | 33554432 | 131072, 0], 0.0)
+        .for_variant(minimal_key(), false);
+    assert_eq!(wall.flags, 2);
+    assert_eq!(wall.tc_gen, u32::MAX);
+    let mut ao = minimal_key();
+    ao.static_bsp_ao = true;
+    let wall_ao = MaterialFragmentKey::from_material([1, 0, 2 | 131072, 0], 0.0).for_variant(ao, false);
+    assert_eq!((wall_ao.flags, wall_ao.tc_gen), (2 | 131072, 1));
+    assert_eq!(MaterialFragmentKey::from_material([0; 4], -0.5).alpha_func, 3);
+    assert_eq!(MaterialFragmentKey::from_material([0; 4], 0.0).alpha_func, 1);
+}
+

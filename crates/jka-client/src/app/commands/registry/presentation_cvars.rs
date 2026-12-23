@@ -134,7 +134,7 @@ app_cvars! {
     }
 
     APP_CG_DRAWSCORES {
-        runtime: CvarDef::new("cg_drawScores", "", "0..3", "Score HUD: 0 off; 1 classic team scores; 2 classic with red/blue score colours; 3 centred team boxes (and duel HUD in GT_DUEL).", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cg_drawscores(app)), |app, value| App::cvar_set_cg_drawscores(app, APP_CG_DRAWSCORES.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cg_drawscores, None),
+        runtime: CvarDef::new("cg_drawScores", "1", "0..3", "Score HUD: 0 off; 1 classic team scores; 2 classic with red/blue score colours; 3 centred team boxes (and duel HUD in GT_DUEL).", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cg_drawscores(app)), |app, value| App::cvar_set_cg_drawscores(app, APP_CG_DRAWSCORES.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cg_drawscores, None),
         config: CvarBinding {
                 load_presentation: Some(|settings, _name, value| {
                     {

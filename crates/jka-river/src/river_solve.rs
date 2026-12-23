@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::river_gpu::Simulation;
 
-pub(super) const SHADER: &str = include_str!("river_solve_probe.wgsl");
+pub(super) const SHADER: &str = include_str!("slang/river_solve_probe.slang");
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(850);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const REQUIRED_STEADY_SAMPLES: u32 = 4;
@@ -138,10 +138,8 @@ impl SolveConvergence {
                 wgpu::BindGroupEntry { binding: 2, resource: summaries.as_entire_binding() },
             ],
         }));
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("River solve convergence probe"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
+        let shader_source = SHADER;
+        let shader = |entry: &str| crate::shader_host::compute(device, &shader_source, entry);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("River solve probe pipeline layout"),
             bind_group_layouts: &[Some(&layout)],
@@ -150,7 +148,7 @@ impl SolveConvergence {
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("River solve convergence probe"),
             layout: Some(&pipeline_layout),
-            module: &shader,
+            module: &shader("main"),
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache: None,
@@ -306,12 +304,4 @@ mod tests {
         assert!(!FlowMetrics { depth_change_cm: f64::NAN, velocity_change_cm_s: 0.0, wet_cells: 30.0, water_depth_sum_cm: 1200.0 }.qualifies());
     }
 
-    #[test]
-    fn probe_shader_parses_and_validates() {
-        let module = wgpu::naga::front::wgsl::parse_str(SHADER).expect("river solve probe parses");
-        wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::default(),
-        ).validate(&module).expect("river solve probe validates");
-    }
 }

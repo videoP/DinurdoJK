@@ -344,10 +344,10 @@ pure-server, rendering, or performance validation until actually performed.
   selectors and can decode a separate vehicle playerstate. JK2 needs its own
   decoding path, schemas, and limits. Existing protocol-26 defaults must retain
   their behavior.
-- `crates/jka-client/src/server_browser.rs` currently filters and queries using
+- `crates/jka-client-core/src/server_browser.rs` currently filters and queries using
   the single JKA protocol constant. Discovery, connection preflight, and session
   construction all need game/version selection.
-- `crates/jka-client/src/pure.rs` hardcodes JKA assets3 and its checksum, including
+- `crates/jka-client-core/src/pure.rs` hardcodes JKA assets3 and its checksum, including
   cgame/ui references. JK2 needs its own authoritative pure-reference rules;
   changing a filename is insufficient. Retail-package classification and download
   handling also currently assume JKA assets0 through assets3.

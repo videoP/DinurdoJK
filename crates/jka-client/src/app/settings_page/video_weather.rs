@@ -15,6 +15,10 @@ fn percent(value: f32) -> String {
     format!("{:.0}%", value * 100.0)
 }
 
+fn fog_amount(value: f32) -> String {
+    if value <= 0.001 { "Off".to_owned() } else { percent(value) }
+}
+
 fn reset_env(row: usize) -> VideoId {
     VideoId::Reset(R::Environment(row))
 }
@@ -26,7 +30,13 @@ const FOOTPRINTS: [FootprintMode; 5] = [
     FootprintMode::Off, FootprintMode::TwoD, FootprintMode::ThreeD, FootprintMode::Ninja, FootprintMode::NinjaComposite,
 ];
 const FOOTPRINT_LABELS: [&str; 5] = ["Off", "2D stamp", "3D + 2D stamp", "Ninja", "Ninja composite"];
+const DUST_CHOICES: [(&str, &str); 3] = [("0", "Off"), ("1", "Volumetric"), ("2", "Smoke sprites")];
+const SWIRL_CHOICES: [(&str, &str); 3] = [("0", "Off"), ("1", "Volumetric"), ("2", "Ground fog")];
 const PUDDLES: [PuddleQuality; 2] = [PuddleQuality::Standard, PuddleQuality::High];
+
+fn cloud_label(choices: &[(&'static str, &'static str); 3], value: u8) -> &'static str {
+    choices[usize::from(value.min(2))].1
+}
 
 impl App {
     pub(super) fn weather_rows(&self, rows: &mut Rows) -> (String, String) {
@@ -66,6 +76,19 @@ impl App {
         let fog_text = |strength: f32| if strength <= 0.001 { "Map default".to_owned() } else { format!("{strength:.2}×") };
         rows.display_last(&fog_text(v.fog_strength));
         rows.reset_by(&fog_text(d.fog_strength), reset_env(u::ENV_ROW_FOG_STRENGTH));
+        rows.choice(act(|app, value| if let Value::Index(k) = value { app.set_fog_color(k == 1, app.video.fog_color) }),
+            "Fog color",
+            "Map authored keeps the colors the mapper chose. Custom recolors all map fog, including fog in pits and rooms. Shows only where there is fog: raise Fog strength on maps without their own.",
+            "r_fogColorMode", &["Map authored", "Custom"], usize::from(v.fog_color_custom));
+        rows.set_default(Some(Value::Index(usize::from(d.fog_color_custom))));
+        if v.fog_color_custom {
+            rows.subsettings(|rows| {
+                rows.color(act(|app, value| if let Value::Color(rgb) = value { app.set_fog_color(true, rgb) }),
+                    "Custom fog color", "Color of fully opaque fog.",
+                    "r_fogColor", v.fog_color, &[u::FOG_COLOR_DEFAULT, [0.45, 0.5, 0.55], [0.75, 0.6, 0.4]]);
+                rows.reset_by(&crate::ui::color_picker::hex(d.fog_color), act(|app, _| app.set_fog_color(true, u::FOG_COLOR_DEFAULT)));
+            });
+        }
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 app.environment_selected = u::ENV_ROW_BLUE_SKY_AERIAL;
                 app.video.blue_water_environment.aerial_perspective = k == 1;
@@ -134,6 +157,9 @@ impl App {
         if current == WeatherType::Snow {
             self.snow_ground_rows(rows, &d);
         }
+        if current == WeatherType::Sand && jka_ninja::INCLUDED {
+            self.sand_rows(rows, &d);
+        }
         if matches!(current, WeatherType::Fog | WeatherType::HeavyRainFog | WeatherType::LightFog) {
             rows.note("Legacy r_we particle-cloud mode, kept for compatibility. Use the Fog section above for rendered fog.", Tone::Dim);
         }
@@ -174,26 +200,22 @@ impl App {
         rows.logarithmic_last();
         rows.display_last(&percent(v.snow_flake_density));
         rows.reset_by(&percent(d.snow_flake_density), act(|app, _| app.set_baked_field(|v| v.snow_flake_density = VideoSettings::default().snow_flake_density)));
-        const BATCHES: [u32; 4] = [1, 4, 8, 16];
-        let batch = BATCHES.iter().position(|b| *b == v.snow_flake_batch).unwrap_or(0);
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if let Some(&batch) = BATCHES.get(k) { app.set_baked_field(|v| v.snow_flake_batch = batch); }
-            }), "Flake batching",
-            "Optimization. Simulates one flake and draws several clustered around it, saving simulation time and memory. The number of flakes on screen stays the same.",
-            "r_snowFlakeBatch", &["Off", "4x", "8x", "16x"], batch);
-        rows.reset_by("Off", act(|app, _| app.set_baked_field(|v| v.snow_flake_batch = 1)));
-        rows.cvar_switch("Skip unseen flakes",
-            "Optimization. A small compute pass picks the flakes in view so the rest are not drawn. Flakes behind walls still count as in view.",
-            "r_snowFlakeCull", v.snow_flake_cull);
-        rows.reset_by(on_off(d.snow_flake_cull), act(|app, _| app.set_baked_field(|v| v.snow_flake_cull = VideoSettings::default().snow_flake_cull)));
-        rows.cvar_switch("Snow swirl clouds",
-            "The low snow cloud that swirls over the ground around you. Independent of the snowdust veil and the haze. Needs the Ninja build.",
-            "r_snowSwirls", v.snow_swirls);
-        rows.reset_by(on_off(d.snow_swirls), act(|app, _| app.set_baked_field(|v| v.snow_swirls = VideoSettings::default().snow_swirls)));
-        rows.cvar_switch("Snowdust veil cloud",
-            "The tall, soft snowdust cloud that hangs beyond the swirls. Independent of the swirl clouds and the haze. Needs the Ninja build.",
-            "r_snowDust", v.snow_dust);
-        rows.reset_by(on_off(d.snow_dust), act(|app, _| app.set_baked_field(|v| v.snow_dust = VideoSettings::default().snow_dust)));
+        self.flake_strategy_rows(rows, d);
+        rows.cvar_choice("Snow swirl clouds",
+            "The low snow cloud over the ground around you. Volumetric is the Fluid Ninja cloud and needs the Ninja build. Ground fog is a flat sheet of fog that players push aside; it needs far less GPU work.",
+            "r_snowSwirls", &SWIRL_CHOICES, &v.snow_swirls.to_string());
+        rows.reset_by(cloud_label(&SWIRL_CHOICES, d.snow_swirls), act(|app, _| app.set_baked_field(|v| v.snow_swirls = VideoSettings::default().snow_swirls)));
+        rows.cvar_choice("Blowing snowdust",
+            "Snowdust in the air. Volumetric is the tall Fluid Ninja veil beyond the swirls and needs the Ninja build. Smoke sprites are the drifting puffs of TaystJK's fog weather; they need far less GPU work.",
+            "r_snowDust", &DUST_CHOICES, &v.snow_dust.to_string());
+        rows.reset_by(cloud_label(&DUST_CHOICES, d.snow_dust), act(|app, _| app.set_baked_field(|v| v.snow_dust = VideoSettings::default().snow_dust)));
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.set_baked_field(|v| v.snow_fog = n.clamp(0.0, crate::weather::fog::SNOW_FOG_MAX));
+            }), "Override map fog with snow fog",
+            "While it snows, volumetric fog in the snow color replaces all of the map's fog. 0% keeps the map's fog. More snowflakes make it thicker. Fog mode, strength and color do not apply.",
+            "r_snowFog", v.snow_fog, 0.0, crate::weather::fog::SNOW_FOG_MAX, 0.05);
+        rows.display_last(&fog_amount(v.snow_fog));
+        rows.reset_by(&fog_amount(d.snow_fog), act(|app, _| app.set_baked_field(|v| v.snow_fog = VideoSettings::default().snow_fog)));
         rows.cvar_switch("Snow haze",
             "The Fluid Ninja Snow level's height fog while it snows. Independent of the swirl and snowdust clouds. Needs the Ninja build.",
             "r_snowHaze", v.snow_haze);
@@ -221,7 +243,7 @@ impl App {
                         app.set_baked_field(|v| v.snow_sun_color = rgb);
                         app.publish_ui();
                     }), "Snow sun color",
-                    "Sun color while it snows. Default: the UE Snow level's sun.",
+                    "Sun color while it snows, for the snow ground and clouds (flakes take the Snow color). Default: the UE Snow level's sun.",
                     "r_snowSunColor", v.snow_sun_color, &[u::SNOW_SUN_COLOR_DEFAULT, [1.0, 1.0, 1.0], [1.0, 0.9, 0.75]]);
                 rows.reset_by(&crate::ui::color_picker::hex(d.snow_sun_color), act(|app, _| {
                     app.set_baked_field(|v| v.snow_sun_color = u::SNOW_SUN_COLOR_DEFAULT);
@@ -256,17 +278,164 @@ impl App {
                     app.set_baked_field(|v| v.snow_ground_color = rgb);
                     app.publish_ui();
                 }), "Snow color",
-                "Color of undisturbed snow. Trails and thin snow keep the Fluid Ninja density shading relative to it. Presets: default white-blue, the UE demo's snow color.",
+                "Color of undisturbed snow. Falling flakes use the same color at full brightness. Trails and thin snow keep the Fluid Ninja density shading relative to it. Presets: default white-blue, the UE demo's snow color.",
                 "r_snowGroundColor", v.snow_ground_color, &[u::SNOW_GROUND_COLOR_DEFAULT, u::SNOW_GROUND_COLOR_UE, [0.8, 0.8, 0.8]]);
             rows.reset_by(&crate::ui::color_picker::hex(d.snow_ground_color), act(|app, _| {
                 app.set_baked_field(|v| v.snow_ground_color = u::SNOW_GROUND_COLOR_DEFAULT);
                 app.publish_ui();
             }));
             rows.cvar_choice("Snow light",
-                "Map light keeps the lightmap's color. Sun & sky keeps its brightness and colors the snow with the snow sun color where sunlit and the snow sky color in shade (the Snow weather light above); Reflection adds a sky sheen. Overcast colors the whole map with the sky light and dims sunlit areas while it snows. Works with relighting Off, Baked or Live.",
-                "r_snowGroundLight", &[("0", "Map light"), ("1", "Sun & sky"), ("2", "Sun & sky + reflection"), ("3", "Overcast")],
+                "Map light keeps the map's own light. Overcast gives it the snow sky color (Snow weather light above) and dims sunlit areas while it snows. Works with relighting Off, Baked or Live.",
+                "r_snowGroundLight", &[("0", "Map light"), ("1", "Overcast")],
                 &v.snow_ground_light.to_string());
             rows.reset_by("Map light", act(|app, _| app.set_baked_field(|v| v.snow_ground_light = 0)));
+            if v.snow_ground_light != 0 {
+                rows.subsettings(|rows| {
+                    rows.slider(act(|app, value| if let Value::Number(n) = value {
+                            app.set_baked_field(|v| v.snow_sky_contribution = n.clamp(0.0, 1.0));
+                        }), "Sky contribution",
+                        "How far Overcast follows the sky light reaching each surface. 100%: rooms keep the map's own light. 0%: the whole map is tinted alike.",
+                        "r_snowSkyContribution", v.snow_sky_contribution, 0.0, 1.0, 0.01);
+                    rows.display_last(&percent(v.snow_sky_contribution));
+                    rows.reset_by(&percent(d.snow_sky_contribution), act(|app, _| app.set_baked_field(|v| v.snow_sky_contribution = VideoSettings::default().snow_sky_contribution)));
+                });
+            }
+            rows.cvar_choice("Heat melts snow",
+                "Snow near lava, light-emitting surfaces, small glowing lights and lit lightsabers melts. A saber melts it only while it is there, and what it melted fills in again within three minutes. Clear only removes it; Slush & water adds a raised rim, a wet edge and puddles.",
+                "r_snowMelt", &[("0", "Off"), ("1", "Clear only"), ("2", "Slush & water")],
+                &v.snow_melt.to_string());
+            rows.reset_by("Slush & water", act(|app, _| app.set_baked_field(|v| v.snow_melt = VideoSettings::default().snow_melt)));
+        });
+    }
+
+    /// Blizzard and sandstorm particle optimizations, shared by both weathers.
+    fn flake_strategy_rows(&self, rows: &mut Rows, d: &VideoSettings) {
+        let v = &self.video;
+        const BATCHES: [u32; 4] = [1, 4, 8, 16];
+        let batch = BATCHES.iter().position(|b| *b == v.snow_flake_batch).unwrap_or(0);
+        rows.choice(act(|app, value| if let Value::Index(k) = value {
+                if let Some(&batch) = BATCHES.get(k) { app.set_baked_field(|v| v.snow_flake_batch = batch); }
+            }), "Flake batching",
+            "Optimization. Simulates one flake and draws several clustered around it, saving simulation time and memory. The number of flakes on screen stays the same.",
+            "r_snowFlakeBatch", &["Off", "4x", "8x", "16x"], batch);
+        rows.reset_by("Off", act(|app, _| app.set_baked_field(|v| v.snow_flake_batch = 1)));
+        rows.cvar_switch("Skip unseen flakes",
+            "Optimization. A small compute pass picks the flakes in view so the rest are not drawn. Flakes behind walls still count as in view.",
+            "r_snowFlakeCull", v.snow_flake_cull);
+        rows.reset_by(on_off(d.snow_flake_cull), act(|app, _| app.set_baked_field(|v| v.snow_flake_cull = VideoSettings::default().snow_flake_cull)));
+    }
+
+    /// Fluid Ninja sand: the same parts as `snow_ground_rows`.
+    fn sand_rows(&self, rows: &mut Rows, d: &VideoSettings) {
+        let (v, d_all, d) = (&self.video.sand, d, &d.sand);
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.set_baked_field(|v| v.sand.density = n.clamp(0.0, crate::weather::SNOW_FLAKE_DENSITY_MAX));
+            }), "Sand density",
+            "How much sand blows past. 100% is the Fluid Ninja sandstorm's rate; the sand ground, clouds and haze are unaffected.",
+            "r_sandDensity", v.density, 0.0, crate::weather::SNOW_FLAKE_DENSITY_MAX, 0.01);
+        rows.logarithmic_last();
+        rows.display_last(&percent(v.density));
+        rows.reset_by(&percent(d.density), act(|app, _| app.set_baked_field(|v| v.sand.density = VideoSettings::default().sand.density)));
+        self.flake_strategy_rows(rows, d_all);
+        rows.cvar_choice("Sand swirl clouds",
+            "The low sand cloud over the ground around you. Volumetric is the Fluid Ninja cloud. Ground fog is a flat sheet of dust that players push aside; it needs far less GPU work.",
+            "r_sandSwirls", &SWIRL_CHOICES, &v.swirls.to_string());
+        rows.reset_by(cloud_label(&SWIRL_CHOICES, d.swirls), act(|app, _| app.set_baked_field(|v| v.sand.swirls = VideoSettings::default().sand.swirls)));
+        rows.cvar_choice("Blowing dust",
+            "Dust in the air. Volumetric is the tall Fluid Ninja veil beyond the swirls. Smoke sprites are the drifting puffs of TaystJK's fog weather; they need far less GPU work.",
+            "r_sandDust", &DUST_CHOICES, &v.dust.to_string());
+        rows.reset_by(cloud_label(&DUST_CHOICES, d.dust), act(|app, _| app.set_baked_field(|v| v.sand.dust = VideoSettings::default().sand.dust)));
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.set_baked_field(|v| v.sand.fog = n.clamp(0.0, crate::weather::fog::SNOW_FOG_MAX));
+            }), "Override map fog with sand fog",
+            "In sand weather, volumetric fog in the sand color replaces all of the map's fog. 0% keeps the map's fog. More blowing sand makes it thicker. Fog mode, strength and color do not apply.",
+            "r_sandFog", v.fog, 0.0, crate::weather::fog::SNOW_FOG_MAX, 0.05);
+        rows.display_last(&fog_amount(v.fog));
+        rows.reset_by(&fog_amount(d.fog), act(|app, _| app.set_baked_field(|v| v.sand.fog = VideoSettings::default().sand.fog)));
+        rows.cvar_switch("Sand haze",
+            "The Fluid Ninja Sand level's height fog. Independent of the swirl and dust clouds.",
+            "r_sandHaze", v.haze);
+        rows.reset_by(on_off(d.haze), act(|app, _| app.set_baked_field(|v| v.sand.haze = VideoSettings::default().sand.haze)));
+        rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                app.set_baked_field(|v| v.sand.cloud_color = rgb);
+                app.publish_ui();
+            }), "Sand cloud color",
+            "Color of the low sand clouds and the dust veil. The default keeps the UE demo's colors.",
+            "r_sandCloudColor", v.cloud_color, &[u::SAND_CLOUD_COLOR_DEFAULT, [0.8, 0.6, 0.4], [0.7, 0.25, 0.12]]);
+        rows.reset_by(&crate::ui::color_picker::hex(d.cloud_color), act(|app, _| {
+            app.set_baked_field(|v| v.sand.cloud_color = u::SAND_CLOUD_COLOR_DEFAULT);
+            app.publish_ui();
+        }));
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.set_baked_field(|v| v.sand.light_strength = n.clamp(0.0, 1.0));
+            }), "Sand weather light",
+            "How far sand weather shifts the sun and sky toward the colors below. Sand ground, particles and clouds share this light; with relighting Baked or Live the map is relit with it too. 0% keeps the scene's own light.",
+            "r_sandLightStrength", v.light_strength, 0.0, 1.0, 0.01);
+        rows.display_last(&percent(v.light_strength));
+        rows.reset_by(&percent(d.light_strength), act(|app, _| app.set_baked_field(|v| v.sand.light_strength = VideoSettings::default().sand.light_strength)));
+        if v.light_strength > 0.0 {
+            rows.subsettings(|rows| {
+                rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                        app.set_baked_field(|v| v.sand.sun_color = rgb);
+                        app.publish_ui();
+                    }), "Sand sun color",
+                    "Sun color in sand weather. Default: the UE Sand level's white sun.",
+                    "r_sandSunColor", v.sun_color, &[u::SAND_SUN_COLOR_DEFAULT, [1.0, 0.9, 0.75], [1.0, 0.75, 0.5]]);
+                rows.reset_by(&crate::ui::color_picker::hex(d.sun_color), act(|app, _| {
+                    app.set_baked_field(|v| v.sand.sun_color = u::SAND_SUN_COLOR_DEFAULT);
+                    app.publish_ui();
+                }));
+                rows.slider(act(|app, value| if let Value::Number(n) = value {
+                        app.set_baked_field(|v| v.sand.sun_scale = n.clamp(0.0, 2.0));
+                    }), "Sand sun intensity",
+                    "Sun brightness in sand weather, relative to the scene's sun.",
+                    "r_sandSunScale", v.sun_scale, 0.0, 2.0, 0.01);
+                rows.display_last(&percent(v.sun_scale));
+                rows.reset_by(&percent(d.sun_scale), act(|app, _| app.set_baked_field(|v| v.sand.sun_scale = VideoSettings::default().sand.sun_scale)));
+                rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                        app.set_baked_field(|v| v.sand.sky_color = rgb);
+                        app.publish_ui();
+                    }), "Sand sky color",
+                    "Sky light color in sand weather; the sky light keeps its brightness. Default: the UE Sand level's sky light.",
+                    "r_sandSkyColor", v.sky_color, &[u::SAND_SKY_COLOR_DEFAULT, [1.0, 0.85, 0.65], [1.0, 1.0, 1.0]]);
+                rows.reset_by(&crate::ui::color_picker::hex(d.sky_color), act(|app, _| {
+                    app.set_baked_field(|v| v.sand.sky_color = u::SAND_SKY_COLOR_DEFAULT);
+                    app.publish_ui();
+                }));
+            });
+        }
+        rows.cvar_switch("Sand ground",
+            "Ground open to the sky becomes Fluid Ninja sand in sand weather; it fades softly into the map texture under cover.",
+            "r_sandGround", v.ground);
+        rows.reset_by(on_off(d.ground), act(|app, _| app.set_baked_field(|v| v.sand.ground = VideoSettings::default().sand.ground)));
+        if !v.ground { return; }
+        rows.subsettings(|rows| {
+            rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                    app.set_baked_field(|v| v.sand.ground_color = rgb);
+                    app.publish_ui();
+                }), "Sand color",
+                "Color of undisturbed sand. Trails keep the Fluid Ninja density shading relative to it. Default: the UE demo's sand.",
+                "r_sandGroundColor", v.ground_color, &[u::SAND_GROUND_COLOR_DEFAULT, [0.6, 0.45, 0.28], [0.45, 0.16, 0.07]]);
+            rows.reset_by(&crate::ui::color_picker::hex(d.ground_color), act(|app, _| {
+                app.set_baked_field(|v| v.sand.ground_color = u::SAND_GROUND_COLOR_DEFAULT);
+                app.publish_ui();
+            }));
+            rows.cvar_choice("Sand light",
+                "Map light keeps the map's own light. Overcast gives it the sand sky color and dims sunlit areas in sand weather.",
+                "r_sandGroundLight", &[("0", "Map light"), ("1", "Overcast")],
+                &v.ground_light.to_string());
+            rows.reset_by("Map light", act(|app, _| app.set_baked_field(|v| v.sand.ground_light = 0)));
+            if v.ground_light != 0 {
+                rows.subsettings(|rows| {
+                    rows.slider(act(|app, value| if let Value::Number(n) = value {
+                            app.set_baked_field(|v| v.sand.sky_contribution = n.clamp(0.0, 1.0));
+                        }), "Sky contribution",
+                        "How far Overcast follows the sky light reaching each surface. 100%: rooms keep the map's own light. 0%: the whole map is tinted alike.",
+                        "r_sandSkyContribution", v.sky_contribution, 0.0, 1.0, 0.01);
+                    rows.display_last(&percent(v.sky_contribution));
+                    rows.reset_by(&percent(d.sky_contribution), act(|app, _| app.set_baked_field(|v| v.sand.sky_contribution = VideoSettings::default().sand.sky_contribution)));
+                });
+            }
         });
     }
 

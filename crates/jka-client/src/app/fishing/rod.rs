@@ -1,6 +1,6 @@
 //! User-supplied textured MD3 rod, animated in the local fishing coordinate
 //! system. Keep the native mesh/UV data and existing model pipelines.
-use super::{RodFrame,U,visuals::{surface,vertex}};
+use super::{RodFrame,U,line_cast::RodKind,visuals::{surface,vertex}};
 use crate::{materials::{self,TextureData},renderer::{DynamicModelSurface,ModelGeometrySource,RayTracedRigidInstance},scene};
 use glam::{Mat3,Quat,Vec2,Vec3};
 use jka_assets::{md3,pk3::AssetSearchPath};
@@ -9,6 +9,29 @@ use std::sync::Arc;
 const MODEL: &str = "models/japro/fishing/custom/rod.md3";
 const BEND_START: f32 = 0.65;
 const ROD_LENGTH: f32 = 2.13;
+/// Where a rod is held, where its line leaves, and how it flexes.
+#[derive(Clone,Copy)]
+pub(super) struct Geometry { pub(super) tip: Vec3, pub(super) grip: Vec3, length: f32, bend_start: f32 }
+impl Geometry {
+    pub(super) fn of(kind: RodKind) -> Self {
+        match kind {
+            RodKind::Spin => Self{tip:Vec3::Y*ROD_LENGTH,grip:Vec3::Y*0.405,length:ROD_LENGTH,bend_start:BEND_START},
+            RodKind::Tenkara => Self{tip:Vec3::Y*3.6,grip:Vec3::Y*0.17,length:3.6,bend_start:0.30},
+            RodKind::Fly => Self{tip:Vec3::Y*2.74,grip:Vec3::Y*0.20,length:2.74,bend_start:0.30},
+        }
+    }
+    // Identical deformation for render vertices and the line guide.
+    pub(super) fn bend(self,mut p:Vec3,n:Vec3,bend:f32,load:f32,bend_dir:Vec3)->(Vec3,Vec3){
+        let span=self.length-self.bend_start;
+        let s=((p.y-self.bend_start)/span).clamp(0.0,1.0);
+        if s<=0.0{return (p,n);}
+        let exp=3.4+(1.7-3.4)*load.clamp(0.0,1.0);
+        let lat=bend*self.length*s.powf(exp);
+        let slope=bend*self.length*exp*s.max(1e-4).powf(exp-1.0)/span;
+        p+=bend_dir*lat-Vec3::Y*(0.5*lat*lat/((p.y-self.bend_start).max(0.0)+0.06));
+        (p,(n-Vec3::Y*(slope*n.dot(bend_dir))).normalize_or_zero())
+    }
+}
 struct RodVertex { p: Vec3, n: Vec3, uv: [f32;2], rough: f32, metal: f32 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Part { Rigid, Flex, Crank, Spool }
@@ -17,8 +40,7 @@ pub(super) struct Rod {
     model: Arc<md3::Model>,
     texture: Arc<TextureData>,
     surfaces: Vec<RodSurface>,
-    pub(super) tip: Vec3,
-    pub(super) grip: Vec3,
+    pub(super) geometry: Geometry,
     pivot: Vec3,
 }
 fn render(v: [f32;3]) -> Vec3 { Vec3::from_array(scene::render_position(v)) }
@@ -84,7 +106,7 @@ impl Rod {
             if part!=Part::Flex && verts.iter().any(|v|v.p.y>BEND_START+0.001) {return Err("rod rigid surface crosses bend region".into());}
             surfaces.push(RodSurface{verts,indices:Arc::new(indices),part});
         }
-        Ok(Self{model,texture:albedo,surfaces,tip,grip,pivot})
+        Ok(Self{model,texture:albedo,surfaces,geometry:Geometry{tip,grip,..Geometry::of(RodKind::Spin)},pivot})
     }
     pub(super) fn draw(&self,frame:&RodFrame,first_person:bool,draws:&mut Vec<DynamicModelSurface>) {
         let f = &frame.motion;
@@ -98,7 +120,7 @@ impl Rod {
             let axis=[basis.x_axis,-basis.z_axis,basis.y_axis].map(|v|scene::jka_position(v.to_array()));
             let origin=scene::jka_position((world_origin*U).to_array());
             let verts=mesh.verts.iter().map(|v|{
-                let (p,n)=if mesh.part==Part::Flex{bend(v.p,v.n,f.bend,f.load,f.bend_dir)}else{(v.p,v.n)};
+                let (p,n)=if mesh.part==Part::Flex{self.geometry.bend(v.p,v.n,f.bend,f.load,f.bend_dir)}else{(v.p,v.n)};
                 // Tagged CPU material route resolves these two coefficients
                 // before upload. UV remains the real albedo texture coordinate.
                 let mut out=vertex(world_origin+basis*p,basis*n,[v.rough,v.metal,0.0],first_person);
@@ -116,15 +138,4 @@ impl Rod {
             draws.push(draw);
         }
     }
-}
-// Identical deformation for render vertices and the MD3 line guide tag.
-pub(super) fn bend(mut p:Vec3,n:Vec3,bend:f32,load:f32,bend_dir:Vec3)->(Vec3,Vec3){
-    let span=ROD_LENGTH-BEND_START;
-    let s=((p.y-BEND_START)/span).clamp(0.0,1.0);
-    if s<=0.0{return (p,n);}
-    let exp=3.4+(1.7-3.4)*load.clamp(0.0,1.0);
-    let lat=bend*ROD_LENGTH*s.powf(exp);
-    let slope=bend*ROD_LENGTH*exp*s.max(1e-4).powf(exp-1.0)/span;
-    p+=bend_dir*lat-Vec3::Y*(0.5*lat*lat/((p.y-BEND_START).max(0.0)+0.06));
-    (p,(n-Vec3::Y*(slope*n.dot(bend_dir))).normalize_or_zero())
 }

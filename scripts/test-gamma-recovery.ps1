@@ -16,7 +16,7 @@ try {
     }
     $gammaOutput = Join-Path $gammaRepo 'target/gamma-audit'
     New-Item -ItemType Directory -Path $gammaOutput -Force | Out-Null
-    $gammaSource = (Join-Path $gammaRepo 'crates/jka-client/src').Replace('\', '/')
+    $gammaSource = (Join-Path $gammaRepo 'crates/jka-client-core/src').Replace('\', '/')
     $gammaPrefix = @"
 #![allow(dead_code, unused_imports)]
 #[path = "$gammaSource/gamma.rs"] mod gamma;

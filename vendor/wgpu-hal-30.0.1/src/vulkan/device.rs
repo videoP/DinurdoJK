@@ -750,19 +750,20 @@ impl super::Device {
         &self,
         stage: &crate::ProgrammableStage<super::ShaderModule>,
         naga_stage: naga::ShaderStage,
-        binding_map: &naga::back::spv::BindingMap,
+        layout: &super::PipelineLayout,
     ) -> Result<CompiledStage, crate::PipelineError> {
-        self.compile_stage_with_identity(stage, naga_stage, binding_map, false, None)
+        self.compile_stage_with_identity(stage, naga_stage, layout, false, None)
     }
 
     pub(super) fn compile_stage_with_identity(
         &self,
         stage: &crate::ProgrammableStage<super::ShaderModule>,
         naga_stage: naga::ShaderStage,
-        binding_map: &naga::back::spv::BindingMap,
+        layout: &super::PipelineLayout,
         retain_final_words: bool,
         fragment_probe: Option<super::graphics_libraries::FragmentProbe>,
     ) -> Result<CompiledStage, crate::PipelineError> {
+        let binding_map = &layout.binding_map;
         let stage_flags = crate::auxil::map_naga_stage(naga_stage);
         let mut link_lab = false;
         let mut final_words = None;
@@ -771,6 +772,15 @@ impl super::Device {
                 if retain_final_words { final_words = words.clone(); }
                 (raw, hash)
             },
+            super::ShaderModule::Logical { ref words, .. } => {
+                let words = super::logical_spirv::bind(words, layout, stage_flags)
+                    .map_err(|e| crate::PipelineError::Linkage(stage_flags,
+                        format!("Slang SPIR-V {}: {e}", stage.entry_point)))?;
+                let module = self.create_shader_module_impl(&words, &None)?;
+                let hash = super::pipeline_disk_cache::spirv_hash(&words);
+                if retain_final_words { final_words = Some(Arc::<[u32]>::from(words)); }
+                (module, hash)
+            }
             super::ShaderModule::Intermediate {
                 ref naga_shader,
                 ref cache_source,
@@ -983,7 +993,8 @@ impl super::Device {
             _entry_point: entry_point,
             temp_raw_module: match *stage.module {
                 super::ShaderModule::Raw(..) => None,
-                super::ShaderModule::Intermediate { .. } => Some(vk_module),
+                super::ShaderModule::Intermediate { .. }
+                | super::ShaderModule::Logical { .. } => Some(vk_module),
             },
             spirv_hash,
             final_words,
@@ -1838,6 +1849,10 @@ impl crate::Device for super::Device {
         });
         Ok(super::PipelineLayout {
             raw, binding_map, graphics_disk_key, graphics_layout_key,
+            entries: desc.bind_group_layouts.iter().enumerate()
+                .flat_map(|(group, layout)| layout.iter()
+                    .flat_map(move |layout| layout.entries.iter().map(move |entry| (group as u32, *entry))))
+                .collect(),
             graphics_lean_world: self.shared.graphics_libraries.get().is_some()
                 && desc.label == Some("JKA BSP pipeline layout (lean baseline)")
                 && desc.bind_group_layouts.len() == 5
@@ -2144,6 +2159,12 @@ impl crate::Device for super::Device {
                 super::ShaderModule::Raw(raw, super::pipeline_disk_cache::spirv_hash(&spv),
                     self.shared.graphics_shader_identity.next().id, None)
             }
+            crate::ShaderInput::SpirV(data) if super::logical_spirv::is_logical(data) => {
+                super::ShaderModule::Logical {
+                    graphics_id: self.shared.graphics_shader_identity.next().id,
+                    words: Arc::from(data),
+                }
+            }
             crate::ShaderInput::SpirV(data) => {
                 super::ShaderModule::Raw(
                     self.create_shader_module_impl(data, &desc.label)?,
@@ -2172,7 +2193,7 @@ impl crate::Device for super::Device {
             super::ShaderModule::Raw(raw, ..) => {
                 unsafe { self.shared.raw.destroy_shader_module(raw, None) };
             }
-            super::ShaderModule::Intermediate { .. } => {}
+            super::ShaderModule::Intermediate { .. } | super::ShaderModule::Logical { .. } => {}
         }
 
         self.counters.shader_modules.sub(1);
@@ -2452,7 +2473,7 @@ impl crate::Device for super::Device {
                 compiled_vs = Some(self.compile_stage_with_identity(
                     vertex_stage,
                     naga::ShaderStage::Vertex,
-                    &desc.layout.binding_map,
+                    desc.layout,
                     final_identity,
                     None,
                 )?);
@@ -2466,14 +2487,14 @@ impl crate::Device for super::Device {
                     compiled_ts = Some(self.compile_stage(
                         t,
                         naga::ShaderStage::Task,
-                        &desc.layout.binding_map,
+                        desc.layout,
                     )?);
                     stages.push(compiled_ts.as_ref().unwrap().create_info);
                 }
                 compiled_ms = Some(self.compile_stage(
                     mesh_stage,
                     naga::ShaderStage::Mesh,
-                    &desc.layout.binding_map,
+                    desc.layout,
                 )?);
                 stages.push(compiled_ms.as_ref().unwrap().create_info);
             }
@@ -2483,7 +2504,7 @@ impl crate::Device for super::Device {
                 let compiled = self.compile_stage_with_identity(
                     stage,
                     naga::ShaderStage::Fragment,
-                    &desc.layout.binding_map,
+                    desc.layout,
                     final_identity,
                     monolithic_trial.then(super::graphics_libraries::fragment_probe).flatten(),
                 )?;
@@ -2710,7 +2731,7 @@ impl crate::Device for super::Device {
         let compiled = self.compile_stage(
             &desc.stage,
             naga::ShaderStage::Compute,
-            &desc.layout.binding_map,
+            desc.layout,
         )?;
         if matches!(*desc.stage.module, super::ShaderModule::Intermediate { .. }) {
             crate::djk_shader_progress::report_naga_stage(desc.label, "compute", desc.stage.entry_point);
@@ -2856,7 +2877,7 @@ impl crate::Device for super::Device {
         let compiled_ray_gen = self.compile_stage(
             &desc.ray_generation,
             naga::ShaderStage::RayGeneration,
-            &desc.layout.binding_map,
+            desc.layout,
         )?;
 
         groups.push(
@@ -2873,7 +2894,7 @@ impl crate::Device for super::Device {
         let compiled_miss = self.compile_stage(
             &desc.miss,
             naga::ShaderStage::Miss,
-            &desc.layout.binding_map,
+            desc.layout,
         )?;
 
         groups.push(
@@ -2895,7 +2916,7 @@ impl crate::Device for super::Device {
             let compiled_closest_hits = self.compile_stage(
                 &group.closest_hit,
                 naga::ShaderStage::ClosestHit,
-                &desc.layout.binding_map,
+                desc.layout,
             )?;
 
             let closest_idx = stages.len();
@@ -2916,7 +2937,7 @@ impl crate::Device for super::Device {
                 let compiled_any_hit = self.compile_stage(
                     any_hit,
                     naga::ShaderStage::AnyHit,
-                    &desc.layout.binding_map,
+                    desc.layout,
                 )?;
 
                 let any_idx = stages.len();

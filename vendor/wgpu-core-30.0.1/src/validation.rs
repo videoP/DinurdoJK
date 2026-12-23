@@ -699,7 +699,20 @@ impl Resource {
                             },
                             wgt::TextureSampleType::Depth => naga::ImageClass::Depth { multi },
                         };
-                        if shader_class == binding_class {
+                        // DinurdoJK patch: Slang's SPIR-V declares a depth
+                        // texture it only reads as a float texture, which the
+                        // DX12/Metal bridge validates through here.
+                        let depth_as_float = matches!(
+                            (binding_class, shader_class),
+                            (
+                                naga::ImageClass::Depth { multi: bound },
+                                naga::ImageClass::Sampled {
+                                    kind: naga::ScalarKind::Float,
+                                    multi: declared,
+                                },
+                            ) if bound == declared
+                        );
+                        if shader_class == binding_class || depth_as_float {
                             Ok(())
                         } else {
                             Err(binding_class)
@@ -1066,6 +1079,9 @@ pub struct StageIo {
     ///
     /// This is Some if it was a mesh shader.
     pub primitive_index: Option<bool>,
+    /// DinurdoJK patch: the previous stage is a passthrough module, so its
+    /// outputs are unknown here. The backend links the two stages.
+    pub unknown_varyings: bool,
 }
 
 impl Interface {
@@ -1553,6 +1569,9 @@ impl Interface {
         // check inputs compatibility
         for input in entry_point.inputs.iter() {
             match *input {
+                Varying::Local { ref iv, .. } if inputs.unknown_varyings => {
+                    has_per_vertex |= iv.interpolation == Some(naga::Interpolation::PerVertex);
+                }
                 Varying::Local { location, ref iv } => {
                     let result = inputs
                         .varyings
@@ -1882,6 +1901,7 @@ impl Interface {
         Ok(StageIo {
             task_payload_size: entry_point.task_payload_size,
             varyings: outputs,
+            unknown_varyings: false,
             primitive_index: if shader_stage.to_naga() == naga::ShaderStage::Mesh {
                 Some(this_stage_primitive_index)
             } else {

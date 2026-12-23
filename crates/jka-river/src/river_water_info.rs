@@ -22,10 +22,10 @@ impl Precision {
     }
     pub fn shader(self) -> String {
         water_info::SHADER.replace(
-            "FIELD_FORMAT",
+            "image_format(\"rgba16f\")",
             match self {
-                Self::Half => "rgba16float",
-                Self::Full => "rgba32float",
+                Self::Half => "image_format(\"rgba16f\")",
+                Self::Full => "image_format(\"rgba32f\")",
             },
         )
     }
@@ -345,10 +345,8 @@ pub fn encode_buffer(
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("native WaterInfo source port"),
-        source: wgpu::ShaderSource::Wgsl(s.precision.shader().into()),
-    });
+    let shader_source = s.precision.shader();
+    let shader = |entry: &str| crate::shader_host::compute(device, &shader_source, entry);
     // Input/output views are distinct even for stages that do not use one side.
     for (entry, input, output, dimensions) in [
         ("merge", 1, 0, s.dimensions),
@@ -388,7 +386,7 @@ pub fn encode_buffer(
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry),
             layout: Some(&pipeline_layout),
-            module: &shader,
+            module: &shader(entry),
             entry_point: Some(entry),
             compilation_options: Default::default(),
             cache: None,

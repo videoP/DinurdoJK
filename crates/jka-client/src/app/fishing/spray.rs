@@ -184,6 +184,7 @@ impl Fishing {
             time_ms: 0,
             continuity: self.cast_id as i32,
             velocity: Some((fish.velocity * U).to_array()),
+            grounded: false,
         })
     }
 }

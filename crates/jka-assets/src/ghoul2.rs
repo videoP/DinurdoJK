@@ -266,7 +266,7 @@ pub fn parse_glm_with_mode(data: &[u8], mode: GlmLoadMode) -> Result<GlmModel, S
         return Err("GLM hierarchy offset outside file".into());
     }
 
-    let hierarchy = parse_glm_hierarchy(data, ofs_hierarchy, num_surfaces)?;
+    let hierarchy = parse_glm_hierarchy(data, num_surfaces)?;
 
     let mut lods = Vec::with_capacity(num_lods);
     let mut lod_cursor = ofs_lods;
@@ -519,11 +519,12 @@ pub fn parse_glm_with_mode(data: &[u8], mode: GlmLoadMode) -> Result<GlmModel, S
 
 fn parse_glm_hierarchy(
     data: &[u8],
-    ofs_hierarchy: usize,
     num_surfaces: usize,
 ) -> Result<Vec<GlmSurfaceHierarchy>, String> {
-    // OpenJK walks hierarchy records consecutively from ofsSurfHierarchy. The offset table
-    // directly after mdxmHeader_t exists for random access but is not needed to decode them.
+    // OpenJK/TaystJK find a surface's name, flags and children through mdxmHierarchyOffsets_t,
+    // the table directly after mdxmHeader_t, with offsets relative to the table itself. Only
+    // R_LoadMDXM's shader registration walks from ofsSurfHierarchy, so a model whose header
+    // offset is wrong still renders there with a skin.
     checked_end(
         MDXM_HEADER_SIZE,
         num_surfaces.checked_mul(4).ok_or("GLM hierarchy offset table overflow")?,
@@ -531,8 +532,14 @@ fn parse_glm_hierarchy(
         "GLM hierarchy offset table",
     )?;
     let mut hierarchy = Vec::with_capacity(num_surfaces);
-    let mut cursor = ofs_hierarchy;
     for surface_index in 0..num_surfaces {
+        let table_entry = MDXM_HEADER_SIZE + surface_index * 4;
+        let cursor = MDXM_HEADER_SIZE
+            .checked_add(usize_i32(
+                i32_at(data, table_entry, "GLM hierarchy table entry")?,
+                "GLM hierarchy table entry",
+            )?)
+            .ok_or("GLM hierarchy table entry overflow")?;
         checked_end(cursor, MDXM_HIERARCHY_PREFIX, data.len(), "GLM surface hierarchy")?;
         let surface_name = cstr(bytes_at(data, cursor, 64, "GLM hierarchy name")?);
         let flags = u32_at(data, cursor + 64, "GLM hierarchy flags")?;
@@ -549,7 +556,7 @@ fn parse_glm_hierarchy(
             "GLM child count",
         )?;
         let children_bytes = child_count.checked_mul(4).ok_or("GLM child list overflow")?;
-        let record_end = checked_end(
+        checked_end(
             cursor,
             MDXM_HIERARCHY_PREFIX + children_bytes,
             data.len(),
@@ -575,7 +582,6 @@ fn parse_glm_hierarchy(
             parent_index,
             children,
         });
-        cursor = record_end;
     }
     Ok(hierarchy)
 }
@@ -2332,6 +2338,20 @@ mod tests {
         let file_size = data.len();
         put_i32(&mut data, 160, file_size as i32);
         data
+    }
+
+    #[test]
+    fn glm_hierarchy_follows_the_offset_table_like_taystjk() {
+        let mut bytes = humanoid_glm_fixture(41, "models/players/x/x", &(0..24).collect::<Vec<_>>());
+        for (index, name) in ["body", "body1", "body2"].into_iter().enumerate() {
+            let start = MDXM_HEADER_SIZE + 3 * 4 + index * MDXM_HIERARCHY_PREFIX;
+            bytes[start..start + name.len()].copy_from_slice(name.as_bytes());
+        }
+        // The header points at the table instead of at the first record.
+        bytes[156..160].copy_from_slice(&(MDXM_HEADER_SIZE as i32).to_le_bytes());
+        let glm = parse_glm_native(&bytes).unwrap();
+        let names: Vec<_> = glm.hierarchy.iter().map(|surface| surface.name.as_str()).collect();
+        assert_eq!(names, ["body", "body1", "body2"]);
     }
 
     #[test]

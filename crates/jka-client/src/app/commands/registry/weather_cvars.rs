@@ -81,6 +81,36 @@ app_cvars! {
         ]
     }
 
+    APP_R_FOGCOLORMODE {
+        runtime: CvarDef::new("r_fogColorMode", "0", "0|1", "Fog color: 0 the map's, 1 custom r_fogColor. Setting r_fogColor selects custom.",
+            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.fog_color_custom)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.set_fog_color(value != 0, app.video.fog_color); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            settings.fog_color_custom = parse_bool(value).unwrap_or(settings.fog_color_custom);
+        }), archive: Some((55, |state| u8::from(state.video.fog_color_custom).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_FOGCOLOR {
+        runtime: CvarDef::new("r_fogColor", "0.767 0.809 0.854", "R G B",
+            "Custom fog color, as in a shader's fogparms. Replaces the color of all map fog; fog distances stay the map's.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.fog_color.map(|x| format!("{x:.3}")).join(" ")),
+            |app, value| {
+                let color = parse_vec3(&value.to_string()).ok_or_else(|| "Expected R G B".to_owned())?;
+                if color.iter().any(|v| !v.is_finite()) { return Err("Expected finite RGB".into()); }
+                app.set_fog_color(true, color); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.fog_color = v.map(|x| x.clamp(0.0, 1.0)); }
+        }), archive: Some((55, |state| state.video.fog_color.map(|x| format!("{x:.3}")).join(" "))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
     APP_R_GRASS {
         runtime: CvarDef::new(
                 "r_grass",
@@ -130,21 +160,20 @@ app_cvars! {
         runtime: CvarDef::new(
             "r_grassStyle",
             "",
-            "0|1|2",
-            "Promoted grass style: 0 Godot blades, 1 Fluid Ninja blades, 2 Tesseract crossed tufts. Updates live.",
+            "0|1|2|3",
+            "Promoted grass style: 0 Godot blades, 1 Hybrid (Godot blades with Fluid Ninja texture, shading and size, and its flying grass), 2 Tesseract crossed tufts, 3 Fluid Ninja clumps with interactive wind and flying grass. Updates live.",
             CvarType::String,
             CvarFlags::ARCHIVE,
             LatchScope::None,
-            |app: &App| CvarValue::String(if app.video.grass_tesseract_style { "2".to_owned() } else { bool_value(app.video.grass_ninja_style) }),
+            |app: &App| CvarValue::String(app.video.grass_style().to_string()),
             |app, value| App::cvar_set_r_grassstyle(app, APP_R_GRASSSTYLE.entry.name, &value.to_string()),
         )
         .with_text_setter(App::cvar_set_r_grassstyle, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                settings.grass_ninja_style = matches!(value.trim(), "1");
-                settings.grass_tesseract_style = matches!(value.trim(), "2");
+                settings.set_grass_style(value.trim().parse().unwrap_or(0));
             }),
-            archive: Some((92, |state| if state.video.grass_tesseract_style { "2".to_owned() } else { bool_value(state.video.grass_ninja_style) })),
+            archive: Some((92, |state| state.video.grass_style().to_string())),
             ..CvarBinding::NONE
         },
         implementations: [
@@ -154,11 +183,48 @@ app_cvars! {
                         "0" => 0,
                         "1" => 1,
                         "2" => 2,
-                        _ => return Err(format!("{name}: expected 0|1|2")),
+                        "3" => 3,
+                        _ => return Err(format!("{name}: expected 0|1|2|3")),
                     };
-                    self.video.grass_ninja_style = style == 1;
-                    self.video.grass_tesseract_style = style == 2;
+                    self.video.set_grass_style(style);
                     self.render_command(RenderCommand::SetGrassStyle(style));
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_GRASSQUALITY {
+        runtime: CvarDef::new(
+            "r_grassQuality",
+            "",
+            "0..4",
+            "Fluid Ninja and Hybrid grass: how near the grass becomes simpler and sparser, for speed. 4 full distances; 3, 2, 1, 0 at 85, 70, 55 and 40 % of them. The range does not change. Updates live.",
+            CvarType::String,
+            CvarFlags::ARCHIVE,
+            LatchScope::None,
+            |app: &App| CvarValue::String(app.video.grass_quality.to_string()),
+            |app, value| App::cvar_set_r_grassquality(app, APP_R_GRASSQUALITY.entry.name, &value.to_string()),
+        )
+        .with_text_setter(App::cvar_set_r_grassquality, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Some(quality) = App::parse_grass_quality(value) { settings.grass_quality = quality; }
+            }),
+            archive: Some((92, |state| state.video.grass_quality.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn parse_grass_quality(value: &str) -> Option<u8> {
+                    let value = value.trim().parse::<f32>().ok().filter(|value| value.is_finite())?;
+                    Some(value.round().clamp(0.0, f32::from(crate::grass::MAX_QUALITY)) as u8)
+                }
+                fn cvar_set_r_grassquality(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.grass_quality = Self::parse_grass_quality(value).ok_or_else(|| format!("{name}: expected 0..4"))?;
+                    self.render_command(RenderCommand::SetGrassQuality(self.video.grass_quality));
                     self.mark_config_dirty();
                     self.publish_ui();
                     Ok(())
@@ -170,7 +236,7 @@ app_cvars! {
     APP_R_GRASSBURNING {
         runtime: CvarDef::new(
             "r_grassBurning", "", "0..1",
-            "Shared persistent explosion burn field for promoted grass. Live, presentation only.",
+            "Explosions of rockets, thermals, trip mines, det packs and the flechette's alt fire burn the grass. Presentation only.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(bool_value(app.video.grass_burning)),
             |app, value| App::cvar_set_r_grassburning(app, APP_R_GRASSBURNING.entry.name, &value.to_string()),
@@ -429,7 +495,7 @@ app_cvars! {
                 "r_rainLeanDepth",
                 "",
                 "0..1",
-                "A/B rain depth optimization: when rain is the only linear-depth consumer, write only linear depth + hardware depth instead of motion/reflection MRTs. Dynamic models remain omitted unless r_rainLeanModels 1 is enabled.",
+                "Rain depth optimization, on by default: when rain is the only linear-depth consumer, write only linear depth + hardware depth instead of motion/reflection MRTs. Dynamic models remain omitted unless r_rainLeanModels 1 is enabled.",
                 CvarType::String,
                 CvarFlags::NONE,
                 LatchScope::None,
@@ -700,75 +766,35 @@ app_cvars! {
     }
 
     APP_R_SNOWDUST {
-        runtime: CvarDef::new(
-                "r_snowDust",
-                "",
-                "0..1",
-                "While it snows, the tall Fluid Ninja snowdust veil cloud (the volume beyond the swirls). Independent of r_snowSwirls and r_snowHaze.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_snowdust(app)),
-                |app, value| App::cvar_set_r_snowdust(app, APP_R_SNOWDUST.entry.name, &value.to_string()),
-            )
-            .with_text_setter(App::cvar_set_r_snowdust, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    settings.snow_dust = parse_bool(value).unwrap_or(settings.snow_dust)
-                }),
-                archive: Some((87, |state| u8::from(state.video.snow_dust).to_string())),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_snowdust(&self) -> String {
-                    bool_value(self.video.snow_dust)
-                }
-                fn cvar_set_r_snowdust(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.snow_dust = Self::parse_cvar_bool(name, value)?;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
+        runtime: CvarDef::new("r_snowDust", "1", "0..2",
+            "While it snows, dust in the air: 0 off, 1 the tall Fluid Ninja veil cloud (volumetric), 2 the smoke sprites TaystJK blows past in its fog weather (no volume, much less GPU work). Independent of r_snowSwirls and r_snowHaze.",
+            CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.snow_dust)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.snow_dust = value.clamp(0, 2) as u8;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.trim().parse::<u8>() { settings.snow_dust = v.min(2); }
+        }), archive: Some((87, |state| state.video.snow_dust.to_string())), ..CvarBinding::NONE },
+        implementations: []
     }
 
     APP_R_SNOWSWIRLS {
-        runtime: CvarDef::new(
-                "r_snowSwirls",
-                "",
-                "0..1",
-                "While it snows, the low Fluid Ninja snow cloud swirling over the ground around the player. Independent of r_snowDust and r_snowHaze.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_snowswirls(app)),
-                |app, value| App::cvar_set_r_snowswirls(app, APP_R_SNOWSWIRLS.entry.name, &value.to_string()),
-            )
-            .with_text_setter(App::cvar_set_r_snowswirls, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    settings.snow_swirls = parse_bool(value).unwrap_or(settings.snow_swirls)
-                }),
-                archive: Some((87, |state| u8::from(state.video.snow_swirls).to_string())),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_snowswirls(&self) -> String {
-                    bool_value(self.video.snow_swirls)
-                }
-                fn cvar_set_r_snowswirls(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.snow_swirls = Self::parse_cvar_bool(name, value)?;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
+        runtime: CvarDef::new("r_snowSwirls", "1", "0..2",
+            "While it snows, the low snow cloud over the ground around the player: 0 off, 1 the Fluid Ninja swirls (volumetric), 2 a flat ground fog that players push aside (one mesh, much less GPU work). Independent of r_snowDust and r_snowHaze.",
+            CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.snow_swirls)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.snow_swirls = value.clamp(0, 2) as u8;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.trim().parse::<u8>() { settings.snow_swirls = v.min(2); }
+        }), archive: Some((87, |state| state.video.snow_swirls.to_string())), ..CvarBinding::NONE },
+        implementations: []
     }
 
     APP_R_SNOWGROUND {
@@ -811,8 +837,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "r_snowGroundLight",
                 "",
-                "0..3",
-                "Snow ground light: 0 map lightmap as is, 1 lightmap brightness tinted by the sun color (sunlit) and sky color (shade) on the snow, 2 = 1 plus sky reflection, 3 overcast: the whole map's lightmap takes the sky color and sunlit areas dim while it snows. Works with or without relighting.",
+                "0..1",
+                "Map light while it snows: 0 as the map has it, 1 overcast: the light takes the sky color and sunlit areas dim, where the sky reaches (r_snowSkyContribution). Works with or without relighting.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -822,8 +848,8 @@ app_cvars! {
             .with_text_setter(App::cvar_set_r_snowgroundlight, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
-                    if let Some(v) = value.trim().parse::<u8>().ok().filter(|v| *v <= 3) {
-                        settings.snow_ground_light = v;
+                    if let Ok(v) = value.trim().parse::<u8>() {
+                        settings.snow_ground_light = v.min(1);
                     }
                 }),
                 archive: Some((87, |state| state.video.snow_ground_light.to_string())),
@@ -835,8 +861,64 @@ app_cvars! {
                     self.video.snow_ground_light.to_string()
                 }
                 fn cvar_set_r_snowgroundlight(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.snow_ground_light = value.trim().parse::<u8>().ok().filter(|v| *v <= 3)
-                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
+                    self.video.snow_ground_light = value.trim().parse::<u8>().ok()
+                        .ok_or_else(|| format!("{name}: expected 0 or 1"))?.min(1);
+                    self.sync_post_effects();
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_SNOWSKYCONTRIBUTION {
+        runtime: CvarDef::new("r_snowSkyContribution", "1", "0..1",
+            "How far the snow Overcast follows the sky light each surface receives: 0 tints the whole map alike, 1 leaves rooms the sky does not reach as the map lights them. Traced once per map in the background and cached on disk; vertex-lit surfaces and models use the roof cover above them.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(format!("{:.3}", app.video.snow_sky_contribution)),
+            |app, value| {
+                let v = value.to_string().trim().parse::<f32>().ok().filter(|v| v.is_finite())
+                    .ok_or_else(|| "Expected 0..1".to_owned())?;
+                app.video.snow_sky_contribution = v.clamp(0.0, 1.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.snow_sky_contribution = v.clamp(0.0, 1.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.snow_sky_contribution))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SNOWMELT {
+        runtime: CvarDef::new(
+                "r_snowMelt",
+                "",
+                "0..2",
+                "Heat melts the snow ground near lava, light-emitting surfaces, small glowing lights and lit lightsabers; what a saber melted fills in again within three minutes: 0 off (also brings the snow back), 1 clear the snow, 2 clear it and leave a raised rim, slush and meltwater.",
+                CvarType::String,
+                CvarFlags::ARCHIVE,
+                LatchScope::None,
+                |app| CvarValue::String(App::cvar_get_r_snowmelt(app)),
+                |app, value| App::cvar_set_r_snowmelt(app, APP_R_SNOWMELT.entry.name, &value.to_string()),
+            )
+            .with_text_setter(App::cvar_set_r_snowmelt, None),
+        config: CvarBinding {
+                load_video: Some(|settings, _name, value, _context| {
+                    if let Some(v) = value.trim().parse::<u8>().ok().filter(|v| *v <= 2) {
+                        settings.snow_melt = v;
+                    }
+                }),
+                archive: Some((87, |state| state.video.snow_melt.to_string())),
+                ..CvarBinding::NONE
+            },
+        implementations: [
+            impl App {
+                fn cvar_get_r_snowmelt(&self) -> String {
+                    self.video.snow_melt.to_string()
+                }
+                fn cvar_set_r_snowmelt(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.snow_melt = value.trim().parse::<u8>().ok().filter(|v| *v <= 2)
+                        .ok_or_else(|| format!("{name}: expected 0, 1 or 2"))?;
                     self.sync_post_effects();
                     self.mark_config_dirty();
                     self.publish_ui();
@@ -848,7 +930,7 @@ app_cvars! {
 
     APP_R_SNOWGROUNDCOLOR {
         runtime: CvarDef::new("r_snowGroundColor", "0.62 0.66 0.72", "R G B",
-            "Snow ground color (linear RGB of undisturbed snow). Trails and thin snow keep the Fluid Ninja density shading relative to it. The UE snow color is 0.330 0.579 0.708.",
+            "Snow ground and snowflake color (linear RGB of undisturbed snow). Trails and thin snow keep the Fluid Ninja density shading relative to it. The UE snow color is 0.330 0.579 0.708.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.snow_ground_color.map(|x| format!("{x:.3}")).join(" ")),
             |app, value| {
@@ -997,6 +1079,21 @@ app_cvars! {
         implementations: []
     }
 
+    APP_R_SNOWFOG {
+        runtime: CvarDef::new("r_snowFog", "0", "0..4", "While it snows, replace map fog with volumetric fog in the snow color. 0 keeps the map's fog, higher is thicker. Thickness also follows r_snowFlakeDensity; r_drawfog and r_fogStrength are not used.",
+            CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.snow_fog),
+            |app, value| {
+                let CvarValue::Float(value) = value else { unreachable!() };
+                app.video.snow_fog = value;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.snow_fog = v.clamp(0.0, 4.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.snow_fog))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
     APP_R_SNOWHAZE {
         runtime: CvarDef::new(
                 "r_snowHaze",
@@ -1031,6 +1128,237 @@ app_cvars! {
                 }
             }
         ]
+    }
+
+    APP_R_SANDGROUND {
+        runtime: CvarDef::new("r_sandGround", "1", "0..1",
+            "In sand weather, ground open to the sky becomes the Fluid Ninja Sand composite (needs the Ninja build).",
+            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.sand.ground)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.sand.ground = value != 0;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.trim().parse::<u8>() { settings.sand.ground = v != 0; }
+        }), archive: Some((87, |state| u8::from(state.video.sand.ground).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDGROUNDLIGHT {
+        runtime: CvarDef::new("r_sandGroundLight", "0", "0..1",
+            "Map light in sand weather: 0 as the map has it, 1 overcast: the light takes the sky color and sunlit areas dim, where the sky reaches (r_sandSkyContribution).",
+            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.video.sand.ground_light as _),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.sand.ground_light = value.clamp(0, 1) as u8;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.trim().parse::<u8>() { settings.sand.ground_light = v.min(1); }
+        }), archive: Some((87, |state| state.video.sand.ground_light.to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDSKYCONTRIBUTION {
+        runtime: CvarDef::new("r_sandSkyContribution", "1", "0..1",
+            "How far the sand Overcast follows the sky light each surface receives: 0 tints the whole map alike, 1 leaves rooms the sky does not reach as the map lights them. Traced once per map in the background and cached on disk; vertex-lit surfaces and models use the roof cover above them.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(format!("{:.3}", app.video.sand.sky_contribution)),
+            |app, value| {
+                let v = value.to_string().trim().parse::<f32>().ok().filter(|v| v.is_finite())
+                    .ok_or_else(|| "Expected 0..1".to_owned())?;
+                app.video.sand.sky_contribution = v.clamp(0.0, 1.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.sand.sky_contribution = v.clamp(0.0, 1.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.sand.sky_contribution))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDGROUNDCOLOR {
+        runtime: CvarDef::new("r_sandGroundColor", "0.460 0.253 0.127", "R G B",
+            "Sand ground color (linear RGB of undisturbed sand). Trails keep the Fluid Ninja density shading relative to it. Default: the UE sand color.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.sand.ground_color.map(|x| format!("{x:.3}")).join(" ")),
+            |app, value| {
+                let color = parse_vec3(&value.to_string()).ok_or_else(|| "Expected R G B".to_owned())?;
+                if color.iter().any(|v| !v.is_finite()) { return Err("Expected finite RGB".into()); }
+                app.video.sand.ground_color = color.map(|v| v.clamp(0.0, 1.0));
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.sand.ground_color = v.map(|x| x.clamp(0.0, 1.0)); }
+        }), archive: Some((87, |state| state.video.sand.ground_color.map(|x| format!("{x:.3}")).join(" "))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDCLOUDCOLOR {
+        runtime: CvarDef::new("r_sandCloudColor", "0.723 0.392 0.180", "R G B",
+            "Color of the Fluid Ninja sand dust and ground swirls (linear RGB). The default keeps the materials' own colors; other values scale them.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.sand.cloud_color.map(|x| format!("{x:.3}")).join(" ")),
+            |app, value| {
+                let color = parse_vec3(&value.to_string()).ok_or_else(|| "Expected R G B".to_owned())?;
+                if color.iter().any(|v| !v.is_finite()) { return Err("Expected finite RGB".into()); }
+                app.video.sand.cloud_color = color.map(|v| v.clamp(0.0, 1.0));
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.sand.cloud_color = v.map(|x| x.clamp(0.0, 1.0)); }
+        }), archive: Some((87, |state| state.video.sand.cloud_color.map(|x| format!("{x:.3}")).join(" "))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDDUST {
+        runtime: CvarDef::new("r_sandDust", "1", "0..2",
+            "In sand weather, dust in the air: 0 off, 1 the tall Fluid Ninja veil (volumetric), 2 the smoke sprites TaystJK blows past in its fog weather (no volume, much less GPU work). Independent of r_sandSwirls and r_sandHaze.",
+            CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.sand.dust)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.sand.dust = value.clamp(0, 2) as u8;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.trim().parse::<u8>() { settings.sand.dust = v.min(2); }
+        }), archive: Some((87, |state| state.video.sand.dust.to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDSWIRLS {
+        runtime: CvarDef::new("r_sandSwirls", "1", "0..2",
+            "In sand weather, the low sand cloud over the ground around the player: 0 off, 1 the Fluid Ninja swirls (volumetric), 2 a flat ground fog that players push aside (one mesh, much less GPU work). Independent of r_sandDust and r_sandHaze.",
+            CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.sand.swirls)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.sand.swirls = value.clamp(0, 2) as u8;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.trim().parse::<u8>() { settings.sand.swirls = v.min(2); }
+        }), archive: Some((87, |state| state.video.sand.swirls.to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDFOG {
+        runtime: CvarDef::new("r_sandFog", "0", "0..4", "In sand weather, replace map fog with volumetric fog in the sand color. 0 keeps the map's fog, higher is thicker. Thickness also follows r_sandDensity; r_drawfog and r_fogStrength are not used.",
+            CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.sand.fog),
+            |app, value| {
+                let CvarValue::Float(value) = value else { unreachable!() };
+                app.video.sand.fog = value;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.sand.fog = v.clamp(0.0, 4.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.sand.fog))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDHAZE {
+        runtime: CvarDef::new("r_sandHaze", "1", "0..1",
+            "Fluid Ninja Sand level height fog in sand weather.",
+            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.sand.haze)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.sand.haze = value != 0;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.trim().parse::<u8>() { settings.sand.haze = v != 0; }
+        }), archive: Some((87, |state| u8::from(state.video.sand.haze).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDDENSITY {
+        runtime: CvarDef::new("r_sandDensity", "1", "0..50",
+            "Blowing sand particle amount (1 = the Fluid Ninja sandstorm's 30000 particles per second). Does not change the sand ground, clouds or haze.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(format!("{:.3}", app.video.sand.density)),
+            |app, value| {
+                let v = value.to_string().trim().parse::<f32>().ok().filter(|v| v.is_finite())
+                    .ok_or_else(|| "Expected 0..50".to_owned())?;
+                app.video.sand.density = v.clamp(0.0, crate::weather::SNOW_FLAKE_DENSITY_MAX);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.sand.density = v.clamp(0.0, crate::weather::SNOW_FLAKE_DENSITY_MAX); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.sand.density))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDLIGHTSTRENGTH {
+        runtime: CvarDef::new("r_sandLightStrength", "1", "0..1",
+            "How far sand weather shifts the sun and sky toward r_sandSunColor, r_sandSunScale and r_sandSkyColor. Sand ground, particles and clouds use the shifted light; with relighting on, the map does too. 0 keeps the scene light.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(format!("{:.3}", app.video.sand.light_strength)),
+            |app, value| {
+                let v = value.to_string().trim().parse::<f32>().ok().filter(|v| v.is_finite())
+                    .ok_or_else(|| "Expected 0..1".to_owned())?;
+                app.video.sand.light_strength = v.clamp(0.0, 1.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.sand.light_strength = v.clamp(0.0, 1.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.sand.light_strength))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDSUNCOLOR {
+        runtime: CvarDef::new("r_sandSunColor", "1.000 1.000 1.000", "R G B",
+            "Sun color in sand weather (linear RGB), blended in by r_sandLightStrength. Default: the UE Sand level's white sun.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.sand.sun_color.map(|x| format!("{x:.3}")).join(" ")),
+            |app, value| {
+                let color = parse_vec3(&value.to_string()).ok_or_else(|| "Expected R G B".to_owned())?;
+                if color.iter().any(|v| !v.is_finite()) { return Err("Expected finite RGB".into()); }
+                app.video.sand.sun_color = color.map(|v| v.clamp(0.0, 1.0));
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.sand.sun_color = v.map(|x| x.clamp(0.0, 1.0)); }
+        }), archive: Some((87, |state| state.video.sand.sun_color.map(|x| format!("{x:.3}")).join(" "))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDSUNSCALE {
+        runtime: CvarDef::new("r_sandSunScale", "1", "0..2",
+            "Sun intensity multiplier in sand weather, blended in by r_sandLightStrength.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(format!("{:.3}", app.video.sand.sun_scale)),
+            |app, value| {
+                let v = value.to_string().trim().parse::<f32>().ok().filter(|v| v.is_finite())
+                    .ok_or_else(|| "Expected 0..2".to_owned())?;
+                app.video.sand.sun_scale = v.clamp(0.0, 2.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.sand.sun_scale = v.clamp(0.0, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.sand.sun_scale))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDSKYCOLOR {
+        runtime: CvarDef::new("r_sandSkyColor", "0.617 0.651 0.784", "R G B",
+            "Sky light color in sand weather (linear RGB), blended in by r_sandLightStrength. It keeps the sky light's brightness. Default: the UE Sand level's sky light.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.sand.sky_color.map(|x| format!("{x:.3}")).join(" ")),
+            |app, value| {
+                let color = parse_vec3(&value.to_string()).ok_or_else(|| "Expected R G B".to_owned())?;
+                if color.iter().any(|v| !v.is_finite()) { return Err("Expected finite RGB".into()); }
+                app.video.sand.sky_color = color.map(|v| v.clamp(0.0, 1.0));
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.sand.sky_color = v.map(|x| x.clamp(0.0, 1.0)); }
+        }), archive: Some((87, |state| state.video.sand.sky_color.map(|x| format!("{x:.3}")).join(" "))), ..CvarBinding::NONE },
+        implementations: []
     }
 
     APP_R_RAINGRADE {

@@ -542,6 +542,21 @@ impl GameSession {
         let Some(item) = crate::items::item(index).filter(|_| index >= 1) else {
             return;
         };
+        // Both pickup classes use the same model. Only the server can grant
+        // WP_THERMAL, so inspect the snapshot before prediction or autoswitch.
+        if self.live && matches!(item.classname.as_str(), "ammo_thermal" | "weapon_thermal")
+            && jka_assets::pk3::active_jk2().is_none()
+        {
+            if let Some(ps) = self.client_game.presentation_player_state() {
+                devprintln!(
+                    1,
+                    "[thermal pickup] time={} item={} ammo={} owned={} selectable={}",
+                    event.server_time, item.classname, ps.ammo[7],
+                    ps.stats[jka_protocol::server::STAT_WEAPONS] & (1 << 12) != 0,
+                    crate::net::LiveInput::selectable(ps, 12),
+                );
+            }
+        }
         if let Some(icon) = crate::items::item_icon(index) {
             self.item_pickup = Some((icon, Instant::now()));
         }
@@ -706,6 +721,9 @@ impl GameSession {
                 impacts.retain(|old| target_server_time.saturating_sub(old.time_ms) < crate::grass::interaction::IMPACT_HISTORY_MS && old.time_ms <= target_server_time);
                 crate::grass::interaction::push_impact(impacts, impact);
             }
+            if let Some(impact) = crate::weather::melt_impacts::MeltImpact::from_event(&event) {
+                crate::weather::melt_impacts::push(std::sync::Arc::make_mut(&mut self.snow_impacts), impact);
+            }
             if self.live && !self.seeking_demo
                 && matches!(event.event, EntityEvent::EV_FIRE_WEAPON | EntityEvent::EV_ALT_FIRE)
             {
@@ -755,7 +773,7 @@ impl GameSession {
         self.record_event_stat(event.event, event.server_time, dispatch.class());
         if !self.seeking_demo && self.extension_events.len() < 1024 {
             self.extension_events.push(crate::extensions::GameEvent::from_accepted(
-                &event, &self.client_game,
+                &event, |client| self.client_game.client_name(client),
             ));
         }
         if debug_events >= 1 {

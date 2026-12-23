@@ -125,7 +125,7 @@ impl App {
         self.poll_race_ghost_web();
         self.sync_coastal_debug();
         self.tick_collision_debug();
-        self.sync_coastal_live();
+        self.sync_shore_source();
         self.sync_shader_promotion();
         let trail_lines = self.strafe_trails.poll();
         let trail_changed = !trail_lines.is_empty();
@@ -309,9 +309,9 @@ impl App {
 
             if let Some(server) = &mut self.local_server {
                 server.set_idrive(self.network.idrive);
-                // r_snowGround: the renderer keeps non-snow contacts only while
-                // snow weather ground is active.
-                server.set_snow_ground_contacts(self.video.snow_ground && jka_ninja::INCLUDED);
+                // r_snowGround, r_sandGround: the renderer keeps non-snow contacts only while
+                // that weather ground is active.
+                server.set_snow_ground_contacts((self.video.snow_ground || self.video.sand.ground) && jka_ninja::INCLUDED);
                 server.set_mouse_input_settings(self.mouse_input);
                 match server.update(dt, &self.movement_keys, (0.0, 0.0), local_cmd) {
                     Ok(stamps) => deformation_stamps = stamps,
@@ -791,27 +791,14 @@ impl App {
         }
     }
 
-    fn sync_coastal_live(&mut self) {
-        let job=self.prepared_map_cache.as_ref().and_then(|c|c.map.coastal_bathymetry.as_ref()).cloned();
-        let pointer=job.as_ref().map_or(0,|j|std::sync::Arc::as_ptr(j) as usize);
-        let status=job.as_ref().map_or(2,|j|j.debug_status_tag());
-        let key=(pointer,status,self.coastal_enabled,self.coastal_pool);
-        if self.coastal_live_sent==Some(key) {return;}
-        let atlas=job.as_ref().and_then(|j| {
-            let result=j.status.try_lock().ok()?;
-            if let crate::ocean::bathymetry::Status::Ready {atlas,..}=&*result {Some(std::sync::Arc::clone(atlas))} else {None}
-        });
-        // Retry publication if the terminal result was temporarily locked.
-        if status==1 && atlas.is_none() {return;}
-        self.coastal_live_sent=Some(key);
-        if self.coastal_enabled {
-            self.push_console_line(if atlas.is_some() {
-                format!("Coastal GPU solver requested: pool {}. See COASTAL LIVE in latest.log for selection/fallback; r_coastal 0 restores FFT.",
-                    if self.coastal_pool==0 {"automatic".to_owned()} else {self.coastal_pool.to_string()})
-            } else if status==0 {"Coastal GPU solver waiting for bathymetry bake.".into()}
-                else {"Coastal unavailable: load a BSP with r_ocean 1 so its bathymetry can be prepared.".into()});
-        }
-        let upstream_source=job.as_ref().map(|j|std::sync::Arc::clone(&j.upstream_shore));
-        self.render_command(RenderCommand::SetCoastalWater {enabled:self.coastal_enabled,pool:self.coastal_pool,atlas,upstream_source});
+    /// Hands the renderer the loaded map's shore bed for the coast effects.
+    fn sync_shore_source(&mut self) {
+        let source = self.prepared_map_cache.as_ref()
+            .and_then(|c| c.map.coastal_bathymetry.as_ref())
+            .map(|job| std::sync::Arc::clone(&job.upstream_shore));
+        let key = source.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(s) as usize);
+        if self.shore_source_sent == Some(key) { return; }
+        self.shore_source_sent = Some(key);
+        self.render_command(RenderCommand::SetShoreSource(source));
     }
 }

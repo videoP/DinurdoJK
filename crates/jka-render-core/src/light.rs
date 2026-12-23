@@ -27,6 +27,9 @@ pub struct ClassicEntityLight {
     /// see lights cancelling inside one probe: q3map2 bakes only the normalized
     /// sum, so that disagreement is gone from the data.
     pub direction_coherence: f32,
+    /// Multiply this light into the texture as rd-vanilla does, byte by byte in
+    /// display space. False keeps the linear product (relighting, effects).
+    pub byte_modulate: bool,
 }
 
 impl ClassicEntityLight {
@@ -64,11 +67,14 @@ impl ClassicEntityLight {
         self.sun_direction = toward_sun;
     }
 
-    /// `r_snowGroundLight` 3 for entities, matching the BSP `snow_light_overcast`:
+    /// `r_snowGroundLight` for entities, matching the BSP `snow_light_overcast`:
     /// the sun diffuses into the sky, so the sun share (the runtime sun after
     /// `relight_sun`, else the baked sun inside `directed`) is halved and every
     /// term keeps its luminance but takes the sky hue (luminance-normalized).
-    pub fn apply_overcast(&mut self, sky_hue: [f32; 3]) {
+    /// `share` 0..1 is how much of it applies (0 under a roof).
+    pub fn apply_overcast(&mut self, sky_hue: [f32; 3], share: f32) {
+        if share <= 0.0 { return; }
+        let authored = *self;
         // The BSP path recolors the displayed lightmap value. Vertex lighting
         // clamps each channel at 255 afterwards, so a saturated probe would hide
         // both the dimming and the hue: first bring the brightest facing sum
@@ -98,5 +104,10 @@ impl ClassicEntityLight {
         self.directed = tint(self.directed);
         self.sun_directed = tint(self.sun_directed);
         self.baked_sun = tint(self.baked_sun);
+        let mix = |from: [f32; 3], to: [f32; 3]| std::array::from_fn(|c| from[c] + (to[c] - from[c]) * share.min(1.0));
+        self.ambient = mix(authored.ambient, self.ambient);
+        self.directed = mix(authored.directed, self.directed);
+        self.sun_directed = mix(authored.sun_directed, self.sun_directed);
+        self.baked_sun = mix(authored.baked_sun, self.baked_sun);
     }
 }

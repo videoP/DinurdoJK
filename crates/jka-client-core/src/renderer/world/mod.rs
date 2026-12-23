@@ -1,0 +1,26 @@
+//! world implementation modules.
+pub mod bindings;
+pub mod detail_textures;
+pub mod deferred_bundles;
+pub mod draw;
+pub mod geometry;
+pub mod hmm;
+pub mod patch_lod;
+pub mod vanilla_wake;
+pub mod bsp_model_lod;
+pub mod inline_models;
+pub mod inline_transform;
+pub mod lifecycle;
+pub mod legacy_blend;
+pub mod material_remap;
+pub mod pipelines;
+pub mod programs;
+pub mod shader_input;
+pub mod sky_normals;
+pub mod settings;
+pub mod types;
+pub mod upload;
+pub mod reef;
+pub mod reef_impostor;
+pub mod variants;
+pub mod videos;

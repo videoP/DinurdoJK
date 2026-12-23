@@ -14,17 +14,21 @@ struct Pass {
 }
 fn pipeline(
     device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
+    source: &str,
     entry: &str,
 ) -> wgpu::ComputePipeline {
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(entry),
-        layout: None,
-        module,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache: None,
-    })
+    use crate::shader_host::entry as layout;
+    let d2 = wgpu::TextureViewDimension::D2;
+    let output = |binding| layout::output(binding, wgpu::TextureFormat::Rgba16Float, d2);
+    let entries = match entry {
+        "ocean_x" => vec![layout::uniform(0), layout::sampled(1, d2), layout::sampler(2), output(4)],
+        "ocean_y" => vec![layout::loaded(3, d2), output(4)],
+        "ocean_reset" => vec![output(4)],
+        "ocean_normals" => vec![layout::loaded(3, d2), output(5)],
+        "generate_mip" => crate::river_material::generate_mip_layout().to_vec(),
+        _ => unreachable!("unknown ocean stage {entry}"),
+    };
+    crate::shader_host::compute_pipeline(device, source, entry, &entries)
 }
 fn group(
     device: &wgpu::Device,
@@ -46,12 +50,12 @@ fn group(
 }
 fn pass(
     device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
+    source: &str,
     entry: &str,
     groups: [u32; 2],
     resources: &[(u32, wgpu::BindingResource<'_>)],
 ) -> Pass {
-    let pipeline = pipeline(device, module, entry);
+    let pipeline = pipeline(device, source, entry);
     let group = group(device, &pipeline, resources);
     Pass {
         pipeline,
@@ -106,14 +110,8 @@ impl Ocean {
                     .into(),
             );
         }
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("native ocean FFT"),
-            source: wgpu::ShaderSource::Wgsl(ocean::SHADER.into()),
-        });
-        let mip_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("native ocean post-simulate mips"),
-            source: wgpu::ShaderSource::Wgsl(material::OUTPUT_SHADER.into()),
-        });
+        let shader = ocean::SHADER;
+        let mip_shader = material::OUTPUT_SHADER;
         let x = rgba16_storage_texture(
             device,
             [SIZE, SIZE],
@@ -171,13 +169,13 @@ impl Ocean {
             mag_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let x_pipeline = pipeline(device, &shader, "ocean_x");
+        let x_pipeline = pipeline(device, shader, "ocean_x");
         let resets = [&x_view, &y_view]
             .iter()
             .map(|v| {
                 pass(
                     device,
-                    &shader,
+                    shader,
                     "ocean_reset",
                     [64, 64],
                     &[(4, wgpu::BindingResource::TextureView(v))],
@@ -187,7 +185,7 @@ impl Ocean {
         let mut output = vec![
             pass(
                 device,
-                &shader,
+                shader,
                 "ocean_y",
                 [SIZE, 1],
                 &[
@@ -197,7 +195,7 @@ impl Ocean {
             ),
             pass(
                 device,
-                &shader,
+                shader,
                 "ocean_normals",
                 [64, 64],
                 &[
@@ -221,7 +219,7 @@ impl Ocean {
             });
             output.push(pass(
                 device,
-                &mip_shader,
+                mip_shader,
                 "generate_mip",
                 [size.div_ceil(8), size.div_ceil(8)],
                 &[

@@ -11,32 +11,6 @@ pub struct RiverImage {
     pub srgb: bool,
 }
 
-/// Optional volume source packed as a row-major atlas of equal-sized slices.
-pub struct RiverVolumeImage {
-    pub image: RiverImage,
-    pub slice_size: [u32; 2],
-    /// Normalized separable filter in XY for the volume mip chain. W uses
-    /// a pair average, with the final slice repeated when needed.
-    pub mip_filter: [f32; 8],
-}
-
-/// Live controls for the private submerged post material. Colors are linear RGB.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NinjaUnderwaterSettings {
-    pub distance_mult: f32,
-    pub distortion: f32,
-    pub brightness: f32,
-    pub caustics_mult: f32,
-    pub distance_color: [f32; 3],
-    pub caustics_color: [f32; 3],
-}
-
-impl Default for NinjaUnderwaterSettings {
-    fn default() -> Self {
-        crate::river_underwater_defaults()
-    }
-}
-
 /// Field placement: same centre and world extent as the river's live grid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RiverDesc {
@@ -90,20 +64,15 @@ pub struct RiverWakeDebug<'a> {
     pub painter_after: &'a wgpu::TextureView,
 }
 
-/// WGSL contract for `river_material_wgsl()`: the host shader declares
+/// Contract for `river_material_slang()`: the host shader declares
 /// `struct RiverNinjaSurface { enabled: f32, normal: vec3<f32>, base_color: vec3<f32>,
 /// roughness: f32, opacity: f32, specular: f32, refraction_ior: f32 }` and the bindings `ninja_vd`,
 /// `ninja_pd`, `ninja_distance`, `ninja_flow_map`, `ninja_roughness_map` (2D textures),
-/// `ninja_caustics` (3D texture), `ninja_clamp`, `ninja_wrap` (sampler). The material WGSL
+/// `ninja_clamp`, `ninja_wrap` (sampler). The material
 /// defines `fn ninja_river_shade(uv: vec2<f32>, world: vec3<f32>, eye: vec3<f32>,
 /// pixel_depth: f32, time: f32, two_sided_sign: f32) -> RiverNinjaSurface`
 /// returning a tangent-space normal (z up on the water mesh).
 /// The material reads the host's `authored.ninja_albedo.rgb` surface tint and
 /// `authored.ninja_foam_color.rgb` foam tint. Their reset values are one.
-/// `ninja_river_color_scale(uv, world, eye, extent, pixel_depth, scene_depth, time)`
-/// returns the SLW color scale only when the volume atlas is bound.
-/// `ninja_river_volume_coefficients(color_scale)` returns `RiverSlwCoefficients`.
-/// A zero color scale selects the material's baseline without the optional atlas.
-/// The underwater entry points use the scene reconstruction helpers and the
-/// noise, gradient and volume bindings in the host's river_underwater.wgsl.
+/// `ninja_river_volume_coefficients()` returns the material's `RiverSlwCoefficients`.
 pub const RIVER_MATERIAL_CONTRACT: () = ();

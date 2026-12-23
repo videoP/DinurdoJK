@@ -1,7 +1,7 @@
 //! Water mesh for a sparse river beyond the camera window: the UE 5.8.1 Water
 //! plugin's CPU water-mesh quadtree (river_quadtree.rs) over the simulation's
 //! wet tiles, traversed per view into per-density instance buckets, drawn as
-//! flat tiles by the water vertex factory (river_far.wgsl) with the river WPO
+//! flat tiles by the water vertex factory (river_far.slang) with the river WPO
 //! from the sparse pool. Copyright Epic Games, Inc. All Rights Reserved for the
 //! ported algorithms.
 //!
@@ -41,7 +41,7 @@ pub fn set_lod_morph(enabled: bool) {
     LOD_MORPH.store(enabled, Ordering::Relaxed);
 }
 
-/// `RiverFar` in river_far.wgsl.
+/// `RiverFar` in river_far.slang.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct FarUniform {
@@ -52,7 +52,7 @@ struct FarUniform {
     format: [u32; 4],
 }
 
-/// `RiverFarInstance` in river_far.wgsl (80 bytes).
+/// `RiverFarInstance` in river_far.slang (80 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct FarInstance {
@@ -407,19 +407,6 @@ mod tests {
         // Morton 1: square (1,0): forward diagonal.
         assert_eq!(&i[6..12], &[7, 2, 6, 1, 6, 2]);
         assert!(i.iter().all(|&x| x < 25));
-    }
-
-    /// The whole river surface module (window + water mesh entry points)
-    /// composes and validates; catches WGSL reserved words and type errors.
-    #[test]
-    fn river_surface_module_with_water_mesh_validates() {
-        let module = crate::river_surface::compose().expect("river surface shader composes");
-        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("river surface shader validates: {e:?}"));
-        for entry in ["vs", "vs_block", "fs", "fs_composite", "fs_river_wire", "fs_river_wire_masked", "vs_far", "fs_far", "fs_fused", "fs_far_fused", "fs_composite_far", "fs_far_wire", "fs_far_wire_full"] {
-            assert!(module.entry_points.iter().any(|e| e.name == entry), "missing entry point {entry}");
-        }
     }
 
     #[test]

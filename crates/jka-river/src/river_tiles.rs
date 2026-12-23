@@ -13,6 +13,7 @@
 //! Single Layer Water body), like upstream's pawn-following window.
 use crate::river_capture::{bed_polygon, DepthCaptures, Mesh, MeshClass, Sides};
 use crate::river_gpu::Kernel;
+use crate::shader_host::{compute_pipeline, entry};
 use bytemuck::{Pod, Zeroable};
 use jka_assets::bsp::river::CollisionSurface;
 use jka_water::river::boundary::{Controls, Drain, SourceBox};
@@ -35,9 +36,9 @@ pub use storage::{mode as storage_mode, mode_name as storage_mode_name, set_mode
 pub(crate) use storage::override_for_thread as override_storage_for_thread;
 
 /// river_tiles.wgsl without its storage prelude; see `Storage::tiles_shader`.
-const TILES_BODY: &str = include_str!("river_tiles.wgsl");
+const TILES_BODY: &str = include_str!("slang/river_tiles.slang");
 /// PreSim (stage 5) moving-body collisions over the pool; see the file header.
-pub const COLLISIONS_SHADER: &str = include_str!("river_collisions.wgsl");
+pub const COLLISIONS_SHADER: &str = include_str!("slang/river_collisions.slang");
 /// Bodies stamped per solver frame (the ocean's interaction bound is 16 too).
 pub const MAX_BODIES: usize = 16;
 /// Largest footprint side in cells; a body wider than this at a tiny cell
@@ -108,15 +109,13 @@ impl BodyCollisions {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("UE river PreSim body collisions"),
-            source: wgpu::ShaderSource::Wgsl(COLLISIONS_SHADER.into()),
-        });
+        let shader_source = COLLISIONS_SHADER;
+        let shader = |entry: &str| crate::shader_host::compute(device, &shader_source, entry);
         let make = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
-                module: &shader,
+                module: &shader(entry),
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
@@ -786,9 +785,8 @@ pub struct SparseSimulation {
     move_scratch: Option<wgpu::Buffer>,
 }
 
-/// Per-pass GPU timestamps of the sparse solver, for the headless benchmark
-/// (river_sparse_gpu_tests.rs). Needs Features::TIMESTAMP_QUERY. Each timed
-/// pass takes two queries; `take_stage_profile` reads and resets them.
+/// Per-pass GPU timestamps of the sparse solver. Needs Features::TIMESTAMP_QUERY.
+/// Each timed pass takes two queries; `take_stage_profile` reads and resets them.
 pub struct StageProfile {
     set: wgpu::QuerySet,
     resolve: wgpu::Buffer,
@@ -872,15 +870,13 @@ impl SolverPipelines {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("UE river stages, sparse addressing"),
-            source: wgpu::ShaderSource::Wgsl(storage.stage_shader(false).into()),
-        });
+        let shader_source = storage.stage_shader(false);
+        let shader = |entry: &str| crate::shader_host::compute(device, &shader_source, entry);
         let make = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
-                module: &shader,
+                module: &shader(entry),
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
@@ -890,19 +886,15 @@ impl SolverPipelines {
         let snapshot = storage.stores_history().then(|| make("snapshot_bottom"));
         let occupancy = make("tile_occupancy");
 
-        let tiles_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sparse river tile pool"),
-            source: wgpu::ShaderSource::Wgsl(storage.tiles_shader(TILES_BODY).into()),
-        });
-        let capture_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("commit_tile"),
-            layout: None,
-            module: &tiles_shader,
-            entry_point: Some("commit_tile"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        Self { layout, pipelines, snapshot, occupancy, commit: capture_pipeline }
+        let mut commit_layout = vec![
+            entry::uniform(0), entry::loaded(1, wgpu::TextureViewDimension::D2Array),
+            entry::write(2), entry::write(4), entry::write(5), entry::write(6), entry::write(7), entry::read(23),
+        ];
+        if storage.stores_history() {
+            commit_layout.push(entry::write(3));
+        }
+        let commit = compute_pipeline(device, &storage.tiles_shader(TILES_BODY), "commit_tile", &commit_layout);
+        Self { layout, pipelines, snapshot, occupancy, commit }
     }
 }
 
@@ -1792,28 +1784,16 @@ impl SparseSimulation {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sparse river CFS inlet"),
-            source: wgpu::ShaderSource::Wgsl(self.storage.tiles_shader(TILES_BODY).into()),
-        });
-        let make = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let source = self.storage.tiles_shader(TILES_BODY);
+        let layout = [entry::uniform(16), entry::read(17), entry::read(18), entry::write(19), entry::write(20)];
         self.inlet = Some(Inlet {
             uniform,
             count,
             metrics,
             rect,
             cfs,
-            count_pipeline: make("count_inlet"),
-            inject_pipeline: make("inject_inlet"),
+            count_pipeline: compute_pipeline(device, &source, "count_inlet", &layout[..4]),
+            inject_pipeline: compute_pipeline(device, &source, "inject_inlet", &layout),
             count_group: None,
             inject_groups: None,
             counted: false,
@@ -2344,18 +2324,8 @@ pub fn encode_void_walls(
     if cells == 0 {
         return;
     }
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("river void walls"),
-        source: wgpu::ShaderSource::Wgsl(Storage::Native.tiles_shader(TILES_BODY).into()),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("wall_void"),
-        layout: None,
-        module: &shader,
-        entry_point: Some("wall_void"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
+    let source = Storage::Native.tiles_shader(TILES_BODY);
+    let pipeline = compute_pipeline(device, &source, "wall_void", &[entry::uniform(21), entry::write(22)]);
     let words = [cells, 0, 0, 0, (floor + VOID_MARGIN_CM).to_bits(), wall_height.to_bits(), 0, 0];
     let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("river void walls"),
@@ -2397,19 +2367,11 @@ impl Window {
     }
 
     fn create_pipeline(device: &wgpu::Device, storage: Storage) -> wgpu::ComputePipeline {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sparse river window gather"),
-            source: wgpu::ShaderSource::Wgsl(storage.tiles_shader(TILES_BODY).into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("gather_window"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("gather_window"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        pipeline
+        compute_pipeline(device, &storage.tiles_shader(TILES_BODY), "gather_window", &[
+            entry::uniform(8), entry::read(9), entry::read(10), entry::read(11), entry::read(12),
+            entry::output(13, crate::river_gpu::WATER_FORMAT, wgpu::TextureViewDimension::D2Array),
+            entry::write(14), entry::write(15),
+        ])
     }
 
     pub(crate) fn new_cached(device: &wgpu::Device, cells: u32, storage: Storage, cache: &mut PipelineCache) -> Self {
@@ -2565,24 +2527,6 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn validate(source: &str) {
-        let module = wgpu::naga::front::wgsl::parse_str(source).expect("river WGSL parses");
-        wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::default(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("river WGSL validates: {e:?}"));
-    }
-
-    #[test]
-    fn dense_sparse_and_tile_pool_shaders_validate() {
-        validate(jka_water::river::SHALLOW_SHADER);
-        validate(jka_water::river::SPARSE_SHALLOW_SHADER);
-        validate(&Storage::Native.tiles_shader(TILES_BODY));
-        validate(COLLISIONS_SHADER);
-    }
 
     #[test]
     fn stage_uniform_matches_dense_layout() {

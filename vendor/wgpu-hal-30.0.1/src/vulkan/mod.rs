@@ -48,6 +48,7 @@ mod spirv_link_lab;
 mod spirv_link_native;
 mod spirv_link_cache;
 mod spirv_inventory;
+mod logical_spirv;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
@@ -944,6 +945,8 @@ impl crate::DynBindGroupLayout for BindGroupLayout {}
 pub struct PipelineLayout {
     raw: vk::PipelineLayout,
     binding_map: naga::back::spv::BindingMap,
+    /// DinurdoJK patch: (group, entry), to check `ShaderModule::Logical`.
+    entries: Vec<(u32, wgt::BindGroupLayoutEntry)>,
     graphics_id: u64,
     graphics_disk_key: u64,
     graphics_layout_key: Option<Arc<graphics_libraries::LayoutKey>>,
@@ -1184,6 +1187,12 @@ pub enum ShaderModule {
     /// DinurdoJK patch: the hash of its SPIR-V, for `pipeline_disk_cache`.
     // Exact words retained only for the opt-in, game-owned native BSP route.
     Raw(vk::ShaderModule, u64, u64, Option<Arc<[u32]>>),
+    /// DinurdoJK patch: Slang SPIR-V with source binding numbers, turned into a
+    /// `VkShaderModule` once the pipeline layout is known (`logical_spirv`).
+    Logical {
+        graphics_id: u64,
+        words: Arc<[u32]>,
+    },
     Intermediate {
         graphics_id: u64,
         naga_shader: crate::NagaShader,
@@ -1195,7 +1204,8 @@ pub enum ShaderModule {
 impl ShaderModule {
     fn graphics_id(&self) -> u64 {
         match *self {
-            Self::Raw(_, _, id, _) | Self::Intermediate { graphics_id: id, .. } => id,
+            Self::Raw(_, _, id, _) | Self::Intermediate { graphics_id: id, .. }
+            | Self::Logical { graphics_id: id, .. } => id,
         }
     }
 }

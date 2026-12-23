@@ -9,7 +9,7 @@
 use super::Geometry;
 
 pub const CHANNELS: usize = 5;
-pub const PREPARE_SHADER: &str = include_str!("capture.wgsl");
+pub const PREPARE_SHADER: &str = include_str!("slang/capture.slang");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]

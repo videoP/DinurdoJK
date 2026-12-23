@@ -1,14 +1,14 @@
 //! Original Tidewater procedural meshes exported offline; CPU deformation through
 //! the existing dynamic model route. Tackle retains the upstream material
 //! channels; fish retain their exported palette pending the fish skin port.
-use super::{Fishing,RodFrame,State,Species,Tackle,U,SPECIES};
+use super::{Fishing,RodFrame,RodKind,State,Species,Tackle,U,SPECIES,blank::{Blank,fly_mesh},lerp,line_cast::Aerial,rod::Geometry};
 use crate::{camera::Camera,renderer::{DynamicModelSurface,DynamicModelVertex,DynamicModelAlphaMode,DynamicWireframeClass,ModelGeometrySource}};
 use glam::{Mat3,Quat,Vec3};
 use std::{path::Path,sync::Arc};
 use jka_assets::pk3::AssetSearchPath;
 #[derive(Clone,Copy)]
-pub(super) struct Vertex{pub(super) p:Vec3,pub(super) n:Vec3,pub(super) color:[f32;3],part:f32,pub(super) rough:f32,metal:f32,pub(super) pattern:f32}
-struct Mesh{verts:Vec<Vertex>,indices:Arc<Vec<u32>>}
+pub(super) struct Vertex{pub(super) p:Vec3,pub(super) n:Vec3,pub(super) color:[f32;3],pub(super) part:f32,pub(super) rough:f32,pub(super) metal:f32,pub(super) pattern:f32}
+pub(super) struct Mesh{pub(super) verts:Vec<Vertex>,pub(super) indices:Arc<Vec<u32>>}
 fn u32_at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
 // The external payload is untrusted. Bound the VFS read, validate the exact
 // layout and reject invalid vertices/indices before constructing a draw.
@@ -44,7 +44,7 @@ fn load_mesh(vfs: &mut AssetSearchPath, path: &str, tackle: bool) -> Result<Mesh
         .ok_or_else(|| format!("missing {path}"))?;
     read_mesh(&asset.bytes,tackle).map_err(|e| format!("{path}: {e}"))
 }
-pub(super) struct Meshes { pub(super) rod:super::rod::Rod, bobber:Mesh, lure:Mesh, fish:Vec<Mesh>, line:Arc<Vec<u32>> }
+pub(super) struct Meshes { rod:super::rod::Rod, tenkara:Blank, fly:Blank, flies:[Mesh;2], bobber:Mesh, lure:Mesh, fish:Vec<Mesh>, line:Arc<Vec<u32>> }
 fn sinking_lure()->Mesh{
     // Faceted 12 cm weighted jig hanging from its top eye. Small geometry,
     // cached with tackle meshes, using the existing dynamic model material.
@@ -67,7 +67,7 @@ impl Meshes {
         let bobber = load_mesh(&mut vfs, "models/japro/fishing/tidewater/bobber.bin",true)?;
         let fish = SPECIES.iter().map(|species| load_mesh(&mut vfs, species.mesh,false)).collect::<Result<Vec<_>, _>>()?;
         let line = Arc::new((0..48u32).flat_map(|i| {let a=i*2;[a,a+1,a+2,a+1,a+3,a+2,a+2,a+1,a,a+2,a+3,a+1]}).collect());
-        Ok(Self { rod, bobber, lure:sinking_lure(), fish, line })
+        Ok(Self { rod, tenkara:Blank::tenkara(), fly:Blank::fly(), flies:[fly_mesh(true),fly_mesh(false)], bobber, lure:sinking_lure(), fish, line })
     }
 }
 pub(super) fn vertex(p:Vec3,n:Vec3,c:[f32;3],depth:bool)->DynamicModelVertex{
@@ -75,7 +75,7 @@ pub(super) fn vertex(p:Vec3,n:Vec3,c:[f32;3],depth:bool)->DynamicModelVertex{
     // Do not apply an sRGB OETF to vertex colors before the fragment shader.
     DynamicModelVertex{position:(p*U).to_array(),normal:n.normalize_or_zero().to_array(),uv:[0.0;2],color:[c[0],c[1],c[2],1.0],depth_hack:if depth{1.0}else{0.0},water_wetness:0.0,foliage_wind:0.0}
 }
-fn tackle_vertex(p:Vec3,n:Vec3,v:&Vertex,depth:bool)->DynamicModelVertex{
+pub(super) fn tackle_vertex(p:Vec3,n:Vec3,v:&Vertex,depth:bool)->DynamicModelVertex{
     let mut out=vertex(p,n,v.color,depth);
     // No base texture: the white fallback is constant at any UV. Use these
     // two unused channels exclusively for the tagged tackle CPU BRDF path.
@@ -84,7 +84,7 @@ fn tackle_vertex(p:Vec3,n:Vec3,v:&Vertex,depth:bool)->DynamicModelVertex{
     out.uv=[v.rough,v.metal+coat];out
 }
 pub(super) fn surface(vertices:Vec<DynamicModelVertex>,indices:Arc<Vec<u32>>,label:&'static str,unlit:bool,origin:Vec3)->DynamicModelSurface{
-    DynamicModelSurface{geometry_source:ModelGeometrySource::Other,authored_lighting:!unlit,material_trace:Some(Arc::from(label)),entity_num:u16::MAX,wireframe_class:DynamicWireframeClass::Effect,raster_visible:true,portal_only:false,vertices:Arc::new(vertices),indices,lighting_origin:(!unlit).then(||crate::scene::jka_position((origin*U).to_array())),rt_rigid:None,ao_glm:None,rt_skinned_key:None,ghoul2_gpu:None,cloth_gpu:None,fx_gpu_sprites:None,authored_glow:false,texture:None,alpha_mode:if unlit{DynamicModelAlphaMode::BlendUnlitDepthWrite}else{DynamicModelAlphaMode::Opaque}}
+    DynamicModelSurface{ min_light: false, geometry_source:ModelGeometrySource::Other,authored_lighting:!unlit,material_trace:Some(Arc::from(label)),entity_num:u16::MAX,wireframe_class:DynamicWireframeClass::Effect,raster_visible:true,portal_only:false,vertices:Arc::new(vertices),indices,lighting_origin:(!unlit).then(||crate::scene::jka_position((origin*U).to_array())),rt_rigid:None,ao_glm:None,rt_skinned_key:None,ghoul2_gpu:None,cloth_gpu:None,fx_gpu_sprites:None,authored_glow:false,texture:None,alpha_mode:if unlit{DynamicModelAlphaMode::BlendUnlitDepthWrite}else{DynamicModelAlphaMode::Opaque}}
 }
 fn fish_mesh(mesh:&Mesh,f:&Species,kg:f32,t:f32,eye:Vec3,hook:Vec3)->Vec<DynamicModelVertex>{
     let length=(kg.max(0.001)*1000.0/f.lw[0]).powf(1.0/f.lw[1])/100.0;let yaw=(eye.x-hook.x).atan2(eye.z-hook.z)+(t*2.6).sin()*0.25*(-t*0.4).exp();let basis=Mat3::from_quat(Quat::from_rotation_y(yaw))*Mat3::from_cols(Vec3::Z,Vec3::X,Vec3::Y);let anchor=Vec3::from_array(f.anchor);let flap=(t*11.0).sin()*0.9*(-t*0.5).exp();
@@ -116,7 +116,10 @@ impl Fishing{
     pub(super) fn rebuild_draws(&mut self,cam:Camera,first_person:bool,frame:&RodFrame){
         let motion=&frame.motion;
         let Some(meshes)=self.mesh.take() else { self.draws=Arc::default(); return; };let eye=cam.position/U;let mut draws=Vec::with_capacity(3);
-        meshes.rod.draw(frame,first_person,&mut draws);
+        meshes.draw_rod(self.rod,frame,first_person,&mut draws);
+        if self.rod.casts_line() && matches!(self.state,State::Windup|State::Flick) {
+            meshes.draw_aerial(self.rod,self.tackle,&self.aerial,eye,frame.tip,motion.bobber,&mut draws);
+        }
         if self.state==State::Broken {
             // The fragment still attached to the tip recoils, then hangs loose.
             let t=motion.t;
@@ -166,7 +169,23 @@ impl Fishing{
             // a vertical leader; near vertical, slack bows slightly sideways.
             let gravity=-Vec3::Y+direction*direction.y;
             let slack_dir=if gravity.length_squared()>0.01{gravity.normalize_or_zero()}else{Vec3::X};
+            // A fly line is heavy: it hangs to the water and lies on it.
+            let sag=if self.rod==RodKind::Fly&&fight.is_none()&&self.state!=State::Landing{sag+0.10*chord}else{sag};
             let mut c=(frame.tip+bobber)*0.5+slack_dir*sag;if self.state==State::Flying{c-=(self.tip-self.tip_old)*2.0;}
+            if self.rod.casts_line() {
+                if self.state==State::Flying {meshes.draw_aerial(self.rod,self.tackle,&self.aerial,eye,frame.tip,bobber,&mut draws);}
+                else{
+                    let float=self.water.filter(|_|self.rod==RodKind::Fly&&matches!(self.state,State::Floating|State::Retrieving))
+                        .map(|w|w.height+self.wave_offset+0.01);
+                    meshes.draw_cast_line(self.rod,eye,frame.origin,strain,&mut draws,|t|{
+                        let s=1.0-t;let vibration=(motion.t*std::f32::consts::TAU*10.0-t*18.0).sin()*strain*0.054*(std::f32::consts::PI*t).sin();
+                        let mut p=frame.tip*s*s+c*2.0*s*t+bobber*t*t+sideways*vibration;
+                        // Only the leader follows a sunk fly down.
+                        if let Some(y)=float{p.y=lerp(p.y.max(y),p.y,((t-0.85)/0.15).clamp(0.0,1.0));}
+                        p
+                    });
+                }
+            }else{
             let mut line=Vec::with_capacity(98);
             for i in 0..=48{
                 let t=i as f32/48.0;let s=1.0-t;
@@ -181,6 +200,7 @@ impl Fishing{
                 line.push(vertex(p+w,to,[0.70+strain*0.28,0.76+strain*0.16,0.78+strain*0.1],false));
             }
             draws.push(surface(line,Arc::clone(&meshes.line),"Tidewater line",true,frame.origin));
+            }
             if self.state==State::Landing{if let Some((i,kg))=self.catch{if let Some(mesh)=meshes.fish.get(i){draws.push(surface(fish_mesh(mesh,&SPECIES[i],kg,motion.t,eye,bobber),Arc::clone(&mesh.indices),"Tidewater landed fish",false,bobber));}}}
             else if let Some(f)=fight {
                 if let Some(mesh)=meshes.fish.get(f.species){
@@ -189,10 +209,11 @@ impl Fishing{
                     draws.push(surface(verts,Arc::clone(&mesh.indices),"Tidewater hooked fish",false,bobber));
                 }
             }
-            else if self.tackle==Tackle::SinkingLure{
-                let q=Quat::from_rotation_y(motion.t*2.0)*Quat::from_rotation_z((motion.t*4.0).sin()*0.18);
-                let jig=meshes.lure.verts.iter().map(|v|tackle_vertex(bobber+q*v.p,q*v.n,v,false)).collect();
-                draws.push(surface(jig,Arc::clone(&meshes.lure.indices),"Tidewater lure",false,bobber));
+            else if self.rod.casts_line(){
+                // draw_aerial already placed the fly on a cast in the air.
+                if self.state!=State::Flying{meshes.draw_fly(self.tackle,bobber,eye,horizontal_yaw(bobber-frame.tip),&mut draws);}
+            }else if self.tackle==Tackle::SinkingLure{
+                meshes.draw_lure(bobber,motion.t,&mut draws);
             }else{
                 let n=self.wave_normal.normalize_or_zero();
                 let tilt=if n.length_squared()>0.5{Quat::from_rotation_arc(Vec3::Y,n)}else{Quat::IDENTITY};
@@ -206,13 +227,62 @@ impl Fishing{
     }
 }
 
+fn horizontal_yaw(d:Vec3)->f32{d.x.atan2(d.z)}
 impl Meshes {
-    pub(super) fn draw_remote_line(&self,eye:Vec3,tip:Vec3,bobber:Vec3,draws:&mut Vec<DynamicModelSurface>){
+    pub(super) fn geometry(&self,kind:RodKind)->Geometry{match kind{RodKind::Spin=>self.rod.geometry,RodKind::Tenkara=>self.tenkara.geometry(),RodKind::Fly=>self.fly.geometry()}}
+    pub(super) fn draw_rod(&self,kind:RodKind,frame:&RodFrame,first_person:bool,draws:&mut Vec<DynamicModelSurface>){
+        match kind{RodKind::Spin=>self.rod.draw(frame,first_person,draws),RodKind::Tenkara=>self.tenkara.draw(frame,first_person,draws),RodKind::Fly=>self.fly.draw(frame,first_person,draws)}
+    }
+    fn draw_fly(&self,tackle:Tackle,at:Vec3,eye:Vec3,yaw:f32,draws:&mut Vec<DynamicModelSurface>){
+        // A real fly is a centimetre long; keep it findable at a distance.
+        let q=Quat::from_rotation_y(yaw);let scale=(eye.distance(at)/2.5).clamp(1.0,5.0);
+        let mesh=&self.flies[usize::from(tackle==Tackle::SinkingLure)];
+        let verts=mesh.verts.iter().map(|v|tackle_vertex(at+q*v.p*scale,q*v.n,v,false)).collect();
+        draws.push(surface(verts,Arc::clone(&mesh.indices),"Tidewater lure",false,at));
+    }
+    /// Coloured casting line ending in a fine clear leader. `f` runs from the
+    /// rod tip (0) to the fly (1).
+    pub(super) fn draw_cast_line(&self,kind:RodKind,eye:Vec3,origin:Vec3,strain:f32,draws:&mut Vec<DynamicModelSurface>,f:impl Fn(f32)->Vec3){
+        let (thick,dark,light)=if kind==RodKind::Fly{(0.0016,[0.26,0.36,0.06],[0.72,0.90,0.24])}else{(0.0010,[0.36,0.11,0.03],[0.98,0.42,0.12])};
+        let mut line=Vec::with_capacity(98);
+        for i in 0..=48{
+            let t=i as f32/48.0;let p=f(t);let to=eye-p;
+            let tangent=f((t+0.01).min(1.0))-f((t-0.01).max(0.0))+Vec3::X*1e-6;
+            let leader=((t-0.82)/0.05).clamp(0.0,1.0);
+            let thickness:f32=thick*(1.0-0.55*leader);
+            let w=(tangent.normalize_or_zero().cross(to)+Vec3::Y*1e-6).normalize_or_zero()*thickness.max(to.length()*thickness);
+            let tint=|c:[f32;3],clear:[f32;3]|std::array::from_fn(|i|lerp(c[i],clear[i],leader)+strain*0.15);
+            line.push(vertex(p-w,to,tint(dark,[0.095,0.145,0.16]),false));
+            line.push(vertex(p+w,to,tint(light,[0.70,0.76,0.78]),false));
+        }
+        draws.push(surface(line,Arc::clone(&self.line),"Tidewater line",true,origin));
+    }
+    pub(super) fn draw_aerial(&self,kind:RodKind,tackle:Tackle,aerial:&Aerial,eye:Vec3,tip:Vec3,fly:Vec3,draws:&mut Vec<DynamicModelSurface>){
+        self.draw_cast_line(kind,eye,tip,0.0,draws,|t|aerial.curve(tip,fly,t));
+        self.draw_fly(tackle,fly,eye,horizontal_yaw(fly-tip),draws);
+    }
+    pub(super) fn draw_remote_cast_line(&self,kind:RodKind,tackle:Tackle,eye:Vec3,tip:Vec3,fly:Vec3,surface_y:Option<f32>,draws:&mut Vec<DynamicModelSurface>){
+        let chord=tip.distance(fly);let c=(tip+fly)*0.5-Vec3::Y*(chord*if kind==RodKind::Fly{0.12}else{0.04}+0.02);
+        let float=surface_y.filter(|_|kind==RodKind::Fly).map(|y|y+0.01);
+        self.draw_cast_line(kind,eye,tip,0.0,draws,|t|{
+            let s=1.0-t;let mut p=tip*s*s+c*2.0*s*t+fly*t*t;
+            if let Some(y)=float{p.y=lerp(p.y.max(y),p.y,((t-0.85)/0.15).clamp(0.0,1.0));}
+            p
+        });
+        self.draw_fly(tackle,fly,eye,horizontal_yaw(fly-tip),draws);
+    }
+    fn draw_lure(&self,at:Vec3,t:f32,draws:&mut Vec<DynamicModelSurface>){
+        let q=Quat::from_rotation_y(t*2.0)*Quat::from_rotation_z((t*4.0).sin()*0.18);
+        let jig=self.lure.verts.iter().map(|v|tackle_vertex(at+q*v.p,q*v.n,v,false)).collect();
+        draws.push(surface(jig,Arc::clone(&self.lure.indices),"Tidewater lure",false,at));
+    }
+    pub(super) fn draw_remote_line(&self,eye:Vec3,tip:Vec3,bobber:Vec3,tackle:Tackle,t:f32,draws:&mut Vec<DynamicModelSurface>){
         let sag=tip.distance(bobber)*0.04+0.02;
         let c=(tip+bobber)*0.5-Vec3::Y*sag;
         let mut line=Vec::with_capacity(98);
         for i in 0..=48{let t=i as f32/48.0;let s=1.0-t;let p=tip*s*s+c*2.0*s*t+bobber*t*t;let tangent=(c-tip)*2.0*s+(bobber-c)*2.0*t+Vec3::X*1e-6;let to=eye-p;let w=(tangent.normalize_or_zero().cross(to)+Vec3::Y*1e-6).normalize_or_zero()*0.0006_f32.max(to.length()*0.0006);for sign in [-1.0,1.0]{line.push(vertex(p+w*sign,to,[0.69,0.72,0.75],false));}}
         draws.push(surface(line,Arc::clone(&self.line),"Tidewater remote line",true,tip));
+        if tackle==Tackle::SinkingLure{self.draw_lure(bobber,t,draws);return}
         let scale=(eye.distance(bobber)/7.0).clamp(1.0,3.0);
         let verts=self.bobber.verts.iter().map(|v|tackle_vertex(bobber+v.p*scale,v.n,v,false)).collect();
         draws.push(surface(verts,Arc::clone(&self.bobber.indices),"Tidewater remote bobber",false,bobber));

@@ -40,7 +40,14 @@ settings_cvars! { NetworkSettings;
                     )
                     .with_text_setter(NetworkSettings::cvar_set_cg_displaycameraposition, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns1 {
+                fn cvar_set_cg_displaycameraposition(
+                    &mut self,
+                    name: &str,
+                    _value: &str,
+                ) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns1 for NetworkSettings {
                 fn cvar_set_cg_displaycameraposition(
                     &mut self,
                     name: &str,
@@ -105,7 +112,14 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cg_displaynetsettings, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns2 {
+                fn cvar_set_cg_displaynetsettings(
+                    &mut self,
+                    name: &str,
+                    _value: &str,
+                ) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns2 for NetworkSettings {
                 fn cvar_set_cg_displaynetsettings(
                     &mut self,
                     name: &str,
@@ -170,7 +184,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cg_errordecay, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns3 {
+                fn cvar_set_cg_errordecay(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns3 for NetworkSettings {
                 fn cvar_set_cg_errordecay(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (value
                         .trim()
@@ -220,7 +237,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cg_groundtracedebug, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns4 {
+                fn cvar_set_cg_groundtracedebug(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns4 for NetworkSettings {
                 fn cvar_set_cg_groundtracedebug(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.ground_trace_debug = atoi(value.as_bytes()).clamp(0, 2) as u8;
@@ -264,7 +284,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cg_hitchrecord, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns5 {
+                fn cvar_set_cg_hitchrecord(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns5 for NetworkSettings {
                 fn cvar_set_cg_hitchrecord(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.hitch_record = atoi(value.as_bytes()) != 0;
@@ -310,7 +333,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cg_modelframedebug, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns6 {
+                fn cvar_set_cg_modelframedebug(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns6 for NetworkSettings {
                 fn cvar_set_cg_modelframedebug(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.model_frame_debug = atoi(value.as_bytes()) != 0;
@@ -371,7 +397,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cg_nopredict, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns7 {
+                fn cvar_set_cg_nopredict(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns7 for NetworkSettings {
                 fn cvar_set_cg_nopredict(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.no_predict = atoi(value.as_bytes()) != 0;
@@ -415,7 +444,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cg_physicsdiag, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns8 {
+                fn cvar_set_cg_physicsdiag(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns8 for NetworkSettings {
                 fn cvar_set_cg_physicsdiag(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.physics_diag = atoi(value.as_bytes()).clamp(0, 2) as u8;
@@ -482,7 +514,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cg_correctpredictedevents, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns9 {
+                fn cvar_set_cg_correctpredictedevents(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns9 for NetworkSettings {
                 fn cvar_set_cg_correctpredictedevents(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.correct_predicted_events = atoi(value.as_bytes()) != 0;
@@ -534,7 +569,10 @@ settings_cvars! { NetworkSettings;
             )
             .with_text_setter(NetworkSettings::cvar_set_cg_predictknockback, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns10 {
+                fn cvar_set_cg_predictknockback(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns10 for NetworkSettings {
                 fn cvar_set_cg_predictknockback(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     self.predict_knockback = atoi(value.as_bytes()).clamp(0, 5) as u8;
                     Ok(())
@@ -593,7 +631,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cg_predictiondebug, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns11 {
+                fn cvar_set_cg_predictiondebug(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns11 for NetworkSettings {
                 fn cvar_set_cg_predictiondebug(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.prediction_debug = atoi(value.as_bytes()) != 0;
@@ -640,7 +681,14 @@ settings_cvars! { NetworkSettings;
                     )
                     .with_text_setter(NetworkSettings::cvar_set_cg_predictionmisshighlight, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns12 {
+                fn cvar_set_cg_predictionmisshighlight(
+                    &mut self,
+                    _name: &str,
+                    value: &str,
+                ) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns12 for NetworkSettings {
                 fn cvar_set_cg_predictionmisshighlight(
                     &mut self,
                     _name: &str,
@@ -716,7 +764,14 @@ settings_cvars! { NetworkSettings;
                     )
                     .with_text_setter(NetworkSettings::cvar_set_cg_predictionmissthreshold, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns13 {
+                fn cvar_set_cg_predictionmissthreshold(
+                    &mut self,
+                    name: &str,
+                    value: &str,
+                ) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns13 for NetworkSettings {
                 fn cvar_set_cg_predictionmissthreshold(
                     &mut self,
                     name: &str,
@@ -796,7 +851,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cg_predictitems, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns14 {
+                fn cvar_set_cg_predictitems(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns14 for NetworkSettings {
                 fn cvar_set_cg_predictitems(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.predict_items = atoi(value.as_bytes()) != 0;
@@ -852,7 +910,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cg_showmiss, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns15 {
+                fn cvar_set_cg_showmiss(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns15 for NetworkSettings {
                 fn cvar_set_cg_showmiss(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.show_miss = atoi(value.as_bytes()) != 0;
@@ -913,7 +974,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_char_color_blue, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns16 {
+                fn cvar_set_char_color_blue(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns16 for NetworkSettings {
                 fn cvar_set_char_color_blue(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 0, 255).map(|v| {
                         self.char_color[2] = v as u8;
@@ -979,7 +1043,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_char_color_green, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns17 {
+                fn cvar_set_char_color_green(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns17 for NetworkSettings {
                 fn cvar_set_char_color_green(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 0, 255).map(|v| {
                         self.char_color[1] = v as u8;
@@ -1032,7 +1099,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_char_color_red, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns18 {
+                fn cvar_set_char_color_red(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns18 for NetworkSettings {
                 fn cvar_set_char_color_red(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 0, 255).map(|v| {
                         self.char_color[0] = v as u8;
@@ -1076,7 +1146,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_modelrepository, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns19 {
+                fn cvar_set_cl_modelrepository(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns19 for NetworkSettings {
                 fn cvar_set_cl_modelrepository(&mut self, name: &str, value: &str) -> Result<(), String> {
                     network_text(name, value).map(|v| { self.model_repository = v; })
                 }
@@ -1110,7 +1183,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_modelautodownload, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns20 {
+                fn cvar_set_cl_modelautodownload(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns20 for NetworkSettings {
                 fn cvar_set_cl_modelautodownload(&mut self, name: &str, value: &str) -> Result<(), String> {
                     let _ = name;
                     self.model_auto_download = atoi(value.as_bytes()) != 0;
@@ -1157,7 +1233,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_allowdownload, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns21 {
+                fn cvar_set_cl_allowdownload(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns21 for NetworkSettings {
                 fn cvar_set_cl_allowdownload(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.allow_legacy_downloads = atoi(value.as_bytes()) != 0;
@@ -1224,7 +1303,14 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_allowhttpdownload, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns22 {
+                fn cvar_set_cl_allowhttpdownload(
+                    &mut self,
+                    _name: &str,
+                    value: &str,
+                ) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns22 for NetworkSettings {
                 fn cvar_set_cl_allowhttpdownload(
                     &mut self,
                     _name: &str,
@@ -1278,7 +1364,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_allowmissingmap, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns23 {
+                fn cvar_set_cl_allowmissingmap(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns23 for NetworkSettings {
                 fn cvar_set_cl_allowmissingmap(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.allow_missing_map = atoi(value.as_bytes()) != 0;
@@ -1328,7 +1417,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_chatbubbleself, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns24 {
+                fn cvar_set_cl_chatbubbleself(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns24 for NetworkSettings {
                 fn cvar_set_cl_chatbubbleself(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.chat_bubble_self = atoi(value.as_bytes()) != 0;
@@ -1395,7 +1487,14 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_chatbubbleunfocused, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns25 {
+                fn cvar_set_cl_chatbubbleunfocused(
+                    &mut self,
+                    _name: &str,
+                    value: &str,
+                ) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns25 for NetworkSettings {
                 fn cvar_set_cl_chatbubbleunfocused(
                     &mut self,
                     _name: &str,
@@ -1451,7 +1550,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_commandpacing, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns26 {
+                fn cvar_set_cl_commandpacing(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns26 for NetworkSettings {
                 fn cvar_set_cl_commandpacing(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.command_pacing = atoi(value.as_bytes()) != 0;
@@ -1499,7 +1601,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_commandrate, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns27 {
+                fn cvar_set_cl_commandrate(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns27 for NetworkSettings {
                 fn cvar_set_cl_commandrate(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 15, 1000).map(|v| {
                         self.command_rate = v as u32;
@@ -1592,7 +1697,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_maxpackets, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns28 {
+                fn cvar_set_cl_maxpackets(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns28 for NetworkSettings {
                 fn cvar_set_cl_maxpackets(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 15, 1000).map(|v| {
                         self.max_packets = v as u32;
@@ -1654,7 +1762,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_packetdup, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns29 {
+                fn cvar_set_cl_packetdup(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns29 for NetworkSettings {
                 fn cvar_set_cl_packetdup(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 0, 5).map(|v| {
                         self.packet_dup = v as u32;
@@ -1715,7 +1826,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cl_timenudge, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns30 {
+                fn cvar_set_cl_timenudge(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns30 for NetworkSettings {
                 fn cvar_set_cl_timenudge(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, -900, 900).map(|v| {
                         self.time_nudge = v as i32;
@@ -1760,7 +1874,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_color1, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns31 {
+                fn cvar_set_color1(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns31 for NetworkSettings {
                 fn cvar_set_color1(&mut self, name: &str, value: &str) -> Result<(), String> {
                     if let Some((color, _cosmetics)) = crate::profile_wire::decode_cosmetics(value.as_bytes()) {
                         self.color1 = u8::try_from(color).map_err(|_| format!("{name}: invalid color"))?;
@@ -1825,7 +1942,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_color2, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns32 {
+                fn cvar_set_color2(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns32 for NetworkSettings {
                 fn cvar_set_color2(&mut self, name: &str, value: &str) -> Result<(), String> {
                     if let Some((color, _body)) = crate::profile_wire::BodyWire::decode(value.as_bytes()) {
                         self.color2 = u8::try_from(color).map_err(|_| format!("{name}: invalid color"))?;
@@ -1912,7 +2032,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cp_clanpwd, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns33 {
+                fn cvar_set_cp_clanpwd(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns33 for NetworkSettings {
                 fn cvar_set_cp_clanpwd(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_text(name, value).map(|v| {
                         self.clan_pwd = v;
@@ -1974,7 +2097,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cp_cosmetics, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns34 {
+                fn cvar_set_cp_cosmetics(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns34 for NetworkSettings {
                 fn cvar_set_cp_cosmetics(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, i64::from(i32::MIN), i64::from(i32::MAX)).map(|v| {
                         self.cosmetics = v as i32 as u32;
@@ -2037,7 +2163,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cp_plugindisable, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns35 {
+                fn cvar_set_cp_plugindisable(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns35 for NetworkSettings {
                 fn cvar_set_cp_plugindisable(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 0, i32::MAX as i64).map(|v| {
                         self.plugin_disable = v as i32;
@@ -2103,7 +2232,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cp_sbrgb1, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns36 {
+                fn cvar_set_cp_sbrgb1(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns36 for NetworkSettings {
                 fn cvar_set_cp_sbrgb1(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 0, 0xFF_FFFF).map(|v| {
                         self.sb_rgb1 = v as u32;
@@ -2163,7 +2295,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_cp_sbrgb2, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns37 {
+                fn cvar_set_cp_sbrgb2(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns37 for NetworkSettings {
                 fn cvar_set_cp_sbrgb2(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 0, 0xFF_FFFF).map(|v| {
                         self.sb_rgb2 = v as u32;
@@ -2223,7 +2358,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_forcepowers, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns38 {
+                fn cvar_set_forcepowers(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns38 for NetworkSettings {
                 fn cvar_set_forcepowers(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_text(name, value).map(|v| {
                         self.forcepowers = v;
@@ -2268,7 +2406,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_fs_game, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns39 {
+                fn cvar_set_fs_game(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns39 for NetworkSettings {
                 fn cvar_set_fs_game(&mut self, name: &str, value: &str) -> Result<(), String> {
                     ({
                         // A sibling directory name, as `resolve_fs_game_directory` accepts.
@@ -2344,7 +2485,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_handicap, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns40 {
+                fn cvar_set_handicap(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns40 for NetworkSettings {
                 fn cvar_set_handicap(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 1, 100).map(|v| {
                         self.handicap = v as u32;
@@ -2400,7 +2544,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_name, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns41 {
+                fn cvar_set_name(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns41 for NetworkSettings {
                 fn cvar_set_name(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_text(name, value).map(|v| {
                         self.name = v;
@@ -2445,7 +2592,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_net_port, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns42 {
+                fn cvar_set_net_port(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns42 for NetworkSettings {
                 fn cvar_set_net_port(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 0, u16::MAX as i64).map(|v| {
                         self.net_port = v as u16;
@@ -2500,7 +2650,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_password, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns43 {
+                fn cvar_set_password(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns43 for NetworkSettings {
                 fn cvar_set_password(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_text(name, value).map(|v| {
                         self.password = v;
@@ -2556,7 +2709,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_rate, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns44 {
+                fn cvar_set_rate(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns44 for NetworkSettings {
                 fn cvar_set_rate(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 1000, 90000).map(|v| {
                         self.rate = v as u32;
@@ -2601,7 +2757,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_rconaddress, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns45 {
+                fn cvar_set_rconaddress(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns45 for NetworkSettings {
                 fn cvar_set_rconaddress(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.rcon_address = value.trim().to_owned();
@@ -2658,7 +2817,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_rconpassword, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns46 {
+                fn cvar_set_rconpassword(&mut self, _name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns46 for NetworkSettings {
                 fn cvar_set_rconpassword(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     (Ok({
                         self.rcon_password = value.to_owned();
@@ -2713,7 +2875,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_saber1, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns47 {
+                fn cvar_set_saber1(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns47 for NetworkSettings {
                 fn cvar_set_saber1(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_text(name, value).map(|v| {
                         self.saber1 = v;
@@ -2769,7 +2934,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_saber2, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns48 {
+                fn cvar_set_saber2(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns48 for NetworkSettings {
                 fn cvar_set_saber2(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_text(name, value).map(|v| {
                         self.saber2 = v;
@@ -2825,7 +2993,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_sex, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns49 {
+                fn cvar_set_sex(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns49 for NetworkSettings {
                 fn cvar_set_sex(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_text(name, value).map(|v| {
                         self.sex = v;
@@ -2884,7 +3055,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_snaps, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns50 {
+                fn cvar_set_snaps(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns50 for NetworkSettings {
                 fn cvar_set_snaps(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_number(name, value, 1, 125).map(|v| {
                         self.snaps = v as u32;
@@ -2940,7 +3114,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_teamoverlay, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns51 {
+                fn cvar_set_teamoverlay(&mut self, _name: &str, _value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns51 for NetworkSettings {
                 fn cvar_set_teamoverlay(&mut self, _name: &str, _value: &str) -> Result<(), String> {
                     (Err("teamoverlay is read-only; use cg_drawTeamOverlay".to_owned())).map(|_: bool| ())
                 }
@@ -2991,7 +3168,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_ui_password, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns52 {
+                fn cvar_set_ui_password(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns52 for NetworkSettings {
                 fn cvar_set_ui_password(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_text(name, value).map(|v| {
                         self.ui_password = v;
@@ -3050,7 +3230,10 @@ settings_cvars! { NetworkSettings;
                 )
                 .with_text_setter(NetworkSettings::cvar_set_ui_username, None),
         implementations: [
-            impl NetworkSettings {
+            trait NetworkSettingsCvarFns53 {
+                fn cvar_set_ui_username(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl NetworkSettingsCvarFns53 for NetworkSettings {
                 fn cvar_set_ui_username(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (network_text(name, value).map(|v| {
                         self.ui_username = v;

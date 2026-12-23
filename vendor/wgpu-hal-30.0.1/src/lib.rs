@@ -268,6 +268,9 @@ pub mod auxil;
 pub mod djk_shader_progress;
 #[doc(hidden)]
 pub mod djk_slang_capture;
+/// DinurdoJK patch: SPIR-V header schema word of a passthrough module whose
+/// bindings are numbered as in its source (`vulkan/logical_spirv.rs`).
+pub const DJK_LOGICAL_SPIRV_SCHEMA: u32 = u32::from_le_bytes(*b"DJKL");
 pub mod api {
     #[cfg(dx12)]
     pub use super::dx12::Api as Dx12;

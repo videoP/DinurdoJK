@@ -1,0 +1,263 @@
+//! TaystJK's "fog" particle cloud (codemp/rd-vulkan/tr_WorldEffects.cpp,
+//! `CWeatherParticleCloud`): sixty large smoke sprites that drift with the wind in a
+//! box around the camera and show only under the open sky.
+//!
+//! Host changes, all to fit HDR scenes and any frame rate:
+//! - Friction, turn times and fades count seconds at 60 frames per second; TaystJK
+//!   counts frames.
+//! - Pushed by the weather wind so that the lightest sprites keep up with it (their
+//!   own push would leave them far behind the flakes), the heaviest at a third.
+//! - Blended over the scene in the cloud colour. Upstream adds grey, which on lit
+//!   snow is invisible. Edges fade against walls and near the eye.
+//! - Sprites behind the camera stay: upstream fades them in again on every turn.
+use super::{
+    bind, color_pass, depth, linear_sampler, pipeline, sampler, texture, uniform, uniform_buffer,
+    CloudLight, CloudView, PassDesc, Slot, TargetKey, OVER,
+};
+use crate::pipeline_jobs::{hash_config, PipelineJobKey, PipelineJobManager};
+use crate::renderer::{AssetSearchPath, Mat4, Vec3};
+use crate::weather::CpuField;
+use bytemuck::{Pod, Zeroable};
+
+const SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/snow_smoke.slang"));
+const TEXTURE: &str = "gfx/effects/alpha_smoke2b.tga";
+const BINDINGS: &[u32] = &[0, 1, 2, 3, 4];
+
+const COUNT: usize = 60;
+/// mWidth, mHeight: half the sprite's side.
+const HALF_SIZE: f32 = 70.0;
+/// mColor (all four channels).
+const ALPHA: f32 = 0.2;
+/// Alpha per second. mFade 5 shows or hides a sprite within 40 ms.
+const FADE: f32 = 0.4;
+/// mMass.
+const MASS: [f32; 2] = [10.0, 30.0];
+/// mSpawnRange, render axes: mSpawnPlaneDistance * 1.25 and the preset's height.
+const RANGE: Vec3 = Vec3::new(625.0, 150.0, 625.0);
+/// mFrictionInverse per frame, and the frame rate it is meant for.
+const FRICTION_INVERSE: f32 = 0.7;
+const FRAMES_PER_SECOND: f32 = 60.0;
+/// mRotation (radians per second) and mRotationChangeTimer (frames).
+const TURN: [f32; 2] = [-0.7, 0.7];
+const TURN_FRAMES: [f32; 2] = [500.0, 2000.0];
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Params {
+    right: [f32; 4],
+    up: [f32; 4],
+    color: [f32; 4],
+    sprites: [[f32; 4]; COUNT],
+}
+
+#[derive(Clone, Copy)]
+struct Particle {
+    position: Vec3,
+    velocity: Vec3,
+    alpha: f32,
+    mass: f32,
+}
+
+/// xorshift32.
+struct Random(u32);
+impl Random {
+    fn pick(&mut self, [low, high]: [f32; 2]) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        low + (high - low) * (self.0 >> 8) as f32 / 16_777_216.0
+    }
+}
+
+struct Cloud {
+    particles: [Particle; COUNT],
+    populated: bool,
+    random: Random,
+    turn: f32,
+    turn_speed: f32,
+    turn_left: f32,
+}
+
+impl Cloud {
+    fn new() -> Self {
+        let mut random = Random(0x9e37_79b9);
+        Self {
+            particles: std::array::from_fn(|_| Particle {
+                position: Vec3::ZERO, velocity: Vec3::ZERO, alpha: 0.0, mass: random.pick(MASS),
+            }),
+            populated: false, random, turn: 0.0, turn_speed: 0.0, turn_left: 0.0,
+        }
+    }
+
+    /// `CWeatherParticleCloud::Update`. `wind` in map units per second.
+    fn update(&mut self, dt: f32, camera: Vec3, wind: Vec3, outside: impl Fn(Vec3) -> bool) {
+        self.turn_left -= dt * FRAMES_PER_SECOND;
+        if self.turn_left <= 0.0 {
+            self.turn_speed = self.random.pick(TURN);
+            self.turn_left = self.random.pick(TURN_FRAMES);
+        }
+        self.turn = (self.turn + self.turn_speed * dt).rem_euclid(std::f32::consts::TAU);
+        let settle = 1.0 - FRICTION_INVERSE.powf(dt * FRAMES_PER_SECOND);
+        for p in &mut self.particles {
+            if !self.populated {
+                p.position = camera + Vec3::from_array(RANGE.to_array().map(|half| self.random.pick([-half, half])));
+            }
+            p.velocity += (wind * (MASS[0] / p.mass) - p.velocity) * settle;
+            p.position += p.velocity * dt;
+            let mut offset = p.position - camera;
+            let in_range = |offset: Vec3| offset.abs().cmple(RANGE).all();
+            if !in_range(offset) && p.alpha <= 0.0 {
+                // mRange.Wrap: around to the other end of the box.
+                offset = Vec3::from_array(std::array::from_fn(|i| {
+                    (offset[i] + RANGE[i]).rem_euclid(2.0 * RANGE[i]) - RANGE[i]
+                }));
+                p.position = camera + offset;
+                p.velocity = Vec3::ZERO;
+            }
+            let change = if in_range(offset) && outside(p.position) { FADE } else { -FADE };
+            p.alpha = (p.alpha + change * dt).clamp(0.0, ALPHA);
+        }
+        self.populated = true;
+    }
+}
+
+pub(in crate::renderer) struct Smoke {
+    key: TargetKey,
+    layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipeline: Slot<wgpu::RenderPipeline>,
+    view: wgpu::Buffer,
+    params: wgpu::Buffer,
+    image: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    cloud: Cloud,
+    color: Vec3,
+    clock: Option<f32>,
+}
+
+impl Smoke {
+    pub fn new(
+        device: &wgpu::Device, queue: &wgpu::Queue, assets: &mut AssetSearchPath, key: TargetKey,
+    ) -> Result<Self, String> {
+        let asset = assets.read(TEXTURE, 16 * 1024 * 1024).map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("missing texture {TEXTURE}"))?;
+        // The grey level is the sprite's opacity, not a colour.
+        let data = crate::materials::decode_texture_data_with_color_space(TEXTURE, &asset.bytes, true, true, false)?;
+        let image = crate::renderer::textures::upload_texture(device, queue, &data).view.clone();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("JKA snow smoke"),
+            entries: &[uniform(0), depth(1, key.1), uniform(2), texture(3), sampler(4)],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("JKA snow smoke"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
+        });
+        Ok(Self {
+            key, layout, pipeline_layout, pipeline: Slot::Pending,
+            view: uniform_buffer(device, "JKA snow smoke view", size_of::<CloudView>()),
+            params: uniform_buffer(device, "JKA snow smoke", size_of::<Params>()),
+            image, sampler: linear_sampler(device, wgpu::AddressMode::ClampToEdge),
+            cloud: Cloud::new(), color: Vec3::ZERO, clock: None,
+        })
+    }
+
+    pub fn key(&self) -> TargetKey { self.key }
+
+    /// Moves the sprites. True when they can be drawn this frame.
+    pub fn prepare(
+        &mut self, device: &wgpu::Device, jobs: &mut PipelineJobManager, field: Option<&CpuField>, camera: Vec3,
+        wind: [f32; 2], light: CloudLight, seconds: f32,
+    ) -> bool {
+        if matches!(self.pipeline, Slot::Pending) {
+            let job = PipelineJobKey::new("snow smoke", 0, hash_config(&self.key));
+            match jobs.take_ready::<Result<wgpu::RenderPipeline, String>>(job) {
+                Some(Ok(ready)) => self.pipeline = Slot::Ready(ready),
+                Some(Err(error)) => {
+                    log::warn!("[SNOW] smoke sprites unavailable ({error})");
+                    self.pipeline = Slot::Failed;
+                }
+                None => {
+                    let (device, layout, (format, msaa_depth)) = (device.clone(), self.pipeline_layout.clone(), self.key);
+                    jobs.request(job, "snow smoke sprites", move || pipeline(&device, PassDesc {
+                        source: SOURCE, entries: ["smoke_vs", "smoke_fs"], bindings: BINDINGS, layout: &layout,
+                        format, blend: Some(OVER), cull: None, msaa_depth,
+                    }));
+                }
+            }
+        }
+        let Some(field) = field else { return false };
+        let dt = self.clock.replace(seconds).map_or(0.0, |last| (seconds - last).clamp(0.0, 1.0));
+        // COutside::PointOutside over the sprite's width.
+        let outside = |p: Vec3| [(0.0, 0.0), (-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)].iter().all(|(x, z)| {
+            field.exposure_at([p.x + x * HALF_SIZE, p.y, p.z + z * HALF_SIZE]) >= 0.5
+        });
+        self.cloud.update(dt, camera, Vec3::new(wind[0], 0.0, wind[1]), outside);
+        self.color = light.color * (light.ambient + light.sun);
+        matches!(self.pipeline, Slot::Ready(_))
+    }
+
+    pub fn set_view(&self, queue: &wgpu::Queue, view_proj: Mat4, camera: Vec3) {
+        queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&CloudView::new(view_proj, camera)));
+        let inverse = view_proj.inverse();
+        let at = |x: f32, y: f32| inverse.project_point3(Vec3::new(x, y, 0.5));
+        let left = (at(-1.0, 0.0) - at(1.0, 0.0)).normalize_or_zero();
+        let down = (at(0.0, -1.0) - at(0.0, 1.0)).normalize_or_zero();
+        let (s, c) = self.cloud.turn.sin_cos();
+        let params = Params {
+            right: ((left * c - down * s) * -HALF_SIZE).extend(0.0).to_array(),
+            up: ((down * c + left * s) * -HALF_SIZE).extend(0.0).to_array(),
+            color: self.color.extend(0.0).to_array(),
+            sprites: self.cloud.particles.map(|p| p.position.extend(p.alpha).to_array()),
+        };
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+    }
+
+    pub fn draw(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView, depth: &wgpu::TextureView) {
+        let Slot::Ready(pipeline) = &self.pipeline else { return };
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("JKA snow smoke"), layout: &self.layout, entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.view.as_entire_binding() },
+                bind(1, depth),
+                wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
+                bind(3, &self.image),
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        let mut pass = color_pass(encoder, "JKA snow smoke", scene, wgpu::LoadOp::Load);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..6, 0..COUNT as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sprites_stay_around_the_camera_and_show_only_outside() {
+        let mut cloud = Cloud::new();
+        let mut camera = Vec3::ZERO;
+        for _ in 0..1200 {
+            camera.x += 4.0;
+            cloud.update(1.0 / 60.0, camera, Vec3::new(0.0, 0.0, 180.0), |p| p.z > 0.0);
+        }
+        for p in &cloud.particles {
+            // A sprite left behind fades within half a second, then wraps.
+            let slack = Vec3::new(4.0 * 60.0, 1.0, 180.0);
+            assert!((p.position - camera).abs().cmple(RANGE + slack).all(), "{:?}", p.position - camera);
+            assert!((0.0..=ALPHA).contains(&p.alpha));
+            if p.position.z < -180.0 { assert_eq!(p.alpha, 0.0); }
+        }
+        assert!(cloud.particles.iter().filter(|p| p.alpha > 0.0).count() > COUNT / 5);
+    }
+
+    #[test]
+    fn frame_rate_does_not_change_the_drift() {
+        let run = |fps: usize| {
+            let mut cloud = Cloud::new();
+            for _ in 0..fps * 2 { cloud.update(1.0 / fps as f32, Vec3::ZERO, Vec3::new(90.0, 0.0, 0.0), |_| true); }
+            cloud.particles[0].velocity.x
+        };
+        assert!((run(30) - run(240)).abs() < 0.5);
+    }
+}

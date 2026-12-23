@@ -1,8 +1,9 @@
 //! Explicit CFS volume forcing at the host boundary of the native solver.
+use crate::shader_host::{compute_pipeline, entry};
 use jka_water::river::control::Grid;
 use wgpu::util::DeviceExt;
 
-pub const SHADER: &str = include_str!("river_discharge.wgsl");
+pub const SHADER: &str = include_str!("slang/river_discharge.slang");
 /// International foot = 30.48 cm, exactly. CFS is cm3 per simulated second.
 pub const CM3_PER_CUBIC_FOOT: f64 = 28_316.846_592;
 
@@ -59,21 +60,14 @@ impl Discharge {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("river discharge adapter"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let make_pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let count_pipeline = make_pipeline("count_cells");
+        let layout = [
+            entry::uniform(0),
+            entry::read(1),
+            entry::write(2),
+            entry::loaded(3, wgpu::TextureViewDimension::D2Array),
+            entry::output(4, crate::river_gpu::WATER_FORMAT, wgpu::TextureViewDimension::D2Array),
+        ];
+        let count_pipeline = compute_pipeline(device, SHADER, "count_cells", &layout[..3]);
         let count_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &count_pipeline.get_bind_group_layout(0),
@@ -92,7 +86,7 @@ impl Discharge {
                 },
             ],
         });
-        let pipeline = make_pipeline("inject");
+        let pipeline = compute_pipeline(device, SHADER, "inject", &layout);
         let views = states
             .each_ref()
             .map(|t| t.create_view(&Default::default()));

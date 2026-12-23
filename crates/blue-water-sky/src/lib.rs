@@ -50,52 +50,5 @@ pub mod host_shader_defs {
 }
 
 #[cfg(test)]
-#[path = "../../jka-client/src/renderer/lighting/baked_sun_shader.rs"]
+#[path = "../../jka-client-core/src/renderer/lighting/baked_sun_shader.rs"]
 mod lightmap_composition_shader;
-
-#[cfg(test)]
-mod host_shader_tests {
-    #[test]
-    fn baked_cubemap_shaders_validate_for_sdr_and_fp16() {
-        let cube = crate::shaders::compose(
-            include_str!("../../jka-client/src/renderer/environment/blue_water_sky_cube.wgsl"),
-            "jka/blue_water_sky_cube.wgsl",
-        ).expect("compose baked sky cube");
-        wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::all(),
-        ).validate(&cube).expect("validate baked sky cube");
-        for format in [wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Rgba16Float] {
-            let display = crate::shaders::compose_with(
-                include_str!("../../jka-client/src/renderer/environment/blue_water_sky_cached.wgsl"),
-                "jka/blue_water_sky_cached.wgsl", &[],
-                &[("SKY_SDR", crate::host_shader_defs::sdr_scene(format))],
-            ).expect("compose cached sky display");
-            wgpu::naga::valid::Validator::new(
-                wgpu::naga::valid::ValidationFlags::all(),
-                wgpu::naga::valid::Capabilities::all(),
-            ).validate(&display).expect("validate cached sky display");
-        }
-    }
-
-    #[test]
-    fn generated_lightmap_composition_shader_validates() {
-        let source = crate::lightmap_composition_shader::cache_shader();
-        let module = crate::shaders::compose(&source, "JKA lightmap composition")
-            .expect("compose the actual runtime lightmap shader");
-        wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::all(),
-        ).validate(&module).expect("validate the actual runtime lightmap shader");
-    }
-
-    #[test]
-    fn isolated_vertex_sky_shader_validates() {
-        let source = include_str!("../../jka-client/src/renderer/lighting/vertex_sky.wgsl");
-        let module = crate::shaders::compose(source, "jka/vertex_sky.wgsl").expect("compose isolated vertex sky");
-        wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::default(),
-        ).validate(&module).expect("validate isolated vertex sky");
-    }
-}

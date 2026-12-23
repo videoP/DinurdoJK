@@ -5,6 +5,7 @@ param(
     [switch]$Fetch,
     [switch]$Fast,
     [switch]$Faster,
+    [switch]$CompileCheck,
     [switch]$NoDlss,
     [switch]$CacheAudit,
     # Stage DinurdoJK.exe, its available PDB and the optional local Vercidium
@@ -83,27 +84,36 @@ if ($toolchainBin -and (Test-Path -LiteralPath (Join-Path $toolchainBin 'rustc.e
 # Build modes ---------------------------------------------------------------
 # (no flag)  Cargo 'release' profile: fat LTO, codegen-units=1. Use it for final FPS
 #            numbers and shipping. A one-line change costs ~6.5 min (the LTO step).
-# -Fast      Optimized iteration: ThinLTO, codegen-units=16, incremental ON.
-# -Faster    Visual-only iteration: opt-level=0, LTO off, incremental OFF, PDB enabled.
-# Each profile has its own cache (target\fast, target\faster).
-# Neither builds jka-probe. Without -Output nothing is copied anywhere: the exe
+# -Fast      Optimized iteration: ThinLTO, codegen-units=16, no incremental cache
+#            (see [profile.fast] in Cargo.toml).
+#            For the user's own playing and FPS numbers.
+# -Faster    AI/internal iteration: optimized, but no LTO, so it builds quicker and writes
+#            less. For checking visuals and rough relative FPS against other -Faster
+#            builds. With -Output it is staged as DinurdoJK-Faster.exe, without a PDB,
+#            and never replaces the user's DinurdoJK.exe.
+# -CompileCheck  cargo check: errors and warnings only, about 50 MB of writes. No exe, and
+#            -Output is ignored. Link errors and a few late compile errors only appear in
+#            a real build. (-Check is different: full fmt, tests and Clippy.)
+# Each profile has its own cache (target\fast, target\faster). -CompileCheck uses
+# target\faster.
+# None of them builds jka-probe. Without -Output nothing is copied anywhere: the exe
 # stays where Cargo writes it, target\<mode>\DinurdoJK.exe (plain release builds
 # land in target\release, Cargo's own folder for that profile).
-# -Output <folder>  Copy only DinurdoJK.exe (+ .pdb if built) there (any mode). Use
-#            -Output target\release to update the game folder after -Fast/-Faster.
+# -Output <folder>  Copy only DinurdoJK.exe (+ .pdb if built) there (any build). Use
+#            -Output target\release to update the game folder after -Fast.
 # DLSS is included by default (DLAA and upscaling, Vulkan and DX12). Needs
 # DLSS_SDK (NVIDIA DLSS SDK 310.9.1), VULKAN_SDK and libclang.
 # -NoDlss    Omit DLSS support and its SDK requirements.
 # Toggling DLSS changes Cargo's feature fingerprint and retains another cache.
 # Keep nvngx_dlss.dll in DinurdoJK/dependencies/ when building with -Output.
-if ($Fast -and $Faster) { throw 'Choose -Fast or -Faster, not both.' }
-if (($Fast -or $Faster) -and $Configuration -eq 'Debug') {
-    throw 'For -Fast or -Faster, omit -Configuration Debug.'
+if (([int][bool]$Fast + [int][bool]$Faster + [int][bool]$CompileCheck) -gt 1) { throw 'Choose only one of -Fast, -Faster and -CompileCheck.' }
+if (($Fast -or $Faster -or $CompileCheck) -and $Configuration -eq 'Debug') {
+    throw 'For -Fast, -Faster or -CompileCheck, omit -Configuration Debug.'
 }
 if ($Fast) {
     $buildMode = 'fast'
     $profileArguments = @('--profile', 'fast')
-} elseif ($Faster) {
+} elseif ($Faster -or $CompileCheck) {
     $buildMode = 'faster'
     $profileArguments = @('--profile', 'faster')
 } elseif ($Configuration -eq 'Release') {
@@ -125,13 +135,19 @@ if ($dlssEnabled) {
 }
 $buildDirectory = Join-Path $PSScriptRoot "target\$buildMode"
 $runtimeDirectory = $buildDirectory
+if ($CompileCheck -and $Output) {
+    Write-Host '-CompileCheck makes no exe; ignoring -Output.' -ForegroundColor DarkYellow
+    $Output = ''
+}
 if ($Output) {
     $runtimeDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output).TrimEnd('\', '/')
     if ($runtimeDirectory -like '*.exe') {
         throw "-Output takes a folder, not an exe path (the exe is staged with its DLLs and base\): $Output"
     }
 }
-$executable = Join-Path $runtimeDirectory 'DinurdoJK.exe'
+# A staged -Faster exe gets its own name so it never replaces the user's game.
+$executableName = if ($Faster -and $Output) { 'DinurdoJK-Faster.exe' } else { 'DinurdoJK.exe' }
+$executable = Join-Path $runtimeDirectory $executableName
 $previousExecutable = "$executable.prev"
 if ($VercidiumViewer) {
     $vercidiumDevSdk = Join-Path (Split-Path -Parent $PSScriptRoot) 'vericidium audio\3d\native\dev\windows'
@@ -249,7 +265,7 @@ function Preserve-RunningExecutable {
 
     # Clean up old backups once their game processes have exited. Locked
     # executables are kept and never have to be deleted for a build to succeed.
-    Get-ChildItem -LiteralPath $runtimeDirectory -Filter 'DinurdoJK.exe.prev.inuse-*' -File -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem -LiteralPath $runtimeDirectory -Filter "$executableName.prev.inuse-*" -File -ErrorAction SilentlyContinue | ForEach-Object {
         try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { }
     }
 
@@ -318,8 +334,10 @@ function Sync-SlangRuntime {
 # Keep the two profiles' incremental settings deterministic and independent of
 # the caller's environment. Original values are restored in finally.
 $previousCargoIncremental = $env:CARGO_INCREMENTAL
-if ($Fast) { $env:CARGO_INCREMENTAL = '1' }
-if ($Faster) { $env:CARGO_INCREMENTAL = '0' }
+# -Fast must not inherit '1': it overrides Cargo.toml and makes every crate rewrite
+# its cache (over 1 GB more disk writes per build).
+if ($Fast) { $env:CARGO_INCREMENTAL = $null }
+if ($Faster -or $CompileCheck) { $env:CARGO_INCREMENTAL = '0' }
 # The auto-updater's Ed25519 verification key is baked in at compile time. It is
 # the public half of the signing pair, so it is committed in update-public-key.hex.
 # An already-set variable (CI, or a local key override) wins. Restored in finally.
@@ -363,11 +381,12 @@ try {
     $buildsInPlace = $buildDirectory -eq $runtimeDirectory
     $executableRunning = @(Get-Process -Name 'DinurdoJK' -ErrorAction SilentlyContinue |
         Where-Object { try { $_.Path -eq $executable } catch { $false } }).Count -gt 0
-    if ($buildsInPlace -and $executableRunning) { Preserve-RunningExecutable }
+    if ($buildsInPlace -and $executableRunning -and -not $CompileCheck) { Preserve-RunningExecutable }
     # Keep JSON artifact accounting, but let Cargo render rustc diagnostics to its
     # own stderr. The previous plain-JSON rendering lost the normal error/warning
     # colors when PowerShell reprinted it. stderr is not part of this pipeline.
-    $cargoArguments = @('build', '--package', 'DinurdoJK', '--offline', '--locked') + $profileArguments + $featureArguments + @('--message-format=json,json-render-diagnostics')
+    $cargoCommandName = if ($CompileCheck) { 'check' } else { 'build' }
+    $cargoArguments = @($cargoCommandName, '--package', 'DinurdoJK', '--offline', '--locked') + $profileArguments + $featureArguments + @('--message-format=json,json-render-diagnostics')
     $beforeCargoSeconds = $buildWallClock.Elapsed.TotalSeconds
     $cargoBuildTimer = [System.Diagnostics.Stopwatch]::StartNew()
     & $cargoPath @cargoArguments | ForEach-Object {
@@ -407,6 +426,11 @@ try {
     }
     # Pruning runs at the very end (finally block), after the exe is copied.
     $buildSucceeded = $true
+    if ($CompileCheck) {
+        # Nothing was linked, so there is nothing to stage.
+        Write-Host "`nCompile check passed. No exe was produced." -ForegroundColor Green
+        return
+    }
     Sync-SlangRuntime
     $vercidiumDll = Join-Path (Split-Path -Parent $PSScriptRoot) 'vericidium audio\3d\native\production\windows\vaudionative.dll'
     if (Test-Path -LiteralPath $vercidiumDll -PathType Leaf) {
@@ -437,7 +461,8 @@ try {
             }
         }
         # The pdb only exists for profiles that emit one.
-        Sync-RuntimeFile (Join-Path $buildDirectory 'DinurdoJK.pdb')
+        # -Faster's stays in target\faster: copying it would overwrite the user's.
+        if (-not $Faster) { Sync-RuntimeFile (Join-Path $buildDirectory 'DinurdoJK.pdb') }
         Write-Host "`nBuilt ($buildMode): $executable"
         return
     }
@@ -448,8 +473,8 @@ try {
     $modeLabel = if ($dlssEnabled) { "$buildMode+dlss" } else { $buildMode }
     Set-Content -LiteralPath "$executable.mode" -Value "$modeLabel $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -Encoding ascii
     Write-Host "`nBuilt ($buildMode): $executable"
-    if ($Fast) { Write-Host '(-Fast: ThinLTO, codegen-units 16, incremental ON)' }
-    if ($Faster) { Write-Host '(-Faster: visual-only, opt-level 0, LTO off, incremental OFF, PDB enabled)' }
+    if ($Fast) { Write-Host '(-Fast: ThinLTO, codegen-units 16, incremental OFF)' }
+    if ($Faster) { Write-Host '(-Faster: optimized, no LTO, incremental OFF; compare FPS only with other -Faster builds)' }
 } finally {
     # Normal builds never recursively scan target output or query NTFS file IDs.
     # Full file sizes and hard-link accounting are opt-in via -CacheAudit.

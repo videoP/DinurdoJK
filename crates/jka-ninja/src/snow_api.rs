@@ -19,25 +19,36 @@ pub struct SnowTracks<'a> {
 #[derive(Clone, Copy)]
 pub enum SnowWorldSlang {
     Encoded,
-    Enhanced,
     Lean,
-    RtEnhancedScalar,
-    RtEnhancedGlass,
     RtLeanScalar,
     RtLeanGlass,
+}
+
+/// Fluid Ninja Live level whose weather is on screen. Sand shares every part
+/// of the Snow port with its own authored values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SnowLevel {
+    #[default]
+    Snow,
+    Sand,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SnowProfile {
     Minimal,
     Composite,
+    /// The Sand level's Stage 2 sim and MI_Sand_Composite (JKA sand weather).
+    SandComposite,
 }
 
 impl SnowProfile {
+    /// The 50 m Stage 2 fluid sim, whichever level it is set up as.
+    pub const fn is_composite(self) -> bool { !matches!(self, Self::Minimal) }
+
     pub const fn extent_metres(self) -> f32 {
         match self {
             Self::Minimal => 100.0,
-            Self::Composite => 50.0,
+            Self::Composite | Self::SandComposite => 50.0,
         }
     }
 }
@@ -62,7 +73,8 @@ pub struct SnowMaterialShaders {
     pub density_image: SnowImage,
 }
 
-/// The Snow level's NS_PASSIVE_Blizzard snowfall: GPU simulation and sprite
+/// The Snow level's NS_PASSIVE_Blizzard snowfall (or the Sand level's
+/// NS_PASSIVE_SandStorm dust): GPU simulation and sprite
 /// Slang sources and the emitter's TilingCurl16 field.
 #[derive(Clone, Copy)]
 pub struct SnowBlizzardAssets {

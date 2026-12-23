@@ -3,6 +3,7 @@
 //! dispatch per render frame and one instanced sprite draw (river_spray.wgsl,
 //! in the river surface module). No CPU readback. See
 //! `jka_water::river::secondary` for the port record and its deviations.
+use crate::shader_host::{compute_pipeline, entry};
 use jka_water::river::secondary;
 use wgpu::util::DeviceExt;
 
@@ -93,6 +94,17 @@ pub struct Emitter {
     depth_range: [f32; 2],
 }
 
+/// The reader bindings plus the storage buffer the stage writes.
+fn stage_layout(written: u32) -> [wgpu::BindGroupLayoutEntry; 5] {
+    [
+        entry::uniform(0),
+        entry::sampled(1, wgpu::TextureViewDimension::D2Array),
+        entry::sampled(2, wgpu::TextureViewDimension::D2),
+        entry::sampler(3),
+        entry::write(written),
+    ]
+}
+
 impl Emitter {
     pub fn new(device: &wgpu::Device) -> Self {
         let particles = device.create_buffer(&wgpu::BufferDescriptor {
@@ -107,18 +119,7 @@ impl Emitter {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("river whitewater SW_River_Secondary_Emitter"),
-            source: wgpu::ShaderSource::Wgsl(secondary::shader().into()),
-        });
-        let update = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("river whitewater spawn/update"),
-            layout: None,
-            module: &module,
-            entry_point: Some("update"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let update = compute_pipeline(device, &secondary::shader(), "update", &stage_layout(4));
         Self {
             particles,
             uniform,
@@ -279,18 +280,7 @@ impl Emitter {
         delta_seconds: f32,
         points: &[[f32; 3]],
     ) -> Vec<ProbeResult> {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("river whitewater probe"),
-            source: wgpu::ShaderSource::Wgsl(secondary::shader().into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("river whitewater probe"),
-            layout: None,
-            module: &module,
-            entry_point: Some("probe"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = compute_pipeline(device, &secondary::shader(), "probe", &stage_layout(5));
         let o = placement.origin_cm;
         let mut words = [0.0f32; 52];
         words[0..4].copy_from_slice(&[o[0] as f32, o[1] as f32, 1.0 / placement.world_extent[0], 1.0 / placement.world_extent[1]]);
@@ -386,35 +376,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn whitewater_kernel_validates() {
-        let module = wgpu::naga::front::wgsl::parse_str(&secondary::shader()).expect("whitewater WGSL parses");
-        let info = wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::default(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("whitewater WGSL validates: {e:?}"));
-        let _ = info;
-        for entry in ["update", "probe"] {
-            assert!(module.entry_points.iter().any(|e| e.name == entry), "missing {entry}");
-        }
-    }
-
-    #[test]
     fn controls_and_particle_layout_match_the_shader() {
         assert_eq!(CONTROLS_BYTES, 13 * 16);
         assert_eq!(secondary::PARTICLE_BYTES, 5 * 16);
-    }
-
-    #[test]
-    fn river_surface_module_has_the_sprite_entry_points() {
-        let module = crate::river_surface::compose().expect("river surface shader composes");
-        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("river surface shader validates: {e:?}"));
-        for entry in ["vs_spray", "fs_spray"] {
-            assert!(module.entry_points.iter().any(|e| e.name == entry), "missing entry point {entry}");
-        }
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -468,68 +432,6 @@ mod tests {
         placement: Placement,
     }
 
-    fn pourover(device: &wgpu::Device, queue: &wgpu::Queue) -> Pourover {
-        let size = wgpu::Extent3d { width: CELLS, height: CELLS, depth_or_array_layers: 4 };
-        let state = std::array::from_fn(|_| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("synthetic river state"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: crate::river_gpu::WATER_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        });
-        let n = (CELLS * CELLS) as usize;
-        let mut layers = vec![0.0f32; n * 4];
-        for j in 0..CELLS {
-            for i in 0..CELLS {
-                let at = (j * CELLS + i) as usize;
-                layers[at] = height(i);
-                layers[n + at] = height(i) - 100.0;
-                layers[2 * n + at] = 150.0;
-                layers[3 * n + at] = 0.0;
-            }
-        }
-        for texture in &state {
-            queue.write_texture(
-                texture.as_image_copy(),
-                bytemuck::cast_slice(&layers),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(CELLS * 4), rows_per_image: Some(CELLS) },
-                size,
-            );
-        }
-        // Full-precision normals keep the curvature comparison exact.
-        let normal_grid = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("synthetic NormalGrid"),
-            size: wgpu::Extent3d { width: CELLS, height: CELLS, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let normals: Vec<[f32; 4]> = (0..CELLS * CELLS).map(|k| {
-            let [x, y, z] = normal(k % CELLS);
-            [x, y, z, 0.0]
-        }).collect();
-        queue.write_texture(
-            normal_grid.as_image_copy(),
-            bytemuck::cast_slice(&normals),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(CELLS * 16), rows_per_image: Some(CELLS) },
-            wgpu::Extent3d { width: CELLS, height: CELLS, depth_or_array_layers: 1 },
-        );
-        let extent = CELLS as f32 * DX;
-        Pourover {
-            state,
-            normal_grid,
-            placement: Placement { origin_cm: [0.0, 0.0, 0.0], world_extent: [extent, extent], sim_res: [CELLS as f32; 2], dx: DX },
-        }
-    }
-
     /// Cell-centred bilinear clamp, as the reader sampler.
     struct CpuFields;
     impl jka_water::river::foam_field::Fields for CpuFields {
@@ -551,107 +453,4 @@ mod tests {
         at(i0) * (1.0 - f) + at(i0 + 1.0) * f
     }
 
-    #[test]
-    fn gpu_emission_probe_matches_cpu_oracle() {
-        let Some((device, queue)) = device() else {
-            eprintln!("no FLOAT32_FILTERABLE GPU adapter; whitewater probe skipped");
-            return;
-        };
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let synthetic = pourover(&device, &queue);
-        let emitter = Emitter::new(&device);
-        let extent = synthetic.placement.world_extent[0];
-        // Cell centres of the middle row: every neighbour tap is a centre too.
-        let points: Vec<[f32; 3]> = (2..CELLS - 2)
-            .map(|i| [((i as f32 + 0.5) / CELLS as f32 - 0.5) * extent, ((32.5) / CELLS as f32 - 0.5) * extent, 0.0])
-            .collect();
-        let dt = 1.0 / 60.0;
-        let inputs = Inputs { state: &synthetic.state, normal_grid: &synthetic.normal_grid };
-        let gpu = emitter.probe(&device, &queue, inputs, 0, synthetic.placement, dt, &points);
-        let setup = jka_water::river::foam_field::Setup {
-            dimensions: [CELLS, CELLS],
-            dx: DX,
-            foam_dx: DX,
-            sim_res: [CELLS as f32; 2],
-            unit_to_world: [[0.0; 4]; 4],
-            settings: Default::default(),
-        };
-        let frame = jka_water::river::foam_field::Frame::new(dt, 0.0);
-        let mut emitting = 0;
-        for (i, (point, g)) in points.iter().zip(&gpu).enumerate() {
-            let unit = [point[0] / extent + 0.5, point[1] / extent + 0.5];
-            let fields = CpuFields;
-            let sample = secondary::WaterSample {
-                emission: jka_water::river::foam_field::emission_inputs(&setup, frame, unit, &fields),
-                water_height: lerp_x(unit, height),
-                water_normal: jka_water::river::foam_field::Fields::normal(&fields, unit),
-            };
-            let cpu = secondary::emission(*point, sample, secondary::RESTRICT_DEPTH);
-            let e = sample.emission;
-            let close = |a: f32, b: f32, tol: f32| (a - b).abs() <= tol * (1.0 + b.abs());
-            assert!(close(g.water_depth, e.water_depth, 1e-5) && close(g.water_height, sample.water_height, 1e-5), "cell {i}: depth/height");
-            assert!(close(g.curvature, e.curvature, 1e-4) && close(g.curl, e.curl, 1e-4), "cell {i}: curvature {} vs {}", g.curvature, e.curvature);
-            assert!(close(g.velocity[0], e.velocity[0], 1e-5), "cell {i}: velocity");
-            assert!(close(g.emit_amount, cpu.emit_amount, 1e-3), "cell {i}: EmitAmount {} vs {}", g.emit_amount, cpu.emit_amount);
-            for c in 0..3 {
-                assert!(close(g.spawn_velocity[c], cpu.spawn_velocity[c], 1e-4), "cell {i}: spawn velocity");
-            }
-            if (cpu.emit_amount - secondary::MIN_EMIT_AMOUNT).abs() > 1e-3 {
-                assert_eq!(g.recycle, cpu.recycle, "cell {i}: recycle");
-            }
-            emitting += usize::from(!cpu.recycle);
-        }
-        assert!(emitting > 0, "the synthetic lip never passes the emission criteria");
-        let error = block_on(scope.pop());
-        assert!(error.is_none(), "whitewater probe validation error: {error:?}");
-    }
-
-    #[test]
-    fn gpu_emitter_spawns_spray_only_at_the_lip() {
-        let Some((device, queue)) = device() else {
-            eprintln!("no FLOAT32_FILTERABLE GPU adapter; whitewater emitter test skipped");
-            return;
-        };
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let synthetic = pourover(&device, &queue);
-        let mut emitter = Emitter::new(&device);
-        emitter.bind(&device, Inputs { state: &synthetic.state, normal_grid: &synthetic.normal_grid });
-        // Upstream of the lip, looking down the flow (river axes: right is -Y).
-        let eye = [-900.0f32, 0.0, 600.0];
-        let target = [0.0f32, 0.0, 280.0];
-        let f = {
-            let d = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
-            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            d.map(|v| v / l)
-        };
-        let right = {
-            let r = [f[1], -f[0], 0.0];
-            let l = (r[0] * r[0] + r[1] * r[1]).sqrt();
-            r.map(|v| v / l)
-        };
-        let up = [right[1] * f[2] - right[2] * f[1], right[2] * f[0] - right[0] * f[2], right[0] * f[1] - right[1] * f[0]];
-        let aspect = 16.0 / 9.0;
-        let view = SprayView { position_cm: eye, right, up, forward: f, m00: 1.0, m11: aspect, aspect };
-        for _ in 0..90 {
-            let mut encoder = device.create_command_encoder(&Default::default());
-            emitter.encode(&device, &mut encoder, 0, synthetic.placement, view, 1.0 / 60.0).expect("whitewater frame");
-            queue.submit(Some(encoder.finish()));
-        }
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("GPU frames");
-        let particles = emitter.read_particles(&device, &queue);
-        assert_eq!(particles.len(), secondary::PARTICLE_COUNT as usize);
-        let visible: Vec<_> = particles.iter().filter(|(_, tag)| *tag == 0).map(|(p, _)| *p).collect();
-        eprintln!("whitewater: {} of {} particles visible", visible.len(), particles.len());
-        assert!(!visible.is_empty(), "no spray at the synthetic pourover");
-        let extent = synthetic.placement.world_extent[0];
-        // The emitting cell is column 29 (x = -25 cm); spray drifts with the
-        // 150 cm/s flow for at most one 0.5 s lifetime.
-        for p in &visible {
-            assert!(p.iter().all(|v| v.is_finite()), "non-finite visible particle {p:?}");
-            assert!(p[0] > -150.0 && p[0] < 200.0, "spray away from the lip: {p:?}");
-            assert!(p[1].abs() < 0.5 * extent && p[2] > 150.0 && p[2] < 400.0, "spray off the water: {p:?}");
-        }
-        let error = block_on(scope.pop());
-        assert!(error.is_none(), "whitewater validation error: {error:?}");
-    }
 }

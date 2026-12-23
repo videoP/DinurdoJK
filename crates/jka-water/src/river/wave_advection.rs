@@ -3,20 +3,14 @@
 //! See wave-advection-reference.json. Requires the native FFT detail texture;
 //! this module does not manufacture a replacement for its normals/alpha height.
 
-pub const SHADER: &str = include_str!("wave_advection.wgsl");
-/// Material functions connected as the selected live-grid vertex path. The
-/// caller supplies the actual native FFT detail texture, frame-phase inputs,
-/// native material outputs and samplers; there is no fallback texture/shader.
-/// `river_live_grid_wpo` alone; requires material.wgsl and this SHADER.
-pub const VERTEX_SHADER: &str = include_str!("wave_vertex.wgsl");
-pub fn vertex_shader() -> String {
-    [
-        super::material::SHADER,
-        SHADER,
-        VERTEX_SHADER,
-    ]
-    .join("\n")
-}
+/// The function library the water body composes.
+pub const SLANG: &str = include_str!("slang/wave_advection.slang");
+/// Material functions connected as the selected live-grid vertex path
+/// (`river_live_grid_wpo`); needs the material library and `SLANG` before it.
+/// The caller supplies the actual native FFT detail texture, frame-phase inputs,
+/// native material outputs and samplers.
+pub const VERTEX_SLANG: &str = include_str!("slang/wave_vertex.slang");
+
 const PI: f32 = std::f32::consts::PI;
 const TWO_PI: f32 = 2.0 * PI;
 

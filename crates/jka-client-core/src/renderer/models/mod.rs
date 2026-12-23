@@ -1,0 +1,20 @@
+//! models implementation modules.
+pub mod draw;
+pub mod pipelines;
+pub mod prepare;
+pub mod md3_cache;
+pub mod motion;
+pub mod bundles;
+pub mod skinning;
+pub mod cloth_gpu;
+pub mod state;
+pub mod submission;
+pub mod types;
+pub mod skin_gore;
+pub mod resident_fx;
+pub mod lightning_gpu;
+
+pub mod legacy_blend;
+
+pub mod native;
+pub mod static_impostors;

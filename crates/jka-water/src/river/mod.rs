@@ -38,64 +38,71 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 
 /// Stages 6..14 over the native single dense rectangle.
 pub const SHALLOW_SHADER: &str = concat!(
-    include_str!("shallow.wgsl"),
-    include_str!("shallow_storage_full.wgsl"),
-    include_str!("shallow_dense.wgsl"),
+    include_str!("slang/shallow.slang"),
+    include_str!("slang/shallow_storage_full.slang"),
+    include_str!("slang/shallow_dense.slang"),
 );
 /// The same stage bodies over resident tiles of a virtual rectangle
 /// (`sparse`), plus the per-slot occupancy kernel. Not an Unreal system.
 /// Native pool storage (r_riverStorageMode 0).
 pub const SPARSE_SHALLOW_SHADER: &str = concat!(
-    include_str!("shallow.wgsl"),
-    include_str!("shallow_storage_full.wgsl"),
-    include_str!("shallow_sparse.wgsl"),
-    include_str!("shallow_sparse_slots.wgsl"),
+    include_str!("slang/shallow.slang"),
+    include_str!("slang/shallow_storage_full.slang"),
+    include_str!("slang/shallow_sparse.slang"),
+    include_str!("slang/shallow_sparse_slots.slang"),
 );
 /// The sparse stages driven by a GPU slot worklist and indirect dispatch
 /// (the tile schedule A/B). Same stage bodies and addressing; not Unreal.
 pub const SPARSE_WORKLIST_SHALLOW_SHADER: &str = concat!(
-    include_str!("shallow.wgsl"),
-    include_str!("shallow_storage_full.wgsl"),
-    include_str!("shallow_sparse.wgsl"),
-    include_str!("shallow_sparse_worklist.wgsl"),
+    include_str!("slang/shallow.slang"),
+    include_str!("slang/shallow_storage_full.slang"),
+    include_str!("slang/shallow_sparse.slang"),
+    include_str!("slang/shallow_sparse_worklist.slang"),
 );
 /// Octahedral 2x16 snorm normal codec of the packed sparse pool
 /// (r_riverStorageMode 2): `river_pack_normal` / `river_unpack_normal`.
 pub const NORMAL_CODEC: &str = include_str!("normal_codec.wgsl");
+/// The same codec for the Slang compute stages.
+pub const NORMAL_CODEC_SLANG: &str = include_str!("slang/normal_codec.slang");
+/// Prefix of every composed river Slang source: matrix convention, the
+/// shared WGSL-compatibility helpers and the texture helpers the ports use.
+pub const SLANG_HEADER: &str = include_str!("slang/header.slang");
 /// Smooth wet edge of drawn river/fluid sheets (`river_edge_*`, not Unreal).
 pub const EDGE: &str = include_str!("edge.wgsl");
+/// The same edge for the Slang water body.
+pub const EDGE_SLANG: &str = include_str!("slang/edge.slang");
 /// Sparse stages with derived history and WaterInfo (r_riverStorageMode 1),
-/// plus the workgroup-memory stage variants (shallow_sparse_shared.wgsl).
+/// plus the workgroup-memory stage variants (shallow_sparse_shared.slang).
 pub const SPARSE_LEAN_SHALLOW_SHADER: &str = concat!(
-    include_str!("shallow.wgsl"),
-    include_str!("shallow_storage_lean.wgsl"),
-    include_str!("shallow_sparse.wgsl"),
-    include_str!("shallow_sparse_slots.wgsl"),
-    include_str!("shallow_sparse_shared.wgsl"),
+    include_str!("slang/shallow.slang"),
+    include_str!("slang/shallow_storage_lean.slang"),
+    include_str!("slang/shallow_sparse.slang"),
+    include_str!("slang/shallow_sparse_slots.slang"),
+    include_str!("slang/shallow_sparse_shared.slang"),
 );
 pub const SPARSE_LEAN_WORKLIST_SHALLOW_SHADER: &str = concat!(
-    include_str!("shallow.wgsl"),
-    include_str!("shallow_storage_lean.wgsl"),
-    include_str!("shallow_sparse.wgsl"),
-    include_str!("shallow_sparse_worklist.wgsl"),
-    include_str!("shallow_sparse_shared.wgsl"),
+    include_str!("slang/shallow.slang"),
+    include_str!("slang/shallow_storage_lean.slang"),
+    include_str!("slang/shallow_sparse.slang"),
+    include_str!("slang/shallow_sparse_worklist.slang"),
+    include_str!("slang/shallow_sparse_shared.slang"),
 );
 /// Mode 1 plus packed normals (r_riverStorageMode 2).
 pub const SPARSE_PACKED_SHALLOW_SHADER: &str = concat!(
-    include_str!("shallow.wgsl"),
-    include_str!("shallow_storage_packed.wgsl"),
-    include_str!("normal_codec.wgsl"),
-    include_str!("shallow_sparse.wgsl"),
-    include_str!("shallow_sparse_slots.wgsl"),
-    include_str!("shallow_sparse_shared.wgsl"),
+    include_str!("slang/shallow.slang"),
+    include_str!("slang/shallow_storage_packed.slang"),
+    include_str!("slang/normal_codec.slang"),
+    include_str!("slang/shallow_sparse.slang"),
+    include_str!("slang/shallow_sparse_slots.slang"),
+    include_str!("slang/shallow_sparse_shared.slang"),
 );
 pub const SPARSE_PACKED_WORKLIST_SHALLOW_SHADER: &str = concat!(
-    include_str!("shallow.wgsl"),
-    include_str!("shallow_storage_packed.wgsl"),
-    include_str!("normal_codec.wgsl"),
-    include_str!("shallow_sparse.wgsl"),
-    include_str!("shallow_sparse_worklist.wgsl"),
-    include_str!("shallow_sparse_shared.wgsl"),
+    include_str!("slang/shallow.slang"),
+    include_str!("slang/shallow_storage_packed.slang"),
+    include_str!("slang/normal_codec.slang"),
+    include_str!("slang/shallow_sparse.slang"),
+    include_str!("slang/shallow_sparse_worklist.slang"),
+    include_str!("slang/shallow_sparse_shared.slang"),
 );
 
 /// Selected transport settings from the main river asset's cached shader.

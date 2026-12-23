@@ -14,6 +14,11 @@ use std::time::Instant;
 const LIGHT: Rgba = [0.36, 0.62, 1.0, 1.0];
 const DARK: Rgba = [1.0, 0.29, 0.24, 1.0];
 
+/// The free Jump level, and free saber levels, cannot be removed.
+fn min_level(power: usize, limits: &rules::ForceLimits) -> u8 {
+    u8::from(power == 1 || (limits.free_saber && matches!(power, 15 | 16)))
+}
+
 impl App {
     /// The stored loadout, legalized for this server.
     fn profile_force_config(&self, limits: &rules::ForceLimits) -> ProfileForceConfig {
@@ -132,7 +137,8 @@ impl App {
         let s = b.s;
         let level = force.powers[power];
         let lock = rules::lock_reason(power, limits.disabled, limits.gametype, force);
-        let min_level = if power == 1 || (limits.free_saber && matches!(power, 15 | 16)) { 1 } else { 0 };
+        let min_level = min_level(power, limits);
+        b.force_rows.push((rb, power));
         b.text([rb[0] + 10.0 * s, rb[1], rb[2] * 0.5, rb[3]], FORCE_NAMES[power], 13.5,
             if lock.is_some() { Tone::Faint } else { Tone::Text });
         let crystal = 38.0 * s;
@@ -162,6 +168,24 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Right click anywhere on a power's row lowers it one level (TaystJK
+    /// UI_ForcePowerRank_HandleKey, A_MOUSE2). False when not on a row.
+    pub(super) fn profile_force_right_click(&mut self, p: [f32; 2]) -> bool {
+        if self.profile_page.popup.is_some() {
+            return false;
+        }
+        let Some(&(_, power)) = self.profile_page.force_rows.iter().find(|(row, _)| super::contains(*row, p)) else {
+            return false;
+        };
+        let limits = self.profile_server_force_limits();
+        let force = self.profile_force_config(&limits);
+        if rules::lock_reason(power, limits.disabled, limits.gametype, &force).is_none() {
+            let level = force.powers[power].saturating_sub(1).max(min_level(power, &limits));
+            self.profile_force_action(Action::ForcePower(power, level));
+        }
+        true
     }
 
     pub(super) fn profile_preset_items(&mut self, items: &mut Vec<(String, String, bool, Action)>) {

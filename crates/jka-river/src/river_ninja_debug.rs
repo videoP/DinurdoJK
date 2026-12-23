@@ -34,10 +34,8 @@ struct Pending {
 impl Probe {
     pub(super) fn new(device: &wgpu::Device) -> Result<Self, String> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Ninja river wake probe"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("river_ninja_debug.wgsl").into()),
-        });
+        let shader_source = include_str!("slang/river_ninja_debug.slang");
+        let shader = |entry: &str| crate::shader_host::compute(device, &shader_source, entry);
         let pipeline = |name, bindings: &[(u32, BindingType)]| {
             let entries: Vec<_> = bindings.iter().map(|&(binding, ty)| wgpu::BindGroupLayoutEntry {
                 binding, ty, visibility: wgpu::ShaderStages::COMPUTE, count: None,
@@ -49,7 +47,7 @@ impl Probe {
                 label: Some(name), bind_group_layouts: &[Some(&group)], immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(name), layout: Some(&layout), module: &shader,
+                label: Some(name), layout: Some(&layout), module: &shader(name),
                 entry_point: Some(name), compilation_options: Default::default(), cache: None,
             })
         };

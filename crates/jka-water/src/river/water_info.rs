@@ -4,7 +4,7 @@
 //! Original algorithms Copyright Epic Games, Inc. All Rights Reserved.
 use super::boundary::WaterInfo;
 
-pub const SHADER: &str = include_str!("water_info.wgsl");
+pub const SHADER: &str = include_str!("slang/water_info.slang");
 pub const MAX_FLOW_VELOCITY: f32 = 1024.0;
 
 #[derive(Clone, Copy, Debug)]

@@ -180,7 +180,7 @@ impl WakeImpacts {
         let sample = |id: usize, continuity, p: [f32; 3], half: f32, z: f32, band: f32, velocity| ActorSample {
             id: id as u16, kind: ActorKind::Impact, continuity, time_ms: now_ms, origin_map: p,
             mins_map: [p[0] - half, p[1] - half, z - band], maxs_map: [p[0] + half, p[1] + half, z + band],
-            velocity_map_s: Some(velocity), river_bones: None,
+            velocity_map_s: Some(velocity), grounded: false, river_bones: None,
         };
         for (slot, entry) in self.explosions.iter_mut().enumerate() {
             let Some(e) = *entry else { continue };

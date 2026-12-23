@@ -118,6 +118,25 @@ pub struct FlameBrushMask<'a> {
     pub revision: u64,
 }
 
+/// A burning lump in the window of a [`crate::FlameThrower`]: x right and y up from the
+/// window's centre, in centimetres.
+#[derive(Clone, Copy, Debug)]
+pub struct ThrownFuel {
+    pub position_cm: [f32; 2],
+    pub previous_cm: [f32; 2],
+    pub velocity_cm_s: [f32; 2],
+    /// SpriteSize of the turret's hidden particles (4..20 there).
+    pub size_cm: f32,
+}
+
+pub struct FlameThrowerFrame<'a> {
+    pub fuel: &'a [ThrownFuel],
+    /// Where the window's centre is in its own plane; the fire stays put when it moves.
+    pub window_cm: [f32; 2],
+    pub wind_cm_s: [f32; 2],
+    pub game_delta: f64,
+}
+
 pub struct FlameOutputs<'a> {
     pub velocity_density: Option<&'a wgpu::TextureView>,
 }

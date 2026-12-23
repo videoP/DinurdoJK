@@ -7,7 +7,7 @@
 use jka_water::river::{control::Grid, foam_field::Placement, CENTIMETRES_PER_MAP_UNIT};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// Re-exported for the client so it needs no direct jka-ninja dependency.
-pub use jka_ninja::{river_caustics_image, river_input_images, river_underwater_images, RiverImage, RiverVolumeImage, INCLUDED as FLUID_NINJA_INCLUDED};
+pub use jka_ninja::{river_input_images, RiverImage, INCLUDED as FLUID_NINJA_INCLUDED};
 use wgpu::util::DeviceExt;
 
 #[path = "river_ninja_debug.rs"]
@@ -29,9 +29,17 @@ pub fn set_ocean_requested(requested: bool) { OCEAN_ACTORS.store(requested, Orde
 static WAKE_ENABLED: AtomicBool = AtomicBool::new(true);
 pub fn set_wake_enabled(enabled: bool) { WAKE_ENABLED.store(enabled, Ordering::Relaxed); }
 pub fn wake_enabled() -> bool { WAKE_ENABLED.load(Ordering::Relaxed) }
-/// Evaluate the shared wake joints (river and/or Ninja ocean consumers).
+/// Set while the Fluid Ninja grass clumps are selected: they bend under the same
+/// joints, whatever the water wake setting.
+static GRASS_ACTORS: AtomicBool = AtomicBool::new(false);
+pub fn set_grass_requested(requested: bool) { GRASS_ACTORS.store(requested, Ordering::Relaxed); }
+/// Set while the snow or sand ground fog is drawn: the same joints push it aside.
+static GROUND_FOG_ACTORS: AtomicBool = AtomicBool::new(false);
+pub fn set_ground_fog_requested(requested: bool) { GROUND_FOG_ACTORS.store(requested, Ordering::Relaxed); }
+pub fn ground_fog_requested() -> bool { GROUND_FOG_ACTORS.load(Ordering::Relaxed) }
+/// Evaluate the shared wake joints (river, Ninja ocean, grass and/or ground fog consumers).
 pub fn wake_joints_requested() -> bool {
-    wake_enabled() && (actor_capture_requested() || OCEAN_ACTORS.load(Ordering::Relaxed))
+    GRASS_ACTORS.load(Ordering::Relaxed) || ground_fog_requested() || wake_enabled() && (actor_capture_requested() || OCEAN_ACTORS.load(Ordering::Relaxed))
 }
 /// The followed player (entity id), owner of the player-following Ninja fields
 /// (Coast window, Source-lake wake window). u32::MAX = none (free camera).
@@ -187,10 +195,8 @@ impl MaskField {
             label: Some("river Ninja mask controls"), size: 64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("river Ninja native collision reader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("river_ninja_mask.wgsl").into()),
-        });
+        let mask_entry = if sparse { "sparse_mask" } else { "dense_mask" };
+        let module = crate::shader_host::compute(device, include_str!("slang/river_ninja_mask.slang"), mask_entry);
         let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding, visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None,
@@ -214,7 +220,7 @@ impl MaskField {
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("river Ninja native collision reader"), layout: Some(&pipeline_layout), module: &module,
-            entry_point: Some(if sparse { "sparse_mask" } else { "dense_mask" }),
+            entry_point: Some(mask_entry),
             compilation_options: Default::default(), cache: None,
         });
         checked_scope(scope)?;
@@ -443,6 +449,8 @@ pub struct ActorSample {
     pub mins_map: [f32; 3],
     pub maxs_map: [f32; 3],
     pub velocity_map_s: Option<[f32; 3]>,
+    /// Standing on something (players; false for everything else).
+    pub grounded: bool,
     /// Existing evaluated Ghoul2 joints; absent for unavailable models/movers.
     pub river_bones: Option<[Option<RiverBone>; RIVER_BONE_COUNT]>,
 }
@@ -504,8 +512,6 @@ pub struct FrameSource<'a> {
     /// Views of `jka_ninja::river_input_images()` (5 simulation inputs, then
     /// the material flow map and roughness map), once the renderer loaded them.
     pub images: Option<[&'a wgpu::TextureView; 7]>,
-    /// Uploaded caustics atlas with wrapped borders for each volume slice.
-    pub caustics: Option<&'a wgpu::TextureView>,
     pub queue: &'a wgpu::Queue,
     pub debug: Option<WakeDebugSubject>,
 }
@@ -573,9 +579,24 @@ impl WakePoint {
 /// Expand one actor into its wake points: the evaluated Ghoul2 joints when
 /// available, else one hull-centre point. Never fabricates joints.
 pub fn wake_points(t: &Track, out: &mut Vec<WakePoint>) {
+    if wake_enabled() { actor_points(t, out); }
+}
+
+/// `wake_points` for the water fields (river, Ocean2, Coast, lake): one hull
+/// point per actor. Only the wake owner keeps joints: a field that follows the
+/// owner subtracts their travel, so a lone hull point would leave no churn.
+pub fn water_points(t: &Track, out: &mut Vec<WakePoint>) {
+    if wake_owner() == Some(t.current.id) { return wake_points(t, out); }
+    let mut hull = *t;
+    hull.current.river_bones = None;
+    wake_points(&hull, out);
+}
+
+/// `wake_points` for consumers other than water (no `cg_waterwake` gate).
+pub fn actor_points(t: &Track, out: &mut Vec<WakePoint>) {
     use jka_ninja::WakeTrackSource;
     let cur = t.current;
-    if !wake_enabled() || !cur.kind.has_river_contact_shape() { return; }
+    if !cur.kind.has_river_contact_shape() { return; }
     let valid = |b: RiverBone| b.parent_distance_map.is_finite() && b.parent_distance_map > 0.0
         && b.position_map.iter().all(|v| v.is_finite());
     let base = WakePoint { actor_id: cur.id, slot: 0, continuity: cur.continuity, time_ms: cur.time_ms,
@@ -604,7 +625,9 @@ pub fn wake_points(t: &Track, out: &mut Vec<WakePoint>) {
         if out.len() != start { return; }
     }
     let half: [f32; 3] = std::array::from_fn(|i| 0.5 * (cur.maxs_map[i] - cur.mins_map[i]));
-    let radius = half[0].hypot(half[1]).hypot(half[2]) * CENTIMETRES_PER_MAP_UNIT;
+    // A mover's brush covers its footprint: a tall door or lift is no wider for its height.
+    let height = if cur.kind == ActorKind::Mover { 0.0 } else { half[2] };
+    let radius = half[0].hypot(half[1]).hypot(height) * CENTIMETRES_PER_MAP_UNIT;
     if !radius.is_finite() || radius <= 0.0 { return; }
     out.push(WakePoint { source: WakeTrackSource::Primitive { bounds_radius_cm: radius }, ..base });
 }
@@ -613,7 +636,7 @@ pub fn wake_points(t: &Track, out: &mut Vec<WakePoint>) {
 /// lockstep, including rejected/dry records.
 fn append_river_tracks(domain: Domain, t: &Track, points: &mut Vec<WakePoint>, tracks: &mut Vec<jka_ninja::WakeTrack>, records: &mut Vec<GpuTrack>) {
     points.clear();
-    wake_points(t, points);
+    water_points(t, points);
     let rel = |p: [f32; 3]| { let a = relative_position(domain, p, 0.0); [a[0], a[1], a[2]] };
     for point in points.iter() {
         let mut record = GpuTrack::from_track(domain, t);
@@ -657,8 +680,7 @@ impl ContactField {
     const MAX: u64 = jka_ninja::WAKE_MAX_TRACKS as u64;
     fn new(device: &wgpu::Device) -> Result<Self, String> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("river Ninja hydraulic contacts"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("river_ninja_contact.wgsl").into()) });
+        let shader = crate::shader_host::compute(device, include_str!("slang/river_ninja_contact.slang"), "contacts");
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }, count: None };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("river Ninja contact layout"), entries: &[
@@ -715,26 +737,4 @@ impl ContactField {
         Ok(())
     }
     fn outputs(&self) -> Contacts<'_> { Contacts { tracks: &self.tracks, flags: &self.flags, count: self.count } }
-}
-
-/// WGSL input conversion and conservative native wet-block rectangle mapping.
-/// The solver must supply its actual sampled footprint (including history,
-/// backtrace, filtering, and pressure support); use no culling when unknown.
-pub const HYDRAULIC_INPUT_WGSL: &str = include_str!("river_ninja_inputs.wgsl");
-
-/// The selected solver can append this to its own shader module using a free
-/// storage binding. Do not call for stages whose dry outputs are not zero or
-/// whose read footprint cannot be bounded by the caller.
-pub fn block_test_source(group: u32, binding: u32) -> String {
-    format!(r#"
-@group({group}) @binding({binding}) var<storage, read> ninja_native_flags: array<u32>;
-fn ninja_has_wet_block(rect: vec4<u32>, grid: vec2<u32>) -> bool {{
-    for (var y = rect.y; y < rect.w; y++) {{
-        for (var x = rect.x; x < rect.z; x++) {{
-            if ninja_native_flags[y * grid.x + x] != 0u {{ return true; }}
-        }}
-    }}
-    return false;
-}}
-"#)
 }

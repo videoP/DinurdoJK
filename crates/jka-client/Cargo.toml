@@ -9,31 +9,21 @@ name = "DinurdoJK"
 path = "src/main.rs"
 
 [dependencies]
-blue-water-core = { path = "../blue-water-core" }
-blue-water-gpu = { path = "../blue-water-gpu" }
-blue-water-render = { path = "../blue-water-render" }
-blue-water-fx = { path = "../blue-water-fx" }
-blue-water-clouds = { path = "../blue-water-clouds" }
+jka-client-game = { path = "../jka-client-game", default-features = false }
 blue-water-sky = { path = "../blue-water-sky" }
 bytemuck = { version = "=1.25.2", features = ["derive", "min_const_generics"] }
 futures-lite = "=2.6.1"
-fastnoise-lite = "=1.1.1"
 chrono = { version = "=0.4.42", default-features = true }
 egui = "=0.36.2"
-egui-wgpu = { version = "=0.36.2", default-features = false }
 egui-winit = "=0.36.2"
 taffy = { version = "=0.15.0", default-features = false, features = ["std", "flexbox", "taffy_tree"] }
 ttf-parser = { version = "=0.25.1", default-features = false, features = ["std"] }
 glam.workspace = true
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "tga", "hdr"] }
-image_dds = { version = "=0.7.2", default-features = false, features = ["ddsfile"] }
 png = "=0.18.1"
-libjpeg-turbo-rs = "=0.8.0"
-jpeg-encoder = "=0.6.1"
 jka-assets = { path = "../jka-assets" }
 jka-audio = { path = "../jka-audio" }
 # PresentMon PresentData, statically linked (Windows MSVC only; empty elsewhere).
-jka-presentmon = { path = "../jka-presentmon" }
 jka-client-services = { path = "../jka-client-services" }
 jka-llm = { path = "../jka-llm" }
 jka-ninja = { path = "../jka-ninja" }
@@ -41,54 +31,36 @@ jka-render-core = { path = "../jka-render-core" }
 jka-river = { path = "../jka-river" }
 jka-studio = { path = "../jka-studio" }
 jka-emotes = { path = "../jka-emotes" }
-jka-ue-assets = { path = "../jka-ue-assets" }
-jka-ue-runtime = { path = "../jka-ue-runtime" }
 jka-movement = { path = "../jka-movement" }
 jka-water = { path = "../jka-water" }
 jka-protocol = { path = "../jka-protocol" }
 log = "=0.4.34"
 meshopt = "=0.6.2"
-oximedia-lut = "=0.2.1"
 smaa = { path = "../../vendor/smaa-0.21.0" }
 serde_json = "=1.0.151"
 # Chat translation: local language detection and legacy chat code pages.
 encoding_rs = "=0.8.41"
 sha2 = "=0.10.9"
-ed25519-dalek = "=2.2.0"
 zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
 # Already built for zip's deflate; no features of our own so the shared
 # flate2 build is not re-hashed. Used for the .aot1 AO cache stream.
-flate2 = { version = "=1.1.10", default-features = false }
-rayon = "=1.12.0"
-rhai = { version = "=1.26.1", features = ["no_module"] }
 serde = { version = "=1.0.228", features = ["derive"] }
-toml = "=0.9.8"
-rapier3d = "=0.35.3"
-rapier-cloth-core = { path = "../jka-cloth-core" }
-spade = "=2.15.1"
 wgpu = { version = "=30.0.0", default-features = false, features = ["std", "wgsl", "spirv", "dx12", "vulkan", "metal"] }
-naga = { version = "=30.0.0", features = ["wgsl-in", "spv-out", "spv-in"] }
 # In-process Khronos validation/optimization; no SDK subprocess on pipeline workers.
-spirv-tools = { version = "=0.13.3", default-features = false, features = ["use-compiled-tools"] }
 winit = "=0.30.13"
 # NVIDIA DLAA (feature nvidia-dlss). Building it needs the DLSS SDK 310.9.1,
 # the Vulkan SDK and libclang; ordinary builds never compile these.
-dlss_wgpu = { version = "=6.0.0", optional = true }
-uuid = { version = "=1.26.1", optional = true }
 
 [features]
 default = ["local-llm"]
-# In-process llama.cpp (CPU) for local chat translation, the chat filter and
-# chatQRD. Building it needs CMake and libclang; `--no-default-features`
-# builds the client without it and those features report that it is missing.
-local-llm = ["jka-llm/llama"]
+# In-process llama.cpp chat features; see jka-client-game.
+local-llm = ["jka-client-game/local-llm"]
 # Included by build.ps1 by default; opt out with -NoDlss (see DLAA_VULKAN.md).
-nvidia-dlss = ["dep:dlss_wgpu", "dep:uuid"]
+nvidia-dlss = ["jka-client-game/nvidia-dlss"]
 
 [dev-dependencies]
 # Offline WGSL parsing/validation for the shader tests. Pinned to the same
 # version wgpu 30 uses so the tests accept exactly what the runtime will.
-naga = { version = "=30.0.0", features = ["wgsl-in"] }
 # Test-only hooks (Camera::new, river traces) used by the client GPU tests.
 jka-render-core = { path = "../jka-render-core", features = ["test-support"] }
 jka-river = { path = "../jka-river", features = ["test-support"] }
@@ -98,9 +70,7 @@ png = "=0.18.1"
 
 [target.'cfg(windows)'.dependencies]
 # Native Spout2 D3D11On12 sender; no GPU-to-CPU frame readback.
-spout2-rs = { version = "=0.1.1", default-features = false, features = ["dx", "dx12"] }
 # Native Vulkan interop for the Spout2 D3D11 KMT transport.
-ash = "=0.38.0"
 # H.264 MP4 videoMap promotion through native Windows Media Foundation + DXVA.
 # MP4 demuxing is built into Windows; no Alhazen/FFmpeg/NASM.
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Media_MediaFoundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }

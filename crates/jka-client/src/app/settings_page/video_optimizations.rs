@@ -52,8 +52,8 @@ impl App {
         rows.cvar_choice("World colour clear",
             "0 always clears; 1 skips under authored sky when safe; 2 never clears the main world color attachment, even with fast sky. Mode 2 permits HOM/undefined pixels and may not reproduce old OpenGL framebuffer persistence on every WGPU backend. Depth and offscreen-effect clears are unchanged.",
             "r_colorClearMode", &[("0", "Always"), ("1", "Auto"), ("2", "Never (HOM)")], &self.cv("r_colorClearMode"));
-        rows.cvar_switch("Additive stage fusion",
-            "Fuse equivalent consecutive additive BSP shader stages into one draw. Toggling reuploads the cached render world and may briefly stall; no map reparse.",
+        rows.cvar_switch("Stage fusion",
+            "Draw consecutive additive shader stages in one pass. Toggling reuploads the cached render world and may briefly stall; no map reparse.",
             "r_additiveStageFusion", self.cv_on("r_additiveStageFusion"));
         rows.cvar_switch("Face-plane culling",
             "BSP plane culling. Packed-batch rejection plus CPU subrange rejection of planar faces (GPU-driven uses batch-only fallback).",
@@ -207,31 +207,18 @@ impl App {
         rows.section("Ocean");
         rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.surface_pixels = on) }),
             "Render ocean surface pixels (A/B)",
-            "Turns off all ocean surface draws. Including native Blue Water and infinite water; FFT, wind foam, water interaction and CPU mesh updates keep running. For benchmarking.",
+            "Turns off all ocean surface draws. Including native Blue Water and infinite water; FFT, water interaction and CPU mesh updates keep running. For benchmarking.",
             "r_oceanSurfacePixels", o.surface_pixels);
         rows.set_default(Some(Value::Bool(d.surface_pixels)));
-        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.dynamic_update_rates = on) }),
-            "Dynamic mesh LOD rates",
-            "Slower updates for outer mesh rings. Nearest two rings use live FFT (48 Hz), the third a 32 Hz snapshot, outer rings 24 Hz; wind foam streaks follow. All cascades stay synchronized: less cached texture bandwidth, not fewer FFT dispatches.",
-            "r_oceanDynamicUpdates", o.dynamic_update_rates);
-        rows.set_default(Some(Value::Bool(d.dynamic_update_rates)));
-        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.wind_foam_sync = on) }),
-            "Sync wind foam to waves",
-            "Wind streaks advance with the fine FFT layer. Instead of every rendered frame; the mesh still renders each frame.",
-            "r_oceanWindFoamSync", o.wind_foam_sync);
-        rows.set_default(Some(Value::Bool(d.wind_foam_sync)));
         rows.cvar_switch("Skip idle underwater optics",
             "No optics capture when nothing can use it. Skips the underwater optics capture while the camera is dry and no ocean surface is on screen.",
             "r_oceanOpticsCull", self.cv_on("r_oceanOpticsCull"));
-        if o.backend == 0 {
-            return;
-        }
         let labels = |values: &[u32]| values.iter().map(u32::to_string).collect::<Vec<_>>();
         let segments = labels(&MESH_SEGMENTS);
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 if let Some(&n) = MESH_SEGMENTS.get(k) { app.edit_shared_ocean(|o| o.blue_water_mesh_segments = n as _) }
             }),
-            "Native mesh segments", "Blue Water mesh density. 64, 128 (reference) or 256; rebuilds native mesh buffers. Godot mesh quality does not affect this mesh.",
+            "Native mesh segments", "Blue Water mesh density. 64, 128 (reference) or 256; rebuilds native mesh buffers.",
             "r_blueWaterMeshSegments", &segments.iter().map(String::as_str).collect::<Vec<_>>(),
             MESH_SEGMENTS.iter().position(|n| *n as f64 == o.blue_water_mesh_segments as f64).unwrap_or(usize::MAX));
         let levels = labels(&MESH_LEVELS);

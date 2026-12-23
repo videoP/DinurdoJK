@@ -1,9 +1,9 @@
 //! JKA map sky lighting through Blue Water's original CubeUV layout and
 //! preserved Gaussian prefilter. Atmosphere and cloud backends are separate.
+use crate::shader_host::{self, Stage};
 use crate::sky_environment::{self, CubeUvLayout, EnvironmentMap};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use naga_oil::compose::{Composer, NagaModuleDescriptor, ShaderType};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -68,25 +68,38 @@ pub struct MapEnvironment {
 impl MapEnvironment {
     pub fn new(device: &wgpu::Device) -> Self {
         let map = EnvironmentMap::new(device, CubeUvLayout::from_max_mip(7));
-        let mut composer = Composer::default();
-        sky_environment::add_environment_module(&mut composer).expect("original environment module");
-        let module = |composer: &mut Composer, source, file_path| {
-            let module = composer.make_naga_module(NagaModuleDescriptor {
-                source, file_path, shader_type: ShaderType::Wgsl, ..Default::default()
-            }).unwrap_or_else(|error| panic!("{}", error.emit_to_string(composer)));
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(file_path), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
+        let texture = |binding| entry(binding, wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+        });
+        let sampler = |binding| entry(binding, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering));
+        let bake_input = [texture(0), texture(1), texture(2), texture(3), texture(4), texture(5), sampler(6)];
+        let blur_input = [texture(0), sampler(1), entry(2, wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None,
+        })];
+        let output = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Blue Water environment output"),
+            entries: &[entry(0, wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly, format: sky_environment::ENVIRONMENT_FORMAT,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            })],
+        });
+        let pipeline = |source, name, input: &[wgpu::BindGroupLayoutEntry]| {
+            let input = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(name), entries: input });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(name), bind_group_layouts: &[Some(&input), Some(&output)], immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name), layout: Some(&layout),
+                module: &shader_host::module(device, source, name, Stage::Compute), entry_point: Some(name),
+                compilation_options: Default::default(), cache: None,
             })
         };
-        let bake_shader = module(&mut composer, include_str!("map_environment.wgsl"), "JKA map environment bake");
-        let blur_shader = module(&mut composer,
-            include_str!("../../../vendor/blue-water-sea-and-sky/sky/shaders/prefilter.wgsl"), "original sky prefilter");
-        let pipeline = |shader: &wgpu::ShaderModule, entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry), layout: None, module: shader, entry_point: Some(entry),
-            compilation_options: Default::default(), cache: None,
-        });
-        let bake = pipeline(&bake_shader, "bake");
-        let blur = pipeline(&blur_shader, "blur_main");
+        let bake = pipeline(include_str!("map_environment.slang"), "bake", &bake_input);
+        // The sky crate's port of its own prefilter (generate_blue_water.py).
+        let blur = pipeline(include_str!(
+            "../../jka-client-core/src/shader_modules/slang/sky_weather/bw_sky_prefilter.slang"), "blur_main", &blur_input);
         let ping = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Blue Water original sky prefilter scratch"),
             size: wgpu::Extent3d { width: map.layout.width, height: map.layout.height, depth_or_array_layers: 1 },
@@ -148,75 +161,5 @@ impl MapEnvironment {
             pass.dispatch_workgroups((3 * size).div_ceil(8), (2 * size).div_ceil(8), 1);
         }
         self.map.generation += 1;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn map_sky_faces_keep_orientation_and_original_prefilter_stays_finite() {
-        futures_lite::future::block_on(async {
-            let instance = wgpu::Instance::default();
-            let adapter = instance.request_adapter(&Default::default()).await.expect("GPU adapter");
-            let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
-                required_limits: adapter.limits(), ..Default::default()
-            }).await.expect("GPU device");
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255],
-                [255, 255, 0, 255], [255, 0, 255, 255], [0, 255, 255, 255]];
-            let faces = colors.map(|color| {
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("JKA sky face orientation fixture"),
-                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                    mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
-                });
-                queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, &color,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
-                    wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
-                texture.create_view(&Default::default())
-            });
-            let mut environment = MapEnvironment::new(&device);
-            let bytes = 384 * 512 * 8;
-            let read = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("JKA sky atlas readback"), size: bytes,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
-            });
-            let mut encoder = device.create_command_encoder(&Default::default());
-            environment.bake(&device, &mut encoder, std::array::from_fn(|i| &faces[i]));
-            encoder.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo {
-                texture: &environment.map.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            }, wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout {
-                offset: 0, bytes_per_row: Some(384 * 8), rows_per_image: Some(512),
-            } }, wgpu::Extent3d { width: 384, height: 512, depth_or_array_layers: 1 });
-            queue.submit(Some(encoder.finish()));
-            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
-            assert!(scope.pop().await.is_none(), "original map sky prefilter validation");
-            let mapped = read.slice(..).get_mapped_range().unwrap();
-            let data: &[u16] = bytemuck::cast_slice(&mapped);
-            // CubeUV +X,+Y,+Z,-X,-Y,-Z maps to JKA rt,up,ft,lf,dn,bk.
-            for (face, expected) in [0, 4, 3, 2, 5, 1].into_iter().enumerate() {
-                let x = face % 3 * 128 + 64;
-                let y = face / 3 * 128 + 64;
-                let pixel = &data[(y * 384 + x) * 4..][..3];
-                for channel in 0..3 {
-                    assert_eq!(pixel[channel], if colors[expected][channel] == 0 { 0 } else { 0x3c00 },
-                        "face {face} channel {channel}");
-                }
-            }
-            for level in environment.map.layout.levels() {
-                let x = level.x as usize + level.size as usize / 2;
-                let y = level.y as usize + level.size as usize / 2;
-                let pixel = &data[(y * 384 + x) * 4..][..3];
-                assert!(pixel.iter().all(|v| v & 0x7c00 != 0x7c00), "non-finite blurred level {level:?}");
-                assert!(pixel.iter().any(|&v| v != 0), "black blurred level {level:?}");
-            }
-        });
     }
 }

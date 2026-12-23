@@ -79,6 +79,8 @@ pub(super) fn read(v: &VideoSettings, p: P) -> f32 {
         P::Rain => {
             if v.weather_type == Some(crate::world_effects::WeatherType::Snow) {
                 4.
+            } else if v.weather_type == Some(crate::world_effects::WeatherType::Sand) {
+                5.
             } else if !v.rain {
                 0.
             } else {
@@ -249,14 +251,20 @@ impl App {
         v.snow_ground = d.snow_ground;
         v.snow_ground_color = d.snow_ground_color;
         v.snow_ground_light = d.snow_ground_light;
+        v.snow_sky_contribution = d.snow_sky_contribution;
         v.snow_haze = d.snow_haze;
+        v.snow_fog = d.snow_fog;
         v.snow_light_strength = d.snow_light_strength;
+        v.snow_melt = d.snow_melt;
         v.snow_sky_color = d.snow_sky_color;
         v.snow_sun_color = d.snow_sun_color;
         v.snow_sun_scale = d.snow_sun_scale;
         v.snow_swirls = d.snow_swirls;
+        v.sand = d.sand;
         v.fog_mode = d.fog_mode;
         v.fog_strength = d.fog_strength;
+        v.fog_color_custom = d.fog_color_custom;
+        v.fog_color = d.fog_color;
         v.footprints = d.footprints;
         v.blue_water_environment.aerial_perspective = d.blue_water_environment.aerial_perspective;
         // Ocean: the wave look only; quality stays in the profile.
@@ -310,7 +318,6 @@ impl App {
         v.material_map_debug = 0;
         v.tinted_glass_debug = 0;
         v.blue_water_environment.cloud_debug = 0;
-        v.ocean_settings.foam_debug = 0;
         self.studio_owned_defaults(&mut v);
         let mut direction = None;
         let mut sun_angles: [Option<f32>; 2] = [None; 2];
@@ -410,6 +417,7 @@ impl App {
                             2 => WeatherType::Rain,
                             3 => WeatherType::HeavyRain,
                             4 => WeatherType::Snow,
+                            5 => WeatherType::Sand,
                             _ => WeatherType::Clear,
                         });
                         v.rain = (0.5..3.5).contains(&x);

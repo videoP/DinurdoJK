@@ -76,7 +76,6 @@ impl App {
         self.map_authored_sky_light = None;
         self.map_authored_oceans.clear();
         self.authored_oceans.clear();
-        self.authored_ocean_preview = false;
         jka_movement::sailing_reset();
         self.map_vortices.clear();
         self.local_vortices.clear();
@@ -143,7 +142,6 @@ impl App {
         self.map_authored_sky_light = None;
         self.map_authored_oceans.clear();
         self.authored_oceans.clear();
-        self.authored_ocean_preview = false;
         jka_movement::sailing_reset();
         self.map_vortices.clear();
         self.local_vortices.clear();

@@ -66,11 +66,7 @@ fn row_for_preset_cvar(name: &str) -> Option<theme::Reset> {
         "r_grass" => Reset::Environment(ui::ENV_ROW_GRASS),
         "r_footprints" => Reset::Environment(ui::ENV_ROW_FOOTPRINTS),
         "r_ocean" => Reset::Environment(ui::ENV_ROW_OCEAN),
-        "r_oceanMapSize" => Reset::Ocean(0),
-        "r_oceanMeshQuality" => Reset::Ocean(1),
         "r_oceanUpdates" => Reset::Ocean(2),
-        "r_oceanSeaSpray" => Reset::Ocean(7),
-        "r_oceanWindFoam" => Reset::Ocean(8),
         // Some preset controls intentionally have no corresponding video row.
         // Do not attach their values to an unrelated or misleading UI control.
         _ => return None,
@@ -104,8 +100,7 @@ pub(in crate::app) fn preset_cvar_section(name: &str) -> Option<VideoSection> {
         "r_drawfog" => S::Weather,
         "r_grass" | "r_footprints" => S::Surface,
         "r_ocean" => S::Water,
-        "r_oceanMapSize" | "r_oceanMeshQuality" | "r_oceanUpdates"
-        | "r_oceanSeaSpray" | "r_oceanWindFoam" => S::Water,
+        "r_oceanUpdates" => S::Water,
         _ => return None,
     })
 }
@@ -162,9 +157,7 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
         | Reset::Environment(ui::ENV_ROW_CLOUD_TEMPORAL)
         | Reset::CloudTuning(ui::CLOUD_ROW_TEMPORAL_DEPTH_FIX)
         | Reset::Environment(ui::ENV_ROW_GRASS)
-        | Reset::Environment(ui::ENV_ROW_OCEAN)
-        | Reset::Ocean(OCEAN_SEA_SPRAY)
-        | Reset::Ocean(OCEAN_WIND_FOAM) => {
+        | Reset::Environment(ui::ENV_ROW_OCEAN) => {
             let cvar = match reset {
                 Reset::Video(ui::VIDEO_ROW_DETAIL_TEXTURES) => "r_autoDetailTextures",
                 Reset::Video(ui::VIDEO_ROW_FLOAT_LIGHTMAP) => "r_floatLightmap",
@@ -184,8 +177,6 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
                 Reset::CloudTuning(ui::CLOUD_ROW_TEMPORAL_DEPTH_FIX) => "r_cloudTemporalDepthFix",
                 Reset::Environment(ui::ENV_ROW_GRASS) => "r_grass",
                 Reset::Environment(ui::ENV_ROW_OCEAN) => "r_ocean",
-                Reset::Ocean(OCEAN_SEA_SPRAY) => "r_oceanSeaSpray",
-                Reset::Ocean(OCEAN_WIND_FOAM) => "r_oceanWindFoam",
                 _ => unreachable!(),
             };
             if preset_value(preset, cvar) == Some("1") || preset_value(preset, cvar) == Some("on") {

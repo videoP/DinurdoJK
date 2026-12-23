@@ -18,7 +18,7 @@ import zlib
 
 LAB = Path(__file__).resolve().parent
 ROOT = LAB.parents[1]
-CLIENT = ROOT / "crates/jka-client/src"
+CLIENT = ROOT / "crates/jka-client-core/src"
 MODULES = {
     name: CLIENT / f"scene/hmm/{name}.rs" for name in ("algorithm", "source", "project", "simplify")
 }

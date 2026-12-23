@@ -3873,7 +3873,7 @@ impl AudioBackend {
     fn reconnect_eal_sends(&mut self) {
         for i in 0..self.voices.len() {
             let voice = &self.voices[i];
-            if voice.wet_player.is_some() || matches!(voice.request.channel, 8 | 11 | 14) ||
+            if voice.wet_player.is_some() || matches!(voice.request.channel, 8 | 11 | 14) || is_drowning_sound(&voice.request.qpath) ||
                 ((matches!(voice.request.origin, SoundOrigin::Local) || voice.request.entity == self.listener.entity)
                     && (voice.request.qpath.starts_with("sound/japro/water/underwater/") || voice.request.qpath.starts_with("sound/japro/water/transitions/"))) ||
                 !(matches!(voice.request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_)) ||
@@ -4759,7 +4759,8 @@ impl AudioBackend {
         let water_recording_local = (matches!(request.origin, SoundOrigin::Local) || request.entity == self.listener.entity)
             && (request.qpath.starts_with("sound/japro/water/underwater/")
                 || request.qpath.starts_with("sound/japro/water/transitions/"));
-        let is_dry_voice = matches!(request.channel, 8 | 11 | 14) || water_recording_local;
+        let is_dry_voice = matches!(request.channel, 8 | 11 | 14) || water_recording_local
+            || is_drowning_sound(&request.qpath);
         let voice_mixer = if is_dry_voice { &self.music_mixer } else { &self.mixer };
         let own_send = !is_dry_voice && !world_positional && !matches!(request.channel, 8 | 9 | 11 | 13 | 14)
             && matches!(request.origin, SoundOrigin::Local | SoundOrigin::Entity(_) | SoundOrigin::Fixed(_));
@@ -5180,6 +5181,14 @@ impl AudioBackend {
     }
 }
 impl Drop for AudioBackend { fn drop(&mut self) { self.clear(); } }
+
+/// The drowning gurgles of `P_WorldEffects`. They are already recorded as heard
+/// underwater, and TaystJK's software mixer plays them unfiltered, so they skip
+/// the underwater muffling that would leave them almost inaudible.
+fn is_drowning_sound(qpath: &str) -> bool {
+    let stem = qpath.rsplit_once('.').map_or(qpath, |(stem, _)| stem);
+    stem.eq_ignore_ascii_case("sound/player/gurp1") || stem.eq_ignore_ascii_case("sound/player/gurp2")
+}
 
 fn is_voice_channel(channel: i32) -> bool { matches!(channel, 3 | 4 | 12) }
 

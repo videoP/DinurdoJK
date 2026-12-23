@@ -23,18 +23,18 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use wgpu::util::DeviceExt;
 
-/// Cells per block side; `RIVER_BLOCK` in river_surface.wgsl, `BLOCK` in
+/// Cells per block side; `RIVER_BLOCK` in river_surface.slang, `BLOCK` in
 /// river_blocks.wgsl.
 pub const BLOCK: u32 = 16;
 /// Vertex lattice side and vertex count per block; `RIVER_BLOCK_VERTICES`
-/// in river_surface.wgsl.
+/// in river_surface.slang.
 const LATTICE: u32 = BLOCK + 1;
 const BLOCK_VERTICES: u32 = LATTICE * LATTICE;
 const TEMPLATES: usize = 4;
 /// `Wake` in river_blocks.wgsl: a count vec4 and MAX_WAKE rectangles.
 const MAX_WAKE: usize = crate::river_tiles::MAX_BODIES;
 const WAKE_BYTES: u64 = 16 * (1 + MAX_WAKE as u64);
-const SHADER: &str = include_str!("river_blocks.wgsl");
+const SHADER: &str = include_str!("slang/river_blocks.slang");
 
 // r_riverBlockCull (session A/B): 0 lists every block (the full grid).
 static CULL: AtomicBool = AtomicBool::new(true);
@@ -131,7 +131,6 @@ struct AdaptivePipelines {
 pub struct Pipelines {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
-    module: wgpu::ShaderModule,
     mark: wgpu::ComputePipeline,
     mark_all: wgpu::ComputePipeline,
     compact: wgpu::ComputePipeline,
@@ -184,10 +183,6 @@ impl Pipelines {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("river window blocks"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
         let (templates, ranges) = templates();
         let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("river window block indices"),
@@ -195,13 +190,12 @@ impl Pipelines {
             usage: wgpu::BufferUsages::INDEX,
         });
         Self {
-            mark: compute_pipeline(device, &pipeline_layout, &module, "mark"),
-            mark_all: compute_pipeline(device, &pipeline_layout, &module, "mark_all"),
-            compact: compute_pipeline(device, &pipeline_layout, &module, "compact"),
+            mark: compute_pipeline(device, &pipeline_layout, "mark"),
+            mark_all: compute_pipeline(device, &pipeline_layout, "mark_all"),
+            compact: compute_pipeline(device, &pipeline_layout, "compact"),
             adaptive: OnceLock::new(),
             layout,
             pipeline_layout,
-            module,
             indices,
             ranges,
         }
@@ -209,18 +203,19 @@ impl Pipelines {
 
     fn adaptive(&self, device: &wgpu::Device) -> &AdaptivePipelines {
         self.adaptive.get_or_init(|| AdaptivePipelines {
-            mark: compute_pipeline(device, &self.pipeline_layout, &self.module, "mark_adaptive"),
-            mark_all: compute_pipeline(device, &self.pipeline_layout, &self.module, "mark_adaptive_all"),
-            compact: compute_pipeline(device, &self.pipeline_layout, &self.module, "compact_adaptive"),
+            mark: compute_pipeline(device, &self.pipeline_layout, "mark_adaptive"),
+            mark_all: compute_pipeline(device, &self.pipeline_layout, "mark_adaptive_all"),
+            compact: compute_pipeline(device, &self.pipeline_layout, "compact_adaptive"),
         })
     }
 }
 
-fn compute_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str) -> wgpu::ComputePipeline {
+fn compute_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, entry: &str) -> wgpu::ComputePipeline {
+    let module = crate::shader_host::compute(device, SHADER, entry);
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(entry),
         layout: Some(layout),
-        module,
+        module: &module,
         entry_point: Some(entry),
         compilation_options: Default::default(),
         cache: None,
@@ -511,29 +506,6 @@ mod tests {
         assert!(!inside(0.0, 32.0));
         view.forward = [0.0, 0.0, -1.0, 0.0];
         assert_eq!(view_wedge(&view, [0.0; 3], [1024.0; 2], [64; 2]), [[0.0; 4]; 2]);
-    }
-
-    #[test]
-    fn block_cull_shader_validates() {
-        let module = wgpu::naga::front::wgsl::parse_str(SHADER).unwrap_or_else(|e| panic!("river_blocks.wgsl parses: {}", e.emit_to_string(SHADER)));
-        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("river_blocks.wgsl validates: {e:?}"));
-        for entry in ["mark", "mark_all", "compact", "mark_adaptive", "mark_adaptive_all", "compact_adaptive"] {
-            assert!(module.entry_points.iter().any(|e| e.name == entry), "missing entry point {entry}");
-        }
-    }
-
-    #[test]
-    fn block_culled_foam_shader_validates() {
-        let source = jka_water::river::foam_field::shader() + &crate::river_foam::block_stage();
-        let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("culled foam parses: {}", e.emit_to_string(&source)));
-        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("culled foam validates: {e:?}"));
-        for entry in ["init_foam", "foam_stage", "foam_stage_blocks"] {
-            assert!(module.entry_points.iter().any(|e| e.name == entry), "missing entry point {entry}");
-        }
     }
 
     #[test]

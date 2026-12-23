@@ -32,97 +32,12 @@ mod app;
 mod audiobench_cli;
 mod audiobench_gameplay;
 mod audiobench_replay;
-mod asset_jobs;
-mod heap_profile;
-use jka_audio::{audio, eal, steam_audio};
-mod emotes;
-use jka_render_core::camera;
-use jka_client_services::{
-    chat_llm, chat_translation, clipboard, credential_store, display_gamma, filesystem_paths, frontend_cache_color,
-    jk2_diagnostics, neon_menu, protocol_link, pure, screenshot, server_browser, startup_timeline, vgs, vote,
-};
-mod cgame;
-mod global_cosmetics;
-mod profile_wire;
-mod chat_log;
-mod cloud_wind;
-mod color_grading;
-mod gamma;
-mod color_lut;
-mod config;
 #[cfg(test)]
 mod cvar_compatibility;
-mod console;
-mod command_history;
-#[cfg(windows)]
-mod terminal_console;
-mod crash;
-mod dependency_dll;
-mod slang_runtime;
-mod download;
-mod updater;
-mod entity_graph;
-mod extensions;
-mod ninja_blood;
-mod ninja_blood_air;
-mod ninja_fire_debug;
-mod ninja_fog_debug;
-mod fx;
-mod grass;
-mod foliage;
-mod impostor;
-mod items;
-mod japro_cg;
-mod jump_shade;
-mod keybinds;
-mod lagometer;
-mod lightmap_atlas;
-mod logging;
-mod local_server;
-mod map_jobs;
-mod materials;
-mod material_flags;
-mod media_mp4;
-mod model_frame_log;
-mod net;
-mod nwh_colors;
-mod palette;
-mod emote_net;
-mod emote_net_codec;
-mod ocean;
-use jka_river::{river_authoring, river_runtime, river_settings, river_slw, river_surface};
-// The remaining river modules are reached directly only by the GPU port tests.
-#[cfg(test)]
-use jka_river::{
-    river_capture, river_composite, river_discharge, river_foam, river_gpu, river_grid_mesh, river_map,
-    river_material, river_ocean, river_water_info, river_water_info_capture,
-};
-#[cfg(test)]
-mod river_port_tests;
-mod blue_water_environment;
-mod player;
-mod pipeline_cache;
-mod pipeline_jobs;
-mod renderer;
-mod runtime;
-mod presentmon;
-mod performance;
-mod scene;
-mod streamer;
-mod speedometer;
-mod surface_deformation;
-mod strafehelper;
-mod strafe_trail;
-mod thread_activity;
-mod startup_console;
-mod startup_error;
-mod ui;
-mod weather;
-mod gpu_bindings;
-mod glass;
-mod water_wetness;
-mod windows_timer;
-mod world_effects;
+
+// Every other module of the client lives in `jka-client-core`. The glob keeps
+// `crate::renderer`, `crate::logging` and the other paths used by `app` unchanged.
+use jka_client_game::*;
 
 use runtime::UserEvent;
 use std::{
@@ -190,7 +105,9 @@ fn spawn_terminal_command_reader(proxy: EventLoopProxy<UserEvent>, history: comm
             println!("Terminal command input enabled; type a console command and press Enter.");
             #[cfg(windows)]
             {
-                if terminal_console::run(&proxy, &history) {
+                if terminal_console::run(&history, |command, accepted| {
+                    proxy.send_event(UserEvent::ConsoleCommand(command, Some(accepted))).is_ok()
+                }) {
                     return;
                 }
                 println!("Shared terminal history unavailable on this console host; using native line input.");
@@ -362,6 +279,8 @@ fn is_demo_path(path: &std::path::Path) -> bool {
 }
 
 fn main() -> std::process::ExitCode {
+    logging::set_app_version(env!("CARGO_PKG_VERSION"));
+    registry_catalog::install(app::build_catalog());
     let bench_start = crate::slang_runtime::gpl_bench_map().map(|map| (map, crate::slang_runtime::gpl_bench_stamp()));
     heap_profile::init();
     // Crates split out of the client print through the client logger, exactly

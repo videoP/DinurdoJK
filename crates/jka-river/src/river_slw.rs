@@ -141,25 +141,9 @@ pub fn parameters_shader(p: &slw::Parameters) -> String {
     )
 }
 
-/// WGSL adapter: indirect-light decode and the JKA -> renderer axis swap
+/// Indirect-light decode and the JKA -> renderer axis swap
 /// (scene::render_position) for sampling Blue Water's renderer-space atlas.
-pub const ADAPTER_SHADER: &str = r#"
-fn river_slw_octahedral_decode(e:vec2<f32>)->vec3<f32> {
-    var n=vec3<f32>(e,1.0-abs(e.x)-abs(e.y));
-    let t=max(-n.z,0.0);
-    n.x+=select(t,-t,n.x>=0.0);
-    n.y+=select(t,-t,n.y>=0.0);
-    return normalize(n);
-}
-// DiffuseIndirectLighting from the classic texels at a river-space normal.
-fn river_slw_classic_indirect(ambient:vec4<f32>,directed:vec4<f32>,normal:vec3<f32>)->vec3<f32> {
-    let dir=river_slw_octahedral_decode(vec2<f32>(ambient.w,directed.w));
-    return ambient.rgb+max(dot(normal,dir),0.0)*directed.rgb;
-}
-// DiffuseIndirectLighting from Blue Water env_irradiance (irradiance / pi).
-fn river_slw_sky_indirect(irradiance:vec3<f32>)->vec3<f32> {return irradiance/3.1415926535897932;}
-fn river_slw_render_vector(v:vec3<f32>)->vec3<f32> {return vec3<f32>(v.x,v.z,-v.y);}
-"#;
+pub const ADAPTER_SHADER: &str = include_str!("slang/adapter.slang");
 
 /// The classic indirect field on the GPU: two RGBA16F textures at the river
 /// grid resolution (8 bytes/cell each), sampled with bilinear clamp. Built once.

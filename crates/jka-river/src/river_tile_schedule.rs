@@ -17,12 +17,13 @@
 //! by construction, and its depth update has no shared face flux to integrate
 //! across a rate interface. Per the handoff's stop rule that part is not built.
 use super::{storage_entry, Kernel, Pool, Storage};
+use crate::shader_host::{compute_pipeline, entry};
 use jka_water::river::sparse::{WET_FRONT_CELLS_PER_SUBSTEP, WET_STENCIL_MARGIN};
 use std::sync::atomic::{AtomicU8, Ordering};
 use wgpu::util::DeviceExt;
 
 /// river_tile_schedule.wgsl without its storage prelude (`Storage::schedule_shader`).
-pub(super) const BODY: &str = include_str!("river_tile_schedule.wgsl");
+pub(super) const BODY: &str = include_str!("slang/river_tile_schedule.slang");
 /// Forcing rectangles per solver frame: source box, inlet, 2 x 16 bodies.
 pub(super) const MAX_SEEDS: usize = 40;
 const UNIFORM_BYTES: usize = 32 + 16 * MAX_SEEDS;
@@ -103,10 +104,8 @@ impl TileSchedule {
             bind_group_layouts: &[Some(native_layout), Some(&stage_layout)],
             immediate_size: 0,
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("UE river stages, sparse worklist addressing"),
-            source: wgpu::ShaderSource::Wgsl(storage.stage_shader(true).into()),
-        });
+        let module_source = storage.stage_shader(true);
+        let module = |entry: &str| crate::shader_host::compute(device, &module_source, entry);
         let stages = Kernel::ALL
             .iter()
             .map(|&k| storage.stage_entry(k))
@@ -116,27 +115,25 @@ impl TileSchedule {
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
                     layout: Some(&pipeline_layout),
-                    module: &module,
+                    module: &module(entry),
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
                     cache: None,
                 })
             })
             .collect();
-        let schedule_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sparse river tile schedule"),
-            source: wgpu::ShaderSource::Wgsl(storage.schedule_shader(BODY).into()),
-        });
-        let make = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &schedule_module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let schedule_source = storage.schedule_shader(BODY);
+        let mut classify_layout = vec![
+            entry::uniform(0), entry::read(1), entry::read(2), entry::read(3),
+            entry::read(5), entry::read(6), entry::write(7),
+        ];
+        if storage.stores_history() {
+            classify_layout.push(entry::read(4));
+        }
+        let build_layout = [
+            entry::uniform(0), entry::write(7), entry::read(8),
+            entry::read(9), entry::write(10), entry::write(11),
+        ];
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sparse river tile schedule controls"),
             size: UNIFORM_BYTES as u64,
@@ -153,8 +150,8 @@ impl TileSchedule {
             mode: 1,
             stages,
             stage_layout,
-            classify: make("classify_tiles"),
-            build: make("build_worklist"),
+            classify: compute_pipeline(device, &schedule_source, "classify_tiles", &classify_layout),
+            build: compute_pipeline(device, &schedule_source, "build_worklist", &build_layout),
             uniform,
             args,
             bound: None,
@@ -317,13 +314,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn schedule_shaders_validate() {
-        for source in [Storage::Native.schedule_shader(BODY), jka_water::river::SPARSE_WORKLIST_SHALLOW_SHADER.to_string()] {
-            let module = wgpu::naga::front::wgsl::parse_str(&source).expect("schedule WGSL parses");
-            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::default())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("schedule WGSL validates: {e:?}"));
-        }
-    }
 }

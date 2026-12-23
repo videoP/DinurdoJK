@@ -67,7 +67,7 @@ properties! {
     SunSize Sky "Sun size" 0.25 30.0,
     MoonSize Sky "Moon size" 0.25 30.0,
     NightSky Sky "Night sky brightness" 0.0 1.0,
-    Rain Weather "Weather type" 0.0 4.0,
+    Rain Weather "Weather type" 0.0 5.0,
     Wind Weather "Wind (m/s)" 0.0 40.0,
     RainGrade Weather "Rain grade" 0.0 1.0,
     Height Ocean "Wave height" 0.0 60.0,
@@ -159,7 +159,7 @@ impl Property {
     pub fn choices(self) -> Option<&'static [&'static str]> {
         const OFF_ON: &[&str] = &["Off", "On"];
         Some(match self {
-            Self::Rain => &["Clear", "Light rain", "Rain", "Heavy rain", "Snow"],
+            Self::Rain => &["Clear", "Light rain", "Rain", "Heavy rain", "Snow", "Sand"],
             Self::Glow => &["Off", "JKA Authored", "Modern Bloom", "JKA + Bloom"],
             Self::Halation | Self::Vignette => OFF_ON,
             Self::Infrared => &["Off", "Predator", "White hot", "Black hot", "Ironbow", "Heat debug", "Photo IR"],

@@ -328,6 +328,14 @@ impl App {
         self.publish_ui();
     }
 
+    pub(in crate::app) fn set_fog_color(&mut self, custom: bool, color: [f32; 3]) {
+        self.video.fog_color_custom = custom;
+        self.video.fog_color = color.map(|v| v.clamp(0.0, 1.0));
+        self.sync_post_effects();
+        self.mark_config_dirty();
+        self.publish_ui();
+    }
+
     pub(in crate::app) fn map_sun_editor_values(&self) -> Option<(f32, f32, f32, [f32; 3])> {
         self.map_authored_sun.map(|sun| {
             let [yaw, pitch] = sun.q3_angles();
@@ -949,6 +957,8 @@ impl App {
             contact_shadows: self.video.contact_shadows && self.video.dynamic_shadows.menu_mode() == DynamicShadowsMode::Realistic,
             fog_mode: self.video.fog_mode,
             fog_strength: self.video.fog_strength,
+            fog_color_custom: self.video.fog_color_custom,
+            fog_color: self.video.fog_color,
             relighting_mode: self.video.active_relighting_mode(),
             sun_override: self.video.sun_override,
             sky_sun_custom: self.video.sky_sun_custom,
@@ -1027,16 +1037,19 @@ impl App {
             snow: legacy_snow.is_some(),
             snow_density_scale: legacy_snow.map_or(1.0, |snow| snow.density_scale),
             snow_frozen: legacy_snow.is_some_and(|snow| snow.frozen),
-            legacy_sand_layers: legacy_atmosphere.sand_layers,
+            sand_layers: legacy_atmosphere.sand_layers,
             legacy_space_dust_count: legacy_atmosphere.space_dust_count,
             legacy_weather_frozen: legacy_atmosphere.frozen,
             legacy_acid_rain: self.world_effects.acid_rain_strength(),
             rain_glass: self.video.rain_glass,
             snow_drift: self.video.snow_drift,
             snow_haze: self.video.snow_haze,
+            snow_fog: self.video.snow_fog,
             snow_ground: self.video.snow_ground,
             snow_ground_light: self.video.snow_ground_light,
+            snow_sky_contribution: self.video.snow_sky_contribution,
             snow_ground_color: self.video.snow_ground_color,
+            snow_melt: self.video.snow_melt,
             snow_cloud_color: self.video.snow_cloud_color,
             snow_dust: self.video.snow_dust,
             snow_swirls: self.video.snow_swirls,
@@ -1075,7 +1088,7 @@ impl App {
             color_lut_strength: self.video.color_lut_strength,
             color_grade: self.video.color_grade,
             split_toning: self.video.split_toning,
-        };
+        }.with_weather_level(&self.video.sand);
         self.render_command(RenderCommand::SetPostEffects(effects));
     }
 
@@ -1985,7 +1998,7 @@ impl App {
     }
 
     /// Gate the existing promoted-water player interactions without erasing
-    /// the user's Godot/lake preferences. Regular uses the JKA shader on
+    /// the user's ocean/lake preferences. Regular uses the JKA shader on
     /// unpromoted water; only Enhanced enables promoted mesh interactions.
     /// RenderCommand carries canonical
     /// (unresolved) settings: Renderer::set_ocean_settings resolves exactly once.
@@ -2037,7 +2050,8 @@ impl App {
     }
 
     pub(in crate::app) fn set_ocean_type(&mut self, ocean_type: u8) {
-        let ocean_type = if ocean_type == 2 { 3 } else { ocean_type.min(5) };
+        // 1 and 2 are not types of their own (2 is an alias for Hybrid).
+        let ocean_type = if matches!(ocean_type, 1 | 2) { 3 } else { ocean_type.min(5) };
         let enabled = ocean_type != 0;
         if enabled {
             self.video.ocean_settings.backend = ocean_type - 1;
@@ -2059,15 +2073,9 @@ impl App {
     }
 
     /// Brings loaded or edited ocean settings to their effective form: shared
-    /// wind, linked swell controls derived from the amplitude, sanitized ranges.
-    /// Archived values predate the links, so this must also run before the
-    /// first upload, not only after an edit.
+    /// wind and sanitized ranges.
     pub(in crate::app) fn normalize_ocean_settings(&mut self) {
         self.video.ocean_settings.wind = self.effective_weather_wind();
-        // A previewed map-authored ocean keeps the map's own values.
-        if self.ocean_settings_target > -2 {
-            self.video.ocean_settings.apply_links(false);
-        }
         self.video.ocean_settings = self.video.ocean_settings.sanitize();
     }
 
@@ -2087,11 +2095,6 @@ impl App {
 
     pub(in crate::app) fn publish_authored_oceans(&mut self) {
         let mut oceans = self.authored_oceans.clone();
-        if self.authored_ocean_preview {
-            if let Some(ocean) = oceans.get_mut(self.authored_ocean_selected) {
-                ocean.waves = self.video.ocean_settings.authored;
-            }
-        }
         // A map ocean keeps the map's wind (jaPRO misc_dynamic_weather, which
         // the server owns); only oceans without one take the local wind.
         let wind = self.effective_weather_wind();
@@ -2151,12 +2154,6 @@ impl App {
             self.authored_oceans = oceans;
             if let Some(sound) = self.game_session.as_mut().and_then(|session| session.sound_presenter.as_mut()) {
                 sound.set_underwater_oceans(&self.authored_oceans);
-            }
-            self.authored_ocean_selected = self
-                .authored_ocean_selected
-                .min(self.authored_oceans.len().saturating_sub(1));
-            if self.authored_oceans.is_empty() {
-                self.authored_ocean_preview = false;
             }
             self.publish_authored_oceans();
             // Blue Water/Hybrid take the map ocean through the shared settings.

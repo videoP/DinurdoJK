@@ -48,6 +48,12 @@ pub struct Wave {
     pub frequency: f32,
 }
 
+fn push_deform(shader: &mut Shader, deform: VertexDeform, args: &[String]) {
+    if !shader.deforms.push(deform) {
+        shader.unsupported.push(format!("deformvertexes {} (more than {})", args.join(" "), VertexDeforms::MAX));
+    }
+}
+
 fn parse_wave(args: &[String]) -> Option<Wave> {
     let func = match args.first()?.to_ascii_lowercase().as_str() {
         "sin" => WaveFunc::Sin,
@@ -195,6 +201,155 @@ impl MoveDeform {
         let high = self.wave.base + self.wave.amplitude.abs();
         let v = [self.vector[0], self.vector[2], -self.vector[1]];
         (v.map(|x| (x * low).min(x * high)), v.map(|x| (x * low).max(x * high)))
+    }
+}
+
+/// One geometry step of a shader's `deformVertexes` list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VertexDeform {
+    Wave(VertexWave),
+    Bulge(Bulge),
+    /// `deformVertexes normal <amplitude> <frequency>`: wiggles the normal only.
+    Normal { amplitude: f32, frequency: f32 },
+    Move(MoveDeform),
+}
+
+impl VertexDeform {
+    /// Authored but without any visible effect, e.g. the `move 0 0 0` of the stock fog shaders.
+    fn is_inert(self) -> bool {
+        let flat = |wave: Wave| wave.base == 0.0 && wave.amplitude == 0.0;
+        match self {
+            Self::Wave(wave) => flat(wave.wave),
+            Self::Bulge(bulge) => bulge.height == 0.0,
+            Self::Normal { amplitude, .. } => amplitude == 0.0,
+            Self::Move(moving) => moving.vector == [0.0; 3] || flat(moving.wave),
+        }
+    }
+
+    /// Largest distance this step can push a vertex with a unit normal.
+    fn radius(self) -> f32 {
+        let peak = |wave: Wave| wave.base.abs() + wave.amplitude.abs();
+        match self {
+            Self::Wave(wave) => peak(wave.wave),
+            Self::Bulge(bulge) => bulge.height.abs(),
+            Self::Normal { .. } => 0.0,
+            Self::Move(moving) => {
+                let [x, y, z] = moving.vector;
+                x.hypot(y).hypot(z) * peak(moving.wave)
+            }
+        }
+    }
+
+    /// `[xyz, code]` and `[base, amplitude, phase, frequency]` for the world vertex shader
+    /// (`moved_shader_input`), vectors in render coordinates. code = kind + 8 * waveform id.
+    /// Kind 1 pushes along the normal; its xyz holds the phase added per unit of x+y+z and per
+    /// unit of texture s. Kind 2 wiggles the normal, kind 3 translates along xyz.
+    fn gpu_op(self) -> [[f32; 4]; 2] {
+        let code = |kind: u32, func: WaveFunc| (kind + 8 * func.id()) as f32;
+        let lanes = |w: Wave| [w.base, w.amplitude, w.phase, w.frequency];
+        match self {
+            Self::Wave(VertexWave { div, wave }) => {
+                // RB_CalcDeformVertexes ignores the spread of a wave that does not run.
+                let spread = if wave.frequency == 0.0 { 0.0 } else { 1.0 / div };
+                [[spread, 0.0, 0.0, code(1, wave.func)], lanes(wave)]
+            }
+            Self::Bulge(bulge) if bulge.is_static() =>
+                [[0.0, 0.0, 0.0, code(1, WaveFunc::Sin)], [bulge.height, 0.0, 0.0, 0.0]],
+            // sin(s * width + time * speed), in radians.
+            Self::Bulge(bulge) => {
+                let turn = std::f32::consts::TAU;
+                [[0.0, bulge.width / turn, 0.0, code(1, WaveFunc::Sin)],
+                    [0.0, bulge.height, 0.0, bulge.speed / turn]]
+            }
+            Self::Normal { amplitude, frequency } =>
+                [[amplitude, frequency, 0.0, code(2, WaveFunc::Sin)], [0.0; 4]],
+            Self::Move(MoveDeform { vector: [x, y, z], wave }) =>
+                [[x, z, -y, code(3, wave.func)], lanes(wave)],
+        }
+    }
+}
+
+/// The geometry steps of a shader in authored order (TaystJK `MAX_SHADER_DEFORMS`).
+/// `autoSprite`/`autoSprite2` rebuild whole quads and are kept as separate flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VertexDeforms([Option<VertexDeform>; Self::MAX]);
+
+impl VertexDeforms {
+    pub const MAX: usize = 3;
+
+    /// Appends a step; `false` when the list is full. Steps without effect are dropped.
+    pub fn push(&mut self, deform: VertexDeform) -> bool {
+        if deform.is_inert() { return true; }
+        let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) else { return false };
+        *slot = Some(deform);
+        true
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = VertexDeform> + '_ {
+        self.0.iter().filter_map(|deform| *deform)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0[0].is_none()
+    }
+
+    /// Carries the surface away from its authored place instead of rippling around it.
+    pub fn translates(&self) -> bool {
+        self.iter().any(|deform| matches!(deform, VertexDeform::Move(_)))
+    }
+
+    /// Conservative distance any vertex can travel, in any direction.
+    pub fn radius(&self) -> f32 {
+        self.iter().map(VertexDeform::radius).sum()
+    }
+
+    /// Culling margin (low, high) in render coordinates.
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let (mut low, mut high) = ([0.0; 3], [0.0; 3]);
+        for deform in self.iter() {
+            let (lo, hi) = match deform {
+                VertexDeform::Move(moving) => moving.bounds(),
+                other => ([-other.radius(); 3], [other.radius(); 3]),
+            };
+            for axis in 0..3 {
+                low[axis] += lo[axis];
+                high[axis] += hi[axis];
+            }
+        }
+        (low, high)
+    }
+
+    /// `gpu_ops` with the clock already folded in, for draws whose uniforms are packed every frame:
+    /// the wave lanes hold the current phase (noise keeps its frequency as a factor on it) and the
+    /// normal wiggle holds `frequency * seconds`.
+    pub fn gpu_ops_at(&self, seconds: f32) -> [[f32; 4]; 2 * Self::MAX] {
+        let mut ops = self.gpu_ops();
+        for (index, deform) in self.iter().enumerate() {
+            let func = match deform {
+                VertexDeform::Normal { frequency, .. } => {
+                    ops[2 * index][1] = frequency * seconds;
+                    continue;
+                }
+                VertexDeform::Wave(wave) => wave.wave.func,
+                VertexDeform::Move(moving) => moving.wave.func,
+                VertexDeform::Bulge(_) => WaveFunc::Sin,
+            };
+            let [_, _, phase, frequency] = &mut ops[2 * index + 1];
+            *phase = if func == WaveFunc::Noise { *phase + seconds }
+                else { (*phase + seconds * *frequency).rem_euclid(1.0) };
+        }
+        ops
+    }
+
+    /// See `VertexDeform::gpu_op`. Unused steps have code 0.
+    pub fn gpu_ops(&self) -> [[f32; 4]; 2 * Self::MAX] {
+        let mut ops = [[0.0; 4]; 2 * Self::MAX];
+        for (index, deform) in self.iter().enumerate() {
+            let [shape, wave] = deform.gpu_op();
+            ops[2 * index] = shape;
+            ops[2 * index + 1] = wave;
+        }
+        ops
     }
 }
 
@@ -419,8 +574,8 @@ pub struct Shader {
     pub bulge: Option<Bulge>,
     /// `deformVertexes wave`. JKA model shaders author at most one.
     pub vertex_wave: Option<VertexWave>,
-    /// `deformVertexes move`: the shader vertex path handles the waveform at draw time.
-    pub move_deform: Option<MoveDeform>,
+    /// Every `wave`, `bulge`, `normal` and `move` in authored order, evaluated in the vertex shader.
+    pub deforms: VertexDeforms,
     /// `deformVertexes autoSprite`: independent quads face the view on both axes.
     pub auto_sprite: bool,
     /// `deformVertexes autoSprite2`: billboard rectangular quads about their long axis.
@@ -893,14 +1048,9 @@ fn parse_tokens_strict(tokens: &[String]) -> Result<BTreeMap<String, Shader>, St
         if !closed {
             return Err(format!("unterminated shader {name}"));
         }
-        if shader.move_deform.is_some()
-            && (shader.auto_sprite || shader.auto_sprite2
-                || shader.bulge.is_some() || shader.vertex_wave.is_some())
-        {
-            // The WGPU world path currently applies one move transform, not
-            // TaystJK's ordered deformation list. Never quietly claim parity
-            // for a material where the operation order changes the result.
-            shader.unsupported.push("ordered deformvertexes combination containing move".into());
+        if !shader.deforms.is_empty() && (shader.auto_sprite || shader.auto_sprite2) {
+            // The billboard vertex entries rebuild the quad and apply nothing else.
+            shader.unsupported.push("deformvertexes combined with autosprite".into());
         }
         shader.definition_text = Some(format_definition_tokens(
             &tokens[definition_start..cursor],
@@ -1472,7 +1622,9 @@ fn parse_shader_directive(
         "deformvertexes" | "deform" if first == "bulge" => {
             let values = numbers(&args[1..])?;
             if values.len() == 3 && values.iter().all(|value| value.is_finite()) {
-                shader.bulge = Some(Bulge { width: values[0], height: values[1], speed: values[2] });
+                let bulge = Bulge { width: values[0], height: values[1], speed: values[2] };
+                shader.bulge = Some(bulge);
+                push_deform(shader, VertexDeform::Bulge(bulge), args);
             } else {
                 shader.unsupported.push(format!("deformvertexes bulge {}", args[1..].join(" ")));
             }
@@ -1481,10 +1633,20 @@ fn parse_shader_directive(
             let div = args.get(1).and_then(|value| value.parse::<f32>().ok());
             let wave = args.get(2..).and_then(parse_wave);
             match (div, wave) {
-                (Some(div), Some(wave)) if div.is_finite() && div != 0.0 => {
-                    shader.vertex_wave = Some(VertexWave { div, wave });
+                (Some(div), Some(wave)) if div.is_finite() => {
+                    // ParseDeform replaces a zero div by a spread of 100.
+                    let wave = VertexWave { div: if div == 0.0 { 0.01 } else { div }, wave };
+                    shader.vertex_wave = Some(wave);
+                    push_deform(shader, VertexDeform::Wave(wave), args);
                 }
                 _ => shader.unsupported.push(format!("deformvertexes wave {}", args[1..].join(" "))),
+            }
+        }
+        "deformvertexes" | "deform" if first == "normal" => {
+            match numbers(&args[1..]).as_deref() {
+                Ok(&[amplitude, frequency]) if amplitude.is_finite() && frequency.is_finite() =>
+                    push_deform(shader, VertexDeform::Normal { amplitude, frequency }, args),
+                _ => shader.unsupported.push(format!("deformvertexes normal {}", args[1..].join(" "))),
             }
         }
         "deformvertexes" | "deform" if first == "move" => {
@@ -1494,8 +1656,9 @@ fn parse_shader_directive(
                 let vector = args[1..4].iter().map(|s| s.parse::<f32>()).collect::<Result<Vec<_>, _>>();
                 let wave = parse_wave(&args[4..]);
                 match (vector, wave) {
-                    (Ok(v), Some(wave)) if v.iter().all(|n| n.is_finite()) && shader.move_deform.is_none() => {
-                        shader.move_deform = Some(MoveDeform { vector: [v[0], v[1], v[2]], wave });
+                    (Ok(v), Some(wave)) if v.iter().all(|n| n.is_finite()) => {
+                        let moving = MoveDeform { vector: [v[0], v[1], v[2]], wave };
+                        push_deform(shader, VertexDeform::Move(moving), args);
                     }
                     _ => shader.unsupported.push(format!("deformvertexes move {}", args[1..].join(" "))),
                 }
@@ -1644,29 +1807,49 @@ mod tests {
         let scripts = parse("textures/mover {\ndeformVertexes move 10 20 30 sin 0.5 0.25 0 1\n}\n").unwrap();
         let shader = &scripts["textures/mover"];
         assert!(shader.unsupported.is_empty());
-        let mover = shader.move_deform.unwrap();
+        let Some(VertexDeform::Move(mover)) = shader.deforms.iter().next() else { panic!("move") };
         assert_eq!(mover.vector, [10.0, 20.0, 30.0]);
         assert_eq!(mover.wave.func, WaveFunc::Sin);
         assert_eq!(mover.wave.frequency, 1.0);
         let (lower, upper) = mover.bounds();
         assert_eq!(lower, [2.5, 7.5, -15.0]);
         assert_eq!(upper, [7.5, 22.5, -5.0]);
+        assert_eq!(shader.deforms.bounds(), (lower, upper));
+        assert!(shader.deforms.translates());
     }
 
     #[test]
-    fn flags_move_combined_with_other_deformations_until_ordered_port_exists() {
-        let scripts = parse("textures/mover {\ndeformVertexes move 1 0 0 sin 0 1 0 1\ndeformVertexes wave 10 sin 0 1 0 1\n}\n").unwrap();
-        let shader = &scripts["textures/mover"];
-        assert!(shader.move_deform.is_some());
-        assert!(shader.vertex_wave.is_some());
-        assert!(shader.unsupported.iter().any(|warning| warning.contains("ordered deformvertexes")));
+    fn keeps_deformations_in_authored_order_and_drops_inert_ones() {
+        let scripts = parse("textures/jello {\ndeformVertexes normal 0.1 1.85\ndeformVertexes move 0 0 0 sin 0 1 0 1\ndeformVertexes wave 128 sin 0.1 -0.2 0.1 2\n}\n").unwrap();
+        let shader = &scripts["textures/jello"];
+        assert!(shader.unsupported.is_empty());
+        let deforms: Vec<_> = shader.deforms.iter().collect();
+        assert!(matches!(deforms[..], [VertexDeform::Normal { amplitude: 0.1, frequency: 1.85 }, VertexDeform::Wave(_)]));
+        assert!(!shader.deforms.translates());
+        assert!((shader.deforms.radius() - 0.3).abs() < 1.0e-6);
+        let ops = shader.deforms.gpu_ops();
+        assert_eq!(ops[0], [0.1, 1.85, 0.0, 2.0]);
+        assert_eq!(ops[2], [1.0 / 128.0, 0.0, 0.0, 1.0]);
+        assert_eq!(ops[3], [0.1, -0.2, 0.1, 2.0]);
+        assert_eq!(ops[4], [0.0; 4]);
     }
 
     #[test]
-    fn rejects_invalid_or_repeated_move_without_silently_overwriting_it() {
-        let scripts = parse("textures/mover {\ndeformVertexes move 1 0 0 sin 0 1 0 1\ndeformVertexes move 0 1 0 sin 0 1 0 1\n}\n").unwrap();
+    fn deform_ops_encode_bulge_and_a_wave_that_does_not_run() {
+        let scripts = parse("a {\ndeformVertexes bulge 0 2 0\ndeformVertexes bulge 3 4 5\ndeformVertexes wave 100 square 1 2 0 0\n}\n").unwrap();
+        let ops = scripts["a"].deforms.gpu_ops();
+        assert_eq!((ops[0], ops[1]), ([0.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 0.0]));
+        let turn = std::f32::consts::TAU;
+        assert_eq!((ops[2], ops[3]), ([0.0, 3.0 / turn, 0.0, 1.0], [0.0, 4.0, 0.0, 5.0 / turn]));
+        assert_eq!(ops[4], [0.0, 0.0, 0.0, 17.0]);
+    }
+
+    #[test]
+    fn reports_deformations_past_the_limit() {
+        let step = "deformVertexes move 1 0 0 sin 0 1 0 1\n";
+        let scripts = parse(&format!("textures/mover {{\n{}}}\n", step.repeat(4))).unwrap();
         let shader = &scripts["textures/mover"];
-        assert_eq!(shader.move_deform.unwrap().vector, [1.0, 0.0, 0.0]);
+        assert_eq!(shader.deforms.iter().count(), VertexDeforms::MAX);
         assert_eq!(shader.unsupported.len(), 1);
     }
 

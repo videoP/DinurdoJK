@@ -25,6 +25,8 @@ MAX_MANIFEST = 16 * 1024
 # case-insensitive, so the executable cannot be named DinurdoJK.
 INSTALLED_BINARY = 'DinurdoJK-macos'
 PHONON = 'DinurdoJK/dependencies/libphonon.dylib'
+# The in-process shader compiler (scripts/fetch_slang_runtime.py).
+SLANG = ('libslang-compiler.dylib', 'libslang-glslang-2026.8.dylib')
 
 
 def version_tag() -> str:
@@ -67,7 +69,7 @@ def zip_bytes(archive: zipfile.ZipFile, name: str, data: bytes, mode: int):
     archive.writestr(item, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
 
 
-def create(binary: Path, phonon: Path, asset: Path, output: Path, tag: str, arch: str):
+def create(binary: Path, phonon: Path, slang: Path, asset: Path, output: Path, tag: str, arch: str):
     if tag != version_tag():
         raise ValueError(f'{tag} does not match Cargo version {version_tag()}')
     if arch not in ('arm64', 'x86_64'):
@@ -84,10 +86,12 @@ def create(binary: Path, phonon: Path, asset: Path, output: Path, tag: str, arch
         'Noto-core-copyright.txt',
         'Noto-extra-copyright.txt',
         'Noto-ui-copyright.txt',
+        'Slang-LICENSE.txt',
     )}
     payload = {
         INSTALLED_BINARY: read_safe(binary),
         PHONON: read_safe(phonon),
+        **{f'DinurdoJK/dependencies/{name}': read_safe(slang / name) for name in SLANG},
         'DinurdoJK/shared/dinurdo-assets.pk4': read_safe(asset),
     }
     # Must be protected in the signed manifest even though the shared PK4
@@ -110,13 +114,19 @@ def create(binary: Path, phonon: Path, asset: Path, output: Path, tag: str, arch
     (output / bin_name).write_bytes(payload[INSTALLED_BINARY])
     os.chmod(output / bin_name, 0o755)
     (output / f'libphonon-macos-{arch}.dylib').write_bytes(payload[PHONON])
-    (output / f'release-manifest-macos-{arch}.json').write_bytes(raw)
-    (output / f'release-manifest-macos-{arch}.sig').write_bytes(sig)
+    for name in SLANG:
+        stem, extension = name.rsplit('.', 1)
+        (output / f'{stem}-macos-{arch}.{extension}').write_bytes(payload[f'DinurdoJK/dependencies/{name}'])
+    (output / f'release-manifest-macos-{arch}-slang.json').write_bytes(raw)
+    (output / f'release-manifest-macos-{arch}-slang.sig').write_bytes(sig)
     archive = output / f'DinurdoJK-{tag}-macos-{arch}-standalone.zip'
     launch = b'#!/bin/sh\ncd "$(dirname "$0")" || exit 1\nexec ./DinurdoJK-macos "$@"\n'
     with zipfile.ZipFile(archive, 'w', allowZip64=False) as zipfile_out:
         zip_bytes(zipfile_out, INSTALLED_BINARY, payload[INSTALLED_BINARY], 0o755)
         zip_bytes(zipfile_out, PHONON, payload[PHONON], 0o755)
+        for name in SLANG:
+            path = f'DinurdoJK/dependencies/{name}'
+            zip_bytes(zipfile_out, path, payload[path], 0o755)
         zip_bytes(zipfile_out, 'DinurdoJK/shared/dinurdo-assets.pk4', payload['DinurdoJK/shared/dinurdo-assets.pk4'], 0o644)
         zip_bytes(zipfile_out, 'Launch-DinurdoJK.command', launch, 0o755)
         for name, data in notices.items():
@@ -133,13 +143,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--phonon', required=True, type=Path)
+    parser.add_argument('--slang', required=True, type=Path)
     parser.add_argument('--assets', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--tag', required=True)
     parser.add_argument('--arch', required=True, choices=['arm64', 'x86_64'])
     args = parser.parse_args()
     try:
-        create(args.binary, args.phonon, args.assets, args.out, args.tag, args.arch)
+        create(args.binary, args.phonon, args.slang, args.assets, args.out, args.tag, args.arch)
     except Exception as exc:
         print(f'Mac release signing failed: {exc}', file=sys.stderr)
         sys.exit(1)

@@ -5,14 +5,9 @@ use crate::console::cvars::CvarScalar;
 
 video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     APP_R_MARINEFISH {
-        name: "r_marineFish", default: "0", range: "0|1",
-        description: "Procedural Tidewater fish, rays and turtles in promoted BSP water. Cosmetic only; no work while disabled.",
-        kind: CvarType::Bool, field: ocean_settings.marine_fish, archive: 38200
-    }
-    APP_R_MARINEFISHDENSITY {
-        name: "r_marineFishDensity", default: "1", range: "0.25..4",
-        description: "Procedural marine population multiplier: changes the number of persistent groups, not fish per school. 1 = original density; 4 = up to four times as many groups. Applies live.",
-        kind: CvarType::Float { min: 0.25, max: 4.0 }, field: ocean_settings.marine_fish_density, archive: 38202
+        name: "r_marineFish", default: "0", range: "0..4",
+        description: "Procedural Tidewater fish, rays and turtles in promoted BSP water. 0 off (no work); above 0 the population multiplier (number of persistent groups, not fish per school): 1 = original density. Cosmetic only; applies live.",
+        kind: CvarType::Float { min: 0.0, max: 4.0 }, field: ocean_settings.marine_fish, archive: 38200
     }
     APP_R_WATERREFLECTEDLIGHT {
         name: "r_waterReflectedLight", default: "1",
@@ -26,8 +21,9 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_REEF {
         name: "r_reef", default: "1",
-        range: "0..10", description: "Coral reef density on submerged seabed. 0 is off (the reef is neither prepared nor drawn), 1 the regular density, 5 as dense as the reef used to be. The first enable needs a map reload to prepare the reef; after that it applies live.",
-        kind: CvarType::Float { min: 0.0, max: 10.0 }, field: ocean_settings.reef.density, archive: 39200
+        range: "0..10", description: "Coral reef density on submerged seabed. 0 is off (the reef is neither prepared nor drawn), 1 the regular density, 5 as dense as the reef used to be. Enabling it on a map loaded without it needs Apply Video Settings or vid_restart; after that it applies live.",
+        kind: CvarType::Float { min: 0.0, max: 10.0 }, field: ocean_settings.reef.density, archive: 39200,
+        restart: |app| app.reef_restart_required()
     }
     APP_R_REEFDISTANCE {
         name: "r_reefDistance", default: "0",
@@ -141,18 +137,8 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_TIDEWATERAB {
         name: "r_tidewaterAB", default: "0",
-        range: "0..65535", description: "Tidewater A/B bits (0 = all on): 1 caustic/light-map producers off, 2 horizon extension off, 4 seabed refraction trace off, 8 waterline post off, 16 Godot medium instead of Tidewater's, 32 shafts off, 64 marine snow off, 128 sea haze off, 256 lens droplets off. ShoreBreak cost attribution: 512 break-zone mesh detail off (r_tidewaterBreakDetail 0), 1024 back-face exit pass off, 2048 lip ribbon off, 4096 whitewater spray off. ShoreBreak LODs off (full detail everywhere): 8192 lip ribbon distance LOD, 16384 crest light-column distance LOD, 32768 back-face exit pass over all water within 50 m instead of only the shore field's.",
+        range: "0..65535", description: "Tidewater A/B bits (0 = all on): 1 caustic/light-map producers off, 2 horizon extension off, 4 seabed refraction trace off, 8 waterline post off, 16 underwater medium off, 32 shafts off, 64 marine snow off, 128 sea haze off, 256 lens droplets off. ShoreBreak cost attribution: 512 break-zone mesh detail off (r_tidewaterBreakDetail 0), 1024 back-face exit pass off, 2048 lip ribbon off, 4096 whitewater spray off. ShoreBreak LODs off (full detail everywhere): 8192 lip ribbon distance LOD, 16384 crest light-column distance LOD, 32768 back-face exit pass over all water within 50 m instead of only the shore field's.",
         kind: CvarType::Int { min: 0, max: 65535 }, field: ocean_settings.tidewater.ab, archive: 38199
-    }
-    APP_R_TIDEWATERCAUSTICS {
-        name: "r_tidewaterCaustics", default: "0",
-        range: "0..2", description: "Tidewater caustics while the camera is underwater: 0 Tidewater's own, 1 Fluid Ninja's lake caustics on submerged geometry (needs Fluid Ninja in the build), 2 Fluid Ninja debug view (blue sky, green above the plane, red below scaled by the caustics). Above water Tidewater's stay.",
-        kind: CvarType::Int { min: 0, max: 2 }, field: ocean_settings.tidewater.caustics, archive: 38200
-    }
-    APP_R_TIDEWATERNINJACAUSTICSGAIN {
-        name: "r_tidewaterNinjaCausticsGain", default: "1",
-        range: "0..20", description: "Tidewater with r_tidewaterCaustics 1: strength of the Fluid Ninja caustics underwater (scales their swing around 1; 1 is the lakes' raw strength).",
-        kind: CvarType::Float { min: 0.0, max: 20.0 }, field: ocean_settings.tidewater.ninja_caustics_gain, archive: 38202
     }
     APP_R_TIDEWATERSHAFTSSTRENGTH {
         name: "r_tidewaterShaftsStrength", default: "1",
@@ -206,7 +192,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_BLUEWATERCOAST {
         name: "r_blueWaterCoast", default: "0",
-        range: "0|1", description: "Original Blue Water coastal waves/surf on native or Hybrid: depth breaking, land fetch shelter and moving surf bands. Separate from the r_coastal shallow-bank solver; 0 restores open-ocean waves.",
+        range: "0|1", description: "Original Blue Water coastal waves/surf on native or Hybrid: depth breaking, land fetch shelter and moving surf bands.",
         kind: CvarType::Bool, field: ocean_settings.blue_water_coast, archive: 27344
     }
     APP_R_LAKESOURCEHINTS {
@@ -218,11 +204,6 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         name: "r_lakeDirection", default: "52",
         range: "-180..180", description: "Lake surface relief drift direction in degrees from +X toward world +Z.",
         kind: CvarType::Float { min: -180.0, max: 180.0 }, field: ocean_settings.lake.direction, archive: 27341
-    }
-    APP_R_LAKETRANSPARENCY {
-        name: "r_lakeTransparency", default: "0.5",
-        range: "0.1..10", description: "Lake underwater visibility (Godot fog and Fluid Ninja submerged views); higher is clearer.",
-        kind: CvarType::Float { min: 0.1, max: 10.0 }, field: ocean_settings.lake.transparency, archive: 27342
     }
     APP_R_LAKEREFLECTIONS {
         name: "r_lakeReflections", default: "0.525",
@@ -246,13 +227,8 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_LAKEOPAQUEDEPTH {
         name: "r_lakeOpaqueDepth", default: "8",
-        range: "0.25..100 feet", description: "Lake fog distance in feet (Source $fogend), shared above and below the surface; also the depth below which submerged geometry is culled from above.",
-        kind: CvarType::Float { min: 0.25, max: 100.0 }, field: ocean_settings.lake.opaque_depth, archive: 27375
-    }
-    APP_R_LAKEUNDERWATERMODE {
-        name: "r_lakeUnderwaterMode", default: "4",
-        range: "4|5|6", description: "Lakes submerged view: 4 Godot submerged fog (shared with Hybrid), 5 Fluid Ninja (the river's underwater post material: distortion, distance tint, meniscus, caustics), 6 Source (HL2 underwater view). Costs only while the camera is underwater.",
-        kind: CvarType::Int { min: 4, max: 6 }, field: ocean_settings.lake.underwater_mode, archive: 27394
+        range: "0.25..300 feet", description: "Lake fog distance in feet (Source $fogend), shared above and below the surface; also the depth below which submerged geometry is culled from above.",
+        kind: CvarType::Float { min: 0.25, max: 300.0 }, field: ocean_settings.lake.opaque_depth, archive: 27375
     }
     APP_R_LAKEREFLECTIONMODE {
         name: "r_lakeReflectionMode", default: "2",
@@ -261,27 +237,27 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_HYBRIDGERSTNERAMPLITUDE {
         name: "r_hybridGerstnerAmplitude", default: "128",
-        range: "0.0..16384.0", description: "Hybrid-only directional Gerstner amplitude; independent of Godot and Blue Water FFT.",
+        range: "0.0..16384.0", description: "Hybrid-only directional Gerstner amplitude; independent of the Blue Water FFT.",
         kind: CvarType::Float { min: 0.0, max: 16384.0 }, field: ocean_settings.hybrid_swell.amplitude, archive: 25180
     }
     APP_R_HYBRIDGERSTNERWAVELENGTH {
         name: "r_hybridGerstnerWavelength", default: "1400",
-        range: "64.0..32768.0", description: "Hybrid-only directional Gerstner wavelength; independent of Godot and Blue Water FFT.",
+        range: "64.0..32768.0", description: "Hybrid-only directional Gerstner wavelength; independent of the Blue Water FFT.",
         kind: CvarType::Float { min: 64.0, max: 32768.0 }, field: ocean_settings.hybrid_swell.wavelength, archive: 25181
     }
     APP_R_HYBRIDGERSTNERSPEED {
         name: "r_hybridGerstnerSpeed", default: "180",
-        range: "-4096.0..4096.0", description: "Hybrid-only directional Gerstner speed; independent of Godot and Blue Water FFT.",
+        range: "-4096.0..4096.0", description: "Hybrid-only directional Gerstner speed; independent of the Blue Water FFT.",
         kind: CvarType::Float { min: -4096.0, max: 4096.0 }, field: ocean_settings.hybrid_swell.speed, archive: 25183
     }
     APP_R_HYBRIDGERSTNERSTEEPNESS {
         name: "r_hybridGerstnerSteepness", default: "0.65",
-        range: "0.0..1.0", description: "Hybrid-only directional Gerstner steepness; independent of Godot and Blue Water FFT.",
+        range: "0.0..1.0", description: "Hybrid-only directional Gerstner steepness; independent of the Blue Water FFT.",
         kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.hybrid_swell.steepness, archive: 25184
     }
     APP_R_HYBRIDFFTBLEND {
         name: "r_hybridFftBlend", default: "1",
-        range: "0..1", description: "Hybrid ocean: 1 pure Blue Water FFT; 0 authored Gerstner; intermediate values mix FFT and analytical displacement. Native and Godot unaffected.",
+        range: "0..1", description: "Hybrid ocean: 1 pure Blue Water FFT; 0 authored Gerstner; intermediate values mix FFT and analytical displacement. ",
         kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.hybrid_fft_blend, archive: 25189
     }
     APP_R_OCEANLONGWAVES {
@@ -336,13 +312,13 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_HYBRIDCAUSTICSMODE {
         name: "r_hybridCausticsMode", default: "3",
-        range: "0..4", description: "Hybrid: 0 native, 1 native FFT only, 2 off, 3 Godot wave curvature, 4 animated procedural.",
+        range: "0..4", description: "Hybrid: 0 native, 1 native FFT only, 2 off, 3 wave curvature, 4 animated procedural.",
         kind: CvarType::Int { min: 0, max: 4 }, field: ocean_settings.hybrid_caustics_mode, archive: 25203
     }
     APP_R_HYBRIDUNDERWATERMODE {
-        name: "r_hybridUnderwaterMode", default: "4",
-        range: "0..5", description: "Hybrid only: 4 Godot surface+optics when submerged, 0/1/3 native, 2 composite off, 5 Fluid Ninja (the river's underwater post material; r_hybridMaterial 4 turns 4 into 5).",
-        kind: CvarType::Int { min: 0, max: 5 }, field: ocean_settings.hybrid_underwater_mode, archive: 25204
+        name: "r_hybridUnderwaterMode", default: "0",
+        range: "0..3", description: "Hybrid underwater view: 0 Blue Water, 1 without motes, 2 off (test), 3 only while the camera is submerged.",
+        kind: CvarType::Int { min: 0, max: 3 }, field: ocean_settings.hybrid_underwater_mode, archive: 25204
     }
     APP_R_HYBRIDMATERIAL {
         name: "r_hybridMaterial", default: "1",
@@ -413,16 +389,6 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         name: "r_lakeNinjaWake", default: "1",
         range: "0|1", description: "Lakes / ponds (Source water): Fluid Ninja wake. A 50 m window of the Fluid Ninja Lake simulation follows the camera over the lake and players moving through the water push it; the lake draws its ripples and the Lake material's foam trails. Needs Fluid Ninja in the build and Water wake (cg_waterwake) not Off. 0 frees it.",
         kind: CvarType::Bool, field: ocean_settings.lake_ninja_wake, archive: 37154
-    }
-    APP_R_LAKECAUSTICS {
-        name: "r_lakeCaustics", default: "1",
-        range: "0|1", description: "Lakes / ponds (Source water): Fluid Ninja caustics. The Fluid Ninja ocean's animated caustics (its caustics volume, Coast material values) on the lakebed seen through the water, before the depth fade; within 30-50 m of the camera. Inside the Fluid Ninja wake window its flow distorts and brightens them. Needs Fluid Ninja in the build.",
-        kind: CvarType::Bool, field: ocean_settings.lake.caustics, archive: 37155
-    }
-    APP_R_LAKEUNDERWATERCAUSTICS {
-        name: "r_lakeUnderwaterCaustics", default: "1",
-        range: "0|1", description: "Lakes / ponds with Source underwater effects (r_lakeUnderwaterMode 6): the Fluid Ninja caustics (as r_lakeCaustics) on everything below the surface while you are underwater, before the Source water fog dims them. Needs Fluid Ninja in the build.",
-        kind: CvarType::Bool, field: ocean_settings.lake.underwater_caustics, archive: 37156
     }
     APP_R_NINJACOASTSIMDISTANCE {
         name: "r_ninjaCoastSimDistance", default: "0",
@@ -588,51 +554,6 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         name: "r_oceanPixelContrast", default: "0.1",
         range: "0.001..0.5", description: "Native/Hybrid r_oceanPixelDetail 5: how far the 2x2-shaded water's luminance may curve across a 2x2 block (share of its level); a 16x16 tile with 8+ such blocks gets full shading. Lower = more full-shaded tiles (closer to Full, slower). Costa: 0.1 = +20% FPS, 0.05 = break-even.",
         kind: CvarType::Float { min: 0.001, max: 0.5 }, field: ocean_settings.pixel_detail_contrast, archive: 25230
-    }
-    APP_R_OCEANVISUALFIXES {
-        name: "r_oceanVisualFixes", default: "0",
-        range: "0..2", description: "0 original; 1 balanced whitecaps + lit foam + promoted-water body; 2 stronger Godot-like look. No FFT reset.",
-        kind: CvarType::Int { min: 0, max: 2 }, field: ocean_settings.visual_fixes, archive: 25018
-    }
-    APP_R_OCEANFOAMSOURCE {
-        name: "r_oceanFoamSource", default: "0",
-        range: "0..2", description: "FFT Jacobian foam generation: 0 original, 1 slightly earlier crests and 1.3x growth, 2 stronger earlier crests and 1.6x growth. Bundle selects minimum level.",
-        kind: CvarType::Int { min: 0, max: 2 }, field: ocean_settings.foam_source_mode, archive: 25019
-    }
-    APP_R_OCEANLINKS {
-        name: "r_oceanLinks", default: "127",
-        range: "0..127", description: "Bitmask of ocean controls that follow the swell amplitude: 1 wavelength, 2 speed, 4 choppiness, 8 wind chop, 16 foam, 32 spray, 64 roughness. 127 all linked (default), 0 none.",
-        kind: CvarType::Int { min: 0, max: 127 }, field: ocean_settings.links, archive: 25020
-    }
-    APP_R_OCEANFOAMDETAIL {
-        name: "r_oceanFoamDetail", default: "1",
-        range: "0|1", description: "0 keep whitecaps when normals LOD out, 1 (default) sample all cascades at any distance like Godot and keep far normals.",
-        kind: CvarType::Int { min: 0, max: 1 }, field: ocean_settings.foam_detail_mode, archive: 25010
-    }
-    APP_R_OCEANFOAMACTIVITY {
-        name: "r_oceanFoamActivity", default: "0",
-        range: "0..3", description: "Promoted water foam attenuation: 0 original, 1 omit texture heuristic, 2 omit amplitude gate, 3 omit both. No FFT reset.",
-        kind: CvarType::Int { min: 0, max: 3 }, field: ocean_settings.foam_activity_mode, archive: 25011
-    }
-    APP_R_OCEANCOLORMODE {
-        name: "r_oceanColorMode", default: "0",
-        range: "0..3", description: "Color A/B: 0 original, 1 override authored base with configured ocean color, 2 opaque lit water, 3 both.",
-        kind: CvarType::Int { min: 0, max: 3 }, field: ocean_settings.color_mode, archive: 25014
-    }
-    APP_R_OCEANFOAMDEBUG {
-        name: "r_oceanFoamDebug", default: "0",
-        range: "0..3", description: "Foam diagnostic: 0 shaded water, 1 raw sampled FFT foam, 2 after promoted gates, 3 final breaker + windrows.",
-        kind: CvarType::Int { min: 0, max: 3 }, field: ocean_settings.foam_debug, archive: 25017
-    }
-    APP_R_OCEANDYNAMICUPDATES {
-        name: "r_oceanDynamicUpdates", default: "0",
-        range: "0|1", description: "0 original; 1 near two ocean mesh LODs sample the live 48 Hz FFT, third LOD uses a 32 Hz cached displacement, outer LODs 24 Hz; wind foam appearance follows the same ring rates. FFT cascades remain synchronized.",
-        kind: CvarType::Bool, field: ocean_settings.dynamic_update_rates, archive: 25030
-    }
-    APP_R_OCEANWINDFOAMSYNC {
-        name: "r_oceanWindFoamSync", default: "1",
-        range: "0|1", description: "1 update wind-foam transport only when the finest FFT cascade publishes its new normal/foam field; 0 legacy every-render-frame update.",
-        kind: CvarType::Bool, field: ocean_settings.wind_foam_sync, archive: 25031
     }
 }
 
@@ -847,20 +768,6 @@ app_cvars! {
         },
         implementations: []
     }
-    APP_R_HYBRIDWATERLINEDEBUG {
-        runtime: CvarDef::new("r_hybridWaterlineDebug", "0", "0..3",
-            "Hybrid mode 4 debug: 0 off; 1 CPU/optics log; 2 color Godot mesh; 3 CAMERA-XZ GPU height gauge drawn 100u forward: yellow displaced wave, orange raw wave, magenta native eye probe, cyan flat, green/red eye tick. No GPU readback.",
-            CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None,
-            |app: &App| CvarValue::Int(i32::from(app.video.ocean_settings.hybrid_waterline_debug)),
-            |app, value| {
-                let CvarValue::Int(v) = value else { unreachable!() };
-                app.video.ocean_settings.hybrid_waterline_debug = v as u8;
-                app.commit_ocean_settings();
-                Ok(())
-            }),
-        config: CvarBinding::NONE,
-        implementations: []
-    }
     APP_R_HYBRIDFASTFOAM {
         runtime: CvarDef::new("r_hybridFastFoam", "1", "0..3",
             "Hybrid compact material only (r_hybridMaterial 1/2), session A/B: foam opacity gain. 0 no foam, 1 reference, up to 3 stronger. Applies live without recompiling or changing the FFT.",
@@ -891,7 +798,7 @@ app_cvars! {
     }
     APP_R_HYBRIDTRANSPARENCY {
         runtime: CvarDef::new("r_hybridTransparency", "1", "0.1..10",
-            "Hybrid clarity multiplier for Godot submerged absorption distance and Blue Water surface; Tidewater surface clarity uses the same value (0.3..2 effective).", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            "Hybrid clarity multiplier, above and below the surface; Tidewater surface clarity uses the same value (0.3..2 effective).", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.ocean_settings.hybrid_transparency.to_string()),
             |app, value| App::cvar_set_hybrid_transparency(app, APP_R_HYBRIDTRANSPARENCY.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_hybrid_transparency, None),
@@ -912,7 +819,7 @@ app_cvars! {
     }
     APP_R_HYBRIDWATERCOLOR {
         runtime: CvarDef::new("r_hybridWaterColor", "", "r g b (0..1)",
-            "Hybrid / Fluid Ninja water color: the surface body tint and the underwater fog (Godot submerged optics and Blue Water scattering). Native Blue Water is unaffected.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            "Hybrid / Fluid Ninja water color: the surface body tint and the underwater fog.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| { let c = app.video.ocean_settings.hybrid_water_color;
                 CvarValue::String(format!("{} {} {}", c[0], c[1], c[2])) },
             |app, value| App::cvar_set_hybrid_water_color(app, APP_R_HYBRIDWATERCOLOR.entry.name, &value.to_string()))
@@ -937,7 +844,7 @@ app_cvars! {
     }
     APP_R_HYBRIDCAUSTICSSCALE {
         runtime: CvarDef::new("r_hybridCausticsScale", "3", "1..6",
-            "Hybrid Godot-receiver caustic pattern density: 3x matches 181m Blue Water to 57m Godot scale.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            "Hybrid wave-curvature caustic pattern density.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.ocean_settings.hybrid_caustics_scale.to_string()),
             |app, value| App::cvar_set_hybrid_caustics_scale(app, APP_R_HYBRIDCAUSTICSSCALE.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_hybrid_caustics_scale, None),
@@ -958,7 +865,7 @@ app_cvars! {
     }
     APP_R_HYBRIDCAUSTICSGAIN {
         runtime: CvarDef::new("r_hybridCausticsGain", "1.5", "0..4",
-            "Hybrid-only caustic focus contrast multiplier, applied after Godot receiver calculation.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            "Hybrid-only caustic focus contrast multiplier.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.ocean_settings.hybrid_caustics_gain.to_string()),
             |app, value| App::cvar_set_hybrid_caustics_gain(app, APP_R_HYBRIDCAUSTICSGAIN.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_hybrid_caustics_gain, None),
@@ -1186,7 +1093,7 @@ app_cvars! {
                 if let Some(session) = self.game_session.as_mut() {
                     session.water_wake_mode = mode;
                 }
-                // Keep saved Godot/lake preferences untouched. Only the
+                // Keep saved ocean/lake preferences untouched. Only the
                 // renderer-facing copies are gated by the global wake mode.
                 self.commit_ocean_settings();
                 Ok(())
@@ -1235,18 +1142,19 @@ app_cvars! {
     }
     APP_R_OCEANTYPE {
         runtime: CvarDef::new("r_oceanType", "4", "0..5",
-            "Water promotion: 0 stock JKA, 1 Godot ocean, 2 legacy alias for Hybrid, 3 Hybrid ocean, 4 lakes/ponds (Source water, no FFT), 5 Tidewater ocean with optional ShoreBreak surf.",
+            "Water promotion: 0 stock JKA, 3 Hybrid ocean (2 is an alias), 4 lakes/ponds (Source water, no FFT), 5 Tidewater ocean with optional ShoreBreak surf.",
             CvarType::Int { min: 0, max: 5 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(i32::from(app.ocean_type())),
             |app, value| {
                 let CvarValue::Int(value) = value else { unreachable!() };
+                if value == 1 { return Err("r_oceanType 1 (Godot ocean) was removed; use 0, 3, 4 or 5".to_owned()); }
                 app.set_ocean_type(value as u8);
                 Ok(())
             }),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(v) = value.parse::<u8>() {
-                    if v <= 5 {
+                    if v <= 5 && v != 1 {
                         settings.ocean = v != 0;
                         if v != 0 {
                             settings.ocean_settings.backend = if v == 2 { 2 } else { v - 1 };
@@ -1265,7 +1173,7 @@ app_cvars! {
     }
     APP_R_OCEANSURFACEPIXELS {
         runtime: CvarDef::new("r_oceanSurfacePixels", "1", "0|1",
-            "Diagnostic A/B: 0 skips promoted ocean surface draws (Godot, Hybrid and infinity); FFT, foam and mesh updates continue. 1 renders normally.",
+            "Diagnostic A/B: 0 skips promoted ocean surface draws (Hybrid and infinity); FFT, foam and mesh updates continue. 1 renders normally.",
             CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Bool(app.video.ocean_settings.surface_pixels),
             |app, value| {
@@ -1401,7 +1309,7 @@ app_cvars! {
     }
     APP_R_OCEANOPTICSRECEIVERONLY {
         runtime: CvarDef::new("r_oceanOpticsReceiverOnly", "1", "0|1",
-            "Native Blue Water with Godot caustics, not archived: 1 runs the optical capture for its caustic receiver output alone when nothing else reads the fogged capture (image-identical); 0 runs the full capture (A/B).",
+            "Hybrid with wave-curvature or animated caustics, not archived: 1 runs the optical capture for its caustic receiver output alone when nothing else reads the fogged capture (image-identical); 0 runs the full capture (A/B).",
             CvarType::Bool, CvarFlags::NONE, LatchScope::None,
             |app: &App| CvarValue::Bool(app.video.ocean_settings.optics_receiver_only),
             |app, value| {
@@ -1429,7 +1337,7 @@ app_cvars! {
     }
     APP_R_OCEANSKYEXTEND {
         runtime: CvarDef::new("r_oceanSkyExtend", "2", "0|1|2",
-            "0 original water; 1 camera-relative 3D sky extension; 2 3D clipmap plus mesh-free far ocean. Coastal unchanged.",
+            "0 original water; 1 camera-relative 3D sky extension; 2 3D clipmap plus mesh-free far ocean.",
             CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None,
             |app: &App| CvarValue::Int(app.ocean_sky_extend as i32),
             |app, value| {
@@ -1440,30 +1348,6 @@ app_cvars! {
                     app.render_command(RenderCommand::SetOceanSkyExtend(mode));
                 }
                 Ok(())
-            }),
-        config: CvarBinding::NONE,
-        implementations: []
-    }
-    APP_R_COASTAL {
-        runtime: CvarDef::new("r_coastal", "0", "0|1",
-            "Opt-in GPU shallow-bank solver for one promoted pool; r_coastalPool selects its 1-based pool number (0 automatic).",
-            CvarType::Bool, CvarFlags::NONE, LatchScope::None,
-            |app: &App| CvarValue::Bool(app.coastal_enabled),
-            |app, value| {
-                let CvarValue::Bool(enabled)=value else {unreachable!()};
-                app.coastal_enabled=enabled;app.coastal_live_sent=None;Ok(())
-            }),
-        config: CvarBinding::NONE,
-        implementations: []
-    }
-    APP_R_COASTALPOOL {
-        runtime: CvarDef::new("r_coastalPool", "0", "0..8",
-            "Live coastal pool: 0 selects an eligible shallow-bank pool automatically; 1..8 match the debug Pool numbers.",
-            CvarType::Int {min:0,max:8}, CvarFlags::NONE, LatchScope::None,
-            |app: &App| CvarValue::Int(app.coastal_pool.into()),
-            |app, value| {
-                let CvarValue::Int(pool)=value else {unreachable!()};
-                app.coastal_pool=pool as u8;app.coastal_live_sent=None;Ok(())
             }),
         config: CvarBinding::NONE,
         implementations: []
@@ -1488,31 +1372,6 @@ app_cvars! {
         config: CvarBinding::NONE,
         implementations: []
     }
-    // A single switch for the opt-in visual corrections; does not mutate
-    // the individual A/B CVar values or the simulation state.
-    APP_R_OCEANFOAMDRIFT {
-        runtime: CvarDef::new("r_oceanFoamDrift", "0", "0..2",
-            "Rolls the persistent FFT whitecap foam downwind at this fraction of wind speed, so foam is not pinned to the tile that formed it (the visible 88 m repeat). 0 off, 0.2 is the Unity port's default.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(app.video.ocean_settings.foam_drift.to_string()),
-            |app, value| App::cvar_set_foam_drift(app, APP_R_OCEANFOAMDRIFT.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_foam_drift, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Ok(v) = value.parse::<f32>() {
-                    if v.is_finite() { settings.ocean_settings.foam_drift = v.clamp(0.0, 2.0); }
-                }
-            }),
-            archive: Some((25034, |state| state.video.ocean_settings.foam_drift.to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: [impl App {
-            fn cvar_set_foam_drift(&mut self, name: &str, value: &str) -> Result<(), String> {
-                self.video.ocean_settings.foam_drift = Self::parse_cvar_finite(name, value)?.clamp(0.0, 2.0);
-                self.commit_ocean_settings();
-                Ok(())
-            }
-        }]
-    }
     APP_R_OCEANFOAMGAIN {
         runtime: CvarDef::new("r_oceanFoamGain", "1", "0..16",
             "Post-simulation breaker foam strength before smoothstep. 1 unchanged, 4 or 8 shows marginal foam. Tidewater applies the same gain to surface foam coverage.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
@@ -1531,52 +1390,6 @@ app_cvars! {
         implementations: [impl App {
             fn cvar_set_ab_foam_gain(&mut self, name: &str, value: &str) -> Result<(), String> {
                 self.video.ocean_settings.foam_gain = Self::parse_cvar_finite(name, value)?.clamp(0.0, 16.0);
-                self.commit_ocean_settings();
-                Ok(())
-            }
-        }]
-    }
-    APP_R_OCEANFOAMBRIGHTNESS {
-        runtime: CvarDef::new("r_oceanFoamBrightness", "1", "0..8",
-            "Multiplier on linear foam RGB in ocean surface illumination, 1 unchanged.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(app.video.ocean_settings.foam_brightness.to_string()),
-            |app, value| App::cvar_set_ab_foam_brightness(app, APP_R_OCEANFOAMBRIGHTNESS.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_ab_foam_brightness, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Ok(v) = value.parse::<f32>() {
-                    if v.is_finite() { settings.ocean_settings.foam_brightness = v.clamp(0.0, 8.0); }
-                }
-            }),
-            archive: Some((25015, |state| state.video.ocean_settings.foam_brightness.to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: [impl App {
-            fn cvar_set_ab_foam_brightness(&mut self, name: &str, value: &str) -> Result<(), String> {
-                self.video.ocean_settings.foam_brightness = Self::parse_cvar_finite(name, value)?.clamp(0.0, 8.0);
-                self.commit_ocean_settings();
-                Ok(())
-            }
-        }]
-    }
-    APP_R_OCEANSUNGAIN {
-        runtime: CvarDef::new("r_oceanSunGain", "1", "0..8",
-            "Multiplier on direct sun diffuse/specular contribution (not sky ambient), 1 unchanged.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::String(app.video.ocean_settings.sun_gain.to_string()),
-            |app, value| App::cvar_set_ab_sun_gain(app, APP_R_OCEANSUNGAIN.entry.name, &value.to_string()))
-            .with_text_setter(App::cvar_set_ab_sun_gain, None),
-        config: CvarBinding {
-            load_video: Some(|settings, _name, value, _context| {
-                if let Ok(v) = value.parse::<f32>() {
-                    if v.is_finite() { settings.ocean_settings.sun_gain = v.clamp(0.0, 8.0); }
-                }
-            }),
-            archive: Some((25016, |state| state.video.ocean_settings.sun_gain.to_string())),
-            ..CvarBinding::NONE
-        },
-        implementations: [impl App {
-            fn cvar_set_ab_sun_gain(&mut self, name: &str, value: &str) -> Result<(), String> {
-                self.video.ocean_settings.sun_gain = Self::parse_cvar_finite(name, value)?.clamp(0.0, 8.0);
                 self.commit_ocean_settings();
                 Ok(())
             }
@@ -1793,345 +1606,9 @@ app_cvars! {
         ]
     }
 
-    APP_R_OCEANAUTHORING {
-        runtime: CvarDef::new(
-                "r_oceanAuthoring",
-                "",
-                "custom",
-                "Controls r_oceanAuthoring.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceanauthoring(app)),
-                |app, value| {
-                    App::cvar_set_r_oceanauthoring(app, APP_R_OCEANAUTHORING.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceanauthoring, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    let v: Vec<_> = value.split_whitespace().collect();
-                    if v.len() == 11 {
-                        let floats: Option<Vec<f32>> = v[..10].iter().map(|s| s.parse().ok()).collect();
-                        if let (Some(f), Ok(seed)) = (floats, v[10].parse()) {
-                            settings.ocean_settings.authored = crate::ocean::OceanAuthoring {
-                                amplitude: f[0],
-                                wavelength: f[1],
-                                speed: f[2],
-                                direction: f[3],
-                                steepness: f[4],
-                                slosh: f[5],
-                                wind_chop: f[6],
-                                foam: f[7],
-                                foam_lifetime: f[8],
-                                spray: f[9],
-                                seed,
-                            }
-                            .sanitize();
-                        }
-                    }
-                }),
-                archive: Some((10419, |state| {
-                    let settings = state.video;
-                    let a = settings.ocean_settings.authored;
-                    format!(
-                        "{} {} {} {} {} {} {} {} {} {} {}",
-                        a.amplitude,
-                        a.wavelength,
-                        a.speed,
-                        a.direction,
-                        a.steepness,
-                        a.slosh,
-                        a.wind_chop,
-                        a.foam,
-                        a.foam_lifetime,
-                        a.spray,
-                        a.seed
-                    )
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceanauthoring(&self) -> String {
-                    {
-                        let a = self.video.ocean_settings.authored;
-                        format!(
-                            "{} {} {} {} {} {} {} {} {} {} {}",
-                            a.amplitude,
-                            a.wavelength,
-                            a.speed,
-                            a.direction,
-                            a.steepness,
-                            a.slosh,
-                            a.wind_chop,
-                            a.foam,
-                            a.foam_lifetime,
-                            a.spray,
-                            a.seed,
-                        )
-                    }
-                }
-                fn cvar_set_r_oceanauthoring(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        let words: Vec<&str> = value.split_whitespace().collect();
-                        let expected = || format!("{name}: expected ten numbers and a seed");
-                        if words.len() != 11 {
-                            return Err(expected());
-                        }
-                        let mut f = [0.0_f32; 10];
-                        for (slot, word) in f.iter_mut().zip(&words) {
-                            *slot = word
-                                .parse::<f32>()
-                                .ok()
-                                .filter(|number| number.is_finite())
-                                .ok_or_else(expected)?;
-                        }
-                        let seed = words[10].parse().map_err(|_| expected())?;
-                        self.video.ocean_settings.authored = crate::ocean::OceanAuthoring {
-                            amplitude: f[0],
-                            wavelength: f[1],
-                            speed: f[2],
-                            direction: f[3],
-                            steepness: f[4],
-                            slosh: f[5],
-                            wind_chop: f[6],
-                            foam: f[7],
-                            foam_lifetime: f[8],
-                            spray: f[9],
-                            seed,
-                        }
-                        .sanitize();
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANCASCADE1 {
-        runtime: CvarDef::new(
-                "r_oceanCascade1",
-                "",
-                "custom",
-                "Controls r_oceanCascade1.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceancascade1(app)),
-                |app, value| {
-                    App::cvar_set_r_oceancascade1(app, APP_R_OCEANCASCADE1.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceancascade1, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.ocean_settings.cascades[0] =
-                            parse_ocean_cascade(value, settings.ocean_settings.cascades[0])
-                    }
-                }),
-                archive: Some((103, |state| {
-                    let settings = state.video;
-                    format!(
-                        "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}",
-                        settings.ocean_settings.cascades[0].tile_length[0],
-                        settings.ocean_settings.cascades[0].tile_length[1],
-                        settings.ocean_settings.cascades[0].displacement_scale,
-                        settings.ocean_settings.cascades[0].normal_scale,
-                        settings.ocean_settings.cascades[0].wind_speed,
-                        settings.ocean_settings.cascades[0].wind_direction,
-                        settings.ocean_settings.cascades[0].fetch_length,
-                        settings.ocean_settings.cascades[0].swell,
-                        settings.ocean_settings.cascades[0].spread,
-                        settings.ocean_settings.cascades[0].detail,
-                        settings.ocean_settings.cascades[0].whitecap,
-                        settings.ocean_settings.cascades[0].foam_amount
-                    )
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceancascade1(&self) -> String {
-                    let name = "r_oceancascade1";
-                    {
-                        let digit = name.as_bytes()[name.len() - 1];
-                        let c = self.video.ocean_settings.cascades[usize::from(digit - b'1')];
-                        format!(
-                            "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}",
-                            c.tile_length[0],
-                            c.tile_length[1],
-                            c.displacement_scale,
-                            c.normal_scale,
-                            c.wind_speed,
-                            c.wind_direction,
-                            c.fetch_length,
-                            c.swell,
-                            c.spread,
-                            c.detail,
-                            c.whitecap,
-                            c.foam_amount,
-                        )
-                    }
-                }
-                fn cvar_set_r_oceancascade1(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.set_ocean_cascade_from_cvar(0, name, value)
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANCASCADE2 {
-        runtime: CvarDef::new(
-                "r_oceanCascade2",
-                "",
-                "custom",
-                "Controls r_oceanCascade2.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceancascade2(app)),
-                |app, value| {
-                    App::cvar_set_r_oceancascade2(app, APP_R_OCEANCASCADE2.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceancascade2, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.ocean_settings.cascades[1] =
-                            parse_ocean_cascade(value, settings.ocean_settings.cascades[1])
-                    }
-                }),
-                archive: Some((104, |state| {
-                    let settings = state.video;
-                    format!(
-                        "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}",
-                        settings.ocean_settings.cascades[1].tile_length[0],
-                        settings.ocean_settings.cascades[1].tile_length[1],
-                        settings.ocean_settings.cascades[1].displacement_scale,
-                        settings.ocean_settings.cascades[1].normal_scale,
-                        settings.ocean_settings.cascades[1].wind_speed,
-                        settings.ocean_settings.cascades[1].wind_direction,
-                        settings.ocean_settings.cascades[1].fetch_length,
-                        settings.ocean_settings.cascades[1].swell,
-                        settings.ocean_settings.cascades[1].spread,
-                        settings.ocean_settings.cascades[1].detail,
-                        settings.ocean_settings.cascades[1].whitecap,
-                        settings.ocean_settings.cascades[1].foam_amount
-                    )
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceancascade2(&self) -> String {
-                    let name = "r_oceancascade2";
-                    {
-                        let digit = name.as_bytes()[name.len() - 1];
-                        let c = self.video.ocean_settings.cascades[usize::from(digit - b'1')];
-                        format!(
-                            "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}",
-                            c.tile_length[0],
-                            c.tile_length[1],
-                            c.displacement_scale,
-                            c.normal_scale,
-                            c.wind_speed,
-                            c.wind_direction,
-                            c.fetch_length,
-                            c.swell,
-                            c.spread,
-                            c.detail,
-                            c.whitecap,
-                            c.foam_amount,
-                        )
-                    }
-                }
-                fn cvar_set_r_oceancascade2(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.set_ocean_cascade_from_cvar(1, name, value)
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANCASCADE3 {
-        runtime: CvarDef::new(
-                "r_oceanCascade3",
-                "",
-                "custom",
-                "Controls r_oceanCascade3.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceancascade3(app)),
-                |app, value| {
-                    App::cvar_set_r_oceancascade3(app, APP_R_OCEANCASCADE3.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceancascade3, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.ocean_settings.cascades[2] =
-                            parse_ocean_cascade(value, settings.ocean_settings.cascades[2])
-                    }
-                }),
-                archive: Some((105, |state| {
-                    let settings = state.video;
-                    format!(
-                        "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}",
-                        settings.ocean_settings.cascades[2].tile_length[0],
-                        settings.ocean_settings.cascades[2].tile_length[1],
-                        settings.ocean_settings.cascades[2].displacement_scale,
-                        settings.ocean_settings.cascades[2].normal_scale,
-                        settings.ocean_settings.cascades[2].wind_speed,
-                        settings.ocean_settings.cascades[2].wind_direction,
-                        settings.ocean_settings.cascades[2].fetch_length,
-                        settings.ocean_settings.cascades[2].swell,
-                        settings.ocean_settings.cascades[2].spread,
-                        settings.ocean_settings.cascades[2].detail,
-                        settings.ocean_settings.cascades[2].whitecap,
-                        settings.ocean_settings.cascades[2].foam_amount
-                    )
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceancascade3(&self) -> String {
-                    let name = "r_oceancascade3";
-                    {
-                        let digit = name.as_bytes()[name.len() - 1];
-                        let c = self.video.ocean_settings.cascades[usize::from(digit - b'1')];
-                        format!(
-                            "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}",
-                            c.tile_length[0],
-                            c.tile_length[1],
-                            c.displacement_scale,
-                            c.normal_scale,
-                            c.wind_speed,
-                            c.wind_direction,
-                            c.fetch_length,
-                            c.swell,
-                            c.spread,
-                            c.detail,
-                            c.whitecap,
-                            c.foam_amount,
-                        )
-                    }
-                }
-                fn cvar_set_r_oceancascade3(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.set_ocean_cascade_from_cvar(2, name, value)
-                }
-            }
-        ]
-    }
-
     APP_R_OCEANCAUSTICSMAXDISTANCE {
         runtime: CvarDef::new("r_oceanCausticsMaxDistance", "80", "0..500 metres",
-            "Godot and Hybrid Godot caustics: camera-to-receiver range with fade over outer 25%; 0 disables. Native Blue Water has its own height cull.",
+            "Hybrid wave-curvature and animated caustics: camera-to-receiver range with fade over outer 25%; 0 disables. Native Blue Water has its own height cull.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.ocean_settings.optics.caustic_max_distance_m.to_string()),
             |app, value| App::cvar_set_r_oceancausticsmaxdistance(app, APP_R_OCEANCAUSTICSMAXDISTANCE.entry.name, &value.to_string()))
@@ -2158,7 +1635,7 @@ app_cvars! {
                 "r_oceanCaustics",
                 "",
                 "0..8",
-                "Experimental FFT curvature caustics; not shadow-aware yet.",
+                "Hybrid caustic strength; not shadow-aware.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -2174,9 +1651,6 @@ app_cvars! {
                         if v.is_finite() {
                             let o = &mut settings.ocean_settings.optics;
                             match name.to_ascii_lowercase().as_str() {
-                                "r_oceantransparency" => o.transparency = v,
-                                "r_oceandepthdarkening" => o.depth_darkening = v,
-                                "r_oceanrefraction" => o.refraction = v,
                                 "r_oceancaustics" => o.caustics = v,
                                 _ => o.underwater_cull = v,
                             }
@@ -2206,84 +1680,6 @@ app_cvars! {
                         }
                         let o = &mut self.video.ocean_settings.optics;
                         match name.to_ascii_lowercase().as_str() {
-                            "r_oceantransparency" => o.transparency = v,
-                            "r_oceandepthdarkening" => o.depth_darkening = v,
-                            "r_oceanrefraction" => o.refraction = v,
-                            "r_oceancaustics" => o.caustics = v,
-                            _ => o.underwater_cull = v,
-                        }
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANDEPTHDARKENING {
-        runtime: CvarDef::new(
-                "r_oceanDepthDarkening",
-                "",
-                "0.01..32",
-                "Underwater sunlight penetration multiplier.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceandepthdarkening(app)),
-                |app, value| {
-                    App::cvar_set_r_oceandepthdarkening(
-                        app,
-                        APP_R_OCEANDEPTHDARKENING.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceandepthdarkening, None),
-        config: CvarBinding {
-                load_video: Some(|settings, name, value, _context| {
-                    if let Ok(v) = value.parse::<f32>() {
-                        if v.is_finite() {
-                            let o = &mut settings.ocean_settings.optics;
-                            match name.to_ascii_lowercase().as_str() {
-                                "r_oceantransparency" => o.transparency = v,
-                                "r_oceandepthdarkening" => o.depth_darkening = v,
-                                "r_oceanrefraction" => o.refraction = v,
-                                "r_oceancaustics" => o.caustics = v,
-                                _ => o.underwater_cull = v,
-                            }
-                            *o = o.sanitize();
-                        }
-                    }
-                }),
-                archive: Some((10415, |state| {
-                    let settings = state.video;
-                    let o = settings.ocean_settings.optics;
-                    format!("{}", o.depth_darkening)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceandepthdarkening(&self) -> String {
-                    self.video.ocean_settings.optics.depth_darkening.to_string()
-                }
-                fn cvar_set_r_oceandepthdarkening(
-                    &mut self,
-                    name: &str,
-                    value: &str,
-                ) -> Result<(), String> {
-                    {
-                        let v = value
-                            .parse::<f32>()
-                            .map_err(|_| "Expected a finite number".to_owned())?;
-                        if !v.is_finite() {
-                            return Err("Expected a finite number".to_owned());
-                        }
-                        let o = &mut self.video.ocean_settings.optics;
-                        match name.to_ascii_lowercase().as_str() {
-                            "r_oceantransparency" => o.transparency = v,
-                            "r_oceandepthdarkening" => o.depth_darkening = v,
-                            "r_oceanrefraction" => o.refraction = v,
                             "r_oceancaustics" => o.caustics = v,
                             _ => o.underwater_cull = v,
                         }
@@ -2345,446 +1741,6 @@ app_cvars! {
         ]
     }
 
-    APP_R_OCEANFOGCOLOR {
-        runtime: CvarDef::new(
-                "r_oceanFogColor",
-                "",
-                "R G B (0..1)",
-                "Water scattering tint.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceanfogcolor(app)),
-                |app, value| {
-                    App::cvar_set_r_oceanfogcolor(app, APP_R_OCEANFOGCOLOR.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceanfogcolor, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    {
-                        settings.ocean_settings.optics.fog_color =
-                            parse_vec3(value).unwrap_or(settings.ocean_settings.optics.fog_color)
-                    }
-                }),
-                archive: Some((10412, |state| {
-                    let settings = state.video;
-                    let o = settings.ocean_settings.optics;
-                    format!("{} {} {}", o.fog_color[0], o.fog_color[1], o.fog_color[2])
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceanfogcolor(&self) -> String {
-                    {
-                        let c = self.video.ocean_settings.optics.fog_color;
-                        format!("{} {} {}", c[0], c[1], c[2])
-                    }
-                }
-                fn cvar_set_r_oceanfogcolor(&mut self, _name: &str, value: &str) -> Result<(), String> {
-                    {
-                        let values = value
-                            .split_whitespace()
-                            .map(str::parse::<f32>)
-                            .collect::<Result<Vec<_>, _>>()
-                            .map_err(|_| "Expected three finite color components".to_owned())?;
-                        if values.len() != 3 || !values.iter().all(|v| v.is_finite()) {
-                            return Err("Expected three finite color components".to_owned());
-                        }
-                        self.video.ocean_settings.optics.fog_color = [values[0], values[1], values[2]];
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANTRANSPARENCY {
-        runtime: CvarDef::new(
-                "r_oceanTransparency",
-                "",
-                "1..65536",
-                "Water transparency: how far light travels through the water before it is absorbed, in game units. Lower is murkier, above and below the surface.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceantransparency(app)),
-                |app, value| {
-                    App::cvar_set_r_oceantransparency(
-                        app,
-                        APP_R_OCEANTRANSPARENCY.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceantransparency, None),
-        config: CvarBinding {
-                load_video: Some(|settings, name, value, _context| {
-                    if let Ok(v) = value.parse::<f32>() {
-                        if v.is_finite() {
-                            let o = &mut settings.ocean_settings.optics;
-                            match name.to_ascii_lowercase().as_str() {
-                                "r_oceantransparency" => o.transparency = v,
-                                "r_oceandepthdarkening" => o.depth_darkening = v,
-                                "r_oceanrefraction" => o.refraction = v,
-                                "r_oceancaustics" => o.caustics = v,
-                                _ => o.underwater_cull = v,
-                            }
-                            *o = o.sanitize();
-                        }
-                    }
-                }),
-                archive: Some((10413, |state| {
-                    let settings = state.video;
-                    let o = settings.ocean_settings.optics;
-                    format!("{}", o.transparency)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceantransparency(&self) -> String {
-                    self.video.ocean_settings.optics.transparency.to_string()
-                }
-                fn cvar_set_r_oceantransparency(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        let v = value
-                            .parse::<f32>()
-                            .map_err(|_| "Expected a finite number".to_owned())?;
-                        if !v.is_finite() {
-                            return Err("Expected a finite number".to_owned());
-                        }
-                        let o = &mut self.video.ocean_settings.optics;
-                        match name.to_ascii_lowercase().as_str() {
-                            "r_oceantransparency" => o.transparency = v,
-                            "r_oceandepthdarkening" => o.depth_darkening = v,
-                            "r_oceanrefraction" => o.refraction = v,
-                            "r_oceancaustics" => o.caustics = v,
-                            _ => o.underwater_cull = v,
-                        }
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANMAPSIZE {
-        runtime: CvarDef::new(
-                "r_oceanMapSize",
-                "",
-                "custom",
-                "Controls r_oceanMapSize.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceanmapsize(app)),
-                |app, value| {
-                    App::cvar_set_r_oceanmapsize(app, APP_R_OCEANMAPSIZE.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceanmapsize, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    if let Ok(v) = value.parse::<u32>() {
-                        settings.ocean_settings.map_size = v;
-                    }
-                }),
-                archive: Some((94, |state| {
-                    let settings = state.video;
-                    format!("{}", settings.ocean_settings.map_size)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceanmapsize(&self) -> String {
-                    self.video.ocean_settings.map_size.to_string()
-                }
-                fn cvar_set_r_oceanmapsize(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        let requested = value
-                            .trim()
-                            .parse::<u32>()
-                            .map_err(|_| format!("{name}: expected 128|256|512|1024"))?;
-                        if !matches!(requested, 128 | 256 | 512 | 1024) {
-                            return Err(format!("{name}: expected 128|256|512|1024"));
-                        }
-                        self.video.ocean_settings.map_size = requested;
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANMESHQUALITY {
-        runtime: CvarDef::new(
-                "r_oceanMeshQuality",
-                "",
-                "custom",
-                "Controls r_oceanMeshQuality.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceanmeshquality(app)),
-                |app, value| {
-                    App::cvar_set_r_oceanmeshquality(
-                        app,
-                        APP_R_OCEANMESHQUALITY.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceanmeshquality, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    if let Ok(v) = value.parse::<u8>() {
-                        settings.ocean_settings.mesh_quality = v;
-                    }
-                }),
-                archive: Some((95, |state| {
-                    let settings = state.video;
-                    format!("{}", settings.ocean_settings.mesh_quality)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceanmeshquality(&self) -> String {
-                    self.video.ocean_settings.mesh_quality.to_string()
-                }
-                fn cvar_set_r_oceanmeshquality(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        self.video.ocean_settings.mesh_quality =
-                            match value.trim().to_ascii_lowercase().as_str() {
-                                "0" | "low" => 0,
-                                "1" | "high" => 1,
-                                _ => return Err(format!("{name}: expected 0|1 or low|high")),
-                            };
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANNORMALSTRENGTH {
-        runtime: CvarDef::new(
-                "r_oceanNormalStrength",
-                "",
-                "custom",
-                "Controls r_oceanNormalStrength.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceannormalstrength(app)),
-                |app, value| {
-                    App::cvar_set_r_oceannormalstrength(
-                        app,
-                        APP_R_OCEANNORMALSTRENGTH.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceannormalstrength, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    if let Ok(v) = value.parse::<f32>() {
-                        if v.is_finite() {
-                            settings.ocean_settings.normal_strength = v;
-                        }
-                    }
-                }),
-                archive: Some((98, |state| {
-                    let settings = state.video;
-                    format!("{:.3}", settings.ocean_settings.normal_strength)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceannormalstrength(&self) -> String {
-                    format!("{:.3}", self.video.ocean_settings.normal_strength)
-                }
-                fn cvar_set_r_oceannormalstrength(
-                    &mut self,
-                    name: &str,
-                    value: &str,
-                ) -> Result<(), String> {
-                    {
-                        self.video.ocean_settings.normal_strength = Self::parse_cvar_finite(name, value)?;
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANREFRACTION {
-        runtime: CvarDef::new(
-                "r_oceanRefraction",
-                "",
-                "0..0.15",
-                "Wave distortion of transmitted scene color.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceanrefraction(app)),
-                |app, value| {
-                    App::cvar_set_r_oceanrefraction(
-                        app,
-                        APP_R_OCEANREFRACTION.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceanrefraction, None),
-        config: CvarBinding {
-                load_video: Some(|settings, name, value, _context| {
-                    if let Ok(v) = value.parse::<f32>() {
-                        if v.is_finite() {
-                            let o = &mut settings.ocean_settings.optics;
-                            match name.to_ascii_lowercase().as_str() {
-                                "r_oceantransparency" => o.transparency = v,
-                                "r_oceandepthdarkening" => o.depth_darkening = v,
-                                "r_oceanrefraction" => o.refraction = v,
-                                "r_oceancaustics" => o.caustics = v,
-                                _ => o.underwater_cull = v,
-                            }
-                            *o = o.sanitize();
-                        }
-                    }
-                }),
-                archive: Some((10416, |state| {
-                    let settings = state.video;
-                    let o = settings.ocean_settings.optics;
-                    format!("{}", o.refraction)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceanrefraction(&self) -> String {
-                    self.video.ocean_settings.optics.refraction.to_string()
-                }
-                fn cvar_set_r_oceanrefraction(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        let v = value
-                            .parse::<f32>()
-                            .map_err(|_| "Expected a finite number".to_owned())?;
-                        if !v.is_finite() {
-                            return Err("Expected a finite number".to_owned());
-                        }
-                        let o = &mut self.video.ocean_settings.optics;
-                        match name.to_ascii_lowercase().as_str() {
-                            "r_oceantransparency" => o.transparency = v,
-                            "r_oceandepthdarkening" => o.depth_darkening = v,
-                            "r_oceanrefraction" => o.refraction = v,
-                            "r_oceancaustics" => o.caustics = v,
-                            _ => o.underwater_cull = v,
-                        }
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANROUGHNESS {
-        runtime: CvarDef::new(
-                "r_oceanRoughness",
-                "",
-                "custom",
-                "Controls r_oceanRoughness.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceanroughness(app)),
-                |app, value| {
-                    App::cvar_set_r_oceanroughness(app, APP_R_OCEANROUGHNESS.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceanroughness, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    if let Ok(v) = value.parse::<f32>() {
-                        if v.is_finite() {
-                            settings.ocean_settings.roughness = v;
-                        }
-                    }
-                }),
-                archive: Some((97, |state| {
-                    let settings = state.video;
-                    format!("{:.3}", settings.ocean_settings.roughness)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceanroughness(&self) -> String {
-                    format!("{:.3}", self.video.ocean_settings.roughness)
-                }
-                fn cvar_set_r_oceanroughness(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        self.video.ocean_settings.roughness = Self::parse_cvar_finite(name, value)?;
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANSEASPRAY {
-        runtime: CvarDef::new(
-                "r_oceanSeaSpray",
-                "",
-                "custom",
-                "Controls r_oceanSeaSpray.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceanseaspray(app)),
-                |app, value| {
-                    App::cvar_set_r_oceanseaspray(app, APP_R_OCEANSEASPRAY.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceanseaspray, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    settings.ocean_settings.sea_spray =
-                        parse_bool(value).unwrap_or(settings.ocean_settings.sea_spray);
-                }),
-                archive: Some((99, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.ocean_settings.sea_spray))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceanseaspray(&self) -> String {
-                    bool_value(self.video.ocean_settings.sea_spray)
-                }
-                fn cvar_set_r_oceanseaspray(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        self.video.ocean_settings.sea_spray = Self::parse_cvar_bool(name, value)?;
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
     APP_R_OCEANUNDERWATERCULL {
         runtime: CvarDef::new(
                 "r_oceanUnderwaterCull",
@@ -2810,9 +1766,6 @@ app_cvars! {
                         if v.is_finite() {
                             let o = &mut settings.ocean_settings.optics;
                             match name.to_ascii_lowercase().as_str() {
-                                "r_oceantransparency" => o.transparency = v,
-                                "r_oceandepthdarkening" => o.depth_darkening = v,
-                                "r_oceanrefraction" => o.refraction = v,
                                 "r_oceancaustics" => o.caustics = v,
                                 _ => o.underwater_cull = v,
                             }
@@ -2846,9 +1799,6 @@ app_cvars! {
                         }
                         let o = &mut self.video.ocean_settings.optics;
                         match name.to_ascii_lowercase().as_str() {
-                            "r_oceantransparency" => o.transparency = v,
-                            "r_oceandepthdarkening" => o.depth_darkening = v,
-                            "r_oceanrefraction" => o.refraction = v,
                             "r_oceancaustics" => o.caustics = v,
                             _ => o.underwater_cull = v,
                         }
@@ -2898,102 +1848,6 @@ app_cvars! {
                     {
                         self.video.ocean_settings.updates_per_second =
                             Self::parse_cvar_finite(name, value)?.clamp(0.0, 60.0);
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANWATERCOLOR {
-        runtime: CvarDef::new(
-                "r_oceanWaterColor",
-                "",
-                "custom",
-                "Controls r_oceanWaterColor.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceanwatercolor(app)),
-                |app, value| {
-                    App::cvar_set_r_oceanwatercolor(
-                        app,
-                        APP_R_OCEANWATERCOLOR.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceanwatercolor, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    settings.ocean_settings.water_color =
-                        parse_vec3(value).unwrap_or(settings.ocean_settings.water_color);
-                }),
-                archive: Some((101, |state| {
-                    let settings = state.video;
-                    format!(
-                        "{:.4} {:.4} {:.4}",
-                        settings.ocean_settings.water_color[0],
-                        settings.ocean_settings.water_color[1],
-                        settings.ocean_settings.water_color[2]
-                    )
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceanwatercolor(&self) -> String {
-                    {
-                        let c = self.video.ocean_settings.water_color;
-                        format!("{:.4} {:.4} {:.4}", c[0], c[1], c[2])
-                    }
-                }
-                fn cvar_set_r_oceanwatercolor(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        self.video.ocean_settings.water_color = Self::parse_cvar_floats(name, value)?;
-                        self.commit_ocean_settings();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
-    APP_R_OCEANWINDFOAM {
-        runtime: CvarDef::new(
-                "r_oceanWindFoam",
-                "",
-                "custom",
-                "Controls r_oceanWindFoam.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_oceanwindfoam(app)),
-                |app, value| {
-                    App::cvar_set_r_oceanwindfoam(app, APP_R_OCEANWINDFOAM.entry.name, &value.to_string())
-                },
-            )
-            .with_text_setter(App::cvar_set_r_oceanwindfoam, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    settings.ocean_settings.wind_foam_streaks =
-                        parse_bool(value).unwrap_or(settings.ocean_settings.wind_foam_streaks);
-                }),
-                archive: Some((100, |state| {
-                    let settings = state.video;
-                    format!("{}", u8::from(settings.ocean_settings.wind_foam_streaks))
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_oceanwindfoam(&self) -> String {
-                    bool_value(self.video.ocean_settings.wind_foam_streaks)
-                }
-                fn cvar_set_r_oceanwindfoam(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    {
-                        self.video.ocean_settings.wind_foam_streaks = Self::parse_cvar_bool(name, value)?;
                         self.commit_ocean_settings();
                     }
                     Ok(())
@@ -3171,25 +2025,4 @@ app_cvars! {
         ]
     }
 
-}
-
-impl App {
-    fn set_ocean_cascade_from_cvar(&mut self, index: usize, name: &str, value: &str) -> Result<(), String> {
-        let v: [f32; 12] = Self::parse_cvar_floats(name, value)?;
-        self.video.ocean_settings.cascades[index] = crate::ocean::CascadeSettings {
-            tile_length: [v[0], v[1]],
-            displacement_scale: v[2],
-            normal_scale: v[3],
-            wind_speed: v[4],
-            wind_direction: v[5],
-            fetch_length: v[6],
-            swell: v[7],
-            spread: v[8],
-            detail: v[9],
-            whitecap: v[10],
-            foam_amount: v[11],
-        };
-        self.commit_ocean_settings();
-        Ok(())
-    }
 }

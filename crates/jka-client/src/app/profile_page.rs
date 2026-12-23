@@ -186,6 +186,8 @@ pub(in crate::app) struct ProfilePageUi {
     view: Option<ProfileView>,
     actions: Vec<Action>,
     lists: Vec<(Bounds, ListId)>,
+    /// Force power rows, by power, for right click.
+    force_rows: Vec<(Bounds, usize)>,
     stage: Bounds,
     region: Bounds,
     pointer: [f32; 2],
@@ -271,6 +273,7 @@ pub(super) struct Build {
     pub tips: Vec<(Bounds, Vec<(String, Tone)>)>,
     pub lists: Vec<(Bounds, ListId)>,
     scrollbars: Vec<(ListId, Scrollbar)>,
+    pub force_rows: Vec<(Bounds, usize)>,
     pub s: f32,
     pub popup: Option<usize>,
     /// Portrait keys to request from the catalog worker: (key, model, skin).
@@ -460,6 +463,7 @@ impl App {
             tips: Vec::new(),
             lists: Vec::new(),
             scrollbars: Vec::new(),
+            force_rows: Vec::new(),
             s: frame.s,
             popup: None,
             requests: Vec::new(),
@@ -511,6 +515,7 @@ impl App {
         ui.actions = std::mem::take(&mut b.actions);
         ui.lists = std::mem::take(&mut b.lists);
         ui.scrollbars = b.scrollbars;
+        ui.force_rows = b.force_rows;
         ui.stage = frame.stage;
         ui.region = frame.region;
         let changed = ui.view.as_ref() != Some(&view);
@@ -863,7 +868,7 @@ impl App {
                 let p = self.profile_page.pointer;
                 match button {
                     MouseButton::Left => self.profile_click(p),
-                    MouseButton::Right | MouseButton::Middle => self.profile_alt_click(p),
+                    MouseButton::Right | MouseButton::Middle => self.profile_alt_click(p, *button),
                     _ => false,
                 }
             }
@@ -1004,8 +1009,14 @@ impl App {
         true
     }
 
-    /// Right/middle click: reset a slider or swatch, or copy a model report.
-    fn profile_alt_click(&mut self, p: [f32; 2]) -> bool {
+    /// Right/middle click: reset a slider or swatch, copy a model report, or
+    /// (right only) lower a Force power.
+    fn profile_alt_click(&mut self, p: [f32; 2], button: MouseButton) -> bool {
+        if button == MouseButton::Right && self.profile_force_right_click(p) {
+            self.refresh_profile_view();
+            self.publish_ui();
+            return true;
+        }
         let Some((hit, _)) = self.profile_hit(p) else { return contains(self.profile_page.region, p) };
         let Some(action) = self.profile_page.actions.get(hit as usize).cloned() else { return false };
         match action {

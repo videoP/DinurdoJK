@@ -36,6 +36,13 @@ impl Fishing {
                 }
                 hud.line = self.fight.as_ref()?.line_length;
                 hud.title = "LINE OUT".into();
+                if self.t < 7.0 {
+                    hud.detail = match self.rod {
+                        RodKind::Spin => String::new(),
+                        RodKind::Tenkara => format!("{}   Hold the line     Lean the rod against its run", key("fish_cast")),
+                        RodKind::Fly => format!("Let it run     {}   Wind when it rests", key("fish_cast")),
+                    };
+                }
                 hud.opacity = 0.82;
             }
             State::Retrieving if self.auto_retrieve => {
@@ -63,6 +70,23 @@ impl Fishing {
                 hud.warning = self.state == State::Broken;
                 hud.opacity = (self.notice_t * 3.0).min(1.0);
             }
+            State::Windup if self.rod.casts_line() => {
+                let e = self.aerial.e;
+                hud.title = if e < 0.88 { "BACK CAST" } else if e < 1.45 { "CAST NOW" } else { "LINE FALLING" }.into();
+                hud.power = Some((e / 1.45).min(1.0));
+                hud.line = self.aerial.carry;
+                hud.detail = if self.aerial.room < 0.99 {
+                    "No room behind for a full back cast".into()
+                } else {
+                    "Release when the line is straight behind you".into()
+                };
+            }
+            State::Flying if self.rod == RodKind::Fly && !self.aerial.signalled => {
+                hud.title = "CASTING".into();
+                if self.hints {
+                    hud.detail = format!("{}   Again for a longer cast", key("fish_cast"));
+                }
+            }
             State::Windup => {
                 hud.title = format!("CAST   {:.0}%", self.power * 100.0);
                 hud.power = Some(self.power);
@@ -70,25 +94,39 @@ impl Fishing {
             }
             State::Flick | State::Flying => hud.title = "CASTING".into(),
             State::Idle => {
-                hud.title = self.tackle.name().into();
+                hud.title = self.rod.setup(self.tackle).into();
                 if self.hints {
                     hud.detail = format!(
-                        "{}   Hold to cast     {}   Tackle",
+                        "{}   {}     {}   Tackle",
                         key("fish_cast"),
+                        if self.rod.casts_line() { "Hold for the back cast" } else { "Hold to cast" },
                         key("fish_cycle")
                     );
                 }
             }
             State::Floating => {
                 if self.bite.as_ref().is_some_and(Bite::approaching) {
-                    hud.title = "A fish is following".into();
+                    hud.title = if self.rod.casts_line() { "A fish is looking at the fly" } else { "A fish is following" }.into();
                 } else if self.bite.as_ref().is_some_and(|b| b.phase == Phase::Nibble) {
-                    hud.title = "NIBBLE".into();
+                    hud.title = if self.rod.casts_line() { "WAIT FOR IT" } else { "NIBBLE" }.into();
                     if self.hints {
                         hud.detail = "Wait for a committed bite".into();
                     }
                 } else if self.water.is_some_and(|w| w.depth < 0.25) {
                     hud.title = "TOO SHALLOW".into();
+                } else if self.rod.casts_line() {
+                    hud.title = if self.tackle == Tackle::SinkingLure {
+                        format!("Fly depth   {:.1} m", self.lure_depth())
+                    } else {
+                        "Watching the fly".into()
+                    };
+                    if self.hints && self.t < 6.0 {
+                        hud.detail = if !self.can_pick_up() {
+                            format!("{}   Strip line in", key("fish_cast"))
+                        } else {
+                            format!("{}   Pick up and cast again", key("fish_cast"))
+                        };
+                    }
                 } else if self.tackle == Tackle::SinkingLure {
                     hud.title = format!("Lure depth   {:.1} m", self.lure_depth());
                     if self.hints && self.t < 4.0 {
@@ -101,6 +139,9 @@ impl Fishing {
                 } else {
                     hud.title = "Watching the float".into();
                 }
+            }
+            State::Retrieving if self.can_pick_up() => {
+                hud.title = format!("{}   Pick up and cast again", key("fish_cast"));
             }
             State::Retrieving => hud.title = format!("{}   Hold to retrieve", key("fish_cast")),
             State::Stowed | State::Broken => return None,

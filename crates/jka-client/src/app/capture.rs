@@ -384,7 +384,9 @@ impl App {
     }
 
     pub(in crate::app) fn request_clipboard_capture(&mut self) {
-        self.render_command(RenderCommand::CopyFrameToClipboard);
+        self.render_command(RenderCommand::CopyFrameToClipboard {
+            metadata: self.build_screenshot_metadata(),
+        });
     }
 }
 

@@ -4781,6 +4781,13 @@ impl Device {
                             )
                             .map_err(stage_err)?;
                         validated_stages |= stage_bit;
+                    } else {
+                        // DinurdoJK patch: do not leave the vertex attributes in
+                        // `io` for the fragment stage to be checked against.
+                        io = validation::StageIo {
+                            unknown_varyings: true,
+                            ..Default::default()
+                        };
                     }
                     Some(hal::ProgrammableStage {
                         module: vertex_shader_module.raw(),

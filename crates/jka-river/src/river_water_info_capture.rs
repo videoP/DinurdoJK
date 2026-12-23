@@ -9,7 +9,7 @@ use jka_water::river::water_body::{Mesh, Meshes};
 use sha2::{Digest, Sha256};
 use wgpu::util::DeviceExt;
 
-pub const SHADER: &str = include_str!("river_water_info_capture.wgsl");
+pub const SHADER: &str = include_str!("slang/river_water_info_capture.slang");
 /// EngineDefines.h UE_FLOAT_HUGE_DISTANCE / 4, WaterInfoRendering::BuildOrthoMatrix.
 pub const FAR_CM: f32 = 1048576.0 / 4.0;
 const CAPTURE_VERSION: u32 = 1;
@@ -227,10 +227,8 @@ pub fn encode(
     );
     let depth_view = depths.create_view(&Default::default());
     let color_view = colors.create_view(&Default::default());
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("native WaterInfo scene capture and DrawWaterInfo"),
-        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-    });
+    let shader_source = SHADER;
+    let shader = |entry: &str| crate::shader_host::compute(device, &shader_source, entry);
     let uniform_entry = wgpu::BindGroupLayoutEntry {
         binding: 0,
         visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::COMPUTE,
@@ -259,6 +257,9 @@ pub fn encode(
         }],
     });
     let mut pipelines = Vec::new();
+    use crate::shader_host::{module, Stage};
+    let vertex_module = module(device, SHADER, "capture_vertex", Stage::Vertex);
+    let flow_module = module(device, SHADER, "capture_flow", Stage::Fragment);
     for color in [false, true] {
         for cull in [None, Some(wgpu::Face::Back), Some(wgpu::Face::Front)] {
             pipelines.push(
@@ -266,7 +267,7 @@ pub fn encode(
                     label: Some("native WaterInfo mesh pass"),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
-                        module: &shader,
+                        module: &vertex_module,
                         entry_point: Some("capture_vertex"),
                         compilation_options: Default::default(),
                         buffers: &[Some(wgpu::VertexBufferLayout {
@@ -290,7 +291,7 @@ pub fn encode(
                     multisample: Default::default(),
                     fragment: if color {
                         Some(wgpu::FragmentState {
-                            module: &shader,
+                            module: &flow_module,
                             entry_point: Some("capture_flow"),
                             compilation_options: Default::default(),
                             targets: &[Some(wgpu::ColorTargetState {
@@ -449,7 +450,7 @@ pub fn encode(
                 immediate_size: 0,
             }),
         ),
-        module: &shader,
+        module: &shader("resolve"),
         entry_point: Some("resolve"),
         compilation_options: Default::default(),
         cache: None,

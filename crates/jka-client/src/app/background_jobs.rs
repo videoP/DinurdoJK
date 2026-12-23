@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Work = Box<dyn FnOnce() + Send + 'static>;
+use crate::cpu_job_handle::{CpuJobHandle, Work};
 const QUEUE_CAPACITY: usize = 64;
 
 pub(super) struct BackgroundJobs {
@@ -37,10 +37,7 @@ impl BackgroundJobs {
     }
 
     fn submit(tx: &SyncSender<Work>, job: impl FnOnce() + Send + 'static) -> Result<(), String> {
-        tx.try_send(Box::new(job)).map_err(|error| match error {
-            TrySendError::Full(_) => "background job queue is full".to_owned(),
-            TrySendError::Disconnected(_) => "background worker stopped".to_owned(),
-        })
+        crate::cpu_job_handle::submit(tx, job)
     }
 
     pub(super) fn io(&self, job: impl FnOnce() + Send + 'static) -> Result<(), String> {
@@ -54,7 +51,7 @@ impl BackgroundJobs {
     /// Cloneable CPU-lane submitter for presentation systems that live
     /// outside `app` (dynamic saber cuts). Same rules as `cpu`.
     pub(super) fn cpu_handle(&self) -> CpuJobHandle {
-        CpuJobHandle(self.cpu.clone())
+        CpuJobHandle::new(self.cpu.clone())
     }
 
     /// At shutdown, wait for earlier I/O to finish. Do not block a normal
@@ -89,18 +86,6 @@ fn run_lane(
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
             eprintln!("Background job panicked; continuing worker loop");
         }
-    }
-}
-
-/// Submit handle for the shared `jka-background-cpu` lane. Jobs must be
-/// non frame-critical and must not touch stateful physics; results go back
-/// through the caller's own channel.
-#[derive(Clone)]
-pub(crate) struct CpuJobHandle(SyncSender<Work>);
-
-impl CpuJobHandle {
-    pub(crate) fn submit(&self, job: impl FnOnce() + Send + 'static) -> Result<(), String> {
-        BackgroundJobs::submit(&self.0, job)
     }
 }
 

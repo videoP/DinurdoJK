@@ -329,6 +329,11 @@ impl super::Device {
             super::ShaderModuleSource::Naga(naga_shader) => {
                 use naga::back::hlsl;
 
+                let logical_inputs = match fragment_stage.map(|fragment| &fragment.module.source) {
+                    Some(super::ShaderModuleSource::HlslPassthrough(shader)) =>
+                        super::logical_hlsl::inputs(&shader.shader),
+                    _ => None,
+                };
                 let frag_ep = match fragment_stage {
                     Some(crate::ProgrammableStage {
                         module:
@@ -343,7 +348,7 @@ impl super::Device {
                             crate::PipelineError::EntryPoint(naga::ShaderStage::Fragment),
                         ),
                     ),
-                    _ => None,
+                    _ => logical_inputs.as_deref().map(|inputs| Ok(hlsl::FragmentEntryPoint::from_inputs(inputs))),
                 }
                 .transpose()?;
                 let (module, info) = naga::back::pipeline_constants::process_overrides(
@@ -404,25 +409,25 @@ impl super::Device {
                 }
             }
             super::ShaderModuleSource::HlslPassthrough(passthrough) => {
-                if let Some(slang) = passthrough.shader.strip_prefix(super::DJK_SLANG_DXIL_PREFIX) {
-                    if !self.djk_supports_dxil_sm60() {
-                        return Err(crate::PipelineError::Linkage(stage_bit, "Slang DXIL requires DXC/SM6".into()));
-                    }
-                    let compiler = super::DJK_SLANG_DXIL_COMPILER.get().ok_or_else(||
-                        crate::PipelineError::Linkage(stage_bit, "Slang DXIL compiler not registered".into()))?;
-                    let bytes = compiler(slang, stage.entry_point, naga_stage, naga_options, &layout.djk_bindings)
-                        .map_err(|error| crate::PipelineError::Linkage(stage_bit, error))?;
-                    if crate::djk_slang_capture::enabled() {
-                        let _ = crate::djk_slang_capture::save("slang-dx12-native", "dxil", &bytes,
-                            &format!("entry={}\nstage={naga_stage:?}\nshader_model={:?}", stage.entry_point, naga_options.shader_model));
-                    }
-                    return Ok(super::CompiledShader::Precompiled(bytes));
-                }
-                // Obsolete transport must never accidentally be handed to DXC.
-                if passthrough.shader.starts_with("// DJK_SLANG_DX12_V1\n") {
-                    return Err(crate::PipelineError::Linkage(stage_bit, "obsolete Slang HLSL transport".into()));
-                }
-                ShaderCacheKey { source: passthrough.shader.clone(), entry_point: stage.entry_point.to_string(),
+                let source = if passthrough.shader.starts_with(super::logical_hlsl::PREFIX) {
+                    // The vertex stage must not write locations the fragment stage does not read.
+                    let fragment_inputs = match fragment_stage {
+                        Some(fragment) if naga_stage == naga::ShaderStage::Vertex => match fragment.module.source {
+                            super::ShaderModuleSource::Naga(ref shader) =>
+                                super::logical_hlsl::naga_inputs(&shader.module, fragment.entry_point),
+                            super::ShaderModuleSource::HlslPassthrough(ref shader) =>
+                                super::logical_hlsl::inputs(&shader.shader),
+                            super::ShaderModuleSource::DxilPassthrough(_) => None,
+                        },
+                        _ => None,
+                    };
+                    super::logical_hlsl::bind(&passthrough.shader, naga_options, &layout.djk_bindings,
+                        stage_bit, fragment_inputs.as_deref())
+                        .map_err(|error| crate::PipelineError::Linkage(stage_bit, format!("{}: {error}", stage.entry_point)))?
+                } else {
+                    passthrough.shader.clone()
+                };
+                ShaderCacheKey { source, entry_point: stage.entry_point.to_string(),
                     stage: naga_stage, shader_model: naga_options.shader_model }
             },
             super::ShaderModuleSource::DxilPassthrough(passthrough) => {

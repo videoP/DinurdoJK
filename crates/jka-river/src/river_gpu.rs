@@ -726,17 +726,15 @@ impl Simulation {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("UE river source port"),
-            source: wgpu::ShaderSource::Wgsl(SHALLOW_SHADER.into()),
-        });
+        let shader_source = SHALLOW_SHADER;
+        let shader = |entry: &str| crate::shader_host::compute(device, &shader_source, entry);
         let pipelines = Kernel::ALL
             .into_iter()
             .map(|kernel| {
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(kernel.entry()),
                     layout: Some(&pipeline_layout),
-                    module: &shader,
+                    module: &shader(kernel.entry()),
                     entry_point: Some(kernel.entry()),
                     compilation_options: Default::default(),
                     cache: None,
@@ -746,7 +744,7 @@ impl Simulation {
         let snapshot_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("UE river PreSim bottom history"),
             layout: Some(&pipeline_layout),
-            module: &shader,
+            module: &shader("snapshot_bottom"),
             entry_point: Some("snapshot_bottom"),
             compilation_options: Default::default(),
             cache: None,

@@ -111,7 +111,7 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:DINURDOJK_NWH_SOURCE_B64)) {
             throw 'Missing release-signing Environment secret DINURDOJK_NWH_SOURCE_B64.'
           }
-          $relativePath = 'crates/jka-client/src/net/nwh_private.rs'
+          $relativePath = 'crates/jka-client-core/src/net/nwh_private.rs'
           if (Test-Path -LiteralPath $relativePath) {
             throw 'Private NWH source unexpectedly exists in repository checkout.'
           }
@@ -626,7 +626,7 @@ jobs:
           if info="$(gh release view "$tag" --json targetCommitish,assets 2>/dev/null)"; then
             target="$(jq -r .targetCommitish <<<"$info")"
             [ "$target" = "$GITHUB_SHA" ] || { echo "Release $tag targets $target, not $GITHUB_SHA" >&2; exit 1; }
-            if jq -e --arg n "release-manifest-macos-${ARCH}.sig" '.assets[] | select(.name == $n)' <<<"$info" >/dev/null; then
+            if jq -e --arg n "release-manifest-macos-${ARCH}-slang.sig" '.assets[] | select(.name == $n)' <<<"$info" >/dev/null; then
               echo "$tag already has signed macOS ${ARCH} assets; skipping compilation."
               echo "build=false" >> "$GITHUB_OUTPUT"
               exit 0
@@ -680,7 +680,7 @@ jobs:
           source = os.environ.get('DINURDOJK_NWH_SOURCE_B64', '').strip()
           if not source:
               raise SystemExit('Missing release-signing Environment secret DINURDOJK_NWH_SOURCE_B64')
-          path = Path('crates/jka-client/src/net/nwh_private.rs')
+          path = Path('crates/jka-client-core/src/net/nwh_private.rs')
           if path.exists():
               raise SystemExit('Private module unexpectedly exists')
           path.write_bytes(base64.b64decode(source, validate=True))
@@ -748,6 +748,17 @@ jobs:
           fi
           echo "PHONON_PATH=$PWD/dist/stage/libphonon.dylib" >> "$GITHUB_ENV"
 
+      # Slang compiles shaders in the game, loaded from DinurdoJK/dependencies/.
+      - name: Stage pinned Slang 2026.8 runtime
+        if: steps.release.outputs.build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch_slang_runtime.py 'macos-${{ matrix.arch }}' dist/slang
+          for library in dist/slang/*.dylib; do
+            lipo -archs "$library" | tr ' ' '\n' | grep -Fx '${{ matrix.arch }}'
+          done
+
       # Developer ID credentials are NOT required for standalone macOS releases.
       # Ad-hoc signing satisfies Apple Silicon's code-signature requirement; it
       # is not Developer ID signing or notarization, so Gatekeeper may still
@@ -759,6 +770,10 @@ jobs:
           set -euo pipefail
           codesign --force --sign - "$PHONON_PATH"
           codesign --verify --verbose=2 "$PHONON_PATH"
+          for library in dist/slang/*.dylib; do
+            codesign --force --sign - "$library"
+            codesign --verify --verbose=2 "$library"
+          done
           codesign --force --sign - target/release/DinurdoJK
           codesign --verify --verbose=2 target/release/DinurdoJK
 
@@ -779,9 +794,10 @@ jobs:
           python3 scripts/make_signed_macos_release.py \
             --binary target/release/DinurdoJK \
             --phonon "$PHONON_PATH" \
+            --slang dist/slang \
             --assets assets/dinurdo-assets.pk4 \
             --out "dist/macos-${ARCH}" --tag "$TAG" --arch "$ARCH"
-          test "$(wc -c < "dist/macos-${ARCH}/release-manifest-macos-${ARCH}.sig")" -eq 64
+          test "$(wc -c < "dist/macos-${ARCH}/release-manifest-macos-${ARCH}-slang.sig")" -eq 64
 
       - name: Upload macOS release for common publisher
         if: steps.release.outputs.build == 'true'
@@ -850,7 +866,7 @@ jobs:
           if info="$(gh release view "$tag" --json targetCommitish,assets 2>/dev/null)"; then
             target="$(jq -r .targetCommitish <<<"$info")"
             [ "$target" = "$GITHUB_SHA" ] || { echo "Release $tag targets $target, not $GITHUB_SHA" >&2; exit 1; }
-            if jq -e '.assets[] | select(.name == "release-manifest-linux-x86_64.sig")' <<<"$info" >/dev/null; then
+            if jq -e '.assets[] | select(.name == "release-manifest-linux-x86_64-slang.sig")' <<<"$info" >/dev/null; then
               echo "$tag already has signed Linux assets; skipping compilation."
               echo "build=false" >> "$GITHUB_OUTPUT"
               exit 0
@@ -907,7 +923,7 @@ jobs:
           source = os.environ.get('DINURDOJK_NWH_SOURCE_B64', '').strip()
           if not source:
               raise SystemExit('Missing release-signing Environment secret DINURDOJK_NWH_SOURCE_B64')
-          path = Path('crates/jka-client/src/net/nwh_private.rs')
+          path = Path('crates/jka-client-core/src/net/nwh_private.rs')
           if path.exists():
               raise SystemExit('Private NWH file unexpectedly exists')
           path.write_bytes(base64.b64decode(source, validate=True))
@@ -971,6 +987,18 @@ jobs:
           fi
           echo "PHONON_PATH=$PWD/dist/linux-check/DinurdoJK/dependencies/libphonon.so" >> "$GITHUB_ENV"
 
+      # Slang compiles shaders in the game, loaded from DinurdoJK/dependencies/.
+      - name: Stage pinned Slang 2026.8 runtime
+        if: steps.release.outputs.build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch_slang_runtime.py linux-x86_64 dist/slang
+          for library in dist/slang/*.so; do
+            readelf -h "$library" | grep -q 'Machine:.*Advanced Micro Devices X86-64'
+            if ldd "$library" | grep -q 'not found'; then echo "$library has a missing dependency" >&2; exit 1; fi
+          done
+
       - name: Package and sign updater manifest
         if: steps.release.outputs.build == 'true'
         shell: bash
@@ -987,10 +1015,11 @@ jobs:
           python3 scripts/make_signed_linux_release.py \
             --binary target/release/DinurdoJK \
             --phonon "$PHONON_PATH" \
+            --slang dist/slang \
             --assets assets/dinurdo-assets.pk4 \
             --license /usr/share/common-licenses/Apache-2.0 \
             --out dist/signed-linux --tag "$TAG"
-          test "$(wc -c < dist/signed-linux/release-manifest-linux-x86_64.sig)" -eq 64
+          test "$(wc -c < dist/signed-linux/release-manifest-linux-x86_64-slang.sig)" -eq 64
 
       - name: Upload signed Linux release files for common publisher
         if: steps.release.outputs.build == 'true'

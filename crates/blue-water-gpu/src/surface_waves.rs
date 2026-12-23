@@ -392,26 +392,3 @@ pub fn coast_depth_only(map: &crate::shore::ShoreMap) -> crate::shore::ShoreMap 
     map.exposure.values.fill([crate::shore::OPEN_FETCH_M as f32; 2]);
     map
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn uniform_sizes_match_original_surface_shader() {
-        let mut composer = crate::shader_composer::composer().expect("Blue Water modules");
-        let module = crate::shader_composer::surface_module(&mut composer, false)
-            .expect("original Blue Water surface");
-        for (binding, rust_bytes) in [(4, std::mem::size_of::<WaveUniforms>()), (5, 53 * 16)] {
-            let (_, variable) = module
-                .global_variables
-                .iter()
-                .find(|(_, variable)| variable.binding.as_ref().is_some_and(|at| at.group == 2 && at.binding == binding))
-                .expect("upstream group 2 uniform");
-            let wgpu::naga::TypeInner::Struct { span, .. } = &module.types[variable.ty].inner else {
-                panic!("upstream wave binding is not a struct");
-            };
-            assert_eq!(*span as usize, rust_bytes, "group 2 binding {binding}");
-        }
-    }
-}

@@ -321,8 +321,6 @@ pub(super) enum Reset {
     Physics(u8),
     /// A global ocean setting, indexed by `OceanField`.
     Ocean(u8),
-    /// A per-cascade ocean setting: cascade index, then `OceanField`.
-    OceanCascade(u8, u8),
 }
 
 /// Read-only preview metadata for one settings row affected by a hovered
@@ -395,22 +393,6 @@ pub(super) fn section(ui: &mut egui::Ui, title: &str, detail: &str) {
         painter.galley(detail_rect.left_top(), galley, TEXT_FAINT());
     }
     ui.add_space(4.0);
-}
-
-#[derive(Clone)]
-struct SearchJump {
-    label: String,
-    until: f64,
-    scrolled: bool,
-}
-
-fn search_jump_id() -> egui::Id { egui::Id::new("jka_settings_jump") }
-
-pub(super) fn jump_to_setting(ctx: &egui::Context, label: &str) {
-    let until = ctx.input(|input| input.time) + 2.0;
-    ctx.data_mut(|data| data.insert_temp(search_jump_id(), SearchJump {
-        label: label.to_owned(), until, scrolled: false,
-    }));
 }
 
 /// A full-width banner used for "needs apply" and similar page-level notices.

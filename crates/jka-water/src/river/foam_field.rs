@@ -7,8 +7,8 @@
 //! sizes FoamRT from FoamGrid and stage 16 writes the same half value to both.
 use super::control::Grid;
 
-const LIBRARY: &str = include_str!("foam_field.wgsl");
-const STAGE: &str = include_str!("foam_field_stage.wgsl");
+const LIBRARY: &str = include_str!("slang/foam_field.slang");
+const STAGE: &str = include_str!("slang/foam_field_stage.slang");
 
 /// Pure helper functions, for production kernels and independent diagnostics.
 pub fn library() -> &'static str {

@@ -68,7 +68,7 @@ fn source_water_fog(below: f32, ray: vec3<f32>) -> f32 {
 }
 
 // The colour mix toward the fog colour for a water path of `t` fog distances:
-// the same curve the Source underwater post pass applies (source_underwater.wgsl),
+// the same curve the Source underwater post pass applies (source_underwater.slang),
 // so sand just under the surface matches sand seen from above through the same water.
 // DinurdoJK (not HL2, whose one scalar 1 - exp2(-4.32 t) fades every channel alike):
 // per-channel absorption from the fog colour. Its brightest channel keeps HL2's
@@ -107,7 +107,7 @@ fn source_water_reflection(world: vec3<f32>, up: vec3<f32>, offset: vec2<f32>,
     return jka_lake_reflection(world, up, fallback);
 }
 
-// r_lakeUnderwaterMode 6 (lake.underwater.x == 2): the $bottommaterial,
+// Camera underwater (lake.underwater.x == 1): the $bottommaterial,
 // Water_DX90 with ABOVEWATER=0, REFRACT=1, REFLECT=0 (neither beneath vmt sets
 // $reflecttexture). water_coast01_beneath uses $refractamount 1. The lake's fog is applied by the underwater post pass.
 fn source_water_beneath(input: VertexOut, n: vec3<f32>) -> vec4<f32> {
@@ -142,23 +142,16 @@ fn source_water_beneath(input: VertexOut, n: vec3<f32>) -> vec4<f32> {
 fn jka_source_water_fragment(input: VertexOut) -> @location(0) vec4<f32> {
     if !jka_water_contains(input.world.xz) { discard; }
     let below = camera.position.y < input.world.y;
-    let source_beneath = lake.underwater.x > 1.5 && below;
+    let source_beneath = lake.underwater.x > 0.5 && below;
     // Fluid Ninja lake wake (player-following window): normal tilt + foam.
     var ninja = jka_lake_ninja_wake(input.world.xz);
     ninja.z = max(ninja.z, jka_lake_host_foam(input.world.xz));
-    // Caustics LOD: surface position derivatives, taken before any branch.
-    let caustic_gx = dpdx(input.world.xz);
-    let caustic_gy = dpdy(input.world.xz);
     let n = source_water_normal(input.world.xz, source_beneath, ninja.xy);
     if source_beneath {
         return source_water_beneath(input, n);
     }
     let up = normalize(vec3<f32>(n.x, n.z, n.y));
     let view = normalize(camera.position - input.world);
-    // Godot fog / Fluid Ninja underwater modes: the shared lake submerged view.
-    if lake.underwater.x > 0.5 && below {
-        return lake_underwater(input, up, view);
-    }
     let size = vec2<i32>(textureDimensions(scene_depth));
     let pixel = clamp(vec2<i32>(input.clip.xy), vec2<i32>(0), size - 1);
     let behind = behind_at(pixel, input.world, input.depth.x);
@@ -215,20 +208,6 @@ fn jka_source_water_fragment(input: VertexOut) -> @location(0) vec4<f32> {
         water_body_light = mix(vec3<f32>(1.0), min(incident / PI, vec3<f32>(1.0)), jka_water_sky_admission(input.world.xz));
     }
     var refraction = mix(textureLoad(scene_color, refract_pixel, 0).rgb, jka_boundary.shelf.rgb * water_body_light, shelf);
-    // r_lakeCaustics: Fluid Ninja caustics on the bed under the water, before
-    // the depth fade so deeper water dims them.
-    if lake.appearance.z > 0.5 && !behind.open {
-        let bed_depth = textureLoad(scene_depth, refract_pixel, 0);
-        if bed_depth > 0.0 {
-            let bed_ndc = (vec2<f32>(refract_pixel) + 0.5) / vec2<f32>(size)
-                * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
-            let bed_h = camera.inverse_view_projection * vec4<f32>(bed_ndc, bed_depth, 1.0);
-            let bed = bed_h.xyz / bed_h.w;
-            if bed.y < input.world.y {
-                refraction *= jka_lake_ninja_caustics(bed, input.world, caustic_gx, caustic_gy);
-            }
-        }
-    }
     refraction = mix(refraction, lake.deep_color.rgb * water_body_light, fog_color_mix);
 
     let sky_dir = reflect(-view, up);

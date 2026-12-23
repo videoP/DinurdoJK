@@ -14,12 +14,12 @@ macro_rules! eprintln {
     ($($arg:tt)*) => { jka_render_core::log::write_line(true, format_args!($($arg)*)) };
 }
 
+use jka_client_base::filesystem_paths;
+
 pub mod chat_llm;
 pub mod chat_translation;
-pub mod clipboard;
 pub mod credential_store;
 pub mod display_gamma;
-pub mod filesystem_paths;
 pub mod frontend_cache_color;
 pub mod jk2_diagnostics;
 pub mod neon_menu;

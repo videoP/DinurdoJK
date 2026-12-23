@@ -141,10 +141,10 @@ impl Probe {
             bind_group_layouts: &[Some(&surface.body_layout), Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("river ambience"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("river_ambience.wgsl").into()),
-        });
+        let shader_source = include_str!("slang/river_ambience.slang");
+        let shader = |entry: &str, stage: crate::shader_host::Stage| {
+            crate::shader_host::module(device, &shader_source, entry, stage)
+        };
         let target = || {
             Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba32Float,
@@ -156,13 +156,13 @@ impl Probe {
             label: Some("river ambience"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &shader("vs", crate::shader_host::Stage::Vertex),
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &shader("fs", crate::shader_host::Stage::Fragment),
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[target(), target()],

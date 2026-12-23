@@ -28,8 +28,6 @@ fn river_color(s: &mut RiverSettings, n: u32) -> Option<&mut f32> {
         1 => &mut s.water.scattering[channel],
         2 => &mut s.water.water_albedo[channel],
         3 => &mut s.foam.base_color[channel],
-        4 => &mut s.ninja_underwater.distance_color[channel],
-        5 => &mut s.ninja_underwater.caustics_color[channel],
         _ => return None,
     })
 }
@@ -55,7 +53,6 @@ impl App {
             // Underwater optics are a viewer preference: also the defaults.
             let mut defaults = self.video.river_settings;
             defaults.underwater_optics = s.underwater_optics;
-            defaults.ninja_underwater = s.ninja_underwater;
             defaults.underwater_color = s.underwater_color;
             defaults.underwater_visibility = s.underwater_visibility;
             defaults.underwater_darkening = s.underwater_darkening;
@@ -397,30 +394,29 @@ impl App {
         };
 
         rows.section("Underwater");
-        let ninja = jka_river::river_ninja::FLUID_NINJA_INCLUDED;
-        let mut options = vec![(0u8, "A · Original"), (1, "B · Shared")];
-        if ninja {
-            options.push((crate::river_settings::FLUID_NINJA_UNDERWATER, "Fluid Ninja"));
-        }
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                let mode = match k { 0 => 0, 1 => 1, _ => crate::river_settings::FLUID_NINJA_UNDERWATER };
-                app.edit_river(|s| s.underwater_optics = mode);
-            }),
-            "Underwater optics",
-            "Look below the solved water surface. Shared adds a waterline tint to Original. Fluid Ninja uses the Green Murky material with animated caustics, depth tint and distortion. Underwater blur uses the depth-of-field setting.",
-            "r_riverUnderwaterOptics", &options.iter().map(|(_, l)| *l).collect::<Vec<_>>(),
-            options.iter().position(|(m, _)| *m == s.underwater_optics).unwrap_or(usize::MAX));
-        if s.underwater_optics == crate::river_settings::FLUID_NINJA_UNDERWATER && ninja {
-            let dn = d.ninja_underwater;
-            color(rows, 4, "Distance tint", "Fluid Ninja DistanceColor. Color the water fades toward with distance.", s.ninja_underwater.distance_color, dn.distance_color);
-            river!("Distance haze", "Fluid Ninja DistanceMult. Lower values let you see farther through the water.", [ninja_underwater.distance_mult], 0.0, 0.6, 0.005);
-            river!("Brightness", "Fluid Ninja GlobalBrightness. Multiplier for the submerged view.", [ninja_underwater.brightness], 0.0, 2.0, 0.01);
-            river!("Distortion", "Fluid Ninja VisualDistortIntensity. Animated screen-space bending.", [ninja_underwater.distortion], 0.0, 0.05, 0.001);
-            color(rows, 5, "Caustics tint", "Fluid Ninja CausticsColor. Tint of the projected light when the caustics texture is installed.", s.ninja_underwater.caustics_color, dn.caustics_color);
-            river!("Caustics intensity", "Fluid Ninja CausticsMult. Strength of the projected light.", [ninja_underwater.caustics_mult], 0.0, 200.0, 0.5);
+        rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_river(|s| s.underwater_optics = k.min(1) as u8) }),
+            "Underwater effects",
+            "View below the river surface. Source: Half-Life 2's water fog in the colors below. Tidewater: the Tidewater ocean's water medium. Underwater blur uses the depth-of-field setting.",
+            "r_riverUnderwaterOptics", &["Source", "Tidewater"], usize::from(s.underwater_optics));
+        rows.set_default(Some(Value::Index(usize::from(RiverSettings::default().underwater_optics))));
+        if s.underwater_optics == crate::river_settings::TIDEWATER_UNDERWATER {
+            // One Tidewater medium: shared with the Tidewater ocean.
+            let (o, od) = (&self.video.ocean_settings, crate::ocean::OceanSettings::default());
+            rows.color(act(|app, value| if let Value::Color(rgb) = value { app.edit_shared_ocean(|o| o.tidewater.water_color = rgb) }),
+                "Water color", "Transmitted light through 5 m of water at clarity 1. Shared with the Tidewater ocean. Linear RGB.",
+                "r_tidewaterWaterColor", o.tidewater.water_color, &[]);
+            rows.set_default(Some(Value::Color(od.tidewater.water_color)));
+            rows.color(act(|app, value| if let Value::Color(rgb) = value { app.edit_shared_ocean(|o| o.tidewater.scattering_color = rgb) }),
+                "Scattering color", "Color and strength of in-scattered light. Shared with the Tidewater ocean. Linear RGB.",
+                "r_tidewaterScatteringColor", o.tidewater.scattering_color, &[]);
+            rows.set_default(Some(Value::Color(od.tidewater.scattering_color)));
+            rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.hybrid_transparency = n) }),
+                "Clarity", "Lower is murkier. Shared ocean transparency.",
+                "r_hybridTransparency", o.hybrid_transparency.clamp(0.3, 2.0), 0.3, 2.0, 0.01);
+            rows.set_default(Some(Value::Number(od.hybrid_transparency)));
         } else {
-            color(rows, 0, "Underwater color", "Fog tint below the water surface. For Original and Shared (sRGB).", s.underwater_color, d.underwater_color);
-            river!("Underwater visibility", "Distance where blue transmission falls to 5%. In map units; red and green fade sooner, as in Hybrid ocean.", [underwater_visibility], 1.0, 65536.0, 1.0);
+            color(rows, 0, "Underwater color", "Fog color below the water surface (sRGB).", s.underwater_color, d.underwater_color);
+            river!("Underwater visibility", "Distance where blue transmission falls to 5%. In map units; red and green fade sooner.", [underwater_visibility], 1.0, 65536.0, 1.0);
             river!("Underwater darkening depth", "Downwelling-light depth distance in map units. Larger values darken more slowly.", [underwater_darkening], 1.0, 65536.0, 1.0);
         }
         rows.cvar_switch("Underwater reflections",

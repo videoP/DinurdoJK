@@ -77,7 +77,6 @@ const FADE_IN_SECS: f32 = 0.12;
 const FADE_OUT_SECS: f32 = 0.32;
 /// Brushing past the card edge should not flicker it.
 const LEAVE_GRACE: Duration = Duration::from_millis(140);
-const FLASH: Duration = Duration::from_millis(1800);
 const LABEL_DOUBLE_CLICK: Duration = Duration::from_millis(450);
 const MAX_RESULTS: usize = 80;
 
@@ -728,6 +727,25 @@ struct NumberEditing {
     edit: FieldEdit,
 }
 
+/// The row a search match opened at.
+struct SearchFlash {
+    label: String,
+    cvar: &'static str,
+    /// The picked setting, when the current settings hide its row.
+    hidden: Option<&'static str>,
+    at: Instant,
+    /// Not scrolled to yet (the tick does it once the page is up).
+    scroll: bool,
+}
+
+impl SearchFlash {
+    fn row(&self, items: &[Item]) -> Option<usize> {
+        let labelled = |item: &Item| matches!(&item.kind, ItemKind::Row { label, .. } if *label == self.label);
+        items.iter().position(|item| labelled(item) && !self.cvar.is_empty() && item.cvar.eq_ignore_ascii_case(self.cvar))
+            .or_else(|| items.iter().position(labelled))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SettingsScroll {
     Rows,
@@ -753,7 +771,7 @@ pub(in crate::app) struct SettingsPageUi {
     inside: bool,
     left_at: Option<Instant>,
     last_tick: Option<Instant>,
-    flash: Option<(String, Instant)>,
+    flash: Option<SearchFlash>,
     text: Option<TextEditing>,
     /// Whether a translation API key is stored (read lazily by the tick).
     translation_key_saved: bool,
@@ -854,7 +872,7 @@ impl App {
         let mut rows = Rows::default();
         let video = tab == SETUP_TAB_VIDEO;
         let studio_section = ui.studio.filter(|_| studio);
-        let (title, summary) = if !query.is_empty() {
+        let (title, mut summary) = if !query.is_empty() {
             self.settings_search_rows(&mut rows, query)
         } else if let Some(section) = studio_section {
             self.studio_rows(&mut rows, section)
@@ -950,9 +968,19 @@ impl App {
             (None, None)
         };
         let count = rows.items.len();
-        let flash = ui.flash.as_ref().and_then(|(label, _)| rows.items.iter().position(|item| {
-            matches!(&item.kind, ItemKind::Row { label: row, .. } if row == label)
-        }));
+        let flash = ui.flash.as_ref()
+            .and_then(|flash| Some((flash.row(&rows.items)?, flash.at.elapsed().as_secs_f32())));
+        let hidden = ui.flash.as_ref().and_then(|flash| flash.hidden).filter(|hidden| !rows.items.iter()
+            .any(|item| matches!(&item.kind, ItemKind::Row { label, .. } if label == hidden)));
+        if let Some(hidden) = hidden {
+            // The first sentence is the highlighted row's subtitle.
+            let why = format!("\"{hidden}\" is hidden by the current settings. ");
+            match flash {
+                Some((i, _)) => rows.items[i].help
+                    .insert_str(0, &format!("{why}This is the closest setting shown on this page. ")),
+                None => summary.insert_str(0, &why),
+            }
+        }
         let studio_rail = if studio { studio::STUDIO_RAIL.len() } else { 0 };
         let mut rail: Vec<String> = Vec::new();
         let mut rail_heads = Vec::new();
@@ -1198,12 +1226,31 @@ impl App {
             ui.number = None;
             ui.drag = None;
             ui.scroll_drag = None;
+            // Leaving the page ends its search highlight.
+            if ui.flash.as_ref().is_some_and(|flash| !flash.scroll) {
+                ui.flash = None;
+            }
             publish = true;
         }
+        if self.settings_page.flash.as_ref().is_some_and(|flash| flash.scroll) {
+            let target = self.settings_layout()
+                .and_then(|(view, _, l)| view.flash.map(|(i, _)| (i, page::scroll_to(&l, &view, i))));
+            let ui = &mut self.settings_page;
+            if let Some((i, scroll)) = target {
+                ui.scroll = scroll;
+                ui.detail = Some(i);
+                ui.hover = None;
+            }
+            if let Some(flash) = ui.flash.as_mut() {
+                flash.scroll = false;
+            }
+            publish = true;
+        }
+        let ui = &mut self.settings_page;
         let dt = ui.last_tick.map_or(0.0, |at| now.duration_since(at).as_secs_f32()).min(0.1);
         ui.last_tick = Some(now);
         let hold = ui.inside || ui.drag.is_some() || ui.scroll_drag.is_some() || ui.open.is_some() || ui.focus || ui.number.is_some()
-            || ui.left_at.is_some_and(|at| now.duration_since(at) < LEAVE_GRACE);
+            || ui.flash.is_some() || ui.left_at.is_some_and(|at| now.duration_since(at) < LEAVE_GRACE);
         let before = ui.reveal;
         ui.reveal = if join {
             1.0
@@ -1213,9 +1260,13 @@ impl App {
             (ui.reveal - dt / FADE_OUT_SECS).max(0.0)
         };
         publish |= (ui.reveal - before).abs() > 1e-4;
-        if ui.flash.as_ref().is_some_and(|(_, at)| now.duration_since(*at) > FLASH) {
-            ui.flash = None;
-            publish = true;
+        if let Some(age) = ui.flash.as_ref().map(|flash| now.duration_since(flash.at).as_secs_f32()) {
+            if age >= page::FLASH_SECS {
+                ui.flash = None;
+                publish = true;
+            } else {
+                publish |= page::flash_moving(age);
+            }
         }
         if publish {
             self.publish_ui();
@@ -2097,13 +2148,26 @@ impl App {
             Id::Controls(id) => self.apply_controls_setting(id, value),
             Id::SearchResult(index) => {
                 let query = self.settings_page.search.trim().to_owned();
-                if let Some(label) = self.open_settings_search_hit(&query, index) {
+                if let Some(target) = self.open_settings_search_hit(&query, index) {
                     let ui = &mut self.settings_page;
                     ui.studio = None;
                     ui.search.clear();
                     ui.focus = false;
                     ui.hover = None;
-                    ui.flash = Some((label.to_owned(), Instant::now()));
+                    ui.flash = None;
+                    // The page as it now stands decides which row can be shown.
+                    let items = self.settings_model().map(|(view, _)| view.items).unwrap_or_default();
+                    let shown = |wanted: &str| items.iter()
+                        .any(|item| matches!(&item.kind, ItemKind::Row { label, .. } if label == wanted));
+                    let label = std::iter::once(target.label).chain(target.nearby.iter().copied())
+                        .find(|label| shown(label));
+                    self.settings_page.flash = Some(SearchFlash {
+                        label: label.unwrap_or(target.wanted).to_owned(),
+                        cvar: if label == Some(target.label) { target.cvar } else { "" },
+                        hidden: (label != Some(target.wanted)).then_some(target.wanted),
+                        at: Instant::now(),
+                        scroll: true,
+                    });
                 }
             }
         }

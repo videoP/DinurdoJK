@@ -21,6 +21,7 @@ pub mod native {
 pub mod geometry;
 pub mod foam_texture;
 pub mod shader_composer;
+pub mod shader_host;
 pub mod original_surface;
 pub mod submerged_mesh;
 pub mod scene_copy;

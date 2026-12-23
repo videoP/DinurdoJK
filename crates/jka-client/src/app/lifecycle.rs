@@ -149,6 +149,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.applied_resolution_mode = self.video.resolution_mode;
         self.applied_grass = self.video.grass;
         self.applied_ocean = self.video.ocean;
+        self.applied_reef = self.video.ocean_settings.reef.enabled();
         self.reset_egui_for_window(&window);
         let initial = self.render_snapshot();
         let initial_ui = self.ui_snapshot();
@@ -1332,8 +1333,6 @@ impl ApplicationHandler<UserEvent> for App {
                 self.demo_without_world = false;
                 if self.map_name != name {
                     self.promoted_oceans.clear();
-                    self.promoted_ocean_overrides.clear();
-                    self.ocean_settings_target = -1;
                 }
                 self.map_name = name.clone();
                 self.triangles = map.triangles;
@@ -1356,7 +1355,6 @@ impl ApplicationHandler<UserEvent> for App {
                     self.apply_relighting_celestial_time(self.video.relight_time);
                 }
                 self.map_authored_oceans = map.authored_oceans.clone();
-                self.authored_ocean_preview = false;
                 // jaPRO sailing prediction: this map's markers, then (in
                 // refresh_authored_oceans) the server's CS_SAILING_OCEANS state.
                 jka_movement::sailing_load(&map.sailing_spawns);
@@ -1616,8 +1614,13 @@ impl ApplicationHandler<UserEvent> for App {
                 // including archived settings loaded before session creation.
                 self.normalize_ocean_settings();
                 self.render_command(RenderCommand::SetOceanSettings(self.effective_ocean_settings()));
+                // The upload builds the reef only when these settings enable it.
+                self.applied_reef = self.video.ocean_settings.reef.enabled();
                 self.river_editor.clear();
                 self.render_command(RenderCommand::SetOceanEnabled(self.video.ocean));
+                // The server's weather is already queued; waiting for the first
+                // presented frame would recompile the new world for it.
+                self.process_server_world_effects();
                 // Apply the configured effects before upload so the world is
                 // compiled for their scene format on its first upload.
                 self.sync_post_effects();
@@ -1794,12 +1797,8 @@ impl ApplicationHandler<UserEvent> for App {
                         // still rebuild. The flag must be visible rather than
                         // falsely claiming the resident path succeeded.
                         self.coastal_debug_sent = None;
-                        self.coastal_live_sent = None;
+                        self.shore_source_sent = None;
                         self.promoted_oceans = upload_timings.promoted_oceans.clone();
-                        self.promoted_ocean_overrides.clear();
-                        self.render_command(RenderCommand::SetPromotedOceanSettings(
-                            self.promoted_ocean_overrides.clone(),
-                        ));
                         rverbose!(1,
                             "[SHADER REMAP] full compatibility reconstruction {:.2} ms; first visible frame {:.2} ms",
                             upload_ms, first_frame_ms,
@@ -1834,22 +1833,10 @@ impl ApplicationHandler<UserEvent> for App {
                 // The renderer clears map-relative debug geometry on every
                 // upload, including reloads whose promoted descriptors match.
                 self.coastal_debug_sent = None;
-                self.coastal_live_sent = None;
+                self.shore_source_sent = None;
                 if self.promoted_oceans != upload_timings.promoted_oceans {
                     self.promoted_oceans = upload_timings.promoted_oceans.clone();
-                    self.promoted_ocean_overrides.clear();
-                    let eye = self.camera.position.to_array();
-                    self.ocean_settings_target = self.promoted_oceans.iter().min_by(|a,b| {
-                        let distance = |p: &crate::ocean::appearance::PromotedOcean| {
-                            let s = p.surface;
-                            (eye[0]-eye[0].clamp(s.minimum[0],s.maximum[0])).powi(2)
-                                +(eye[2]-eye[2].clamp(s.minimum[1],s.maximum[1])).powi(2)
-                                +(eye[1]-s.plane_height).powi(2)
-                        };
-                        distance(a).total_cmp(&distance(b))
-                    }).map_or(-1, |p| p.index as i32);
                 }
-                self.render_command(RenderCommand::SetPromotedOceanSettings(self.promoted_ocean_overrides.clone()));
                 if self.map_edit_preview_request_id == Some(request_id) {
                     if let Some(collision) = self.map_edit_preview_pending_collision.take() {
                         self.map_collision = Some(collision.clone());
@@ -2051,12 +2038,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if crate::logging::renderer_verbose_enabled(2) {
                     self.push_console_line(format!(
-                        "^6[OCEAN MESH]^7 promoted water surfaces {} | clipmap {} verts / {} tris, inner cell {:.0}u, outer cell {:.0}u",
+                        "^6[OCEAN]^7 promoted water surfaces {}",
                         upload_timings.ocean_water_batches,
-                        upload_timings.ocean_clipmap_vertices,
-                        upload_timings.ocean_clipmap_tris,
-                        upload_timings.ocean_clipmap_spacing,
-                        upload_timings.ocean_coarsest_spacing,
                     ));
                 }
                 if crate::logging::renderer_verbose_enabled(2) || self.vote_map_preload_mode == 3 {

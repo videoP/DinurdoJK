@@ -80,6 +80,14 @@ record NGX DLSS. wgpu 30 exposes no public way to reach it. Descriptor heaps
 are set per pass in wgpu-hal DX12, so NGX changing them in a pass-free encoder
 is harmless.
 
+## NVIDIA key query clobbers `rdi` (2026-12-22)
+
+`src/vulkan/pipeline_binaries.rs` calls `vkGetPipelineKeyKHR` only through
+`call_get_key`. NVIDIA 32.0.16.2101 returns from the global key query with the low
+32 bits of the callee-saved register `rdi` zeroed (checked with a debugger before and
+after the call). The game then crashed at startup on Vulkan whenever rustc kept a live
+pointer in `rdi` there. Keep the wrapper `inline(never)`.
+
 # winit vendor
 
 `winit-0.30.13` is the crates.io release with one change in
@@ -144,3 +152,49 @@ of `vkDeviceWaitIdle`. See `DX12_INTEGRATION.md`.
 `Cargo.lock` pins `bindgen 0.73.2` to `prettyplease 0.3.0`: Cargo otherwise
 pairs it with `prettyplease 0.2.37` (syn 2) while bindgen itself resolves to
 syn 3, which fails to compile.
+
+# naga vendor
+
+naga 30.0.0 as published, with six changes marked "DinurdoJK patch":
+
+- `src/front/spv/image.rs`: a SPIR-V size query on an arrayed image returns the
+  layer count after the size. Upstream returns the size alone, so reading the
+  layer component fails validation on the Slang DX12/Metal bridge.
+- `src/front/spv/image.rs`: a gather on a depth image is not splatted again.
+  It already returns four values, so the splat made the module invalid.
+- `src/back/hlsl/writer.rs`: 32-bit float literals are written with an `f`
+  suffix. Unsuffixed, DXC can type an all-literal expression as `double`, and
+  `log` then fails DXIL validation.
+- `src/front/spv` (`LoopBreak`, `LoopExit`): a SPIR-V branch out of a loop from
+  inside a switch leaves the loop. Upstream turns it into a `break` of the
+  switch, so the loop never ends and the GPU hangs (gfx-rs/wgpu#11163).
+- `src/front/spv` (`in_scope`): loop-body values used by the loop's continuing
+  block are spilled to locals. The backends print that block before the body and
+  evaluated such values again, from phi variables that had already changed.
+- `src/back/hlsl` (`FragmentInput`): a vertex stage can be paired with a
+  fragment stage that did not come from Naga. Its unread outputs are dropped as
+  usual, and the rest take the fragment stage's interpolation modes.
+
+# wgpu-hal: source-numbered Slang SPIR-V on Vulkan (DinurdoJK patch)
+
+`src/vulkan/logical_spirv.rs`: passthrough SPIR-V whose header schema word is
+`DJK_LOGICAL_SPIRV_SCHEMA` keeps the binding numbers of its source. When a
+pipeline is created they are renumbered to its layout's physical bindings, and
+each resource is checked against the layout entry (kind, access, dimension,
+format, visibility); a mismatch is a pipeline error. Naga is not involved.
+
+`src/dx12/logical_hlsl.rs` is the DX12 counterpart, for HLSL printed by Slang
+and wrapped by the client's `slang_hlsl.rs`. At pipeline creation it fills in
+the registers, the sampler heap slots, the draw constants, and the vertex
+outputs that the fragment stage reads. Arrays and dynamic storage offsets are
+refused.
+
+wgpu-core (`StageIo::unknown_varyings`): a fragment stage after a passthrough
+vertex stage is no longer checked against the vertex buffer attributes.
+
+# wgpu-core: depth bindings read as float (DinurdoJK patch)
+
+`src/validation.rs` accepts a shader `texture_2d<f32>` (also multisampled)
+against a `Depth` bind group layout entry. Slang declares a depth texture it
+only loads as a float texture, and the DX12/Metal SPIR-V bridge is validated
+by wgpu-core, unlike Vulkan passthrough.

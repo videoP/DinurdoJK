@@ -32,8 +32,8 @@
 //! 150..500 cm.
 use super::foam_field::{self, EmissionInputs};
 
-const COMMON: &str = include_str!("secondary_common.wgsl");
-const KERNEL: &str = include_str!("secondary.wgsl");
+const KERNEL: &str = include_str!("slang/secondary.slang");
+const COMMON_SLANG: &str = include_str!("slang/secondary_common.slang");
 
 /// Bytes per particle (`RiverSprayParticle`: five vec4).
 pub const PARTICLE_BYTES: u64 = 80;
@@ -148,60 +148,48 @@ pub fn shader() -> String {
 /// Particle layout, random numbers, LUTs and constants without bindings, for
 /// the sprite draw composed into another module.
 pub fn library() -> String {
+    format!("{}\n{COMMON_SLANG}", constants())
+}
+
+/// The Slang constants of the particle library.
+fn constants() -> String {
     let f = |v: f32| format!("{v:?}");
-    let array = |name: &str, values: &[f32]| {
-        format!(
-            "const {name}: array<f32,{}> = array<f32,{}>({});",
-            values.len(),
-            values.len(),
-            values.iter().map(|v| f(*v)).collect::<Vec<_>>().join(",")
-        )
+    let floats = |values: &[f32]| values.iter().map(|v| f(*v)).collect::<Vec<_>>();
+    let vector = |kind: &str, parts: &[f32]| format!("{kind}({})", floats(parts).join(","));
+    let scalar = |name: &str, kind: &str, value: String| format!("static const {kind} {name} = {value};");
+    let array = |name: &str, kind: &str, values: Vec<String>| {
+        format!("static const {kind} {name}[{}] = {{{}}};", values.len(), values.join(","))
     };
-    let constants = [
-        array("RIVER_SPRAY_ALPHA_LUT", &ALPHA_LUT),
-        array("RIVER_SPRAY_SIZE_LUT", &SIZE_LUT),
-        format!("const RIVER_SPRAY_ALPHA_COUNT: u32 = {}u;", ALPHA_LUT.len()),
-        format!("const RIVER_SPRAY_SIZE_COUNT: u32 = {}u;", SIZE_LUT.len()),
-        format!("const RIVER_SPRAY_LIFETIME: f32 = {};", f(LIFETIME)),
-        format!("const RIVER_SPRAY_SIZE_RANGE: vec2<f32> = vec2<f32>({},{});", f(SPRITE_SIZE_RANGE[0]), f(SPRITE_SIZE_RANGE[1])),
-        format!("const RIVER_SPRAY_ROTATION_RANGE: vec2<f32> = vec2<f32>({},{});", f(SPRITE_ROTATION_RANGE[0]), f(SPRITE_ROTATION_RANGE[1])),
-        format!("const RIVER_SPRAY_ROTATION_RATE: vec2<f32> = vec2<f32>({},{});", f(ROTATION_RATE_RANGE[0]), f(ROTATION_RATE_RANGE[1])),
-        format!("const RIVER_SPRAY_NEAR_FAR: vec2<f32> = vec2<f32>({},{});", f(NEAR_FAR_MAXIMUM[0]), f(NEAR_FAR_MAXIMUM[1])),
-        format!("const RIVER_SPRAY_REFERENCE_FOV: f32 = {};", f((MAXIMUM_FOV_DEGREES * 0.5).to_radians().tan())),
-        format!("const RIVER_SPRAY_GRAVITY: vec3<f32> = vec3<f32>({},{},{});", f(GRAVITY[0]), f(GRAVITY[1]), f(GRAVITY[2])),
-        format!("const RIVER_SPRAY_BUOYANCY: vec3<f32> = vec3<f32>({},{},{});", f(BUBBLE_BUOYANCY[0]), f(BUBBLE_BUOYANCY[1]), f(BUBBLE_BUOYANCY[2])),
-        format!("const RIVER_SPRAY_HIDDEN: i32 = {HIDDEN_VISIBILITY_TAG};"),
-        format!("const RIVER_SPRAY_REJECTION_SAMPLES: i32 = {REJECTION_SAMPLES};"),
-        format!("const RIVER_SPRAY_SEED_FLOAT: i32 = {SEED_FLOAT};"),
-        format!("const RIVER_SPRAY_SEED_VECTOR2: i32 = {SEED_VECTOR2};"),
-        format!("const RIVER_SPRAY_SEED_RECYCLER: i32 = {SEED_RECYCLER_CALL};"),
-        format!(
-            "const RIVER_SPRAY_CRITERIA: array<vec4<f32>,4> = array<vec4<f32>,4>(vec4<f32>({},{},{},0.0),vec4<f32>({},{},{},0.0),vec4<f32>({},{},{},0.0),vec4<f32>({},{},{},0.0));",
-            f(VORTICITY.0[0]), f(VORTICITY.0[1]), f(VORTICITY.1),
-            f(VELOCITY.0[0]), f(VELOCITY.0[1]), f(VELOCITY.1),
-            f(CURVATURE.0[0]), f(CURVATURE.0[1]), f(CURVATURE.1),
-            f(DEPTH_DIFFERENCE.0[0]), f(DEPTH_DIFFERENCE.0[1]), f(DEPTH_DIFFERENCE.1),
-        ),
-        format!("const RIVER_SPRAY_SPEED_GATE: vec2<f32> = vec2<f32>({},{});", f(RESTRICT_SPEED[0]), f(RESTRICT_SPEED[1])),
-        format!(
-            "const RIVER_SPRAY_EMISSION: vec4<f32> = vec4<f32>({},{},{},{});",
-            f(EMISSION_MULT), f(MAX_EMISSION), f(MIN_EMIT_AMOUNT), f(MIN_WATER_DEPTH)
-        ),
-        format!(
-            "const RIVER_SPRAY_SPAWN_VELOCITY: vec3<f32> = vec3<f32>({},{},{});",
-            f(NORMAL_VELOCITY_MAGNITUDE), f(FLUID_VELOCITY_MAGNITUDE), f(VELOCITY_MULT)
-        ),
-        {
-            use material as m;
-            format!(
-                "const RIVER_SPRAY_BASE_COLOR: vec3<f32> = vec3<f32>({},{},{});\nconst RIVER_SPRAY_MATERIAL: vec4<f32> = vec4<f32>({},{},{},{});\nconst RIVER_SPRAY_MASK: vec4<f32> = vec4<f32>({},{},{},{});",
-                f(m::BASE_COLOR[0]), f(m::BASE_COLOR[1]), f(m::BASE_COLOR[2]),
-                f(m::OPACITY_MULT), f(m::DISTORTION_STRENGTH), f(m::DISTORTION_SCALE), f(m::NOISE_CENTRE),
-                f(m::SPHERE_RADIUS), f(m::SPHERE_HARDNESS), f(m::NORMAL_SPHERE_RADIUS), f(m::NORMAL_FLATNESS),
-            )
-        },
-    ];
-    format!("{}\n{COMMON}", constants.join("\n"))
+    use material as m;
+    let criterion = |c: ([f32; 2], f32)| vector("float4", &[c.0[0], c.0[1], c.1, 0.0]);
+    [
+        array("RIVER_SPRAY_ALPHA_LUT", "float", floats(&ALPHA_LUT)),
+        array("RIVER_SPRAY_SIZE_LUT", "float", floats(&SIZE_LUT)),
+        scalar("RIVER_SPRAY_ALPHA_COUNT", "uint", format!("{}u", ALPHA_LUT.len())),
+        scalar("RIVER_SPRAY_SIZE_COUNT", "uint", format!("{}u", SIZE_LUT.len())),
+        scalar("RIVER_SPRAY_LIFETIME", "float", f(LIFETIME)),
+        scalar("RIVER_SPRAY_SIZE_RANGE", "float2", vector("float2", &SPRITE_SIZE_RANGE)),
+        scalar("RIVER_SPRAY_ROTATION_RANGE", "float2", vector("float2", &SPRITE_ROTATION_RANGE)),
+        scalar("RIVER_SPRAY_ROTATION_RATE", "float2", vector("float2", &ROTATION_RATE_RANGE)),
+        scalar("RIVER_SPRAY_NEAR_FAR", "float2", vector("float2", &NEAR_FAR_MAXIMUM)),
+        scalar("RIVER_SPRAY_REFERENCE_FOV", "float", f((MAXIMUM_FOV_DEGREES * 0.5).to_radians().tan())),
+        scalar("RIVER_SPRAY_GRAVITY", "float3", vector("float3", &GRAVITY)),
+        scalar("RIVER_SPRAY_BUOYANCY", "float3", vector("float3", &BUBBLE_BUOYANCY)),
+        scalar("RIVER_SPRAY_HIDDEN", "int", HIDDEN_VISIBILITY_TAG.to_string()),
+        scalar("RIVER_SPRAY_REJECTION_SAMPLES", "int", REJECTION_SAMPLES.to_string()),
+        scalar("RIVER_SPRAY_SEED_FLOAT", "int", SEED_FLOAT.to_string()),
+        scalar("RIVER_SPRAY_SEED_VECTOR2", "int", SEED_VECTOR2.to_string()),
+        scalar("RIVER_SPRAY_SEED_RECYCLER", "int", SEED_RECYCLER_CALL.to_string()),
+        array("RIVER_SPRAY_CRITERIA", "float4",
+            vec![criterion(VORTICITY), criterion(VELOCITY), criterion(CURVATURE), criterion(DEPTH_DIFFERENCE)]),
+        scalar("RIVER_SPRAY_SPEED_GATE", "float2", vector("float2", &RESTRICT_SPEED)),
+        scalar("RIVER_SPRAY_EMISSION", "float4", vector("float4", &[EMISSION_MULT, MAX_EMISSION, MIN_EMIT_AMOUNT, MIN_WATER_DEPTH])),
+        scalar("RIVER_SPRAY_SPAWN_VELOCITY", "float3", vector("float3", &[NORMAL_VELOCITY_MAGNITUDE, FLUID_VELOCITY_MAGNITUDE, VELOCITY_MULT])),
+        scalar("RIVER_SPRAY_BASE_COLOR", "float3", vector("float3", &m::BASE_COLOR)),
+        scalar("RIVER_SPRAY_MATERIAL", "float4", vector("float4", &[m::OPACITY_MULT, m::DISTORTION_STRENGTH, m::DISTORTION_SCALE, m::NOISE_CENTRE])),
+        scalar("RIVER_SPRAY_MASK", "float4", vector("float4", &[m::SPHERE_RADIUS, m::SPHERE_HARDNESS, m::NORMAL_SPHERE_RADIUS, m::NORMAL_FLATNESS])),
+    ]
+    .join("\n")
 }
 
 /// Niagara rand3 (NiagaraEmitterInstanceShader.usf): 3 normalized floats from

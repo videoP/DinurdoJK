@@ -336,22 +336,24 @@ fn motion_direction_yaw(input: ThirdPersonViewInput) -> Option<f32> {
         .then(|| input.velocity[1].atan2(input.velocity[0]).to_degrees())
 }
 
+fn camera_query(start: [f32; 3], end: [f32; 3], pass_entity: i32) -> TraceQuery {
+    TraceQuery {
+        start,
+        mins: [-CAMERA_SIZE; 3],
+        maxs: [CAMERA_SIZE; 3],
+        end,
+        pass_entity,
+        mask: MASK_CAMERACLIP,
+    }
+}
+
 fn camera_trace_with_fraction<W: TraceWorld>(
     world: &mut W,
     start: [f32; 3],
     end: [f32; 3],
     pass_entity: i32,
 ) -> ([f32; 3], f32) {
-    let mins = [-CAMERA_SIZE; 3];
-    let maxs = [CAMERA_SIZE; 3];
-    let trace = world.trace(TraceQuery {
-        start,
-        mins,
-        maxs,
-        end,
-        pass_entity,
-        mask: MASK_CAMERACLIP,
-    });
+    let trace = world.trace(camera_query(start, end, pass_entity));
     (trace.end, trace.fraction)
 }
 
@@ -478,9 +480,7 @@ fn update_camera_damp<W: TraceWorld>(
     focus_angles: [f32; 3],
     forward: [f32; 3],
 ) {
-    // CG_UpdateThirdPersonCameraDamp, ordinary on-foot path.  OpenJK has a
-    // special mover re-lerp/retrace branch after this trace; that branch must
-    // wait for the client entity/mover collision layer instead of being faked.
+    // CG_UpdateThirdPersonCameraDamp, ordinary on-foot path.
     let (_, ideal_target) = ideal_target(settings, input);
     let ideal = ideal_location(ideal_target, forward, settings.range);
     let mut damp_factor = 0.0;
@@ -508,20 +508,23 @@ fn update_camera_damp<W: TraceWorld>(
         state.location_ideal = ideal;
         state.current_location = state.previous_location_ideal;
     }
-    let (location, camera_fraction) = camera_trace_with_fraction(
-        world,
-        state.current_target,
-        state.current_location,
-        input.client_num,
-    );
-    state.current_location = location;
-    state.last_camera_trace_fraction = camera_fraction;
+    let location = state.current_location;
+    let mut trace = world.trace(camera_query(state.current_target, location, input.client_num));
+    if trace.fraction < 1.0 {
+        // A hit mover is traced again where it is drawn this frame. Like the
+        // reference, that retrace starts at the undamped target.
+        let retrace = camera_query(state.target_ideal, location, input.client_num);
+        if let Some(presented) = world.retrace_presented_mover(retrace, trace.entity) {
+            trace = presented;
+        }
+    }
+    state.current_location = if trace.fraction < 1.0 { trace.end } else { location };
+    state.last_camera_trace_fraction = trace.fraction;
 }
 
 /// Port of the ordinary, on-foot OpenJK MP CG_OffsetThirdPersonView camera
-/// path. Vehicle overrides, the Rancor-held camera, and OpenJK's mover-specific
-/// re-lerp/retrace are intentionally not approximated; they belong to their
-/// corresponding entity systems when those are ported.
+/// path. Callers apply vehicle overrides and the Rancor-held camera through
+/// `settings` and `input`. `world` is CG_Trace: the BSP plus solid movers.
 pub fn offset_third_person_view<W: TraceWorld>(
     world: &mut W,
     settings: ThirdPersonSettings,

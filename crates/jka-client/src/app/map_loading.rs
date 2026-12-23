@@ -698,6 +698,7 @@ impl App {
             patch_stitching: self.video.patch_stitching,
             picmip: self.video.picmip,
             grass: self.video.grass,
+            grass_population: crate::grass::GrassPopulation::for_style(self.video.grass_style()),
             ocean: self.video.ocean,
             river_promotion: scene::river_promotion::mode(),
             client_physics: self.video.client_physics || self.video.breakables_enhanced,
@@ -1249,6 +1250,8 @@ impl App {
             // App, not the renderer), so it never invalidates the cached world.
             let mut prepared = cache.prepare_options;
             prepared.client_physics = prepare_options.client_physics;
+            // The renderer plants another grass type itself.
+            prepared.grass_population = prepare_options.grass_population;
             // Any reflection quality the cached map can serve is reusable as is;
             // the effective-quality logic keeps the renderer within it.
             if Self::reflection_prep_serves(

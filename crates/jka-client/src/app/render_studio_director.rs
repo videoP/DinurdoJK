@@ -794,7 +794,7 @@ mod route_tests {
     fn actual_ventara_ghost_race_keeps_every_runner_and_reference_in_frame() {
         use super::super::{race_ghost,render_studio_race as race,render_studio_demo::StudioRaceRuntime,render_studio_auto_director as auto};
         let base=std::path::PathBuf::from(std::env::var_os("DJK_STUDIO_TEST_BASE").expect("DJK_STUDIO_TEST_BASE"));
-        jka_assets::pk3::configure_filesystem_roots(&base,jka_client_services::filesystem_paths::load(&base));
+        jka_assets::pk3::configure_filesystem_roots(&base,crate::filesystem_paths::load(&base));
         let (inputs,prior)=route_test_inputs(&base);
         let mut runtime=Vec::new();
         for (i,(name,game,_)) in inputs.iter().enumerate() {

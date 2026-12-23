@@ -120,12 +120,16 @@ pub(in crate::app) struct GameSession {
     /// Presented player's eye (renderer space) and JKA view angles (degrees): the local
     /// player, or the followed one when spectating. Feeds the Tidewater dive lamp.
     pub(in crate::app) player_view: Option<([f32; 3], [f32; 3])>,
+    /// The other living players' eyes and aims (renderer space, renderer yaw/pitch radians):
+    /// their Tidewater dive lamps.
+    pub(in crate::app) other_player_views: Arc<Vec<([f32; 3], [f32; 2])>>,
     /// Client-only spawned thick fluid contact; never synthesize server events.
     pub(super) thick_fluid_contact: Option<(i32, Option<crate::river_runtime::FluidKind>)>,
     pub(super) ninja_fire_river_wet: Option<(u64, i32, crate::river_runtime::RiverAudioContact)>,
     pub(in crate::app) ocean_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
     pub(in crate::app) grass_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
     pub(in crate::app) grass_impacts: Arc<Vec<crate::grass::interaction::GrassImpact>>,
+    pub(in crate::app) snow_impacts: Arc<Vec<crate::weather::melt_impacts::MeltImpact>>,
     // Non-player native collider sources exclusively for the Ninja painter.
     pub(in crate::app) ninja_entities: Option<Arc<Vec<jka_river::river_ninja::ActorSample>>>,
     /// japro sailing weapon ripples, emitted into `ninja_entities` as shared-wake points.

@@ -1,5 +1,5 @@
 //! Original caustic generator and JKA opaque receiver application.
-use crate::{original_surface::OriginalSurfaceBindings, scene_copy::SceneCopy, shader_composer};
+use crate::{original_surface::OriginalSurfaceBindings, shader_composer};
 use bytemuck::{Pod, Zeroable};
 use naga_oil::compose::{NagaModuleDescriptor, ShaderDefValue, ShaderType};
 pub const TEXELS: u32 = 256;
@@ -315,7 +315,8 @@ impl Caustics {
         &self,
         device: &wgpu::Device,
         surface: &OriginalSurfaceBindings,
-        scene: &SceneCopy,
+        scene_color: &wgpu::TextureView,
+        scene_depth: &wgpu::TextureView,
     ) -> Receiver {
         let params = buffer(device, std::mem::size_of::<ReceiverParams>() as u64);
         let camera = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -328,8 +329,8 @@ impl Caustics {
             layout: &self.receiver_layout,
             entries: &[
                 eb(0, &params),
-                et(3, &scene.color),
-                et(4, &scene.depth),
+                et(3, scene_color),
+                et(4, scene_depth),
                 eb(16, &surface.boundary),
                 et(17, &self.view),
                 es(18, &self.sampler),
@@ -391,10 +392,17 @@ mod tests {
                 16,
             );
             let bindings = OriginalSurfaceBindings::new(&device, &queue, &surface);
-            let scene = SceneCopy::new(&device, 16, 16, 1);
+            let input = |format| device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Caustic receiver test input"),
+                size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+            }).create_view(&Default::default());
+            let scene_color = input(wgpu::TextureFormat::Rgba16Float);
+            let scene_depth = input(wgpu::TextureFormat::Depth32Float);
             let caustics =
                 Caustics::new(&device, waves.layout(), wgpu::TextureFormat::Rgba16Float, 1);
-            let mut receiver = caustics.receiver(&device, &bindings, &scene);
+            let mut receiver = caustics.receiver(&device, &bindings, &scene_color, &scene_depth);
             let mut params = ReceiverParams::zeroed();
             params.sun = [0.0, 1.0, 0.0, 1.0];
             params.plane = [0.0, 0.0, 40.0, 1.0];

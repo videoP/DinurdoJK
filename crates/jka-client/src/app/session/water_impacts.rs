@@ -299,7 +299,7 @@ impl WaterImpacts {
                     self.probes.push(ActorSample { id: entity.number, kind: ActorKind::ImpactProbe, continuity: 0,
                         time_ms: time, origin_map: current,
                         mins_map: [lo[0] - r, lo[1] - r, lo[2] - 1.0], maxs_map: [hi[0] + r, hi[1] + r, hi[2] + 1.0],
-                        velocity_map_s: Some(velocity), river_bones: None });
+                        velocity_map_s: Some(velocity), grounded: false, river_bones: None });
                 }
             }
             st.inside = inside;

@@ -34,8 +34,7 @@ use super::*;
 
 // --------------------------------------------------------------- helpers --
 
-/// Field ids carried by [`theme::Reset::Ocean`] and
-/// [`theme::Reset::OceanCascade`]. Ocean settings live in a plain struct rather
+/// Field ids carried by [`theme::Reset::Ocean`]. Ocean settings live in a plain struct rather
 /// than the indexed row tables the rest of the page uses, so they get their own
 /// compact numbering.
 pub(in crate::app) const PHYS_CLIENT_ENABLED: u8 = 0;
@@ -113,13 +112,6 @@ pub(in crate::app) const PHYS_CLOTH_UNIFIED_PARTICLE_COLLISION: u8 = 77;
 pub(in crate::app) const PHYS_CLOTH_SELF_COLLISION: u8 = 78;
 pub(in crate::app) const PHYS_HAIR_SELF_COLLISION: u8 = 79;
 
-pub(in crate::app) const OCEAN_MAP_SIZE: u8 = 0;
-pub(in crate::app) const OCEAN_MESH_QUALITY: u8 = 1;
 pub(in crate::app) const OCEAN_UPDATES: u8 = 2;
-pub(in crate::app) const OCEAN_ROUGHNESS: u8 = 3;
-pub(in crate::app) const OCEAN_NORMAL_STRENGTH: u8 = 4;
-pub(in crate::app) const OCEAN_WATER_COLOR: u8 = 5;
 pub(in crate::app) const OCEAN_FOAM_COLOR: u8 = 6;
-pub(in crate::app) const OCEAN_SEA_SPRAY: u8 = 7;
-pub(in crate::app) const OCEAN_WIND_FOAM: u8 = 8;
 

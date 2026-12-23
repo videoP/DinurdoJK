@@ -3,7 +3,7 @@
 //! constructors returning `Err(NOT_INCLUDED)`. Nothing allocates.
 use crate::flame_api::{FlameDesc, FlameFrame, FlameImages, FlameMesh, FlameOutputs, FlamePreset, FLAME_SIM_IMAGES};
 use crate::fog_api::{FogDesc, FogFrame, FogImages, FogMistImages, FogOutputs, FogPreset, FOG_SIM_IMAGES};
-use crate::river_api::{NinjaUnderwaterSettings, RiverDesc, RiverFrame, RiverImage, RiverOutputs, RiverVolumeImage, RiverWakeDebug};
+use crate::river_api::{RiverDesc, RiverFrame, RiverImage, RiverOutputs, RiverWakeDebug};
 
 /// Error returned by every stub constructor.
 pub const NOT_INCLUDED: &str = "Fluid Ninja is not included in this build";
@@ -100,46 +100,31 @@ impl FlameField {
     pub fn outputs(&self) -> FlameOutputs<'_> { match self.0 {} }
 }
 
-/// Input images the river field needs; none without the implementation.
-pub fn river_input_images() -> &'static [RiverImage] { &[] }
-pub fn river_caustics_image() -> Option<RiverVolumeImage> { None }
-pub fn river_underwater_images() -> Option<[RiverImage; 2]> { None }
-pub fn river_underwater_defaults() -> NinjaUnderwaterSettings {
-    NinjaUnderwaterSettings {
-        distance_mult: 0.0,
-        distortion: 0.0,
-        brightness: 1.0,
-        caustics_mult: 0.0,
-        distance_color: [0.0; 3],
-        caustics_color: [1.0; 3],
-    }
+pub struct FlameThrower(std::convert::Infallible);
+
+impl FlameThrower {
+    pub fn new(
+        _device: &wgpu::Device, _cells: [u32; 2], _texel_cm: f32, _max_fuel: usize,
+        _images: [Option<&wgpu::TextureView>; FLAME_SIM_IMAGES], _kernels: &FlameKernels,
+    ) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
+
+    pub fn encode(
+        &mut self, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _frame: &crate::FlameThrowerFrame<'_>,
+    ) -> Result<bool, String> { match self.0 {} }
+
+    pub fn velocity_density(&self) -> Option<&wgpu::TextureView> { match self.0 {} }
 }
 
+/// Input images the river field needs; none without the implementation.
+pub fn river_input_images() -> &'static [RiverImage] { &[] }
+
 /// Inert material: same signature as the private Large White 3 shade.
-pub fn underwater_wgsl() -> &'static str {
-    "fn ninja_underwater_distortion(uv: vec2<f32>, time: f32) -> vec2<f32> {
-    return vec2<f32>(0.0);
+pub fn river_material_slang() -> &'static str {
+    "RiverNinjaSurface ninja_river_shade(float2 uv, float3 world, float3 eye, float pixel_depth, float time, float two_sided_sign) {
+    return djk_make_RiverNinjaSurface(0.0, float3(0.0, 0.0, 1.0), float3(0.0), 0.0, 0.0, 0.0, 1.0);
 }
-fn ninja_underwater_color(scene: vec3<f32>, depth_cm: f32, uv: vec2<f32>, pixel: vec2<i32>) -> vec3<f32> {
-    return scene;
-}
-"
-}
-pub fn river_material_wgsl() -> &'static str {
-    "fn ninja_river_shade(uv: vec2<f32>, world: vec3<f32>, eye: vec3<f32>, pixel_depth: f32, time: f32, two_sided_sign: f32) -> RiverNinjaSurface {
-    return RiverNinjaSurface(0.0, vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0), 0.0, 0.0, 0.0, 1.0);
-}
-fn ninja_river_color_scale(uv: vec2<f32>, world: vec3<f32>, eye: vec3<f32>, extent: vec2<f32>, pixel_depth: f32, scene_depth: f32, time: f32) -> vec3<f32> {
-    return vec3<f32>(0.0);
-}
-fn ninja_river_volume_coefficients(color_scale: vec3<f32>) -> RiverSlwCoefficients {
-    return RiverSlwCoefficients(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, color_scale);
-}
-fn ninja_underwater_distortion(uv: vec2<f32>, time: f32) -> vec2<f32> {
-    return vec2<f32>(0.0);
-}
-fn ninja_underwater_color(scene: vec3<f32>, depth_cm: f32, uv: vec2<f32>, pixel: vec2<i32>) -> vec3<f32> {
-    return scene;
+RiverSlwCoefficients ninja_river_volume_coefficients() {
+    return djk_make_RiverSlwCoefficients(float3(0.0), float3(0.0), 0.0, float3(1.0));
 }
 "
 }
@@ -161,13 +146,17 @@ impl RiverField {
     pub fn outputs(&self) -> RiverOutputs<'_> { match self.0 {} }
     pub fn wake_debug(&self) -> RiverWakeDebug<'_> { match self.0 {} }
 }
-pub fn grass_slang() -> Option<[&'static str; 3]> {
+pub fn grass_clump_assets() -> Option<crate::GrassClumpAssets> {
     None
 }
 
-/// Public builds keep the host's existing blade shaders.
-pub fn grass_blade_wgsl() -> Option<crate::GrassBladeShaders> {
-    None
+pub struct GrassField(std::convert::Infallible);
+impl GrassField {
+    pub fn new(_device: &wgpu::Device, _queue: &wgpu::Queue, _images: [&wgpu::TextureView; 3]) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
+    pub fn view(&self) -> &wgpu::TextureView { match self.0 {} }
+    pub fn centre_cm(&self) -> Option<[f32; 2]> { match self.0 {} }
+    pub fn invalidate(&mut self) { match self.0 {} }
+    pub fn step(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _frame: &crate::GrassFieldFrame<'_>) -> Result<bool, String> { match self.0 {} }
 }
 
 pub fn snow_material_wgsl(_profile: crate::SnowProfile) -> Option<crate::SnowMaterialShaders> {
@@ -180,16 +169,18 @@ pub fn snow_world_slang(_template: crate::SnowWorldSlang) -> Option<&'static str
 }
 
 /// Public builds keep the legacy JKA weather snow.
-pub fn snow_blizzard_assets() -> Option<crate::SnowBlizzardAssets> {
+pub fn snow_blizzard_assets(_level: crate::SnowLevel) -> Option<crate::SnowBlizzardAssets> {
     None
 }
+
+pub fn snow_volume_level_wgsl(_level: crate::SnowLevel) -> &'static str { "" }
 
 pub fn snow_drift_volume_wgsl() -> &'static str {
     "fn ninja_snow_dust_sample(world_cm: vec3<f32>, component_cm: vec3<f32>, ground_cm: f32, world_ddx_cm: vec3<f32>, world_ddy_cm: vec3<f32>, time: f32, sky_distant_lum: vec3<f32>, wind_pan: vec4<f32>) -> NinjaSnowDustSample { return NinjaSnowDustSample(0.0, vec3<f32>(0.0), vec3<f32>(0.0)); }"
 }
 
 pub fn snow_trail_volume_wgsl() -> &'static str {
-    "fn ninja_snow_trail_sample(world_cm: vec3<f32>, box_centre_cm: vec3<f32>, ground_cm: f32, world_ddx_cm: vec3<f32>, world_ddy_cm: vec3<f32>, time: f32, sky_distant_lum: vec3<f32>, wind_pan: vec2<f32>) -> NinjaSnowTrailSample { return NinjaSnowTrailSample(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0)); }"
+    "fn ninja_snow_trail_sample(world_cm: vec3<f32>, box_centre_cm: vec3<f32>, ground_cm: f32, world_ddx_cm: vec3<f32>, world_ddy_cm: vec3<f32>, time: f32, sky_distant_lum: vec3<f32>, wind_pan: vec4<f32>) -> NinjaSnowTrailSample { return NinjaSnowTrailSample(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0)); }"
 }
 
 pub struct SnowField(std::convert::Infallible);

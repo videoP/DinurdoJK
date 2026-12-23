@@ -66,10 +66,10 @@ impl AudioProbe {
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("River audio one-pixel GPU classification"), layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &surface.module, entry_point: Some("vs_river_audio"),
+            vertex: wgpu::VertexState { module: &crate::river_surface::RiverSurface::module(device, "vs_river_audio", crate::shader_host::Stage::Vertex), entry_point: Some("vs_river_audio"),
                 compilation_options: Default::default(), buffers: &[] },
             fragment: Some(wgpu::FragmentState {
-                module: &surface.module, entry_point: Some("fs_river_audio"),
+                module: &crate::river_surface::RiverSurface::module(device, "fs_river_audio", crate::shader_host::Stage::Fragment), entry_point: Some("fs_river_audio"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,

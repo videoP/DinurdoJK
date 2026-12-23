@@ -125,7 +125,7 @@ fn leading_args(s: &str, needed: usize) -> Vec<String> {
 pub fn generate(manifest: &Path, out: &Path) -> std::io::Result<()> {
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
-    for &(path, tab, section) in SOURCES {
+    for (source, &(path, tab, section)) in SOURCES.iter().enumerate() {
         println!("cargo:rerun-if-changed={path}");
         let text = fs::read_to_string(manifest.join(path))?;
         // Shared impl files contain multiple pages. Bound each extraction to
@@ -154,6 +154,12 @@ pub fn generate(manifest: &Path, out: &Path) -> std::io::Result<()> {
             let baked = text.find("fn egui_baked_ao(").unwrap();
             if section == "DebugTools" { &text[..baked] } else { &text[baked..] }
         } else { &text };
+        // Where a row is built, and the function building it: a match hidden
+        // by the current settings opens at its nearest visible neighbour.
+        let place = |at: usize| {
+            let group = text[..at].rfind(" fn ").unwrap_or(0);
+            format!("order: {}, group: {}", source * 1_000_000 + at, source * 1_000_000 + group)
+        };
         for &function in FUNCTIONS {
             let needle = format!("{function}(");
             for (start, _) in text.match_indices(&needle) {
@@ -173,7 +179,8 @@ pub fn generate(manifest: &Path, out: &Path) -> std::io::Result<()> {
                     let section = if section == "None" { "None".to_owned() }
                                   else { format!("Some(VideoSection::{section})") };
                     let subsection = subsection_for(path, text, start);
-                    rows.push(format!("    SearchItem {{ tab: {tab}, section: {section}, subsection: {subsection}, label: {label}, hint: {hint}, alias: {alias} }},\n"));
+                    let place = place(start);
+                    rows.push(format!("    SearchItem {{ tab: {tab}, section: {section}, subsection: {subsection}, label: {label}, hint: {hint}, alias: {alias}, {place} }},\n"));
                 }
             }
         }
@@ -191,7 +198,8 @@ pub fn generate(manifest: &Path, out: &Path) -> std::io::Result<()> {
                     let section = if section == "None" { "None".to_owned() }
                                   else { format!("Some(VideoSection::{section})") };
                     let subsection = subsection_for(path, text, start);
-                    rows.push(format!("    SearchItem {{ tab: {tab}, section: {section}, subsection: {subsection}, label: {label}, hint: {hint}, alias: {alias} }},
+                    let place = place(start);
+                    rows.push(format!("    SearchItem {{ tab: {tab}, section: {section}, subsection: {subsection}, label: {label}, hint: {hint}, alias: {alias}, {place} }},
 "));
                 }
             }
@@ -212,8 +220,10 @@ pub fn generate(manifest: &Path, out: &Path) -> std::io::Result<()> {
                 if seen.insert((tab, section, label.to_owned())) {
                     let section = if section == "None" { "None".to_owned() }
                                   else { format!("Some(VideoSection::{section})") };
-                    let subsection = subsection_for(path, text, pos + table_start + " in [".len() + start);
-                    rows.push(format!("    SearchItem {{ tab: {tab}, section: {section}, subsection: {subsection}, label: {label}, hint: {hint}, alias: \"\" }},\n"));
+                    let at = pos + table_start + " in [".len() + start;
+                    let subsection = subsection_for(path, text, at);
+                    let place = place(at);
+                    rows.push(format!("    SearchItem {{ tab: {tab}, section: {section}, subsection: {subsection}, label: {label}, hint: {hint}, alias: \"\", {place} }},\n"));
                 }
             }
         }

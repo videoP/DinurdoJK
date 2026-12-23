@@ -41,9 +41,7 @@ pub struct LakeUniforms {
     pub shallow_color: [f32; 4],
     pub deep_color: [f32; 4],
     pub ripples: [f32; 4],
-    /// Hybrid underwater fog RGB and absorption distance, in metres.
-    pub underwater_fog: [f32; 4],
-    /// Fog capture valid, depth darkening distance (m), host units per metre, spare.
+    /// x 1: the camera is underwater (the Source $bottommaterial); w 1: native sky irradiance.
     pub underwater: [f32; 4],
 }
 impl LakeUniforms {
@@ -58,8 +56,6 @@ impl LakeUniforms {
         u.transmission = [0.0, 0.026, 0.0, 2.4384];
         u.deep_color = [0.03, 0.12, 0.14, 4.0];
         u.ripples = [0.0, 0.0, 0.0, -1.0];
-        u.underwater_fog = [0.0, 0.0, 0.0, 1.0];
-        u.underwater = [0.0, 1.0, 40.0, 0.0];
         u.wind = [direction.cos(), direction.sin(), 0.0, 0.0];
         u
     }
@@ -69,11 +65,6 @@ impl LakeUniforms {
 pub const NINJA_LAKE_WAKE_OFF: &str = "fn ninja_lake_wake(vd: texture_2d<f32>, pd: texture_2d<f32>, flow_map: texture_2d<f32>,
     clamp_sampler: sampler, wrap_sampler: sampler, uv: vec2<f32>, world_cm: vec2<f32>, time: f32) -> vec4<f32> {
     return vec4<f32>(0.0);
-}
-fn ninja_lake_caustics(caustics: texture_3d<f32>, wrap_sampler: sampler, vd: texture_2d<f32>,
-    pd: texture_2d<f32>, clamp_sampler: sampler, sim_uv: vec2<f32>, sim_on: bool, bed_cm: vec2<f32>,
-    behind_cm: f32, eye_distance_cm: f32, time: f32, gx: vec2<f32>, gy: vec2<f32>) -> vec3<f32> {
-    return vec3<f32>(1.0);
 }
 ";
 
@@ -113,14 +104,13 @@ fn compose_module(ninja_wgsl: Option<&str>) -> Result<wgpu::naga::Module, String
     source = source.replace("let world = vec3<f32>(input.position.x + lake.offset.x, input.position.y, input.position.z + lake.offset.y);",
         "let world = jka_lake_world(input);");
     source.push_str(include_str!("lake_deformation.wgsl"));
-    source.push_str(crate::underwater_optics::SHADER);
     source.push_str(ninja_wgsl.unwrap_or(NINJA_LAKE_WAKE_OFF));
     source.push('\n');
     source.push_str(include_str!("lake_shared.wgsl"));
     source.push_str(include_str!("source_water.wgsl"));
     source = source.replace(
         "    ripples: vec4<f32>,",
-        "    ripples: vec4<f32>,\n    underwater_fog: vec4<f32>,\n    underwater: vec4<f32>,",
+        "    ripples: vec4<f32>,\n    underwater: vec4<f32>,",
     );
     // JKA supplies exact footprint masks and PVS, not upstream's terrain/sea-level bake.
     let start = source.find("fn mask_led(").unwrap();
@@ -269,7 +259,6 @@ impl LakePipeline {
                 sampled(15, frag, wgpu::TextureViewDimension::D2Array, false),
                 uniform(16, both),
                 crate::original_surface::roof_sampled(frag),
-                sampled(17, frag, t2, false),
                 // Source water's animated $normalmap frames (placeholder: 1x1 photo).
                 sampled(19, frag, wgpu::TextureViewDimension::D2Array, false),
                 // Fluid Ninja lake wake: velocity/density, pressure/divergence, flow map, window.
@@ -277,20 +266,8 @@ impl LakePipeline {
                 sampled(24, frag, t2, false),
                 sampled(25, frag, t2, false),
                 uniform(26, frag),
-                // Fluid Ninja caustics volume (T_Caustics_Animated_02).
-                sampled(27, frag, wgpu::TextureViewDimension::D3, false),
                 // Host wake foam (R), same window as 23/24 (jka-client ocean/wake_foam.rs).
                 sampled(28, frag, t2, false),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 18,
-                    visibility: frag,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: t2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
             ],
         });
         let environment_layout =
@@ -386,8 +363,6 @@ impl LakePipeline {
                 label: Some("lake seamless noise"),
                 address_mode_u: wgpu::AddressMode::Repeat,
                 address_mode_v: wgpu::AddressMode::Repeat,
-                // The Fluid Ninja caustics volume scrolls along W with time.
-                address_mode_w: wgpu::AddressMode::Repeat,
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
@@ -429,10 +404,8 @@ impl LakePipeline {
         normal: Option<&wgpu::TextureView>,
         source_normal: Option<&wgpu::TextureView>,
         ripples: Option<&wgpu::TextureView>,
-        submerged: Option<(&wgpu::TextureView, &wgpu::TextureView)>,
         sky_roof: Option<&wgpu::TextureView>,
         ninja: Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::Buffer, &wgpu::TextureView)>,
-        caustics: Option<&wgpu::TextureView>,
     ) -> LakeBindings {
         let camera = buffer(
             device,
@@ -494,13 +467,10 @@ impl LakePipeline {
                 entry_texture(15, ripples.unwrap_or(&self.photo)),
                 entry_buffer(16, &boundary),
                 entry_texture(22, sky_roof.unwrap_or(&self.cloud)),
-                entry_texture(17, submerged.map_or(&self.cloud, |p| p.0)),
-                entry_texture(18, submerged.map_or(&self.cloud, |p| p.1)),
                 entry_texture(23, ninja.map_or(&self.cloud, |n| n.0)),
                 entry_texture(24, ninja.map_or(&self.cloud, |n| n.1)),
                 entry_texture(25, ninja.map_or(&self.cloud, |n| n.2)),
                 entry_buffer(26, ninja.map_or(&self.ninja_off, |n| n.3)),
-                entry_texture(27, caustics.unwrap_or(&self.air)),
                 entry_texture(28, ninja.map_or(&self.cloud, |n| n.4)),
             ],
         });
@@ -793,8 +763,6 @@ mod tests {
                     Some(noise),
                     None,
                     Some(&normal),
-                    None,
-                    None,
                     None,
                     None,
                     None,

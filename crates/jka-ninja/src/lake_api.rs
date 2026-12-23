@@ -34,11 +34,4 @@ pub struct LakeOutputs<'a> {
 /// time: f32) -> vec4<f32>` returning (tangent-normal tilt along window U, along
 /// window V, foam coverage 0..1, 0). `uv` is the window UV (U = +x, V = +y in the track frame),
 /// `world_cm` the absolute horizontal position in the same cm frame.
-/// The same WGSL also defines `fn ninja_lake_caustics(caustics: texture_3d<f32>,
-/// wrap_sampler: sampler, vd: texture_2d<f32>, pd: texture_2d<f32>, clamp_sampler: sampler,
-/// sim_uv: vec2<f32>, sim_on: bool, bed_cm: vec2<f32>, behind_cm: f32, eye_distance_cm: f32,
-/// time: f32, gx: vec2<f32>, gy: vec2<f32>) -> vec3<f32>`: the colour scale (1 = none) for the
-/// lake bed seen through the water, from the caustics volume (`river_caustics_image`, W wraps)
-/// at the bed position (cm, same frame as `world_cm`), the water path `behind_cm`, and the
-/// screen derivatives of the position (cm). `sim_on`/`sim_uv` sample the wake window there.
 pub const LAKE_WAKE_CONTRACT: () = ();

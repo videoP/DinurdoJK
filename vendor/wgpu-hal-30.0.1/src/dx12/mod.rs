@@ -85,6 +85,7 @@ mod descriptor;
 mod device;
 mod device_creation;
 mod instance;
+mod logical_hlsl;
 mod pipeline_desc;
 mod sampler;
 mod shader_disk_cache;
@@ -1332,17 +1333,7 @@ pub struct PipelineLayout {
 
 impl crate::DynPipelineLayout for PipelineLayout {}
 
-/// Private first-party source transport, using the existing unsafe HLSL
-/// passthrough envelope ONLY to defer compilation until the actual PSO layout
-/// is available. The callback returns native DXIL, not HLSL.
-pub const DJK_SLANG_DXIL_PREFIX: &str = "// DJK_SLANG_NATIVE_DXIL_V1\n";
-pub type DjkSlangDxilCompiler = fn(&str, &str, naga::ShaderStage,
-    &naga::back::hlsl::Options, &[(u32, wgt::BindGroupLayoutEntry)]) -> Result<Vec<u8>, String>;
-static DJK_SLANG_DXIL_COMPILER: std::sync::OnceLock<DjkSlangDxilCompiler> = std::sync::OnceLock::new();
-pub fn set_djk_slang_dxil_compiler(compiler: DjkSlangDxilCompiler) {
-    let _ = DJK_SLANG_DXIL_COMPILER.set(compiler);
-}
-
+pub use logical_hlsl::PREFIX as DJK_LOGICAL_HLSL_PREFIX;
 
 #[derive(Debug)]
 pub struct ShaderModule {

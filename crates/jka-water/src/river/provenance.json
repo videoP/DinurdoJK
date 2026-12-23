@@ -144,7 +144,7 @@
     "reproduce": "scripts/ue-river-ocean.py <engine> <cached-ocean-shader.hlsl> crates/jka-water/src/river/ocean-reference.json crates/jka-water/src/river/ocean-noise.g8",
     "cpu": "ocean.rs",
     "wgsl": "ocean.wgsl",
-    "gpu": "jka-client/src/river_ocean.rs",
+    "gpu": "jka-client-core/src/river_ocean.rs",
     "notes": [
       "Selected 512x512 grid, 256-thread groups, native shared-memory radix-two butterfly/exchange order and positive unnormalized transform signs; spectrum sign/mask carry across the two local coefficients is retained",
       "Seed UV helper receives scanline/group before thread, preserving the native wrapper call order; negative folded UVs use wrap SampleLevel",
@@ -177,7 +177,7 @@
     "evidence": "presentation-reference.json",
     "reproduce": "scripts/ue-river-presentation.py <engine> <cached-shader.hlsl> crates/jka-water/src/river/presentation-reference.json",
     "cpu": "material.rs",
-    "gpu": "jka-client/src/river_material.rs",
+    "gpu": "jka-client-core/src/river_material.rs",
     "wgsl": ["material_outputs.wgsl", "material.wgsl"],
     "notes": [
       "Native default NormalGrid is R16f per attribute, distinct from the explicit R32f water/velocity grids. A temporary RGBA16f image preserves each component's half conversion before the final native radius-one normal blur",
@@ -194,7 +194,7 @@
   "grid_mesh_reference": {
     "evidence": "grid-mesh-reference.json",
     "reproduce": "scripts/ue-river-grid-mesh.py <engine> <cached-shader.hlsl> crates/jka-water/src/river/grid-mesh-reference.json",
-    "gpu": "jka-client/src/river_grid_mesh.rs",
+    "gpu": "jka-client-core/src/river_grid_mesh.rs",
     "notes": [
       "Selected current emitter and scratchpad version, allocation count graph, reset dispatch dimensions, live/cached renderer material and parameter bindings are traced separately from legacy emitter data",
       "Interleaved 32-byte WGPU vertices retain native attribute types and packed values; native RHI-dependent planar stream alignment is not reproduced",
@@ -206,7 +206,7 @@
   },
   "control_reference": {
     "cpu": "control.rs::Grid / control.rs::Frame",
-    "gpu": "jka-client/src/river_gpu.rs::Simulation::encode_reference_frame",
+    "gpu": "jka-client-core/src/river_gpu.rs::Simulation::encode_reference_frame",
     "vectors": "control-reference.json",
     "reproduce": "scripts/ue-river-controls.py <engine> crates/jka-water/src/river/control-reference.json",
     "module": "/NiagaraFluids/Modules/Grid2D/ShallowWater/Grid2D_SW_UpdateSimAttributes",
@@ -234,7 +234,7 @@
   "capture_reference": {
     "cpu": "capture.rs::project / capture.rs::geometry",
     "wgsl": "capture.wgsl::project_contours / capture.wgsl::prepare_geometry",
-    "gpu": "jka-client/src/river_capture.rs",
+    "gpu": "jka-client-core/src/river_capture.rs",
     "source_functions": [
       "Grid2D_SW_ComputeBottomContour_Emitter_Func",
       "Grid2D_SW_ComputeBottomContour003_Emitter_Func",
@@ -264,7 +264,7 @@
     "vectors": "authoring-reference.json",
     "reproduce": "scripts/ue-river-authoring.py <engine> crates/jka-water/src/river/authoring-reference.json",
     "cpu": "authoring.rs::Domain / authoring.rs::Endpoint",
-    "map_adapter": "jka-client/src/river_map.rs",
+    "map_adapter": "jka-client-core/src/river_map.rs",
     "notes": [
       "Native origin is XY bounds centre and minimum Z; source raw horizontal tangent offsets its position before direction normalization",
       "Native source size is 1000 cm; source height is twice bounds Z extent plus 1000 cm; sink height is 100000 cm",
@@ -276,7 +276,7 @@
   "water_info_reference": {
     "cpu": "water_info.rs::Zone",
     "wgsl": "water_info.wgsl::merge / finalize / decode",
-    "gpu": "jka-client/src/river_water_info.rs",
+    "gpu": "jka-client-core/src/river_water_info.rs",
     "source_evidence": "authoring-reference.json",
     "producer_material_evidence": {
       "asset": "/Water/Materials/WaterInfo/DrawWaterInfo",
@@ -297,8 +297,8 @@
   },
   "water_body_capture_reference": {
     "cpu": "water_body.rs::from_evaluated_samples",
-    "gpu": "jka-client/src/river_water_info_capture.rs",
-    "wgsl": "jka-client/src/river_water_info_capture.wgsl",
+    "gpu": "jka-client-core/src/river_water_info_capture.rs",
+    "wgsl": "jka-client-core/src/river_water_info_capture.wgsl",
     "evidence": "water-body-reference.json",
     "reproduce": "scripts/ue-river-waterinfo-producer.py <engine> <DrawWaterInfo.uasset> crates/jka-water/src/river/water-body-reference.json",
     "notes": [

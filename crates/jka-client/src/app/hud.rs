@@ -20,6 +20,10 @@ struct ConsoleRowsSnapshot {
     total_rows: usize,
 }
 
+/// `cg_drawScores` values, as offered by HUD Edit and the settings menu.
+pub(in crate::app) const MINI_SCORE_STYLES: [(&str, &str); 4] =
+    [("0", "Off"), ("1", "Plain"), ("2", "Coloured"), ("3", "Boxes")];
+
 impl App {
     /// Editor handles follow configuration, including transient components
     /// whose live data may currently be empty (for example jump measurements).
@@ -34,7 +38,8 @@ impl App {
             Health | Ammo => self.video.draw_hud,
             Shield | Force => self.video.draw_hud && self.video.hud_style == 0,
             Score => self.video.draw_hud && self.draw_score != 0,
-            MiniScores => self.draw_scores != 0,
+            // Stays listed while off so HUD Edit can turn it back on.
+            MiniScores => true,
             FlagStatus => self.video.jk2_enhanced_flag_status != 0
                 && !(self.japro_cg.spec_hud >= 2
                     && (self.demo_playback_active() || self.live_spec_hud_eligible()))
@@ -1004,6 +1009,19 @@ impl App {
     /// come from CS_SCORES1/2, while duel scores require the `scores` command
     /// because Tayst reads each duelist's clientInfo score.
     pub(in crate::app) fn mini_scores_ui(&self) -> Option<ui::UiMiniScores> {
+        let live = self.live_mini_scores_ui();
+        if live.is_none() && self.overlay == OverlayMode::HudEdit && self.draw_scores != 0 {
+            // Editor-only sample, so the line can be placed outside team games.
+            return Some(ui::UiMiniScores::Team {
+                mode: self.draw_scores,
+                red: Some(11),
+                blue: Some(7),
+            });
+        }
+        live
+    }
+
+    fn live_mini_scores_ui(&self) -> Option<ui::UiMiniScores> {
         const GT_DUEL: i32 = 3;
         const GT_TEAM: i32 = 6;
         const GT_SIEGE: i32 = 7;

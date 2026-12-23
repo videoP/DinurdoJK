@@ -75,15 +75,18 @@ impl App {
 }
 
 commands! {
-    cmd_fishing ["fishing"] ("fishing [0|1|release|sling|clear]", "Toggle fishing, stow/equip, release or sling a catch, or clear carried trophies. Offline or permitted online FFA.", CommandScope::Always) |self, command| {
+    cmd_fishing ["fishing"] ("fishing [0|1|spin|tenkara|fly|release|sling|clear]", "Toggle fishing, stow/equip, pick a rod, release or sling a catch, or clear carried trophies. Offline or on any server.", CommandScope::Always) |self, command| {
         match command.split_whitespace().nth(1) {
             None => self.toggle_fishing(),
             Some("0") => { self.stop_fishing(); self.publish_transient_ui(); },
             Some("1") => { if !self.fishing.active() { self.toggle_fishing(); } },
+            Some("spin") => self.select_fishing_rod(0),
+            Some("tenkara") => self.select_fishing_rod(1),
+            Some("fly") => self.select_fishing_rod(2),
             Some("release") => self.fishing_catch_command(false),
             Some("sling") => self.fishing_catch_command(true),
             Some("clear") => self.clear_fishing_trophies(),
-            _ => self.push_console_line("Usage: fishing [0|1|release|sling|clear]"),
+            _ => self.push_console_line("Usage: fishing [0|1|spin|tenkara|fly|release|sling|clear]"),
         }
         CommandResult::Handled
     }
@@ -109,12 +112,6 @@ commands! {
 
     cmd_fishing_camera_reorient ["fishing_camera_reorient"] ("fishing_camera_reorient", "Re-centre fishing camera on current aim.", CommandScope::Always) |self, _command| {
         self.fishing_camera_reorient();
-        CommandResult::Handled
-    }
-
-    cmd_fishing_online ["fishing_online"] ("fishing_online <0|1>", "Opt in to fishing on the current permitted JKA FFA server; resets at disconnect.", CommandScope::Always) |self, command| {
-        let value=command.split_whitespace().nth(1);
-        match value {Some("1")=>self.enable_fishing_network(),Some("0")=>self.disable_fishing_network(),_=>self.push_console_line("Usage: fishing_online 1 (only on servers that permit fishing), fishing_online 0")}
         CommandResult::Handled
     }
 

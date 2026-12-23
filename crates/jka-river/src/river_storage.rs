@@ -147,7 +147,7 @@ impl Storage {
     }
 
     fn compose(self, prelude: &str, body: &str) -> String {
-        let codec = if self.packed_normals() { jka_water::river::NORMAL_CODEC } else { "" };
+        let codec = if self.packed_normals() { jka_water::river::NORMAL_CODEC_SLANG } else { "" };
         [prelude, codec, body].join("\n")
     }
 }
@@ -168,39 +168,15 @@ pub fn unpack_normal(packed: u32) -> [f32; 3] {
     n.map(|v| v / length)
 }
 
-const TILES_NATIVE: &str = r"
-@group(0) @binding(3) var<storage, read_write> commit_history: array<f32>;
-@group(0) @binding(7) var<storage, read_write> commit_normals: array<vec4<f32>>;
-@group(0) @binding(12) var<storage, read> window_pool_normals: array<vec4<f32>>;
-fn commit_store_history(i: u32, bottom: f32) { commit_history[i] = bottom; }
-fn commit_store_rest_normal(i: u32) { commit_normals[i] = vec4<f32>(0.0, 0.0, 1.0, 0.0); }
-fn window_pool_normal(i: u32) -> vec4<f32> { return window_pool_normals[i]; }
-";
+const TILES_NATIVE: &str = include_str!("slang/tiles_native.slang");
 
 // No history buffer: the stages derive it (shallow_storage_lean.wgsl).
-const TILES_LEAN: &str = r"
-@group(0) @binding(7) var<storage, read_write> commit_normals: array<vec4<f32>>;
-@group(0) @binding(12) var<storage, read> window_pool_normals: array<vec4<f32>>;
-fn commit_store_history(i: u32, bottom: f32) {}
-fn commit_store_rest_normal(i: u32) { commit_normals[i] = vec4<f32>(0.0, 0.0, 1.0, 0.0); }
-fn window_pool_normal(i: u32) -> vec4<f32> { return window_pool_normals[i]; }
-";
+const TILES_LEAN: &str = include_str!("slang/tiles_lean.slang");
 
 // The window keeps FP32 normals for the material chain; only the pool packs.
-const TILES_PACKED: &str = r"
-@group(0) @binding(7) var<storage, read_write> commit_normals: array<u32>;
-@group(0) @binding(12) var<storage, read> window_pool_normals: array<u32>;
-fn commit_store_history(i: u32, bottom: f32) {}
-fn commit_store_rest_normal(i: u32) { commit_normals[i] = 0u; }
-fn window_pool_normal(i: u32) -> vec4<f32> { return vec4<f32>(river_unpack_normal(window_pool_normals[i]), 0.0); }
-";
+const TILES_PACKED: &str = include_str!("slang/tiles_packed.slang");
 
-const SCHEDULE_NATIVE: &str = r"
-@group(0) @binding(4) var<storage, read> history: array<f32>;
-@group(0) @binding(6) var<storage, read> normals: array<vec4<f32>>;
-fn history_rests(i: u32, bed: f32) -> bool { return history[i] == bed; }
-fn normal_rests(i: u32) -> bool { return all(normals[i] == vec4<f32>(0.0, 0.0, 1.0, 0.0)); }
-";
+const SCHEDULE_NATIVE: &str = include_str!("slang/schedule_native.slang");
 
 // Derived history is the bed except on the first solver frame, when it is the
 // reset zero. Then both states are the reset zero too, and they equal
@@ -208,17 +184,9 @@ fn normal_rests(i: u32) -> bool { return all(normals[i] == vec4<f32>(0.0, 0.0, 1
 // already decides it. Mode 0 also sees history 0 at the second frame's
 // classify (its snapshot runs after it); the tiles that wakes are dry fixed
 // points whose frame is the identity, so the pool is unchanged.
-const SCHEDULE_LEAN: &str = r"
-@group(0) @binding(6) var<storage, read> normals: array<vec4<f32>>;
-fn history_rests(i: u32, bed: f32) -> bool { return true; }
-fn normal_rests(i: u32) -> bool { return all(normals[i] == vec4<f32>(0.0, 0.0, 1.0, 0.0)); }
-";
+const SCHEDULE_LEAN: &str = include_str!("slang/schedule_lean.slang");
 
-const SCHEDULE_PACKED: &str = r"
-@group(0) @binding(6) var<storage, read> normals: array<u32>;
-fn history_rests(i: u32, bed: f32) -> bool { return true; }
-fn normal_rests(i: u32) -> bool { return normals[i] == 0u; }
-";
+const SCHEDULE_PACKED: &str = include_str!("slang/schedule_packed.slang");
 
 #[cfg(test)]
 mod tests {
@@ -236,21 +204,4 @@ mod tests {
         assert_eq!(unpack_normal(0), [0.0, 0.0, 1.0]);
     }
 
-    #[test]
-    fn storage_shaders_validate() {
-        for storage in [Storage::Native, Storage::Lean, Storage::Packed] {
-            for source in [
-                storage.stage_shader(false).to_string(),
-                storage.stage_shader(true).to_string(),
-                storage.tiles_shader(super::super::TILES_BODY),
-                storage.schedule_shader(super::super::schedule::BODY),
-            ] {
-                let module = wgpu::naga::front::wgsl::parse_str(&source)
-                    .unwrap_or_else(|e| panic!("{storage:?} WGSL parses: {}", e.emit_to_string(&source)));
-                wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::default())
-                    .validate(&module)
-                    .unwrap_or_else(|e| panic!("{storage:?} WGSL validates: {e:?}"));
-            }
-        }
-    }
 }

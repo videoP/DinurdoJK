@@ -13,7 +13,7 @@ The supplied checkout has no Git metadata.
 
 License: MIT, copied verbatim alongside this file from Bevy Solari.
 
-Adapted code: `crates/jka-client/src/rt_solari_ris.wgsl` and
+Adapted code: `crates/jka-client-core/src/rt_solari_ris.wgsl` and
 `rt_sampled_light_loops` in `renderer/lighting/ray_tracing.rs`.
 JKA enumerates groups of existing material/emitter contributions instead of
 sampling random light tiles. The original inverse-PDF and candidate-MIS factors

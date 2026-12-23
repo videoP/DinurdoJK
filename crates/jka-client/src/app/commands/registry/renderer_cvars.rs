@@ -85,7 +85,7 @@ app_cvars! {
     }
 
     APP_R_RELIGHTMAP {
-        runtime: CvarDef::new("r_relightMap", "", "0|1|2", "0 Off: authored illumination. 1 Baked: cached relighting; sun/time slider drags preview live shadows, release rebakes. 2 Live: the authored lightmap is ignored; flat ambient (r_relightAmbient / r_relightAmbientAuto) plus live sun/moon CSM and map lights. Sun and moon positions are on Sky.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_relightMap", "", "0|1|2", "0 Off: authored illumination. 1 Baked: cached relighting; sun/time slider drags preview live shadows, release rebakes. 2 Live: the authored lightmap is ignored; flat ambient (r_relightAmbient / r_relightAmbientAuto) plus live sun/moon CSM; map lamps come from their traced lightmap (rebuilt when lamp settings change). Sun and moon positions are on Sky.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(app.video.active_relighting_mode().to_string()),
             |app, value| App::cvar_set_r_relightmap(app, APP_R_RELIGHTMAP.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_relightmap, None),
         config: CvarBinding {
@@ -375,7 +375,7 @@ app_cvars! {
     APP_R_ADDITIVESTAGEFUSION {
         runtime: CvarDef::new(
             "r_additiveStageFusion", "", "0..1",
-            "A/B: fuse equivalent consecutive additive BSP shader stages (GL_ONE/GL_ONE and GL_SRC_ALPHA/GL_ONE, mixed runs too) into one draw. Default 1. Live toggle reuploads the cached render world (may briefly stall); no map reparse.",
+            "A/B: fuse consecutive additive BSP shader stages (GL_ONE/GL_ONE and GL_SRC_ALPHA/GL_ONE, mixed runs too) into one draw. Default 1. Live toggle reuploads the cached render world (may briefly stall); no map reparse.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(bool_value(app.video.additive_stage_fusion)),
             |app, value| App::cvar_set_r_additivestagefusion(app, APP_R_ADDITIVESTAGEFUSION.entry.name, &value.to_string()),
@@ -1715,6 +1715,17 @@ app_cvars! {
         }]
     }
 
+    APP_R_RCTRANSPORT {
+        runtime: CvarDef::new("r_rcTransport", "1", "0|1", "Live relighting of the world by precomputed light transport (r_rcMethod 4); 0 uses surfels. Which surfaces each lightmap texel sees is traced once when the map starts, then light changes only re-sum it: no per-frame noise, no cost while lights stand still. Moving effect lights keep using surfels. Session-only; applies live.", CvarType::Enum(&["0", "1"]), CvarFlags::NONE, LatchScope::None,
+            |_app| CvarValue::String(u32::from(crate::renderer::rc_transport()).to_string()),
+            |_app, value| {
+                crate::renderer::set_rc_transport(value.to_string() == "1");
+                Ok(())
+            }),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
+
     APP_R_SURFELATLASTEXELS {
         runtime: CvarDef::new("r_surfelAtlasTexels", "65536", "1..262144", "Maximum receiver texels updated per frame in r_rcMethod 4 or 5. Applies live.", CvarType::Int { min: 1, max: 262_144 }, CvarFlags::NONE, LatchScope::None,
             |_app| CvarValue::Int(crate::renderer::surfel_atlas_texels() as i32),
@@ -1801,7 +1812,7 @@ app_cvars! {
     }
 
     APP_R_WORLDGILAMPSAMPLES {
-        runtime: CvarDef::new("r_worldGILampSamples", "8", "1..64", "Map lamp evaluations per transport patch. Rebakes.", CvarType::Int { min: 1, max: 64 }, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_worldGILampSamples", "8", "1..64", "Map lamp evaluations per transport patch, times 4 (at most 64). Rebakes.", CvarType::Int { min: 1, max: 64 }, CvarFlags::ARCHIVE, LatchScope::None,
             |_app| CvarValue::Int(crate::renderer::world_gi_lamp_samples() as i32),
             |app, value| { if let CvarValue::Int(v) = value { crate::renderer::set_world_gi_lamp_samples(v as u32); app.mark_config_dirty(); app.publish_ui(); } Ok(()) }),
         config: CvarBinding {

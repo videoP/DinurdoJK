@@ -72,9 +72,6 @@ impl App {
             theme::Reset::CloudTuning(row) => self.reset_cloud_tuning_row(row),
             theme::Reset::Physics(field) => self.reset_physics_field(field),
             theme::Reset::Ocean(field) => self.reset_ocean_global(field),
-            theme::Reset::OceanCascade(cascade, field) => {
-                self.reset_ocean_cascade(cascade as usize, field)
-            }
         }
         self.egui_repaint_requested = true;
         self.publish_ui();
@@ -867,9 +864,10 @@ impl App {
                 self.video.surface_sprites = defaults.surface_sprites;
                 self.render_command(RenderCommand::SetSurfaceSprites(self.video.surface_sprites));
                 self.video.grass = defaults.grass;
-                self.video.grass_ninja_style = defaults.grass_ninja_style;
-                self.video.grass_tesseract_style = defaults.grass_tesseract_style;
-                self.render_command(RenderCommand::SetGrassStyle(0));
+                self.video.set_grass_style(defaults.grass_style());
+                self.render_command(RenderCommand::SetGrassStyle(self.video.grass_style()));
+                self.video.grass_quality = defaults.grass_quality;
+                self.render_command(RenderCommand::SetGrassQuality(self.video.grass_quality));
                 if !self.video.grass || self.applied_grass {
                     self.render_command(RenderCommand::SetGrassEnabled(self.video.grass));
                 }
@@ -946,19 +944,8 @@ impl App {
         let defaults = crate::ocean::OceanSettings::default();
         let settings = &mut self.video.ocean_settings;
         match field {
-            OCEAN_MAP_SIZE => settings.map_size = defaults.map_size,
-            OCEAN_MESH_QUALITY => settings.mesh_quality = defaults.mesh_quality,
             OCEAN_UPDATES => settings.updates_per_second = defaults.updates_per_second,
-            OCEAN_ROUGHNESS => settings.roughness = defaults.roughness,
-            OCEAN_NORMAL_STRENGTH => settings.normal_strength = defaults.normal_strength,
-            OCEAN_WATER_COLOR => settings.water_color = defaults.water_color,
             OCEAN_FOAM_COLOR => settings.foam_color = defaults.foam_color,
-            OCEAN_SEA_SPRAY => settings.sea_spray = defaults.sea_spray,
-            OCEAN_WIND_FOAM => settings.wind_foam_streaks = defaults.wind_foam_streaks,
-            9 => settings.optics.fog_color = defaults.optics.fog_color,
-            10 => settings.optics.transparency = defaults.optics.transparency,
-            12 => settings.optics.depth_darkening = defaults.optics.depth_darkening,
-            13 => settings.optics.refraction = defaults.optics.refraction,
             14 => settings.optics.caustics = defaults.optics.caustics,
             15 => settings.optics.underwater_cull = defaults.optics.underwater_cull,
             _ => return,

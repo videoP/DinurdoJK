@@ -7,7 +7,7 @@ use jka_water::river::capture::{Camera, Channel, Settings, CHANNELS, PREPARE_SHA
 use jka_water::river::CENTIMETRES_PER_MAP_UNIT;
 use wgpu::util::DeviceExt;
 
-pub const RASTER_SHADER: &str = include_str!("river_capture.wgsl");
+pub const RASTER_SHADER: &str = include_str!("slang/river_capture.slang");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeshClass {
@@ -419,10 +419,10 @@ impl DepthPipelines {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("UE river orthographic depth capture"),
-            source: wgpu::ShaderSource::Wgsl(RASTER_SHADER.into()),
-        });
+        let shader_source = RASTER_SHADER;
+        let shader = |entry: &str, stage: crate::shader_host::Stage| {
+            crate::shader_host::module(device, &shader_source, entry, stage)
+        };
         let pipelines = [None, Some(wgpu::Face::Back), Some(wgpu::Face::Front)]
             .into_iter()
             .map(|cull_mode| {
@@ -430,7 +430,7 @@ impl DepthPipelines {
                     label: Some("UE river scene depth"),
                     layout: Some(&pipeline_layout),
                     vertex: wgpu::VertexState {
-                        module: &shader,
+                        module: &shader("capture_vertex", crate::shader_host::Stage::Vertex),
                         entry_point: Some("capture_vertex"),
                         compilation_options: Default::default(),
                         buffers: &[Some(wgpu::VertexBufferLayout {
@@ -453,7 +453,7 @@ impl DepthPipelines {
                     }),
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
-                        module: &shader,
+                        module: &shader("capture_depth", crate::shader_host::Stage::Fragment),
                         entry_point: Some("capture_depth"),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
@@ -839,15 +839,13 @@ impl DepthCaptures {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("UE river contour reconstruction"),
-            source: wgpu::ShaderSource::Wgsl(PREPARE_SHADER.into()),
-        });
+        let shader_source = PREPARE_SHADER;
+        let shader = |entry: &str| crate::shader_host::compute(device, &shader_source, entry);
         for entry in ["project_contours", "prepare_geometry"] {
             let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
-                module: &shader,
+                module: &shader(entry),
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,

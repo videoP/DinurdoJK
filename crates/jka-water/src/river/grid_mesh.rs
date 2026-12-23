@@ -5,7 +5,7 @@
 //! Positions remain flat and local, in centimetres. The native water material
 //! supplies displacement; baking height into this mesh would apply it twice.
 
-pub const SHADER: &str = include_str!("grid_mesh.wgsl");
+pub const SHADER: &str = include_str!("slang/grid_mesh.slang");
 pub const VERTEX_STRIDE: u64 = 32;
 
 /// Interleaved equivalent of the native dynamic mesh's separate attribute

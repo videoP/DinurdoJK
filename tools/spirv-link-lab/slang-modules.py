@@ -23,7 +23,7 @@ def slot_code(path):
 
 
 ROOT = Path(__file__).resolve().parents[2]
-BSP = ROOT / "crates/jka-client/src/shader_modules/slang/bsp"
+BSP = ROOT / "crates/jka-client-core/src/shader_modules/slang/bsp"
 ENTRY = "fs_world_minimal"
 FLAGS = ["-matrix-layout-row-major", "-O2"]
 SPV = ["-target", "spirv", "-profile", "spirv_1_3",

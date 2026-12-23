@@ -243,7 +243,6 @@ impl App {
     pub(super) fn tick_video_page(&mut self) {
         match self.video_section {
             VideoSection::EnvironmentLooks => self.tick_environment_looks(),
-            VideoSection::Water | VideoSection::BlueWater => self.tick_ocean_page(),
             _ => {}
         }
     }

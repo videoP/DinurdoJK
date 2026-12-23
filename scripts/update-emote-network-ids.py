@@ -68,14 +68,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sources", nargs="+", type=Path)
     args = parser.parse_args()
-    registry = Path(__file__).resolve().parents[1] / "crates/jka-client/src/emote_network_ids.tsv"
+    registry = Path(__file__).resolve().parents[1] / "crates/jka-client-core/src/emote_network_ids.tsv"
     old = registry.read_text(encoding="utf-8").splitlines() if registry.exists() else []
     known = {line.split("\t", 1)[1] for line in old if line and not line.startswith("#")}
     ids = [int(line.split("\t", 1)[0]) for line in old if line and not line.startswith("#")]
     additions = sorted(set(key for path in args.sources for key in scan(path)) - known)
     next_id = max(ids, default=-1) + 1
-    if next_id + len(additions) > 8191:
-        raise ValueError("registry exceeds protocol capacity (8191 is reserved)")
+    if next_id + len(additions) > 6080:  # FISH_CAST_BASE in emote_net_codec.rs
+        raise ValueError("registry exceeds protocol capacity (6080 and up are reserved)")
     if not old:
         old = ["# Permanent v2 wire IDs: append only; never reorder, reuse or delete IDs.", "# id<TAB>lowercase source EID<TAB>lowercase source variant_name"]
     old.extend(f"{next_id + i}\t{key}" for i, key in enumerate(additions))

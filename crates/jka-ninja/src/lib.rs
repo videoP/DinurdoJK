@@ -22,6 +22,7 @@ pub mod wake_api;
 pub mod lake_api;
 pub mod lava_api;
 pub mod vortex_api;
+pub mod slang_host;
 pub use blood_api::*;
 pub use flame_api::*;
 pub use fog_api::*;

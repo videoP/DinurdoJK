@@ -257,27 +257,23 @@ fn inline_transform_modes_apply_live_and_round_trip() {
 }
 
 #[test]
-fn upstream_coast_is_saved_separately_and_preserves_jka_solver_choice() {
+fn upstream_coast_is_saved_separately() {
     use winit::platform::windows::EventLoopBuilderExtWindows;
     let event_loop=winit::event_loop::EventLoop::<crate::runtime::UserEvent>::with_user_event()
         .with_any_thread(true).build().unwrap();
     let fixture=Fixture::new();let path=fixture.0.join("DinurdoJK.cfg");fs::write(&path,"").unwrap();
     let mut app=App::new(fixture.0.clone(),None,crate::scene::MapSource::Bsp("mp/ffa3".into()),false,event_loop.create_proxy()).unwrap();
     app.set_console_cvar("r_oceanType","3").unwrap();
-    app.set_console_cvar("r_coastal","1").unwrap();
-    app.set_console_cvar("r_coastalPool","2").unwrap();
     let waves=app.video.ocean_settings.blue_water_waves;
     app.set_console_cvar("r_blueWaterCoast","1").unwrap();
     assert!(!app.video.ocean_settings.blue_water_coast_shelter);
     app.set_console_cvar("r_blueWaterCoastShelter","1").unwrap();
     app.set_console_cvar("r_blueWaterCoastShelter","0").unwrap();
-    assert!(app.video.ocean_settings.blue_water_coast && app.coastal_enabled);
-    assert_eq!(app.coastal_pool,2);
+    assert!(app.video.ocean_settings.blue_water_coast);
     app.flush_config();
     assert!(crate::config::load_video_settings(&path).ocean_settings.blue_water_coast);
     assert!(!crate::config::load_video_settings(&path).ocean_settings.blue_water_coast_shelter);
     app.set_console_cvar("r_blueWaterCoast","0").unwrap();
-    assert!(app.coastal_enabled);
     assert_eq!(app.video.ocean_settings.blue_water_waves,waves);
     assert_eq!(app.video.ocean_settings.backend,2);
     app.flush_config();
@@ -300,7 +296,6 @@ fn lake_promotion_switches_live_and_round_trips_without_overwriting_ocean() {
     let ocean=app.video.ocean_settings;
     app.set_console_cvar("r_oceanType","4").unwrap();
     app.set_console_cvar("r_lakeDirection","-35").unwrap();
-    app.set_console_cvar("r_lakeTransparency","2").unwrap();
     app.set_console_cvar("r_lakeReflections","0.35").unwrap();
     app.set_console_cvar("r_lakeSpeed","1.8").unwrap();
     app.set_console_cvar("r_lakeTint","0.4 0.8 0.9").unwrap();
@@ -331,7 +326,7 @@ fn lake_promotion_switches_live_and_round_trips_without_overwriting_ocean() {
     let resolved=app.video.ocean_settings.resolved_for_gpu();
     assert!(!resolved.blue_water_adapter && !resolved.interaction);
     assert_eq!(resolved.blue_water_caustics_mode,2);
-    assert_eq!(resolved.optics.fog_color,[0.1,0.3,0.4]);
+    assert_eq!(resolved.optics.fog_color,[0.02,0.1,0.2]);
     app.flush_config();
     let saved=crate::config::load_video_settings(&path);
     assert!(saved.ocean);

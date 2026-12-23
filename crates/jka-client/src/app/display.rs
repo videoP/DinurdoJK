@@ -791,6 +791,12 @@ impl App {
             || requested.shitter_world != prepared.shitter_world
     }
 
+    /// The reef is built at world upload, so enabling r_reef on a map uploaded without it
+    /// needs the map reloaded. Disabling it and changing its density are live.
+    pub(in crate::app) fn reef_restart_required(&self) -> bool {
+        self.video.ocean && self.video.ocean_settings.reef.enabled() && !self.applied_reef
+    }
+
     /// Display-related changes that require a new renderer or surface.
     /// Framebuffer-format latches are checked separately at Apply time.
     pub(in crate::app) fn display_restart_required(&self) -> bool {
@@ -905,6 +911,9 @@ impl App {
         }
         if self.video.ocean && !self.applied_ocean {
             add("ocean", "Ocean", "Off -> On".to_owned());
+        }
+        if self.reef_restart_required() {
+            add("reef", "Coral reef", "Off -> On".to_owned());
         }
         if self.video.texture_compression != self.applied_texture_compression {
             add("texture_compression", "Texture compression", format!("{} -> {}",
@@ -1143,6 +1152,9 @@ impl App {
         }
         if self.video.ocean && !self.applied_ocean {
             restore.push(("r_ocean", "0".to_owned()));
+        }
+        if self.reef_restart_required() {
+            restore.push(("r_reef", "0".to_owned()));
         }
         if self.video.texture_compression != self.applied_texture_compression {
             restore.push(("r_ext_compress_textures", self.applied_texture_compression.to_string()));
@@ -1686,6 +1698,7 @@ impl App {
             // invalidate; the next map load prepares with them.
             self.applied_grass = self.video.grass;
             self.applied_ocean = self.video.ocean;
+            self.applied_reef = self.video.ocean_settings.reef.enabled();
             self.applied_texture_compression = self.video.texture_compression;
             // A menu with no loaded BSP still needs the output-gain setting.
             self.render_command(RenderCommand::SetOverbrightBits {
@@ -1817,6 +1830,7 @@ impl App {
                 self.applied_hdr_output = self.video.hdr_output;
                 self.applied_grass = self.video.grass;
                 self.applied_ocean = self.video.ocean;
+                self.applied_reef = self.video.ocean_settings.reef.enabled();
                 if self.loaded_map_prepare_options().is_none() {
                     self.applied_texture_compression = self.video.texture_compression;
                 }

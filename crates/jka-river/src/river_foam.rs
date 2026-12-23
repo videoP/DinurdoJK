@@ -1,6 +1,7 @@
 //! Native foam field (stages 4/16). The foam detail texture itself ships as an
 //! ordinary 8-bit PNG and loads through the JKA texture path (river_surface);
 //! `Detail` here is the native RGBA16F archive the parity tests check against.
+use crate::shader_host::{compute_pipeline, entry};
 use jka_water::river::foam_field::{self, Frame, Setup};
 #[cfg(any(test, feature = "test-support"))]
 use sha2::{Digest, Sha256};
@@ -182,24 +183,26 @@ pub struct FoamBlocks<'a> {
 pub(crate) fn block_stage() -> String {
     format!(
         r#"
-@group(0) @binding(6) var<uniform> foam_blocks: vec4<u32>; // block grid xy
-@group(0) @binding(7) var<storage, read> foam_block_flags: array<u32>;
-@compute @workgroup_size(8,8)
-fn foam_stage_blocks(@builtin(global_invocation_id) id: vec3<u32>) {{
-    if any(id.xy >= textureDimensions(foam_output)) {{ return; }}
-    let block = vec2<i32>(id.xy / {block}u);
-    let grid = vec2<i32>(foam_blocks.xy);
+[[vk::binding(6, 0)]] ConstantBuffer<uint4> foam_blocks : register(b6, space0); // block grid xy
+[[vk::binding(7, 0)]] StructuredBuffer<uint> foam_block_flags : register(t7, space0);
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void foam_stage_blocks(uint3 id : SV_DispatchThreadID) {{
+    if (any(id.xy >= textureDimensions(foam_output))) {{ return; }}
+    let block = int2(id.xy / {block}u);
+    let grid = int2(foam_blocks.xy);
     var live = false;
     for (var y = -1; y <= 1; y++) {{
         for (var x = -1; x <= 1; x++) {{
-            let b = block + vec2<i32>(x, y);
-            if all(b >= vec2<i32>(0)) && all(b < grid) && foam_block_flags[b.y * grid.x + b.x] != 0u {{
+            let b = block + int2(x, y);
+            if (all(b >= int2(0)) && all(b < grid) && foam_block_flags[b.y * grid.x + b.x] != 0u) {{
                 live = true;
             }}
         }}
     }}
-    if !live {{
-        textureStore(foam_output, id.xy, vec4<f32>(0.0));
+    if (!live) {{
+        textureStore(foam_output, int2(id.xy), float4(0.0));
         return;
     }}
     river_foam_cell(id.xy);
@@ -270,24 +273,22 @@ impl Field {
             Some(_) => foam_field::shader() + &block_stage(),
             None => foam_field::shader(),
         };
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("native river foam stages 4/16"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let pipeline = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+        let output = entry::output(4, wgpu::TextureFormat::Rgba16Float, wgpu::TextureViewDimension::D2);
+        let init = compute_pipeline(device, &source, "init_foam", &[output]);
+        let mut layout = vec![
+            entry::uniform(0),
+            entry::sampled(1, wgpu::TextureViewDimension::D2Array),
+            entry::sampled(2, wgpu::TextureViewDimension::D2),
+            entry::sampled(3, wgpu::TextureViewDimension::D2),
+            output,
+            entry::sampler(5),
+        ];
+        let stage = if inputs.blocks.is_some() {
+            layout.extend([entry::uniform(6), entry::read(7)]);
+            compute_pipeline(device, &source, "foam_stage_blocks", &layout)
+        } else {
+            compute_pipeline(device, &source, "foam_stage", &layout)
         };
-        let (init, stage) = (
-            pipeline("init_foam"),
-            pipeline(if inputs.blocks.is_some() { "foam_stage_blocks" } else { "foam_stage" }),
-        );
         let block_grid = inputs.blocks.as_ref().map(|blocks| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("river foam block grid"),

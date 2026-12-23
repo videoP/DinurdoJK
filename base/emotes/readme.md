@@ -54,7 +54,7 @@ chosen variations, and is never packaged.
 
 ## Multiplayer identity
 
-`crates/jka-client/src/emote_network_ids.tsv` is the built-in, append-only
+`crates/jka-client-core/src/emote_network_ids.tsv` is the built-in, append-only
 authority: source EID plus source variation name, case-normalized. Titles,
 favorites, catalogue grouping, installation order, and missing bundles never
 change IDs. Unknown IDs/assets retain the ordinary taunt. Unregistered custom
@@ -89,7 +89,8 @@ python scripts/update-emote-network-ids.py path/to/library.pk3
 The script reads metadata in place and only appends new assignments, in sorted
 EID/variation order. Commit the registry with the client update. Never delete,
 renumber, or reuse existing rows, even when removing an asset. The registry has
-8191 performance slots (0 through 8190); older clients ignore unknown additions.
+6080 performance slots (0 through 6079); older clients ignore unknown additions.
+IDs from 6080 up are reserved for fishing casts, MATCH references and stop.
 
 | Setting | Meaning |
 | --- | --- |
@@ -112,7 +113,7 @@ in parallel from a test base folder and builds one contact sheet per emote.
 
 | Where | What |
 | --- | --- |
-| `crates/jka-client/src/emotes.rs` | catalogue (built on a background worker, shared by `Arc`), playback clock, prepared-asset caches (64 MiB each, favorites kept) |
+| `crates/jka-client-core/src/emotes.rs` | catalogue (built on a background worker, shared by `Arc`), playback clock, prepared-asset caches (64 MiB each, favorites kept) |
 | `app/emote_wheel.rs`, `egui_emote_radial.rs`, `egui_menu/profile_emotes.rs` | favorites, categories and variants; the wheel tier; the Profile tab |
 | `audio.rs`, `cgame/sound_presenter.rs` | emote audio lanes (music / foley), sample-accurate loops, bounded decode cache |
 | `cgame/player_presenter/{presentation,emote_props,emote_effects}.rs` | pose tracks drive local and remote players; props and baked particles follow the final pose |

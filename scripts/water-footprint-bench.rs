@@ -5,7 +5,7 @@ use std::{hint::black_box,time::Instant};
 type MaskTriangle=[[f32;2];3];
 struct Tile {minimum:[f32;2],maximum:[f32;2]}
 struct WaterFootprint {triangles:Vec<MaskTriangle>,tiles:Vec<Tile>}
-#[path="../crates/jka-client/src/ocean/footprint_index.rs"]
+#[path="../crates/jka-client-core/src/ocean/footprint_index.rs"]
 mod footprint_index;
 fn main() {
     let path=std::env::args().nth(1).expect("provide exported racearena-tile-queries.bin");

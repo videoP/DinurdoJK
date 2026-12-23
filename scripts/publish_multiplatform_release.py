@@ -153,18 +153,22 @@ def platforms_for(src: Path, tag: str) -> list[Platform]:
     windows = windows_platform(src, tag)
     if windows:
         found.append(windows)
-    if (src / 'release-manifest-linux-x86_64.json').is_file():
-        found.append(Platform('linux-x86_64', 'release-manifest-linux-x86_64', {
+    if (src / 'release-manifest-linux-x86_64-slang.json').is_file():
+        found.append(Platform('linux-x86_64', 'release-manifest-linux-x86_64-slang', {
             'DinurdoJK.x86_64': 'DinurdoJK-linux-x86_64',
             'DinurdoJK/dependencies/libphonon.so': 'libphonon-linux-x86_64.so',
+            'DinurdoJK/dependencies/libslang-compiler.so': 'libslang-compiler-linux-x86_64.so',
+            'DinurdoJK/dependencies/libslang-glslang-2026.8.so': 'libslang-glslang-2026.8-linux-x86_64.so',
             SHARED_INSTALL: SHARED_ASSET,
         }, [f'DinurdoJK-{tag}-linux-x86_64-standalone.tar.gz']))
     for arch in ('arm64', 'x86_64'):
-        stem = f'release-manifest-macos-{arch}'
+        stem = f'release-manifest-macos-{arch}-slang'
         if (src / f'{stem}.json').is_file():
             found.append(Platform(f'macos-{arch}', stem, {
                 'DinurdoJK-macos': f'DinurdoJK-macos-{arch}',
                 'DinurdoJK/dependencies/libphonon.dylib': f'libphonon-macos-{arch}.dylib',
+                'DinurdoJK/dependencies/libslang-compiler.dylib': f'libslang-compiler-macos-{arch}.dylib',
+                'DinurdoJK/dependencies/libslang-glslang-2026.8.dylib': f'libslang-glslang-2026.8-macos-{arch}.dylib',
                 SHARED_INSTALL: SHARED_ASSET,
             }, [f'DinurdoJK-{tag}-macos-{arch}-standalone.zip']))
     return found

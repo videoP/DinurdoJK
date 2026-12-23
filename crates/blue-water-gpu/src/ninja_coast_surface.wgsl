@@ -34,7 +34,6 @@ struct NinjaCoastHost {
 @group(4) @binding(11) var ninja_gf: texture_2d<f32>;
 @group(4) @binding(12) var ninja_capture: texture_2d<f32>;
 @group(4) @binding(13) var ninja_wet_noise: texture_2d<f32>; // T_Noise3_128px (MF_WetMapFunction TextureSample_1)
-@group(4) @binding(14) var ninja_caustics: texture_3d<f32>; // CausticsTileComponentVolumeTexture (T_Caustics_Animated_02)
 // HOST APPROXIMATION (jka-client ocean/wake_foam.rs): persistent wake foam written
 // only by wet actor points over the sim window (same UV as ninja_vd). R = amount.
 @group(4) @binding(15) var ninja_host_foam: texture_2d<f32>;
@@ -425,8 +424,7 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     let uv = ninja_uv(input.world.xz);
     let pixel_depth = max(-(camera.view * vec4<f32>(curved(input.world), 1.0)).z * 100.0, 0.001);
     let sign_face = select(-1.0, 1.0, front);
-    // Scene behind the water at this pixel (SceneDepthWithoutWater), gathered
-    // before the discard so the caustics UV derivatives stay in uniform flow.
+    // Scene behind the water at this pixel (SceneDepthWithoutWater).
     let size = vec2<f32>(textureDimensions(scene_depth));
     let uv_min = 0.55 / size;
     let uv_max = 1.0 - 0.55 / size;
@@ -514,10 +512,6 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     // back faces of folded swash fronts faced away from the eye (N.V <= 0,
     // Fresnel 1) and drew as hard white sky-reflection lines.
     let n = normalize(tangent * attrs.normal.x + bitangent * attrs.normal.y + up * attrs.normal.z) * sign_face;
-    let caustics_in = ninja_coast_caustics_inputs(ninja_pd, ninja_clamp, uv, p, eye, pixel_depth,
-        direct_pixel.depth, ninja_host.domain.z * 100.0, attrs, share);
-    let caustics_dx = dpdx(caustics_in.flow_uv);
-    let caustics_dy = dpdy(caustics_in.flow_uv);
     if !ninja_coast_contains(input.grid) { discard; }
     let debug = u32(ninja_host.config.w + 0.5);
     if debug >= 1u && debug <= 5u {
@@ -595,12 +589,9 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     let behind_depth = behind_pixel.depth;
     let behind_z = eye.z + (p.z - eye.z) * behind_depth / pixel_depth;
     let c = ninja_coast_volume();
-    // WATER ColorScale: ScaleColorBehindWater 1.1 plus the caustics branch.
-    let color_scale = ninja_coast_color_scale(ninja_caustics, ninja_repeat, caustics_in, attrs, share,
-        camera.time, caustics_dx, caustics_dy);
     // Hybrid Water color / Transparency (host controls; defaults leave UE's coefficients).
     let clarity = max(ninja_host.look.w, 0.1);
-    let coeff = RiverSlwCoefficients(c.scattering * ninja_host.look.rgb / clarity, c.absorption / clarity, c.phase, color_scale);
+    let coeff = RiverSlwCoefficients(c.scattering * ninja_host.look.rgb / clarity, c.absorption / clarity, c.phase, c.color_scale);
     var vol_luminance = vec3<f32>(0.0);
     if (probe & 64u) == 0u {
         vol_luminance = river_slw_volume(coeff, pixel_depth, behind_depth, behind, 1.0, p.z, behind_z,

@@ -158,6 +158,7 @@ impl App {
         let (race_ghost_web_tx, race_ghost_web_rx) = mpsc::channel();
         let ui_catalog = ui_catalog::UiCatalog::spawn()?;
         let background_jobs = super::background_jobs::BackgroundJobs::spawn()?;
+        crate::cpu_job_handle::install(background_jobs.cpu_handle());
         crate::startup_timeline::mark(crate::startup_timeline::Milestone::WorkersReady);
         let (background_result_tx, background_result_rx) = mpsc::channel();
         let mut strafe_trails =
@@ -817,17 +818,11 @@ impl App {
             sailing_sea_published: None,
             sailing_debug: false,
             sailing_debug_print: None,
-            authored_ocean_selected: 0,
-            authored_ocean_preview: false,
             ocean_selected: 0,
-            ocean_settings_target: -1,
             promoted_oceans: Vec::new(),
-            promoted_ocean_overrides: Vec::new(),
             ocean_sky_extend: 2,
             coastal_debug_mode: 0,
-            coastal_enabled: false,
-            coastal_pool: 0,
-            coastal_live_sent: None,
+            shore_source_sent: None,
             coastal_debug_sent: None,
             cloud_tuning_open: false,
             cloud_tuning_selected: 0,
@@ -862,6 +857,7 @@ impl App {
             desktop_resolution: None,
             applied_grass: video.grass,
             applied_ocean: video.ocean,
+            applied_reef: video.ocean_settings.reef.enabled(),
             applied_texture_compression: video.texture_compression,
             renderer_restart_loading: false,
             video_apply_map_request: None,
@@ -901,6 +897,7 @@ impl App {
                 patch_stitching: video.patch_stitching,
                 picmip: video.picmip,
                 grass: video.grass,
+                grass_population: crate::grass::GrassPopulation::for_style(video.grass_style()),
                 ocean: video.ocean,
                 river_promotion: 0,
                 client_physics: video.client_physics,

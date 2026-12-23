@@ -2,8 +2,9 @@
 //! See presentation-reference.json. Copyright Epic Games, Inc. All Rights Reserved.
 //! These are material-function boundaries, not a complete water material.
 
-pub const SHADER: &str = include_str!("material.wgsl");
-pub const OUTPUT_SHADER: &str = include_str!("material_outputs.wgsl");
+/// The function library the water body composes.
+pub const SLANG: &str = include_str!("slang/material.slang");
+pub const OUTPUT_SHADER: &str = include_str!("slang/material_outputs.slang");
 
 /// Half-quantized NormalGrid values must be supplied to this stage. Its output
 /// is normalized before a separate RGBA16f render-target store. X-major loops

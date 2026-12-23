@@ -10,6 +10,8 @@
 use super::lerp;
 
 pub const SHADER: &str = include_str!("slw.wgsl");
+/// The same functions as the river draws them.
+pub const SLANG: &str = include_str!("slang/slw.slang");
 
 /// Live-instance values reached by the resolved SLW and surface graphs.
 #[derive(Clone, Copy, Debug, PartialEq)]

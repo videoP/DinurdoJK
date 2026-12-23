@@ -1,41 +1,18 @@
 //! One source for command metadata/handlers and migrated subsystem cvar bindings.
 use crate::{
     app::App,
-    console::{cvars::CvarRegistry, Entry, EntryKind, LatchScope},
+    console::{cvars::CvarRegistry, Entry},
     ui::VideoSettings,
 };
 use std::{collections::HashMap, sync::OnceLock};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommandScope {
-    Always,
-    Connected,
-    Japro,
-}
+pub(crate) use crate::registry_catalog::{CommandScope, GameCommand};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommandResult {
     Handled,
     Status,
     Unhandled,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum GameCommand {
-    Generic(u8),
-    WeaponNext,
-    WeaponPrev,
-    WeaponLast,
-    WeaponClean,
-    ToggleFireMode,
-    ForceNext,
-    ForcePrev,
-    InventoryNext,
-    InventoryPrev,
-    InventoryFree,
-    Weapon,
-    Flipkick,
-    AmRun,
 }
 
 pub(crate) struct CommandDef {
@@ -49,22 +26,8 @@ pub(crate) struct CommandDef {
     pub handler: fn(&mut App, &str) -> CommandResult,
 }
 impl CommandDef {
-    pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
-        std::iter::once(self.name)
-            .chain(self.aliases.iter().copied())
-            .map(|name| Entry {
-                name,
-                kind: if self.scope == CommandScope::Connected {
-                    EntryKind::ServerCommand
-                } else {
-                    EntryKind::Command
-                },
-                default: "",
-                range: "",
-                description: self.description,
-                latch: LatchScope::None,
-                usage: self.usage,
-            })
+    pub fn entries(&self) -> impl Iterator<Item = Entry> {
+        crate::registry_catalog::command_entries(self.name, self.aliases, self.scope, self.description, self.usage)
     }
 }
 
@@ -104,7 +67,7 @@ macro_rules! video_scalar_cvars {
         name: $name:literal, default: $default:literal,
         range: $range:literal, description: $description:literal,
         kind: $kind:expr, field: $first:ident $(.$field:ident)*,
-        archive: $order:literal
+        archive: $order:literal $(, restart: $restart:expr)?
     })*) => {
         $(pub(super) static $id: CvarDef<App> = CvarDef::new(
             $name, $default, $range, $description,
@@ -113,9 +76,13 @@ macro_rules! video_scalar_cvars {
             |app, value| {
                 app.video.$first $(.$field)* = CvarScalar::from_cvar_value(value)?;
                 app.$after_set();
+                $(let required: fn(&App) -> bool = $restart;
+                if required(app) {
+                    app.push_console_line(concat!("^7", $name, " will be changed upon restarting.").to_owned());
+                })?
                 Ok(())
             },
-        );)*
+        )$(.with_restart_requirement($restart))?;)*
         pub(crate) static $collection: &[super::CvarDefinition] = &[$(
             super::CvarDefinition {
                 runtime: &$id,
@@ -160,7 +127,7 @@ mod cvar_prelude {
         cvars::{ArchiveState, CvarBinding, VideoLoadState},
         int_in, normalize_fps_cap, normalize_fx_count_scale, normalize_fx_fps,
         normalize_fx_fps_scope, normalize_fx_lod, normalize_fx_physics, normalize_lod_scale,
-        parse_bool, parse_ocean_cascade, parse_rgba8, parse_vec3, AudioSettings,
+        parse_bool, parse_rgba8, parse_vec3, AudioSettings,
         ClientPresentationSettings, GAMMA_MAX, GAMMA_MIN,
     };
     pub(super) use crate::console::{
@@ -250,7 +217,6 @@ pub(crate) mod network_cvars;
 pub(crate) mod filesystem_cvars;
 pub(crate) mod ocean_cvars;
 pub(crate) mod river_cvars;
-mod river_ninja_cvars;
 pub(crate) mod physics_cvars;
 pub(crate) mod postprocess_cvars;
 pub(crate) mod presentation_cvars;
@@ -323,25 +289,16 @@ impl CvarDefinition {
         &self, video: &mut VideoSettings, text: &str,
         context: &mut crate::config::cvars::VideoLoadState,
     ) -> bool {
-        if let Some(load) = self.config.load_video {
-            load(video, self.runtime.entry.name, text, context);
-            true
-        } else { false }
+        self.config.load_video_named(self.runtime.entry.name, video, text, context)
     }
     pub(crate) fn load_audio(&self, audio: &mut crate::config::AudioSettings, text: &str) -> bool {
-        if let Some(load) = self.config.load_audio {
-            load(audio, self.runtime.entry.name, text);
-            true
-        } else { false }
+        self.config.load_audio_named(self.runtime.entry.name, audio, text)
     }
     pub(crate) fn load_presentation(&self, presentation: &mut crate::config::ClientPresentationSettings, text: &str) -> bool {
-        if let Some(load) = self.config.load_presentation {
-            load(presentation, self.runtime.entry.name, text);
-            true
-        } else { false }
+        self.config.load_presentation_named(self.runtime.entry.name, presentation, text)
     }
     pub(crate) fn apply_latched(&self, video: &mut VideoSettings, text: &str) {
-        if let Some(apply) = self.config.apply_latched { apply(video, text); }
+        self.config.apply_latched_to(video, text);
     }
 }
 pub(crate) fn cvar_definitions() -> &'static [&'static CvarDefinition] {
@@ -370,10 +327,6 @@ pub(crate) fn cvar_definitions() -> &'static [&'static CvarDefinition] {
         definitions.extend(ocean_cvars::DEFINITIONS.iter());
         definitions.extend(ocean_cvars::SCALAR_DEFINITIONS.iter());
         definitions.extend(river_cvars::DEFINITIONS.iter());
-        if jka_river::river_ninja::FLUID_NINJA_INCLUDED {
-            definitions.extend(river_ninja_cvars::DEFINITIONS.iter());
-            definitions.extend(river_ninja_cvars::SCALAR_DEFINITIONS.iter());
-        }
         definitions.extend(renderer_cvars::DEFINITIONS.iter());
         definitions.extend(patch_cvars::DEFINITIONS.iter());
         definitions.extend(physics_cvars::DEFINITIONS.iter());
@@ -463,6 +416,26 @@ pub(crate) fn cvar_registry() -> &'static CvarRegistry<App> {
         )
     })
 }
+/// The plain-data view of the tables above that the lower layers read.
+pub(crate) fn build_catalog() -> crate::registry_catalog::Catalog {
+    use crate::registry_catalog::{Catalog, CommandMeta, CvarMeta, DefinitionMeta, RuntimeMeta};
+    Catalog::new(
+        cvar_definitions().iter().map(|def| DefinitionMeta {
+            runtime: RuntimeMeta { entry: def.runtime.entry, aliases: def.runtime.aliases, flags: def.runtime.flags },
+            config: def.config,
+        }).collect(),
+        cvar_registry().iter().map(|def| CvarMeta {
+            entry: def.entry, aliases: def.aliases, flags: def.flags, seta_adds_archive: seta_adds_archive(def),
+        }).collect(),
+        command_registry().iter().map(|def| CommandMeta {
+            name: def.name, aliases: def.aliases, description: def.description, usage: def.usage,
+            scope: def.scope, game_command: def.game_command,
+        }).collect(),
+        video_cvar_registry(),
+        network_cvars::settings_registry(),
+        japro_cvars::settings_registry(),
+    )
+}
 pub(crate) fn video_cvar_registry() -> &'static CvarRegistry<VideoSettings> {
     static REGISTRY: OnceLock<CvarRegistry<VideoSettings>> = OnceLock::new();
     REGISTRY.get_or_init(|| CvarRegistry::new(hud::VIDEO_CVARS.iter().copied()))
@@ -539,7 +512,7 @@ mod tests {
 
     #[test]
     fn conditional_video_restarts_are_registered_with_the_cvar() {
-        for name in ["r_ocean", "r_grass", "r_ext_compress_textures"] {
+        for name in ["r_ocean", "r_reef", "r_grass", "r_ext_compress_textures"] {
             assert!(cvar_registry().find(name).unwrap().restart_required.is_some(), "{name}");
         }
     }

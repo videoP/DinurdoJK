@@ -440,6 +440,9 @@ impl App {
                     .map(|(eye, angles)| (eye, input_view_rotation
                         .unwrap_or([angles[1].to_radians(), -angles[0].to_radians()])))
             },
+            other_player_views: if isolated_preview || profile_scene || self.front_end || self.loading.is_some() { Default::default() } else {
+                self.game_session.as_ref().map_or_else(Default::default, |session| Arc::clone(&session.other_player_views))
+            },
             free_spectator: !isolated_preview && !profile_scene && !self.front_end
                 && (self.spectator_broadcast.free_active()
                     || (self.demo_playback_active() && self.demo_view_mode == DemoViewMode::Free)
@@ -451,6 +454,7 @@ impl App {
                 || Arc::new(Vec::new()), |s| Arc::clone(&s.ocean_actors)),
             grass_actors: if isolated_preview || self.front_end || self.loading.is_some() { Arc::new(Vec::new()) } else { self.game_session.as_ref().map_or_else(|| Arc::new(Vec::new()), |s| Arc::clone(&s.grass_actors)) },
             grass_impacts: if isolated_preview || self.front_end || self.loading.is_some() { Arc::new(Vec::new()) } else { self.game_session.as_ref().map_or_else(|| Arc::new(Vec::new()), |s| Arc::clone(&s.grass_impacts)) },
+            snow_impacts: if isolated_preview || self.front_end || self.loading.is_some() { Arc::new(Vec::new()) } else { self.game_session.as_ref().map_or_else(|| Arc::new(Vec::new()), |s| Arc::clone(&s.snow_impacts)) },
             ninja_entities: self.game_session.as_ref().and_then(|s| s.ninja_entities.clone()),
             area_mask: self
                 .game_session
@@ -716,12 +720,10 @@ impl App {
         // Keep the last of each type at its original position in the batch.
         let mut post = false;
         let mut ocean = false;
-        let mut promoted = false;
         commands.reverse();
         commands.retain(|command| match command {
             RenderCommand::SetPostEffects(_) => !std::mem::replace(&mut post, true),
             RenderCommand::SetOceanSettings(_) => !std::mem::replace(&mut ocean, true),
-            RenderCommand::SetPromotedOceanSettings(_) => !std::mem::replace(&mut promoted, true),
             _ => true,
         });
         commands.reverse();

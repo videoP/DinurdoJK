@@ -9,10 +9,10 @@
 //! The private path is fixed because `#[path]` takes a literal. After cloning
 //! the private repository for the first time, touch this file (or run
 //! `cargo clean -p jka-ninja`) so Cargo re-runs this script.
-#[path = "../jka-client/bsp_surface_codegen.rs"]
+#[path = "../jka-client-core/bsp_surface_codegen.rs"]
 mod bsp_surface_codegen;
 #[allow(dead_code)]
-#[path = "../jka-client/shader_source_codegen.rs"]
+#[path = "../jka-client-core/shader_source_codegen.rs"]
 mod shader_source_codegen;
 use std::{fs, path::Path};
 
@@ -20,8 +20,8 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(djk_ninja_private)");
     println!("cargo:rustc-check-cfg=cfg(djk_ninja_blood_engine)");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../jka-client/bsp_surface_codegen.rs");
-    println!("cargo:rerun-if-changed=../jka-client/shader_source_codegen.rs");
+    println!("cargo:rerun-if-changed=../jka-client-core/bsp_surface_codegen.rs");
+    println!("cargo:rerun-if-changed=../jka-client-core/shader_source_codegen.rs");
     // CI sets DINURDOJK_NINJA=1 after cloning the private repository, so a
     // restored stub-built cache re-runs this script instead of keeping the stub.
     println!("cargo:rerun-if-env-changed=DINURDOJK_NINJA");
@@ -39,7 +39,7 @@ fn main() {
         // Expand the private templates in this crate's OUT_DIR; no private
         // source is written into the public repository or loaded at runtime.
         let bsp = private.join("slang/bsp");
-        let public_module = Path::new(&manifest).join("../jka-client/src/shader_modules/slang/bsp/djk_shared/bsp_surface_family.slang");
+        let public_module = Path::new(&manifest).join("../jka-client-core/src/shader_modules/slang/bsp/djk_shared/bsp_surface_family.slang");
         let hook = bsp.join("djk_shared/djk_surface_private_before_sun.slang");
         println!("cargo:rerun-if-changed={}", bsp.display());
         // Track the entire shared directory, including nested helpers and the relight family.

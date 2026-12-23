@@ -110,10 +110,8 @@ pub fn encode(
             },
         ],
     });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("native river mesh reset stages"),
-        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-    });
+    let shader_source = SHADER;
+    let shader = |entry: &str| crate::shader_host::compute(device, &shader_source, entry);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("native river mesh reset pipeline layout"),
         bind_group_layouts: &[Some(&layout)],
@@ -123,7 +121,7 @@ pub fn encode(
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry),
             layout: Some(&pipeline_layout),
-            module: &shader,
+            module: &shader(entry),
             entry_point: Some(entry),
             compilation_options: Default::default(),
             cache: None,

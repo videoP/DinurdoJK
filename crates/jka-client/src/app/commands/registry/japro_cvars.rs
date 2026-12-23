@@ -1,5 +1,6 @@
 //! Japro cvars: declarative runtime and config bindings.
 use super::cvar_prelude::*;
+use crate::registry_catalog::JaproCgameCvars;
 
 settings_cvars! { JaproCgame;
     APP_CG_AUTOKILLWHENFALLING {
@@ -58,7 +59,10 @@ settings_cvars! { JaproCgame;
             )
             .with_text_setter(JaproCgame::cvar_set_cg_leadindicator, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns1 {
+                fn cvar_set_cg_leadindicator(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns1 for JaproCgame {
                 fn cvar_set_cg_leadindicator(&mut self, name: &str, value: &str) -> Result<(), String> {
                     let offset = value.trim().parse::<f32>()
                         .map_err(|_| format!("{name}: expected 0, 1, or a manual millisecond offset"))?;
@@ -104,7 +108,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_remaps, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns2 {
+                fn cvar_set_cg_remaps(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns2 for JaproCgame {
                 fn cvar_set_cg_remaps(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value).map(|value| {
                         self.remaps = value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
@@ -159,7 +166,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_drainfx, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns3 {
+                fn cvar_set_cg_drainfx(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns3 for JaproCgame {
                 fn cvar_set_cg_drainfx(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value).map(|v| self.drain_fx = v.clamp(0, 2) as u8)
                 }
@@ -208,7 +218,10 @@ settings_cvars! { JaproCgame;
                 |state, value| JaproCgame::cvar_set_cg_forcepushdistortion(state, APP_CG_FORCEPUSHDISTORTION.entry.name, &value.to_string()),
             ).with_text_setter(JaproCgame::cvar_set_cg_forcepushdistortion, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns4 {
+                fn cvar_set_cg_forcepushdistortion(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns4 for JaproCgame {
                 fn cvar_set_cg_forcepushdistortion(&mut self, name: &str, value: &str) -> Result<(), String> {
                     let value = japro_integer(name, value)?;
                     if (0..=1).contains(&value) {
@@ -265,7 +278,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_rendertotexturefx, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns5 {
+                fn cvar_set_cg_rendertotexturefx(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns5 for JaproCgame {
                 fn cvar_set_cg_rendertotexturefx(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value).and_then(|v| {
                         if v < 0 { self.render_to_texture_fx = 1; Ok(()) }
@@ -323,7 +339,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_thirdpersonflagalpha, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns6 {
+                fn cvar_set_cg_thirdpersonflagalpha(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns6 for JaproCgame {
                 fn cvar_set_cg_thirdpersonflagalpha(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.third_person_flag_alpha = v.clamp(0.0, 1.0))
                 }
@@ -389,7 +408,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_jumpgoal, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns7 {
+                fn cvar_set_cg_jumpgoal(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns7 for JaproCgame {
                 fn cvar_set_cg_jumpgoal(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.speedometer.jump_goal = v.max(0.0))
                 }
@@ -443,7 +465,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_lagometer, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns8 {
+                fn cvar_set_cg_lagometer(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns8 for JaproCgame {
                 fn cvar_set_cg_lagometer(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value).map(|v| {
                         self.lagometer.mode = v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
@@ -499,7 +524,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_lagometerx, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns9 {
+                fn cvar_set_cg_lagometerx(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns9 for JaproCgame {
                 fn cvar_set_cg_lagometerx(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value).map(|v| {
                         self.lagometer.x = v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
@@ -555,7 +583,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_lagometery, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns10 {
+                fn cvar_set_cg_lagometery(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns10 for JaproCgame {
                 fn cvar_set_cg_lagometery(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value).map(|v| {
                         self.lagometer.y = v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
@@ -624,7 +655,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_racestart, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns11 {
+                fn cvar_set_cg_racestart(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns11 for JaproCgame {
                 fn cvar_set_cg_racestart(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value)
                         .map(|number| number != 0)
@@ -693,7 +727,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_racestartx, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns12 {
+                fn cvar_set_cg_racestartx(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns12 for JaproCgame {
                 fn cvar_set_cg_racestartx(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.race_start_x = v.clamp(-640.0, 1280.0))
                 }
@@ -760,7 +797,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_racestarty, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns13 {
+                fn cvar_set_cg_racestarty(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns13 for JaproCgame {
                 fn cvar_set_cg_racestarty(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.race_start_y = v.clamp(-480.0, 960.0))
                 }
@@ -827,7 +867,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_racetimer, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns14 {
+                fn cvar_set_cg_racetimer(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns14 for JaproCgame {
                 fn cvar_set_cg_racetimer(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value).map(|v| self.race_timer = v.clamp(0, 3) as u8)
                 }
@@ -894,7 +937,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_racetimersize, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns15 {
+                fn cvar_set_cg_racetimersize(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns15 for JaproCgame {
                 fn cvar_set_cg_racetimersize(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.race_timer_size = v.clamp(0.1, 3.0))
                 }
@@ -961,7 +1007,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_racetimerx, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns16 {
+                fn cvar_set_cg_racetimerx(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns16 for JaproCgame {
                 fn cvar_set_cg_racetimerx(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.race_timer_x = v.clamp(-640.0, 1280.0))
                 }
@@ -1028,7 +1077,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_racetimery, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns17 {
+                fn cvar_set_cg_racetimery(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns17 for JaproCgame {
                 fn cvar_set_cg_racetimery(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.race_timer_y = v.clamp(-480.0, 960.0))
                 }
@@ -1099,7 +1151,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_spechud, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns18 {
+                fn cvar_set_cg_spechud(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns18 for JaproCgame {
                 fn cvar_set_cg_spechud(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value)
                         .and_then(|number| u8::try_from(number).ok().filter(|mode| *mode <= 4)
@@ -1173,7 +1228,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_spechudmap, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns19 {
+                fn cvar_set_cg_spechudmap(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns19 for JaproCgame {
                 fn cvar_set_cg_spechudmap(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value)
                         .and_then(|number| u8::try_from(number).ok().filter(|mode| *mode <= 2)
@@ -1237,7 +1295,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_specfollowfastest, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns20 {
+                fn cvar_set_cg_specfollowfastest(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns20 for JaproCgame {
                 fn cvar_set_cg_specfollowfastest(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value)
                         .map(|number| number != 0)
@@ -1294,7 +1355,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_speedometer, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns21 {
+                fn cvar_set_cg_speedometer(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns21 for JaproCgame {
                 fn cvar_set_cg_speedometer(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value)
                         .map(|v| self.speedometer.flags = v.clamp(0, i64::from(i32::MAX)) as u32)
@@ -1377,7 +1441,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_speedometerjumps, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns22 {
+                fn cvar_set_cg_speedometerjumps(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns22 for JaproCgame {
                 fn cvar_set_cg_speedometerjumps(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value).map(|v| self.speedometer.jumps = v.clamp(0, 511) as i32)
                 }
@@ -1449,7 +1516,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_speedometerjumpsx, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns23 {
+                fn cvar_set_cg_speedometerjumpsx(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns23 for JaproCgame {
                 fn cvar_set_cg_speedometerjumpsx(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.speedometer.jumps_x = v.clamp(-640.0, 1280.0))
                 }
@@ -1521,7 +1591,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_speedometerjumpsy, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns24 {
+                fn cvar_set_cg_speedometerjumpsy(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns24 for JaproCgame {
                 fn cvar_set_cg_speedometerjumpsy(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.speedometer.jumps_y = v.clamp(-480.0, 960.0))
                 }
@@ -1593,7 +1666,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_speedometersize, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns25 {
+                fn cvar_set_cg_speedometersize(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns25 for JaproCgame {
                 fn cvar_set_cg_speedometersize(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.speedometer.size = v.clamp(0.1, 3.0))
                 }
@@ -1661,7 +1737,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_speedometerx, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns26 {
+                fn cvar_set_cg_speedometerx(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns26 for JaproCgame {
                 fn cvar_set_cg_speedometerx(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.speedometer.x = v.clamp(-640.0, 1280.0))
                 }
@@ -1729,7 +1808,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_speedometery, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns27 {
+                fn cvar_set_cg_speedometery(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns27 for JaproCgame {
                 fn cvar_set_cg_speedometery(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.speedometer.y = v.clamp(-480.0, 960.0))
                 }
@@ -1796,7 +1878,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_startgoal, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns28 {
+                fn cvar_set_cg_startgoal(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns28 for JaproCgame {
                 fn cvar_set_cg_startgoal(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_float(name, value).map(|v| self.start_goal = v.max(0.0))
                 }
@@ -1843,7 +1928,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cp_altdimalpha, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns29 {
+                fn cvar_set_cp_altdimalpha(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns29 for JaproCgame {
                 fn cvar_set_cp_altdimalpha(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value).map(|value| {
                         self.alt_dim_alpha = value.clamp(1, 255) as u8;
@@ -1899,7 +1987,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cg_styleplayer, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns30 {
+                fn cvar_set_cg_styleplayer(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns30 for JaproCgame {
                 fn cvar_set_cg_styleplayer(&mut self, name: &str, value: &str) -> Result<(), String> {
                     japro_integer(name, value)
                         .map(|v| self.style_player = v.clamp(0, i64::from(i32::MAX)) as u32)
@@ -1954,7 +2045,10 @@ settings_cvars! { JaproCgame;
                 )
                 .with_text_setter(JaproCgame::cvar_set_cl_commandsize, None),
         implementations: [
-            impl JaproCgame {
+            trait JaproCgameCvarFns31 {
+                fn cvar_set_cl_commandsize(&mut self, name: &str, value: &str) -> Result<(), String>;
+            }
+            impl JaproCgameCvarFns31 for JaproCgame {
                 fn cvar_set_cl_commandsize(&mut self, name: &str, value: &str) -> Result<(), String> {
                     if value.eq_ignore_ascii_case("auto") {
                         self.lagometer.command_size = crate::lagometer::AUTO_COMMAND_SIZE;

@@ -4,10 +4,8 @@
 //! generation and Single Layer Water lighting remain separate dependencies.
 use super::wave_advection;
 
-pub const SHADER: &str = include_str!("foam.wgsl");
-pub fn fragment_shader() -> String {
-    [super::surface::fragment_shader(), SHADER.to_owned()].join("\n")
-}
+/// The function library the water body composes.
+pub const SLANG: &str = include_str!("slang/foam.slang");
 pub fn advection() -> wave_advection::Settings {
     wave_advection::Settings {
         texture_scale: 0.001,

@@ -18,7 +18,7 @@ mod capture;
 mod light_bench;
 mod chat;
 mod commands;
-pub(crate) use commands::registry::{cvar_definition, cvar_definitions, network_cvars, japro_cvars, command_registry, cvar_registry, video_cvar_registry, seta_adds_archive, CommandScope, GameCommand};
+pub(crate) use commands::registry::{cvar_definition, cvar_definitions, network_cvars, japro_cvars, command_registry, cvar_registry, video_cvar_registry, seta_adds_archive, build_catalog, CommandScope, GameCommand};
 mod configuration;
 mod connection;
 mod console_completion;
@@ -128,7 +128,6 @@ use session::types::{
 };
 
 mod background_jobs;
-pub(crate) use background_jobs::CpuJobHandle;
 mod companion;
 mod egui_dev_radial;
 mod emote_wheel;
@@ -1134,20 +1133,14 @@ pub struct App {
     /// `sailingdebug`: head-to-predicted-surface line overlay (session only).
     sailing_debug: bool,
     sailing_debug_print: Option<std::time::Instant>,
-    authored_ocean_selected: usize,
-    authored_ocean_preview: bool,
     ocean_selected: usize,
-    ocean_settings_target: i32, // -1 shared, >=0 promoted slot, <=-2 authored index
     promoted_oceans: Vec<crate::ocean::appearance::PromotedOcean>,
-    promoted_ocean_overrides: Vec<(usize, crate::ocean::OceanSettings)>,
     /// Independent session-only toggle for sky-wall water clipmap continuation.
     ocean_sky_extend: u8,
     /// Session-only Phase 2.5 overlay: 0 off, 1 treatment, 2 boundaries,
     /// 3 bathymetry cells.
     coastal_debug_mode: u8,
-    coastal_enabled: bool,
-    coastal_pool: u8,
-    coastal_live_sent: Option<(usize, u8, bool, u8)>,
+    shore_source_sent: Option<usize>,
     coastal_debug_sent: Option<(usize, u8, u8)>,
     cloud_tuning_open: bool,
     cloud_tuning_selected: usize,
@@ -1191,6 +1184,8 @@ pub struct App {
     desktop_resolution: Option<[u32; 2]>,
     applied_grass: bool,
     applied_ocean: bool,
+    /// Whether the resident GPU world was uploaded with the coral reef (r_reef above 0).
+    applied_reef: bool,
     /// Texture upload compression of the currently resident GPU world.
     applied_texture_compression: u8,
     /// Keep the native levelshot on both sides of a renderer restart, until

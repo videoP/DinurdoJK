@@ -51,6 +51,29 @@ impl TraceWorld for WorldlessCameraTrace {
     }
 }
 
+/// CG_Trace as the camera sees it this frame: the BSP plus the solid movers.
+fn camera_trace_world<'a>(
+    world: Option<&'a mut jka_movement::CollisionWorld>,
+    session: Option<&'a GameSession>,
+    predictor: &crate::net::Predictor,
+    client_num: i32,
+    teleported: bool,
+) -> Option<crate::net::CameraTraceWorld<'a>> {
+    let world = world?;
+    let Some(session) = session else {
+        return Some(crate::net::CameraTraceWorld::new(world, &[], 0, client_num, &[]));
+    };
+    // cg.physicsTime: nextSnap's time unless a teleport boundary is involved.
+    let current = session.current_snapshot.as_ref();
+    let next = session.next_snapshot.as_ref().filter(|next| !teleported
+        && current.is_some_and(|current| !crate::cgame::snapshot_discontinuity(current, next)));
+    let physics_time = next.or(current).map_or(0, |snapshot| snapshot.server_time);
+    let passable = if session.live || session.local { predictor.passable_movers() } else { &[] };
+    Some(crate::net::CameraTraceWorld::new(
+        world, &session.presented_entities, physics_time, client_num, passable,
+    ))
+}
+
 #[inline]
 fn offset_third_person_view_optional_world<W: TraceWorld>(
     world: Option<&mut W>,
@@ -99,6 +122,17 @@ impl GameSession {
             .find(|entity| i32::from(entity.number) == sample.policy.vehicle_num)?
             .angles;
         Some(FighterView { angles, camera: vehicle.camera })
+    }
+
+    /// The yaw of the Rancor holding the viewed player, for
+    /// CG_OffsetThirdPersonView ("only possibility for now").
+    fn held_by_rancor_yaw(&self) -> Option<f32> {
+        let ps = self.presented_player_state()?;
+        let holder = crate::cgame::monster_holder(|name| ps.field_i32(name))?;
+        self.presented_entities.iter()
+            .find(|entity| entity.number == holder
+                && entity.state.field_i32("NPC_class") == Some(crate::cgame::CLASS_RANCOR))
+            .map(|entity| entity.angles[1])
     }
 
     pub(in crate::app) fn set_playback_rate(
@@ -436,6 +470,7 @@ impl GameSession {
         self.eof = false;
         self.player_position = None;
         self.player_view = None;
+        self.other_player_views = Default::default();
         self.presented_player_state = None;
         self.audio_followed_entity = None;
         self.demo_spectator_camera_mode = None;
@@ -586,6 +621,7 @@ impl GameSession {
             .and_then(crate::cgame::presented_player_state_entity);
         self.player_position = Some(glam::Vec3::from_array(sample.player_position));
         self.player_view = None;
+        self.other_player_views = Default::default();
         if let Some(timeline) = &mut self.timeline {
             timeline.seek(now, f64::from(target));
             timeline.rate = rate;
@@ -1199,7 +1235,9 @@ impl App {
                 settings.pitch_offset = fighter.camera.pitch_offset;
                 settings.range = fighter.camera.range;
             }
-            let view = match self.map_collision.as_mut() {
+            let mut trace_world = camera_trace_world(self.map_collision.as_mut(),
+                self.game_session.as_ref(), &self.predictor, sample.client_num, sample.teleported);
+            let view = match trace_world.as_mut() {
                 Some(world) => offset_fighter_view(world, settings, sample.native_origin, fighter.angles, sample.client_num),
                 None => offset_fighter_view(&mut WorldlessCameraTrace, settings, sample.native_origin, fighter.angles, sample.client_num),
             };
@@ -1291,8 +1329,23 @@ impl App {
                 }
             }
             if let Some((settings,angles,_))=fishing_view {third_person=settings;camera_angles=angles;}
+            // TaystJK CG_OffsetThirdPersonView: a player in a Rancor's grip is
+            // watched from in front of it, 120 units back, whatever their own
+            // view angles, health and cg_thirdPersonAngle/PitchOffset say. The
+            // client-only orbit camera stays with the spectator.
+            let held_yaw = self.game_session.as_ref()
+                .filter(|_| spectator_mode != Some(SpectatorCameraMode::Orbit))
+                .and_then(GameSession::held_by_rancor_yaw);
+            if let Some(yaw) = held_yaw {
+                camera_angles = [0.0, yaw + 180.0, 0.0];
+                third_person.angle = 0.0;
+                third_person.pitch_offset = 0.0;
+                third_person.range = 120.0;
+            }
+            let mut trace_world = camera_trace_world(self.map_collision.as_mut(),
+                self.game_session.as_ref(), &self.predictor, sample.client_num, sample.teleported);
             let mut view = offset_third_person_view_optional_world(
-                self.map_collision.as_mut(),
+                trace_world.as_mut(),
                 third_person,
                 &mut self.third_person_camera,
                 ThirdPersonViewInput {
@@ -1307,7 +1360,10 @@ impl App {
                     // Orbit is spectator-owned. Do not let OpenJK's dead-camera
                     // yaw override replace the local orbit yaw when the followed
                     // player is dead (or a reconstructed demo POV reports 0 HP).
-                    health: if spectator_mode == Some(SpectatorCameraMode::Orbit) {
+                    // The held camera likewise overrides the dead one.
+                    health: if held_yaw.is_some()
+                        || spectator_mode == Some(SpectatorCameraMode::Orbit)
+                    {
                         sample.policy.health.max(1)
                     } else {
                         sample.policy.health
@@ -1319,14 +1375,14 @@ impl App {
                 },
             );
             if let Some((_,_,shoulder))=fishing_view {
-                super::super::fishing::fishing_shoulder_view(self.map_collision.as_mut(),&mut view,shoulder,sample.client_num);
+                super::super::fishing::fishing_shoulder_view(trace_world.as_mut(),&mut view,shoulder,sample.client_num);
                 self.fishing.aim_landing_view(&sample,&mut view);
             }
             self.log_spectator_camera_debug(&sample, &view);
             self.camera.position = glam::Vec3::from_array(scene::render_position(view.origin));
             self.camera.yaw = view.angles[1].to_radians();
             self.camera.pitch = -view.angles[0].to_radians();
-            if latch_input_available && fishing_view.is_none() {
+            if latch_input_available && fishing_view.is_none() && held_yaw.is_none() {
                 if let Some(latch) = view.late_latch {
                     self.render_view_latch = ViewLatchMode::ThirdPerson(latch);
                 }
@@ -1399,8 +1455,10 @@ impl App {
             if self.live_buttons.contains("+zoom") {
                 third_person.range = self.japro_zoom_third_person_range(third_person.range);
             }
+            let mut trace_world = camera_trace_world(self.map_collision.as_mut(),
+                self.game_session.as_ref(), &self.predictor, fake.client_num, sample.teleported);
             let view = offset_third_person_view_optional_world(
-                self.map_collision.as_mut(),
+                trace_world.as_mut(),
                 third_person,
                 &mut self.third_person_camera,
                 ThirdPersonViewInput {
@@ -1951,6 +2009,7 @@ impl App {
                 } else {
                     None
                 });
+                sound.set_own_taunt_replaced(self.live_input.taunt_replaced());
             }
             // Body sliders are local profile settings, NOT camera/follow
             // settings. Recorded demo players and spectated clients must not

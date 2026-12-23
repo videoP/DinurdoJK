@@ -7,10 +7,6 @@ impl App {
         self.publish_ui();
     }
     pub(in crate::app) fn commit_river_defaults(&mut self, s: crate::river_settings::Settings) {
-        if s.ninja_underwater != self.video.river_settings.ninja_underwater {
-            self.video.river_settings.ninja_underwater = s.ninja_underwater;
-            self.commit_river_settings();
-        }
         if s.underwater_optics != self.video.river_settings.underwater_optics {
             let _ = self.set_console_cvar("r_riverUnderwaterOptics", &s.underwater_optics.to_string());
         }
