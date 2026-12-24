@@ -757,8 +757,8 @@ fn tessellate_gpu_particles_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
                 }
                 continue;
             }
-            if let FxDraw::Lightning { start, end, width, chaos, seed, rgba, .. } = draw {
-                // 4 tiny bolt instances rather than 24 CPU tessellated segments.
+            if let FxDraw::Lightning { style, contact, start, end, width, chaos, seed, rgba, .. } = draw {
+                // Five fallback instances. Positive origin.w also selects the compute style.
                 // The vertex shader expands each to a curved, camera-facing ribbon.
                 let instances = &mut sprite_batches
                     .entry((shader_index, stage_index, frame_slot(draw, view, mat), true, false))
@@ -767,6 +767,33 @@ fn tessellate_gpu_particles_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
                 let a = scene::render_position(*start);
                 let b = scene::render_position(*end);
                 let sample_seconds = lightning_sample_seconds(view.seconds);
+                // Stock conductors expire every 50-75 ms. Keep the same leader
+                // across births while separating directions in a wide cast.
+                let path_seed = if *style >= 3 {
+                    dot(normalize(sub(b, a)), [2.31, 3.73, 1.53])
+                } else { *seed };
+                // The fifth layer is a flare at b. Its unused start and chaos
+                // carry the surface normal and a negative contact code. The
+                // other four endpoints also work in the ribbon fallback.
+                use super::system::LightningContact;
+                let mut ends = [b; 5];
+                let mut seeds = [path_seed; 5];
+                let (normal, code) = match *contact {
+                    LightningContact::Cast(_) | LightningContact::WideCast(_) => (a, 0.0),
+                    LightningContact::Surface { normal, material, tips } => {
+                        // Compute reads the path seed from layer zero. The
+                        // other seeds double as per-strand material codes.
+                        for (i, (point, kind)) in tips.into_iter().enumerate() {
+                            ends[i + 1] = scene::render_position(point);
+                            seeds[i + 1] = kind as u8 as f32;
+                        }
+                        (scene::render_position(normal), material as u8 as f32)
+                    }
+                    LightningContact::Player { tips } => {
+                        ends[1..4].copy_from_slice(&tips.map(scene::render_position));
+                        (a, 4.0)
+                    }
+                };
                 for layer in 0..5 {
                     let (thickness, intensity) = match layer {
                         0 => (3.2, 0.12), // broad, soft-field corona
@@ -775,11 +802,13 @@ fn tessellate_gpu_particles_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
                         3 => (0.35, 0.16), // restrained secondary arc
                         _ => (2.2, 0.20), // soft endpoint flash
                     };
+                    let a = if layer == 4 { normal } else { a };
+                    let b = ends[layer];
+                    let chaos = if layer == 4 && code > 0.0 { -code } else { chaos.abs().min(100.0) };
                     instances.push(FxGpuSpriteInstance {
-                        origin: [a[0], a[1], a[2], 1.0],
-                        left: [b[0], b[1], b[2], *seed],
-                        up: [width.max(0.15) * thickness, layer as f32 + 1.0,
-                            chaos.abs().min(100.0), sample_seconds],
+                        origin: [a[0], a[1], a[2], (*style).max(1) as f32],
+                        left: [b[0], b[1], b[2], seeds[layer]],
+                        up: [width.max(0.15) * thickness, layer as f32 + 1.0, chaos, sample_seconds],
                         color: [color[0] * intensity, color[1] * intensity,
                             color[2] * intensity, color[3] * intensity],
                     });
@@ -1613,6 +1642,8 @@ mod tests {
     #[test]
     fn gpu_force_lightning_uses_plasma_layers_and_endpoint_flare() {
         let bolt = FxDraw::Lightning {
+            style: 1,
+            contact: super::super::system::LightningContact::Cast(0),
             start: [100.0, 0.0, 8.0], end: [100.0, 512.0, 8.0],
             width: 2.0, chaos: 3.0, seed: 0.42, rgba: [180, 200, 255, 255],
             shader: "force/test".into(),

@@ -6,7 +6,7 @@ use crate::cgame::player_presenter::{
     PresentedEntity, TextureData, TraceQuery, Vec3, ANIM_TOGGLEBIT, BLOB_SHADOW_DISTANCE,
     BLOB_SHADOW_DROID_RADIUS, BLOB_SHADOW_MAXS, BLOB_SHADOW_MINS, BLOB_SHADOW_RADIUS, CLASS_REMOTE,
     CLASS_SEEKER, DEFAULT_PLAYER_MAXS, DEFAULT_PLAYER_MINS, DEFAULT_VIEWHEIGHT, EF2_SHIP_DEATH,
-    EF_BODYPUSH, EF_DEAD, EF_NODRAW, EF_TELEPORT_BIT, ET_NPC, ET_PLAYER, FORCE_LEVEL_2,
+    EF_BODYPUSH, EF_DEAD, EF_DISINTEGRATION, EF_NODRAW, EF_TELEPORT_BIT, ET_NPC, ET_PLAYER, FORCE_LEVEL_2,
     FORCE_LEVEL_3, FP_GRIP, FP_PROTECT, FP_RAGE, MASK_PLAYERSOLID, MAX_GRIP_DISTANCE,
     PUSH_BONE_NAMES, PW_CLOAKED, PW_DISINT_4, TEAM_SPECTATOR,
 };
@@ -105,11 +105,7 @@ impl PlayerPresenter {
             } else {
                 // BOTH_FORCE_2HANDEDLIGHTNING_HOLD alternates hands (Q_irand).
                 // Force lightning itself is not governed by cg_drainFX.
-                let two_handed =
-                    animation_number("BOTH_FORCE_2HANDEDLIGHTNING_HOLD").is_some_and(|anim| {
-                        state.field_i32("torsoAnim").unwrap_or(-1) & !0x800 == anim
-                    });
-                let hand = if two_handed && (current_time / 50) & 1 == 1 {
+                let hand = if lightning_from_both_hands(entity) && (current_time / 50) & 1 == 1 {
                     "*r_hand"
                 } else {
                     "*l_hand"
@@ -1098,6 +1094,30 @@ pub(in crate::cgame::player_presenter) fn blade_color(
         crate::cgame::team_saber_color(info, color, force)
     });
     crate::cgame::apply_plugin_saber_color(color, info.plugin_disable)
+}
+
+fn lightning_from_both_hands(entity: &PresentedEntity) -> bool {
+    animation_number("BOTH_FORCE_2HANDEDLIGHTNING_HOLD")
+        .is_some_and(|anim| entity.state.field_i32("torsoAnim").unwrap_or(-1) & !0x800 == anim)
+}
+
+/// What `r_ninjaFireReactions` reads from the presented player's entity state.
+/// Lava and water are the caller's.
+pub fn fire_reaction_signals(entity: &PresentedEntity, time: i32) -> crate::ninja_fire_reactions::Signals {
+    /// electrifyTime runs 300 to 800 ms ahead of the last hit.
+    const ELECTRIFY_AHEAD_MS: i32 = 2000;
+    let state = &entity.state;
+    let field = |name| state.field_i32(name).unwrap_or(0);
+    let flags = field("eFlags");
+    // As `queue_force_fx`: above level 3 it is drain.
+    let lightning = (1..=FORCE_LEVEL_3).contains(&field("activeForcePass"))
+        && field("NPC_class") != crate::cgame::CLASS_VEHICLE;
+    crate::ninja_fire_reactions::Signals {
+        client: i32::from(entity.number), origin: entity.origin, lava: false, water: false,
+        dead: flags & EF_DEAD != 0, disintegrating: flags & EF_DISINTEGRATION != 0,
+        lightning_hand: lightning, lightning_hands: lightning && lightning_from_both_hands(entity),
+        shocked: (1..=ELECTRIFY_AHEAD_MS).contains(&field("emplacedOwner").wrapping_sub(time)),
+    }
 }
 
 /// animTable index of a named animation (cached).

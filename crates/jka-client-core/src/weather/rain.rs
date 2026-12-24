@@ -131,10 +131,12 @@ pub struct WeatherSurfaceEnvironment<'a> {
     /// The map has a real skybox for the water to mirror.
     pub has_sky: bool,
     pub wake: &'a [WakeEvent],
-    /// Overcast while snow ground is active: 1 + sky contribution, else 0 (wind.z).
-    pub snow_overcast: f32,
-    /// Snow ground sky color, RGB8 (occlusion_size.w; 0 = neutral).
-    pub snow_sky_rgb8: u32,
+    /// Weather light while snow ground is active, else 0 (wind.z): 1 + sky contribution, plus 2 while
+    /// the lightmap holds it and 4 while the relit vertex colors do.
+    pub weather_light: f32,
+    /// Snow ground sky color, RGB8 (0 = neutral), and in the top byte the part of the map's sun
+    /// the weather takes, in 1/64 (occlusion_size.w).
+    pub snow_sky_sun_cut: u32,
     /// `r_snowGroundColor` RGB8 (wind.w as an exact float integer; 0 = UE color).
     pub snow_color_rgb8: u32,
     /// `r_snowMelt` while the melt mask is bound, else 0 (occlusion_size.z bits 1/2).
@@ -217,6 +219,8 @@ pub struct WeatherOcclusionBuildResult {
     pub cover_detail: Vec<[f32; 4]>,
     /// Ground deposition beneath overhead openings, mip 2.
     pub spread: Vec<[f32; 4]>,
+    /// Heights below which nothing is exposed, mip 3 (`field/shelter.rs`).
+    pub shelter: Vec<[f32; 4]>,
     /// Heat that melts weather snow; empty without hot surfaces.
     pub heat: Vec<[f32; 4]>,
     /// Same grid: storeys that can hold snow (`field::build_snow_ground`).
@@ -287,8 +291,6 @@ pub struct RainSystem {
     pub tint: [f32; 3],
     /// 1 while legacy acid rain is the falling rain, else 0.
     pub acid_strength: f32,
-    /// `r_acidRainHaze`: the low open-sky height fog in the acid colour.
-    pub acid_haze: bool,
     /// `r_acidRainFumes`: the blowing smoke sprites in the acid colour.
     pub acid_fumes: bool,
     /// `r_we freeze`: keep rendering the current particles without advancing them.
@@ -386,8 +388,8 @@ impl RainSystem {
         sample_count: u32,
         wind_noise_texture: &wgpu::Texture,
     ) -> Self {
-        Self {
-            gpu: create_rain_gpu_resources(
+        let (gpu, haze) = crate::renderer::both(
+            || create_rain_gpu_resources(
                 device,
                 queue,
                 camera_layout,
@@ -395,14 +397,17 @@ impl RainSystem {
                 sample_count,
                 wind_noise_texture,
             ),
+            || create_rain_haze_resources(device),
+        );
+        Self {
+            gpu,
             occlusion: WeatherOcclusionCache::Unavailable,
-            haze: create_rain_haze_resources(device),
+            haze,
             enabled: false,
             intensity: RainIntensity::Rain,
             density_scale: 1.0,
             tint: [1.0; 3],
             acid_strength: 0.0,
-            acid_haze: true,
             acid_fumes: true,
             frozen: false,
             surface_wetness: 0.0,
@@ -637,6 +642,20 @@ impl RainSystem {
         self.gpu.splash_pipeline = None;
     }
 
+    /// Request the pipelines in use for another scene target. After the usual rebuild
+    /// the owner finds them by their job key.
+    pub fn prewarm_scene_target(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32,
+    ) {
+        if !self.enabled || self.gpu.drop_pipeline.is_none() { return; }
+        let gpu = &mut self.gpu;
+        let current = (gpu.render_format, gpu.render_samples, gpu.drop_pipeline.take(), gpu.splash_pipeline.take());
+        (gpu.render_format, gpu.render_samples) = (format, samples);
+        self.ensure_render_pipelines(jobs, device);
+        let gpu = &mut self.gpu;
+        (gpu.render_format, gpu.render_samples, gpu.drop_pipeline, gpu.splash_pipeline) = current;
+    }
+
     pub fn ensure_render_pipelines(
         &mut self,
         jobs: &mut PipelineJobManager,
@@ -868,8 +887,8 @@ impl RainSystem {
                     self.puddle_debug_mode as f32,
                 ],
                 occlusion_uv,
-                // .w: snow ground sky color RGB8 (otherwise unused).
-                occlusion_size: [width, height, active | melt, environment.snow_sky_rgb8],
+                // .w: snow ground sky color RGB8 and the weather light sun cut (otherwise unused).
+                occlusion_size: [width, height, active | melt, environment.snow_sky_sun_cut],
                 look: {
                     let high = self.puddle_quality.is_high();
                     [
@@ -897,9 +916,9 @@ impl RainSystem {
                     environment.sun_color[2].max(0.0),
                     if environment.has_sky { 1.0 } else { 0.0 },
                 ],
-                // .z: r_snowGroundLight overcast (otherwise unused).
+                // .z: weather light, r_snowWeatherLight (otherwise unused).
                 // .w: snow ground color RGB8, < 2^24 so exact as f32 (otherwise unused).
-                wind: [environment.wind[0], environment.wind[1], environment.snow_overcast,
+                wind: [environment.wind[0], environment.wind[1], environment.weather_light,
                     environment.snow_color_rgb8 as f32],
                 wake_info: [
                     environment.wake.len().min(WAKE_MAX_EVENTS) as f32,
@@ -964,6 +983,7 @@ impl RainSystem {
             &built.surface_field,
             &built.cover_detail,
             &built.spread,
+            &built.shelter,
         );
         let weather_height_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let empty_water = vec![
@@ -977,6 +997,7 @@ impl RainSystem {
             built.info.width,
             built.info.height,
             &empty_water,
+            &[],
             &[],
             &[],
         );
@@ -1004,6 +1025,31 @@ impl RainSystem {
         self.water_field_dirty = true;
         self.cpu_field = Some(Arc::new(CpuField::with_detail(built.info, built.surface_field, built.cover_detail, built.spread, built.heat)
             .with_snow_ground(built.snow_ground, built.glow)));
+        if std::env::var_os("DJK_SHELTER_CHECK").is_some() { // TEMP-SNOWEXP
+            let field = self.cpu_field.as_ref().unwrap();
+            let (w, h) = (built.info.width as usize, built.info.height as usize);
+            let (mut below, mut zero, mut total, mut bad, mut worst) = (0u64, 0u64, 0u64, 0u64, 0.0f32);
+            let mut seed = 1u32;
+            let mut rnd = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 };
+            for n in 0..3_000_000u32 {
+                let (u, v) = (rnd(), rnd());
+                let x = built.info.min_xz[0] + u / built.info.inv_extent_xz[0];
+                let z = built.info.min_xz[1] + v / built.info.inv_extent_xz[1];
+                let bx = ((u * w as f32) as usize / 4).min(w / 8 * 2 - 1);
+                let bz = ((v * h as f32) as usize / 4).min(h / 8 * 2 - 1);
+                let level = built.shelter[bz / 2 * (w / 8) + bx / 2][(bz & 1) * 2 + (bx & 1)];
+                // Heights near the limit, and the storeys' own floors.
+                let y = if n % 2 == 0 && level > -1.0e6 { level - rnd() * 60.0 } else {
+                    let s = field.snow_storeys((u * w as f32) as usize, (v * h as f32) as usize)[(n as usize / 2) % 3];
+                    if s <= WEATHER_NO_SURFACE_HEIGHT + 1.0 { continue; }
+                    s
+                };
+                let e = field.surface_exposure([x, y, z]);
+                if n % 2 == 1 { total += 1; if e == 0.0 { zero += 1; if y < level { below += 1; } } }
+                if y < level && e > 0.0 { bad += 1; worst = worst.max(e); }
+            }
+            log::warn!("[SHELTER] {w}x{h} floors={total} unexposed={zero} caught={below} WRONG={bad} worst={worst}");
+        }
         self.occlusion = WeatherOcclusionCache::Ready(built.info);
         rverbose!(
             1,
@@ -1314,6 +1360,7 @@ pub fn build_weather_occlusion_cpu(source: &WeatherOcclusionSource) -> Option<We
         )
     });
     let (info, surface_field, cover_detail, spread) = layers?;
+    let shelter = super::field::build_shelter(info, &surface_field, &cover_detail, &spread);
     let heat = super::field::build_heat(source, &snow_ground);
     let glow = source.glow.iter().map(|&[x, y, z]| Vec3::new(x, z, -y)).collect();
     let sky_cover = super::field::build_sky_cover(source);
@@ -1322,6 +1369,7 @@ pub fn build_weather_occlusion_cpu(source: &WeatherOcclusionSource) -> Option<We
         surface_field,
         cover_detail,
         spread,
+        shelter,
         heat,
         snow_ground,
         glow,
@@ -1484,6 +1532,7 @@ pub fn create_rain_height_texture(
     data: &[[f32; 4]],
     cover_detail: &[[f32; 4]],
     spread: &[[f32; 4]],
+    shelter: &[[f32; 4]],
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let half_width = (width / 2).max(1);
     let with_detail = !cover_detail.is_empty();
@@ -1494,7 +1543,7 @@ pub fn create_rain_height_texture(
             height,
             depth_or_array_layers: 1,
         },
-        mip_level_count: if !spread.is_empty() { 3 } else if with_detail { 2 } else { 1 },
+        mip_level_count: if !shelter.is_empty() { 4 } else if !spread.is_empty() { 3 } else if with_detail { 2 } else { 1 },
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba32Float,
@@ -1528,6 +1577,9 @@ pub fn create_rain_height_texture(
     }
     if !spread.is_empty() {
         upload(2, spread, width / 4, height / 4);
+    }
+    if !shelter.is_empty() {
+        upload(3, shelter, width / 8, height / 8);
     }
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
@@ -1599,6 +1651,7 @@ fn create_rain_gpu_resources(
         &[[WEATHER_NO_SURFACE_HEIGHT, WEATHER_NO_SURFACE_HEIGHT, 0.0, 0.0]],
         &[],
         &[],
+        &[],
     );
     let (sky_cover_texture, sky_cover_view) = create_sky_cover_texture(device, queue, 1, 1, &[]);
     let air_gap_view = create_air_gap_texture(device, queue, 0, 0, &[]);
@@ -1609,6 +1662,7 @@ fn create_rain_gpu_resources(
         1,
         1,
         &[[WEATHER_NO_SURFACE_HEIGHT, WEATHER_NO_SURFACE_HEIGHT, 0.0, 0.0]],
+        &[],
         &[],
         &[],
     );

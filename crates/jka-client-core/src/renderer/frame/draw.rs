@@ -86,7 +86,7 @@ fn bounded_world_transfer_rect<'a>(
     for batch in batches {
         let source = &batch.source;
         let key = source.pipeline;
-        if source.glass_primary || !pipelines.encodes(&key) { continue; }
+        if source.glass_primary || !pipelines.encodes(batch) { continue; }
         count += 1;
         // Bound only ordinary, nonmoving geometry. Unknown cases fail open.
         if count > 256 || batch.is_inline_entity || batch.hmm_redirected
@@ -254,7 +254,7 @@ impl Renderer {
             prepare_laps.lap("sun bake sync");
             self.sync_static_sun_lightmaps();
             prepare_laps.lap("static sun lightmaps sync");
-            self.sync_overcast_sky();
+            self.sync_weather_light_sky();
             self.sync_cached_sun_preview_shadows();
             self.sync_baked_sun_lightmap_cache();
             prepare_laps.lap("baked-sun lightmap cache sync");
@@ -554,11 +554,7 @@ impl Renderer {
             }
         }
         let ocean_target = (render_width, render_height, self.msaa_samples, self.scene_format());
-        let ocean_sky_faces = self.world.as_ref().and_then(|world| world.primary_skybox.and_then(|indices| {
-            let [Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)] =
-                indices.map(|index| world.textures.get(index).map(|image| &image.view)) else { return None; };
-            Some([a, b, c, d, e, f])
-        }));
+        let ocean_sky_faces = self.world.as_ref().and_then(|world| world.primary_sky_faces());
         let native_ocean_ready = if !frame_probe.skip_legacy_world_effects
             && competitive_mask & probe::NATIVE_OCEAN == 0 && self.ocean_enabled && self.world.as_ref().is_some_and(|world| !world.ocean_surfaces.is_empty()) {
             if let Some(ocean) = &mut self.ocean {
@@ -580,11 +576,11 @@ impl Renderer {
             self.pipeline_jobs.cancel_slot("coast-late-fft", 0);
             false
         };
-        // Promote authored water only once both the setting and active compiled
-        // PSO and native surface agree that ocean support is live; until then
-        // authored water remains, including its normal geometry and optics.
+        // Promote authored water only once the setting is on and the native
+        // surface is ready; until then authored water remains, including its
+        // normal geometry and optics. World shaders carry no water code.
         let render_ocean = self.ocean_enabled && native_ocean_ready
-            && active_world_variant.is_some_and(|key| key.ocean);
+            && active_world_variant.is_some();
         let ninja_ocean = render_ocean && self.ocean_settings.ninja_requested();
         let legacy_ocean = render_ocean && !ninja_ocean;
         // Auxiliary passes encoded before native preparation use the most
@@ -677,7 +673,7 @@ impl Renderer {
 
         // Lazy lightning initialization happens BEFORE the lighting upload so
         // BSP contact flashes can light actual surfaces in the same frame.
-        if crate::fx::system::force_lightning_style() != 2 {
+        if crate::fx::system::force_lightning_style() < 2 {
             self.dynamic_model_renderer.lightning_gpu = None;
             self.dynamic_model_renderer.lightning_gpu_attempted = false;
         } else if !self.dynamic_model_renderer.lightning_gpu_attempted
@@ -726,10 +722,9 @@ impl Renderer {
         // Its 2048^2 relax pass only ever shades authored snow, so maps without
         // snow surfaces skip it entirely.
         prepare_laps.lap("transient lights");
-        // JKA snow weather's drift volumes also run the Stage 2 sim
-        // (`weather_composite`), on maps with or without snow surfaces.
         let snowflow = self.surface_deformation_shader_needed();
-        if snowflow || self.surface_deformation.weather_composite() {
+        jka_river::river_ninja::set_footfalls_requested(snowflow && self.surface_deformation.follows_feet());
+        if snowflow {
             // Stage 2 DirectVelocity (authored (0, .4) sim UV, Sand (0, .2)) follows the weather wind.
             let (heading, strength) = self.weather_wind.ue_heading(self.snow_wind_seconds());
             self.surface_deformation.set_ninja_direct_velocity(
@@ -903,6 +898,10 @@ impl Renderer {
         if cached_block.is_none() && !self.ensure_ray_traced_shadow_resources() {
             cached_block = Some("WORLD GI: RAY SCENE UNAVAILABLE");
         }
+        // Reasons that end by themselves with the same map and receivers.
+        const RC_NO_WORLD: &str = "competitive no-world mode is on";
+        const RC_THERMAL: &str = "thermal vision is on";
+        const RC_WAIT_RECEIVER: &str = "realtime shaded GI waiting for the mode 1 or Hybrid (mode 5) receiver variant";
         let mut rc_block: Option<&'static str> = if rc_mode == 0 || (cached_world_gi && !dynamic_gi) {
             Some("")
         } else if (preparation_only && !cached_world_gi) || collision_world_only || self.photo_capture_active
@@ -910,8 +909,6 @@ impl Renderer {
             Some("")
         } else if !self.ray_tracing_supported {
             Some("GI requires hardware ray queries on this GPU/backend")
-        } else if self.hardware_rt_requested() != self.hardware_rt_active() {
-            Some("waiting for the requested direct-lighting shader variant")
         } else if self.world.as_ref().is_some_and(|world| world.rc_hit_table_needs_upload) {
             Some("apply video settings or vid_restart to prepare the RC hit table")
         } else if self.world.as_ref().is_none_or(|world| world.rc_static_scene.is_none()) {
@@ -925,9 +922,9 @@ impl Renderer {
         } else if !rc_shaded && self.hdr_output.is_some() {
             Some("raw GI preview needs SDR output")
         } else if competitive_no_world {
-            Some("competitive no-world mode is on")
+            Some(RC_NO_WORLD)
         } else if self.thermal_vision != 0 {
-            Some("thermal vision is on")
+            Some(RC_THERMAL)
         } else if requested_rc_method >= 4 && !rc_shaded {
             Some("surfel atlas needs r_rcDebug 0 and r_worldGI or r_dynamicGI enabled")
         // GI depth/normals are single-sample attachments independent of scene MSAA.
@@ -940,7 +937,7 @@ impl Renderer {
             } else {
                 key.program_mode == crate::renderer::world::programs::WorldProgramMode::Specialized
             }) {
-            Some("realtime shaded GI waiting for the mode 1 or Hybrid (mode 5) receiver variant")
+            Some(RC_WAIT_RECEIVER)
         } else {
             None
         };
@@ -986,7 +983,7 @@ impl Renderer {
                 cache.atlas_map=atlas_map.cloned(); self.rc_cached_preview=Some(cache);
             }
             self.rc_cached_preview.as_mut().and_then(|c|c.preview.as_mut()).is_some_and(|p|
-                p.prepare_sources(&self.device,&self.queue,&self.adapter,key,bake,self.world.as_ref(),crate::renderer::GI_WORLD,camera.position.to_array()))
+                p.prepare_sources(&self.device,&self.queue,&self.adapter,key,bake,self.world.as_ref(),crate::renderer::GI_WORLD,camera.position.to_array(),&mut self.pipeline_jobs))
         } else {
             // Pause without destroying the map-local cache. A changed map/key
             // is rejected on the next enable.
@@ -1034,6 +1031,8 @@ impl Renderer {
         });
         let rc_method = requested_rc_method;
         let rc_active = if let Some(rc_quality) = rc_quality {
+            // Its receivers read the smoothed normals of the prepass.
+            let normals_ready = self.ensure_realtime_sky_normals();
             let size = [render_width, render_height];
             let atlas_setting = match rc_method {
                 4 => crate::renderer::surfel_atlas_size(),
@@ -1055,7 +1054,9 @@ impl Renderer {
                     visibility: self.world.as_ref().and_then(|world| world.visibility.as_ref()),
                     grid: self.world.as_ref().and_then(|world| world.entity_light_grid.as_ref()).map(|grid| grid.layout()) });
             if needs_setup {
-                let mut cache = crate::renderer::lighting::radiance_cascades::preview::PreviewCache::new(
+                use crate::renderer::lighting::radiance_cascades::preview::PreviewCache;
+                PreviewCache::release(&mut self.rc_preview, &mut self.pipeline_jobs);
+                let mut cache = PreviewCache::new(
                     &self.device, &self.queue, &self.adapter, key, bake, self.world.as_ref());
                 cache.atlas_map = atlas_map.cloned();
                 self.rc_preview = Some(cache);
@@ -1066,12 +1067,14 @@ impl Renderer {
                 (if live_world_gi {crate::renderer::GI_WORLD} else {0}) | (if dynamic_active {crate::renderer::GI_DYNAMIC} else {0})
             } else {gi_sources};
             self.rc_preview.as_mut().and_then(|cache| cache.preview.as_mut()).is_some_and(|preview|
-                preview.prepare_sources(&self.device,&self.queue,&self.adapter,key,bake,self.world.as_ref(),wanted,camera.position.to_array()))
+                preview.prepare_sources(&self.device,&self.queue,&self.adapter,key,bake,self.world.as_ref(),wanted,camera.position.to_array(),&mut self.pipeline_jobs)) && normals_ready
         } else {
-            // Transient frame kinds skip RC for that frame only; dropping the
-            // cache there would restart surfels/atlas on the next normal frame.
-            if rc_mode == 0 || rc_block != Some("") || (cached_world_gi && !dynamic_gi) {
-                self.rc_preview = None;
+            // An interruption skips RC for its frames only. Dropping the cache there
+            // would build it again afterwards and start its light from black.
+            let interrupted = matches!(rc_block, Some("" | RC_NO_WORLD | RC_THERMAL))
+                || (rc_block == Some(RC_WAIT_RECEIVER) && self.world_variant_pending.is_some());
+            if rc_mode == 0 || !interrupted || (cached_world_gi && !dynamic_gi) {
+                crate::renderer::lighting::radiance_cascades::preview::PreviewCache::release(&mut self.rc_preview, &mut self.pipeline_jobs);
             }
             false
         };
@@ -1109,14 +1112,10 @@ impl Renderer {
         // A changed key starts loading/baking on a subsequent frame.
         let rt_scene_active = self.hardware_rt_active() || rc_scene_active || (cached_active && !cached_ready);
         let rc_screen = rc_active;
-        if rc_screen { self.ensure_realtime_sky_normals_for(true); }
-        else { self.ensure_realtime_sky_normals(); }
-        let sky_normals_active = rc_screen || self.realtime_sky_normals_active();
+        let sky_normals_active = (rc_screen || self.realtime_sky_normals_active()) && self.ensure_realtime_sky_normals();
         let mut plan = self.frame_plan;
-        let ninja_fog_active = self.prepare_ninja_fog(!collision_world_only && !competitive_no_world);
-        // The Fluid Ninja Snow level volume (snowdust and height fog) is its
-        // own UE volumetric fog instance, like the Ninja fog.
-        let ninja_snow_active = self.prepare_ninja_snow_volume(
+        // Snow and sand weather clouds: smoke sprites and ground fog.
+        let ninja_snow_active = self.prepare_snow_weather(
             !collision_world_only && !competitive_no_world, camera.position, player_position,
         );
         let ninja_snow_berms_active = self.prepare_ninja_snow_berms(
@@ -1131,6 +1130,7 @@ impl Renderer {
         let ninja_lava_haze_active = self.prepare_ninja_lava_haze(ninja_lava_wanted, camera.position,
             camera.view_projection(render_width, render_height), area_mask);
         self.ninja_fire.set_grass_flames(if self.grass_enabled { self.grass_renderer.flames_wanted() } else { [false; 2] });
+        self.prepare_ninja_reactions();
         let ninja_fire_active = self.ninja_fire.wants_frame() && self.world.is_some()
             && !collision_world_only && !competitive_no_world;
         let grass_fire_late = self.ninja_fire.plan_grass_late(ninja_fire_active && self.msaa_samples == 1
@@ -1146,19 +1146,13 @@ impl Renderer {
             self.ninja_fire.hvol_cluster_lights = hvol_cluster_lights;
             self.update_lighting_settings();
         }
-        // The veil and analytical haze read hardware depth directly. Keep a
-        // scene target for the blend, with linear depth only for the swirl march.
+        // The smoke and ground fog read hardware depth directly. Keep a scene
+        // target for the blend.
         if ninja_snow_active && !plan.use_post {
             plan.use_post = true;
             plan.gamma_only_post = true;
         }
-        if self.ninja_snow_volume.trail_active {
-            plan.needs_linear_depth = true;
-            plan.linear_depth_reasons |= 1 << 7;
-            plan.rain_only_linear_depth = false;
-            plan.hiz_early = false;
-        }
-        if ninja_fog_active || ninja_fire_volume_active || ninja_lava_steam_active || ninja_lava_haze_active {
+        if ninja_fire_volume_active || ninja_lava_steam_active || ninja_lava_haze_active {
             plan.use_post = true;
             plan.lut_post = false;
             plan.gamma_only_post = false;
@@ -1177,6 +1171,9 @@ impl Renderer {
             // No fire pass will be encoded this frame. Leave the original
             // map-runner flame sprites visible rather than using stale ACKs.
             crate::ninja_fire_debug::publish_ready_promoted(std::iter::empty());
+            // A jet between two bursts keeps its stock sprites hidden for the next one.
+            let world_drawn = self.world.is_some() && !collision_world_only && !competitive_no_world;
+            self.ninja_fire.publish_jets(world_drawn);
         }
         if !ninja_fire_volume_active {
             crate::ninja_fire_debug::publish_ready_smoke(std::iter::empty());
@@ -1279,7 +1276,7 @@ impl Renderer {
                 && self.hdr_output.is_none() && self.offscreen_output.is_none()
                 && ((self.config.format.is_srgb() && self.surface_linear_present
                     && !force_srgb_surface) || self.config.format == wgpu::TextureFormat::Rgb565Unorm)
-                && self.gameplay_scene_format() == self.config.format
+                && self.scene_format() == self.config.format
                 && self.dynamic_model_renderer.fx_sprite_surface_format == self.config.format
                 && !menu_backdrop_active
                 && self.crt_scope == ui::CrtScope::Off
@@ -1290,7 +1287,7 @@ impl Renderer {
             // world already aliases as UNORM for its encoded stages (targets.rs
             // declares the view format on the scene and MSAA textures). Post
             // makes scene_output that target; MSAA aliases its MSAA texture.
-            let scene_format = self.gameplay_scene_format();
+            let scene_format = self.scene_format();
             legacy_scene_alias = !compatible
                 && (plan.use_post || self.msaa_samples > 1)
                 && scene_format.is_srgb()
@@ -1354,7 +1351,7 @@ impl Renderer {
             && self.blue_water_environment.aerial_perspective;
         // r_tidewaterPonlaiSea lays Ponlai's own haze over the sea (WaterMaterial `ponlaiSeaHaze`).
         let tw_ponlai_sea_haze = self.sky_backend == 2 && self.ocean_settings.tidewater.ponlai_sea;
-        let tw_haze_allowed = !tw_map_fog && !tw_native_aerial && !ninja_fog_active && !tw_ponlai_sea_haze
+        let tw_haze_allowed = !tw_map_fog && !tw_native_aerial && !tw_ponlai_sea_haze
             && self.thermal_vision == 0 && !collision_world_only;
         let tw_post_active = render_ocean && self.ocean_settings.backend == 4 && self.thermal_vision == 0
             && !collision_world_only && !competitive_no_world;
@@ -1841,7 +1838,7 @@ impl Renderer {
         };
         prepare_laps.lap("shadow matrices");
         // The Ninja flame smoke and lava steam volumes' lighting caches read the same uniform.
-        if self.weather_froxels_needed() || self.ninja_snow_volume.needs_lighting() || ninja_fire_volume_active || ninja_lava_steam_active {
+        if self.weather_froxels_needed() || ninja_fire_volume_active || ninja_lava_steam_active {
             self.write_froxel_uniform(inv_view_proj, camera_pos_time, shadow_matrices.as_ref());
         }
 
@@ -1983,8 +1980,8 @@ impl Renderer {
         self.sync_entity_lightgrid_relight();
         self.dynamic_model_renderer.entity_sun_relight = self.entity_sun_relight();
         self.dynamic_model_renderer.classic_light_linear = self.sun_override && !self.jk2_legacy_color;
-        let snow_overcast = self.entity_snow_overcast();
-        self.dynamic_model_renderer.set_snow_overcast(&self.queue, snow_overcast);
+        let weather_light = self.entity_weather_light();
+        self.dynamic_model_renderer.set_weather_light(&self.queue, weather_light);
         self.sync_entity_cloud_shadow_sun();
         self.sync_forward_cloud_binding();
         self.sync_water_caustics();
@@ -2628,14 +2625,12 @@ impl Renderer {
         // pipelines. Keep the full MRT contract for native sky, thermal,
         // reflection/temporal consumers, RC, and frame-specific effects.
         const RADIAL_ONLY_REASONS: u32 = (1 << 0) | (1 << 3) | (1 << 12);
-        // Bit 7 is shared with legacy snow, which keeps its original prepass.
-        let radial_reasons = RADIAL_ONLY_REASONS | if self.ninja_snow_volume.trail_active { 1 << 7 } else { 0 };
         let radial_only_depth = plan.needs_linear_depth
             && plan.linear_depth_reasons != 0
-            && plan.linear_depth_reasons & !radial_reasons == 0
+            && plan.linear_depth_reasons & !RADIAL_ONLY_REASONS == 0
             && self.thermal_vision == 0 && !sky_normals_active
             && !self.video_depth_capture_requested()
-            && (!ninja_fire_active || grass_fire_late) && !ninja_fog_active
+            && (!ninja_fire_active || grass_fire_late)
             && !ninja_lava_steam_active && !ninja_lava_haze_active
             && !self.motion_vectors_wanted()
             && self.planar_reflection_debug_mode == PlanarReflectionDebugMode::Off
@@ -2680,7 +2675,7 @@ impl Renderer {
             self.encode_ninja_lava(&mut encoder, camera.position, camera.forward(), view_proj, area_mask, format, frame_delta, true)
         };
         let flame_format = if plan.use_post { self.scene_format() } else { self.config.format };
-        self.prewarm_grass_fire(flame_format);
+        self.prewarm_fire_layer(flame_format);
         if ninja_fire_active {
             self.encode_ninja_fire(&mut encoder, camera, view_proj, unjittered_view_proj, flame_format, frame_delta);
             self.ninja_fire.plan_heat_haze(plan.use_post);
@@ -2728,11 +2723,6 @@ impl Renderer {
             }
         }
 
-        if ninja_fog_active {
-            self.encode_ninja_fog(&mut encoder);
-        }
-        // Ninja snow reads the lighting inputs directly. It never samples
-        // the ordinary weather grid built here.
         if self.weather_froxels_needed() {
             if let Some(world) = &self.world {
                 if let Some(bind_group) = &world.froxel_bind_group {
@@ -2758,23 +2748,8 @@ impl Renderer {
                 }
             }
         }
-        if ninja_fog_active {
-            self.encode_ninja_fog_volume(
-                &mut encoder,
-                unjittered_view_proj,
-                previous_unjittered_view_proj,
-                self.camera_history_valid,
-                camera.position,
-            );
-        }
         if ninja_snow_active {
-            self.encode_ninja_snow_volume(
-                &mut encoder,
-                unjittered_view_proj,
-                previous_unjittered_view_proj,
-                self.camera_history_valid,
-                camera.position,
-            );
+            self.encode_snow_clouds(&mut encoder, view_proj, camera.position);
         }
 
         self.encode_generated_cubemaps(&mut encoder, camera_pos_time[3]);
@@ -2976,7 +2951,8 @@ impl Renderer {
         self.dynamic_model_renderer.resize_legacy_blend(&self.device,
             render_width,render_height,self.msaa_samples,flare_scene_format);
         crate::renderer::models::legacy_blend::LegacyModelBlend::resize_world(
-            &mut self.world_encoded_blend, &self.device, render_width, render_height,
+            &mut self.world_encoded_blend, &mut self.dynamic_model_renderer.legacy_blend_passes,
+            &self.device, render_width, render_height,
             self.msaa_samples, flare_scene_format,
             legacy_world_possible && !flare_scene_format.is_srgb());
         // While DLSS upscales, the world draws into a render-size target and
@@ -3626,6 +3602,7 @@ impl Renderer {
                     && competitive_mask & probe::WORLD_FLARES == 0 {
                     let flare_format = flare_scene_format;
                     self.world_flares_sky.draw_sky(
+                        &mut self.pipeline_jobs,
                         &self.device,
                         &self.queue,
                         &mut encoder,
@@ -3719,7 +3696,7 @@ impl Renderer {
                     || (encoded_world && active.indices.iter().any(|&index| {
                         let batch = &active.batches[index];
                         (batch.source.pipeline.class == DrawClass::Transparent || batch.is_inline_entity)
-                            && active_pipeline_variant.encodes(&batch.source.pipeline)
+                            && active_pipeline_variant.encodes(batch)
                     }))
                     || blue_water_color_reader || (self.clouds_enabled)
                     || self.weather.fog.legacy_global_fog_active()
@@ -3756,6 +3733,48 @@ impl Renderer {
             if let Some(started) = perf_scene_branch_started {
                 info.perf_scene_before_world_ms = started.elapsed().as_secs_f64() * 1000.0;
             }
+            // Expensive snow or sand ground: write the static occluders' depth
+            // first, so covered ground is not shaded (world/ground_occluders.rs).
+            let ground_occluders = (self.surface_deformation.weather_ground()
+                && !self.gpu_driven_enabled && !collision_world_only && !competitive_no_world
+                && !frame_probe.skip_primary_bsp && !frame_probe.primary_stage_only && !frame_probe.hide_bsp_props
+                && self.world_stage_probe == 0
+                && self.planar_reflection_debug_mode == PlanarReflectionDebugMode::Off
+                && water_cull.is_none())
+                .then(|| self.ground_occluders.pipelines(&self.device, &self.camera_layout, &mut self.pipeline_jobs, self.msaa_samples))
+                .flatten();
+            if let Some(pipelines) = &ground_occluders {
+                use crate::renderer::world::ground_occluders;
+                let mut ranges: Vec<_> = active.indices.iter().map(|&index| &active.batches[index])
+                    .filter(|batch| ground_occluders::occludes(batch, active_pipeline_variant)
+                        && batch_area_visible(batch, effective_area_mask)
+                        && !ocean_suppresses_batch(ocean_owners, batch)
+                        && !hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)
+                        && main_view_aabb_visible(batch.bounds_min, batch.bounds_max))
+                    .map(ground_occluders::range)
+                    .collect();
+                if capture_api_calls { info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(1); }
+                let mut depth_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("JKA ground occluder depth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.targets.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(camera_depth_clear()),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                self.gpu_profiler.write_render_pass_timestamp(&mut depth_pass, GpuPass::WorldMainPass, false);
+                depth_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                depth_pass.set_vertex_buffer(0, world.vertex_buffer.slice(..));
+                depth_pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                ground_occluders::draw(&mut depth_pass, pipelines, &mut ranges);
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("JKA world"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3781,7 +3800,7 @@ impl Renderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.targets.depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(camera_depth_clear()),
+                        load: if ground_occluders.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(camera_depth_clear()) },
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -3790,7 +3809,9 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::WorldMainPass, false);
+            if ground_occluders.is_none() {
+                self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::WorldMainPass, false);
+            }
             tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
             // Opt-in WGPU 30 hardware pipeline stats for the primary BSP pass.
             // This is one draw-pass scope, not a whole-frame texture counter.
@@ -4625,7 +4646,11 @@ impl Renderer {
                     for (run_index, &(first, count)) in scratch.runs.iter().enumerate() {
                         let batch =
                             &active.batches[inline_visible[scratch.order[first as usize] as usize]];
-                        world_encoding!(inline_encoded && active_pipeline_variant.encodes(&batch.source.pipeline));
+                        // Opaque runs come first and stay in the base format; one
+                        // behind a blended stage does not switch the pass back.
+                        world_encoding!(inline_encoded
+                            && (batch.source.pipeline.blend != BlendMode::Opaque || encoded_world_active)
+                            && active_pipeline_variant.encodes(batch));
                 let Some((base_binding, base_pso)) = active_pipeline_variant.pipeline(batch, encoded_world_active)
                     else { continue; };
                         if current_pipeline != Some(base_binding) {
@@ -4659,8 +4684,9 @@ impl Renderer {
                             batch,
                             scratch.run_class[run_index] as u8 & 3,
                         ) {
-                            if let Some(fog_pipeline) = active_pipeline_variant
-                                .fog_pass_pipelines
+                            if let Some(fog_pipeline) = (if encoded_world_active {
+                                &active_pipeline_variant.encoded_fog_pipelines
+                            } else { &active_pipeline_variant.fog_pass_pipelines })
                                 .get(&(batch.source.pipeline, writes_depth))
                             {
                                 if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
@@ -4689,7 +4715,11 @@ impl Renderer {
                     let kinds = inline_stage_info(active.batches, &inline_visible).1;
                     for (position, &batch_index) in inline_visible.iter().enumerate() {
                         let batch = &active.batches[batch_index];
-                        world_encoding!(inline_encoded && active_pipeline_variant.encodes(&batch.source.pipeline));
+                        // Opaque runs come first and stay in the base format; one
+                        // behind a blended stage does not switch the pass back.
+                        world_encoding!(inline_encoded
+                            && (batch.source.pipeline.blend != BlendMode::Opaque || encoded_world_active)
+                            && active_pipeline_variant.encodes(batch));
                 let Some((base_binding, base_pso)) = active_pipeline_variant.pipeline(batch, encoded_world_active)
                     else { continue; };
                         if current_pipeline != Some(base_binding) {
@@ -4711,8 +4741,9 @@ impl Renderer {
                             batch,
                             kinds[position],
                         ) {
-                            if let Some(fog_pipeline) = active_pipeline_variant
-                                .fog_pass_pipelines
+                            if let Some(fog_pipeline) = (if encoded_world_active {
+                                &active_pipeline_variant.encoded_fog_pipelines
+                            } else { &active_pipeline_variant.fog_pass_pipelines })
                                 .get(&(batch.source.pipeline, writes_depth))
                             {
                                 if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
@@ -5052,7 +5083,7 @@ impl Renderer {
                 pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 for (overlay_index, &active_pos) in pre_optics_overlay.iter().enumerate() {
                     let batch = &active.batches[active.indices[active_pos]];
-                    world_encoding!(active_pipeline_variant.encodes(&batch.source.pipeline));
+                    world_encoding!(active_pipeline_variant.encodes(batch));
                 let Some((base_binding, base_pso)) = active_pipeline_variant.pipeline(batch, encoded_world_active)
                     else { continue; };
                     if current_pipeline != Some(base_binding) {
@@ -5733,7 +5764,7 @@ impl Renderer {
                 let deferred_encoded = |position: usize| {
                     let batch = &active.batches[active.indices[position]];
                     encoded_world && !batch.source.glass_primary
-                        && active_pipeline_variant.encodes(&batch.source.pipeline)
+                        && active_pipeline_variant.encodes(batch)
                 };
                 let cache_encoded = deferred_transparent.first().is_some_and(|&position| deferred_encoded(position));
                 let cache_deferred = !glass_capture_needed && !self.gpu_driven_enabled
@@ -5837,7 +5868,7 @@ impl Renderer {
                         // The captured opaque scene already contains its fog.
                         continue;
                     }
-                    world_encoding!(active_pipeline_variant.encodes(&batch.source.pipeline));
+                    world_encoding!(active_pipeline_variant.encodes(batch));
                     // Stageless fog boundaries have no base pass (TaystJK FP_LE).
                     if !batch.source.fog_only {
                         let Some((base_binding, base_pso)) = active_pipeline_variant.pipeline(batch, encoded_world_active)
@@ -6167,6 +6198,28 @@ impl Renderer {
                         info.perf_encode_calls.draw = info.perf_encode_calls.draw.saturating_add(1);
                     }
                 }
+            }
+
+            // Ground fog and smoke sprites: nothing after this writes depth, so
+            // saber blades and bolts stay on top of the fog behind them.
+            if ninja_snow_active {
+                drop(pass);
+                self.ninja_snow_volume.encode_clouds(&self.device, &mut encoder, color_view, &self.targets.depth_view);
+                if capture_api_calls { info.perf_encode_calls.render_passes += 2; }
+                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("JKA entity FX after ground fog"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_view, depth_slice: None, resolve_target,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.targets.depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                tile_cost::scissor(&mut pass, self.targets._scene_texture.width(), self.targets._scene_texture.height());
             }
 
             // In the ordinary path this phase used to run immediately after
@@ -6582,6 +6635,7 @@ impl Renderer {
             };
             let flare_format = flare_scene_format;
             self.world_flares.draw(
+                &mut self.pipeline_jobs,
                 &self.device,
                 &self.queue,
                 &mut encoder,
@@ -6769,26 +6823,6 @@ impl Renderer {
             }
         }
         let dlss_resolved_this_frame = dlss_command_buffers.is_some();
-        if ninja_fog_active && plan.use_post {
-            self.ninja_fog.encode_apply(
-                &self.device,
-                &mut encoder,
-                &self.targets.scene_view,
-                &self.targets.depth_view,
-                &self.targets.linear_depth_view,
-                self.world.as_ref().and_then(|world| world.froxel_bind_group.as_ref()),
-            );
-        }
-        if ninja_snow_active && plan.use_post {
-            self.ninja_snow_volume.encode_apply(
-                &self.device,
-                &mut encoder,
-                &self.targets.scene_view,
-                &self.targets.depth_view,
-                &self.targets.linear_depth_view,
-                self.world.as_ref().and_then(|world| world.froxel_bind_group.as_ref()),
-            );
-        }
         if ninja_fire_volume_active {
             // Volume-presented Ninja flame fields require the HDR post target.
             self.ninja_fire.encode_volumes(
@@ -7013,17 +7047,17 @@ impl Renderer {
         self.gpu_profiler
             .write_encoder_timestamp(&mut encoder, GpuPass::Post, true);
 
-        if matches!(
+        if let Some(planar_debug_pipeline) = self.planar_debug_pipeline.as_ref().filter(|_| matches!(
             self.planar_reflection_debug_mode,
             PlanarReflectionDebugMode::ReflectionTexture | PlanarReflectionDebugMode::BindingTest
         ) && self.planar_reflection.active
-            && planar_views.iter().any(|view| view.is_some())
+            && planar_views.iter().any(|view| view.is_some()))
         {
             late_passes::encode_planar_debug_preview(
                 &mut encoder,
                 capture_api_calls.then_some(&mut info.perf_encode_calls),
                 final_output, [self.config.width, self.config.height],
-                &self.planar_debug_pipeline, &self.planar_reflection.bind_group,
+                planar_debug_pipeline, &self.planar_reflection.bind_group,
             );
         }
 
@@ -7062,6 +7096,7 @@ impl Renderer {
         self.camera_history_valid = true;
 
         self.spectator_highlight.encode(
+            &mut self.pipeline_jobs,
             &self.device,
             &mut encoder,
             final_output,

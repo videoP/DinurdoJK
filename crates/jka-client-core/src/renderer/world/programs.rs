@@ -199,6 +199,7 @@ pub(in crate::renderer) fn effective_stage_variant(
         v.surface_deformation = false;
     }
     v.snow_ground = ground || overlay;
+    v.sand_ground &= v.snow_ground;
     // An opaque base with the overlay flag lights its own snow from the lightmap.
     if !baked_relight_live(m) && !(ground && overlay) {
         v.baked_sun_relight = false;
@@ -211,7 +212,7 @@ pub(in crate::renderer) fn effective_stage_variant(
 
 /// The map-wide features `fs_world_minimal` never reads, switched off. Fog, AO,
 /// jump shade, cloud shadows and water caustics stay: the entry has them. Snow
-/// deformation stays too, because the r_snowGroundLight overcast relights every lightmapped
+/// deformation stays too, because weather light (r_snowWeatherLight) relights every lightmapped
 /// surface on those maps and the compact entry has no such code.
 fn compact_variant(mut v: WorldShaderVariantKey) -> WorldShaderVariantKey {
     disable_pbr_features(&mut v);
@@ -226,7 +227,6 @@ fn compact_variant(mut v: WorldShaderVariantKey) -> WorldShaderVariantKey {
     v.area_lights = false;
     v.local_shadows = false;
     v.cascaded_shadows = false;
-    v.ocean = false;
     v.weather_surface = false;
     v
 }
@@ -268,6 +268,7 @@ fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u8) -> Wor
     v.planar_reflections &= features & SPECIALIZED_PLANAR != 0;
     v.surface_deformation &= features & SPECIALIZED_DEFORMATION != 0;
     v.snow_ground &= v.surface_deformation;
+    v.sand_ground &= v.snow_ground;
     v.baked_sun_relight &= features & SPECIALIZED_RELIGHT != 0;
     v.cached_world_gi &= features & SPECIALIZED_CACHED_GI != 0;
     v.weather_surface &= features & SPECIALIZED_WEATHER != 0;
@@ -590,7 +591,6 @@ pub(in crate::renderer) fn stage_rejection_reasons(
         exclude!(cascaded_shadows, "cascaded shadows enabled");
         exclude!(ray_traced_shadows, "ray-traced shadows enabled");
         exclude!(planar_reflections, "planar reflections enabled");
-        exclude!(ocean, "global ocean shader feature enabled");
         exclude!(weather_surface, "weather surface shading enabled");
         exclude!(baked_sun_relight, "baked-sun relighting enabled");
         exclude!(classic_render_flags, "classic render flags enabled");

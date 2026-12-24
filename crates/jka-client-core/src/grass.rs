@@ -40,9 +40,9 @@ pub mod material;
 pub mod interaction;
 pub mod burn;
 pub mod fire;
-mod flames;
+pub(crate) mod flames;
 mod clump_lods;
-mod ninja_clumps;
+pub(crate) mod ninja_clumps;
 mod ninja_debris;
 mod replant;
 pub use ninja_clumps::{ClumpMedia, MAX_QUALITY};
@@ -535,6 +535,7 @@ impl GrassRenderer {
         _multi_draw_supported: bool,
         surface_format: wgpu::TextureFormat,
         msaa_samples: u32,
+        wind_noise: wgpu::Texture,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GodotGrass bind group layout"),
@@ -715,7 +716,6 @@ impl GrassRenderer {
         // Faithful copies of mat_grass.tres noise resources. Godot normalizes and makes
         // NoiseTexture2D seamless before the shader sees it; reproduce that CPU-side.
         let clump_data = godot_clump_noise();
-        let wind_data = godot_wind_noise();
         let clump_noise = create_noise_texture(
             device,
             queue,
@@ -723,14 +723,6 @@ impl GrassRenderer {
             CLUMP_NOISE_SIZE,
             CLUMP_NOISE_SIZE,
             &clump_data,
-        );
-        let wind_noise = create_noise_texture(
-            device,
-            queue,
-            "GodotGrass wind noise",
-            WIND_NOISE_SIZE,
-            WIND_NOISE_SIZE,
-            &wind_data,
         );
         // Final blade pigmentation is baked once into a tiny 64x64 RGBA texture.
         // One cached lookup supplies stronger fibre/mottle/chlorophyll variation
@@ -915,10 +907,6 @@ impl GrassRenderer {
     /// Canonical GodotGrass wind-noise texture. Weather effects reuse this exact
     /// resource so rain and grass share one noise source instead of generating a
     /// second weather-noise texture.
-    pub fn wind_noise_texture(&self) -> &wgpu::Texture {
-        &self._wind_noise
-    }
-
     pub fn rebuild_pipeline(
         &mut self,
         _device: &wgpu::Device,
@@ -934,6 +922,23 @@ impl GrassRenderer {
             path.wireframe = None;
         }
         if let Some(clumps) = &mut self.clumps { clumps.reset_pipelines(); }
+    }
+
+    /// Request the pipelines in use for another scene target. After the usual rebuild
+    /// the owner finds them by their job key.
+    pub fn prewarm_scene_target(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32,
+    ) {
+        let current = (self.pipeline_format, self.pipeline_samples);
+        (self.pipeline_format, self.pipeline_samples) = (format, samples);
+        for precomputed in [false, true] {
+            let color = self.draw_paths[usize::from(precomputed)].color.take();
+            if color.is_some() { self.ensure_render_pipeline(jobs, device, precomputed); }
+            self.draw_paths[usize::from(precomputed)].color = color;
+        }
+        (self.pipeline_format, self.pipeline_samples) = current;
+        let legacy_fog = self.legacy_fog_compiled;
+        if let Some(clumps) = &mut self.clumps { clumps.prewarm_scene_target(jobs, device, format, samples, legacy_fog); }
     }
 
     fn ensure_render_pipeline(
@@ -2362,6 +2367,11 @@ fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         },
         count: None,
     }
+}
+
+/// The wind field grass sways with; rain and snow drift with the same texture.
+pub fn create_wind_noise(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Texture {
+    create_noise_texture(device, queue, "GodotGrass wind noise", WIND_NOISE_SIZE, WIND_NOISE_SIZE, &godot_wind_noise())
 }
 
 fn create_noise_texture(

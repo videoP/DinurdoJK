@@ -250,25 +250,36 @@ pub(in crate::renderer) struct LegacyModelBlend {
     size: (u32, u32, u32, wgpu::TextureFormat, wgpu::TextureFormat),
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    encode: wgpu::RenderPipeline,
-    decode: wgpu::RenderPipeline,
+    passes: TransferPasses,
     /// Cached world transfer sources: encode keyed by its scene view, decode
     /// always this object's own target. Rebuilt when the scene view changes.
     world_encode_source: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     world_decode_source: Option<wgpu::BindGroup>,
 }
 
+/// The copies into and out of display space. They depend on the scene target but not
+/// its size, so a resize keeps them.
+#[derive(Clone)]
+pub(in crate::renderer) struct TransferPasses {
+    key: TransferKey,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    encode: wgpu::RenderPipeline,
+    decode: wgpu::RenderPipeline,
+}
+
+/// Samples, scene format and display-space format.
+type TransferKey = (u32, wgpu::TextureFormat, wgpu::TextureFormat);
+
 impl LegacyModelBlend {
     pub(in crate::renderer) fn resize_world(
-        slot: &mut Option<Self>, device: &wgpu::Device, width: u32, height: u32,
+        slot: &mut Option<Self>, passes: &mut Option<TransferPasses>, device: &wgpu::Device, width: u32, height: u32,
         samples: u32, format: wgpu::TextureFormat, needed: bool,
     ) {
         if !needed { *slot = None; return; }
         let size = (width, height, samples, format, wgpu::TextureFormat::Rgba16Float);
         if slot.as_ref().is_none_or(|blend| blend.size != size) {
-            *slot = Some(Self::new(device, size));
+            *slot = Some(Self::new(device, size, passes));
         }
     }
 
@@ -304,7 +315,7 @@ impl LegacyModelBlend {
         if let Some((x, y, w, h)) = rect {
             pass.set_scissor_rect(x, y, w, h);
         }
-        pass.set_pipeline(&self.encode);
+        pass.set_pipeline(&self.passes.encode);
         pass.set_bind_group(0, source, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -334,7 +345,7 @@ impl LegacyModelBlend {
         if let Some((x, y, w, h)) = rect {
             pass.set_scissor_rect(x, y, w, h);
         }
-        pass.set_pipeline(&self.decode);
+        pass.set_pipeline(&self.passes.decode);
         pass.set_bind_group(0, source, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -349,8 +360,81 @@ impl LegacyModelBlend {
     fn new(
         device: &wgpu::Device,
         size: (u32, u32, u32, wgpu::TextureFormat, wgpu::TextureFormat),
+        passes: &mut Option<TransferPasses>,
     ) -> Self {
-        let per_sample = size.2 > 1;
+        let key = (size.2, size.3, size.4);
+        if passes.as_ref().is_none_or(|built| built.key != key) {
+            *passes = Some(TransferPasses::new(device, key));
+        }
+        let passes = passes.clone().expect("built above");
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("legacy model encoded scene"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: size.2,
+            dimension: wgpu::TextureDimension::D2,
+            format: size.4,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        Self {
+            size,
+            texture,
+            view,
+            passes,
+            world_encode_source: None,
+            world_decode_source: None,
+        }
+    }
+
+    /// Outside any render pass: (re)build the cached world transfer bind
+    /// groups. `scene` is the view `encode_world` will receive.
+    pub(in crate::renderer) fn prepare_world_sources(
+        &mut self, device: &wgpu::Device, scene: Option<&wgpu::TextureView>,
+    ) {
+        match scene {
+            Some(scene) if self.world_encode_source.as_ref().is_none_or(|(view, _)| view != scene) => {
+                self.world_encode_source = Some((scene.clone(), self.bind(device, scene)));
+            }
+            None => self.world_encode_source = None,
+            _ => {}
+        }
+        if self.world_decode_source.is_none() {
+            self.world_decode_source = Some(self.bind(device, self.color_view()));
+        }
+    }
+
+    fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("legacy model transfer source"),
+            layout: &self.passes.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.passes.sampler),
+                },
+            ],
+        })
+    }
+
+    pub(in crate::renderer) fn bytes(&self) -> u64 {
+        crate::renderer::diagnostics::memory::texture_bytes(&self.texture)
+    }
+}
+
+impl TransferPasses {
+    pub(in crate::renderer) fn new(device: &wgpu::Device, key: TransferKey) -> Self {
+        let (samples, scene, encoded) = key;
+        let per_sample = samples > 1;
         let mut image_entry = texture_entry(0);
         if per_sample {
             image_entry.ty = wgpu::BindingType::Texture {
@@ -388,7 +472,7 @@ impl LegacyModelBlend {
                     bias: Default::default(),
                 }),
                 multisample: wgpu::MultisampleState {
-                    count: size.2,
+                    count: samples,
                     ..Default::default()
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -405,73 +489,20 @@ impl LegacyModelBlend {
                 cache: crate::pipeline_cache::get().as_ref(),
             })
         };
-        let encode = pipeline("encode", size.4, true);
-        let decode = pipeline("decode", size.3, false);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("legacy model encoded scene"),
-            size: wgpu::Extent3d {
-                width: size.0,
-                height: size.1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: size.2,
-            dimension: wgpu::TextureDimension::D2,
-            format: size.4,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        Self {
-            size,
-            texture,
-            view,
-            layout,
-            sampler,
-            encode,
-            decode,
-            world_encode_source: None,
-            world_decode_source: None,
-        }
+        let encode = pipeline("encode", encoded, true);
+        let decode = pipeline("decode", scene, false);
+        Self { key, layout, sampler, encode, decode }
     }
+}
 
-    /// Outside any render pass: (re)build the cached world transfer bind
-    /// groups. `scene` is the view `encode_world` will receive.
-    pub(in crate::renderer) fn prepare_world_sources(
-        &mut self, device: &wgpu::Device, scene: Option<&wgpu::TextureView>,
-    ) {
-        match scene {
-            Some(scene) if self.world_encode_source.as_ref().is_none_or(|(view, _)| view != scene) => {
-                self.world_encode_source = Some((scene.clone(), self.bind(device, scene)));
-            }
-            None => self.world_encode_source = None,
-            _ => {}
-        }
-        if self.world_decode_source.is_none() {
-            self.world_decode_source = Some(self.bind(device, self.color_view()));
-        }
-    }
-
-    fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("legacy model transfer source"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        })
-    }
-
-    pub(in crate::renderer) fn bytes(&self) -> u64 {
-        crate::renderer::diagnostics::memory::texture_bytes(&self.texture)
-    }
+fn blend_job(bank_index: usize, mode: Mode, skin: bool, config: u64) -> PipelineJobKey {
+    PipelineJobKey::new(
+        if skin { "legacy-skin" } else { "legacy-model" },
+        // A view-dependent route switch must not supersede a
+        // valid job for another simultaneously useful route.
+        (bank_index * Mode::COUNT + mode.index()) as u32,
+        config,
+    )
 }
 
 impl DynamicModelRenderer {
@@ -520,6 +551,8 @@ impl DynamicModelRenderer {
             LegacyModelBlend::intermediate_format(self.legacy_blend_mode)
         };
         let bank_index = self.legacy_blend_pipeline_bank_index();
+        let config = self.legacy_blend_config(format);
+        let mut requests = Vec::new();
         let bank = &mut self.legacy_blend_pipelines[bank_index];
         if bank.format != Some(format) {
             // Actual format change within this route (normally handled by
@@ -527,9 +560,6 @@ impl DynamicModelRenderer {
             *bank = Default::default();
             bank.format = Some(format);
         }
-        let samples = self.fx_sprite_samples;
-        let tidewater = self.tidewater_receiver.generation().is_some();
-        let config = pipeline_hash(&(format, samples, self.legacy_fog_compiled, self.model_wet_compiled, tidewater));
         for mode in crate::renderer::DYNAMIC_MODEL_ALPHA_ORDER
             .into_iter()
             .filter(|m| eligible(*m))
@@ -547,59 +577,87 @@ impl DynamicModelRenderer {
                 if slots[mode.index()].is_some() && *stale & (1 << mode.index()) == 0 {
                     continue;
                 }
-                let key = PipelineJobKey::new(
-                    if skin { "legacy-skin" } else { "legacy-model" },
-                    // A view-dependent route switch must not supersede a
-                    // valid job for another simultaneously useful route.
-                    (bank_index * Mode::COUNT + mode.index()) as u32,
-                    config,
-                );
-                if let Some(pipeline) = jobs.take_ready(key) {
+                if let Some(pipeline) = jobs.take_ready(blend_job(bank_index, mode, skin, config)) {
                     slots[mode.index()] = Some(pipeline);
                     *stale &= !(1 << mode.index());
                     continue;
                 }
-                let device = device.clone();
-                let layout = if skin {
-                    self.lit_skin_pipeline_layout.clone()
-                } else {
-                    self.lit_pipeline_layout.clone()
-                };
-                let format = format;
-                let fog = self.legacy_fog_compiled;
-                let wet = self.model_wet_compiled;
-                jobs.request(key, "legacy model display-space blend", move || {
-                    let shader = crate::renderer::slang_source::no_module(&device);
-                    if skin {
-                        super::pipelines::create_ghoul2_skin_pipeline_variant(
-                            &device,
-                            &layout,
-                            &shader,
-                            format,
-                            samples,
-                            mode,
-                            fog,
-                            wet,
-                            false,
-                            super::native::Variant::Encoded.with_tidewater(tidewater),
-                        )
-                    } else {
-                        super::pipelines::create_dynamic_model_pipeline_recipe(
-                            &device,
-                            &layout,
-                            &shader,
-                            format,
-                            samples,
-                            mode,
-                            fog,
-                            wet,
-                            false,
-                            super::native::model(false, super::native::Variant::Encoded.with_tidewater(tidewater)),
-                        )
-                    }
-                });
+                requests.push((mode, skin));
             }
         }
+        for (mode, skin) in requests {
+            self.request_legacy_blend(jobs, device, bank_index, format, mode, skin);
+        }
+    }
+
+    /// The same for the scene target set by `prewarm_scene_target`: an sRGB scene blends
+    /// through its UNORM alias, any other through the FP16 transfer.
+    pub(super) fn prewarm_legacy_blend(&self, jobs: &mut PipelineJobManager, device: &wgpu::Device) {
+        let scene = self.fx_sprite_surface_format;
+        let (bank_index, format) = if scene.is_srgb() {
+            (2, scene.remove_srgb_suffix())
+        } else {
+            (0, LegacyModelBlend::intermediate_format(0))
+        };
+        let current = &self.legacy_blend_pipelines[self.legacy_blend_pipeline_bank_index()];
+        for mode in crate::renderer::DYNAMIC_MODEL_ALPHA_ORDER {
+            for (skin, slots) in [(false, &current.model), (true, &current.skin)] {
+                if slots[mode.index()].is_some() {
+                    self.request_legacy_blend(jobs, device, bank_index, format, mode, skin);
+                }
+            }
+        }
+    }
+
+    fn legacy_blend_config(&self, format: wgpu::TextureFormat) -> u64 {
+        pipeline_hash(&(format, self.fx_sprite_samples, self.legacy_fog_compiled, self.model_wet_compiled,
+            self.tidewater_receiver.generation().is_some()))
+    }
+
+    fn request_legacy_blend(
+        &self, jobs: &mut PipelineJobManager, device: &wgpu::Device,
+        bank_index: usize, format: wgpu::TextureFormat, mode: Mode, skin: bool,
+    ) {
+        let samples = self.fx_sprite_samples;
+        let tidewater = self.tidewater_receiver.generation().is_some();
+        let device = device.clone();
+        let layout = if skin {
+            self.lit_skin_pipeline_layout.clone()
+        } else {
+            self.lit_pipeline_layout.clone()
+        };
+        let fog = self.legacy_fog_compiled;
+        let wet = self.model_wet_compiled;
+        jobs.request(blend_job(bank_index, mode, skin, self.legacy_blend_config(format)), "legacy model display-space blend", move || {
+            let shader = crate::renderer::slang_source::no_module(&device);
+            if skin {
+                super::pipelines::create_ghoul2_skin_pipeline_variant(
+                    &device,
+                    &layout,
+                    &shader,
+                    format,
+                    samples,
+                    mode,
+                    fog,
+                    wet,
+                    false,
+                    super::native::Variant::Encoded.with_tidewater(tidewater),
+                )
+            } else {
+                super::pipelines::create_dynamic_model_pipeline_recipe(
+                    &device,
+                    &layout,
+                    &shader,
+                    format,
+                    samples,
+                    mode,
+                    fog,
+                    wet,
+                    false,
+                    super::native::model(false, super::native::Variant::Encoded.with_tidewater(tidewater)),
+                )
+            }
+        });
     }
 
     /// Scissored MSAA resolve, created only for bounded legacy model draws.
@@ -682,7 +740,7 @@ impl DynamicModelRenderer {
         let size = (width, height, samples, format,
             LegacyModelBlend::intermediate_format(self.legacy_blend_mode));
         if self.legacy_blend.as_ref().is_none_or(|b| b.size != size) {
-            self.legacy_blend = Some(LegacyModelBlend::new(device, size));
+            self.legacy_blend = Some(LegacyModelBlend::new(device, size, &mut self.legacy_blend_passes));
         }
     }
 
@@ -833,7 +891,7 @@ impl DynamicModelRenderer {
             if let Some((x, y, w, h)) = transfer_rect {
                 pass.set_scissor_rect(x, y, w, h);
             }
-            pass.set_pipeline(&blend.encode);
+            pass.set_pipeline(&blend.passes.encode);
             pass.set_bind_group(0, &encode_source, &[]);
             pass.draw(0..3, 0..1);
             self.draw_encoded_legacy_models(&mut pass, camera);
@@ -855,7 +913,7 @@ impl DynamicModelRenderer {
         if let Some((x, y, w, h)) = transfer_rect {
             pass.set_scissor_rect(x, y, w, h);
         }
-        pass.set_pipeline(&blend.decode);
+        pass.set_pipeline(&blend.passes.decode);
         pass.set_bind_group(0, &decode_source, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);

@@ -49,7 +49,7 @@ def expand(path: Path) -> bytes:
             public_ref = PUBLIC_INCLUDE.fullmatch(line) if not nested and path.stem.endswith('_private') else None
             if m or public_ref:
                 target = (ROOT/'bsp/djk_shared' if public_ref else p.parent if nested else directory) / Path((public_ref or m)[1].decode('ascii')).name
-                if target.name in ('weather_cover.slang', 'weather_column.slang'):
+                if target.name in ('weather_cover.slang', 'weather_column.slang', 'weather_light.slang'):
                     target = ROOT/'bsp/djk_shared'/target.name
                 if target not in cache:
                     cache[target] = load(target, True, (*stack, p))

@@ -3,6 +3,9 @@ use crate::renderer::{GpuVertex, Renderer, Vec3};
 use std::collections::{HashMap, HashSet};
 use wgpu::util::DeviceExt;
 
+/// Pipeline job family: slot 0 the prepass pipelines, slot 1 the map's normals.
+const JOB: &str = "sky normals";
+
 /// Coincident-position, corner-angle weighted smoothing, with a non-transitive
 /// 45 degree crease limit. Duplicate material stages must not add extra votes.
 fn smooth_normals<'a>(
@@ -96,45 +99,58 @@ impl Renderer {
             && self.blue_sky_diag & 8 == 0 && self.thermal_vision == 0 && self.world.is_some()
     }
 
-    /// Lazy once per map for vertices, once per renderer for pipelines, and
-    /// once per render-size change for the target. Time/sun never enter a key.
-    pub(in crate::renderer) fn ensure_realtime_sky_normals(&mut self) {
-        self.ensure_realtime_sky_normals_for(false);
-    }
-
-    pub(in crate::renderer) fn ensure_realtime_sky_normals_for(&mut self, rc: bool) {
-        if !rc && !self.realtime_sky_normals_active() { return; }
-        let world = self.world.as_mut().unwrap();
-        if world.sky_normal_buffer.is_none() {
-            let ranges = world.full_batches.iter().filter(|b| !b.is_inline_entity
-                && b.source.pipeline.class != crate::scene::DrawClass::Sky
-                && !b.source.pipeline.deform_move && b.source.pipeline.depth_write
-                && !b.source.pipeline.depth_equal).map(|b| &b.full_indexed_range);
-            let mut normals = smooth_normals(&world.static_ao_gpu_vertices, &world.remap_index_source, ranges);
-            // Inline models move independently: leave their entries invalid,
-            // so the fullscreen pass retains geometric normals there.
-            normals.resize((world.vertex_buffer.size() / std::mem::size_of::<GpuVertex>() as u64) as usize, [0.0; 3]);
-            world.sky_normal_buffer = Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("static world sky Phong normal stream"),
-                contents: bytemuck::cast_slice(&normals), usage: wgpu::BufferUsages::VERTEX,
-            }));
-        }
+    /// Whether the smoothed normals can be drawn this frame. Workers make the two
+    /// pipelines (once per renderer) and the normals (once per map); the target
+    /// follows the render size. Time/sun never enter a key.
+    pub(in crate::renderer) fn ensure_realtime_sky_normals(&mut self) -> bool {
+        use crate::pipeline_jobs::{hash_config, PipelineJobKey};
+        let Some(world) = self.world.as_mut() else { return false; };
         let size = self.targets.render_size;
-        if self.realtime_sky_normals.is_none() {
-            let shader = crate::renderer::slang_source::no_module(&self.device);
-            let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("realtime sky normal prepass"),
-                bind_group_layouts: &[Some(&self.camera_layout), Some(&self.surface_layout), Some(&self.planar_reflection_layout)],
-                immediate_size: 0,
-            });
-            let opaque = super::pipelines::create_depth_prepass_pipeline_with_entry(&self.device, &layout, &shader, "fs_sky");
-            let masked = super::pipelines::create_depth_prepass_mask_pipeline_with_entry(&self.device, &layout, &shader, "fs_sky_mask");
-            let (texture, view) = target(&self.device, size);
-            self.realtime_sky_normals = Some(RealtimeSkyNormals { opaque, masked, texture, view });
-        } else if let Some(state) = self.realtime_sky_normals.as_mut() {
+        if let Some(state) = self.realtime_sky_normals.as_mut() {
             if (state.texture.width(), state.texture.height()) != size {
                 (state.texture, state.view) = target(&self.device, size);
             }
+        } else {
+            let job = PipelineJobKey::new(JOB, 0, 0);
+            if let Some((opaque, masked)) = self.pipeline_jobs.take_ready(job) {
+                let (texture, view) = target(&self.device, size);
+                self.realtime_sky_normals = Some(RealtimeSkyNormals { opaque, masked, texture, view });
+            } else if !self.pipeline_jobs.is_compiling(job) {
+                let device = self.device.clone();
+                let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("realtime sky normal prepass"),
+                    bind_group_layouts: &[Some(&self.camera_layout), Some(&self.surface_layout), Some(&self.planar_reflection_layout)],
+                    immediate_size: 0,
+                });
+                self.pipeline_jobs.request(job, "sky normal prepass", move || {
+                    let shader = crate::renderer::slang_source::no_module(&device);
+                    (super::pipelines::create_depth_prepass_pipeline_with_entry(&device, &layout, &shader, "fs_sky"),
+                        super::pipelines::create_depth_prepass_mask_pipeline_with_entry(&device, &layout, &shader, "fs_sky_mask"))
+                });
+            }
         }
+        if world.sky_normal_buffer.is_none() {
+            let ranges: Vec<_> = world.full_batches.iter().filter(|b| !b.is_inline_entity
+                && b.source.pipeline.class != crate::scene::DrawClass::Sky
+                && !b.source.pipeline.deform_move && b.source.pipeline.depth_write
+                && !b.source.pipeline.depth_equal).map(|b| b.full_indexed_range.clone()).collect();
+            let count = (world.vertex_buffer.size() / std::mem::size_of::<GpuVertex>() as u64) as usize;
+            let job = PipelineJobKey::new(JOB, 1, hash_config(&(world.remap_asset_hash, count, &ranges)));
+            world.sky_normal_buffer = self.pipeline_jobs.take_ready(job);
+            if world.sky_normal_buffer.is_none() && !self.pipeline_jobs.is_compiling(job) {
+                let (device, vertices, indices) = (self.device.clone(), world.static_ao_gpu_vertices.clone(), world.remap_index_source.clone());
+                self.pipeline_jobs.request(job, "map sky normals", move || {
+                    let mut normals = smooth_normals(&vertices, &indices, ranges.iter());
+                    // Inline models move independently: leave their entries invalid,
+                    // so the fullscreen pass retains geometric normals there.
+                    normals.resize(count, [0.0; 3]);
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("static world sky Phong normal stream"),
+                        contents: bytemuck::cast_slice(&normals), usage: wgpu::BufferUsages::VERTEX,
+                    })
+                });
+            }
+        }
+        self.realtime_sky_normals.is_some() && world.sky_normal_buffer.is_some()
     }
 }

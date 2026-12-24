@@ -357,7 +357,7 @@ impl Slot {
             points: buf(device, "Ninja coast contact points", (MAX_TRACKS * 16) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
             flags: buf(device, "Ninja coast contact flags", (MAX_TRACKS * 4) as u64, wgpu::BufferUsages::STORAGE),
             capture_group: None, draw_group: None, whitewater: None, wave_gain, water: water_mask(patch), highest_bed: highest_bed(patch), provisional: false,
-            foam: super::wake_foam::WakeFoam::new(device) };
+            foam: super::wake_foam::WakeFoam::new(device, super::wake_foam::WakeFoamPipeline::new(device)) };
         let checked = checked_scope(val); let m = checked_scope(mem); checked?; m?;
         Ok(out)
     }

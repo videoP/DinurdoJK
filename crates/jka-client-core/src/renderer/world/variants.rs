@@ -41,8 +41,6 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) planar_reflections: bool,
     pub(in crate::renderer) legacy_fog: bool,
     pub(in crate::renderer) jump_shade: bool,
-    /// Animated water is live. World shaders carry no water code.
-    pub(in crate::renderer) ocean: bool,
     /// Wetness/puddle shading compiled in. Off for dry scenes (see `weather_surface_needed`).
     pub(in crate::renderer) weather_surface: bool,
     /// A puddle debug view is selected. It recolors every stage, wet or not, so
@@ -80,8 +78,11 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) surface_deformation: bool,
     /// JKA snow weather ground (`r_snowGround`): surface deformation also stays
     /// compiled into opaque non-snow receivers, which the shader paints with
-    /// MI_Snow_Composite by sky exposure. Material-side only; no WGSL constant.
+    /// MI_Snow_Composite by sky exposure. Picks materials, and with `sand_ground`
+    /// the shaders' WEATHER_GROUND_LEVEL.
     pub(in crate::renderer) snow_ground: bool,
+    /// That ground is sand (MI_Sand_Composite). Implies `snow_ground`.
+    pub(in crate::renderer) sand_ground: bool,
     /// r_dynamicLightDebug receiver view.
     pub(in crate::renderer) dynamic_light_debug: bool,
     /// 0 uses the authored material, 1 shows the normal map, 2 shows height.
@@ -101,6 +102,11 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     /// relight, PBR, detail, cached GI). Removes code only; makes those
     /// stages independent of map content so maps share Slang/driver caches.
     pub(in crate::renderer) material_reduction: bool,
+    /// The authored glow and thermal replays run, which draw their display-space
+    /// stages once more in the base format. They only select which PSOs a variant
+    /// holds; `WorldPassPipelineIdentity::new` drops them.
+    pub(in crate::renderer) glow_replay: bool,
+    pub(in crate::renderer) thermal_replay: bool,
 }
 
 // MaterialUniform header.z bits that are never read by the world WGSL (CPU,
@@ -205,6 +211,11 @@ impl MaterialFragmentKey {
         }
         if !alpha_test {
             self.alpha_func = 0;
+        }
+        if !(variant.point_lights || variant.area_lights) {
+            // Only clustered and area lights read this mark. Legacy dlights draw
+            // in their own pass, so there marked stages share the unmarked PSO.
+            self.flags_w &= !MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP;
         }
         self
     }
@@ -374,7 +385,6 @@ impl WorldShaderVariantKey {
             && !self.cascaded_shadows
             && !self.ray_traced_shadows
             && !self.planar_reflections
-            && !self.ocean
             && !self.tidewater_lighting
             && !self.weather_surface
             && !self.baked_sun_relight
@@ -482,7 +492,6 @@ impl WorldShaderVariantKey {
                 "ENABLE_PLANAR_REFLECTIONS",
                 f64::from(u8::from(self.planar_reflections)),
             ),
-            ("ENABLE_OCEAN", f64::from(u8::from(self.ocean))),
             ("ENABLE_DETAIL_TEXTURES", f64::from(u8::from(self.detail_textures_enabled))),
             ("ENABLE_LEGACY_FOG", f64::from(u8::from(self.legacy_fog))),
             ("ENABLE_JUMP_SHADE", f64::from(u8::from(self.jump_shade))),
@@ -533,6 +542,9 @@ impl WorldShaderVariantKey {
         // as it was before hardware RT support existed.
         if self.ray_traced_shadows {
             constants.push(("ENABLE_RAY_TRACED_SHADOWS", 1.0));
+        }
+        if self.snow_ground {
+            constants.push(("WEATHER_GROUND_LEVEL", if self.sand_ground { 2.0 } else { 1.0 }));
         }
         constants
     }
@@ -603,9 +615,6 @@ impl WorldShaderVariantKey {
         }
         if self.jump_shade {
             enabled.push("jump-shade");
-        }
-        if self.ocean {
-            enabled.push("ocean");
         }
         if self.weather_surface {
             enabled.push("wet");

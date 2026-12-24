@@ -746,6 +746,8 @@ impl Renderer {
                     && probe_mask & probe::WORLD_FLARES == 0 {
                     let flare_format = crate::renderer::reflections::planar::PLANAR_COLOR_FORMAT;
                     self.world_flares_planar[slot].draw_planar(
+                        &mut self.pipeline_jobs,
+                        slot as u32,
                         &self.device,
                         &self.queue,
                         encoder,

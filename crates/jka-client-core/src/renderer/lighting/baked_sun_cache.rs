@@ -1,5 +1,6 @@
 //! Shared change-triggered lightmap composition: authored-sun removal, indirect
 //! tone and static replacement sunlight. Always rebuild from immutable sources.
+use super::lightmap_sun::weather_light_sky::WeatherLightInputs;
 use crate::renderer::screen_slang::{self, ComputeShader};
 use crate::renderer::{GpuImage, Renderer};
 use wgpu::util::DeviceExt;
@@ -28,6 +29,8 @@ struct Composition {
     // xyz authored ambient to restore; w: 1 cached physical, -1 realtime sky-only, 0 legacy.
     authored_ambient: [f32; 4],
     authored_minlight: [f32; 4],
+    /// Snow and sand Weather light, applied under the replacement sun and the lamps.
+    weather_light: Option<WeatherLightInputs>,
 }
 
 /// Shared BSP sky-bake inputs. Runtime relighting always uses the physical
@@ -55,6 +58,8 @@ pub(in crate::renderer) struct LightmapCache {
     /// Per-page R32Uint lightmap chart IDs at the original resolution (0 = none).
     charts: Vec<GpuImage>,
     has_charts: bool,
+    /// Weather light's sky share pages (`weather_light_sky`), while a composition uses them.
+    weather_light_share: Vec<GpuImage>,
     /// Rgba8 per page: R = shadowed static sun / 4, G = 1 when absent.
     sun_aux: Vec<GpuImage>,
     adaptive_sun: Vec<std::sync::Arc<[u32]>>,
@@ -87,6 +92,7 @@ struct Parameters {
     // xyz authored ambient to restore; w: 1 cached physical, -1 realtime sky-only, 0 legacy.
     authored_ambient: [f32; 4],
     authored_minlight: [f32; 4],
+    weather_light: WeatherLightInputs,
 }
 
 /// GPU-only, change-triggered sky gain for static LIGHTMAP_BY_VERTEX BSP
@@ -112,6 +118,7 @@ struct VertexRelight {
     ambient: [f32; 4],
     minlight: [f32; 4],
     sun: [f32; 4],
+    weather_light: WeatherLightInputs,
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -347,6 +354,12 @@ impl LightmapCache {
                 | (u32::from(s.relight.minlight[3] > 0.5) << 14))
     }
 
+    /// Whether the composed pages and the relit vertex colors hold the weather light.
+    pub(in crate::renderer) fn weather_light_baked_in(&self) -> (bool, bool) {
+        (self.active && self.composition.as_ref().is_some_and(|c| c.weather_light.is_some()),
+            self.vertex_sky.as_ref().is_some_and(|s| s.active && s.has_physical && s.relight.weather_light.active()))
+    }
+
     pub(in crate::renderer) fn vertex_sky_active(&self) -> bool {
         self.vertex_sky.as_ref().is_some_and(|state| state.active)
     }
@@ -523,6 +536,16 @@ impl LightmapCache {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -610,6 +633,7 @@ impl LightmapCache {
             signal: 0,
             charts,
             has_charts,
+            weather_light_share: Vec::new(),
             sun_aux: Vec::new(),
             adaptive_sun: Vec::new(),
             adaptive_local: Vec::new(),
@@ -929,6 +953,8 @@ impl LightmapCache {
                 gain: composition.map_or([0.0; 4], |c| c.gain),
                 authored_ambient: composition.map_or([0.0; 4], |c| c.authored_ambient),
                 authored_minlight: composition.map_or([0.0; 4], |c| c.authored_minlight),
+                weather_light: composition.and_then(|c| c.weather_light).filter(|_| self.weather_light_share.get(index).is_some())
+                    .map_or_else(WeatherLightInputs::default, |o| o.after_sun_removal(strength)),
             };
             let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -1017,6 +1043,12 @@ impl LightmapCache {
                             // output. Reuse a read-only dummy instead: even an
                             // untaken diagnostic branch cannot alias that write.
                             &sky.as_ref().and_then(|s| s.transport.get(index)).unwrap_or(&self.dummy_environment.0).view,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.weather_light_share.get(index).unwrap_or(&self.dummy_environment.0).view,
                         ),
                     },
                 ],
@@ -1108,6 +1140,7 @@ impl Renderer {
         let sun = self.relit_celestial();
         let moon_light = self.relight_moon_light();
         let overcast_direct = self.relight_direct_fraction();
+        let weather_light = self.weather_light_inputs();
         let requested_removal = self.effective_baked_sun_removal();
         let Some(world) = self.world.as_ref() else {
             return;
@@ -1221,6 +1254,7 @@ impl Renderer {
                     && self.cascaded_shadow_mode.has_static_cascades(),
                 sky: sky_light,
                 sky_environment_key: environment_key,
+                weather_light,
             });
         // Transport diagnostics require the isolated relighting path.
         let signal = if self.lightmap_signal == 15 { 0 } else if (9..=11).contains(&self.lightmap_signal)
@@ -1233,16 +1267,18 @@ impl Renderer {
         let same_inputs = |c: &LightmapCache| {
             !desired || (c.strength == Some(strength.to_bits()) && c.signal == signal)
         };
-        // A sky-light-only change rewrites the same composed pages in place: no
-        // rebinding, pipeline change or TAA history reset.
+        // A change of only the sky light or the weather light rewrites the same composed
+        // pages in place: no rebinding, pipeline change or TAA history reset.
         let mut sky_only = false;
         match world.baked_sun_cache.as_ref() {
             Some(c) if c.active == desired && c.composition == composition && same_inputs(c) => return,
             Some(c) if c.active && desired && same_inputs(c) => {
                 if let (Some(old), Some(new)) = (c.composition.as_ref(), composition.as_ref()) {
-                    sky_only = Composition { sky: new.sky, sky_environment_key: new.sky_environment_key, ..old.clone() } == *new
-                        && old.sky.is_some() && new.sky.is_some();
-                    let drift = sky_only && old.sky.map(|s| s.0) == new.sky.map(|s| s.0);
+                    sky_only = Composition { sky: new.sky, sky_environment_key: new.sky_environment_key,
+                        weather_light: new.weather_light, ..old.clone() } == *new
+                        && old.sky.is_some() == new.sky.is_some() && old.weather_light.is_some() == new.weather_light.is_some()
+                        && (new.sky.is_some() || new.weather_light.is_some());
+                    let drift = sky_only && old.weather_light == new.weather_light && old.sky.map(|s| s.0) == new.sky.map(|s| s.0);
                     if drift && c.sky_composed_at.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
                         return;
                     }
@@ -1272,6 +1308,9 @@ impl Renderer {
                 world.static_sun.adaptive_sun.clone()
             } else {Vec::new()};
             c.adaptive_local=if local_ready && cached_relight {world.static_sun.adaptive_local.clone()} else {Vec::new()};
+            c.weather_light_share = if composition.as_ref().is_some_and(|c| c.weather_light.is_some()) {
+                world.static_sun.weather_light.pages.clone()
+            } else { Vec::new() };
             c.compose(
                 &self.device,
                 &self.queue,
@@ -1327,6 +1366,7 @@ impl Renderer {
                     adjust: p.adjust, curve: p.curve, ambient: p.authored_ambient,
                     minlight: [p.authored_minlight[0], p.authored_minlight[1], p.authored_minlight[2], if local_ready { 1.0 } else { 0.0 }],
                     sun: [p.radiance[0], p.radiance[1], p.radiance[2], if p.mode == 1.0 { 1.0 } else { 0.0 }],
+                    weather_light: p.weather_light.unwrap_or_default(),
                 }),
             );
             c.sky_composed_at = sky_light.map(|_| std::time::Instant::now());
@@ -1368,6 +1408,8 @@ impl Renderer {
         laps.lap("light buffer");
         self.update_lighting_settings();
         self.update_grass_environment();
+        // The surface shader must leave the weather light to these pages (`weather_light_baked_in`).
+        self.update_weather_surface_uniform();
         self.rebuild_frame_plan();
         laps.lap("lighting settings + frame plan");
         self.activate_world_pipeline_variant();
@@ -1439,7 +1481,7 @@ mod tests {
                         generation: 1, radiance: [0.0; 3], direction: [0.0, -1.0, 0.0],
                         strength: 0.0, moving_strength: 0.0, mode: 0.0,
                         adjust: [1.0, 1.0, 0.0, 0.0], curve: [1.0, 1.0, 0.0, 0.0],
-                        static_csm: false, isolate_sky: isolated, sky: Some((strength, [0; 6])), sky_environment_key: None, gain: [0.0; 4], authored_ambient: [0.0; 4], authored_minlight: [0.0; 4],
+                        static_csm: false, isolate_sky: isolated, sky: Some((strength, [0; 6])), sky_environment_key: None, gain: [0.0; 4], authored_ambient: [0.0; 4], authored_minlight: [0.0; 4], weather_light: None,
                     };
                     let encoding = old_removal.then_some(crate::scene::BakedSunEncoding {
                         exposure: 0.0, gamma: 1.0, compensate: 1.0, brightness: 1.0,
@@ -1542,7 +1584,7 @@ mod tests {
                             generation: 0, radiance: [0.0; 3], direction: [0.0; 3],
                             strength: 0.0, moving_strength: 0.0, mode: 0.0,
                             adjust: [1.0, 1.0, 0.0, 0.0], curve: [1.0, 1.0, 0.0, 0.0],
-                            static_csm: false, isolate_sky: false, sky, sky_environment_key: None, gain: [0.0; 4], authored_ambient: [0.0; 4], authored_minlight: [0.0; 4],
+                            static_csm: false, isolate_sky: false, sky, sky_environment_key: None, gain: [0.0; 4], authored_ambient: [0.0; 4], authored_minlight: [0.0; 4], weather_light: None,
                         };
                         pending.compose(&device, &queue, None, [0.0; 3], 0.0,
                             Some(&composition), 0, &[], &[], &[], None);

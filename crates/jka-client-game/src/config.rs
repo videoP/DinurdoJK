@@ -2253,7 +2253,7 @@ mod tests {
         assert!(loaded.draw_timer);
         assert!(!loaded.draw_2d);
         assert!(!loaded.draw_hud);
-        for (value, expected) in [("7", 7), ("62", 62), ("126", 126), ("-0", 1), ("256", 1), ("invalid", 1)] {
+        for (value, expected) in [("7", 7), ("62", 62), ("126", 126), ("1534", 1534), ("-0", 1), ("2048", 1), ("invalid", 1)] {
             fs::write(
                 &path,
                 format!("seta CG_DRAWFPS \"{value}\"\nseta cg_drawTimer \"yes\"\n"),
@@ -2266,7 +2266,7 @@ mod tests {
             assert!(loaded.draw_hud);
         }
         assert!(crate::registry_catalog::catalog().video
-            .set(&mut settings, "cg_drawFPS", "128")
+            .set(&mut settings, "cg_drawFPS", "2048")
             .is_err());
         assert!(crate::registry_catalog::catalog().video
             .set(&mut settings, "cg_draw2D", "2")

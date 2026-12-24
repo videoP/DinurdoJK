@@ -8,7 +8,8 @@ pub enum FlamePreset {
     Torch,
     Logfire,
     /// Fire_Smoke_Explosive Stage 11 "Flaming Fist" setup B (Pawn2, demo
-    /// key 2): a blue smoke trail painted by the left middle finger.
+    /// key 2): a blue smoke trail painted by the left middle finger. Also by
+    /// the right one if the host supplies that joint (DinurdoJK option).
     SmokingFist,
     /// Stage 14 "Burning Man 3" (Pawn6, demo key 3), surface flame layer
     /// (NinjaLive_Flames3).
@@ -19,10 +20,13 @@ pub enum FlamePreset {
     /// Stage 15 "Smoking Man" (Pawn5, NinjaLive3): smoke only, presented as
     /// a heterogeneous volume.
     SmokingMan,
+    /// DinurdoJK variation, not a demo setup: `SmokingFist`'s field and material
+    /// painted by the whole skeleton, in `BurningMan3`'s window.
+    BlueMan,
 }
 
 impl FlamePreset {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Bonfire,
         Self::BurningMan,
         Self::Candle,
@@ -32,11 +36,13 @@ impl FlamePreset {
         Self::BurningMan3,
         Self::BurningMan3Smoke,
         Self::SmokingMan,
+        Self::BlueMan,
     ];
 
     /// Fields painted from the presented player's skeletal pose.
     pub const fn body_driven(self) -> bool {
-        matches!(self, Self::BurningMan | Self::SmokingFist | Self::BurningMan3 | Self::BurningMan3Smoke | Self::SmokingMan)
+        matches!(self, Self::BurningMan | Self::SmokingFist | Self::BurningMan3 | Self::BurningMan3Smoke | Self::SmokingMan
+            | Self::BlueMan)
     }
 }
 
@@ -137,7 +143,13 @@ pub struct FlameThrowerFrame<'a> {
     pub game_delta: f64,
     /// Ticks a second; the fire looks alike at every rate.
     pub hz: f32,
+    /// Painter strength of each lump: `FLAME_JET_BRUSH_STRENGTH` for a jet of 1200 cm/s;
+    /// slower fuel paints one spot more often and needs less.
+    pub brush_strength: f32,
 }
+
+/// BrushStrength of the turret's component.
+pub const FLAME_JET_BRUSH_STRENGTH: f32 = 0.5;
 
 pub struct FlameOutputs<'a> {
     pub velocity_density: Option<&'a wgpu::TextureView>,

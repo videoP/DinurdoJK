@@ -23,8 +23,8 @@ const REFLECTIONS: [ReflectionQuality; 6] = [
 const REFLECTION_LABELS: [&str; 6] = ["Off", "Legacy", "Low", "Medium", "High", "Ultra"];
 const SPLASH: [&str; 6] = ["Off", "A: Entry droplets", "B: Wake spray", "A + B", "Entry jets", "All FX"];
 const NINJA_CVARS: &[&str] = &[
-    "r_ninjaFirePromote", "r_ninjaSmokePromote", "r_ninjaFireFlicker", "r_ninjaFireAirflow",
-    "r_ninjaFireCollision", "r_ninjaFireEmbers", "r_ninjaFireHeatHaze", "r_ninjaFog",
+    "r_ninjaFireReactions", "r_ninjaFirePromote", "r_ninjaSmokePromote", "r_ninjaFireFlicker", "r_ninjaFireAirflow",
+    "r_ninjaFireCollision", "r_ninjaFireEmbers", "r_ninjaFireHeatHaze",
 ];
 
 fn fx_fps_text(fps: u32) -> String {
@@ -238,6 +238,10 @@ impl App {
         if !ninja {
             rows.note("The private Fluid Ninja crate is not in this build; fire and fog diagnostics need it.", Tone::Faint);
         }
+        rows.cvar_switch("Fire reactions",
+            "You catch fire when the game says so. Burn in lava and map fires, and after a deadly explosion; smoke when it is over or while you disintegrate; blue smoke from your hands when you use Force lightning and all over when it hits you. Shown on the player you play or watch, in third person. Map flame jets become the Fluid Ninja flamethrower; the nearest two are simulated.",
+            "r_ninjaFireReactions", crate::ninja_fire_reactions::enabled());
+        rows.disable_last(!ninja);
         rows.cvar_switch("Promote authored fire effects",
             "Ninja fire for map flames. Replaces supported stationary ET_FX flames with Ninja fire and Burning Man sparks; the closest four eligible flames are simulated.",
             "r_ninjaFirePromote", crate::ninja_fire_debug::promote());
@@ -297,28 +301,12 @@ impl App {
             "r_ninjaFireHeatHaze", crate::ninja_fire_debug::heat_haze());
         rows.disable_last(!ninja);
 
-        rows.section("Fluid Ninja fog");
-        let fog = crate::ninja_fog_debug::enabled();
-        rows.cvar_switch("Fluid Ninja fog", "Test fog volumes. Disabling removes the active volume.",
-            "r_ninjaFog", fog);
-        rows.disable_last(!ninja);
-        rows.buttons("Fog Mist follows the player and reacts to movement; the others are fixed test volumes.", &[
-            (command(act(|app, _| app.execute_command_line("ninjafog mist"))), "Fog Mist", false),
-            (command(act(|app, _| app.execute_command_line("ninjafog lowlying"))), "Low lying", false),
-            (command(act(|app, _| app.execute_command_line("ninjafog plastic"))), "Plastic", false),
-            (command(act(|app, _| app.execute_command_line("ninjafog scattered"))), "Scattered", false),
-            (command(act(|app, _| app.execute_command_line("ninjafogclear"))), "Clear fog", false),
-        ]);
-        for k in 0..5 {
-            rows.button_enabled(k, ninja && fog);
-        }
-
         rows.section("Snow");
         rows.cvar_choice("Snow footprints",
             "Footprints in snow and other media. Same choice as the Surface page; Ninja composite selects the Fluid Ninja painter and composite presentation when available.",
             "r_footprints", &[("off", "Off"), ("2d", "2D"), ("3d", "3D"), ("ninja", "Ninja"), ("ninja_composite", "Ninja composite")],
             self.video.footprints.config_value());
-        rows.buttons("Restore the registered session defaults for Ninja fire and fog.", &[
+        rows.buttons("Restore the registered session defaults for Ninja fire.", &[
             (command(act(|app, _| {
                 for name in NINJA_CVARS {
                     if let Some(def) = crate::app::commands::registry::cvar_registry().find(name) {

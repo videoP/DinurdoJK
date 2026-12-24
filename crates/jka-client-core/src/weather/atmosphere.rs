@@ -122,6 +122,18 @@ impl AtmosphereSystem {
         self.pipeline = None;
     }
 
+    /// Request the pipelines in use for another scene target. After the usual rebuild
+    /// the owner finds them by their job key.
+    pub fn prewarm_scene_target(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32,
+    ) {
+        if self.pipeline.is_none() { return; }
+        let current = (self.render_format, self.render_samples, self.pipeline.take());
+        (self.render_format, self.render_samples) = (format, samples);
+        self.ensure_pipeline(jobs, device);
+        (self.render_format, self.render_samples, self.pipeline) = current;
+    }
+
     pub fn ensure_pipeline(&mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device) {
         if !self.active() || self.pipeline.is_some() {
             return;

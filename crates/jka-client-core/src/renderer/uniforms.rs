@@ -381,7 +381,7 @@ pub(in crate::renderer) struct PostUniform {
     pub(in crate::renderer) weather_occlusion: [f32; 4], // min render X/Z, inverse heightfield extent X/Z
     pub(in crate::renderer) weather_look: [f32; 4], // scattered puddle amount, wet grade amount, high-quality water, rain reaching camera
     pub(in crate::renderer) legacy_weather: [f32; 4], // precipitation air light (1 = daylight), spacedust haze, unused (0), 2D-precipitation-haze flag
-    pub(in crate::renderer) snow_haze: [f32; 4], // x: 2D snow haze density/cloud count (zero in froxel mode)
+    pub(in crate::renderer) snow_haze: [f32; 4], // x unused (0); the rest carries output-mode values
     pub(in crate::renderer) underwater: [f32; 4], // surface Y over a submerged camera (NO_WATER_SURFACE if dry), absorption distance, promoted ocean plane Y for no-receiver fog, its square half-extent (0 = off)
     pub(in crate::renderer) cloud_foreground: [f32; 4], // blade count, promoted ocean fog centre X/Z, 1 / sky-portal scale (0 = no portal depth bound)
     // Two vec4 per blade: [ax, ay, bx, by] pixels, then [glow radius px, nearest distance].

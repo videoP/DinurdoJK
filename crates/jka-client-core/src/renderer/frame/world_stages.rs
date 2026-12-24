@@ -238,6 +238,13 @@ impl Renderer {
         let PassView { view_proj, force_sight_on, ocean_owners, capture_api_calls, .. } = *view;
         let main_view_aabb_visible = |min, max| view.aabb_visible(min, max);
         let active_pipeline_variant = &world.pipeline_variants[&world.active_pipeline_variant];
+        // The replays draw base-format PSOs, which a variant has only while they
+        // are on. After a switch the stages wait for the new variant.
+        let replayed = |source: &crate::scene::DrawBatch| {
+            let variant = &world.active_pipeline_variant;
+            (variant.glow_replay && source.authored_glow)
+                || (variant.thermal_replay && (1..=5).contains(&self.thermal_vision) && source.thermal_source_stage)
+        };
         if let Some(glow_target) = self.targets.authored_glow.as_ref() {
             let (glow_color_view, glow_resolve_target) =
                 if let Some(msaa_view) = glow_target.msaa_view.as_ref() {
@@ -317,7 +324,7 @@ impl Renderer {
             for &batch_index in active.indices {
                 let batch = &active.batches[batch_index];
                 if (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug))
-                    || !(batch.source.authored_glow || ((1..=5).contains(&self.thermal_vision) && batch.source.thermal_source_stage))
+                    || !replayed(&batch.source)
                     || (self.fast_sky != 0 && batch.source.pipeline.class == DrawClass::Sky)
                     || batch.is_inline_entity
                     || !batch_area_visible(batch, effective_area_mask)
@@ -352,10 +359,7 @@ impl Renderer {
                 .inline_visible_scratch
                 .iter()
                 .copied()
-                .filter(|&index| {
-                    let source = &active.batches[index].source;
-                    source.authored_glow || ((1..=5).contains(&self.thermal_vision) && source.thermal_source_stage)
-                })
+                .filter(|&index| replayed(&active.batches[index].source))
                 .collect::<Vec<_>>();
             if !glow_inline_visible.is_empty() {
                 // Own region: the main pass's arguments are read by this

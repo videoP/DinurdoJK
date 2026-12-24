@@ -83,7 +83,8 @@ impl Renderer {
         // Preview uses the exact gameplay world/Ghoul2/MD3/FX pipelines and
         // scene targets. Only the final presentation format differs. Switching
         // menus must never trigger a synchronous world PSO rebuild.
-        self.gameplay_scene_format()
+        // A setting that needs another format gets it through `scene_target`.
+        self.scene_target_format
     }
 
     pub(in crate::renderer) fn set_asset_preview_mode(&mut self, enabled: bool) {
@@ -93,14 +94,17 @@ impl Renderer {
         }
     }
 
-    pub(in crate::renderer) fn rebuild_world_pipelines(&mut self) {
-        // A format/MSAA transition requires matching PSOs before the next draw,
-        // but not a full synchronous PBR/Hybrid compilation. The shared raster
+    pub(in crate::renderer) fn rebuild_world_pipelines(&mut self, prepared: Option<super::scene_target::PreparedWorld>) {
+        // `prepared` is the exact set, built by `advance_scene_switch`. Without it
+        // matching PSOs are still required before the next draw, but not a full
+        // synchronous PBR/Hybrid compilation. The shared raster
         // fallback is installed first and the requested variant is queued on
         // the world pipeline worker, exactly as for a newly uploaded BSP.
         let started = Instant::now();
         self.pipeline_jobs.cancel_slot("world-variant", 0);
         self.world_variant_pending = None;
+        // Built from the world as it was before this rebuild.
+        if let Some(switch) = &mut self.scene_switch { switch.world = None; }
         let mut key = self.world_shader_variant_key();
         let rt_requested = key.ray_traced_shadows;
         if rt_requested {
@@ -120,13 +124,16 @@ impl Renderer {
         self.world_pipeline_catalog.extend_from_variants(
             &world.pipeline_variants, world.remap_scene_format, world.remap_msaa_samples,
         );
-        let plan = WorldPipelineCompilePlan::from_world(world, self.world_pipeline_catalog.encoded_specialization);
-        let never_cancel = std::sync::atomic::AtomicBool::new(false);
-        let compiled = create_world_pipeline_variant_from_plan(
-            &self.device, layout,
-            scene_format, samples, key, &plan, &self.world_pipeline_catalog,
-            &never_cancel, false,
-        ).expect("uncancelled BSP format/MSAA rebuild must create a complete variant");
+        let exact = prepared.is_some();
+        let (key, compiled) = prepared.unwrap_or_else(|| {
+            let plan = WorldPipelineCompilePlan::from_world(world, key, self.world_pipeline_catalog.encoded_specialization);
+            let never_cancel = std::sync::atomic::AtomicBool::new(false);
+            (key, create_world_pipeline_variant_from_plan(
+                &self.device, layout,
+                scene_format, samples, key, &plan, &self.world_pipeline_catalog,
+                &never_cancel, false,
+            ).expect("uncancelled BSP format/MSAA rebuild must create a complete variant"))
+        });
         if let Some(world) = &mut self.world {
             world.pipeline_variants.clear();
             world.pipeline_variants.insert(key, compiled);
@@ -139,6 +146,11 @@ impl Renderer {
             self.world_pipeline_catalog.extend_from_variants(
                 &world.pipeline_variants, scene_format, samples,
             );
+        }
+        if exact {
+            rverbose!(1, "World lighting shaders active (new scene target): {}", key.short_label());
+            self.log_rt_dynamic_lighting_status();
+            return;
         }
         rverbose!(1, "[WORLD PSO] Format/MSAA fallback ready in {:.1} ms (PBR deferred: {pbr_requested}, RT deferred: {rt_requested})",
             started.elapsed().as_secs_f64() * 1000.0);
@@ -199,17 +211,18 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn apply_pending_scene_rebuild(&mut self) {
+        let prepared = self.advance_scene_switch();
         // DLSS upscaling (mode, failure, toggles) changes the render size.
         let render_size_changed = self.targets.render_size != self.render_extent();
         if std::mem::take(&mut self.scene_rebuild_pending) || render_size_changed {
-            self.rebuild_scene_targets_and_pipelines();
+            self.rebuild_scene_targets_and_pipelines(prepared);
             if render_size_changed {
                 self.rebuild_frame_plan();
             }
         }
     }
 
-    pub(in crate::renderer) fn rebuild_scene_targets_and_pipelines(&mut self) {
+    pub(in crate::renderer) fn rebuild_scene_targets_and_pipelines(&mut self, prepared: Option<super::scene_target::PreparedWorld>) {
         let scene_format = self.scene_format();
         let samples = self.msaa_samples;
         // Post-resource changes (bloom, SSAO, SSR, DOF, cloud resolution) do NOT
@@ -315,10 +328,17 @@ impl Renderer {
         self.update_post_uniform();
         self.update_lighting_settings();
         if pipeline_compat_changed {
-            // True format/MSAA changes still need compatible PSOs. These are
-            // relatively rare; a transactional async format switch is separate
-            // work because old targets must remain valid until all PSOs are ready.
-            self.rebuild_world_pipelines();
+            // True format/MSAA changes need compatible PSOs before the next draw.
+            // A map uploaded for this target already has them.
+            if prepared.is_none() && self.world.as_ref().is_some_and(|world|
+                (world.remap_scene_format, world.remap_msaa_samples) == (scene_format, samples))
+            {
+                self.activate_world_pipeline_variant();
+            } else {
+                self.rebuild_world_pipelines(prepared);
+            }
+            // Whether the scene still needs a copy to the display depends on its format.
+            self.rebuild_frame_plan();
             self.cull_debug_pipeline = None;
             self.wireframe_pipeline = Default::default();
             self.world_wireframe_pipelines.clear();
@@ -402,6 +422,23 @@ impl Renderer {
                     .request(key, "cull rejection debug", move || {
                         create_cull_debug_pipeline(&device, &layout, &shader, scene_format, samples, hiz_only)
                     });
+            }
+        }
+
+        if self.planar_debug_pipeline.is_none() && matches!(self.planar_reflection_debug_mode,
+            crate::renderer::PlanarReflectionDebugMode::ReflectionTexture | crate::renderer::PlanarReflectionDebugMode::BindingTest)
+        {
+            let format = self.config.format;
+            let key = PipelineJobKey::new("planar-debug", 0, pipeline_hash(&format));
+            if let Some(pipeline) = self.pipeline_jobs.take_ready(key) {
+                self.planar_debug_pipeline = Some(pipeline);
+            } else {
+                let device = self.device.clone();
+                let layout = self.planar_debug_pipeline_layout.clone();
+                self.pipeline_jobs.request(key, "planar reflection debug", move || {
+                    crate::renderer::create_planar_debug_pipeline(&device, &layout,
+                        &crate::renderer::slang_source::no_module(&device), format)
+                });
             }
         }
     }
@@ -859,6 +896,8 @@ impl WorldPassPipelineIdentity {
         variant.minimal_entries = false;
         variant.program_mode = super::programs::WorldProgramMode::Specialized;
         variant.material_reduction = false;
+        variant.glow_replay = false;
+        variant.thermal_replay = false;
         Self { variant, pass, native_key, target_format, samples, material: None, minimal: false }
     }
 
@@ -1564,9 +1603,9 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     }
     // The variant's enabled features, so a slow-compile line says what it built.
     let base_label = format!("world-runtime [{}]", shader_variant.short_label());
-    // Each pass group below is an independent closure. Map loads run them
-    // concurrently (the join then waits for the slowest group, not the sum);
-    // runtime variant jobs keep the serial order their progress HUD tracks.
+    // Each pass group below is an independent closure. Map loads and the runtime
+    // world worker run them concurrently (the join then waits for the slowest
+    // group, not the sum); a synchronous rebuild runs them in this order.
     let base_group = || -> Option<_> {
         let identity = |&(key, fog): &(PipelineKey, bool)| WorldPassPipelineIdentity::new(
             shader_variant, WorldPipelinePass::Base { authored_fog: fog },
@@ -1710,7 +1749,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         let encoded_fog_start = Instant::now();
         let encoded_fog_pipelines = super::legacy_blend::fog_pipelines(
             device, layout, surface_format, msaa_samples,
-            plan.base_keys.iter().copied(), shader_variant, parallel_passes, cancelled)?;
+            plan.encoded_jobs.iter().map(|&(key, _)| key), shader_variant, parallel_passes, cancelled)?;
         if !parallel_load {
             crate::pipeline_jobs::trace_readiness(format_args!(
                 "phase=encoded-fog count={} wall_ms={:.3}",
@@ -1720,13 +1759,14 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         Some(encoded_fog_pipelines)
     };
     // Never build a general program that no stage would select.
-    let encoded_general_keys = || plan.base_keys.iter().copied()
-        .filter(|key| encoded_needed && !(encoded_specialized && super::legacy_blend::specialized_key(key)));
+    let encoded_general_keys = || plan.encoded_jobs.iter().map(|&(key, _)| key)
+        .filter(|key| encoded_needed && !(encoded_specialized && material_specialization_eligible(key)))
+        .collect::<BTreeSet<_>>();
     let encoded_specialized_group = || -> Option<super::pipelines::SpecializedWorldPipelines> {
         if !encoded_specialized { return Some(Default::default()); }
         let encoded_format = super::legacy_blend::encoded_format(surface_format);
         let jobs = plan.material_jobs.iter().copied()
-            .filter(|(key, _)| super::legacy_blend::specialized_key(key)).collect::<Vec<_>>();
+            .filter(|job| plan.encoded_jobs.contains(job)).collect::<Vec<_>>();
         let (unique, slots) = specialized_pipeline_plan(&jobs, shader_variant);
         let compiled = compile_cached_world_pass("encoded-specialized-runtime", &unique, reusable, cancelled,
             |&(key, material)| WorldPassPipelineIdentity::specialized_encoded(
@@ -1738,7 +1778,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     let encoded_world_group = || -> Option<_> { Some(if let Some(no_height) = &plan.encoded_no_height_keys {
         if encoded_needed {
             let encoded_format = super::legacy_blend::encoded_format(surface_format);
-            let jobs: Vec<_> = encoded_general_keys().filter(|key| key.class != DrawClass::Sky)
+            let jobs: Vec<_> = encoded_general_keys().into_iter()
                 .map(|key| (key, super::legacy_blend::effective_variant(shader_variant, key, no_height)))
                 .collect();
             if crate::pipeline_jobs::pipeline_trace_enabled() {
@@ -1761,25 +1801,36 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     } else {
         super::legacy_blend::pipelines(
             device, layout, surface_format, msaa_samples,
-            encoded_general_keys(), shader_variant, parallel_passes, cancelled)?
+            encoded_general_keys().into_iter(), shader_variant, parallel_passes, cancelled)?
     }) };
 
     let (pipelines, legacy_dlight_pipelines, fog_pass_pipelines, reflection_pipelines,
         reflection_fog_pass_pipelines, camera_portal_pipelines, camera_portal_fog_pass_pipelines,
-        specialized_pipelines, encoded_fog_pipelines, encoded_world_pipelines, encoded_specialized_pipelines) = if parallel_load {
+        specialized_pipelines, encoded_fog_pipelines, encoded_world_pipelines, encoded_specialized_pipelines) = if parallel_passes {
+        // A group of the world worker's job keeps that worker's name, which is
+        // what puts its compiles under the runtime limit, and reports to its job.
+        let job = &if parallel_load { None } else { crate::pipeline_jobs::WorldJob::current() };
         std::thread::scope(|scope| {
-            let spawn = |name: &str| std::thread::Builder::new().name(format!("map-world-pso-{name}"));
-            let base = spawn("base").spawn_scoped(scope, &base_group).expect("spawn PSO group");
-            let dlight = spawn("dlight").spawn_scoped(scope, &legacy_dlight_group).expect("spawn PSO group");
-            let fog = spawn("fog").spawn_scoped(scope, &fog_pass_group).expect("spawn PSO group");
-            let reflection = spawn("reflection").spawn_scoped(scope, &reflection_group).expect("spawn PSO group");
-            let reflection_fog = spawn("reflection-fog").spawn_scoped(scope, &reflection_fog_group).expect("spawn PSO group");
-            let portal = spawn("portal").spawn_scoped(scope, &camera_portal_group).expect("spawn PSO group");
-            let portal_fog = spawn("portal-fog").spawn_scoped(scope, &camera_portal_fog_group).expect("spawn PSO group");
-            let specialized = spawn("specialized").spawn_scoped(scope, &specialized_group).expect("spawn PSO group");
-            let encoded_fog = spawn("encoded-fog").spawn_scoped(scope, &encoded_fog_group).expect("spawn PSO group");
-            let encoded_world = spawn("encoded-world").spawn_scoped(scope, &encoded_world_group).expect("spawn PSO group");
-            let encoded_specialized = spawn("encoded-specialized").spawn_scoped(scope, &encoded_specialized_group).expect("spawn PSO group");
+            fn group<'scope, T: Send + 'scope>(scope: &'scope std::thread::Scope<'scope, '_>, name: &str, parallel_load: bool,
+                job: &'scope Option<crate::pipeline_jobs::WorldJob>, build: impl FnOnce() -> T + Send + 'scope,
+            ) -> std::thread::ScopedJoinHandle<'scope, T> {
+                let name = if parallel_load { format!("map-world-pso-{name}") } else { "pipeline-compile-world".into() };
+                std::thread::Builder::new().name(name).spawn_scoped(scope, move || {
+                    if let Some(job) = job { job.join(); }
+                    build()
+                }).expect("spawn PSO group")
+            }
+            let base = group(scope, "base", parallel_load, job, &base_group);
+            let dlight = group(scope, "dlight", parallel_load, job, &legacy_dlight_group);
+            let fog = group(scope, "fog", parallel_load, job, &fog_pass_group);
+            let reflection = group(scope, "reflection", parallel_load, job, &reflection_group);
+            let reflection_fog = group(scope, "reflection-fog", parallel_load, job, &reflection_fog_group);
+            let portal = group(scope, "portal", parallel_load, job, &camera_portal_group);
+            let portal_fog = group(scope, "portal-fog", parallel_load, job, &camera_portal_fog_group);
+            let specialized = group(scope, "specialized", parallel_load, job, &specialized_group);
+            let encoded_fog = group(scope, "encoded-fog", parallel_load, job, &encoded_fog_group);
+            let encoded_world = group(scope, "encoded-world", parallel_load, job, &encoded_world_group);
+            let encoded_specialized = group(scope, "encoded-specialized", parallel_load, job, &encoded_specialized_group);
             const PANIC: &str = "map world PSO group panicked";
             (base.join().expect(PANIC), dlight.join().expect(PANIC), fog.join().expect(PANIC),
                 reflection.join().expect(PANIC), reflection_fog.join().expect(PANIC),
@@ -1804,7 +1855,6 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     Some(WorldPipelineVariant {
         encoded_fog_pipelines,
         encoded_world_pipelines,
-        encoded_specialized_keys: encoded_specialized_pipelines.keys().map(|(key, _)| *key).collect(),
         encoded_specialized_pipelines,
         encoded_no_height_keys: plan.encoded_no_height_keys.clone(),
         pipelines,
@@ -1912,9 +1962,9 @@ where
     let started = Instant::now();
     // Runtime-lazy jobs already execute inside the bounded persistent pipeline
     // pool. A general worker already holds a runtime permit, so it stays serial.
-    // The world worker fans its PSOs out to the runtime limit (16 loading, 8 in
-    // menus, 4 in game), taking one shared permit per native compile so the total stays
-    // bounded. Loading/rebuild-time callers retain the wide parallel compiler.
+    // The world worker fans its PSOs out under the runtime limit, taking one shared
+    // permit per native compile so the total stays bounded.
+    // Loading/rebuild-time callers retain the wide parallel compiler.
     let current_thread = thread::current();
     let thread_name = current_thread.name();
     let on_runtime_pipeline_worker = thread_name
@@ -1922,7 +1972,7 @@ where
     let on_world_worker = thread_name == Some("pipeline-compile-world");
     let workers = if on_world_worker {
         // The limit can rise or fall mid-batch (joining, menus, Alt+Tab): spawn
-        // for the widest mode and let the surplus workers idle below.
+        // for the widest mode and let the spare workers idle below.
         crate::pipeline_jobs::runtime_compile_max().min(jobs.len()).max(1)
     } else if on_runtime_pipeline_worker {
         1
@@ -1933,20 +1983,26 @@ where
     let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
     let run_worker = |ordinal: usize| {
         let mut done = Vec::new();
+        let mut spare = None;
         while !is_cancelled() {
-            // Surplus workers stay out of the permit queue, where they would
-            // crowd out the effect and model shaders that are waiting too.
-            if on_world_worker && ordinal >= crate::pipeline_jobs::runtime_compile_limit() {
+            let _permit = if on_world_worker && ordinal > 0 {
                 if next.load(Ordering::Relaxed) >= jobs.len() { break; }
-                thread::sleep(std::time::Duration::from_millis(25));
-                continue;
-            }
+                if spare.is_none() { spare = crate::pipeline_jobs::SpareCompileWorker::begin(); }
+                let Some(worker) = &spare else {
+                    thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                };
+                let Some(permit) = worker.permit() else { continue };
+                Some(permit)
+            } else {
+                None
+            };
             let position = next.fetch_add(1, Ordering::Relaxed);
             let index = dispatch.get(position).copied().unwrap_or(position);
             let Some(job) = jobs.get(index) else {
                 break;
             };
-            let _permit = on_world_worker
+            let _permit = (on_world_worker && ordinal == 0)
                 .then(crate::pipeline_jobs::RuntimeCompilePermit::acquire);
             if on_world_worker {
                 crate::pipeline_jobs::apply_compile_thread_priority();

@@ -27,7 +27,7 @@ struct FroxelSettings {
     sun_color_intensity: vec4<f32>,
     fog_params: vec4<f32>,
     fog_color_anisotropy: vec4<f32>,
-    rain_params: vec4<f32>, // x rain enabled, y intensity, z rain haze, w snow cloud density
+    rain_params: vec4<f32>, // x rain enabled, y intensity, z rain haze, w unused (0)
     rain_occlusion: vec4<f32>,
     rain_wind: vec4<f32>, // base weather wind X/Z JKA/s, z precipitation air light (1 = daylight), w reserved
     shadow_view_proj: array<mat4x4<f32>, 4>,
@@ -203,7 +203,7 @@ fn local_light_attenuation(light: PointLight, distance_to_light: f32) -> f32 {
 // @djk-include lighting/light_interface.wgsl#emitter_visibility
 
 fn precipitation_exposure(world: vec3<f32>) -> f32 {
-    if (settings.rain_params.x <= 0.5 && settings.rain_params.w <= 0.001) {
+    if (settings.rain_params.x <= 0.5) {
         return 0.0;
     }
     return weather_air_exposure(world);
@@ -412,46 +412,6 @@ fn rain_max_optical_depth() -> f32 {
     return -log(max(1.0 - maximum, 1.0e-4));
 }
 
-fn snow_segment_extinction(
-    world: vec3<f32>,
-    midpoint_depth: f32,
-    segment_length: f32,
-    remaining_optical_depth: f32,
-) -> f32 {
-    let clouds = clamp(settings.rain_params.w, 0.0, 5.0);
-    if (clouds <= 0.001 || remaining_optical_depth <= 0.0) {
-        return 0.0;
-    }
-    // Snow's atmosphere is suspended bright ice/dust rather than a dark rain
-    // curtain: it starts a little closer, rises softly, and scales sub-linearly
-    // when maps stack several stock 1,000-flake clouds.
-    let density_scale = sqrt(clouds);
-    let distance_ramp = smoothstep(410.0, 760.0, midpoint_depth);
-    if (distance_ramp <= 0.001) {
-        return 0.0;
-    }
-    let exposure = precipitation_exposure(world);
-    if (exposure <= 0.001) {
-        return 0.0;
-    }
-    // The visible flake simulation already carries turbulent structure. Keep the
-    // atmosphere smooth so snow-only haze adds no per-froxel noise-texture read.
-    let base_density = 0.000145 * density_scale;
-    let raw = base_density * distance_ramp * exposure * segment_length;
-    return min(raw, remaining_optical_depth);
-}
-
-fn snow_max_optical_depth() -> f32 {
-    let clouds = clamp(settings.rain_params.w, 0.0, 5.0);
-    if (clouds <= 0.001) {
-        return 0.0;
-    }
-    // Keep even stacked snow translucent. Bright scattering supplies the milky
-    // whiteout feel without throwing away the whole distant scene.
-    let maximum = clamp(0.40 + 0.105 * (clouds - 1.0), 0.0, 0.78);
-    return -log(max(1.0 - maximum, 1.0e-4));
-}
-
 fn local_light_scattering(
     gid: vec3<u32>,
     world: vec3<f32>,
@@ -534,22 +494,18 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let authored_depth = max(settings.fog_params.w, 0.0);
     let camera_forward = world_ray(vec2<f32>(0.5, 0.5));
     let ray_forward_scale = max(dot(ray, camera_forward), 0.0);
-    // NINJA_FOG_RAY
     let air_light = settings.rain_wind.z;
 
     var transmittance = 1.0;
     var scattering = vec3<f32>(0.0);
-    // The same ray seen by a pixel with no surface: rain, snow and manual fog
+    // The same ray seen by a pixel with no surface: rain and manual fog
     // only. Authored BSP fog leaves the sky alone, as OpenJK does.
     var sky_transmittance = 1.0;
     var sky_scattering = vec3<f32>(0.0);
     var sky_rain_optical_depth = 0.0;
-    var sky_snow_optical_depth = 0.0;
     var previous_depth = FROXEL_NEAR;
     var rain_optical_depth = 0.0;
     let rain_optical_depth_limit = rain_max_optical_depth();
-    var snow_optical_depth = 0.0;
-    let snow_optical_depth_limit = snow_max_optical_depth();
 
     for (var slice = 0u; slice < FROXEL_Z; slice = slice + 1u) {
         let current_depth = slice_edge(slice + 1u);
@@ -604,19 +560,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         rain_optical_depth += rain_extinction;
         let sky_rain_extinction = rain_segment * sky_height;
         sky_rain_optical_depth += sky_rain_extinction;
-        let snow_segment = snow_segment_extinction(
-            world,
-            midpoint_depth,
-            segment_length,
-            max(snow_optical_depth_limit - sky_snow_optical_depth, 0.0)
-        );
-        let snow_extinction = min(snow_segment, max(snow_optical_depth_limit - snow_optical_depth, 0.0));
-        snow_optical_depth += snow_extinction;
-        let sky_snow_extinction = snow_segment * sky_height;
-        sky_snow_optical_depth += sky_snow_extinction;
-        // NINJA_FOG_SEGMENT
-        // NINJA_SNOW_DUST_SEGMENT
-        let extinction = fog_extinction + rain_extinction + snow_extinction /* NINJA_FOG_EXTINCTION */ /* NINJA_SNOW_DUST_EXTINCTION */;
+        let extinction = fog_extinction + rain_extinction;
         let step_transmittance = exp(-extinction);
 
         var direct_visibility = 1.0;
@@ -628,15 +572,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             max(sun_color, vec3<f32>(0.04)),
             0.30
         );
-        // High-albedo ice crystals make snow haze conspicuously brighter and
-        // milkier than rain while retaining a hint of the map's sunlight.
-        let snow_color = mix(
-            vec3<f32>(0.78, 0.84, 0.91),
-            max(sun_color, vec3<f32>(0.16)),
-            0.42
-        );
         // `medium_color` is what lamps light; `lit_color` is lit by the sky and
-        // sun, so its rain and snow follow the brightness of the sky.
+        // sun, so its rain follows the brightness of the sky.
         var medium_color = fog_color;
         var lit_color = fog_color;
         if (extinction > 1.0e-7) {
@@ -644,12 +581,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 fog_color * max(fog_extinction - local_fog.w, 0.0)
                 + local_fog.rgb
                 + rain_color * rain_extinction
-                + snow_color * snow_extinction
-                // NINJA_FOG_COLOR
-                // NINJA_SNOW_DUST_COLOR
             ) / extinction;
             lit_color = medium_color
-                - (rain_color * rain_extinction + snow_color * snow_extinction)
+                - rain_color * rain_extinction
                     * ((1.0 - air_light) / extinction);
         }
         // Manual volumetric fog keeps the stylized low ambient term. Authored
@@ -662,15 +596,15 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let local_light = local_light_scattering(gid, world, midpoint_depth, ray, vec3<f32>(1.0), g);
         let local_scatter = medium_color * local_light;
         let source = ambient_scatter + sun_scatter + local_scatter;
-        let integrated_step = source * (1.0 - step_transmittance) /* NINJA_FOG_EMISSION */ /* NINJA_SNOW_DUST_EMISSION */;
+        let integrated_step = source * (1.0 - step_transmittance);
         scattering += transmittance * integrated_step;
         transmittance *= step_transmittance;
 
-        let sky_extinction = sky_fog_extinction + sky_rain_extinction + sky_snow_extinction;
+        let sky_extinction = sky_fog_extinction + sky_rain_extinction;
         if (sky_extinction > 1.0e-7) {
             let sky_step = exp(-sky_extinction);
             let sky_fog = fog_color * sky_fog_extinction;
-            let sky_precipitation = rain_color * sky_rain_extinction + snow_color * sky_snow_extinction;
+            let sky_precipitation = rain_color * sky_rain_extinction;
             let sky_light = ambient_scale + sun_color * phase * direct_visibility * (0.42 * sun_intensity);
             let sky_source = (sky_fog + sky_precipitation * air_light) * sky_light
                 + (sky_fog + sky_precipitation) * local_light;

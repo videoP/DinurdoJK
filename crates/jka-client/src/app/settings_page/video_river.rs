@@ -308,7 +308,7 @@ impl App {
     fn river_drain_rows(&self, rows: &mut Rows) {
         let editor = &self.river_editor;
         rows.section("Drains");
-        rows.note("Drains remove water from every river (not an Unreal feature); without one water only accumulates. All drain settings apply live.", Tone::Faint);
+        rows.note("Drains remove water from every river; without one water only accumulates. All drain settings apply live.", Tone::Faint);
         let mut labels = vec!["New drain defaults".to_owned()];
         labels.extend(editor.drains.iter().map(|entry| {
             let p = entry.drain.center;
@@ -447,7 +447,6 @@ impl App {
         river!("Refraction transition (cm)", "View depth where distant refraction is reached.", [water.depth_for_min_refraction], 1.0, 50000.0, 1.0);
 
         rows.section("Solver pacing");
-        rows.note("GPU scheduling of the river solver, for all rivers, live, this session.", Tone::Faint);
         rows.cvar_switch("Spread solver over frames",
             "Even solver cost per frame. Each 1/60 s solver frame's substeps run as their time comes due; off runs whole solver frames at once (a GPU spike every 1/60 s, the original). Same simulation either way.",
             "r_riverSolverSpread", crate::river_runtime::solver_spread());
@@ -458,7 +457,6 @@ impl App {
         rows.display_last(&format!("{rate:.0} Hz ({} substeps)", crate::river_runtime::sim_rate_substeps(10)));
 
         rows.section("Pourovers (A/B)");
-        rows.note("Drawn water over ledges and drops, for all rivers, live. The simulation is unchanged.", Tone::Faint);
         rows.cvar_choice("Surface smoothing",
             "Render-height smoothing over drops. Unreal default ramps the surface across drops, so it can dip under a ledge. Edge-preserving ignores neighbours beyond the height cutoff and keeps drops sharp. None and Blur are for comparison.",
             "r_riverSmoothing", &[("2", "Unreal default"), ("1", "Edge-preserving"), ("3", "Blur"), ("0", "None")],
@@ -476,7 +474,6 @@ impl App {
             "r_riverWhitewater", crate::river_runtime::whitewater());
 
         rows.section("Near water mesh (A/B)");
-        rows.note("Renderer-only mesh density; the hydraulic simulation keeps the original resolution. r_showtris 128 shows the mesh.", Tone::Faint);
         let adaptive = jka_river::river_blocks::adaptive();
         rows.cvar_switch("Adaptive water mesh (B)",
             "Mesh detail from turbulence, not distance. Each 16x16-cell block gets its mesh from how turbulent its water is (surface bends, steps, flow speed): turbulent water keeps your tile resolution, calmer water uses fewer triangles. Never adds triangles; banks stay at least 4-cell; blocks hold detail briefly to avoid flicker.",

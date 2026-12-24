@@ -11,15 +11,6 @@ CvarDef::new("r_drawCollision", "0", "0..3", "Static BSP collision brush wirefra
     app.set_collision_debug_mode(mode as u8);
     Ok(())
 }),
-CvarDef::new("r_ninjaFog", "0", "0|1", "Fluid Ninja ground fog. Enable, then use ninjafog in a loaded map. 0 clears the volume. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::ninja_fog_debug::enabled()), |app, value| {
-    let CvarValue::Bool(enabled) = value else { unreachable!() };
-    if enabled && !jka_ninja::INCLUDED {
-        app.push_console_line("^3[NINJA FOG]^7 Fluid Ninja is not included in this build".to_owned());
-    } else {
-        crate::ninja_fog_debug::set_enabled(enabled);
-    }
-    Ok(())
-}),
 CvarDef::new("r_shaderPromotion", "1", "0|1", "Apply authored q3map_dinurdoPromoted overrides (hide or swap map shaders such as seabed caustics) while their promotion system (ocean, river, water, fire, smoke) is active. 0 restores the authored shaders. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::app::shader_promotion::enabled()), |_app, value| {
     let CvarValue::Bool(enabled) = value else { unreachable!() };
     crate::app::shader_promotion::set_enabled(enabled);

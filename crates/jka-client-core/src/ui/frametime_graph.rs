@@ -7,9 +7,9 @@
 //! no backdrop: the scene underneath stays visible and text carries a drop
 //! shadow instead.
 use super::flex::Bounds;
-use super::kit::{alpha, size, Painter, Rgba};
+use super::kit::{alpha, size, Painter};
 use super::perf_overlay::{
-    self as po, card_fit, fmt_count, fmt_ms, pairs, shadow_text, subhead, GPU_COLOR, LINE,
+    self as po, card_fit, fmt_count, fmt_ms, shadow_text, subhead, GPU_COLOR, LINE,
     PHASES, SMALL_LINE, TITLE_H,
 };
 use super::{UiSnapshot, UiVertex};
@@ -46,20 +46,19 @@ pub const GPU_PASS_LABELS: [&str; 11] = [
 /// Time columns for the graph strip at this viewport: two pixels each, so a
 /// column is a readable bar and uploads stay bounded at high resolutions.
 pub fn frame_graph_columns(width: u32, height: u32) -> usize {
-    po::regions(width, height, bits::GRAPH).graph.map_or(0, |g| ((g[2] / 2.0) as usize).clamp(16, 2048))
+    po::regions(width, height, po::ColumnInputs { flags: bits::GRAPH, ..Default::default() }).graph.map_or(0, |g| ((g[2] / 2.0) as usize).clamp(16, 2048))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_frame_time_graph_vertices(
     out: &mut Vec<UiVertex>,
     ui: &UiSnapshot,
-    flags: u8,
+    flags: u16,
     oldest_to_newest: impl Iterator<Item = Option<(f32, [f32; 6])>>,
     bucket_count: usize,
     gpu_buckets: &[f32],
     width: u32,
     height: u32,
-    cutoffs: [f32; 3],
     gpu: Option<[Option<f32>; 11]>,
     summary: FrameGraphSummary,
 ) {
@@ -67,123 +66,72 @@ pub fn build_frame_time_graph_vertices(
     if width == 0 || height == 0 {
         return;
     }
-    let regions = po::regions(width, height, flags);
+    // The renderer card keeps clear of the column, whose sections are in the
+    // snapshot's full mask; `flags` holds only this thread's own sections.
+    let regions = po::regions(width, height, po::ColumnInputs::from_snapshot(ui));
     let mut p = Painter::new(out, ui, regions.scale, [-1.0, -1.0], width, height);
-    if let Some(g) = regions.graph {
-        graph_strip(&mut p, g, oldest_to_newest, bucket_count, gpu_buckets, cutoffs, &summary);
+    p.c.dim = super::perf_overlay::label_color(&p.c);
+    if let Some(g) = regions.graph.filter(|_| flags & bits::GRAPH != 0) {
+        graph_strip(&mut p, g, oldest_to_newest, bucket_count, gpu_buckets, flags & bits::RENDERER != 0, &summary);
     }
-    if let Some(r) = regions.renderer {
+    if let Some(r) = regions.renderer.filter(|_| flags & bits::RENDERER != 0) {
         renderer_card(&mut p, r, width, height, gpu, &summary);
     }
 }
 
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    if (b - a).abs() < 0.000_001 {
-        return if x > b { 1.0 } else { 0.0 };
-    }
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+const LABEL: f32 = 15.5;
 
-fn lerp(a: Rgba, b: Rgba, t: f32) -> Rgba {
-    [0, 1, 2, 3].map(|i| a[i] + (b[i] - a[i]) * t)
-}
-
-/// Column tip colour: cyan below P80, amber toward P95, red toward P99.
-fn severity(p: &Painter, ms: f32, [p80, p95, p99]: [f32; 3]) -> Rgba {
-    let c = p.c;
-    lerp(lerp(c.cyan, c.amber, smoothstep(p80, p95, ms)), c.danger, smoothstep(p95, p99, ms))
+/// Axis steps are 1/2/5, so half steps need at most a few digits.
+fn trim_ms(ms: f32) -> String {
+    let text = format!("{ms:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn graph_strip(
     p: &mut Painter, g: Bounds,
     columns: impl Iterator<Item = Option<(f32, [f32; 6])>>,
-    count: usize, gpu_buckets: &[f32], cutoffs: [f32; 3], sm: &FrameGraphSummary,
+    count: usize, gpu_buckets: &[f32], lane: bool, sm: &FrameGraphSummary,
 ) {
     let (s, c) = (p.scale, p.c);
     let history = sm.history;
     let d = history.distribution;
-    let warm = d.count > 0;
     let mut y = g[1];
 
-    // Row 1: title, window statistics, phase legend on the right.
+    // Title on the left, phase legend on the right; no backdrop.
     let row_h = TITLE_H * s;
-    let swatch = 9.0 * s;
-    let legend_w: f32 = PHASES.iter().map(|(name, _)| swatch + 4.0 * s + p.width(name, size::MICRO) + 12.0 * s).sum();
+    let swatch = 11.0 * s;
+    let title = if sm.frozen { "Frame time, frozen".to_owned() } else { format!("Frame time, last {} s", d.window_s) };
+    shadow_text(p, [g[0], y, g[2] * 0.4, row_h], &title, LABEL, c.bright, false);
+    let legend_w: f32 = PHASES.iter().map(|(name, _)| swatch + 6.0 * s + p.width(name, LABEL) + 18.0 * s).sum::<f32>() - 18.0 * s;
     let mut lx = g[0] + g[2] - legend_w;
     for (name, color) in PHASES {
-        p.fill([lx + 1.0, y + (row_h - swatch) * 0.5 + 1.0, swatch, swatch], [0.0, 0.0, 0.0, 0.7]);
-        p.fill([lx, y + (row_h - swatch) * 0.5, swatch, swatch], color);
-        let tw = p.width(name, size::MICRO);
-        shadow_text(p, [lx + swatch + 4.0 * s, y, tw + 2.0, row_h], name, size::MICRO, c.text, false);
-        lx += swatch + 4.0 * s + tw + 12.0 * s;
+        let box_y = y + (row_h - swatch) * 0.5;
+        p.fill([lx - 1.0, box_y - 1.0, swatch + 2.0, swatch + 2.0], [0.0, 0.0, 0.0, 0.8]);
+        p.fill([lx, box_y, swatch, swatch], color);
+        let tw = p.width(name, LABEL);
+        shadow_text(p, [lx + swatch + 6.0 * s, y, tw + 2.0, row_h], name, LABEL, c.bright, false);
+        lx += swatch + 6.0 * s + tw + 18.0 * s;
     }
-    p.fill([g[0], y + row_h * 0.5 - 7.0 * s, 3.0 * s, 14.0 * s], c.magenta);
-    let title = "FRAME TIME";
-    let title_w = p.width(title, size::PANE);
-    shadow_text(p, [g[0] + 10.0 * s, y, title_w + 4.0, row_h], title, size::PANE, c.bright, false);
-    let stats_x = g[0] + 10.0 * s + title_w + 16.0 * s;
-    let stats_w = (g[0] + g[2] - legend_w - 16.0 * s - stats_x).max(0.0);
-    let low = |v: Option<f32>| v.map_or_else(|| "--".to_owned(), |v| format!("{v:.0}"));
-    let ms = |v: f32| if warm { fmt_ms(v) } else { "--".to_owned() };
-    let mut items = vec![
-        ("AVG", if warm { format!("{:.0} FPS", d.average_fps) } else { "--".to_owned() }),
-        ("MEAN", format!("{} MS", ms(d.mean_ms))),
-        ("1%", low(d.low_1_fps)),
-        ("0.1%", low(d.low_01_fps)),
-        ("P50", ms(d.p50_ms)),
-        ("P95", ms(d.p95_ms)),
-        ("P99", ms(d.p99_ms)),
-        ("MAX", format!("{} MS", ms(d.worst_ms))),
-    ];
-    if sm.frozen {
-        items.insert(0, ("", "FROZEN".to_owned()));
-    }
-    pairs(p, [stats_x, y, stats_w, row_h], &items, size::SMALL, true);
-    y += row_h;
+    y += row_h + 4.0 * s;
 
-    // Row 2: raw CPU timings of the latest frame, history coverage.
-    let row = [g[0], y, g[2], SMALL_LINE * s];
-    let coverage = format!("N {} · {:.2}/{} S{} · WORST FRAME PER COLUMN", d.count, d.coverage_s, d.window_s,
-        if d.capacity_limited { " · CAP" } else { "" });
-    let coverage_w = p.width(&coverage, size::MICRO);
-    shadow_text(p, row, &coverage, size::MICRO, c.dim, true);
-    if let Some(raw) = sm.cpu {
-        pairs(p, [g[0], y, (g[2] - coverage_w - 16.0 * s).max(0.0), row[3]], &[
-            ("CPU RAW PREP", fmt_ms(raw[0] as f32)), ("ACQ", fmt_ms(raw[1] as f32)),
-            ("ENC", fmt_ms(raw[2] as f32)), ("SUB", fmt_ms(raw[3] as f32)), ("PRES", fmt_ms(raw[4] as f32)),
-        ], size::MICRO, true);
-    }
-    y += row[3];
-    let [tick, active, p95, p99, max] = sm.app;
-    pairs(p, [g[0], y, g[2], row[3]], &[
-        ("APP MS", fmt_ms(tick)), ("ACTIVE", fmt_ms(active)),
-        ("SCENE AGE", fmt_ms(sm.scene_age_ms)), ("APP P95", fmt_ms(p95)),
-        ("P99", fmt_ms(p99)), ("MAX", fmt_ms(max)),
-    ], size::MICRO, true);
-    y += row[3] + 4.0 * s;
-
-    let bottom = g[1] + g[3] - SMALL_LINE * s;
+    let bottom = g[1] + g[3];
     if bottom - y < 24.0 * s || count == 0 {
         return;
     }
     let plot_h = bottom - y;
-    let show_gpu = plot_h >= 110.0 * s && gpu_buckets.iter().any(|v| *v > 0.0);
+    // The GPU lane is a developer reading: it shows with the renderer card.
+    let show_gpu = lane && plot_h >= 110.0 * s && gpu_buckets.iter().any(|v| *v > 0.0);
     let cpu_bottom = if show_gpu { y + plot_h * 0.68 } else { bottom };
     let lane_h = (cpu_bottom - y).max(1.0);
     let axis = history.axis_ms.max(0.05);
     let px_per_ms = lane_h / axis;
     let col_w = g[2] / count as f32;
     let bar_w = if col_w >= 3.0 { col_w - 1.0 } else { col_w };
+    let red = po::hitch_ms(&d);
 
-    for i in 0..=4 {
-        let gy = cpu_bottom - lane_h * i as f32 / 4.0;
-        let a = if i == 0 { 0.35 } else { 0.12 };
-        p.fill([g[0], gy.min(cpu_bottom - 1.0), g[2], 1.0], alpha(c.cyan, a));
-    }
     // Bars grow up from the baseline. Each column is one real frame with its
-    // own phases; segments are clipped at the axis and the tip turns red.
+    // own phases, clipped at the axis; hitches get a red tip.
     for (i, sample) in columns.enumerate().take(count) {
         let Some((frame_ms, phases)) = sample else { continue };
         let x = g[0] + i as f32 * col_w;
@@ -196,29 +144,18 @@ fn graph_strip(
                 continue;
             }
             top -= length;
-            p.fill([x, top, bar_w, length], alpha(PHASES[j].1, 0.88));
+            p.fill([x, top, bar_w, length], alpha(PHASES[j].1, 0.92));
         }
-        let clipped = frame_ms > axis;
-        let tip_h = (if clipped { 4.0 } else { 2.0 } * s).max(1.0).min(visible);
-        let tip = if clipped { c.danger } else { severity(p, frame_ms, cutoffs) };
-        p.fill([x, ceiling, bar_w, tip_h], tip);
-    }
-    if warm && d.p99_ms > 0.0 && d.p99_ms < axis {
-        let py = cpu_bottom - d.p99_ms * px_per_ms;
-        p.fill([g[0], py, g[2], 1.0], alpha(c.amber, 0.55));
-        shadow_text(p, [g[0], py - SMALL_LINE * s, g[2] - 4.0 * s, SMALL_LINE * s], "P99", size::MICRO, c.amber, true);
-    }
-    // Axis labels after the bars so spikes never hide them: ms on the left,
-    // the equivalent frame rate on the right.
-    for i in 1..=4 {
-        if lane_h / 4.0 < 14.0 * s && i % 2 == 1 {
-            continue;
+        if frame_ms > red {
+            p.fill([x, ceiling, bar_w, (3.0 * s).max(1.0).min(visible)], c.danger);
         }
-        let value = axis * i as f32 / 4.0;
-        let gy = cpu_bottom - lane_h * i as f32 / 4.0;
-        let label = [g[0] + 4.0 * s, gy + 1.0, g[2] - 8.0 * s, SMALL_LINE * s];
-        shadow_text(p, label, &format!("{} MS", fmt_ms(value)), size::MICRO, c.text, false);
-        shadow_text(p, label, &format!("{:.0} FPS", 1000.0 / value), size::MICRO, c.dim, true);
+    }
+    // Axis labels after the bars so spikes never hide them.
+    for fraction in [0.5, 1.0] {
+        let gy = cpu_bottom - lane_h * fraction;
+        p.fill([g[0], gy, g[2], 1.0], alpha(c.bright, 0.12));
+        shadow_text(p, [g[0] + 4.0 * s, gy + 1.0, g[2], SMALL_LINE * s * 1.2], &format!("{} ms", trim_ms(axis * fraction)),
+            LABEL, c.bright, false);
     }
 
     if show_gpu {
@@ -227,7 +164,7 @@ fn graph_strip(
         let gpu_axis = crate::performance::axis_target(gpu_max);
         let age = history.gpu.readback_age_ms.map_or_else(|| "--".to_owned(), |v| format!("{v:.0}"));
         shadow_text(p, [g[0], label_y, g[2], SMALL_LINE * s],
-            &format!("GPU FRAME QUERY · BY READBACK TIME, NOT CPU FRAME · SCALE {} MS · AGE {age} MS", fmt_ms(gpu_axis)),
+            &format!("GPU frame, by readback time. Scale {} ms, age {age} ms", fmt_ms(gpu_axis)),
             size::MICRO, c.dim, false);
         let gpu_top = label_y + SMALL_LINE * s;
         let gpu_h = (bottom - gpu_top).max(1.0);
@@ -241,12 +178,6 @@ fn graph_strip(
         }
     }
 
-    for i in 0..=4 {
-        let label = if i == 4 { "NOW".to_owned() } else { format!("-{:.1} S", d.window_s as f32 * (4 - i) as f32 / 4.0) };
-        let lw = p.width(&label, size::MICRO);
-        let x = (g[0] + g[2] * i as f32 / 4.0 - lw * i as f32 / 4.0).max(g[0]);
-        shadow_text(p, [x, bottom + 1.0, lw + 4.0, SMALL_LINE * s], &label, size::MICRO, c.dim, false);
-    }
 }
 
 fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Option<[Option<f32>; 11]>, sm: &FrameGraphSummary) {
@@ -276,9 +207,19 @@ fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Optio
         }
         y += 4.0 * s;
 
-        subhead(p, [x, y, w, SMALL_LINE * s], "WORLD");
+        subhead(p, [x, y, w, SMALL_LINE * s], "FRAME AND WORLD");
         y += SMALL_LINE * s;
-        let mut rows: Vec<(&str, String)> = Vec::with_capacity(8);
+        let mut rows: Vec<(&str, String)> = Vec::with_capacity(11);
+        let d = sm.history.distribution;
+        rows.push(("FRAME", format!("P50 {} · P80 {} · P95 {} · P99 {} · N {}{}", fmt_ms(d.p50_ms), fmt_ms(d.p80_ms),
+            fmt_ms(d.p95_ms), fmt_ms(d.p99_ms), d.count, if d.capacity_limited { " · CAP" } else { "" })));
+        if let Some(raw) = sm.cpu {
+            rows.push(("CPU RAW", format!("PREP {} · ACQ {} · ENC {} · SUB {} · PRES {}", fmt_ms(raw[0] as f32),
+                fmt_ms(raw[1] as f32), fmt_ms(raw[2] as f32), fmt_ms(raw[3] as f32), fmt_ms(raw[4] as f32))));
+        }
+        let [tick, active, p95, p99, max] = sm.app;
+        rows.push(("APP TICK", format!("{} · ACTIVE {} · P95 {} · P99 {} · MAX {} · SCENE AGE {}", fmt_ms(tick),
+            fmt_ms(active), fmt_ms(p95), fmt_ms(p99), fmt_ms(max), fmt_ms(sm.scene_age_ms))));
         if let Some(shader) = sm.shader {
             let [general, special, minimal, shared, generated] = shader.binds;
             rows.push(("SHADER", format!("MODE {}/{} · BATCHES {} · PSOS GEN {} SPEC {}",
@@ -327,7 +268,7 @@ fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Optio
 mod tests {
     use super::*;
 
-    fn build(flags: u8, w: u32, h: u32) -> Vec<UiVertex> {
+    fn build(flags: u16, w: u32, h: u32) -> Vec<UiVertex> {
         let mut ui = UiSnapshot::default();
         ui.video.draw_fps = flags;
         let count = frame_graph_columns(w, h);
@@ -337,7 +278,7 @@ mod tests {
         let mut v = Vec::new();
         build_frame_time_graph_vertices(&mut v, &ui, flags,
             (0..count).map(|i| (i % 2 == 0).then_some((if i == 4 { 50.0 } else { 1.0 }, [0.2, 0.1, 0.2, 0.1, 0.1, 0.3]))),
-            count, &vec![0.8; count], w, h, [0.8, 0.9, 1.0], Some([Some(0.5); 11]), summary);
+            count, &vec![0.8; count], w, h, Some([Some(0.5); 11]), summary);
         v
     }
 

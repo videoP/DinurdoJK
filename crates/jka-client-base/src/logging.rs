@@ -167,6 +167,13 @@ pub fn renderer_verbose_enabled(required: u8) -> bool {
 /// Independent of both game roots and fs_homepath.
 /// Falls back to the exe folder if the directory cannot be created.
 fn log_directory() -> Result<PathBuf, String> {
+    // An isolated shader benchmark (pipeline_cache::shader_test_root) keeps its
+    // logs with its cache: the player may have the game open on the real ones.
+    if let Some(root) = std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT") {
+        let directory = PathBuf::from(root).join("logs");
+        std::fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+        return Ok(directory);
+    }
     let base = crate::filesystem_paths::default_base_directory()?;
     let mut roots = crate::filesystem_paths::load(&base);
     // Logging runs before main installs the VFS roots; name the executable

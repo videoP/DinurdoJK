@@ -54,7 +54,6 @@ impl App {
     pub(super) fn physics_rows(&self, rows: &mut Rows) -> (String, String) {
         let v = &self.video;
         let d = VideoSettings::default();
-        rows.note("Client-only visual physics: OpenJK/JKA movement and server snapshots stay authoritative.", Tone::Faint);
 
         rows.section("Simulation");
         rows.switch(act_n(physics_bool, u32::from(PHYS_CLIENT_ENABLED)), "Client physics",
@@ -204,7 +203,6 @@ impl App {
             rows.cvar_slider(label, tip, cvar, current, 0.0, max, 0.01);
         }
         rows.section("Remesh Z bounds");
-        rows.note("Signed model-space Z offsets in JKA units; they change promoted topology only. 0 keeps the fitted default.", Tone::Faint);
         for (label, tip, current, cvar) in [
             ("Breast remesh bottom Z", "Offset the lower breast remesh edge. Positive raises it; negative lowers it within the fitted mask.", v.jiggle_breast_remesh_bottom_z, "r_jiggleBreastRemeshBottomZ"),
             ("Breast remesh top Z", "Offset the upper breast remesh edge. Negative lowers it; positive raises it within the fitted mask.", v.jiggle_breast_remesh_top_z, "r_jiggleBreastRemeshTopZ"),

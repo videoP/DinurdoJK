@@ -53,45 +53,40 @@ impl WeatherSystem {
         sample_count: u32,
         wind_noise_texture: &wgpu::Texture,
     ) -> Self {
-        let rain = RainSystem::new(
-            device,
-            queue,
-            camera_layout,
-            surface_format,
-            sample_count,
-            wind_noise_texture,
-        );
-        let snow = SnowSystem::new(
-            device,
-            queue,
-            camera_layout,
-            surface_format,
-            sample_count,
-            rain.collision_view(),
-            &rain.gpu.air_gap_view,
-            &rain.gpu.wind_noise_view,
-            &rain.gpu.wind_noise_sampler,
-        );
-        let wind_visuals = WindVisualSystem::new(
-            device,
-            camera_layout,
-            surface_format,
-            sample_count,
-            rain.collision_view(),
-            &rain.gpu.wind_noise_view,
-            &rain.gpu.wind_noise_sampler,
-        );
-        Self {
-            rain,
-            snow,
-            atmosphere: AtmosphereSystem::new(
+        let ((rain, snow, wind_visuals), (atmosphere, fog)) = crate::renderer::both(|| {
+            let rain = RainSystem::new(
+                device,
+                queue,
+                camera_layout,
+                surface_format,
+                sample_count,
+                wind_noise_texture,
+            );
+            let snow = SnowSystem::new(
+                device,
+                queue,
+                camera_layout,
+                surface_format,
+                sample_count,
+                rain.collision_view(),
+                &rain.gpu.air_gap_view,
+                &rain.gpu.wind_noise_view,
+                &rain.gpu.wind_noise_sampler,
+            );
+            let wind_visuals = WindVisualSystem::new(
                 device,
                 camera_layout,
                 surface_format,
                 sample_count,
-            ),
-            fog: FogSystem::new(device),
-            wind_visuals,
-        }
+                rain.collision_view(),
+                &rain.gpu.wind_noise_view,
+                &rain.gpu.wind_noise_sampler,
+            );
+            (rain, snow, wind_visuals)
+        }, || (
+            AtmosphereSystem::new(device, camera_layout, surface_format, sample_count),
+            FogSystem::new(device),
+        ));
+        Self { rain, snow, atmosphere, fog, wind_visuals }
     }
 }

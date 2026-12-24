@@ -5,45 +5,17 @@ use crate::shader_host::{self, Stage};
 
 const SOURCE: &str = include_str!("scene_copy.slang");
 
-pub struct SceneCopy {
-    pub key: (u32, u32, u32),
-    pub color: wgpu::TextureView,
-    pub depth: wgpu::TextureView,
+/// The compiled part, for one sample count. It outlives a resize and can be built on a worker.
+#[derive(Clone)]
+pub struct SceneCopyPipelines {
+    samples: u32,
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-    depth_pipeline: wgpu::RenderPipeline,
+    color: wgpu::RenderPipeline,
+    depth: wgpu::RenderPipeline,
 }
 
-impl SceneCopy {
-    pub fn new(device: &wgpu::Device, width: u32, height: u32, samples: u32) -> Self {
-        let target = |label, format| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let color = target(
-            "Blue Water opaque color copy",
-            wgpu::TextureFormat::Rgba16Float,
-        );
-        let depth = target(
-            "Blue Water opaque reversed depth copy",
-            wgpu::TextureFormat::Depth32Float,
-        );
+impl SceneCopyPipelines {
+    pub fn new(device: &wgpu::Device, samples: u32) -> Self {
         let entry = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -105,16 +77,68 @@ impl SceneCopy {
                 cache: None,
             })
         };
-        let pipeline = create_pipeline(false);
-        let depth_pipeline = create_pipeline(true);
+        let color = create_pipeline(false);
+        let depth = create_pipeline(true);
+        Self { samples, layout, color, depth }
+    }
+}
+
+pub struct SceneCopy {
+    /// Width, height and sample count of the scene it copies.
+    pub key: (u32, u32, u32),
+    pub color: wgpu::TextureView,
+    pub depth: wgpu::TextureView,
+    pipelines: SceneCopyPipelines,
+}
+
+impl SceneCopy {
+    pub fn new(device: &wgpu::Device, width: u32, height: u32, samples: u32) -> Self {
+        Self::with_pipelines(device, width, height, SceneCopyPipelines::new(device, samples))
+    }
+
+    pub fn with_pipelines(device: &wgpu::Device, width: u32, height: u32, pipelines: SceneCopyPipelines) -> Self {
+        let target = |label, format| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let color = target(
+            "Blue Water opaque color copy",
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let depth = target(
+            "Blue Water opaque reversed depth copy",
+            wgpu::TextureFormat::Depth32Float,
+        );
         Self {
-            key: (width, height, samples),
+            key: (width, height, pipelines.samples),
             color,
             depth,
-            layout,
-            pipeline,
-            depth_pipeline,
+            pipelines,
         }
+    }
+
+    pub fn pipelines(&self) -> &SceneCopyPipelines { &self.pipelines }
+
+    /// Copy a scene of another sample count into the same textures.
+    pub fn set_pipelines(&mut self, pipelines: SceneCopyPipelines) {
+        self.key.2 = pipelines.samples;
+        self.pipelines = pipelines;
     }
 
     pub fn capture(
@@ -178,7 +202,7 @@ impl SceneCopy {
     ) {
         let input = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Blue Water scene copy input"),
-            layout: &self.layout,
+            layout: &self.pipelines.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -222,9 +246,9 @@ impl SceneCopy {
             ..Default::default()
         });
         pass.set_pipeline(if depth_only {
-            &self.depth_pipeline
+            &self.pipelines.depth
         } else {
-            &self.pipeline
+            &self.pipelines.color
         });
         pass.set_bind_group(0, &input, &[]);
         if top > 0 {

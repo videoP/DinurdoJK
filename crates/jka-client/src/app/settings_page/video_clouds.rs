@@ -105,7 +105,6 @@ impl App {
         rows.display_last(&percent(s.ponlai_cloud_cover[w]));
         rows.set_default(Some(Value::Number(coverage_default)));
         rows.section(&format!("Ponlai {} tuning", name.to_lowercase()));
-        rows.note("Upstream debug tunables for the selected weather. Each change recaptures the sky.", Tone::Faint);
         macro_rules! tune {
             ($label:expr, $help:literal, $cvar:literal, $field:ident, $lo:expr, $hi:expr, $step:expr, $log:expr) => {
                 rows.slider(act(|app, value| if let Value::Number(n) = value {
@@ -149,8 +148,6 @@ impl App {
         tune!("Horizon cloud coloring", "Strength of additive distant cloud coloration. Preserves the underlying sun/moon glow; 0 disables it.", "r_ponlaiHorizonCloud", horizon_cloud, 0.0, 1.0, 0.01, false);
         if crate::blue_water_environment::PONLAI_DECKED.contains(&w) {
             tune!("Shadow density", "Density of the clouds' shadow (sky.weather.shadowDensity).", "r_ponlaiShadowDensity", shadow_density, 0.02, 1.0, 0.01, true);
-        } else {
-            rows.note("Upstream tunes shadow density for Cloudy and Overcast only.", Tone::Faint);
         }
     }
 
@@ -158,7 +155,7 @@ impl App {
         let s = &self.video.blue_water_environment;
         let e = Sky::default();
         rows.section("Blue Water clouds");
-        rows.note("Heights are metres above the map's main sea plane. Native Blue Water reconstructs a 4×4 temporal pattern.", Tone::Faint);
+        rows.note("Heights are metres above the map's main sea plane.", Tone::Faint);
         rows.choice(act(|app, value| if let Value::Index(k) = value {
             app.edit_sky_environment(|s| s.cloud_impostors = k == 1);
         }), "Cloud rendering method",

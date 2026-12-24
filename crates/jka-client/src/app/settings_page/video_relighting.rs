@@ -83,7 +83,7 @@ impl App {
             rows.display_last(&format!("{:.0}%", v.sky_world_lighting_strength * 100.0));
         }
         // With relighting Off the sky light color still drives the snow light
-        // (r_snowGroundLight), so its source and color stay editable.
+        // (r_snowWeatherLight), so its source and color stay editable.
         if !v.sun_override || mode == 1 || mode == 2 {
             // Sun color source lives with Sun color on the Sky page.
             let authored_sky = self.map_authored_sky_light.map(|rgb| {
@@ -191,7 +191,6 @@ impl App {
         if authored.is_none() && !ready {
             rows.note("No q3map_sun in the current shaders. Detect the original baked sun from lightmap shadow edges below.", Tone::Warning);
         } else if let (true, Some((yaw, pitch, intensity, color))) = (developer, authored) {
-            rows.note("With compiler settings, removal projects the authored sun into the lightmap before exposure; other maps use an estimate.", Tone::Dim);
             rows.note(&format!("Map sun: azimuth {yaw:.1}°  elevation {pitch:.1}°  intensity {intensity:.0}  RGB {:.2} {:.2} {:.2}",
                 color[0], color[1], color[2]), Tone::Faint);
         }
@@ -307,8 +306,6 @@ impl App {
             rows.disable_last(!relit);
             if baked_mode && !v.baked_sun_cache {
                 rows.note("Baked mode needs the baked sun cache for room protection.", Tone::Dim);
-            } else if !baked_mode {
-                rows.note("Realtime world sky is cached and recomposed when the sky changes (up to once a second); caster shadows stay live.", Tone::Dim);
             }
         }
         }

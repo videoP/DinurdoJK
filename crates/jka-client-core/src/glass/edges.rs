@@ -201,8 +201,7 @@ impl Resources {
                 cache: crate::pipeline_cache::get().as_ref(),
             })
         };
-        let seed = pipeline("seed_edges");
-        let jump = pipeline("jump_edges");
+        let (seed, jump) = crate::renderer::both(|| pipeline("seed_edges"), || pipeline("jump_edges"));
         let bind = |input: usize, output: usize, uniform: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Glass edge compute inputs"),
@@ -419,9 +418,10 @@ impl Bounds {
                 cache: crate::pipeline_cache::get().as_ref(),
             })
         };
+        let (reduce, finalize) = crate::renderer::both(|| pipeline("reduce"), || pipeline("finalize"));
         Self {
-            reduce: pipeline("reduce"),
-            finalize: pipeline("finalize"),
+            reduce,
+            finalize,
             accum,
             result,
             params,

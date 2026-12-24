@@ -794,6 +794,13 @@ impl PlayerPresenter {
             world.point_contents(position, ENTITY_NONE) & 0x4 != 0)
     }
 
+    /// CONTENTS_LAVA test, for a player who burns in it.
+    pub fn in_bsp_lava(&mut self, position: [f32; 3]) -> bool {
+        use jka_movement::{TraceWorld, ENTITY_NONE};
+        self.collision_world.as_mut().is_some_and(|world|
+            world.point_contents(position, ENTITY_NONE) & 0x2 != 0)
+    }
+
     /// Depth to the first sampled dry interval above a wet listener. Use the
     /// collision BSP (including placed brushes), not a global water plane.
     /// Search only when submerged, then refine the boundary to 1/4 map unit.

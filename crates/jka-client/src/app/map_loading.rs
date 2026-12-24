@@ -1074,7 +1074,6 @@ impl App {
             self.stop_menu_ambience();
             // Flow test emitters belong to one map session; a (re)load starts clean.
             crate::ninja_fire_debug::clear();
-            crate::ninja_fog_debug::clear();
         }
         // A real world/cgame registration must not inherit runtime redirects
         // from the previous map. Remap-only presentation uploads bypass this

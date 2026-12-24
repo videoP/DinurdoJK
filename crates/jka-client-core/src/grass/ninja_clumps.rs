@@ -98,7 +98,7 @@ const BLADE_ROOT_ATTRIBUTES: [wgpu::VertexAttribute; 1] =
 const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 1] =
     [wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 0, shader_location: 4 }];
 
-pub(super) enum Slot<T> { Pending, Ready(T), Failed }
+pub(crate) enum Slot<T> { Pending, Ready(T), Failed }
 
 /// Wind for this frame: UE heading (unit xy), strength as the material takes it (1 =
 /// default JKA wind, clamped) and the air's real speed.
@@ -369,16 +369,16 @@ pub(super) struct ClumpFrame<'a> {
     pub burn: Option<[f32; 4]>,
 }
 
-pub(super) fn entry(binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn entry(binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None }
 }
-pub(super) fn uniform_ty() -> wgpu::BindingType {
+pub(crate) fn uniform_ty() -> wgpu::BindingType {
     wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }
 }
-pub(super) fn storage_ty(read_only: bool) -> wgpu::BindingType {
+pub(crate) fn storage_ty(read_only: bool) -> wgpu::BindingType {
     wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }
 }
-pub(super) fn sampler_ty() -> wgpu::BindingType { wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering) }
+pub(crate) fn sampler_ty() -> wgpu::BindingType { wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering) }
 
 /// Native Slang pipeline creation inside validation and internal-error scopes.
 pub(super) fn scoped<T>(device: &wgpu::Device, compute: bool, build: impl FnOnce() -> T) -> Result<T, String> {
@@ -396,7 +396,7 @@ pub(super) fn scoped<T>(device: &wgpu::Device, compute: bool, build: impl FnOnce
 }
 
 /// Take a finished job, or request it. True when the slot is ready.
-pub(super) fn poll<T: Send + 'static>(
+pub(crate) fn poll<T: Send + 'static>(
     slot: &mut Slot<T>, jobs: &mut PipelineJobManager, key: PipelineJobKey, label: &'static str,
     build: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> bool {
@@ -601,15 +601,44 @@ impl NinjaClumps {
     /// The same for the Hybrid's material.
     pub(super) fn blades_failed(&self) -> bool { matches!(self.blade_color, Slot::Failed) }
 
+    fn poll_color(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, geometry: Geometry,
+        format: wgpu::TextureFormat, samples: u32, legacy_fog: bool,
+    ) -> bool {
+        let (slot, layout, family, label) = match geometry {
+            Geometry::Clumps => (&mut self.color, &self.color_layout, "grass-clump-color", "clump material"),
+            Geometry::Blades => (&mut self.blade_color, &self.blade_layout, "grass-hybrid-color", "hybrid material"),
+        };
+        let (device, layout, source) = (device.clone(), layout.clone(), self.clump_source);
+        poll(slot, jobs, PipelineJobKey::new(family, 0, hash_config(&(format, samples, legacy_fog))), label, move ||
+            build_pipeline(&device, source, &layout, geometry, Pass::Color, format, samples, legacy_fog, false))
+    }
+
+    /// Request the materials in use for another scene target; `prepare` finds them by
+    /// their job key after `reset_pipelines`.
+    pub(super) fn prewarm_scene_target(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device,
+        format: wgpu::TextureFormat, samples: u32, legacy_fog: bool,
+    ) {
+        if matches!(self.color, Slot::Ready(_)) {
+            let current = std::mem::replace(&mut self.color, Slot::Pending);
+            self.poll_color(jobs, device, Geometry::Clumps, format, samples, legacy_fog);
+            self.color = current;
+        }
+        if matches!(self.blade_color, Slot::Ready(_)) {
+            let current = std::mem::replace(&mut self.blade_color, Slot::Pending);
+            self.poll_color(jobs, device, Geometry::Blades, format, samples, legacy_fog);
+            self.blade_color = current;
+        }
+    }
+
     /// None while the pipelines are not there: no grass is drawn yet.
     pub(super) fn prepare(
         &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, queue: &wgpu::Queue, frame: &ClumpFrame<'_>,
     ) -> Option<(PreparedClumps, GrassDrawStats)> {
         let (format, samples, legacy_fog) = (frame.format, frame.samples, frame.legacy_fog);
-        let key = PipelineJobKey::new("grass-clump-color", 0, hash_config(&(format, samples, legacy_fog)));
-        let (job_device, layout, source) = (device.clone(), self.color_layout.clone(), self.clump_source);
-        let ready = poll(&mut self.color, jobs, key, "clump material", move ||
-            build_pipeline(&job_device, source, &layout, Geometry::Clumps, Pass::Color, format, samples, legacy_fog, false));
+        let source = self.clump_source;
+        let ready = self.poll_color(jobs, device, Geometry::Clumps, format, samples, legacy_fog);
         let key = PipelineJobKey::new("grass-clump-shadow", 0, 0);
         let (job_device, layout) = (device.clone(), self.shadow_layout.clone());
         poll(&mut self.shadow, jobs, key, "clump shadow", move ||
@@ -656,10 +685,7 @@ impl NinjaClumps {
         &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, queue: &wgpu::Queue, frame: &ClumpFrame<'_>,
     ) -> bool {
         let (format, samples, legacy_fog, source) = (frame.format, frame.samples, frame.legacy_fog, self.clump_source);
-        let key = PipelineJobKey::new("grass-hybrid-color", 0, hash_config(&(format, samples, legacy_fog)));
-        let (job_device, layout) = (device.clone(), self.blade_layout.clone());
-        let ready = poll(&mut self.blade_color, jobs, key, "hybrid material", move ||
-            build_pipeline(&job_device, source, &layout, Geometry::Blades, Pass::Color, format, samples, legacy_fog, false));
+        let ready = self.poll_color(jobs, device, Geometry::Blades, format, samples, legacy_fog);
         let key = PipelineJobKey::new("grass-hybrid-shadow", 0, 0);
         let (job_device, layout) = (device.clone(), self.blade_shadow_layout.clone());
         poll(&mut self.blade_shadow, jobs, key, "hybrid shadow", move ||

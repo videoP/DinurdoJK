@@ -56,7 +56,6 @@
 /sky_weather/composed/bsp_lean_vs_sky_ninja_snow.slang
 /sky_weather/composed/bsp_vs_sky_legacy_ninja_snow.slang
 /sky_weather/composed/bsp_vs_sky_ninja_snow.slang
-/sky_weather/composed/renderer_ninja_fog_volume_ninja_light_scattering.slang
 /sky_weather/composed/renderer_ninja_hvol_hv_render.slang
 /water/composed/bsp_water_raster_provider1.slang
 /water/composed/ninja_advection_rgba16float.slang

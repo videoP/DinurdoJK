@@ -289,7 +289,7 @@ impl CapturePreparation {
             ocean: source.ocean_render_ready(),
             ninja_pools: source.ocean.as_ref().map_or(0, |o| o.capture_ninja_ready_mask()),
             river_owners: source.river_promotion_active,
-            pending: jobs.compiling != 0 || source.scene_rebuild_pending || source.world_variant_pending.is_some()
+            pending: jobs.compiling != 0 || source.scene_rebuild_pending || source.scene_switch_pending() || source.world_variant_pending.is_some()
                 || source.static_ao_busy() || source.baked_brightness.busy
                 || world.is_some_and(|w| w.sun_bake.capture_pending() || w.static_sun.capture_pending()),
         }
@@ -651,10 +651,9 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
     if !video.skip_ui { source.set_player_names(snap.player_names.clone()); }
     source.set_jump_shade(snap.jump_shade);
     source.set_ninja_fire_scene(snap.ninja_fire.clone(), snap.weather_server_time_ms);
-    source.install_ninja_fire_capture_state(scene.fire);
+    source.install_ninja_fire_capture_state(&scene.fire);
     source.set_ninja_blood_scene(snap.ninja_blood.clone());
-    source.ninja_fog.set_scene(snap.ninja_fog.as_ref());
-    source.vanilla_wake_mode = snap.vanilla_wake_mode;
+        source.vanilla_wake_mode = snap.vanilla_wake_mode;
     source.vanilla_wake_contacts = Arc::clone(&snap.vanilla_wake_contacts);
     source.river_actors = Arc::clone(&snap.ocean_actors);
     source.river_ninja_entities = snap.ninja_entities.clone();

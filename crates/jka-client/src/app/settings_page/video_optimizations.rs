@@ -158,7 +158,6 @@ impl App {
         rows.reset_by(on_off(d.cloud_empty_skip), VideoId::Reset(R::CloudTuning(u::CLOUD_ROW_EMPTY_SKIP)));
 
         rows.section("Grass & rain");
-        rows.note("Surface sprites, grass and rain passes. Runtime A/B switches; most are not saved.", Tone::Faint);
         rows.cvar_switch("Surface sprites on GPU",
             "Bakes native vertical/flattened/oriented surfaceSprites into GPU-resident instances at map load and only culls 512-unit chunks per frame. Off regenerates and uploads every sprite on the CPU each frame (the original path). Effect-kind sprites always use the CPU path.",
             "r_surfaceSpritesGpu", self.cv_on("r_surfaceSpritesGpu"));
@@ -284,6 +283,5 @@ impl App {
                 "Fast caustic receiver (A/B)", "Three normal taps per caustic pixel instead of four. Slightly less stable focusing; keeps exact outline and scene-depth tests.",
                 "", o.hybrid_caustics_fast);
         }
-        rows.note("r_showtris 32 draws the native ocean mesh; render_perf_capture reports ocean GPU pass timings.", Tone::Faint);
     }
 }

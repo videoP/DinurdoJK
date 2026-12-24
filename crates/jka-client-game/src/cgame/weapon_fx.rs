@@ -4,6 +4,8 @@
 //! Vanilla branches only (JA+/JAPRO "tribes" substitutions are not ported).
 
 use super::impact_saber_definition;
+mod storm;
+pub use storm::StormScene;
 use super::{
     custom_saber_rgb, event_presenter::EventDispatchResult, ClientGameState, PresentationEvent,
     PresentedEntity, SABER_BLACK,
@@ -3074,7 +3076,7 @@ impl WeaponFx {
     /// Consume any completed snapshot without blocking and submit one new tick
     /// when its simulation-time cadence permits. One in-flight frame bounds
     /// memory/backlog even when the FX worker needs longer than its period.
-    fn end_async_fx_tick(&mut self) -> FxFrame {
+    fn end_async_fx_tick(&mut self, storm: Option<StormScene<'_>>) -> FxFrame {
         self.last_worker_wait_ms = 0.0;
         // Preserve the last *completed* worker update time for r_perfTrace;
         // most render frames intentionally do not complete a new FX tick.
@@ -3093,6 +3095,7 @@ impl WeaponFx {
                         }
                     }
                     let mut frame = frame;
+                    if let Some(scene) = storm { self.resolve_storm(&mut frame.draws, scene); }
                     self.cached_fx_draws = std::sync::Arc::new(std::mem::take(&mut frame.draws));
                     self.cached_fx_tick = frame;
                     self.pending_fx_tick = None;
@@ -3158,6 +3161,10 @@ impl WeaponFx {
 
     /// FX_AddScheduledEffects + FX_Add, then CG_AddLocalEntities' puffs.
     pub fn end_frame(&mut self) -> FxFrame {
+        self.end_frame_in_scene(None)
+    }
+
+    pub fn end_frame_in_scene(&mut self, storm: Option<StormScene<'_>>) -> FxFrame {
         let trace = fx_cpu_trace_enabled();
         self.last_end_frame_cpu_ms = [0.0; 3];
         let mut phase_start = if trace { Some(std::time::Instant::now()) } else { None };
@@ -3172,9 +3179,11 @@ impl WeaponFx {
         // publishes whole snapshots, and never holds up the render frame.
         // The legacy (0 FPS) and offline-export paths stay synchronous.
         let mut frame = if async_mode {
-            self.end_async_fx_tick()
+            self.end_async_fx_tick(storm)
         } else {
-            self.end_sync_fx_tick()
+            let mut frame = self.end_sync_fx_tick();
+            if let Some(scene) = storm { self.resolve_storm(&mut frame.draws, scene); }
+            frame
         };
         if let Some(start) = phase_start.as_mut() {
             self.last_end_frame_cpu_ms[0] = start.elapsed().as_secs_f64() * 1000.0;
@@ -3544,6 +3553,7 @@ impl WeaponFx {
                     fx_state >= FX_STATE_ONE_SHOT_LIMIT);
             }
         }
+        crate::ninja_fire_reactions::runner_seen(entity.number, self.time);
         // During a paused demo, never replay the authored EFX births.
         if self.repeated_time { return; }
         {
@@ -3566,6 +3576,7 @@ impl WeaponFx {
         let effect_index = state.field_i32("modelindex").unwrap_or(0);
         let Some(name) = game.effect_qpath(effect_index) else { return; };
         if state.field_i32("pos.trType").unwrap_or(TR_STATIONARY) == TR_STATIONARY {
+            crate::ninja_fire_reactions::runner_played(entity.number, &name, entity.origin, [dir, right, up], self.time);
             let _ = self.worker_tx.send(FxWorkerCommand::PlayDirClass {
                 name, origin: entity.origin, dir, class: FxClass::MapRunner(entity.number), owners: 0,
             });
@@ -4539,6 +4550,17 @@ impl WeaponFx {
             .is_ok()
     }
 
+    /// A flame jet gets an owner, so that its sprites can give way to the Fluid Ninja jet.
+    fn play_event_effect(&mut self, name: &str, origin: [f32; 3], dir: [f32; 3]) -> bool {
+        let (right, up) = crate::fx::system::make_normal_vectors(dir);
+        match crate::ninja_fire_reactions::event_played(name, origin, [dir, right, up], self.time) {
+            Some(owner) => self.worker_tx.send(FxWorkerCommand::PlayDirClass {
+                name: name.to_owned(), origin, dir, class: FxClass::MapRunner(owner), owners: self.combat_scope,
+            }).is_ok(),
+            None => self.play(name, origin, dir),
+        }
+    }
+
     /// TaystJK CG_General: armed tripmines continuously emit authored .efx.
     /// cg_fxFPS resamples the *emissions*, rather than starting a new 50ms
     /// effect on every presentation frame. Rendering and FX promotion are
@@ -5364,7 +5386,7 @@ impl WeaponFx {
                 };
                 // Portal effects belong to the sky-portal scene, which is not
                 // rendered separately; they play in the main scene.
-                Some(if self.play(name, *origin, *dir) { EventDispatchResult::Handled("FX_PLAY_EFFECT_ID") } else { EventDispatchResult::Partial("FX_EFFECT_MISSING") })
+                Some(if self.play_event_effect(name, *origin, *dir) { EventDispatchResult::Handled("FX_PLAY_EFFECT_ID") } else { EventDispatchResult::Partial("FX_EFFECT_MISSING") })
             }
         }
     }
@@ -6289,10 +6311,10 @@ mod tests {
             rgba: [255; 4], shader: "gfx/test".into(),
         });
         fx.cached_fx_tick.sounds.push(FxSound::auto([0.0; 3], "sound/test.wav".to_owned()));
-        let first = fx.end_async_fx_tick();
+        let first = fx.end_async_fx_tick(None);
         assert_eq!(first.shared_draws.as_ref().unwrap().len(), 1);
         assert_eq!(first.sounds.len(), 1);
-        let second = fx.end_async_fx_tick();
+        let second = fx.end_async_fx_tick(None);
         assert_eq!(second.shared_draws.as_ref().unwrap().len(), 1, "continuous visual persists until next FX tick");
         assert!(std::sync::Arc::ptr_eq(first.shared_draws.as_ref().unwrap(), second.shared_draws.as_ref().unwrap()),
             "presentation frames must share the worker geometry");

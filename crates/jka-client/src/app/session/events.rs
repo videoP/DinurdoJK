@@ -224,6 +224,9 @@ impl GameSession {
             return;
         };
         self.client_deaths[target_client] = self.client_deaths[target_client].saturating_add(1);
+        if crate::ninja_fire_reactions::explosive_death(mod_) {
+            crate::ninja_fire_reactions::explosion_death(target, self.cgame_time);
+        }
         let Some(target_name) = self.client_game.client_name(target_client) else {
             return;
         };

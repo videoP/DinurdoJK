@@ -448,7 +448,6 @@ impl GameSession {
 
     pub(in crate::app) fn reset_demo_stream_for_seek(&mut self) {
         crate::ninja_fire_debug::clear();
-        crate::ninja_fog_debug::clear();
         // An active Ocean2 field shares the private Ninja timeline epoch with
         // rivers. Seeking must invalidate it even without river actor capture.
         if jka_river::river_ninja::actor_capture_requested() || jka_ninja::INCLUDED {

@@ -20,7 +20,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         kind: CvarType::Float { min: 2.0, max: 60.0 }, field: ocean_settings.reflected_light_reach, archive: 39246
     }
     APP_R_REEF {
-        name: "r_reef", default: "1",
+        name: "r_reef", default: "0",
         range: "0..10", description: "Coral reef density on submerged seabed. 0 is off (the reef is neither prepared nor drawn), 1 the regular density, 5 as dense as the reef used to be. Enabling it on a map loaded without it needs Apply Video Settings or vid_restart; after that it applies live.",
         kind: CvarType::Float { min: 0.0, max: 10.0 }, field: ocean_settings.reef.density, archive: 39200,
         restart: |app| app.reef_restart_required()
@@ -184,11 +184,6 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         name: "r_tidewaterFftRate", default: "48",
         range: "0..240", description: "Tidewater wave FFT updates per second (0 = every frame). Between updates the last field is shown; it is computed for the time it appears. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 240.0 }, field: ocean_settings.tidewater.fft_rate, archive: 39248
-    }
-    APP_R_TIDEWATERFFTSPREAD {
-        name: "r_tidewaterFftSpread", default: "1",
-        range: "0|1", description: "Tidewater: 1 spreads each FFT update over the frames of its period (row transforms, then columns and mips half a period later) for an even frame cost; 0 runs it in one frame. Ignored with r_tidewaterFftRate 0.",
-        kind: CvarType::Bool, field: ocean_settings.tidewater.fft_spread, archive: 39249
     }
     APP_R_TIDEWATERNINJAWAKE {
         name: "r_tidewaterNinjaWake", default: "1",

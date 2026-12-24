@@ -115,7 +115,10 @@ impl App {
 
         rows.section("Performance");
         let fps = v.draw_fps;
-        let labels: Vec<&str> = overlay::PRESETS.iter().map(|(_, label)| *label).collect();
+        let mut labels: Vec<&str> = overlay::PRESETS.iter().map(|(_, label)| *label).collect();
+        // A hand-picked mask shows as its own, inert segment.
+        let level = overlay::PRESETS.iter().position(|(flags, _)| *flags == fps)
+            .unwrap_or_else(|| { labels.push("Custom"); labels.len() - 1 });
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 if let Some(&(flags, _)) = overlay::PRESETS.get(k) {
                     app.video_selected = u::VIDEO_ROW_DRAW_FPS;
@@ -125,13 +128,13 @@ impl App {
                 }
             }),
             "Performance overlay",
-            "Overlay preset. Common section combinations; the switches below pick individual sections.",
-            "cg_drawFPS", &labels, overlay::PRESETS.iter().position(|(flags, _)| *flags == fps).unwrap_or(usize::MAX));
+            "How much to show. Each level turns on a set of the sections below; change any of them for a custom mix.",
+            "cg_drawFPS", &labels, level);
         rows.reset_by(overlay::preset_label(d.draw_fps).unwrap_or(""), vreset(u::VIDEO_ROW_DRAW_FPS));
         for (bit, label, tip) in overlay::SECTIONS {
             rows.switch(act_n(|app, bit, value| if let Value::Bool(_) = value {
                     app.video_selected = u::VIDEO_ROW_DRAW_FPS;
-                    app.video.draw_fps = overlay::sanitize(app.video.draw_fps ^ bit as u8);
+                    app.video.draw_fps = overlay::sanitize(app.video.draw_fps ^ bit as u16);
                     app.mark_config_dirty();
                     app.publish_ui();
                 }, u32::from(bit)),
@@ -142,7 +145,7 @@ impl App {
             "", v.perf_trace);
         rows.reset_by(on_off(d.perf_trace), vreset(u::VIDEO_ROW_PERF_TRACE));
         rows.switch(step(u::VIDEO_ROW_GPU_TIMINGS, usize::from(v.gpu_timings)), "GPU timestamps",
-            "Real per-pass GPU durations. Queries the GPU instead of estimating from CPU submission time. Session-only; starts off after restart.",
+            "Real per-pass GPU durations. Overlay sections that show GPU times turn this on by themselves; use this switch for the console trace and captures. Session-only; starts off after restart.",
             "r_gpuTimings", v.gpu_timings);
         rows.reset_by(on_off(d.gpu_timings), vreset(u::VIDEO_ROW_GPU_TIMINGS));
 

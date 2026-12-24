@@ -23,7 +23,7 @@ impl WorldTransparencyOrder {
     pub(super) fn capture_decal(glass: bool, polygon_offset: bool, late_sorted: bool) -> bool {
         glass && polygon_offset && !late_sorted
     }
-    pub(super) fn defer_stage(
+    pub(in crate::renderer) fn defer_stage(
         &mut self, vertices: &std::ops::Range<u32>, shader: u32,
         class: crate::scene::DrawClass, opaque_composite_before_clouds: bool,
         late_sorted_material: bool, early_sorted_material: bool,
@@ -209,7 +209,6 @@ impl Renderer {
             || fog_enabled
             || legacy_fog_prepass
             || blue_water_scene_prepass
-            || self.legacy_snow_density() > 0.0
             || weather_air
             || self.ssr_enabled
             || self.reflection_debug_enabled
@@ -241,6 +240,8 @@ impl Renderer {
             || legacy2_precision_post
             || rain_lens_copy
             || self.plan_has_rivers
+            // Effects just went off and the scene still has their format.
+            || self.scene_format() != self.config.format
             // r_ponlaiFrameGrade: the compact pass applies the grade (post_gamma); the full
             // and rain-only passes apply it themselves when they run for other reasons.
             || self.ponlai_frame_grade_wanted();
@@ -260,7 +261,6 @@ impl Renderer {
             || fog_enabled
             || legacy_fog_prepass
             || blue_water_scene_prepass
-            || self.legacy_snow_density() > 0.0
             || weather_air
             || self.ssr_enabled
             || self.reflection_debug_enabled
@@ -277,7 +277,7 @@ impl Renderer {
             fog_enabled,
             legacy_fog_prepass,
             blue_water_scene_prepass,
-            self.legacy_snow_density() > 0.0,
+            false, // removed 2D snow haze; keeps the recorded bit order
             weather_air,
             self.ssr_enabled,
             self.reflection_debug_enabled,

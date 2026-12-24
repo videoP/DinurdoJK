@@ -804,7 +804,7 @@ impl PerfCapture {
                 renderer.dynamic_model_renderer.ghoul2_batch_key_cache,
                 renderer.dynamic_model_renderer.md3_geometry_cache,
                 renderer.ocean_enabled,
-                renderer.ocean_enabled && renderer.world.as_ref().is_some_and(|w| w.active_pipeline_variant.ocean),
+                renderer.ocean_enabled && renderer.world.is_some(),
                 renderer.dynamic_model_renderer.model_render_bundles,
                 renderer.encoder_finish_threads,
                 renderer.igpu_ab_mode,

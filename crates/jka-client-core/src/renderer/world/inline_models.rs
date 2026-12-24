@@ -1,7 +1,7 @@
 //! World inline models.
 use crate::renderer::{
     posed_inline_vertices, same_world_surface, weather, world_blend_probe_bucket,
-    DrawClass, DrawIndexedIndirectArgs,
+    BlendMode, DrawClass, DrawIndexedIndirectArgs,
     GpuCullRecord, GpuVertex, InlineModelGpu, InlineModelInstance, Renderer, WorldBatch, WorldGpu,
 };
 
@@ -452,8 +452,11 @@ pub(in crate::renderer) struct InlineDrawScratch {
 
 /// Orders the visible mover batches into runs that each share one draw state.
 ///
-/// `group_of[p]` is the state class of visible batch `p` and `continues[p]` is
-/// true when `p` is a later stage of the same surface as `p - 1`. A run is
+/// `group_of[p]` is the state class of visible batch `p`, `blended[p]` whether
+/// that state blends, and `continues[p]` is true when `p` is a later stage of
+/// the same surface as `p - 1`. Opaque runs come first, as OpenJK sorts opaque
+/// shaders before blended ones: a mover drawn after another one's glow would
+/// cover it, and the display-space pass then starts once, after them. A run is
 /// emitted at its first member and pulls in every later member of the class,
 /// except a member whose previous stage has not been drawn yet: it waits for a
 /// later run. That keeps every surface's stages in authored order (an opaque
@@ -462,6 +465,7 @@ pub(in crate::renderer) struct InlineDrawScratch {
 pub(in crate::renderer) fn plan_inline_runs(
     group_of: &[u32],
     continues: &[bool],
+    blended: &[bool],
     group_count: usize,
     scratch: &mut InlineDrawScratch,
 ) {
@@ -487,8 +491,10 @@ pub(in crate::renderer) fn plan_inline_runs(
     scratch.order.clear();
     scratch.runs.clear();
     scratch.run_class.clear();
-    for position in 0..n {
-        if scratch.done[position] {
+    for (opaque_only, position) in (0..n).map(|p| (true, p)).chain((0..n).map(|p| (false, p))) {
+        if scratch.done[position] || (opaque_only
+            && (blended[position] || (continues[position] && !scratch.done[position - 1])))
+        {
             continue;
         }
         let group = group_of[position] as usize;
@@ -536,7 +542,10 @@ pub(in crate::renderer) fn pack_inline_draws(
         .zip(&kinds)
         .map(|(&index, &kind)| batches[index].inline_group * 4 + u32::from(kind))
         .collect();
-    plan_inline_runs(&group_of, &continues, group_count * 4, scratch);
+    let blended: Vec<bool> = visible.iter()
+        .map(|&index| batches[index].source.pipeline.blend != BlendMode::Opaque)
+        .collect();
+    plan_inline_runs(&group_of, &continues, &blended, group_count * 4, scratch);
     let mut args = std::mem::take(&mut scratch.args);
     args.clear();
     args.extend(scratch.order.iter().map(|&position| {

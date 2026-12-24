@@ -12,15 +12,20 @@ use super::{
 use jka_movement::{TraceQuery, TraceWorld};
 use std::{collections::{HashMap, HashSet}, sync::{Arc, atomic::{AtomicU8, Ordering}}};
 
-/// 0 = stock TaystJK; 1 = GPU-vertex ribbon; 2 = BSP-aware compute ribbons.
-/// Session-local A/B. Only exact force/lightning( wide) effect trees opt in.
+/// Session-local. Only the force/lightning and force/lightningwide trees opt in.
+pub const LIGHTNING_STYLES: [&str; 9] = [
+    "STOCK", "GPU PROCEDURAL", "3D BSP COMPUTE", "CHAIN ARC", "CORONA", "FILAMENT", "CHANNEL",
+    "ELECTRO", "ELECTRO STORM",
+];
 static FORCE_LIGHTNING_STYLE: AtomicU8 = AtomicU8::new(2);
 static FORCE_FX_SAMPLE_FPS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(crate::fx::FX_FPS_DEFAULT);
 pub fn force_fx_sample_fps() -> u32 { FORCE_FX_SAMPLE_FPS.load(Ordering::Relaxed) }
 pub fn set_force_fx_sample_fps(fps: u32) { FORCE_FX_SAMPLE_FPS.store(fps, Ordering::Relaxed); }
 pub fn force_lightning_style() -> u8 { FORCE_LIGHTNING_STYLE.load(Ordering::Relaxed) }
-pub fn set_force_lightning_style(style: u8) { FORCE_LIGHTNING_STYLE.store(style.min(2), Ordering::Relaxed); }
+pub fn set_force_lightning_style(style: u8) {
+    FORCE_LIGHTNING_STYLE.store(style.min(LIGHTNING_STYLES.len() as u8 - 1), Ordering::Relaxed);
+}
 
 pub type EffectId = u32; // 0 = none, like OpenJK handles
 
@@ -53,6 +58,7 @@ pub enum FxClass {
     DirectBeam,
     /// Authored Force Lightning tree; never applied to drain or arbitrary EFX.
     ForceLightning,
+    ForceLightningWide { lane: u16, count: u16 },
     /// Stable ET_FX source. Descendant/death/emitter effects inherit this class.
     MapRunner(u16),
 }
@@ -174,6 +180,20 @@ impl PartialEq for BakedFxMesh {
     fn eq(&self, other: &Self) -> bool { self.mesh_key == other.mesh_key }
 }
 
+/// Mode 8 keeps the worker's owner mask until the presentation snapshot
+/// supplies four independently traced or skinned endpoints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightningContact {
+    Cast(u32),
+    WideCast(u32),
+    Surface { normal: [f32; 3], material: StrikeMaterial, tips: [([f32; 3], StrikeMaterial); 3] },
+    Player { tips: [[f32; 3]; 3] },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StrikeMaterial { Solid = 1, Metal = 2, Water = 3 }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum FxDraw {
     /// RT_SPRITE: view-facing quad of half-extent `radius`.
@@ -212,7 +232,7 @@ pub enum FxDraw {
     /// GPU-procedural, view-facing electricity ribbon. Its endpoint and authored
     /// material come from the EFX/trace; only cosmetic intermediate vertices
     /// are generated in the shader (24 steps, branching, core + corona).
-    Lightning { start: [f32; 3], end: [f32; 3], width: f32, chaos: f32,
+    Lightning { style: u8, contact: LightningContact, start: [f32; 3], end: [f32; 3], width: f32, chaos: f32,
         seed: f32, rgba: [u8; 4], shader: Arc<str> },
     /// Arbitrary two-sided textured quad. OpenJK saber trails use exactly this
     /// shape to connect the current blade base/tip to the previous sample.
@@ -838,13 +858,11 @@ impl FxSystem {
             return 0;
         };
         let mut template = parse_effect_without_auto_light(&key, &gp2::parse(&bytes));
-        if crate::ninja_fire_debug::promotion_candidate(&key) {
+        if jka_ninja::INCLUDED {
             // The FX worker owns the parsed source and publishes immutable
             // geometry once, rather than reparsing EFX on the render thread.
             crate::ninja_fire_debug::register_effect_geometry(
                 &key, super::fire_geometry::FlameGeometry::from_template(&template));
-        }
-        if jka_ninja::INCLUDED {
             if let Some(geometry) = super::fire_geometry::FlameGeometry::from_smoke_template(&template) {
                 crate::ninja_fire_debug::register_smoke_geometry(&key, geometry);
             }
@@ -978,10 +996,11 @@ impl FxSystem {
         // Only the named stock Force Lightning roots are upgraded. Child
         // effects inherit their owner, so modded EFX remain under their
         // original material, collision and event/trace semantics.
-        let class = if class == FxClass::General && matches!(effect.template.name.as_str(),
-            "force/lightning" | "force/lightningwide") {
-            FxClass::ForceLightning
-        } else { class };
+        let class = match (class, effect.template.name.as_str()) {
+            (FxClass::General, "force/lightning") => FxClass::ForceLightning,
+            (FxClass::General, "force/lightningwide") => FxClass::ForceLightningWide { lane: 0, count: 1 },
+            _ => class,
+        };
         let lod = self.lod;
         let count_per_prim: Vec<(usize, i32, f32, bool)> = effect
             .template
@@ -997,12 +1016,10 @@ impl FxSystem {
                     &mut self.lod_culled,
                     &mut self.lod_saved,
                 )?;
-                // Modern ribbon layers replace authored line populations. Keep
-                // only one geometric conductor per authored source primitive;
-                // additional lines here multiply visually without adding detail.
-                // Do not thin particles, lights, impact FX or stock mode.
-                let count = if class == FxClass::ForceLightning
-                    && force_lightning_style() >= 1
+                // Keep the original wide cast's fan of separate trajectories
+                // for the new styles. Modes 1 and 2 retain their old cap.
+                let count = if matches!(class, FxClass::ForceLightning | FxClass::ForceLightningWide { .. })
+                    && matches!(force_lightning_style(), 1 | 2)
                     && matches!(prim.kind, PrimType::Line | PrimType::Electricity) {
                     count.min(1)
                 } else { count };
@@ -1018,6 +1035,9 @@ impl FxSystem {
         let auto_light_profile = self.effects[(id - 1) as usize].template.auto_light;
         for (index, count, factor, even) in count_per_prim {
             for t in 0..count {
+                let class = if matches!(class, FxClass::ForceLightningWide { .. }) {
+                    FxClass::ForceLightningWide { lane: t as u16, count: count as u16 }
+                } else { class };
                 let auto_light_driver = t == 0
                     && auto_light_profile
                         .is_some_and(|profile| profile.driver_primitive == index);
@@ -1122,7 +1142,7 @@ impl FxSystem {
             // GPU evaluates its transform/colour/lifetime and the worker skips
             // update_primitive entirely (including the CPU sprite allocation).
             let gpu_owned = prim.gpu_id.is_some_and(|id| owned.contains(&id))
-                && !(crate::ninja_fire_debug::promote()
+                && !(crate::ninja_fire_debug::replaces_flames()
                     && matches!(prim.class, FxClass::MapRunner(_))
                     && crate::ninja_fire_debug::original_flame_shader(&prim.shader))
                 && prim.gpu_spawn.as_ref().is_some_and(|spawn| {
@@ -1369,7 +1389,16 @@ impl FxSystem {
                     }
                 }
             } else {
-                let o2 = [fx.origin2[0].get(rng), fx.origin2[1].get(rng), fx.origin2[2].get(rng)];
+                let mut o2 = [fx.origin2[0].get(rng), fx.origin2[1].get(rng), fx.origin2[2].get(rng)];
+                // Stratify the authored lateral range for Storm. Two random
+                // samples on the same side would otherwise erase the wide fan.
+                if let FxClass::ForceLightningWide { lane, count } = class {
+                    let lateral = fx.origin2[1];
+                    if force_lightning_style() == 8 && count > 1 && lateral.max != lateral.min {
+                        let jitter = (o2[1] - lateral.min) / (lateral.max - lateral.min);
+                        o2[1] = lateral.at((lane as f32 + 0.24 + 0.52 * jitter) / count as f32);
+                    }
+                }
                 org2 = if fx.spawn_flags & FX_CHEAP_ORG2_CALC != 0 { o2 } else { combine(ax, o2) };
                 org2 = add(org2, origin);
             }
@@ -1542,7 +1571,7 @@ impl FxSystem {
 
     /// Publish an eligible GPU staging record after the CPU primitive is complete.
     fn stage_gpu_spawn(&mut self, primitive: &mut Primitive, class: FxClass) {
-        if self.gpu_staging && primitive.combat_owners == 0 && !(crate::ninja_fire_debug::promote()
+        if self.gpu_staging && primitive.combat_owners == 0 && !(crate::ninja_fire_debug::replaces_flames()
             && matches!(class, FxClass::MapRunner(_))
             && crate::ninja_fire_debug::original_flame_shader(&primitive.shader))
         {
@@ -1727,14 +1756,17 @@ fn update_primitive(
                         });
                     }
                 }
-                PrimType::Line | PrimType::Electricity if prim.class == FxClass::ForceLightning
+                PrimType::Line | PrimType::Electricity if matches!(prim.class, FxClass::ForceLightning | FxClass::ForceLightningWide { .. })
                     && force_lightning_style() >= 1 => {
-                    // One immutable, authored endpoint pair replaces dozens of
-                    // short CPU-created segments. No gameplay or trace changes.
-                    // Keep seed stable for the primitive's life, not per-frame
-                    // RNG flicker; GPU shader animates the discharge instead.
+                    // Emit one authored pair. Mode 8 resolves the visual target
+                    // when the client publishes this FX tick. The GPU animates
+                    // each discharge from a seed stable for the primitive's life.
                     if visible && distance_squared(prim.origin, prim.origin2) > 1.0 {
                         out.draws.push(FxDraw::Lightning {
+                            style: force_lightning_style(),
+                            contact: if matches!(prim.class, FxClass::ForceLightningWide { .. }) {
+                                LightningContact::WideCast(prim.combat_owners)
+                            } else { LightningContact::Cast(prim.combat_owners) },
                             start: prim.origin, end: prim.origin2,
                             width: radius.max(0.15), chaos: prim.elasticity,
                             seed: (prim.time_start as f32 * 0.127 + prim.origin[0] * 0.037

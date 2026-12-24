@@ -5,6 +5,16 @@ use crate::renderer::{
     DynamicWireframeClass, EntityWeather, Renderer, Vec3, NO_WATER_SURFACE,
 };
 
+/// Steps of `weather_sun_cut`; the surface shader reads it in the same ones.
+const WEATHER_CUT_STEPS: f32 = 64.0;
+
+/// The weather's fog thickens with the cube root of the particle amount (`set_snow_fog`); the sun
+/// fades through the same thickness, half of it gone at the default amount.
+fn weather_sun_cut(particles: f32) -> f32 {
+    let left = 0.5f32.powf(particles.max(0.0).cbrt());
+    ((1.0 - left) * WEATHER_CUT_STEPS).round() / WEATHER_CUT_STEPS
+}
+
 impl Renderer {
     pub(in crate::renderer) fn rebuild_weather_surface_receiver_bind_group(&mut self) {
         self.shadow_resources.receiver_bind_group = create_shadow_receiver_bind_group(
@@ -101,10 +111,16 @@ impl Renderer {
                     .as_ref()
                     .is_some_and(|world| world.primary_skybox.is_some()),
                 wake: self.weather.rain.wake.events(),
-                snow_overcast: if self.surface_deformation.weather_ground() {
-                    self.ninja_snow_volume.overcast()
-                } else { 0.0 },
-                snow_sky_rgb8: self.snow_ground_sky_rgb8(),
+                weather_light: match self.ninja_snow_volume.weather_light_value() {
+                    weather_light if weather_light > 0.0 && self.surface_deformation.weather_ground() => {
+                        let (lightmap, vertex) = self.weather_light_baked_in();
+                        weather_light + 2.0 * f32::from(u8::from(lightmap) | (u8::from(vertex) << 1))
+                    }
+                    _ => 0.0,
+                },
+                // The relit sun arrives dimmed (`relight_direct_fraction`); only the map's own is dimmed here.
+                snow_sky_sun_cut: self.snow_ground_sky_rgb8() | if self.sun_override { 0 }
+                    else { ((self.weather_sun_cut() * WEATHER_CUT_STEPS).round() as u32) << 24 },
                 snow_color_rgb8: {
                     let [r, g, b] = self.ninja_snow_volume.ground_color
                         .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u32);
@@ -116,7 +132,7 @@ impl Renderer {
         );
     }
 
-    /// Sky color for `r_snowGroundLight`, peak-normalized RGB8 (0 = none):
+    /// Sky color for `r_snowWeatherLight`, peak-normalized RGB8 (0 = none):
     /// the shared snow sky (the relighting sky color resolver, which needs no
     /// relighting, shifted by the snow weather light).
     pub(in crate::renderer) fn snow_ground_sky_rgb8(&self) -> u32 {
@@ -127,19 +143,29 @@ impl Renderer {
         (r | (g << 8) | (b << 16)).max(1)
     }
 
-    /// `r_snowGroundLight` for lightgrid-lit models: the sky hue the BSP
+    /// The part of the direct sun the falling snow or sand takes while Weather light is on, from its
+    /// particle amount (`r_snowFlakeDensity`, `r_sandDensity`): none without particles, half at the
+    /// default 1, about nine tenths in the heaviest weather. In steps, so a slider drag does not
+    /// recompose the lightmap for changes nobody can see.
+    pub(in crate::renderer) fn weather_sun_cut(&self) -> f32 {
+        if !self.surface_deformation.weather_ground() || self.ninja_snow_volume.weather_light_value() <= 0.0 { return 0.0; }
+        weather_sun_cut(self.weather.snow.flake_density)
+    }
+
+    /// `r_snowWeatherLight` for lightgrid-lit models: the sky hue the BSP
     /// `snow_light_sky_hue` decodes from `snow_ground_sky_rgb8` (luminance-
     /// normalized, neutral when no sky color) and the weather field that tells
-    /// which models stand under the sky, or None when Overcast is off.
-    pub(in crate::renderer) fn entity_snow_overcast(&self) -> Option<super::super::models::types::EntityOvercast> {
-        let overcast = self.ninja_snow_volume.overcast();
-        if !self.surface_deformation.weather_ground() || overcast <= 0.0 { return None; }
+    /// which models stand under the sky, or None when Weather light is off.
+    pub(in crate::renderer) fn entity_weather_light(&self) -> Option<super::super::models::types::EntityWeatherLight> {
+        let weather_light = self.ninja_snow_volume.weather_light_value();
+        if !self.surface_deformation.weather_ground() || weather_light <= 0.0 { return None; }
         let packed = self.snow_ground_sky_rgb8();
         let rgb = [packed & 255, (packed >> 8) & 255, (packed >> 16) & 255].map(|c| c as f32 / 255.0);
         let y = jka_render_core::light::light_luminance(rgb);
-        Some(super::super::models::types::EntityOvercast {
+        Some(super::super::models::types::EntityWeatherLight {
             hue: if y > 1e-4 { rgb.map(|c| c / y) } else { [1.0; 3] },
-            contribution: overcast - 1.0,
+            contribution: weather_light - 1.0,
+            map_sun_cut: (!self.sun_override).then(|| self.weather_sun_cut()),
             field: self.weather.rain.shared_field().cloned(),
         })
     }

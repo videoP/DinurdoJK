@@ -9,10 +9,11 @@
 //!   own push would leave them far behind the flakes), the heaviest at a third.
 //! - Blended over the scene in the cloud colour. Upstream adds grey, which on lit
 //!   snow is invisible. Edges fade against walls and near the eye.
+//! - Each sprite takes the light of the place it is in.
 //! - Sprites behind the camera stay: upstream fades them in again on every turn.
 use super::{
     bind, color_pass, depth, linear_sampler, pipeline, sampler, texture, uniform, uniform_buffer,
-    CloudLight, CloudView, PassDesc, Slot, TargetKey, OVER,
+    map_light_at, CloudLight, CloudView, MapLightSource, PassDesc, Slot, TargetKey, OVER,
 };
 use crate::pipeline_jobs::{hash_config, PipelineJobKey, PipelineJobManager};
 use crate::renderer::{AssetSearchPath, Mat4, Vec3};
@@ -30,6 +31,8 @@ const HALF_SIZE: f32 = 70.0;
 const ALPHA: f32 = 0.2;
 /// Alpha per second. mFade 5 shows or hides a sprite within 40 ms.
 const FADE: f32 = 0.4;
+/// How fast a sprite takes on the light of the place it drifts into, per second.
+const LIGHT_FOLLOWS: f32 = 4.0;
 /// mMass.
 const MASS: [f32; 2] = [10.0, 30.0];
 /// mSpawnRange, render axes: mSpawnPlaneDistance * 1.25 and the preset's height.
@@ -46,8 +49,8 @@ const TURN_FRAMES: [f32; 2] = [500.0, 2000.0];
 struct Params {
     right: [f32; 4],
     up: [f32; 4],
-    color: [f32; 4],
     sprites: [[f32; 4]; COUNT],
+    lights: [[f32; 4]; COUNT],
 }
 
 #[derive(Clone, Copy)]
@@ -56,6 +59,8 @@ struct Particle {
     velocity: Vec3,
     alpha: f32,
     mass: f32,
+    /// Light on it, linear; None until it shows.
+    light: Option<Vec3>,
 }
 
 /// xorshift32.
@@ -83,7 +88,7 @@ impl Cloud {
         let mut random = Random(0x9e37_79b9);
         Self {
             particles: std::array::from_fn(|_| Particle {
-                position: Vec3::ZERO, velocity: Vec3::ZERO, alpha: 0.0, mass: random.pick(MASS),
+                position: Vec3::ZERO, velocity: Vec3::ZERO, alpha: 0.0, mass: random.pick(MASS), light: None,
             }),
             populated: false, random, turn: 0.0, turn_speed: 0.0, turn_left: 0.0,
         }
@@ -119,6 +124,25 @@ impl Cloud {
         }
         self.populated = true;
     }
+
+    /// Lights the shown sprites with `at`; where that knows nothing they keep their
+    /// light, and new ones take the others' average, or `weather` if there is none.
+    fn light(&mut self, dt: f32, weather: Vec3, at: impl Fn(Vec3) -> Option<Vec3>) {
+        let follow = 1.0 - (-LIGHT_FOLLOWS * dt).exp();
+        let (mut sum, mut lit) = (Vec3::ZERO, 0.0);
+        for p in &mut self.particles {
+            if p.alpha <= 0.0 { p.light = None; continue; }
+            // A sprite half in the ground shows its upper half.
+            if let Some(new) = at(p.position).or_else(|| at(p.position + Vec3::Y * HALF_SIZE)) {
+                p.light = Some(p.light.map_or(new, |old| old.lerp(new, follow)));
+            }
+            if let Some(light) = p.light { sum += light; lit += 1.0; }
+        }
+        let usual = if lit > 0.0 { sum / lit } else { weather };
+        for p in &mut self.particles {
+            if p.alpha > 0.0 { p.light.get_or_insert(usual); }
+        }
+    }
 }
 
 pub(in crate::renderer) struct Smoke {
@@ -132,6 +156,7 @@ pub(in crate::renderer) struct Smoke {
     sampler: wgpu::Sampler,
     cloud: Cloud,
     color: Vec3,
+    density: f32,
     clock: Option<f32>,
 }
 
@@ -146,7 +171,7 @@ impl Smoke {
         let image = crate::renderer::textures::upload_texture(device, queue, &data).view.clone();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA snow smoke"),
-            entries: &[uniform(0), depth(1, key.1), uniform(2), texture(3), sampler(4)],
+            entries: &[uniform(0), depth(1, key.1 > 1), uniform(2), texture(3), sampler(4)],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("JKA snow smoke"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
@@ -156,16 +181,18 @@ impl Smoke {
             view: uniform_buffer(device, "JKA snow smoke view", size_of::<CloudView>()),
             params: uniform_buffer(device, "JKA snow smoke", size_of::<Params>()),
             image, sampler: linear_sampler(device, wgpu::AddressMode::ClampToEdge),
-            cloud: Cloud::new(), color: Vec3::ZERO, clock: None,
+            cloud: Cloud::new(), color: Vec3::ZERO, density: 1.0, clock: None,
         })
     }
 
     pub fn key(&self) -> TargetKey { self.key }
 
-    /// Moves the sprites. True when they can be drawn this frame.
+    /// Moves the sprites. True when they can be drawn this frame. `density` 1 is TaystJK's
+    /// opacity; `map_light` if they take it.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self, device: &wgpu::Device, jobs: &mut PipelineJobManager, field: Option<&CpuField>, camera: Vec3,
-        wind: [f32; 2], light: CloudLight, seconds: f32,
+        wind: [f32; 2], density: f32, light: CloudLight, map_light: Option<MapLightSource>, seconds: f32,
     ) -> bool {
         if matches!(self.pipeline, Slot::Pending) {
             let job = PipelineJobKey::new("snow smoke", 0, hash_config(&self.key));
@@ -176,10 +203,10 @@ impl Smoke {
                     self.pipeline = Slot::Failed;
                 }
                 None => {
-                    let (device, layout, (format, msaa_depth)) = (device.clone(), self.pipeline_layout.clone(), self.key);
+                    let (device, layout, (format, samples)) = (device.clone(), self.pipeline_layout.clone(), self.key);
                     jobs.request(job, "snow smoke sprites", move || pipeline(&device, PassDesc {
-                        source: SOURCE, entries: ["smoke_vs", "smoke_fs"], bindings: BINDINGS, layout: &layout,
-                        format, blend: Some(OVER), cull: None, msaa_depth,
+                        source: SOURCE, entries: ["smoke_vs", "smoke_fs"], bindings: BINDINGS, layout: &layout, vertices: &[],
+                        format, blend: Some(OVER), cull: None, samples,
                     }));
                 }
             }
@@ -191,7 +218,15 @@ impl Smoke {
             field.exposure_at([p.x + x * HALF_SIZE, p.y, p.z + z * HALF_SIZE]) >= 0.5
         });
         self.cloud.update(dt, camera, Vec3::new(wind[0], 0.0, wind[1]), outside);
-        self.color = light.color * (light.ambient + light.sun);
+        let weather = light.ambient + light.sun;
+        self.cloud.light(dt, weather, |at| match &map_light {
+            Some(source) => {
+                let [r, g, b, known] = map_light_at(source, at);
+                (known > 0.0).then(|| Vec3::new(r, g, b).powf(2.2))
+            }
+            None => Some(weather),
+        });
+        (self.color, self.density) = (light.color, density);
         matches!(self.pipeline, Slot::Ready(_))
     }
 
@@ -205,8 +240,8 @@ impl Smoke {
         let params = Params {
             right: ((left * c - down * s) * -HALF_SIZE).extend(0.0).to_array(),
             up: ((down * c + left * s) * -HALF_SIZE).extend(0.0).to_array(),
-            color: self.color.extend(0.0).to_array(),
-            sprites: self.cloud.particles.map(|p| p.position.extend(p.alpha).to_array()),
+            sprites: self.cloud.particles.map(|p| p.position.extend(1.0 - (1.0 - p.alpha).powf(self.density)).to_array()),
+            lights: self.cloud.particles.map(|p| (self.color * p.light.unwrap_or(Vec3::ZERO)).extend(0.0).to_array()),
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
     }
@@ -249,6 +284,17 @@ mod tests {
             if p.position.z < -180.0 { assert_eq!(p.alpha, 0.0); }
         }
         assert!(cloud.particles.iter().filter(|p| p.alpha > 0.0).count() > COUNT / 5);
+    }
+
+    #[test]
+    fn sprites_in_unknown_places_borrow_the_light_of_the_others() {
+        let mut cloud = Cloud::new();
+        cloud.update(0.1, Vec3::ZERO, Vec3::ZERO, |_| true);
+        cloud.light(0.1, Vec3::ONE, |_| None);
+        assert!(cloud.particles.iter().all(|p| p.light == Some(Vec3::ONE)));
+        for p in &mut cloud.particles { p.light = None; }
+        cloud.light(0.1, Vec3::ONE, |p| (p.x > 0.0).then_some(Vec3::splat(0.25)));
+        assert!(cloud.particles.iter().all(|p| p.light.unwrap().abs_diff_eq(Vec3::splat(0.25), 1.0e-4)));
     }
 
     #[test]

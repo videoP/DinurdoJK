@@ -3,7 +3,7 @@ use super::*;
 /// Runs the planner and returns each run as its list of visible positions.
 fn plan(group_of: &[u32], continues: &[bool], groups: usize) -> Vec<Vec<u32>> {
     let mut scratch = InlineDrawScratch::default();
-    plan_inline_runs(group_of, continues, groups, &mut scratch);
+    plan_inline_runs(group_of, continues, &vec![false; group_of.len()], groups, &mut scratch);
     scratch
         .runs
         .iter()
@@ -39,14 +39,25 @@ fn last_stage_runs_carry_their_fog_class_after_every_earlier_stage() {
     // two-stage surfaces: the fog redraw of run 1 (last stages) must come
     // after run 0 (first stages), and the classes stay separate.
     let mut scratch = InlineDrawScratch::default();
-    plan_inline_runs(&[0, 5, 0, 5], &[false, true, false, true], 8, &mut scratch);
+    plan_inline_runs(&[0, 5, 0, 5], &[false, true, false, true], &[false; 4], 8, &mut scratch);
     assert_eq!(scratch.runs, vec![(0, 2), (2, 2)]);
     assert_eq!(scratch.run_class, vec![0, 5]);
     // A last stage (class 1) never joins a first-stage run (class 0) of
     // the same state, so fog is only redrawn for finished surfaces.
-    plan_inline_runs(&[0, 1, 0], &[false, false, false], 8, &mut scratch);
+    plan_inline_runs(&[0, 1, 0], &[false, false, false], &[false; 3], 8, &mut scratch);
     assert_eq!(scratch.runs, vec![(0, 2), (2, 1)]);
     assert_eq!(scratch.run_class, vec![0, 1]);
+}
+
+#[test]
+fn opaque_runs_draw_before_blended_ones() {
+    // A glowing mover (states 0 and 1), then a plain one (state 2).
+    let mut scratch = InlineDrawScratch::default();
+    plan_inline_runs(&[0, 1, 2], &[false, true, false], &[false, true, false], 3, &mut scratch);
+    assert_eq!(scratch.run_class, vec![0, 2, 1]);
+    // An opaque stage behind a blended one of its surface still waits for it.
+    plan_inline_runs(&[1, 2, 0], &[false, true, false], &[true, false, false], 3, &mut scratch);
+    assert_eq!(scratch.run_class, vec![0, 1, 2]);
 }
 
 #[test]
@@ -67,8 +78,9 @@ fn every_batch_is_drawn_exactly_once_in_a_valid_order() {
         let continues: Vec<bool> = (0..n)
             .map(|position| position > 0 && next() % 3 == 0)
             .collect();
+        let blended: Vec<bool> = group_of.iter().map(|group| group % 2 == 1).collect();
         let mut scratch = InlineDrawScratch::default();
-        plan_inline_runs(&group_of, &continues, groups, &mut scratch);
+        plan_inline_runs(&group_of, &continues, &blended, groups, &mut scratch);
         let mut drawn_at = vec![usize::MAX; n];
         for (rank, &position) in scratch.order.iter().enumerate() {
             assert_eq!(drawn_at[position as usize], usize::MAX, "drawn twice");

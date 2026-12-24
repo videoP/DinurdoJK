@@ -1140,7 +1140,6 @@ pub struct RenderSnapshot {
     pub camera_shake: Option<crate::camera::CameraShake>,
     pub ninja_blood: Option<crate::ninja_blood::BloodScene>,
     pub ninja_fire: Option<crate::ninja_fire_debug::FireScene>,
-    pub ninja_fog: Option<crate::ninja_fog_debug::Placement>,
 }
 
 /// One model's impostor bake (`crate::impostor`, spherical grid): albedo (sRGB, a = coverage) and normal + depth
@@ -1224,17 +1223,14 @@ impl PostEffects {
     pub fn with_weather_level(mut self, sand: &crate::ui::SandWeatherSettings) -> Self {
         if self.ninja_sand() {
             self.snow_drift = 2;
-            self.snow_haze = sand.haze;
             self.snow_fog = sand.fog;
             self.snow_ground = sand.ground;
-            self.snow_ground_light = sand.ground_light;
+            self.snow_weather_light = sand.weather_light;
             self.snow_sky_contribution = sand.sky_contribution;
-            self.snow_ground_color = sand.ground_color;
+            self.snow_ground_color = sand.color;
             self.snow_slope_drift = sand.slope_drift;
             self.snow_melt = 0;
-            self.snow_cloud_color = sand.cloud_color;
-            self.snow_dust = sand.dust;
-            self.snow_swirls = sand.swirls;
+            self.snow_cloud_color = sand.color;
             self.snow_flake_density = sand.density;
             self.snow_light_strength = sand.light_strength;
             self.snow_sun_color = sand.sun_color;
@@ -1386,21 +1382,18 @@ pub struct PostEffects {
     pub legacy_acid_rain: f32,
     /// `r_acidRainFog`: as `snow_fog`, in the acid rain colour.
     pub acid_rain_fog: f32,
-    /// `r_acidRainHaze`, `r_acidRainFumes`.
-    pub acid_rain_haze: bool,
+    /// `r_acidRainFumes`.
     pub acid_rain_fumes: bool,
     pub rain_glass: bool,
     // The `snow_*` values below are the `r_sand*` ones in sand weather (`with_weather_level`).
     /// `r_snowDrift`: Fluid Ninja Snow snowdust placement, 0..2.
     pub snow_drift: u8,
-    /// `r_snowHaze`: Fluid Ninja Snow level height fog while snowing.
-    pub snow_haze: bool,
     /// `r_snowFog`, see `VideoSettings::snow_fog`.
     pub snow_fog: f32,
     /// `r_snowGround`: exposed ground becomes the Fluid Ninja snow composite while snowing.
     pub snow_ground: bool,
-    /// `r_snowGroundLight` 0..1, see `VideoSettings::snow_ground_light`.
-    pub snow_ground_light: u8,
+    /// `r_snowWeatherLight` 0..1, see `VideoSettings::snow_weather_light`.
+    pub snow_weather_light: u8,
     /// `r_snowSkyContribution`, see `VideoSettings::snow_sky_contribution`.
     pub snow_sky_contribution: f32,
     /// `r_snowGroundColor`, linear RGB.
@@ -1411,10 +1404,10 @@ pub struct PostEffects {
     pub snow_melt: u8,
     /// `r_snowCloudColor`, linear RGB.
     pub snow_cloud_color: [f32; 3],
-    /// `r_snowDust` 0..2, see `VideoSettings::snow_dust`.
-    pub snow_dust: u8,
-    /// `r_snowSwirls` 0..2, see `VideoSettings::snow_swirls`.
-    pub snow_swirls: u8,
+    /// `r_groundFogDensity`, 0 off.
+    pub ground_fog: f32,
+    /// `r_dustDensity`.
+    pub smoke_dust: crate::ui::SmokeDustLook,
     /// `r_snowFlakeDensity` 0..50: falling snowflake count multiplier.
     pub snow_flake_density: f32,
     /// `r_snowFlakeBatch` 1..16: flakes drawn per simulated flake.

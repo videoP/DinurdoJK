@@ -241,7 +241,6 @@ impl Renderer {
             map.footprint_mark_blend_modes,
         );
         self.reset_temporal_history();
-        let scene_format_before_fog = self.scene_format();
         self.weather.fog.install_map(
             map.global_fog,
             &map.local_fogs,
@@ -252,10 +251,9 @@ impl Renderer {
                 )
             }),
         );
-        // Legacy 2's float scene target follows whether this map has fog.
-        if self.scene_format() != scene_format_before_fog {
-            self.request_scene_rebuild();
-        }
+        // Legacy 2's float scene target follows whether this map has fog. The old
+        // world is about to go, so the new one is uploaded for the final target.
+        self.adopt_scene_target();
         let source_map = map.map_file_stats.is_some();
         // Same selection as create_snow_shell_gpu's source scan plus non-up-facing
         // snow, which the 2D footprint stamps can still shade.
@@ -440,6 +438,13 @@ impl Renderer {
             reef.load_assets(&self.base, self.detail_texture_game.as_deref());
         }
         self.world = Some(world);
+        // Start the promoted water's pipelines now, so the map does not open on its authored water.
+        let water = self.world.as_ref().filter(|world| self.ocean_enabled && !world.ocean_surfaces.is_empty());
+        if let (Some(ocean), Some(world)) = (self.ocean.as_ref(), water) {
+            let ((format, samples), (width, height)) = (self.scene_target(), self.targets.render_size);
+            ocean.request_pipelines(&mut self.pipeline_jobs, &self.device, &self.queue,
+                (width.max(1), height.max(1), samples, format), world.primary_sky_faces());
+        }
         self.install_promoted_rivers(&river_plans, river_mode);
         self.write_material_enhancement_settings();
         // Both BSP and model shaders sample the same immutable map irradiance
@@ -745,13 +750,10 @@ impl Renderer {
         if self.shadow_resources.water_caustics.install(&self.device, &self.queue, None) {
             self.rebuild_weather_surface_receiver_bind_group();
         }
-        let scene_format_before_fog = self.scene_format();
         self.weather
             .fog
             .install_map(None, &[], std::iter::empty::<([f32; 4], u64)>());
-        if self.scene_format() != scene_format_before_fog {
-            self.request_scene_rebuild();
-        }
+        self.adopt_scene_target();
         self.weather.fog.write_legacy_control(&self.queue);
         self.sync_surface_fog_color();
         self.sync_self_legacy_fog();

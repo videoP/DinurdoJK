@@ -1,6 +1,6 @@
 # Coral reef
 
-Client-only coral decoration on submerged seabed. One slider, `r_reef` (Setup > Video > Ocean > "Coral reef", archived, 0..10, default 1, tick at 1):
+Client-only coral decoration on submerged seabed. One slider, `r_reef` (Setup > Video > Ocean > "Coral reef", archived, 0..10, default 0, tick at 1):
 
 - `0` is off: no candidate generation, no GPU allocation, no reef draw.
 - `1` is the regular density.

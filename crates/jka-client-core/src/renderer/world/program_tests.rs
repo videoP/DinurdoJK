@@ -231,11 +231,7 @@ fn trace_stage_eligibility_matches_program_selection() {
         };
         assert!(stage_rejection_reasons(variant, pipeline, plain, mode).is_empty());
         assert_ne!(program_key(variant, pipeline, plain).program, StageProgram::Specialized);
-        // Hybrid Ocean alone no longer blocks dry stages.
-        let ocean = WorldShaderVariantKey { ocean: true, ..variant };
-        assert!(stage_rejection_reasons(ocean, pipeline, plain, mode).is_empty());
-        assert_ne!(program_key(ocean, pipeline, plain).program, StageProgram::Specialized);
-        let lit = WorldShaderVariantKey { point_lights: true, ..ocean };
+        let lit = WorldShaderVariantKey { point_lights: true, ..variant };
         assert!(stage_rejection_reasons(lit, pipeline, plain, mode)
             .iter().any(|why| why.contains("point lighting")));
         assert_eq!(program_key(lit, pipeline, plain).program, StageProgram::Specialized);
@@ -261,11 +257,11 @@ fn trace_stage_eligibility_matches_program_selection() {
 }
 
 #[test]
-fn live_ocean_keeps_the_world_programs() {
+fn ocean_key_stages_keep_the_world_programs() {
     let mut pipeline = super::super::pipelines::ocean_pipeline_key();
     pipeline.class = crate::renderer::DrawClass::Opaque;
     let wall = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
-    let mode1 = WorldShaderVariantKey { material_specialization: true, ocean: true, ..Default::default() };
+    let mode1 = WorldShaderVariantKey { material_specialization: true, ..Default::default() };
     assert_eq!(program_key(mode1, pipeline, wall).program, StageProgram::Specialized);
     let generated = WorldShaderVariantKey { program_mode: WorldProgramMode::Generated, ..mode1 };
     assert_eq!(program_key(generated, pipeline, wall).program, StageProgram::GeneratedBasic);
@@ -391,9 +387,6 @@ fn hybrid_lean_lighting_uses_generated_enhanced_receivers() {
     assert_eq!(program_key(lit, pipeline, plain).program, StageProgram::Minimal);
     let marked = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_EXPLICIT_LIGHTMAP, MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP], 0.0);
     assert_eq!(program_key(lit, pipeline, marked).program, StageProgram::GeneratedEnhanced);
-    // A live ocean does not change the world programs.
-    let ocean = WorldShaderVariantKey { ocean: true, ..lit };
-    assert_eq!(program_key(ocean, pipeline, receiver).program, StageProgram::GeneratedEnhanced);
     // The irradiance volume is carried by the Lean templates in Hybrid only.
     let irradiance = WorldShaderVariantKey { irradiance_volume: true, ..lit };
     assert!(supported_variant(irradiance));
@@ -535,8 +528,7 @@ fn specialized_reduction_keeps_special_entries_and_ocean_layout() {
         assert_eq!(program_key_with_reduction(blocked, p, m, true), program_key_with_reduction(blocked, p, m, false));
     }
     let dry = WorldShaderVariantKey { point_lights: false, program_mode: WorldProgramMode::Specialized, ..v };
-    let ocean = WorldShaderVariantKey { ocean: true, ..dry };
-    let key = program_key_with_reduction(ocean, p, m, true);
+    let key = program_key_with_reduction(dry, p, m, true);
     assert_eq!(key.program, StageProgram::Specialized);
 }
 

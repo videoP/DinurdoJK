@@ -168,6 +168,14 @@ impl App {
         self.shader_remaps.set_promotion(BTreeMap::new());
     }
 
+    /// Per frame: the flame jets of `r_ninjaFireReactions` stop at this map's brushes.
+    pub(in crate::app) fn sync_ninja_reactions(&mut self) {
+        if !crate::ninja_fire_reactions::enabled() || self.loading.is_some() { return; }
+        let map = self.game_session.as_ref().and_then(|session| session.map_name.as_deref());
+        let Some(map) = map.filter(|map| !crate::ninja_fire_debug::world_brushes_loaded(map)).map(str::to_owned) else { return };
+        self.ensure_ninja_fire_brushes(&map);
+    }
+
     /// Per frame: a promotion toggle changed which overrides apply. Only a
     /// few booleans are compared unless the map carries a directive and the
     /// activity changed; then the existing cold remap rebuild runs.

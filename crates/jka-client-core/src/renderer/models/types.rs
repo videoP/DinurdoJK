@@ -178,32 +178,34 @@ pub(in crate::renderer) fn add_entity_dlights(
 #[derive(Default)]
 pub(in crate::renderer) struct EntityLightMemo {
     last: Option<([u32; 3], Option<scene::ClassicEntityLight>)>,
-    /// `r_snowGroundLight`; fixed for one prepare pass.
-    overcast: Option<EntityOvercast>,
+    /// `r_snowWeatherLight`; fixed for one prepare pass.
+    weather_light: Option<EntityWeatherLight>,
 }
 
-/// `r_snowGroundLight` for classic (lightgrid) entity light.
+/// `r_snowWeatherLight` for classic (lightgrid) entity light.
 #[derive(Clone)]
-pub(in crate::renderer) struct EntityOvercast {
+pub(in crate::renderer) struct EntityWeatherLight {
     /// Luminance-normalized sky hue.
     pub(in crate::renderer) hue: [f32; 3],
     /// `r_snowSkyContribution` 0..1.
     pub(in crate::renderer) contribution: f32,
+    /// The part of the map's sun the weather takes; None with relighting, whose sun arrives dimmed.
+    pub(in crate::renderer) map_sun_cut: Option<f32>,
     /// Weather cover: a model has no lightmap page to read its sky share from.
     pub(in crate::renderer) field: Option<std::sync::Arc<crate::weather::CpuField>>,
 }
 
-impl EntityOvercast {
-    /// Overcast share of a model at `position` (render space).
+impl EntityWeatherLight {
+    /// Weather light share of a model at `position` (render space).
     fn share(&self, position: [f32; 3]) -> f32 {
         let open = self.field.as_ref().map_or(1.0, |field| field.surface_exposure(position));
         1.0 + (open.clamp(0.0, 1.0) - 1.0) * self.contribution
     }
 }
 
-impl PartialEq for EntityOvercast {
+impl PartialEq for EntityWeatherLight {
     fn eq(&self, other: &Self) -> bool {
-        self.hue == other.hue && self.contribution == other.contribution
+        self.hue == other.hue && self.contribution == other.contribution && self.map_sun_cut == other.map_sun_cut
             && match (&self.field, &other.field) {
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
                 (None, None) => true,
@@ -213,8 +215,8 @@ impl PartialEq for EntityOvercast {
 }
 
 impl EntityLightMemo {
-    pub(in crate::renderer) fn with_overcast(overcast: Option<EntityOvercast>) -> Self {
-        Self { last: None, overcast }
+    pub(in crate::renderer) fn with_weather_light(weather_light: Option<EntityWeatherLight>) -> Self {
+        Self { last: None, weather_light }
     }
 
     /// `origin` is the JKA-space lighting origin, as `sample_entity_classic_light` takes it.
@@ -234,8 +236,8 @@ impl EntityLightMemo {
         let mut light = sample_entity_classic_light(grid, origin, relight);
         if let Some(light) = light.as_mut() {
             // Baked light only, like the BSP lightmap; dynamic lights keep their color.
-            if let Some(overcast) = &self.overcast {
-                light.apply_overcast(overcast.hue, overcast.share(scene::render_position(origin)));
+            if let Some(weather_light) = &self.weather_light {
+                light.apply_weather_light(weather_light.hue, weather_light.share(scene::render_position(origin)), weather_light.map_sun_cut);
             }
             add_entity_dlights(
                 light,
@@ -416,18 +418,18 @@ pub(in crate::renderer) struct DynamicEntityLightingUniform {
     // vec4 each: mins (w = visible-plane code), maxs (w = plane distance),
     // linear rgb + depthForOpaque. Active when legacy_fog.params.w == 1.
     pub(in crate::renderer) local_fogs: [[f32;4];48],
-    // r_snowGroundLight: rgb = luminance-normalized sky hue, w = 1 + sky
-    // contribution while active. Trailing so no earlier offset moves; written by set_snow_overcast.
-    pub(in crate::renderer) snow_overcast: [f32;4],
+    // r_snowWeatherLight: rgb = luminance-normalized sky hue, w = 1 + sky
+    // contribution while active. Trailing so no earlier offset moves; written by set_weather_light.
+    pub(in crate::renderer) weather_light: [f32;4],
 }
 
 /// Byte offset of `sky_world`; prefix uploads stop here and the fog upload starts after it.
 pub(in crate::renderer) const ENTITY_SKY_WORLD_OFFSET: u64 =
     std::mem::offset_of!(DynamicEntityLightingUniform, sky_world) as u64;
 
-/// Byte offset of `snow_overcast`, written separately from the leading fields.
-pub(in crate::renderer) const ENTITY_SNOW_OVERCAST_OFFSET: u64 =
-    std::mem::offset_of!(DynamicEntityLightingUniform, snow_overcast) as u64;
+/// Byte offset of `weather_light`, written separately from the leading fields.
+pub(in crate::renderer) const ENTITY_WEATHER_LIGHT_OFFSET: u64 =
+    std::mem::offset_of!(DynamicEntityLightingUniform, weather_light) as u64;
 
 /// Byte offset of `local_fogs`, written separately from the leading fields.
 pub(in crate::renderer) const ENTITY_LOCAL_FOG_OFFSET: u64 =
@@ -479,7 +481,7 @@ impl DynamicEntityLightingUniform {
             studio_ambient:[0.0;4], studio_sun:[0.0;4], studio_sun_direction:[0.0;4],
             sky_world: [[0.0;4];8],
             local_fogs: [[0.0;4];48],
-            snow_overcast: [0.0;4],
+            weather_light: [0.0;4],
         }
     }
 }
@@ -589,6 +591,8 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// One lazy transfer allocation, retained across inactive frames. The
     /// active route and eligible draws, not cache residency, gate execution.
     pub(in crate::renderer) legacy_blend: Option<super::legacy_blend::LegacyModelBlend>,
+    /// Its pipelines, shared with the world's transfer and kept across resizes.
+    pub(in crate::renderer) legacy_blend_passes: Option<super::legacy_blend::TransferPasses>,
     /// Bounded banks: FP16 transfer, 8-bit transfer, and direct UNORM alias.
     /// Cleared together only on a real model pipeline configuration rebuild.
     pub(in crate::renderer) legacy_blend_pipelines: [LegacyBlendPipelineBank; 3],
@@ -626,9 +630,9 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// Relighting is on: entity light multiplies in linear space, as relit
     /// vertex-lit map props do, instead of rd-vanilla's byte product.
     pub(in crate::renderer) classic_light_linear: bool,
-    /// `r_snowGroundLight` while the snow ground is active, set with
+    /// `r_snowWeatherLight` while the snow ground is active, set with
     /// `entity_sun_relight`; None leaves classic entity light untouched.
-    pub(in crate::renderer) entity_snow_overcast: Option<EntityOvercast>,
+    pub(in crate::renderer) entity_weather_light: Option<EntityWeatherLight>,
     /// Runtime dynamic lights folded into classic entity lighting, set by the
     /// renderer each frame before `prepare`. Empty while dynamic lights are off.
     pub(in crate::renderer) entity_dlights: Vec<EntityDlight>,

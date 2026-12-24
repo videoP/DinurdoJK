@@ -34,7 +34,7 @@ struct PostSettings {
     float4 rain_occlusion; // min render X/Z, inverse heightfield extent X/Z
     float4 weather_look; // scattered puddle amount, wet grade amount, high-quality water, rain reaching camera (shared with RainyGlass lens exposure)
     float4 legacy_weather; // unused (0), spacedust haze, unused (0), 2D-precipitation-haze flag
-    float4 snow_haze; // x 2D snow haze density/cloud count (zero in froxel mode)
+    float4 snow_haze; // unused here
     float4 underwater; // water surface Y above a submerged camera (-1e30 when not submerged), absorption distance, promoted ocean plane Y (no-receiver volumetric fog), its square half-extent (0 = off)
     float4 cloud_foreground; // lit saber blade count, promoted ocean fog centre X/Z, 1 / sky-portal scale (0 = no portal depth bound, negative = unscaled portal that just hides clouds)
     float4 cloud_blades[16]; // per blade: ax, ay, bx, by (pixels); glow radius px, nearest distance
@@ -162,9 +162,7 @@ void cs_main(uint3 gid : SV_DispatchThreadID, uint local_index : SV_GroupIndex, 
     // invocations reach the barrier before tail lanes return.
     if (local_index == 0u) {
         shared_gust = 0.5;
-        // Gusts are shared by rain and snow. A snow-only frame must not
-        // default to full exposure just because the rain toggle is off.
-        let windy_haze = settings.rain.x > 0.5 || settings.snow_haze.x > 0.001;
+        let windy_haze = settings.rain.x > 0.5;
         if (windy_haze && mask_dims.x > 0u && mask_dims.y > 0u) {
             let centre_gid = min(
                 workgroup_id.xy * uint2(8u, 8u) + uint2(4u, 4u),
@@ -195,7 +193,7 @@ void cs_main(uint3 gid : SV_DispatchThreadID, uint local_index : SV_GroupIndex, 
     var exposure = 1.0;
     // Unlike the gust field, outdoor exposure is needed for every kind of
     // shelter-sensitive precipitation.
-    if (settings.rain.x > 0.5 || settings.snow_haze.x > 0.001) {
+    if (settings.rain.x > 0.5) {
         let uv = (float2(float(gid.x), float(gid.y)) + float2(0.5))
             / float2(float(mask_dims.x), float(mask_dims.y));
         let depth_dims = djk_dimensions(linear_depth_texture, 0);

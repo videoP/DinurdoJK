@@ -1,4 +1,4 @@
-// Blowing smoke sprites of r_snowDust 2 / r_sandDust 2: the "fog" particle cloud of
+// Blowing smoke sprites of snow and sand weather: the "fog" particle cloud of
 // TaystJK tr_WorldEffects.cpp (GPL-2.0), CWeatherParticleCloud::Render. The host
 // moves the particles (renderer/snow_clouds/smoke.rs). Drawn over the finished
 // scene, so walls hide them through the scene depth, which also softens the cut.
@@ -12,8 +12,8 @@ struct CloudView {
 struct SmokeParams {
     float4 right;  // half width along the turned camera axes, map units
     float4 up;
-    float4 color;  // lit colour
     float4 sprites[60]; // xyz render position, w alpha
+    float4 lights[60];  // lit colour
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<CloudView> view;
@@ -36,6 +36,7 @@ struct SmokeOut {
     [[vk::location(0)]] float2 uv : TEXCOORD0;
     [[vk::location(1)]] float3 world : TEXCOORD1;
     [[vk::location(2)]] float alpha : TEXCOORD2;
+    [[vk::location(3)]] nointerpolation float3 color : TEXCOORD3;
 };
 
 [shader("vertex")]
@@ -50,6 +51,7 @@ SmokeOut smoke_vs(uint vertex_index : SV_VulkanVertexID, uint instance_index : S
     o.position = sprite.w > 0.0 ? mul(view.view_proj, float4(o.world, 1.0)) : float4(0.0, 0.0, 0.0, 0.0);
     o.uv = corner;
     o.alpha = sprite.w;
+    o.color = smoke.lights[instance_index].rgb;
     return o;
 }
 
@@ -96,5 +98,5 @@ float4 smoke_fs(SmokeOut input) : SV_Target0 {
     if (room <= 0.0) { discard; }
     float opacity = smoke_texture.Sample(smoke_sampler, input.uv).r * input.alpha
         * saturate(room / SMOKE_SOFT) * smoothstep(SMOKE_NEAR, SMOKE_NEAR_FULL, eye);
-    return float4(smoke.color.rgb * opacity, opacity);
+    return float4(input.color * opacity, opacity);
 }

@@ -126,9 +126,6 @@ impl App {
         self.world_lighting_rows(rows, developer);
 
         self.sky_mode_row(rows);
-        if v.sky_backend == 2 && v.fast_sky == 0 {
-            rows.note("Ponlai cached sky supports SDR and HDR. Choose clouds on the Clouds page and weather under Atmosphere below. SDR caches the original global grade; view-dependent local tone and full-frame effects are not included.", Tone::Dim);
-        }
         self.sky_light_rows(rows, developer);
         let ponlai = v.sky_backend == 2 && v.fast_sky == 0 && !v.sky_fractal_override;
         let moon = v.sun_override || v.sky_backend == 1 || ponlai;
@@ -304,7 +301,6 @@ impl App {
         let s = &self.video.blue_water_environment;
         let e = Sky::default();
         rows.section("Atmosphere");
-        rows.note("Ponlai's upstream weather and haze. Changes recapture the sky and its reflection environment.", Tone::Faint);
         rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_sky_environment(|s| s.ponlai_weather = k.min(3) as u8) }),
             "Weather", "Upstream weather preset: cloud cover, density, light and haze. Fair is the upstream default.",
             "r_ponlaiWeather", &["Clear", "Fair", "Cloudy", "Overcast"], usize::from(s.ponlai_weather.min(3)));
@@ -350,8 +346,6 @@ impl App {
             tune!("Aerosol height", "Aerosol scale height (sky.weather.aerosolHeight).", "r_ponlaiAerosolHeight", aerosol_height, 0.2, 10.0, 0.01, true);
             tune!("Haze top scale", "Top of the haze's ground layer (sky.weather.topScale).", "r_ponlaiHazeTopScale", top_scale, 0.1, 5.0, 0.01, true);
             tune!("Haze width scale", "Width of the haze's ground layer (sky.weather.widthScale).", "r_ponlaiHazeWidthScale", width_scale, 0.2, 5.0, 0.01, true);
-        } else {
-            rows.note("Upstream haze tuning is available for Cloudy and Overcast; Clear and Fair use their authored atmosphere.", Tone::Faint);
         }
     }
 
@@ -359,7 +353,6 @@ impl App {
         let s = &self.video.blue_water_environment;
         let e = Sky::default();
         rows.section("Atmosphere");
-        rows.note("Shared relighting atmosphere; Blue Water also draws it as the sky. Changes recompute its lookup tables.", Tone::Faint);
         macro_rules! sky {
             ($label:literal, $help:literal, $field:ident, $lo:expr, $hi:expr, $step:expr) => {
                 rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.$field = n) }),

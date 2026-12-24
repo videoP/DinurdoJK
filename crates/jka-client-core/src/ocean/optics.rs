@@ -222,7 +222,6 @@ impl Resources {
         let depth = target(wgpu::TextureFormat::R32Float, "Ocean pre-surface linear depth");
         let water_distance = target(wgpu::TextureFormat::R32Float, "Blue Water bounded ray length in metres");
         let background = background_target(device, 1, 1);
-        let edges = crate::glass::edges::Resources::new(device, width, height, samples, &depth);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Ocean clamp sampler"), mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default()
@@ -236,7 +235,6 @@ impl Resources {
             contents: bytemuck::bytes_of(&crate::glass::settings().uniform([0.1; 3])),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let bind_group = bind(device, output_layout, &color, &depth, &sampler, &uniform, Some((&glass_uniform, &edges.field, &edges.mask, &background)), None);
         let capture_layout = make_layout(device, true, samples > 1);
         let shader = optics_shader(samples > 1, "");
         // The original underwater probe admits the near-plane point first.
@@ -273,8 +271,9 @@ impl Resources {
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
         ] });
         let blur_shader = SlangSource::new(slang_file!("passes/glass_blur"));
-        let [capture, capture_receiver, water_distance_capture, background_capture, blur_first, blur_next] =
-            crate::renderer::world::pipelines::build_pipelines("init-ocean-optics", [
+        let (edges, [capture, capture_receiver, water_distance_capture, background_capture, blur_first, blur_next]) = crate::renderer::both(
+            || crate::glass::edges::Resources::new(device, width, height, samples, &depth),
+            || crate::renderer::world::pipelines::build_pipelines("init-ocean-optics", [
                 &|| pipeline(device, &shader, &[&capture_layout, ocean_layout], "fs_capture", &[optical_format, wgpu::TextureFormat::R32Float], 1),
                 &|| pipeline(device, &shader, &[&capture_layout, ocean_layout], "fs_capture_receiver", &[optical_format, wgpu::TextureFormat::R32Float, optical_format], 1),
                 &|| pipeline(device, &distance_shader, &[&capture_layout, ocean_layout, &distance_layout],
@@ -282,7 +281,8 @@ impl Resources {
                 &|| pipeline(device, &shader, &[&capture_layout, ocean_layout], "fs_glass_background", &[optical_format], 1),
                 &|| pipeline(device, &blur_shader, &[&blur_layout], "fs_first", &[optical_format], 1),
                 &|| pipeline(device, &blur_shader, &[&blur_layout], "fs_next", &[optical_format], 1),
-            ]);
+            ]));
+        let bind_group = bind(device, output_layout, &color, &depth, &sampler, &uniform, Some((&glass_uniform, &edges.field, &edges.mask, &background)), None);
         let mut blur_groups = Vec::new();
         let mut blur_inputs = Vec::new();
         let mut blur_outputs = Vec::new();

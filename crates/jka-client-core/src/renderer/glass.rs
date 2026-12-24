@@ -53,10 +53,10 @@ impl Renderer {
             self.glass_world.as_mut().unwrap().settings = settings;
             return;
         }
-        self.glass_world = Some(self.glass_world_inputs(settings).build());
+        self.glass_world = Some(self.glass_world_inputs(settings, key).build());
     }
 
-    fn glass_world_inputs(&self, settings: crate::glass::Settings) -> WorldPipelineInputs {
+    pub(super) fn glass_world_inputs(&self, settings: crate::glass::Settings, key: (wgpu::TextureFormat, u32)) -> WorldPipelineInputs {
         let models = &self.dynamic_model_renderer;
         WorldPipelineInputs {
             device: self.device.clone(),
@@ -67,7 +67,7 @@ impl Renderer {
             ],
             model: (models.pipeline_layout.clone(), models.shader.clone()),
             skin: (models.skin_pipeline_layout.clone(), models.skin_shader.clone()),
-            key: (self.scene_format(), self.msaa_samples),
+            key,
             settings,
         }
     }
@@ -86,7 +86,7 @@ impl Renderer {
         let (width, height) = self.targets.render_size;
         let key = (width.max(1), height.max(1), self.msaa_samples, self.scene_format());
         if self.ocean_optics.key != key {
-            let job = PipelineJobKey::new("glass-optics", 0, pipeline_hash(&key));
+            let job = optics_job(key);
             if let Some(optics) = self.pipeline_jobs.take_ready::<crate::ocean::optics::Resources>(job) {
                 self.ocean_optics = optics;
             } else if self.pipeline_jobs.is_failed(job) {
@@ -105,13 +105,13 @@ impl Renderer {
         }
         let key = (self.scene_format(), self.msaa_samples);
         if self.glass_world.as_ref().is_none_or(|glass| glass.key != key) {
-            let job = PipelineJobKey::new("glass-world", 0, pipeline_hash(&key));
+            let job = world_job(key);
             if let Some(glass) = self.pipeline_jobs.take_ready::<WorldPipeline>(job) {
                 self.glass_world = Some(glass);
             } else if self.pipeline_jobs.is_failed(job) {
                 failed += 1;
             } else {
-                let inputs = self.glass_world_inputs(settings);
+                let inputs = self.glass_world_inputs(settings, key);
                 self.pipeline_jobs.request(job, "glass transmission", move || inputs.build());
             }
         }
@@ -122,8 +122,18 @@ impl Renderer {
     }
 }
 
+/// Builds `ocean::optics::Resources` for (width, height, samples, format).
+pub(super) fn optics_job(key: (u32, u32, u32, wgpu::TextureFormat)) -> PipelineJobKey {
+    PipelineJobKey::new("glass-optics", 0, pipeline_hash(&key))
+}
+
+/// Builds the glass world pipelines for a scene target.
+pub(super) fn world_job(key: (wgpu::TextureFormat, u32)) -> PipelineJobKey {
+    PipelineJobKey::new("glass-world", 0, pipeline_hash(&key))
+}
+
 /// Owned handles, so the pipelines can be built on a worker.
-struct WorldPipelineInputs {
+pub(super) struct WorldPipelineInputs {
     device: wgpu::Device,
     /// Camera, surface and optics.
     layouts: [wgpu::BindGroupLayout; 3],
@@ -134,7 +144,7 @@ struct WorldPipelineInputs {
 }
 
 impl WorldPipelineInputs {
-    fn build(self) -> WorldPipeline {
+    pub(super) fn build(self) -> WorldPipeline {
         let Self { device, layouts: [camera_layout, surface_layout, optics_layout], model, skin, key, settings } = self;
         println!(
             "Liquid glass transmission: shared BSP/model optics"

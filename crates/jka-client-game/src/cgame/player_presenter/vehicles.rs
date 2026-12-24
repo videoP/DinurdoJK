@@ -642,6 +642,8 @@ impl PlayerPresenter {
             let (Some(start), Some(end)) = (endpoint("*binder_l"), endpoint("*binder_r")) else { continue; };
             if (0..3).map(|i| (start[i] - end[i]).powi(2)).sum::<f32>() < 1.0 { continue; }
             draws.push(crate::fx::system::FxDraw::Lightning {
+                style: 2, // Pod binders keep the original compute look.
+                contact: crate::fx::system::LightningContact::Cast(0),
                 start, end, width: 2.25, chaos: 0.75,
                 seed: f32::from(number) * 17.0 + now as f32 * 0.001,
                 rgba: [74, 120, 255, 255], shader: Arc::clone(shader),

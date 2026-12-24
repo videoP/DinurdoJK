@@ -22,7 +22,7 @@ pub struct Settings {
     pub other: bool,
 }
 impl Default for Settings {
-    fn default() -> Self { Self { density: 1.0, material_filter: true,
+    fn default() -> Self { Self { density: 0.0, material_filter: true,
         min_depth: 1.5, max_depth: 30.0, max_slope: 60.0, distance: 0.0, skip_lods: 0,
         sand: true,
         rock: true,
@@ -58,7 +58,7 @@ impl Settings {
         }
     }
     pub fn sanitize(mut self) -> Self {
-        self.density = if self.density.is_finite() { self.density.clamp(0.0, Self::DENSITY_MAX) } else { 1.0 };
+        self.density = if self.density.is_finite() { self.density.clamp(0.0, Self::DENSITY_MAX) } else { 0.0 };
         self.min_depth = if self.min_depth.is_finite() { self.min_depth.clamp(0.0, 300.0) } else { 1.5 };
         self.max_depth = if self.max_depth.is_finite() { self.max_depth.clamp(self.min_depth, 300.0) } else { 30.0_f32.max(self.min_depth) };
         self.max_slope = if self.max_slope.is_finite() { self.max_slope.clamp(0.0, 90.0) } else { 60.0 };

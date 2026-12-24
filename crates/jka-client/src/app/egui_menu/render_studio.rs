@@ -186,7 +186,7 @@ impl App {
         }).unwrap_or((1280,720));
         let video=crate::ui::VideoSettings{draw_fps:0,draw_timer:false,..self.video};
         let ctx=crate::ui::HudRectContext::new(self.movement_keys_hud,&video,&self.perf,
-            self.threads.len(),&self.japro_cg,self.strafe_helper,false,[0.,0.],2);
+            crate::ui::ThreadPerfStats::listed_count(&self.threads),&self.japro_cg,self.strafe_helper,false,[0.,0.],2);
         let defaults=crate::ui::HudLayout::default();
         let grid=self.render_studio.hud_layout.grid_size.clamp(1.,64.);
         if !self.render_studio.hud_layout.snap_to_grid {return;}
@@ -223,7 +223,7 @@ impl App {
         let score_mode=self.render_studio.sources.first()
             .map_or(2,|source|if source.playback.client_game.gametype()==3 {3}else{2});
         let ctx=HudRectContext::new(self.movement_keys_hud,&video,&self.perf,
-            self.threads.len(),&self.japro_cg,self.strafe_helper,false,
+            crate::ui::ThreadPerfStats::listed_count(&self.threads),&self.japro_cg,self.strafe_helper,false,
             [0.,0.],score_mode);
         let defaults=self.render_studio.hud_settings.clone();
         let effective=self.render_studio.timeline.demo_at(self.render_studio.timeline_time())
@@ -473,7 +473,7 @@ impl App {
                 }).unwrap_or((1280,720));
                 let video=crate::ui::VideoSettings{draw_fps:0,draw_timer:false,..self.video};
                 let ctx=crate::ui::HudRectContext::new(self.movement_keys_hud,&video,&self.perf,
-                    self.threads.len(),&self.japro_cg,self.strafe_helper,false,[0.,0.],2);
+                    crate::ui::ThreadPerfStats::listed_count(&self.threads),&self.japro_cg,self.strafe_helper,false,[0.,0.],2);
                 let mut unit=layout;unit.scale=1.;
                 let base=studio_hud_reference_rect(id,unit,&ctx,w,h);
                 layout.scale=crate::ui::snap_hud_dimensions_scale([base.width,base.height],

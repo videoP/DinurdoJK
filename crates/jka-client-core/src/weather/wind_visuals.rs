@@ -167,6 +167,18 @@ impl WindVisualSystem {
         self.wisp_pipeline = None;
     }
 
+    /// Request the pipelines in use for another scene target. After the usual rebuild
+    /// the owner finds them by their job key.
+    pub fn prewarm_scene_target(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32,
+    ) {
+        if self.mote_pipeline.is_none() { return; }
+        let current = (self.render_format, self.render_samples, self.mote_pipeline.take(), self.wisp_pipeline.take());
+        (self.render_format, self.render_samples) = (format, samples);
+        self.ensure_render_pipelines(jobs, device);
+        (self.render_format, self.render_samples, self.mote_pipeline, self.wisp_pipeline) = current;
+    }
+
     pub fn ensure_render_pipelines(
         &mut self,
         jobs: &mut PipelineJobManager,

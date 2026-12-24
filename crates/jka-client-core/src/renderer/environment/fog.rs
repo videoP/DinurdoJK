@@ -57,11 +57,7 @@ impl Renderer {
                 },
                 self.weather.rain.intensity.shader_value(),
                 self.weather.rain.haze_strength(),
-                if !self.weather_uses_2d_haze() {
-                    self.legacy_snow_density()
-                } else {
-                    0.0
-                },
+                0.0,
             ],
             rain_occlusion,
             rain_wind: [

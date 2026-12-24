@@ -37,9 +37,12 @@ pub fn set_grass_requested(requested: bool) { GRASS_ACTORS.store(requested, Orde
 static GROUND_FOG_ACTORS: AtomicBool = AtomicBool::new(false);
 pub fn set_ground_fog_requested(requested: bool) { GROUND_FOG_ACTORS.store(requested, Ordering::Relaxed); }
 pub fn ground_fog_requested() -> bool { GROUND_FOG_ACTORS.load(Ordering::Relaxed) }
-/// Evaluate the shared wake joints (river, Ninja ocean, grass and/or ground fog consumers).
+/// Set while the snow or sand ground shows where feet come down.
+static FOOTFALL_ACTORS: AtomicBool = AtomicBool::new(false);
+pub fn set_footfalls_requested(requested: bool) { FOOTFALL_ACTORS.store(requested, Ordering::Relaxed); }
+/// Evaluate the shared wake joints (river, Ninja ocean, grass, ground fog and/or footfall consumers).
 pub fn wake_joints_requested() -> bool {
-    GRASS_ACTORS.load(Ordering::Relaxed) || ground_fog_requested() || wake_enabled() && (actor_capture_requested() || OCEAN_ACTORS.load(Ordering::Relaxed))
+    GRASS_ACTORS.load(Ordering::Relaxed) || ground_fog_requested() || FOOTFALL_ACTORS.load(Ordering::Relaxed) || wake_enabled() && (actor_capture_requested() || OCEAN_ACTORS.load(Ordering::Relaxed))
 }
 /// The followed player (entity id), owner of the player-following Ninja fields
 /// (Coast window, Source-lake wake window). u32::MAX = none (free camera).
@@ -409,7 +412,7 @@ pub struct Snapshot<'a> {
 /// Actual source categories; never treat a missile or mover as a skeletal player.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActorKind { Player = 0, Mover = 1, Missile = 2, FogMover = 3, FogMissile = 4,
+pub enum ActorKind { Player = 0, Mover = 1, Missile = 2,
     /// One point of a weapon ripple (`WakeImpacts`); ids after `MAX_TRACKS`.
     Impact = 5,
     /// A missile's swept box this frame, for river solver bodies only (the
@@ -429,8 +432,6 @@ const HISTORY_IDS: usize = MAX_TRACKS + IMPACT_TRACKS;
 /// Stable source slots for the humanoid joints selected by the river reference.
 const RIVER_TRACKED_BONE_COUNT: usize = 12;
 pub const RIVER_BONE_COUNT: usize = RIVER_TRACKED_BONE_COUNT + 2;
-/// Calves and first index-finger joints used by the Fog_Mist overlap filter.
-pub const FOG_BONE_SLOTS: [usize; 4] = [2, 3, 12, 13];
 #[derive(Clone, Copy, Debug)]
 pub struct RiverBone {
     pub position_map: [f32; 3],

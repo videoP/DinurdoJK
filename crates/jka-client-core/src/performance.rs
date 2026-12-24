@@ -35,9 +35,11 @@ pub struct SceneSample {
 }
 pub static HITCH_SCENE: Mutex<Option<SceneSample>> = Mutex::new(None);
 
-pub const SPARK_BINS: usize = 96;
-pub const TOP_GPU_PASSES: usize = 6;
-static WINDOW_SECONDS: AtomicU8 = AtomicU8::new(2);
+pub const SPARK_BINS: usize = 72;
+pub const TOP_GPU_PASSES: usize = 5;
+/// Ten seconds, so the 0.1% low has its 1000 frames from 100 FPS up.
+pub const DEFAULT_WINDOW_SECONDS: u8 = 10;
+static WINDOW_SECONDS: AtomicU8 = AtomicU8::new(DEFAULT_WINDOW_SECONDS);
 static FREEZE_GRAPH: AtomicBool = AtomicBool::new(false);
 pub fn window_seconds() -> u8 { WINDOW_SECONDS.load(Ordering::Relaxed) }
 pub fn set_window_seconds(n: u8) { WINDOW_SECONDS.store(n.clamp(1, 10), Ordering::Relaxed); }
@@ -45,53 +47,69 @@ pub fn freeze_graph() -> bool { FREEZE_GRAPH.load(Ordering::Relaxed) }
 pub fn set_freeze_graph(value: bool) { FREEZE_GRAPH.store(value, Ordering::Relaxed); }
 
 /// `cg_drawFPS` bitmask. Each bit is one independent section of the single
-/// performance overlay; `1` alone keeps the TaystJK corner counter.
+/// performance overlay; `1` alone keeps the TaystJK corner counter. The menu
+/// levels are only named combinations of these bits.
 pub mod overlay {
-    pub const COUNTER: u8 = 1;
-    pub const STATS: u8 = 2;
-    pub const GRAPH: u8 = 4;
-    pub const CLIENT: u8 = 8;
-    pub const THREADS: u8 = 16;
-    pub const RENDERER: u8 = 32;
-    /// Windows PresentMon card; the ETW capture runs only while this is set.
-    pub const PRESENTMON: u8 = 64;
-    pub const ALL: u8 = 127;
-    /// Cards stacked in the right-hand column (2 Hz telemetry, transient UI).
-    pub const COLUMN: u8 = STATS | CLIENT | THREADS | PRESENTMON;
+    pub const COUNTER: u16 = 1;
+    /// FPS, 1% low, phase graph, CPU / GPU / VRAM bars.
+    pub const CARD: u16 = 2;
+    pub const GRAPH: u16 = 4;
+    pub const CLIENT: u16 = 8;
+    pub const THREADS: u16 = 16;
+    pub const RENDERER: u16 = 32;
+    /// Present mode from Windows PresentMon (ETW).
+    pub const PRESENT: u16 = 64;
+    pub const BREAKDOWN: u16 = 128;
+    pub const SYSTEM: u16 = 256;
+    /// In no level: static information, for screenshots only.
+    pub const RESOLUTION: u16 = 512;
+    pub const LATENCY: u16 = 1024;
+    pub const ALL: u16 = 2047;
+    /// Sections stacked in the right-hand column (2 Hz telemetry, transient UI).
+    pub const COLUMN: u16 = CARD | BREAKDOWN | LATENCY | PRESENT | RESOLUTION | SYSTEM | THREADS | CLIENT;
     /// Sections the render thread builds into its own 30 Hz vertex buffer.
-    pub const RENDER_THREAD: u8 = GRAPH | RENDERER;
+    pub const RENDER_THREAD: u16 = GRAPH | RENDERER;
 
-    pub const SECTIONS: [(u8, &str, &str); 7] = [
-        (COUNTER, "FPS counter", "Compact corner counter. Hidden while a right-hand card is shown."),
-        (STATS, "Frame stats", "Average, 1% / 0.1% lows, percentiles, peak sparkline, CPU phases and top GPU passes."),
-        (GRAPH, "Frame-time graph", "Bottom strip: worst frame per column with CPU phase split, plus the GPU frame lane."),
-        (CLIENT, "Client / input", "Client and cgame timings, Ghoul2, effects and mouse input latency."),
-        (THREADS, "Threads", "CPU per live thread, paged with r_perfThreadPage. Samples threads only while shown."),
-        (RENDERER, "Renderer counters", "Named GPU passes, shader binds, culling and pipeline statistics (queries only while shown)."),
-        (PRESENTMON, "PresentMon (Windows)", "Present mode (flip/composed/copy), displayed or discarded, GPU busy and present-to-display from Windows ETW. Captures only while shown; may need admin or Performance Log Users."),
+    pub const SECTIONS: [(u16, &str, &str); 11] = [
+        (COUNTER, "FPS counter", "Corner number. Hidden while any other right-hand section is shown."),
+        (CARD, "Frame card", "FPS, 1% low, frame graph split by phase, CPU, GPU and VRAM. Turns GPU timing on while shown, which costs a little frame time."),
+        (BREAKDOWN, "Breakdown", "Render thread time by phase, game thread, 0.1% low and the slowest GPU passes. Turns GPU timing on while shown."),
+        (LATENCY, "Input latency", "Mouse input to screen, split into simulation, view latch, present and display. The display part comes from a Windows trace (PresentMon) and may need admin or Performance Log Users."),
+        (PRESENT, "Present mode", "Legacy flip, independent flip, composed and so on, from a Windows trace (PresentMon). May need admin or Performance Log Users."),
+        (SYSTEM, "System", "RAM, world draws and map."),
+        (GRAPH, "Large frame graph", "Frame times along the bottom of the screen, each column split by phase."),
+        (THREADS, "Threads", "CPU cores in use by thread group, then every live thread. Paged with r_perfThreadPage. Samples threads only while shown."),
+        (CLIENT, "Client and effects", "Client frame, Ghoul2, effects and event worker timings."),
+        (RENDERER, "Renderer counters", "GPU passes, percentiles, shader binds, culling and pipeline statistics. Turns GPU timing and queries on while shown."),
+        (RESOLUTION, "Resolution", "Render size. Not part of any level."),
     ];
-    /// "Full" leaves PresentMon out: it starts a Windows ETW session.
-    pub const PRESETS: [(u8, &str); 6] = [
-        (0, "Off"), (COUNTER, "FPS"), (STATS, "Stats"), (COUNTER | GRAPH, "FPS + graph"),
-        (STATS | GRAPH, "Stats + graph"), (STATS | GRAPH | CLIENT | THREADS | RENDERER, "Full"),
+    pub const FULL: u16 = CARD | BREAKDOWN | LATENCY | PRESENT | SYSTEM;
+    pub const DEVELOPER: u16 = FULL | GRAPH | THREADS | CLIENT | RENDERER;
+    pub const PRESETS: [(u16, &str); 5] = [
+        (0, "Off"), (COUNTER, "FPS"), (CARD, "Basic"), (FULL, "Full"), (DEVELOPER, "Developer"),
     ];
 
-    pub fn sanitize(value: u8) -> u8 { value & ALL }
-    pub fn column(flags: u8) -> bool { flags & COLUMN != 0 }
-    pub fn counter(flags: u8) -> bool { flags & COUNTER != 0 && !column(flags) }
+    pub fn sanitize(value: u16) -> u16 { value & ALL }
+    pub fn column(flags: u16) -> bool { flags & COLUMN != 0 }
+    pub fn counter(flags: u16) -> bool { flags & COUNTER != 0 && !column(flags) }
     /// What occupies the top-right corner, in the old `cg_drawFPS` terms other
-    /// HUD elements stack against: 0 nothing, 1 counter row, 2 card column.
-    pub fn corner(flags: u8) -> u8 {
+    /// HUD elements stack against: 0 nothing, 1 counter row, 2 section column.
+    pub fn corner(flags: u16) -> u8 {
         if column(flags) { 2 } else if counter(flags) { 1 } else { 0 }
     }
-    /// Shared cadence history feeds the stats card and the graph.
-    pub fn history(flags: u8) -> bool { flags & (STATS | GRAPH) != 0 }
-    pub fn preset_label(flags: u8) -> Option<&'static str> {
+    /// Shared cadence history feeds the card, breakdown, graph and percentiles.
+    pub fn history(flags: u16) -> bool { flags & (CARD | BREAKDOWN | GRAPH | RENDERER) != 0 }
+    /// Sections that show GPU times; timestamps run only while one is up
+    /// (or `r_gpuTimings 1`).
+    pub fn gpu_timing(flags: u16) -> bool { flags & (CARD | BREAKDOWN | RENDERER) != 0 }
+    /// Sections fed by the PresentMon ETW session.
+    pub fn presentmon(flags: u16) -> bool { flags & (PRESENT | LATENCY) != 0 }
+    pub fn preset_label(flags: u16) -> Option<&'static str> {
         PRESETS.iter().find(|(v, _)| *v == flags).map(|(_, label)| *label)
     }
     /// Next/previous preset for menu cycling; a custom mask steps to the
     /// nearest preset in that direction.
-    pub fn step_preset(flags: u8, direction: i32) -> u8 {
+    pub fn step_preset(flags: u16, direction: i32) -> u16 {
         let n = PRESETS.len() as i32;
         let index = match PRESETS.iter().position(|(v, _)| *v == flags) {
             Some(i) => (i as i32 + direction).rem_euclid(n),
@@ -133,6 +151,8 @@ pub struct GpuPassCost {
 pub struct GpuSummary {
     // Only a real Frame query, not the fallback sum of selected passes.
     pub frame_span_ms: Option<f32>,
+    /// Mean of the Frame queries read back in the last second.
+    pub mean_ms: Option<f32>,
     pub readback_age_ms: Option<f32>,
     pub ranked: [GpuPassCost; TOP_GPU_PASSES],
     pub ranked_count: usize,
@@ -141,15 +161,18 @@ pub struct GpuSummary {
 #[derive(Clone, Copy, Debug)]
 pub struct HudHistory {
     pub distribution: Distribution,
-    // Oldest to newest; zero denotes an empty time bucket, never a zero-ms frame.
-    pub peak_ms: [f32; SPARK_BINS],
+    /// Oldest to newest: phases of the worst frame in each time bucket. They
+    /// sum to that frame's time; all zero denotes an empty bucket.
+    pub bins: [[f32; 6]; SPARK_BINS],
+    /// Mean phases over the last second; they sum to the mean frame time.
+    pub phase_ms: [f32; 6],
     pub axis_ms: f32,
     pub gpu: GpuSummary,
 }
 impl Default for HudHistory {
     fn default() -> Self {
-        Self { distribution: Distribution::default(), peak_ms: [0.0; SPARK_BINS],
-            axis_ms: 1.0, gpu: GpuSummary::default() }
+        Self { distribution: Distribution::default(), bins: [[0.0; 6]; SPARK_BINS],
+            phase_ms: [0.0; 6], axis_ms: 1.0, gpu: GpuSummary::default() }
     }
 }
 
@@ -160,7 +183,38 @@ pub fn percentile(sorted: &[f32], p: f32) -> f32 {
     sorted[i] + (sorted[(i + 1).min(sorted.len()-1)] - sorted[i]) * pos.fract()
 }
 
-/// `sorted` contains only finite positive frame durations, sorted ascending.
+/// Order `values` just enough for [`distribution`]: P50 and its neighbour in
+/// place and everything from P80 up sorted. A full sort of a ten-second window
+/// at thousands of FPS would itself be a visible hitch on the render thread.
+pub fn sort_for_distribution(values: &mut [f32]) {
+    let n = values.len();
+    if n < 64 {
+        values.sort_unstable_by(f32::total_cmp);
+        return;
+    }
+    let tail = ((n - 1) as f32 * 0.80) as usize;
+    let mid = ((n - 1) as f32 * 0.50) as usize;
+    values.select_nth_unstable_by(tail, f32::total_cmp);
+    values[tail..].sort_unstable_by(f32::total_cmp);
+    values[..tail].select_nth_unstable_by(mid, f32::total_cmp);
+    values[mid + 1..tail].select_nth_unstable_by(0, f32::total_cmp);
+}
+
+/// What holds the frame rate back, for the "limit" tag. `cpu_ms` is render
+/// thread work without the acquire and Present calls, which mostly wait.
+/// `None` when neither side fills the frame (FPS cap, vsync, compositor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit { Cpu, Gpu }
+pub fn limit(frame_ms: f32, cpu_ms: f32, gpu_ms: Option<f32>) -> Option<Limit> {
+    let full = frame_ms * 0.85;
+    if !(full > 0.0) { return None; }
+    if gpu_ms.is_some_and(|gpu| gpu >= full && gpu >= cpu_ms) { return Some(Limit::Gpu); }
+    // Present always costs some CPU too, so work alone never reaches 85%.
+    (cpu_ms >= frame_ms * 0.65).then_some(Limit::Cpu)
+}
+
+/// `sorted` holds finite positive frame durations ordered by
+/// [`sort_for_distribution`] (or fully sorted ascending).
 pub fn distribution(sorted: &[f32], latest_ms: f32) -> Distribution {
     if sorted.is_empty() { return Distribution::default(); }
     let mean_ms = (sorted.iter().map(|&ms| f64::from(ms)).sum::<f64>() / sorted.len() as f64) as f32;
@@ -239,13 +293,35 @@ mod tests {
         assert_eq!(corner(GRAPH | RENDERER), 0);
         assert_eq!(corner(COUNTER | THREADS), 2);
         assert_eq!(step_preset(0, 1), COUNTER);
-        let full = STATS | GRAPH | CLIENT | THREADS | RENDERER;
-        assert_eq!(full, 62);
-        assert_eq!(corner(PRESENTMON), 2);
-        assert_eq!(step_preset(full, 1), 0);
-        assert_eq!(step_preset(0, -1), full);
-        assert_eq!(step_preset(THREADS, 1), full);
-        assert_eq!(step_preset(THREADS, -1), STATS | GRAPH);
+        assert_eq!((FULL, DEVELOPER), (1474, 1534));
+        assert_eq!(corner(PRESENT), 2);
+        assert_eq!(step_preset(DEVELOPER, 1), 0);
+        assert_eq!(step_preset(0, -1), DEVELOPER);
+        assert_eq!(step_preset(THREADS, 1), FULL);
+        assert_eq!(step_preset(THREADS, -1), CARD);
+        assert_eq!(SECTIONS.iter().fold(0, |all, (bit, _, _)| all | bit), ALL);
+        assert!(PRESETS.iter().all(|(flags, _)| flags & RESOLUTION == 0));
+    }
+    #[test]
+    fn partial_sort_matches_full_sort() {
+        for n in [1usize, 2, 63, 64, 65, 1000, 4097] {
+            let values: Vec<f32> = (0..n).map(|i| ((i * 7919) % 4099) as f32 * 0.01 + 1.0).collect();
+            let (mut full, mut part) = (values.clone(), values);
+            full.sort_unstable_by(f32::total_cmp);
+            sort_for_distribution(&mut part);
+            let (a, b) = (distribution(&full, 1.0), distribution(&part, 1.0));
+            assert_eq!([a.p50_ms, a.p80_ms, a.p95_ms, a.p99_ms, a.worst_ms],
+                [b.p50_ms, b.p80_ms, b.p95_ms, b.p99_ms, b.worst_ms], "{n}");
+            assert_eq!((a.low_1_fps, a.low_01_fps), (b.low_1_fps, b.low_01_fps), "{n}");
+        }
+    }
+    #[test]
+    fn limit_needs_a_full_frame() {
+        assert_eq!(limit(4.2, 2.1, Some(3.9)), Some(Limit::Gpu));
+        assert_eq!(limit(4.2, 4.0, Some(3.9)), Some(Limit::Cpu));
+        assert_eq!(limit(16.6, 2.1, Some(3.9)), None);
+        assert_eq!(limit(4.2, 4.0, None), Some(Limit::Cpu));
+        assert_eq!(limit(0.0, 0.0, None), None);
     }
     #[test]
     fn early_submit_not_double_counted() {

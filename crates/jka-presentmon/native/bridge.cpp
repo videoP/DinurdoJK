@@ -16,7 +16,7 @@
 #include "PresentMonTraceSession.hpp"
 #include "bridge.h"
 
-static_assert(sizeof(DinPmSample) == 120);
+static_assert(sizeof(DinPmSample) == 136);
 
 static constexpr wchar_t kSessionPrefix[] = L"DinurdoJK-PresentMon-";
 
@@ -158,6 +158,17 @@ EXPORT uint32_t din_pm_poll(void* handle, DinPmSample* out) noexcept {
             if (!p->IsCompleted || p->FinalState == PresentResult::Unknown) { ++s.invalid; continue; }
             if (p->FinalState == PresentResult::Presented) ++s.presented;
             else if (p->FinalState == PresentResult::Discarded) ++s.discarded;
+            uint64_t shown = 0;
+            if (p->FinalState == PresentResult::Presented && p->PresentStartTime) {
+                for (const auto& display : p->Displayed) {
+                    if (display.second >= p->PresentStartTime && (!shown || display.second < shown))
+                        shown = display.second;
+                }
+                if (shown) {
+                    s.display_ticks += shown - p->PresentStartTime;
+                    ++s.display_count;
+                }
+            }
             // Separate swapchains may be dequeued out of QPC order.
             if (!p->PresentStartTime || p->PresentStartTime < s.present_qpc) continue;
             s.present_qpc = p->PresentStartTime;
@@ -170,19 +181,12 @@ EXPORT uint32_t din_pm_poll(void* handle, DinPmSample* out) noexcept {
             s.present_flags = p->PresentFlags;
             s.flags = p->SupportsTearing ? 4u : 0u;
             s.gpu_ticks = 0;
-            s.displayed_qpc = 0;
+            s.displayed_qpc = shown;
             if (p->GpuFrameCompleted && p->GPUStartTime && p->ReadyTime >= p->GPUStartTime && p->GPUDuration) {
                 s.gpu_ticks = p->GPUDuration;
                 s.flags |= 1;
             }
-            if (p->FinalState == PresentResult::Presented) {
-                for (const auto& display : p->Displayed) {
-                    if (display.second >= s.present_qpc &&
-                        (!s.displayed_qpc || display.second < s.displayed_qpc))
-                        s.displayed_qpc = display.second;
-                }
-                if (s.displayed_qpc) s.flags |= 2;
-            }
+            if (shown) s.flags |= 2;
         }
         c.events.clear();
         c.processes.clear();

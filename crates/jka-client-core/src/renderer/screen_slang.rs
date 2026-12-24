@@ -147,6 +147,8 @@ pub enum ScreenShader {
     SsrVisibility,
     SsrVisibilityMsaa,
     CullDebug,
+    /// Static world depth before the main pass (world/ground_occluders.rs).
+    GroundOccluder,
     /// World depth, rain, Hi-Z and sky-normal prepasses.
     DepthPrepass,
     /// Cascaded sun shadow and sky admission casters.
@@ -207,6 +209,7 @@ impl ScreenShader {
             SsrVisibility => (slang!("post_ui/ssr_visibility"), &[&[0, 1]]),
             SsrVisibilityMsaa => (slang!("post_ui/ssr_visibility_msaa"), &[&[0, 1]]),
             CullDebug => (slang!("lighting/cull_debug"), &[CAMERA, &[0]]),
+            GroundOccluder => (slang!("passes/ground_occluder"), &[CAMERA]),
             DepthPrepass => (slang!("lighting/depth_prepass"), &[CAMERA, SURFACE, &[0, 1, 2]]),
             ShadowCaster => (slang!("lighting/shadow"), &[&[0], SURFACE]),
             Rain => (slang!("sky_weather/rain"), &[CAMERA, &[0, 1]]),

@@ -7,7 +7,7 @@ use crate::renderer::{
     create_rain_depth_prepass_pipeline,
     create_gamma_post_bind_group,
     create_gamma_post_pipeline, create_hiz_build_bind_group, create_hiz_prepass_pipeline,
-    create_hiz_reduce_bind_groups, create_planar_debug_pipeline,
+    create_hiz_reduce_bind_groups,
     create_planar_reflection_resources, create_post_bind_group,
     create_shadow_mask_pipeline, create_shadow_pipeline,
     create_shadow_resources, create_shadow_translucent_pipeline, create_sky_admission_pipeline,
@@ -62,13 +62,19 @@ struct StartupUiAssets {
 impl StartupUiAssets {
     fn load(base: &Path, game: Option<&Path>, wide: bool) -> Self {
         let started = Instant::now();
-        let result = Self {
-            font: load_ui_font_texture(base, game),
-            hud: super::overlay::load_ui_proportional_font(base, game, "ocr_a"),
-            clean: load_ui_clean_font(base, game),
-            splash: load_ui_loading_texture(base, game, None, wide),
-            unknown: load_ui_unknown_map_texture(base, game, wide),
-        };
+        let result = thread::scope(|scope| {
+            let hud = scope.spawn(|| super::overlay::load_ui_proportional_font(base, game, "ocr_a"));
+            let clean = scope.spawn(|| load_ui_clean_font(base, game));
+            let splash = scope.spawn(|| load_ui_loading_texture(base, game, None, wide));
+            let unknown = scope.spawn(|| load_ui_unknown_map_texture(base, game, wide));
+            Self {
+                font: load_ui_font_texture(base, game),
+                hud: hud.join().expect("UI asset loader"),
+                clean: clean.join().expect("UI asset loader"),
+                splash: splash.join().expect("UI asset loader"),
+                unknown: unknown.join().expect("UI asset loader"),
+            }
+        });
         rverbose!(1, "[RENDER INIT] CPU UI assets {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
         result
     }
@@ -131,6 +137,7 @@ impl Renderer {
         shared: Option<(wgpu::Adapter, Arc<DeviceImages>, wgpu::SurfaceConfiguration)>,
     ) -> Result<Self, String> {
         let offscreen = shared.is_some();
+        let _starting = (!offscreen).then(crate::pipeline_jobs::RendererStarting::begin);
         let size = shared.as_ref().map_or_else(|| window.inner_size(), |(_,_,c)|
             winit::dpi::PhysicalSize::new(c.width, c.height));
         let wide_ui = size.width as f32 / size.height.max(1) as f32 >= 1.5;
@@ -150,6 +157,14 @@ impl Renderer {
                 init_phase = Instant::now();
             }};
         }
+        // Start a block on its own thread with clones of the named handles.
+        macro_rules! start {
+            ($name:literal, [$($handle:ident),* $(,)?], $work:expr) => {{
+                $(let $handle = $handle.clone();)*
+                super::startup_jobs::start($name, move || $work)
+            }};
+        }
+        let mut init_jobs: Vec<(&'static str, f64)> = Vec::new();
         let adapter_started = Instant::now();
         let adapter = if let Some((adapter,_,_)) = &shared { adapter.clone() }
             else { crate::renderer::gpu_adapter::select(&instance, &surface, gpu_adapter_mode).await? };
@@ -656,7 +671,7 @@ impl Renderer {
                 })
             })
             .collect();
-        let surface_deformation = SurfaceDeformationGpu::new(&device);
+        let surface_deformation = start!("surface-deformation", [device], SurfaceDeformationGpu::new(&device));
         let camera_layout_entries = crate::foliage::camera_layout_entries();
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("camera layout"),
@@ -714,7 +729,7 @@ impl Renderer {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
                 texture_entry(35),
                 texture_entry(38), // Independent adaptive celestial detail atlas.
-                texture_entry(39), // Overcast sky share (overcast_sky.rs).
+                texture_entry(39), // Weather light sky share (weather_light_sky.rs).
                 wgpu::BindGroupLayoutEntry { binding: 37, visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
             ];
@@ -749,7 +764,7 @@ impl Renderer {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }, count: None },
                 texture_entry(35),
                 texture_entry(38), // Independent adaptive celestial detail atlas.
-                texture_entry(39), // Overcast sky share (overcast_sky.rs).
+                texture_entry(39), // Weather light sky share (weather_light_sky.rs).
                             uniform_entry(
                         21,
                         wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
@@ -798,19 +813,12 @@ impl Renderer {
             false,
         )?;
         init_mark!("camera layouts/buffers/planar reflection");
-        let planar_debug_shader = crate::renderer::slang_source::no_module(&device);
         let planar_debug_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("JKA planar reflection debug preview pipeline layout"),
                 bind_group_layouts: &[Some(&planar_reflection_layout)],
                 immediate_size: 0,
             });
-        let planar_debug_pipeline = create_planar_debug_pipeline(
-            &device,
-            &planar_debug_pipeline_layout,
-            &planar_debug_shader,
-            config.format,
-        );
         let cluster_compute_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("JKA clustered-light compute layout"),
@@ -913,7 +921,7 @@ impl Renderer {
                 bind_group_layouts: &[Some(&shadow_caster_layout), Some(&surface_layout)],
                 immediate_size: 0,
             });
-        let [shadow_pipeline, shadow_mask_pipeline, bevy_shadow_pipeline, bevy_shadow_sky_pipeline, bevy_shadow_mask_pipeline, bevy_shadow_translucent_pipeline] =
+        let shadow_pipelines = start!("shadow", [device, shadow_pipeline_layout, shadow_mask_pipeline_layout, shadow_shader],
             crate::renderer::world::pipelines::build_pipelines("init-shadow", [
                 &|| create_shadow_pipeline(
                     &device,
@@ -953,70 +961,36 @@ impl Renderer {
                     true,
                     depth_clip_control_supported,
                 ),
-            ]);
-        // Grass owns the canonical GodotGrass Perlin/domain-warp wind texture.
-        // Create it before weather so rain can reuse that exact GPU resource rather
-        // than generating or uploading a second copy of the same noise.
-        init_mark!("shadow layouts+pipelines");
-        let grass_renderer = GrassRenderer::new(
-            &device,
-            &queue,
-            &camera_layout,
-            &shadow_receiver_layout,
-            &shadow_caster_layout,
-            gpu_compaction_supported,
-            config.format,
-            msaa_samples,
-        );
-        init_mark!("grass renderer");
-        let surface_sprite_effect_renderer =
-            SurfaceSpriteEffectRenderer::new(&device, &camera_layout, config.format, msaa_samples);
-        let weather_assets = match jka_assets::pk3::AssetSearchPath::open_game(base, game) {
-            Ok(assets) => Some(assets),
-            Err(error) => {
-                eprintln!("[JKA WEATHER] RainyGlass disabled: asset VFS unavailable: {error}");
-                None
-            }
-        };
-        let mut weather = WeatherSystem::new(
-            &device,
-            &queue,
-            &camera_layout,
-            config.format,
-            msaa_samples,
-            grass_renderer.wind_noise_texture(),
-        );
-        let vanilla_wake_gpu = super::world::vanilla_wake::VanillaWakeGpu::new(&device);
-        let camera_bind_group = crate::foliage::scene_camera_group(&device, Some("camera bind group"), &camera_layout, &camera_buffer,
-                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()));
-        let entity_shadow = EntityShadowState::new(&device, &camera_layout,
-            &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler);
-        let fast_camera_bind_group = crate::foliage::scene_camera_group(&device, Some("JKA fast camera bind group"), &fast_camera_layout, &camera_buffer,
-                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()));
-        let planar_camera_bind_groups: Vec<wgpu::BindGroup> = planar_camera_buffers
-            .iter()
-            .enumerate()
-            .map(|(slot, buffer)| {
-                crate::foliage::scene_camera_group(&device, Some(&format!("JKA planar reflection camera bind group {slot}")), &camera_layout, buffer,
-                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()))
-            })
-            .collect();
-        let sky_portal_camera_bind_group = crate::foliage::scene_camera_group(&device, Some("JKA sky portal camera bind group"), &camera_layout, &sky_portal_camera_buffer,
-                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()));
-        init_mark!("sprites+weather");
-        let shadow_resources = create_shadow_resources(
-            &device,
-            &shadow_receiver_layout,
-            &shadow_caster_layout,
-            shadow_pipeline,
-            shadow_mask_pipeline,
-            bevy_shadow_pipeline,
-            bevy_shadow_mask_pipeline,
-            bevy_shadow_translucent_pipeline,
-            bevy_shadow_sky_pipeline,
-            weather.fog.legacy_control_buffer(),
-        );
-        init_mark!("shadow resources");
+            ]));
+        // Grass and rain read the same canonical GodotGrass Perlin/domain-warp
+        // wind texture: whichever comes first makes it.
+        init_mark!("shadow layouts");
+        let surface_format = config.format;
+        let wind_noise = Arc::new(std::sync::OnceLock::new());
+        let grass_renderer = start!("grass", [device, queue, camera_layout, shadow_receiver_layout, shadow_caster_layout, wind_noise],
+            GrassRenderer::new(
+                &device,
+                &queue,
+                &camera_layout,
+                &shadow_receiver_layout,
+                &shadow_caster_layout,
+                gpu_compaction_supported,
+                surface_format,
+                msaa_samples,
+                wind_noise.get_or_init(|| crate::grass::create_wind_noise(&device, &queue)).clone(),
+            ));
+        let surface_sprite_effect_renderer = start!("surface-sprites", [device, camera_layout],
+            SurfaceSpriteEffectRenderer::new(&device, &camera_layout, surface_format, msaa_samples));
+        let asset_base = base.to_path_buf();
+        let asset_game = game.map(Path::to_path_buf);
+        let weather_assets = start!("weather-assets", [asset_base, asset_game],
+            jka_assets::pk3::AssetSearchPath::open_game(&asset_base, asset_game.as_deref())
+                .map_err(|error| eprintln!("[JKA WEATHER] RainyGlass disabled: asset VFS unavailable: {error}"))
+                .ok());
+        let weather = start!("weather", [device, queue, camera_layout],
+            WeatherSystem::new(&device, &queue, &camera_layout, surface_format, msaa_samples,
+                wind_noise.get_or_init(|| crate::grass::create_wind_noise(&device, &queue))));
+        let vanilla_wake_gpu = start!("vanilla-wake", [device], super::world::vanilla_wake::VanillaWakeGpu::new(&device));
         let cluster_shader = crate::renderer::slang_source::no_module(&device);
         let cluster_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1024,7 +998,7 @@ impl Renderer {
                 bind_group_layouts: &[Some(&camera_layout), Some(&cluster_compute_layout)],
                 immediate_size: 0,
             });
-        let cluster_compute_pipeline =
+        let cluster_compute_pipeline = start!("cluster-lights", [device],
             screen_slang::compute(&device, ComputeShader::ClusterLights, &wgpu::ComputePipelineDescriptor {
                 label: Some("JKA clustered-light compute pipeline"),
                 layout: Some(&cluster_pipeline_layout),
@@ -1032,7 +1006,7 @@ impl Renderer {
                 entry_point: Some("cs_main"),
                 compilation_options: Default::default(),
                 cache: crate::pipeline_cache::get().as_ref(),
-            });
+            }));
         let lighting_settings_buffer =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("JKA clustered-light settings"),
@@ -1070,28 +1044,30 @@ impl Renderer {
         init_mark!("buffers+shader modules");
         let ocean_layout = crate::ocean::OceanGpu::create_render_layout(&device);
         let ocean_interaction = crate::ocean::interaction::InteractionGpu::new(&device);
-        let ocean_optics = crate::ocean::optics::Resources::new(
-            &device,
-            &cloud_shadow_layout,
-            &ocean_layout,
-            (1, 1, msaa_samples, config.format),
-        );
+        let ocean_optics = start!("ocean-optics", [device, cloud_shadow_layout, ocean_layout],
+            crate::ocean::optics::Resources::new(
+                &device,
+                &cloud_shadow_layout,
+                &ocean_layout,
+                (1, 1, msaa_samples, surface_format),
+            ));
         let ocean_inert_bind_group =
             crate::ocean::OceanGpu::create_inert_render_bind_group(&device, &ocean_layout);
         let missing_texture_data = crate::materials::missing_texture_data();
-        let lake_normal_data = super::textures::try_load_texture_asset(
-            base, game, "textures/japro/water_normal", false, false, false, "Lake normal map",
-        );
-        let lake_normal = if let Some(data) = lake_normal_data {
-            blue_water_gpu::lakes::LakePipeline::normal_map(
-                &device, &queue, &data.rgba, data.width, data.height,
-            )
-        } else {
-            eprintln!("Lake normal map: missing textures/japro/water_normal; using flat normal");
-            blue_water_gpu::lakes::LakePipeline::normal_map(
-                &device, &queue, &[128, 128, 255, 255], 1, 1,
-            )
-        };
+        let lake_normal = start!("lake-normal", [device, queue, asset_base, asset_game], {
+            let data = super::textures::try_load_texture_asset(&asset_base, asset_game.as_deref(),
+                "textures/japro/water_normal", false, false, false, "Lake normal map");
+            if let Some(data) = data {
+                blue_water_gpu::lakes::LakePipeline::normal_map(
+                    &device, &queue, &data.rgba, data.width, data.height,
+                )
+            } else {
+                eprintln!("Lake normal map: missing textures/japro/water_normal; using flat normal");
+                blue_water_gpu::lakes::LakePipeline::normal_map(
+                    &device, &queue, &[128, 128, 255, 255], 1, 1,
+                )
+            }
+        });
         init_mark!("ocean optics+spray");
         // Detail textures are permanently AUTO and intentionally lazy. Renderer
         // startup must not scan/decode the DT_* library before a BSP even exists.
@@ -1181,9 +1157,9 @@ impl Renderer {
             bind_group_layouts: &[Some(&ui_texture_layout)],
             immediate_size: 0,
         });
-        let ui_pipeline =
-            create_ui_pipeline(&device, &ui_pipeline_layout, &ui_shader, config.format,
-                super::ui_slang::UiShader::Ui);
+        let ui_pipeline = start!("ui", [device, ui_pipeline_layout, ui_shader],
+            create_ui_pipeline(&device, &ui_pipeline_layout, &ui_shader, surface_format,
+                super::ui_slang::UiShader::Ui));
         // CGame screen-space effects (for example CG_SaberClashFlare) must use
         // their authored JKA shader stage/blend, not the normal alpha-only HUD
         // pipeline. Pipelines are compiled lazily on the first requested blend.
@@ -1337,11 +1313,9 @@ impl Renderer {
             hdr_output.is_none() && config.format.is_srgb(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        let egui_renderer = egui_wgpu::Renderer::new(
-            &device,
-            if hdr_output.is_some() { wgpu::TextureFormat::Rgba8Unorm } else { config.format },
-            egui_wgpu::RendererOptions::default(),
-        );
+        let egui_format = if hdr_output.is_some() { wgpu::TextureFormat::Rgba8Unorm } else { config.format };
+        let egui_renderer = start!("egui", [device],
+            egui_wgpu::Renderer::new(&device, egui_format, egui_wgpu::RendererOptions::default()));
 
         init_mark!("egui renderer");
         let texture_filter = TextureFilter::Trilinear;
@@ -1408,23 +1382,15 @@ impl Renderer {
         });
         let missing = upload_texture(&device, &queue, &missing_texture_data);
         init_mark!("samplers+white/missing textures");
-        let dynamic_model_renderer =
-        DynamicModelRenderer::new(
-            Arc::clone(&image_cache),
-            &camera_layout,
-            &cloud_shadow_layout,
-            config.format,
-            msaa_samples,
-            &white,
-        );
-        dynamic_model_renderer.prewarm_core_model_pipelines(&mut pipeline_jobs, &device);
-        let spectator_highlight = SpectatorHighlightResources::new(
-            &device,
-            &dynamic_model_renderer,
-            config.format,
-            config.width,
-            config.height,
-        );
+        let dynamic_model_renderer = start!("models", [image_cache, camera_layout, cloud_shadow_layout, white],
+            DynamicModelRenderer::new(
+                image_cache,
+                &camera_layout,
+                &cloud_shadow_layout,
+                surface_format,
+                msaa_samples,
+                &white,
+            ));
         init_mark!("dynamic model renderer");
         let flat_normal = upload_texture(
             &device,
@@ -1521,6 +1487,228 @@ impl Renderer {
                 bind_group_layouts: &[Some(&gamma_post_layout)],
                 immediate_size: 0,
             });
+        let auto_exposure_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("JKA auto-exposure layout"),
+                entries: &[
+                    unfilterable_texture_entry_stages(0, wgpu::ShaderStages::COMPUTE),
+                    storage_buffer_entry(1, false, wgpu::ShaderStages::COMPUTE),
+                    uniform_entry(2, wgpu::ShaderStages::COMPUTE),
+                ],
+            });
+        let auto_exposure_shader = crate::renderer::slang_source::no_module(&device);
+        let auto_exposure_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("JKA auto-exposure pipeline layout"),
+                bind_group_layouts: &[Some(&auto_exposure_layout)],
+                immediate_size: 0,
+            });
+        let auto_exposure_pipeline = start!("auto-exposure", [device],
+            screen_slang::compute(&device, ComputeShader::AutoExposure, &wgpu::ComputePipelineDescriptor {
+                label: Some("JKA auto-exposure compute pipeline"),
+                layout: Some(&auto_exposure_pipeline_layout),
+                module: &auto_exposure_shader,
+                entry_point: Some("cs_main"),
+                compilation_options: Default::default(),
+                cache: crate::pipeline_cache::get().as_ref(),
+            }));
+        let depth_prepass_shader = crate::renderer::slang_source::no_module(&device);
+        let depth_prepass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("JKA AO depth prepass pipeline layout"),
+            bind_group_layouts: &[
+                Some(&camera_layout),
+                Some(&surface_layout),
+                Some(&planar_reflection_layout),
+            ],
+            immediate_size: 0,
+        });
+        let depth_prepass_mask_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("JKA alpha-tested depth prepass pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&camera_layout),
+                    Some(&surface_layout),
+                    Some(&planar_reflection_layout),
+                ],
+                immediate_size: 0,
+            });
+
+        let hiz_prepass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("JKA Hi-Z early depth pipeline layout"),
+            bind_group_layouts: &[Some(&camera_layout), Some(&surface_layout)],
+            immediate_size: 0,
+        });
+        let depth_prepass_pipelines = start!("depth-prepass",
+            [device, depth_prepass_layout, depth_prepass_mask_layout, hiz_prepass_layout, depth_prepass_shader],
+            crate::renderer::world::pipelines::build_pipelines("init-depth-prepass", [
+                &|| create_depth_prepass_pipeline(&device, &depth_prepass_layout, &depth_prepass_shader, false),
+                &|| create_depth_prepass_mask_pipeline(
+                    &device,
+                    &depth_prepass_mask_layout,
+                    &depth_prepass_shader,
+                    false,
+                ),
+                &|| create_rain_depth_prepass_pipeline(
+                    &device,
+                    &depth_prepass_layout,
+                    &depth_prepass_shader,
+                    false,
+                ),
+                &|| create_rain_depth_prepass_pipeline(
+                    &device,
+                    &depth_prepass_mask_layout,
+                    &depth_prepass_shader,
+                    true,
+                ),
+                &|| create_hiz_prepass_pipeline(&device, &hiz_prepass_layout, &depth_prepass_shader, false),
+                &|| create_hiz_prepass_pipeline(&device, &hiz_prepass_layout, &depth_prepass_shader, true),
+            ]));
+
+        let hiz_build_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("JKA Hi-Z build layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let hiz_build_shader = crate::renderer::slang_source::no_module(&device);
+        let hiz_build_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("JKA Hi-Z build pipeline layout"),
+                bind_group_layouts: &[Some(&hiz_build_layout)],
+                immediate_size: 0,
+            });
+        let hiz_build_pipeline = start!("hiz-build", [device], screen_slang::compute(&device, ComputeShader::HizBuild, &wgpu::ComputePipelineDescriptor {
+            label: Some("JKA Hi-Z build pipeline"),
+            layout: Some(&hiz_build_pipeline_layout),
+            module: &hiz_build_shader,
+            entry_point: Some("cs_main"),
+            compilation_options: Default::default(),
+            cache: crate::pipeline_cache::get().as_ref(),
+        }));
+        let hiz_build_bind_group =
+            create_hiz_build_bind_group(&device, &hiz_build_layout, &targets);
+
+        let hiz_reduce_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("JKA Hi-Z reduce layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let hiz_reduce_shader = crate::renderer::slang_source::no_module(&device);
+        let hiz_reduce_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("JKA Hi-Z reduce pipeline layout"),
+                bind_group_layouts: &[Some(&hiz_reduce_layout)],
+                immediate_size: 0,
+            });
+        let hiz_reduce_pipeline = start!("hiz-reduce", [device],
+            screen_slang::compute(&device, ComputeShader::HizReduce, &wgpu::ComputePipelineDescriptor {
+                label: Some("JKA Hi-Z reduce pipeline"),
+                layout: Some(&hiz_reduce_pipeline_layout),
+                module: &hiz_reduce_shader,
+                entry_point: Some("cs_main"),
+                compilation_options: Default::default(),
+                cache: crate::pipeline_cache::get().as_ref(),
+            }));
+        let hiz_reduce_bind_groups =
+            create_hiz_reduce_bind_groups(&device, &hiz_reduce_layout, &targets);
+
+        let gpu_cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("JKA GPU cull layout"),
+            entries: &[
+                storage_buffer_entry(0, true, wgpu::ShaderStages::COMPUTE),
+                storage_buffer_entry(1, false, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                uniform_entry(3, wgpu::ShaderStages::COMPUTE),
+                storage_buffer_entry(4, true, wgpu::ShaderStages::COMPUTE),
+                storage_buffer_entry(5, false, wgpu::ShaderStages::COMPUTE),
+                storage_buffer_entry(6, false, wgpu::ShaderStages::COMPUTE),
+                storage_buffer_entry(7, false, wgpu::ShaderStages::COMPUTE),
+                storage_buffer_entry(8, false, wgpu::ShaderStages::COMPUTE),
+                storage_buffer_entry(9, false, wgpu::ShaderStages::COMPUTE),
+            ],
+        });
+        let gpu_cull_shader = crate::renderer::slang_source::no_module(&device);
+        let gpu_cull_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("JKA GPU cull pipeline layout"),
+                bind_group_layouts: &[Some(&camera_layout), Some(&gpu_cull_layout)],
+                immediate_size: 0,
+            });
+        let gpu_cull = |label: &'static str, entry: &'static str| start!("gpu-cull", [device, gpu_cull_pipeline_layout, gpu_cull_shader],
+            screen_slang::compute(&device, ComputeShader::GpuCull, &wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&gpu_cull_pipeline_layout),
+                module: &gpu_cull_shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: crate::pipeline_cache::get().as_ref(),
+            }));
+        let gpu_cull_pipeline = gpu_cull("JKA GPU cull pipeline", "cs_main");
+        let gpu_cull_early_pipeline = gpu_cull("JKA Hi-Z early draw-list pipeline", "cs_early");
+        let gpu_cull_settings_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("JKA GPU cull settings"),
+                contents: bytemuck::bytes_of(&GpuCullSettings {
+                    viewport_mips_flags: [
+                        targets.hiz_width,
+                        targets.hiz_height,
+                        targets.hiz_mip_count,
+                        0,
+                    ],
+                    active_compaction: [0, 0, u32::from(gpu_compaction_supported), 0],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+
+        init_mark!("depth/cull layouts");
         // Every always-on post/screen-space pipeline is independent once its
         // shader and layout exist. Their driver compiles dominate startup, so
         // overlap them instead of stalling this thread on one after another
@@ -1774,32 +1962,7 @@ impl Renderer {
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let auto_exposure_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("JKA auto-exposure layout"),
-                entries: &[
-                    unfilterable_texture_entry_stages(0, wgpu::ShaderStages::COMPUTE),
-                    storage_buffer_entry(1, false, wgpu::ShaderStages::COMPUTE),
-                    uniform_entry(2, wgpu::ShaderStages::COMPUTE),
-                ],
-            });
         init_mark!("bloom/dof");
-        let auto_exposure_shader = crate::renderer::slang_source::no_module(&device);
-        let auto_exposure_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("JKA auto-exposure pipeline layout"),
-                bind_group_layouts: &[Some(&auto_exposure_layout)],
-                immediate_size: 0,
-            });
-        let auto_exposure_pipeline =
-            screen_slang::compute(&device, ComputeShader::AutoExposure, &wgpu::ComputePipelineDescriptor {
-                label: Some("JKA auto-exposure compute pipeline"),
-                layout: Some(&auto_exposure_pipeline_layout),
-                module: &auto_exposure_shader,
-                entry_point: Some("cs_main"),
-                compilation_options: Default::default(),
-                cache: crate::pipeline_cache::get().as_ref(),
-            });
         let auto_exposure_state_buffer =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("JKA auto-exposure state"),
@@ -1860,6 +2023,39 @@ impl Renderer {
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let mut weather = weather.join(&mut init_jobs);
+        let vanilla_wake_gpu = vanilla_wake_gpu.join(&mut init_jobs);
+        let camera_bind_group = crate::foliage::scene_camera_group(&device, Some("camera bind group"), &camera_layout, &camera_buffer,
+                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()));
+        let entity_shadow = EntityShadowState::new(&device, &camera_layout,
+            &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler);
+        let fast_camera_bind_group = crate::foliage::scene_camera_group(&device, Some("JKA fast camera bind group"), &fast_camera_layout, &camera_buffer,
+                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()));
+        let planar_camera_bind_groups: Vec<wgpu::BindGroup> = planar_camera_buffers
+            .iter()
+            .enumerate()
+            .map(|(slot, buffer)| {
+                crate::foliage::scene_camera_group(&device, Some(&format!("JKA planar reflection camera bind group {slot}")), &camera_layout, buffer,
+                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()))
+            })
+            .collect();
+        let sky_portal_camera_bind_group = crate::foliage::scene_camera_group(&device, Some("JKA sky portal camera bind group"), &camera_layout, &sky_portal_camera_buffer,
+                        &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()));
+        let [shadow_pipeline, shadow_mask_pipeline, bevy_shadow_pipeline, bevy_shadow_sky_pipeline, bevy_shadow_mask_pipeline, bevy_shadow_translucent_pipeline] =
+            shadow_pipelines.join(&mut init_jobs);
+        let shadow_resources = create_shadow_resources(
+            &device,
+            &shadow_receiver_layout,
+            &shadow_caster_layout,
+            shadow_pipeline,
+            shadow_mask_pipeline,
+            bevy_shadow_pipeline,
+            bevy_shadow_mask_pipeline,
+            bevy_shadow_translucent_pipeline,
+            bevy_shadow_sky_pipeline,
+            weather.fog.legacy_control_buffer(),
+        );
+        init_mark!("weather+shadow join");
         let ssr_temporal_bind_groups = create_ssr_temporal_bind_groups(
             &device,
             &ssr_temporal_layout,
@@ -2012,214 +2208,11 @@ impl Renderer {
             timestamp_inside_passes,
         );
 
-        init_mark!("auto-exposure..pre-depth");
-        let depth_prepass_shader = crate::renderer::slang_source::no_module(&device);
-        let depth_prepass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("JKA AO depth prepass pipeline layout"),
-            bind_group_layouts: &[
-                Some(&camera_layout),
-                Some(&surface_layout),
-                Some(&planar_reflection_layout),
-            ],
-            immediate_size: 0,
-        });
-        let depth_prepass_mask_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("JKA alpha-tested depth prepass pipeline layout"),
-                bind_group_layouts: &[
-                    Some(&camera_layout),
-                    Some(&surface_layout),
-                    Some(&planar_reflection_layout),
-                ],
-                immediate_size: 0,
-            });
-
-        let hiz_prepass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("JKA Hi-Z early depth pipeline layout"),
-            bind_group_layouts: &[Some(&camera_layout), Some(&surface_layout)],
-            immediate_size: 0,
-        });
-        let [depth_prepass_pipeline, depth_prepass_mask_pipeline, rain_depth_prepass_pipeline, rain_depth_prepass_mask_pipeline, hiz_prepass_pipeline, hiz_prepass_mask_pipeline] =
-            crate::renderer::world::pipelines::build_pipelines("init-depth-prepass", [
-                &|| create_depth_prepass_pipeline(&device, &depth_prepass_layout, &depth_prepass_shader, false),
-                &|| create_depth_prepass_mask_pipeline(
-                    &device,
-                    &depth_prepass_mask_layout,
-                    &depth_prepass_shader,
-                    false,
-                ),
-                &|| create_rain_depth_prepass_pipeline(
-                    &device,
-                    &depth_prepass_layout,
-                    &depth_prepass_shader,
-                    false,
-                ),
-                &|| create_rain_depth_prepass_pipeline(
-                    &device,
-                    &depth_prepass_mask_layout,
-                    &depth_prepass_shader,
-                    true,
-                ),
-                &|| create_hiz_prepass_pipeline(&device, &hiz_prepass_layout, &depth_prepass_shader, false),
-                &|| create_hiz_prepass_pipeline(&device, &hiz_prepass_layout, &depth_prepass_shader, true),
-            ]);
-
-        let hiz_build_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("JKA Hi-Z build layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let hiz_build_shader = crate::renderer::slang_source::no_module(&device);
-        let hiz_build_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("JKA Hi-Z build pipeline layout"),
-                bind_group_layouts: &[Some(&hiz_build_layout)],
-                immediate_size: 0,
-            });
-        let hiz_build_pipeline = screen_slang::compute(&device, ComputeShader::HizBuild, &wgpu::ComputePipelineDescriptor {
-            label: Some("JKA Hi-Z build pipeline"),
-            layout: Some(&hiz_build_pipeline_layout),
-            module: &hiz_build_shader,
-            entry_point: Some("cs_main"),
-            compilation_options: Default::default(),
-            cache: crate::pipeline_cache::get().as_ref(),
-        });
-        let hiz_build_bind_group =
-            create_hiz_build_bind_group(&device, &hiz_build_layout, &targets);
-
-        let hiz_reduce_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("JKA Hi-Z reduce layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let hiz_reduce_shader = crate::renderer::slang_source::no_module(&device);
-        let hiz_reduce_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("JKA Hi-Z reduce pipeline layout"),
-                bind_group_layouts: &[Some(&hiz_reduce_layout)],
-                immediate_size: 0,
-            });
-        let hiz_reduce_pipeline =
-            screen_slang::compute(&device, ComputeShader::HizReduce, &wgpu::ComputePipelineDescriptor {
-                label: Some("JKA Hi-Z reduce pipeline"),
-                layout: Some(&hiz_reduce_pipeline_layout),
-                module: &hiz_reduce_shader,
-                entry_point: Some("cs_main"),
-                compilation_options: Default::default(),
-                cache: crate::pipeline_cache::get().as_ref(),
-            });
-        let hiz_reduce_bind_groups =
-            create_hiz_reduce_bind_groups(&device, &hiz_reduce_layout, &targets);
-
-        let gpu_cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("JKA GPU cull layout"),
-            entries: &[
-                storage_buffer_entry(0, true, wgpu::ShaderStages::COMPUTE),
-                storage_buffer_entry(1, false, wgpu::ShaderStages::COMPUTE),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                uniform_entry(3, wgpu::ShaderStages::COMPUTE),
-                storage_buffer_entry(4, true, wgpu::ShaderStages::COMPUTE),
-                storage_buffer_entry(5, false, wgpu::ShaderStages::COMPUTE),
-                storage_buffer_entry(6, false, wgpu::ShaderStages::COMPUTE),
-                storage_buffer_entry(7, false, wgpu::ShaderStages::COMPUTE),
-                storage_buffer_entry(8, false, wgpu::ShaderStages::COMPUTE),
-                storage_buffer_entry(9, false, wgpu::ShaderStages::COMPUTE),
-            ],
-        });
-        init_mark!("depth prepass/hiz");
-        let gpu_cull_shader = crate::renderer::slang_source::no_module(&device);
-        let gpu_cull_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("JKA GPU cull pipeline layout"),
-                bind_group_layouts: &[Some(&camera_layout), Some(&gpu_cull_layout)],
-                immediate_size: 0,
-            });
-        let gpu_cull_pipeline = screen_slang::compute(&device, ComputeShader::GpuCull, &wgpu::ComputePipelineDescriptor {
-            label: Some("JKA GPU cull pipeline"),
-            layout: Some(&gpu_cull_pipeline_layout),
-            module: &gpu_cull_shader,
-            entry_point: Some("cs_main"),
-            compilation_options: Default::default(),
-            cache: crate::pipeline_cache::get().as_ref(),
-        });
-        let gpu_cull_early_pipeline =
-            screen_slang::compute(&device, ComputeShader::GpuCull, &wgpu::ComputePipelineDescriptor {
-                label: Some("JKA Hi-Z early draw-list pipeline"),
-                layout: Some(&gpu_cull_pipeline_layout),
-                module: &gpu_cull_shader,
-                entry_point: Some("cs_early"),
-                compilation_options: Default::default(),
-                cache: crate::pipeline_cache::get().as_ref(),
-            });
-        let gpu_cull_settings_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("JKA GPU cull settings"),
-                contents: bytemuck::bytes_of(&GpuCullSettings {
-                    viewport_mips_flags: [
-                        targets.hiz_width,
-                        targets.hiz_height,
-                        targets.hiz_mip_count,
-                        0,
-                    ],
-                    active_compaction: [0, 0, u32::from(gpu_compaction_supported), 0],
-                }),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-
         let cull_debug_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA cull debug layout"),
             entries: &[storage_buffer_entry(0, true, wgpu::ShaderStages::VERTEX)],
         });
-        init_mark!("gpu cull");
+        init_mark!("post bind groups");
         let cull_debug_shader = crate::renderer::slang_source::no_module(&device);
         let cull_debug_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2229,6 +2222,32 @@ impl Renderer {
             });
         // Diagnostic-only: compiled by ensure_lazy_scene_pipelines on first use.
         let cull_debug_pipeline = None;
+        let surface_deformation = surface_deformation.join(&mut init_jobs);
+        let grass_renderer = grass_renderer.join(&mut init_jobs);
+        let surface_sprite_effect_renderer = surface_sprite_effect_renderer.join(&mut init_jobs);
+        let cluster_compute_pipeline = cluster_compute_pipeline.join(&mut init_jobs);
+        let ocean_optics = ocean_optics.join(&mut init_jobs);
+        let weather_assets = weather_assets.join(&mut init_jobs);
+        let lake_normal = lake_normal.join(&mut init_jobs);
+        let ui_pipeline = ui_pipeline.join(&mut init_jobs);
+        let egui_renderer = egui_renderer.join(&mut init_jobs);
+        let auto_exposure_pipeline = auto_exposure_pipeline.join(&mut init_jobs);
+        let [depth_prepass_pipeline, depth_prepass_mask_pipeline, rain_depth_prepass_pipeline, rain_depth_prepass_mask_pipeline, hiz_prepass_pipeline, hiz_prepass_mask_pipeline] =
+            depth_prepass_pipelines.join(&mut init_jobs);
+        let hiz_build_pipeline = hiz_build_pipeline.join(&mut init_jobs);
+        let hiz_reduce_pipeline = hiz_reduce_pipeline.join(&mut init_jobs);
+        let gpu_cull_pipeline = gpu_cull_pipeline.join(&mut init_jobs);
+        let gpu_cull_early_pipeline = gpu_cull_early_pipeline.join(&mut init_jobs);
+        let dynamic_model_renderer = dynamic_model_renderer.join(&mut init_jobs);
+        dynamic_model_renderer.prewarm_core_model_pipelines(&mut pipeline_jobs, &device);
+        let spectator_highlight = SpectatorHighlightResources::new(
+            &device,
+            &dynamic_model_renderer,
+            config.format,
+            config.width,
+            config.height,
+        );
+        init_mark!("other joins");
         let cull_diagnostics_readback = CullDiagnosticsReadback::new(&device);
         let ocean_visibility = OceanVisibility::new(&device);
 
@@ -2263,6 +2282,8 @@ impl Renderer {
         let phases = || init_marks
             .iter()
             .map(|(name, ms)| format!("{name} {ms:.1}"))
+            .chain(std::iter::once("beside".to_owned()))
+            .chain(init_jobs.iter().map(|(name, ms)| format!("{name} {ms:.1}")))
             .collect::<Vec<_>>()
             .join(" | ");
         // A slow start explains itself in latest.log without r_verbose.
@@ -2314,6 +2335,9 @@ impl Renderer {
             hdr_supported_msaa,
             vsync: VsyncMode::Off,
             msaa_samples,
+            scene_target_format: surface_format,
+            requested_msaa: msaa_samples,
+            scene_switch: None,
             targets,
             camera_buffer,
             camera_layout,
@@ -2359,7 +2383,6 @@ impl Renderer {
             river_promotion_active: 0,
             ninja_blood: Default::default(),
             ninja_fire: Default::default(),
-            ninja_fog: Default::default(),
             ninja_snow_volume: Default::default(),
             ninja_snow_berms: Default::default(),
             ninja_lava: Default::default(),
@@ -2866,7 +2889,8 @@ impl Renderer {
             planar_reflection_debug_mode: PlanarReflectionDebugMode::Off,
             last_planar_debug_selection: None,
             planar_slot_history: [None; PLANAR_REFLECTION_SLOTS],
-            planar_debug_pipeline,
+            planar_debug_pipeline: None,
+            planar_debug_pipeline_layout,
             history_valid: false,
             camera_history_valid: false,
             previous_view_proj: Mat4::IDENTITY,
@@ -2907,6 +2931,7 @@ impl Renderer {
             cull_debug_pipeline_layout,
             cull_debug_shader,
             cull_debug_pipeline,
+            ground_occluders: Default::default(),
             cluster_compute_layout,
             cluster_compute_pipeline,
             lighting_layout,

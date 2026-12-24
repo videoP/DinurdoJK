@@ -26,34 +26,15 @@ const DRIFT_CM_S: f32 = 150.0;
 #[repr(C)]
 pub struct Stamp { pub centre_cm: [f32; 2], pub radius_cm: f32, pub rate: f32 }
 
-pub struct WakeFoam {
+/// The compiled part, so that a worker can build it.
+#[derive(Clone)]
+pub struct WakeFoamPipeline {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
-    textures: [wgpu::Texture; 2],
-    views: [wgpu::TextureView; 2],
-    params: wgpu::Buffer,
-    stamps: wgpu::Buffer,
-    sampler: wgpu::Sampler,
-    zero_sim: wgpu::TextureView,
-    previous_centre: Option<[f32; 2]>,
 }
 
-impl WakeFoam {
+impl WakeFoamPipeline {
     pub fn new(device: &wgpu::Device) -> Self {
-        let texture = |label| device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label), size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST, view_formats: &[],
-        });
-        let textures = [texture("Ninja wake foam A"), texture("Ninja wake foam B")];
-        let views = [textures[0].create_view(&Default::default()), textures[1].create_view(&Default::default())];
-        let zero_sim = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Ninja wake foam no sim"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-        }).create_view(&Default::default());
         let tex = |binding| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
@@ -75,9 +56,40 @@ impl WakeFoam {
             bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("Ninja wake foam"),
             layout: Some(&pl), module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
+        Self { layout, pipeline }
+    }
+}
+
+pub struct WakeFoam {
+    program: WakeFoamPipeline,
+    textures: [wgpu::Texture; 2],
+    views: [wgpu::TextureView; 2],
+    params: wgpu::Buffer,
+    stamps: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    zero_sim: wgpu::TextureView,
+    previous_centre: Option<[f32; 2]>,
+}
+
+impl WakeFoam {
+    pub fn new(device: &wgpu::Device, program: WakeFoamPipeline) -> Self {
+        let texture = |label| device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label), size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+        });
+        let textures = [texture("Ninja wake foam A"), texture("Ninja wake foam B")];
+        let views = [textures[0].create_view(&Default::default()), textures[1].create_view(&Default::default())];
+        let zero_sim = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Ninja wake foam no sim"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+        }).create_view(&Default::default());
         let buffer = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
         Self {
-            layout, pipeline, textures, views,
+            program, textures, views,
             params: buffer("Ninja wake foam params", 64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             stamps: buffer("Ninja wake foam stamps", (MAX_STAMPS * 16) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("Ninja wake foam"),
@@ -115,7 +127,7 @@ impl WakeFoam {
             [spread, 0.0, 0.0, 0.0]];
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&params));
         if count > 0 { queue.write_buffer(&self.stamps, 0, bytemuck::cast_slice(&stamps[..count])); }
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Ninja wake foam"), layout: &self.layout, entries: &[
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Ninja wake foam"), layout: &self.program.layout, entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.views[0]) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.views[1]) },
@@ -124,7 +136,7 @@ impl WakeFoam {
             wgpu::BindGroupEntry { binding: 5, resource: self.stamps.as_entire_binding() },
         ]});
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Ninja wake foam"), timestamp_writes: None });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(&self.program.pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(SIZE.div_ceil(8), SIZE.div_ceil(8), 1);
         drop(pass);

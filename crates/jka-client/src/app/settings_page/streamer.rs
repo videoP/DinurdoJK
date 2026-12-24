@@ -45,7 +45,6 @@ impl App {
         rows.section("OBS setup");
         rows.note("In OBS, install Spout2 Capture, add a Spout2 Capture source and pick 'DinurdoJK Stream'.", Tone::Text);
         rows.note("Don't use Game or Window Capture for privacy: they show the unfiltered window.", Tone::Warning);
-        rows.note("DX12: D3D11On12. Vulkan: driver external memory. 60 FPS SDR; unsupported GPUs fail closed.", Tone::Faint);
 
         ("Streamer mode".to_owned(), "A separate, privacy-filtered picture for OBS. The game view and logs stay unchanged.".to_owned())
     }

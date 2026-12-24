@@ -208,3 +208,22 @@ vertex stage is no longer checked against the vertex buffer attributes.
 against a `Depth` bind group layout entry. Slang declares a depth texture it
 only loads as a float texture, and the DX12/Metal SPIR-V bridge is validated
 by wgpu-core, unlike Vulkan passthrough.
+
+# spirv-tools-sys vendor
+
+`spirv-tools-sys-0.13.3` is the crates.io release with two changes, both marked
+"DinurdoJK patch". It is wired in through `[patch.crates-io]` in the root
+`Cargo.toml`.
+
+- `build.rs`: upstream defines `SPIRV_CHECK_CONTEXT`, so the optimizer rebuilds
+  its whole def-use index after every pass and compares it with the old one. It
+  also never defines `NDEBUG`, so C++ asserts stay on in optimized builds. Both
+  are developer checks. The patch drops the first and defines `NDEBUG`.
+- `src/c/opt.cpp`: a run without options validated its input, although the Rust
+  wrapper documents that only `validator_options` asks for that. World shaders
+  are validated before they are stored and again after they are filled in.
+
+Measured 2026-12-24 on 51 fills of world shaders (`slang_fill.rs`), heavy
+settings: 448 -> 172 ms on average with 4 threads, 863 -> 371 ms with 24. The
+output is byte-identical.
+Remove the vendor and the patch entry once upstream makes these optional.

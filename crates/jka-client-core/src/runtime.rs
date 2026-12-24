@@ -25,6 +25,9 @@ pub struct RenderStats {
     pub history: crate::performance::HudHistory,
     pub early_submit: bool,
     pub presentmon: crate::presentmon::Snapshot,
+    /// Process dedicated VRAM use and OS budget, while the frame card is shown.
+    pub vram: Option<[u64; 2]>,
+    pub world_draws: u32,
     pub fps: f64,
     pub frame_ms: f64,
     pub cpu_prepare_ms: f64,

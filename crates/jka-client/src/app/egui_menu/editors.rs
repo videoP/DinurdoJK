@@ -181,7 +181,7 @@ impl App {
             self.movement_keys_hud,
             &self.video,
             &self.perf,
-            self.threads.len(),
+            crate::ui::ThreadPerfStats::listed_count(&self.threads),
             &self.japro_cg,
             self.strafe_helper,
             self.video.draw_timer,

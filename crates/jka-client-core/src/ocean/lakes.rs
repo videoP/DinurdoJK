@@ -5,7 +5,7 @@ use blue_water_gpu::{
     lakes::{LakeBindings, LakePipeline, LakeUniforms, LakeVertex},
     map_environment::MapEnvironment,
     original_surface::SurfaceBoundary,
-    scene_copy::SceneCopy,
+    scene_copy::{SceneCopy, SceneCopyPipelines},
     sky_environment::{CelestialLight, EnvironmentUniforms},
 };
 use bytemuck::Zeroable;
@@ -142,16 +142,71 @@ struct Slot {
     horizon: bool,
     ready: bool,
 }
+/// What the lakes compile and bake for one (samples, format), prepared on a worker.
+struct LakePrograms {
+    water: LakePipeline,
+    scene: SceneCopyPipelines,
+    /// The view from below (None: it failed to build).
+    underwater: Option<super::source_underwater::SourceUnderwater>,
+    foam: super::wake_foam::WakeFoamPipeline,
+    noise: wgpu::TextureView,
+    map: MapEnvironment,
+}
+
+fn lake_job(config: (u32, wgpu::TextureFormat)) -> crate::pipeline_jobs::PipelineJobKey {
+    crate::pipeline_jobs::PipelineJobKey::new("lakes", 0, crate::pipeline_jobs::hash_config(&config))
+}
+
+impl LakePrograms {
+    fn build(device: &wgpu::Device, queue: &wgpu::Queue, config: (u32, wgpu::TextureFormat)) -> Self {
+        let (samples, format) = config;
+        let map = MapEnvironment::new(device);
+        // Stand-in ambient when the map has no skybox. Native sky or map faces replace it below.
+        let pixel: [u16; 4] = [0x3400, 0x3600, 0x3800, 0x3c00];
+        let pixels = vec![pixel; (map.map.layout.width * map.map.layout.height) as usize];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &map.map.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&pixels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(map.map.layout.width * 8),
+                rows_per_image: Some(map.map.layout.height),
+            },
+            wgpu::Extent3d {
+                width: map.map.layout.width,
+                height: map.map.layout.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Self {
+            water: LakePipeline::new(device, format, samples, jka_ninja::lake_wake_slang().as_deref()),
+            scene: SceneCopyPipelines::new(device, samples),
+            underwater: super::source_underwater::SourceUnderwater::new(device, format, samples)
+                .map_err(|error| eprintln!("[LAKE] Source underwater view unavailable: {error}"))
+                .ok(),
+            foam: super::wake_foam::WakeFoamPipeline::new(device),
+            noise: LakePipeline::noise(device, queue, &super::lake_noise::lake_noise(), 128),
+            map,
+        }
+    }
+}
+
 pub(super) struct LakeRenderer {
-    key: (u32, u32, u32, wgpu::TextureFormat),
+    /// Samples and format its pipelines draw into.
+    config: (u32, wgpu::TextureFormat),
     pub scene: SceneCopy,
     pipeline: LakePipeline,
     noise: wgpu::TextureView,
     normal: wgpu::TextureView,
     /// Source water normal frames the slot bindings were built with.
     source_view: Option<wgpu::TextureView>,
-    /// Underwater post pass, created on the first submerged frame (None inside: it failed to build).
-    source_underwater: Option<Option<super::source_underwater::SourceUnderwater>>,
+    /// Underwater post pass (None: it failed to build).
+    source_underwater: Option<super::source_underwater::SourceUnderwater>,
     slots: [Option<Slot>; OCEAN_MAX_SURFACES],
     map: MapEnvironment,
     faces: Option<[wgpu::TextureView; 6]>,
@@ -340,6 +395,68 @@ fn shoreline(
     texture.create_view(&Default::default())
 }
 impl OceanGpu {
+    pub(super) fn lakes_ready(&self, config: (u32, wgpu::TextureFormat)) -> bool {
+        self.lakes.as_ref().is_some_and(|r| r.config == config)
+    }
+
+    pub(super) fn request_lakes(
+        &self, jobs: &mut crate::pipeline_jobs::PipelineJobManager,
+        device: &wgpu::Device, queue: &wgpu::Queue, config: (u32, wgpu::TextureFormat),
+    ) {
+        if self.lakes_ready(config) { return; }
+        let (device, queue) = (device.clone(), queue.clone());
+        jobs.request(lake_job(config), "lakes", move || LakePrograms::build(&device, &queue, config));
+    }
+
+    /// Take the lakes for this target from their worker. Until then the host keeps the authored water.
+    pub(super) fn ensure_lakes(
+        &mut self, jobs: &mut crate::pipeline_jobs::PipelineJobManager,
+        device: &wgpu::Device, queue: &wgpu::Queue, target: (u32, u32, u32, wgpu::TextureFormat),
+    ) -> bool {
+        let config = (target.2, target.3);
+        if self.lakes_ready(config) { return true; }
+        let Some(programs) = jobs.take_ready::<LakePrograms>(lake_job(config)) else {
+            self.lakes = None;
+            self.request_lakes(jobs, device, queue, config);
+            return false;
+        };
+        rverbose!(1, "[ENVIRONMENT READY] lakes activated {config:?}");
+        match self.lakes.as_mut() {
+            // Only the pipelines follow the target: shorelines, wakes and bindings stay.
+            Some(r) => {
+                r.config = config;
+                r.pipeline.pipeline = programs.water.pipeline;
+                r.pipeline.wireframe = programs.water.wireframe;
+                r.scene.set_pipelines(programs.scene);
+                r.source_underwater = programs.underwater;
+            }
+            None => self.lakes = Some(LakeRenderer {
+                config,
+                scene: SceneCopy::with_pipelines(device, target.0, target.1, programs.scene),
+                pipeline: programs.water,
+                noise: programs.noise,
+                normal: self.lake_normal.clone(),
+                source_view: None,
+                source_underwater: programs.underwater,
+                slots: std::array::from_fn(|_| None),
+                map: programs.map,
+                faces: None,
+                environment: None,
+                environment_view: None,
+                resources: None,
+                planar_view: None,
+                ripple_view: None,
+                ripples: None,
+                wake_tracker: Default::default(),
+                ninja_lake: super::ninja_lake::NinjaLake::new(device, programs.foam),
+                ninja_views: None,
+                ninja_assets: None,
+                ninja_assets_failed: false,
+            }),
+        }
+        true
+    }
+
     pub fn set_lake_actors(
         &mut self,
         sources: &std::sync::Arc<Vec<super::interaction::ActorSample>>,
@@ -371,60 +488,12 @@ impl OceanGpu {
         ninja_actors: &[jka_river::river_ninja::ActorSample],
         ninja_load: impl FnOnce(bool) -> Result<super::NinjaOceanAssets, String>,
     ) {
-        if self.lakes.as_ref().is_none_or(|r| r.key != key) {
-            let map = MapEnvironment::new(device);
-            // Stand-in ambient when the map has no skybox. Native sky or map faces replace it below.
-            let pixel: [u16; 4] = [0x3400, 0x3600, 0x3800, 0x3c00];
-            let pixels = vec![pixel; (map.map.layout.width * map.map.layout.height) as usize];
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &map.map.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytemuck::cast_slice(&pixels),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(map.map.layout.width * 8),
-                    rows_per_image: Some(map.map.layout.height),
-                },
-                wgpu::Extent3d {
-                    width: map.map.layout.width,
-                    height: map.map.layout.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            self.lakes = Some(LakeRenderer {
-                key,
-                scene: SceneCopy::new(device, key.0, key.1, key.2),
-                pipeline: LakePipeline::new(device, key.3, key.2, jka_ninja::lake_wake_slang().as_deref()),
-                noise: LakePipeline::noise(
-                    device,
-                    queue,
-                    &super::lake_noise::lake_noise(),
-                    128,
-                ),
-                normal: self.lake_normal.clone(),
-                source_view: None,
-                source_underwater: None,
-                slots: std::array::from_fn(|_| None),
-                map,
-                faces: None,
-                environment: None,
-                environment_view: None,
-                resources: None,
-                planar_view: None,
-                ripple_view: None,
-                ripples: None,
-                wake_tracker: Default::default(),
-                ninja_lake: super::ninja_lake::NinjaLake::new(device),
-                ninja_views: None,
-                ninja_assets: None,
-                ninja_assets_failed: false,
-            });
+        let Some(r) = self.lakes.as_mut() else { return; };
+        if (r.scene.key.0, r.scene.key.1) != (key.0, key.1) {
+            r.scene = SceneCopy::with_pipelines(device, key.0, key.1, r.scene.pipelines().clone());
+            // Every slot binds the copies: rebind below.
+            r.resources = None;
         }
-        let r = self.lakes.as_mut().unwrap();
         let ripple_origin = super::lake_wakes::LakeWakes::origin(camera.position.to_array());
         let wake_enabled = self.settings.lake.wake_strength > 0.0;
         let wake_visible: [_; OCEAN_MAX_SURFACES] = std::array::from_fn(|i| {
@@ -976,13 +1045,7 @@ impl OceanGpu {
             return;
         }
         let Some(r) = self.lakes.as_mut() else { return };
-        let (format, samples) = (r.key.3, r.key.2);
-        let pass = r.source_underwater.get_or_insert_with(|| {
-            super::source_underwater::SourceUnderwater::new(device, format, samples)
-                .map_err(|error| eprintln!("[LAKE] Source underwater view unavailable: {error}"))
-                .ok()
-        });
-        let Some(pass) = pass.as_mut() else { return };
+        let Some(pass) = r.source_underwater.as_mut() else { return };
         // After water and transparency.
         r.scene.capture(device, encoder, color, depth);
         pass.draw(device, queue, encoder, color, resolve, &r.scene, self.source_water_normal.as_ref(), view);

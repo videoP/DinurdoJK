@@ -26,6 +26,9 @@ const NEAR_FADE: f32 = 150.0;
 const WINDOW_FUEL: usize = 1536;
 const MAX_FUEL: usize = 3072;
 const MAX_EMBERS: usize = 2048;
+/// Component .5 for a jet of 1200 cm/s. The front throws its fuel at under half of that, so
+/// each lump would paint one spot more than twice as often.
+const BRUSH_STRENGTH: f32 = 0.22;
 /// Lumps a burning spot throws a second.
 const FUEL_RATE: f32 = 9.0;
 /// A window burns out this long after its last fuel; unused, all are dropped later.
@@ -49,11 +52,16 @@ struct Ember { at: Vec3, velocity: Vec3, floor: f32, age: f32, life: f32, size_c
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct EmberSprite { place: [f32; 4], along: [f32; 4], color: [f32; 4], shape: [f32; 4] }
+pub(crate) struct EmberSprite { pub place: [f32; 4], pub along: [f32; 4], pub color: [f32; 4], pub shape: [f32; 4] }
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Uniform { view_proj: [[f32; 4]; 4], eye_time: [f32; 4], window: [f32; 4], layer: [f32; 4], right: [f32; 4], up: [f32; 4], inverse: [[f32; 4]; 4], screen: [f32; 4] }
+pub(crate) struct Uniform {
+    pub view_proj: [[f32; 4]; 4], pub eye_time: [f32; 4], pub window: [f32; 4], pub layer: [f32; 4], pub right: [f32; 4],
+    pub up: [f32; 4], pub inverse: [[f32; 4]; 4], pub screen: [f32; 4],
+    /// Centre, right with width and up with height of a flame jet's plane; unused here.
+    pub jet: [[f32; 4]; 3],
+}
 
 struct Window {
     field: jka_ninja::FlameThrower,
@@ -73,7 +81,7 @@ struct Window {
     extent: [f32; 2],
 }
 
-struct Parts { media: FireMedia, kernels: jka_ninja::FlameKernels }
+pub(crate) struct Parts { pub media: FireMedia, pub kernels: jka_ninja::FlameKernels }
 
 pub(super) struct FlameFront {
     source: &'static str,
@@ -101,31 +109,15 @@ pub(super) struct FlameFront {
 
 impl FlameFront {
     pub(super) fn new(device: &wgpu::Device, source: &'static str) -> Self {
-        let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Grass flames"),
-            entries: &[
-                entry(0, vf, uniform_ty()), texture_entry(1), texture_entry(2), entry(3, vf, sampler_ty()), entry(4, vf, sampler_ty()),
-                entry(5, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
-                }),
-                texture_entry(6), entry(7, wgpu::ShaderStages::VERTEX, storage_ty(true)),
-            ],
-        });
-        let sampler = |label, mode, mips| device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some(label), address_mode_u: mode, address_mode_v: mode,
-            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: mips,
-            ..Default::default()
-        });
+        let [wrap, clamp] = samplers(device);
         Self {
-            source, parts: Slot::Pending, windows: Slot::Pending, pipelines: Slot::Pending, layout,
+            source, parts: Slot::Pending, windows: Slot::Pending, pipelines: Slot::Pending, layout: layout(device),
             embers_buffer: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Grass embers"), size: (MAX_EMBERS * std::mem::size_of::<EmberSprite>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             }),
-            wrap: sampler("Grass flames wrap", wgpu::AddressMode::Repeat, wgpu::MipmapFilterMode::Linear),
-            clamp: sampler("Grass flames clamp", wgpu::AddressMode::ClampToEdge, wgpu::MipmapFilterMode::Nearest),
+            wrap,
+            clamp,
             fuel: Vec::new(), embers: Vec::new(), sprites: Vec::new(),
             random: 0x9e37_79b9, clock: 0.0, delta: 0.0, hz: 60.0, pending: 0.0, wind: Vec3::ZERO, idle: f32::MAX, embers_visible: false,
         }
@@ -142,7 +134,7 @@ impl FlameFront {
             Ok(Arc::new(Parts { media: load()?, kernels: jka_ninja::FlameKernels::new(&job_device)? })));
         let (job_device, source, layout) = (device.clone(), self.source, self.layout.clone());
         poll(&mut self.pipelines, jobs, PipelineJobKey::new("grass-flames-draw", 0, 0), "grass flames material", move ||
-            build_pipelines(&job_device, source, &layout));
+            build_pipelines(&job_device, source, &layout, ["fl_vs", "fl_fs"]));
         if let (true, Slot::Ready(parts)) = (burning, &self.parts) {
             let (job_device, parts) = (device.clone(), parts.clone());
             poll(&mut self.windows, jobs, PipelineJobKey::new("grass-flames-windows", 0, 0), "grass flames", move ||
@@ -305,6 +297,7 @@ impl FlameFront {
             let Some(centre) = window.centre else { continue };
             match window.field.encode(queue, encoder, &jka_ninja::FlameThrowerFrame {
                 fuel: &window.fuel, window_cm: centre, wind_cm_s: [0.0; 2], game_delta: f64::from(self.delta), hz: self.hz,
+                brush_strength: BRUSH_STRENGTH,
             }) {
                 Ok(true) => {
                     stepped = true;
@@ -331,26 +324,8 @@ impl FlameFront {
         let row = |index: usize| { let row = view_proj.row(index); Vec3::new(row.x, row.y, row.z).normalize_or_zero() };
         let (right, up) = (row(0), row(1));
         self.sprites.clear();
-        self.sprites.extend(self.embers.iter().filter_map(|ember| {
-            let speed = ember.velocity.length() * CM;
-            let mut color = ember.color;
-            let (along, length) = if ember.streak {
-                let fade = ((speed - 100.0) / 1400.0).clamp(0.0, 1.0);
-                color = color.map(|lane| lane * fade);
-                (ember.velocity.normalize_or_zero(), 1.0 + (speed / 1000.0).min(1.0))
-            } else {
-                let t = ember.age / ember.life;
-                color[3] *= if t < 0.266 { 1.413 - 1.514 * t } else { 1.004 * (1.0 - (t - 0.266) / 0.734) };
-                (Vec3::ZERO, 1.0)
-            };
-            if color[3] <= 0.0 { return None; }
-            let width = ember.size_cm / CM;
-            Some(EmberSprite {
-                place: ember.at.extend(width).to_array(), along: along.extend(width * length).to_array(), color,
-                // SphereMask hardness .5 and -4; the soft dots meet the ground softly.
-                shape: if ember.streak { [2.0, width * 0.2, 0.0, 0.0] } else { [0.2, width * 0.5, 0.0, 0.0] },
-            })
-        }));
+        self.sprites.extend(self.embers.iter().filter_map(|ember|
+            sprite(ember.at, ember.velocity * CM, ember.age / ember.life, ember.size_cm / CM, ember.color, ember.streak)));
         if !self.sprites.is_empty() { queue.write_buffer(&self.embers_buffer, 0, bytemuck::cast_slice(&self.sprites)); }
         let (Slot::Ready(windows), Slot::Ready(parts)) = (&mut self.windows, &self.parts) else { return };
         let inverse = view_proj.inverse().to_cols_array_2d();
@@ -363,6 +338,7 @@ impl FlameFront {
                 window: [window.drawn[0], window.drawn[1], CELLS[0] as f32 * texel, CELLS[1] as f32 * texel],
                 layer: [radius, window.mean, 80.0, CM],
                 right: right.extend(0.0).to_array(), up: up.extend(0.0).to_array(), inverse, screen,
+                jet: [[0.0; 4]; 3],
             }));
             // Before the first tick there is no picture yet; the embers need none.
             let field = window.field.velocity_density().unwrap_or(&parts.media.detail);
@@ -557,7 +533,7 @@ fn advance(at: &mut Vec3, velocity: &mut Vec3, floor: f32, push: Vec3, drag: f32
 
 /// A divergence-free vector field of length about 1 in place of TilingCurl32 (Noise
 /// Frequency 4, a period of 250 cm).
-fn curl(at: Vec3, time: f32) -> Vec3 {
+pub(crate) fn curl(at: Vec3, time: f32) -> Vec3 {
     let p = at * (CM * std::f32::consts::TAU / 250.0) * 0.5;
     let q = p * 2.3 + Vec3::new(1.7, 4.1, 2.9);
     Vec3::new(
@@ -567,7 +543,56 @@ fn curl(at: Vec3, time: f32) -> Vec3 {
     ) * 0.6
 }
 
-fn build_pipelines(device: &wgpu::Device, source: &str, layout: &wgpu::BindGroupLayout) -> Result<[wgpu::RenderPipeline; 2], String> {
+/// The sprite of an ember: `velocity` in the demo's cm/s, `t` its share of life, `width` in units.
+pub(crate) fn sprite(at: Vec3, velocity: Vec3, t: f32, width: f32, mut color: [f32; 4], streak: bool) -> Option<EmberSprite> {
+    let speed = velocity.length();
+    let (along, length) = if streak {
+        let fade = ((speed - 100.0) / 1400.0).clamp(0.0, 1.0);
+        color = color.map(|lane| lane * fade);
+        (velocity.normalize_or_zero(), 1.0 + (speed / 1000.0).min(1.0))
+    } else {
+        color[3] *= if t < 0.266 { 1.413 - 1.514 * t } else { 1.004 * (1.0 - (t - 0.266) / 0.734) };
+        (Vec3::ZERO, 1.0)
+    };
+    (color[3] > 0.0).then(|| EmberSprite {
+        place: at.extend(width).to_array(), along: along.extend(width * length).to_array(), color,
+        // SphereMask hardness .5 and -4; the soft dots meet the ground softly.
+        shape: if streak { [2.0, width * 0.2, 0.0, 0.0] } else { [0.2, width * 0.5, 0.0, 0.0] },
+    })
+}
+
+pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Grass flames"),
+        entries: &[
+            entry(0, vf, uniform_ty()), texture_entry(1), texture_entry(2), entry(3, vf, sampler_ty()), entry(4, vf, sampler_ty()),
+            entry(5, wgpu::ShaderStages::FRAGMENT, wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+            }),
+            texture_entry(6), entry(7, wgpu::ShaderStages::VERTEX, storage_ty(true)),
+        ],
+    })
+}
+
+/// Repeating with mips for the detail image, clamped for the field.
+pub(crate) fn samplers(device: &wgpu::Device) -> [wgpu::Sampler; 2] {
+    let sampler = |label, mode, mips| device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some(label), address_mode_u: mode, address_mode_v: mode,
+        mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: mips,
+        ..Default::default()
+    });
+    [
+        sampler("Grass flames wrap", wgpu::AddressMode::Repeat, wgpu::MipmapFilterMode::Linear),
+        sampler("Grass flames clamp", wgpu::AddressMode::ClampToEdge, wgpu::MipmapFilterMode::Nearest),
+    ]
+}
+
+/// The flames with the vertex and fragment entries `flames`, and their embers.
+pub(crate) fn build_pipelines(
+    device: &wgpu::Device, source: &str, layout: &wgpu::BindGroupLayout, flames: [&str; 2],
+) -> Result<[wgpu::RenderPipeline; 2], String> {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Grass flames"), bind_group_layouts: &[Some(layout)], immediate_size: 0,
     });
@@ -591,5 +616,5 @@ fn build_pipelines(device: &wgpu::Device, source: &str, layout: &wgpu::BindGroup
         color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
         alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
     };
-    Ok([build("Grass flames", "fl_vs", "fl_fs", wgpu::BlendState::ALPHA_BLENDING)?, build("Grass embers", "fl_ember_vs", "fl_ember_fs", add)?])
+    Ok([build("Grass flames", flames[0], flames[1], wgpu::BlendState::ALPHA_BLENDING)?, build("Grass embers", "fl_ember_vs", "fl_ember_fs", add)?])
 }

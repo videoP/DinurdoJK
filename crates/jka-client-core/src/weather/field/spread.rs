@@ -46,6 +46,13 @@ pub(in crate::weather) fn unpack(height: f32, packed: f32, y: f32) -> (f32, f32)
     (open * (2.0 - open), strength * (1.0 - smooth_unit((height - y).abs(), 0.4 * reach, reach)))
 }
 
+/// How far from its height a packed floor adds exposure, `None` where it never does.
+pub(super) fn open_reach(packed: f32) -> Option<f32> {
+    let bits = packed as u32;
+    let clearance = (bits >> 12) as f32 * (FULL_CLEARANCE / 4095.0);
+    (bits & 4095 != 0 && clearance > 2.0).then(|| (clearance * 0.8).clamp(4.0, 32.0))
+}
+
 // Mip 2 holds two receivers per 4x4 block, (height, packed) each: floors under
 // actual air space. A solid extending to the floor has no fall distance. One is
 // not enough: the hollow inside a roof slab would hide the ground below it.

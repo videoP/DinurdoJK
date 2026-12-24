@@ -302,18 +302,10 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn set_msaa(&mut self, samples: u32) {
-        if self.msaa_samples == samples || !self.supported_msaa.contains(&samples) {
-            return;
+        // `advance_scene_switch` follows on the next frame.
+        if self.supported_msaa.contains(&samples) {
+            self.requested_msaa = samples;
         }
-        let samples = if self.gameplay_scene_format() == wgpu::TextureFormat::Rgba16Float
-            && !self.hdr_supported_msaa.contains(&samples)
-        {
-            1
-        } else {
-            samples
-        };
-        self.msaa_samples = samples;
-        self.request_scene_rebuild();
     }
 
     pub(in crate::renderer) fn set_texture_filter(&mut self, filter: TextureFilter) {

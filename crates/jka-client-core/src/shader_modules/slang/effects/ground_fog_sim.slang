@@ -1,4 +1,4 @@
-// Fluid simulation of the cheap ground fog (r_snowSwirls 2 / r_sandSwirls 2): port of
+// Fluid simulation of the ground fog (r_groundFogDensity): port of
 // AtSaturn's CC0 Godot "ground fog", fog/fog_trail.gdshader, a shallow-water step in
 // one pass. fog_mask.gdshader's camera, which looks up from under the ground at the
 // body meshes, is replaced by gf_mask_*: every limb is a capsule, and the lowest
@@ -7,7 +7,7 @@
 struct FogSim {
     float4 window; // xy render-space x/z corner, z side, w seconds
     float4 scroll; // window movement (xy) and wind drift (zw) since the last step, uv
-    uint4 counts;  // brushes, bursts
+    uint4 counts;  // brushes, bursts, z fog height in metres (float bits)
     float4 brushes_from[64]; // xy previous uv, z radius (uv), w strength
     float4 brushes_to[64];   // xy uv, zw velocity (uv/s)
     float4 bursts[8];        // xy uv, z ring radius (uv), w strength
@@ -68,29 +68,35 @@ float4 gf_mask_fs(MaskOut input) : SV_Target0 {
 
 // --- shallow water step --------------------------------------------------------
 
-// R = carved fog (0 = rest level, 1 = cleared, < 0 = piled up), GB = velocity in uv/s.
+// R = carved fog (0 = rest level, 1 = cleared, < 0 = piled up), GB = velocity in uv/s,
+// A = how much of the fog is there: it fades out before a cell gets another floor.
 [[vk::binding(2, 0)]] Texture2D<float4> gf_state;
-[[vk::binding(3, 0)]] Texture2D<float4> gf_ground;  // r height over the base; repeats every window
+[[vk::binding(3, 0)]] Texture2D<float4> gf_ground;  // r height over the base, g < 0 its floor is about to change; repeats every window
 [[vk::binding(4, 0)]] Texture2D<float> gf_bodies;
 [[vk::binding(5, 0)]] SamplerState gf_clamp;
 [[vk::binding(6, 0)]] SamplerState gf_repeat;
 
 // ground_fog.gd exports and fog_trail.gdshader defaults, metres and seconds.
 static const float SIZE_M = 48.0;
-static const float FOG_HEIGHT = 0.46;
+static const float LEAVE = 0.3; // LEAVE_TIME in ground_fog.rs
+static const float ENTER = 1.0;
 static const float REFILL_SPEED = 0.0;
 static const float VELOCITY_DAMPING = 0.8;
 static const float WAVE_SPEED = 1.5 / SIZE_M;
 static const float DIFFUSION = 0.2;
 static const float VORTICITY = 1.0 / SIZE_M;
 static const float MASK_SOFTNESS = 0.2;
-static const float FOOTPRINT_SPREAD = 0.2 / SIZE_M;
+static const float FOOTPRINT_SPREAD = 0.3 / SIZE_M; // upstream .2
 static const float CARVE_SPEED = 14.0;
 static const float INJECT_RATE = 6.0;
 static const float DRAG = 0.6;
-static const float PUSH_SPEED = 1.0 / SIZE_M;
-static const float PUSH_REACH = 1.0 / SIZE_M;
-static const float BURST_SPEED = 3.0 / SIZE_M;
+static const float PUSH_SPEED = 2.0 / SIZE_M; // upstream 1, for a slower walk
+static const float PUSH_REACH = 1.3 / SIZE_M; // upstream 1
+// Host: a body on the move also thins the fog this far around it, fully from a walk up.
+static const float WAKE_REACH = 1.3 / SIZE_M;
+static const float WAKE_RATE = 12.0;
+static const float WALK_SPEED = 3.0 / SIZE_M;
+static const float BURST_SPEED = 1.2 / SIZE_M; // upstream 3: too wide a hole for jumps this frequent
 static const float BURST_WIDTH = 0.4 / SIZE_M;
 
 struct SimOut {
@@ -112,11 +118,23 @@ float3 prev(float2 uv) {
     return gf_state.SampleLevel(gf_clamp, uv, 0.0).rgb;
 }
 
+// The window only moves by whole cells, and the wind carries nothing of this.
+float shown(float2 uv, float dt) {
+    float2 before = uv + gf.scroll.xy;
+    bool known = all(before > float2(0.0, 0.0)) && all(before < float2(1.0, 1.0));
+    float last = known ? gf_state.SampleLevel(gf_clamp, before, 0.0).a : 1.0;
+    uint width, height;
+    gf_ground.GetDimensions(width, height);
+    int2 cell = int2(floor((gf.window.xy / gf.window.z + uv) * float2(float(width), float(height))));
+    float open = gf_ground.Load(int3(cell & int2(int(width) - 1, int(height) - 1), 0)).g;
+    return saturate(last + (open < 0.0 ? -dt / LEAVE : dt / ENTER));
+}
+
 // How deep a body reaches under the fog top, metres.
 float dip_at(float2 uv) {
     float bottom = gf_bodies.SampleLevel(gf_clamp, uv, 0.0);
     float ground = gf_ground.SampleLevel(gf_repeat, gf.window.xy / gf.window.z + uv, 0.0).r;
-    return (ground - bottom) / METRE + FOG_HEIGHT;
+    return (ground - bottom) / METRE + asfloat(gf.counts.z);
 }
 
 [shader("fragment")]
@@ -172,6 +190,7 @@ float4 gf_sim_fs(SimOut input) : SV_Target0 {
 
     float carve_k = 1.0 - exp(-CARVE_SPEED * dt);
     float inject_k = 1.0 - exp(-INJECT_RATE * dt);
+    float wake_k = 1.0 - exp(-WAKE_RATE * dt);
 
     // The deepest dip in a small ring gives the footprint a soft margin.
     float dip = dip_at(uv);
@@ -193,6 +212,8 @@ float4 gf_sim_fs(SimOut input) : SV_Target0 {
         // Dragged along with the body and shoved out as fast as it moves.
         float body_speed = length(to.zw);
         m *= smoothstep(0.0, WAVE_SPEED, body_speed);
+        float wake = (1.0 - smoothstep(f.z, f.z + WAKE_REACH, length(offset))) * f.w * smoothstep(0.0, WALK_SPEED, body_speed);
+        carved = lerp(carved, 1.0, wake * wake_k);
         float2 outward = offset / max(length(offset), 1e-5);
         v = lerp(v, to.zw * DRAG + outward * min(body_speed, PUSH_SPEED), m * inject_k);
     }
@@ -209,5 +230,5 @@ float4 gf_sim_fs(SimOut input) : SV_Target0 {
     }
 
     v *= min(1.0, 0.5 / max(length(v), 1e-5));
-    return float4(clamp(carved, -1.0, 1.0), v, 1.0);
+    return float4(clamp(carved, -1.0, 1.0), v, shown(uv, dt));
 }

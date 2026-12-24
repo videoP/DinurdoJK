@@ -554,10 +554,16 @@ impl ApplicationHandler<UserEvent> for App {
                     .game_session
                     .as_ref()
                     .map_or_else(ClientFramePerf::default, |playback| playback.client_perf);
+                let previous = self.perf;
                 self.perf = PerfStats {
                     history: stats.history,
                     early_submit: stats.early_submit,
                     presentmon: stats.presentmon,
+                    vram: stats.vram,
+                    ram_bytes: if self.video.draw_fps & crate::performance::overlay::SYSTEM != 0 {
+                        super::process_memory::working_set_bytes()
+                    } else { 0 },
+                    world_draws: stats.world_draws,
                     fps: stats.fps,
                     frame_ms: stats.frame_ms,
                     cpu_prepare_ms: stats.cpu_prepare_ms,
@@ -633,7 +639,18 @@ impl ApplicationHandler<UserEvent> for App {
                     input_event_to_present_call_max_ms: stats.input_event_to_present_call_max_ms,
                     input_latency_samples: stats.input_latency_samples,
                 };
+                // Latency is only measured while the mouse moves. Keep the last
+                // reading (0 samples marks it old) instead of blinking to empty.
+                if stats.input_latency_samples == 0 {
+                    self.perf.input_event_to_sim_ms = previous.input_event_to_sim_ms;
+                    self.perf.input_sim_to_render_ms = previous.input_sim_to_render_ms;
+                    self.perf.input_event_to_present_call_ms = previous.input_event_to_present_call_ms;
+                    self.perf.input_event_to_present_call_max_ms = previous.input_event_to_present_call_max_ms;
+                }
+                let shown = std::mem::take(&mut self.threads);
                 self.threads = stats.threads.iter().map(|thread| ThreadPerfStats {
+                    idle_updates: ThreadPerfStats::next_idle_updates(thread.busy_percent,
+                        shown.iter().find(|old| old.id == thread.id).map(|old| old.idle_updates)),
                     id: thread.id,
                     name: thread.name.clone(),
                     task: thread.task,

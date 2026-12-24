@@ -979,6 +979,36 @@ pub(crate) fn try_size_of_binding(module: &wgpu::naga::Module, group: u32, bindi
     }
 }
 
+/// Byte sizes of the uniforms `OriginalSurfaceBindings` allocates. They are constants of the shader
+/// text, so the module is composed for them once per run, not once per water pool.
+#[derive(Clone, Copy)]
+struct UniformSizes {
+    shadows: u64,
+    occluders: u64,
+    surface: u64,
+    wake: u64,
+    cloud: u64,
+}
+
+impl UniformSizes {
+    /// The pipeline's constructor asks first, off the render thread.
+    fn get() -> Self {
+        static SIZES: std::sync::OnceLock<UniformSizes> = std::sync::OnceLock::new();
+        *SIZES.get_or_init(|| {
+            let mut composer = shader_composer::composer().expect("Blue Water modules");
+            let module = shader_composer::surface_module(&mut composer, false)
+                .expect("original Blue Water surface");
+            Self {
+                shadows: size_of_binding(&module, 0, 1),
+                occluders: size_of_binding(&module, 0, 9),
+                surface: size_of_binding(&module, 1, 0),
+                wake: size_of_binding(&module, 1, 5),
+                cloud: size_of_binding(&module, 1, 13),
+            }
+        })
+    }
+}
+
 pub(crate) fn entry_buffer(binding: u32, value: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
@@ -1081,9 +1111,7 @@ impl OriginalSurfaceBindings {
         pipeline: &OriginalSurfacePipeline,
         foam: crate::foam_texture::FoamMap,
     ) -> Self {
-        let mut composer = shader_composer::composer().expect("Blue Water modules");
-        let module = shader_composer::surface_module(&mut composer, false)
-            .expect("original Blue Water surface");
+        let sizes = UniformSizes::get();
         let camera = buffer(
             device,
             "Blue Water camera",
@@ -1093,7 +1121,7 @@ impl OriginalSurfaceBindings {
         let shadows = buffer(
             device,
             "Blue Water disabled shadows",
-            size_of_binding(&module, 0, 1),
+            sizes.shadows,
             false,
         );
         // The color entry point does not import motion; keep the published
@@ -1108,7 +1136,7 @@ impl OriginalSurfaceBindings {
         let occluder_uniform = buffer(
             device,
             "Blue Water disabled occluders",
-            size_of_binding(&module, 0, 9),
+            sizes.occluders,
             false,
         );
         let shadow_array = placeholder(
@@ -1154,7 +1182,7 @@ impl OriginalSurfaceBindings {
                 entry_buffer(9, &occluder_uniform),
             ],
         });
-        let surface_bytes = size_of_binding(&module, 1, 0) as usize;
+        let surface_bytes = sizes.surface as usize;
         let surface = buffer(
             device,
             "Blue Water original surface parameters",
@@ -1167,7 +1195,7 @@ impl OriginalSurfaceBindings {
         let calm_wake = buffer(
             device,
             "Blue Water calm wake",
-            size_of_binding(&module, 1, 5),
+            sizes.wake,
             false,
         );
         let calm_view = placeholder(
@@ -1193,7 +1221,7 @@ impl OriginalSurfaceBindings {
         let cloud_uniform = buffer(
             device,
             "Blue Water disabled cloud shadow uniform",
-            size_of_binding(&module, 1, 13),
+            sizes.cloud,
             false,
         );
         let probe_view = device
@@ -1780,6 +1808,7 @@ impl OriginalSurfacePipeline {
         // the lossless `SURFACE_SKIP_FADED_CASCADES`; 0 is the original.
         cost_probe: u32,
     ) -> Self {
+        UniformSizes::get();
         let vertex = wgpu::ShaderStages::VERTEX;
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let both = vertex | fragment;

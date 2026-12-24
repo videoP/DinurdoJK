@@ -1,6 +1,6 @@
 //! UE 5.6 Niagara Heterogeneous Volumes live shading (lighting cache, ray
 //! march at LightingDownsampleFactor, HeterogeneousVolumesComposite), shared
-//! by the Fluid Ninja fog HVOL and the Fire_Smoke_Explosive smoke volume.
+//! by the Ninja flame smoke and lava steam volumes.
 //! Each instance supplies a shader module built from the froxel lighting
 //! library (group 0), its material bindings (group 1), the instance hooks
 //! documented in `ninja_hvol.wgsl`, and that stage (`STAGE_WGSL`).
@@ -12,14 +12,139 @@
 //! UE VolumetricFog's 0.9 history weight, while marching with `TEMPORAL_STEP_SCALE` x the
 //! step (the 8-frame blue-noise start jitter fills the gaps over frames). r_hvolTemporal 0
 //! restores the per-frame march. Instances that leave frame.z at 0 are unchanged.
-use super::ninja_fog::{VolumeParams, VOLUME_FORMAT};
+use super::AssetSearchPath;
+use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use jka_ninja::FogImage;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 static TEMPORAL: AtomicBool = AtomicBool::new(true);
 pub fn temporal_enabled() -> bool { TEMPORAL.load(Ordering::Relaxed) }
 pub fn set_temporal_enabled(value: bool) { TEMPORAL.store(value, Ordering::Relaxed) }
+
+pub(in crate::renderer) const VOLUME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+pub(in crate::renderer) fn volume_composite_target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::SrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        write_mask: wgpu::ColorWrites::ALL,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(in crate::renderer) struct VolumeParams {
+    pub(in crate::renderer) unjittered_inv_view_proj: [[f32; 4]; 4],
+    pub(in crate::renderer) prev_view_proj: [[f32; 4]; 4],
+    pub(in crate::renderer) view_proj: [[f32; 4]; 4],
+    pub(in crate::renderer) jitter: [[f32; 4]; 4],
+    pub(in crate::renderer) grid: [u32; 4],
+    pub(in crate::renderer) grid_z: [f32; 4],
+    pub(in crate::renderer) view: [f32; 4],
+    pub(in crate::renderer) misc: [f32; 4],
+    pub(in crate::renderer) frame: [u32; 4],
+}
+
+/// An authored Ninja texture: a 2D image, or (depth set) a volume in UE's DDS export.
+pub(in crate::renderer) fn image_view(
+    assets: &mut AssetSearchPath,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    spec: FogImage,
+) -> Result<wgpu::TextureView, String> {
+    let asset = assets
+        .read(spec.qpath, 16 * 1024 * 1024)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("required local texture missing: {}", spec.qpath))?;
+    let [width, height, depth] = spec.size;
+    if depth == 0 {
+        let data = crate::materials::decode_texture_data_with_color_space(
+            spec.qpath,
+            &asset.bytes,
+            false,
+            false,
+            spec.srgb,
+        )?;
+        if [data.width, data.height] != [width, height] {
+            return Err(format!("{} requires {width}x{height}", spec.qpath));
+        }
+        return Ok(super::textures::upload_texture(device, queue, &data)
+            .view
+            .clone());
+    }
+    // Source export from UE's DDS exporter. This asset contract uses one
+    // uncompressed BGRA8 volume mip with the DX10 header.
+    let bytes = &asset.bytes;
+    let word = |offset| {
+        bytes
+            .get(offset..offset + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    const DDS_HEADER_BYTES: usize = 148;
+    let expected_format = if spec.srgb { 91 } else { 87 };
+    let valid_header = bytes.starts_with(b"DDS ")
+        && word(4) == Some(124)
+        && word(12) == Some(height)
+        && word(16) == Some(width)
+        && word(24) == Some(depth)
+        && word(28) == Some(1)
+        && bytes.get(84..88) == Some(&b"DX10"[..])
+        && word(128) == Some(expected_format)
+        && word(132) == Some(4)
+        && word(140) == Some(1);
+    let expected_bytes =
+        DDS_HEADER_BYTES as u64 + u64::from(width) * u64::from(height) * u64::from(depth) * 4;
+    if !valid_header || bytes.len() as u64 != expected_bytes {
+        return Err(format!(
+            "{} requires a {width}x{height}x{depth} BGRA8 DDS volume",
+            spec.qpath
+        ));
+    }
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: depth,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(spec.qpath),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: if spec.srgb {
+            wgpu::TextureFormat::Bgra8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Bgra8Unorm
+        },
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        &bytes[DDS_HEADER_BYTES..],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        size,
+    );
+    Ok(texture.create_view(&Default::default()))
+}
 
 /// March step multiplier while history accumulates.
 const TEMPORAL_STEP_SCALE: u32 = 2;
@@ -63,9 +188,8 @@ pub(in crate::renderer) const DOWNSAMPLE: u32 = 2;
 pub(in crate::renderer) const STAGE_WGSL: &str = concat!(
     include_str!("ninja_hvol.wgsl"), "\n", include_str!("ninja_hvol_default.wgsl")
 );
-pub(in crate::renderer) const SNOW_STAGE_WGSL: &str = include_str!("ninja_hvol.wgsl");
 /// Shared `NinjaVolumeParams` struct and view-ray helpers.
-pub(in crate::renderer) const COMMON_WGSL: &str = include_str!("ninja_fog_volume_common.wgsl");
+pub(in crate::renderer) const COMMON_WGSL: &str = include_str!("ninja_hvol_common.wgsl");
 
 pub(in crate::renderer) struct Pipeline {
     cache_pipeline: wgpu::ComputePipeline,
@@ -104,16 +228,7 @@ impl Pipeline {
         source: String,
         cache_size: [u32; 3],
     ) -> Self {
-        Self::with_cache_groups(device, lights, material, format, blue_noise, source, cache_size,
-            cache_size.map(|n| n.div_ceil(4)))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::renderer) fn with_cache_groups(
-        device: &wgpu::Device, lights: &wgpu::BindGroupLayout, material: &wgpu::BindGroupLayout,
-        format: wgpu::TextureFormat, blue_noise: wgpu::TextureView, source: String,
-        cache_size: [u32; 3], cache_groups: [u32; 3],
-    ) -> Self {
+        let cache_groups = cache_size.map(|n| n.div_ceil(4));
         let compute = wgpu::ShaderStages::COMPUTE;
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let d2 = wgpu::TextureViewDimension::D2;
@@ -229,7 +344,7 @@ impl Pipeline {
                 module: &apply,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
-                targets: &[Some(super::ninja_fog::volume_composite_target(format))],
+                targets: &[Some(volume_composite_target(format))],
             }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,

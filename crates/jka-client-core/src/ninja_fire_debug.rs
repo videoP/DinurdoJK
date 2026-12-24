@@ -7,6 +7,7 @@ use std::sync::{
 
 use jka_ninja::{FLAME_BODY_JOINTS, FlamePreset};
 use crate::fx::fire_geometry::{FlameGeometry, SmokeMotion};
+use crate::ninja_fire_reactions::{self as reactions, FlameJet};
 
 pub const MAX_EMITTERS: usize = 4;
 /// Limit separately simulated EFX fields, selecting the nearest eligible sources.
@@ -54,13 +55,18 @@ pub enum PlayerEffect {
     SmokingManConstant,
     /// Burning Man 3 whose smoke also emits while standing still.
     BurningMan3Constant,
+    /// Flaming Fist setup B on both hands.
+    BothFists,
+    /// Flaming Fist setup B on the whole body.
+    BlueMan,
 }
 
 impl PlayerEffect {
     pub fn presets(self) -> &'static [FlamePreset] {
         match self {
             Self::BurningMan => &[FlamePreset::BurningMan],
-            Self::SmokingFist => &[FlamePreset::SmokingFist],
+            Self::SmokingFist | Self::BothFists => &[FlamePreset::SmokingFist],
+            Self::BlueMan => &[FlamePreset::BlueMan],
             Self::BurningMan3 | Self::BurningMan3Constant => &[FlamePreset::BurningMan3, FlamePreset::BurningMan3Smoke],
             Self::SmokingMan | Self::SmokingManConstant => &[FlamePreset::SmokingMan],
         }
@@ -74,7 +80,20 @@ impl PlayerEffect {
             Self::SmokingMan => "Smoking Man",
             Self::SmokingManConstant => "Smoking Man (smokes at rest)",
             Self::BurningMan3Constant => "Burning + Smoking Man (smokes at rest)",
+            Self::BothFists => "Flaming Fists B (blue smoke)",
+            Self::BlueMan => "Blue Man",
         }
+    }
+
+    /// Emits at full strength while the player stands still.
+    pub fn emit_at_rest(self) -> bool {
+        matches!(self, Self::SmokingManConstant | Self::BurningMan3Constant)
+    }
+
+    /// Whether the joint in this slot of the pose feeds the effect.
+    pub fn uses_joint(self, slot: usize) -> bool {
+        const RIGHT_MIDDLE_FINGER: usize = 12;
+        self != Self::SmokingFist || slot != RIGHT_MIDDLE_FINGER
     }
 
     fn from_index(index: u8) -> Self {
@@ -84,6 +103,8 @@ impl PlayerEffect {
             3 => Self::SmokingMan,
             4 => Self::SmokingManConstant,
             5 => Self::BurningMan3Constant,
+            6 => Self::BothFists,
+            7 => Self::BlueMan,
             _ => Self::BurningMan,
         }
     }
@@ -111,11 +132,26 @@ pub struct PlayerPose {
     pub scale: f32,
 }
 
+/// One effect on the presented player.
+#[derive(Clone, Copy)]
+pub struct PlayerLayer {
+    pub effect: PlayerEffect,
+    pub pose: PlayerPose,
+    /// Growth from the first spark to the full fire; 0 = at once.
+    pub ignite_seconds: f32,
+}
+
+/// Stage 13's Burning Man grows for this long.
+const PLAYER_FIRE_IGNITE_SECONDS: f32 = 3.0;
+
 #[derive(Clone, Default)]
 pub struct FireScene {
     pub placed: Option<Arc<Vec<Emitter>>>,
-    pub player: Option<PlayerPose>,
-    pub player_effect: PlayerEffect,
+    /// `ninjafireon`'s effect and those of `ninja_fire_reactions`.
+    pub players: Vec<PlayerLayer>,
+    pub jets: Vec<FlameJet>,
+    /// The map's brushes while there are jets.
+    pub jet_brushes: Option<Arc<[WorldBrush]>>,
     pub world_brushes: Option<Arc<[WorldBrush]>>,
     /// The same brushes for turret-ember collision, independent of the
     /// MeshField collision toggle.
@@ -231,7 +267,12 @@ pub fn set_promote_smoke(value: bool) {
 }
 
 pub fn promotion_enabled() -> bool {
-    promote() || promote_smoke()
+    replaces_flames() || promote_smoke()
+}
+
+/// Stock flame sprites of map effects may have to be hidden.
+pub fn replaces_flames() -> bool {
+    promote() || reactions::enabled()
 }
 
 /// This allowlist is about *effect semantics*, not calibration: only
@@ -245,14 +286,14 @@ fn fire_preset(path: &str) -> Option<FlamePreset> {
     }
 }
 
-fn canonical_effect_name(path: &str) -> String {
+pub(crate) fn canonical_effect_name(path: &str) -> String {
     let value = path.trim().replace('\\', "/").to_ascii_lowercase();
     let value = value.strip_prefix("effects/").unwrap_or(&value);
     value.strip_suffix(".efx").unwrap_or(value).to_owned()
 }
 
-pub fn promotion_candidate(name: &str) -> bool {
-    fire_preset(&canonical_effect_name(name)).is_some()
+pub(crate) fn flame_geometry(key: &str) -> Option<Arc<FlameGeometry>> {
+    FIRE_GEOMETRY.lock().unwrap_or_else(|p| p.into_inner()).get(key).cloned()
 }
 
 /// Called once on the FX worker when its actual (possibly mod-overridden)
@@ -270,6 +311,7 @@ pub fn register_smoke_geometry(name: &str, geometry: FlameGeometry) {
 }
 
 pub fn clear_effect_geometry() {
+    reactions::clear();
     FIRE_GEOMETRY.lock().unwrap_or_else(|p| p.into_inner()).clear();
     SMOKE_GEOMETRY.lock().unwrap_or_else(|p| p.into_inner()).clear();
     // Never let an old GPU field suppress sprites from a new FX session.
@@ -372,6 +414,7 @@ fn observe_source(
 /// The same ET_FX entity must be in the current promoted scene AND have a
 /// successfully encoded GPU field before its *flame shaders only* are hidden.
 pub fn ready_runner(entity: u16) -> bool {
+    if reactions::ready_jet(entity) { return true; }
     if !promote() { return false; }
     let id = PLACEMENTS.lock().unwrap_or_else(|poison| poison.into_inner())
         .promoted.get(&entity).map(|source| source.id);
@@ -471,7 +514,7 @@ pub fn set_heat_haze(enabled: bool) {
 
 /// Ember collision or MeshField collision needs the map's solid brushes.
 pub fn brushes_wanted() -> bool {
-    collision() || embers()
+    collision() || embers() || reactions::enabled()
 }
 
 pub fn world_brushes_loaded(map: &str) -> bool {
@@ -530,6 +573,7 @@ pub fn spawn(map: &str, origin: glam::Vec3, preset: FlamePreset) -> Option<usize
 }
 
 pub fn clear() -> usize {
+    reactions::clear();
     let mut state = PLACEMENTS
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -545,6 +589,11 @@ pub fn clear() -> usize {
 pub fn player_id() -> Option<u64> {
     let id = PLAYER_ID.load(Ordering::Relaxed);
     (id != 0).then_some(id)
+}
+
+/// The id for the presented player's pose, if any effect needs the pose.
+pub fn pose_id() -> Option<u64> {
+    player_id().or_else(reactions::pose_id)
 }
 
 pub fn start_player(map: &str, effect: PlayerEffect) {
@@ -689,16 +738,22 @@ pub fn scene(
     } else {
         None
     };
-    let player = player.filter(|pose| Some(pose.id) == active_player).or(draining_player);
+    let mut players = time_ms.map_or_else(Vec::new, |now| reactions::layers(now, player.as_ref()));
+    if let Some(pose) = player.filter(|pose| Some(pose.id) == active_player).or(draining_player) {
+        let effect = player_effect();
+        let ignite_seconds = if effect == PlayerEffect::BurningMan { PLAYER_FIRE_IGNITE_SECONDS } else { 0.0 };
+        players.push(PlayerLayer { effect, pose, ignite_seconds });
+    }
+    let jets = time_ms.map_or_else(Vec::new, |now| reactions::jets(now, camera));
     let map_brushes = state.world_brushes.as_ref()
         .filter(|(map, brushes)| map == &state.map && !brushes.is_empty())
         .map(|(_, brushes)| brushes);
     let world_brushes = map_brushes.filter(|_| collision()).map(Arc::clone);
     let ember_brushes = map_brushes.filter(|_| embers()).map(Arc::clone);
+    let jet_brushes = map_brushes.filter(|_| !jets.is_empty()).map(Arc::clone);
     // Keep the output format stable through frames where CGame omits the pose.
-    (placed.is_some() || player.is_some()).then_some(FireScene {
-        placed, player, player_effect: player_effect(), world_brushes, ember_brushes, promoted,
-        promoted_smoke,
+    (placed.is_some() || !players.is_empty() || !jets.is_empty()).then_some(FireScene {
+        placed, players, jets, jet_brushes, world_brushes, ember_brushes, promoted, promoted_smoke,
     })
 }
 

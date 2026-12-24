@@ -30,6 +30,10 @@ impl PreviewCache {
         };
         Self { key, preview, atlas_map: None }
     }
+    /// Drops the live cache and what is still being built for it.
+    pub(in crate::renderer) fn release(cache: &mut Option<Self>, jobs: &mut crate::pipeline_jobs::PipelineJobManager) {
+        if cache.take().is_some() { super::hybrid::cancel_jobs(jobs); }
+    }
 }
 
 enum Method {
@@ -50,7 +54,7 @@ pub(super) struct SinglePreview {
 }
 impl SinglePreview {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, adapter: &wgpu::Adapter, size: [u32;2], format: wgpu::TextureFormat, shaded: bool, quality: [u32;10], atlas_setting: u32,
-        bake: Option<super::rnm_bake::BakeSource>, world: Option<&crate::renderer::WorldGpu>, world_contributes: bool) -> Result<Self,String> {
+        bake: Option<super::rnm_bake::BakeSource>, world: Option<&crate::renderer::WorldGpu>, scene: Option<&StaticScene>, world_contributes: bool) -> Result<Self,String> {
         // Full resolution receiver + output, sparse screen-space cascade probes.
         // Cap allocations before creating pipelines; 4K can exceed binding limits.
         let atlas_mode = quality[6] >= 4;
@@ -70,7 +74,7 @@ impl SinglePreview {
                 Some(super::rnm_bake::BakeSource { triangles: &[], sizes: &[], visibility: world.visibility.as_ref(), grid: Some(grid) })
             }));
             // Only the world lane's sources are static enough to precompute.
-            let transport = world.filter(|_| quality[7] != 0 && world_contributes).and_then(|world| world.rc_static_scene.as_ref());
+            let transport = scene.filter(|_| quality[7] != 0 && world_contributes);
             Method::Surfel(Live::new(device,queue,adapter,size,shaded,atlas_source,probe_source,transport)?)
         } else if quality[6]==2 {
             // Internal method 2 is only the Cached World GI RNM producer.
@@ -258,12 +262,12 @@ impl Preview {
         if !(3..=5).contains(&quality[6]) && !(quality[6] == 2 && shaded && atlas_setting == 1) {
             return Err("Realtime GI supports surfel methods 3–5 only; RNM is reserved for Cached World GI".into());
         }
-        if shaded && quality[6]==4 { return Ok(Self::Hybrid(Default::default())); }
-        SinglePreview::new(device,queue,adapter,size,format,shaded,quality,atlas_setting,bake,world,true).map(Self::Single)
+        if shaded && quality[6]==4 { return Ok(Self::Hybrid(super::hybrid::Hybrid::new())); }
+        SinglePreview::new(device,queue,adapter,size,format,shaded,quality,atlas_setting,bake,world,world.and_then(|world| world.rc_static_scene.as_deref()),true).map(Self::Single)
     }
     pub(in crate::renderer) fn prepare_sources(&mut self, device:&wgpu::Device,queue:&wgpu::Queue,adapter:&wgpu::Adapter,key:PreviewKey,
-        bake:Option<super::rnm_bake::BakeSource>,world:Option<&crate::renderer::WorldGpu>,wanted:u8,camera:[f32;3]) -> bool {
-        match self { Self::Single(p)=>{if let Method::Cached(c)=&mut p.method{c.prepare(device,bake,camera);}true}, Self::Hybrid(h)=>h.prepare(device,queue,adapter,key,bake,world,wanted) }
+        bake:Option<super::rnm_bake::BakeSource>,world:Option<&crate::renderer::WorldGpu>,wanted:u8,camera:[f32;3],jobs:&mut crate::pipeline_jobs::PipelineJobManager) -> bool {
+        match self { Self::Single(p)=>{if let Method::Cached(c)=&mut p.method{c.prepare(device,bake,camera);}true}, Self::Hybrid(h)=>h.prepare(device,queue,adapter,key,world,wanted,jobs) }
     }
     #[allow(clippy::too_many_arguments)]
     pub(in crate::renderer) fn record(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,encoder:&mut wgpu::CommandEncoder,

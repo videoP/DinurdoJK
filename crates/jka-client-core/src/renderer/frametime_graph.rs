@@ -82,7 +82,7 @@ impl FrameSample {
 
 pub(in crate::renderer) struct FrameTimeGraph {
     /// Render-thread `cg_drawFPS` sections currently shown (graph 4, renderer 32).
-    flags: u8,
+    flags: u16,
     previous_frame: Option<Instant>,
     last_upload: Option<Instant>,
     samples: VecDeque<(Instant, FrameSample)>,
@@ -132,7 +132,7 @@ impl Default for FrameTimeGraph {
             app_ticks: VecDeque::new(),
             app_stats: [0.0; 5],
             history_active: false,
-            window_s: 2,
+            window_s: performance::DEFAULT_WINDOW_SECONDS,
             last_summary: None,
             history: HudHistory::default(),
             dropped_at: None,
@@ -169,10 +169,10 @@ impl FrameTimeGraph {
 
     /// Follow `cg_drawFPS`. Cadence history is shared with the stats card, so
     /// toggling the graph or card alone never resets the live statistics.
-    fn apply_flags(&mut self, flags: u8) {
+    fn apply_flags(&mut self, flags: u16) {
         let flags = flags & overlay::RENDER_THREAD;
         if flags == self.flags { return; }
-        let (had_graph, had_counters) = (self.graph(), self.counters());
+        let had_counters = self.counters();
         self.flags = flags;
         self.last_upload = None;
         self.frozen = false;
@@ -184,10 +184,6 @@ impl FrameTimeGraph {
             self.stats_latest = None;
             self.ocean_stats_latest = None;
             self.fallback_cache = None;
-        }
-        if had_graph && !self.graph() {
-            self.gpu_samples.clear();
-            self.gpu_buckets.clear();
         }
     }
 
@@ -391,7 +387,7 @@ impl FrameTimeGraph {
     fn refresh_summary(&mut self, now: Instant, gpu: Option<GpuTiming>) {
         self.sorted_window.clear();
         self.sorted_window.extend(self.samples.iter().map(|(_, s)| s.elapsed_ms));
-        self.sorted_window.sort_unstable_by(f32::total_cmp);
+        performance::sort_for_distribution(&mut self.sorted_window);
         let mut d = performance::distribution(&self.sorted_window,
             self.samples.back().map_or(0.0, |(_, s)| s.elapsed_ms));
         d.window_s = self.window_s;
@@ -412,29 +408,55 @@ impl FrameTimeGraph {
             }
         } else { self.axis_shrink_since = None; }
         self.history.distribution = d;
-        self.history.peak_ms.fill(0.0);
+        self.history.bins = [[0.0; 6]; performance::SPARK_BINS];
+        let mut worst = [0.0_f32; performance::SPARK_BINS];
+        let (mut phases, mut recent) = ([0.0_f64; 6], 0_u32);
         for (at, sample) in &self.samples {
-            if let Some(i) = performance::bucket(now.saturating_duration_since(*at).as_secs_f32(),
-                self.window_s as f32, self.history.peak_ms.len()) {
-                self.history.peak_ms[i] = self.history.peak_ms[i].max(sample.elapsed_ms);
+            let age = now.saturating_duration_since(*at).as_secs_f32();
+            if let Some(i) = performance::bucket(age, self.window_s as f32, worst.len()) {
+                if sample.elapsed_ms > worst[i] {
+                    worst[i] = sample.elapsed_ms;
+                    self.history.bins[i] = sample.phases;
+                }
+            }
+            if age <= 1.0 {
+                recent += 1;
+                for (sum, phase) in phases.iter_mut().zip(sample.phases) { *sum += f64::from(phase); }
             }
         }
+        self.history.phase_ms = phases.map(|sum| (sum / f64::from(recent.max(1))) as f32);
         let mut result = GpuSummary::default();
         result.readback_age_ms = self.gpu_received.map(|at| now.saturating_duration_since(at).as_secs_f32()*1000.0);
+        let (sum, count) = self.gpu_samples.iter().rev()
+            .take_while(|(at, _)| now.saturating_duration_since(*at) <= GPU_STALE)
+            .fold((0.0_f64, 0_u32), |(sum, count), (_, ms)| (sum + f64::from(*ms), count + 1));
+        result.mean_ms = (count != 0).then(|| (sum / f64::from(count)) as f32);
         if let Some(timing) = gpu {
             let get = |pass: GpuPass| timing.milliseconds[pass.index()]
                 .filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as f32);
             result.frame_span_ms = get(GpuPass::Frame);
-            // Rank inclusive query spans; do not add nested passes to parents.
+            // World and Post are totals. Rank what their timed main parts
+            // leave over, so the list does not show the same cost twice.
+            // Other spans can still nest.
+            let rest = |total: f32, parts: &[GpuPass]|
+                total - parts.iter().filter_map(|&part| get(part)).sum::<f32>();
             for pass in GpuPass::ALL {
                 if matches!(pass, GpuPass::Frame) { continue; }
                 let Some(ms) = get(pass) else { continue; };
+                let (name, ms) = match pass {
+                    GpuPass::World if get(GpuPass::WorldMainPass).is_some() =>
+                        ("world_other", rest(ms, &[GpuPass::WorldMainPass])),
+                    GpuPass::Post if get(GpuPass::PostFinal).is_some() =>
+                        ("post_other", rest(ms, &[GpuPass::PostDof, GpuPass::PostBloom, GpuPass::PostFinal])),
+                    _ => (pass.label(), ms),
+                };
+                if ms < 0.005 { continue; }
                 let at = result.ranked[..result.ranked_count].iter().position(|v| ms > v.ms)
                     .unwrap_or(result.ranked_count);
                 if at >= result.ranked.len() { continue; }
                 let end = result.ranked_count.min(result.ranked.len()-1);
                 for i in (at..end).rev() { result.ranked[i+1] = result.ranked[i]; }
-                result.ranked[at] = GpuPassCost { name: pass.label(), ms };
+                result.ranked[at] = GpuPassCost { name, ms };
                 result.ranked_count = (result.ranked_count+1).min(result.ranked.len());
             }
         }
@@ -485,11 +507,9 @@ impl FrameTimeGraph {
             if self.gpu_generation != Some(gpu_generation) {
                 self.gpu_generation = Some(gpu_generation);
                 self.gpu_received = Some(now);
-                if self.graph() {
-                    if let Some(ms) = timing.milliseconds[GpuPass::Frame.index()].filter(|v| v.is_finite() && *v > 0.0) {
-                        if self.gpu_samples.len() == HISTORY { self.gpu_samples.pop_front(); }
-                        self.gpu_samples.push_back((now, ms as f32));
-                    }
+                if let Some(ms) = timing.frame_ms().filter(|v| v.is_finite() && *v > 0.0) {
+                    if self.gpu_samples.len() == HISTORY { self.gpu_samples.pop_front(); }
+                    self.gpu_samples.push_back((now, ms as f32));
                 }
             }
         } else {
@@ -504,7 +524,7 @@ impl FrameTimeGraph {
             now.saturating_duration_since(at) <= GPU_STALE));
         if window_changed || gpu_availability_changed || self.last_summary.is_none_or(|at| now.saturating_duration_since(at) >= SUMMARY_REFRESH) {
             self.refresh_summary(now, gpu_timing);
-            if self.graph() {
+            if self.counters() {
                 performance::drain_app_ticks(&mut self.app_ticks);
                 while self.app_ticks.len() > HISTORY || self.app_ticks.front()
                     .is_some_and(|t| now.saturating_duration_since(t.0) > window)
@@ -513,7 +533,7 @@ impl FrameTimeGraph {
                 }
                 self.sorted_window.clear();
                 self.sorted_window.extend(self.app_ticks.iter().map(|t| t.1));
-                self.sorted_window.sort_unstable_by(f32::total_cmp);
+                performance::sort_for_distribution(&mut self.sorted_window);
                 let latest = self.app_ticks.back().copied().unwrap_or((now, 0.0, 0.0));
                 let d = performance::distribution(&self.sorted_window, latest.1);
                 self.app_stats = [latest.1, latest.2, d.p95_ms, d.p99_ms, d.worst_ms];
@@ -554,8 +574,6 @@ impl FrameTimeGraph {
                 self.gpu_buckets[i] = self.gpu_buckets[i].max(*ms);
             }
         }
-        let d = self.history.distribution;
-        let cutoffs = [d.p80_ms, d.p95_ms, d.p99_ms];
         let gpu = gpu_timing.map(|timing| {
             let get = |pass: GpuPass| timing.milliseconds[pass.index()]
                 .filter(|ms| ms.is_finite() && *ms >= 0.0).map(|ms| ms as f32);
@@ -602,7 +620,7 @@ impl FrameTimeGraph {
             &mut self.vertices, ui_state, self.flags,
             self.buckets.iter().map(|sample| sample.map(|s| (s.elapsed_ms, s.phases))),
             self.buckets.len(), &self.gpu_buckets,
-            width, height, cutoffs, gpu, summary,
+            width, height, gpu, summary,
         );
         self.vertex_count = self.vertices.len() as u32;
         if self.vertices.len() > self.buffer_vertices {
@@ -649,12 +667,12 @@ mod tests {
     fn resets_when_toggled() {
         let mut graph = FrameTimeGraph::default();
         assert!(!graph.draw_ready(false));
-        graph.apply_flags(overlay::GRAPH | overlay::STATS);
+        graph.apply_flags(overlay::GRAPH | overlay::CARD);
         assert!(graph.graph() && !graph.counters());
         graph.previous_frame = Some(Instant::now());
-        graph.apply_flags(overlay::STATS);
+        graph.apply_flags(overlay::CARD);
         assert!(!graph.enabled());
-        assert!(graph.previous_frame.is_some()); // stats card may still own history
+        assert!(graph.previous_frame.is_some()); // the frame card may still own history
         graph.reset_history();
         assert!(graph.previous_frame.is_none());
         assert!(graph.samples.is_empty());

@@ -18,10 +18,10 @@ impl Renderer {
         self.grass_front_to_back_enabled = enabled;
     }
 
-    /// Desired promotion becomes effective only with compatible world and
-    /// surface resources. Presentation uniforms use the same decision.
+    /// Desired promotion becomes effective only with a loaded world and
+    /// compatible surface resources. Presentation uniforms use the same decision.
     pub(in crate::renderer) fn ocean_render_ready(&self) -> bool {
-        self.ocean_enabled && self.world.as_ref().is_some_and(|world| world.active_pipeline_variant.ocean)
+        self.ocean_enabled && self.world.is_some()
             && self.ocean.as_ref().is_some_and(|ocean| ocean.original_surface_ready(
                 (self.targets.render_size.0, self.targets.render_size.1, self.msaa_samples, self.scene_format())))
     }

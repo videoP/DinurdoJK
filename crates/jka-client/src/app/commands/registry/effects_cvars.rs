@@ -25,24 +25,53 @@ app_cvars! {
         }]
     }
     APP_R_FORCELIGHTNING {
-        runtime: CvarDef::new("r_forceLightning", "", "0|1|2", "Force Lightning A/B: 0 reference JKA, 1 original GPU procedural ribbons, 2 3D BSP-aware compute lightning and surface sparks (default). Geometry requires r_fxGeometry gpu; CPU fallback otherwise. cg_fxFPS controls cosmetic bolt shape/emission cadence; gameplay traces remain authoritative.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+        runtime: CvarDef::new("r_forceLightning", "", "0..8", "Force lightning: 0 stock, 1 GPU ribbons, 2 BSP compute (default), 3 chain arc, 4 corona, 5 incandescent filament, 6 channeling beam, 7 Electro, 8 Electro Storm with moving player contacts and a preference for nearby water and metal. Modes 2..8 require r_fxGeometry gpu and BSP compute support. cg_fxFPS controls cosmetic cadence.", CvarType::String, CvarFlags::NONE, LatchScope::None,
             |_app| CvarValue::String(crate::fx::system::force_lightning_style().to_string()),
-            |_app, value| { let mode = value.to_string().parse::<u8>().map_err(|_| "r_forceLightning expects 0, 1 or 2".to_owned())?;
-                if mode > 2 { return Err("r_forceLightning expects 0, 1 or 2".to_owned()); }
-                crate::fx::system::set_force_lightning_style(mode); Ok(()) }
+            |app, value| App::cvar_set_r_force_lightning(app, APP_R_FORCELIGHTNING.entry.name, &value.to_string())
         ).with_text_setter(App::cvar_set_r_force_lightning, None),
         config: CvarBinding { ..CvarBinding::NONE },
         implementations: [impl App {
             fn cvar_set_r_force_lightning(&mut self, _name: &str, value: &str) -> Result<(), String> {
-                let mode = value.trim().parse::<u8>().map_err(|_| "r_forceLightning expects 0, 1 or 2".to_owned())?;
-                if mode > 2 { return Err("r_forceLightning expects 0, 1 or 2".to_owned()); }
+                let styles = crate::fx::system::LIGHTNING_STYLES;
+                let mode = value.trim().parse::<u8>().ok()
+                    .filter(|&i| (i as usize) < styles.len())
+                    .ok_or_else(|| "r_forceLightning expects 0 through 8".to_owned())?;
                 crate::fx::system::set_force_lightning_style(mode);
-                self.console_status = format!("FORCE LIGHTNING: {}", match mode { 0 => "STOCK", 1 => "GPU PROCEDURAL", _ => "3D BSP COMPUTE" });
+                self.console_status = format!("FORCE LIGHTNING: {}", styles[mode as usize]);
                 Ok(())
             }
         }]
     }
 
+    APP_R_NINJAFIREREACTIONS {
+        runtime: CvarDef::new("r_ninjaFireReactions", "0", "0|1", "Fluid Ninja effects set off by the game, on the player you play or watch: burning in lava and map fires, after a deadly explosion and smoke while disintegrating, blue smoke with Force lightning. Map flame jets become the Fluid Ninja flamethrower. Presentation only.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::Bool(crate::ninja_fire_reactions::enabled()),
+            |app, value| App::cvar_set_r_ninjafirereactions(app, APP_R_NINJAFIREREACTIONS.entry.name, &value.to_string()))
+            .with_text_setter(App::cvar_set_r_ninjafirereactions, None),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| {
+                if let Some(enabled) = parse_bool(value) { crate::ninja_fire_reactions::set_enabled(enabled); }
+            }),
+            archive: Some((56010, |_state| u8::from(crate::ninja_fire_reactions::wanted()).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_r_ninjafirereactions(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let enabled = Self::parse_cvar_bool(name, value)?;
+                if enabled && !jka_ninja::INCLUDED {
+                    self.push_console_line("^3[NINJA FIRE]^7 Fluid Ninja is not included in this build".to_owned());
+                    return Ok(());
+                }
+                crate::ninja_fire_reactions::set_enabled(enabled);
+                if let Some(session) = self.game_session.as_mut() {
+                    session.weapon_fx.set_runner_culling(self.video.fx_occlusion == 1 || crate::ninja_fire_debug::promotion_enabled());
+                }
+                self.mark_config_dirty();
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
     APP_R_MARKCOUNT {
         runtime: CvarDef::new("r_markcount", "", "0..4096", "Wall mark count (default 100). Zero disables authored EFX decals.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(app.video.mark_count.to_string()), |app, value| App::cvar_set_r_markcount(app, APP_R_MARKCOUNT.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_markcount, None),
         config: CvarBinding {

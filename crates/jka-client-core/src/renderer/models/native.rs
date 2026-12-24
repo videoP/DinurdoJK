@@ -54,6 +54,16 @@ pub(in crate::renderer) fn model(skin: bool, variant: Variant) -> Recipe<'static
     recipe
 }
 
+pub(in crate::renderer) const FLAT_ENTRY: &str = "fs_flat";
+/// Writes 1.0. A draw picks its colour with the blend constant, so flat colours
+/// share one fragment shader, and it does not parse the whole model source.
+const FLAT: &str = "[shader(\"fragment\")]\nfloat4 fs_flat() : SV_Target0 { return float4(1.0); }\n";
+
+/// The ordinary model vertex shader with `FLAT_ENTRY`.
+pub(in crate::renderer) fn flat_model(skin: bool) -> Recipe<'static> {
+    Recipe { fragment: FLAT, ..model(skin, Variant::Ordinary) }
+}
+
 // Normalize overrides against the defaults in WP02. In particular the
 // ordinary vs_main and capsule redraw must have exactly the same source,
 // entry and defines (false Source-material is the source default).

@@ -87,6 +87,19 @@ float weather_spread(Texture2D<float4> field, float2 p, int2 dims, float3 world,
     return amount + 0.45 * amount * (1.0 - amount) * grain;
 }
 
+// Whether a point lies below every height with sky exposure (mip 3, weather/field/shelter.rs):
+// `weather_sample_field` then returns exposure 0. The placeholder field is smaller than any real one.
+bool weather_sheltered(Texture2D<float4> field, float3 world, float2 min_xz, float2 inverse_extent) {
+    let uv = (world.xz - min_xz) * inverse_extent;
+    if (any(uv <= float2(0.0)) || any(uv >= float2(1.0))) return false;
+    uint width, height;
+    field.GetDimensions(width, height);
+    if (min(width, height) < 64u) return false;
+    let block = min(uint2(uv * float2(width, height)) / 4u, uint2(width, height) / 8u * 2u - 1u);
+    let levels = field.Load(int3(int2(block / 2u), 3));
+    return world.y < levels[(block.y & 1u) * 2u + (block.x & 1u)];
+}
+
 WeatherField weather_sample_field(Texture2D<float4> field, float3 world, float2 min_xz, float2 inverse_extent, float normal_y) {
     var result = weather_default_field();
     let uv = (world.xz - min_xz) * inverse_extent;

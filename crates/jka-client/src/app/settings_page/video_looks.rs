@@ -146,7 +146,7 @@ impl App {
         if !state.status.is_empty() {
             rows.note(&state.status, Tone::Dim);
         }
-        rows.note("Looks exclude temporary diagnostics and session-only experiments. Unsaved edits are replaced when you load another look or leave the map.", Tone::Faint);
+        rows.note("Unsaved edits are replaced when you load another look or leave the map.", Tone::Faint);
         title
     }
 }

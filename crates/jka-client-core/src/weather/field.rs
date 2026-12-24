@@ -64,6 +64,7 @@ const EDGE_FADE_END: f32 = 28.0;
 mod air;
 mod detail;
 mod heat;
+mod shelter;
 mod spread;
 pub(super) use spread::unpack as unpack_spread;
 pub(super) use air::build_air_gaps;
@@ -125,6 +126,11 @@ pub(super) fn build_surface_layers(
     let detail = build_cover_detail(source, &mut field);
     let spread = spread::build(&grid, &floors, &field, &detail);
     Some((info, field, detail, spread))
+}
+
+/// Mip 3 of the field (field/shelter.rs).
+pub(super) fn build_shelter(info: WeatherOcclusionInfo, field: &[[f32; 4]], detail: &[[f32; 4]], spread: &[[f32; 4]]) -> Field {
+    shelter::build(info.width as usize, info.height as usize, field, detail, spread)
 }
 
 fn limit_clearance(stack: &mut LayerStack, top: f32, bottom: f32) {

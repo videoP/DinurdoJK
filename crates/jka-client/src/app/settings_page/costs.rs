@@ -49,7 +49,6 @@ const ESTIMATED: &[(&str, CostLevel)] = &[
     ("r_contactShadows", Medium),
     ("r_depthOfField", Medium),
     ("r_dofQuality", Medium),
-    ("r_ninjaFog", Medium),
     ("r_lavaPromotion", Medium),
     ("r_slimePromotion", Medium),
     ("r_hybridSSR", Medium),

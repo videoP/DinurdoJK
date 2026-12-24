@@ -342,7 +342,9 @@ impl Renderer {
             ocean_settings.wind = atmospheric_wind;
             self.set_ocean_settings(ocean_settings);
         }
-        self.weather.wind_visuals.strength = if effects.wind_visuals.is_finite() {
+        // Snow, sand and acid rain keep to their smoke puffs and fog.
+        let puffs_only = snow_enabled || (effects.rain && effects.legacy_acid_rain > 0.0);
+        self.weather.wind_visuals.strength = if !puffs_only && effects.wind_visuals.is_finite() {
             effects.wind_visuals.clamp(0.0, 1.0)
         } else {
             0.0
@@ -375,11 +377,10 @@ impl Renderer {
         self.ninja_snow_volume.level = snow_level;
         self.weather.snow.set_level(snow_level);
         self.ninja_snow_volume.placement = super::super::ninja_snow_volume::SnowDriftPlacement::from_cvar(effects.snow_drift);
-        self.ninja_snow_volume.haze = effects.snow_haze;
-        self.ninja_snow_volume.dust = effects.snow_dust;
-        self.ninja_snow_volume.swirls = effects.snow_swirls;
+        self.ninja_snow_volume.ground_fog_density = effects.ground_fog;
+        self.ninja_snow_volume.smoke_dust_look = effects.smoke_dust;
         self.ninja_snow_volume.ground = effects.snow_ground;
-        self.ninja_snow_volume.ground_light = effects.snow_ground_light.min(1);
+        self.ninja_snow_volume.weather_light = effects.snow_weather_light.min(1);
         self.ninja_snow_volume.sky_contribution = effects.snow_sky_contribution;
         self.ninja_snow_volume.ground_color = effects.snow_ground_color;
         self.ninja_snow_volume.slope_drift = effects.snow_slope_drift.clamp(0.0, crate::ui::SLOPE_DRIFT_MAX);
@@ -399,7 +400,6 @@ impl Renderer {
         };
         self.weather.rain.tint = effects.rain_tint.map(|channel| channel.clamp(0.0, 1.0));
         self.weather.rain.acid_strength = effects.legacy_acid_rain.clamp(0.0, 1.0);
-        self.weather.rain.acid_haze = effects.acid_rain_haze;
         self.weather.rain.acid_fumes = effects.acid_rain_fumes;
         self.weather.rain.frozen = effects.rain_frozen;
         self.weather.snow.enabled = snow_enabled;
@@ -522,11 +522,6 @@ impl Renderer {
             self.ssr_history_read_index = 0;
             self.ssr_frame_index = 0;
         }
-        if self.gameplay_scene_format() == wgpu::TextureFormat::Rgba16Float
-            && !self.hdr_supported_msaa.contains(&self.msaa_samples)
-        {
-            self.msaa_samples = 1;
-        }
         let bloom_pyramid_changed =
             old_bloom_pyramid != (self.glow_mode.enabled() || self.halation_enabled);
         let authored_glow_resources_changed = old_authored_glow != self.glow_mode.authored();
@@ -555,7 +550,8 @@ impl Renderer {
         }
         let dof_resources_changed = old_dof_enabled != (self.depth_of_field_strength > 0.001);
         let scene_format = self.scene_format();
-        // A settings change can leave existing targets and pipelines on the
+        // `advance_scene_switch` handles a change of format. An earlier
+        // settings change can leave existing targets and pipelines on the
         // old format until the pending rebuild runs.
         if self.scene_pipeline_compat != (scene_format, self.msaa_samples)
             || self.targets._scene_texture.format() != scene_format

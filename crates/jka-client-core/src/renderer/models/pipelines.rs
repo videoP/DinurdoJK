@@ -90,6 +90,27 @@ impl DynamicModelRenderer {
         self.skin_alpha_mask = 0;
     }
 
+    /// Request, for another scene target, every pipeline that is drawing now. After
+    /// `rebuild_pipelines` the lazy paths find the finished jobs by their key.
+    pub(in crate::renderer) fn prewarm_scene_target(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32,
+    ) {
+        let current = (self.fx_sprite_surface_format, self.fx_sprite_samples);
+        (self.fx_sprite_surface_format, self.fx_sprite_samples) = (format, samples);
+        self.prewarm_core_model_pipelines(jobs, device);
+        for mode in DYNAMIC_MODEL_ALPHA_ORDER {
+            let index = mode.index();
+            if self.model_pipelines[index].is_some() { self.request_model_pipeline_variant(jobs, device, mode, false); }
+            if self.skin_pipelines[index].is_some() { self.request_model_pipeline_variant(jobs, device, mode, true); }
+            if self.skin_source_pipelines[index].is_some() { self.request_ghoul2_source_pipeline_variant(jobs, device, mode); }
+            if self.model_glow_pipelines[index].is_some() { self.request_model_glow_pipeline_variant(jobs, device, mode, false); }
+            if self.skin_glow_pipelines[index].is_some() { self.request_model_glow_pipeline_variant(jobs, device, mode, true); }
+            if self.fx_sprite_pipeline_ready(mode) { self.request_fx_sprite_pipeline(jobs, device, mode); }
+        }
+        self.prewarm_legacy_blend(jobs, device);
+        (self.fx_sprite_surface_format, self.fx_sprite_samples) = current;
+    }
+
     /// The fog, wetness or Tidewater program of the model pipelines changed, but
     /// not their layouts or targets. The installed pipelines stay valid, so keep
     /// drawing with them until `ensure_model_pipelines` has the new ones: dropping
@@ -752,24 +773,29 @@ impl DynamicModelRenderer {
             }
         }
 
-        let config = pipeline_hash(&(
+        if let Some(pipeline) = jobs.take_ready(self.fx_sprite_job(alpha_mode)) {
+            self.set_fx_sprite_pipeline(alpha_mode, pipeline);
+            return;
+        }
+        self.request_fx_sprite_pipeline(jobs, device, alpha_mode);
+    }
+
+    fn fx_sprite_job(&self, alpha_mode: DynamicModelAlphaMode) -> PipelineJobKey {
+        PipelineJobKey::new("fx-sprite", alpha_mode.index() as u32, pipeline_hash(&(
             self.fx_sprite_surface_format,
             self.fx_sprite_samples,
             self.legacy_fog_compiled,
             self.fx_zero_alpha_discard,
-        ));
-        let key = PipelineJobKey::new("fx-sprite", alpha_mode.index() as u32, config);
-        if let Some(pipeline) = jobs.take_ready(key) {
-            self.set_fx_sprite_pipeline(alpha_mode, pipeline);
-            return;
-        }
+        )))
+    }
+
+    fn request_fx_sprite_pipeline(
+        &self, jobs: &mut PipelineJobManager, device: &wgpu::Device, alpha_mode: DynamicModelAlphaMode,
+    ) {
+        let Some(shader) = self.fx_sprite_shader.clone() else { return; };
+        let key = self.fx_sprite_job(alpha_mode);
         let device = device.clone();
         let layout = self.pipeline_layout.clone();
-        let shader = self
-            .fx_sprite_shader
-            .as_ref()
-            .expect("shader installed above")
-            .clone();
         let surface_format = self.fx_sprite_surface_format;
         let samples = self.fx_sprite_samples;
         let legacy_fog = self.legacy_fog_compiled;

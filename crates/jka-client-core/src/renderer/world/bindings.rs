@@ -223,7 +223,7 @@ pub(in crate::renderer) fn create_fast_world_bind_group(
     // Composed static-sun auxiliary pages (r_staticWorldCsm), or empty.
     sun_aux: &[GpuImage],
     sun_detail: &[Option<GpuImage>],
-    // Overcast sky share pages (overcast_sky.rs), or empty.
+    // Weather light sky share pages (weather_light_sky.rs), or empty.
     sky_share: &[GpuImage],
     texture_clamp: &[bool],
     fallback_skybox: Option<[usize; 6]>,
@@ -287,7 +287,7 @@ pub(in crate::renderer) fn create_world_bind_group(
     // Composed static-sun auxiliary pages (r_staticWorldCsm), or empty.
     sun_aux: &[GpuImage],
     sun_detail: &[Option<GpuImage>],
-    // Overcast sky share pages (overcast_sky.rs), or empty.
+    // Weather light sky share pages (weather_light_sky.rs), or empty.
     sky_share: &[GpuImage],
     deluxemaps: &[GpuImage],
     texture_clamp: &[bool],
@@ -639,10 +639,10 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
         && static_sun.local_ready() { static_sun.local_flux.as_slice() } else { &[] };
     let sun_aux = baked_sun_cache.as_ref().filter(|c| c.active).map_or(&[][..], |c| c.sun_aux());
     let sun_detail = baked_sun_cache.as_ref().filter(|c| c.active).map_or(&[][..], |c| c.sun_detail());
-    let sky_share = static_sun.overcast.pages.as_slice();
-    let world_lightmaps = lightmaps.as_slice();
+    let sky_share = static_sun.weather_light.pages.as_slice();
+    let world_lightmaps = static_sun.weather_light.lightmaps(lightmaps);
     let unbaked_inline_lightmaps = baked_sun_cache.as_ref().filter(|c| c.active)
-        .map_or(world_lightmaps, |c| c.original.as_slice());
+        .map_or(lightmaps.as_slice(), |c| c.original.as_slice());
     let textures = textures.as_slice();
     let deluxemaps = deluxemaps.as_slice();
     let texture_clamp = texture_clamp.as_slice();

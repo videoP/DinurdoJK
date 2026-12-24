@@ -17,9 +17,13 @@ use std::sync::Arc;
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
+mod ground_trail;
+
 const CONTENTS_SOLID: i32 = 0x0000_0001;
 const CONTENTS_TERRAIN: i32 = 0x0000_1000;
 const FOOT_LATERAL_OFFSET: f32 = 5.5;
+/// JKA's six-unit footprint half-width.
+const FOOT_PLANT_RADIUS_CM: f32 = 15.24;
 const TRACE_ABOVE_FOOT: f32 = 12.0;
 const TRACE_BELOW_FOOT: f32 = 24.0;
 
@@ -104,9 +108,6 @@ pub struct LocalFootContactShim {
     was_grounded: bool,
     previous_velocity: [f32; 3],
     previous_walk: Option<[f32; 3]>,
-    /// Snow weather ground (r_snowGround): every traced ground feeds the
-    /// Stage 2 sim, like UE's bone tracking over the whole landscape.
-    any_ground: bool,
 }
 
 impl LocalFootContactShim {
@@ -123,12 +124,7 @@ impl LocalFootContactShim {
             was_grounded: false,
             previous_velocity: [0.0; 3],
             previous_walk: None,
-            any_ground: false,
         }
-    }
-
-    pub fn set_any_ground(&mut self, any_ground: bool) {
-        self.any_ground = any_ground;
     }
 
     pub fn reset(&mut self, origin: [f32; 3]) {
@@ -179,7 +175,7 @@ impl LocalFootContactShim {
 
         // Snowflow _walk(): shallow distance-scaled continuous scuff. This is
         // intentionally separate from touchdown prints so boots remain legible.
-        if let Some(mut stamp) = trace_walk(view, world, horizontal_delta, horizontal_speed, self.any_ground) {
+        if let Some(mut stamp) = trace_walk(view, world, horizontal_delta, horizontal_speed) {
             stamp.previous_velocity = previous_velocity;
             stamp.previous_position = self.previous_walk.replace(stamp.position).unwrap_or(stamp.position);
             self.pending.push(stamp);
@@ -192,7 +188,7 @@ impl LocalFootContactShim {
             self.distance_since_step -= STRIDE_DISTANCE;
             let foot = self.next_foot;
             self.next_foot = self.next_foot.opposite();
-            if let Some(mut stamp) = trace_foot(view, world, foot, horizontal_speed, self.any_ground) {
+            if let Some(mut stamp) = trace_foot(view, world, foot, horizontal_speed) {
                 stamp.previous_velocity = previous_velocity;
                 self.pending.push(stamp);
             }
@@ -208,7 +204,6 @@ fn trace_surface<W: TraceWorld>(
     view: PlayerView,
     world: &mut W,
     lateral: f32,
-    any_ground: bool,
 ) -> Option<([f32; 3], [f32; 3], [f32; 3], u8)> {
     let yaw = view.view_angles[1].to_radians();
     let right = [yaw.sin(), -yaw.cos(), 0.0];
@@ -232,7 +227,7 @@ fn trace_surface<W: TraceWorld>(
         return None;
     }
     let material = (hit.surface_flags as u32) & MATERIAL_MASK;
-    if material != MATERIAL_SNOW && !any_ground {
+    if material != MATERIAL_SNOW {
         return None;
     }
     Some((
@@ -248,10 +243,9 @@ fn trace_foot<W: TraceWorld>(
     world: &mut W,
     foot: FootSide,
     speed: f32,
-    any_ground: bool,
 ) -> Option<SurfaceDeformationStamp> {
     let (position, normal, forward, material) =
-        trace_surface(view, world, FOOT_LATERAL_OFFSET * foot.lateral_sign(), any_ground)?;
+        trace_surface(view, world, FOOT_LATERAL_OFFSET * foot.lateral_sign())?;
     Some(SurfaceDeformationStamp {
         position,
         normal,
@@ -272,9 +266,8 @@ fn trace_walk<W: TraceWorld>(
     world: &mut W,
     travel: f32,
     speed: f32,
-    any_ground: bool,
 ) -> Option<SurfaceDeformationStamp> {
-    let (position, normal, forward, material) = trace_surface(view, world, 0.0, any_ground)?;
+    let (position, normal, forward, material) = trace_surface(view, world, 0.0)?;
     Some(SurfaceDeformationStamp {
         position,
         normal,
@@ -459,7 +452,6 @@ pub struct SurfaceDeformationGpu {
     ninja_attempted: Option<jka_ninja::SnowProfile>,
     // JKA snow weather's drift volumes need the Stage 2 sim (its HVOL reads
     // the velocity-density export) whatever r_footprints selects.
-    weather_composite: bool,
     // JKA snow weather paints exposed ground with the composite (header w).
     weather_ground: bool,
     // The Fluid Ninja level the weather above is set up as (Snow or Sand).
@@ -469,8 +461,6 @@ pub struct SurfaceDeformationGpu {
     // The map's slopes and how far they push the snow; the key changes with either.
     ninja_slope: Option<(Arc<SlopeField>, f32)>,
     ninja_slope_key: u64,
-    // Bumped whenever `ninja` is replaced, so consumers rebind its views.
-    ninja_generation: u64,
     // Renderer-only JKA-local rim presentation. Independent of the Snowflow
     // deformation field and of the private Ninja solver's persistent buffers.
     ninja_berm_stamps: Vec<SurfaceDeformationStamp>,
@@ -481,18 +471,16 @@ struct NinjaSnowGpu {
     profile: jka_ninja::SnowProfile,
     field: jka_ninja::SnowField,
     tiles: [wgpu::TextureView; 3],
+    /// Traced foot plants on authored snow (Minimal profile).
     contacts: Vec<jka_ninja::SnowContact>,
+    /// The composite profiles' marks of every body near the followed one.
+    trails: ground_trail::GroundTrails,
     origin: Vec2,
     /// Height of the followed body (map units), the sim owner's location.
     follow_height: f32,
     valid: bool,
     failed: bool,
     last_game_ms: Option<i32>,
-    /// Stage 2 tracked skeletons (UE OverlapBasedInteraction): actor history,
-    /// expanded wake points and this frame's absolute-cm tracks.
-    history: jka_river::river_ninja::ActorHistory,
-    points: Vec<jka_river::river_ninja::WakePoint>,
-    tracks: Vec<jka_ninja::WakeTrack>,
 }
 
 /// Half of the Stage 2 volume's vertical extent (ExtentsXYZ Z = 2 m), centred on
@@ -511,14 +499,12 @@ impl NinjaSnowGpu {
             field: jka_ninja::SnowField::new(device, profile, [&roughness, &amplitude, &foam, &velocity])?,
             tiles: [tile1, tile2, roughness],
             contacts: Vec::with_capacity(jka_ninja::SNOW_MAX_CONTACTS),
+            trails: Default::default(),
             origin: Vec2::ZERO,
             follow_height: 0.0,
             valid: false,
             failed: false,
             last_game_ms: None,
-            history: Default::default(),
-            points: Vec::new(),
-            tracks: Vec::with_capacity(jka_ninja::SNOW_MAX_TRACKS),
         })
     }
 
@@ -636,7 +622,7 @@ impl SurfaceDeformationGpu {
             sim_params_buffer, sim_layout, sim_bind_groups, sim_pipeline, pending_brushes: Vec::with_capacity(SNOWFLOW_MAX_BRUSHES),
             active_field: 0, field_valid: false, center: Vec2::ZERO, prev_center: Vec2::splat(1.0e6),
             focus: Vec2::ZERO, relax_owed: 0.0, last_update: Instant::now(),
-            ninja: None, ninja_attempted: None, weather_composite: false, weather_ground: false, weather_level: jka_ninja::SnowLevel::Snow, ninja_direct_velocity: [0.0, 0.4], ninja_slope: None, ninja_slope_key: 0, ninja_generation: 0,
+            ninja: None, ninja_attempted: None, weather_ground: false, weather_level: jka_ninja::SnowLevel::Snow, ninja_direct_velocity: [0.0, 0.4], ninja_slope: None, ninja_slope_key: 0,
             ninja_berm_stamps: Vec::new(), ninja_berm_version: 0,
         }
     }
@@ -659,30 +645,25 @@ impl SurfaceDeformationGpu {
         self.upload_world_uniform(queue);
         true
     }
-    pub fn weather_composite(&self) -> bool { self.weather_composite }
+    /// The weather paints the ground as sand.
+    pub fn weather_sand(&self) -> bool { self.weather_ground && self.weather_level == jka_ninja::SnowLevel::Sand }
     pub fn weather_level(&self) -> jka_ninja::SnowLevel { self.weather_level }
-    /// Returns true when it changed while the weather uses the sim or the
-    /// ground; the caller re-syncs resources and bind groups.
+    /// Returns true when it changed while the weather paints the ground; the
+    /// caller re-syncs resources and bind groups.
     pub fn set_weather_level(&mut self, queue: &wgpu::Queue, level: jka_ninja::SnowLevel) -> bool {
         if self.weather_level == level { return false; }
         self.weather_level = level;
         self.upload_world_uniform(queue);
-        self.weather_ground || self.weather_composite
+        self.weather_ground
     }
     /// The Stage 2 setup of the weather on screen, where it runs that sim.
     pub fn level_profile(&self, profile: jka_ninja::SnowProfile) -> jka_ninja::SnowProfile {
-        let sand = self.weather_level == jka_ninja::SnowLevel::Sand && (self.weather_ground || self.weather_composite);
-        if sand && profile.is_composite() { jka_ninja::SnowProfile::SandComposite } else { profile }
+        if self.weather_sand() && profile.is_composite() { jka_ninja::SnowProfile::SandComposite } else { profile }
     }
-    /// Returns true when the request changed; the caller re-syncs resources.
-    pub fn set_weather_composite(&mut self, enabled: bool) -> bool {
-        let changed = self.weather_composite != enabled;
-        self.weather_composite = enabled;
-        changed
-    }
-    pub fn ninja_generation(&self) -> u64 { self.ninja_generation }
     /// The Stage 2 sim's DirectVelocity (sim UV = UE X/Y) for the next steps.
     pub fn set_ninja_direct_velocity(&mut self, velocity: [f32; 2]) { self.ninja_direct_velocity = velocity; }
+    /// The marks follow the animated feet, so their joints are needed.
+    pub fn follows_feet(&self) -> bool { self.runs_ninja_composite() }
     /// The slopes that push the Stage 2 sim's snow downhill, and the strength.
     pub fn set_ninja_slope(&mut self, slope: Option<(Arc<SlopeField>, f32)>) {
         let same = match (&self.ninja_slope, &slope) {
@@ -745,7 +726,6 @@ impl SurfaceDeformationGpu {
         }
         self.ninja_attempted = profile;
         let had_ninja = self.ninja.take().is_some();
-        self.ninja_generation = self.ninja_generation.wrapping_add(1);
         if let Some(profile) = profile {
             match load_images(profile).and_then(|images| NinjaSnowGpu::new(device, profile, images)) {
                 Ok(ninja) => self.ninja = Some(Box::new(ninja)),
@@ -809,9 +789,7 @@ impl SurfaceDeformationGpu {
     pub fn push(&mut self, queue: &wgpu::Queue, stamp: SurfaceDeformationStamp) {
         // World-to-Ninja convention shared with ninja_snow_surface.wgsl.
         let ue_cm = |v: [f32; 3]| [v[0] * 2.54, -v[2] * 2.54, v[1] * 2.54];
-        let snow_surface = stamp.material as u32 == MATERIAL_SNOW;
-        // Snow weather ground takes contacts on any traced ground.
-        if !snow_surface && !self.weather_ground { return; }
+        if stamp.material as u32 != MATERIAL_SNOW { return; }
         self.focus = Vec2::new(stamp.position[0], stamp.position[2]);
         if self.mode().ninja_profile().is_some() {
             if self.mode().ninja_profile() == Some(jka_ninja::SnowProfile::Composite)
@@ -823,43 +801,29 @@ impl SurfaceDeformationGpu {
                 self.ninja_berm_stamps.push(stamp);
                 self.ninja_berm_version = self.ninja_berm_version.wrapping_add(1);
             }
-            if let Some(ninja) = &mut self.ninja {
+            // The composite sims take `GroundTrails` instead.
+            if let Some(ninja) = self.ninja.as_mut().filter(|ninja| !ninja.profile.is_composite()) {
                 if !ninja.failed && self.focus.is_finite() {
-                    if ninja.profile == jka_ninja::SnowProfile::Minimal {
-                        if stamp.kind != SurfaceDeformationKind::Foot { return; }
-                        let reanchor = (!ninja.valid && ninja.contacts.is_empty())
-                            || (self.focus - ninja.origin).abs().max_element() > ninja.extent() * 0.25;
-                        if reanchor {
-                            ninja.origin = self.focus;
-                            ninja.contacts.clear();
-                            ninja.valid = false;
-                        }
+                    if stamp.kind != SurfaceDeformationKind::Foot { return; }
+                    let reanchor = (!ninja.valid && ninja.contacts.is_empty())
+                        || (self.focus - ninja.origin).abs().max_element() > ninja.extent() * 0.25;
+                    if reanchor {
+                        ninja.origin = self.focus;
+                        ninja.contacts.clear();
+                        ninja.valid = false;
                     }
-                    // World-space queue: moving a simulation window must not
-                    // invalidate pending points. Walk is the continuous traced
-                    // body path; Foot is a separate discrete plant, not a decal.
                     if ninja.contacts.len() < jka_ninja::SNOW_MAX_CONTACTS {
                         ninja.contacts.push(jka_ninja::SnowContact {
                             position_cm: ue_cm(stamp.position),
                             previous_cm: ue_cm(stamp.previous_position),
                             velocity_cm_s: ue_cm(stamp.velocity),
                             previous_velocity_cm_s: ue_cm(stamp.previous_velocity),
+                            radius_cm: FOOT_PLANT_RADIUS_CM,
                         });
                     }
                 }
             }
             return;
-        }
-        if let Some(ninja) = self.ninja.as_mut().filter(|ninja| ninja.profile.is_composite()) {
-            // Weather-owned Stage 2 sim: the same traced contacts as above.
-            if !ninja.failed && self.focus.is_finite() && ninja.contacts.len() < jka_ninja::SNOW_MAX_CONTACTS {
-                ninja.contacts.push(jka_ninja::SnowContact {
-                    position_cm: ue_cm(stamp.position),
-                    previous_cm: ue_cm(stamp.previous_position),
-                    velocity_cm_s: ue_cm(stamp.velocity),
-                    previous_velocity_cm_s: ue_cm(stamp.previous_velocity),
-                });
-            }
         }
         // 2D mode's prints are projected decals from the footstep system
         // (`WeaponFx::footstep`); the shader stamp only accompanies the 3D dent.
@@ -884,7 +848,8 @@ impl SurfaceDeformationGpu {
     /// input, a texel-snapped window move, or a banked 0.4 s relaxation step.
     /// This preserves Snowflow's math while avoiding a 2048² pass at 2000 render FPS.
     /// `snowflow`: the world shader samples the Snowflow field this frame.
-    /// `actors`: the shared Ninja actor records (JKA map units, evaluated joints).
+    /// `actors`: the shared Ninja actor records (JKA map units, evaluated joints);
+    /// those on the ground mark the composite sims.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, game_ms: Option<i32>, player_position: Option<glam::Vec3>, camera_position: glam::Vec3, snowflow: bool, actors: &[jka_river::river_ninja::ActorSample]) {
         self.step_ninja(device, queue, game_ms, player_position, camera_position, actors);
@@ -896,6 +861,7 @@ impl SurfaceDeformationGpu {
         {
             let direct_velocity = self.ninja_direct_velocity;
             let (slope, slope_key) = (self.ninja_slope.as_ref(), self.ninja_slope_key);
+            let ninja_ground = self.mode().ninja_profile().is_some();
             let Some(ninja) = &mut self.ninja else { return; };
             if ninja.failed { return; }
             let delta = game_ms.zip(ninja.last_game_ms)
@@ -904,9 +870,15 @@ impl SurfaceDeformationGpu {
             ninja.last_game_ms = game_ms;
             if rewind {
                 ninja.contacts.clear();
+                ninja.trails.clear();
                 ninja.valid = false;
                 self.upload_world_uniform(queue);
                 return;
+            }
+            // TEMP-SNOWEXP
+            if ninja.valid && std::env::var_os("DJK_SNOW_FREEZE").is_some() {
+                static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                if STARTED.get_or_init(Instant::now).elapsed().as_secs() >= 4 { return; }
             }
             let composite = ninja.profile.is_composite();
             if !composite && ninja.contacts.is_empty() { return; }
@@ -915,6 +887,7 @@ impl SurfaceDeformationGpu {
                 if follow.y.is_finite() { ninja.follow_height = follow.y; }
                 let target = Vec2::new(follow.x, follow.z);
                 if !target.is_finite() { return; }
+                if ninja_ground { self.focus = target; }
                 // One painter cell = two fluid cells in the captured profile.
                 // The source supports quantized offsets; use a shared cell
                 // quantum so both grids preserve overlapping texel centres.
@@ -924,36 +897,20 @@ impl SurfaceDeformationGpu {
             let reset = !ninja.valid || (next_origin - ninja.origin).abs().max_element() >= ninja.extent();
             let origin_cm = |p: Vec2| [p.x * 2.54, -p.y * 2.54];
             let time = game_ms.unwrap_or_default() as f32 * 0.001;
-            // Stage 2 paints every joint of each skeleton whose hull overlaps the
-            // pawn-attached volume (no bone filter, FadeBrushByZPos off). Without
-            // the shared wake joints (cg_waterwake 0) the traced contacts remain.
-            let tracks = if composite && jka_river::river_ninja::wake_enabled() {
-                use jka_river::river_ninja::{wake_owner_velocity_cm_s, wake_points, ActorKind};
-                ninja.history.update(actors.iter().copied());
-                ninja.tracks.clear();
-                let (low, high) = (ninja.follow_height - STAGE2_VOLUME_HALF_HEIGHT, ninja.follow_height + STAGE2_VOLUME_HALF_HEIGHT);
-                'actors: for track in ninja.history.tracks() {
-                    let current = track.current;
-                    if current.kind != ActorKind::Player || current.maxs_map[2] < low || current.mins_map[2] > high { continue; }
-                    ninja.points.clear();
-                    wake_points(track, &mut ninja.points);
-                    for point in &ninja.points {
-                        if ninja.tracks.len() >= jka_ninja::SNOW_MAX_TRACKS { break 'actors; }
-                        ninja.tracks.push(point.track(|p| p.map(|v| v * 2.54)));
-                    }
-                }
-                Some(jka_ninja::SnowTracks { tracks: &ninja.tracks,
-                    frame_velocity_cm_s: wake_owner_velocity_cm_s(ninja.history.tracks()) })
-            } else { None };
+            let contacts = if composite {
+                ninja.trails.build(actors, [ninja.follow_height - STAGE2_VOLUME_HALF_HEIGHT, ninja.follow_height + STAGE2_VOLUME_HALF_HEIGHT]);
+                ninja.trails.contacts()
+            } else { &ninja.contacts };
             ninja.field.set_direct_velocity(direct_velocity);
             let extent = ninja.extent();
             let fill = |centre: [f32; 2], out: &mut [[f32; 2]]| if let Some((slopes, strength)) = slope {
                 slopes.fill([centre[0] / 2.54, -centre[1] / 2.54], extent, *strength, jka_ninja::SNOW_SLOPE_CELLS, out);
             };
             let slope = slope.map(|_| jka_ninja::SnowSlope { key: slope_key, fill: &fill });
-            match ninja.field.step(device, queue, &ninja.contacts, tracks, slope, origin_cm(next_origin), origin_cm(ninja.origin), time, delta, reset) {
+            match ninja.field.step(device, queue, contacts, slope, origin_cm(next_origin), origin_cm(ninja.origin), time, delta, reset) {
                 Ok(true) => {
                     ninja.contacts.clear();
+                    ninja.trails.commit();
                     ninja.origin = next_origin;
                     ninja.valid = true;
                 }

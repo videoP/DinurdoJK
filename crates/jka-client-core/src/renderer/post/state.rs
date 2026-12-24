@@ -592,14 +592,8 @@ impl Renderer {
                 0.0,
                 if self.precipitation_2d_haze_active() { 1.0 } else { 0.0 },
             ],
-            // A single 2D precipitation shader handles rain and snow. Rain's
-            // fast_post A/B option must not turn off snow's independent haze.
             snow_haze: [
-                if self.weather_uses_2d_haze() {
-                    self.legacy_snow_density().clamp(0.0, 5.0)
-                } else {
-                    0.0
-                },
+                0.0,
                 0.0,
                 self.jk2_output_lut_mode(), // .z: legacy SDR (2 = 3D grade contains output gamma)
                 f32::from(self.overbright_bits), // .w: output overbright

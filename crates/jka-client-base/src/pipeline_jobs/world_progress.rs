@@ -42,6 +42,9 @@ pub enum HudSegmentState {
     Reused,
     Built,
     Unconfirmed,
+    /// Superseded before it was built; not shown. Its slot stays, because
+    /// passes that run side by side hold indices into the same list.
+    Dropped,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,7 +107,7 @@ impl WorldPipelineStageSnapshot {
         // Queue order, then discovery order within each job. Never sort by
         // hit/miss/fallback: those are properties of the same segment.
         self.jobs.values().flat_map(|job| {
-            job.nested.iter().copied()
+            job.nested.iter().copied().filter(|segment| segment.state != HudSegmentState::Dropped)
                 .chain(std::iter::repeat(HudSegment::default()).take(job.reserved))
                 .chain(std::iter::once(job.outer))
         }).collect()
@@ -184,6 +187,25 @@ impl Drop for WorldJobProgressGuard {
                 } else { 0 };
                 burst.total -= reserved as u32;
             }
+        });
+    }
+}
+
+/// The outer job a thread works on, for threads that run its passes side by side.
+pub struct WorldJob {
+    burst: BurstWorldProgress,
+    id: u64,
+}
+
+impl WorldJob {
+    pub fn current() -> Option<Self> {
+        LOCAL_JOB.with(|local| local.borrow().as_ref().map(|job| Self { burst: Arc::clone(&job.burst), id: job.id }))
+    }
+
+    /// Counts the passes the calling thread starts towards this job.
+    pub fn join(&self) {
+        LOCAL_JOB.with(|local| {
+            local.replace(Some(JobProgress { burst: Arc::clone(&self.burst), pending: 0, id: self.id, current: None }));
         });
     }
 }
@@ -365,16 +387,14 @@ impl Drop for ParallelWorldPipelinePass {
         // only this pass's unfinished slots after cancellation or panic.
         let mut burst = self.burst.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = burst.jobs.get_mut(&self.id) {
-            let mut index = 0;
-            let before = job.nested.len();
-            job.nested.retain(|segment| {
-                let keep = index < self.first
-                    || !matches!(segment.state, HudSegmentState::Pending | HudSegmentState::Active);
-                index += 1;
-                keep
-            });
-            let removed = before - job.nested.len();
-            burst.total -= removed as u32;
+            let mut dropped = 0;
+            for segment in &mut job.nested[self.first..self.first + self.total] {
+                if matches!(segment.state, HudSegmentState::Pending | HudSegmentState::Active) {
+                    segment.state = HudSegmentState::Dropped;
+                    dropped += 1;
+                }
+            }
+            burst.total -= dropped;
         }
     }
 }

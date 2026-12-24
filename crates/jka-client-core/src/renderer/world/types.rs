@@ -297,13 +297,15 @@ pub(in crate::renderer) struct WorldPipelineCompilePlan {
     pub(in crate::renderer) material_jobs: Vec<(PipelineKey, MaterialFragmentKey)>,
     /// The `material_jobs` that need no base-format PSO; see `legacy_blend::encoded_only_jobs`.
     pub(in crate::renderer) encoded_only_jobs: BTreeSet<(PipelineKey, MaterialFragmentKey)>,
+    /// Every pair that can draw in display space; see `legacy_blend::encoded_jobs`.
+    pub(in crate::renderer) encoded_jobs: BTreeSet<(PipelineKey, MaterialFragmentKey)>,
     pub(in crate::renderer) encoded_no_height_keys: Option<BTreeSet<PipelineKey>>,
     pub(in crate::renderer) has_planar_reflectors: bool,
     pub(in crate::renderer) has_camera_portals: bool,
 }
 
 impl WorldPipelineCompilePlan {
-    pub(in crate::renderer) fn from_world(world: &WorldGpu, encoded_specialization: bool) -> Self {
+    pub(in crate::renderer) fn from_world(world: &WorldGpu, variant: WorldShaderVariantKey, encoded_specialization: bool) -> Self {
         let base_keys = world
             .coarse_batches
             .iter()
@@ -324,7 +326,8 @@ impl WorldPipelineCompilePlan {
             legacy_dlight_keys,
             fog_jobs: legacy_fog_pass_jobs(&world.coarse_batches),
             material_jobs: material_specialization_jobs(world.all_world_batches()),
-            encoded_only_jobs: super::legacy_blend::encoded_only_jobs(world.all_world_batches()),
+            encoded_only_jobs: super::legacy_blend::encoded_only_jobs(world.all_world_batches(), variant),
+            encoded_jobs: super::legacy_blend::encoded_jobs(world.all_world_batches()),
             encoded_no_height_keys: encoded_specialization
                 .then(|| super::legacy_blend::no_height_keys(world.all_world_batches())),
             has_planar_reflectors: !world.planar_reflectors.is_empty(),
@@ -340,7 +343,6 @@ pub(in crate::renderer) struct WorldPipelineVariant {
     pub(super) encoded_world_pipelines: BTreeMap<PipelineKey, wgpu::RenderPipeline>,
     /// Blended stages in display space, keyed like `specialized_pipelines`.
     pub(super) encoded_specialized_pipelines: super::pipelines::SpecializedWorldPipelines,
-    pub(super) encoded_specialized_keys: BTreeSet<PipelineKey>,
     pub(super) encoded_no_height_keys: Option<BTreeSet<PipelineKey>>,
     pub(in crate::renderer) encoded_fog_pipelines: BTreeMap<(PipelineKey, bool), wgpu::RenderPipeline>,
     pub(in crate::renderer) pipelines: BTreeMap<PipelineKey, wgpu::RenderPipeline>,
@@ -419,13 +421,17 @@ impl WorldPipelineVariant {
             || self.lookup_binding(batch.source.pipeline, batch.fragment_key), |slot| slot.binding)
     }
 
-    /// Whether stages with this key can draw in display space.
-    pub(in crate::renderer) fn encodes(&self, key: &PipelineKey) -> bool {
-        self.encoded_specialized_keys.contains(key) || self.encoded_world_pipelines.contains_key(key)
+    /// Whether this batch has a display-space PSO. Without one it draws in the
+    /// base format.
+    pub(in crate::renderer) fn encodes(&self, batch: &WorldBatch) -> bool {
+        match self.slots.get(batch.pso_slot as usize) {
+            Some(slot) => slot.encoded.is_some(),
+            None => self.lookup_pipeline(batch.source.pipeline, batch.fragment_key, true).is_some(),
+        }
     }
 
     pub(in crate::renderer) fn has_encoded(&self) -> bool {
-        !self.encoded_world_pipelines.is_empty() || !self.encoded_specialized_keys.is_empty()
+        !self.encoded_world_pipelines.is_empty() || !self.encoded_specialized_pipelines.is_empty()
     }
 
     fn lookup_binding(&self, key: PipelineKey, fragment_key: MaterialFragmentKey) -> WorldPipelineBinding {
@@ -607,6 +613,13 @@ pub(in crate::renderer) struct AnimatedBatches {
 }
 
 impl WorldGpu {
+    /// The six pictures of the map's first skybox, when all of them are loaded.
+    pub(in crate::renderer) fn primary_sky_faces(&self) -> Option<[&wgpu::TextureView; 6]> {
+        let [Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)] =
+            self.primary_skybox?.map(|index| self.textures.get(index).map(|image| &image.view)) else { return None; };
+        Some([a, b, c, d, e, f])
+    }
+
     /// `dynamic_lights[index]` with its lamp-shadow power at the strength the
     /// light is drawn with (see `lighting::glow_estimate::sync_glow_estimates`).
     pub(in crate::renderer) fn lamp_shadow_light(&self, index: usize) -> scene::DynamicLight {
@@ -688,7 +701,7 @@ pub(in crate::renderer) struct WorldGpu {
     /// Immutable index source retained for material-only AUTO4 recipe rebinding.
     pub(in crate::renderer) remap_index_source: Arc<Vec<u32>>,
     /// Optional map-local RC material table built before decoded texels are released.
-    pub(in crate::renderer) rc_static_scene: Option<crate::renderer::lighting::radiance_cascades::static_scene::StaticScene>,
+    pub(in crate::renderer) rc_static_scene: Option<Arc<crate::renderer::lighting::radiance_cascades::static_scene::StaticScene>>,
     /// True only if capture was skipped on supported hardware, not if it failed.
     pub(in crate::renderer) rc_hit_table_needs_upload: bool,
     /// RC lightmap bake (r_rcMethod 2) layer views per lightmap page, bound in

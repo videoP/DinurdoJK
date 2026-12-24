@@ -139,6 +139,21 @@ fn cloaked(state: &EntityState) -> bool {
     field_i32(state, "powerups") & (1 << PW_CLOAKED) != 0
 }
 
+pub(super) fn lightning_enemy(game: &ClientGameState, caster: u16, target: &PresentedEntity) -> bool {
+    let a = i32::from(caster);
+    let b = i32::from(target.number);
+    if a == b || target.entity_type != ET_PLAYER || b >= MAX_CLIENTS as i32
+        || cloaked(&target.state) || field_i32(&target.state, "eFlags") & (super::EF_DEAD | (1 << 8)) != 0
+    {
+        return false;
+    }
+    match game.gametype() {
+        GT_POWERDUEL => client_duel_team(game, a) != client_duel_team(game, b),
+        gt if gt >= GT_TEAM => client_team(game, a) != client_team(game, b),
+        _ => true,
+    }
+}
+
 /// `CG_DrawCrosshair`'s `chEntValid` test: entities the crosshair reacts to.
 fn is_identifiable(entity: &PresentedEntity, viewer: &CrosshairViewer) -> bool {
     let state = &entity.state;

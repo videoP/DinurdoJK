@@ -203,6 +203,8 @@ float model_sky_authored_sun_share(float3 world_position, float3 n) {
     return clamp((x*w.x+y*w.y+z*w.z)*2.0,0.0,1.0);
 }
 
+#include "weather_light.slang"
+
 float3 sky_world_model_gain_with_share(float3 normal, float3 world_position, float authored_share) {
     let direct = entity_lighting.sky_world[6];
     if (direct.w <= 0.0) { return float3(1.0); }
@@ -220,20 +222,19 @@ float3 sky_world_model_gain_with_share(float3 normal, float3 world_position, flo
     let direct_gain = direct.rgb * incidence * visibility * twModelDirect(world_position,n);
     var full_gain = clamp(ambient_gain + direct_gain, float3(0.0), float3(4.0));
 #if !DJK_MODEL_GLASS
-    // r_snowGroundLight, as bsp snow_light_overcast: the sun diffuses into
-    // the sky (half the sunlit share), and the gain takes the sky hue. Classic
-    // light already has the hue (apply_overcast), so its gain stays neutral.
-    let overcast = entity_lighting.snow_overcast;
-    if (overcast.w > 0.5) {
-        let y = dot(ambient_gain + 0.5 * direct_gain, float3(0.2126, 0.7152, 0.0722));
+    // Weather light (weather_light.slang): the gain takes the sky hue. Its sun is the relit one,
+    // which the host has dimmed. Classic light already has the hue (apply_weather_light),
+    // so its gain stays neutral.
+    let weather_light = entity_lighting.weather_light;
+    if (weather_light.w > 0.5) {
         var hue = float3(1.0);
-        var overcast_share = 1.0;
+        var weather_light_share = 1.0;
         if (entity_lighting.values.x == 2u) {
-            hue = overcast.rgb;
+            hue = weather_light.rgb;
             let sky_share = authored_share < 0.0 ? model_sky_authored_sun_share(world_position, n) : authored_share;
-            overcast_share = lerp(1.0, clamp(sky_share, 0.0, 1.0), clamp(overcast.w - 1.0, 0.0, 1.0));
+            weather_light_share = lerp(1.0, clamp(sky_share, 0.0, 1.0), clamp(weather_light.w - 1.0, 0.0, 1.0));
         }
-        full_gain = lerp(full_gain, clamp(y * hue, float3(0.0), float3(4.0)), overcast_share);
+        full_gain = clamp(weather_light_tint(ambient_gain + direct_gain, hue, weather_light_share, 0.0), float3(0.0), float3(4.0));
     }
 #endif
     var share = 1.0;

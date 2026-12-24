@@ -119,7 +119,7 @@ pub(super) struct NinjaLake {
 }
 
 impl NinjaLake {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, foam: super::wake_foam::WakeFoamPipeline) -> Self {
         let buffer = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label), size, usage, mapped_at_creation: false });
         Self {
@@ -132,7 +132,7 @@ impl NinjaLake {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             tracks: Vec::new(), flag_data: Vec::new(), points: Vec::new(), active: false,
             quiet: f64::INFINITY, resume: false, lean: [0.0; 2], lean_to: None, lean_age: 0.0,
-            foam: super::wake_foam::WakeFoam::new(device), stamps: Vec::new(), logged: f32::NEG_INFINITY,
+            foam: super::wake_foam::WakeFoam::new(device, foam), stamps: Vec::new(), logged: f32::NEG_INFINITY,
         }
     }
 

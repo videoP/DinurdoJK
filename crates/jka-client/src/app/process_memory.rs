@@ -3,6 +3,24 @@
 //! above the working set means reserved-but-untouched buffers or driver-backed
 //! mappings, which this separates without guessing at owners.
 
+/// Resident memory of this process, for the performance overlay.
+pub(in crate::app) fn working_set_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        };
+        // SAFETY: the sized output struct and current-process handle are valid.
+        let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) } != 0 {
+            return counters.WorkingSetSize as u64;
+        }
+    }
+    0
+}
+
 #[cfg(windows)]
 mod ffi {
     #![allow(non_snake_case, clippy::upper_case_acronyms)]

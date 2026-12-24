@@ -367,7 +367,7 @@ impl DynamicModelRenderer {
         let encoded = !self.classic_light_linear;
         let classic_mode = self.entity_ambient_lighting;
         let dlights = &self.entity_dlights[self.entity_dlights_fold_start.min(self.entity_dlights.len())..];
-        let mut memo = EntityLightMemo::with_overcast(self.entity_snow_overcast.clone());
+        let mut memo = EntityLightMemo::with_weather_light(self.entity_weather_light.clone());
         pass.scratch.clear();
         for instance in &frame.instances {
             let Some(Some(layer)) = layer_of.get(instance.atlas as usize) else { continue };

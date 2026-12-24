@@ -521,7 +521,7 @@ pub struct HudRect {
 #[derive(Debug, Clone, Copy)]
 pub struct HudRectContext {
     pub movement_keys: MovementKeysSettings,
-    pub draw_fps: u8,
+    pub draw_fps: u16,
     pub hud_style: u8,
     /// Whether Native HUD uses the 80x80 JK2 panels (versus JKA 128x124).
     pub jk2_mode: bool,
@@ -602,7 +602,7 @@ impl HudRectContext {
             ui.movement_keys,
             &ui.video,
             &ui.perf,
-            ui.threads.len(),
+            super::super::ThreadPerfStats::listed_count(&ui.threads),
             &race,
             ui.strafe_helper,
             ui.game_timer.is_some(),
@@ -644,7 +644,7 @@ impl HudRectContext {
 }
 
 /// Shared portrait geometry for the native shader, text stack and HUD editor.
-pub fn enemy_info_icon_rect(draw_fps: u8, draw_timer: bool, w: u32, h: u32) -> HudRect {
+pub fn enemy_info_icon_rect(draw_fps: u16, draw_timer: bool, w: u32, h: u32) -> HudRect {
     let sy = h as f32 / 480.0;
     // `draw_fps` is the cg_drawFPS mask; only what sits in the corner counts.
     let draw_fps = crate::performance::overlay::corner(draw_fps);

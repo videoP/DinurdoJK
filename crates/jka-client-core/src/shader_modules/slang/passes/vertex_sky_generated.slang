@@ -2,6 +2,7 @@
 // DJK_ROW_MAJOR
 #include "full_compat.slang"
 #include "djk_shared/interface__SkyEnvironment_66e9ff1fee45.slang"
+#include "djk_shared/weather_light.slang"
 
 struct SkyVertex {
     uint gpu_index;
@@ -17,6 +18,7 @@ struct VertexRelight {
     float4 ambient;
     float4 minlight;
     float4 sun;
+    WeatherLight weather_light; // hue 0: off
 };
 
 struct Settings {
@@ -293,6 +295,21 @@ float3 vertex_indirect(uint gpu_index) {
     return max(x.rgb / max(x.a, 0.05) * w.x + y.rgb / max(y.a, 0.05) * w.y + z.rgb / max(z.a, 0.05) * w.z, float3(0.0)) * settings.indirect.x;
 }
 
+// Weather light on a receiver's light before the relit sun, lamps and World GI go on top.
+float3 vertex_weather_light(SkyVertex receiver, float3 light, bool holds_map_sun) {
+    if (!weather_light_active(settings.relight.weather_light)) { return light; }
+    let transport = asfloat(receiver.reserved);
+    let known = (receiver.packed & 0x80000000u) != 0u;
+    var share = 1.0;
+    if (all(transport >= float2(0.0))) { share = sky_transport_daylight_share(transport); }
+    else if (known) { share = sky_transport_daylight_share(float2(float(receiver.packed & 63u) / 63.0, 0.0)); }
+    var normal = float3(0.0);
+    if (known && holds_map_sun) {
+        normal = sky_octahedral_decode(float2(float((receiver.packed >> 11u) & 1023u), float((receiver.packed >> 21u) & 1023u)) / 1023.0 * 2.0 - 1.0);
+    }
+    return weather_light_baked(settings.relight.weather_light, light, share, normal);
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -302,17 +319,19 @@ let index = id.x + (settings.flags.w >> 2u);
     var rgb = receiver.authored_color.rgb;
     if (settings.flags.x != 0u && settings.relight.ambient.w < -0.5) {
         if (receiver.lamp_flux.w >= 0.0) {
-            rgb = vertex_cached_sky(receiver.packed);
+            rgb = vertex_weather_light(receiver, vertex_cached_sky(receiver.packed), false);
             if (settings.relight.minlight.w > 0.5) { rgb += receiver.lamp_flux.rgb; }
         }
     } else if (settings.flags.x != 0u && settings.relight.ambient.w > 0.5 && receiver.lamp_flux.w >= 0.0) {
         rgb = vertex_indirect_tone(rgb) * vertex_sky_gain(receiver.packed, asfloat(receiver.reserved)) + vertex_cached_sky(receiver.packed) + settings.relight.ambient.rgb;
+        rgb = vertex_weather_light(receiver, rgb, true);
         if (settings.relight.sun.w > 0.5) { rgb += settings.relight.sun.rgb * receiver.lamp_flux.w; }
         if (settings.relight.minlight.w > 0.5) { rgb += receiver.lamp_flux.rgb; }
         rgb += vertex_indirect(receiver.gpu_index);
         rgb = max(rgb,settings.relight.minlight.rgb);
     } else {
         rgb *= vertex_sky_gain(receiver.packed, asfloat(receiver.reserved));
+        if (settings.flags.x != 0u) { rgb = vertex_weather_light(receiver, rgb, true); }
     }
     let offset = receiver.gpu_index * 15u + 10u;
     world_vertex_words[offset] = asuint(rgb.x);

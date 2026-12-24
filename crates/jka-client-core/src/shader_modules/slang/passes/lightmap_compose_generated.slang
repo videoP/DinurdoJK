@@ -16,6 +16,7 @@ void textureStore(RWTexture3D<uint> tex, int3 p, uint4 v) { tex[p] = v.x; }
 void textureStore(RWTexture3D<uint4> tex, int3 p, uint4 v) { tex[p] = v; }
 #include "djk_shared/materials__textureStore_876cfb7bae40.slang"
 #include "djk_shared/interface__SkyEnvironment_66e9ff1fee45.slang"
+#include "djk_shared/weather_light.slang"
 
 struct Settings {
     float4 baked_sun_direction_strength;
@@ -43,6 +44,7 @@ struct Parameters {
     float4 gain;
     float4 authored_ambient;
     float4 authored_minlight;
+    WeatherLight weather_light; // hue 0: off, or this page has no sky share
 };
 
 static const float PI = 3.141592653589793;
@@ -100,6 +102,9 @@ uint djk_length_local_colors() { uint n, stride; local_colors.GetDimensions(n,st
 [[vk::binding(11, 0)]] ConstantBuffer<SkyEnvironment> sky_environment : register(b11, space0);
 
 [[vk::binding(12, 0)]] Texture2D<float4> sky_transport : register(t12, space0);
+
+// Weather light's sky share (r) and receiver normal (gba), at the authored page size.
+[[vk::binding(13, 0)]] Texture2D<float4> weather_light_share : register(t13, space0);
 
 float cube_uv_face(float3 direction);
 
@@ -605,6 +610,11 @@ if (parameters.sky.y<0.5) { return float3(1.0); }
 }
 
 
+float4 weather_light_page(uint2 at, uint2 dims) {
+    return textureSampleLevel(weather_light_share, sky_atlas_sampler, (float2(at)+0.5)/float2(dims), 0.0);
+}
+
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -618,7 +628,8 @@ let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
     let at=(float2(id.xy)+0.5)*float2(textureDimensions(source))/float2(dims)-0.5;
     let base=filtered_source(at);
     if (parameters.authored_ambient.w < -0.5 && parameters.smoothing.y == 0.0) {
-        let diffuse=cached_sky_diffuse(int2(id.xy));
+        var diffuse=cached_sky_diffuse(int2(id.xy));
+        if (weather_light_active(parameters.weather_light)) { diffuse=weather_light_baked(parameters.weather_light,diffuse,weather_light_page(id.xy,dims).r,float3(0.0)); }
         let packed=diffuse/(float3(1.0)+diffuse);
         textureStore(sun_aux,int2(id.xy),float4(0.5,packed));
         // Live reads this page for the traced map lamps only.
@@ -636,12 +647,15 @@ let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
     float3 residual_gain=float3(1.0);
     if (cached) { residual_gain=sky_world_gain(int2(id.xy)); }
     var result=base;
+    // The relit sun stays apart until the weather light is on the light under it.
+    var relit_sun=float3(0.0);
     if (cached) { result=float4(baked_indirect_tone(base.rgb)*residual_gain,0.0); }
     if (parameters.sun.w>0.0) {
         let incident=max(textureLoad(sun_flux,int2(id.xy),0).r,0.0);
         let indirect=baked_indirect_tone(base.rgb)*residual_gain;
         if (parameters.sun.w<1.5) {
-            result=float4(indirect+parameters.sun.rgb*incident,incident);
+            result=float4(indirect,incident);
+            relit_sun=parameters.sun.rgb*incident;
         } else {
             
             
@@ -674,11 +688,15 @@ let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
     if (!cached) { gain=sky_world_gain(int2(id.xy)); }
     let gain_y=max(baked_luminance(gain),1e-4);
     result=float4(result.rgb*gain,result.a*djk_select(1.0,gain_y,explicit_sun));
-    if (keep_local) { result = float4(result.rgb + local, result.a); }
-    if (cached) {
-        result=float4(max(result.rgb+cached_sky_diffuse(int2(id.xy))+parameters.authored_ambient.rgb,
-            parameters.authored_minlight.rgb),result.a);
+    relit_sun*=gain;
+    if (cached) { result=float4(result.rgb+cached_sky_diffuse(int2(id.xy))+parameters.authored_ambient.rgb,result.a); }
+    if (weather_light_active(parameters.weather_light)) {
+        let page=weather_light_page(id.xy,dims);
+        result=float4(weather_light_baked(parameters.weather_light,result.rgb,page.r,page.gba*2.0-1.0),result.a);
     }
+    result=float4(result.rgb+relit_sun,result.a);
+    if (keep_local) { result = float4(result.rgb + local, result.a); }
+    if (cached) { result=float4(max(result.rgb,parameters.authored_minlight.rgb),result.a); }
     if (parameters.sky.z>0.5 || parameters.sky.x>0.0) {
         
         

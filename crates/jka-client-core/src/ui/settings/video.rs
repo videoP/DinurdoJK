@@ -35,6 +35,24 @@ pub const OPENJK_R_MODES: [[u32; 2]; 13] = [
 /// Upper bound of `r_snowSlopeDrift` and `r_sandSlopeDrift`.
 pub const SLOPE_DRIFT_MAX: f32 = 2.0;
 
+/// Highest `r_groundFogDensity`.
+pub const GROUND_FOG_MAX: f32 = 4.0;
+
+/// The blowing smoke sprites of snow and sand weather.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmokeDustLook {
+    /// `r_dustDensity`, 1 = TaystJK's opacity, 0 none.
+    pub density: f32,
+}
+
+impl SmokeDustLook {
+    pub const DENSITY_MAX: f32 = 4.0;
+}
+
+impl Default for SmokeDustLook {
+    fn default() -> Self { Self { density: 1.0 } }
+}
+
 /// Fluid Ninja Sand level in JKA sand weather (`r_sand*`): the same parts as
 /// the `snow_*` settings of `VideoSettings`. Flake batching and view culling
 /// (`r_snowFlakeBatch`, `r_snowFlakeCull`) are shared.
@@ -42,23 +60,15 @@ pub const SLOPE_DRIFT_MAX: f32 = 2.0;
 pub struct SandWeatherSettings {
     /// Exposed ground becomes MI_Sand_Composite (`r_sandGround`).
     pub ground: bool,
-    /// `r_sandGroundLight` 0..1, as `snow_ground_light`.
-    pub ground_light: u8,
+    /// `r_sandWeatherLight` 0..1, as `snow_weather_light`.
+    pub weather_light: u8,
     /// `r_sandSkyContribution` 0..1, as `snow_sky_contribution`.
     pub sky_contribution: f32,
     /// `r_sandSlopeDrift`, as `snow_slope_drift`.
     pub slope_drift: f32,
-    /// Undisturbed sand albedo, linear RGB (`r_sandGroundColor`).
-    pub ground_color: [f32; 3],
-    /// Dust and swirl colour, linear RGB (`r_sandCloudColor`); the default
-    /// leaves the materials' own colours.
-    pub cloud_color: [f32; 3],
-    /// `r_sandDust` 0..2, as `snow_dust`.
-    pub dust: u8,
-    /// `r_sandSwirls` 0..2, as `snow_swirls`.
-    pub swirls: u8,
-    /// The Sand level's height fog (`r_sandHaze`).
-    pub haze: bool,
+    /// Sand colour, linear RGB (`r_sandColor`): the undisturbed ground, the ground
+    /// fog, smoke and sand fog.
+    pub color: [f32; 3],
     /// `r_sandFog`, as `snow_fog`, in the sand colour.
     pub fog: f32,
     /// Blowing sand particle count multiplier (`r_sandDensity`).
@@ -76,8 +86,8 @@ pub struct SandWeatherSettings {
 impl Default for SandWeatherSettings {
     fn default() -> Self {
         Self {
-            ground: true, ground_light: 0, sky_contribution: 1.0, slope_drift: 1.0, ground_color: SAND_GROUND_COLOR_DEFAULT, cloud_color: SAND_CLOUD_COLOR_DEFAULT,
-            dust: 1, swirls: 1, haze: true, fog: 0.0, density: 1.0,
+            ground: true, weather_light: 0, sky_contribution: 1.0, slope_drift: 1.0, color: SAND_COLOR_DEFAULT,
+            fog: 0.0, density: 1.0,
             light_strength: 1.0, sun_color: SAND_SUN_COLOR_DEFAULT, sun_scale: 1.0, sky_color: SAND_SKY_COLOR_DEFAULT,
         }
     }
@@ -223,7 +233,7 @@ pub struct VideoSettings {
     /// `r_drawEntities`: NetRadiant-style colored boxes, classname labels and
     /// target/targetname link lines for every map entity. Session-only.
     pub draw_entities: bool,
-    pub draw_fps: u8,
+    pub draw_fps: u16,
     /// Zero-based page of the complete live-thread CPU list.
     pub perf_thread_page: u32,
     /// `cg_drawTimer`: classic elapsed level timer (M:SS only).
@@ -583,20 +593,18 @@ pub struct VideoSettings {
     /// Rain on the camera's own lens: the RainyGlass droplet/rivulet refraction
     /// pass over the finished scene (`weather/rain_glass.rs`).
     pub rain_glass: bool,
-    /// Fluid Ninja Snow snowdust placement (`r_snowDrift`): 0 off, 1 BSP snow
+    /// Where the ground fog and smoke of snow weather lie (`r_snowDrift`): 0 off, 1 BSP snow
     /// surfaces, 2 ground open to the sky while snowing.
     pub snow_drift: u8,
-    /// Fluid Ninja Snow level height fog while snowing (`r_snowHaze`).
-    pub snow_haze: bool,
     /// `r_snowFog`: strength of the volumetric fog in the snow's colour that replaces map
     /// fog while it snows; 0 keeps the map's.
     pub snow_fog: f32,
     /// Exposed ground becomes MI_Snow_Composite while snowing (`r_snowGround`).
     pub snow_ground: bool,
-    /// Map light while it snows (`r_snowGroundLight`): 0 as authored, 1 overcast
-    /// (the sky's color, sunlit areas dimmed).
-    pub snow_ground_light: u8,
-    /// How far overcast follows the sky light a surface receives (`r_snowSkyContribution`):
+    /// Map light while it snows (`r_snowWeatherLight`): 0 as authored, 1 weather light
+    /// (the sky's color, the sun dimmed by the snow amount).
+    pub snow_weather_light: u8,
+    /// How far weather light follows the sky light a surface receives (`r_snowSkyContribution`):
     /// 0 the whole map alike, 1 rooms keep the map's light.
     pub snow_sky_contribution: f32,
     /// Undisturbed snow albedo, linear RGB (`r_snowGroundColor`); flakes take it at
@@ -608,23 +616,18 @@ pub struct VideoSettings {
     /// Heat (lava, light emitters, lit sabers) and the snow ground (`r_snowMelt`): 0 ignore,
     /// 1 clear the snow, 2 clear it and leave slush and meltwater.
     pub snow_melt: u8,
-    /// Snowdust and ground swirl colour, linear RGB (`r_snowCloudColor`). It
-    /// replaces the hue of the Fluid Ninja volume materials and keeps their brightness.
+    /// Snow smoke and ground fog colour, linear RGB (`r_snowCloudColor`).
     pub snow_cloud_color: [f32; 3],
     /// `r_acidRainColor`: acid rain's drops, fumes and water on the lens.
     pub acid_rain_color: [f32; 3],
     /// `r_acidRainFog`: as `snow_fog`, in the acid rain colour.
     pub acid_rain_fog: f32,
-    /// `r_acidRainHaze`: the low open-sky height fog in the acid colour.
-    pub acid_rain_haze: bool,
     /// `r_acidRainFumes`: the blowing smoke sprites in the acid colour.
     pub acid_rain_fumes: bool,
-    /// Blowing snowdust while snowing (`r_snowDust`): 0 off, 1 the tall volumetric veil
-    /// (FVOL), 2 TaystJK's smoke sprites.
-    pub snow_dust: u8,
-    /// Low snow cloud over the ground while snowing (`r_snowSwirls`): 0 off, 1 the
-    /// volumetric swirls (HVOL), 2 the cheap ground fog.
-    pub snow_swirls: u8,
+    /// `r_groundFogDensity`: the ground fog of snow and sand weather, 0 off,
+    /// 1 = the ground still shows through seen from above.
+    pub ground_fog: f32,
+    pub smoke_dust: SmokeDustLook,
     /// Falling snowflake count multiplier, 0..50 (`r_snowFlakeDensity`).
     pub snow_flake_density: f32,
     /// Blizzard flakes drawn per simulated flake (`r_snowFlakeBatch`), 1 = off.
@@ -1327,10 +1330,9 @@ impl Default for VideoSettings {
             rain_intensity: RainIntensity::Rain,
             rain_glass: true,
             snow_drift: 2,
-            snow_haze: true,
             snow_fog: 0.0,
             snow_ground: true,
-            snow_ground_light: 0,
+            snow_weather_light: 0,
             snow_sky_contribution: 1.0,
             snow_ground_color: SNOW_GROUND_COLOR_DEFAULT,
             snow_slope_drift: 1.0,
@@ -1338,10 +1340,9 @@ impl Default for VideoSettings {
             snow_cloud_color: SNOW_CLOUD_COLOR_DEFAULT,
             acid_rain_color: ACID_RAIN_COLOR_DEFAULT,
             acid_rain_fog: 0.0,
-            acid_rain_haze: true,
             acid_rain_fumes: true,
-            snow_dust: 1,
-            snow_swirls: 1,
+            ground_fog: 0.0,
+            smoke_dust: SmokeDustLook::default(),
             snow_flake_density: 1.0,
             snow_flake_batch: 1,
             snow_flake_cull: false,
@@ -1889,14 +1890,13 @@ pub const SNOW_CLOUD_COLOR_UE: [f32; 3] = [0.727633, 1.0, 1.0];
 pub const SNOW_SUN_COLOR_DEFAULT: [f32; 3] = [0.597, 0.799, 1.0];
 /// `r_snowSkyColor` default: the UE Snow level's blue sky light (the Sky page preset).
 pub const SNOW_SKY_COLOR_DEFAULT: [f32; 3] = [0.5, 0.75, 1.0];
-/// `r_sandGroundColor` default: MI_Sand_Composite's undisturbed sand colour.
-pub const SAND_GROUND_COLOR_DEFAULT: [f32; 3] = [0.46, 0.253, 0.127];
-/// `r_sandCloudColor` default: MI_HVOL_SIM_trail4's sand colour.
-pub const SAND_CLOUD_COLOR_DEFAULT: [f32; 3] = [0.723, 0.392, 0.180];
+/// `r_sandColor` default: MI_Sand_Composite's undisturbed sand colour.
+pub const SAND_COLOR_DEFAULT: [f32; 3] = [0.46, 0.253, 0.127];
 /// `r_sandSunColor` default: the Sand level's white DirectionalLight.
 pub const SAND_SUN_COLOR_DEFAULT: [f32; 3] = [1.0; 3];
-/// `r_sandSkyColor` default: the Sand level's SkyLight 206/211/229, linear.
-pub const SAND_SKY_COLOR_DEFAULT: [f32; 3] = [0.617, 0.651, 0.784];
+/// `r_sandSkyColor` default: the snow sky color with red and blue swapped, a sandy tint
+/// for Weather light (user choice; the UE level's sky light is bluish).
+pub const SAND_SKY_COLOR_DEFAULT: [f32; 3] = [1.0, 0.75, 0.5];
 
 /// Applies the registered cvar defaults to a fresh `VideoSettings`. Installed once at startup.
 pub static VIDEO_DEFAULTS_HOOK: std::sync::OnceLock<fn(&mut VideoSettings)> = std::sync::OnceLock::new();

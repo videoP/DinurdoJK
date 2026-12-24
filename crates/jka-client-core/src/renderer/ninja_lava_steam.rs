@@ -11,7 +11,7 @@
 //! areamask, the material's 20 m near fade). No selected body: no march and no
 //! steam-driven post path, linear depth or froxel lighting uniform.
 use super::{AssetSearchPath, Renderer};
-use crate::renderer::ninja_fog::VolumeParams;
+use crate::renderer::ninja_hvol::VolumeParams;
 use crate::renderer::ninja_hvol as hvol;
 use crate::renderer::ninja_lava::exposure::LavaExposure;
 use bytemuck::{Pod, Zeroable};
@@ -266,9 +266,9 @@ impl Gpu {
         let device = &renderer.device;
         let mut assets = AssetSearchPath::open_game(&renderer.base, renderer.detail_texture_game.as_deref())
             .map_err(|error| error.to_string())?;
-        let noise = super::ninja_fog::image_view(&mut assets, device, &renderer.queue, images.steam_noise)?;
-        let blue_noise = super::ninja_fog::image_view(&mut assets, device, &renderer.queue,
-            jka_ninja::fog_mist_images().blue_noise)?;
+        let noise = super::ninja_hvol::image_view(&mut assets, device, &renderer.queue, images.steam_noise)?;
+        let blue_noise = super::ninja_hvol::image_view(&mut assets, device, &renderer.queue,
+            jka_ninja::volume_blue_noise())?;
         let resolution = (2.0 * union.1).to_array().map(|size| (size / VOXEL_UNITS).ceil().clamp(1.0, MAX_RESOLUTION));
         // Lighting cache at LightingDownsampleFactor, as the other instances; bounded.
         let cache_size = resolution.map(|axis| (axis as u32).div_ceil(hvol::DOWNSAMPLE).clamp(1, MAX_CACHE));

@@ -65,14 +65,15 @@ impl Drop for ActiveCompileGuard {
 }
 
 /// Runtime (gameplay-lazy) compile concurrency: 16 while loading (same as the
-/// load-time compiler), 8 in menus, 4 in game, never more than logical cores - 1.
-/// Shared by the general workers (one permit per job) and the world worker's
-/// inner PSO fan-out (one permit per PSO).
+/// load-time compiler), 8 in menus, a third of the logical cores from 4 to 8 in
+/// game, never more than logical cores - 1. Shared by the general workers (one
+/// permit per job) and the world worker's inner PSO fan-out (one permit per PSO).
 const RUNTIME_COMPILE_LOADING: usize = 16;
 const RUNTIME_COMPILE_MENU: usize = 8;
 const RUNTIME_COMPILE_GAME: usize = 4;
 static RUNTIME_COMPILE_LIMIT: AtomicUsize = AtomicUsize::new(RUNTIME_COMPILE_GAME);
-static RUNTIME_COMPILE_IN_USE: Mutex<usize> = Mutex::new(0);
+/// Permits in use, and compiles queued for one.
+static RUNTIME_COMPILES: Mutex<(usize, usize)> = Mutex::new((0, 0));
 static RUNTIME_COMPILE_FREED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn runtime_compile_core_cap() -> usize {
@@ -85,9 +86,28 @@ fn runtime_compile_core_cap() -> usize {
 /// waits for its compiles instead, and a hidden window shows none.
 static RUNTIME_COMPILE_YIELDS: AtomicBool = AtomicBool::new(false);
 
+/// Renderers being created. The window shows no frame until they are done.
+static RENDERERS_STARTING: AtomicUsize = AtomicUsize::new(0);
+
+/// Held while the window's renderer is created: its compiles need not yield.
+pub struct RendererStarting(());
+
+impl RendererStarting {
+    pub fn begin() -> Self {
+        RENDERERS_STARTING.fetch_add(1, Ordering::Relaxed);
+        Self(())
+    }
+}
+
+impl Drop for RendererStarting {
+    fn drop(&mut self) {
+        RENDERERS_STARTING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// See [`RUNTIME_COMPILE_YIELDS`].
 pub fn compiles_yield() -> bool {
-    RUNTIME_COMPILE_YIELDS.load(Ordering::Relaxed)
+    RUNTIME_COMPILE_YIELDS.load(Ordering::Relaxed) && RENDERERS_STARTING.load(Ordering::Relaxed) == 0
 }
 
 pub fn set_runtime_compile_mode(loading: bool, in_menu: bool) {
@@ -97,7 +117,7 @@ pub fn set_runtime_compile_mode(loading: bool, in_menu: bool) {
     } else if in_menu {
         RUNTIME_COMPILE_MENU
     } else {
-        RUNTIME_COMPILE_GAME
+        ((runtime_compile_core_cap() + 1) / 3).clamp(RUNTIME_COMPILE_GAME, RUNTIME_COMPILE_MENU)
     };
     let limit = want.min(runtime_compile_core_cap());
     if RUNTIME_COMPILE_LIMIT.swap(limit, Ordering::Relaxed) != limit {
@@ -136,27 +156,95 @@ pub fn runtime_compile_limit() -> usize {
     RUNTIME_COMPILE_LIMIT.load(Ordering::Relaxed).max(1)
 }
 
-/// Blocks until a runtime compile slot is free. Lowering the limit never
-/// interrupts a running compile; it only delays the next one.
-pub struct RuntimeCompilePermit;
+thread_local! {
+    static HOLDS_PERMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn runtime_compiles() -> std::sync::MutexGuard<'static, (usize, usize)> {
+    RUNTIME_COMPILES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One running compile, held by the thread that took it. Lowering the limit
+/// never interrupts a running compile; it only delays the next one.
+pub struct RuntimeCompilePermit(std::marker::PhantomData<*const ()>);
 
 impl RuntimeCompilePermit {
+    /// Blocks until a runtime compile slot is free.
     pub fn acquire() -> Self {
-        let mut in_use = RUNTIME_COMPILE_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        while *in_use >= runtime_compile_limit() {
-            in_use = RUNTIME_COMPILE_FREED.wait(in_use).unwrap_or_else(|e| e.into_inner());
+        let mut compiles = runtime_compiles();
+        compiles.1 += 1;
+        while compiles.0 >= runtime_compile_limit() {
+            compiles = RUNTIME_COMPILE_FREED.wait(compiles).unwrap_or_else(|e| e.into_inner());
         }
-        *in_use += 1;
-        Self
+        compiles.1 -= 1;
+        Self::taken(compiles)
+    }
+
+    fn taken(mut compiles: std::sync::MutexGuard<'static, (usize, usize)>) -> Self {
+        compiles.0 += 1;
+        HOLDS_PERMIT.set(true);
+        Self(std::marker::PhantomData)
+    }
+
+    fn give_back() {
+        HOLDS_PERMIT.set(false);
+        runtime_compiles().0 -= 1;
+        RUNTIME_COMPILE_FREED.notify_all();
     }
 }
 
 impl Drop for RuntimeCompilePermit {
     fn drop(&mut self) {
-        let mut in_use = RUNTIME_COMPILE_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        *in_use = in_use.saturating_sub(1);
-        drop(in_use);
-        RUNTIME_COMPILE_FREED.notify_all();
+        Self::give_back();
+    }
+}
+
+/// Lends this thread's permit out while it only waits for another thread's
+/// result. Taking it back never blocks: the thread waited for may need a permit
+/// itself, so running briefly over the limit is what rules out a deadlock.
+pub struct PermitPause(bool);
+
+impl PermitPause {
+    pub fn begin() -> Self {
+        let held = HOLDS_PERMIT.get();
+        if held { RuntimeCompilePermit::give_back(); }
+        Self(held)
+    }
+}
+
+impl Drop for PermitPause {
+    fn drop(&mut self) {
+        if self.0 { std::mem::forget(RuntimeCompilePermit::taken(runtime_compiles())); }
+    }
+}
+
+/// An extra worker of a world batch. Each batch has one worker that queues for
+/// permits like any other compile; these only take permits nobody queues for, so
+/// a large batch never delays an effect or model shader. Half as many again as
+/// may compile at once leaves enough to replace the ones in a [`PermitPause`].
+pub struct SpareCompileWorker;
+
+static SPARE_COMPILE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+impl SpareCompileWorker {
+    pub fn begin() -> Option<Self> {
+        let most = runtime_compile_limit() * 3 / 2;
+        SPARE_COMPILE_WORKERS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| (count < most).then_some(count + 1))
+            .ok().map(|_| Self)
+    }
+
+    /// Waits a moment for a permit, so the caller can see its batch end.
+    pub fn permit(&self) -> Option<RuntimeCompilePermit> {
+        let taken = |compiles: &mut (usize, usize)| compiles.1 > 0 || compiles.0 >= runtime_compile_limit();
+        let (compiles, _) = RUNTIME_COMPILE_FREED.wait_timeout_while(runtime_compiles(), Duration::from_millis(25), taken)
+            .unwrap_or_else(|e| e.into_inner());
+        (compiles.1 == 0 && compiles.0 < runtime_compile_limit()).then(|| RuntimeCompilePermit::taken(compiles))
+    }
+}
+
+impl Drop for SpareCompileWorker {
+    fn drop(&mut self) {
+        SPARE_COMPILE_WORKERS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -193,7 +281,7 @@ pub fn set_pipeline_trace(enabled: bool) {
 
 mod world_progress;
 pub use world_progress::{
-    ParallelWorldPipelinePass, WorldPipelineStageGuard, HudSegment, HudSegmentState, record_naga_input, record_spirv_build,
+    ParallelWorldPipelinePass, WorldJob, WorldPipelineStageGuard, HudSegment, HudSegmentState, record_naga_input, record_spirv_build,
     record_spirv_lookup, record_spirv_save, reserve_world_pipeline_work,
 };
 use world_progress::{BurstWorldProgress, WorldJobProgressGuard, record_shader_inputs};
@@ -430,6 +518,8 @@ pub struct PipelineJobManager {
     // newly visible sabers, models and FX renderable.
     world_pool: WorkerPool,
     states: HashMap<PipelineJobKey, JobState>,
+    /// See `record_requests`.
+    recorded: Option<Vec<PipelineJobKey>>,
     next_id: u64,
     queued: u64,
     completed: u64,
@@ -460,6 +550,7 @@ impl PipelineJobManager {
             general_pool: WorkerPool::new(work_rx, worker_count, false),
             world_pool: WorkerPool::new(world_work_rx, 1, true),
             states: HashMap::new(),
+            recorded: None,
             next_id: 1,
             queued: 0,
             completed: 0,
@@ -499,6 +590,7 @@ impl PipelineJobManager {
         build: impl FnOnce(&AtomicBool) -> T + Send + 'static,
     ) -> bool {
         self.poll();
+        if let Some(keys) = &mut self.recorded { keys.push(key); }
         self.states.retain(|other, state| {
             let keep = other.family != key.family || other.slot != key.slot || *other == key;
             if !keep {
@@ -568,6 +660,14 @@ impl PipelineJobManager {
             self.failed = self.failed.saturating_add(1);
             false
         }
+    }
+
+    /// Note the key of every job requested until `take_recorded_requests`, so a caller
+    /// can wait for a group that several systems asked for.
+    pub fn record_requests(&mut self) { self.recorded = Some(Vec::new()); }
+
+    pub fn take_recorded_requests(&mut self) -> Vec<PipelineJobKey> {
+        self.recorded.take().unwrap_or_default()
     }
 
     /// Returning to an already compiled variant must also cancel any obsolete

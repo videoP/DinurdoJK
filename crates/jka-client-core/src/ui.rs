@@ -254,7 +254,7 @@ pub use settings::rendering::{
 pub use settings::video::{
     static_bsp_ao_texel_value, PlayerBlobShadowSettings, VideoSettings, STATIC_BSP_AO_TEXELS,
 };
-pub use settings::video::{ACID_RAIN_COLOR_DEFAULT, ACID_RAIN_COLOR_STOCK, FOG_COLOR_DEFAULT, MAP_LIGHT_GAINS, MAP_LIGHT_GAIN_LABELS, OPENJK_R_MODES, SNOW_CLOUD_COLOR_DEFAULT, SNOW_CLOUD_COLOR_UE, SNOW_SKY_COLOR_DEFAULT, SNOW_SUN_COLOR_DEFAULT, SNOW_GROUND_COLOR_DEFAULT, SNOW_GROUND_COLOR_UE, SAND_CLOUD_COLOR_DEFAULT, SAND_GROUND_COLOR_DEFAULT, SAND_SKY_COLOR_DEFAULT, SAND_SUN_COLOR_DEFAULT, SLOPE_DRIFT_MAX, SandWeatherSettings};
+pub use settings::video::{ACID_RAIN_COLOR_DEFAULT, ACID_RAIN_COLOR_STOCK, FOG_COLOR_DEFAULT, MAP_LIGHT_GAINS, MAP_LIGHT_GAIN_LABELS, OPENJK_R_MODES, SNOW_CLOUD_COLOR_DEFAULT, SNOW_CLOUD_COLOR_UE, SNOW_SKY_COLOR_DEFAULT, SNOW_SUN_COLOR_DEFAULT, SNOW_GROUND_COLOR_DEFAULT, SNOW_GROUND_COLOR_UE, SAND_COLOR_DEFAULT, SAND_SKY_COLOR_DEFAULT, SAND_SUN_COLOR_DEFAULT, SLOPE_DRIFT_MAX, GROUND_FOG_MAX, SandWeatherSettings, SmokeDustLook};
 pub use text::{
     build_world_player_label_vertices, fallback_font_rgba, parse_fontdat, ProportionalFont,
     UiVertex,
@@ -1625,6 +1625,11 @@ pub struct PerfStats {
     pub history: crate::performance::HudHistory,
     pub early_submit: bool,
     pub presentmon: crate::presentmon::Snapshot,
+    /// Process dedicated VRAM use and OS budget in bytes.
+    pub vram: Option<[u64; 2]>,
+    /// Process working set in bytes; 0 while the system section is hidden.
+    pub ram_bytes: u64,
+    pub world_draws: u32,
     pub fps: f64,
     pub frame_ms: f64,
     pub cpu_prepare_ms: f64,
@@ -1708,6 +1713,23 @@ pub struct ThreadPerfStats {
     pub task: &'static str,
     pub active: bool,
     pub busy_percent: f32,
+    /// 2 Hz updates since the thread last read above 0%.
+    pub idle_updates: u8,
+}
+
+impl ThreadPerfStats {
+    /// Five seconds, so short bursts do not make rows blink in and out.
+    pub const HOLD_UPDATES: u8 = 10;
+
+    /// `previous` is the same thread's count in the last update.
+    pub fn next_idle_updates(busy_percent: f32, previous: Option<u8>) -> u8 {
+        if busy_percent >= 0.5 { 0 } else { previous.map_or(Self::HOLD_UPDATES, |n| n.saturating_add(1)) }
+    }
+
+    /// Whether the overlay lists this thread.
+    pub fn listed(&self) -> bool { self.idle_updates < Self::HOLD_UPDATES }
+
+    pub fn listed_count(threads: &[Self]) -> usize { threads.iter().filter(|t| t.listed()).count() }
 }
 
 impl Default for ThreadPerfStats {
@@ -1718,6 +1740,7 @@ impl Default for ThreadPerfStats {
             task: "IDLE",
             active: false,
             busy_percent: 0.0,
+            idle_updates: 0,
         }
     }
 }
@@ -2088,6 +2111,8 @@ pub struct UiSnapshot {
     pub lagometer_settings: crate::lagometer::Settings,
     pub video: VideoSettings,
     pub perf: PerfStats,
+    /// Map shown by the overlay's system section.
+    pub perf_map: String,
     pub threads: std::sync::Arc<[ThreadPerfStats]>,
     pub surface_inspector: Option<crate::runtime::SurfaceInspectorInfo>,
     /// One deliberately presented frame of the preloaded static splash before
@@ -2226,6 +2251,7 @@ impl Default for UiSnapshot {
             lagometer_settings: crate::lagometer::Settings::default(),
             video: VideoSettings::default(),
             perf: PerfStats::default(),
+            perf_map: String::new(),
             threads: std::sync::Arc::from([]),
             surface_inspector: None,
             startup_splash: false,

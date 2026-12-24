@@ -5,7 +5,7 @@ use jka_ninja::{FLAME_SIM_IMAGES, FLAME_MOTION_MAX_STROKES, FlameMotionStroke, F
 use wgpu::util::DeviceExt as _;
 
 use crate::ninja_fire_debug::{
-    CM_PER_MAP_UNIT, Emitter, EmitterSource, FireScene, PlayerEffect, PlayerPose,
+    CM_PER_MAP_UNIT, Emitter, EmitterSource, FireScene, PlayerEffect, PlayerLayer, PlayerPose,
     PROMOTED_SMOKE_PRESET,
 };
 use crate::renderer::{Camera, CloudForegroundBlade, Renderer, textures::GpuImage, MAX_CLOUD_FOREGROUND_BLADES};
@@ -15,6 +15,7 @@ pub mod demo_bloom;
 pub mod embers;
 pub mod lava_embers;
 pub mod heat_haze;
+mod jet;
 pub use heat_haze::lava::{enabled as lava_haze_enabled, set_enabled as set_lava_haze_enabled,
     debug_mode as lava_haze_debug_mode, set_debug_mode as set_lava_haze_debug_mode};
 pub mod local_post;
@@ -132,8 +133,6 @@ fn authored_fire_plane(
     }
 }
 
-const PLAYER_FIRE_IGNITE_SECONDS: f32 = 3.0;
-
 /// Lava bubble fire pops use the Burning Man 3 surface flame, fed at one joint.
 const LAVA_BURST_PRESET: FlamePreset = FlamePreset::BurningMan3;
 
@@ -183,10 +182,10 @@ pub(in crate::renderer) struct NinjaFireState {
     clock_ms: Option<i32>,
     previous_ms: Option<i32>,
     time: f32,
-    fuel_off_seconds: f32,
-    player_ignition: f32,
-    player_light_level: f32,
-    player_light_position: Vec3,
+    /// One entry for each `FireScene::players`, in the same order.
+    players: Vec<PlayerFire>,
+    /// The flame jets, from the first one on (`ninja_fire_reactions`).
+    jets: Option<jet::FlameJets>,
     /// Format passed by the last frame; photo warm-up must match it so the
     /// flame GPU targets are not recreated (which would drop the fields).
     last_format: Option<wgpu::TextureFormat>,
@@ -226,6 +225,67 @@ pub(in crate::renderer) struct NinjaFireState {
     /// Lava promotion is on and the map has lava: the pop preset's GPU and
     /// local post are prewarmed at map load and stay resident between pops.
     lava_resident: bool,
+    /// r_ninjaFireReactions is on: the presets of the player effects keep their GPU.
+    reactions_resident: bool,
+    /// A photo capture's renderer: it draws a copied scene and answers nothing.
+    capture: bool,
+}
+
+/// What `ninja_fire_reactions` can put on the player.
+const REACTION_PRESETS: [FlamePreset; 6] = [
+    FlamePreset::BurningMan, FlamePreset::SmokingMan, FlamePreset::BlueMan, FlamePreset::SmokingFist,
+    FlamePreset::BurningMan3, FlamePreset::BurningMan3Smoke,
+];
+
+/// Fuel and light of one effect on the presented player.
+#[derive(Clone, Copy)]
+struct PlayerFire {
+    id: u64,
+    effect: PlayerEffect,
+    fuel_off_seconds: f32,
+    ignition: f32,
+    light_level: f32,
+    light_position: Vec3,
+}
+
+impl PlayerFire {
+    fn new(layer: &PlayerLayer) -> Self {
+        Self {
+            id: layer.pose.id, effect: layer.effect, fuel_off_seconds: PLAYER_FIRE_DRAIN_SECONDS,
+            ignition: 0.0, light_level: 0.0, light_position: Vec3::ZERO,
+        }
+    }
+
+    fn fuel(&self) -> f32 {
+        // A small flame first, with most of the growth late in the ignition ramp.
+        self.ignition * self.ignition * self.ignition
+    }
+
+    fn burns(&self) -> bool { self.fuel_off_seconds < PLAYER_FIRE_DRAIN_SECONDS }
+
+    /// `old`: this effect's previous pose, if it was in the last scene.
+    fn advance(&mut self, layer: &PlayerLayer, old: Option<&PlayerPose>) {
+        let pose = &layer.pose;
+        let elapsed = old.map(|old| pose.time_ms.wrapping_sub(old.time_ms)).filter(|elapsed| (0..=1000).contains(elapsed));
+        if elapsed.is_none() { *self = Self::new(layer); }
+        let dt = elapsed.unwrap_or_default() as f32 * 0.001;
+        if pose.emitting {
+            self.fuel_off_seconds = 0.0;
+            if layer.ignite_seconds <= 0.0 {
+                self.ignition = 1.0;
+            } else if old.is_some_and(|old| old.emitting) {
+                self.ignition = (self.ignition + dt / layer.ignite_seconds).min(1.0);
+            }
+            if let Some(light) = player_light(layer.effect) {
+                self.light_position = player_light_position(pose, &light);
+            }
+        } else {
+            self.ignition = 0.0;
+            self.fuel_off_seconds = (self.fuel_off_seconds + dt).min(PLAYER_FIRE_DRAIN_SECONDS);
+        }
+        // Old light can fade out through a quick re-entry while new fuel starts from zero.
+        self.light_level = (self.light_level - dt / PLAYER_FIRE_DRAIN_SECONDS).max(self.fuel());
+    }
 }
 
 #[derive(Default)]
@@ -400,7 +460,7 @@ fn player_light(effect: PlayerEffect) -> Option<PlayerLight> {
         // (34.17, -4.14, 0) cm; capsule centre 88 cm above the hull bottom.
         // Radius and exponent are not overridden on this pawn; Burning Man's
         // light values are reused (unverified).
-        PlayerEffect::SmokingFist => PlayerLight {
+        PlayerEffect::SmokingFist | PlayerEffect::BothFists | PlayerEffect::BlueMan => PlayerLight {
             offset_cm: [34.166891, 88.0, -4.141075], color: [0.107023, 0.346704, 1.0],
             intensity: 20.0, radius_cm: 2000.0, exponent: 128.0,
         },
@@ -424,7 +484,7 @@ fn sources<'a>(
     scene: Option<&'a FireScene>,
     lava: &'a [LavaBurst],
     preset: FlamePreset,
-) -> impl Iterator<Item = (Emitter, Option<&'a PlayerPose>)> + 'a {
+) -> impl Iterator<Item = (Emitter, Option<&'a PlayerLayer>)> + 'a {
     let placed = scene
         .into_iter()
         .flat_map(|scene| scene.placed.iter())
@@ -441,23 +501,23 @@ fn sources<'a>(
             source: EmitterSource::LavaBurst,
             fit: None,
         }, None));
-    let player = scene
+    let players = scene
         .into_iter()
-        .filter(move |scene| scene.player_effect.presets().contains(&preset))
-        .flat_map(|scene| scene.player.iter())
-        .map(move |pose| {
+        .flat_map(|scene| scene.players.iter())
+        .filter(move |layer| layer.effect.presets().contains(&preset))
+        .map(move |layer| {
             (
                 Emitter {
-                    id: pose.id,
-                    origin: pose.origin,
+                    id: layer.pose.id,
+                    origin: layer.pose.origin,
                     preset,
                     source: EmitterSource::Manual,
                     fit: None,
                 },
-                Some(pose),
+                Some(layer),
             )
         });
-    placed.chain(lava).chain(player)
+    placed.chain(lava).chain(players)
 }
 
 impl NinjaFireState {
@@ -466,43 +526,15 @@ impl NinjaFireState {
         scene: Option<FireScene>,
         time_ms: Option<i32>,
     ) {
-        let previous = self.scene.as_ref().and_then(|scene| scene.player.as_ref());
-        if let Some(pose) = scene.as_ref().and_then(|scene| scene.player.as_ref()) {
-            let elapsed = previous.filter(|old| old.id == pose.id)
-                .map(|old| pose.time_ms.wrapping_sub(old.time_ms))
-                .filter(|elapsed| (0..=1000).contains(elapsed));
-            let dt = elapsed.unwrap_or_default() as f32 * 0.001;
-            if elapsed.is_none() {
-                self.fuel_off_seconds = PLAYER_FIRE_DRAIN_SECONDS;
-                self.player_ignition = 0.0;
-                self.player_light_level = 0.0;
-            }
-            let effect = scene.as_ref().map_or_else(PlayerEffect::default, |scene| scene.player_effect);
-            if pose.emitting {
-                self.fuel_off_seconds = 0.0;
-                if effect != PlayerEffect::BurningMan {
-                    // Only Burning Man ignites over a ramp; the other pawns emit at full strength.
-                    self.player_ignition = 1.0;
-                } else if previous.is_some_and(|old| old.emitting) {
-                    self.player_ignition = (self.player_ignition + dt / PLAYER_FIRE_IGNITE_SECONDS).min(1.0);
-                }
-                if let Some(light) = player_light(effect) {
-                    self.player_light_position = player_light_position(pose, &light);
-                }
-            } else {
-                self.player_ignition = 0.0;
-                self.fuel_off_seconds = (self.fuel_off_seconds + dt).min(PLAYER_FIRE_DRAIN_SECONDS);
-            }
-            // Old light can fade out through a quick re-entry while new fuel starts from zero.
-            self.player_light_level = (self.player_light_level - dt / PLAYER_FIRE_DRAIN_SECONDS)
-                .max(self.player_fuel());
-        } else {
-            self.fuel_off_seconds = PLAYER_FIRE_DRAIN_SECONDS;
-            self.player_ignition = 0.0;
-            self.player_light_level = 0.0;
-        }
+        let previous = self.scene.as_ref().map_or(&[][..], |scene| scene.players.as_slice());
+        self.players = scene.iter().flat_map(|scene| &scene.players).map(|layer| {
+            let mut fire = self.players.iter().find(|fire| fire.id == layer.pose.id).copied()
+                .unwrap_or_else(|| PlayerFire::new(layer));
+            fire.advance(layer, previous.iter().map(|old| &old.pose).find(|old| old.id == layer.pose.id));
+            fire
+        }).collect();
         // Lava fire pops run without a CGame fire scene: keep their clock and local post.
-        if scene.is_none() && !self.lava_bursts_armed && !self.lava_resident && !self.grass_resident {
+        if scene.is_none() && !self.lava_bursts_armed && !self.lava_resident && !self.grass_resident && !self.reactions_resident {
             self.previous_ms = None;
             self.time = 0.0;
             self.local_post = None;
@@ -554,7 +586,8 @@ impl NinjaFireState {
             let first_id = sources(scene, lava, preset).next().map(|(emitter, _)| emitter.id);
             // Between lava pops the pop preset keeps its GPU (pipeline, images): only
             // the per-pop fields come and go.
-            let keep_gpu = keep_lava_gpu && preset == LAVA_BURST_PRESET;
+            let keep_gpu = (keep_lava_gpu && preset == LAVA_BURST_PRESET)
+                || (self.reactions_resident && REACTION_PRESETS.contains(&preset));
             // A kept pop GPU is released once it is no longer kept, even though
             // its pops (the preset's sources) already ended earlier.
             let released = !keep_gpu && first_id.is_none() && slot.gpu.is_some();
@@ -648,35 +681,49 @@ impl NinjaFireState {
 
     pub(in crate::renderer) fn wants_frame(&self) -> bool { self.grass_flames || self.fields_wanted() }
 
+    fn jets_burn(&self) -> bool {
+        self.jets.as_ref().is_some_and(|jets| jets.burn(self.scene.as_ref().map_or(&[], |scene| &scene.jets)))
+    }
+
+    /// Names the jets that replace their stock sprites, also between two bursts.
+    pub(in crate::renderer) fn publish_jets(&self, world_drawn: bool) {
+        if self.capture { return; }
+        let ready = world_drawn && !self.local_post_failed && self.jets.as_ref().is_some_and(jet::FlameJets::ready);
+        crate::ninja_fire_reactions::publish_ready(
+            self.scene.iter().filter(|_| ready).flat_map(|scene| scene.jets.iter().map(|jet| jet.id)));
+    }
+
     fn fields_wanted(&self) -> bool {
-        (self.scene.is_some() || !self.lava_bursts.is_empty())
+        self.jets_burn() || (self.scene.is_some() || !self.lava_bursts.is_empty())
             && FlamePreset::ALL.into_iter().zip(&self.slots).any(|(preset, slot)| {
                 slot.first_id.is_some() && !slot.failed && self.draining_or_emitting(preset)
             })
     }
 
     fn draining_or_emitting(&self, preset: FlamePreset) -> bool {
-        !preset.body_driven() || self.fuel_off_seconds < PLAYER_FIRE_DRAIN_SECONDS
+        !preset.body_driven() || self.body_burns(preset)
             || (preset == LAVA_BURST_PRESET && !self.lava_bursts.is_empty())
             || (preset == PROMOTED_SMOKE_PRESET
                 && self.scene.as_ref().is_some_and(|scene| !scene.promoted_smoke.is_empty()))
     }
 
-    fn player_fuel(&self) -> f32 {
-        // A small flame first, with most of the growth late in the ignition ramp.
-        self.player_ignition * self.player_ignition * self.player_ignition
+    fn body_burns(&self, preset: FlamePreset) -> bool {
+        self.players.iter().any(|fire| fire.burns() && fire.effect.presets().contains(&preset))
     }
 
     pub(in crate::renderer) fn append_lights(&self, lights: &mut Vec<super::TransientLight>) {
-        let Some((pose, effect)) = self.scene.as_ref().and_then(|scene| Some((scene.player?, scene.player_effect))) else {
-            return;
-        };
-        if !jka_ninja::INCLUDED || self.player_light_level <= 0.0
+        let layers = self.scene.as_ref().map_or(&[][..], |scene| scene.players.as_slice());
+        for (layer, fire) in layers.iter().zip(&self.players) { self.append_player_light(lights, layer, fire); }
+    }
+
+    fn append_player_light(&self, lights: &mut Vec<super::TransientLight>, layer: &PlayerLayer, fire: &PlayerFire) {
+        let PlayerLayer { effect, pose, .. } = layer;
+        if !jka_ninja::INCLUDED || fire.light_level <= 0.0
             || effect.presets().iter().any(|&preset| self.slots[preset as usize].failed)
         {
             return;
         }
-        let Some(light) = player_light(effect) else { return };
+        let Some(light) = player_light(*effect) else { return };
         let intensity = if crate::ninja_fire_debug::flicker() {
             // Sample at 30 Hz on the presented game clock, independent of FPS.
             // The emitter ID keeps the phase stable when Kyle moves or turns.
@@ -689,11 +736,11 @@ impl NinjaFireState {
         };
         lights.push(super::TransientLight {
             kind: crate::fx::system::FxLightKind::AuthoredEffect,
-            position: self.player_light_position.to_array(),
+            position: fire.light_position.to_array(),
             color: light.color,
             radius: light.radius_cm / CM_PER_MAP_UNIT,
             source_radius: 0.0,
-            intensity: intensity * self.player_light_level,
+            intensity: intensity * fire.light_level,
             radial_exponent: Some(light.exponent),
             spot: None,
             segment: None,
@@ -773,6 +820,7 @@ impl NinjaFireState {
                             gpu.retire_fields(preset, |_| false);
                         }
                     }
+                    if let Some(jets) = &mut self.jets { jets.clear(); }
                     self.time = 0.0;
                     0.0
                 }
@@ -789,31 +837,27 @@ impl NinjaFireState {
 
 /// View-independent CPU fire state copied from the live renderer into an
 /// independent photo-capture renderer (its own GPU fields start empty).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(in crate::renderer) struct FireCaptureState {
     time: f32,
-    fuel_off_seconds: f32,
-    player_ignition: f32,
-    player_light_level: f32,
-    player_light_position: Vec3,
+    players: Vec<PlayerFire>,
 }
 
 impl Renderer {
     pub(in crate::renderer) fn ninja_fire_capture_state(&self) -> FireCaptureState {
         let fire = &self.ninja_fire;
-        FireCaptureState { time: fire.time, fuel_off_seconds: fire.fuel_off_seconds, player_ignition: fire.player_ignition,
-            player_light_level: fire.player_light_level, player_light_position: fire.player_light_position }
+        FireCaptureState { time: fire.time, players: fire.players.clone() }
     }
 
     /// Call after `set_ninja_fire_scene` on the capture renderer: a fresh
     /// scene would otherwise restart Burning Man ignition from zero.
-    pub(in crate::renderer) fn install_ninja_fire_capture_state(&mut self, state: FireCaptureState) {
+    pub(in crate::renderer) fn install_ninja_fire_capture_state(&mut self, state: &FireCaptureState) {
         let fire = &mut self.ninja_fire;
+        fire.capture = true;
         fire.time = state.time;
-        fire.fuel_off_seconds = state.fuel_off_seconds;
-        fire.player_ignition = state.player_ignition;
-        fire.player_light_level = state.player_light_level;
-        fire.player_light_position = state.player_light_position;
+        for player in &mut fire.players {
+            if let Some(live) = state.players.iter().find(|live| live.id == player.id) { *player = *live; }
+        }
     }
 
     /// Photo capture only. The independent renderer's flame fields are empty
@@ -943,9 +987,9 @@ impl Renderer {
         }
     }
 
-    /// Where grass can burn, the flame layer is there before the first explosion.
-    pub(in crate::renderer) fn prewarm_grass_fire(&mut self, format: wgpu::TextureFormat) {
-        if self.ninja_fire.grass_resident {
+    /// Where grass or the player can burn, the flame layer is there before the first fire.
+    pub(in crate::renderer) fn prewarm_fire_layer(&mut self, format: wgpu::TextureFormat) {
+        if self.ninja_fire.grass_resident || self.ninja_fire.reactions_resident {
             self.ensure_ninja_fire_local_post(self.ninja_fire_main_target(format));
         }
     }
@@ -977,8 +1021,8 @@ impl Renderer {
         let airflow_response = crate::ninja_fire_debug::airflow_response();
         let embers_enabled = crate::ninja_fire_debug::embers()
             && !self.ninja_fire.ember_compute_failed;
-        let sparks_wanted = !scene.promoted.is_empty() || (scene.player.is_some()
-            && scene.player_effect.presets().contains(&FlamePreset::BurningMan));
+        let sparks_wanted = !scene.promoted.is_empty()
+            || scene.players.iter().any(|layer| layer.effect == PlayerEffect::BurningMan);
         if embers_enabled || sparks_wanted {
             self.ensure_ninja_ember_compute();
         }
@@ -1020,7 +1064,7 @@ impl Renderer {
             .any(|(preset, slot)| {
                 slot.first_id.is_some() && !slot.failed && self.ninja_fire.draining_or_emitting(preset)
                     && jka_ninja::flame_desc(preset).is_some_and(|desc| desc.volume.is_none())
-            }) || self.ninja_fire.grass_flames;
+            }) || self.ninja_fire.grass_flames || self.ninja_fire.jets_burn();
         if surface_wanted {
             self.ensure_ninja_fire_local_post(main_target);
         }
@@ -1033,7 +1077,6 @@ impl Renderer {
         let world_to_clip_cm = (unjittered_view_proj
             * Mat4::from_scale(Vec3::splat(CM_PER_MAP_UNIT.recip())))
         .to_cols_array_2d();
-        let body_fuel = self.ninja_fire.player_fuel();
         // Same skybox ambient the ninja fog volume uses for its emission input.
         let sky = self
             .world
@@ -1072,7 +1115,10 @@ impl Renderer {
                 let capture_pipeline = self.ninja_fire.capture_pipeline.as_ref();
                 let depth = &self.targets.linear_depth_view;
                 let [width_cm, height_cm, _] = gpu.desc.extent_cm;
-                for (emitter, pose) in sources(Some(&scene), &lava_bursts, preset) {
+                for (emitter, layer) in sources(Some(&scene), &lava_bursts, preset) {
+                    let pose = layer.map(|layer| &layer.pose);
+                    let body_fuel = self.ninja_fire.players.iter().find(|fire| layer.is_some() && fire.id == emitter.id)
+                        .map_or(0.0, PlayerFire::fuel);
                     let lava = (emitter.source == EmitterSource::LavaBurst)
                         .then(|| lava_bursts.iter().find(|burst| burst.id == emitter.id).copied())
                         .flatten();
@@ -1217,8 +1263,9 @@ impl Renderer {
                         Some((false, _)) => None,
                         // Lava pop: one joint on the lava surface while fuelled, then drain.
                         None if lava.is_some() => lava.filter(|burst| burst.fuel > 0.0).map(|burst| lava_burst_joints(&burst)),
-                        None => pose.filter(|pose| pose.emitting).map(|pose| {
-                            pose.joints.map(|joint| joint.map(|p| (p * CM_PER_MAP_UNIT).to_array()))
+                        None => layer.filter(|layer| layer.pose.emitting).map(|layer| {
+                            std::array::from_fn(|slot| layer.pose.joints[slot].filter(|_| layer.effect.uses_joint(slot))
+                                .map(|p| (p * CM_PER_MAP_UNIT).to_array()))
                         }),
                     };
                     // The EFX volume is rescaled for presentation. A native
@@ -1263,8 +1310,8 @@ impl Renderer {
                             body_fuel: promoted_smoke.as_ref().map_or(lava.map_or(body_fuel, |burst| burst.fuel), |(emitting, _)| {
                                 f32::from(u8::from(*emitting))
                             }),
-                            emit_at_rest: promoted_smoke.is_some() || lava.is_some() || matches!(scene.player_effect,
-                                PlayerEffect::SmokingManConstant | PlayerEffect::BurningMan3Constant),
+                            emit_at_rest: promoted_smoke.is_some() || lava.is_some()
+                                || layer.is_some_and(|layer| layer.effect.emit_at_rest()),
                             smoke_lifetime: plume.map_or(1.0, |plume| plume.lifetime_scale),
                             world_brush_mask,
                         },
@@ -1397,10 +1444,17 @@ impl Renderer {
             let depth = if self.ninja_fire.grass_late { (&self.targets.depth_view, true) } else { (&self.targets.linear_depth_view, false) };
             self.grass_renderer.prepare_flames(&self.device, &self.queue, depth, view_proj, camera.position);
         }
+        if let Some(jets) = &mut self.ninja_fire.jets {
+            jets.encode(&self.device, &self.queue, encoder, &jet::JetView {
+                jets: &scene.jets, brushes: scene.jet_brushes.as_deref().unwrap_or(&[]), depth: &self.targets.linear_depth_view,
+                view_proj, eye: camera.position, camera_right, time: self.ninja_fire.time, delta: delta as f32, embers: crate::ninja_fire_debug::embers(),
+            });
+        }
         self.ninja_fire.local_post_ready = surface_wanted && !self.ninja_fire.grass_late && self.ninja_fire.local_post.as_ref()
             .is_some_and(|local| local.encode(encoder, |pass| {
                 let grass = self.ninja_fire.grass_flames && self.grass_renderer.draw_flames(pass);
-                self.ninja_fire.draw_fields(pass) || grass
+                let jets = self.ninja_fire.jets.as_ref().is_some_and(|jets| jets.draw(pass));
+                self.ninja_fire.draw_fields(pass) || grass || jets
             }));
         // A post-processing failure can also prevent NinjaFire from drawing.
         // Publish no ACK in that case so the authored EFX flame stays visible.
@@ -1412,6 +1466,50 @@ impl Renderer {
                     .any(|field| field.id == id && field.bindings.is_some()))))
                 .then_some(id)
         }));
+        self.ninja_fire.publish_jets(true);
+    }
+
+    /// Before the frame is planned: makes ready what `ninja_fire_reactions` can set off.
+    pub(in crate::renderer) fn prepare_ninja_reactions(&mut self) {
+        if self.ninja_fire.capture { return; }
+        let resident = crate::ninja_fire_reactions::enabled() && self.world.is_some() && self.ninja_fire.clock_ms.is_some();
+        if self.ninja_fire.reactions_resident != resident {
+            self.ninja_fire.reactions_resident = resident;
+            self.ninja_fire.sync_slots();
+        }
+        // Images and pipelines of one preset a frame, so that no effect stalls the game later.
+        if resident && !self.ninja_fire.local_post_failed {
+            let missing = REACTION_PRESETS.into_iter().find(|&preset| {
+                let slot = &self.ninja_fire.slots[preset as usize];
+                slot.gpu.is_none() && !slot.failed
+            });
+            if let Some(preset) = missing {
+                match FlameGpu::new(self, LOCAL_POST_TARGET, preset) {
+                    Ok(gpu) => self.ninja_fire.slots[preset as usize].gpu = Some(gpu),
+                    Err(error) => {
+                        log::warn!("[NINJA FIRE] {preset:?} disabled ({error})");
+                        self.ninja_fire.slots[preset as usize].failed = true;
+                    }
+                }
+            }
+        }
+        self.poll_ninja_jets();
+    }
+
+    /// Builds what the scene's flame jets need, on job threads.
+    fn poll_ninja_jets(&mut self) {
+        let wanted = self.ninja_fire.scene.as_ref().is_some_and(|scene| !scene.jets.is_empty());
+        if !wanted && self.ninja_fire.jets.is_none() { return; }
+        if self.ninja_fire.jets.is_none() {
+            let Some(assets) = jka_ninja::grass_clump_assets() else { return };
+            self.ninja_fire.jets = Some(jet::FlameJets::new(&self.device, assets.flames));
+        }
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        let (base, game) = (self.base.clone(), self.detail_texture_game.clone());
+        let Some(jets) = &mut self.ninja_fire.jets else { return };
+        let keep = jets.ensure(&mut self.pipeline_jobs, &self.device, wanted,
+            move || super::textures::load_grass_fire_media(&device, &queue, &base, game.as_deref()));
+        if !keep { self.ninja_fire.jets = None; }
     }
 
     fn load_ninja_spark_curl(&self) -> Result<(wgpu::TextureView, f32), String> {
@@ -1477,9 +1575,10 @@ impl Renderer {
         }
         let haze = fire.heat_haze.as_mut().expect("heat haze initialized");
         // Same selection as `draw_fields`: drawn surface presets only.
-        let fuel_left = fire.fuel_off_seconds < PLAYER_FIRE_DRAIN_SECONDS;
+        let burning: Vec<PlayerEffect> = fire.players.iter().filter(|fire| fire.burns()).map(|fire| fire.effect).collect();
         let promoted_smoke = fire.scene.as_ref().is_some_and(|scene| !scene.promoted_smoke.is_empty());
-        let drawn = |preset: FlamePreset| !preset.body_driven() || fuel_left
+        let drawn = |preset: FlamePreset| !preset.body_driven()
+            || burning.iter().any(|effect| effect.presets().contains(&preset))
             || (preset == PROMOTED_SMOKE_PRESET && promoted_smoke);
         let mut any = false;
         for (preset, slot) in FlamePreset::ALL.into_iter().zip(&mut fire.slots) {
@@ -1503,7 +1602,7 @@ impl Renderer {
             curl, fire.spark_curl_inv_rms, fire.time,
         );
         let fields = FlamePreset::ALL.into_iter().zip(&fire.slots)
-            .filter_map(move |(preset, slot)| slot.gpu.as_ref().filter(|gpu| gpu.volume.is_none() && drawn(preset)))
+            .filter_map(|(preset, slot)| slot.gpu.as_ref().filter(|gpu| gpu.volume.is_none() && drawn(preset)))
             .filter_map(|gpu| gpu.haze.as_ref().map(|pipelines| (pipelines, &gpu.fields)))
             .flat_map(|(pipelines, fields)| fields.iter()
                 .filter_map(move |draw| draw.bindings.as_ref().map(|(_, group)| (pipelines, group))));
@@ -1534,9 +1633,9 @@ impl FlameGpu {
             Some(volume) => {
                 let material = jka_ninja::flame_volume_wgsl(preset).ok_or("Ninja flame volume material missing")?;
                 let noise = images.volume_noise.ok_or("Ninja flame volume noise missing")?;
-                let noise = super::ninja_fog::image_view(&mut search, device, &renderer.queue, noise)?;
-                let blue_noise = super::ninja_fog::image_view(
-                    &mut search, device, &renderer.queue, jka_ninja::fog_mist_images().blue_noise,
+                let noise = super::ninja_hvol::image_view(&mut search, device, &renderer.queue, noise)?;
+                let blue_noise = super::ninja_hvol::image_view(
+                    &mut search, device, &renderer.queue, jka_ninja::volume_blue_noise(),
                 )?;
                 let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);

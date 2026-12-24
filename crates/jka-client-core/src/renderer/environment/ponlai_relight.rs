@@ -325,14 +325,15 @@ impl Renderer {
     /// editor model, or Ponlai's key once it has handed off to the moon (`sky.keyIsMoon`).
     pub(in crate::renderer) fn relight_moon_light(&self) -> Option<([f32; 3], f32)> {
         if !self.blue_water_night() { return None; }
+        let weather = self.relight_weather_fraction();
         if self.sky_backend == 2 {
             let moon = self.ponlai_relight.ready().filter(|r| r.light.night);
-            return Some(moon.map_or(([0.0, 1.0, 0.0], 0.0), |r| (r.light.direction.to_array(), r.light.intensity)));
+            return Some(moon.map_or(([0.0, 1.0, 0.0], 0.0), |r| (r.light.direction.to_array(), r.light.intensity * weather)));
         }
         let direction = self.blue_water_moon_toward();
         Some((
             direction.unwrap_or(Vec3::Y).to_array(),
-            if direction.is_some() { self.blue_water_environment.effective_moon_intensity() } else { 0.0 },
+            if direction.is_some() { self.blue_water_environment.effective_moon_intensity() * weather } else { 0.0 },
         ))
     }
 }

@@ -145,9 +145,7 @@ float rain_segment_extinction(float3 world, float midpoint_depth, float segment_
 
 float rain_max_optical_depth();
 
-float snow_segment_extinction(float3 world, float midpoint_depth, float segment_length, float remaining_optical_depth);
 
-float snow_max_optical_depth();
 
 float3 local_light_scattering(uint3 gid, float3 world, float camera_depth, float3 view_ray, float3 fog_color, float g);
 
@@ -319,7 +317,7 @@ if ((light.shadow.w >= 0.5 && light.emitter.w > 2.5)) {
 
 
 float precipitation_exposure(float3 world) {
-if ((settings.rain_params.x <= 0.5 && settings.rain_params.w <= 0.001)) {
+if ((settings.rain_params.x <= 0.5)) {
         return 0.0;
     }
     return weather_air_exposure(world);
@@ -517,43 +515,6 @@ if ((settings.rain_params.x <= 0.5)) {
 }
 
 
-float snow_segment_extinction(float3 world, float midpoint_depth, float segment_length, float remaining_optical_depth) {
-let clouds = clamp(settings.rain_params.w, 0.0, 5.0);
-    if ((clouds <= 0.001 || remaining_optical_depth <= 0.0)) {
-        return 0.0;
-    }
-    
-    
-    
-    let density_scale = sqrt(clouds);
-    let distance_ramp = smoothstep(410.0, 760.0, midpoint_depth);
-    if ((distance_ramp <= 0.001)) {
-        return 0.0;
-    }
-    let exposure = precipitation_exposure(world);
-    if ((exposure <= 0.001)) {
-        return 0.0;
-    }
-    
-    
-    let base_density = 0.000145 * density_scale;
-    let raw = base_density * distance_ramp * exposure * segment_length;
-    return min(raw, remaining_optical_depth);
-}
-
-
-float snow_max_optical_depth() {
-let clouds = clamp(settings.rain_params.w, 0.0, 5.0);
-    if ((clouds <= 0.001)) {
-        return 0.0;
-    }
-    
-    
-    let maximum = clamp(0.40 + 0.105 * (clouds - 1.0), 0.0, 0.78);
-    return -log(max(1.0 - maximum, 1.0e-4));
-}
-
-
 float3 local_light_scattering(uint3 gid, float3 world, float camera_depth, float3 view_ray, float3 fog_color, float g) {
 if ((lighting_settings.values.x == 0u || lighting_settings.values.y == 0u
         || (lighting_settings.feature_flags.x == 0u && (lighting_settings.feature_flags.z & 0xffu) == 0u))) {
@@ -641,12 +602,9 @@ if ((gid.x >= FROXEL_X || gid.y >= FROXEL_Y)) {
     var sky_transmittance = 1.0;
     var sky_scattering = float3(0.0);
     var sky_rain_optical_depth = 0.0;
-    var sky_snow_optical_depth = 0.0;
     var previous_depth = FROXEL_NEAR;
     var rain_optical_depth = 0.0;
     let rain_optical_depth_limit = rain_max_optical_depth();
-    var snow_optical_depth = 0.0;
-    let snow_optical_depth_limit = snow_max_optical_depth();
 
     for (var slice = 0u; slice < FROXEL_Z; slice = slice + 1u) {
         let current_depth = slice_edge(slice + 1u);
@@ -701,19 +659,7 @@ if ((gid.x >= FROXEL_X || gid.y >= FROXEL_Y)) {
         rain_optical_depth += rain_extinction;
         let sky_rain_extinction = rain_segment * sky_height;
         sky_rain_optical_depth += sky_rain_extinction;
-        let snow_segment = snow_segment_extinction(
-            world,
-            midpoint_depth,
-            segment_length,
-            max(snow_optical_depth_limit - sky_snow_optical_depth, 0.0)
-        );
-        let snow_extinction = min(snow_segment, max(snow_optical_depth_limit - snow_optical_depth, 0.0));
-        snow_optical_depth += snow_extinction;
-        let sky_snow_extinction = snow_segment * sky_height;
-        sky_snow_optical_depth += sky_snow_extinction;
-        
-        
-        let extinction = fog_extinction + rain_extinction + snow_extinction  ;
+        let extinction = fog_extinction + rain_extinction;
         let step_transmittance = exp(-extinction);
 
         var direct_visibility = 1.0;
@@ -727,11 +673,6 @@ if ((gid.x >= FROXEL_X || gid.y >= FROXEL_Y)) {
         );
         
         
-        let snow_color = lerp(
-            float3(0.78, 0.84, 0.91),
-            max(sun_color, float3(0.16)),
-            0.42
-        );
         
         
         var medium_color = fog_color;
@@ -741,12 +682,9 @@ if ((gid.x >= FROXEL_X || gid.y >= FROXEL_Y)) {
                 fog_color * max(fog_extinction - local_fog.w, 0.0)
                 + local_fog.rgb
                 + rain_color * rain_extinction
-                + snow_color * snow_extinction
-                
-                
             ) / extinction;
             lit_color = medium_color
-                - (rain_color * rain_extinction + snow_color * snow_extinction)
+                - rain_color * rain_extinction
                     * ((1.0 - air_light) / extinction);
         }
         
@@ -759,15 +697,15 @@ if ((gid.x >= FROXEL_X || gid.y >= FROXEL_Y)) {
         let local_light = local_light_scattering(gid, world, midpoint_depth, ray, float3(1.0), g);
         let local_scatter = medium_color * local_light;
         let source = ambient_scatter + sun_scatter + local_scatter;
-        let integrated_step = source * (1.0 - step_transmittance)  ;
+        let integrated_step = source * (1.0 - step_transmittance);
         scattering += transmittance * integrated_step;
         transmittance *= step_transmittance;
 
-        let sky_extinction = sky_fog_extinction + sky_rain_extinction + sky_snow_extinction;
+        let sky_extinction = sky_fog_extinction + sky_rain_extinction;
         if ((sky_extinction > 1.0e-7)) {
             let sky_step = exp(-sky_extinction);
             let sky_fog = fog_color * sky_fog_extinction;
-            let sky_precipitation = rain_color * sky_rain_extinction + snow_color * sky_snow_extinction;
+            let sky_precipitation = rain_color * sky_rain_extinction;
             let sky_light = ambient_scale + sun_color * phase * direct_visibility * (0.42 * sun_intensity);
             let sky_source = (sky_fog + sky_precipitation * air_light) * sky_light
                 + (sky_fog + sky_precipitation) * local_light;

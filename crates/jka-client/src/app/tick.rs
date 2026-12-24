@@ -127,6 +127,7 @@ impl App {
         self.tick_collision_debug();
         self.sync_shore_source();
         self.sync_shader_promotion();
+        self.sync_ninja_reactions();
         let trail_lines = self.strafe_trails.poll();
         let trail_changed = !trail_lines.is_empty();
         for line in trail_lines {
@@ -187,9 +188,9 @@ impl App {
         let dt = now.duration_since(self.previous_tick);
         self.previous_tick = now;
         let trace = self.network.hitch_record;
-        let graph = self.video.draw_fps & crate::performance::overlay::GRAPH != 0;
+        let app_ticks = self.video.draw_fps & crate::performance::overlay::RENDERER != 0;
         let active = self.hitch.finish_interval(now, dt, entered, trace);
-        if graph {
+        if app_ticks {
             crate::performance::record_app_tick(now, dt.as_secs_f32() * 1000.0, active);
         }
         let mut last = now;
@@ -310,9 +311,6 @@ impl App {
 
             if let Some(server) = &mut self.local_server {
                 server.set_idrive(self.network.idrive);
-                // r_snowGround, r_sandGround: the renderer keeps non-snow contacts only while
-                // that weather ground is active.
-                server.set_snow_ground_contacts((self.video.snow_ground || self.video.sand.ground) && jka_ninja::INCLUDED);
                 server.set_mouse_input_settings(self.mouse_input);
                 match server.update(dt, &self.movement_keys, (0.0, 0.0), local_cmd) {
                     Ok(stamps) => deformation_stamps = stamps,
@@ -591,7 +589,6 @@ impl App {
         self.update_player_name_visibility(now);
         self.ensure_inline_instance_capacity();
         let snapshot_started = Instant::now();
-        self.refresh_ninja_fog_surface();
         self.dispatch_photo_capture();
         if trace { self.hitch.pending.visibility = lap(); }
         let built = self.publish_snapshot_timed(trace);
@@ -758,7 +755,7 @@ impl App {
             self.queue_config_save();
         }
         if trace { self.hitch.pending.ui_tail = lap(); }
-        if trace || graph { self.hitch.pending.active = now.elapsed().as_secs_f32() * 1000.0; }
+        if trace || app_ticks { self.hitch.pending.active = now.elapsed().as_secs_f32() * 1000.0; }
     }
 
     fn sync_coastal_debug(&mut self) {

@@ -28,11 +28,23 @@ pub(super) fn ordinary_fragment(key: PipelineKey) -> bool {
     key.class != DrawClass::Sky && key.additive_fusion_count < 2 && !key.legacy_srgb_three_stage
 }
 
-/// Blended stages use the base pass's per-material programs in display space.
-/// Opaque stages (inline movers, deferred depth seeds) keep the general program:
-/// it also carries the in-shader Legacy dlights, which only they receive.
-pub(super) fn specialized_key(key: &PipelineKey) -> bool {
-    key.blend != BlendMode::Opaque && super::pipelines::material_specialization_eligible(key)
+/// Material jobs that can draw in display space: every blended stage, and an
+/// opaque one only where `WorldTransparencyOrder` holds it back with its blended
+/// siblings. Nothing under an opaque stage shows through, so everywhere else,
+/// movers included, it draws in the base format and needs no second PSO.
+pub(super) fn encoded_jobs<'a>(
+    batches: impl Iterator<Item = &'a WorldBatch>,
+) -> BTreeSet<(PipelineKey, MaterialFragmentKey)> {
+    let mut order = crate::renderer::frame::plan::WorldTransparencyOrder::default();
+    batches.filter_map(|batch| {
+        let source = &batch.source;
+        let key = source.pipeline;
+        // The draw loop's call, with the choice that defers the most.
+        let deferred = order.defer_stage(&source.vertices, source.bsp_shader_index, key.class, false,
+            source.late_sorted_material, source.authored_sort_priority < crate::scene::SS_OPAQUE_SORT_PRIORITY);
+        (key.class != DrawClass::Sky && (key.blend != BlendMode::Opaque || deferred))
+            .then_some((key, batch.fragment_key))
+    }).collect()
 }
 
 /// Material jobs that only ever draw in display space, so a base-format PSO
@@ -40,18 +52,21 @@ pub(super) fn specialized_key(key: &PipelineKey) -> bool {
 /// deferred. The deferred queues use the display-space PSO whenever the variant
 /// has one (`encoded_world` in frame/draw.rs holds on every frame that draws BSP
 /// stages). Glow and thermal replays, inline movers and snow shells draw base
-/// format; glass has its own PSO.
+/// format; glass has its own PSO. A replay counts only while `variant` has it on.
 pub(super) fn encoded_only_jobs<'a>(
     batches: impl Iterator<Item = &'a WorldBatch>,
+    variant: WorldShaderVariantKey,
 ) -> BTreeSet<(PipelineKey, MaterialFragmentKey)> {
     use crate::renderer::frame::plan::WorldTransparencyOrder;
     let mut jobs = BTreeMap::<_, bool>::new();
     for batch in batches {
         let source = &batch.source;
         let key = source.pipeline;
-        if !specialized_key(&key) { continue; }
+        if key.blend == BlendMode::Opaque || !super::pipelines::material_specialization_eligible(&key) { continue; }
         *jobs.entry((key, batch.fragment_key)).or_insert(true) &= !batch.is_inline_entity
-            && !source.authored_glow && !source.thermal_source_stage && !source.glass_primary
+            && !(variant.glow_replay && source.authored_glow)
+            && !(variant.thermal_replay && source.thermal_source_stage)
+            && !source.glass_primary
             && u32::from(source.surface_material) != crate::renderer::MATERIAL_SNOW
             && WorldTransparencyOrder::always_deferred(
                 key.class, key.offset, source.opaque_composite_before_clouds, source.late_sorted_material,

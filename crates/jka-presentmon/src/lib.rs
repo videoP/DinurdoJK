@@ -3,7 +3,7 @@
 //! QPC ticks. Only the game's PresentMon worker thread calls these.
 #![cfg_attr(not(all(windows, target_env = "msvc")), allow(unused))]
 
-/// Mirrors `DinPmSample` in `native/bridge.h` (static_assert'ed to 96 bytes).
+/// Mirrors `DinPmSample` in `native/bridge.h` (static_assert'ed to 136 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sample {
@@ -30,11 +30,14 @@ pub struct Sample {
     /// DXGI/D3D9 SyncInterval of the latest present; -1 when unknown (Vulkan).
     pub sync_interval: i32,
     pub present_flags: u32,
+    /// Running sum of present start to first scanout, and its sample count.
+    pub display_ticks: u64,
+    pub display_count: u64,
 }
-const _: () = assert!(std::mem::size_of::<Sample>() == 120);
+const _: () = assert!(std::mem::size_of::<Sample>() == 136);
 
 /// `DIN_PM_ABI` in `native/bridge.h`.
-pub const ABI: u32 = 2;
+pub const ABI: u32 = 3;
 
 #[cfg(all(windows, target_env = "msvc"))]
 extern "C" {

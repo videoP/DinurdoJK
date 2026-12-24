@@ -27,6 +27,7 @@ struct FlameLayer {
     acceleration: [Range; 3],
     gravity: Range,
     life_ms: Range,
+    delay_ms: Range,
     /// Group flags (alpha/size interpolation modes), as parsed.
     prim_flags: u32,
     /// start, end, parm
@@ -49,6 +50,15 @@ pub struct FlameBounds {
     pub min: [f32; 3],
     pub max: [f32; 3],
     pub smoke: Option<SmokeMotion>,
+}
+
+/// A directed flame (`FlameGeometry::jet`), relative to the effect's origin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JetMotion {
+    pub origin: [f32; 3],
+    pub direction: [f32; 3],
+    /// How far the visible sprites get, in map units.
+    pub reach: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,13 +115,42 @@ impl FlameGeometry {
             layers.push(FlameLayer {
                 origin: prim.origin1, velocity: prim.velocity,
                 acceleration: prim.acceleration, gravity: prim.gravity,
-                life_ms: prim.life, prim_flags: prim.flags,
+                life_ms: prim.life, delay_ms: prim.spawn_delay, prim_flags: prim.flags,
                 size: [prim.size_start, prim.size_end, prim.size_parm],
                 alpha: [prim.alpha_start, prim.alpha_end, prim.alpha_parm],
                 flags: prim.spawn_flags,
             });
         }
         (!layers.is_empty()).then_some(Self { layers, smoke, cull_range_sq })
+    }
+
+    /// How long one play of the effect goes on throwing sprites.
+    pub fn emission_ms(&self) -> i32 {
+        self.layers.iter().map(|layer| layer.delay_ms.min.max(layer.delay_ms.max)).fold(0.0_f32, f32::max) as i32
+    }
+
+    /// How long one play of the effect burns.
+    pub fn duration_ms(&self) -> i32 {
+        self.layers.iter()
+            .map(|layer| layer.delay_ms.min.max(layer.delay_ms.max) + layer.life_ms.min.max(layer.life_ms.max))
+            .fold(0.0_f32, f32::max) as i32
+    }
+
+    /// Where a flame thrown along the effect's axis starts, points and ends.
+    pub fn jet(&self, axis: [[f32; 3]; 3]) -> Option<JetMotion> {
+        let count = self.layers.len() as f32;
+        let mean = |pick: fn(&FlameLayer) -> [Range; 3]| -> [f32; 3] {
+            std::array::from_fn(|i| self.layers.iter().map(|layer| mid(pick(layer)[i])).sum::<f32>() / count)
+        };
+        let (origin, velocity) = (mean(|layer| layer.origin), mean(|layer| layer.velocity));
+        let speed = velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
+        // Along the effect's own axes, where a jet runs along one of them.
+        let bounds = self.visible_bounds(identity())?;
+        let along = (0..3).max_by(|&a, &b| velocity[a].abs().total_cmp(&velocity[b].abs()))?;
+        let reach = if velocity[along] > 0.0 { bounds.max[along] - origin[along] } else { origin[along] - bounds.min[along] };
+        if !(speed > 1.0 && reach.is_finite() && reach > 1.0) { return None; }
+        let turn = |v: [f32; 3]| std::array::from_fn(|i| (0..3).map(|j| v[j] * axis[j][i]).sum::<f32>());
+        Some(JetMotion { origin: turn(origin), direction: turn(velocity.map(|v| v / speed)), reach })
     }
 
     /// Union of visible sprite quads across the layers. `axis` is the FX
@@ -267,6 +306,34 @@ Particle
 "#);
         assert_eq!(b.min[0], -5.0);
         assert!((b.max[2] - 15.0).abs() < 0.5, "{b:?}");
+    }
+
+    #[test]
+    fn a_jet_follows_its_velocity_not_the_effect_axis() {
+        // boba/fthrw throws its sprites backwards.
+        let effect = parse_effect_without_auto_light("example", &gp2::parse(br#"
+Particle
+{
+    life 1000
+    delay 0 300
+    velocity -100 0 0 -100 0 0
+    size
+    {
+        start 5
+        end 5
+    }
+    shaders
+    [
+        gfx/effects/fire2
+    ]
+}
+"#));
+        let geometry = FlameGeometry::from_template(&effect).unwrap();
+        // Effect forward is map +y.
+        let jet = geometry.jet([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]).unwrap();
+        assert!((jet.direction[1] + 1.0).abs() < 1e-5, "{jet:?}");
+        assert!((100.0..106.0).contains(&jet.reach), "{jet:?}");
+        assert_eq!((geometry.emission_ms(), geometry.duration_ms()), (300, 1300));
     }
 
     #[test]

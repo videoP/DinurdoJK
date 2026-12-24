@@ -55,7 +55,6 @@ impl App {
         }
 
         rows.section("Slime");
-        rows.note("Autonomous Fluid Ninja acid replaces surfaceparm slime sheets: no fire or thermal crust; collision and damage are unchanged.", Tone::Faint);
         rows.cvar_switch("Fluid Ninja slime",
             "Bubbling acid on slime sheets. Independent of lava promotion; requires the local lava textures.",
             "r_slimePromotion", r::slime_enabled());

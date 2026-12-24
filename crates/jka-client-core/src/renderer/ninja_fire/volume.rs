@@ -7,7 +7,7 @@ use glam::{Mat3, Mat4, Vec3};
 
 use crate::fx::fire_geometry::SmokeMotion;
 use crate::ninja_fire_debug::{CM_PER_MAP_UNIT, FlameFit};
-use crate::renderer::ninja_fog::VolumeParams;
+use crate::renderer::ninja_hvol::VolumeParams;
 use crate::renderer::ninja_hvol as hvol;
 
 #[repr(C)]

@@ -120,8 +120,15 @@ impl Renderer {
         }
     }
 
+    /// What clouds and falling snow or sand leave of the relit direct light. The one place
+    /// the relit sun is dimmed, so baked, live and model light agree.
     pub(in crate::renderer) fn relight_direct_fraction(&self) -> f32 {
-        overcast_direct_fraction(self.relight_cloud_coverage_steps())
+        overcast_direct_fraction(self.relight_cloud_coverage_steps()) * self.relight_weather_fraction()
+    }
+
+    /// What Weather light (`r_snowWeatherLight`, `r_sandWeatherLight`) leaves of the relit direct light.
+    pub(in crate::renderer) fn relight_weather_fraction(&self) -> f32 {
+        if self.sun_override { 1.0 - self.weather_sun_cut() } else { 1.0 }
     }
 
     /// No original RGB survives a zero residual contribution. Keep diagnostic

@@ -3,6 +3,7 @@ from pathlib import Path
 
 MARKER = b'#include "djk_surface/bsp_surface_family.slang"'
 HOOK = b'// @djk-private-before-sun'
+WEATHER_LIGHT = b'#include "weather_light.slang"'
 ROOT = Path(__file__).resolve().parent
 
 
@@ -24,7 +25,7 @@ def route_flags(path):
                 private=private)
 
 
-def render(module, flags, hook):
+def render(module, flags, hook, weather_light=b''):
     stack = []
     active = True
     out = []
@@ -51,6 +52,8 @@ def render(module, flags, hook):
                 if not body.endswith(b'\n') or b'@djk-' in body or b'#' in body:
                     raise ValueError('invalid private surface hook')
                 out.append(body); hooks += 1
+        elif directive == WEATHER_LIGHT:
+            if active: out.append(weather_light.replace(b'\r\n', b'\n'))
         elif directive.lstrip().startswith((b'// @djk-', b'#')):
             raise ValueError(f'unknown surface directive {directive!r}')
         elif active:
@@ -118,7 +121,7 @@ def expand_surface(raw, path):
     folder = ROOT / 'bsp' if flags['private'] else path.parent
     shared = folder / 'djk_shared'
     hook = path.parent / 'djk_shared/djk_surface_private_before_sun.slang'
-    rendered = render((shared/'bsp_surface_family.slang').read_bytes(), flags, hook) if surface else b''
+    rendered = render((shared/'bsp_surface_family.slang').read_bytes(), flags, hook, (shared/'weather_light.slang').read_bytes()) if surface else b''
     lighting = render_relight((shared/'bsp_light_surface_family.slang').read_bytes(), flags['private'], hook.with_name('ninja_relight_policy.slang')) if relight else b''
     out = []; slots = relight_slots = 0
     for line in raw.splitlines(keepends=True):

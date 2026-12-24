@@ -564,7 +564,6 @@ impl Renderer {
             // Only while SP physics with the helper is engaged; the tint itself is
             // further gated by the camera uniform so jumps never respecialize.
             jump_shade: self.jump_shade.engaged(),
-            ocean: self.ocean_enabled,
             weather_surface: self.weather_surface_needed(),
             weather_debug: self.weather.rain.puddle_debug_mode != 0,
             classic_render_flags: self.classic_world_render_flags() != 0,
@@ -583,13 +582,20 @@ impl Renderer {
             detail_textures_enabled: self.detail_textures_enabled,
             surface_deformation: self.surface_deformation_shader_needed(),
             snow_ground: self.surface_deformation.weather_ground(),
+            sand_ground: self.surface_deformation.weather_sand(),
             dynamic_light_debug: self.dynamic_light_debug,
             material_specialization: !debug_maps && self.fragment_shader_mode >= 1,
             minimal_entries: !debug_maps && self.fragment_shader_mode == 2,
             program_mode: super::programs::WorldProgramMode::from_console(self.fragment_shader_mode),
             material_reduction: !debug_maps && self.fragment_shader_mode == 5,
             sky_debug: self.sky_debug_shader_needed(),
+            glow_replay: self.glow_mode.authored(),
+            thermal_replay: self.thermal_replay_active(),
         }
+    }
+
+    pub(in crate::renderer) fn thermal_replay_active(&self) -> bool {
+        self.glow_mode.authored() && (1..=5).contains(&self.thermal_vision)
     }
 
     pub(in crate::renderer) fn sky_debug_shader_needed(&self) -> bool {
@@ -658,25 +664,11 @@ impl Renderer {
         }
     }
 
-    /// JKA snow weather's drift volumes need the Stage 2 sim running.
-    pub(in crate::renderer) fn set_weather_snow_sim(&mut self, enabled: bool) {
-        if self.surface_deformation.set_weather_composite(enabled) && self.sync_surface_deformation_resources() {
-            if let Some(mut world) = self.world.take() {
-                self.rebuild_world_surface_bind_groups(&mut world);
-                self.world = Some(world);
-            }
-        }
-    }
-
     pub(in crate::renderer) fn sync_surface_deformation_resources(&mut self) -> bool {
         let snow = self.surface_deformation_shader_needed();
         let ninja = self.surface_deformation.mode().ninja_profile();
         let changed = self.surface_deformation.set_field_enabled(&self.device, snow && ninja.is_none());
-        // The footprint receivers' profile wins; otherwise JKA snow weather's
-        // drift volumes may ask for the Stage 2 (Composite) sim on its own.
-        let profile = ninja.filter(|_| snow).or_else(|| {
-            self.surface_deformation.weather_composite().then_some(jka_ninja::SnowProfile::Composite)
-        });
+        let profile = ninja.filter(|_| snow);
         let profile = profile.map(|profile| self.surface_deformation.level_profile(profile));
         let ninja_changed = self.surface_deformation.set_ninja_enabled(
             &self.device,
@@ -795,6 +787,7 @@ impl Renderer {
                     || key.planar_debug != planar_debug
                     || key.surface_deformation != surface_deformation
                     || key.snow_ground != self.surface_deformation.weather_ground()
+                    || key.sand_ground != self.surface_deformation.weather_sand()
                     || key.dynamic_light_debug != dynamic_light_debug
                     || key.material_map_debug != self.material_map_debug
                     || key.sky_debug != sky_debug
@@ -803,6 +796,8 @@ impl Renderer {
                     || key.tidewater_lighting != (self.material_map_debug == 0 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some())
                     || key.cached_world_gi != cached_world_gi
                     || key.live_gi != live_gi
+                    || key.glow_replay != self.glow_mode.authored()
+                    || key.thermal_replay != self.thermal_replay_active()
             })
         {
             self.activate_world_pipeline_variant();
@@ -841,19 +836,27 @@ impl Renderer {
         }
     }
 
-    pub(in crate::renderer) fn activate_world_pipeline_variant(&mut self) {
-        if self.settings_batch_open {
-            self.variant_activation_pending = true;
-            return;
-        }
+    /// `world_shader_variant_key`, limited to what this map can draw with.
+    pub(in crate::renderer) fn drawable_world_variant_key(&mut self) -> WorldShaderVariantKey {
         let mut key = self.world_shader_variant_key();
         if key.ray_traced_shadows && !self.ensure_ray_traced_shadow_resources() {
             // Preserve a valid raster pipeline if the adapter exposes the feature
             // but this particular map exceeds an acceleration-structure limit.
             key.ray_traced_shadows = false;
-
             key.rt_receiver_glass = false;
         }
+        key
+    }
+
+    pub(in crate::renderer) fn activate_world_pipeline_variant(&mut self) {
+        if self.settings_batch_open {
+            self.variant_activation_pending = true;
+            return;
+        }
+        // The new target needs its own set, which will follow the latest settings.
+        // One for the old target would only delay it.
+        if self.scene_switch_pending() { return; }
+        let key = self.drawable_world_variant_key();
         let Some(current_key) = self
             .world
             .as_ref()
@@ -896,32 +899,8 @@ impl Renderer {
             return;
         }
 
-        let scene_format = self.scene_format();
-        let samples = self.msaa_samples;
-        let layout = if key.ray_traced_shadows {
-            let Some(rt) = self.ray_traced_shadows.as_ref() else {
-                return;
-            };
-            rt.world_pipeline_layout_lean.clone()
-        } else {
-            self.world_pipeline_layout_lean.clone()
-        };
-        let Some(plan) = self
-            .world
-            .as_ref()
-            .map(|world| WorldPipelineCompilePlan::from_world(world, self.world_pipeline_catalog.encoded_specialization))
-        else {
-            return;
-        };
-        let job_key = PipelineJobKey::new(
-            "world-variant",
-            0,
-            pipeline_hash(&(key, scene_format, samples, &plan)),
-        );
-        if let Some(Some(variant)) = self
-            .pipeline_jobs
-            .take_ready::<Option<WorldPipelineVariant>>(job_key)
-        {
+        let (scene_format, samples) = self.scene_target();
+        if let Some(variant) = self.poll_world_variant(key, (scene_format, samples)) {
             let install_started = std::time::Instant::now();
             if let Some(world) = &mut self.world {
                 world.pipeline_variants.insert(key, variant);
@@ -933,10 +912,9 @@ impl Renderer {
                 self.world_pipeline_catalog.extend_from_variants(
                     &world.pipeline_variants, scene_format, samples,
                 );
-                self.world_variant_pending = None;
                 crate::pipeline_jobs::trace_readiness(format_args!(
-                    "phase=variant-installed job={:016x} install_ms={:.3}",
-                    job_key.config, install_started.elapsed().as_secs_f64() * 1000.0,
+                    "phase=variant-installed install_ms={:.3}",
+                    install_started.elapsed().as_secs_f64() * 1000.0,
                 ));
                 rverbose!(1, "World lighting shaders active (compiled): {}", key.short_label());
                 rverbose!(
@@ -947,15 +925,53 @@ impl Renderer {
                 );
             }
             self.log_rt_dynamic_lighting_status();
-            return;
+        }
+    }
+
+    /// The finished pipelines of `key` for a scene target. Until they are there this
+    /// keeps their one job running and `world_variant_pending` set.
+    pub(super) fn poll_world_variant(
+        &mut self, key: WorldShaderVariantKey, (scene_format, samples): super::scene_target::SceneTarget,
+    ) -> Option<WorldPipelineVariant> {
+        // This function is polled on every frame until compilation finishes.
+        // The plan below walks the whole map, so do not rebuild it only to find
+        // the same job still running. A plan that changed meanwhile is noticed
+        // when this job ends.
+        if let Some((pending, format, count, job)) = self.world_variant_pending {
+            if (pending, format, count) == (key, scene_format, samples)
+                && (self.pipeline_jobs.is_compiling(job) || self.pipeline_jobs.is_failed(job))
+            {
+                return None;
+            }
+        }
+        let layout = if key.ray_traced_shadows {
+            self.ray_traced_shadows.as_ref()?.world_pipeline_layout_lean.clone()
+        } else {
+            self.world_pipeline_layout_lean.clone()
+        };
+        let Some(plan) = self
+            .world
+            .as_ref()
+            .map(|world| WorldPipelineCompilePlan::from_world(world, key, self.world_pipeline_catalog.encoded_specialization))
+        else {
+            return None;
+        };
+        let job_key = PipelineJobKey::new(
+            "world-variant",
+            0,
+            pipeline_hash(&(key, scene_format, samples, &plan)),
+        );
+        if let Some(Some(variant)) = self
+            .pipeline_jobs
+            .take_ready::<Option<WorldPipelineVariant>>(job_key)
+        {
+            self.world_variant_pending = None;
+            return Some(variant);
         }
 
-        // This function is polled on every frame until compilation finishes.
-        // Do not clone existing GPU PSO handles or rebuild a captured compile
-        // plan repeatedly while the exact same async job is already running.
         if self.pipeline_jobs.is_compiling(job_key) {
-            self.world_variant_pending = Some(key);
-            return;
+            self.world_variant_pending = Some((key, scene_format, samples, job_key));
+            return None;
         }
         // Different settings can share native PSOs for individual passes.
         // The catalog keys each pass by its *effective* shader specialization,
@@ -968,8 +984,9 @@ impl Renderer {
         // The global catalog is only read on a cold pipeline request.
         reusable_pipelines.extend_from_catalog(&self.world_pipeline_catalog);
         if let Some(world) = self.world.as_ref() {
+            // These were built for the scene's current target, not always for this one.
             reusable_pipelines.extend_from_variants(
-                &world.pipeline_variants, scene_format, samples,
+                &world.pipeline_variants, world.remap_scene_format, world.remap_msaa_samples,
             );
         }
         let device = self.device.clone();
@@ -1008,7 +1025,8 @@ impl Renderer {
         }
         // Keep the previous fully valid variant live until the requested one is
         // complete. sync_runtime_variant_flags polls this pending target each frame.
-        self.world_variant_pending = Some(key);
+        self.world_variant_pending = Some((key, scene_format, samples, job_key));
+        None
     }
 
     pub(in crate::renderer) fn set_planar_reflection_debug(
@@ -1054,44 +1072,27 @@ impl Renderer {
         }
     }
 
-    /// The private renderer owns snow atmosphere, including the off switch.
-    /// Keep the original precipitation path for builds without Ninja.
-    pub(in crate::renderer) fn legacy_snow_density(&self) -> f32 {
-        if !jka_ninja::INCLUDED && self.weather.snow.enabled && self.weather.snow.density_scale > 0.001 {
-            self.weather.snow.density_scale
-        } else {
-            0.0
-        }
-    }
-
-    /// Rain and legacy snow use one atmospheric-haze policy. Fog Off/Legacy keep
-    /// weather haze via the cheap depth-aware post, while Volumetric puts both
-    /// kinds of precipitation into the shared froxel volume. Fog Off must not
+    /// Rain haze: Fog Off/Legacy keep it via the cheap depth-aware post, while
+    /// Volumetric puts it into the shared froxel volume. Fog Off must not
     /// suppress precipitation, only its expensive fog implementation.
     pub(in crate::renderer) fn weather_uses_2d_haze(&self) -> bool {
         self.weather.fog.mode != ui::FogMode::Volumetric
     }
 
     /// One authority for froxel uniforms, dispatch and final compositing.
-    /// In particular, snow must not launch froxels in Off/Legacy modes.
     pub(in crate::renderer) fn weather_froxels_needed(&self) -> bool {
-        self.ninja_fog.active()
-            || self.weather.fog.volumetric_effective()
-            || (!self.weather_uses_2d_haze()
-                && (self.weather.rain.enabled
-                    || self.legacy_snow_density() > 0.0))
+        self.weather.fog.volumetric_effective()
+            || (!self.weather_uses_2d_haze() && self.weather.rain.enabled)
     }
 
     /// Only run the per-pixel precipitation haze when a 2D weather effect
     /// actually contributes; keep the flag off on clear-weather frames.
     pub(in crate::renderer) fn precipitation_2d_haze_active(&self) -> bool {
         self.weather_uses_2d_haze()
-            && ((self.weather.rain.enabled && !self.weather.rain.fast_post)
-                || self.legacy_snow_density() > 0.0)
+            && self.weather.rain.enabled && !self.weather.rain.fast_post
     }
 
-    /// Shared outdoor/shelter exposure for 2D rain and snow.
-    /// Snow still needs it when rain's fast_post A/B option is selected.
+    /// Outdoor/shelter exposure for the 2D rain haze.
     pub(in crate::renderer) fn precipitation_haze_mask_needed(&self) -> bool {
         self.precipitation_2d_haze_active()
     }

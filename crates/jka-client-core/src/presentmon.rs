@@ -1,6 +1,6 @@
-//! Optional Windows in-process PresentMon, shown by `cg_drawFPS` bit 64.
-//! Controlled at the existing 2 Hz render stats cadence; no ETW session,
-//! threads, or allocations while that bit is clear. PresentMon's PresentData
+//! Optional Windows in-process PresentMon, for the `cg_drawFPS` present mode (64)
+//! and input latency (1024) sections. Controlled at the existing 2 Hz render stats cadence; no ETW session,
+//! threads, or allocations while both bits are clear. PresentMon's PresentData
 //! is statically linked through jka-presentmon.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,6 +24,9 @@ pub struct Snapshot {
     pub age_ms: f64,
     pub gpu_busy_ms: Option<f64>,
     pub present_event_to_display_ms: Option<f64>,
+    /// Mean present start to first scanout of the presents displayed in the
+    /// last half second. Discarded presents never reach the screen.
+    pub display_ms: Option<f64>,
     /// DXGI/D3D9 SyncInterval of the latest present (0 = immediate); None
     /// when the runtime does not report it (Vulkan shows as OTHER).
     pub sync_interval: Option<i32>,
@@ -44,43 +47,31 @@ pub struct Snapshot {
 impl Snapshot {
     #[cfg_attr(not(all(windows, target_env = "msvc")), allow(dead_code))]
     fn status(status: Status) -> Self { Self { status, ..Self::default() } }
-    pub fn status_label(self) -> String {
+    /// Short reason a value is missing.
+    pub fn unavailable(self) -> String {
         match self.status {
-            Status::Off => "OFF".into(),
-            Status::Starting => "STARTING CAPTURE".into(),
-            Status::Waiting => "WAITING FOR A TRACKED PRESENT".into(),
-            Status::Stale => "STALE · NO RECENT PRESENTS".into(),
-            Status::Unsupported => "WINDOWS ONLY".into(),
-            Status::Error(5) => "ACCESS DENIED · RUN AS ADMIN OR JOIN PERFORMANCE LOG USERS".into(),
-            Status::Error(1450) => "ETW SESSION LIMIT · TOO MANY TRACE SESSIONS".into(),
-            Status::Error(code) => format!("ETW ERROR {code}"),
-            Status::Live => "LIVE".into(),
+            Status::Off => "off".into(),
+            Status::Starting | Status::Waiting => "waiting".into(),
+            Status::Stale => "no recent frames".into(),
+            Status::Unsupported => "Windows only".into(),
+            Status::Error(5) => "needs admin".into(),
+            Status::Error(1450) => "too many traces".into(),
+            Status::Error(code) => format!("trace error {code}"),
+            Status::Live => "unknown".into(),
         }
     }
-    pub fn runtime_label(self) -> &'static str {
-        match self.runtime { 1 => "DXGI", 2 => "D3D9", _ => "OTHER (VULKAN)" }
-    }
-    /// Upstream PresentMon present mode and what it means for latency.
-    pub fn mode_label(self) -> (&'static str, &'static str) {
+    /// Upstream PresentMon present mode of the latest present.
+    pub fn mode_label(self) -> Option<&'static str> {
+        if !matches!(self.status, Status::Live | Status::Stale) { return None; }
         match self.mode {
-            1 => ("HARDWARE: LEGACY FLIP", "EXCLUSIVE FULLSCREEN FLIP · NO DWM · LOWEST LATENCY"),
-            2 => ("HARDWARE: LEGACY COPY", "EXCLUSIVE FULLSCREEN BLIT TO FRONT BUFFER"),
-            3 => ("HARDWARE: INDEPENDENT FLIP", "DWM BYPASSED · NEAR-EXCLUSIVE LATENCY"),
-            8 => ("HARDWARE COMPOSED: INDEPENDENT FLIP", "MPO OVERLAY PLANE · DWM BYPASSED"),
-            4 => ("COMPOSED: FLIP", "DWM COMPOSES THE FRAME · ADDS UP TO A REFRESH OF LATENCY"),
-            5 => ("COMPOSED: COPY WITH GPU GDI", "DWM COPY PATH · EXTRA GPU COPY + LATENCY"),
-            6 => ("COMPOSED: COPY WITH CPU GDI", "DWM CPU COPY · SLOWEST PATH"),
-            _ => ("UNKNOWN MODE", "NOT YET CLASSIFIED BY PRESENTMON"),
-        }
-    }
-    /// Vsync / immediate from the sync interval and the tearing flag.
-    pub fn sync_label(self) -> String {
-        match (self.sync_interval, self.tearing) {
-            (Some(0), true) => "IMMEDIATE (TEARING)".into(),
-            (Some(0), false) => "SYNC 0 (NO TEARING)".into(),
-            (Some(n), _) if n > 0 => format!("VSYNC {n}"),
-            (_, true) => "TEARING".into(),
-            _ => "--".into(),
+            1 => Some("Legacy flip"),
+            2 => Some("Legacy copy"),
+            3 => Some("Independent flip"),
+            8 => Some("Overlay flip (MPO)"),
+            4 => Some("Composed flip"),
+            5 => Some("Composed copy (GPU)"),
+            6 => Some("Composed copy (CPU)"),
+            _ => None,
         }
     }
 }
@@ -117,7 +108,7 @@ impl Controller {
 #[cfg(all(windows, target_env = "msvc"))]
 mod win {
     use super::{Snapshot, Status};
-    use std::{ffi::c_void, sync::{Arc, Mutex, mpsc}, thread, time::Duration};
+    use std::{ffi::c_void, sync::{Arc, Mutex, mpsc}, thread, time::{Duration, Instant}};
 
     use jka_presentmon::Sample as Raw;
     fn snapshot(raw: &Raw) -> Snapshot {
@@ -154,11 +145,33 @@ mod win {
             if handle.is_null() { return Err(Status::Error(13)); } // ERROR_INVALID_DATA
             Ok(Self { handle })
         }
-        fn poll(&self) -> Result<Snapshot, Status> {
+        fn poll(&self) -> Result<(Snapshot, Raw), Status> {
             let mut raw = Raw::default();
             let result = unsafe { jka_presentmon::din_pm_poll(self.handle, &mut raw) };
             if result != 0 { return Err(Status::Error(result)); }
-            Ok(snapshot(&raw))
+            Ok((snapshot(&raw), raw))
+        }
+    }
+    /// Half-second means of the bridge's running present-to-display totals.
+    #[derive(Default)]
+    struct DisplayMean { base: Option<(Instant, u64, u64)>, mean: Option<f64> }
+    impl DisplayMean {
+        fn update(&mut self, raw: &Raw, now: Instant) -> Option<f64> {
+            let Some((at, ticks, count)) = self.base else {
+                self.base = Some((now, raw.display_ticks, raw.display_count));
+                return None;
+            };
+            if now.duration_since(at) >= Duration::from_millis(500) && raw.frequency != 0 {
+                // ETW delivers in bursts, so an empty half second only
+                // means "not yet"; keep the last mean for a few seconds.
+                let shown = raw.display_count.saturating_sub(count);
+                if shown != 0 || now.duration_since(at) >= Duration::from_secs(3) {
+                    self.mean = (shown != 0).then(|| raw.display_ticks.saturating_sub(ticks) as f64
+                        * 1000.0 / raw.frequency as f64 / shown as f64);
+                    self.base = Some((now, raw.display_ticks, raw.display_count));
+                }
+            }
+            self.mean
         }
     }
     pub struct Worker {
@@ -178,9 +191,13 @@ mod win {
                     Ok(capture) => capture,
                     Err(status) => { publish(Snapshot::status(status)); return; }
                 };
+                let mut display = DisplayMean::default();
                 loop {
                     match capture.poll() {
-                        Ok(sample) => publish(sample),
+                        Ok((mut sample, raw)) => {
+                            sample.display_ms = display.update(&raw, Instant::now());
+                            publish(sample);
+                        }
                         Err(status) => { publish(Snapshot::status(status)); break; }
                     }
                     match stop_rx.recv_timeout(Duration::from_millis(33)) {

@@ -233,6 +233,24 @@ impl SnowSystem {
         }
     }
 
+    /// Request the pipelines in use for another scene target. After the usual rebuild
+    /// the owner finds them by their job key.
+    pub fn prewarm_scene_target(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32,
+    ) {
+        if !self.enabled { return; }
+        if let Some(blizzard) = self.blizzard.as_mut().filter(|blizzard| blizzard.usable()) {
+            blizzard.prewarm_scene_target(jobs, device, format, samples);
+        } else if self.gpu.render_pipeline.is_some() {
+            let gpu = &mut self.gpu;
+            let current = (gpu.render_format, gpu.render_samples, gpu.render_pipeline.take());
+            (gpu.render_format, gpu.render_samples) = (format, samples);
+            self.ensure_render_pipeline(jobs, device);
+            let gpu = &mut self.gpu;
+            (gpu.render_format, gpu.render_samples, gpu.render_pipeline) = current;
+        }
+    }
+
     pub fn ensure_render_pipeline(
         &mut self,
         jobs: &mut PipelineJobManager,

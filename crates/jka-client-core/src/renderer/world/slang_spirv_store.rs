@@ -73,7 +73,7 @@ fn read_blob(root: &Path, content: &[u8; 32]) -> Option<Vec<u8>> {
     (code.len() as u64 <= MAX_CODE && Sha256::digest(&code).as_slice() == content).then_some(code)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> bool {
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> bool {
     let thread = format!("{:?}", std::thread::current().id()).replace(['(', ')'], "");
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false; };
     let temporary = path.with_file_name(format!("{name}.{}.{thread}.tmp", std::process::id()));
@@ -85,6 +85,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> bool {
 fn read_refs(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path).map_or_else(|_| Vec::new(),
         |text| text.lines().filter(|line| !line.is_empty()).map(str::to_owned).collect())
+}
+
+/// The verified code with this SHA-256.
+pub(super) fn code(root: &Path, content: &[u8; 32]) -> Option<Vec<u8>> {
+    read_blob(root, content)
 }
 
 /// The unmapped SPIR-V in `path`, if it was stored under `id` (or `linked`).

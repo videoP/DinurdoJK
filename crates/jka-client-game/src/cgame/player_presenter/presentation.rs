@@ -334,7 +334,7 @@ impl PlayerPresenter {
         self.stage_time_ms = current_time;
         self.retain_dynamic_gib_sources(current_time);
         self.ninja_fire_pose = None;
-        if jka_river::river_ninja::wake_joints_requested() || crate::ninja_fog_debug::wants_actors() {
+        if jka_river::river_ninja::wake_joints_requested() {
             self.river_ninja_bones.get_or_insert_with(HashMap::new).clear();
         } else {
             self.river_ninja_bones = None;
@@ -2304,7 +2304,7 @@ impl PlayerPresenter {
             }
         }
         if entity.entity_type == ET_PLAYER && i32::from(entity.number) == self.viewer_client {
-            if let Some(id) = crate::ninja_fire_debug::player_id() {
+            if let Some(id) = crate::ninja_fire_debug::pose_id() {
                 self.ninja_fire_pose = Some(burning_man_pose(
                     id, current_time, &model.gla, &pose, render_axis, render_origin,
                     presented_entity_velocity(entity), ghoul2_model_scale(entity),

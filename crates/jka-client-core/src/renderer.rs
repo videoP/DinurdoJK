@@ -419,7 +419,6 @@ pub fn ponlai_sun_toward(hour: f32) -> [f64; 3] {
 pub mod dive_lamp;
 pub mod ninja_blood;
 pub mod ninja_fire;
-pub mod ninja_fog;
 pub mod ninja_hvol;
 pub mod ninja_snow_volume;
 mod snow_clouds;
@@ -431,6 +430,8 @@ pub mod marine_fish;
 pub mod frametime_graph;
 pub mod glass;
 pub mod initialize;
+mod startup_jobs;
+pub(crate) use startup_jobs::both;
 #[cfg(feature = "nvidia-dlss")]
 pub mod dlss;
 #[cfg(not(feature = "nvidia-dlss"))]
@@ -1181,7 +1182,13 @@ struct Renderer {
     supported_msaa: Vec<u32>,
     hdr_supported_msaa: Vec<u32>,
     vsync: VsyncMode,
+    /// The scene's current target. The settings may already want another one:
+    /// see `world::scene_target`.
     msaa_samples: u32,
+    scene_target_format: wgpu::TextureFormat,
+    /// r_ext_multisample, before the limits of the scene format.
+    requested_msaa: u32,
+    scene_switch: Option<world::scene_target::SceneSwitch>,
     targets: RenderTargets,
     camera_buffer: wgpu::Buffer,
     camera_layout: wgpu::BindGroupLayout,
@@ -1232,7 +1239,6 @@ struct Renderer {
     river_promotion_active: u8,
     ninja_blood: ninja_blood::NinjaBloodState,
     ninja_fire: ninja_fire::NinjaFireState,
-    ninja_fog: ninja_fog::NinjaFogState,
     ninja_snow_volume: ninja_snow_volume::NinjaSnowVolumeState,
     ninja_snow_berms: ninja_snow_berm::NinjaSnowBermState,
     ninja_lava: ninja_lava::NinjaLavaState,
@@ -1909,7 +1915,8 @@ struct Renderer {
     variant_activation_pending: bool,
     /// Desired specialized world variant while its render pipelines compile on
     /// the shared worker pool. The current hot variant remains active meanwhile.
-    world_variant_pending: Option<WorldShaderVariantKey>,
+    /// With the scene format, sample count and job it was requested as.
+    world_variant_pending: Option<(WorldShaderVariantKey, wgpu::TextureFormat, u32, PipelineJobKey)>,
     pbr_enabled: bool,
     material_map_debug: u8,
     pbr_cubemaps: bool,
@@ -1935,7 +1942,9 @@ struct Renderer {
     planar_reflection_debug_mode: PlanarReflectionDebugMode,
     last_planar_debug_selection: Option<Vec<usize>>,
     planar_slot_history: [Option<[f32; 4]>; PLANAR_REFLECTION_SLOTS],
-    planar_debug_pipeline: wgpu::RenderPipeline,
+    /// Diagnostic only: compiled when an r_planarDebug preview is first shown.
+    planar_debug_pipeline: Option<wgpu::RenderPipeline>,
+    planar_debug_pipeline_layout: wgpu::PipelineLayout,
     history_valid: bool,
     camera_history_valid: bool,
     previous_view_proj: Mat4,
@@ -1980,6 +1989,7 @@ struct Renderer {
     cull_debug_pipeline_layout: wgpu::PipelineLayout,
     cull_debug_shader: wgpu::ShaderModule,
     cull_debug_pipeline: Option<wgpu::RenderPipeline>,
+    ground_occluders: world::ground_occluders::GroundOccluders,
     cluster_compute_layout: wgpu::BindGroupLayout,
     cluster_compute_pipeline: wgpu::ComputePipeline,
     lighting_layout: wgpu::BindGroupLayout,

@@ -67,13 +67,15 @@ impl ClassicEntityLight {
         self.sun_direction = toward_sun;
     }
 
-    /// `r_snowGroundLight` for entities, matching the BSP `snow_light_overcast`:
-    /// the sun diffuses into the sky, so the sun share (the runtime sun after
-    /// `relight_sun`, else the baked sun inside `directed`) is halved and every
-    /// term keeps its luminance but takes the sky hue (luminance-normalized).
+    /// `r_snowWeatherLight` for entities, matching the BSP `weather_light_tint` (weather_light.slang):
+    /// every term keeps its luminance but takes the sky hue (luminance-normalized), and
+    /// the map's sun loses `map_sun_cut` of itself to the falling snow or sand. None: the
+    /// sun is relighting's own, on top of the weather light, dimmed already; it stays as it is.
     /// `share` 0..1 is how much of it applies (0 under a roof).
-    pub fn apply_overcast(&mut self, sky_hue: [f32; 3], share: f32) {
+    pub fn apply_weather_light(&mut self, sky_hue: [f32; 3], share: f32, map_sun_cut: Option<f32>) {
         if share <= 0.0 { return; }
+        let relit_sun = map_sun_cut.is_none().then_some(self.sun_directed);
+        if relit_sun.is_some() { self.sun_directed = [0.0; 3]; }
         let authored = *self;
         // The BSP path recolors the displayed lightmap value. Vertex lighting
         // clamps each channel at 255 afterwards, so a saturated probe would hide
@@ -88,13 +90,14 @@ impl ClassicEntityLight {
                 *term = term.map(|c| c * scale);
             }
         }
+        let cut = map_sun_cut.unwrap_or(0.0).clamp(0.0, 1.0);
         if light_luminance(self.sun_directed) > 1e-4 {
-            self.sun_directed = self.sun_directed.map(|c| c * 0.5);
+            self.sun_directed = self.sun_directed.map(|c| c * (1.0 - cut));
         } else {
             for channel in 0..3 {
-                self.directed[channel] = (self.directed[channel] - 0.5 * self.baked_sun[channel]).max(0.0);
+                self.directed[channel] = (self.directed[channel] - cut * self.baked_sun[channel]).max(0.0);
             }
-            self.baked_sun = self.baked_sun.map(|c| c * 0.5);
+            self.baked_sun = self.baked_sun.map(|c| c * (1.0 - cut));
         }
         let tint = |rgb: [f32; 3]| {
             let y = light_luminance(rgb);
@@ -109,5 +112,6 @@ impl ClassicEntityLight {
         self.directed = mix(authored.directed, self.directed);
         self.sun_directed = mix(authored.sun_directed, self.sun_directed);
         self.baked_sun = mix(authored.baked_sun, self.baked_sun);
+        if let Some(sun) = relit_sun { self.sun_directed = sun; }
     }
 }

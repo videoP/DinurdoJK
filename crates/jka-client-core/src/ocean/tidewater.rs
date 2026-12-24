@@ -19,7 +19,7 @@ pub mod water_query;
 use super::{OceanGpu, OceanPvsTileMask, OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
 use blue_water_gpu::{
     map_environment::MapEnvironment,
-    scene_copy::SceneCopy,
+    scene_copy::{SceneCopy, SceneCopyPipelines},
     sky_environment::{CelestialLight, EnvironmentUniforms},
 };
 use bytemuck::{Pod, Zeroable};
@@ -148,9 +148,6 @@ pub struct TidewaterSettings {
     pub break_detail: u8,
     /// r_tidewaterFftRate: FFT field updates per second (0 = every frame).
     pub fft_rate: f32,
-    /// r_tidewaterFftSpread: split each update over the frames of its period
-    /// (rows, then columns and mips) instead of one burst.
-    pub fft_spread: bool,
     /// r_tidewaterFrozen: 0 off (the TW_FROZEN water variant compiled out). On,
     /// the base slush covers the whole sea, calms it (`resolved`) and dims the
     /// light under it (ICE_LIGHT); the value is the pancake floe coverage.
@@ -207,7 +204,7 @@ impl Default for TidewaterSettings {
         Self { shore_break: true, shore_strength: 1.0, shore_full_sea: false, fetch: 120.0, whitecaps: 0.5, slicks: 0.3, map_authoring: true, source_hints: true, ab: 0, lod_range_factor: 2.5, lod_wave_height: true,
             water_color: DEFAULT_WATER_COLOR, scattering_color: DEFAULT_SCATTERING_COLOR,
             crest_color: DEFAULT_CREST_COLOR, shafts_strength: 1.0, ponlai_sea: false, snow_density: 1.0, snow_color: DEFAULT_SNOW_COLOR,
-            dive_lamp: 1.0, dive_lamp_range: 8.0, dive_lamp_cone: 32.5, break_detail: 1, fft_rate: 48.0, fft_spread: true, frozen: 0.0, floe_scale: 3.0, ninja_wake: true, ninja_wake_height: 4.0 }
+            dive_lamp: 1.0, dive_lamp_range: 8.0, dive_lamp_cone: 32.5, break_detail: 1, fft_rate: 48.0, frozen: 0.0, floe_scale: 3.0, ninja_wake: true, ninja_wake_height: 4.0 }
     }
 }
 
@@ -831,6 +828,8 @@ pub(super) struct Pipelines {
     /// `r_showtris` ocean wireframe, where the adapter draws lines.
     wireframe: Option<wgpu::RenderPipeline>,
     environment: MapEnvironment,
+    scene_copy: SceneCopyPipelines,
+    wake_foam: super::wake_foam::WakeFoamPipeline,
 }
 
 impl Pipelines {
@@ -973,6 +972,8 @@ impl Pipelines {
         Ok(Self {
             format, samples, group0, init, conjugate, copy_h0, rows, columns, mips_a, mips_b, foam, query, sky_light,
             foam_mip, foam_mip_layout, water, water_vs, water_pipeline_layout, water_layout, draw_layout, underwater, lighting, effects, wireframe, environment,
+            scene_copy: SceneCopyPipelines::new(device, samples),
+            wake_foam: super::wake_foam::WakeFoamPipeline::new(device),
         })
     }
 }
@@ -1753,8 +1754,9 @@ impl TidewaterRenderer {
             }).create_view(&Default::default()),
             buffer("Tidewater no cloud shadow", CLOUD_SHADOW_BYTES, uniform),
         );
+        let wake_foam = pipelines.wake_foam.clone();
         Self {
-            scene: SceneCopy::new(device, key.0, key.1, key.2),
+            scene: SceneCopy::with_pipelines(device, key.0, key.1, pipelines.scene_copy.clone()),
             shore: Default::default(),
             staging,
             eye_sample: None,
@@ -1794,7 +1796,7 @@ impl TidewaterRenderer {
             cloud: neutral_cloud.clone(),
             neutral_cloud,
             haze_lens: haze_lens::Effects::new(),
-            ninja: super::ninja_lake::NinjaLake::new(device),
+            ninja: super::ninja_lake::NinjaLake::new(device, wake_foam),
             ninja_assets: None,
             ninja_assets_failed: false,
             ninja_bound: None,
@@ -1858,7 +1860,7 @@ impl TidewaterRenderer {
     /// is computed for its expected publish time, and foam decays over the
     /// time between fields (its own frame dt).
     fn simulate(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, dt: f32, controls: ResolvedTidewaterSettings,
-        slicks: f32, rate: f32, spread: bool) {
+        slicks: f32, rate: f32) {
         self.apply_controls(queue, controls);
         let dt = dt.max(0.0);
         self.time += dt;
@@ -1873,7 +1875,8 @@ impl TidewaterRenderer {
         queue.write_buffer(&self.res.sea_detail, 0, bytemuck::cast_slice(&sea_detail_params(self.sea_offset, slicks)));
 
         let period = if rate > 0.0 { 1.0 / rate } else { 0.0 };
-        let spread = spread && period > 0.0;
+        // Each update is split over the frames of its period, for an even frame cost.
+        let spread = period > 0.0;
         self.fft_pending += dt;
         let finish = self.fft_phase.as_ref().is_some_and(|&(start, _, _)|
             !spread || super::ocean_phases_due(self.time, start, period, 2) >= 2);
@@ -2178,6 +2181,26 @@ impl OceanGpu {
         false
     }
 
+    /// Ask a worker for the promoted water's pipelines for a scene target.
+    /// `ensure_original_surface` finds them by their job key once that target is live.
+    pub fn request_pipelines(
+        &self, jobs: &mut crate::pipeline_jobs::PipelineJobManager, device: &wgpu::Device, queue: &wgpu::Queue,
+        target: (u32, u32, u32, wgpu::TextureFormat), sky_faces: Option<[&wgpu::TextureView; 6]>,
+    ) {
+        let (_, _, samples, format) = target;
+        let config = (samples, format);
+        match self.settings.backend {
+            2 => self.request_original_surface(jobs, device, queue, target, sky_faces),
+            3 => self.request_lakes(jobs, device, queue, config),
+            4 if !self.tidewater_ready(config) && self.tidewater_failed != Some(config) => {
+                let key = crate::pipeline_jobs::PipelineJobKey::new(JOB_FAMILY, 0, crate::pipeline_jobs::hash_config(&config));
+                let device = device.clone();
+                jobs.request(key, "Tidewater ocean", move || Pipelines::build(&device, format, samples));
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn cancel_tidewater(&mut self, jobs: &mut crate::pipeline_jobs::PipelineJobManager) {
         jobs.cancel_slot(JOB_FAMILY, 0);
         jobs.cancel_slot(JOB_FAMILY, 1);
@@ -2257,7 +2280,7 @@ impl OceanGpu {
             if let Some(lighting) = r.res.lighting.as_mut() { lighting.invalidate(queue); }
             let controls = self.settings.tidewater.resolved(&self.settings);
             r.effects.trim(self.settings.tidewater.ab);
-            r.simulate(queue, encoder, dt, controls, self.settings.tidewater.slicks, self.settings.tidewater.fft_rate, self.settings.tidewater.fft_spread);
+            r.simulate(queue, encoder, dt, controls, self.settings.tidewater.slicks, self.settings.tidewater.fft_rate);
         }
     }
 
@@ -2322,7 +2345,7 @@ impl OceanGpu {
         let mut lighting_frames = [None; OCEAN_MAX_SURFACES];
         let mut rebuild = false;
         if r.scene.key != (key.0, key.1, key.2) {
-            r.scene = SceneCopy::new(device, key.0, key.1, key.2);
+            r.scene = SceneCopy::with_pipelines(device, key.0, key.1, r.pipelines.scene_copy.clone());
             rebuild = true;
         }
         // Sky: Ponlai / Blue Water atlas when live, else the map's skybox baked
@@ -2777,7 +2800,7 @@ impl OceanGpu {
             let caustic_scale = self.settings.tidewater.ice_caustics();
             // Fast enough to fit in between: the waves, the caustics and the maps in separate frames.
             let tw = &self.settings.tidewater;
-            let spread = tw.fft_spread && tw.fft_rate > 0.0 && dt * tw.fft_rate * 3.0 < 1.0;
+            let spread = tw.fft_rate > 0.0 && dt * tw.fft_rate * 3.0 < 1.0;
             // Under this wave height (m) the sort costs more than the overlap it saves.
             let sort = ab & AB_PLAIN_CAUSTICS == 0 && tw.frozen_wave_height(&self.settings) >= 0.6;
             lighting.encode(queue, encoder, p, &r.slots[index].as_ref().unwrap().group0, r.fft_published, spread, &f, plane, bounds, bounded, sea_detail_params(r.sea_offset, self.settings.tidewater.slicks), caustic_scale, sort);

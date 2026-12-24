@@ -491,24 +491,40 @@ impl GameSession {
             else { self.current_snapshot.as_ref().map(|snapshot| snapshot.area_mask) },
         );
         let audio_started = Instant::now();
-        let fire_id = if sample_owns_camera && jka_ninja::INCLUDED {
-            crate::ninja_fire_debug::player_id()
-        } else {
-            None
-        };
         let audio_eye = scene::jka_position(sample.eye_position);
         let sound = self.sound_presenter.as_ref().filter(|_| !self.suppress_audio);
         let bsp_audio_enabled = sound.is_some_and(|sound| sound.underwater_enabled());
-        let bsp_eye_wet = (bsp_audio_enabled || fire_id.is_some())
-            && self.player_presenter.audio_listener_in_bsp_water(audio_eye);
         // OpenJK PM_WaterEvents samples the bottom hull for EV_WATER_TOUCH.
         // Probe just above the sole and share river occupancy with player fire.
         let foot = [sample.native_origin[0], sample.native_origin[1], sample.native_origin[2] - 22.0];
-        let river_contact = if sound.is_some() || fire_id.is_some() || crate::river_runtime::contact_rivers_present() {
+        let reactions = crate::ninja_fire_reactions::enabled();
+        let river_contact = if sound.is_some() || reactions || crate::ninja_fire_debug::player_id().is_some()
+            || crate::river_runtime::contact_rivers_present()
+        {
             crate::river_runtime::listener_water_contact(audio_eye, foot)
         } else {
             None
         };
+        let mut in_lava = false;
+        if reactions {
+            // The foot probe of a thick fluid says which fluid it is.
+            in_lava = self.player_presenter.in_bsp_lava(foot) || river_contact.and_then(|contact| contact.thick_splash())
+                .is_some_and(|(kind, _)| kind == crate::river_runtime::FluidKind::Lava);
+            let signals = followed_entity.as_ref().filter(|_| sample_owns_camera).map(|entity| crate::ninja_fire_reactions::Signals {
+                lava: in_lava,
+                water: !in_lava && (self.player_presenter.audio_listener_in_bsp_water(foot)
+                    || river_contact.is_some_and(|contact| contact.foot)),
+                ..crate::cgame::player_presenter::effects::fire_reaction_signals(entity, target_server_time)
+            });
+            crate::ninja_fire_reactions::observe(target_server_time, signals);
+        }
+        let fire_id = if sample_owns_camera && jka_ninja::INCLUDED {
+            crate::ninja_fire_debug::pose_id()
+        } else {
+            None
+        };
+        let bsp_eye_wet = (bsp_audio_enabled || fire_id.is_some())
+            && self.player_presenter.audio_listener_in_bsp_water(audio_eye);
         let river_present = crate::river_runtime::audio_rivers_present();
         // A client-only spawned fluid cannot issue the server's G_PlayEffect
         // event. Use the existing nonblocking foot readback and emit the same
@@ -551,7 +567,7 @@ impl GameSession {
             })
         });
         let fire_river = self.ninja_fire_river_wet.map(|(_, _, water)| water);
-        let fire_submerged = fire_id.is_some()
+        let fire_submerged = fire_id.is_some() && !in_lava
             && (bsp_eye_wet || fire_river.is_some_and(|water| water.eye));
         let bsp_foot_wet = (fire_id.is_some() || (sound.is_some() && river_contact.is_some()))
             && self.player_presenter.audio_listener_in_bsp_water(foot);
@@ -787,13 +803,12 @@ impl GameSession {
         let actors = Arc::make_mut(&mut self.grass_actors);
         actors.clear();
         let native_actors = self.ocean_interaction_enabled || self.lake_wakes_enabled || self.water_wake_mode != 0;
-        let fog_requested = crate::ninja_fog_debug::wants_actors();
         // Shared Ninja wake (river + ocean): cg_waterwake gates it; the ocean
         // consumes the same skeletal joints as rivers.
         jka_river::river_ninja::set_wake_enabled(self.water_wake_mode != 0);
         jka_river::river_ninja::set_ocean_requested(self.ocean_ninja_enabled);
         let ninja_requested = jka_river::river_ninja::actor_capture_requested()
-            || fog_requested || self.ocean_ninja_enabled || jka_river::river_ninja::ground_fog_requested();
+            || self.ocean_ninja_enabled || jka_river::river_ninja::ground_fog_requested();
         // The followed player owns the player-following Ninja fields (Coast, lake wake).
         // A rider has no record of their own: the vehicle carries the fields.
         let ridden_vehicle = self.presented_player_state.as_ref().and_then(|ps| ps.field_i32("m_iVehicleNum"))
@@ -867,16 +882,13 @@ impl GameSession {
                         continue;
                     }
                     // func_bobbing (TR_SINE): moored boats and buoys ride the water, they do not plough it.
-                    EntityPresentationKind::Mover if !fog_requested
-                        && entity.state.field_i32("pos.trType") == Some(TR_SINE) => continue,
+                    EntityPresentationKind::Mover if entity.state.field_i32("pos.trType") == Some(TR_SINE) => continue,
                     EntityPresentationKind::Mover => ActorKind::Mover,
                     EntityPresentationKind::Missile => ActorKind::Missile,
                     _ => continue,
                 };
-                let (kind, origin, mins_map, maxs_map) = if entity.state.field_i32("solid").unwrap_or(0) == 0 {
-                    if !fog_requested || kind != ActorKind::Missile { continue; }
-                    (ActorKind::FogMissile, entity.origin, entity.origin, entity.origin)
-                } else {
+                if entity.state.field_i32("solid").unwrap_or(0) == 0 { continue; }
+                let (kind, origin, mins_map, maxs_map) = {
                     let native = crate::net::solid_entity_from_state(&entity.state, entity.origin, entity.angles, target_server_time);
                     match native.clip {
                         jka_movement::EntityClip::Box { mins, maxs, origin } => (
@@ -886,7 +898,7 @@ impl GameSession {
                         ),
                         // A brush model stirs the water only while it travels.
                         jka_movement::EntityClip::InlineModel { index, origin, angles }
-                            if fog_requested || wake_enabled && entity.state.field_i32("pos.trType").unwrap_or(0) != 0 => {
+                            if wake_enabled && entity.state.field_i32("pos.trType").unwrap_or(0) != 0 => {
                             let Some((mins, maxs)) = self.weapon_fx.inline_model_bounds(index as usize) else { continue };
                             let axis = crate::cgame::weapon_fx::angles_to_axis(angles);
                             let half: [f32; 3] = std::array::from_fn(|i| (maxs[i] - mins[i]) * 0.5);
@@ -900,8 +912,8 @@ impl GameSession {
                             let wake = wake_enabled && !matches!(entity.state.field_i32("pos.trType").unwrap_or(0), 0 | TR_SINE)
                                 && entity.state.field_i32("eFlags").unwrap_or(0) & EF_NODRAW == 0
                                 && extent[0].hypot(extent[1]) <= MAX_WAKE_RADIUS;
-                            if !wake && !fog_requested { continue; }
-                            (if wake { ActorKind::Mover } else { ActorKind::FogMover }, origin,
+                            if !wake { continue; }
+                            (ActorKind::Mover, origin,
                                 std::array::from_fn(|i| origin[i] - extent[i]),
                                 std::array::from_fn(|i| origin[i] + extent[i]))
                         }
@@ -1267,13 +1279,13 @@ impl GameSession {
         let portal_only_body = !render_followed_body && self.portal_body_enabled;
         let followed_started = Instant::now();
         let intermission = sample.policy.pm_type == crate::cgame::PM_INTERMISSION;
-        if let Some(entity) = followed_entity
+        if let Some(entity) = followed_entity.as_ref()
             // TaystJK CG_AddPacketEntities synthesizes predictedPlayerEntity,
             // then dispatches it via CG_AddCEntity. ET_INVISIBLE (notably the
             // PM_SPECTATOR used by NPC-control mods) does NOT invoke CG_Player.
             // Keep the entity for audio/state bookkeeping above; only suppress
             // its visual branch, including sprites, sabers and view weapons.
-            .filter(crate::cgame::predicted_player_dispatches_cg_player)
+            .filter(|entity| crate::cgame::predicted_player_dispatches_cg_player(entity))
             .filter(|entity| !crate::cgame::suppressed_during_intermission(intermission, entity))
         {
             let client_num = entity
@@ -1301,13 +1313,13 @@ impl GameSession {
                             None
                         };
                     self.player_presenter.queue_player_sprites(
-                        &entity,
+                        entity,
                         &self.client_game,
                         target_server_time,
                         render_followed_body && !first_person_saber,
                     );
                     let mut body_draws = self.player_presenter.present_player_entity(
-                        &entity,
+                        entity,
                         &info,
                         target_server_time,
                         local_player_alpha(third_person.alpha),
@@ -1336,7 +1348,7 @@ impl GameSession {
                     {
                         dynamic_models.extend(
                             self.player_presenter.present_thrown_saber_for_player(
-                                &entity,
+                                entity,
                                 &info,
                                 &self.presented_entities,
                                 &self.client_game,
@@ -1634,7 +1646,12 @@ impl GameSession {
             fx_cpu_times[1] = fx_cpu_stage.elapsed().as_secs_f64() * 1000.0;
             fx_cpu_stage = Instant::now();
         }
-        let mut fx_frame = self.weapon_fx.end_frame();
+        let storm = (crate::fx::system::force_lightning_style() == 8 && crate::fx::render_enabled())
+            .then_some(crate::cgame::weapon_fx::StormScene {
+                models: &dynamic_models, entities: &self.presented_entities,
+                followed: followed_entity.as_ref(), game: &self.client_game,
+            });
+        let mut fx_frame = self.weapon_fx.end_frame_in_scene(storm);
         // Emitters with an attached model submit ordinary refEntities.
         if crate::fx::render_enabled() && !fx_frame.models.is_empty() {
             dynamic_models.extend(self.entity_presenter.present_fx_models(&fx_frame.models));

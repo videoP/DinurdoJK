@@ -2299,7 +2299,7 @@ pub(in crate::renderer) fn build_world(
                         .iter().all(|job| psos.reflection_fog_pass_pipelines.contains_key(job)))
                 && (!shader_variant.material_specialization || {
                     let encoded_only = super::legacy_blend::encoded_only_jobs(
-                        coarse_batches.iter().chain(&full_batches));
+                        coarse_batches.iter().chain(&full_batches), shader_variant);
                     material_specialization_jobs(coarse_batches.iter().chain(&full_batches))
                         .iter().all(|job| psos.specialized_pipelines.contains_key(job)
                             || (encoded_only.contains(job) && psos.encoded_specialized_pipelines.contains_key(job)))
@@ -2335,6 +2335,8 @@ pub(in crate::renderer) fn build_world(
             fog_jobs: crate::renderer::legacy_fog_pass_jobs(&coarse_batches),
             material_jobs: material_specialization_jobs(coarse_batches.iter().chain(&full_batches)),
             encoded_only_jobs: super::legacy_blend::encoded_only_jobs(coarse_batches.iter().chain(&full_batches)
+                .chain(auto4.as_ref().into_iter().flat_map(|instance| instance.batches.iter())), shader_variant),
+            encoded_jobs: super::legacy_blend::encoded_jobs(coarse_batches.iter().chain(&full_batches)
                 .chain(auto4.as_ref().into_iter().flat_map(|instance| instance.batches.iter()))),
             encoded_no_height_keys: pipeline_catalog.encoded_specialization.then(|| {
                 super::legacy_blend::no_height_keys(coarse_batches.iter().chain(&full_batches)
@@ -3069,7 +3071,7 @@ pub(in crate::renderer) fn build_world(
             Ok(scene) => {
                 eprintln!("[RC] map hit table: {} supported, {} unsupported triangles, {} bytes",
                     scene.supported_triangles, scene.unsupported_triangles, scene.bytes);
-                world.rc_static_scene = Some(scene);
+                world.rc_static_scene = Some(Arc::new(scene));
             }
             Err(error) => eprintln!("[RC] map hit table unavailable: {error}"),
         }

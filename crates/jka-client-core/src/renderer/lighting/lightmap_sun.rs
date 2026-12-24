@@ -17,8 +17,8 @@ use std::sync::{
 pub mod sky_transport;
 use sky_transport::TransportBake;
 
-#[path = "overcast_sky.rs"]
-pub mod overcast_sky;
+#[path = "weather_light_sky.rs"]
+pub mod weather_light_sky;
 
 #[path = "direct_bake_cache.rs"]
 pub mod direct_bake_cache;
@@ -730,8 +730,8 @@ pub(in crate::renderer) struct StaticSun {
     /// Independent of celestial direction; replaced, never accumulated.
     transport: Option<Arc<TransportBake>>,
     pub sky_transport: Vec<GpuImage>,
-    /// Sky share of the lightmap for the snow/sand Overcast; independent of every bake above.
-    pub(in crate::renderer) overcast: overcast_sky::OvercastSky,
+    /// Sky share of the lightmap for the snow/sand Weather light; independent of every bake above.
+    pub(in crate::renderer) weather_light: weather_light_sky::WeatherLightSky,
     pub local_lights: Vec<(usize, scene::DynamicLight)>,
     /// Keys whose bake produced the installed lamp / sky-normal pages. A
     /// later bake with the same inputs for those pages reuses them.

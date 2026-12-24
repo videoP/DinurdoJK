@@ -287,7 +287,6 @@ fn apply_snapshot_overlays(renderer: &mut Renderer, snapshot: &RenderSnapshot) {
     renderer.set_cloud_foreground(&snapshot.cloud_foreground);
     renderer.set_ninja_fire_scene(snapshot.ninja_fire.clone(), snapshot.weather_server_time_ms);
     renderer.set_ninja_blood_scene(snapshot.ninja_blood.clone());
-    renderer.ninja_fog.set_scene(snapshot.ninja_fog.as_ref());
 }
 
 // Frame-local consumers must still run for every rendered frame, including
@@ -1139,21 +1138,19 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         legacy_weather_frozen: false,
         legacy_acid_rain: 0.0,
         acid_rain_fog: video.acid_rain_fog,
-        acid_rain_haze: video.acid_rain_haze,
         acid_rain_fumes: video.acid_rain_fumes,
         rain_glass: video.rain_glass,
         snow_drift: video.snow_drift,
-        snow_haze: video.snow_haze,
         snow_fog: video.snow_fog,
         snow_ground: video.snow_ground,
-        snow_ground_light: video.snow_ground_light,
+        snow_weather_light: video.snow_weather_light,
         snow_sky_contribution: video.snow_sky_contribution,
         snow_ground_color: video.snow_ground_color,
         snow_slope_drift: video.snow_slope_drift,
         snow_melt: video.snow_melt,
         snow_cloud_color: video.snow_cloud_color,
-        snow_dust: video.snow_dust,
-        snow_swirls: video.snow_swirls,
+        ground_fog: video.ground_fog,
+        smoke_dust: video.smoke_dust,
         snow_flake_density: video.snow_flake_density,
         snow_flake_batch: video.snow_flake_batch,
         snow_flake_cull: video.snow_flake_cull,
@@ -1357,7 +1354,9 @@ pub(in crate::renderer) fn render_thread_main(
     // `inputdiag` force-enables GPU timestamps for the capture, because the CPU
     // side of this loop never waits on the GPU and therefore cannot show a GPU
     // that is missing the cap. These two track what to put back afterwards.
-    let mut user_gpu_timings = initial_ui.video.gpu_timings;
+    // `r_gpuTimings`, or an overlay section that shows GPU times.
+    let mut gpu_timing_cvar = initial_ui.video.gpu_timings;
+    let mut user_gpu_timings = gpu_timing_cvar;
     let mut diag_forced_gpu_timings = false;
     let mut perf_trace = initial_ui.video.perf_trace;
     crate::renderer::diagnostics::perf_capture::set_live_trace(perf_trace);
@@ -1369,7 +1368,6 @@ pub(in crate::renderer) fn render_thread_main(
     renderer.set_cloud_foreground(&snapshot.cloud_foreground);
     renderer.set_ninja_fire_scene(snapshot.ninja_fire.clone(), snapshot.weather_server_time_ms);
     renderer.set_ninja_blood_scene(snapshot.ninja_blood.clone());
-    renderer.ninja_fog.set_scene(snapshot.ninja_fog.as_ref());
     let ready_ms = renderer_init_started.elapsed().as_secs_f64() * 1000.0;
     if ready_ms > 3000.0 {
         eprintln!("[RENDER INIT SLOW] base {base_init_ms:.1} ms, ready after video state {ready_ms:.1} ms");
@@ -1419,6 +1417,7 @@ pub(in crate::renderer) fn render_thread_main(
     let mut previous_graph_frame_complete = false;
     let mut world_gi_pacer=WorldGiPacer::default();
     let mut presentmon = crate::presentmon::Controller::default();
+    let mut vram_monitor = super::diagnostics::vram::VramMonitor::default();
     let mut last_r_speeds = Instant::now();
     let mut last_fx_diag_gpu = Instant::now();
     let mut last_ocean_mesh_diag = Instant::now();
@@ -2286,11 +2285,13 @@ pub(in crate::renderer) fn render_thread_main(
                             renderer.blue_sky_diag & 2 != 0, renderer.blue_sky_diag & 6 != 0);
                     }
                     Ok(RenderCommand::SetGpuTimings(enabled)) => {
-                        user_gpu_timings = enabled;
+                        gpu_timing_cvar = enabled;
+                        user_gpu_timings = enabled
+                            || crate::performance::overlay::gpu_timing(renderer.ui_state.video.draw_fps);
                         // A capture owns the profiler until it finishes; the new
                         // preference is applied when it restores.
                         if !diag_forced_gpu_timings && sky_sweep.is_none() && tile_probe.is_none() && perf_capture.as_ref().is_none_or(|capture| !capture.is_audit()) {
-                            renderer.set_gpu_timings(enabled);
+                            renderer.set_gpu_timings(user_gpu_timings);
                         }
                     }
                     Ok(RenderCommand::SetFxZeroAlphaDiscard(enabled)) => {
@@ -3435,7 +3436,7 @@ pub(in crate::renderer) fn render_thread_main(
                 }
                 if settings_update_finished.is_some()
                     && renderer.pipeline_jobs.progress().is_none_or(|p| p.finished >= p.total)
-                    && renderer.world_variant_pending.is_none() {
+                    && renderer.world_variant_pending.is_none() && !renderer.scene_switch_pending() {
                     if let Some(serial) = settings_update_finished.take() {
                         let _ = proxy.send_event(UserEvent::SettingsUpdateFinished(serial));
                     }
@@ -3748,7 +3749,16 @@ pub(in crate::renderer) fn render_thread_main(
         let elapsed = stats_started.elapsed();
         if elapsed >= Duration::from_millis(500) {
             let overlay_flags = renderer.ui_state.video.draw_fps;
-            presentmon.update(overlay_flags & crate::performance::overlay::PRESENTMON != 0);
+            presentmon.update(crate::performance::overlay::presentmon(overlay_flags));
+            // Follow the overlay at its own refresh rate. A capture owns the
+            // profiler until it finishes and restores `user_gpu_timings`.
+            let wants_gpu = gpu_timing_cvar || crate::performance::overlay::gpu_timing(overlay_flags);
+            if wants_gpu != user_gpu_timings {
+                user_gpu_timings = wants_gpu;
+                if !diag_forced_gpu_timings && sky_sweep.is_none() && tile_probe.is_none() && perf_capture.as_ref().is_none_or(|capture| !capture.is_audit()) {
+                    renderer.set_gpu_timings(wants_gpu);
+                }
+            }
             let fps = stats_frames as f64 / elapsed.as_secs_f64();
             let threads = {
                 // Sample outside the main-thread event callback so observing the
@@ -3769,6 +3779,9 @@ pub(in crate::renderer) fn render_thread_main(
                     history: renderer.frame_time_graph.hud_history(),
                     early_submit: last_info.early_submit,
                     presentmon: presentmon.snapshot(),
+                    vram: (overlay_flags & crate::performance::overlay::CARD != 0)
+                        .then(|| vram_monitor.sample(&renderer.adapter)).flatten(),
+                    world_draws: last_info.world_encoded_batches,
                     fps,
                     frame_ms: last_info.frame_ms,
                     cpu_prepare_ms: last_info.cpu_prepare_ms,
@@ -4196,15 +4209,12 @@ pub(in crate::renderer) fn render_thread_main(
             // about whether the ocean is rendering: water is clustered and
             // promoted at upload regardless. The `gates` group is the authority.
             // `resources` is the renderer's OceanGpu (created by
-            // SetOceanEnabled), `variant` is the active world PSO's ocean
-            // support, and `active` is the `render_ocean` both must agree on
+            // SetOceanEnabled), `variant` is whether a world is loaded (its
+            // PSOs carry no water code), and `active` is `render_ocean`
             // (draw.rs). cvar=1 with resources=0 means the setting was changed
             // on a world prepared without ocean: apply video settings or
             // vid_restart.
-            let ocean_variant = renderer
-                .world
-                .as_ref()
-                .is_some_and(|world| world.active_pipeline_variant.ocean);
+            let ocean_variant = renderer.world.is_some();
             let ocean_resources = renderer.ocean.is_some();
             // avg/min/max over the trace window, not one frame: see TRACE_GPU_PASSES.
             // `avg` is what the ocean actually costs per frame; a large max/avg

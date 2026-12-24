@@ -418,22 +418,6 @@ impl CpuField {
         Some([height, self.surface_exposure([x, height, z])])
     }
 
-    /// Median height of the ground that is open to the sky.
-    pub fn open_ground_median(&self) -> Option<f32> {
-        let mut heights: Vec<f32> = self
-            .texels
-            .iter()
-            .filter(|t| t[1] > WEATHER_NO_SURFACE_HEIGHT + 1.0 && exposure_from_cover(t[0], t[1]) >= 0.5)
-            .map(|t| t[1])
-            .collect();
-        if heights.is_empty() {
-            return None;
-        }
-        let middle = heights.len() / 2;
-        let (_, median, _) = heights.select_nth_unstable_by(middle, f32::total_cmp);
-        Some(*median)
-    }
-
     /// `weather_sample_field`.
     pub fn sample(&self, position: [f32; 3]) -> FieldSample {
         let open = FieldSample { exposure: 1.0, flat_area: 0.0, basin: 0.0 };

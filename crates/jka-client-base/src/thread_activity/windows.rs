@@ -7,7 +7,7 @@ use std::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree},
@@ -20,7 +20,7 @@ use windows_sys::Win32::{
             GetCurrentThread, GetCurrentThreadId, GetThreadDescription, GetThreadTimes, OpenThread,
             THREAD_QUERY_LIMITED_INFORMATION,
         },
-        WindowsProgramming::{SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION},
+        WindowsProgramming::{QueryThreadCycleTime, SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION},
     },
 };
 
@@ -76,8 +76,8 @@ fn description(handle: HANDLE) -> Option<Arc<str>> {
 struct Previous {
     name: Arc<str>,
     named: bool,
-    cpu: u64,
-    observed: Instant,
+    cycles: u64,
+    observed: u64,
 }
 
 #[derive(Default)]
@@ -221,13 +221,23 @@ fn toolhelp_thread_ids() -> Result<Vec<u32>, ()> {
     Ok(ids)
 }
 
-fn percent(previous: u64, current: u64, elapsed: Duration) -> f32 {
-    if elapsed.is_zero() {
+/// CPU cycles the thread has used, and the time stamp counter now; both count
+/// at the same constant rate. GetThreadTimes is charged once per 15.6 ms clock
+/// tick, so threads that wake for a fraction of a millisecond read as 0%.
+fn thread_cycles(thread: HANDLE) -> (u64, u64) {
+    let mut cycles = 0;
+    unsafe {
+        QueryThreadCycleTime(thread, &mut cycles);
+        (cycles, core::arch::x86_64::_rdtsc())
+    }
+}
+
+fn percent(previous: u64, current: u64, elapsed: u64) -> f32 {
+    if elapsed == 0 {
         return 0.0;
     }
-    // CPU ticks are 100 ns. 100% means one logical core, not the whole machine.
-    ((current.saturating_sub(previous) as f64 * 1e-7 / elapsed.as_secs_f64()) * 100.0)
-        .clamp(0.0, 100.0) as f32
+    // 100% means one logical core, not the whole machine.
+    (current.saturating_sub(previous) as f64 / elapsed as f64 * 100.0).clamp(0.0, 100.0) as f32
 }
 
 fn priority(name: &str) -> u8 {
@@ -298,12 +308,11 @@ impl Sampler {
                     GetThreadTimes(thread.0, &mut created, &mut exited, &mut kernel, &mut user)
                 } != 0
                 {
-                    let observed = Instant::now();
                     let key = (id, ticks(created));
-                    let cpu = ticks(kernel).saturating_add(ticks(user));
+                    let (cycles, observed) = thread_cycles(thread.0);
                     let previous = self.previous.remove(&key);
                     let busy = previous.as_ref().map_or(0.0, |p| {
-                        percent(p.cpu, cpu, observed.saturating_duration_since(p.observed))
+                        percent(p.cycles, cycles, observed.saturating_sub(p.observed))
                     });
                     let semantic = raw.iter().find(|s| {
                         let slot = &SLOTS[s.slot as usize];
@@ -342,7 +351,7 @@ impl Sampler {
                         Previous {
                             name,
                             named,
-                            cpu,
+                            cycles,
                             observed,
                         },
                     );
@@ -464,7 +473,7 @@ fn run(monitor: Arc<Monitor>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{atomic::AtomicUsize, mpsc};
+    use std::{sync::{atomic::AtomicUsize, mpsc}, time::Instant};
 
     #[test]
     fn bulk_discovery_and_toolhelp_both_find_the_current_thread() {
@@ -502,11 +511,11 @@ mod tests {
     }
 
     #[test]
-    fn cpu_ticks_exclude_waits_and_handle_reset() {
-        assert_eq!(percent(10, 5, Duration::from_millis(500)), 0.0);
-        assert_eq!(percent(0, 2_500_000, Duration::from_millis(500)), 50.0);
-        assert_eq!(percent(0, 10_000_000, Duration::from_millis(500)), 100.0);
-        assert_eq!(percent(0, 1, Duration::ZERO), 0.0);
+    fn cpu_cycles_exclude_waits_and_handle_reset() {
+        assert_eq!(percent(10, 5, 500), 0.0);
+        assert_eq!(percent(0, 250, 500), 50.0);
+        assert_eq!(percent(0, 1000, 500), 100.0);
+        assert_eq!(percent(0, 1, 0), 0.0);
     }
 
     #[test]

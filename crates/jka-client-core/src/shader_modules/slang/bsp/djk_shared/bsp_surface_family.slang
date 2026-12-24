@@ -1,54 +1,70 @@
 // BSP surface family. Route selectors are resolved by build-time composition,
 // not by Slang or GPU execution. Keep the existing arithmetic and ordering.
 // Private-only code is injected from the Ninja repository, never stored here.
-// r_snowGroundLight, Overcast (weather_surface.wind.z: 0 off, else 1 + the sky
-// contribution; sky color RGB8 in occlusion_size.w). The lightmap keeps its
-// brightness (the map's own shadows and falloff); its color is replaced.
-// Inputs are the active sun and sky color resolvers, not the relight bake.
-bool snow_overcast_active() {
+#include "weather_light.slang"
+
+// Weather light on world surfaces: for the light no bake holds yet (weather_light.slang).
+// weather_surface.wind.z: 0 off, else 1 + the sky contribution + 2 * flags (surface_weather_light_flags).
+// occlusion_size.w: sky color RGB8, then the part of the sun the weather takes in 1/64 (0 with
+// relighting on, whose sun arrives dimmed). Inputs are the active sun and sky color resolvers.
+bool surface_weather_light_active() {
     return weather_surface.wind.z > 0.5;
 }
 
-float snow_light_luminance(float3 c) {
-    return dot(c, float3(0.2126, 0.7152, 0.0722));
+// 1: lightmaps with a share page hold the weather light already. 2: relit vertex colors do.
+uint surface_weather_light_flags() {
+    return uint(max(weather_surface.wind.z - 0.5, 0.0) * 0.5);
+}
+
+bool surface_weather_light_in_lightmap(VertexOut input) {
+    if ((surface_weather_light_flags() & 1u) == 0u || input.lightmap_uv.x < 0.0) { return false; }
+    uint width, height;
+    weather_light_sky_share.GetDimensions(width, height);
+    return width > 1u;
+}
+
+// The receivers of vertex_sky, as light_bsp_surface's cached_vertex picks them.
+bool surface_weather_light_in_vertex(VertexOut input) {
+    return (surface_weather_light_flags() & 2u) != 0u
+        && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)
+        && (material_flags() & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_HAS_LIGHTMAP)) == 0u
+        && (material_flags_w() & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION) == 0u && input.shell_kind == 0u;
 }
 
 // Luminance-normalized hue; neutral for black or missing colors.
-float3 snow_light_hue(float3 c) {
-    let y = snow_light_luminance(c);
-    return djk_select(float3(1.0), max(c, float3(0.0)) / y, y > 1e-4);
-}
-
 float3 snow_light_sky_hue() {
     let packed = weather_surface.occlusion_size.w;
-    if (packed == 0u) { return float3(1.0); }
-    return snow_light_hue(float3(float(packed & 255u), float((packed >> 8u) & 255u),
-        float((packed >> 16u) & 255u)) / 255.0);
+    let sky = float3(float(packed & 255u), float((packed >> 8u) & 255u), float((packed >> 16u) & 255u)) / 255.0;
+    let y = weather_light_luminance(sky);
+    return djk_select(float3(1.0), sky / max(y, 1e-4), y > 1e-4);
 }
 
-float snow_light_sun_share(VertexOut input, float3 normal) {
+// Part of the surface's light that goes with its sun.
+float snow_light_sun_loss(VertexOut input, float3 normal) {
+    let cut = float(weather_surface.occlusion_size.w >> 24u) / 64.0;
+    if (cut <= 0.0) { return 0.0; }
     let travel = weather_surface.sun_direction.xyz;
     if (travel.y >= 0.0 || weather_surface.sun_direction.w <= 0.0
         || dot(travel, travel) < 1e-6) { return 0.0; }
     let facing = max(dot(normalize(normal), -normalize(travel)), 0.0);
     var visibility = 1.0;
     if ((ENABLE_CASCADED_SHADOWS && shadow_settings.light_direction_enabled.w > 0.5)) {
-        visibility = snow_light_luminance(sun_shadow_transmission(input, normal));
+        visibility = weather_light_luminance(sun_shadow_transmission(input, normal));
     }
-    return facing * visibility;
+    return cut * facing * visibility;
 }
 
 // Share of the surface's own light that comes from the sky: the traced lightmap
-// page (overcast_sky.rs), or, for light without one (vertex-lit, moving brushes,
+// page (weather_light_sky.rs), or, for light without one (vertex-lit, moving brushes,
 // a page still tracing), whether the weather column over it is open.
-float snow_overcast_share(VertexOut input) {
-    let contribution = clamp(weather_surface.wind.z - 1.0, 0.0, 1.0);
+float surface_weather_light_share(VertexOut input) {
+    let contribution = clamp(weather_surface.wind.z - 1.0 - 2.0 * float(surface_weather_light_flags()), 0.0, 1.0);
     if (contribution <= 0.0) { return 1.0; }
     var share = 1.0;
     uint width, height;
-    overcast_sky_share.GetDimensions(width, height);
+    weather_light_sky_share.GetDimensions(width, height);
     if (width > 1u && input.lightmap_uv.x >= 0.0) {
-        share = overcast_sky_share.SampleLevel(lightmap_sampler, input.lightmap_uv, 0.0).r;
+        share = weather_light_sky_share.SampleLevel(lightmap_sampler, input.lightmap_uv, 0.0).r;
     } else if (weather_surface.occlusion_size.z != 0u) {
         // A wall stands on the edge of its own cover: ask for the column it faces.
         let n = normalize(input.world_normal);
@@ -59,14 +75,11 @@ float snow_overcast_share(VertexOut input) {
     return lerp(1.0, clamp(share, 0.0, 1.0), contribution);
 }
 
-// Overcast for every lightmapped surface while snowing. The sun is diffused
-// into the sky: sky hue everywhere, sunlit areas at half their light. Light
-// the sky does not reach (rooms) stays as the map has it.
-float3 snow_light_overcast(VertexOut input, float3 normal, float3 light) {
-    let share = snow_overcast_share(input);
+// Light the sky does not reach (rooms) stays as the map has it.
+float3 surface_weather_light(VertexOut input, float3 normal, float3 light) {
+    let share = surface_weather_light_share(input);
     if (share <= 0.0) { return light; }
-    let sun_share = snow_light_sun_share(input, normal);
-    return lerp(light, snow_light_luminance(light) * (1.0 - 0.5 * sun_share) * snow_light_sky_hue(), share);
+    return weather_light_tint(light, snow_light_sky_hue(), share, snow_light_sun_loss(input, normal));
 }
 
 // Weather snow ground (r_snowGround). MI_Snow_Composite is DefaultLit; UE
@@ -201,11 +214,11 @@ float4 shade_surface(VertexOut vertex) {
             stage_color.rgb * (float3(1.0) - input.color.rgb),
             stage_color.a);
     }
-    // r_snowGroundLight: opaque vertex-lit stages take the overcast too.
-    let vertex_overcast = (material_flags() & (MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)) == (MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)
-        && classic_flags == 0u && snow_overcast_active();
-    if ((vertex_overcast)) {
-        stage_color = float4(snow_light_overcast(input, input.world_normal, stage_color.rgb), stage_color.a);
+    // r_snowWeatherLight: opaque vertex-lit stages take the weather light too.
+    let vertex_weather_light = (material_flags() & (MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)) == (MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_OPAQUE_STAGE)
+        && classic_flags == 0u && surface_weather_light_active() && !surface_weather_light_in_vertex(input);
+    if ((vertex_weather_light)) {
+        stage_color = float4(surface_weather_light(input, input.world_normal, stage_color.rgb), stage_color.a);
     }
     if (((material_flags() & MATERIAL_FLAG_ALPHA_VERTEX) != 0u)) {
         stage_color.a = stage_color.a * input.color.a;
@@ -253,9 +266,13 @@ float4 shade_surface(VertexOut vertex) {
         return float4(selection_color, 1.0);
     }
     // Determine which PBR consumers need the material and tangent frame.
-    let has_pbr_brdf_map = ninja_snow || (material_flags() & (MATERIAL_FLAG_NORMAL_MAP | MATERIAL_FLAG_ROUGHNESS_MAP | MATERIAL_FLAG_METALLIC_MAP | MATERIAL_FLAG_SPECULAR_MAP)) != 0u;
+    let has_pbr_maps = (material_flags() & (MATERIAL_FLAG_NORMAL_MAP | MATERIAL_FLAG_ROUGHNESS_MAP | MATERIAL_FLAG_METALLIC_MAP | MATERIAL_FLAG_SPECULAR_MAP)) != 0u;
+    let has_pbr_brdf_map = ninja_snow || has_pbr_maps;
+    // Baked light: the map's own PBR material, or authored snow (cover 0, layer 1).
+    // Weather snow/sand is lit by ninja_snow_ground_light, the same with r_pbr on or off.
+    let has_baked_pbr = has_pbr_maps || (ninja_snow && snow.cover <= 0.0 && snow.layer > 0.0);
     let static_pbr_path = ENABLE_DELUXE
-        && has_pbr_brdf_map
+        && has_baked_pbr
         && classic_flags == 0u
         && (((material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) != 0u && input.lightmap_uv.x >= 0.0) || vertex_baked_pbr);
     let reflection_pbr_path = (material_flags() & MATERIAL_FLAG_REFLECTION_PROBE) != 0u;
@@ -446,8 +463,8 @@ float4 shade_surface(VertexOut vertex) {
         // color; the snow layer takes it too instead of replacing it unlit.
         var lit_snow = snow;
         if (((material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u)) {
-            if ((snow_overcast_active() && classic_flags == 0u && !vertex_overcast)) {
-                snow_stage = snow_light_overcast(input, input.world_normal, snow_stage);
+            if ((surface_weather_light_active() && classic_flags == 0u && !vertex_weather_light && !surface_weather_light_in_vertex(input))) {
+                snow_stage = surface_weather_light(input, input.world_normal, snow_stage);
             }
             lit_snow.color = snow.color * snow_stage;
         }
@@ -522,9 +539,12 @@ float4 shade_surface(VertexOut vertex) {
     if ((ninja_snow && ENABLE_PBR)) {
         // input.world_normal already contains snow detail. Comparing that
         // normal to itself in rend2_baked_light_factors erases the relief.
-        if ((vertex_baked_pbr && snow.cover > 0.0)) {
-            shared_pbr.geometric_n = normalize(vertex.world_normal);
-        }
+        shared_pbr.geometric_n = normalize(vertex.world_normal);
+        // Weather ground hides the material under it: a snowed-over metal is no metal.
+        shared_pbr.metallic *= 1.0 - snow.cover;
+        shared_pbr.ao = lerp(shared_pbr.ao, 1.0, snow.cover);
+        shared_pbr.f0 = lerp(shared_pbr.f0, float3(0.08 * snow.specular), snow.cover);
+        shared_pbr.baked_f0 = lerp(shared_pbr.baked_f0, float3(0.08 * snow.specular), snow.cover);
         // layer is 1 on authored snow; weather ground blends over the material.
         shared_pbr.n = normalize(lerp(shared_pbr.n, snow.normal, snow.layer));
         shared_pbr.specular_n = weather_reflection_normal(shared_pbr.n, weather);
@@ -579,9 +599,9 @@ float4 shade_surface(VertexOut vertex) {
         if (ENABLE_WATER_CAUSTICS && relight_flags == 0u) {
             lightmap_color += water_caustic_light(input.world_position, input.world_normal);
         }
-        let snow_overcast = snow_overcast_active();
-        if ((snow_overcast && classic_flags == 0u && !snow_before_lightmap)) {
-            lightmap_color = snow_light_overcast(input, input.world_normal, lightmap_color);
+        let weather_light = surface_weather_light_active() && !surface_weather_light_in_lightmap(input);
+        if ((weather_light && classic_flags == 0u && !snow_before_lightmap)) {
+            lightmap_color = surface_weather_light(input, input.world_normal, lightmap_color);
         }
         let unlit_albedo = base.rgb;
         if ((classic_lightmap_only)) {
@@ -590,40 +610,47 @@ float4 shade_surface(VertexOut vertex) {
             base = float4(implicit_lightmap_rgb(base.rgb, lightmap_color), base.a);
         }
         reflection_lighting = lightmap_color;
-        if ((ENABLE_PBR && ENABLE_DELUXE && has_pbr_brdf_map && classic_flags == 0u && !snow_before_lightmap)) {
+        let lit_diffuse = base.rgb;
+        let baked_pbr = ENABLE_PBR && ENABLE_DELUXE && has_baked_pbr && classic_flags == 0u && !snow_before_lightmap;
+        if (baked_pbr) {
             let pbr_lightmap = djk_select(lightmap_color, legacy_rgb_decode(lightmap_color), (pbr_settings.values.w & 2u) != 0u);
             let baked = static_baked_pbr(input, albedo, surface_uv, pbr_lightmap, weather, shared_frame, shared_pbr);
             base = float4(rend2_baked_color(albedo, pbr_lightmap, baked.diffuse_factor, baked.specular, pbr_settings.values.w != 0u), base.a);
             reflection_lighting = baked.ibl_radiance;
         }
-        // Not over the rend2 PBR branch above, which already shades the blended normal.
-        if ((ninja_snow && snow.cover > 0.0 && classic_flags == 0u
-            && (snow_before_lightmap || !(ENABLE_PBR && ENABLE_DELUXE && has_pbr_brdf_map)))) {
+        // Lies over the PBR material above by its cover.
+        if ((ninja_snow && snow.cover > 0.0 && classic_flags == 0u)) {
             var snow_light = lightmap_color;
-            var snow_lit = base.rgb;
-            if (snow_before_lightmap && snow_overcast) {
-                snow_light = snow_light_overcast(input, vertex.world_normal, lightmap_color);
-                snow_lit = lerp(base.rgb, implicit_lightmap_rgb(unlit_albedo, snow_light), snow.cover);
+            var snow_lit = lit_diffuse;
+            if (snow_before_lightmap && weather_light) {
+                snow_light = surface_weather_light(input, vertex.world_normal, lightmap_color);
+                snow_lit = lerp(lit_diffuse, implicit_lightmap_rgb(unlit_albedo, snow_light), snow.cover);
             }
             var shaded = ninja_snow_ground_light(input, vertex.world_normal, snow, snow_lit, snow_light, weather);
             if (snow_before_lightmap) {
                 shaded /= max(lerp(lightmap_color, float3(1.0), snow.cover), float3(1e-3));
             }
-            base = float4(shaded, base.a);
+            base = float4(lerp(base.rgb, shaded, djk_select(1.0, snow.cover, baked_pbr)), base.a);
         }
     }
-    if ((ENABLE_PBR && ENABLE_DELUXE && has_pbr_brdf_map && classic_flags == 0u
-        && vertex_baked_pbr && (material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) == 0u)) {
-        let vertex_lighting = djk_select(input.color.rgb, legacy_rgb_decode(input.color.rgb), pbr_settings.values.w != 0u) * twDirect(input.world_position, input.world_normal);
+    let vertex_lit_diffuse = base.rgb;
+    let vertex_pbr = ENABLE_PBR && ENABLE_DELUXE && has_baked_pbr && classic_flags == 0u
+        && vertex_baked_pbr && (material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) == 0u;
+    if (vertex_pbr) {
+        // The weather light of stage_color above, which this branch replaces.
+        var vertex_light = input.color.rgb;
+        if (vertex_weather_light) { vertex_light = surface_weather_light(input, input.world_normal, vertex_light); }
+        let vertex_lighting = djk_select(vertex_light, legacy_rgb_decode(vertex_light), pbr_settings.values.w != 0u) * twDirect(input.world_position, input.world_normal);
         let baked = static_baked_pbr(input, albedo, surface_uv, vertex_lighting, weather, shared_frame, shared_pbr);
         base = float4(rend2_baked_color(albedo, vertex_lighting, baked.diffuse_factor, baked.specular, pbr_settings.values.w != 0u), base.a);
         reflection_lighting = baked.ibl_radiance;
-    } else if ((vertex_baked_pbr && (material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) == 0u
+    }
+    if ((vertex_baked_pbr && (material_flags() & MATERIAL_FLAG_IMPLICIT_LIGHTMAP) == 0u
         && ninja_snow && snow.cover > 0.0 && classic_flags == 0u)) {
         // BSP-baked models carry irradiance in vertex colors. The diffuse
         // already includes that light. Apply the same snow relief as floors.
-        var shaded = ninja_snow_ground_light(input, vertex.world_normal, snow, base.rgb, snow_stage, weather);
-        base = float4(shaded, base.a);
+        let shaded = ninja_snow_ground_light(input, vertex.world_normal, snow, vertex_lit_diffuse, snow_stage, weather);
+        base = float4(lerp(base.rgb, shaded, djk_select(1.0, snow.cover, vertex_pbr)), base.a);
     }
     if (((material_flags() & MATERIAL_FLAG_EXTRA_STATIC_LIGHTSTYLE) != 0u)) {
         if ((ENABLE_BAKED_SUN_RELIGHT && (lighting_settings.baked_sun_debug_mode.w & (1u << 9u)) != 0u)) {

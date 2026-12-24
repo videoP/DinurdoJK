@@ -445,9 +445,9 @@ impl Renderer {
                     .map(|c| c.original.as_slice());
                 let stage_lightmaps = if inline && !inline_baked_lightmap {
                     live_pages.unwrap_or(world.lightmaps.as_slice())
-                } else { world.lightmaps.as_slice() };
+                } else { world.static_sun.weather_light.lightmaps(&world.lightmaps) };
                 let sky_share = if inline && !inline_baked_lightmap { &[][..] }
-                    else { world.static_sun.overcast.pages.as_slice() };
+                    else { world.static_sun.weather_light.pages.as_slice() };
                 let full_group = |stage: &DrawBatch, fog_buffer: &UniformSlot| {
                     create_world_bind_group(
                         &self.device, &self.surface_layout, &self.white, &self.missing,
@@ -598,7 +598,7 @@ impl Renderer {
             world.inspector_textures.extend(map.replacement_textures.iter().map(inspector_texture_meta));
             let needs_pipelines = world.pipeline_variants.values().any(|variant|
                 world.coarse_batches.iter().any(|batch| !variant.pipelines.contains_key(&batch.source.pipeline)));
-            if needs_pipelines { self.rebuild_world_pipelines(); }
+            if needs_pipelines { self.rebuild_world_pipelines(None); }
             rverbose!(1, "[SHADER REMAP] incremental GPU binding update {:.2} ms, {} changed-stage state(s); cull/PVS/AUTO4 buffers unchanged",
                 started.elapsed().as_secs_f64() * 1000.0, changed);
             return Ok(WorldUploadTimings::default());
@@ -904,7 +904,7 @@ impl Renderer {
         // on the cold command; unchanged formats/geometry never go through it.
         let needs_pipelines = world.pipeline_variants.values().any(|variant|
             world.coarse_batches.iter().any(|batch| !variant.pipelines.contains_key(&batch.source.pipeline)));
-        if needs_pipelines { self.rebuild_world_pipelines(); }
+        if needs_pipelines { self.rebuild_world_pipelines(None); }
         if old_primary_skybox != primary_skybox {
             rverbose!(1, "[SHADER REMAP] primary skybox changed; existing world GPU geometry preserved");
         }

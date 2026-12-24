@@ -17,6 +17,12 @@ use std::{
 
 #[path = "slang_entry_cache.rs"]
 pub mod entry_cache;
+#[path = "slang_reduce.rs"]
+mod reduce;
+#[path = "slang_fill.rs"]
+mod fill;
+#[path = "slang_programs.rs"]
+mod programs;
 #[path = "slang_spirv_store.rs"]
 pub mod spirv_store;
 
@@ -190,6 +196,10 @@ fn make_source(template: &'static str, indexed_lights: bool) -> Source {
 /// The Ninja snow compositions live in the private repository; builds without
 /// it use the checked-in public template.
 fn snow_template(private: jka_ninja::SnowWorldSlang, public: &'static str) -> &'static str {
+    // TEMP-SNOWEXP
+    if let (jka_ninja::SnowWorldSlang::Lean, Ok(path)) = (private, std::env::var("DJK_SNOW_EXP")) {
+        if let Ok(text) = std::fs::read_to_string(&path) { log::warn!("[SNOWEXP] {path}"); return Box::leak(text.into_boxed_str()); }
+    }
     jka_ninja::snow_world_slang(private).unwrap_or(public)
 }
 
@@ -652,6 +662,119 @@ fn pending_stage(device: &wgpu::Device, slot: &[u8; 32], digest: &[u8; 32],
     (stage, false)
 }
 
+/// The ray traced templates keep two macros of the sources they are composed
+/// from: an include guard, and one that picks a receiver's matrix convention.
+/// The dependency index and the reducer read no conditionals, so they are given
+/// the text those two leave.
+fn without_conditionals(text: &str) -> Cow<'_, str> {
+    const MACROS: [&str; 2] = ["DJK_WP03_ROW_REPRESENTED_WORLD_MATRICES", "DJK_WP03_GENERATED_ABI"];
+    if !MACROS.iter().any(|name| text.contains(name)) { return Cow::Borrowed(text); }
+    let mut defined = [false; 2];
+    // Each open conditional: whether its text counts, if it is one of ours.
+    let mut open: Vec<Option<bool>> = Vec::new();
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let mut words = line.trim_end().split(' ');
+        let directive = words.next().filter(|word| word.starts_with('#')).unwrap_or_default();
+        let ours = words.next().and_then(|name| MACROS.iter().position(|macro_name| *macro_name == name));
+        let own = match (directive, ours) {
+            ("#define", Some(name)) => { defined[name] = true; true }
+            ("#undef", Some(name)) => { defined[name] = false; true }
+            ("#ifdef", Some(name)) => { open.push(Some(defined[name])); true }
+            ("#ifndef", Some(name)) => { open.push(Some(!defined[name])); true }
+            ("#if" | "#ifdef" | "#ifndef", _) => { open.push(None); false }
+            ("#else", _) => match open.last_mut() {
+                Some(Some(counts)) => { *counts = !*counts; true }
+                _ => false,
+            },
+            ("#endif", _) => matches!(open.pop(), Some(Some(_))),
+            _ => false,
+        };
+        if !own && !open.contains(&Some(false)) { out.push_str(line); }
+    }
+    Cow::Owned(out)
+}
+
+/// Slang's output as words, ready to store.
+fn stage_words(binary: &[u8], vertex: bool) -> Result<Vec<u32>, String> {
+    if binary.len() < 20 || binary.len() % 4 != 0 {
+        return Err("unaligned or truncated Slang SPIR-V".into());
+    }
+    let mut words: Vec<u32> = binary.chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+    if vertex {
+        decorate_invariant_position(&mut words)?;
+    }
+    Ok(words)
+}
+
+/// What a stage's settings reduce its source to. Stages that come to the same
+/// program, whatever their settings and however their source was edited, share
+/// one compile of it.
+struct Program {
+    id: [u8; 32],
+    source: String,
+    /// The settings the source leaves open, for [`fill`].
+    late: Vec<(u32, u32)>,
+    /// Held until the stage is stored, so a second one never finds neither.
+    code: programs::Code,
+}
+
+impl Program {
+    fn new(route: FragmentSource, vertex: bool, entry: &str, text: &str, defines: &BTreeMap<String, String>) -> Option<Self> {
+        let _profile = crate::slang_runtime::ShaderProfile::new("slang.reduce");
+        let reduce::Reduced { source, late } = reduce::reduce(text, entry, defines)?;
+        let identity = compiler_digest(route, vertex, entry, &Sha256::digest(source.as_bytes()).into(), &BTreeMap::new(), true);
+        let id = Sha256::new().chain_update(b"djk/slang-program-v1\0").chain_update(identity).finalize().into();
+        Some(Self { id, source, late, code: programs::building(&id) })
+    }
+
+    /// The stage's unmapped SPIR-V, and whether Slang had to run for it.
+    fn build(&self, root: Option<&std::path::Path>, route: FragmentSource, entry: &str, stage: Stage,
+        key_defines: &BTreeMap<String, String>) -> Result<(Vec<u32>, bool), String> {
+        let mut held = match self.code.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _wait = crate::slang_runtime::ShaderProfile::new("spv.program_wait");
+                let _pause = crate::pipeline_jobs::PermitPause::begin();
+                self.code.lock().unwrap_or_else(|p| p.into_inner())
+            }
+        };
+        let mut compiled = false;
+        let code = if let Some(code) = &*held { code.clone() } else {
+            // A program with open settings has a slot of its own: the stage's,
+            // without those settings. Like any slot it holds one version, so an
+            // edit replaces the code instead of adding to it.
+            let shelf = root.filter(|_| !self.late.is_empty()).map(|root| {
+                let mut defines = key_defines.clone();
+                for (open, _) in &self.late { defines.insert(format!("DJK_{}", reduce::LATE[*open as usize]), "open".into()); }
+                (root, root.join(format!("{}.spv", hex_id(&slot_digest(route, entry, &defines, false)))))
+            });
+            let own = shelf.as_ref().and_then(|(root, path)| Some(read_stored(root, path, &self.id, None, false)?.0));
+            let stored = own.is_some();
+            let code: Arc<[u32]> = if let Some(code) = own.or_else(|| programs::find(root?, &self.id)) { code } else {
+                compiled = true;
+                crate::slang_runtime::compile_validated(&self.source, entry, stage, &BTreeMap::new(), FLAGS, route.profile(), VERSION, false, |binary| {
+                    let words = stage_words(&binary, matches!(stage, Stage::Vertex))?;
+                    validate_fragment(&words, route)?;
+                    Ok(words)
+                })?.0
+            }.into();
+            if let (false, Some((root, path))) = (stored, &shelf) {
+                let bytes: Vec<u8> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+                spirv_store::write(root, path, &self.id, &bytes);
+                programs::record(root, &self.id, &bytes);
+            }
+            held.insert(code).clone()
+        };
+        drop(held);
+        if self.late.is_empty() { return Ok((code.to_vec(), compiled)); }
+        let target = if route.is_rt() { spirv_tools::TargetEnv::Vulkan_1_2 } else { spirv_tools::TargetEnv::Vulkan_1_1 };
+        Ok((fill::fill(&code, &self.late, matches!(stage, Stage::Vertex), target)?, compiled))
+    }
+}
+
 pub(super) fn prepare_stage(
     device: &wgpu::Device, stage: Stage, route: FragmentSource, entry: &str,
     constants: &[(&str, f64)], map: &BindingMap,
@@ -697,16 +820,17 @@ pub(super) fn prepare_stage(
         Cow::Owned(text) => Sha256::digest(text.as_bytes()).into(),
         Cow::Borrowed(_) => source.digest,
     };
+    let plain = without_conditionals(&text);
     // Generated material text is variant-specific. Ordinary templates share a
     // lazily built index per stage for the lifetime of this process.
     let fingerprint = if matches!(route, FragmentSource::Generated(..)) {
-        entry_cache::Index::new(&text).and_then(|index| index.fingerprint(entry, &defines))
+        entry_cache::Index::new(&plain).and_then(|index| index.fingerprint(entry, &defines))
     } else {
         let index = if vertex { &source.vertex_index } else { &source.fragment_index };
-        index.get_or_init(|| entry_cache::Index::new(&text)).as_ref()
+        index.get_or_init(|| entry_cache::Index::new(&plain)).as_ref()
             .and_then(|index| index.fingerprint(entry, &defines))
     };
-    if fingerprint.is_none() && !route.is_rt() {
+    if fingerprint.is_none() {
         // Correct but slow: every setting and any template edit then recompiles
         // this stage. Say so, or a new template construct can disable it unseen.
         static REPORTED: std::sync::Once = std::sync::Once::new();
@@ -742,7 +866,8 @@ pub(super) fn prepare_stage(
         let _reuse = crate::slang_runtime::ShaderProfile::new("spv.stage_ready");
         return result.clone();
     }
-    let mut wait = shared.then(|| crate::slang_runtime::ShaderProfile::new("spv.stage_wait"));
+    let mut wait = shared.then(|| (crate::slang_runtime::ShaderProfile::new("spv.stage_wait"),
+        crate::pipeline_jobs::PermitPause::begin()));
     let result = pending.result.get_or_init(|| {
         drop(wait.take());
         // Only the initializer pins a module. Never retain failures or
@@ -770,6 +895,14 @@ pub(super) fn prepare_stage(
                     if linked { actual_digest = linked_digest?; }
                     Some(words)
                 });
+            let from_program = |program: &Program| -> Result<_, String> {
+                let (unmapped, compiled) = program.build(root.as_deref(), route, entry, stage, key_defines)?;
+                let mut words = unmapped.clone();
+                remap_bindings(&mut words, map)?;
+                validate_fragment(&words, route)?;
+                Ok((unmapped, words, compiled))
+            };
+            let program = existing.is_none().then(|| Program::new(route, vertex, entry, &plain, &defines)).flatten();
             if let Some(words) = existing {
                 (words, true)
             } else if let Some((unmapped, words, linked)) = root.as_ref().and_then(|root| {
@@ -810,16 +943,32 @@ pub(super) fn prepare_stage(
                     }
                 }
                 (words, true)
+            } else if let Some((unmapped, words, compiled)) = program.as_ref().and_then(|program| from_program(program)
+                .inspect_err(|error| eprintln!("[SLANG REDUCE] route={} entry={entry}: compiling the full source instead: {error}", route.name()))
+                .ok()) {
+                let unmapped: Vec<u8> = unmapped.iter().flat_map(|word| word.to_le_bytes()).collect();
+                if let (Some(root), Some(path)) = (&root, &path) {
+                    let written = spirv_store::write(root, path, &digest, &unmapped);
+                    if !vertex && !bridge {
+                        retire_replaced(written.orphaned.as_deref(), map);
+                    }
+                    let record = miss_record(route, entry, &source_digest, key_defines, dependency_key);
+                    if !written.saved {
+                        eprintln!("[SLANG CACHE MISS] route={} entry={entry}: cache write failed", route.name());
+                    } else if compiled {
+                        report_miss(root, &id, &record);
+                    } else {
+                        rverbose!(1, "[SLANG REUSE] route={} entry={entry}: this program is already built", route.name());
+                        let _ = std::fs::write(root.join(format!("{id}.key")), record.join("\n"));
+                    }
+                    if let Some(program) = program.as_ref().filter(|program| program.late.is_empty()) {
+                        programs::record(root, &program.id, &unmapped);
+                    }
+                }
+                (words, !compiled)
             } else {
                 let prepare = |binary: Vec<u8>| -> Result<_, String> {
-                    if binary.len() < 20 || binary.len() % 4 != 0 {
-                        return Err("unaligned or truncated Slang SPIR-V".into());
-                    }
-                    let mut words: Vec<u32> = binary.chunks_exact(4)
-                        .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
-                    if vertex {
-                        decorate_invariant_position(&mut words)?;
-                    }
+                    let mut words = stage_words(&binary, vertex)?;
                     let unmapped: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
                     remap_bindings(&mut words, map)?;
                     validate_fragment(&words, route)?;
@@ -827,6 +976,9 @@ pub(super) fn prepare_stage(
                 };
                 if let Some(error) = remembered_compile_failure(&digest) {
                     return Err(error);
+                }
+                if program.is_none() {
+                    eprintln!("[SLANG REDUCE] route={} entry={entry}: unknown source shape, compiling the full source", route.name());
                 }
                 let ((unmapped, words), linked) = crate::slang_runtime::compile_validated(
                     &text, entry, stage, &defines, FLAGS, route.profile(), VERSION, linked_digest.is_some(), prepare)

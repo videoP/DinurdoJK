@@ -9,13 +9,13 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
-struct Token<'a> {
-    text: &'a str,
-    start: usize,
-    end: usize,
+pub(super) struct Token<'a> {
+    pub text: &'a str,
+    pub start: usize,
+    pub end: usize,
 }
 
-fn ident(s: &str) -> bool {
+pub(super) fn ident(s: &str) -> bool {
     let mut b = s.bytes();
     b.next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
         && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
@@ -77,7 +77,7 @@ fn tokens(source: &str) -> Option<Vec<Token<'_>>> {
     Some(out)
 }
 
-fn matching(t: &[Token<'_>], start: usize, open: &str, close: &str) -> Option<usize> {
+pub(super) fn matching(t: &[Token<'_>], start: usize, open: &str, close: &str) -> Option<usize> {
     let mut depth = 0usize;
     for (i, token) in t.iter().enumerate().skip(start) {
         if token.text.starts_with('#') { return None; }
@@ -99,9 +99,16 @@ fn function_name<'a>(t: &[Token<'a>]) -> Option<&'a str> {
             t[4].text != ")" || t[5].text != "]" { return None; }
         &t[6..]
     } else { t };
-    if t.len() < 4 || !ident(t[0].text) || !ident(t[1].text) || t[2].text != "(" { return None; }
-    let close = matching(t, 2, "(", ")")?;
-    if t[3..close].iter().any(|x| matches!(x.text, "=" | "{" | "}")) { return None; }
+    if t.len() < 4 || !ident(t[0].text) || !ident(t[1].text) { return None; }
+    // `name<T : Interface>(`: overloads share the name, as without parameters.
+    let open = if t[2].text == "<" {
+        let end = t.iter().position(|x| x.text == ">")?;
+        if !t[3..end].iter().all(|x| ident(x.text) || matches!(x.text, ":" | ",")) { return None; }
+        end + 1
+    } else { 2 };
+    if t.get(open)?.text != "(" { return None; }
+    let close = matching(t, open, "(", ")")?;
+    if t[open + 1..close].iter().any(|x| matches!(x.text, "=" | "{" | "}")) { return None; }
     let tail = &t[close+1..];
     if !tail.is_empty() && !(tail.len() == 2 && tail[0].text == ":" && ident(tail[1].text)) {
         return None;
@@ -155,21 +162,23 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|word| ident(word))
 }
 
-struct Item {
+pub(super) struct Item {
     digest: [u8; 32],
     refs: BTreeSet<String>,
-    name: Option<String>,
-    body: bool,
+    pub name: Option<String>,
+    pub body: bool,
+    /// Range in the source's tokens.
+    pub span: (usize, usize),
 }
 
 pub(super) struct Index {
-    items: Vec<Item>,
-    by_name: BTreeMap<String, Vec<usize>>,
+    pub items: Vec<Item>,
+    pub by_name: BTreeMap<String, Vec<usize>>,
     defaults: BTreeSet<String>,
-    override_names: BTreeMap<String, String>,
+    pub override_names: BTreeMap<String, String>,
     /// `#ifndef` regions indexed as active because the source never defines
     /// these. A compile that does define one has no fingerprint.
-    guards: BTreeSet<String>,
+    pub guards: BTreeSet<String>,
 }
 
 pub(super) struct Fingerprint {
@@ -179,6 +188,11 @@ pub(super) struct Fingerprint {
 
 impl Index {
     pub fn new(source: &str) -> Option<Self> {
+        Self::parse(source).map(|(index, _)| index)
+    }
+
+    /// The index and the tokens its item spans refer to.
+    pub fn parse(source: &str) -> Option<(Self, Vec<Token<'_>>)> {
         let t = tokens(source)?;
         let mut result = Self { items: Vec::new(), by_name: BTreeMap::new(),
             defaults: BTreeSet::new(), override_names: BTreeMap::new(), guards: BTreeSet::new() };
@@ -291,13 +305,13 @@ impl Index {
             }
             let digest = Sha256::digest(source.get(t[start].start..t[i-1].end)?.as_bytes()).into();
             if let Some(n) = &name { result.by_name.entry(n.clone()).or_default().push(result.items.len()); }
-            result.items.push(Item { digest, refs, name, body });
+            result.items.push(Item { digest, refs, name, body, span: (start, i) });
         }
         // A default the block already set would ignore the compile's own value.
         if open_guards != 0 || result.defaults.iter().any(|name| namespace_macros.contains(name.as_str())) {
             return None;
         }
-        Some(result)
+        Some((result, t))
     }
 
     pub fn fingerprint(&self, entry: &str, defines: &BTreeMap<String, String>) -> Option<Fingerprint> {

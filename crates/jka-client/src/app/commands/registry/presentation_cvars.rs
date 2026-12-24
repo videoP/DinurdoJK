@@ -118,8 +118,8 @@ app_cvars! {
         runtime: super::hud::APP_DRAW_FPS.copy(),
         config: CvarBinding {
                 load_video: Some(|settings, _, value, _| {
-                    if let Ok(value) = value.parse::<u8>() {
-                        settings.draw_fps = crate::performance::overlay::sanitize(value);
+                    if let Some(value) = value.parse::<u16>().ok().filter(|v| *v <= crate::performance::overlay::ALL) {
+                        settings.draw_fps = value;
                     }
                 }),
                 archive: Some((32, |state| {

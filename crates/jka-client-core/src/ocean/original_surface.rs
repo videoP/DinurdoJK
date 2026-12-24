@@ -970,6 +970,12 @@ pub fn near_plane_reach(camera: &crate::camera::Camera, width: u32, height: u32)
     camera.near_distance() * (1.0 + tan_half_fov_y * (1.0 + aspect * aspect).sqrt())
 }
 
+/// The layout handle also identifies the wave resource generation. A late
+/// result from a recreated ocean cannot replace the new surface.
+fn surface_job(config: SurfaceConfig, waves: &wgpu::BindGroupLayout) -> crate::pipeline_jobs::PipelineJobKey {
+    crate::pipeline_jobs::PipelineJobKey::new("native-ocean-surface", 0, crate::pipeline_jobs::hash_config(&(config, waves)))
+}
+
 impl OceanGpu {
     /// Prepare the native surface independently of the atmosphere. Until this
     /// returns true, the host must draw the authored water and its optics.
@@ -981,7 +987,6 @@ impl OceanGpu {
         target: (u32, u32, u32, wgpu::TextureFormat),
         sky_faces: Option<[&wgpu::TextureView; 6]>,
     ) -> bool {
-        use crate::pipeline_jobs::{hash_config, PipelineJobKey};
         if self.settings.backend != 4 && (self.tidewater.is_some() || self.tidewater_failed.is_some()) {
             self.cancel_tidewater(jobs);
             self.tidewater_failed = None;
@@ -998,7 +1003,7 @@ impl OceanGpu {
             if self.settings.backend == 4 {
                 return self.ensure_tidewater(jobs, device, queue, target);
             }
-            return true;
+            return self.ensure_lakes(jobs, device, queue, target);
         }
         let config = SurfaceConfig::new(target, self.settings);
         let Some(blue) = self.blue_water.as_mut() else { return false; };
@@ -1024,16 +1029,28 @@ impl OceanGpu {
             jobs.cancel_slot("coast-optimized-fft", 0);
             jobs.cancel_slot("ninja-vortex", 0);
         }
-        // The layout handle also identifies the wave resource generation. A
-        // late result from a recreated ocean cannot replace the new surface.
-        let key = PipelineJobKey::new("native-ocean-surface", 0,
-            hash_config(&(config, blue.surface_waves.layout())));
-        if let Some(surface) = jobs.take_ready::<SurfaceRenderer>(key) {
+        if let Some(surface) = jobs.take_ready::<SurfaceRenderer>(surface_job(config, blue.surface_waves.layout())) {
             blue.original_surface = Some(surface);
             rverbose!(1, "[ENVIRONMENT READY] ocean surface activated at frame boundary {config:?}");
             return true;
         }
-        if jobs.is_compiling(key) { return false; }
+        self.request_original_surface(jobs, device, queue, target, sky_faces);
+        false
+    }
+
+    /// Build the Blue Water surface for `target` on a worker; `ensure_original_surface` installs it.
+    pub(super) fn request_original_surface(
+        &self,
+        jobs: &mut crate::pipeline_jobs::PipelineJobManager,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: (u32, u32, u32, wgpu::TextureFormat),
+        sky_faces: Option<[&wgpu::TextureView; 6]>,
+    ) {
+        let config = SurfaceConfig::new(target, self.settings);
+        let Some(blue) = self.blue_water.as_ref().filter(|_| !self.original_surface_ready(target)) else { return };
+        let key = surface_job(config, blue.surface_waves.layout());
+        if jobs.is_compiling(key) { return; }
         let (device, queue, waves) = (device.clone(), queue.clone(), blue.surface_waves.layout().clone());
         let sky_faces = sky_faces.map(|faces| faces.map(Clone::clone));
         jobs.request(key, "native ocean surface", move || {
@@ -1043,11 +1060,11 @@ impl OceanGpu {
                 started.elapsed().as_secs_f64() * 1000.0);
             surface
         });
-        false
     }
 
     pub fn original_surface_ready(&self, target: (u32, u32, u32, wgpu::TextureFormat)) -> bool {
         if self.settings.backend == 4 { return self.tidewater_ready((target.2, target.3)); }
+        if self.settings.backend == 3 { return self.lakes_ready((target.2, target.3)); }
         self.settings.backend != 2 || self.blue_water.as_ref()
             .and_then(|blue| blue.original_surface.as_ref())
             .is_some_and(|surface| surface.config.can_reuse_renderer(SurfaceConfig::new(target, self.settings)))

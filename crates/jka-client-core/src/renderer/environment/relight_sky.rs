@@ -15,7 +15,7 @@ pub(in crate::renderer) struct Slot {
     /// Engine-space upward diffuse irradiance for the analytic Vanilla model cube.
     vanilla_rgb: [f32; 3],
     model_key: u64,
-    direct_key: Option<[u32; 5]>,
+    direct_key: Option<[u32; 6]>,
     tint_pipeline: Option<wgpu::ComputePipeline>,
 }
 
@@ -75,7 +75,7 @@ fn authored_atlas(layout: CubeUvLayout, rgb: [f32; 3]) -> Vec<u16> {
 impl Renderer {
     pub(in crate::renderer) fn uses_resolved_sky_slot(&self) -> bool {
         self.sky_backend == 0 || self.relight_sky_color_mode != 0 || self.relight_sun_color_mode != 0
-            || (self.sun_override && self.snow_light_weight() > 0.0)
+            || (self.sun_override && (self.snow_light_weight() > 0.0 || self.weather_sun_cut() > 0.0))
     }
 
     /// Chromaticity for native sky atlases: the sky colour override, shifted
@@ -131,7 +131,7 @@ impl Renderer {
         let color = self.relit_native_sky_tint().map(|c| c.map(f32::to_bits));
         let solar = (self.relight_sun_color_mode != 0).then(|| self.relit_sun().color.map(f32::to_bits));
         Some(hash_config(&(0x52454c4954474854u64, self.sky_backend, base, color, solar, self.relight_sun_color_mode,
-            self.snow_light_key())).max(1))
+            (self.snow_light_key(), self.weather_sun_cut().to_bits()))).max(1))
     }
 
     /// Publish an immutable lighting snapshot at a frame boundary. Vanilla
@@ -142,10 +142,11 @@ impl Renderer {
             let [r, g, b] = self.relit_sun().color.map(f32::to_bits);
             // The snow light also scales intensity; refresh when it toggles.
             let snow = self.snow_light_key();
-            let direct_key = [r, g, b, snow as u32, (snow >> 32) as u32];
+            let direct_key = [r, g, b, snow as u32, (snow >> 32) as u32, self.weather_sun_cut().to_bits()];
             if self.relight_sky.direct_key != Some(direct_key) {
                 self.relight_sky.direct_key = Some(direct_key);
                 self.update_lighting_settings();
+                self.update_grass_environment();
             }
         } else { self.relight_sky.direct_key = None; }
         if self.relight_sky.backend != self.sky_backend {
@@ -183,6 +184,7 @@ impl Renderer {
         let color = self.relit_native_sky_tint();
         let mut light = match self.native_relight_sky_light() { Some(light) => light, None => return };
         if !light.night { light.color = Vec3::from_array(sun.color); }
+        light.intensity *= self.relight_weather_fraction();
         let solar_dir = -Vec3::from_array(self.active_sun().direction);
         let moon_dir = self.blue_water_moon_toward().unwrap_or(Vec3::Y);
         let phase = self.blue_water_environment.moon_phase;

@@ -29,6 +29,7 @@ struct EntityLightingSettings {
 };
 [[vk::binding(2, 1)]] ConstantBuffer<EntityLightingSettings> entity_lighting : register(b2, space1);
 #include "djk_shared/interface__InstanceIn_e855cf8278d6.slang"
+#include "djk_shared/electro.slang"
 
 struct VertexOut {
     float4 clip_position : SV_Position;
@@ -151,7 +152,12 @@ VertexOut vs_main(InstanceIn input, uint vertex_index : SV_VulkanVertexID) {
     output.world_position = world;
 
     output.lightning_layer = max(-input.origin.w, 0.0);
-    output.lightning_time = 0.0;
+    // For analytic strands this is the projected half length in radii.
+    output.lightning_time = input.left.w;
+    if (input.origin.w <= -7.0) {
+        // Each link covers its own part of one continuous Shadertoy canvas.
+        output.uv = float2(input.up.w + uvs[vertex_index].y * input.color.a, uvs[vertex_index].x);
+    }
     return output;
 }
 
@@ -188,6 +194,36 @@ float4 fogged(float4 color, float3 world_position, bool fog_to_black) {
 float4 energy_color(VertexOut input, float4 tex, bool fog_black) {
     if (input.lightning_layer < 0.5) {
         return fogged(tex * input.color, input.world_position, fog_black);
+    }
+
+    [branch] if (input.lightning_layer > 6.5) {
+        let rgb = electroColor(input.uv, 9.0 / 16.0, input.lightning_time);
+        // Shadertoy ends at the viewport. In world space let the outer
+        // haze taper into the two attachments without losing the core.
+        let endDistance = min(input.uv.x, 1.0 - input.uv.x);
+        let fadeWidth = 0.003 + 0.52 * abs(input.uv.y - 0.5);
+        let mask = smoothstep(0.0, fadeWidth, endDistance);
+        return fogged(float4(rgb * input.color.rgb * mask, 1.0), input.world_position, fog_black);
+    }
+    if (input.lightning_layer > 5.5) {
+        // Distance to a finite segment. Round caps join successive kinks.
+        // Stock blueLine uses ONE/ONE so radiance must include the gain.
+        let p = 2.0 * input.uv - 1.0;
+        let extent = input.lightning_time;
+        let cap = max(abs(p.y) * (extent + 1.0) - extent, 0.0);
+        let d = length(float2(p.x, cap));
+        let x = d * 15.0;
+        let pixel = fwidth(p.x) * 7.5;
+        let variance = 1.0 + pixel * pixel;
+        let core = exp(-x*x / variance) * rsqrt(variance);
+        let skin = 1.0 / (1.0 + 0.29*x*x);
+        let haze = exp(-d * 4.0) * smoothstep(0.0, 1.0, extent);
+        let tint = input.color.rgb;
+        let peak = max(tint.r, max(tint.g, tint.b));
+        let hot = lerp(tint, float3(peak), input.color.a);
+        let radiance = hot * (1.85*core) + tint * (0.74*skin + 0.24*haze);
+        let edge = 1.0 - smoothstep(0.65, 1.0, d);
+        return fogged(float4(radiance * edge, saturate(core + skin + haze) * edge), input.world_position, fog_black);
     }
 
     let flare = input.lightning_layer > 4.5;

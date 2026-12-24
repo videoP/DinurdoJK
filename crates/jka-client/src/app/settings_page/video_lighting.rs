@@ -214,25 +214,12 @@ impl App {
             });
         }
 
-        if world_gi || dynamic_gi {
+        if dynamic_gi || (world_gi && mode != 1) {
             rows.section("GI status & tuning");
-            rows.note("Method 4: independent realtime world/dynamic histories. Cached World GI automatically uses a persistent sparse path-traced bake; its live dynamic companion uses method 4.", Tone::Faint);
-            if world_gi && mode == 1 && dynamic_gi {
-                rows.note("Cached world bounce remains resident while transient surfel GI starts and stops.", Tone::Faint);
-            }
-            if world_gi && mode != 2 {
-                rows.note("World bounce may overlap indirect light already in the authored lightmap.", Tone::Faint);
-            }
-            if world_gi && mode == 1 {
-                rows.note("Cached World GI uses an independent lightmap receiver; fragment mode 5 is supported. First enable may require the pending renderer update; toggling with a prepared hit table is live.", Tone::Faint);
-            }
-            if dynamic_gi || (world_gi && mode != 1) {
-                rows.note("Realtime shaded GI still requires hardware ray queries and fragment mode 1. Cached World GI is independent.", Tone::Faint);
-            }
+            rows.note("Realtime shaded GI needs hardware ray queries and fragment mode 1.", Tone::Faint);
             if developer {
                 if world_gi && mode == 1 {
                     if dynamic_gi {
-                        rows.note("Realtime receiver: Surfels: lightmap space (method 4).", Tone::Faint);
                         rows.subsettings(|rows| self.gi_detail_rows(rows, developer, 4));
                     }
                 } else {

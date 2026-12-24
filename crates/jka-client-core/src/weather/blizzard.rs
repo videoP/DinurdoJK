@@ -527,6 +527,18 @@ impl BlizzardSystem {
         }
     }
 
+    /// Request the pipelines in use for another scene target. After the usual rebuild
+    /// the owner finds them by their job key.
+    pub fn prewarm_scene_target(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32,
+    ) {
+        if !matches!(self.draw, Slot::Ready(_)) { return; }
+        let current = (self.format, self.samples, std::mem::replace(&mut self.draw, Slot::Pending));
+        (self.format, self.samples) = (format, samples);
+        self.ensure_pipelines(jobs, device);
+        (self.format, self.samples, self.draw) = current;
+    }
+
     /// The next enabled frame starts from an empty pool.
     pub fn suspend(&mut self) {
         self.reset = true;

@@ -505,7 +505,7 @@ impl DynamicModelRenderer {
             entity_ambient_lighting: EntityAmbientLightingMode::default(),
             entity_sun_relight: None,
             classic_light_linear: false,
-            entity_snow_overcast: None,
+            entity_weather_light: None,
             entity_dlights: Vec::new(),
             studio_lights: Vec::new(),
             studio_environment:None,
@@ -545,6 +545,7 @@ impl DynamicModelRenderer {
             legacy_scene_alias: false,
             legacy_scene_resolve: None,
             legacy_blend: None,
+            legacy_blend_passes: None,
             legacy_blend_pipelines: Default::default(),
             studio_capture_pipelines: Default::default(),
             model_glow_pipelines: Default::default(),
@@ -1366,15 +1367,15 @@ impl DynamicModelRenderer {
         self.write_entity_lighting(queue);
     }
 
-    /// `r_snowGroundLight`: the hue and cover for CPU classic light (EntityLightMemo)
+    /// `r_snowWeatherLight`: the hue and cover for CPU classic light (EntityLightMemo)
     /// and the relight sky gain in model_lighting.slang. Uploads only on change.
-    pub(in crate::renderer) fn set_snow_overcast(&mut self, queue: &wgpu::Queue, overcast: Option<super::types::EntityOvercast>) {
-        if overcast == self.entity_snow_overcast {
+    pub(in crate::renderer) fn set_weather_light(&mut self, queue: &wgpu::Queue, weather_light: Option<super::types::EntityWeatherLight>) {
+        if weather_light == self.entity_weather_light {
             return;
         }
-        let packed = overcast.as_ref().map_or([0.0; 4], |o| [o.hue[0], o.hue[1], o.hue[2], 1.0 + o.contribution]);
-        self.entity_snow_overcast = overcast;
-        queue.write_buffer(&self.entity_lighting_buffer, super::types::ENTITY_SNOW_OVERCAST_OFFSET,
+        let packed = weather_light.as_ref().map_or([0.0; 4], |o| [o.hue[0], o.hue[1], o.hue[2], 1.0 + o.contribution]);
+        self.entity_weather_light = weather_light;
+        queue.write_buffer(&self.entity_lighting_buffer, super::types::ENTITY_WEATHER_LIGHT_OFFSET,
             bytemuck::bytes_of(&packed));
     }
 

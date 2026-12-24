@@ -1,9 +1,57 @@
 //! Method 4 source separation. Only the final receiver is combined; the two
 //! transport histories never sample one another. The existing BSP/model ABI
 //! is retained. A later cached World GI producer can replace the world lane.
-use super::{forward::Forward, preview::{PreviewKey, SinglePreview}, rnm_bake::BakeSource};
-use crate::renderer::{GpuImage, WorldGpu, screen_slang::ComputeProgram};
+use super::{forward::Forward, preview::{PreviewKey, SinglePreview}, rnm_bake::BakeSource, static_scene::StaticScene};
+use crate::pipeline_jobs::{PipelineJobKey, PipelineJobManager};
+use crate::renderer::{GI_DYNAMIC, GI_WORLD, GpuImage, WorldGpu, screen_slang::ComputeProgram, static_ao::types::StaticAoLightmapTriangle};
+use std::sync::Arc;
 use wgpu::util::DeviceExt;
+
+/// Pipeline job family of the lanes (slots `GI_WORLD`, `GI_DYNAMIC`) and their
+/// composition (slot `BOTH`). A lane rasterizes the map's luxels, places its probes
+/// and makes about 20 pipelines: close to a second with everything cached.
+const JOB: &str = "live gi";
+const BOTH: u8 = GI_WORLD | GI_DYNAMIC;
+
+/// Drops what is still being built, for a cache that goes away.
+pub(super) fn cancel_jobs(jobs: &mut PipelineJobManager) {
+    for slot in [GI_WORLD, GI_DYNAMIC, BOTH] { jobs.cancel_slot(JOB, u32::from(slot)); }
+}
+
+/// The map data a lane is built from, held by the worker that builds it.
+struct LaneSource {
+    triangles: Arc<Vec<StaticAoLightmapTriangle>>,
+    sizes: Arc<Vec<[u32;2]>>,
+    visibility: Option<jka_assets::bsp::Visibility>,
+    grid: Option<([f32;3],[f32;3],[u32;3])>,
+    scene: Option<Arc<StaticScene>>,
+}
+impl LaneSource {
+    fn new(world: &WorldGpu) -> Option<Self> {
+        let source = world.static_ao_source.as_ref()?;
+        Some(Self { triangles: source.lightmap_triangles.clone(), sizes: source.lightmap_sizes.clone(),
+            visibility: world.visibility.clone(), grid: world.entity_light_grid.as_ref().map(|grid| grid.layout()),
+            scene: world.rc_static_scene.clone() })
+    }
+    fn bake(&self) -> BakeSource<'_> {
+        BakeSource { triangles: &self.triangles, sizes: &self.sizes, visibility: self.visibility.as_ref(), grid: self.grid }
+    }
+}
+/// `build` with its validation errors. Error scopes belong to the calling thread.
+fn validated<T>(device: &wgpu::Device, build: impl FnOnce() -> Result<T,String>) -> Result<T,String> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let result = build();
+    match crate::renderer::block_on(scope.pop()) { Some(error) => Err(error.to_string()), None => result }
+}
+/// Takes the finished job, or queues it. A worker that died on it is not asked again.
+fn poll_job<T: Send + 'static>(jobs: &mut PipelineJobManager, key: PipelineJobKey, build: impl FnOnce() -> Result<Box<dyn FnOnce() -> Result<T,String> + Send>,&'static str>) -> Option<Result<T,String>> {
+    if let Some(result) = jobs.take_ready::<Result<T,String>>(key) { return Some(result); }
+    if jobs.is_compiling(key) { return None; }
+    match build() {
+        Ok(build) => (!jobs.request(key, "live GI", build)).then(|| Err("setup worker stopped".into())),
+        Err(error) => Some(Err(error.into())),
+    }
+}
 
 pub(in crate::renderer) fn program() -> ComputeProgram {
     ComputeProgram::new("gi_hybrid", include_str!("hybrid.slang"))
@@ -67,16 +115,30 @@ pub(super) struct Combined {
     pack: wgpu::ComputePipeline,
     pub(super) rebuild: bool,
 }
+/// One lane's receiver images, as handles the composing worker can hold.
+struct Receivers {
+    atlas: wgpu::Texture,
+    pages: usize,
+    layout: [u32;4],
+    material: Option<(wgpu::Texture,wgpu::Texture)>,
+    probes: Option<([f32;3],f32)>,
+    entity: Option<wgpu::Texture>,
+    entity_layout: Option<([f32;3],[f32;3],[u32;3])>,
+}
+impl Receivers {
+    fn new(lane: &SinglePreview) -> Option<Self> {
+        let lane = lane.surfel()?;
+        let (_, pages) = lane.atlas_pages()?;
+        Some(Self { atlas: pages.first()?._texture.clone(), pages: pages.len(), layout: lane.atlas_layout(),
+            material: lane.material_images(), probes: lane.probe_volume(),
+            entity: lane.entity_probe_texture().cloned(), entity_layout: lane.entity_probe_layout() })
+    }
+}
 impl Combined {
-    fn new(device: &wgpu::Device, world: &SinglePreview, dynamic: &SinglePreview) -> Result<Self,String> {
-        let w = world.surfel().ok_or("world GI is not surfel")?;
-        let d = dynamic.surfel().ok_or("dynamic GI is not surfel")?;
-        let (_, wp) = w.atlas_pages().ok_or("missing world GI atlas")?;
-        let (_, dp) = d.atlas_pages().ok_or("missing dynamic GI atlas")?;
-        let a = &wp.first().ok_or("empty world GI atlas")?._texture;
-        let b = &dp.first().ok_or("empty dynamic GI atlas")?._texture;
+    fn new(device: &wgpu::Device, w: Receivers, d: Receivers) -> Result<Self,String> {
+        let (a, b) = (&w.atlas, &d.atlas);
         let size = a.size();
-        if wp.len() != dp.len() || size != b.size() || w.atlas_layout() != d.atlas_layout() { return Err("GI atlas layouts differ".into()); }
+        if w.pages != d.pages || size != b.size() || w.layout != d.layout { return Err("GI atlas layouts differ".into()); }
         // A third atlas is only required while both source classes are used.
         // Bound this intermediate separately; large packed experiments can
         // use a single source until independent shading bindings are added.
@@ -84,11 +146,11 @@ impl Combined {
         if bytes > 256*1024*1024 { return Err("combined GI receiver exceeds 256 MiB limit".into()); }
         let texture = image(device, size, wgpu::TextureDimension::D2);
         let output = array_view(&texture);
-        let packed = w.atlas_layout()[0] != 0;
-        let pages = (0..wp.len()).map(|i| GpuImage::new(texture.clone(), texture.create_view(&wgpu::TextureViewDescriptor {
+        let packed = w.layout[0] != 0;
+        let pages = (0..w.pages).map(|i| GpuImage::new(texture.clone(), texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array), base_array_layer: if packed {0} else {i as u32}, array_layer_count: Some(1), ..Default::default()
         }))).collect();
-        let (probes, forward_images) = match (w.material_images(), d.material_images(), w.probe_volume(), d.probe_volume()) {
+        let (probes, forward_images) = match (w.material, d.material, w.probes, d.probes) {
             (Some((wa, unused)),Some((da,_)),Some(wl),Some(dl)) if wl == dl => {
                 let packed = PackedVolume::new(device,&wa,&da)?;
                 let images = Some((packed.texture.clone(),unused));
@@ -97,7 +159,7 @@ impl Combined {
             (None,None,None,None) => (None,None),
             _ => return Err("GI fallback probe layouts differ".into()),
         };
-        let entity = match (w.entity_probe_texture(),d.entity_probe_texture(),w.entity_probe_layout(),d.entity_probe_layout()) {
+        let entity = match (&w.entity,&d.entity,w.entity_layout,d.entity_layout) {
             (Some(a),Some(b),Some(wa),Some(da)) if wa == da => {
                 let packed = PackedVolume::new(device,a,b)?;
                 let (origin,cell,dims) = wa;
@@ -109,7 +171,7 @@ impl Combined {
             (None,None,None,None) => None,
             _ => return Err("GI model probe layouts differ".into()),
         };
-        let forward = Forward::new(device,[1,1],4.0,w.atlas_layout(),forward_images,w.probe_volume(),probes.is_some(),true)?;
+        let forward = Forward::new(device,[1,1],4.0,w.layout,forward_images,w.probes,probes.is_some(),true)?;
         let program = program();
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new((1u64<<63)|(1u64<<62));
         let id = NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -139,9 +201,11 @@ impl Combined {
 }
 #[derive(Default)]
 pub(super) struct Hybrid {
-    pub(super) world: Option<SinglePreview>,
-    pub(super) dynamic: Option<SinglePreview>,
-    pub(super) combined: Option<Combined>,
+    /// Tells this cache's jobs from those of an earlier map or size.
+    id: u64,
+    pub(super) world: Option<Box<SinglePreview>>,
+    pub(super) dynamic: Option<Box<SinglePreview>>,
+    pub(super) combined: Option<Box<Combined>>,
     pub(super) selected: u8,
     failed: u8,
     composition_failed: bool,
@@ -153,7 +217,6 @@ pub(super) struct Hybrid {
 // lane at very low budgets (including total=1). Probe, shadow and placement
 // validation rays are separate work, as in the original surfel scheduler.
 fn split_ray_budget(total: u32, selected: u8, odd_to_dynamic: bool) -> [u32; 2] {
-    use crate::renderer::{GI_WORLD, GI_DYNAMIC};
     match (selected & GI_WORLD != 0, selected & GI_DYNAMIC != 0) {
         (true, true) => {
             let world = total / 2 + u32::from(!odd_to_dynamic) * (total % 2);
@@ -166,41 +229,58 @@ fn split_ray_budget(total: u32, selected: u8, odd_to_dynamic: bool) -> [u32; 2] 
 }
 
 impl Hybrid {
+    pub(super) fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Self::default() }
+    }
     pub(super) fn ray_budgets(&mut self, total: u32) -> [u32; 2] {
         let result = split_ray_budget(total, self.selected, self.odd_budget_to_dynamic);
-        if self.selected == (crate::renderer::GI_WORLD | crate::renderer::GI_DYNAMIC) {
+        if self.selected == BOTH {
             self.odd_budget_to_dynamic = !self.odd_budget_to_dynamic;
         }
         result
     }
+    /// Whether a wanted lane can be shown. Missing parts are built on a worker: until
+    /// then the picture uses the lane that exists, or goes without live GI.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, adapter: &wgpu::Adapter, key: PreviewKey,
-        bake: Option<BakeSource<'_>>, world: Option<&WorldGpu>, wanted: u8) -> bool {
-        use crate::renderer::{GI_WORLD,GI_DYNAMIC};
+        world: Option<&WorldGpu>, wanted: u8, jobs: &mut PipelineJobManager) -> bool {
+        let mut selected = wanted & !self.failed;
         for (bit, lane) in [(GI_WORLD,&mut self.world),(GI_DYNAMIC,&mut self.dynamic)] {
             if wanted & bit == 0 {
                 if self.selected & bit != 0 { if let Some(p) = lane { p.invalidate_surfel(); } }
                 continue;
             }
-            if lane.is_none() && self.failed & bit == 0 {
-                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let result = SinglePreview::new(device,queue,adapter,key.0,key.1,key.2,key.3,key.4,bake,world,bit==GI_WORLD);
-                match (result,crate::renderer::block_on(scope.pop())) {
-                    (Ok(p),None) => { *lane=Some(p); eprintln!("[GI] {} history allocated",if bit==GI_WORLD {"world"} else {"dynamic"}); },
-                    (result,error) => { self.failed |= bit; eprintln!("[GI] source {bit} unavailable: {:?} {:?}",result.err(),error); }
+            if lane.is_some() || self.failed & bit != 0 { continue; }
+            let built = poll_job(jobs, PipelineJobKey::new(JOB, u32::from(bit), self.id), || {
+                let source = world.and_then(LaneSource::new).ok_or("this map has no lightmap receivers")?;
+                let (device, queue, adapter) = (device.clone(), queue.clone(), adapter.clone());
+                Ok(Box::new(move || validated(&device, || SinglePreview::new(&device,&queue,&adapter,key.0,key.1,key.2,key.3,key.4,
+                    Some(source.bake()),None,source.scene.as_deref(),bit==GI_WORLD).map(Box::new))))
+            });
+            match built {
+                Some(Ok(p)) => { *lane=Some(p); eprintln!("[GI] {} history allocated",if bit==GI_WORLD {"world"} else {"dynamic"}); },
+                Some(Err(error)) => { self.failed |= bit; selected &= !bit; eprintln!("[GI] source {bit} unavailable: {error}"); }
+                None => selected &= !bit,
+            }
+        }
+        if selected == BOTH && self.combined.is_none() {
+            if !self.composition_failed {
+                let (world, dynamic) = (&self.world, &self.dynamic);
+                let built = poll_job(jobs, PipelineJobKey::new(JOB, u32::from(BOTH), self.id), || {
+                    let receivers = |lane: &Option<Box<SinglePreview>>| lane.as_deref().and_then(Receivers::new).ok_or("a lane has no atlas");
+                    let (w, d) = (receivers(world)?, receivers(dynamic)?);
+                    let device = device.clone();
+                    Ok(Box::new(move || validated(&device, || Combined::new(&device,w,d).map(Box::new))))
+                });
+                match built {
+                    Some(Ok(c)) => self.combined=Some(c),
+                    Some(Err(error)) => { self.composition_failed=true; eprintln!("[GI] combined receiver unavailable; world-only fallback: {error}"); }
+                    None => {}
                 }
             }
+            if self.combined.is_none() { selected=GI_WORLD; }
         }
-        let mut selected = wanted & !self.failed;
-        if selected == (GI_WORLD|GI_DYNAMIC) && self.combined.is_none() && !self.composition_failed {
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let result = Combined::new(device,self.world.as_ref().unwrap(),self.dynamic.as_ref().unwrap());
-            match (result,crate::renderer::block_on(scope.pop())) {
-                (Ok(c),None) => self.combined=Some(c),
-                (result,error) => { self.composition_failed=true; eprintln!("[GI] combined receiver unavailable; world-only fallback: {:?} {:?}",result.err(),error); }
-            }
-        }
-        if selected == (GI_WORLD|GI_DYNAMIC) && self.combined.is_none() { selected=GI_WORLD; }
         let scale=crate::renderer::surfel_scale().to_bits();
         if self.selected != selected || self.scale != scale {
             if let Some(c)=&mut self.combined { c.rebuild=true; }
@@ -211,20 +291,19 @@ impl Hybrid {
         selected!=0
     }
     pub(super) fn single(&self) -> Option<&SinglePreview> {
-        match self.selected { crate::renderer::GI_WORLD=>self.world.as_ref(),crate::renderer::GI_DYNAMIC=>self.dynamic.as_ref(),_=>None }
+        match self.selected { GI_WORLD=>self.world.as_deref(),GI_DYNAMIC=>self.dynamic.as_deref(),_=>None }
     }
     pub(super) fn single_mut(&mut self) -> Option<&mut SinglePreview> {
-        match self.selected { crate::renderer::GI_WORLD=>self.world.as_mut(),crate::renderer::GI_DYNAMIC=>self.dynamic.as_mut(),_=>None }
+        match self.selected { GI_WORLD=>self.world.as_deref_mut(),GI_DYNAMIC=>self.dynamic.as_deref_mut(),_=>None }
     }
     pub(super) fn combined(&self) -> Option<&Combined> {
-        (self.selected == (crate::renderer::GI_WORLD|crate::renderer::GI_DYNAMIC)).then_some(()).and(self.combined.as_ref())
+        (self.selected == BOTH).then_some(()).and(self.combined.as_deref())
     }
 }
 
 #[cfg(test)]
 mod budget_tests {
     use super::*;
-    use crate::renderer::{GI_WORLD, GI_DYNAMIC};
     #[test]
     fn shared_primary_ray_budget() {
         for budget in [0, 1, 2, 3, 99_999, 100_000] {

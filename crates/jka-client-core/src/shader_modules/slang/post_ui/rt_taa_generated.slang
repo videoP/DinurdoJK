@@ -1370,8 +1370,7 @@ if ((valid_depth(depth))) {
 
 float3 apply_precipitation_haze(float3 color, float2 uv, float depth, float ray_y) {
 let rain_enabled = settings.rain.x > 0.5;
-    let snow_clouds = clamp(settings.snow_haze.x, 0.0, 5.0);
-    if ((!rain_enabled && snow_clouds <= 0.001)) {
+    if (!rain_enabled) {
         return color;
     }
 
@@ -1418,23 +1417,6 @@ let rain_enabled = settings.rain.x > 0.5;
         result = lerp(result, haze_color, amount);
     }
 
-    if ((snow_clouds > 0.001)) {
-        
-        
-        
-        let travel = precipitation_travel(depth, ray_y, 490.0);
-        let density = 0.000145 * sqrt(snow_clouds);
-        let curtain = lerp(0.90, 1.0, haze_field.y);
-        let extinction = 1.0 - exp(-travel * density * curtain);
-        let maximum = clamp(0.40 + 0.105 * (snow_clouds - 1.0), 0.0, 0.78);
-        let amount = min(extinction, maximum) * exposure;
-        
-        
-        let sun_brightness = clamp(luminance(max(settings.cloud_sun_color.rgb,
-            float3(0.04))), 0.0, 1.0);
-        let snow_air = float3(0.78, 0.84, 0.91) * lerp(0.77, 0.93, sun_brightness) * air_light;
-        result = lerp(result, snow_air, amount);
-    }
     return result;
 }
 

@@ -2,13 +2,11 @@
 use super::Rows;
 use crate::app::App;
 use crate::renderer as r;
-use crate::ui::kit::Tone;
 
 
 impl App {
     pub(super) fn lava_rows(&self, rows: &mut Rows) -> (String, String) {
         rows.section("Surface & mesh");
-        rows.note("Fluid Ninja Lava_Sparse replaces surfaceparm lava sheets; collision and lava damage are unchanged.", Tone::Faint);
         rows.cvar_switch("Fluid Ninja lava", "Replace authored lava top sheets. Requires the local lava textures.",
             "r_lavaPromotion", self.video.lava_promotion);
         rows.section("Flow & activity");

@@ -870,71 +870,6 @@ commands! {
         CommandResult::Handled
     }
 
-    cmd_ninjafog ["ninjafog", ] ("ninjafog [mist|lowlying|plastic|scattered] [size]", "Enable Fog_Mist around the player, or place a legacy fog preset. Size applies to legacy presets. Enable r_ninjaFog first.", CommandScope::Always) |self, command| {
-        use jka_ninja::FogPreset;
-        if !crate::ninja_fog_debug::enabled() {
-            self.push_console_line("^3[NINJA FOG]^7 Set r_ninjaFog 1 first".to_owned());
-            return CommandResult::Handled;
-        }
-        let usage = "usage: ninjafog [mist|lowlying|plastic|scattered] [legacy size in metres, 1–200]";
-        let mut args = command.split_whitespace().skip(1);
-        let preset = match args.next().unwrap_or("mist").to_ascii_lowercase().as_str() {
-            "mist" => FogPreset::Mist,
-            "lowlying" => FogPreset::LowLying,
-            "plastic" => FogPreset::Plastic,
-            "scattered" => FogPreset::Scattered,
-            _ => {
-                self.push_console_line(usage.to_owned());
-                return CommandResult::Handled;
-            }
-        };
-        let Some(mut desc) = jka_ninja::fog_desc(preset) else {
-            self.push_console_line("^3[NINJA FOG]^7 Fluid Ninja is not included in this build".to_owned());
-            return CommandResult::Handled;
-        };
-        if let Some(size) = args.next() {
-            let Some(metres) = size.parse::<f32>().ok().filter(|m| preset != FogPreset::Mist && (1.0..=200.0).contains(m) && args.next().is_none()) else {
-                self.push_console_line(usage.to_owned());
-                return CommandResult::Handled;
-            };
-            desc.width_cm = metres * 100.0;
-        }
-        let Some(session) = self.game_session.as_ref() else {
-            self.push_console_line("ninjafog requires a loaded map".to_owned());
-            return CommandResult::Handled;
-        };
-        let (Some(map), Some(origin), Some(world)) = (
-            session.map_name.clone(),
-            session.player_position.or_else(|| self.local_server.as_ref().map(|server| server.world_position())),
-            self.map_collision.as_mut(),
-        ) else {
-            self.push_console_line("ninjafog needs a presented player and map collision".to_owned());
-            return CommandResult::Handled;
-        };
-        let start = crate::scene::jka_position(origin.to_array());
-        let eye_z = start[2] + session.presented_player_state()
-            .and_then(|player| player.field_i32("viewheight"))
-            .filter(|&height| height > 0)
-            .unwrap_or(26) as f32;
-        if !crate::ninja_fog_debug::spawn(map, start, eye_z, world, desc, preset) {
-            self.push_console_line("ninjafog could not find ground below the player".to_owned());
-            return CommandResult::Handled;
-        }
-        let behavior = if preset == FogPreset::Mist {
-            "Follows the player. Use ninjafogclear to remove it."
-        } else {
-            "Fixed at placement. Use ninjafog mist for player-following fog."
-        };
-        self.push_console_line(format!("^3[NINJA FOG]^7 {preset:?}, {:.1} m simulation. {behavior}", desc.width_cm / 100.0));
-        CommandResult::Handled
-    }
-
-    cmd_ninjafogclear ["ninjafogclear", ] ("ninjafogclear", "Remove the active Fluid Ninja ground fog volume.", CommandScope::Always) |self, _command| {
-        crate::ninja_fog_debug::clear();
-        self.push_console_line("^3[NINJA FOG]^7 Cleared the placed volume".to_owned());
-        CommandResult::Handled
-    }
-
     cmd_ninjafire ["ninjafire", ] ("ninjafire [bonfire|candle|torch|logfire] [distance]", "Place a Fluid Ninja flame along the view in a loaded map. Aim at the desired source point. Distance defaults to 96 map units.", CommandScope::Always) |self, command| {
         if !jka_ninja::INCLUDED {
             self.push_console_line("^3[NINJA FIRE]^7 Fluid Ninja is not included in this build".to_owned());
@@ -982,24 +917,26 @@ commands! {
         CommandResult::Handled
     }
 
-    cmd_ninjafireon ["ninjafireon", ] ("ninjafireon [burningman|smokingman|smokingman2|burningman3|burningman3b|fist]", "Apply a Fluid Ninja Fire_Smoke_Explosive pawn effect to your presented player: burningman (Stage 13, default), smokingman (Stage 15 volume smoke, demo key 2), smokingman2 (the same, also smoking while standing still), burningman3 (Stage 14 fire and volume smoke, demo key 3), burningman3b (the same, also smoking while standing still) or fist (Stage 11 Flaming Fist B blue smoke). Use third person to see the whole body.", CommandScope::Always) |self, command| {
+    cmd_ninjafireon ["ninjafireon", ] ("ninjafireon [burningman|smokingman|smokingman2|burningman3|burningman3b|fist|fists|blueman]", "Apply a Fluid Ninja Fire_Smoke_Explosive pawn effect to your presented player: burningman (Stage 13, default), smokingman (Stage 15 volume smoke, demo key 2), smokingman2 (the same, also smoking while standing still), burningman3 (Stage 14 fire and volume smoke, demo key 3), burningman3b (the same, also smoking while standing still) fist (Stage 11 Flaming Fist B blue smoke), fists (the same on both hands) or blueman (that smoke over the whole body). Use third person to see the whole body.", CommandScope::Always) |self, command| {
         use crate::ninja_fire_debug::PlayerEffect;
         let mut args = command.split_whitespace().skip(1);
         let effect = match args.next() {
             None => PlayerEffect::BurningMan,
             Some(name) if name.eq_ignore_ascii_case("burningman") => PlayerEffect::BurningMan,
             Some(name) if name.eq_ignore_ascii_case("fist") || name.eq_ignore_ascii_case("smokingfist") => PlayerEffect::SmokingFist,
+            Some(name) if name.eq_ignore_ascii_case("fists") => PlayerEffect::BothFists,
+            Some(name) if name.eq_ignore_ascii_case("blueman") => PlayerEffect::BlueMan,
             Some(name) if name.eq_ignore_ascii_case("burningman3") => PlayerEffect::BurningMan3,
             Some(name) if name.eq_ignore_ascii_case("burningman3b") => PlayerEffect::BurningMan3Constant,
             Some(name) if name.eq_ignore_ascii_case("smokingman") || name.eq_ignore_ascii_case("smoke") => PlayerEffect::SmokingMan,
             Some(name) if name.eq_ignore_ascii_case("smokingman2") => PlayerEffect::SmokingManConstant,
             Some(_) => {
-                self.push_console_line("usage: ninjafireon [burningman|smokingman|smokingman2|burningman3|burningman3b|fist]".to_owned());
+                self.push_console_line("usage: ninjafireon [burningman|smokingman|smokingman2|burningman3|burningman3b|fist|fists|blueman]".to_owned());
                 return CommandResult::Handled;
             }
         };
         if args.next().is_some() {
-            self.push_console_line("usage: ninjafireon [burningman|smokingman|smokingman2|burningman3|burningman3b|fist]".to_owned());
+            self.push_console_line("usage: ninjafireon [burningman|smokingman|smokingman2|burningman3|burningman3b|fist|fists|blueman]".to_owned());
         } else if !jka_ninja::INCLUDED {
             self.push_console_line("^3[NINJA FIRE]^7 Fluid Ninja is not included in this build".to_owned());
         } else if let Some(map) = self.game_session.as_ref().and_then(|session| session.map_name.clone()) {
@@ -1659,7 +1596,7 @@ impl App {
         CommandResult::Handled
     }
 
-    pub(super) fn ensure_ninja_fire_brushes(&mut self, map: &str) {
+    pub(in crate::app) fn ensure_ninja_fire_brushes(&mut self, map: &str) {
         if !crate::ninja_fire_debug::brushes_wanted() || crate::ninja_fire_debug::world_brushes_loaded(map) {
             return;
         }
@@ -1670,7 +1607,11 @@ impl App {
             self.video.allow_asset_overrides,
         ) {
             Ok(brushes) => crate::ninja_fire_debug::set_world_brushes(map, brushes),
-            Err(error) => self.push_console_line(format!("^3[NINJA FIRE]^7 brush collision unavailable: {error}")),
+            Err(error) => {
+                // Remembered as a map without brushes, not tried again every frame.
+                crate::ninja_fire_debug::set_world_brushes(map, Vec::new());
+                self.push_console_line(format!("^3[NINJA FIRE]^7 brush collision unavailable: {error}"));
+            }
         }
     }
 

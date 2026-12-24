@@ -188,6 +188,19 @@ impl SurfaceSpriteEffectRenderer {
         let _ = device;
     }
 
+    /// Request the pipelines in use for another scene target. After the usual rebuild
+    /// the owner finds them by their job key.
+    pub(in crate::renderer) fn prewarm_scene_target(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32,
+    ) {
+        let current = (self.surface_format, self.samples, std::mem::take(&mut self.pipelines));
+        (self.surface_format, self.samples) = (format, samples);
+        for &(blend, depth_write, resident) in current.2.keys() {
+            self.ensure_pipeline(jobs, device, blend, depth_write, resident);
+        }
+        (self.surface_format, self.samples, self.pipelines) = current;
+    }
+
     pub(in crate::renderer) fn ensure_wireframe_pipeline(
         &mut self,
         jobs: &mut PipelineJobManager,

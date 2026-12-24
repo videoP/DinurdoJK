@@ -7,14 +7,38 @@
 //! expands only the genuinely occluded remainder into a narrow outside edge.
 
 use crate::renderer::{
-    DynamicModelRenderer, DynamicModelVertex, DynamicWireframeClass, Ghoul2GpuVertex,
-    SpectatorHighlight, SpectatorHighlightTeam, DYNAMIC_MODEL_VERTEX_ATTRIBUTES,
+    pipeline_hash, DynamicModelRenderer, DynamicModelVertex, DynamicWireframeClass, Ghoul2GpuVertex,
+    PipelineJobKey, PipelineJobManager, SpectatorHighlight, SpectatorHighlightTeam, DYNAMIC_MODEL_VERTEX_ATTRIBUTES,
     GHOUL2_GPU_VERTEX_ATTRIBUTES, depth_format,
 };
 
 const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 // Allow shallow player/floor overlap to count as visible in world units.
 const VISIBLE_ERASE_TOLERANCE_UNITS: f64 = 2.0;
+const TEAM_COLORS: [(SpectatorHighlightTeam, wgpu::Color); 3] = [
+    (SpectatorHighlightTeam::Red, wgpu::Color { r: 1.0, g: 0.045, b: 0.025, a: 1.0 }),
+    (SpectatorHighlightTeam::Blue, wgpu::Color { r: 0.035, g: 0.22, b: 1.0, a: 1.0 }),
+    (SpectatorHighlightTeam::Yellow, wgpu::Color { r: 1.0, g: 0.62, b: 0.025, a: 1.0 }),
+];
+const FROM_CONSTANT: wgpu::BlendComponent = wgpu::BlendComponent {
+    src_factor: wgpu::BlendFactor::Constant,
+    dst_factor: wgpu::BlendFactor::Zero,
+    operation: wgpu::BlendOperation::Add,
+};
+
+/// Every pipeline of the effect. In the arrays, models come first and Ghoul2 skins second.
+struct Pipelines {
+    samples: u32,
+    composite: wgpu::RenderPipeline,
+    /// Draws the whole player in the blend constant's colour.
+    mask: [wgpu::RenderPipeline; 2],
+    /// The same shaders against scene depth, to clear what is visible.
+    erase: [wgpu::RenderPipeline; 2],
+}
+
+fn outline_job(samples: u32) -> PipelineJobKey {
+    PipelineJobKey::new("spectator-outline", 0, pipeline_hash(&samples))
+}
 
 pub(in crate::renderer) struct SpectatorHighlightResources {
     width: u32,
@@ -28,11 +52,7 @@ pub(in crate::renderer) struct SpectatorHighlightResources {
     mask_sampler: wgpu::Sampler,
     mask_bind_group: Option<wgpu::BindGroup>,
     surface_format: wgpu::TextureFormat,
-    composite_pipeline: Option<wgpu::RenderPipeline>,
-    model_mask_pipelines: Option<[wgpu::RenderPipeline; 3]>,
-    skin_mask_pipelines: Option<[wgpu::RenderPipeline; 3]>,
-    model_visible_clear_pipeline: Option<wgpu::RenderPipeline>,
-    skin_visible_clear_pipeline: Option<wgpu::RenderPipeline>,
+    pipelines: Option<Pipelines>,
 }
 
 impl SpectatorHighlightResources {
@@ -88,107 +108,71 @@ impl SpectatorHighlightResources {
             mask_sampler,
             mask_bind_group: None,
             surface_format,
-            composite_pipeline: None,
-            model_mask_pipelines: None,
-            skin_mask_pipelines: None,
-            model_visible_clear_pipeline: None,
-            skin_visible_clear_pipeline: None,
+            pipelines: None,
         }
     }
 
+    /// Ask a worker for the pipelines of this sample count.
+    fn request(
+        jobs: &mut PipelineJobManager,
+        device: &wgpu::Device,
+        models: &DynamicModelRenderer,
+        mask_layout: &wgpu::BindGroupLayout,
+        surface_format: wgpu::TextureFormat,
+        samples: u32,
+    ) {
+        let job = outline_job(samples);
+        if jobs.is_compiling(job) || jobs.is_failed(job) {
+            return;
+        }
+        let (device, mask_layout) = (device.clone(), mask_layout.clone());
+        let model = (models.pipeline_layout.clone(), models.shader.clone());
+        let skin = (models.skin_pipeline_layout.clone(), models.skin_shader.clone());
+        jobs.request(job, "spectator outline", move || Pipelines {
+            samples,
+            composite: create_composite_pipeline(&device, &mask_layout, surface_format),
+            mask: [
+                create_mask_pipeline(&device, &model.0, &model.1, false, samples, None),
+                create_mask_pipeline(&device, &skin.0, &skin.1, true, samples, None),
+            ],
+            erase: [
+                create_mask_pipeline(&device, &model.0, &model.1, false, samples,
+                    Some(wgpu::CompareFunction::GreaterEqual)),
+                create_mask_pipeline(&device, &skin.0, &skin.1, true, samples,
+                    Some(wgpu::CompareFunction::GreaterEqual)),
+            ],
+        });
+    }
+
+    /// The scene is about to change its sample count: keep outlines that are in use.
+    pub(in crate::renderer) fn prewarm_scene_target(
+        &self,
+        jobs: &mut PipelineJobManager,
+        device: &wgpu::Device,
+        models: &DynamicModelRenderer,
+        samples: u32,
+    ) {
+        if self.pipelines.as_ref().is_some_and(|pipelines| pipelines.samples != samples) {
+            Self::request(jobs, device, models, &self.mask_layout, self.surface_format, samples);
+        }
+    }
+
+    /// False while the pipelines are still being built.
     fn ensure_ready(
         &mut self,
+        jobs: &mut PipelineJobManager,
         device: &wgpu::Device,
         models: &DynamicModelRenderer,
         width: u32,
         height: u32,
         samples: u32,
-    ) {
-        if self.composite_pipeline.is_none() {
-            let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("JKA spectator outline composite layout"),
-                bind_group_layouts: &[Some(&self.mask_layout)],
-                immediate_size: 0,
-            });
-            let composite_shader = crate::renderer::slang_source::no_module(device);
-            self.composite_pipeline = Some(crate::renderer::screen_slang::render(
-                device,
-                crate::renderer::screen_slang::ScreenShader::SpectatorOutline,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("JKA spectator outline composite pipeline"),
-                    layout: Some(&composite_layout),
-                    vertex: wgpu::VertexState {
-                        module: &composite_shader,
-                        entry_point: Some("vs_fullscreen"),
-                        compilation_options: Default::default(),
-                        buffers: &[],
-                    },
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &composite_shader,
-                        entry_point: Some("fs_outline"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: self.surface_format,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: crate::pipeline_cache::get().as_ref(),
-                },
-            ));
-        }
-
-        let samples = samples.max(1);
-        if self.mask_samples != samples
-            || self.model_mask_pipelines.is_none()
-            || self.skin_mask_pipelines.is_none()
-            || self.model_visible_clear_pipeline.is_none()
-            || self.skin_visible_clear_pipeline.is_none()
-        {
-            self.model_mask_pipelines = Some(std::array::from_fn(|team| {
-                create_mask_pipeline(
-                    device,
-                    &models.pipeline_layout,
-                    &models.shader,
-                    team_entry(team),
-                    false,
-                    samples,
-                    None,
-                )
-            }));
-            self.skin_mask_pipelines = Some(std::array::from_fn(|team| {
-                create_mask_pipeline(
-                    device,
-                    &models.skin_pipeline_layout,
-                    &models.skin_shader,
-                    team_entry(team),
-                    true,
-                    samples,
-                    None,
-                )
-            }));
-            self.model_visible_clear_pipeline = Some(create_mask_pipeline(
-                device,
-                &models.pipeline_layout,
-                &models.shader,
-                "fs_spec_mask_clear",
-                false,
-                samples,
-                Some(wgpu::CompareFunction::GreaterEqual),
-            ));
-            self.skin_visible_clear_pipeline = Some(create_mask_pipeline(
-                device,
-                &models.skin_pipeline_layout,
-                &models.skin_shader,
-                "fs_spec_mask_clear",
-                true,
-                samples,
-                Some(wgpu::CompareFunction::GreaterEqual),
-            ));
+    ) -> bool {
+        if self.pipelines.as_ref().is_none_or(|pipelines| pipelines.samples != samples) {
+            let Some(pipelines) = jobs.take_ready::<Pipelines>(outline_job(samples)) else {
+                Self::request(jobs, device, models, &self.mask_layout, self.surface_format, samples);
+                return false;
+            };
+            self.pipelines = Some(pipelines);
         }
 
         let width = width.max(1);
@@ -215,10 +199,12 @@ impl SpectatorHighlightResources {
             self.mask_msaa_view = msaa_view;
             self.mask_bind_group = Some(bind_group);
         }
+        true
     }
 
     pub(in crate::renderer) fn encode(
         &mut self,
+        jobs: &mut PipelineJobManager,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         output: &wgpu::TextureView,
@@ -230,32 +216,14 @@ impl SpectatorHighlightResources {
         height: u32,
         samples: u32,
     ) {
-        if highlights.is_empty() {
+        if highlights.is_empty()
+            || !self.ensure_ready(jobs, device, models, width, height, samples.max(1))
+        {
             return;
         }
-        self.ensure_ready(device, models, width, height, samples);
+        let pipelines = self.pipelines.as_ref().expect("spectator pipelines ready");
         let mask_view = self.mask_view.as_ref().expect("spectator mask created");
         let mask_render_view = self.mask_msaa_view.as_ref().unwrap_or(mask_view);
-        let model_mask_pipelines = self
-            .model_mask_pipelines
-            .as_ref()
-            .expect("spectator model mask pipelines created");
-        let skin_mask_pipelines = self
-            .skin_mask_pipelines
-            .as_ref()
-            .expect("spectator skin mask pipelines created");
-        let model_visible_clear_pipeline = self
-            .model_visible_clear_pipeline
-            .as_ref()
-            .expect("spectator model visible-clear pipeline created");
-        let skin_visible_clear_pipeline = self
-            .skin_visible_clear_pipeline
-            .as_ref()
-            .expect("spectator skin visible-clear pipeline created");
-        let composite_pipeline = self
-            .composite_pipeline
-            .as_ref()
-            .expect("spectator composite pipeline created");
         let mask_bind_group = self
             .mask_bind_group
             .as_ref()
@@ -293,15 +261,9 @@ impl SpectatorHighlightResources {
                 pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.set_bind_group(0, camera, &[]);
                 pass.set_bind_group(1, &models.fallback_bind_group, &[]);
-                for (team_index, team) in [
-                    SpectatorHighlightTeam::Red,
-                    SpectatorHighlightTeam::Blue,
-                    SpectatorHighlightTeam::Yellow,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    pass.set_pipeline(&model_mask_pipelines[team_index]);
+                pass.set_pipeline(&pipelines.mask[0]);
+                for (team, color) in TEAM_COLORS {
+                    pass.set_blend_constant(color);
                     for draw in models.draws.iter().filter(|draw| {
                         draw.wireframe_class == DynamicWireframeClass::Player
                             && teams
@@ -323,15 +285,9 @@ impl SpectatorHighlightResources {
                 pass.set_bind_group(0, camera, &[]);
                 pass.set_bind_group(1, &models.fallback_bind_group, &[]);
                 pass.set_bind_group(2, &models.skin_bind_group, &[]);
-                for (team_index, team) in [
-                    SpectatorHighlightTeam::Red,
-                    SpectatorHighlightTeam::Blue,
-                    SpectatorHighlightTeam::Yellow,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    pass.set_pipeline(&skin_mask_pipelines[team_index]);
+                pass.set_pipeline(&pipelines.mask[1]);
+                for (team, color) in TEAM_COLORS {
+                    pass.set_blend_constant(color);
                     for draw in models
                         .skin_draws
                         .iter()
@@ -407,10 +363,11 @@ impl SpectatorHighlightResources {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            pass.set_blend_constant(wgpu::Color::TRANSPARENT);
 
             if !models.draws.is_empty() {
                 let (vertices, indices) = models.prepared_dynamic_buffers();
-                pass.set_pipeline(model_visible_clear_pipeline);
+                pass.set_pipeline(&pipelines.erase[0]);
                 pass.set_vertex_buffer(0, vertices.slice(..));
                 pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.set_bind_group(0, camera, &[]);
@@ -430,7 +387,7 @@ impl SpectatorHighlightResources {
             }
 
             if !models.skin_draws.is_empty() {
-                pass.set_pipeline(skin_visible_clear_pipeline);
+                pass.set_pipeline(&pipelines.erase[1]);
                 pass.set_bind_group(0, camera, &[]);
                 pass.set_bind_group(1, &models.fallback_bind_group, &[]);
                 pass.set_bind_group(2, &models.skin_bind_group, &[]);
@@ -494,25 +451,58 @@ impl SpectatorHighlightResources {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(composite_pipeline);
+        pass.set_pipeline(&pipelines.composite);
         pass.set_bind_group(0, mask_bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
 
-fn team_entry(index: usize) -> &'static str {
-    match index {
-        0 => "fs_spec_mask_red",
-        1 => "fs_spec_mask_blue",
-        _ => "fs_spec_mask_yellow",
-    }
+fn create_composite_pipeline(
+    device: &wgpu::Device,
+    mask_layout: &wgpu::BindGroupLayout,
+    surface_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("JKA spectator outline composite layout"),
+        bind_group_layouts: &[Some(mask_layout)],
+        immediate_size: 0,
+    });
+    let composite_shader = crate::renderer::slang_source::no_module(device);
+    crate::renderer::screen_slang::render(
+        device,
+        crate::renderer::screen_slang::ScreenShader::SpectatorOutline,
+        &wgpu::RenderPipelineDescriptor {
+            label: Some("JKA spectator outline composite pipeline"),
+            layout: Some(&composite_layout),
+            vertex: wgpu::VertexState {
+                module: &composite_shader,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &composite_shader,
+                entry_point: Some("fs_outline"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::get().as_ref(),
+        },
+    )
 }
 
 fn create_mask_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    fragment_entry: &'static str,
     skin: bool,
     samples: u32,
     depth_compare: Option<wgpu::CompareFunction>,
@@ -534,7 +524,7 @@ fn create_mask_pipeline(
             attributes: &DYNAMIC_MODEL_VERTEX_ATTRIBUTES,
         }
     };
-    crate::renderer::models::native::render(device,crate::renderer::models::native::model(skin,crate::renderer::models::native::Variant::Ordinary),&wgpu::RenderPipelineDescriptor {
+    crate::renderer::models::native::render(device,crate::renderer::models::native::flat_model(skin),&wgpu::RenderPipelineDescriptor {
         label: Some(if skin {
             "JKA spectator outline Ghoul2 mask pipeline"
         } else {
@@ -579,11 +569,12 @@ fn create_mask_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some(fragment_entry),
+            entry_point: Some(crate::renderer::models::native::FLAT_ENTRY),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: MASK_FORMAT,
-                blend: None,
+                // The shader writes 1.0, so the colour is exactly the blend constant.
+                blend: Some(wgpu::BlendState { color: FROM_CONSTANT, alpha: FROM_CONSTANT }),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

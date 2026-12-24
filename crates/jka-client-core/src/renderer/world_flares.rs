@@ -5,7 +5,8 @@
 //!
 //! Material stages reuse the map material interpreter, with GPU textures and
 //! per-shader instanced groups. Visibility remains independent of the shader.
-use super::{camera_depth_compare, gpu_blend_factor, scene, Camera, GpuImage, PlanarReflectionView, Pod, Zeroable};
+use super::{camera_depth_compare, gpu_blend_factor, pipeline_hash, scene, Camera, GpuImage, PipelineJobKey, PipelineJobManager,
+    PlanarReflectionView, Pod, Zeroable};
 use super::models::native;
 use crate::materials::{self, BlendFactor, BlendFunc, StageTexture};
 use jka_assets::shader::{AlphaGen, RgbGen, TcMod};
@@ -150,6 +151,152 @@ struct FlareView<'a> {
     visible_clusters: Option<&'a [u64]>,
 }
 
+/// What the pipelines depend on.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FlareConfig {
+    format: wgpu::TextureFormat,
+    samples: u32,
+    /// Blends of the authored stages; empty while only the enhanced lens draws.
+    blends: Vec<Option<BlendFunc>>,
+    enhanced: bool,
+}
+
+/// Everything compiled for one scene target, built together on a worker.
+struct FlarePipelines {
+    config: FlareConfig,
+    probe_layout: wgpu::BindGroupLayout,
+    probe: wgpu::ComputePipeline,
+    stages: BTreeMap<Option<BlendFunc>, wgpu::RenderPipeline>,
+    enhanced: Option<wgpu::RenderPipeline>,
+}
+
+fn flare_job(slot: u32, config: &FlareConfig) -> PipelineJobKey {
+    PipelineJobKey::new("world-flares", slot, pipeline_hash(config))
+}
+
+impl FlarePipelines {
+    fn build(
+        device: &wgpu::Device, draw_layout: &wgpu::BindGroupLayout, stage_layout: &wgpu::BindGroupLayout,
+        config: FlareConfig,
+    ) -> Self {
+        let (format, samples) = (config.format, config.samples);
+        // The depth texture's layout follows the sample count.
+        let probe_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("RBSP world flare depth probe layout"),
+            entries: &[
+                buffer_layout_entry(0, wgpu::ShaderStages::COMPUTE, true, true),
+                buffer_layout_entry(1, wgpu::ShaderStages::COMPUTE, true, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: samples > 1,
+                    }, count: None,
+                },
+                buffer_layout_entry(3, wgpu::ShaderStages::COMPUTE, false, false),
+            ],
+        });
+        let shader = crate::renderer::slang_source::no_module(device);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("RBSP world flare compute pipeline layout"),
+            bind_group_layouts: &[Some(&probe_layout)],
+            immediate_size: 0,
+        });
+        // The in-process compiler takes one source: the sample count is
+        // prepended, which also keys the SPIR-V cache.
+        let slang = if samples > 1 {
+            format!("#define DJK_MSAA_SAMPLES {samples}\n{}", include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/world_flare_occlusion_msaa.slang")))
+        } else {
+            include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/world_flare_occlusion_single.slang")).to_owned()
+        };
+        let probe = native::compute(device, &slang, &[&[0, 1, 2, 3]], (64, 1, 1),
+            &wgpu::ComputePipelineDescriptor {
+                label: Some("RBSP world flare GPU center depth test"),
+                layout: Some(&pipeline_layout), module: &shader,
+                entry_point: Some("cs_main"), compilation_options: Default::default(),
+                cache: crate::pipeline_cache::get().as_ref(),
+            });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("RBSP world flare draw pipeline layout"),
+            bind_group_layouts: &[Some(draw_layout), Some(stage_layout)],
+            immediate_size: 0,
+        });
+        let stages = config.blends.iter().map(|&blend| {
+            let pipeline = native::render(device, FLARE_RECIPE, &wgpu::RenderPipelineDescriptor {
+                label: Some("RBSP legacy flare stage draw"),
+                layout: Some(&layout), vertex: wgpu::VertexState {
+                    module: &shader, entry_point: Some("vs"), buffers: &[],
+                    compilation_options: Default::default(),
+                }, fragment: Some(wgpu::FragmentState {
+                    module: &shader, entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: blend.map(|func| wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: gpu_blend_factor(func.src),
+                                dst_factor: gpu_blend_factor(func.dst),
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent::OVER,
+                        }),
+                        write_mask: wgpu::ColorWrites::COLOR,
+                    })], compilation_options: Default::default(),
+                }), primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None, ..Default::default()
+                }, depth_stencil: Some(wgpu::DepthStencilState {
+                    format: crate::renderer::depth_format(),
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(camera_depth_compare()),
+                    stencil: Default::default(), bias: Default::default(),
+                }), multisample: wgpu::MultisampleState {
+                    count: samples, ..Default::default()
+                }, multiview_mask: None, cache: crate::pipeline_cache::get().as_ref(),
+            });
+            (blend, pipeline)
+        }).collect();
+        // A procedural screen-space lens on the authored material layout.
+        let enhanced = config.enhanced.then(|| native::render(device, FLARE_RECIPE, &wgpu::RenderPipelineDescriptor {
+            label: Some("RBSP enhanced flare procedural draw"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_enhanced"),
+                buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_enhanced"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::OVER,
+                    }),
+                    write_mask: wgpu::ColorWrites::COLOR,
+                })], compilation_options: Default::default() }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::renderer::depth_format(),
+                depth_write_enabled: Some(false),
+                // The flare's source is depth-probed in compute. Ghosts
+                // are optical artifacts and may cross foreground geometry.
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(), bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            multiview_mask: None, cache: crate::pipeline_cache::get().as_ref(),
+        }));
+        Self { config, probe_layout, probe, stages, enhanced }
+    }
+}
+
+/// Job slots of the views; reflections follow from `PLANAR_JOB`.
+pub(super) const SCENE_JOB: u32 = 0;
+pub(super) const SKY_JOB: u32 = 1;
+pub(super) const PLANAR_JOB: u32 = 2;
+
 pub(super) struct WorldFlareRenderer {
     candidates: Vec<scene::WorldFlare>,
     prepared: Vec<PreparedFlare>,
@@ -157,14 +304,14 @@ pub(super) struct WorldFlareRenderer {
     // Indexed by BSP shader, then authored stage order.
     stages: BTreeMap<usize, Vec<FlareStageGpu>>,
     stage_layout: Option<wgpu::BindGroupLayout>,
-    stage_pipeline: BTreeMap<Option<BlendFunc>, wgpu::RenderPipeline>,
-    enhanced_pipeline: Option<wgpu::RenderPipeline>,
+    /// Every blend in `stages`.
+    blends: Vec<Option<BlendFunc>>,
+    pipelines: Option<FlarePipelines>,
     mode: u8,
     enhanced_intensity: f32,
     enhanced_core: f32,
     enhanced_wash: f32,
     enhanced_locality: f32,
-    stage_pipeline_format: Option<(wgpu::TextureFormat, u32)>,
     last_camera: Option<(glam::Vec3, glam::Vec3)>,
     uniform: Option<wgpu::Buffer>,
     instances: Option<wgpu::Buffer>,
@@ -172,8 +319,6 @@ pub(super) struct WorldFlareRenderer {
     draw_bind_group: Option<wgpu::BindGroup>,
     compute_bind_group: Option<wgpu::BindGroup>,
     draw_layout: Option<wgpu::BindGroupLayout>,
-    compute_layout: Option<(u32, wgpu::BindGroupLayout)>,
-    compute_pipeline: Option<(u32, wgpu::ComputePipeline)>,
     clock: Instant,
     frame_id: u32,
     pub(super) last_candidates: usize,
@@ -194,13 +339,12 @@ impl Default for WorldFlareRenderer {
     fn default() -> Self {
         Self {
             candidates: Vec::new(), prepared: Vec::new(), scratch: Vec::new(), stages: BTreeMap::new(),
-            stage_layout: None, stage_pipeline: BTreeMap::new(),
-            enhanced_pipeline: None, mode: 1, enhanced_intensity: 0.12,
+            stage_layout: None, blends: Vec::new(),
+            pipelines: None, mode: 1, enhanced_intensity: 0.12,
             enhanced_core: 3.0, enhanced_wash: 0.10, enhanced_locality: 0.70,
-            stage_pipeline_format: None, last_camera: None, uniform: None,
+            last_camera: None, uniform: None,
             instances: None, states: None, draw_bind_group: None,
             compute_bind_group: None, draw_layout: None,
-            compute_layout: None, compute_pipeline: None,
             clock: Instant::now(), frame_id: 0,
             last_candidates: 0, last_pvs_rejected: 0,
             last_frustum_rejected: 0, last_drawn: 0,
@@ -299,7 +443,6 @@ impl WorldFlareRenderer {
             }
         }).collect();
         self.stages.clear();
-        self.stage_pipeline.clear();
         self.last_camera = None;
         self.scratch = Vec::with_capacity(candidates.len());
         // GPU states are indexed by stable world-flare ID and map-specific.
@@ -320,7 +463,6 @@ impl WorldFlareRenderer {
         white: &GpuImage, repeat: &wgpu::Sampler, clamp: &wgpu::Sampler, texture_clamp: &[bool],
     ) {
         self.stages.clear();
-        self.stage_pipeline.clear();
         if self.candidates.is_empty() { return; }
         if self.stage_layout.is_none() {
             self.stage_layout = Some(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -385,10 +527,12 @@ impl WorldFlareRenderer {
             }
             self.stages.insert(flare.shader_index, gpu_stages);
         }
+        self.blends = self.stages.values().flatten().map(|stage| stage.blend).collect();
+        self.blends.sort_unstable();
+        self.blends.dedup();
     }
 
-    fn resources(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat,
-                 samples: u32, depth: &wgpu::TextureView, thermal_legacy: bool) {
+    fn resources(&mut self, device: &wgpu::Device, depth: &wgpu::TextureView) {
         if self.uniform.is_none() {
             self.uniform = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("RBSP world flare camera"),
@@ -413,12 +557,6 @@ impl WorldFlareRenderer {
                 mapped_at_creation: false,
             }));
         }
-        if self.draw_layout.is_none() {
-            self.draw_layout = Some(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("RBSP world flare draw layout"),
-                entries: &flare_draw_layout_entries(),
-            }));
-        }
         if self.draw_bind_group.is_none() {
             self.draw_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("RBSP world flare draw data"), layout: self.draw_layout.as_ref().unwrap(),
@@ -429,34 +567,12 @@ impl WorldFlareRenderer {
                 ],
             }));
         }
-        // A different sample count requires a different depth-texture layout
-        // and occlusion compute pipeline. The view changes on resize even when
-        // the sample count does not: always rebuild the compute bind group.
-        if !self.compute_layout.as_ref().is_some_and(|(s, _)| *s == samples) {
-            self.compute_layout = Some((samples, device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("RBSP world flare depth probe layout"),
-                entries: &[
-                    buffer_layout_entry(0, wgpu::ShaderStages::COMPUTE, true, true),
-                    buffer_layout_entry(1, wgpu::ShaderStages::COMPUTE, true, false),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2, visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: samples > 1,
-                        }, count: None,
-                    },
-                    buffer_layout_entry(3, wgpu::ShaderStages::COMPUTE, false, false),
-                ],
-            })));
-            self.compute_pipeline = None;
-        }
-        // Bind the depth view only when the map or render targets change;
-        // per-frame bind-group creation would be expensive at JKA frame rates.
+        // The view changes on resize and with the sample count; binding it per
+        // frame would be expensive at JKA frame rates.
         if self.compute_bind_group.is_none() {
         self.compute_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("RBSP world flare GPU center occlusion"),
-            layout: &self.compute_layout.as_ref().unwrap().1,
+            layout: &self.pipelines.as_ref().unwrap().probe_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_ref().unwrap().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: self.instances.as_ref().unwrap().as_entire_binding() },
@@ -465,127 +581,64 @@ impl WorldFlareRenderer {
             ],
         }));
         }
-        if !self.compute_pipeline.as_ref().is_some_and(|(s, _)| *s == samples) {
-            let shader = crate::renderer::slang_source::no_module(device);
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("RBSP world flare compute pipeline layout"),
-                bind_group_layouts: &[Some(&self.compute_layout.as_ref().unwrap().1)],
-                immediate_size: 0,
-            });
-            // The in-process compiler takes one source: the sample count is
-            // prepended, which also keys the SPIR-V cache.
-            let slang = if samples > 1 {
-                format!("#define DJK_MSAA_SAMPLES {samples}\n{}", include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/world_flare_occlusion_msaa.slang")))
-            } else {
-                include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/world_flare_occlusion_single.slang")).to_owned()
-            };
-            self.compute_pipeline = Some((samples, native::compute(device, &slang, &[&[0, 1, 2, 3]], (64, 1, 1),
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("RBSP world flare GPU center depth test"),
-                    layout: Some(&pipeline_layout), module: &shader,
-                    entry_point: Some("cs_main"), compilation_options: Default::default(),
-                    cache: crate::pipeline_cache::get().as_ref(),
-                })));
-        }
-        if self.stage_pipeline_format != Some((format, samples)) {
-            self.stage_pipeline.clear();
-            self.enhanced_pipeline = None;
-            self.stage_pipeline_format = Some((format, samples));
-        }
+    }
+
+    /// Whether the installed pipelines can draw everything the settings ask for.
+    fn ready(&self, format: wgpu::TextureFormat, samples: u32, thermal_legacy: bool) -> bool {
         let enhanced = self.mode == 2;
-        let need_legacy = !enhanced || thermal_legacy;
-        // Never specialize the Enhanced pipeline while rendering Legacy/Minimal.
-        if need_legacy && self.stage_pipeline.is_empty() {
-            let shader = crate::renderer::slang_source::no_module(device);
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("RBSP world flare material layout"),
-                bind_group_layouts: &[Some(self.draw_layout.as_ref().unwrap()), Some(self.stage_layout.as_ref().unwrap())],
-                immediate_size: 0,
-            });
-            let mut blends = vec![Some(DEFAULT_FLARE_BLEND)];
-            for stages in self.stages.values() {
-                for stage in stages { if !blends.contains(&stage.blend) { blends.push(stage.blend); } }
-            }
-            for blend in blends {
-                let pipeline = native::render(device, FLARE_RECIPE, &wgpu::RenderPipelineDescriptor {
-                    label: Some("RBSP legacy flare stage draw"),
-                    layout: Some(&layout), vertex: wgpu::VertexState {
-                        module: &shader, entry_point: Some("vs"), buffers: &[],
-                        compilation_options: Default::default(),
-                    }, fragment: Some(wgpu::FragmentState {
-                        module: &shader, entry_point: Some("fs"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: blend.map(|func| wgpu::BlendState {
-                                color: wgpu::BlendComponent {
-                                    src_factor: gpu_blend_factor(func.src),
-                                    dst_factor: gpu_blend_factor(func.dst),
-                                    operation: wgpu::BlendOperation::Add,
-                                },
-                                alpha: wgpu::BlendComponent::OVER,
-                            }),
-                            write_mask: wgpu::ColorWrites::COLOR,
-                        })], compilation_options: Default::default(),
-                    }), primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        cull_mode: None, ..Default::default()
-                    }, depth_stencil: Some(wgpu::DepthStencilState {
-                        format: crate::renderer::depth_format(),
-                        depth_write_enabled: Some(false),
-                        depth_compare: Some(camera_depth_compare()),
-                        stencil: Default::default(), bias: Default::default(),
-                    }), multisample: wgpu::MultisampleState {
-                        count: samples, ..Default::default()
-                    }, multiview_mask: None, cache: crate::pipeline_cache::get().as_ref(),
-                });
-                self.stage_pipeline.insert(blend, pipeline);
-            }
+        self.pipelines.as_ref().is_some_and(|p| (p.config.format, p.config.samples) == (format, samples)
+            && (!enhanced || p.enhanced.is_some())
+            && (enhanced && !thermal_legacy || self.blends.iter().all(|blend| p.stages.contains_key(blend))))
+    }
+
+    /// Never specialize the enhanced lens while drawing the authored stages, or the reverse.
+    fn config(&self, format: wgpu::TextureFormat, samples: u32, thermal_legacy: bool) -> FlareConfig {
+        let enhanced = self.mode == 2;
+        let blends = if !enhanced || thermal_legacy { self.blends.clone() } else { Vec::new() };
+        FlareConfig { format, samples, blends, enhanced }
+    }
+
+    fn request(&self, jobs: &mut PipelineJobManager, device: &wgpu::Device, slot: u32, config: FlareConfig) {
+        let (Some(draw), Some(stage)) = (self.draw_layout.clone(), self.stage_layout.clone()) else { return; };
+        let device = device.clone();
+        jobs.request(flare_job(slot, &config), "world flares", move || FlarePipelines::build(&device, &draw, &stage, config));
+    }
+
+    /// Ask for the pipelines of a scene target that is about to replace the current one.
+    pub(super) fn prewarm_scene_target(
+        &self, jobs: &mut PipelineJobManager, device: &wgpu::Device, slot: u32,
+        format: wgpu::TextureFormat, samples: u32, thermal_legacy: bool,
+    ) {
+        if self.pipelines.is_some() && !self.candidates.is_empty() && !self.ready(format, samples, thermal_legacy) {
+            self.request(jobs, device, slot, self.config(format, samples, thermal_legacy));
         }
-        if enhanced && self.enhanced_pipeline.is_none() {
-            // A procedural screen-space lens on the authored material layout.
-            let shader = crate::renderer::slang_source::no_module(device);
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("RBSP enhanced lens flare layout"),
-                bind_group_layouts: &[Some(self.draw_layout.as_ref().unwrap()), Some(self.stage_layout.as_ref().unwrap())],
-                immediate_size: 0,
-            });
-            self.enhanced_pipeline = Some(native::render(device, FLARE_RECIPE, &wgpu::RenderPipelineDescriptor {
-                label: Some("RBSP enhanced flare procedural draw"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_enhanced"),
-                    buffers: &[], compilation_options: Default::default() },
-                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_enhanced"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent::OVER,
-                        }),
-                        write_mask: wgpu::ColorWrites::COLOR,
-                    })], compilation_options: Default::default() }),
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: crate::renderer::depth_format(),
-                    depth_write_enabled: Some(false),
-                    // The flare's source is depth-probed in compute. Ghosts
-                    // are optical artifacts and may cross foreground geometry.
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: Default::default(), bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-                multiview_mask: None, cache: crate::pipeline_cache::get().as_ref(),
-            }));
-        }
+    }
+
+    /// False while a worker still builds them; the flares then fade in a little later.
+    fn ensure_pipelines(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, slot: u32,
+        format: wgpu::TextureFormat, samples: u32, thermal_legacy: bool,
+    ) -> bool {
+        if self.ready(format, samples, thermal_legacy) { return true; }
+        let config = self.config(format, samples, thermal_legacy);
+        let Some(pipelines) = jobs.take_ready::<FlarePipelines>(flare_job(slot, &config)) else {
+            if self.draw_layout.is_none() {
+                self.draw_layout = Some(device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("RBSP world flare draw layout"),
+                    entries: &flare_draw_layout_entries(),
+                }));
+            }
+            self.request(jobs, device, slot, config);
+            return false;
+        };
+        self.pipelines = Some(pipelines);
+        self.compute_bind_group = None;
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
-        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView,
         resolve: Option<&wgpu::TextureView>, depth: &wgpu::TextureView,
         format: wgpu::TextureFormat, samples: u32, camera: &Camera,
@@ -599,7 +652,7 @@ impl WorldFlareRenderer {
         let forward = camera.forward();
         let right = forward.cross(glam::Vec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
-        self.draw_view(device, queue, encoder, color, resolve, depth, format, samples,
+        self.draw_view(jobs, SCENE_JOB, device, queue, encoder, color, resolve, depth, format, samples,
             FlareView {
                 view_proj: camera.view_projection(width, height), eye: camera.position,
                 forward, right, up, clip_plane: None, cluster: None, visible_clusters: None,
@@ -608,7 +661,7 @@ impl WorldFlareRenderer {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_sky(
-        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView,
         depth: &wgpu::TextureView, format: wgpu::TextureFormat,
         samples: u32, position: glam::Vec3, view_proj: glam::Mat4,
@@ -619,7 +672,7 @@ impl WorldFlareRenderer {
         let forward = camera.forward();
         let right = forward.cross(glam::Vec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
-        self.draw_view(device, queue, encoder, color, None, depth, format, samples,
+        self.draw_view(jobs, SKY_JOB, device, queue, encoder, color, None, depth, format, samples,
             FlareView { view_proj, eye: position, forward, right, up,
                 clip_plane: None, cluster: None, visible_clusters: None },
             width, height, visibility, pvs_enabled, fog_mode, None);
@@ -627,7 +680,7 @@ impl WorldFlareRenderer {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_planar(
-        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        &mut self, jobs: &mut PipelineJobManager, slot: u32, device: &wgpu::Device, queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView,
         depth: &wgpu::TextureView, format: wgpu::TextureFormat,
         reflection: &PlanarReflectionView, visible_clusters: Option<&[u64]>,
@@ -640,7 +693,7 @@ impl WorldFlareRenderer {
         // sprite's horizontal axis to agree with JKSunny's PV_MIRROR branch.
         let right = -forward.cross(glam::Vec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
-        self.draw_view(device, queue, encoder, color, None, depth, format, 1,
+        self.draw_view(jobs, PLANAR_JOB + slot, device, queue, encoder, color, None, depth, format, 1,
             FlareView {
                 view_proj: reflection.view_proj, eye: reflection.camera_position,
                 forward, right, up, clip_plane: Some(reflection.plane),
@@ -650,7 +703,7 @@ impl WorldFlareRenderer {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_view(
-        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        &mut self, jobs: &mut PipelineJobManager, slot: u32, device: &wgpu::Device, queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView,
         resolve: Option<&wgpu::TextureView>, depth: &wgpu::TextureView,
         format: wgpu::TextureFormat, samples: u32, view: FlareView<'_>,
@@ -715,7 +768,12 @@ impl WorldFlareRenderer {
             self.last_cpu_ms = begin.elapsed().as_secs_f64() * 1000.0;
             return;
         }
-        self.resources(device, format, samples, depth, thermal_glow.is_some());
+        if !self.ensure_pipelines(jobs, device, slot, format, samples, thermal_glow.is_some()) {
+            self.last_drawn = 0;
+            return;
+        }
+        self.resources(device, depth);
+        let pipelines = self.pipelines.as_ref().unwrap();
         let cam = FlareCamera {
             view_proj: vp.to_cols_array_2d(),
             right: view.right.extend(0.0).to_array(),
@@ -742,7 +800,7 @@ impl WorldFlareRenderer {
                 label: Some("RBSP world flare GPU center-depth probes"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.compute_pipeline.as_ref().unwrap().1);
+            pass.set_pipeline(&pipelines.probe);
             pass.set_bind_group(0, self.compute_bind_group.as_ref().unwrap(), &[]);
             pass.dispatch_workgroups((self.scratch.len() as u32).div_ceil(64), 1, 1);
         }
@@ -779,14 +837,14 @@ impl WorldFlareRenderer {
                         // a texture stage to derive its authored color.
                         if let Some(stage) = stages.iter().find(|stage| stage.is_image)
                             .or_else(|| stages.first()) {
-                            pass.set_pipeline(self.enhanced_pipeline.as_ref().unwrap());
+                            pass.set_pipeline(pipelines.enhanced.as_ref().unwrap());
                             pass.set_bind_group(1, &stage.bind_group, &[]);
                             pass.draw(0..6, first as u32..end as u32);
                             self.last_stage_draws += 1;
                         }
                     } else {
                         for stage in stages {
-                            if let Some(pipeline) = self.stage_pipeline.get(&stage.blend) {
+                            if let Some(pipeline) = pipelines.stages.get(&stage.blend) {
                                 pass.set_pipeline(pipeline);
                                 pass.set_bind_group(1, &stage.bind_group, &[]);
                                 pass.draw(0..6, first as u32..end as u32);
@@ -826,7 +884,7 @@ impl WorldFlareRenderer {
                 }
                 if let Some(stages) = self.stages.get(&shader) {
                     for stage in stages {
-                        if let Some(pipeline) = self.stage_pipeline.get(&stage.blend) {
+                        if let Some(pipeline) = pipelines.stages.get(&stage.blend) {
                             pass.set_pipeline(pipeline);
                             pass.set_bind_group(1, &stage.bind_group, &[]);
                             pass.draw(0..6, first as u32..end as u32);

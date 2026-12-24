@@ -710,7 +710,7 @@ fn draw_shader_progress_row(
             HudSegmentState::Built => LOAD_AMBER(),
             HudSegmentState::Unconfirmed => LOAD_LABEL(),
             HudSegmentState::Active => LOAD_CYAN(),
-            HudSegmentState::Pending => pending,
+            HudSegmentState::Pending | HudSegmentState::Dropped => pending,
         };
         let x = left + i as f32 * segment;
         let width = segment - gap;

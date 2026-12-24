@@ -500,10 +500,6 @@ impl LocalServer {
         Ok(())
     }
 
-    pub fn set_snow_ground_contacts(&mut self, enabled: bool) {
-        self.player.set_snow_ground_contacts(enabled);
-    }
-
     pub fn set_idrive(&mut self, enabled: bool) {
         self.player.set_idrive(enabled);
     }

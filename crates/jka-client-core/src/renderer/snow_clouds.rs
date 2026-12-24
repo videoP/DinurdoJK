@@ -1,27 +1,51 @@
-//! The cheaper cloud choices of snow and sand weather: TaystJK's blowing smoke
-//! (`r_snowDust 2`, `r_sandDust 2`) in place of the volumetric dust veil, and
-//! AtSaturn's ground fog (`r_snowSwirls 2`, `r_sandSwirls 2`) in place of the
-//! volumetric swirls. Neither marches rays. Both are drawn over the resolved scene
-//! and find walls through the scene depth, like the snow haze.
-use super::{Mat4, Vec3};
+//! The clouds of snow and sand weather: TaystJK's blowing smoke (the dust in
+//! the air), and AtSaturn's ground fog (`r_groundFogDensity`). Both find walls
+//! through the scene depth and take the map's light: the
+//! fog the lightmap under it, the smoke the light grid;
+//! over ground in weather light both take it. They are drawn inside the scene, before the effects that write
+//! no depth: drawn later, they would cover a saber blade with the fog behind it.
+use super::{sample_entity_classic_light, EntitySunRelight, Mat4, Vec3};
+use crate::scene::ClassicEntityLightGrid;
 use bytemuck::{Pod, Zeroable};
 
+mod floor_light;
 mod ground_fog;
 mod smoke;
 pub(in crate::renderer) use ground_fog::GroundFog;
 pub(in crate::renderer) use smoke::Smoke;
 
-/// Colour target of the scene and whether its depth is multisampled.
-pub(in crate::renderer) type TargetKey = (wgpu::TextureFormat, bool);
+/// Colour target of the scene and the samples of its colour and depth.
+pub(in crate::renderer) type TargetKey = (wgpu::TextureFormat, u32);
 
 /// Light on the clouds: the snow haze's, without its forward scattering.
 #[derive(Clone, Copy)]
 pub(in crate::renderer) struct CloudLight {
     pub ambient: Vec3,
     pub sun: Vec3,
-    pub to_sun: Vec3,
-    /// `r_snowCloudColor` / `r_sandCloudColor`, linear.
+    /// `r_snowCloudColor` / `r_sandColor`, linear.
     pub color: Vec3,
+}
+
+/// Share of the directed light that fog and smoke scatter toward the eye.
+const LIGHT_DIRECTED: f32 = 0.6;
+
+/// What the map's light is read from.
+#[derive(Clone, Copy)]
+pub(in crate::renderer) struct MapLightSource<'a> {
+    pub grid: &'a ClassicEntityLightGrid,
+    pub relight: Option<EntitySunRelight>,
+}
+
+/// Light of the map's light grid at a render position, as shown on screen (1 = a fully
+/// lit texture), and 1; all 0 where the grid knows nothing.
+fn map_light_at(source: &MapLightSource, at: Vec3) -> [f32; 4] {
+    let at = jka_render_core::coordinates::jka_position(at.to_array());
+    let Some(light) = sample_entity_classic_light(source.grid, at, source.relight) else { return [0.0; 4] };
+    let rgb: [f32; 3] = std::array::from_fn(|i| {
+        ((light.ambient[i] + LIGHT_DIRECTED * (light.directed[i] + light.sun_directed[i])) / 255.0).clamp(0.0, 1.5)
+    });
+    // A probe in solid rock is black on every channel.
+    if rgb.iter().sum::<f32>() < 0.003 { [0.0; 4] } else { [rgb[0], rgb[1], rgb[2], 1.0] }
 }
 
 /// `CloudView` of the two shaders.
@@ -95,22 +119,24 @@ fn linear_sampler(device: &wgpu::Device, mode: wgpu::AddressMode) -> wgpu::Sampl
     })
 }
 
-/// A vertex and fragment pair without vertex buffers or depth.
+/// A vertex and fragment pair without depth.
 struct PassDesc<'a> {
     source: &'a str,
     entries: [&'a str; 2],
     bindings: &'a [u32],
     layout: &'a wgpu::PipelineLayout,
+    vertices: &'a [Option<wgpu::VertexBufferLayout<'a>>],
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
     cull: Option<wgpu::Face>,
-    msaa_depth: bool,
+    /// Samples of the target, and of the depth it reads.
+    samples: u32,
 }
 
 fn pipeline(device: &wgpu::Device, desc: PassDesc) -> Result<wgpu::RenderPipeline, String> {
     use crate::slang_runtime::Stage;
     let mut defines = std::collections::BTreeMap::new();
-    if desc.msaa_depth { defines.insert("DJK_MSAA".to_owned(), "1".to_owned()); }
+    if desc.samples > 1 { defines.insert("DJK_MSAA".to_owned(), "1".to_owned()); }
     let stage = |entry, stage| crate::renderer::prepare_slang_stage(
         device, desc.source, entry, stage, &defines, &[desc.bindings], (1, 1, 1));
     let vs = stage(desc.entries[0], Stage::Vertex)?;
@@ -119,10 +145,10 @@ fn pipeline(device: &wgpu::Device, desc: PassDesc) -> Result<wgpu::RenderPipelin
     crate::weather::blizzard::scoped(device, false, || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(desc.entries[1]),
         layout: Some(desc.layout),
-        vertex: wgpu::VertexState { module: &vs, entry_point: Some(desc.entries[0]), compilation_options: Default::default(), buffers: &[] },
+        vertex: wgpu::VertexState { module: &vs, entry_point: Some(desc.entries[0]), compilation_options: Default::default(), buffers: desc.vertices },
         primitive: wgpu::PrimitiveState { cull_mode: desc.cull, ..Default::default() },
         depth_stencil: None,
-        multisample: Default::default(),
+        multisample: wgpu::MultisampleState { count: desc.samples, ..Default::default() },
         fragment: Some(wgpu::FragmentState {
             module: &fs, entry_point: Some(desc.entries[1]), compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState { format: desc.format, blend: desc.blend, write_mask: wgpu::ColorWrites::ALL })],

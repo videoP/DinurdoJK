@@ -17,15 +17,6 @@ fn frontend_scene_camera(mut camera: crate::camera::Camera) -> crate::camera::Ca
     camera
 }
 
-fn ninja_fog_pawn(session: &super::GameSession) -> Option<(&str, glam::Vec3, f32)> {
-    let player = session.presented_player_state()?;
-    if player.field_i32("pm_type")? >= 2 || player.field_i32("pm_flags").unwrap_or(0) & 4096 != 0 {
-        return None;
-    }
-    let eye_height = player.field_i32("viewheight").unwrap_or(26) as f32;
-    Some((session.map_name.as_deref()?, session.player_position?, eye_height))
-}
-
 impl App {
     pub(in crate::app) fn frontend_scene_page_active(&self) -> bool {
         self.front_end && !self.profile_preview_active && self.loading.is_none()
@@ -525,14 +516,6 @@ impl App {
                     .as_ref()
                     .and_then(|session| session.weapon_fx.ninja_blood_scene())
             },
-            ninja_fog: if isolated_preview || self.front_end {
-                None
-            } else {
-                crate::ninja_fog_debug::placement(
-                    self.game_session.as_ref().and_then(|session| session.map_name.as_deref()),
-                    self.game_session.as_ref().and_then(ninja_fog_pawn).map(|(_, origin, _)| origin),
-                )
-            },
             ninja_fire: if isolated_preview || self.front_end {
                 None
             } else {
@@ -634,17 +617,6 @@ impl App {
             return build_ms;
         }
         0.0
-    }
-
-    pub(in crate::app) fn refresh_ninja_fog_surface(&mut self) {
-        if !crate::ninja_fog_debug::wants_actors() {
-            return;
-        }
-        let Some((map, origin, eye_height)) = self.game_session.as_ref().and_then(ninja_fog_pawn)
-            else { return };
-        if let Some(world) = self.map_collision.as_mut() {
-            crate::ninja_fog_debug::refresh_mist_surface(map, origin, eye_height, world);
-        }
     }
 
     fn subframe_crosshair(&self, angles: [f32; 3]) -> Option<[f32; 3]> {

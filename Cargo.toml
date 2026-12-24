@@ -55,3 +55,5 @@ wgpu-hal = { path = "vendor/wgpu-hal-30.0.1" }
 wgpu-types = { path = "vendor/wgpu-types-30.0.1" }
 winit = { path = "vendor/winit-0.30.13" }
 dlss_wgpu = { path = "vendor/dlss_wgpu-6.0.0" }
+# The optimizer's developer self-checks are off. See vendor/README.md.
+spirv-tools-sys = { path = "vendor/spirv-tools-sys-0.13.3" }
