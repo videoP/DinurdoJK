@@ -1,5 +1,6 @@
 //! Bounded normal-only ripple stamps, inspired by Cheap Interactive Water's
 //! expanding normal sprites. Redrawn into a small world-space atlas; no solver.
+use crate::shader_host::{self, Stage};
 use bytemuck::{Pod, Zeroable};
 
 pub const SIZE: u32 = 256;
@@ -61,9 +62,13 @@ impl RippleAtlas {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lake expanding ripple normals"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("lake_ripples.wgsl").into()),
+        const SOURCE: &str = include_str!("lake_ripples.slang");
+        let vertex = shader_host::module(device, SOURCE, "vertex", Stage::Vertex);
+        let fragment = shader_host::module(device, SOURCE, "fragment", Stage::Fragment);
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lake ripple stamps"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
         });
         let add = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
@@ -72,9 +77,9 @@ impl RippleAtlas {
         };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("lake ripple stamps"),
-            layout: None,
+            layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &vertex,
                 entry_point: Some("vertex"),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
@@ -84,7 +89,7 @@ impl RippleAtlas {
                 })],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &fragment,
                 entry_point: Some("fragment"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -156,6 +161,7 @@ impl RippleAtlas {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "needs the client's Slang compiler (shader_host::install)"]
     fn lake_ripple_stamps_have_balanced_slopes_separate_layers_and_clear_cleanly() {
         futures_lite::future::block_on(async {
             let instance = wgpu::Instance::default();

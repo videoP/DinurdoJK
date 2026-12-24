@@ -26,6 +26,28 @@ impl Renderer {
                 (self.targets.render_size.0, self.targets.render_size.1, self.msaa_samples, self.scene_format())))
     }
 
+    /// Why the selected water renderer is or is not on screen, for the menu.
+    pub(in crate::renderer) fn water_surface_status(&self) -> crate::runtime::WaterSurfaceStatus {
+        use crate::runtime::WaterSurfaceStatus as Status;
+        let Some(world) = self.world.as_ref().filter(|world| self.ocean_enabled && world.built.ocean) else {
+            return Status::Off;
+        };
+        if world.ocean_surfaces.is_empty() { return Status::NoWater; }
+        if self.ocean.as_ref().is_some_and(|ocean| ocean.tidewater_unavailable()) { return Status::Failed; }
+        if self.ocean_render_ready() { Status::Ready } else { Status::Compiling }
+    }
+
+    /// Lakes sample the Source normal. Decoded only once lakes are selected;
+    /// startup never reads it.
+    fn assign_source_water_normal(&mut self) {
+        let view = if self.ocean_settings.backend == 3 {
+            self.source_water_normal_view()
+        } else {
+            self.source_water_normal.clone().flatten()
+        };
+        if let Some(ocean) = &mut self.ocean { ocean.set_source_water_normal(view); }
+    }
+
     /// Live A/B toggle. Source masks never change.
     pub(in crate::renderer) fn set_ocean_sky_extend(&mut self, mode: u8) {
         let enabled = mode > 0;
@@ -43,7 +65,7 @@ impl Renderer {
     /// Whether the sky-extension ocean (mesh, analytic far plane, optics, fog,
     /// submerged classification) is active for `slot` from the current camera.
     pub(in crate::renderer) fn ocean_extension_active(&self, slot: usize) -> bool {
-        self.ocean_sky_extend && slot < 8 && self.ocean_extension_mask >> slot & 1 != 0
+        self.ocean_sky_extend && slot < crate::ocean::OCEAN_MAX_SURFACES && self.ocean_extension_mask >> slot & 1 != 0
     }
 
     /// The extension only exists where the camera's PVS can see the pool's
@@ -56,8 +78,8 @@ impl Renderer {
             self.ocean_extension_mask = 0;
             return;
         };
-        let mut all = 0u8;
-        for (slot, region) in world.ocean_sky_regions.iter().enumerate().take(8) {
+        let mut all: crate::ocean::OceanSlotMask = 0;
+        for (slot, region) in world.ocean_sky_regions.iter().enumerate().take(crate::ocean::OCEAN_MAX_SURFACES) {
             if region.is_some() {
                 all |= 1 << slot;
             }
@@ -78,9 +100,9 @@ impl Renderer {
         }
         let batches = if world.full_batches.is_empty() { &world.coarse_batches } else { &world.full_batches };
         let (word, bit) = (cluster / 64, cluster % 64);
-        let mut mask = 0u8;
+        let mut mask: crate::ocean::OceanSlotMask = 0;
         for batch in batches {
-            let Some(pool) = batch.ocean_pool.filter(|pool| *pool < 8) else { continue; };
+            let Some(pool) = batch.ocean_pool.filter(|pool| usize::from(*pool) < crate::ocean::OCEAN_MAX_SURFACES) else { continue; };
             let signature = &batch.source.pvs_signature;
             if signature.is_empty() || signature.get(word).is_none_or(|value| *value & (1_u64 << bit) != 0) {
                 mask |= 1 << pool;
@@ -208,15 +230,7 @@ impl Renderer {
             } else if let Some(ocean) = &mut self.ocean {
                 ocean.set_settings(&self.queue, self.ocean_settings);
             }
-            // Decoded only once lakes are selected; startup never reads it.
-            let source_normal = if settings.backend == 3 {
-                self.source_water_normal_view()
-            } else {
-                self.source_water_normal.clone().flatten()
-            };
-            if let Some(ocean) = &mut self.ocean {
-                ocean.set_source_water_normal(source_normal);
-            }
+            self.assign_source_water_normal();
         }
         let descriptors = self.authored_ocean_definitions.clone();
         self.set_authored_oceans(descriptors);
@@ -281,6 +295,8 @@ impl Renderer {
             } else if let Some(ocean) = &mut self.ocean {
                 ocean.set_enabled(&self.queue, true);
             }
+            // Settings arrive before the switch, while there was no ocean to give it to.
+            self.assign_source_water_normal();
         } else {
             // Release the large FFT textures/buffers when stock JKA water is selected.
             self.pipeline_jobs.cancel_slot("native-ocean-surface", 0);
@@ -297,11 +313,6 @@ impl Renderer {
         self.activate_world_pipeline_variant();
     }
 }
-
-/// Upper bound on distinct water planes that get their own clipmap. Each one
-/// costs a fixed mesh, so a map with many separate pools keeps the rest on
-/// their authored faces rather than growing the vertex buffer without limit.
-pub(in crate::renderer) const MAX_OCEAN_SURFACES: usize = crate::ocean::OCEAN_MAX_SURFACES;
 
 pub(in crate::renderer) use crate::ocean::surfaces::{water_surface_extent, ocean_surface_key, is_upward_water_face};
 

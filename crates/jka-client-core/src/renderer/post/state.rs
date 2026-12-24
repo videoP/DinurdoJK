@@ -130,10 +130,7 @@ impl Renderer {
             let surf = self.surface_layout.clone();
             let planar = self.planar_reflection_layout.clone();
             self.pipeline_jobs.request(key, if masked { "NIR masked world prepass" } else { "NIR world prepass" }, move || {
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("JKA lazy near-IR world classifier"),
-                    source: wgpu::ShaderSource::Wgsl(crate::material_flags::depth_shader().into()),
-                });
+                let module = crate::renderer::slang_source::no_module(&device);
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("JKA lazy NIR world prepass layout"),
                     bind_group_layouts: &[Some(&cam), Some(&surf), Some(&planar)],
@@ -204,10 +201,7 @@ impl Renderer {
             let surf = self.surface_layout.clone();
             let planar = self.planar_reflection_layout.clone();
             self.pipeline_jobs.request(key, if masked { "thermal masked world prepass" } else { "thermal world prepass" }, move || {
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("JKA lazy thermal world classifier"),
-                    source: wgpu::ShaderSource::Wgsl(crate::material_flags::depth_shader().into()),
-                });
+                let module = crate::renderer::slang_source::no_module(&device);
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("JKA lazy thermal world prepass layout"),
                     bind_group_layouts: &[Some(&cam), Some(&surf), Some(&planar)],
@@ -563,7 +557,7 @@ impl Renderer {
                 if self.weather.rain.fast_post {
                     0.0
                 } else {
-                    self.weather.rain.intensity.haze_strength()
+                    self.weather.rain.haze_strength()
                 },
                 if self.weather.rain.fast_post {
                     0.0
@@ -595,7 +589,7 @@ impl Renderer {
             legacy_weather: [
                 self.precipitation_air_light(),
                 self.weather.atmosphere.space_strength(),
-                self.weather.rain.acid_strength,
+                0.0,
                 if self.precipitation_2d_haze_active() { 1.0 } else { 0.0 },
             ],
             // A single 2D precipitation shader handles rain and snow. Rain's

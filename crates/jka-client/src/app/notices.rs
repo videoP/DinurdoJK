@@ -42,6 +42,8 @@ pub(in crate::app) struct CrosshairSeen {
 pub(in crate::app) struct ChatRecord {
     pub(in crate::app) text: String,
     pub(in crate::app) team: bool,
+    /// A private message, sent or received (`streamer::is_private_message`).
+    pub(in crate::app) private: bool,
     pub(in crate::app) created: Instant,
     /// Demo timeline position when this line was authored. Live sessions use wall time.
     pub(in crate::app) demo_elapsed_ms: Option<f64>,
@@ -637,6 +639,10 @@ impl App {
                             console_kind, chat_id,
                         );
                     }
+                    let private = crate::streamer::is_private_message(&text);
+                    if private && !chat_from_demo {
+                        self.note_private_message(sender, &text);
+                    }
                     if self.chat_lines.len() >= crate::app::chat_anim::KEEP_LINES {
                         self.chat_lines.pop_front();
                     }
@@ -653,6 +659,7 @@ impl App {
                     self.chat_lines.push_back(ChatRecord {
                         text: display_text,
                         team,
+                        private,
                         created: now,
                         demo_elapsed_ms,
                         chat_id: Some(chat_id),
@@ -1006,7 +1013,12 @@ impl App {
                 }
                 crate::cgame::CgameNotice::MapRestart => {
                     self.predictor.reset();
-                    self.reset_match_stats();
+                    if chat_from_demo {
+                        self.reset_match_stats();
+                    } else {
+                        self.archive_match();
+                        self.auto_demo_map_restart();
+                    }
                     for guess in &mut self.spectator_ping_guesses {
                         guess.reset();
                     }

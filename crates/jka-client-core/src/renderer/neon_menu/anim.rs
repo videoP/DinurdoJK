@@ -14,7 +14,7 @@ const STRIKE: f32 = 0.42;
 /// Seconds for the condensation to close a wipe again.
 const REFOG: f32 = 6.5;
 pub(super) const MAX_DRIPS: usize = 16;
-/// "CHAT LOGS": the G has a bad electrode.
+/// "HISTORY": the Y has a bad electrode.
 pub(super) const FAULTY_ITEM: usize = 4;
 pub(super) const FAULTY_GLYPH: u32 = 6;
 

@@ -1,0 +1,44 @@
+name: Tests
+
+# Separate from the release workflow, so a failing test never blocks a release.
+# Covers the crates that build on their own: network protocol, movement, asset
+# parsing, water and cloth. The client crates need the full renderer build and
+# its fetched dependencies, so their tests still run locally only.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: Core crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The body-shape tests read the asset pack.
+      - name: Fetch pinned asset pack (not tracked in git)
+        run: python3 scripts/fetch_assets.py
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: core-tests
+
+      - name: Test
+        run: >
+          cargo test --locked --no-fail-fast
+          -p jka-protocol -p jka-movement -p jka-assets -p jka-water -p jka-cloth-core

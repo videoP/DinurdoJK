@@ -47,7 +47,7 @@ impl Screen {
     pub(super) fn new(
         device: &wgpu::Device,
         adapter: &wgpu::Adapter,
-        core_source: &str,
+        mut variant: crate::renderer::screen_slang::SurfelVariant,
         size: [u32; 2],
         shaded: bool,
     ) -> Result<Self, String> {
@@ -78,14 +78,8 @@ impl Screen {
         } else {
             wgpu::TextureFormat::Rgba16Float
         };
-        let coverage_source = include_str!("screen.wgsl");
-        let mut source = core_source.to_owned();
-        if use_packed {
-            source.push_str(coverage_source);
-        } else {
-            source.push_str(&coverage_source.replace("rg11b10ufloat", "rgba16float"));
-        }
-        let shader = crate::renderer::screen_slang::surfel_program(device, "Wicked surfel coverage and denoise", SurfelShader::Screen, source);
+        variant.image_format = format;
+        let shader = crate::renderer::screen_slang::surfel_program(SurfelShader::Screen, variant);
         let image_extent = wgpu::Extent3d {
             width: size[0].div_ceil(2),
             height: size[1].div_ceil(2),

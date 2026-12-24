@@ -4,8 +4,6 @@ use crate::ui::InlineTransformMode;
 use wgpu::util::DeviceExt;
 
 use crate::renderer::screen_slang::{self, ComputeShader};
-const SHADER: &str = include_str!("inline_transform.wgsl");
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuPose {
@@ -34,10 +32,7 @@ impl InlineTransformGpu {
         vertices: &wgpu::Buffer,
         models: &[InlineModelGpu],
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Inline mover compute transform"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let layout = screen_slang::single_group_layout(
             device,
             "Inline mover compute transform",

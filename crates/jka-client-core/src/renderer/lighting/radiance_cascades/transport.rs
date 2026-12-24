@@ -16,9 +16,8 @@ const NONE:u32=u32::MAX;
 fn version()->u64 {
     static V:std::sync::OnceLock<u64>=std::sync::OnceLock::new();
     *V.get_or_init(||cache_compat::fingerprint(&[
-        b"triangle-patch-transfer-v2",include_bytes!("transport.rs"),include_bytes!("transport.wgsl"),
-        include_bytes!("static_scene.rs"),include_bytes!("trace.wgsl"),include_bytes!("core_lib.wgsl"),
-        include_bytes!("../../../rt_core.wgsl"),include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rc_trace_bake_cached_generated.slang")),
+        b"triangle-patch-transfer-v3",include_bytes!("transport.rs"),include_bytes!("static_scene.rs"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rc_trace_bake_cached_generated.slang")),
     ]))
 }
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}
@@ -207,7 +206,7 @@ impl Transport {
         if matches!(self.state,GraphState::Ready)&&matches!(self.solve,Solve::Ready(_)){return Ok(true);}
         if budget==0{return Ok(false);}
         if self.pipelines.is_none(){
-            let module=super::trace::bake_module(device)?;
+            let module=super::trace::bake_module();
             self.pipelines=Some(Pipelines{build:super::pipeline(device,&module,"transport_build"),inject:super::pipeline(device,&module,"transport_inject"),propagate:super::pipeline(device,&module,"transport_propagate")});
         }
         let pipelines=self.pipelines.as_ref().unwrap();

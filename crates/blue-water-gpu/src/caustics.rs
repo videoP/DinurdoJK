@@ -18,8 +18,8 @@ pub struct ReceiverParams {
     pub light: [f32; 4],
     pub plane: [f32; 4],
     pub absorption: [f32; 4],
-    pub minimum: [[f32; 4]; 8],
-    pub maximum: [[f32; 4]; 8],
+    pub minimum: [[f32; 4]; 32],
+    pub maximum: [[f32; 4]; 32],
 }
 fn uniform(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {

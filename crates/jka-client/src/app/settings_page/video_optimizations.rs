@@ -40,6 +40,7 @@ impl App {
         rows.switch(step(u::VIDEO_ROW_GPU_DRIVEN, usize::from(v.gpu_driven)), "GPU-driven draws",
             "Builds the draw list on the GPU. A compute pass instead of the CPU; helps on maps with many batches.",
             "r_gpuDriven", v.gpu_driven);
+        rows.pending_key("gpu_driven");
         rows.reset_by(on_off(d.gpu_driven), vreset(u::VIDEO_ROW_GPU_DRIVEN));
         rows.switch(step(u::VIDEO_ROW_HIZ, usize::from(v.hiz_occlusion)), "Hi-Z occlusion",
             "Skips geometry hidden behind walls. Tests batches against a hierarchical depth pyramid; needs GPU-driven draws.",

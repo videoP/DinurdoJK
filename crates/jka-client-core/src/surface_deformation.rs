@@ -8,10 +8,12 @@
 
 use crate::scene::render_position;
 use crate::ui::FootprintMode;
+use crate::weather::slope::SlopeField;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 use jka_assets::bsp::{MATERIAL_MASK, MATERIAL_SNOW};
 use jka_movement::{PlayerView, TraceQuery, TraceWorld, ENTITY_NONE};
+use std::sync::Arc;
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
@@ -464,6 +466,9 @@ pub struct SurfaceDeformationGpu {
     weather_level: jka_ninja::SnowLevel,
     // Stage 2 Composite DirectVelocity from the JKA weather wind (sim UV).
     ninja_direct_velocity: [f32; 2],
+    // The map's slopes and how far they push the snow; the key changes with either.
+    ninja_slope: Option<(Arc<SlopeField>, f32)>,
+    ninja_slope_key: u64,
     // Bumped whenever `ninja` is replaced, so consumers rebind its views.
     ninja_generation: u64,
     // Renderer-only JKA-local rim presentation. Independent of the Snowflow
@@ -608,10 +613,7 @@ impl SurfaceDeformationGpu {
         });
         let sim_bind_groups = create_sim_bind_groups(device, &sim_layout, &field_views,
             &field_sampler, &brush_view, &sim_params_buffer);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Snowflow deformation simulation"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("snowflow_deformation_sim.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Snowflow simulation pipeline layout"), bind_group_layouts: &[Some(&sim_layout)], immediate_size: 0,
         });
@@ -634,7 +636,7 @@ impl SurfaceDeformationGpu {
             sim_params_buffer, sim_layout, sim_bind_groups, sim_pipeline, pending_brushes: Vec::with_capacity(SNOWFLOW_MAX_BRUSHES),
             active_field: 0, field_valid: false, center: Vec2::ZERO, prev_center: Vec2::splat(1.0e6),
             focus: Vec2::ZERO, relax_owed: 0.0, last_update: Instant::now(),
-            ninja: None, ninja_attempted: None, weather_composite: false, weather_ground: false, weather_level: jka_ninja::SnowLevel::Snow, ninja_direct_velocity: [0.0, 0.4], ninja_generation: 0,
+            ninja: None, ninja_attempted: None, weather_composite: false, weather_ground: false, weather_level: jka_ninja::SnowLevel::Snow, ninja_direct_velocity: [0.0, 0.4], ninja_slope: None, ninja_slope_key: 0, ninja_generation: 0,
             ninja_berm_stamps: Vec::new(), ninja_berm_version: 0,
         }
     }
@@ -681,6 +683,21 @@ impl SurfaceDeformationGpu {
     pub fn ninja_generation(&self) -> u64 { self.ninja_generation }
     /// The Stage 2 sim's DirectVelocity (sim UV = UE X/Y) for the next steps.
     pub fn set_ninja_direct_velocity(&mut self, velocity: [f32; 2]) { self.ninja_direct_velocity = velocity; }
+    /// The slopes that push the Stage 2 sim's snow downhill, and the strength.
+    pub fn set_ninja_slope(&mut self, slope: Option<(Arc<SlopeField>, f32)>) {
+        let same = match (&self.ninja_slope, &slope) {
+            (Some((old, a)), Some((new, b))) => Arc::ptr_eq(old, new) && a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if same { return; }
+        self.ninja_slope = slope;
+        self.ninja_slope_key = self.ninja_slope_key.wrapping_add(1);
+    }
+    /// The Stage 2 fluid sim is loaded.
+    pub fn runs_ninja_composite(&self) -> bool {
+        self.ninja.as_ref().is_some_and(|ninja| ninja.profile.is_composite() && !ninja.failed)
+    }
     /// The Stage 2 velocity-density export, its window origin (map XZ), width
     /// (map units) and the followed body's height, once a step has run.
     pub fn ninja_composite_output(&self) -> Option<(&wgpu::TextureView, Vec2, f32, f32)> {
@@ -878,6 +895,7 @@ impl SurfaceDeformationGpu {
     fn step_ninja(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, game_ms: Option<i32>, player_position: Option<glam::Vec3>, camera_position: glam::Vec3, actors: &[jka_river::river_ninja::ActorSample]) {
         {
             let direct_velocity = self.ninja_direct_velocity;
+            let (slope, slope_key) = (self.ninja_slope.as_ref(), self.ninja_slope_key);
             let Some(ninja) = &mut self.ninja else { return; };
             if ninja.failed { return; }
             let delta = game_ms.zip(ninja.last_game_ms)
@@ -928,7 +946,12 @@ impl SurfaceDeformationGpu {
                     frame_velocity_cm_s: wake_owner_velocity_cm_s(ninja.history.tracks()) })
             } else { None };
             ninja.field.set_direct_velocity(direct_velocity);
-            match ninja.field.step(device, queue, &ninja.contacts, tracks, origin_cm(next_origin), origin_cm(ninja.origin), time, delta, reset) {
+            let extent = ninja.extent();
+            let fill = |centre: [f32; 2], out: &mut [[f32; 2]]| if let Some((slopes, strength)) = slope {
+                slopes.fill([centre[0] / 2.54, -centre[1] / 2.54], extent, *strength, jka_ninja::SNOW_SLOPE_CELLS, out);
+            };
+            let slope = slope.map(|_| jka_ninja::SnowSlope { key: slope_key, fill: &fill });
+            match ninja.field.step(device, queue, &ninja.contacts, tracks, slope, origin_cm(next_origin), origin_cm(ninja.origin), time, delta, reset) {
                 Ok(true) => {
                     ninja.contacts.clear();
                     ninja.origin = next_origin;

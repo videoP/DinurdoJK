@@ -86,19 +86,6 @@ pub(super) fn probe_receivers(points: &[[f32; 4]], dims: [u32; 3], texel: impl F
     }
     out
 }
-const ATLAS_COPY: &str = "struct Luxel { position_page: vec4<f32>, normal_xy: vec4<f32> }
-@group(0) @binding(0) var<storage, read> luxels: array<Luxel>;
-@group(0) @binding(1) var<uniform> window: vec4<u32>;
-@group(0) @binding(3) var gathered: texture_2d_array<f32>;
-@group(0) @binding(4) var displayed: texture_storage_2d_array<rgba16float, write>;
-@compute @workgroup_size(64) fn atlas_filter(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= window.y { return; }
-    let luxel = luxels[window.x + id.x];
-    let xy = bitcast<u32>(luxel.normal_xy.w);
-    let at = vec2<i32>(i32(xy & 65535u), i32(xy >> 16u));
-    let page = i32(bitcast<u32>(luxel.position_page.w));
-    textureStore(displayed, at, page, textureLoad(gathered, at, page, 0));
-}";
 /// Second pass of the lightmap-space atlas: gathered -> displayed values.
 struct Filter {
     raw_storage: wgpu::TextureView,
@@ -137,15 +124,10 @@ impl Filter {
                 view_dimension: wgpu::TextureViewDimension::D2Array,
             },
         ]);
-        // Without the Slang compiler the gathered values are shown unfiltered.
-        let fallback = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Surfel atlas copy"),
-            source: wgpu::ShaderSource::Wgsl(ATLAS_COPY.into()),
-        });
         let pipeline = screen_slang::compute(device, ComputeShader::SurfelAtlasFilter, &wgpu::ComputePipelineDescriptor {
             label: Some("Surfel atlas filter"),
             layout: Some(&layout),
-            module: &fallback,
+            module: &crate::renderer::slang_source::no_module(device),
             entry_point: Some("atlas_filter"),
             compilation_options: Default::default(),
             cache: None,
@@ -159,7 +141,7 @@ const PROBE_BUDGET: u32 = 8192;
 /// Probe lattice cap; the spacing grows from 48 units until the map fits.
 const PROBE_LIMIT: u64 = 65536;
 
-/// World-space receivers for surfaces without lightmap UVs (probes.wgsl).
+/// World-space receivers for surfaces without lightmap UVs (surfel_probes_*_generated.slang).
 pub(super) struct ProbeGrid {
     texture: wgpu::Texture,
     unused: wgpu::Texture,
@@ -177,7 +159,7 @@ impl ProbeGrid {
     /// A lattice over the lightmapped geometry's bounds. Points inside solid
     /// BSP leaves are nudged into open space as q3map2 TraceGrid nudges
     /// lightgrid points (rnm_bake::place_probes), else left unlit.
-    fn new(device: &wgpu::Device, core_source: &str, source: &BakeSource, sparse: Option<&mut Vec<[f32; 8]>>) -> Option<Self> {
+    fn new(device: &wgpu::Device, variant: screen_slang::SurfelVariant, source: &BakeSource, sparse: Option<&mut Vec<[f32; 8]>>) -> Option<Self> {
         let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
         for t in source.triangles {
             for p in t.positions {
@@ -244,8 +226,7 @@ impl ProbeGrid {
         let grid = texture("Surfel probe grid", [dims.x, dims.y, dims.z * 6]);
         let unused = texture("Surfel probe grid unused slot", [1, 1, 1]);
         let output = grid.create_view(&Default::default());
-        let module = crate::renderer::screen_slang::surfel_program(device, "Surfel probe grid", SurfelShader::Probes,
-            format!("{core_source}\n{}", include_str!("probes.wgsl")));
+        let module = screen_slang::surfel_program(SurfelShader::Probes, variant);
         eprintln!(
             "[SurfelGI probes] {}x{}x{} probes at {spacing:.0} units, {unlit} in solid, {:.2} MiB",
             dims.x,
@@ -270,7 +251,7 @@ impl ProbeGrid {
             spacing,
             cursor: 0,
             gather: pipeline(device, &module, "probe_gather"),
-            clear: crate::renderer::lighting::radiance_cascades::hybrid::program(device).pipeline(device,"clear_volume"),
+            clear: crate::renderer::lighting::radiance_cascades::hybrid::program().pipeline(device,"clear_volume"),
         })
     }
 
@@ -326,7 +307,7 @@ pub(super) struct Atlas {
 impl Atlas {
     pub(super) fn new(
         device: &wgpu::Device,
-        core_source: &str,
+        variant: screen_slang::SurfelVariant,
         source: BakeSource,
         requested: u32,
         sparse: bool,
@@ -586,10 +567,7 @@ impl Atlas {
         } else {
             (0..page_count).map(view_page).collect()
         };
-        let mut shader = core_source.to_owned();
-        shader.push('\n');
-        shader.push_str(include_str!("atlas.wgsl"));
-        let module = crate::renderer::screen_slang::surfel_program(device, "Wicked surfel texture-space receiver", SurfelShader::Atlas, shader);
+        let module = screen_slang::surfel_program(SurfelShader::Atlas, variant);
         static NEXT: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(ATLAS_PAGE_ID_BIT);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -603,7 +581,7 @@ impl Atlas {
             (texture_bytes + total * LUXEL_BYTES) as f64 / MIB as f64
         );
         let filter = Filter::new(device, texture.size());
-        let probes = ProbeGrid::new(device, core_source, &source, sparse.as_mut().map(|s| &mut s.grid));
+        let probes = ProbeGrid::new(device, variant, &source, sparse.as_mut().map(|s| &mut s.grid));
         Ok(Self {
             id,
             size,
@@ -626,35 +604,13 @@ impl Atlas {
     pub(super) fn new_material(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        core_source: &str,
+        variant: screen_slang::SurfelVariant,
         world: &crate::renderer::WorldGpu,
         density: u32,
     ) -> Result<Self, String> {
         let data = super::material_atlas::build(device, queue, world, density)?;
         let output = data.texture.create_view(&Default::default());
-        let mut source = include_str!("atlas.wgsl").to_owned();
-        for (from, to) in [
-            (
-                "texture_storage_2d_array<rgba16float,write>",
-                "texture_storage_3d<rgba16float,write>",
-            ),
-            (
-                "vec2<i32>(i32(xy&65535u),i32(xy>>16u)),i32(page),",
-                "vec3<i32>(i32(xy&65535u),i32(xy>>16u),i32(page)),",
-            ),
-            (
-                "gid.xy>=textureDimensions(atlas_out)",
-                "gid>=textureDimensions(atlas_out)",
-            ),
-            ("vec2<i32>(gid.xy),i32(gid.z),", "vec3<i32>(gid),"),
-        ] {
-            if source.matches(from).count() != 1 {
-                return Err("material GI: shared atlas shader addressing changed".into());
-            }
-            source = source.replace(from, to);
-        }
-        let module = crate::renderer::screen_slang::surfel_program(device, "Surfel material UV receiver", SurfelShader::Material,
-            format!("{core_source}\n{source}"));
+        let module = screen_slang::surfel_program(SurfelShader::Material, variant);
         Ok(Self {
             id: 0,
             size: data.size,

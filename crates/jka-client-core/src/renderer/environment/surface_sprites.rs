@@ -127,12 +127,7 @@ impl SurfaceSpriteEffectRenderer {
             bind_group_layouts: &[Some(camera_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA surfaceSprites effect shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/surface_sprite_effect.wgsl")).into(),
-            ),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let resident_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA surfaceSprites resident layout"),
             entries: &[
@@ -146,12 +141,7 @@ impl SurfaceSpriteEffectRenderer {
             bind_group_layouts: &[Some(camera_layout), Some(&texture_layout), Some(&resident_layout)],
             immediate_size: 0,
         });
-        let resident_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA surfaceSprites resident shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/surface_sprite_resident.wgsl")).into(),
-            ),
-        });
+        let resident_shader = crate::renderer::slang_source::no_module(device);
         let resident_frame = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("JKA surfaceSprites resident frame"),
             size: std::mem::size_of::<SurfaceSpriteResidentFrame>() as u64,
@@ -618,14 +608,7 @@ impl SurfaceSpritePipelineRecipe {
             multiview_mask: None,
             cache: pipeline_cache.as_ref(),
         };
-        // Isolate the native Slang port without changing any other renderer
-        // shader or adding a per-frame branch. Read only when a PSO is created.
-        if std::env::var_os("DJK_SURFACE_SPRITES_WGSL").as_deref() == Some(std::ffi::OsStr::new("1")) {
-            devprintln!(1, "[JKA SPRITE PIPELINE] forcing WGSL for {:?}", descriptor.label);
-            self.device.create_render_pipeline(&descriptor)
-        } else {
-            crate::renderer::models::native::render(&self.device, native_recipe, &descriptor)
-        }
+        crate::renderer::models::native::render(&self.device, native_recipe, &descriptor)
     }
 }
 

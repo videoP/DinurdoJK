@@ -420,7 +420,7 @@ impl App {
             river!("Underwater darkening depth", "Downwelling-light depth distance in map units. Larger values darken more slowly.", [underwater_darkening], 1.0, 65536.0, 1.0);
         }
         rows.cvar_switch("Underwater reflections",
-            "Surface mirrors the submerged scene from below. Screen traced, fully outside Snell's window; off shows the water's own color there and skips the trace. Shared with the Hybrid/Blue Water ocean; all rivers, live, this session.",
+            "Surface mirrors the submerged scene from below. Screen traced, fully outside Snell's window; off shows the water's own color there and skips the trace. Shared with oceans and lakes; all rivers, live, this session.",
             "r_underwaterReflections", crate::ocean::underwater_reflections());
 
         rows.section("Water material");

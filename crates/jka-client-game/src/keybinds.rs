@@ -84,6 +84,7 @@ pub const CONTROL_ACTIONS: &[ControlAction] = &[
     ControlAction { label: "TEAM CHAT", command: "messagemode2", group: "Other" },
     ControlAction { label: "TARGET CHAT", command: "messagemode3", group: "Other" },
     ControlAction { label: "ATTACKER CHAT", command: "messagemode4", group: "Other" },
+    ControlAction { label: "REPLY TO PRIVATE CHAT", command: "reply", group: "Other" },
     ControlAction { label: "SCORES", command: "+scores", group: "Other" },
     ControlAction { label: "BINOCULAR ZOOM", command: "zoom", group: "Other" },
     ControlAction { label: "ZOOM", command: "+zoom", group: "Other" },

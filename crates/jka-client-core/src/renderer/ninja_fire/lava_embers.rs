@@ -8,6 +8,7 @@
 //! bubble), on top of the mode's own vents. Embers that fall back
 //! sink below the opaque lava, so no brush collision is gathered. Nothing is allocated
 //! while lava or this option is off.
+use crate::renderer::slang_source::SlangSource;
 use glam::{Mat4, Vec3};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -61,7 +62,7 @@ struct Vent {
 struct Gpu {
     compute: EmberCompute,
     curl: wgpu::TextureView,
-    shader: wgpu::ShaderModule,
+    shader: SlangSource,
     layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
     group: wgpu::BindGroup,
@@ -304,12 +305,7 @@ impl Gpu {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         // The fire draw module (its ember_vertex / spark_fragment entry points).
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Ninja lava ember sprites"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}\n{}",
-                include_str!("ember_common.wgsl"), include_str!("../ninja_fire.wgsl"),
-                jka_ninja::flame_material_wgsl(jka_ninja::FlamePreset::Bonfire)).into()),
-        });
+        let shader = super::flame_source(jka_ninja::FlamePreset::Bonfire);
         // Same layout as the flame draw group 0; only the uniform reaches the ember sprites.
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,

@@ -15,8 +15,8 @@ struct RainSimUniform {
     float4 collision_uv;   // min render X/Z, inverse map width/depth
     uint4 counts;         // active particles, heightfield width/height, splash subset
     float4 water_info;     // x: water volume count, y: use water field, z: fast bounds
-    float4 water_min[8]; // water volume minimum corners (render space)
-    float4 water_max[8]; // water volume maximum corners; y is the surface
+    float4 water_min[32]; // water volume minimum corners (render space)
+    float4 water_max[32]; // water volume maximum corners; y is the surface
 
 };
 
@@ -31,10 +31,10 @@ struct RainSimUniform {
 // island must not catch rain over the hollow. `water_min[i].w` is the volume's
 // slot + 1, 0 meaning "the whole box is water".
 struct WaterMasks {
-    float4 ranges[8];       // first triangle, triangle count
-    float4 bounds[8];       // min xz, max xz for tile lookup
-    uint4 tiles[8];        // 2-bit 8x8 exact accelerator
-    float4 triangles[512];  // per triangle: a.xy b.xy / c.xy
+    float4 ranges[32];      // first triangle, triangle count
+    float4 bounds[32];      // min xz, max xz for tile lookup
+    uint4 tiles[32];       // 2-bit 8x8 exact accelerator
+    float4 triangles[1024];  // per triangle: a.xy b.xy / c.xy
 
 };
 [[vk::binding(5, 0)]] ConstantBuffer<WaterMasks> water_masks;
@@ -219,7 +219,7 @@ float4 collision_field(float3 position) {
 // Whether the xz point lies on the slot's outline; same test and 0.75 unit
 // growth as ocean_mask_contains in bsp.wgsl. Slots below zero are unmasked.
 bool water_mask_contains(int slot, float2 p) {
-    if (slot < 0 || slot >= 8) {
+    if (slot < 0 || slot >= 32) {
         return true;
     }
     let range = water_masks.ranges[slot];
@@ -291,7 +291,7 @@ float water_surface_from_field(float3 position) {
 
 // Legacy A path: top of the water volume this position is inside, or -1e20.
 float water_surface_containing(float3 position) {
-    let count = min(uint(sim.water_info.x), 8u);
+    let count = min(uint(sim.water_info.x), 32u);
     for (var i = 0u; i < count; i = i + 1u) {
         let lo = sim.water_min[i].xyz;
         let hi = sim.water_max[i].xyz;

@@ -781,6 +781,22 @@ app_cvars! {
         implementations: []
     }
 
+    APP_R_SNOWSLOPEDRIFT {
+        runtime: CvarDef::new("r_snowSlopeDrift", "1", "0..2",
+            "How strongly Fluid Ninja snow drifts downhill on slopes, on top of the wind: the marks in the snow ground and the volumetric swirl clouds (r_snowSwirls 1). 0 is wind only, 1 is the UE Snow level's own slope push.",
+            CvarType::Float { min: 0.0, max: crate::ui::SLOPE_DRIFT_MAX }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.snow_slope_drift),
+            |app, value| {
+                let CvarValue::Float(value) = value else { unreachable!() };
+                app.video.snow_slope_drift = value;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.snow_slope_drift = v.clamp(0.0, crate::ui::SLOPE_DRIFT_MAX); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.snow_slope_drift))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
     APP_R_SNOWSWIRLS {
         runtime: CvarDef::new("r_snowSwirls", "1", "0..2",
             "While it snows, the low snow cloud over the ground around the player: 0 off, 1 the Fluid Ninja swirls (volumetric), 2 a flat ground fog that players push aside (one mesh, much less GPU work). Independent of r_snowDust and r_snowHaze.",
@@ -959,6 +975,67 @@ app_cvars! {
         config: CvarBinding { load_video: Some(|settings, _, value, _| {
             if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.snow_cloud_color = v.map(|x| x.clamp(0.0, 1.0)); }
         }), archive: Some((87, |state| state.video.snow_cloud_color.map(|x| format!("{x:.3}")).join(" "))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_ACIDRAINCOLOR {
+        runtime: CvarDef::new("r_acidRainColor", "0.45 0.85 0.12", "R G B",
+            "Color of acid rain: its drops and splashes, the fumes and haze, and the water on the lens. The retail drop color is 0.34 0.7 0.34.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.acid_rain_color.map(|x| format!("{x:.3}")).join(" ")),
+            |app, value| {
+                let color = parse_vec3(&value.to_string()).ok_or_else(|| "Expected R G B".to_owned())?;
+                if color.iter().any(|v| !v.is_finite()) { return Err("Expected finite RGB".into()); }
+                app.video.acid_rain_color = color.map(|v| v.clamp(0.0, 1.0));
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = parse_vec3(value).filter(|v| v.iter().all(|c| c.is_finite())) { settings.acid_rain_color = v.map(|x| x.clamp(0.0, 1.0)); }
+        }), archive: Some((87, |state| state.video.acid_rain_color.map(|x| format!("{x:.3}")).join(" "))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_ACIDRAINFOG {
+        runtime: CvarDef::new("r_acidRainFog", "0", "0..4", "In acid rain, replace map fog with volumetric fog in the acid color. 0 keeps the map's fog, higher is thicker. r_drawfog and r_fogStrength are not used.",
+            CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.acid_rain_fog),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.acid_rain_fog = value.clamp(0.0, 4.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.acid_rain_fog = v.clamp(0.0, 4.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.acid_rain_fog))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_ACIDRAINHAZE {
+        runtime: CvarDef::new("r_acidRainHaze", "1", "0|1", "Low haze in the acid color over ground open to the sky, while acid rain falls.",
+            CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(bool_value(app.video.acid_rain_haze)),
+            |app, value| {
+                app.video.acid_rain_haze = App::parse_cvar_bool("r_acidRainHaze", &value.to_string())?;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            settings.acid_rain_haze = parse_bool(value).unwrap_or(settings.acid_rain_haze);
+        }), archive: Some((87, |state| u8::from(state.video.acid_rain_haze).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_ACIDRAINFUMES {
+        runtime: CvarDef::new("r_acidRainFumes", "1", "0|1", "Blowing fumes in the acid color (smoke sprites) while acid rain falls.",
+            CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(bool_value(app.video.acid_rain_fumes)),
+            |app, value| {
+                app.video.acid_rain_fumes = App::parse_cvar_bool("r_acidRainFumes", &value.to_string())?;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            settings.acid_rain_fumes = parse_bool(value).unwrap_or(settings.acid_rain_fumes);
+        }), archive: Some((87, |state| u8::from(state.video.acid_rain_fumes).to_string())), ..CvarBinding::NONE },
         implementations: []
     }
 
@@ -1226,6 +1303,22 @@ app_cvars! {
         config: CvarBinding { load_video: Some(|settings, _, value, _| {
             if let Ok(v) = value.trim().parse::<u8>() { settings.sand.dust = v.min(2); }
         }), archive: Some((87, |state| state.video.sand.dust.to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_SANDSLOPEDRIFT {
+        runtime: CvarDef::new("r_sandSlopeDrift", "1", "0..2",
+            "How strongly Fluid Ninja sand drifts downhill on slopes, on top of the wind: the marks in the sand ground and the volumetric swirl clouds (r_sandSwirls 1). 0 is wind only, 1 is the UE Snow level's slope push scaled to the sand's slower wind.",
+            CvarType::Float { min: 0.0, max: crate::ui::SLOPE_DRIFT_MAX }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.sand.slope_drift),
+            |app, value| {
+                let CvarValue::Float(value) = value else { unreachable!() };
+                app.video.sand.slope_drift = value;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.sand.slope_drift = v.clamp(0.0, crate::ui::SLOPE_DRIFT_MAX); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.sand.slope_drift))), ..CvarBinding::NONE },
         implementations: []
     }
 

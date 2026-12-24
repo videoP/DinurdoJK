@@ -1,26 +1,14 @@
-//! World-stage input-format A/B, deliberately independent of fragment program mode.
+//! World and capsule shader stages from Slang source.
 //!
-//! Mode 0 uses the existing WGSL modules and pipeline overrides unchanged.
-//! Modes 1 and 4 use wgpu's SPIR-V importer after Khronos validation.
-//! Modes 2 and 3 use Vulkan passthrough for common lean BSP entry pairs
-//! on the registered layout. Modes 3 and 4 also run Khronos optimization.
-//! The disk cache separates logical and native bindings and keys each stage
-//! on its source, entry point, mode, layout mapping, and reachable overrides.
-//!
-//! This is an on-demand *persistent* SPIR-V cache, not a claim that every modded
-//! shader has been precompiled into the executable. First use must parse WGSL.
-//! RT BSP fragments use the Vulkan Slang route in mode 5; other RT input modes retain WGSL.
+//! Vulkan gets Slang's SPIR-V through passthrough, after Khronos validation and
+//! with the bindings of the registered layout. DX12 gets Slang's HLSL
+//! (`slang_dx12.rs`). Metal, and stages those routes cannot carry, import the
+//! SPIR-V with Naga. A stage that does not compile leaves its pipeline invalid
+//! and is reported: there is no second source.
 use crate::renderer::{MaterialFragmentKey, WorldShaderVariantKey};
-use crate::renderer::world::programs::StageProgram;
-use std::{borrow::Cow, cell::OnceCell, collections::HashSet, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}}};
+use std::{borrow::Cow, collections::HashSet, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}}};
 use sha2::{Digest, Sha256};
-use spirv_tools::{opt::Optimizer, val::Validator, TargetEnv};
-
-#[path = "slang_fragment_probe.rs"]
-pub mod slang_fragment_probe;
-
-#[path = "slang_bsp_fragment.rs"]
-pub mod slang_bsp_fragment;
+use spirv_tools::{val::Validator, TargetEnv};
 
 #[path = "slang_world.rs"]
 pub mod slang_world;
@@ -35,16 +23,17 @@ pub mod slang_dx12;
 #[path = "slang_hlsl.rs"]
 mod slang_hlsl;
 
-/// DX12 and Metal take every Slang recipe as validated SPIR-V, which wgpu
-/// imports with naga and translates to HLSL or MSL. Unlike Vulkan passthrough,
-/// this uses the ordinary wgpu binding ABI. naga's importer has no ray query,
-/// so ray-traced shaders cannot go this way.
+/// Whether Slang's SPIR-V goes through wgpu's importer (naga) instead of Vulkan
+/// passthrough: on Metal, on a Vulkan device without passthrough, and for DX12
+/// stages the native route (slang_dx12.rs) cannot carry. It uses the ordinary
+/// wgpu binding ABI. naga's importer has no ray query.
 pub(in crate::renderer) fn slang_bridge_enabled(device: &wgpu::Device) -> bool {
-    matches!(device.adapter_info().backend, wgpu::Backend::Dx12 | wgpu::Backend::Metal)
+    device.adapter_info().backend != wgpu::Backend::Vulkan
+        || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
 }
 
 pub(in crate::renderer) const BRIDGE_NO_RAY_QUERY: &str =
-    "ray query shaders cannot pass through the DX12/Metal SPIR-V bridge";
+    "ray query shaders cannot pass through the SPIR-V bridge";
 
 /// Vulkan's compact physical descriptor numbering is NOT a DX12 input ABI.
 /// Keep all logical bindings for wgpu's validated SPIR-V import. The HAL
@@ -57,23 +46,13 @@ pub(super) fn logical_binding_map(map: &naga::back::spv::BindingMap) -> naga::ba
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))]
-#[path = "encoded_layout_probe.rs"]
-pub mod encoded_layout_probe;
-
-#[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))]
-pub(in crate::renderer) fn register_fragment_probe() {
+pub(in crate::renderer) fn register_stage_observers() {
     wgpu::hal::djk_shader_progress::set_naga_stage_observer(report_naga_stage);
     wgpu::hal::djk_shader_progress::set_dx12_stage_observer(report_dx12_stage);
-    if encoded_layout_probe::enabled() {
-        wgpu::hal::vulkan::set_fragment_probe(encoded_layout_probe::candidate);
-    } else if slang_fragment_probe::enabled() {
-        wgpu::hal::vulkan::set_fragment_probe(slang_fragment_probe::intermediate_candidate);
-    }
 }
 
 /// Catch-all for the fallback log: passes that build their pipeline straight
-/// from WGSL never reach a Slang route that could report them. Vertex stages are
-/// left out because the BSP world route keeps its Naga vertex by design.
+/// from WGSL never reach a Slang route that could report them.
 #[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))]
 fn report_naga_stage(label: Option<&str>, stage: &str, entry: &str) {
     let label = label.unwrap_or("-");
@@ -95,35 +74,21 @@ fn report_dx12_stage(label: Option<&str>, stage: &str, entry: &str, bridge: bool
 }
 
 static CACHE_ROOT: OnceLock<PathBuf> = OnceLock::new();
-static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
-static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
-static WGSL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
-static NATIVE_PAIRS: AtomicU64 = AtomicU64::new(0);
+/// A test build's own cache directory and the player's, which it only reads.
+static SHARED_CACHE: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+/// SPIR-V and HLSL kept by test builds; their Vulkan cache has its own cap.
+const TEST_BUILD_BYTES: u64 = 40 << 20;
 static SLANG_PIPELINES: AtomicU64 = AtomicU64::new(0);
 static NAGA_PIPELINES: AtomicU64 = AtomicU64::new(0);
 
-// Log each distinct bounded Slang selection failure once even if earlier
-// unsupported world passes consumed the normal fallback log's sample budget.
-/// Whether a Naga fallback followed a rejected attempt or a missing route.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::renderer) enum SlangFallback { Failed, Unported }
-
-impl SlangFallback {
-    fn event(self) -> crate::logging::ShaderEvent {
-        match self {
-            Self::Failed => crate::logging::ShaderEvent::Failed,
-            Self::Unported => crate::logging::ShaderEvent::Unported,
-        }
-    }
-}
-
-pub(in crate::renderer) fn log_slang_fallback(kind: SlangFallback, reason: &str) {
-    crate::logging::shader_event(kind.event(), &format!("Slang -> Naga: {reason}"));
+/// Report a stage or pipeline that did not compile, once per reason.
+pub(in crate::renderer) fn log_slang_failure(reason: &str) {
+    crate::logging::shader_event(crate::logging::ShaderEvent::Failed, &format!("Slang: {reason}"));
     static REASONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let mut reasons = REASONS.get_or_init(|| Mutex::new(HashSet::new()))
         .lock().unwrap_or_else(|p| p.into_inner());
     if (reasons.len() < 64 && reasons.insert(reason.to_owned())) || crate::pipeline_jobs::pipeline_trace_enabled() {
-        eprintln!("[SHADER COMPILER FALLBACK] Naga: {reason}");
+        eprintln!("[SHADER COMPILER FAILED] {reason}");
     }
 }
 
@@ -149,16 +114,14 @@ pub(in crate::renderer) fn record_compiler(slang: bool, vs: &str, fs: &str, reas
         }
     }
 }
-// A rejected variant never gets submitted to wgpu again during this session.
-// Useful when many map surfaces share a shader with a Naga SPIR-V round-trip bug.
-static REJECTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 // Keep concurrent misses for a shared stage from compiling it multiple times.
 // Compile and validation can hold a stripe for over a second. Use 12 bits
 // of the existing digest so unrelated vertex/fragment requests rarely queue.
 static CACHE_WRITES: [Mutex<()>; 4096] = [const { Mutex::new(()) }; 4096];
-// Hold only the most recently registered lean layout and its physical bindings.
-static NATIVE_LAYOUT: Mutex<Option<(wgpu::PipelineLayout, Arc<naga::back::spv::BindingMap>)>> =
-    Mutex::new(None);
+type RegisteredLayout = (wgpu::PipelineLayout, Arc<naga::back::spv::BindingMap>);
+/// Physical bindings of the live world pipeline layouts (main and offscreen
+/// renderers: lean, companion and ray traced).
+static LAYOUTS: Mutex<Vec<RegisteredLayout>> = Mutex::new(Vec::new());
 fn native_binding_map(groups: &[&[wgpu::BindGroupLayoutEntry]]) -> Result<naga::back::spv::BindingMap, String> {
     let mut map = naga::back::spv::BindingMap::default();
     for (group, entries) in groups.iter().enumerate() {
@@ -184,70 +147,53 @@ fn native_binding_map(groups: &[&[wgpu::BindGroupLayoutEntry]]) -> Result<naga::
     Ok(map)
 }
 
-pub(in crate::renderer) fn register_native_layout(
-    layout: &wgpu::PipelineLayout,
-    groups: &[&[wgpu::BindGroupLayoutEntry]],
-) {
-    let registered = native_binding_map(groups);
-    let mut slot = NATIVE_LAYOUT.lock().unwrap_or_else(|p| p.into_inner());
-    *slot = match registered {
-        Ok(map) => Some((layout.clone(), Arc::new(map))),
-        Err(error) => {
-            eprintln!("[SHADER INPUT] native layout disabled: {error}");
-            None
-        }
-    };
+/// Keeps the bindings of one layout registered. Owned beside the layout.
+pub(in crate::renderer) struct LayoutRegistration(wgpu::PipelineLayout);
+impl Drop for LayoutRegistration {
+    fn drop(&mut self) {
+        LAYOUTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(layout, _)| *layout != self.0);
+    }
+}
+
+pub(in crate::renderer) fn register_layout(
+    layout: &wgpu::PipelineLayout, groups: &[&[wgpu::BindGroupLayoutEntry]],
+) -> LayoutRegistration {
+    match native_binding_map(groups) {
+        Ok(map) => LAYOUTS.lock().unwrap_or_else(|p| p.into_inner()).push((layout.clone(), Arc::new(map))),
+        Err(error) => eprintln!("[SHADER INPUT] world layout not registered: {error}"),
+    }
+    LayoutRegistration(layout.clone())
 }
 
 fn registered_map(layout: &wgpu::PipelineLayout) -> Option<Arc<naga::back::spv::BindingMap>> {
-    NATIVE_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
-        .filter(|(registered, _)| registered == layout)
+    LAYOUTS.lock().unwrap_or_else(|p| p.into_inner()).iter()
+        .find(|(registered, _)| registered == layout)
         .map(|(_, map)| Arc::clone(map))
 }
 
-// RT replaces group 3 only. All other groups are the exact same handles and
-// entry lists registered in initialize.rs for the corresponding raster layout.
-type RegisteredLayout = (wgpu::PipelineLayout, Arc<naga::back::spv::BindingMap>);
-static RT_LAYOUT: Mutex<Option<RegisteredLayout>> = Mutex::new(None);
-
-pub(in crate::renderer) fn clear_rt_layouts() {
-    *RT_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()) = None;
-}
-
-pub(in crate::renderer) fn unregister_rt_layouts(layout: &wgpu::PipelineLayout) {
-    let mut slot = RT_LAYOUT.lock().unwrap_or_else(|p| p.into_inner());
-    if slot.as_ref().is_some_and(|(registered, _)| registered == layout) { *slot = None; }
-}
-
-pub(in crate::renderer) fn register_rt_layouts(
+/// The ray traced layout replaces group 3 only. All other groups are the exact
+/// same handles and entry lists as in `raster`. The HAL assigns one physical slot
+/// per descriptor, acceleration structures included: logical 17 becomes slot 16.
+pub(in crate::renderer) fn register_rt_layout(
     layout: &wgpu::PipelineLayout, raster: &wgpu::PipelineLayout,
     receiver: &[wgpu::BindGroupLayoutEntry],
-) {
-    // An offscreen renderer with an unregistered raster layout must not evict
-    // the main renderer's native RT layout.
-    let Some(base) = registered_map(raster) else { return };
-    let mut map = (*base).clone();
-    map.retain(|logical, _| logical.group != 3);
-    // HAL assigns one physical slot per ordinary descriptor, including
-    // acceleration structures. In group 3 logical 17 becomes physical 16.
-    let registered = match native_binding_map(&[&[], &[], &[], receiver]) {
-        Ok(receiver) => { map.extend(receiver); Some((layout.clone(), Arc::new(map))) }
-        Err(error) => {
-            eprintln!("[SHADER INPUT] RT native layout unavailable: {error}");
-            None
+) -> LayoutRegistration {
+    let registered = registered_map(raster).ok_or_else(|| "raster layout not registered".to_owned())
+        .and_then(|base| Ok((base, native_binding_map(&[&[], &[], &[], receiver])?)));
+    match registered {
+        Ok((base, receiver)) => {
+            let mut map = (*base).clone();
+            map.retain(|logical, _| logical.group != 3);
+            map.extend(receiver);
+            LAYOUTS.lock().unwrap_or_else(|p| p.into_inner()).push((layout.clone(), Arc::new(map)));
         }
-    };
-    *RT_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()) = registered;
-}
-
-fn rt_registered_map(layout: &wgpu::PipelineLayout) -> Option<Arc<naga::back::spv::BindingMap>> {
-    RT_LAYOUT.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
-        .filter(|(registered, _)| registered == layout)
-        .map(|(_, map)| Arc::clone(map))
+        Err(error) => eprintln!("[SHADER INPUT] ray traced layout not registered: {error}"),
+    }
+    LayoutRegistration(layout.clone())
 }
 
 /// Sky box face and cloud layer pipelines: both stages from the Slang sky
-/// source. `desc` is the complete WGSL descriptor and remains the fallback.
+/// source. The modules in `desc` are placeholders.
 pub(in crate::renderer) fn create_sky_pipeline(
     device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>,
 ) -> wgpu::RenderPipeline {
@@ -255,51 +201,28 @@ pub(in crate::renderer) fn create_sky_pipeline(
     let vertex_entry = desc.vertex.entry_point.unwrap_or_default();
     let original = desc.fragment.as_ref().expect("sky pipeline fragment stage");
     let entry = original.entry_point.expect("explicit sky fragment entry");
-    if !slang_bridge_enabled(device) && (device.adapter_info().backend != wgpu::Backend::Vulkan
-        || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS))
-    {
-        let pipeline = device.create_render_pipeline(desc);
-        record_compiler(false, vertex_entry, entry, "sky Slang backend unavailable");
-        return pipeline;
-    }
-    let native = (|| -> Result<wgpu::RenderPipeline, String> {
-        let map = desc.layout.and_then(registered_map).ok_or("BSP logical layout unavailable")?;
+    let modules = (|| -> Result<_, String> {
+        let map = desc.layout.and_then(registered_map).ok_or("BSP pipeline layout not registered")?;
         let route = slang_world::FragmentSource::Sky;
-        let module = slang_world::prepare(device, route, entry, &[], &map)?;
-        let vertex = slang_world::prepare_vertex(device, route, vertex_entry, &[], &map)?;
-        let mut slang = desc.clone();
-        slang.vertex.module = &vertex;
-        slang.vertex.compilation_options = Default::default();
-        slang.fragment = Some(wgpu::FragmentState {
-            module: &module, compilation_options: Default::default(), ..original.clone()
-        });
-        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipeline = progress::with_native_pair(Some((Origin::Slang, Origin::Slang)),
-            || device.create_render_pipeline(&slang));
-        let validation = futures_lite::future::block_on(validation.pop());
-        let internal = futures_lite::future::block_on(internal.pop());
-        match validation.or(internal) {
-            Some(error) => Err(error.to_string()),
-            None => Ok(pipeline),
-        }
+        Ok((slang_world::prepare_vertex(device, route, vertex_entry, &[], &map)?,
+            slang_world::prepare(device, route, entry, &[], &map)?))
     })();
-    match native {
-        Ok(pipeline) => {
+    match modules {
+        Ok((vertex, fragment)) => {
+            let mut slang = desc.clone();
+            slang.vertex.module = &vertex;
+            slang.fragment = Some(wgpu::FragmentState { module: &fragment, ..original.clone() });
+            let pipeline = progress::with_native_pair(Some((Origin::Slang, Origin::Slang)),
+                || device.create_render_pipeline(&slang));
             record_compiler(true, vertex_entry, entry, "trusted vertex and fragment");
             pipeline
         }
         Err(error) => {
-            log_slang_fallback(SlangFallback::Failed, &format!("sky {entry}: {error}"));
-            let pipeline = device.create_render_pipeline(desc);
-            record_compiler(false, vertex_entry, entry, "pipeline fallback");
-            pipeline
+            log_slang_failure(&format!("sky {entry}: {error}"));
+            device.create_render_pipeline(desc)
         }
     }
 }
-
-fn is_native(mode: u8) -> bool { matches!(mode, 2 | 3) }
-fn optimized(mode: u8) -> bool { matches!(mode, 3 | 4) }
 
 fn validate_khronos(words: &[u32]) -> Result<(), String> {
     let _profile = crate::slang_runtime::ShaderProfile::new("spv.validate_khronos");
@@ -307,20 +230,16 @@ fn validate_khronos(words: &[u32]) -> Result<(), String> {
         .map_err(|error| format!("Khronos spirv-val: {error:?}"))
 }
 
-fn optimize_words(words: &[u32]) -> Result<Vec<u32>, String> {
-    let mut optimizer = spirv_tools::opt::create(Some(TargetEnv::Vulkan_1_1));
-    optimizer.register_performance_passes();
-    let mut diagnostics = Vec::new();
-    let options = spirv_tools::opt::Options { preserve_bindings: true, ..Default::default() };
-    let output = optimizer.optimize(words, &mut |message: spirv_tools::error::Message| {
-        diagnostics.push(format!("{message:?}"));
-    }, Some(options)).map_err(|error| format!("Khronos spirv-opt: {error:?}: {}", diagnostics.join("; ")))?;
-    Ok(output.as_words().to_vec())
-}
-
 pub(in crate::renderer) fn install_cache_root(base: &Path) -> Result<(), String> {
-    let root = crate::pipeline_cache::shader_test_root(base)?
-        .unwrap_or_else(|| jka_assets::pk3::dinurdojk_cache_directory(base)).join("world_spirv");
+    let isolated = crate::pipeline_cache::shader_test_root(base)?;
+    let (own, shared) = crate::pipeline_cache::shader_cache_directories(base);
+    if let Some(shared) = shared.filter(|_| isolated.is_none()) {
+        let directory = own.clone();
+        let _ = std::thread::Builder::new().name("test-shader-cache-trim".into())
+            .spawn(move || trim_test_cache(&directory));
+        let _ = SHARED_CACHE.set((own.clone(), shared));
+    }
+    let root = isolated.unwrap_or(own).join("world_spirv");
     if std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT").is_some() {
         eprintln!("[SHADER PROFILE] isolated world cache={}", root.display());
     }
@@ -328,58 +247,34 @@ pub(in crate::renderer) fn install_cache_root(base: &Path) -> Result<(), String>
     Ok(())
 }
 
-fn source_for(variant: WorldShaderVariantKey, material: Option<MaterialFragmentKey>) -> String {
-    if let Some(material) = material {
-        if matches!(material.program, StageProgram::GeneratedBasic | StageProgram::GeneratedEnhanced) {
-            return super::programs::generated_source(variant, material);
-        }
-    }
-    if variant.live_gi {
-        LEAN_LIVE_GI_SOURCE.get_or_init(super::programs::lean_world_source).clone()
-    } else {
-        LEAN_SOURCE.get_or_init(|| crate::renderer::compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")))).clone()
-    }
+/// The player's copy of a file in a test build's cache. Read it only.
+fn shared_cache_path(path: &Path) -> Option<PathBuf> {
+    let (own, shared) = SHARED_CACHE.get()?;
+    Some(shared.join(path.strip_prefix(own).ok()?))
 }
 
-static LEAN_SOURCE: OnceLock<String> = OnceLock::new();
-static LEAN_LIVE_GI_SOURCE: OnceLock<String> = OnceLock::new();
-
-fn entry_cache_id(source_digest: &[u8], stage: naga::ShaderStage, entry: &str) -> [u8; 32] {
-    let mut sha = Sha256::new();
-    sha.update(b"dinurdojk/world-spv/naga30/ndc-y-up-v4\0");
-    sha.update(source_digest);
-    sha.update([match stage { naga::ShaderStage::Vertex => 1, naga::ShaderStage::Fragment => 2, _ => 3 }]);
-    sha.update(entry.as_bytes());
-    sha.finalize().into()
-}
-
-fn cache_id(
-    entry_id: &[u8; 32], unused: &str, constants: &[(&str, f64)],
-    mode: u8, native_map: Option<&naga::back::spv::BindingMap>,
-) -> [u8; 32] {
-    let mut sha = Sha256::new();
-    sha.update(b"dinurdojk/world-spv/khronos-0.13.3/vulkan11-v5\0");
-    sha.update(entry_id);
-    sha.update([mode]);
-    sha.update((native_map.map_or(0, |map| map.len()) as u64).to_le_bytes());
-    if let Some(map) = native_map {
-        for (logical, physical) in map {
-            for value in [logical.group, logical.binding, physical.descriptor_set, physical.binding] {
-                sha.update(value.to_le_bytes());
+/// Delete a test build's oldest shader files past its budget. A file that goes
+/// missing during use is an ordinary cache miss.
+fn trim_test_cache(own: &Path) {
+    let mut folders = vec![own.join("world_spirv"), own.join("world_dx12_hlsl")];
+    let (mut files, mut total) = (Vec::new(), 0);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                folders.push(entry.path());
+            } else {
+                total += meta.len();
+                files.push((meta.modified().ok(), meta.len(), entry.path()));
             }
         }
     }
-    let unused: HashSet<_> = unused.lines().collect();
-    let mut constants = constants.iter().copied()
-        .filter(|(name, _)| !unused.contains(name))
-        .collect::<Vec<_>>();
-    constants.sort_by(|(name_a, _), (name_b, _)| name_a.cmp(name_b));
-    for (name, value) in constants {
-        sha.update(name.as_bytes());
-        sha.update([0]);
-        sha.update(value.to_bits().to_le_bytes());
+    if total <= TEST_BUILD_BYTES { return; }
+    files.sort();
+    for (_, len, path) in files {
+        if total <= TEST_BUILD_BYTES * 3 / 4 { break; }
+        if std::fs::remove_file(path).is_ok() { total -= len; }
     }
-    sha.finalize().into()
 }
 
 fn hex_id(id: &[u8; 32]) -> String {
@@ -404,6 +299,10 @@ fn read_cache(path: &Path, id: &[u8; 32]) -> Option<Vec<u8>> {
 }
 
 fn read_stage_cache(path: &Path, id: &[u8; 32], linked: Option<&[u8; 32]>) -> Option<(Vec<u8>, bool)> {
+    read_stage_file(path, id, linked).or_else(|| read_stage_file(&shared_cache_path(path)?, id, linked))
+}
+
+fn read_stage_file(path: &Path, id: &[u8; 32], linked: Option<&[u8; 32]>) -> Option<(Vec<u8>, bool)> {
     let _profile = crate::slang_runtime::ShaderProfile::new("spv.read_checksum");
     let mut bytes = std::fs::read(path).ok()?;
     let data_len = bytes.len().checked_sub(32)?;
@@ -412,10 +311,6 @@ fn read_stage_cache(path: &Path, id: &[u8; 32], linked: Option<&[u8; 32]>) -> Op
     if is_linked && cache_checksum(linked?, data).as_slice() != checksum { return None; }
     bytes.truncate(data_len);
     Some((bytes, is_linked))
-}
-
-fn read_words(path: &Path, id: &[u8; 32]) -> Option<Vec<u32>> {
-    read_stage_words(path, id, None).map(|(words, _)| words)
 }
 
 fn read_stage_words(path: &Path, id: &[u8; 32], linked: Option<&[u8; 32]>) -> Option<(Vec<u32>, bool)> {
@@ -444,110 +339,6 @@ fn persist_cache(path: &Path, id: &[u8; 32], mut bytes: Vec<u8>) -> bool {
     saved
 }
 
-struct ParsedShader {
-    module: naga::Module,
-    info: naga::valid::ModuleInfo,
-}
-
-fn parse_shader(source: &str) -> Result<ParsedShader, String> {
-    wgpu::hal::djk_slang_capture::naga_use("WGSL parse", "BSP WGSL input specialization", format_args!("world stage"));
-    let shader = naga::front::wgsl::parse_str(source)
-        .map_err(|e| format!("WGSL parse: {}", e.emit_to_string(source)))?;
-    wgpu::hal::djk_slang_capture::naga_use("validation", "BSP WGSL input specialization", format_args!("world stage"));
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()
-    ).validate(&shader).map_err(|e| format!("WGSL validate: {e}"))?;
-    Ok(ParsedShader { module: shader, info })
-}
-
-fn unused_overrides(shader: &ParsedShader, stage: naga::ShaderStage, entry: &str) -> Result<String, String> {
-    let mut compacted = shader.module.clone();
-    compacted.entry_points.retain(|point| point.stage == stage && point.name == entry);
-    if compacted.entry_points.is_empty() {
-        return Err(format!("WGSL missing entry {stage:?}::{entry}"));
-    }
-    // Match process_overrides so dependencies through helper functions,
-    // initializers, and types all count. Keep explicit numeric IDs in the key
-    // because Naga accepts multiple spellings of them.
-    naga::compact::compact(&mut compacted, naga::compact::KeepUnused::No);
-    let retained: HashSet<_> = compacted.overrides.iter()
-        .filter_map(|(_, value)| value.name.as_deref())
-        .collect();
-    let unused = shader.module.overrides.iter()
-        .filter(|(_, value)| value.id.is_none())
-        .filter_map(|(_, value)| value.name.as_deref())
-        .filter(|name| !retained.contains(name))
-        .collect::<Vec<_>>();
-    Ok(unused.join("\n"))
-}
-
-fn compile_words(
-    shader: &ParsedShader, stage: naga::ShaderStage, entry: &str,
-    constants: &[(&str, f64)], native_map: Option<&naga::back::spv::BindingMap>,
-) -> Result<Vec<u32>, String> {
-    let values: naga::back::PipelineConstants = constants.iter()
-        .map(|(key, value)| ((*key).to_owned(), *value)).collect();
-    // Crucial for passthrough: wgpu 30 cannot apply these WGSL overrides to a
-    // native SPIR-V module. Bake the exact per-entry values into SPIR-V instead.
-    let (shader, info) = naga::back::pipeline_constants::process_overrides(
-        &shader.module, &shader.info, Some((stage, entry)), &values,
-    ).map_err(|e| format!("resolve override constants: {e}"))?;
-    let mut options = spv_writer_options();
-    if let Some(map) = native_map {
-        options.binding_map = map.clone();
-        let restrict = naga::proc::BoundsCheckPolicy::Restrict;
-        options.bounds_check_policies = naga::proc::BoundsCheckPolicies {
-            index: restrict, buffer: restrict, image_load: restrict, binding_array: restrict,
-        };
-        use naga::back::spv::Capability as C;
-        // The registered world layout already requires a depth cube-array
-        // texture for local shadows, as does the normal wgpu Vulkan path.
-        options.capabilities = Some([C::Shader, C::Matrix, C::ImageQuery,
-            C::DerivativeControl, C::Sampled1D, C::Image1D, C::SampledCubeArray].into_iter().collect());
-        options.use_storage_input_output_16 = false;
-    } else {
-        // The wgpu importer expects logical bindings; HAL remaps them later.
-        for binding in shader.global_variables.iter().filter_map(|(_, global)| global.binding) {
-            options.binding_map.insert(binding, naga::back::spv::BindingInfo {
-                descriptor_set: binding.group, binding: binding.binding, binding_array_size: None,
-            });
-        }
-    }
-    wgpu::hal::djk_slang_capture::naga_use("SPIR-V generation", "BSP Naga specialization",
-        format_args!("stage={stage:?}, entry={entry}"));
-    naga::back::spv::write_vec(
-        &shader, &info, &options,
-        Some(&naga::back::spv::PipelineOptions {
-            shader_stage: stage, entry_point: entry.to_owned(),
-        }),
-    ).map_err(|e| format!("SPIR-V emission: {e}"))
-}
-
-/// WGPU 30's `ShaderSource::SpirV` imports with
-/// `adjust_coordinate_space: false` (the NDC_Y_UP convention). Naga's
-/// SPIR-V writer defaults to ADJUST_COORDINATE_SPACE, which flips position.y.
-/// A converted vertex shader with that default flips triangle winding and
-/// can make the BSP appear mirrored, upside down, or inside out.
-fn spv_writer_options() -> naga::back::spv::Options<'static> {
-    let mut options = naga::back::spv::Options::default();
-    options.flags.remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
-    // Never invent descriptor bindings for a program that is not ready to
-    // emit valid SPIR-V: compilation failure must use the WGSL fallback.
-    options.fake_missing_bindings = false;
-    options
-}
-
-/// Match WGPU 30's validated-SPIR-V importer exactly, including its NDC
-/// convention. Using Naga's importer defaults here silently hides Y flips.
-#[cfg(test)]
-fn spv_import_options() -> naga::front::spv::Options {
-    naga::front::spv::Options {
-        adjust_coordinate_space: false,
-        strict_capabilities: true,
-        block_ctx_dump_prefix: None,
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn dx12_bridge_preserves_sparse_logical_bindings() {
@@ -570,156 +361,19 @@ fn dx12_bridge_preserves_sparse_logical_bindings() {
     assert_eq!(imported[12], 3);
 }
 
-/// Test the import convention separately from Khronos validation.
-#[cfg(test)]
-fn validate_words(words: &[u32], stage: naga::ShaderStage, entry: &str) -> Result<(), String> {
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for word in words { bytes.extend_from_slice(&word.to_le_bytes()); }
-    let imported = naga::front::spv::parse_u8_slice(
-        &bytes, &spv_import_options(),
-    ).map_err(|error| format!("SPIR-V re-import: {error}"))?;
-    naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all(),
-    ).validate(&imported)
-        .map_err(|error| format!("SPIR-V round-trip validation: {error}"))?;
-    if !imported.entry_points.iter().any(|point| point.stage == stage && point.name == entry) {
-        return Err(format!("SPIR-V round-trip missing entry {stage:?}::{entry}"));
-    }
-    Ok(())
-}
-
-fn rejected_ids() -> &'static Mutex<HashSet<String>> {
-    REJECTED.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn reject_stage(id: &str) {
-    rejected_ids().lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned());
-    if let Some(root) = CACHE_ROOT.get() {
-        let _ = std::fs::remove_file(root.join(format!("{id}.spv")));
-    }
-}
-
-fn load_unused_overrides(
-    entry_id: &[u8; 32],
-    derive: impl FnOnce() -> Result<String, String>,
-) -> Result<String, String> {
-    let Some(root) = CACHE_ROOT.get() else { return derive(); };
-    // One dependency list per entry lets warm lookups skip WGSL parsing.
-    let path = root.join(format!("{}.overrides", hex_id(entry_id)));
-    let load = || read_cache(&path, entry_id).and_then(|bytes| String::from_utf8(bytes).ok());
-    if let Some(unused) = load() { return Ok(unused); }
-    let _write = cache_write_lock(entry_id);
-    if let Some(unused) = load() { return Ok(unused); }
-    let unused = derive()?;
-    persist_cache(&path, entry_id, unused.as_bytes().to_vec());
-    Ok(unused)
-}
-
-fn stage_words(
-    source: &str, source_digest: &[u8], parsed: &OnceCell<Result<ParsedShader, String>>,
-    stage: naga::ShaderStage, entry: &str, constants: &[(&str, f64)],
-    mode: u8, native_map: Option<&naga::back::spv::BindingMap>,
-) -> Result<(String, Vec<u32>), String> {
-    let parse = || parsed.get_or_init(|| parse_shader(source)).as_ref().map_err(Clone::clone);
-    let entry_id = entry_cache_id(source_digest, stage, entry);
-    let unused = load_unused_overrides(&entry_id, || unused_overrides(parse()?, stage, entry))?;
-    let digest = cache_id(&entry_id, &unused, constants, mode, native_map);
-    let id = hex_id(&digest);
-    let path = CACHE_ROOT.get().map(|root| root.join(format!("{id}.spv")));
-    let shader_cache = path.is_some();
-    let lookup = std::time::Instant::now();
-    let load = || path.as_ref().and_then(|p| read_words(p, &digest));
-    let mut cached = load();
-    let _write = if cached.is_none() && path.is_some() {
-        let guard = cache_write_lock(&digest);
-        cached = load();
-        Some(guard)
-    } else {
-        None
-    };
-    if rejected_ids().lock().unwrap_or_else(|p| p.into_inner()).contains(&id) {
-        return Err(format!("previously rejected SPIR-V variant {}", &id[..12]));
-    }
-    let result = (|| -> Result<Vec<u32>, String> {
-        if let Some(words) = cached {
-            // wgpu validates logical input when it imports the module.
-            // Native hits need independent validation before passthrough.
-            if is_native(mode) { validate_khronos(&words)?; }
-            CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-            crate::pipeline_jobs::record_spirv_lookup(true, lookup.elapsed(), shader_cache);
-            return Ok(words);
-        }
-        crate::pipeline_jobs::record_spirv_lookup(false, lookup.elapsed(), shader_cache);
-        let build = std::time::Instant::now();
-        let compile = crate::slang_runtime::ShaderProfile::new("naga.parse_emit");
-        let mut words = compile_words(parse()?, stage, entry, constants, native_map)?;
-        drop(compile);
-        validate_khronos(&words)?;
-        if optimized(mode) {
-            words = optimize_words(&words)?;
-            validate_khronos(&words)?;
-        }
-        crate::pipeline_jobs::record_spirv_build(build.elapsed());
-        CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-        if let Some(ref path) = path {
-            let save = std::time::Instant::now();
-            let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>();
-            let saved = persist_cache(path, &digest, bytes);
-            crate::pipeline_jobs::record_spirv_save(saved, save.elapsed());
-        }
-        Ok(words)
-    })();
-    if let Ok(words) = &result {
-        if wgpu::hal::djk_slang_capture::enabled() {
-            let source_id = wgpu::hal::djk_slang_capture::save("wgsl", "wgsl", source.as_bytes(), "kind=client-world-composed-source");
-            let values: naga::back::PipelineConstants = constants.iter().map(|(k,v)| ((*k).to_owned(), *v)).collect();
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let _ = wgpu::hal::djk_slang_capture::save("world-stage", "spv", &bytes, &format!(
-                "kind=client-specialized-reference\nsource_id={source_id:?}\nentry={entry}\nstage={stage:?}\nconstants_bits={}\ninput_mode={mode}\nphysical_binding_map={native_map:?}\ncache_id={id}",
-                wgpu::hal::djk_slang_capture::constants(&values)));
-        }
-    }
-    if result.is_err() {
-        // Never retry this invalid stage in the current session or keep its
-        // disk copy. The next session may retry after a compiler upgrade.
-        reject_stage(&id);
-    }
-    result.map_err(|error| format!("{stage:?}::{entry} SPIR-V [{}]: {error}", &id[..12]))
-        .map(|words| (id, words))
-}
-
-/// Exact little-endian word digest, independent of the stage input/cache ID.
-/// Trace only; not a new cache key or a claim about driver machine code.
-fn word_digest(words: &[u32]) -> String {
-    let mut sha = Sha256::new();
-    for word in words {
-        sha.update(word.to_le_bytes());
-    }
-    hex_id(&sha.finalize().into())
-}
-
-fn module(device: &wgpu::Device, words: Vec<u32>, entry: &str, mode: u8) -> Result<wgpu::ShaderModule, String> {
+/// Vulkan passthrough. The caller validated the words and remapped their bindings.
+fn module(device: &wgpu::Device, words: Vec<u32>, entry: &str) -> Result<wgpu::ShaderModule, String> {
     let _profile = crate::slang_runtime::ShaderProfile::new("spv.wgpu_module");
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = if is_native(mode) {
-        // prepare checked the device, layout and entry pair, and stage_words
-        // validated the bytecode. Native mode trusts the game-owned cache and
-        // can still encounter unrecoverable driver faults.
-        unsafe { device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
-            label: Some("DinurdoJK BSP Khronos-validated native SPIR-V"),
-            entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
-                name: Cow::Borrowed(entry), workgroup_size: (1, 1, 1),
-            }]),
-            spirv: Some(Cow::Owned(words)),
-            ..Default::default()
-        }) }
-    } else {
-        device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("DinurdoJK BSP Khronos + wgpu validated SPIR-V"),
-            source: wgpu::ShaderSource::SpirV(Cow::Owned(words)),
-        })
-    };
+    let module = unsafe { device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+        label: Some("DinurdoJK BSP Khronos-validated native SPIR-V"),
+        entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+            name: Cow::Borrowed(entry), workgroup_size: (1, 1, 1),
+        }]),
+        spirv: Some(Cow::Owned(words)),
+        ..Default::default()
+    }) };
     let validation_error = futures_lite::future::block_on(scope.pop());
     let internal_error = futures_lite::future::block_on(internal.pop());
     if let Some(error) = validation_error.or(internal_error) {
@@ -749,6 +403,7 @@ fn adapt_for_naga(words: Vec<u32>) -> Vec<u32> {
     const OP_ENTRY_POINT: u32 = 15;
     const OP_CAPABILITY: u32 = 17;
     const OP_TYPE_IMAGE: u32 = 25;
+    const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
     const OP_TYPE_POINTER: u32 = 32;
     const OP_CONSTANT_NULL: u32 = 46;
     const OP_FUNCTION: u32 = 54;
@@ -759,6 +414,11 @@ fn adapt_for_naga(words: Vec<u32>) -> Vec<u32> {
     const OP_DECORATE: u32 = 71;
     const OP_MEMBER_DECORATE: u32 = 72;
     const OP_COPY_OBJECT: u32 = 83;
+    const OP_SAMPLED_IMAGE: u32 = 86;
+    // Sample, SampleDref (and their Proj forms), Fetch, Gather, DrefGather.
+    const OP_IMAGE_SAMPLES: std::ops::RangeInclusive<u32> = 87..=97;
+    const OP_IMAGE_DREF_SAMPLES: [u32; 5] = [89, 90, 93, 94, 97];
+    const OP_IMAGE: u32 = 100;
     const OP_IMAGE_READ: u32 = 98;
     const OP_IMAGE_WRITE: u32 = 99;
     const OP_SELECT: u32 = 169;
@@ -791,6 +451,8 @@ fn adapt_for_naga(words: Vec<u32>) -> Vec<u32> {
     let mut images = Vec::new();
     let mut loads = HashMap::new();
     let mut float_types = HashSet::new();
+    let mut sampled = HashMap::new();
+    let (mut compared, mut plain) = (HashSet::new(), HashSet::new());
     let mut infinities = false;
     let (mut read, mut written, mut escaped) = (HashSet::new(), HashSet::new(), HashSet::new());
     for &(op, args) in &instructions {
@@ -818,6 +480,14 @@ fn adapt_for_naga(words: Vec<u32>) -> Vec<u32> {
             (OP_LOAD, [_, id, pointer, ..]) => {
                 loads.insert(*id, *pointer);
             }
+            (OP_SAMPLED_IMAGE, [_, id, image, _]) => {
+                sampled.extend(loads.get(image).map(|&pointer| (*id, pointer)));
+            }
+            (op, [_, _, image, ..]) if OP_IMAGE_SAMPLES.contains(&op) => {
+                let pointer = sampled.get(image).or_else(|| loads.get(image)).copied();
+                if OP_IMAGE_DREF_SAMPLES.contains(&op) { compared.extend(pointer) } else { plain.extend(pointer) }
+            }
+            (OP_IMAGE, _) => escaped.extend(args.iter().filter_map(|id| sampled.get(id).copied())),
             (OP_IMAGE_READ, [_, _, image, ..]) => {
                 read.extend(loads.get(image).copied());
             }
@@ -840,7 +510,12 @@ fn adapt_for_naga(words: Vec<u32>) -> Vec<u32> {
             _ => None,
         })
         .collect();
-    if bases.is_empty() && access.is_empty() && !infinities {
+    // naga makes an image a depth texture only at its first comparison, so a
+    // plain fetch before it keeps the colour result type and fails validation.
+    // Declare those images with their own depth type from the start.
+    let depth: HashSet<u32> = compared.intersection(&plain).copied()
+        .filter(|id| !escaped.contains(id)).collect();
+    if bases.is_empty() && access.is_empty() && !infinities && depth.is_empty() {
         return words;
     }
 
@@ -855,6 +530,20 @@ fn adapt_for_naga(words: Vec<u32>) -> Vec<u32> {
                     bound += 1;
                     bound - 1
                 });
+            }
+        }
+    }
+
+    // Original type id -> its depth twin, for the images above.
+    let mut depth_types = HashMap::new();
+    if !depth.is_empty() {
+        let mut twin = |ty: u32| { depth_types.entry(ty).or_insert_with(|| { bound += 1; bound - 1 }); };
+        for &(op, args) in &instructions {
+            match (op, args) {
+                (OP_VARIABLE, [ty, id, ..]) if depth.contains(id) => twin(*ty),
+                (OP_LOAD, [ty, _, pointer, ..]) if depth.contains(pointer) => twin(*ty),
+                (OP_SAMPLED_IMAGE, [ty, id, ..]) if sampled.get(id).is_some_and(|p| depth.contains(p)) => twin(*ty),
+                _ => {}
             }
         }
     }
@@ -898,6 +587,33 @@ fn adapt_for_naga(words: Vec<u32>) -> Vec<u32> {
                 }
                 (OP_LOAD, [ty, id, pointer, ..]) if bases.contains(pointer) => {
                     emit(OP_COPY_OBJECT, &[*ty, *id, zeros[ty]]);
+                }
+                (OP_TYPE_IMAGE, [id, sampled_type, dim, _, rest @ ..]) if depth_types.contains_key(id) => {
+                    emit(op, args);
+                    let mut twin = vec![depth_types[id], *sampled_type, *dim, 1];
+                    twin.extend_from_slice(rest);
+                    emit(op, &twin);
+                }
+                (OP_TYPE_SAMPLED_IMAGE, [id, image]) if depth_types.contains_key(id) => {
+                    emit(op, args);
+                    emit(op, &[depth_types[id], depth_types[image]]);
+                }
+                (OP_TYPE_POINTER, [id, class, image]) if depth_types.contains_key(id) => {
+                    emit(op, args);
+                    emit(op, &[depth_types[id], *class, depth_types[image]]);
+                }
+                (OP_VARIABLE, [ty, id, rest @ ..]) if depth.contains(id) => {
+                    let mut variable = vec![depth_types[ty], *id];
+                    variable.extend_from_slice(rest);
+                    emit(op, &variable);
+                }
+                (OP_LOAD, [ty, id, pointer, rest @ ..]) if depth.contains(pointer) => {
+                    let mut load = vec![depth_types[ty], *id, *pointer];
+                    load.extend_from_slice(rest);
+                    emit(op, &load);
+                }
+                (OP_SAMPLED_IMAGE, [ty, id, image, sampler]) if sampled.get(id).is_some_and(|p| depth.contains(p)) => {
+                    emit(op, &[depth_types[ty], *id, *image, *sampler]);
                 }
                 (OP_CONSTANT, [ty, id, value])
                     if float_types.contains(ty) && value & 0x7fff_ffff == 0x7f80_0000 =>
@@ -982,14 +698,9 @@ fn capsule_stage(
 ) -> Result<wgpu::ShaderModule, String> {
     let source_numbered = numbering == Numbering::Source;
     let bridge = slang_bridge_enabled(device);
-    if !bridge && (device.adapter_info().backend != wgpu::Backend::Vulkan
-        || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)) {
-        return Err("capsule Slang backend unavailable (needs Vulkan passthrough, DX12 or Metal)".into());
-    }
     const VERSION: &str = "2026.8";
     // Ray query needs SPIR-V 1.4, like the RT world fragments.
     let ray_query = source.contains("// DJK_RAY_QUERY");
-    if ray_query && bridge { return Err(BRIDGE_NO_RAY_QUERY.into()); }
     let profile = if ray_query { "spirv_1_4" } else { "spirv_1_3" };
     // The camera matrices come from glam::Mat4::to_cols_array_2d(). Hand ports
     // read them column-major; sources generated by slang/wgsl_port.py keep
@@ -1037,6 +748,7 @@ fn capsule_stage(
         (numbering == Numbering::Slotted).then_some(&map), workgroup) {
         return Ok(module);
     }
+    if ray_query && bridge { return Err(BRIDGE_NO_RAY_QUERY.into()); }
     let path = CACHE_ROOT.get().map(|root| root.join(format!("{}.spv", hex_id(&digest))));
     let linked_digest = crate::slang_runtime::module_digest(digest, defines);
     let validate = |mut words: Vec<u32>| -> Result<Vec<u32>, String> {
@@ -1155,155 +867,10 @@ fn validate_capsule_entry(words: &[u32], entry: &str, stage: crate::slang_runtim
     Ok(())
 }
 
-// Experimental final-output identities. Owned by a specialized compile batch,
-// never a process-global GPU handle cache. Input IDs remain independent.
-fn final_identity_mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("DINURDOJK_WORLD_FINAL_IDENTITY").as_deref() {
-        Ok("1") => 1, // exact stage module reuse only
-        Ok("2") => 2, // also reuse complete equivalent PSOs
-        _ => 0,
-    })
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct FinalStageKey {
-    mode: u8,
-    stage: naga::ShaderStage,
-    entry: String,
-    words: Vec<u32>,
-}
-
-#[derive(Default)]
-struct FinalStages {
-    device: Option<wgpu::Device>,
-    entries: std::collections::HashMap<FinalStageKey, (u64, wgpu::ShaderModule)>,
-    bytes: usize,
-    next: u64,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct FinalPipelineKey {
-    layout: wgpu::PipelineLayout,
-    vertex: u64,
-    fragment: u64,
-    vertex_buffers: Vec<Option<(u64, wgpu::VertexStepMode, Vec<wgpu::VertexAttribute>)>>,
-    primitive: wgpu::PrimitiveState,
-    depth: Option<wgpu::DepthStencilState>,
-    samples: wgpu::MultisampleState,
-    colors: Vec<Option<wgpu::ColorTargetState>>,
-    multiview: Option<std::num::NonZeroU32>,
-    label: Option<String>,
-}
-
-pub(in crate::renderer) type FinalPipelineSlot = Arc<Mutex<Option<wgpu::RenderPipeline>>>;
-
-#[derive(Default)]
-struct FinalPipelines {
-    entries: std::collections::HashMap<FinalPipelineKey, FinalPipelineSlot>,
-    order: std::collections::VecDeque<FinalPipelineKey>,
-}
-
-#[derive(Default)]
-pub(in crate::renderer) struct FinalIdentityCache {
-    stages: Mutex<FinalStages>,
-    pipelines: Mutex<FinalPipelines>,
-}
-
-impl FinalIdentityCache {
-    fn stage(&self, device: &wgpu::Device, stage: naga::ShaderStage, entry: &str,
-        mode: u8, words: Vec<u32>) -> Result<(wgpu::ShaderModule, Option<u64>), String> {
-        if final_identity_mode() == 0 || device.adapter_info().backend != wgpu::Backend::Vulkan {
-            return module(device, words, entry, mode).map(|module| (module, None));
-        }
-        let key = FinalStageKey { mode, stage, entry: entry.to_owned(), words };
-        let mut stages = self.stages.lock().unwrap_or_else(|e| e.into_inner());
-        // The owning renderer never merges device catalogs, but keep that
-        // invariant checked so a stale catalog cannot reuse another device's handle.
-        if stages.device.as_ref().is_some_and(|owner| owner != device) {
-            drop(stages);
-            return module(device, key.words, entry, mode).map(|module| (module, None));
-        }
-        if stages.device.is_none() { stages.device = Some(device.clone()); }
-        if let Some((id, module)) = stages.entries.get(&key) {
-            if crate::pipeline_jobs::pipeline_trace_enabled() {
-                println!("[WORLD FINAL STAGE] hit=true stage={stage:?} id={id} mode={mode} sha256={}", word_digest(&key.words));
-            }
-            return Ok((module.clone(), Some(*id)));
-        }
-        // Renderer-local bounded history. IDs are monotonic and NEVER recycled;
-        // an evicted module can cause a safe miss, never a false PSO hit.
-        const MAX_BYTES: usize = 64 * 1024 * 1024;
-        let bytes = key.words.len().saturating_mul(4);
-        if bytes > MAX_BYTES {
-            drop(stages);
-            return module(device, key.words, entry, mode).map(|module| (module, None));
-        }
-        while stages.entries.len() >= 512 || stages.bytes.saturating_add(bytes) > MAX_BYTES {
-            let oldest = stages.entries.values().map(|(id, _)| *id).min().expect("nonempty bounded stage cache");
-            let mut removed = 0;
-            stages.entries.retain(|key, (id, _)| {
-                if *id == oldest { removed = key.words.len() * 4; false } else { true }
-            });
-            stages.bytes -= removed;
-        }
-        let created = module(device, key.words.clone(), entry, mode)?;
-        let id = stages.next;
-        stages.next += 1;
-        stages.bytes += bytes;
-        if crate::pipeline_jobs::pipeline_trace_enabled() {
-            println!("[WORLD FINAL STAGE] hit=false stage={stage:?} id={id} mode={mode} sha256={}", word_digest(&key.words));
-        }
-        stages.entries.insert(key, (id, created.clone()));
-        Ok((created, Some(id)))
-    }
-
-    // All callers use one device and one explicit layout per ProgramModules
-    // batch. Include the actual layout and every fixed descriptor field anyway.
-    // Both module IDs were allocated after successful module creation; both
-    // compilation options are default (no remaining specialization constants).
-    pub(in crate::renderer) fn pipeline_slot(&self, modules: &StageModules,
-        desc: &wgpu::RenderPipelineDescriptor<'_>) -> Option<FinalPipelineSlot> {
-        if final_identity_mode() != 2 || desc.cache.is_some() { return None; }
-        let key = FinalPipelineKey {
-            layout: desc.layout?.clone(),
-            vertex: modules.vertex_id?, fragment: modules.fragment_id?,
-            vertex_buffers: desc.vertex.buffers.iter().map(|b| b.as_ref().map(|b|
-                (b.array_stride, b.step_mode, b.attributes.to_vec()))).collect(),
-            primitive: desc.primitive, depth: desc.depth_stencil.clone(),
-            samples: desc.multisample, colors: desc.fragment.as_ref()?.targets.to_vec(),
-            multiview: desc.multiview_mask, label: desc.label.map(str::to_owned),
-        };
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = pipelines.entries.get(&key).cloned() {
-            pipelines.order.retain(|old| old != &key);
-            pipelines.order.push_back(key);
-            return Some(slot);
-        }
-        // Separate from the existing semantic PSO catalog. Extra resident
-        // PSOs are capped at 128; never evict a slot currently being compiled.
-        if pipelines.entries.len() >= 128 {
-            let oldest = pipelines.order.iter().position(|key| pipelines.entries.get(key)
-                .is_some_and(|slot| Arc::strong_count(slot) == 1))?;
-            let evicted = pipelines.order.remove(oldest)?;
-            pipelines.entries.remove(&evicted);
-        }
-        let slot = Arc::new(Mutex::new(None));
-        pipelines.order.push_back(key.clone());
-        pipelines.entries.insert(key, Arc::clone(&slot));
-        Some(slot)
-    }
-}
-
 #[derive(Clone)]
 pub(in crate::renderer) struct StageModules {
     pub vertex: wgpu::ShaderModule,
     pub fragment: wgpu::ShaderModule,
-    vertex_id: Option<u64>,
-    fragment_id: Option<u64>,
-    pub vertex_baked: bool,
-    pub slang: bool,
-    pub slang_vertex: bool,
 }
 
 pub(super) use slang_world::map_stage_scope;
@@ -1345,13 +912,10 @@ impl BaseStages {
         let _wait = (vertex.module.get().is_none() || fragment.module.get().is_none())
             .then(|| crate::slang_runtime::ShaderProfile::new("spv.base_pair_wait"));
         // OnceLock also handles a race between claiming and initializing.
-        // Failed pairs take the regular preparation and fallback path.
+        // The regular preparation reports a failed pair.
         let fragment = fragment.module.get_or_init(|| compile(fragment)).as_ref().ok()?;
         let vertex = vertex.module.get_or_init(|| compile(vertex)).as_ref().ok()?;
-        Some(StageModules {
-            vertex: vertex.clone(), fragment: fragment.clone(), vertex_id: None, fragment_id: None,
-            vertex_baked: true, slang: true, slang_vertex: true,
-        })
+        Some(StageModules { vertex: vertex.clone(), fragment: fragment.clone() })
     }
 }
 
@@ -1361,7 +925,7 @@ pub(super) fn plan_base_stages(
 ) -> Option<BaseStages> {
     use crate::slang_runtime::Stage;
     use crate::renderer::models::pipelines::world_stage_inputs;
-    if jobs.len() < 2 || variant.shader_input_mode != 5 || variant.ray_traced_shadows
+    if jobs.len() < 2 || variant.ray_traced_shadows
         || device.adapter_info().backend != wgpu::Backend::Vulkan
         || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
     {
@@ -1374,11 +938,10 @@ pub(super) fn plan_base_stages(
         if cancelled.load(Ordering::Acquire) { return None; }
         let inputs = world_stage_inputs(key, fog, false, Some(variant), false,
             false, None, false, false, false);
-        let Some(route) = raster_slang_route(variant, None, inputs.fragment_entry_point)
-            else { continue; };
+        let (vertex_route, fragment_route) = routes(Some(variant), None, inputs.fragment_entry_point);
         // Only a handful of unique entries in a general pass. Compare full
         // overrides, including the per-fragment alpha-test bit.
-        let mut intern = |stage: Stage, entry: &'static str, constants: Vec<(&'static str, f64)>| {
+        let mut intern = |stage: Stage, route: slang_world::FragmentSource, entry: &'static str, constants: Vec<(&'static str, f64)>| {
             if let Some(index) = stages.iter().position(|r| r.stage as u32 == stage as u32
                 && r.route == route && r.entry == entry && r.constants == constants)
             {
@@ -1388,373 +951,68 @@ pub(super) fn plan_base_stages(
                 claimed: false.into(), module: OnceLock::new() });
             stages.len() - 1
         };
-        let fs = intern(Stage::Fragment, inputs.fragment_entry_point, inputs.shader_constants.unwrap_or_default());
-        let vs = intern(Stage::Vertex, inputs.vertex_entry_point, inputs.vertex_shader_constants.unwrap_or_default());
+        let fs = intern(Stage::Fragment, fragment_route, inputs.fragment_entry_point, inputs.shader_constants.unwrap_or_default());
+        let vs = intern(Stage::Vertex, vertex_route, inputs.vertex_entry_point, inputs.vertex_shader_constants.unwrap_or_default());
         pairs.insert((key, fog), (vs, fs));
     }
     (stages.len() < pairs.len() * 2).then_some(BaseStages { stages, pairs, map })
 }
 
-/// Pair a Slang fragment with the Slang vertex from the same template. wgpu
-/// cannot check a WGSL fragment against a passthrough vertex, so this only ever
-/// upgrades pipelines whose fragment is already native.
-fn prepare_slang_pair(
-    device: &wgpu::Device, original_vertex: &wgpu::ShaderModule,
-    fragment_route: slang_world::FragmentSource, fragment_entry: &str, fragment_constants: &[(&str, f64)],
-    route: slang_world::FragmentSource,
-    entry: &str, constants: &[(&str, f64)], map: &naga::back::spv::BindingMap,
-) -> Result<StageModules, String> {
-    let prepare_vertex = || slang_world::prepare_vertex(device, route, entry, constants, map);
-    let mut early = None;
-    let fragment = slang_world::prepare_stage(device, crate::slang_runtime::Stage::Fragment,
-        fragment_route, fragment_entry, fragment_constants, map, Some(&mut || {
-            early = Some(prepare_vertex());
-        }))?;
-    let mut modules = StageModules {
-        vertex: original_vertex.clone(), fragment, vertex_id: None, fragment_id: None,
-        vertex_baked: false, slang: true, slang_vertex: false,
-    };
-    match early.unwrap_or_else(prepare_vertex) {
-        Ok(vertex) => {
-            modules.vertex = vertex;
-            modules.vertex_baked = true;
-            modules.slang_vertex = true;
-        }
-        Err(error) => log_slang_fallback(SlangFallback::Failed, &format!("BSP {} {entry}: {error}", route.name())),
-    }
-    Ok(modules)
-}
-
-fn raster_slang_route(variant: WorldShaderVariantKey, material: Option<MaterialFragmentKey>,
-    fragment_entry: &str) -> Option<slang_world::FragmentSource> {
+/// The vertex and fragment sources of a world pipeline. `None` is the companion
+/// camera program, which has its own two-group layout.
+fn routes(variant: Option<WorldShaderVariantKey>, material: Option<MaterialFragmentKey>,
+    fragment_entry: &str) -> (slang_world::FragmentSource, slang_world::FragmentSource) {
     use slang_world::FragmentSource;
+    let Some(variant) = variant else { return (FragmentSource::Companion, FragmentSource::Companion) };
+    let glass = variant.rt_receiver_glass;
     // Encoded blending is the LEGACY_WORLD_ENCODED_BLEND override, not a source.
-    let raster = if variant.live_gi {
-        FragmentSource::LeanLiveGi
-    } else {
-        FragmentSource::Lean
+    let surface = match (variant.ray_traced_shadows, variant.live_gi) {
+        (true, true) => FragmentSource::RtLeanLiveGi(glass),
+        (true, false) => FragmentSource::RtLean(glass),
+        (false, true) => FragmentSource::LeanLiveGi,
+        (false, false) => FragmentSource::Lean,
     };
-    let generated_material = material.is_some_and(|key| matches!(key.program,
-        StageProgram::GeneratedBasic | StageProgram::GeneratedEnhanced));
-    match fragment_entry {
-        "fs_generated" => material.filter(|_| generated_material)
-            .map(|key| FragmentSource::Generated(variant, key)),
-        // These entries already exist in the full lean translation. Keep
-        // their exact per-pass and per-material compile-time constants.
-        "fs_main" | "fs_main_legacy_fog"
-        | "fs_legacy_fog_pass" | "fs_legacy_dlight_pass"
-        | "fs_legacy_srgb_three_stage"
-        | "fs_additive_fused2" | "fs_additive_fused3"
-        | "fs_wireframe"
-            if !generated_material => Some(raster),
-        "fs_world_minimal" if !generated_material && matches!(raster, FragmentSource::Lean) => Some(raster),
-        "fs_sky" | "fs_sky_outer" if !generated_material =>
-            Some(FragmentSource::Sky),
-        _ => None,
-    }
+    let fragment = match (fragment_entry, material) {
+        ("fs_generated", Some(material)) => {
+            let route = FragmentSource::Generated(variant, material);
+            return (route, route);
+        }
+        // The sky traces no rays; it only needs the pipeline's layout.
+        ("fs_sky" | "fs_sky_outer", _) => return (FragmentSource::Sky, FragmentSource::Sky),
+        // The minimal entries have no dynamic receiver for live GI to light.
+        ("fs_world_minimal", _) if !variant.ray_traced_shadows => return (FragmentSource::Lean, FragmentSource::Lean),
+        ("fs_material_map_debug" | "fs_material_map_skip" | "fs_cost", _) => FragmentSource::Diagnostics,
+        _ => surface,
+    };
+    (surface, fragment)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Both stages of a world pipeline. `None` after reporting why one did not compile.
 pub(in crate::renderer) fn prepare(
-    device: &wgpu::Device, layout: &wgpu::PipelineLayout, original_vertex: &wgpu::ShaderModule, variant: WorldShaderVariantKey,
+    device: &wgpu::Device, layout: &wgpu::PipelineLayout, variant: Option<WorldShaderVariantKey>,
     material: Option<MaterialFragmentKey>,
     vertex_entry: &str, fragment_entry: &str,
     vertex_constants: &[(&str, f64)], fragment_constants: &[(&str, f64)],
-    final_cache: Option<&FinalIdentityCache>,
 ) -> Option<StageModules> {
-    // Keep the optimized Naga vertex input and fallback cache keys identical.
-    let use_slang = variant.shader_input_mode == 5;
-    let mode = if use_slang { 3 } else { variant.shader_input_mode };
-    if mode == 0 { return None; }
-    use slang_world::FragmentSource;
-    let sky = matches!(fragment_entry, "fs_sky" | "fs_sky_outer");
-    if variant.ray_traced_shadows {
-        // Do not feed a non-RT source into the existing raster Naga cache on
-        // failure. None selects the original RT WGSL module and overrides.
-        if !use_slang { return None; }
-        let unported = |reason: String| (SlangFallback::Unported, reason);
-        let result = (|| -> Result<StageModules, (SlangFallback, String)> {
-            // The sky traces no rays, so it can still cross the bridge.
-            if slang_bridge_enabled(device) && !sky {
-                return Err(unported(BRIDGE_NO_RAY_QUERY.into()));
-            }
-            let bridge = slang_bridge_enabled(device);
-            if !bridge && (device.adapter_info().backend != wgpu::Backend::Vulkan
-                || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)) {
-                return Err(unported("RT Slang backend unavailable".into()));
-            }
-            if !device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-                return Err(unported("RT Slang requires EXPERIMENTAL_RAY_QUERY".into()));
-            }
-            if !sky && !matches!(fragment_entry, "fs_main" | "fs_main_legacy_fog" | "fs_additive_fused2" | "fs_additive_fused3" | "fs_legacy_srgb_three_stage" | "fs_legacy_dlight_pass" | "fs_legacy_fog_pass" | "fs_wireframe") {
-                return Err(unported(format!("RT BSP entry {fragment_entry} has no composed Slang receiver")));
-            }
-            let glass = variant.rt_receiver_glass;
-            if !sky && glass != crate::renderer::lighting::rt_diagnostics::config().receiver.glass {
-                return Err(unported("RT glass specialization differs from the original WGSL receiver".into()));
-            }
-            // The sky traces no rays; it only needs the RT pipeline's layout.
-            let route = if sky {
-                FragmentSource::Sky
-            } else if variant.live_gi {
-                FragmentSource::RtLeanLiveGi(glass)
-            } else {
-                FragmentSource::RtLean(glass)
-            };
-            let map = rt_registered_map(layout)
-                .ok_or_else(|| (SlangFallback::Failed, format!("{} Vulkan layout not registered", route.name())))?;
-            prepare_slang_pair(device, original_vertex, route, fragment_entry, fragment_constants,
-                route, vertex_entry, vertex_constants, &map)
-                .map_err(|error| (SlangFallback::Failed, format!("{} {fragment_entry}: {error}", route.name())))
-        })();
-        return match result {
-            Ok(modules) => Some(modules),
-            Err((kind, reason)) => { log_slang_fallback(kind, &reason); None }
-        };
-    }
-    let bridge = slang_bridge_enabled(device);
-    let slang_route = if use_slang && (bridge || device.adapter_info().backend == wgpu::Backend::Vulkan) {
-        if !bridge && !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
-            log_slang_fallback(SlangFallback::Unported, "native Slang BSP requires Vulkan passthrough support");
-            None
-        } else {
-            raster_slang_route(variant, material, fragment_entry)
-        }
-    } else {
-        None
-    };
-    let attempted_slang_route = slang_route.is_some();
-    if let Some(route) = slang_route {
-        let result = registered_map(layout).ok_or_else(|| "BSP logical layout unavailable".to_owned())
-            .and_then(|map| prepare_slang_pair(device, original_vertex, route, fragment_entry,
-                fragment_constants, route, vertex_entry, vertex_constants, &map));
-        match result {
-            Ok(modules) => return Some(modules),
-            Err(error) => log_slang_fallback(SlangFallback::Failed, &format!("BSP {} {fragment_entry}: {error}", route.name())),
-        }
-    }
-    if variant.tidewater_lighting && fragment_constants.iter().any(|(k, _)| *k == "ENABLE_TIDEWATER_LIGHTING") {
-        return None; // native hook route failed; ordinary WGSL renders without hooks
-    }
-    if use_slang && bridge {
-        if !attempted_slang_route {
-            log_slang_fallback(SlangFallback::Unported, &format!("bridge BSP no Slang source pair {vertex_entry}/{fragment_entry}"));
-        }
-        return None;
-    }
-    if use_slang && device.adapter_info().backend == wgpu::Backend::Dx12 {
-        let result = (|| -> Result<StageModules, String> {
-            if !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
-                return Err("DX12 passthrough unavailable".into());
-            }
-            #[cfg(windows)]
-            {
-                let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() };
-                if !hal.as_ref().is_some_and(|hal| hal.djk_supports_dxil_sm60()) {
-                    return Err("DX12 shader model 6.0 unavailable".into());
-                }
-            }
-            #[cfg(not(windows))]
-            return Err("DX12 unavailable on this target".into());
-            #[cfg(windows)]
-            {
-                if vertex_entry != "vs_world_minimal" {
-                    return Err("DX12 entry/layout not approved for minimal BSP DXIL".into());
-                }
-                let map = registered_map(layout).ok_or("DX12 layout not registered")?;
-                let recipe = slang_bsp_fragment::recipe(variant, material, fragment_entry, fragment_constants, &map)
-                    .ok_or("DX12 material/feature recipe not ported")?;
-                let bytes = slang_bsp_fragment::dxil(recipe).ok_or("DXIL artifact absent or not approved")?;
-                let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                // Trusted immutable artifact, one entry, reviewed digest and
-                // physical layout, shader model checked above. Never mod input.
-                let fragment = unsafe { device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
-                    label: Some("DinurdoJK approved Slang minimal BSP DXIL"),
-                    entry_points: Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
-                        name: Cow::Borrowed(fragment_entry), workgroup_size: (1, 1, 1),
-                    }]),
-                    dxil: Some(Cow::Borrowed(bytes)),
-                    ..Default::default()
-                }) };
-                let validation_error = futures_lite::future::block_on(scope.pop());
-                let internal_error = futures_lite::future::block_on(internal.pop());
-                if let Some(error) = validation_error.or(internal_error) {
-                    return Err(format!("DXIL module rejected: {error}"));
-                }
-                eprintln!("[WORLD MINIMAL COMPILER] candidate=slang backend=Dx12 recipe={recipe} bytes={} sha256={:x}", bytes.len(), Sha256::digest(bytes));
-                // Preserve the validated WGSL vertex and its exact overrides.
-                // DX12 Naga HLSL generation stays in its usual HAL path.
-                Ok(StageModules { vertex: original_vertex.clone(), fragment, vertex_id: None,
-                    fragment_id: None, vertex_baked: false, slang: true, slang_vertex: false })
-            }
-        })();
-        return match result {
-            Ok(modules) => Some(modules),
-            Err(reason) => {
-                // A rejected approved DXIL artifact is a failure; the rest are unported cases.
-                let kind = if reason.starts_with("DXIL module rejected") { SlangFallback::Failed } else { SlangFallback::Unported };
-                log_slang_fallback(kind, &reason);
-                log_fallback(kind, &reason);
-                None
-            }
-        };
-    }
-    if mode > 4 {
-        log_fallback(SlangFallback::Unported, "unknown shader input mode");
-        return None;
-    }
-    let native_map = if is_native(mode) {
-        if device.adapter_info().backend != wgpu::Backend::Vulkan
-            || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
-        {
-            log_fallback(SlangFallback::Unported, "native SPIR-V requires Vulkan passthrough support");
-            return None;
-        }
-        if material.is_none()
-            || !matches!((vertex_entry, fragment_entry),
-                ("vs_generated", "fs_generated") | ("vs_world_minimal", "fs_world_minimal"))
-        {
-            log_fallback(SlangFallback::Unported, "native SPIR-V not eligible for this world entry pair");
-            return None;
-        }
-        let Some(map) = registered_map(layout) else {
-            log_fallback(SlangFallback::Unported, "native SPIR-V requires the registered lean BSP layout");
-            return None;
-        };
-        Some(map)
-    } else {
-        None
-    };
-    let map = native_map.as_deref();
-    let source = source_for(variant, material);
-    let source_digest = Sha256::digest(source.as_bytes());
-    let parsed = OnceCell::new();
-    let compiled = (|| -> Result<StageModules, String> {
-        // The current native route still prepares its vertex through Naga.
-        if use_slang { crate::pipeline_jobs::record_naga_input(); }
-        let (vertex_id, vertex) = stage_words(&source, &source_digest, &parsed,
-            naga::ShaderStage::Vertex, vertex_entry, vertex_constants, mode, map)?;
-        let prepare_module = |stage, entry: &str, words| match final_cache {
-            Some(cache) => cache.stage(device, stage, entry, mode, words),
-            None => module(device, words, entry, mode).map(|module| (module, None)),
-        };
-        let recipe = map.and_then(|map|
-            slang_bsp_fragment::recipe(variant, material, fragment_entry, fragment_constants, map));
-        if let Some(recipe) = recipe.filter(|_| use_slang && vertex_entry == "vs_world_minimal") {
-            if let Some(words) = slang_bsp_fragment::words(recipe) {
-                let started = std::time::Instant::now();
-                match prepare_module(naga::ShaderStage::Fragment, fragment_entry, words.to_vec()) {
-                    Ok((fragment, fragment_id)) => {
-                        let (vertex, vertex_id) = prepare_module(naga::ShaderStage::Vertex, vertex_entry, vertex)
-                            .map_err(|error| {
-                                reject_stage(&vertex_id);
-                                error
-                            })?;
-                        println!("[WORLD MINIMAL COMPILER] compiler=slang recipe={recipe} thread={:?} bytes={} sha256={} module_pair_ms={:.3}",
-                            std::thread::current().id(), words.len() * 4, word_digest(words),
-                            started.elapsed().as_secs_f64() * 1000.0);
-                        return Ok(StageModules { vertex, fragment, vertex_id, fragment_id, vertex_baked: true, slang: true, slang_vertex: false });
-                    }
-                    Err(error) => eprintln!("[WORLD SLANG FRAGMENT] recipe={recipe} fallback: {error}"),
-                }
-            }
-        }
-        if use_slang { log_slang_fallback(SlangFallback::Unported, "Slang fragment recipe unavailable or not eligible; using optimized Naga SPIR-V"); }
-        let fragment_started = recipe.filter(|_| crate::pipeline_jobs::pipeline_trace_enabled())
-            .map(|_| std::time::Instant::now());
-        let (fragment_id, fragment) = stage_words(&source, &source_digest, &parsed,
-            naga::ShaderStage::Fragment, fragment_entry, fragment_constants, mode, map)?;
-        if let (Some(recipe), Some(started)) = (recipe, fragment_started) {
-            println!("[WORLD MINIMAL COMPILER] compiler=naga recipe={recipe} thread={:?} bytes={} sha256={} fragment_prepare_ms={:.3}",
-                std::thread::current().id(), fragment.len() * 4, word_digest(&fragment),
-                started.elapsed().as_secs_f64() * 1000.0);
-        }
-        if crate::pipeline_jobs::pipeline_trace_enabled() {
-            // Native mode has already baked constants and remapped bindings.
-            // Imported SPIR-V can be rewritten by WGPU; its digest is not HAL output.
-            println!("[WORLD SPIRV INPUT PAIR] thread={:?} mode={mode} native={} vs={vertex_entry} fs={fragment_entry} vs_input={vertex_id} fs_input={fragment_id} vs_words={} fs_words={} vs_sha256={} fs_sha256={}",
-                std::thread::current().id(), is_native(mode), vertex.len(), fragment.len(),
-                word_digest(&vertex), word_digest(&fragment));
-        }
-        let (vertex_module, vertex_final_id) = prepare_module(naga::ShaderStage::Vertex, vertex_entry, vertex).map_err(|error| {
-            reject_stage(&vertex_id);
-            error
-        })?;
-        let trial = if mode == 3 && !use_slang {
-            slang_fragment_probe::candidate(&fragment, fragment_entry, || {
-                let shader = parsed.get_or_init(|| parse_shader(&source))
-                    .as_ref().map_err(Clone::clone)?;
-                compile_words(shader, naga::ShaderStage::Fragment, fragment_entry,
-                    fragment_constants, map).map(Some)
-            })
-        } else {
-            None
-        };
-        let trial_module = trial.and_then(|words| {
-            let digest = word_digest(&words);
-            match prepare_module(naga::ShaderStage::Fragment, fragment_entry, words) {
-                Ok(module) => {
-                    eprintln!("[SLANG PROBE] selected thread={:?} baseline={} candidate={digest} entry={fragment_entry}",
-                        std::thread::current().id(), word_digest(&fragment));
-                    Some(module)
-                }
-                Err(error) => {
-                    eprintln!("[SLANG PROBE] candidate module rejected; using original Naga: {error}");
-                    None
-                }
-            }
-        });
-        let slang = trial_module.is_some();
-        let (fragment_module, fragment_final_id) = match trial_module {
-            Some(module) => module,
-            None => prepare_module(naga::ShaderStage::Fragment, fragment_entry, fragment).map_err(|error| {
-                reject_stage(&fragment_id);
-                error
-            })?,
-        };
-        Ok(StageModules { vertex: vertex_module, fragment: fragment_module,
-            vertex_id: vertex_final_id, fragment_id: fragment_final_id, vertex_baked: true, slang, slang_vertex: false })
+    use crate::slang_runtime::Stage;
+    let (vertex_route, fragment_route) = routes(variant, material, fragment_entry);
+    let modules = (|| -> Result<StageModules, String> {
+        let map = registered_map(layout).ok_or("BSP pipeline layout not registered")?;
+        let prepare_vertex = || slang_world::prepare_vertex(device, vertex_route, vertex_entry, vertex_constants, &map);
+        // Compile the vertex while another worker finishes a shared fragment.
+        let mut early = None;
+        let fragment = slang_world::prepare_stage(device, Stage::Fragment, fragment_route, fragment_entry,
+            fragment_constants, &map, Some(&mut || early = Some(prepare_vertex())))?;
+        let vertex = early.unwrap_or_else(prepare_vertex)?;
+        Ok(StageModules { vertex, fragment })
     })();
-    match compiled {
-        Ok(modules) => {
-            if is_native(mode) {
-                let count = NATIVE_PAIRS.fetch_add(1, Ordering::Relaxed) + 1;
-                if count <= 4 || count.is_power_of_two() {
-                    eprintln!("[SHADER INPUT NATIVE] prepared pairs={count}, optimized={}", optimized(mode));
-                }
-            }
-            Some(modules)
-        }
-        Err(error) => {
-            log_fallback(SlangFallback::Failed, &error);
-            None
-        }
-    }
-}
-
-pub(in crate::renderer) fn log_fallback(kind: SlangFallback, reason: &str) {
-    crate::logging::shader_event(kind.event(), &format!("SPIR-V -> WGSL: {reason}"));
-    let count = WGSL_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
-    if count <= 4 || count.is_power_of_two() {
-        eprintln!("[SHADER INPUT FALLBACK] using WGSL, count={count}, reason={reason}");
-    }
-}
-
-pub(in crate::renderer) fn counters() -> (u64, u64, u64) {
-    (CACHE_HITS.load(Ordering::Relaxed), CACHE_MISSES.load(Ordering::Relaxed), WGSL_FALLBACKS.load(Ordering::Relaxed))
+    modules.map_err(|error| log_slang_failure(&format!("BSP {}/{} {vertex_entry}/{fragment_entry}: {error}",
+        vertex_route.name(), fragment_route.name()))).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn corrupted_spirv_never_reaches_wgpu() {
-        let invalid = [0x0723_0203u32, 0, 0, 0, 0];
-        assert!(validate_words(&invalid, naga::ShaderStage::Fragment, "fs_main").is_err());
-        assert!(validate_khronos(&invalid).is_err());
-    }
 
     #[test]
     fn rt_receiver_layout_packs_acceleration_structure_and_sparse_cache() {
@@ -1771,19 +1029,5 @@ mod tests {
             assert!(!map.contains_key(&naga::ResourceBinding { group: 3, binding: 16 }));
             assert_eq!(map[&naga::ResourceBinding { group: 3, binding: 17 }].binding, 16);
         }
-    }
-
-    #[test]
-    fn cache_id_is_order_independent_but_source_and_overrides_are_not() {
-        let source = Sha256::digest(b"source");
-        let entry = entry_cache_id(&source, naga::ShaderStage::Fragment, "fs_main");
-        let values = [("one", 1.0), ("two", 0.0)];
-        let a = cache_id(&entry, "", &values, 1, None);
-        assert_eq!(a, cache_id(&entry, "", &[("two", 0.0), ("one", 1.0)], 1, None));
-        assert_ne!(a, cache_id(&entry, "", &[("one", 0.0), ("two", 0.0)], 1, None));
-        assert_ne!(a, cache_id(&entry, "", &values, 4, None));
-        assert_ne!(entry, entry_cache_id(&Sha256::digest(b"different"), naga::ShaderStage::Fragment, "fs_main"));
-        assert_ne!(entry, entry_cache_id(&source, naga::ShaderStage::Vertex, "fs_main"));
-        assert_ne!(entry, entry_cache_id(&source, naga::ShaderStage::Fragment, "fs_other"));
     }
 }

@@ -27,7 +27,6 @@ impl App {
             "Apparent depth on PBR materials with height data. Does not generate height maps and is not needed for deluxe mapping or generated normal maps. Live, session-only; changes apply immediately.",
             "r_pom", v.pom);
         rows.reset_by(on_off(d.pom), vreset(u::VIDEO_ROW_POM));
-        rows.pending_key("pom");
         rows.disable_last(!v.pbr);
         rows.switch(step(u::VIDEO_ROW_PBR_CUBEMAPS, usize::from(v.pbr_cubemaps)), "Cubemap reflections",
             "Rend2-style PBR environment lighting. Uses authored probes, or captures the map at probe/player-spawn positions with GGX roughness filtering. Does not require SSR. Reflection quality must also be above Off.",

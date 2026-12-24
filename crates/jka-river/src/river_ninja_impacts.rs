@@ -58,6 +58,9 @@ const PROJECTILE_STRENGTH_SCALE: f32 = 5.0;
 /// japro ApplyExplosion: Laplacian-of-Gaussian, sigma = 0.40 * radius.
 const EXPLOSION_SIGMA: f32 = 0.40;
 
+/// How long one ripple lives: a body that keeps displacing water renews it at this interval.
+pub const DISPLACEMENT_MS: i32 = RIPPLE_MS;
+
 const _: () = assert!(PROJECTILE_ID_BASE + PROJECTILE_SLOTS <= u16::MAX as usize);
 const _: () = assert!(jka_ninja::WAKE_MAX_TRACKS >= MAX_TRACKS + 64 * 12 + IMPACT_TRACKS);
 
@@ -140,6 +143,25 @@ impl WakeImpacts {
     /// surface there is no japro fade or sign.
     pub fn push_unresolved_explosion(&mut self, origin_map: [f32; 3], radius_map: f32, strength: f32, reach_map: f32, time_ms: i32) {
         self.push_explosion_ring(origin_map, radius_map, strength.abs(), 0.0, reach_map, time_ms);
+    }
+
+    /// Water a body displaces while it moves vertically through the surface (host, not japro): the
+    /// fields are 2D and see no stroke from that motion. The ring starts at the footprint's edge and
+    /// runs outward while the body sinks (`speed_map_s` > 0), inward while it rises.
+    pub fn push_displacement(&mut self, surface_map: [f32; 3], footprint_map: f32, speed_map_s: f32, band_map: f32, time_ms: i32) {
+        if !surface_map.iter().all(|v| v.is_finite()) || !(footprint_map > 0.0 && footprint_map.is_finite())
+            || !speed_map_s.is_finite() || speed_map_s == 0.0 || !(band_map > 0.0) { return; }
+        // A wide body renews its ring four times a second: at its own speed (the sunken_palace crane
+        // drops a 10 m stone at 150 units/s) that fills the whole field with foam.
+        // Small ones keep their speed.
+        let max_speed = (12_000.0 / footprint_map).clamp(60.0, 1000.0);
+        // Inward, the ring must not cross the centre within its life.
+        let speed = speed_map_s.clamp(-max_speed.min(2.0 * footprint_map), max_speed);
+        let slot = free_or_oldest(&self.explosions, |e| e.start_ms);
+        let continuity = self.next_continuity();
+        self.explosions[slot] = Some(Explosion { surface: surface_map,
+            radius: footprint_map / (std::f32::consts::SQRT_2 * EXPLOSION_SIGMA), speed, sign: 0.0, band: band_map,
+            start_ms: time_ms, continuity, phase: 0.0 });
     }
 
     fn push_explosion_ring(&mut self, surface_map: [f32; 3], radius_map: f32, strength: f32, sign: f32, band_map: f32, time_ms: i32) {

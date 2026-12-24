@@ -231,10 +231,7 @@ pub(in crate::renderer) fn create_menu_backdrop_resources(
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("JKA lazy menu backdrop shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/menu_backdrop.wgsl")).into()),
-    });
+    let shader = crate::renderer::slang_source::no_module(device);
     let pipeline = super::ui_slang::UiShader::MenuBackdrop.render(device, &wgpu::RenderPipelineDescriptor {
         label: Some("JKA lazy menu backdrop pipeline"),
         layout: Some(&pipeline_layout),

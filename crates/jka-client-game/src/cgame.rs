@@ -22,6 +22,7 @@ pub mod saber_throw;
 
 pub mod item_presenter;
 pub mod weapon_fx;
+pub mod media_plan;
 pub mod grapple;
 pub mod saber_melt;
 pub mod sound_presenter;
@@ -1122,6 +1123,9 @@ pub struct ClientGameState {
     cold_breath_effects: bool,
     pending_server_actions: VecDeque<CgameServerAction>,
     pending_audio_actions: VecDeque<CgameServerAction>,
+    /// Model, sound, effect, ambient-set and player configstrings that changed
+    /// since the last drain. Bounded by the configstring table.
+    pending_media: std::collections::BTreeSet<u16>,
     team_info: Vec<TeamInfoEntry>,
     /// Count of parsed `tinfo` commands, so consumers can tell a fresh
     /// message with unchanged values from no message at all.
@@ -1174,6 +1178,7 @@ impl Default for ClientGameState {
             cold_breath_effects: false,
             pending_server_actions: VecDeque::new(),
             pending_audio_actions: VecDeque::new(),
+            pending_media: std::collections::BTreeSet::new(),
             team_info: Vec::new(),
             team_info_sequence: 0,
             cosmetic_unlocks: Vec::new(),
@@ -1403,6 +1408,7 @@ impl ClientGameState {
         self.pending_world_effect_commands.clear();
         self.pending_server_actions.clear();
         self.pending_audio_actions.clear();
+        self.pending_media.clear();
         self.team_info.clear();
         self.cosmetic_unlocks.clear();
         self.force_rank_change = None;
@@ -1473,6 +1479,11 @@ impl ClientGameState {
     /// never get rescanned every frame.
     pub fn drain_audio_server_actions(&mut self) -> Vec<CgameServerAction> {
         self.pending_audio_actions.drain(..).collect()
+    }
+
+    /// Configstrings TaystJK's `CG_ConfigStringModified` would register now.
+    pub fn drain_media_registrations(&mut self) -> std::collections::BTreeSet<u16> {
+        std::mem::take(&mut self.pending_media)
     }
 
     pub fn team_info(&self) -> &[TeamInfoEntry] {
@@ -1569,10 +1580,17 @@ impl ClientGameState {
     /// Rust equivalent of TaystJK/OpenJK `CG_ConfigStringModified`: the wire
     /// table is already current when this runs, and this method performs the
     /// configstrings that have cgame side effects instead of treating every
-    /// entry as passive lookup data. Asset registration remains lazy in this
-    /// client, so model/sound/effect ranges need no synchronous registration.
+    /// entry as passive lookup data. Asset registration is only queued here;
+    /// the app loads it in the background (`drain_media_registrations`).
     fn configstring_modified(&mut self, index: u16) {
         self.note_vehicle_registration(index);
+        let media = [(CS_MODELS, 512), (CS_SOUNDS, 256), (CS_EFFECTS, 64), (CS_PLAYERS, MAX_CLIENTS as u16),
+            (ambient_sets::CS_AMBIENT_SET, CS_SIEGE_STATE - ambient_sets::CS_AMBIENT_SET)]
+            .iter().any(|&(base, count)| (base..base + count).contains(&index));
+        if (media || index == ambient_sets::CS_GLOBAL_AMBIENT_SET)
+            && self.configstring(index).is_some_and(|value| !value.is_empty()) {
+            self.pending_media.insert(index);
+        }
         self.apply_configstring_state(index, true);
         if let Some(client) = index.checked_sub(CS_PLAYERS).filter(|&slot| usize::from(slot) < MAX_CLIENTS) {
             // An empty CS_PLAYERS slot is a disconnect, not a PVS exit.
@@ -2549,10 +2567,20 @@ impl ClientGameState {
         let configured = self
             .model_qpath(model_index)
             .ok_or("npc-model-configstring-missing")?;
+        self.character_model_request(&configured, Some(npc))
+    }
+
+    /// The model part of [`Self::npc_model_request`] for one `CS_MODELS` value,
+    /// so registration can load it before an NPC with that model appears.
+    pub fn character_model_request(
+        &self,
+        configured: &str,
+        npc: Option<&EntityState>,
+    ) -> Result<NpcModelRequest, &'static str> {
         let (glm, appended_skin) = match configured.rsplit_once('*') {
             Some((glm, skin)) if !skin.is_empty() => (glm, Some(skin)),
             Some((glm, _)) => (glm, None),
-            None => (configured.as_str(), None),
+            None => (configured, None),
         };
         if glm.is_empty() || !glm.to_ascii_lowercase().ends_with(".glm") {
             return Err("npc-model-configstring-not-glm");
@@ -2588,8 +2616,9 @@ impl ClientGameState {
             }
         });
 
-        let saber = |field: &str| -> String {
-            let index = field_i32(npc, field);
+        let field = |name: &str| npc.map_or(0, |npc| field_i32(npc, name));
+        let saber = |name: &str| -> String {
+            let index = field(name);
             if index == 0 {
                 return "none".to_owned();
             }
@@ -2598,12 +2627,12 @@ impl ClientGameState {
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "none".to_owned())
         };
-        let bolt_colors = field_i32(npc, "boltToPlayer");
+        let bolt_colors = field("boltToPlayer");
         Ok(NpcModelRequest {
             model_qpath,
             skin_qpath,
             client_info: ClientInfo {
-                client_num: usize::from(npc.number),
+                client_num: npc.map_or(MAX_CLIENTS, |npc| usize::from(npc.number)),
                 name: String::new(),
                 team: 0, // TEAM_FREE
                 gametype: self.gametype(),

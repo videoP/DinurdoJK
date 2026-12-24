@@ -99,22 +99,20 @@ pub(super) fn effective_variant(
 pub(super) fn create_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
     samples: u32,
     key: PipelineKey,
     variant: WorldShaderVariantKey,
 ) -> wgpu::RenderPipeline {
     crate::renderer::create_world_pipeline_specialized(
-        device, layout, shader, format, key, samples, variant.legacy_fog,
-        false, Some(variant), false, None, None, false, false, true, None, None,
+        device, layout, format, key, samples, variant.legacy_fog,
+        false, Some(variant), false, false, None, false, false, true, false, None,
     )
 }
 
 pub(in crate::renderer) fn pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
     samples: u32,
     keys: impl Iterator<Item = PipelineKey>,
@@ -128,7 +126,7 @@ pub(in crate::renderer) fn pipelines(
         let jobs = keys.into_iter().filter(|key| key.class != crate::renderer::DrawClass::Sky)
             .collect::<Vec<_>>();
         let compiled = super::pipelines::compile_world_pipeline_jobs("encoded-world", &jobs, cancelled, |&key|
-            create_pipeline(device, layout, shader, encoded_format, samples, key, variant))?;
+            create_pipeline(device, layout, encoded_format, samples, key, variant))?;
         return Some(jobs.into_iter().zip(compiled).collect());
     }
     let total = keys.iter().filter(|key| key.class != crate::renderer::DrawClass::Sky).count() as u32;
@@ -136,7 +134,7 @@ pub(in crate::renderer) fn pipelines(
         .enumerate()
         .map(|(index, key)| {
             let stage = crate::pipeline_jobs::WorldPipelineStageGuard::begin_if_tracked(index as u32 + 1, total);
-            let create = || create_pipeline(device, layout, shader, encoded_format, samples, key, variant);
+            let create = || create_pipeline(device, layout, encoded_format, samples, key, variant);
             let pipeline = if let Some(stage) = stage {
                 let pipeline = stage.build(create);
                 stage.finish("encoded-world", &key, false);
@@ -152,7 +150,6 @@ pub(in crate::renderer) fn pipelines(
 pub(in crate::renderer) fn fog_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
     samples: u32,
     keys: impl Iterator<Item = PipelineKey>,
@@ -175,8 +172,8 @@ pub(in crate::renderer) fn fog_pipelines(
             .collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
         let compiled = super::pipelines::compile_world_pipeline_jobs("encoded-fog", &unique, cancelled, |&key|
             crate::renderer::create_world_pipeline_specialized(
-                device, layout, shader, encoded_format, key, samples,
-                true, true, Some(variant), false, None, None, false, false, true, None, None,
+                device, layout, encoded_format, key, samples,
+                true, true, Some(variant), false, false, None, false, false, true, false, None,
             ))?;
         let by_key = unique.into_iter().zip(compiled).collect::<BTreeMap<_, _>>();
         return Some(jobs.into_iter().map(|(original, depth)| {
@@ -195,8 +192,8 @@ pub(in crate::renderer) fn fog_pipelines(
             let reused = compiled.contains_key(&key);
             let mut create = || compiled.entry(key).or_insert_with(||
                 crate::renderer::create_world_pipeline_specialized(
-                    device, layout, shader, encoded_format, key, samples,
-                    true, true, Some(variant), false, None, None, false, false, true, None, None,
+                    device, layout, encoded_format, key, samples,
+                    true, true, Some(variant), false, false, None, false, false, true, false, None,
                 )).clone();
             let pipeline = if let Some(stage) = stage {
                 let pipeline = stage.build(create);

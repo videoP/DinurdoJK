@@ -65,6 +65,15 @@ float4 source_material_color(VertexOut input, float4 tex) {
 
     let normal_texel = normal_texture.Sample(base_sampler, input.uv);
     if (draw.params.y == 0u) {
+        if ((uint(draw.source_fresnel.w) & 2u) != 0u) {
+            // Rough reflection of the volume's light: phong.z is the reflectance at grazing angles.
+            let bumped = source_tangent_normal(normalize(input.normal), input.world_position, input.uv, normal_texel.rgb);
+            let view = normalize(camera.camera_pos_time.xyz - input.world_position);
+            let reflectance = lerp(0.04, draw.source_phong.z, source_fresnel4(bumped, view)) * normal_texel.a;
+            let mirrored = lit_color(reflect(-view, bumped), input.world_position, float4(1.0)).rgb;
+            let base = lit_color(bumped, input.world_position, tex) * input.color;
+            return float4(base.rgb + mirrored * reflectance, base.a);
+        }
 
         return lit_color(input.normal, input.world_position, tex) * input.color;
     }

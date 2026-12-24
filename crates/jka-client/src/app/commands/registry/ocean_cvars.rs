@@ -6,7 +6,7 @@ use crate::console::cvars::CvarScalar;
 video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     APP_R_MARINEFISH {
         name: "r_marineFish", default: "0", range: "0..4",
-        description: "Procedural Tidewater fish, rays and turtles in promoted BSP water. 0 off (no work); above 0 the population multiplier (number of persistent groups, not fish per school): 1 = original density. Cosmetic only; applies live.",
+        description: "Fish, rays and turtles in promoted BSP water. 0 off (no work); above 0 the population multiplier (number of persistent groups, not fish per school): 1 = original density. Cosmetic only; applies live.",
         kind: CvarType::Float { min: 0.0, max: 4.0 }, field: ocean_settings.marine_fish, archive: 38200
     }
     APP_R_WATERREFLECTEDLIGHT {
@@ -90,6 +90,11 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "1..2.5", description: "Tidewater: distant CDLOD range factor. Lower selects coarse nodes sooner; nearest three levels and outer coverage remain unchanged.",
         kind: CvarType::Float { min: 1.0, max: 2.5 }, field: ocean_settings.tidewater.lod_range_factor, archive: 38195
     }
+    APP_R_TIDEWATERLODWAVEHEIGHT {
+        name: "r_tidewaterLodWaveHeight", default: "1",
+        range: "0|1", description: "Tidewater: 1 scales the ocean mesh's cell size with the wave height. Below the default sea (1.8 m) cells grow as the waves shrink, up to 4 times wider on a flat sea; the default height and above keep the full mesh, and so do breaking ShoreBreak crests. 0 uses the full mesh at any height. Applies live.",
+        kind: CvarType::Bool, field: ocean_settings.tidewater.lod_wave_height, archive: 39253
+    }
     APP_R_TIDEWATERFETCH {
         name: "r_tidewaterFetch", default: "120",
         range: "5..2000 km", description: "Tidewater: distance the wind has blown over open water; longer fetch, longer and higher waves.",
@@ -99,6 +104,11 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         name: "r_tidewaterWhitecaps", default: "0.5",
         range: "0..1", description: "Tidewater: more whitecaps form at less compression and persist longer. Changes the foam simulation, not the wave spectrum.",
         kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.tidewater.whitecaps, archive: 38193
+    }
+    APP_R_TIDEWATERSLICKS {
+        name: "r_tidewaterSlicks", default: "0.3",
+        range: "0..1", description: "Tidewater: strength of the calm streaks, long lanes along the wind where the fine ripples are damped and the water looks smooth. 1 is the original Tidewater. 0 turns them off and compiles them out of the water shader. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.tidewater.slicks, archive: 39254
     }
     APP_R_TIDEWATERFROZEN {
         name: "r_tidewaterFrozen", default: "0",
@@ -180,6 +190,16 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         range: "0|1", description: "Tidewater: 1 spreads each FFT update over the frames of its period (row transforms, then columns and mips half a period later) for an even frame cost; 0 runs it in one frame. Ignored with r_tidewaterFftRate 0.",
         kind: CvarType::Bool, field: ocean_settings.tidewater.fft_spread, archive: 39249
     }
+    APP_R_TIDEWATERNINJAWAKE {
+        name: "r_tidewaterNinjaWake", default: "1",
+        range: "0|1", description: "Tidewater: Fluid Ninja wake. Players, NPCs, moving brush models, shots and explosions leave ripples and foam on the sea, in a 50 m window of the Fluid Ninja Lake simulation that follows the camera. 0 frees it. Needs cg_waterwake 1 or 2; hidden while r_tidewaterFrozen is on. Applies live.",
+        kind: CvarType::Bool, field: ocean_settings.tidewater.ninja_wake, archive: 39252
+    }
+    APP_R_TIDEWATERNINJAWAKEHEIGHT {
+        name: "r_tidewaterNinjaWakeHeight", default: "4",
+        range: "0..10", description: "Tidewater: how far the Fluid Ninja wake raises the water mesh. 1 is the Fluid Ninja Lake material's own strength, barely visible on our calmer field; higher makes taller waves. 0 leaves the mesh flat (ripples and foam only) and keeps the coarser calm-water cells. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 10.0 }, field: ocean_settings.tidewater.ninja_wake_height, archive: 39255
+    }
     APP_R_TIDEWATERPONLAISEA {
         name: "r_tidewaterPonlaiSea", default: "0",
         range: "0|1", description: "Tidewater surface lighting: 0 Tidewater's own water material, 1 Ponlai's sea lighting (Water.ts: reflection lobe over the unresolved slopes, darkened horizon band, Beckmann sun glint, Lee et al. shallow-water body). Waves, foam and simulation stay Tidewater's.",
@@ -229,6 +249,16 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
         name: "r_lakeOpaqueDepth", default: "8",
         range: "0.25..300 feet", description: "Lake fog distance in feet (Source $fogend), shared above and below the surface; also the depth below which submerged geometry is culled from above.",
         kind: CvarType::Float { min: 0.25, max: 300.0 }, field: ocean_settings.lake.opaque_depth, archive: 27375
+    }
+    APP_R_LAKESHIMMER {
+        name: "r_lakeShimmer", default: "1",
+        range: "0..1", description: "Lake underwater shimmer: strength of HL2's full-screen wobble and blur while the camera is submerged. 1 is HL2, 0 turns it off and skips its passes. r_lakeShimmerDistance keeps it off nearby things. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.lake.shimmer, archive: 27371
+    }
+    APP_R_LAKESHIMMERDISTANCE {
+        name: "r_lakeShimmerDistance", default: "30",
+        range: "0..300 feet", description: "Distance from the camera where the lake underwater shimmer (r_lakeShimmer) reaches full strength. The nearer half of it stays sharp and still. 0 shimmers everywhere, as HL2 does. Applies live.",
+        kind: CvarType::Float { min: 0.0, max: 300.0 }, field: ocean_settings.lake.shimmer_distance, archive: 27372
     }
     APP_R_LAKEREFLECTIONMODE {
         name: "r_lakeReflectionMode", default: "2",
@@ -1142,7 +1172,7 @@ app_cvars! {
     }
     APP_R_OCEANTYPE {
         runtime: CvarDef::new("r_oceanType", "4", "0..5",
-            "Water promotion: 0 stock JKA, 3 Hybrid ocean (2 is an alias), 4 lakes/ponds (Source water, no FFT), 5 Tidewater ocean with optional ShoreBreak surf.",
+            "Water promotion: 0 stock JKA, 3 Hybrid ocean (2 is an alias), 4 lakes/ponds (Source water, no FFT), 5 Tidewater ocean with optional ShoreBreak surf. Switching is live on a map loaded with promoted water; leaving 0 on a map loaded without it needs Apply Video Settings or vid_restart.",
             CvarType::Int { min: 0, max: 5 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(i32::from(app.ocean_type())),
             |app, value| {
@@ -1150,7 +1180,7 @@ app_cvars! {
                 if value == 1 { return Err("r_oceanType 1 (Godot ocean) was removed; use 0, 3, 4 or 5".to_owned()); }
                 app.set_ocean_type(value as u8);
                 Ok(())
-            }),
+            }).with_restart_requirement(App::ocean_restart_required),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(v) = value.parse::<u8>() {
@@ -1565,7 +1595,7 @@ app_cvars! {
                 |app, value| App::cvar_set_r_ocean(app, APP_R_OCEAN.entry.name, &value.to_string()),
             )
             .with_text_setter(App::cvar_set_r_ocean, None)
-            .with_restart_requirement(|app| app.video.ocean && !app.applied_ocean),
+            .with_restart_requirement(App::ocean_restart_required),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
                     settings.ocean = parse_bool(value).unwrap_or(settings.ocean)

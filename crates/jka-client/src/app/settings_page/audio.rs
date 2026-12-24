@@ -8,6 +8,9 @@ use crate::app::App;
 use crate::ui::kit::Tone;
 use jka_audio::audio::{steam_room as room, EalFallback, PositionalAudio};
 
+/// `s_khz` values of the Mixer rate row.
+const MIX_RATES: [&str; 5] = ["0", "11", "22", "44", "48"];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) enum AudioId {
     RaceStart,
@@ -85,9 +88,14 @@ impl App {
         rows.cvar_slider("Shoreline surf", "Shallow coast lapping (dynamic breakers planned separately).", "s_shorelineSurfVolume", a.water_sounds.surf, 0.0, 1.0, 0.01);
         rows.display_last(&percent(a.water_sounds.surf));
         rows.section("Device");
-        rows.cvar_choice("Mixer rate",
-            "Internal software mixer rate. Independent of the output device; Auto picks 44.1 kHz for both JKA and JK2. Applies on snd_restart or a new game session.",
-            "s_khz", &[("0", "Auto"), ("11", "11.025"), ("22", "22.05"), ("44", "44.1"), ("48", "48 kHz")], &a.mix_khz.to_string());
+        rows.choice(super::video::act(|app, value| if let Value::Index(k) = value {
+                if let Some(khz) = MIX_RATES.get(k) { app.set_mixer_rate_from_menu(khz); }
+            }),
+            "Mixer rate",
+            "Internal software mixer rate. Independent of the output device; Auto picks 44.1 kHz for both JKA and JK2. Restarts the sound system when changed.",
+            "s_khz", &["Auto", "11.025", "22.05", "44.1", "48 kHz"],
+            MIX_RATES.iter().position(|khz| *khz == a.mix_khz.to_string()).unwrap_or(usize::MAX));
+        rows.set_default(Some(Value::Index(0)));
         rows.cvar_switch("Mute when unfocused", "Silence the game while another window has focus.",
             "s_muteWhenUnfocused", a.mute_when_unfocused);
 

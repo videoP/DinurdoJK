@@ -212,10 +212,7 @@ impl HdrOutput {
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("HDR display encoding"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../hdr_output.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("HDR output settings"),
             contents: bytemuck::cast_slice(&[selection.encoding as f32, 200.0f32, 1000.0, 1.0]),

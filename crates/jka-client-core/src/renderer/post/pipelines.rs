@@ -20,7 +20,7 @@ fn fullscreen_color_pipeline(
     label: &str,
     fragment_entry: &str,
     format: wgpu::TextureFormat,
-    slang: Option<ScreenShader>,
+    slang: ScreenShader,
 ) -> wgpu::RenderPipeline {
     let cache = crate::pipeline_cache::get();
     let descriptor = wgpu::RenderPipelineDescriptor {
@@ -48,10 +48,7 @@ fn fullscreen_color_pipeline(
         multiview_mask: None,
         cache: cache.as_ref(),
     };
-    match slang {
-        Some(slang) => screen_slang::render(device, slang, &descriptor),
-        None => device.create_render_pipeline(&descriptor),
-    }
+    screen_slang::render(device, slang, &descriptor)
 }
 
 pub(in crate::renderer) fn create_planar_debug_pipeline(
@@ -60,7 +57,7 @@ pub(in crate::renderer) fn create_planar_debug_pipeline(
     shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    fullscreen_color_pipeline(device, layout, shader, "JKA planar reflection debug preview pipeline", "fs_main", format, Some(ScreenShader::PlanarDebug))
+    fullscreen_color_pipeline(device, layout, shader, "JKA planar reflection debug preview pipeline", "fs_main", format, ScreenShader::PlanarDebug)
 }
 
 pub(in crate::renderer) fn create_gamma_post_pipeline(
@@ -69,7 +66,7 @@ pub(in crate::renderer) fn create_gamma_post_pipeline(
     shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    fullscreen_color_pipeline(device, layout, shader, "JKA gamma-only post pipeline", "fs_main", surface_format, Some(ScreenShader::Gamma))
+    fullscreen_color_pipeline(device, layout, shader, "JKA gamma-only post pipeline", "fs_main", surface_format, ScreenShader::Gamma)
 }
 
 pub(in crate::renderer) fn create_dof_pipeline(
@@ -80,7 +77,7 @@ pub(in crate::renderer) fn create_dof_pipeline(
         label: Some("JKA Slang gameplay DOF"),
         source: wgpu::util::make_spirv(include_bytes!("../../shader_modules/slang/post_ui/dof.spv")),
     });
-    fullscreen_color_pipeline(device, layout, &shader, "JKA gameplay DOF pipeline", "fs_horizontal", wgpu::TextureFormat::Rgba16Float, Some(ScreenShader::Dof))
+    fullscreen_color_pipeline(device, layout, &shader, "JKA gameplay DOF pipeline", "fs_horizontal", wgpu::TextureFormat::Rgba16Float, ScreenShader::Dof)
 }
 
 pub(in crate::renderer) fn create_bloom_pipeline(
@@ -92,7 +89,7 @@ pub(in crate::renderer) fn create_bloom_pipeline(
         label: Some("JKA Slang gameplay bloom"),
         source: wgpu::util::make_spirv(include_bytes!("../../shader_modules/slang/post_ui/bloom.spv")),
     });
-    fullscreen_color_pipeline(device, layout, &shader, "JKA low-resolution bloom pipeline", fragment_entry, wgpu::TextureFormat::Rgba16Float, Some(ScreenShader::Bloom))
+    fullscreen_color_pipeline(device, layout, &shader, "JKA low-resolution bloom pipeline", fragment_entry, wgpu::TextureFormat::Rgba16Float, ScreenShader::Bloom)
 }
 
 pub(in crate::renderer) fn create_ssao_temporal_pipeline(
@@ -100,7 +97,7 @@ pub(in crate::renderer) fn create_ssao_temporal_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
 ) -> wgpu::RenderPipeline {
-    fullscreen_color_pipeline(device, layout, shader, "JKA temporal SSAO pipeline", "fs_main", wgpu::TextureFormat::Rgba16Float, Some(ScreenShader::SsaoTemporal))
+    fullscreen_color_pipeline(device, layout, shader, "JKA temporal SSAO pipeline", "fs_main", wgpu::TextureFormat::Rgba16Float, ScreenShader::SsaoTemporal)
 }
 
 pub(in crate::renderer) fn create_ssr_visibility_resources(
@@ -125,14 +122,7 @@ pub(in crate::renderer) fn create_ssr_visibility_resources(
             depth_texture_entry(1),
         ],
     });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("JKA SSR frontmost visibility shader"),
-        source: wgpu::ShaderSource::Wgsl(if msaa_samples > 1 {
-            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ssr_visibility_msaa.wgsl")).into()
-        } else {
-            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ssr_visibility.wgsl")).into()
-        }),
-    });
+    let shader = crate::renderer::slang_source::no_module(device);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("JKA SSR frontmost visibility pipeline layout"),
         bind_group_layouts: &[Some(&layout)],
@@ -238,7 +228,7 @@ pub(in crate::renderer) fn create_post_color_pipeline(
     fragment_entry: &str,
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    fullscreen_color_pipeline(device, layout, shader, label, fragment_entry, format, Some(ScreenShader::Post))
+    fullscreen_color_pipeline(device, layout, shader, label, fragment_entry, format, ScreenShader::Post)
 }
 
 pub(in crate::renderer) fn create_post_pipeline(

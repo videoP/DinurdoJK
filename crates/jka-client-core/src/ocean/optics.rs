@@ -1,5 +1,6 @@
 //! Screen-space water optics. Capture precedes ocean and debug draws; never
 //! sample the live color/depth attachments. See Development Docs/Ocean optics audit.md.
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
@@ -90,6 +91,9 @@ pub struct SkyFogRegion {
     pub segments: [[f32; 4]; 16],
 }
 
+/// Water volumes the optics and the rain test per frame: authored, then promoted.
+pub const MAX_VOLUMES: usize = super::OCEAN_MAX_SURFACES;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Uniform {
@@ -98,10 +102,10 @@ pub struct Uniform {
     pub forward: [f32; 4], // xyz view direction
     pub fog: [f32; 4], // linear color, absorption distance
     pub params: [f32; 4], // darkening distance, unused, caustics, volume count
-    pub minimum: [[f32; 4]; 8],
-    pub maximum: [[f32; 4]; 8],
+    pub minimum: [[f32; 4]; MAX_VOLUMES],
+    pub maximum: [[f32; 4]; MAX_VOLUMES],
     // Only populated for r_oceanSkyExtend and qualifying map sky contacts.
-    pub sky_regions: [SkyFogRegion; 8],
+    pub sky_regions: [SkyFogRegion; super::OCEAN_MAX_SURFACES],
     pub sky_info: [f32; 4], // active continuation count; zero for OFF
     /// Caustics: spatial density, focus gain, optional 3-tap derivative,
     /// camera-to-receiver distance limit in JKA units (0 = unlimited).
@@ -113,7 +117,7 @@ pub struct Uniform {
 impl Uniform {
     /// Find this surface's floor in the shared authored/promoted volume list.
     pub fn surface_bottom(&self, surface: super::OceanSurface) -> f32 {
-        (0..(self.params[3] as usize).min(8)).filter(|&i| {
+        (0..(self.params[3] as usize).min(MAX_VOLUMES)).filter(|&i| {
             (self.maximum[i][1] - surface.plane_height).abs() <= 1.0
                 && self.minimum[i][0] <= surface.minimum[0] + 0.75
                 && self.minimum[i][2] <= surface.minimum[1] + 0.75
@@ -189,7 +193,7 @@ pub struct Resources {
     distance_group: wgpu::BindGroup,
     capture: wgpu::RenderPipeline,
     capture_receiver: wgpu::RenderPipeline,
-    // Lazily built: the receiver output alone (`receiver_only_source`), for frames where nothing reads the rest.
+    // Lazily built: the receiver output alone (`OPTICS_RECEIVER_ONLY`), for frames where nothing reads the rest.
     receiver_only: Option<wgpu::RenderPipeline>,
     // Lazily built: puts the receiver output back on the scene when it is seen from below.
     receiver_blit: Option<(wgpu::RenderPipeline, wgpu::BindGroup)>,
@@ -234,26 +238,10 @@ impl Resources {
         });
         let bind_group = bind(device, output_layout, &color, &depth, &sampler, &uniform, Some((&glass_uniform, &edges.field, &edges.mask, &background)), None);
         let capture_layout = make_layout(device, true, samples > 1);
-        let capture_source = shader_source(samples > 1);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Ocean optical capture"), source: wgpu::ShaderSource::Wgsl(capture_source.into()),
-        });
-        let capture = pipeline(device, &shader, &[&capture_layout, ocean_layout], "fs_capture", &[optical_format, wgpu::TextureFormat::R32Float], 1);
-        let capture_receiver = pipeline(device, &shader, &[&capture_layout, ocean_layout], "fs_capture_receiver", &[optical_format, wgpu::TextureFormat::R32Float, optical_format], 1);
+        let shader = optics_shader(samples > 1, "");
         // The original underwater probe admits the near-plane point first.
         // Its open-water rays must continue through qualified sky contacts even
         // without a finite receiver; the legacy color capture keeps its rule.
-        let source = shader_source(samples > 1).replace("\r\n", "\n");
-        let sky_guard = "if (depth > 0.0) {\n        add_sky_ocean_spans(delta);\n    }";
-        assert_eq!(source.matches(sky_guard).count(), 1);
-        let source = source.replace(sky_guard, "add_sky_ocean_spans(delta);")
-            .replace("let world = h.xyz / h.w;", "let receiver = h.xyz / h.w;\n    let world = select(receiver, optics.eye.xyz + normalize(receiver - optics.eye.xyz) * 400000.0, depth <= 0.0);")
-            .replace("run.y >= merged.x - 1.0e-4 && run.x <= merged.y + 1.0e-4",
-                "run.y >= merged.x - 1.0e-7 && run.x <= merged.y + 1.0e-7")
-            .replace("let hi = optics.maximum[i].xyz;", "let top = optics.maximum[i].xyz;\n        let hi = vec3<f32>(top.x, jka_wave_top(top.y), top.z);")
-            .replace("region.plane.x", "jka_wave_top(region.plane.x)")
-            .replace("optics.sky_regions[i].plane.x", "jka_wave_top(optics.sky_regions[i].plane.x)");
-        let source = format!("{source}\n@group(2) @binding(0) var<uniform> jka_wave_envelope: vec4<f32>;\nfn jka_wave_top(top: f32) -> f32 {{ return top + select(0.0, jka_wave_envelope.y, abs(top - jka_wave_envelope.x) < 0.75); }}");
         let distance_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Blue Water wave envelope"), entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0, visibility: wgpu::ShaderStages::FRAGMENT,
@@ -268,13 +256,7 @@ impl Resources {
             label: Some("Blue Water wave envelope"), layout: &distance_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: distance_params.as_entire_binding() }],
         });
-        let distance_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Blue Water bounded underwater path"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let water_distance_capture = pipeline(device, &distance_shader, &[&capture_layout, ocean_layout, &distance_layout],
-            "fs_water_distance", &[wgpu::TextureFormat::R32Float], 1);
-        let background_capture = pipeline(device, &shader, &[&capture_layout, ocean_layout], "fs_glass_background", &[optical_format], 1);
+        let distance_shader = optics_shader(samples > 1, "OPTICS_WAVE_ENVELOPE");
         let texture_entry = |binding, filterable| wgpu::BindGroupLayoutEntry {
             binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
@@ -290,9 +272,17 @@ impl Resources {
             wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
         ] });
-        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("Foreground-safe glass blur"), source: wgpu::ShaderSource::Wgsl(include_str!("../glass_blur.wgsl").into()) });
-        let blur_first = pipeline(device, &blur_shader, &[&blur_layout], "fs_first", &[optical_format], 1);
-        let blur_next = pipeline(device, &blur_shader, &[&blur_layout], "fs_next", &[optical_format], 1);
+        let blur_shader = SlangSource::new(slang_file!("passes/glass_blur"));
+        let [capture, capture_receiver, water_distance_capture, background_capture, blur_first, blur_next] =
+            crate::renderer::world::pipelines::build_pipelines("init-ocean-optics", [
+                &|| pipeline(device, &shader, &[&capture_layout, ocean_layout], "fs_capture", &[optical_format, wgpu::TextureFormat::R32Float], 1),
+                &|| pipeline(device, &shader, &[&capture_layout, ocean_layout], "fs_capture_receiver", &[optical_format, wgpu::TextureFormat::R32Float, optical_format], 1),
+                &|| pipeline(device, &distance_shader, &[&capture_layout, ocean_layout, &distance_layout],
+                    "fs_water_distance", &[wgpu::TextureFormat::R32Float], 1),
+                &|| pipeline(device, &shader, &[&capture_layout, ocean_layout], "fs_glass_background", &[optical_format], 1),
+                &|| pipeline(device, &blur_shader, &[&blur_layout], "fs_first", &[optical_format], 1),
+                &|| pipeline(device, &blur_shader, &[&blur_layout], "fs_next", &[optical_format], 1),
+            ]);
         let mut blur_groups = Vec::new();
         let mut blur_inputs = Vec::new();
         let mut blur_outputs = Vec::new();
@@ -370,13 +360,10 @@ impl Resources {
         self.capture_with_receiver(device, encoder, scene, depth, ocean, scissor, false);
     }
 
-    /// Build the receiver-only capture on first use (`receiver_only_source`).
+    /// Build the receiver-only capture on first use (`OPTICS_RECEIVER_ONLY`).
     pub fn ensure_receiver_only_capture(&mut self, device: &wgpu::Device, ocean_layout: &wgpu::BindGroupLayout) {
         if self.receiver_only.is_some() { return; }
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Ocean optical capture, receiver only"),
-            source: wgpu::ShaderSource::Wgsl(receiver_only_source(self.key.2 > 1).into()),
-        });
+        let shader = optics_shader(self.key.2 > 1, "OPTICS_RECEIVER_ONLY");
         self.receiver_only = Some(pipeline(device, &shader, &[&self.capture_layout, ocean_layout],
             "fs_capture_receiver_only", &[wgpu::TextureFormat::Rgba16Float], 1));
     }
@@ -462,7 +449,7 @@ impl Resources {
             });
             pass.set_pipeline(if index == 0 { &self.blur_first } else { &self.blur_next });
             pass.set_bind_group(0, group, &[]);
-            // The instance index is the output mip level (see glass_blur.wgsl).
+            // The instance index is the output mip level (see glass_blur.slang).
             let level = index as u32 + 1;
             pass.draw(0..6, level..level + 1);
         }
@@ -581,101 +568,37 @@ fn bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, color: &wgpu::Tex
         entries: &entries,
     })
 }
-fn pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layouts: &[&wgpu::BindGroupLayout], entry: &str,
+fn pipeline(device: &wgpu::Device, shader: &SlangSource, layouts: &[&wgpu::BindGroupLayout], entry: &str,
     formats: &[wgpu::TextureFormat], samples: u32) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Ocean optics pipeline layout"), bind_group_layouts: &layouts.iter().map(|l| Some(*l)).collect::<Vec<_>>(), immediate_size: 0,
     });
+    let vertex = shader.vertex(device, "vs_main");
+    let fragment = shader.fragment(device, entry);
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(entry), layout: Some(&layout),
-        vertex: wgpu::VertexState { module: shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+        vertex: wgpu::VertexState { module: &vertex, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
         primitive: Default::default(), depth_stencil: None,
         multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-        fragment: Some(wgpu::FragmentState { module: shader, entry_point: Some(entry), compilation_options: Default::default(),
+        fragment: Some(wgpu::FragmentState { module: &fragment, entry_point: Some(entry), compilation_options: Default::default(),
             targets: &formats.iter().map(|&format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })).collect::<Vec<_>>() }),
         multiview_mask: None, cache: crate::pipeline_cache::get().as_ref(),
     })
 }
 
-/// The capture shader reduced to its `receiver` output: the scene colour times the wave caustics, which needs only
-/// each box's receiver test (`bottom_depth`) and the caustic block. The water spans (`g_spans`, mask and sky spans), the
-/// water fraction and the fog only feed the fogged colour, depth and water distance, so they are removed. The kept code
-/// is the same text in the same order, so `receiver` is the full shader's.
-pub fn receiver_only_source(msaa: bool) -> String {
-    let source = shader_source(msaa).replace("\r\n", "\n");
-    let cut = |source: String, from: &str, to: &str, with: &str| {
-        assert_eq!(source.matches(from).count(), 1, "optics receiver-only anchor changed: {from}");
-        let start = source.find(from).unwrap();
-        let end = start + source[start..].find(to).unwrap_or_else(|| panic!("optics receiver-only end missing: {to}"));
-        format!("{}{}{}", &source[..start], with, &source[end..])
-    };
-    let source = cut(source, "        let candidate = interval(", "        let receiver_margin", "");
-    let source = cut(source, "    if (depth > 0.0) {\n        add_sky_ocean_spans(delta);", "    // Optional low-cost wave-curvature caustics.", "");
-    let source = cut(source, "    // BlueWater applies its own column absorption.", "    var out: OpticalSample;",
-        "    let receiver_color = vec4<f32>(color, 1.0);\n");
-    assert_eq!(source.matches("out.water_distance = ray_length * water_fraction;").count(), 1);
-    let source = source.replace("out.water_distance = ray_length * water_fraction;", "out.water_distance = 0.0;");
-    format!("{source}\n@fragment fn fs_capture_receiver_only(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {{\n    return capture_pixel(p).receiver;\n}}\n")
+/// `passes/ocean_optics.slang` for the scene's sample count.
+///
+/// `variant`: "" for the capture and glass background, `OPTICS_WAVE_ENVELOPE` for the water distance (its tops
+/// follow the waves, and its open-water rays continue through sky contacts without a receiver), or
+/// `OPTICS_RECEIVER_ONLY`: the capture reduced to its `receiver` output, the scene colour times the wave caustics,
+/// without the water spans, fraction and fog, which only feed the other outputs.
+fn optics_shader(msaa: bool, variant: &str) -> SlangSource {
+    let mut source = String::new();
+    if msaa { source.push_str("#define OPTICS_MSAA\n"); }
+    if !variant.is_empty() { source.push_str(&format!("#define {variant}\n")); }
+    source.push_str(slang_file!("passes/ocean_optics"));
+    SlangSource::new(&source)
 }
-
-pub fn shader_source(msaa: bool) -> String {
-        let source = include_str!("../ocean_optics.wgsl");
-        let capture_source = source
-            .replace("COLOR_DECLARATION", if msaa {
-                "@group(0) @binding(0) var scene_color: texture_multisampled_2d<f32>;"
-            } else {
-                "@group(0) @binding(0) var scene_color: texture_2d<f32>;"
-            })
-            .replace("DEPTH_DECLARATION", if msaa {
-                "@group(0) @binding(2) var scene_depth: texture_depth_multisampled_2d;"
-            } else {
-                "@group(0) @binding(2) var scene_depth: texture_depth_2d;"
-            })
-            .replace("CAPTURE_BODY", if msaa {
-                r#"let sample_count = textureNumSamples(scene_depth);
-    let first_depth = textureLoad(scene_depth, pixel, 0);
-    var min_depth = first_depth;
-    var max_depth = first_depth;
-    for (var i = 1u; i < sample_count; i += 1u) {
-        let d = textureLoad(scene_depth, pixel, i32(i));
-        min_depth = min(min_depth, d);
-        max_depth = max(max_depth, d);
-    }
-    // Interior pixels take the old one-shade fast path. Only MSAA depth
-    // discontinuities need sample-matched optics; this keeps the full-screen
-    // water pass close to its previous cost while fixing silhouette halos.
-    if (max_depth - min_depth <= 0.00001) {
-        return capture_sample(uv, first_depth, textureLoad(scene_color, pixel, 0).rgb);
-    }
-    var out: OpticalSample;
-    out.color = vec4<f32>(0.0);
-    out.depth = 1000000.0;
-    out.water_distance = 0.0;
-    out.receiver = vec4<f32>(0.0);
-    for (var i = 0u; i < sample_count; i += 1u) {
-        let sample = capture_sample(
-            uv,
-            textureLoad(scene_depth, pixel, i32(i)),
-            textureLoad(scene_color, pixel, i32(i)).rgb,
-        );
-        out.color += sample.color;
-        out.depth = min(out.depth, sample.depth);
-        out.water_distance = max(out.water_distance, sample.water_distance);
-        out.receiver += sample.receiver;
-    }
-    out.color = vec4<f32>(out.color.rgb / f32(sample_count), 1.0);
-    out.receiver = vec4<f32>(out.receiver.rgb / f32(sample_count), 1.0);
-    return out;"#
-            } else {
-                r#"return capture_sample(
-        uv,
-        textureLoad(scene_depth, pixel, 0),
-        textureLoad(scene_color, pixel, 0).rgb,
-    );"#
-            });
-        capture_source
-}
-
 
 #[cfg(test)]
 mod tests {

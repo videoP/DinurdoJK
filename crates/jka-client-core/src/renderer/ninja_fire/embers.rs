@@ -1,5 +1,5 @@
 //! Fire_Smoke_Explosive GPU sprite particles, simulated on the GPU as in UE
-//! (`embers.wgsl`, constants and module stacks from the assets'
+//! (`ninja_embers.slang`, constants and module stacks from the assets'
 //! LastHlslTranslationGPU) and drawn straight from the simulation buffer
 //! (`ember_vertex`). This module owns the per-source pools, the tick
 //! dispatches and the brush upload. Two pool kinds:
@@ -32,6 +32,7 @@
 //!   (authored zero; promoted fires already pass no wind).
 //! - EffectType InputForFluidSim_DistanceCull_Asleep_35m: a source farther
 //!   than 35 m neither simulates nor draws.
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use std::collections::VecDeque;
 
 use glam::Vec3;
@@ -72,7 +73,7 @@ pub(super) enum PoolKind {
 
 impl PoolKind {
     /// (shader kind, spawn rate per second, longest lifetime) per spawn slot;
-    /// the rest of each recipe is in ember_common.wgsl.
+    /// the rest of each recipe is in ninja_embers.slang.
     fn slots(self) -> [(u32, f32, f32); 2] {
         match self {
             Self::TurretEmbers => [(0, 80.0, 2.0), (1, 180.0, 3.0)],
@@ -214,17 +215,12 @@ impl EmberCompute {
             bind_group_layouts: &[Some(&sim_layout), Some(&args_layout)],
             immediate_size: 0,
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Ninja fire particle simulation"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!("{}\n{}", include_str!("ember_common.wgsl"), include_str!("embers.wgsl")).into(),
-            ),
-        });
+        let shader = SlangSource::new(slang_file!("effects/ninja_embers"));
         let make = |entry: &str, layout: &wgpu::PipelineLayout| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(layout),
-                module: &module,
+                module: &shader.compute(device, entry),
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,

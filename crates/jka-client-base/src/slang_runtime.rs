@@ -432,6 +432,9 @@ mod native {
     /// session after first compile. Keep the existing peak bound; reuse the
     /// already-paid-for sessions across adjacent compilation batches only.
     const MAX_SESSIONS: usize = 6;
+    /// While no frames compete for the CPU. A cold `baronshed_share` join went
+    /// from 31 s to 27 s with 10; 14 gained nothing more.
+    const MAX_SESSIONS_LOADING: usize = 10;
     /// Preserve the existing adaptive expansion policy for this A/B.
     const SPAWN_DELAY: Duration = Duration::from_millis(100);
     /// A process with no new misses for this long returns to zero sessions.
@@ -529,7 +532,13 @@ mod native {
         fn checkout(version: &str) -> Result<Self, String> {
             // Start the idle reaper lazily, only when a compile is needed.
             let _ = reuse_enabled();
-            let limit = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, MAX_SESSIONS);
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let most = if cores >= 16 && !crate::pipeline_jobs::compiles_yield() {
+                MAX_SESSIONS_LOADING
+            } else {
+                MAX_SESSIONS
+            };
+            let limit = cores.clamp(1, most);
             let mut state = pool();
             let mut waited = false;
             loop {

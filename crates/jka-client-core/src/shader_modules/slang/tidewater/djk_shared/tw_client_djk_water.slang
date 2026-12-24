@@ -13,12 +13,20 @@
 [[vk::binding(0, 1)]] Texture2D<float4> twEnvAtlas;
 [[vk::binding(1, 1)]] ConstantBuffer<TwSkyEnvironment> twEnv;
 
+// TW_SKY_LIGHT: twSkyIrradiance and twHorizonColor are the same for every pixel of a frame, so
+// WaterSkyLight.slang evaluates them once, into the water query's results after its 64 slots
+// (water_query.rs SKY_LIGHT_BYTES).
+static const uint TW_SKY_LIGHT_SLOT = 64u;
+
+#ifndef TW_NO_POOL_CLIP
 // Pool footprint (Tidewater metres, xz min / max) for promoted water that is not open sea.
 struct TwDjkClip {
 	float4 bounds;
 	float4 params; // x: 1 clip to bounds, 0 unbounded (open sea to the horizon)
+	float4 wake; // x: extra CDLOD levels in the Fluid Ninja wake window (twNinjaMeshLevels), y: r_tidewaterNinjaWakeHeight, z: r_underwaterReflections
 };
 [[vk::binding(15, 1)]] ConstantBuffer<TwDjkClip> twDjkClip;
+#endif
 
 static const float TW_CUBEUV_R0 = 1.0;
 static const float TW_CUBEUV_M0 = -2.0;
@@ -119,17 +127,25 @@ float3 skyRadianceWithClouds(float3 dir, bool withSun) {
 // Tidewater's frame.skyIrradiance is E / PI of the sky dome (WaterMaterial comment): three's
 // EnvironmentNode irradiance is the roughest level along the normal times PI.
 float3 twSkyIrradiance() {
+#ifdef TW_SKY_LIGHT
+	return waterQueryResults[TW_SKY_LIGHT_SLOT].xyz;
+#else
 	return twSampleUpSky(twEnvAtlas, smpLinearClamp, twEnv.texelSize, twEnv.maxMip, frame.envIntensity);
+#endif
 }
 
 // Tidewater's frame.horizonColor: sky radiance at the horizon (upstream atmosphere readback),
 // here the atlas at the horizon on the sun's azimuth, averaged with its opposite.
 float3 twHorizonColor() {
+#ifdef TW_SKY_LIGHT
+	return waterQueryResults[TW_SKY_LIGHT_SLOT + 1u].xyz;
+#else
 	float2 s = frame.sunDir.xz;
 	s = dot(s, s) > 1e-6 ? normalize(s) : float2(1.0, 0.0);
 	float3 a = twEnvRadiance(float3(s.x, 0.02, s.y), 0.5);
 	float3 b = twEnvRadiance(float3(-s.x, 0.02, -s.y), 0.5);
 	return 0.5 * (a + b);
+#endif
 }
 
 // Sun shadows on the water: the clouds' (upstream `sunLight *= cloudsShadow`). The client's cascades are
@@ -143,8 +159,10 @@ float sunShadow(float3 P, float3 N, float2 pixel) {
 #endif
 }
 
+#ifndef TW_NO_POOL_CLIP
 bool twDjkClipped(float3 P) {
 	if (twDjkClip.params.x < 0.5) { return false; }
 	return any(P.xz < twDjkClip.bounds.xy) || any(P.xz > twDjkClip.bounds.zw);
 }
+#endif
 #endif

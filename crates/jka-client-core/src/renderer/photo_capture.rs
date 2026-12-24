@@ -143,7 +143,7 @@ struct CaptureSceneState {
     // If a feature was ready on the live renderer, a capture must not silently
     // downgrade it. Only compare view-independent ownership/readiness here.
     require_ocean: bool,
-    require_ninja_pools: u8,
+    require_ninja_pools: crate::ocean::OceanSlotMask,
     require_atmosphere: bool,
     require_baked_light: bool,
     require_static_sun: bool,
@@ -273,7 +273,7 @@ struct CapturePreparation {
     lighting: Option<(u64, bool, bool)>,
     atmosphere: bool,
     ocean: bool,
-    ninja_pools: u8,
+    ninja_pools: crate::ocean::OceanSlotMask,
     river_owners: u8,
     pending: bool,
 }
@@ -642,6 +642,8 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
     source.apply_pending_scene_rebuild();
     let snap = &request.snapshot;
     source.weather_server_time_ms = snap.weather_server_time_ms;
+    source.fish_seed = snap.fish_seed;
+    source.fish_claims = Arc::clone(&snap.fish_claims);
     source.vanilla_water_tint_time_ms = snap.vanilla_water_tint_time_ms;
     source.update_inline_models(snap.inline_models.as_deref().map(Vec::as_slice));
     source.set_screen_fx(if video.skip_ui { &[] } else { snap.screen_fx.as_slice() });
@@ -801,11 +803,7 @@ fn downsample(source: &Renderer, input: &wgpu::Texture, size: [u32;2], factor: u
     }
     let device = &source.device;
     let output = texture(device, input.format(), size, 1);
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("Photo spatial AA resolve"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("photo_downsample.wgsl")
-            .replace("FACTOR_VALUE", &format!("{factor}i")).into()),
-    });
+    let shader = crate::renderer::slang_source::no_module(device);
     // Explicit layout: the Slang route cannot derive one.
     let layout = screen_slang::single_group_layout(device, "Photo spatial AA resolve", wgpu::ShaderStages::FRAGMENT, &[
         wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },

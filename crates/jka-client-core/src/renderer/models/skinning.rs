@@ -107,16 +107,13 @@ impl DynamicModelRenderer {
             // DYNAMIC_MODEL_VERTEX_WORDS; this pins the shader to the same
             // number, because a silent desync writes every skinned vertex at the
             // wrong offset instead of failing.
-            let source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin_compute.wgsl"));
+            let source = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_compute.slang"));
             assert!(
                 source.contains(&format!("output_vertex * {DYNAMIC_MODEL_VERTEX_WORDS}u")),
-                "ghoul2_skin_compute.wgsl write_vertex stride must be {DYNAMIC_MODEL_VERTEX_WORDS} words"
+                "ghoul2_skin_compute.slang write_vertex stride must be {DYNAMIC_MODEL_VERTEX_WORDS} words"
             );
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("JKA Ghoul2 RT compute skinning shader"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            let pipeline = super::native::compute(&device,include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_compute.slang")), &[&[0,1],&[0,1,2]],(64,1,1),&wgpu::ComputePipelineDescriptor {
+            let shader = crate::renderer::slang_source::no_module(&device);
+            let pipeline = super::native::compute(&device,source, &[&[0,1],&[0,1,2]],(64,1,1),&wgpu::ComputePipelineDescriptor {
                 label: Some("JKA Ghoul2 RT compute skinning pipeline"),
                 layout: Some(&pipeline_layout),
                 module: &shader,

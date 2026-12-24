@@ -205,12 +205,7 @@ impl ResidentFxBackend {
             } else {
                 let device = device.clone();
                 jobs.request(key, "GPU resident FX shader module", move || {
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("JKA resident spark visual shader"),
-                        source: wgpu::ShaderSource::Wgsl(
-                            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/fx_resident_sprite.wgsl")).into(),
-                        ),
-                    })
+                    crate::renderer::slang_source::no_module(&device)
                 });
                 return;
             }

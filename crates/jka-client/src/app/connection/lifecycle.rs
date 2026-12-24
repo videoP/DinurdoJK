@@ -32,6 +32,8 @@ impl App {
         if self.chat_log_enabled {
             self.chat_log.end("Disconnected");
         }
+        self.archive_match();
+        self.forget_private_peer();
         // A just-finished session may have created or appended a log after the
         // browser was last opened. Force a background rescan next time the
         // main-menu Chat Logs page is entered.
@@ -115,6 +117,8 @@ impl App {
         if self.chat_log_enabled {
             self.chat_log.end("Switched to demo playback");
         }
+        self.archive_match();
+        self.forget_private_peer();
         if self.demo_recording.is_some() {
             self.stop_demo_recording();
         }

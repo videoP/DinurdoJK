@@ -797,6 +797,29 @@ impl App {
         self.video.ocean && self.video.ocean_settings.reef.enabled() && !self.applied_reef
     }
 
+    /// Water pools are built at world upload. Off, and switching between the
+    /// promoted renderers, is live; enabling on a world without pools is not.
+    pub(in crate::app) fn ocean_restart_required(&self) -> bool {
+        self.video.ocean && !self.applied_ocean
+    }
+
+    /// BSP-model LODs are simplified at world upload. Entity MD3 LODs and
+    /// turning the setting off are live; maps without such models never ask.
+    pub(in crate::app) fn bsp_model_lod_restart_required(&self) -> bool {
+        self.video.md3_auto_lod && self.video.bsp_model_lod && !self.applied_bsp_model_lod
+            && self.loaded_map_prepare_options().is_some()
+            && self.prepared_map_cache.as_ref()
+                .is_some_and(|cache| cache.map.bsp_compiled_model_surfaces.contains(&true))
+    }
+
+    /// GPU-driven drawing itself is live. `.map` source worlds also split their
+    /// batches for it while loading, so enabling it there needs a reload.
+    pub(in crate::app) fn gpu_driven_restart_required(&self) -> bool {
+        self.video.gpu_driven
+            && self.loaded_map_prepare_options().is_some_and(|prepared| !prepared.source_spatial_batches)
+            && self.prepared_map_cache.as_ref().is_some_and(|cache| cache.map.map_file_stats.is_some())
+    }
+
     /// Display-related changes that require a new renderer or surface.
     /// Framebuffer-format latches are checked separately at Apply time.
     pub(in crate::app) fn display_restart_required(&self) -> bool {
@@ -909,8 +932,16 @@ impl App {
         if self.video.grass && !self.applied_grass {
             add("grass", "Procedural grass", "Off -> On".to_owned());
         }
-        if self.video.ocean && !self.applied_ocean {
-            add("ocean", "Ocean", "Off -> On".to_owned());
+        if self.ocean_restart_required() {
+            add("ocean", "Water renderer", format!("Off -> {}", match self.ocean_type() {
+                3 => "Hybrid", 4 => "Lakes / ponds", 5 => "Tidewater", _ => "On",
+            }));
+        }
+        if self.gpu_driven_restart_required() {
+            add("gpu_driven", "GPU-driven draws", "Source map batches: Off -> On".to_owned());
+        }
+        if self.bsp_model_lod_restart_required() {
+            add("md3_auto_lod", "Generate missing model LODs", "Compiled map models: Off -> On".to_owned());
         }
         if self.reef_restart_required() {
             add("reef", "Coral reef", "Off -> On".to_owned());
@@ -1150,8 +1181,14 @@ impl App {
         if self.video.grass && !self.applied_grass {
             restore.push(("r_grass", "0".to_owned()));
         }
-        if self.video.ocean && !self.applied_ocean {
+        if self.ocean_restart_required() {
             restore.push(("r_ocean", "0".to_owned()));
+        }
+        if self.gpu_driven_restart_required() {
+            restore.push(("r_gpuDriven", "0".to_owned()));
+        }
+        if self.bsp_model_lod_restart_required() {
+            restore.push(("r_md3AutoLod", "0".to_owned()));
         }
         if self.reef_restart_required() {
             restore.push(("r_reef", "0".to_owned()));
@@ -1699,6 +1736,7 @@ impl App {
             self.applied_grass = self.video.grass;
             self.applied_ocean = self.video.ocean;
             self.applied_reef = self.video.ocean_settings.reef.enabled();
+            self.applied_bsp_model_lod = self.video.md3_auto_lod && self.video.bsp_model_lod;
             self.applied_texture_compression = self.video.texture_compression;
             // A menu with no loaded BSP still needs the output-gain setting.
             self.render_command(RenderCommand::SetOverbrightBits {
@@ -1831,6 +1869,7 @@ impl App {
                 self.applied_grass = self.video.grass;
                 self.applied_ocean = self.video.ocean;
                 self.applied_reef = self.video.ocean_settings.reef.enabled();
+                self.applied_bsp_model_lod = self.video.md3_auto_lod && self.video.bsp_model_lod;
                 if self.loaded_map_prepare_options().is_none() {
                     self.applied_texture_compression = self.video.texture_compression;
                 }

@@ -1,5 +1,6 @@
 //! Depth-limited hot air above exposed lava, using the same curl field,
 //! gather scratch and alpha-preserving resolve as surface fire heat haze.
+use crate::renderer::slang_source::slang_file;
 use super::{HeatHaze, haze_blend};
 use super::super::{NinjaFireState, resolve_scopes, texture};
 use crate::renderer::{Renderer, PvsMode, aabb_intersects_clip_frustum, aabb_screen_rect};
@@ -222,21 +223,8 @@ fn scissor(rect: [f32; 4], size: [u32; 2]) -> Option<[u32; 4]> {
 impl Gpu {
     fn new(device: &wgpu::Device, exposure: Arc<LavaExposure>, faces: &[LavaFace], format: wgpu::TextureFormat,
         material_layout: &wgpu::BindGroupLayout) -> Result<Self, String> {
-        let material = jka_ninja::lava_material_wgsl().ok_or("Fluid Ninja lava material unavailable")?;
-        // Share only the material bindings/helpers, not the surface entry points.
-        // The latter dispatch to acid_shade and require the acid material module,
-        // even when FLUID_ACID is false (WGSL resolves names before dead-code elimination).
-        let surface_host = include_str!("../../ninja_lava.wgsl");
-        let (material_host, _) = surface_host.split_once("@vertex")
-            .ok_or("lava heat haze: missing surface vertex boundary")?;
-        let (_, shade_tail) = surface_host.split_once("fn lava_shade_at(")
-            .ok_or("lava heat haze: missing shared lava_shade_at helper")?;
-        // Only the shared helper body, ending at its top-level closing brace.
-        // Do not include lava_shade, lighting, or any surface/acid entry points.
-        let (shade_body, _) = shade_tail.split_once("\n}")
-            .ok_or("lava heat haze: missing lava_shade_at closing brace")?;
-        let shader_source = format!("{material}\n{material_host}\nfn lava_shade_at({shade_body}\n}}\n{}",
-            include_str!("lava.wgsl"));
+        // The surface module supplies the shared material bindings and `lava_shade_at`.
+        let shader = crate::renderer::ninja_lava::fluid_source(false, slang_file!("effects/ninja_lava_haze"))?;
         if exposure.cells.is_empty() || std::mem::size_of_val(exposure.cells.as_slice()) > device.limits().max_storage_buffer_binding_size as usize {
             return Err("lava exposure mask is empty or exceeds the storage binding limit".into());
         }
@@ -262,17 +250,15 @@ impl Gpu {
             label: Some("Lava heat haze exposure"), contents: bytemuck::cast_slice(&cells),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Lava heat haze"), source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-        });
+        let vertex = shader.vertex(device, "vertex_main");
         let pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Lava heat haze"), bind_group_layouts: &[Some(&layout), Some(material_layout), Some(&haze.layout)], immediate_size: 0,
         });
         let pipeline = |label, fragment, format, blend| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label), layout: Some(&pipe_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vertex_main"), buffers: &[], compilation_options: Default::default() },
+            vertex: wgpu::VertexState { module: &vertex, entry_point: Some("vertex_main"), buffers: &[], compilation_options: Default::default() },
             primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fragment), compilation_options: Default::default(),
+            fragment: Some(wgpu::FragmentState { module: &shader.fragment(device, fragment), entry_point: Some(fragment), compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
             multiview_mask: None, cache: None,
         });

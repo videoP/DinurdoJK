@@ -144,12 +144,7 @@ impl DynamicModelRenderer {
             bind_group_layouts: &[Some(camera_layout), Some(&texture_layout), None, None, Some(&lighting_layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA dynamic model shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                crate::glass::model_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl")), 2).into(),
-            ),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let skin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA Ghoul2 GPU skinning layout"),
             entries: &[
@@ -216,13 +211,7 @@ impl DynamicModelRenderer {
             ],
             immediate_size: 0,
         });
-        let skin_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA Ghoul2 GPU skinning shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                crate::glass::model_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin.wgsl")), 3)
-                    .into(),
-            ),
-        });
+        let skin_shader = crate::renderer::slang_source::no_module(device);
         let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("JKA dynamic model repeat sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -419,74 +408,77 @@ impl DynamicModelRenderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &GHOUL2_GPU_VERTEX_ATTRIBUTES,
         };
-        let prepass_pipeline = create_entity_prepass_pipeline(
-            device,
-            &pipeline_layout,
-            &shader,
-            md3_vertex_layout.clone(),
-            false,
-            None,
-            "JKA dynamic model depth prepass pipeline",
-        );
-        let prepass_mask_pipeline = create_entity_prepass_pipeline(
-            device,
-            &pipeline_layout,
-            &shader,
-            md3_vertex_layout.clone(),
-            true,
-            None,
-            "JKA dynamic model alpha-test depth prepass pipeline",
-        );
-        let skin_prepass_pipeline = create_entity_prepass_pipeline(
-            device,
-            &skin_pipeline_layout,
-            &skin_shader,
-            skin_vertex_layout.clone(),
-            false,
-            None,
-            "JKA Ghoul2 GPU skin depth prepass pipeline",
-        );
-        let skin_prepass_mask_pipeline = create_entity_prepass_pipeline(
-            device,
-            &skin_pipeline_layout,
-            &skin_shader,
-            skin_vertex_layout.clone(),
-            true,
-            None,
-            "JKA Ghoul2 GPU skin alpha-test depth prepass pipeline",
-        );
-        let rain_prepass_pipeline = create_entity_rain_prepass_pipeline(
-            device,
-            &pipeline_layout,
-            &shader,
-            md3_vertex_layout.clone(),
-            false,
-            "JKA dynamic model rain lean depth prepass pipeline",
-        );
-        let rain_prepass_mask_pipeline = create_entity_rain_prepass_pipeline(
-            device,
-            &pipeline_layout,
-            &shader,
-            md3_vertex_layout,
-            true,
-            "JKA dynamic model alpha-test rain lean depth prepass pipeline",
-        );
-        let skin_rain_prepass_pipeline = create_entity_rain_prepass_pipeline(
-            device,
-            &skin_pipeline_layout,
-            &skin_shader,
-            skin_vertex_layout.clone(),
-            false,
-            "JKA Ghoul2 GPU skin rain lean depth prepass pipeline",
-        );
-        let skin_rain_prepass_mask_pipeline = create_entity_rain_prepass_pipeline(
-            device,
-            &skin_pipeline_layout,
-            &skin_shader,
-            skin_vertex_layout,
-            true,
-            "JKA Ghoul2 GPU skin alpha-test rain lean depth prepass pipeline",
-        );
+        let [prepass_pipeline, prepass_mask_pipeline, skin_prepass_pipeline, skin_prepass_mask_pipeline, rain_prepass_pipeline, rain_prepass_mask_pipeline, skin_rain_prepass_pipeline, skin_rain_prepass_mask_pipeline] =
+            crate::renderer::world::pipelines::build_pipelines("init-model-prepass", [
+                &|| create_entity_prepass_pipeline(
+                    device,
+                    &pipeline_layout,
+                    &shader,
+                    md3_vertex_layout.clone(),
+                    false,
+                    None,
+                    "JKA dynamic model depth prepass pipeline",
+                ),
+                &|| create_entity_prepass_pipeline(
+                    device,
+                    &pipeline_layout,
+                    &shader,
+                    md3_vertex_layout.clone(),
+                    true,
+                    None,
+                    "JKA dynamic model alpha-test depth prepass pipeline",
+                ),
+                &|| create_entity_prepass_pipeline(
+                    device,
+                    &skin_pipeline_layout,
+                    &skin_shader,
+                    skin_vertex_layout.clone(),
+                    false,
+                    None,
+                    "JKA Ghoul2 GPU skin depth prepass pipeline",
+                ),
+                &|| create_entity_prepass_pipeline(
+                    device,
+                    &skin_pipeline_layout,
+                    &skin_shader,
+                    skin_vertex_layout.clone(),
+                    true,
+                    None,
+                    "JKA Ghoul2 GPU skin alpha-test depth prepass pipeline",
+                ),
+                &|| create_entity_rain_prepass_pipeline(
+                    device,
+                    &pipeline_layout,
+                    &shader,
+                    md3_vertex_layout.clone(),
+                    false,
+                    "JKA dynamic model rain lean depth prepass pipeline",
+                ),
+                &|| create_entity_rain_prepass_pipeline(
+                    device,
+                    &pipeline_layout,
+                    &shader,
+                    md3_vertex_layout.clone(),
+                    true,
+                    "JKA dynamic model alpha-test rain lean depth prepass pipeline",
+                ),
+                &|| create_entity_rain_prepass_pipeline(
+                    device,
+                    &skin_pipeline_layout,
+                    &skin_shader,
+                    skin_vertex_layout.clone(),
+                    false,
+                    "JKA Ghoul2 GPU skin rain lean depth prepass pipeline",
+                ),
+                &|| create_entity_rain_prepass_pipeline(
+                    device,
+                    &skin_pipeline_layout,
+                    &skin_shader,
+                    skin_vertex_layout.clone(),
+                    true,
+                    "JKA Ghoul2 GPU skin alpha-test rain lean depth prepass pipeline",
+                ),
+            ]);
 
         Self {
             camera_layout: camera_layout.clone(),
@@ -535,6 +527,7 @@ impl DynamicModelRenderer {
             glass_skin_pipeline_layout,
             shader,
             wireframe_pipeline: None,
+            stale_pipelines: Default::default(),
             model_pipelines: Default::default(),
             model_vertices: Default::default(),
             skin_vertices: Default::default(),
@@ -1222,7 +1215,7 @@ impl DynamicModelRenderer {
         if !self.tidewater_receiver.sync(source) { return; }
         self.rebind_model_lighting(device);
         if before != self.tidewater_receiver.generation().is_some() {
-            self.rebuild_pipelines(device, self.fx_sprite_surface_format, self.fx_sprite_samples);
+            self.respecialize_pipelines();
             self.prewarm_core_model_pipelines(jobs, device);
         }
     }
@@ -1271,7 +1264,8 @@ impl DynamicModelRenderer {
     ) {
         if wet != self.model_wet_compiled {
             self.model_wet_compiled = wet;
-            self.rebuild_pipelines(device, surface_format, samples);
+            debug_assert_eq!((surface_format, samples), (self.fx_sprite_surface_format, self.fx_sprite_samples));
+            self.respecialize_pipelines();
             self.prewarm_core_model_pipelines(jobs, device);
         }
     }
@@ -1302,7 +1296,9 @@ impl DynamicModelRenderer {
         let enabled = fog.params[0] > 0.5 || fog.params[3] > 0.5;
         if enabled != self.legacy_fog_compiled {
             self.legacy_fog_compiled = enabled;
-            self.rebuild_pipelines(device, surface_format, samples);
+            debug_assert_eq!((surface_format, samples), (self.fx_sprite_surface_format, self.fx_sprite_samples));
+            self.respecialize_pipelines();
+            self.clear_fx_pipelines();
             self.prewarm_core_model_pipelines(jobs, device);
         }
     }

@@ -113,7 +113,7 @@ impl Renderer {
         }
         let scene_format = self.scene_format();
         let samples = self.msaa_samples;
-        let (layout, shader) = (&self.world_pipeline_layout_lean, &self.world_shader_lean);
+        let layout = &self.world_pipeline_layout_lean;
         let Some(world) = self.world.as_ref() else { return; };
         // Retain old-format handles with their original format in the identity,
         // so a later switch back can reuse them but never bind an invalid PSO.
@@ -123,7 +123,7 @@ impl Renderer {
         let plan = WorldPipelineCompilePlan::from_world(world, self.world_pipeline_catalog.encoded_specialization);
         let never_cancel = std::sync::atomic::AtomicBool::new(false);
         let compiled = create_world_pipeline_variant_from_plan(
-            &self.device, layout, shader, &self.world_shader_lean,
+            &self.device, layout,
             scene_format, samples, key, &plan, &self.world_pipeline_catalog,
             &never_cancel, false,
         ).expect("uncancelled BSP format/MSAA rebuild must create a complete variant");
@@ -180,36 +180,10 @@ impl Renderer {
         }
         let device = self.device.clone();
         let layout = self.fast_world_pipeline_layout.clone();
-        let shader = self.fast_world_shader.clone();
         let batches = world.coarse_batches.clone();
         self.pipeline_jobs
             .request(key, "companion-world set", move || {
-                // bsp_fast has no full WorldShaderVariantKey overrides. Build
-                // a JK2-only copy on the lazy companion worker; JKA reuses the
-                // original fast module and incurs no new shader cost.
-                let jk2_shader = jk2_legacy_color.then(|| {
-                    let source = format!("{}\n{}\n{}",
-                        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_fast.wgsl")),
-                        crate::foliage::surface_shader(),
-                        include_str!("../../sky_fractal.wgsl")).replace(
-                        "override JK2_LEGACY_COLOR: bool = false;",
-                        "override JK2_LEGACY_COLOR: bool = true;",
-                    );
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("JK2 companion legacy-color world shader"),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    })
-                });
-                create_world_pipelines(
-                    &device,
-                    &layout,
-                    jk2_shader.as_ref().unwrap_or(&shader),
-                    scene_format,
-                    samples,
-                    &batches,
-                    false,
-                    None,
-                )
+                create_companion_world_pipelines(&device, &layout, scene_format, samples, &batches, jk2_legacy_color)
             });
         false
     }
@@ -921,12 +895,11 @@ impl WorldPassPipelineIdentity {
 pub(in crate::renderer) fn create_sky_box_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
     samples: u32,
 ) -> [wgpu::RenderPipeline; 6] {
-    // Built on the render thread before the first world frame. Each face
-    // re-specializes the whole BSP WGSL module, so compile the six concurrently.
+    // Built before the first world frame; compile the six faces concurrently.
+    let shader = &crate::renderer::slang_source::no_module(device);
     let faces = vec!["rt", "bk", "lf", "ft", "up", "dn"];
     let pipelines = compile_pipeline_jobs("sky-box-faces", faces, |face| {
         let vertex = format!("vs_sky_box_{face}");
@@ -977,11 +950,11 @@ pub(in crate::renderer) fn create_sky_box_pipelines(
 pub(in crate::renderer) fn create_sky_cloud_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
     samples: u32,
     blend: BlendMode,
 ) -> wgpu::RenderPipeline {
+    let shader = &crate::renderer::slang_source::no_module(device);
     let blend = match blend {
         BlendMode::Opaque => None,
         BlendMode::Custom(src, dst) => {
@@ -1046,14 +1019,14 @@ impl Renderer {
     /// changes or a different map is loaded.
     pub(in crate::renderer) fn ensure_sky_box_pipelines(&mut self) {
         let key = (self.scene_format(), self.msaa_samples);
-        let (layout, shader) = (&self.world_pipeline_layout_lean, &self.world_shader_lean);
+        let layout = &self.world_pipeline_layout_lean;
         if !self.sky_box_pipelines.as_ref().is_some_and(|(built, _)| *built == key) {
             // Normally finished by the time the first world frame needs it.
             let prewarmed = self.sky_box_prewarm.take()
                 .filter(|(pending, _)| *pending == key)
                 .and_then(|(_, handle)| handle.join().ok());
             let pipelines = prewarmed.unwrap_or_else(||
-                create_sky_box_pipelines(&self.device, layout, shader, key.0, key.1));
+                create_sky_box_pipelines(&self.device, layout, key.0, key.1));
             self.sky_box_pipelines = Some((key, pipelines));
             self.sky_cloud_pipelines.clear();
             self.sky_cloud_world = None;
@@ -1065,7 +1038,7 @@ impl Renderer {
         for batch in world.coarse_batches.iter().filter(|batch| is_sky_cloud_stage(&batch.source)) {
             let blend = batch.source.pipeline.blend;
             self.sky_cloud_pipelines.entry(blend).or_insert_with(|| {
-                create_sky_cloud_pipeline(&self.device, layout, shader, key.0, key.1, blend)
+                create_sky_cloud_pipeline(&self.device, layout, key.0, key.1, blend)
             });
         }
         self.sky_cloud_world = Some(world.index_buffer.clone());
@@ -1080,11 +1053,11 @@ impl Renderer {
         {
             return;
         }
-        let (layout, shader) = (self.world_pipeline_layout_lean.clone(), self.world_shader_lean.clone());
+        let layout = self.world_pipeline_layout_lean.clone();
         let device = self.device.clone();
         self.sky_box_prewarm = std::thread::Builder::new()
             .name("sky-box-prewarm".into())
-            .spawn(move || create_sky_box_pipelines(&device, &layout, &shader, key.0, key.1))
+            .spawn(move || create_sky_box_pipelines(&device, &layout, key.0, key.1))
             .ok()
             .map(|handle| (key, handle));
     }
@@ -1093,8 +1066,8 @@ impl Renderer {
     /// one sample). Built once per world shader family.
     pub(in crate::renderer) fn ensure_planar_sky_box_pipelines(&mut self) {
         if self.planar_sky_box_pipelines.is_some() { return; }
-        let (layout, shader) = (&self.world_pipeline_layout_lean, &self.world_shader_lean);
-        let pipelines = create_sky_box_pipelines(&self.device, layout, shader,
+        let layout = &self.world_pipeline_layout_lean;
+        let pipelines = create_sky_box_pipelines(&self.device, layout,
             crate::renderer::reflections::planar::PLANAR_COLOR_FORMAT, 1);
         self.planar_sky_box_pipelines = Some(pipelines);
     }
@@ -1214,8 +1187,6 @@ fn specialized_pipeline_map(
 pub(in crate::renderer) fn create_specialized_world_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    lean_shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
     jobs: &[(PipelineKey, MaterialFragmentKey)],
@@ -1226,21 +1197,10 @@ pub(in crate::renderer) fn create_specialized_world_pipelines(
     }
     let started = Instant::now();
     let (unique, slots) = specialized_pipeline_plan(jobs, variant);
-    let modules = super::programs::ProgramModules::default();
     let pipelines = compile_pipeline_jobs("world-specialized", unique.clone(), |&(key, material)| {
-        modules.pipeline(device, layout, shader, lean_shader, surface_format, msaa_samples, variant, key, material, false)
+        super::programs::material_pipeline(device, layout, surface_format, msaa_samples, variant, key, material, false)
     });
     log_material_specialization(jobs, &unique, variant, started);
-    if variant.shader_input_mode != 0 {
-        let (hits, misses, fallbacks) = super::shader_input::counters();
-        eprintln!("[SHADER INPUT] mode={} (BSP world) stage-cache hits={} misses={} WGSL fallbacks={} [session totals]",
-            variant.shader_input_mode, hits, misses, fallbacks);
-    }
-    if matches!(variant.program_mode, super::programs::WorldProgramMode::Generated | super::programs::WorldProgramMode::Hybrid) {
-        let (shapes, modules_count) = modules.module_count();
-        println!("[WORLD SHADER MODULES] mode={} structural_shapes={} unique_wgsl_modules={} specialized_psos={}",
-            super::programs::active_mode(variant), shapes, modules_count, unique.len());
-    }
     specialized_pipeline_map(jobs, &unique, &slots, pipelines)
 }
 
@@ -1291,8 +1251,6 @@ const MAX_RESIDENT_WORLD_PSOS: usize = 384;
 #[derive(Default, Clone)]
 pub(in crate::renderer) struct WorldPipelineReuseCatalog {
     pub(in crate::renderer) encoded_specialization: bool,
-    // Shared with the compile-only snapshots; lifetime follows this renderer.
-    final_identity: std::sync::Arc<super::shader_input::FinalIdentityCache>,
     pipelines: std::collections::HashMap<WorldPassPipelineIdentity, wgpu::RenderPipeline>,
     insertion_order: std::collections::VecDeque<WorldPassPipelineIdentity>,
 }
@@ -1309,7 +1267,6 @@ impl WorldPipelineReuseCatalog {
 
     pub fn extend_from_catalog(&mut self, other: &Self) {
         self.encoded_specialization = other.encoded_specialization;
-        self.final_identity = std::sync::Arc::clone(&other.final_identity);
         for key in &other.insertion_order {
             if let Some(pipeline) = other.pipelines.get(key) {
                 self.insert(*key, pipeline);
@@ -1469,7 +1426,7 @@ fn compile_cached_world_pass<K: Sync + std::fmt::Debug>(
         // never the logical slots, representative or published output order.
         let mut dispatch = Vec::new();
         if on_world_worker && new_count > 1 && missing_slots.keys().any(|key|
-            key.material.is_some() && key.variant.shader_input_mode == 5)
+            key.material.is_some())
         {
             use super::programs::StageProgram;
             let mut materials = vec![None; new_count];
@@ -1567,8 +1524,6 @@ fn compile_cached_world_pass<K: Sync + std::fmt::Debug>(
 pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    lean_shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
     shader_variant: WorldShaderVariantKey,
@@ -1581,7 +1536,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     // Runtime settings changes also compile a whole set of passes. Keep
     // completed Slang modules alive until this variant finishes or cancels,
     // including reuse across serial groups and non-adjacent material jobs.
-    let _stage_scope = (parallel_passes && shader_variant.shader_input_mode == 5)
+    let _stage_scope = parallel_passes
         .then(|| super::shader_input::map_stage_scope(device));
     // Every eligible material has a specialized PSO in this complete variant.
     // The general base PSO is never selected for such a key; retain general
@@ -1617,7 +1572,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
             shader_variant, WorldPipelinePass::Base { authored_fog: fog },
             key, surface_format, msaa_samples);
         let variant = shader_variant.base_pass_key();
-        let prepared = if parallel_load && variant.shader_input_mode == 5 {
+        let prepared = if parallel_load {
             let missing = base_jobs.iter().copied()
                 .filter(|job| !reusable.pipelines.contains_key(&identity(job)))
                 .collect::<Vec<_>>();
@@ -1627,8 +1582,8 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         };
         let pipelines = compile_cached_world_pass(&base_label, &base_jobs, reusable, cancelled,
             identity, |&(key, fog)| crate::renderer::create_world_pipeline_specialized(
-                device, layout, shader, surface_format, key, msaa_samples,
-                fog, false, Some(variant), false, None, None, false, false, false, None,
+                device, layout, surface_format, key, msaa_samples,
+                fog, false, Some(variant), false, false, None, false, false, false, false,
                 prepared.as_ref().and_then(|batch| batch.resolve(device, (key, fog), cancelled))
                     .as_ref()), parallel_load)?;
         Some(pipelines.into_iter().zip(base_jobs.iter().copied())
@@ -1649,8 +1604,8 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                 let mut key = original;
                 key.depth_write = false;
                 key.depth_equal = true;
-                create_world_pipeline(device, layout, shader, surface_format,
-                    key, msaa_samples, false, false, Some(shader_variant), true, None)
+                create_world_pipeline(device, layout, surface_format,
+                    key, msaa_samples, false, false, shader_variant, true, false)
             }, parallel_load)?.into_iter().zip(originals.iter().copied())
             .map(|(pipeline,key)| (key,pipeline)).collect()
     } else { BTreeMap::new() }) };
@@ -1662,9 +1617,9 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                 shader_variant, WorldPipelinePass::LegacyFog,
                 legacy_fog_pass_pipeline_key(original, writes_depth), surface_format, msaa_samples),
             |&(original, writes_depth)| create_world_pipeline(
-                device, layout, shader, surface_format,
+                device, layout, surface_format,
                 legacy_fog_pass_pipeline_key(original, writes_depth),
-                msaa_samples, true, true, Some(shader_variant), false, None), parallel_load)?
+                msaa_samples, true, true, shader_variant, false, false), parallel_load)?
             .into_iter().zip(jobs.iter().copied())
             .map(|(pipeline,key)| (key,pipeline)).collect()
     } else { BTreeMap::new() }) };
@@ -1676,7 +1631,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                 shader_variant, WorldPipelinePass::Reflection { authored_fog: shader_variant.legacy_fog },
                 reflected_pipeline_key(original), PLANAR_COLOR_FORMAT, 1),
             |&original| create_reflection_world_pipeline(
-                device, layout, shader, reflected_pipeline_key(original),
+                device, layout, reflected_pipeline_key(original),
                 shader_variant.legacy_fog, shader_variant), parallel_load)?
             .into_iter().zip(originals.iter().copied())
             .map(|(pipeline,key)| (key,pipeline)).collect()
@@ -1691,9 +1646,9 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                 reflected_pipeline_key(legacy_fog_pass_pipeline_key(original, writes_depth)),
                 PLANAR_COLOR_FORMAT, 1),
             |&(original, writes_depth)| create_world_pipeline(
-                device, layout, shader, PLANAR_COLOR_FORMAT,
+                device, layout, PLANAR_COLOR_FORMAT,
                 reflected_pipeline_key(legacy_fog_pass_pipeline_key(original, writes_depth)),
-                1, true, true, Some(shader_variant), false, None), parallel_load)?
+                1, true, true, shader_variant, false, false), parallel_load)?
             .into_iter().zip(jobs.iter().copied())
             .map(|(pipeline,key)| (key,pipeline)).collect()
     } else { BTreeMap::new() }) };
@@ -1707,7 +1662,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
             |&original| WorldPassPipelineIdentity::new(shader_variant,
                 WorldPipelinePass::Reflection { authored_fog: shader_variant.legacy_fog },
                 original, PLANAR_COLOR_FORMAT, 1),
-            |&original| create_reflection_world_pipeline(device, layout, shader,
+            |&original| create_reflection_world_pipeline(device, layout,
                 original, shader_variant.legacy_fog, shader_variant), parallel_load)?
             .into_iter().zip(originals.iter().copied()).map(|(p,k)| (k,p)).collect()
     } else { BTreeMap::new() }) };
@@ -1719,9 +1674,9 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
             |&(original, writes_depth)| WorldPassPipelineIdentity::new(shader_variant,
                 WorldPipelinePass::ReflectionFog,
                 legacy_fog_pass_pipeline_key(original, writes_depth), PLANAR_COLOR_FORMAT, 1),
-            |&(original, writes_depth)| create_world_pipeline(device, layout, shader,
+            |&(original, writes_depth)| create_world_pipeline(device, layout,
                 PLANAR_COLOR_FORMAT, legacy_fog_pass_pipeline_key(original, writes_depth),
-                1, true, true, Some(shader_variant), false, None), parallel_load)?
+                1, true, true, shader_variant, false, false), parallel_load)?
             .into_iter().zip(jobs.iter().copied()).map(|(p,k)| (k,p)).collect()
     } else { BTreeMap::new() }) };
 
@@ -1738,21 +1693,14 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                 plan.material_jobs.len() - jobs.len(), plan.material_jobs.len());
         }
         let (unique, slots) = specialized_pipeline_plan(&jobs, shader_variant);
-        let modules = super::programs::ProgramModules::with_final_identity(
-            std::sync::Arc::clone(&reusable.final_identity));
         let label = format!("world-specialized-runtime [{}]", shader_variant.short_label());
         let compiled = compile_cached_world_pass(&label, &unique, reusable, cancelled,
             |&(key, material)| WorldPassPipelineIdentity::specialized(
                 shader_variant, shader_variant.legacy_fog, key, material,
                 super::programs::uses_minimal_entry(material), surface_format, msaa_samples),
-            |&(key, material)| modules.pipeline(
-                device, layout, shader, lean_shader, surface_format, msaa_samples, shader_variant, key, material, false), parallel_load)?;
+            |&(key, material)| super::programs::material_pipeline(
+                device, layout, surface_format, msaa_samples, shader_variant, key, material, false), parallel_load)?;
         log_material_specialization(&jobs, &unique, shader_variant, started);
-        if matches!(shader_variant.program_mode, super::programs::WorldProgramMode::Generated | super::programs::WorldProgramMode::Hybrid) {
-            let (shapes, modules_count) = modules.module_count();
-            println!("[WORLD SHADER MODULES] mode={} structural_shapes={} unique_wgsl_modules={} specialized_psos={}",
-                super::programs::active_mode(shader_variant), shapes, modules_count, unique.len());
-        }
         specialized_pipeline_map(&jobs, &unique, &slots, compiled)
     } else {
         Default::default()
@@ -1761,7 +1709,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     let encoded_fog_group = || -> Option<_> {
         let encoded_fog_start = Instant::now();
         let encoded_fog_pipelines = super::legacy_blend::fog_pipelines(
-            device, layout, shader, surface_format, msaa_samples,
+            device, layout, surface_format, msaa_samples,
             plan.base_keys.iter().copied(), shader_variant, parallel_passes, cancelled)?;
         if !parallel_load {
             crate::pipeline_jobs::trace_readiness(format_args!(
@@ -1780,12 +1728,10 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         let jobs = plan.material_jobs.iter().copied()
             .filter(|(key, _)| super::legacy_blend::specialized_key(key)).collect::<Vec<_>>();
         let (unique, slots) = specialized_pipeline_plan(&jobs, shader_variant);
-        let modules = super::programs::ProgramModules::with_final_identity(
-            std::sync::Arc::clone(&reusable.final_identity));
         let compiled = compile_cached_world_pass("encoded-specialized-runtime", &unique, reusable, cancelled,
             |&(key, material)| WorldPassPipelineIdentity::specialized_encoded(
                 shader_variant, key, material, encoded_format, msaa_samples),
-            |&(key, material)| modules.pipeline(device, layout, shader, lean_shader, encoded_format,
+            |&(key, material)| super::programs::material_pipeline(device, layout, encoded_format,
                 msaa_samples, shader_variant, key, material, true), parallel_load)?;
         Some(specialized_pipeline_map(&jobs, &unique, &slots, compiled))
     };
@@ -1805,7 +1751,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
                     effective, WorldPipelinePass::EncodedWorld, key, encoded_format, msaa_samples),
                 |&(key, effective)| {
                     super::legacy_blend::create_pipeline(
-                        device, layout, shader, encoded_format, msaa_samples, key, effective)
+                        device, layout, encoded_format, msaa_samples, key, effective)
                 },
                 parallel_load)?
                 .into_iter().zip(jobs).map(|(pipeline, (key, _))| (key, pipeline)).collect()
@@ -1814,7 +1760,7 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         }
     } else {
         super::legacy_blend::pipelines(
-            device, layout, shader, surface_format, msaa_samples,
+            device, layout, surface_format, msaa_samples,
             encoded_general_keys(), shader_variant, parallel_passes, cancelled)?
     }) };
 
@@ -1876,65 +1822,32 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
 pub(in crate::renderer) fn create_shader_complexity_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
     samples: u32,
     keys: &[PipelineKey],
-    variant: Option<WorldShaderVariantKey>,
+    variant: WorldShaderVariantKey,
 ) -> BTreeMap<PipelineKey, wgpu::RenderPipeline> {
-    // This shader module and all diagnostic PSOs exist ONLY in the optional
-    // worker job. Normal BSP modules never see these declarations.
-    let complexity_fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("BSP shader complexity (diagnostics only)"),
-        source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", crate::material_flags::shader_constants(), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_complexity.wgsl"))).into()),
-    });
+    // These PSOs exist only in the optional worker job.
     let jobs = keys.to_vec();
     let pipelines = compile_pipeline_jobs("bsp-shader-complexity", jobs.clone(), |&key| {
-        create_world_pipeline(device, layout, shader, surface_format, key, samples,
-            false, false, variant.map(WorldShaderVariantKey::base_pass_key), false, Some(&complexity_fragment))
+        create_world_pipeline(device, layout, surface_format, key, samples,
+            false, false, variant.base_pass_key(), false, true)
     });
     jobs.into_iter().zip(pipelines).collect()
 }
 
-pub(in crate::renderer) fn create_world_pipelines(
+pub(in crate::renderer) fn create_companion_world_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
     batches: &[WorldBatch],
-    legacy_fog: bool,
-    shader_variant: Option<WorldShaderVariantKey>,
+    jk2_legacy_color: bool,
 ) -> BTreeMap<PipelineKey, wgpu::RenderPipeline> {
-    // OpenJK projects Legacy dlights in a separate additive pass. Keep the base
-    // material variant free of the dlight loop even when the user selected
-    // Legacy; the dedicated pass below compiles the original key.
-    let base_shader_variant = shader_variant.map(WorldShaderVariantKey::base_pass_key);
-    let jobs = batches
-        .iter()
-        .map(|batch| batch.source.pipeline)
-        .filter(|key| !shader_variant.is_some_and(|v| v.material_specialization)
-            || !material_specialization_eligible(key))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|key| (key, legacy_fog))
-        .collect::<Vec<_>>();
-    let keys = jobs.iter().map(|&(key, _)| key).collect::<Vec<_>>();
-    let compiled = compile_pipeline_jobs("world", jobs, |&(key, fog)| {
-        create_world_pipeline(
-            device,
-            layout,
-            shader,
-            surface_format,
-            key,
-            msaa_samples,
-            fog,
-            false,
-            base_shader_variant,
-            false,
-            None,
-        )
-    });
+    let keys = batches.iter().map(|batch| batch.source.pipeline)
+        .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+    let compiled = compile_pipeline_jobs("world", keys.clone(), |&key| crate::renderer::create_companion_world_pipeline(
+        device, layout, surface_format, key, msaa_samples, jk2_legacy_color));
     keys.into_iter().zip(compiled).collect()
 }
 
@@ -1974,6 +1887,14 @@ where
     compile_pipeline_jobs_until(label, jobs, &[], None, create).expect("uncancellable pipeline batch")
 }
 
+/// `compile_pipeline_jobs` for a fixed set of unrelated pipelines, in order.
+pub(crate) fn build_pipelines<const N: usize>(
+    label: &str, builds: [&(dyn Fn() -> wgpu::RenderPipeline + Sync); N],
+) -> [wgpu::RenderPipeline; N] {
+    compile_pipeline_jobs(label, (0..N).collect(), |&index| builds[index]())
+        .try_into().unwrap_or_else(|_| unreachable!("one pipeline per build"))
+}
+
 fn compile_pipeline_jobs_until<K, T>(
     label: &str,
     jobs: Vec<K>,
@@ -2000,7 +1921,9 @@ where
         .is_some_and(|name| name.starts_with("pipeline-compile-") || name == "pipeline-world-scoped");
     let on_world_worker = thread_name == Some("pipeline-compile-world");
     let workers = if on_world_worker {
-        crate::pipeline_jobs::runtime_compile_limit().min(jobs.len()).max(1)
+        // The limit can rise or fall mid-batch (joining, menus, Alt+Tab): spawn
+        // for the widest mode and let the surplus workers idle below.
+        crate::pipeline_jobs::runtime_compile_max().min(jobs.len()).max(1)
     } else if on_runtime_pipeline_worker {
         1
     } else {
@@ -2008,9 +1931,16 @@ where
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire));
-    let run_worker = || {
+    let run_worker = |ordinal: usize| {
         let mut done = Vec::new();
         while !is_cancelled() {
+            // Surplus workers stay out of the permit queue, where they would
+            // crowd out the effect and model shaders that are waiting too.
+            if on_world_worker && ordinal >= crate::pipeline_jobs::runtime_compile_limit() {
+                if next.load(Ordering::Relaxed) >= jobs.len() { break; }
+                thread::sleep(std::time::Duration::from_millis(25));
+                continue;
+            }
             let position = next.fetch_add(1, Ordering::Relaxed);
             let index = dispatch.get(position).copied().unwrap_or(position);
             let Some(job) = jobs.get(index) else {
@@ -2061,11 +1991,15 @@ where
         done
     };
     let mut finished = if workers <= 1 {
-        run_worker()
+        run_worker(0)
     } else {
         thread::scope(|scope| {
             let handles = (0..workers)
-                .map(|_| std::thread::Builder::new().name("pipeline-world-scoped".into()).spawn_scoped(scope, &run_worker).expect("spawn named worker"))
+                .map(|ordinal| {
+                    let run_worker = &run_worker;
+                    std::thread::Builder::new().name("pipeline-world-scoped".into())
+                        .spawn_scoped(scope, move || run_worker(ordinal)).expect("spawn named worker")
+                })
                 .collect::<Vec<_>>();
             handles
                 .into_iter()
@@ -2128,7 +2062,6 @@ pub(in crate::renderer) fn legacy_dlight_receives(source: &DrawBatch) -> bool {
 pub(in crate::renderer) fn create_legacy_dlight_pass_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
     batches: &[WorldBatch],
@@ -2148,15 +2081,14 @@ pub(in crate::renderer) fn create_legacy_dlight_pass_pipelines(
         create_world_pipeline(
             device,
             layout,
-            shader,
             surface_format,
             dlight_key,
             msaa_samples,
             false,
             false,
-            Some(shader_variant),
+            shader_variant,
             true,
-            None,
+            false,
         )
     });
     originals.into_iter().zip(compiled).collect()
@@ -2219,11 +2151,10 @@ pub(in crate::renderer) fn same_world_surface(a: &WorldBatch, b: &WorldBatch) ->
 pub(in crate::renderer) fn create_legacy_fog_pass_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
     batches: &[WorldBatch],
-    shader_variant: Option<WorldShaderVariantKey>,
+    shader_variant: WorldShaderVariantKey,
 ) -> BTreeMap<(PipelineKey, bool), wgpu::RenderPipeline> {
     let jobs = legacy_fog_pass_jobs(batches);
     let compiled = compile_pipeline_jobs(
@@ -2233,7 +2164,6 @@ pub(in crate::renderer) fn create_legacy_fog_pass_pipelines(
             create_world_pipeline(
                 device,
                 layout,
-                shader,
                 surface_format,
                 legacy_fog_pass_pipeline_key(original, writes_depth),
                 msaa_samples,
@@ -2241,7 +2171,7 @@ pub(in crate::renderer) fn create_legacy_fog_pass_pipelines(
                 true,
                 shader_variant,
                 false,
-                None,
+                false,
         )
         },
     );
@@ -2255,7 +2185,6 @@ pub(in crate::renderer) fn ocean_pipeline_key() -> PipelineKey {
 pub(in crate::renderer) fn create_reflection_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     _surface_format: wgpu::TextureFormat,
     batches: &[WorldBatch],
     legacy_fog: bool,
@@ -2277,7 +2206,6 @@ pub(in crate::renderer) fn create_reflection_pipelines(
         create_reflection_world_pipeline(
             device,
             layout,
-            shader,
             reflected,
             legacy_fog,
             shader_variant,
@@ -2289,7 +2217,6 @@ pub(in crate::renderer) fn create_reflection_pipelines(
 pub(in crate::renderer) fn create_reflection_fog_pass_pipelines(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
     _surface_format: wgpu::TextureFormat,
     batches: &[WorldBatch],
     shader_variant: WorldShaderVariantKey,
@@ -2308,15 +2235,14 @@ pub(in crate::renderer) fn create_reflection_fog_pass_pipelines(
             create_world_pipeline(
                 device,
                 layout,
-                shader,
                 PLANAR_COLOR_FORMAT,
                 reflected,
                 1,
                 true,
                 true,
-                Some(shader_variant),
+                shader_variant,
                 false,
-                None,
+                false,
         )
         },
     );

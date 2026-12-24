@@ -230,11 +230,12 @@ impl FlameGpu {
             bind_group_layouts: &[Some(&self.layout), None, Some(haze_layout)],
             immediate_size: 0,
         });
+        let vertex = self.shader.vertex(device, "haze_vertex");
         let pipeline = |label, fragment, format, blend| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &self.shader,
+                module: &vertex,
                 entry_point: Some("haze_vertex"),
                 buffers: &[],
                 compilation_options: Default::default(),
@@ -243,7 +244,7 @@ impl FlameGpu {
             depth_stencil: None,
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &self.shader,
+                module: &self.shader.fragment(device, fragment),
                 entry_point: Some(fragment),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],

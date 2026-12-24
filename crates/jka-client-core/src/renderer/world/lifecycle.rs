@@ -33,8 +33,15 @@ impl Renderer {
         self.ssr_frame_index = 0;
     }
 
-    pub(in crate::renderer) fn load_map(&mut self, map: PreparedMap) -> WorldUploadTimings {
-        self.load_studio_map(map, None)
+    /// Re-upload the resident map with room for more inline-model instances.
+    /// This is not a map load: content the world was built with stays, even
+    /// when its setting is off at the moment, so it can still be enabled live.
+    pub(in crate::renderer) fn regrow_map(&mut self, map: PreparedMap) -> WorldUploadTimings {
+        self.clear_promoted_rivers();
+        self.studio_cached_worlds.clear();
+        self.studio_active_world = None;
+        let keep = self.world.as_ref().map(|world| world.built).unwrap_or_default();
+        self.load_map_internal(map, None, None, None, keep)
     }
 
     /// Studio views share immutable uploads on the same device. Mutable world
@@ -46,7 +53,7 @@ impl Renderer {
         // borrow a renderer's mutable/baked texture just because its map matches.
         let _ = shared;
         self.clear_promoted_rivers();
-        self.load_map_internal(map, None, None, None)
+        self.load_map_internal(map, None, None, None, Default::default())
     }
 
     pub(in crate::renderer) fn load_studio_map(
@@ -75,7 +82,7 @@ impl Renderer {
             self.studio_cached_worlds.clear();
         }
         self.studio_active_world = key;
-        self.load_map_internal(map, None, resident, None)
+        self.load_map_internal(map, None, resident, None, Default::default())
     }
 
     /// Material-only plan: no clone of the PreparedMap or deferred destruction
@@ -96,7 +103,8 @@ impl Renderer {
             Ok(timings) => timings,
             Err(reason) => {
                 rverbose!(1, "[SHADER REMAP] resident update unavailable ({reason}); using full compatibility reconstruction");
-                let mut timings = self.load_map_internal(plan.into_full_map(), Some(base_texture_count), None, None);
+                let keep = self.world.as_ref().map(|world| world.built).unwrap_or_default();
+                let mut timings = self.load_map_internal(plan.into_full_map(), Some(base_texture_count), None, None, keep);
                 timings.remap_full_fallback = true;
                 timings
             }
@@ -147,7 +155,14 @@ impl Renderer {
         kept
     }
 
-    fn load_map_internal(&mut self, mut map: PreparedMap, reuse: Option<usize>, resident: Option<StudioCachedWorld>, shared: Option<&crate::renderer::WorldGpu>) -> WorldUploadTimings {
+    /// `keep`: optional content to build even while its setting is off, because
+    /// this upload replaces a world of the same map that already had it.
+    fn load_map_internal(&mut self, mut map: PreparedMap, reuse: Option<usize>, resident: Option<StudioCachedWorld>, shared: Option<&crate::renderer::WorldGpu>, keep: crate::runtime::WorldBuiltFeatures) -> WorldUploadTimings {
+        let build = crate::runtime::WorldBuiltFeatures {
+            ocean: self.ocean_enabled || keep.ocean,
+            reef: self.ocean_settings.reef.enabled() || keep.reef,
+            bsp_model_lod: self.bsp_model_lod_enabled || keep.bsp_model_lod,
+        };
         self.reset_ponlai_cached_world();
         self.capsule_shadows.reset_world();
         self.grass_renderer.clear_interactions();
@@ -211,9 +226,7 @@ impl Renderer {
         // Acceleration structures point at the previous world's buffers. Drop
         // them before replacing the world; they are rebuilt lazily below only
         // when RT Shadows is actually selected.
-        if let Some(rt) = self.ray_traced_shadows.take() {
-            super::shader_input::unregister_rt_layouts(&rt.world_pipeline_layout_lean);
-        }
+        self.ray_traced_shadows = None;
         self.surface_deformation.clear(&self.queue);
         let footprint_mask = map
             .footprint_mark_textures
@@ -326,7 +339,7 @@ impl Renderer {
         let kept_images = if resident.is_none() && reuse.is_none() && shared.is_none() {
             self.release_replaced_world(&map)
         } else { Vec::new() };
-        let (world_pipeline_layout, world_shader) = (&self.world_pipeline_layout_lean, &self.world_shader_lean);
+        let world_pipeline_layout = &self.world_pipeline_layout_lean;
         // Lightmap chart ids are only read when the baked-lightmap cache will
         // be built (smoothing/signal, relighting, added lamps, or sun removal
         // on a map with a baked-sun encoding). Otherwise the ~0.6 s background
@@ -353,8 +366,6 @@ impl Renderer {
             &self.surface_layout,
             &self.fast_surface_layout,
             world_pipeline_layout,
-            world_shader,
-            &self.world_shader_lean,
             initial_shader_variant,
             self.scene_format(),
             self.msaa_samples,
@@ -383,13 +394,11 @@ impl Renderer {
             &self.surface_deformation,
             &self.grass_renderer,
             &self.surface_sprite_effect_renderer,
-            self.ocean_enabled,
-            self.ocean_settings.reef.enabled(),
+            build,
             self.compress_pbr_companions(),
             self.picmip,
             if self.bc_compression_supported { self.texture_compression } else { 0 },
             &mutable_images,
-            self.bsp_model_lod_enabled,
             &self.world_pipeline_catalog,
             map,
             if reuse.is_some() { self.world.as_ref() } else { shared },
@@ -400,11 +409,13 @@ impl Renderer {
         if restored {
             self.rebuild_world_surface_bind_groups(&mut world);
         }
+        // A restored Studio world reports what it holds, not what was requested.
+        upload_timings.built = Some(world.built);
         world.refresh_pso_slots();
         let active = world.active_pipeline_variant;
         let (slang, naga) = super::shader_input::compiler_counts();
-        eprintln!("[SHADER INPUT MAP] requested={} installed={} backend={:?} minimal_entries={} successful Slang-source requests={} non-Slang-source requests={} [session totals; DX12 bridge uses Naga lowering]",
-            self.shader_input_mode, active.shader_input_mode, self.device.adapter_info().backend,
+        eprintln!("[SHADER INPUT MAP] backend={:?} minimal_entries={} successful Slang-source requests={} non-Slang-source requests={} [session totals; DX12 bridge uses Naga lowering]",
+            self.device.adapter_info().backend,
             active.minimal_entries, slang, naga);
         self.world_pipeline_catalog.extend_from_variants(
             &world.pipeline_variants, world.remap_scene_format, world.remap_msaa_samples,
@@ -710,9 +721,7 @@ impl Renderer {
         self.studio_active_world = None;
         self.studio_cached_worlds.clear();
         // BLAS/TLAS resources refer to the current world's static geometry.
-        if let Some(rt) = self.ray_traced_shadows.take() {
-            super::shader_input::unregister_rt_layouts(&rt.world_pipeline_layout_lean);
-        }
+        self.ray_traced_shadows = None;
         // Returning to the front end is a real world teardown, not just another
         // overlay over the last gameplay frame. Drop all map-owned GPU state so
         // the renderer returns to the same world-less state used at startup.

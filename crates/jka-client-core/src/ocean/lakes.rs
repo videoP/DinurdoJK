@@ -26,6 +26,10 @@ pub struct LakeSettings {
     pub cheap_refraction: f32,
     /// Source fog distance in feet ($fogend), above and below the surface.
     pub opaque_depth: f32,
+    /// Underwater overlay (HL2 water_warp01 wobble and blur) strength; 0 off, 1 HL2.
+    pub shimmer: f32,
+    /// Feet from the eye where the overlay is full; clear in the nearer half. 0 = everywhere (HL2).
+    pub shimmer_distance: f32,
     pub wake_strength: f32,
     /// Use the source JKA shader's per-pool appearance and motion cues.
     /// Disabled is bit-for-bit equivalent in uniforms to the old global lake path.
@@ -45,6 +49,8 @@ impl Default for LakeSettings {
             direction: 52.0,
             cheap_refraction: 0.026,
             opaque_depth: 8.0,
+            shimmer: 1.0,
+            shimmer_distance: 30.0,
             wake_strength: 10.0,
             source_hints: true,
             deep_color: [0.0, 0.08160421, 0.061574105],
@@ -72,6 +78,8 @@ impl LakeSettings {
         self.direction = finite(self.direction, defaults.direction, -180.0, 180.0);
         self.cheap_refraction = finite(self.cheap_refraction, defaults.cheap_refraction, 0.0, 0.05);
         self.opaque_depth = finite(self.opaque_depth, defaults.opaque_depth, 0.25, 300.0);
+        self.shimmer = finite(self.shimmer, defaults.shimmer, 0.0, 1.0);
+        self.shimmer_distance = finite(self.shimmer_distance, defaults.shimmer_distance, 0.0, 300.0);
         self.wake_strength = finite(self.wake_strength, defaults.wake_strength, 0.0, 10.0);
         self.deep_color =
             std::array::from_fn(|i| finite(self.deep_color[i], defaults.deep_color[i], 0.0, 1.0));
@@ -352,7 +360,7 @@ impl OceanGpu {
         dt: f32,
         frame: u32,
         pvs: &[Option<OceanPvsTileMask>; OCEAN_MAX_SURFACES],
-        sky_pvs_mask: u8,
+        sky_pvs_mask: super::OceanSlotMask,
         sky_faces: Option<[&wgpu::TextureView; 6]>,
         sky: Option<&blue_water_sky::EnvironmentMap>,
         aerial: Option<&blue_water_render::AerialVolume>,
@@ -390,7 +398,7 @@ impl OceanGpu {
             self.lakes = Some(LakeRenderer {
                 key,
                 scene: SceneCopy::new(device, key.0, key.1, key.2),
-                pipeline: LakePipeline::new(device, key.3, key.2, jka_ninja::lake_wake_wgsl().as_deref()),
+                pipeline: LakePipeline::new(device, key.3, key.2, jka_ninja::lake_wake_slang().as_deref()),
                 noise: LakePipeline::noise(
                     device,
                     queue,
@@ -421,7 +429,7 @@ impl OceanGpu {
         let wake_enabled = self.settings.lake.wake_strength > 0.0;
         let wake_visible: [_; OCEAN_MAX_SURFACES] = std::array::from_fn(|i| {
             let sky = self.sky_extend_enabled
-                && sky_pvs_mask & (1u8 << i) != 0
+                && sky_pvs_mask & (1 << i) != 0
                 && self.sky_extend_regions[i].is_some();
             Self::native_pool_visible(pvs[i], sky)
         });
@@ -434,7 +442,7 @@ impl OceanGpu {
                 })
                 .map(|p| {
                     let i = p.descriptor.index;
-                    let sky = (self.sky_extend_enabled && sky_pvs_mask & (1u8 << i) != 0)
+                    let sky = (self.sky_extend_enabled && sky_pvs_mask & (1 << i) != 0)
                         .then_some(self.sky_extend_regions[i])
                         .flatten();
                     (i, p.descriptor.surface, sky)
@@ -588,7 +596,7 @@ impl OceanGpu {
             if index >= OCEAN_MAX_SURFACES {
                 continue;
             }
-            let extension = (self.sky_extend_enabled && sky_pvs_mask & (1u8 << index) != 0)
+            let extension = (self.sky_extend_enabled && sky_pvs_mask & (1 << index) != 0)
                 .then_some(self.sky_extend_regions[index])
                 .flatten();
             if !Self::native_pool_visible(pvs[index], extension.is_some()) {
@@ -717,8 +725,8 @@ impl OceanGpu {
             uniforms.underwater = [
                 // Camera underwater: the Source $bottommaterial seen from below.
                 f32::from(camera_water_surface > crate::renderer::NO_WATER_SURFACE),
-                0.0,
-                0.0,
+                f32::from(super::underwater_reflections()),
+                (surface.plane_height - promoted.bottom).max(0.0) / OCEAN_UNITS_PER_METER,
                 f32::from(sky.is_some()), // Native sky irradiance available for synthetic water colors.
             ];
             uniforms.appearance[1] = 1.0; // Open-water material (reserved ABI slot).
@@ -989,16 +997,16 @@ impl LakeRenderer {
             .filter(|s| s.ready)
             .map(|s| u64::from(s.count) / 3)
     }
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: u8) -> (u32, u32, u64) {
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: super::OceanSlotMask) -> (u32, u32, u64) {
         self.draw_mesh(pass, admitted, false)
     }
-    pub fn draw_wireframe<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: u8) {
+    pub fn draw_wireframe<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: super::OceanSlotMask) {
         self.draw_mesh(pass, admitted, true);
     }
     fn draw_mesh<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
-        admitted: u8,
+        admitted: super::OceanSlotMask,
         wireframe: bool,
     ) -> (u32, u32, u64) {
         let Some(env) = &self.environment else {

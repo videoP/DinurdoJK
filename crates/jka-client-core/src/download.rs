@@ -7,8 +7,8 @@
 
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpStream},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::{Component, Path, PathBuf},
     collections::HashSet,
     sync::mpsc::Sender,
@@ -19,6 +19,13 @@ use jka_protocol::commands::info_value;
 
 const MAX_HTTP_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per address. Without it an unreachable host holds the join for the OS default.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_HTTP_HEADER_BYTES: u64 = 64 * 1024;
+/// Reconnects after a transfer has started. A host that never delivers any data
+/// is not retried, so the UDP fallback starts as soon as it did before.
+const MAX_HTTP_RESUMES: u32 = 4;
+const HTTP_RESUME_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct DownloadSpec {
@@ -307,128 +314,221 @@ pub fn spawn_http_download(base_url: String, spec: DownloadSpec, tx: Sender<Http
         });
 }
 
+/// Whether another connection could still finish the file.
+#[derive(Debug)]
+enum TransferError {
+    Interrupted(String),
+    Fatal(String),
+}
+
 fn http_download(base_url: &str, spec: &DownloadSpec, tx: &Sender<HttpEvent>) -> Result<(), String> {
     let target = format!("{}/{}", base_url.trim_end_matches('/'), encode_qpath(&spec.remote_name));
-    let (host, port, path) = parse_http_url(&target)?;
-    let mut stream = TcpStream::connect((host.as_str(), port))
-        .map_err(|error| format!("HTTP connect to {host}:{port} failed: {error}"))?;
-    stream.set_read_timeout(Some(HTTP_TIMEOUT)).map_err(|error| error.to_string())?;
-    stream.set_write_timeout(Some(HTTP_TIMEOUT)).map_err(|error| error.to_string())?;
-    let header_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
-    let host_header = if port == 80 { header_host } else { format!("{header_host}:{port}") };
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: DinurdoJK/0.1\r\nAccept: application/octet-stream\r\nConnection: close\r\n\r\n"
-    )
-    .map_err(|error| format!("HTTP request failed: {error}"))?;
-    stream.flush().map_err(|error| format!("HTTP request failed: {error}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status = String::new();
-    reader.read_line(&mut status).map_err(|error| format!("HTTP status failed: {error}"))?;
-    let status_code = status.split_whitespace().nth(1).and_then(|code| code.parse::<u16>().ok());
-    if status_code != Some(200) {
-        return Err(format!("HTTP server returned {} for {}", status.trim(), spec.remote_name));
-    }
-
-    let mut content_length = None;
-    let mut chunked = false;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|error| format!("HTTP headers failed: {error}"))?;
-        if line == "\r\n" || line == "\n" || line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.parse::<u64>().ok();
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
-        }
-    }
-    if content_length.is_some_and(|len| len > MAX_HTTP_DOWNLOAD_BYTES) {
-        return Err("HTTP package exceeds the 2 GiB download safety limit".into());
-    }
-
     if let Some(parent) = spec.local_path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
     }
     let temp_path = temp_path_for(&spec.local_path);
-    let mut file = File::create(&temp_path).map_err(|error| format!("create {}: {error}", temp_path.display()))?;
-    let _ = tx.send(HttpEvent::Started { total: content_length });
-    let mut received = 0u64;
-
-    let transfer = if chunked {
-        copy_chunked(&mut reader, &mut file, &mut received, tx)
-    } else {
-        copy_body(&mut reader, &mut file, content_length, &mut received, tx)
-    };
-    if let Err(error) = transfer {
-        let _ = fs::remove_file(&temp_path);
-        return Err(error);
-    }
-    file.flush().map_err(|error| format!("flush {}: {error}", temp_path.display()))?;
-    drop(file);
-    if let Some(expected) = content_length {
-        if received != expected {
-            let _ = fs::remove_file(&temp_path);
-            return Err(format!("HTTP package was truncated ({received}/{expected} bytes)"));
-        }
-    }
-    if let Err(error) = verify_pk3_checksum(&temp_path, spec.checksum) {
+    let result = http_fetch_file(&target, &temp_path, tx)
+        .and_then(|()| verify_pk3_checksum(&temp_path, spec.checksum));
+    if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
     fs::rename(&temp_path, &spec.local_path)
-        .map_err(|error| format!("install {}: {error}", spec.local_path.display()))?;
+        .map_err(|error| format!("install {}: {error}", spec.local_path.display()))
+}
+
+/// Download `target` to `temp_path`, continuing where it stopped when the
+/// connection drops. The caller checks the finished file against the server's
+/// package checksum, which also catches a file that changed between requests.
+fn http_fetch_file(target: &str, temp_path: &Path, tx: &Sender<HttpEvent>) -> Result<(), String> {
+    let (host, port, path) = parse_http_url(target)?;
+    let mut file = File::create(temp_path).map_err(|error| format!("create {}: {error}", temp_path.display()))?;
+    let mut received = 0u64;
+    let mut total = None;
+    let mut resumes = 0;
+    loop {
+        match http_transfer(&host, port, &path, &mut file, &mut received, &mut total, tx) {
+            Ok(()) => break,
+            Err(TransferError::Fatal(error)) => return Err(error),
+            Err(TransferError::Interrupted(error)) => {
+                // A closed channel means nobody is waiting for the file any more.
+                if received == 0 || resumes == MAX_HTTP_RESUMES
+                    || tx.send(HttpEvent::Progress { received, total }).is_err()
+                {
+                    return Err(error);
+                }
+                resumes += 1;
+                std::thread::sleep(HTTP_RESUME_DELAY * resumes);
+            }
+        }
+    }
+    file.flush().map_err(|error| format!("flush {}: {error}", temp_path.display()))
+}
+
+fn http_connect(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addresses = (host, port).to_socket_addrs()
+        .map_err(|error| format!("HTTP lookup of {host} failed: {error}"))?;
+    let mut last_error = "no address found".to_owned();
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, HTTP_CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    Err(format!("HTTP connect to {host}:{port} failed: {last_error}"))
+}
+
+/// First byte and full size from `Content-Range: bytes 100-199/200`.
+fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
+    let (unit, range) = value.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") { return None; }
+    let (span, size) = range.trim().split_once('/')?;
+    let (first, _) = span.split_once('-')?;
+    Some((first.trim().parse().ok()?, size.trim().parse().ok()))
+}
+
+/// One request. `received` is how much of `file` is known good; on a dropped
+/// connection it says where the next request continues.
+fn http_transfer(
+    host: &str,
+    port: u16,
+    path: &str,
+    file: &mut File,
+    received: &mut u64,
+    total: &mut Option<u64>,
+    tx: &Sender<HttpEvent>,
+) -> Result<(), TransferError> {
+    use TransferError::{Fatal, Interrupted};
+    let mut stream = http_connect(host, port).map_err(Interrupted)?;
+    stream.set_read_timeout(Some(HTTP_TIMEOUT)).map_err(|error| Fatal(error.to_string()))?;
+    stream.set_write_timeout(Some(HTTP_TIMEOUT)).map_err(|error| Fatal(error.to_string()))?;
+    let header_host = if host.contains(':') { format!("[{host}]") } else { host.to_owned() };
+    let host_header = if port == 80 { header_host } else { format!("{header_host}:{port}") };
+    let range = if *received > 0 { format!("Range: bytes={received}-\r\n") } else { String::new() };
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: DinurdoJK/0.1\r\nAccept: application/octet-stream\r\n{range}Connection: close\r\n\r\n"
+    )
+    .and_then(|()| stream.flush())
+    .map_err(|error| Interrupted(format!("HTTP request failed: {error}")))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut content_length = None;
+    let mut content_range = None;
+    let mut chunked = false;
+    let status_code = {
+        let mut head = (&mut reader).take(MAX_HTTP_HEADER_BYTES);
+        let mut status = String::new();
+        head.read_line(&mut status).map_err(|error| Interrupted(format!("HTTP status failed: {error}")))?;
+        if status.is_empty() { return Err(Interrupted("HTTP server closed the connection".into())); }
+        let status_code = status.split_whitespace().nth(1).and_then(|code| code.parse::<u16>().ok());
+        if !matches!(status_code, Some(200 | 206)) {
+            return Err(Fatal(format!("HTTP server returned {} for {path}", status.trim())));
+        }
+        loop {
+            let mut line = String::new();
+            head.read_line(&mut line).map_err(|error| Interrupted(format!("HTTP headers failed: {error}")))?;
+            if line == "\r\n" || line == "\n" { break; }
+            if line.is_empty() {
+                return Err(if head.limit() == 0 { Fatal("HTTP headers are too long".into()) }
+                    else { Interrupted("HTTP server closed the connection".into()) });
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse::<u64>().ok();
+                } else if name.eq_ignore_ascii_case("content-range") {
+                    content_range = parse_content_range(value);
+                } else if name.eq_ignore_ascii_case("transfer-encoding")
+                    && value.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
+            }
+        }
+        status_code
+    };
+
+    if status_code == Some(206) {
+        match content_range {
+            Some((first, size)) if first == *received && *received > 0 => {
+                *total = size.or(*total).or(content_length.map(|len| first.saturating_add(len)));
+            }
+            _ => return Err(Fatal("HTTP server resumed at the wrong position".into())),
+        }
+    } else {
+        // The whole file, also from a server that does not support resuming.
+        *received = 0;
+        *total = content_length;
+    }
+    if total.is_some_and(|len| len > MAX_HTTP_DOWNLOAD_BYTES) {
+        return Err(Fatal("HTTP package exceeds the 2 GiB download safety limit".into()));
+    }
+    // Drop anything written past the known-good part (an unfinished chunk).
+    file.set_len(*received).and_then(|()| file.seek(SeekFrom::Start(*received)))
+        .map_err(|error| Fatal(format!("write download: {error}")))?;
+    let _ = tx.send(HttpEvent::Started { total: *total });
+
+    if chunked {
+        copy_chunked(&mut reader, file, received, *total, tx)?;
+    } else {
+        let limit = content_length.unwrap_or(u64::MAX);
+        copy_body(&mut reader.take(limit), file, received, *total, tx)?;
+    }
+    if let Some(expected) = *total {
+        if *received != expected {
+            return Err(Interrupted(format!("HTTP package was truncated ({received}/{expected} bytes)")));
+        }
+    }
     Ok(())
 }
 
 fn copy_body<R: Read>(
     reader: &mut R,
     file: &mut File,
-    expected: Option<u64>,
     received: &mut u64,
+    total: Option<u64>,
     tx: &Sender<HttpEvent>,
-) -> Result<(), String> {
+) -> Result<(), TransferError> {
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let count = reader.read(&mut buffer).map_err(|error| format!("HTTP body failed: {error}"))?;
-        if count == 0 { break; }
-        *received += count as u64;
-        if *received > MAX_HTTP_DOWNLOAD_BYTES {
-            return Err("HTTP package exceeds the 2 GiB download safety limit".into());
+        let count = reader.read(&mut buffer)
+            .map_err(|error| TransferError::Interrupted(format!("HTTP body failed: {error}")))?;
+        if count == 0 { return Ok(()); }
+        if *received + count as u64 > MAX_HTTP_DOWNLOAD_BYTES {
+            return Err(TransferError::Fatal("HTTP package exceeds the 2 GiB download safety limit".into()));
         }
-        file.write_all(&buffer[..count]).map_err(|error| format!("write download: {error}"))?;
-        let _ = tx.send(HttpEvent::Progress { received: *received, total: expected });
+        file.write_all(&buffer[..count])
+            .map_err(|error| TransferError::Fatal(format!("write download: {error}")))?;
+        *received += count as u64;
+        let _ = tx.send(HttpEvent::Progress { received: *received, total });
     }
-    Ok(())
 }
 
-fn copy_chunked<R: BufRead>(reader: &mut R, file: &mut File, received: &mut u64, tx: &Sender<HttpEvent>) -> Result<(), String> {
+fn copy_chunked<R: BufRead>(
+    reader: &mut R,
+    file: &mut File,
+    received: &mut u64,
+    total: Option<u64>,
+    tx: &Sender<HttpEvent>,
+) -> Result<(), TransferError> {
+    use TransferError::{Fatal, Interrupted};
     loop {
         let mut line = String::new();
-        reader.read_line(&mut line).map_err(|error| format!("HTTP chunk header failed: {error}"))?;
+        reader.by_ref().take(1024).read_line(&mut line)
+            .map_err(|error| Interrupted(format!("HTTP chunk header failed: {error}")))?;
+        if line.is_empty() { return Err(Interrupted("HTTP package was truncated between chunks".into())); }
         let size = line.trim().split(';').next().and_then(|hex| u64::from_str_radix(hex, 16).ok())
-            .ok_or_else(|| "HTTP server sent an invalid chunk length".to_owned())?;
-        if size == 0 { break; }
-        if received.checked_add(size).is_none_or(|total| total > MAX_HTTP_DOWNLOAD_BYTES) {
-            return Err("HTTP package exceeds the 2 GiB download safety limit".into());
-        }
-        let mut limited = (&mut *reader).take(size);
-        let copied = std::io::copy(&mut limited, file).map_err(|error| format!("HTTP chunk failed: {error}"))?;
-        if copied != size { return Err("HTTP package was truncated in a chunk".into()); }
-        *received += copied;
-        let _ = tx.send(HttpEvent::Progress { received: *received, total: None });
+            .ok_or_else(|| Fatal("HTTP server sent an invalid chunk length".into()))?;
+        if size == 0 { return Ok(()); }
+        let end = received.checked_add(size).filter(|end| *end <= MAX_HTTP_DOWNLOAD_BYTES)
+            .ok_or_else(|| Fatal("HTTP package exceeds the 2 GiB download safety limit".into()))?;
+        copy_body(&mut reader.by_ref().take(size), file, received, total, tx)?;
+        if *received != end { return Err(Interrupted("HTTP package was truncated in a chunk".into())); }
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf).map_err(|error| format!("HTTP chunk trailer failed: {error}"))?;
-        if crlf != *b"\r\n" { return Err("HTTP server sent an invalid chunk trailer".into()); }
+        reader.read_exact(&mut crlf).map_err(|error| Interrupted(format!("HTTP chunk trailer failed: {error}")))?;
+        if crlf != *b"\r\n" { return Err(Fatal("HTTP server sent an invalid chunk trailer".into())); }
     }
-    Ok(())
 }
 
 fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
@@ -620,6 +720,45 @@ mod tests {
         assert_eq!(available_download_transports(br"\sv_allowDownload\1", true, false, true, true), (false, true));
         // Client download settings must still be respected.
         assert_eq!(available_download_transports(udp, false, true, false, false), (false, false));
+    }
+
+    #[test]
+    fn dropped_http_download_continues_where_it_stopped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for reply in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234",
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\n\r\n56789",
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") { reader.read_line(&mut request).unwrap(); }
+                requests.push(request);
+                reader.into_inner().write_all(reply.as_bytes()).unwrap();
+            }
+            requests
+        });
+        let path = std::env::temp_dir().join(format!("dinurdojk-http-resume-{}.tmp", std::process::id()));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let result = http_fetch_file(&format!("http://127.0.0.1:{port}/base/map.pk3"), &path, &tx);
+        let bytes = fs::read(&path);
+        let _ = fs::remove_file(&path);
+        result.unwrap();
+        assert_eq!(bytes.unwrap(), b"0123456789");
+        let requests = server.join().unwrap();
+        assert!(!requests[0].contains("Range:"));
+        assert!(requests[1].contains("Range: bytes=5-\r\n"));
+    }
+
+    #[test]
+    fn content_range_gives_the_first_byte_and_size() {
+        assert_eq!(parse_content_range("bytes 5-9/10"), Some((5, Some(10))));
+        assert_eq!(parse_content_range("bytes 5-9/*"), Some((5, None)));
+        assert_eq!(parse_content_range("bytes */10"), None);
+        assert_eq!(parse_content_range("items 5-9/10"), None);
     }
 
     #[test]

@@ -99,8 +99,8 @@ impl WaterWakeTracker {
                 let heading = if speed > 3.0 {
                     [velocity[0]/speed, velocity[1]/speed]
                 } else { [0.0, 1.0] };
-                (HALF_QUAD * (1.0 + 0.08 * oscillation),
-                    HALF_QUAD * (1.0 + 0.52 * normalized_speed + 0.07 * oscillation),
+                (HALF_QUAD * actor.size * (1.0 + 0.08 * oscillation),
+                    HALF_QUAD * actor.size * (1.0 + 0.52 * normalized_speed + 0.07 * oscillation),
                     heading)
             };
             let across = [heading[1], -heading[0]];

@@ -347,35 +347,6 @@ pub struct Uniform {
     pub highlights: [f32; 4],
 }
 
-pub fn shader_bindings(group: u32) -> String {
-    format!(
-        "@group({group}) @binding(0) var glass_scene: texture_2d<f32>;\n\
-        @group({group}) @binding(1) var glass_sampler: sampler;\n\
-        @group({group}) @binding(2) var glass_depth: texture_2d<f32>;\n\
-        @group({group}) @binding(4) var<uniform> glass_settings: GlassSettings;\n\
-        @group({group}) @binding(5) var glass_edges: texture_2d<f32>;\n\
-        @group({group}) @binding(6) var glass_mask: texture_2d<f32>;\n\
-        @group({group}) @binding(7) var glass_background_scene: texture_2d<f32>;\n{}",
-        include_str!("glass_common.wgsl")
-    )
-}
-pub fn model_shader(base: &str, group: u32) -> String {
-    format!(
-        "{}\n{}\n{}\n{}",
-        crate::weather::with_model_weather(base),
-        shader_bindings(group),
-        include_str!("predator_cloak.wgsl"),
-        if base.contains("studio_lights:") {include_str!("studio_lighting.wgsl")}else{""},
-    )
-}
-pub fn world_shader() -> String {
-    format!(
-        "{}\n{}",
-        include_str!("glass_world.wgsl"),
-        shader_bindings(2)
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

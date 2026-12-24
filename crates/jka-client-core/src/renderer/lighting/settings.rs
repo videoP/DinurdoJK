@@ -59,7 +59,6 @@ impl Renderer {
             return;
         }
         self.rt_samples = samples;
-        if let Some(rt) = self.ray_traced_shadows.as_mut() { rt.receiver.invalidate(); }
         if self.hardware_rt_requested() {
             self.update_lighting_settings();
             self.history_valid = false;
@@ -74,9 +73,6 @@ impl Renderer {
             return;
         }
         self.rt_trace_rate = rate;
-        if let Some(rt) = self.ray_traced_shadows.as_mut() {
-            rt.receiver.invalidate();
-        }
         self.history_valid = false;
         self.rebuild_frame_plan();
     }
@@ -222,7 +218,7 @@ impl Renderer {
     /// pass, which needs the depth/mask prepass. Settings-derived only, so the
     /// world variant changes only when these settings do.
     pub(in crate::renderer) fn forward_cloud_shadows_active(&self) -> bool {
-        self.clouds_enabled && self.cloud_shadows_enabled && self.shader_input_mode == 5
+        self.clouds_enabled && self.cloud_shadows_enabled
             && !self.hardware_rt_requested()
     }
 
@@ -268,7 +264,7 @@ impl Renderer {
     /// hardware RT (the RT receivers use the stub), and a map with water.
     /// Settings- and map-derived only; sunset is a uniform gate, not a variant.
     pub(in crate::renderer) fn water_caustics_active(&self) -> bool {
-        self.ocean_settings.reflected_light > 0.0 && self.shader_input_mode == 5
+        self.ocean_settings.reflected_light > 0.0
             && !self.hardware_rt_requested() && self.shadow_resources.water_caustics.has_field()
     }
 

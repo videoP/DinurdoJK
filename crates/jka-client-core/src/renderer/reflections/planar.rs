@@ -1,11 +1,13 @@
 //! Reflections planar.
 use crate::renderer::{
-    aabb_intersects_clip_frustum, batch_area_visible, effective_area_mask, scene, Camera, CullMode,
+    aabb_behind_plane, aabb_intersects_clip_frustum, batch_area_visible, DrawClass, effective_area_mask, scene, Camera, CullMode,
     GpuVertex, Mat4, PlanarReflectionMode, PlanarReflectionResources, PlanarReflectionUniform,
     PlanarReflectionView, PlanarReflector, PlanarReflectorKind, PvsMode, ReflectionQuality,
     Renderer, Vec2, Vec3, Vec4, WorldBatch, WorldGpu, depth_format, PLANAR_AUTHORED_SCALE_DIVISOR,
     PLANAR_ENVIRONMENT_SCALE_DIVISOR, PLANAR_REFLECTION_HYSTERESIS, PLANAR_REFLECTION_SLOTS,
 };
+
+use crate::renderer::world::types::LakeReflectionPvs;
 
 #[path = "planar_target.rs"]
 pub mod target;
@@ -594,27 +596,11 @@ pub(in crate::renderer) fn append_planar_mask_triangles(
     true
 }
 
-const PLANAR_MASK_SHADER: &str = r#"
-@vertex
-fn vs_main(@location(0) ndc: vec2<f32>) -> @builtin(position) vec4<f32> {
-    // Reversed-Z far plane: the carved area accepts every reflected fragment.
-    return vec4<f32>(ndc, 0.0, 1.0);
-}
-
-@fragment
-fn fs_main() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0);
-}
-"#;
-
 fn create_planar_mask_pipeline(
     device: &wgpu::Device,
     color_format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("JKA planar reflection mask shader"),
-        source: wgpu::ShaderSource::Wgsl(PLANAR_MASK_SHADER.into()),
-    });
+    let shader = crate::renderer::slang_source::no_module(device);
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("JKA planar reflection mask layout"),
         bind_group_layouts: &[],
@@ -670,6 +656,94 @@ pub(in crate::renderer) fn planar_planes_equivalent(a: [f32; 4], b: [f32; 4]) ->
         (a[3] + b[3]).abs()
     };
     alignment.abs() > 0.999 && plane_delta < 2.0
+}
+
+/// Rebuild the lake capture's visibility when the camera cluster or plane changes.
+///
+/// A lake is often several coplanar BSP faces, each spanning many clusters. The
+/// PVS at one face's centre misses most of what the rest of the water reflects,
+/// and which face ranks first changes as the camera moves. Every water cluster the
+/// camera can see contributes instead, so the result depends on the camera cluster
+/// only. `None` (no PVS, camera outside the tree, no visible water cluster) leaves
+/// the caller on the single-cluster path.
+pub(in crate::renderer) fn refresh_lake_reflection_pvs(world: &mut WorldGpu, plane: [f32; 4]) {
+    let camera_cluster = world.last_cluster.flatten();
+    if world.lake_reflection_pvs.as_ref().is_some_and(|cached| {
+        Some(cached.camera_cluster) == camera_cluster && cached.plane == plane
+    }) {
+        return;
+    }
+    world.lake_reflection_pvs = None;
+    let (Some(camera_cluster), Some(vis)) = (camera_cluster, world.visibility.as_ref()) else {
+        return;
+    };
+    if world.full_batches.is_empty() {
+        return;
+    }
+    // `plane` faces the camera: test the leaves just off the water on its side.
+    let normal = Vec3::new(plane[0], plane[1], plane[2]).normalize_or_zero();
+    let mut sources = Vec::new();
+    for reflector in &world.planar_reflectors {
+        if reflector.kind != PlanarReflectorKind::Ocean
+            || !planar_planes_equivalent(reflector.plane, plane)
+        {
+            continue;
+        }
+        let low = Vec3::from_array(reflector.bounds_min) + normal * 0.25;
+        let high = Vec3::from_array(reflector.bounds_max) + normal;
+        let a = Vec3::from_array(scene::jka_position(low.min(high).to_array()));
+        let b = Vec3::from_array(scene::jka_position(low.max(high).to_array()));
+        let Some(leaves) = vis.box_leaves(a.min(b).to_array(), a.max(b).to_array()) else {
+            return;
+        };
+        sources.extend(
+            leaves
+                .into_iter()
+                .map(|(cluster, _)| cluster)
+                .filter(|&cluster| vis.visible(Some(camera_cluster), &[cluster])),
+        );
+    }
+    sources.sort_unstable();
+    sources.dedup();
+    if sources.is_empty() {
+        return;
+    }
+    // Only the signature words that hold a source bit need testing.
+    let mut words: Vec<(usize, u64)> = Vec::new();
+    for &cluster in &sources {
+        let (word, bit) = (cluster / 64, 1_u64 << (cluster % 64));
+        match words.last_mut() {
+            Some(last) if last.0 == word => last.1 |= bit,
+            _ => words.push((word, bit)),
+        }
+    }
+    let full_batches = world
+        .full_batches
+        .iter()
+        .enumerate()
+        .filter(|(_, batch)| {
+            // The capture clips at the water plane; movers can cross it later.
+            if !batch.is_inline_entity
+                && batch.source.pipeline.class != DrawClass::Sky
+                && aabb_behind_plane(batch.bounds_min, batch.bounds_max, plane)
+            {
+                return false;
+            }
+            let signature = &batch.source.pvs_signature;
+            signature.is_empty()
+                || words.iter().any(|&(word, bits)| {
+                    signature.get(word).is_none_or(|value| *value & bits != 0)
+                })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let clusters = vis.union_pvs(&sources);
+    world.lake_reflection_pvs = Some(LakeReflectionPvs {
+        camera_cluster,
+        plane,
+        full_batches,
+        clusters,
+    });
 }
 
 fn minimum_planar_screen_importance(

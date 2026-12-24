@@ -271,13 +271,12 @@ impl Renderer {
         } else {
             let device = self.device.clone();
             let selected = if variant.ray_traced_shadows {
-                self.ray_traced_shadows.as_ref().map(|rt|
-                    (rt.world_pipeline_layout_lean.clone(), rt.world_shader_lean.clone()))
-            } else { Some((self.world_pipeline_layout_lean.clone(), self.world_shader_lean.clone())) };
-            if let Some((layout, shader)) = selected {
+                self.ray_traced_shadows.as_ref().map(|rt| rt.world_pipeline_layout_lean.clone())
+            } else { Some(self.world_pipeline_layout_lean.clone()) };
+            if let Some(layout) = selected {
                 self.pipeline_jobs.request(job, "BSP shader heatmap", move || {
                     crate::renderer::create_shader_complexity_pipelines(&device, &layout,
-                        &shader, format, samples, &keys, Some(variant))
+                        format, samples, &keys, variant)
                 });
             }
         }
@@ -409,17 +408,11 @@ impl Renderer {
                         let chosen = if variant.ray_traced_shadows {
                             self.ray_traced_shadows
                                 .as_ref()
-                                .map(|rt| (
-                                    rt.world_pipeline_layout_lean.clone(),
-                                    rt.world_shader_lean.clone(),
-                                ))
+                                .map(|rt| rt.world_pipeline_layout_lean.clone())
                         } else {
-                            Some((
-                                self.world_pipeline_layout_lean.clone(),
-                                self.world_shader_lean.clone(),
-                            ))
+                            Some(self.world_pipeline_layout_lean.clone())
                         };
-                        if let Some((layout, shader)) = chosen {
+                        if let Some(layout) = chosen {
                             let device = self.device.clone();
                             self.pipeline_jobs.request(
                                 key,
@@ -428,7 +421,6 @@ impl Renderer {
                                     create_world_wireframe_pipeline(
                                         &device,
                                         &layout,
-                                        &shader,
                                         scene_format,
                                         samples,
                                         variant,
@@ -529,8 +521,6 @@ impl Renderer {
                 & (crate::renderer::GI_DYNAMIC | if cached_world_gi { 0 } else { crate::renderer::GI_WORLD })) != 0;
         WorldShaderVariantKey {
             material_map_debug,
-            // The debug fragment entries are provided by the shared WGSL module.
-            shader_input_mode: if debug_maps { 0 } else { self.shader_input_mode },
             jk2_legacy_color: self.jk2_legacy_color,
             pbr: self.pbr_enabled && PBR_PROFILE_MATERIALS,
             pom: self.pbr_enabled && self.pom_enabled && PBR_PROFILE_PARALLAX_OCCLUSION,
@@ -586,7 +576,7 @@ impl Renderer {
             runtime_celestial: self.runtime_celestial_enabled() && !source_map,
             forward_cloud_shadows: !debug_maps && self.forward_cloud_shadows_active(),
             water_caustics: !debug_maps && self.water_caustics_active(),
-            tidewater_lighting: self.ocean_enabled && !debug_maps && self.shader_input_mode == 5 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some(),
+            tidewater_lighting: self.ocean_enabled && !debug_maps && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some(),
             planar_debug: self.planar_reflection_debug_mode != PlanarReflectionDebugMode::Off,
             deluxe: self.deluxe_shader_enabled(),
             deluxe_specular: self.deluxe_shader_enabled() && self.effective_deluxe_specular() > 0.0,
@@ -693,7 +683,7 @@ impl Renderer {
             &self.queue,
             profile,
             |profile| {
-                let shader = jka_ninja::snow_material_wgsl(profile)
+                let shader = jka_ninja::snow_material_images(profile)
                     .ok_or("Fluid Ninja snow is unavailable in this build")?;
                 let mut assets = AssetSearchPath::open_game(&self.base, self.detail_texture_game.as_deref())
                     .map_err(|error| error.to_string())?;
@@ -810,7 +800,7 @@ impl Renderer {
                     || key.sky_debug != sky_debug
                     || (key.forward_cloud_shadows != forward_cloud_shadows && key.material_map_debug == 0)
                     || (key.water_caustics != water_caustics && key.material_map_debug == 0)
-                    || key.tidewater_lighting != (self.material_map_debug == 0 && self.shader_input_mode == 5 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some())
+                    || key.tidewater_lighting != (self.material_map_debug == 0 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some())
                     || key.cached_world_gi != cached_world_gi
                     || key.live_gi != live_gi
             })
@@ -837,34 +827,6 @@ impl Renderer {
         self.fragment_shader_mode = mode;
         if self.world.is_some() {
             self.activate_world_pipeline_variant();
-        }
-    }
-
-    /// A/B shader *input* independent of the fragment program modes.
-    /// Retains the old pipelines until the new variant has compiled in the worker.
-    pub(in crate::renderer) fn set_shader_input_mode(&mut self, mode: u8) {
-        let mode = if mode > 5 { 0 } else { mode };
-        self.pipeline_jobs.set_shader_input_mode(mode);
-        if self.shader_input_mode == mode { return; }
-        self.shader_input_mode = mode;
-        eprintln!("[SHADER INPUT] requested mode {mode}, backend={:?}", self.device.adapter_info().backend);
-        if self.world.is_some() { self.activate_world_pipeline_variant(); }
-    }
-
-    fn log_active_shader_input(previous: WorldShaderVariantKey, active: WorldShaderVariantKey, reuse: &str) {
-        if previous.shader_input_mode == active.shader_input_mode
-            && (active.shader_input_mode != 5 || previous.minimal_entries == active.minimal_entries)
-        {
-            return;
-        }
-        let mode = active.shader_input_mode;
-        match mode {
-            3 => eprintln!("[SHADER INPUT] mode 3 active ({reuse}). Naga."),
-            5 => {
-                let (slang, naga) = super::shader_input::compiler_counts();
-                eprintln!("[SHADER INPUT] mode 5 request installed ({reuse}); successful Slang-source fragment pipeline requests={slang}, non-Slang-source fragment requests={naga} [session totals; DX12 bridge uses Naga lowering].");
-            },
-            _ => eprintln!("[SHADER INPUT] mode {mode} active ({reuse})."),
         }
     }
 
@@ -906,9 +868,6 @@ impl Renderer {
             if self.world_variant_pending.is_some() {
                 self.pipeline_jobs.cancel_slot("world-variant", 0);
             }
-            if self.world_variant_pending.is_some_and(|pending| pending.shader_input_mode != key.shader_input_mode) {
-                eprintln!("[SHADER INPUT] mode {} already active.", key.shader_input_mode);
-            }
             self.world_variant_pending = None;
             return;
         }
@@ -925,7 +884,6 @@ impl Renderer {
                     self.history_valid = false;
                 }
                 self.world_variant_pending = None;
-                Self::log_active_shader_input(current_key, key, "cached");
                 rverbose!(1, "World lighting shaders active (cached): {}", key.short_label());
                 rverbose!(
                     3,
@@ -940,13 +898,13 @@ impl Renderer {
 
         let scene_format = self.scene_format();
         let samples = self.msaa_samples;
-        let (layout, shader) = if key.ray_traced_shadows {
+        let layout = if key.ray_traced_shadows {
             let Some(rt) = self.ray_traced_shadows.as_ref() else {
                 return;
             };
-            (rt.world_pipeline_layout_lean.clone(), rt.world_shader_lean.clone())
+            rt.world_pipeline_layout_lean.clone()
         } else {
-            (self.world_pipeline_layout_lean.clone(), self.world_shader_lean.clone())
+            self.world_pipeline_layout_lean.clone()
         };
         let Some(plan) = self
             .world
@@ -976,10 +934,9 @@ impl Renderer {
                     &world.pipeline_variants, scene_format, samples,
                 );
                 self.world_variant_pending = None;
-                Self::log_active_shader_input(current_key, key, "compiled");
                 crate::pipeline_jobs::trace_readiness(format_args!(
-                    "phase=variant-installed job={:016x} input={} install_ms={:.3}",
-                    job_key.config, key.shader_input_mode, install_started.elapsed().as_secs_f64() * 1000.0,
+                    "phase=variant-installed job={:016x} install_ms={:.3}",
+                    job_key.config, install_started.elapsed().as_secs_f64() * 1000.0,
                 ));
                 rverbose!(1, "World lighting shaders active (compiled): {}", key.short_label());
                 rverbose!(
@@ -1016,22 +973,19 @@ impl Renderer {
             );
         }
         let device = self.device.clone();
-        let lean_shader = self.world_shader_lean.clone();
         let request_started = std::time::Instant::now();
         let queued =
             self.pipeline_jobs
                 .request_with_cancel(job_key, "specialized BSP world variant", move |cancel| {
                     let worker_started = std::time::Instant::now();
                     crate::pipeline_jobs::trace_readiness(format_args!(
-                        "phase=variant-worker-start job={:016x} input={} queue_ms={:.3}",
-                        job_key.config, key.shader_input_mode,
+                        "phase=variant-worker-start job={:016x} queue_ms={:.3}",
+                        job_key.config,
                         worker_started.duration_since(request_started).as_secs_f64() * 1000.0,
                     ));
                     let variant = create_world_pipeline_variant_from_plan(
                         &device,
                         &layout,
-                        &shader,
-                        &lean_shader,
                         scene_format,
                         samples,
                         key,
@@ -1136,10 +1090,10 @@ impl Renderer {
                 || self.legacy_snow_density() > 0.0)
     }
 
-    /// Shared outdoor/shelter exposure for 2D rain/snow and legacy acid rain.
+    /// Shared outdoor/shelter exposure for 2D rain and snow.
     /// Snow still needs it when rain's fast_post A/B option is selected.
     pub(in crate::renderer) fn precipitation_haze_mask_needed(&self) -> bool {
-        self.precipitation_2d_haze_active() || self.weather.rain.acid_strength > 0.001
+        self.precipitation_2d_haze_active()
     }
 
     pub(in crate::renderer) fn set_puddle_debug(&mut self, mode: u32) {

@@ -120,7 +120,7 @@ pub mod flex;
 pub mod glyphs;
 pub mod killfeed;
 pub mod chat_dock;
-pub use chat_dock::composer_field as dock_chat_composer_field;
+pub use chat_dock::{composer_field as dock_chat_composer_field, tab_row as chat_tab_row};
 pub use hud::layout::chat_hud_point;
 pub use killfeed::{KillfeedSettings, KillfeedStyle, UiKillfeed, UiKillfeedEntry};
 pub mod settings;
@@ -254,7 +254,7 @@ pub use settings::rendering::{
 pub use settings::video::{
     static_bsp_ao_texel_value, PlayerBlobShadowSettings, VideoSettings, STATIC_BSP_AO_TEXELS,
 };
-pub use settings::video::{FOG_COLOR_DEFAULT, MAP_LIGHT_GAINS, MAP_LIGHT_GAIN_LABELS, OPENJK_R_MODES, SNOW_CLOUD_COLOR_DEFAULT, SNOW_CLOUD_COLOR_UE, SNOW_SKY_COLOR_DEFAULT, SNOW_SUN_COLOR_DEFAULT, SNOW_GROUND_COLOR_DEFAULT, SNOW_GROUND_COLOR_UE, SAND_CLOUD_COLOR_DEFAULT, SAND_GROUND_COLOR_DEFAULT, SAND_SKY_COLOR_DEFAULT, SAND_SUN_COLOR_DEFAULT, SandWeatherSettings};
+pub use settings::video::{ACID_RAIN_COLOR_DEFAULT, ACID_RAIN_COLOR_STOCK, FOG_COLOR_DEFAULT, MAP_LIGHT_GAINS, MAP_LIGHT_GAIN_LABELS, OPENJK_R_MODES, SNOW_CLOUD_COLOR_DEFAULT, SNOW_CLOUD_COLOR_UE, SNOW_SKY_COLOR_DEFAULT, SNOW_SUN_COLOR_DEFAULT, SNOW_GROUND_COLOR_DEFAULT, SNOW_GROUND_COLOR_UE, SAND_CLOUD_COLOR_DEFAULT, SAND_GROUND_COLOR_DEFAULT, SAND_SKY_COLOR_DEFAULT, SAND_SUN_COLOR_DEFAULT, SLOPE_DRIFT_MAX, SandWeatherSettings};
 pub use text::{
     build_world_player_label_vertices, fallback_font_rgba, parse_fontdat, ProportionalFont,
     UiVertex,
@@ -1971,6 +1971,8 @@ pub struct UiSnapshot {
     /// Pointer is over the header `?` button.
     pub console_help_hover: bool,
     pub chat_mode: ChatMode,
+    /// Recipient of a private message being typed; empty when unknown.
+    pub chat_tell_name: String,
     pub chat_input: String,
     pub chat_cursor: usize,
     pub chat_input_selected: bool,
@@ -2151,6 +2153,7 @@ impl Default for UiSnapshot {
             console_suggest_hint: false,
             console_help_hover: false,
             chat_mode: ChatMode::Global,
+            chat_tell_name: String::new(),
             chat_input: String::new(),
             chat_cursor: 0,
             chat_input_selected: false,

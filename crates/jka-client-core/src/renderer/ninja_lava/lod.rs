@@ -2,6 +2,7 @@
 //! ring topology or meshoptimizer path: the shared sparse native mesh supplies
 //! the indices, snapped positions and watertight ring seams. Only footprint
 //! clipping, light-grid sampling and the Lava_Sparse tile are material-specific.
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use super::{LavaDraw, LavaVertex, LavaExposure, WPO_MARGIN_UNITS, CHUNK_UNITS};
 use blue_water_gpu::{geometry::Clipmap, submerged_mesh::{submerged_indices, snapped_vertex_position, SubmergedDetail}};
 use crate::scene::ClassicEntityLightGrid;
@@ -56,15 +57,13 @@ impl DisplacementCache {
         // is an optimization failure, never a reason to disable the lava itself.
         if self.pipeline.is_none() {
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Ninja lava displacement LOD downsample"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("lod_snapshot.wgsl").into()),
-            });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Ninja lava displacement LOD downsample"), layout: None,
-                module: &shader, entry_point: Some("main"), compilation_options: Default::default(),
-                cache: crate::pipeline_cache::get().as_ref(),
-            });
+            let entries = {
+                use blue_water_gpu::shader_host::entry::{output, sampled, sampler};
+                [sampled(0, wgpu::TextureViewDimension::D2), sampler(1),
+                    output(2, wgpu::TextureFormat::Rgba16Float, wgpu::TextureViewDimension::D2)]
+            };
+            let pipeline = blue_water_gpu::shader_host::compute_pipeline(device, "Ninja lava displacement LOD downsample",
+                &SlangSource::new(slang_file!("effects/ninja_lava_lod")).compute(device, "main"), "main", &entries);
             let layout = pipeline.get_bind_group_layout(0);
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("Ninja lava LOD periodic linear sampler"),

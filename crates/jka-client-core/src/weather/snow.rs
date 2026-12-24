@@ -530,10 +530,7 @@ fn create_snow_gpu_resources(
         wind_noise_view,
         wind_noise_sampler,
     );
-    let sim_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("JKA GPU snow compute shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/snow_sim.wgsl")).into()),
-    });
+    let sim_shader = crate::renderer::slang_source::no_module(device);
     let sim_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("JKA GPU snow simulation pipeline layout"),
         bind_group_layouts: &[Some(&sim_layout)],
@@ -583,10 +580,7 @@ fn create_snow_gpu_resources(
         bind_group_layouts: &[Some(camera_layout), Some(&render_layout)],
         immediate_size: 0,
     });
-    let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("JKA GPU snow render shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../snow.wgsl").into()),
-    });
+    let render_shader = crate::renderer::slang_source::no_module(device);
 
     SnowGpuResources {
         particle_buffer,

@@ -7,8 +7,8 @@
 //! HOST ADDITIONS (neither Tesseract nor the Fluid Ninja demo spreads a fire):
 //! - the texture is a window that follows the player and wraps, so its cells stay 8
 //!   units on every map;
-//! - from the contour the fire creeps on over cells that hold grass (`GrassCover`), as a
-//!   shortest-time front whose speed varies with a billow noise and the wind;
+//! - the contour is a smooth lobed circle that grows on for some seconds (user, 2026-12-23),
+//!   over connected cells that hold grass (`GrassCover`), and stops short of its borders;
 //! - cells it does not reach but lights carry the front's time (`Kind::Lit`).
 use super::{interaction::GrassImpact, TESSERACT_UNIT};
 use crate::scene::GrassPatch;
@@ -26,20 +26,25 @@ const HOLD: i32 = 25_000;
 const RECOVER: i32 = 15_000;
 const QUANTUM: i32 = 16;
 /// How long a cell stands in flames.
-pub(super) const FLAME_MS: i32 = 3000;
-/// The front creeps on this long after the blast, at about this speed (units/s).
-const SPREAD_MS: i32 = 9500;
-const SPREAD_SPEED: f32 = 27.0;
+pub(super) const FLAME_MS: i32 = 4000;
+/// The front creeps on this long after the blast.
+const SPREAD_MS: i32 = 11_200;
+/// Share of the blast's own radius it lights at once, and how far beyond that radius the
+/// front comes, on average.
+const BLAST_SHARE: f32 = 0.5;
+const SPREAD_REACH: f32 = 90.0;
 /// Cells are decided this far ahead: grass is lit before the fire reaches it.
-const LOOKAHEAD: i32 = 3200;
+const LOOKAHEAD: i32 = LIGHT_MS;
 /// `Lit` cells: as if the front came on at this speed, for this long.
-const LIGHT_SPEED: f32 = 28.0;
-const LIGHT_MS: i32 = 3200;
+const LIGHT_SPEED: f32 = 14.0;
+const LIGHT_MS: i32 = 6500;
+/// Within this of such light the ground has soot at its rim: three cells.
+const SOOT_MS: i32 = 1800;
 /// Steepest step of the front, units of height a cell.
 const MAX_STEP: f32 = 20.0;
 const MAX_FIRES: usize = 32;
 /// One flame per block of this many cells a side.
-const FLAME_BLOCK: i32 = 3;
+const FLAME_BLOCK: i32 = 2;
 
 /// Which cells hold grass, and the ground under it: read from the map's planted records
 /// around a fire, tile by tile as it comes there, and dropped with the last of it.
@@ -167,17 +172,53 @@ impl Cell {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Node { time: i32, stopped: Option<i32>, x: i32, z: i32, y: i32 }
 
-struct Fire { nodes: BinaryHeap<Reverse<Node>>, start: i32, end: i32, seed: u32 }
+struct Fire { nodes: BinaryHeap<Reverse<Node>>, start: i32, end: i32, seed: u32, center: Vec2, radius: f32, reach: f32, heading: Vec2 }
+
+impl Fire {
+    /// When the growing outline comes to this cell, if it does.
+    fn arrival(&self, x: i32, z: i32) -> Option<i32> {
+        let away = Vec2::new(x as f32 + 0.5, z as f32 + 0.5) * CELL - self.center;
+        let angle = away.y.atan2(away.x);
+        let lobe = |turns: f32, salt: u32| (angle * turns + unit(self.seed ^ salt) * std::f32::consts::TAU).sin();
+        let outline = 1.0 + 0.11 * lobe(2.0, 0x31) + 0.08 * lobe(3.0, 0x77) + 0.05 * lobe(5.0, 0xc5)
+            + 0.25 * away.normalize_or_zero().dot(self.heading);
+        let distance = away.length() / outline;
+        let after = if distance < self.radius {
+            distance / self.radius * PROPAGATE as f32
+        } else {
+            let spread = (distance - self.radius) / (self.reach - self.radius);
+            if spread >= 1.0 { return None; }
+            // Slower towards the end.
+            PROPAGATE as f32 + SPREAD_MS as f32 * spread.powf(1.15)
+        };
+        Some(self.start.saturating_add(after as i32))
+    }
+
+    /// The last grass before bare ground stands, in a wavy strip: the straight borders of
+    /// the planted grass do not show.
+    fn spares(&self, cover: &mut GrassCover, source: &[GrassPatch], node: Node) -> bool {
+        let wave = |v: i32, salt: u32| (v as f32 * CELL / 48.0 + unit(self.seed ^ salt) * std::f32::consts::TAU).sin();
+        let wave = 0.5 + 0.5 * wave(node.x, 0x9d) * wave(node.z, 0x2f);
+        let blast = node.time - self.start <= PROPAGATE;
+        let margin = (if blast { 1.0 + 2.0 * wave } else { 1.5 + 5.0 * wave }).round() as i32;
+        let y = node.y as f32;
+        [margin, margin / 2].into_iter().filter(|&step| step > 0).any(|step| {
+            let slant = (step * 5 + 3) / 7;
+            [(step, 0), (-step, 0), (0, step), (0, -step), (slant, slant), (slant, -slant), (-slant, slant), (-slant, -slant)]
+                .into_iter().any(|(dx, dz)| cover.ground(source, node.x + dx, node.z + dz, y).is_none())
+        })
+    }
+}
 
 /// A burning spot that feeds the flames. `blast`: lit by the explosion itself.
 #[derive(Clone, Copy)]
 pub(super) struct Flame { pub position: Vec3, pub ignition: i32, pub size: f32, pub blast: bool }
 
-/// A burnt cell of the ground: cell xz, then the ground height at its corners (-x-z, +x-z,
-/// -x+z, +x+z).
+/// A cell of the ground in or beside the fire: cell xz, the ground height at its corners
+/// (-x-z, +x-z, -x+z, +x+z), and a bit for every corner that touches bare ground.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub(super) struct Scorch { cell: [i32; 2], corners: [f32; 4] }
+pub(super) struct Scorch { cell: [i32; 2], corners: [f32; 4], bare: u32 }
 
 pub(super) struct BurnField {
     texture: wgpu::Texture,
@@ -190,10 +231,10 @@ pub(super) struct BurnField {
     fires: Vec<Fire>,
     flames: Vec<Flame>,
     cover: GrassCover,
-    /// Burnt ground with the time it is gone, and how much of it is unchanged since the
+    /// Ground that may be sooty, with the time that is gone, and how much of it is unchanged since the
     /// last `take_scorched`.
     scorched: Vec<Scorch>,
-    scorched_until: Vec<i32>,
+    scorched_until: HashMap<[i32; 2], i32>,
     scorched_kept: usize,
     seen: Vec<(i32, [u32; 3])>,
     last_time: Option<i32>,
@@ -228,7 +269,7 @@ impl BurnField {
         Self {
             texture, view, enabled: false, tiles: HashMap::new(), dirty: HashSet::new(), resident: HashMap::new(),
             fires: Vec::new(), flames: Vec::new(), cover: GrassCover::default(),
-            scorched: Vec::new(), scorched_until: Vec::new(), scorched_kept: 0, seen: Vec::new(), last_time: None, next_expiry: None,
+            scorched: Vec::new(), scorched_until: HashMap::new(), scorched_kept: 0, seen: Vec::new(), last_time: None, next_expiry: None,
         }
     }
 
@@ -292,14 +333,14 @@ impl BurnField {
             seen.push(key);
             if self.seen.contains(&key) || age > (if first { 500 } else { 2500 }) || self.fires.len() >= MAX_FIRES { continue; }
             self.cover.approach(source, impact.position());
-            self.fires.extend(ignite(&mut self.cover, source, impact.position(), impact.radius(), impact.time_ms));
+            self.fires.extend(ignite(&mut self.cover, source, impact.position(), impact.radius(), impact.time_ms, wind));
         }
         self.seen = seen;
 
         let mut fires = std::mem::take(&mut self.fires);
         for fire in &mut fires {
             while fire.nodes.peek().is_some_and(|Reverse(node)| node.time <= now.saturating_add(LOOKAHEAD)) {
-                if let Some(Reverse(node)) = fire.nodes.pop() { self.visit(source, fire, node, now, wind); }
+                if let Some(Reverse(node)) = fire.nodes.pop() { self.visit(source, fire, node, now); }
             }
         }
         fires.retain(|fire| !fire.nodes.is_empty());
@@ -323,10 +364,9 @@ impl BurnField {
                 }
                 alive
             });
+            self.scorched_until.retain(|_, until| *until > now);
             let until = &self.scorched_until;
-            let mut index = 0;
-            self.scorched.retain(|_| { index += 1; until[index - 1] > now });
-            self.scorched_until.retain(|until| *until > now);
+            self.scorched.retain(|soot| until.contains_key(&soot.cell));
             self.scorched_kept = 0;
             // Recovering cells expire one by one: gather them a while.
             self.next_expiry = next.map(|t: i32| t.max(now + 250));
@@ -334,13 +374,14 @@ impl BurnField {
     }
 
     /// The front, or its light, reaches a cell.
-    fn visit(&mut self, source: &[GrassPatch], fire: &mut Fire, node: Node, now: i32, wind: ([f32; 2], f32)) {
+    fn visit(&mut self, source: &[GrassPatch], fire: &mut Fire, mut node: Node, now: i32) {
         let key = [node.x.div_euclid(TILE), node.z.div_euclid(TILE)];
         let index = (node.z.rem_euclid(TILE) * TILE + node.x.rem_euclid(TILE)) as usize;
         let old = self.tiles.get(&key).map_or(Cell::default(), |tile| tile[index]);
+        if old.expiry > now && old.kind == Kind::Burnt { return; }
+        if node.stopped.is_none() && fire.spares(&mut self.cover, source, node) { node.stopped = Some(node.time); }
         if old.expiry > now {
             match (old.kind, node.stopped) {
-                (Kind::Burnt, _) => return,
                 // Only a clearly later front lights it again.
                 (Kind::Lit, Some(stopped)) if stopped <= old.end + 500 => return,
                 _ => {}
@@ -364,14 +405,18 @@ impl BurnField {
             self.cover.ground(source, node.x + dx as i32 - 1, node.z + dz as i32 - 1, y)
                 .filter(|ground| (ground - y).abs() <= MAX_STEP + CELL)
         }));
-        if node.stopped.is_none() {
-            let corner = |cx: usize, cz: usize| {
+        // Soot fades out over the first cells beside the fire.
+        let soot = node.stopped.unwrap_or(node.time);
+        if node.time - soot <= SOOT_MS && around[1][1].is_some() && self.scorched_until.insert([node.x, node.z], soot + FLAME_MS + HOLD + RECOVER).is_none() {
+            let mut bare = 0;
+            let mut corner = |cx: usize, cz: usize| {
                 let known = [(cx, cz), (cx + 1, cz), (cx, cz + 1), (cx + 1, cz + 1)].map(|(x, z)| around[z][x]);
+                if known.contains(&None) { bare |= 1 << (cx + cz * 2); }
                 let (sum, count) = known.iter().flatten().fold((0.0, 0.0), |(sum, count), height| (sum + height, count + 1.0));
                 if count > 0.0 { sum / count } else { y }
             };
-            self.scorched.push(Scorch { cell: [node.x, node.z], corners: [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)] });
-            self.scorched_until.push(cell.expiry);
+            let corners = [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)];
+            self.scorched.push(Scorch { cell: [node.x, node.z], corners, bare });
         }
         let progress = ((node.time - fire.start) as f32 / (fire.end - fire.start) as f32).clamp(0.0, 1.0);
         let block = [node.x, node.z].map(|v| v.div_euclid(FLAME_BLOCK));
@@ -385,28 +430,17 @@ impl BurnField {
             });
         }
 
-        let ([ue_x, ue_y], strength) = wind;
-        let heading = Vec2::new(ue_x, -ue_y) * (0.6 * strength.clamp(0.0, 1.5));
-        let ragged = billow(Vec2::new(node.x as f32, node.z as f32) * CELL / 72.0, fire.seed);
         for (dx, dz) in [(1_i32, 0_i32), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
             let (x, z) = (node.x + dx, node.z + dz);
-            let away = Vec2::new(dx as f32, dz as f32);
-            let distance = away.length() * CELL;
-            let after = |speed: f32| node.time + (distance / speed * 1000.0) as i32;
+            let light = node.time + (Vec2::new(dx as f32, dz as f32).length() * CELL / LIGHT_SPEED * 1000.0) as i32;
             let next = |time, stopped, y: f32| Reverse(Node { time, stopped, x, z, y: y.round() as i32 });
             let ground = around[(dz + 1) as usize][(dx + 1) as usize];
-            if node.stopped.is_none() {
-                let downwind = (1.0 + away.normalize().dot(heading)).clamp(0.35, 2.0);
-                let scatter = 0.75 + 0.5 * unit(combine(combine(x as u32, z as u32), fire.seed));
-                let speed = SPREAD_SPEED * (0.3 + 1.7 * ragged) * downwind * scatter * (1.0 - 0.5 * progress);
-                let time = after(speed.max(5.0));
-                if let Some(ground) = ground.filter(|_| time <= fire.end) {
-                    fire.nodes.push(next(time, None, ground));
-                    continue;
-                }
+            if let (None, Some(ground), Some(time)) = (node.stopped, ground, fire.arrival(x, z)) {
+                fire.nodes.push(next(time.max(node.time), None, ground));
+                continue;
             }
             // Bare ground, or burnt out: the light goes on where the fire does not.
-            fire.nodes.push(next(after(LIGHT_SPEED), Some(node.stopped.unwrap_or(node.time)), ground.unwrap_or(y)));
+            fire.nodes.push(next(light, Some(node.stopped.unwrap_or(node.time)), ground.unwrap_or(y)));
         }
     }
 
@@ -439,44 +473,25 @@ impl BurnField {
     }
 }
 
-/// The blast's scorched contour (Tesseract's rasterizeBurnEvent) over the grass near it.
-fn ignite(cover: &mut GrassCover, source: &[GrassPatch], center: Vec3, radius: f32, time: i32) -> Option<Fire> {
-    let padding = 10.0 * TESSERACT_UNIT;
-    let seed = hash(time as u32 ^ center.x.to_bits() ^ center.z.to_bits());
-    let phase = unit(seed);
-    let reach = radius * 1.4 + padding;
+/// The grass in the first outline, near the blast's own height.
+fn ignite(cover: &mut GrassCover, source: &[GrassPatch], center: Vec3, radius: f32, time: i32, wind: ([f32; 2], f32)) -> Option<Fire> {
+    let ([ue_x, ue_y], strength) = wind;
+    let full = radius + 10.0 * TESSERACT_UNIT;
+    let mut fire = Fire {
+        nodes: BinaryHeap::new(), start: time, end: time.saturating_add(PROPAGATE + SPREAD_MS),
+        seed: hash(time as u32 ^ center.x.to_bits() ^ center.z.to_bits()),
+        center: Vec2::new(center.x, center.z), radius: full * BLAST_SHARE, reach: full + SPREAD_REACH,
+        heading: Vec2::new(ue_x, -ue_y) * (0.6 * strength.clamp(0.0, 1.5)),
+    };
+    let reach = fire.radius * 1.5;
     let range = |at: f32| ((at - reach) / CELL).floor() as i32..=((at + reach) / CELL).ceil() as i32;
-    let mut nodes = BinaryHeap::new();
     for z in range(center.z) { for x in range(center.x) {
-        let offset = Vec2::new((x as f32 + 0.5) * CELL - center.x, (z as f32 + 0.5) * CELL - center.z);
-        let angle = offset.y.atan2(offset.x);
-        let jitter = unit(combine(combine(seed, x as u32), z as u32)) * 2.0 - 1.0;
-        let contour = 0.55 * (angle * 5.0 + phase * std::f32::consts::TAU).sin()
-            + 0.30 * (angle * 9.0 - phase * 4.976).sin() + 0.15 * jitter;
-        let r = (radius * (1.0 + 0.4 * contour) + padding).max(0.0);
-        let distance = offset.length();
-        if distance >= r { continue; }
+        let Some(at) = fire.arrival(x, z).filter(|at| at - time < PROPAGATE) else { continue };
         // In reach of the blast itself, not only above or below it.
         let Some(ground) = cover.ground(source, x, z, center.y).filter(|ground| (ground - center.y).abs() <= radius) else { continue };
-        nodes.push(Reverse(Node {
-            time: time.saturating_add((distance / r * PROPAGATE as f32) as i32), stopped: None, x, z, y: ground.round() as i32,
-        }));
+        fire.nodes.push(Reverse(Node { time: at, stopped: None, x, z, y: ground.round() as i32 }));
     }}
-    (!nodes.is_empty()).then(|| Fire { nodes, start: time, end: time.saturating_add(PROPAGATE + SPREAD_MS), seed })
-}
-
-/// Two octaves of billow noise, 0..1 (glsl-studies fn-053 `billowFbm`, MIT, © 2026
-/// Gökay Aydoğan): creases where the fire hangs back, lobes where it runs ahead.
-fn billow(p: Vec2, seed: u32) -> f32 {
-    let octave = |p: Vec2, seed: u32| {
-        let cell = p.floor();
-        let f = p - cell;
-        let f = f * f * (Vec2::splat(3.0) - 2.0 * f);
-        let corner = |dx: i32, dz: i32| unit(combine(combine(seed, (cell.x as i32 + dx) as u32), (cell.y as i32 + dz) as u32));
-        let row = |dz| corner(0, dz) + (corner(1, dz) - corner(0, dz)) * f.x;
-        (2.0 * (row(0) + (row(1) - row(0)) * f.y) - 1.0).abs()
-    };
-    (octave(p, seed) * 2.0 + octave(p * 2.3, seed ^ 0x5bd1)) / 3.0
+    (!fire.nodes.is_empty()).then_some(fire)
 }
 
 fn hash(mut n: u32) -> u32 { n ^= n>>16; n=n.wrapping_mul(0x7feb352d); n^=n>>15; n=n.wrapping_mul(0x846ca68b); n^(n>>16) }

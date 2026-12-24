@@ -66,14 +66,14 @@ pub(in crate::renderer) fn source_phong(material: Option<&SourceMaterialParams>)
 }
 
 /// `SkinDraw::source_fresnel`: packed `$phongfresnelranges` plus the
-/// `$halflambert` flag in w.
+/// `$halflambert` (1) and `volume_bump` (2) flags in w.
 pub(in crate::renderer) fn source_fresnel(material: Option<&SourceMaterialParams>) -> [f32; 4] {
     material.map_or([0.0; 4], |material| {
         [
             material.phong_fresnel[0],
             material.phong_fresnel[1],
             material.phong_fresnel[2],
-            f32::from(u8::from(material.half_lambert)),
+            f32::from(u8::from(material.half_lambert) | u8::from(material.volume_bump) << 1),
         ]
     })
 }
@@ -553,6 +553,20 @@ pub(in crate::renderer) struct LegacyBlendPipelineBank {
     pub(in crate::renderer) format: Option<wgpu::TextureFormat>,
     pub(in crate::renderer) model: [Option<wgpu::RenderPipeline>; DynamicModelAlphaMode::COUNT],
     pub(in crate::renderer) skin: [Option<wgpu::RenderPipeline>; DynamicModelAlphaMode::COUNT],
+    /// As `StaleModelPipelines`.
+    pub(in crate::renderer) stale_model: u32,
+    pub(in crate::renderer) stale_skin: u32,
+}
+
+/// One bit per alpha mode: the installed pipeline still draws, with the program
+/// of an earlier fog, wetness or Tidewater setting, until its replacement is ready.
+#[derive(Clone, Copy, Default)]
+pub(in crate::renderer) struct StaleModelPipelines {
+    pub model: u32,
+    pub skin: u32,
+    pub skin_source: u32,
+    pub model_glow: u32,
+    pub skin_glow: u32,
 }
 
 /// Dynamic indexed-mesh path used by cgame entities. CPU-skinned surfaces use
@@ -652,6 +666,8 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) glass_skin_pipeline_layout: wgpu::PipelineLayout,
     pub(in crate::renderer) shader: wgpu::ShaderModule,
     pub(in crate::renderer) wireframe_pipeline: Option<wgpu::RenderPipeline>,
+    /// Installed model pipelines waiting for a replacement (see `respecialize_pipelines`).
+    pub(in crate::renderer) stale_pipelines: StaleModelPipelines,
     /// Lazy per-alpha-mode pipelines; built only for modes with draws.
     pub(in crate::renderer) model_pipelines:
         [Option<wgpu::RenderPipeline>; DynamicModelAlphaMode::COUNT],

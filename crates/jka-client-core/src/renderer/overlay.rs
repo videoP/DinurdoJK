@@ -1128,7 +1128,7 @@ impl Renderer {
                     let shader = gamma.shader.clone();
                     self.pipeline_jobs.request(key, "native encoded UI + hardware gamma", move || {
                         crate::renderer::create_ui_pipeline(&device, &layout, &shader, format,
-                            Some(UiShader::UiSceneGamma))
+                            UiShader::UiSceneGamma)
                     });
                 }
             }
@@ -1169,7 +1169,7 @@ impl Renderer {
                 let shader = self.ui_shader.clone();
                 self.pipeline_jobs.request(key, "native UI legacy 2D blend", move || {
                     crate::renderer::create_ui_pipeline(&device, &layout, &shader, format,
-                        Some(UiShader::Ui))
+                        UiShader::Ui)
                 });
             }
         }
@@ -1276,7 +1276,7 @@ impl Renderer {
 
     /// TaystJK CG_Draw2DScreenTints: sample contents at refdef.vieworg, not
     /// at the player origin or waterlevel. Promoted renderers own their optics.
-    pub(in crate::renderer) fn refresh_vanilla_water_tint(&mut self, eye: [f32; 3], ocean_owners: u8) {
+    pub(in crate::renderer) fn refresh_vanilla_water_tint(&mut self, eye: [f32; 3], ocean_owners: crate::ocean::OceanSlotMask) {
         use jka_movement::TraceWorld;
         let tint = self.vanilla_water_tint_time_ms.filter(|_| {
             self.ui_state.video.draw_2d && self.ui_state.video.draw_screen_tints
@@ -1298,7 +1298,7 @@ impl Renderer {
             }
             if contents & 0x4 == 0 || contents & 0x8 != 0 { return None; }
             let promoted = world.ocean_surfaces.iter().enumerate().any(|(slot, surface)| {
-                slot < 8 && ocean_owners & (1u8 << slot) != 0
+                slot < crate::ocean::OCEAN_MAX_SURFACES && ocean_owners & (1 << slot) != 0
                     && eye[1] <= surface.plane_height
                     && world.ocean_bottoms.get(slot).is_some_and(|bottom| eye[1] >= *bottom)
                     && eye[0] >= surface.minimum[0] && eye[0] <= surface.maximum[0]

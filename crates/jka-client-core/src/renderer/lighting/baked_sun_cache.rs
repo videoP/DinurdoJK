@@ -145,14 +145,7 @@ struct VertexSkyGpu {
 }
 impl VertexSkyGpu {
     fn new(device: &wgpu::Device, generation: u64, samples: &[VertexSkyInput], static_vertex_count: usize) -> Self {
-        let shader_text = format!("{}\n{}", include_str!("vertex_sky.wgsl"), include_str!("vanilla_sky_lighting.wgsl"));
-        let module = blue_water_clouds::shaders::compose(
-            &shader_text, "static BSP vertex sky bake", &[],
-        ).expect("vertex sky bake shader");
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("static BSP vertex sky bake"),
-            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let storage = |read_only| screen_slang::buffer(wgpu::BufferBindingType::Storage { read_only });
         let uniform = screen_slang::buffer(wgpu::BufferBindingType::Uniform);
         let layout = screen_slang::single_group_layout(
@@ -278,14 +271,6 @@ impl VertexSkyGpu {
     }
 }
 
-#[path = "baked_sun_shader.rs"]
-pub mod composition_shader;
-use composition_shader::cache_shader;
-
-fn cache_module() -> Result<wgpu::naga::Module, String> {
-    blue_water_clouds::shaders::compose(&cache_shader(), "JKA lightmap composition", &[])
-}
-
 fn sun_aux_images(device: &wgpu::Device, sizes: &[[u32; 2]]) -> Vec<GpuImage> {
     sizes.iter().map(|s| {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -408,12 +393,7 @@ impl LightmapCache {
     /// chart-aware reconstruction (pages without geometry, unit tests).
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, original: &[GpuImage], charts: &[Vec<u32>], bake_page_count: usize) -> Self {
         assert!(bake_page_count <= original.len());
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("shared lightmap composition"),
-            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(
-                cache_module().expect("lightmap composition shader"),
-            )),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[

@@ -9,6 +9,7 @@ use super::{
     PresentedEntity, SABER_BLACK,
 };
 use super::footsteps::{self, FootstepImpact, FootstepStages};
+use super::media_plan;
 use super::player_presenter::PlayerFxRequest;
 use super::saber_melt::SaberMelt;
 use crate::{
@@ -385,6 +386,8 @@ enum FxWorkerCommand {
     PlayDirClass { name: String, origin: [f32; 3], dir: [f32; 3], class: FxClass, owners: u32 },
     PlayAxis { name: String, origin: [f32; 3], axis: [[f32; 3]; 3], owners: u32 },
     Frame { saber_impact_fx: bool, runner_culling: bool, rate_limited: bool, reply: mpsc::SyncSender<(FxFrame, FxStats, f64)> },
+    /// `effects` register first and in order; whole `effect_prefixes` families
+    /// only fill the capacity left over.
     Preload { effects: Vec<String>, effect_prefixes: Vec<String>, sound_prefixes: Vec<String>, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>, reply: mpsc::SyncSender<CombatMedia> },
     RefreshAssets { reply: mpsc::SyncSender<Result<usize, String>> },
     Shutdown,
@@ -608,12 +611,16 @@ fn fx_worker_loop(rx: mpsc::Receiver<FxWorkerCommand>, assets: AssetSearchPath) 
                 let worker_ms = elapsed.as_secs_f64() * 1000.0;
                 let _ = reply.send((frame, worker.fx.stats(), worker_ms));
             }
-            FxWorkerCommand::Preload { mut effects, effect_prefixes, sound_prefixes, cancel, reply } => {
+            FxWorkerCommand::Preload { effects, effect_prefixes, sound_prefixes, cancel, reply } => {
+                // Effect slots left for names that first appear in play.
+                const NAMED_RESERVE: usize = 16;
+                const FAMILY_RESERVE: usize = 64;
                 let mut media = CombatMedia::default();
                 // Use the active VFS, including mod overrides. Prefixes are
                 // selected by weapon/power, never the entire effects tree.
                 let mut optional = Vec::new();
-                for path in worker.assets.names() {
+                let scan = !effect_prefixes.is_empty() || !sound_prefixes.is_empty();
+                for path in scan.then(|| worker.assets.names()).into_iter().flatten() {
                     if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                     if let Some(effect) = path.strip_prefix("effects/").and_then(|p| p.strip_suffix(".efx")) {
                         if effect_prefixes.iter().any(|prefix| effect.starts_with(prefix)) {
@@ -626,16 +633,16 @@ fn fx_worker_loop(rx: mpsc::Receiver<FxWorkerCommand>, assets: AssetSearchPath) 
                     }
                 }
                 optional.sort_unstable();
-                effects.extend(optional);
                 let mut seen = HashSet::new();
                 let mut roots = Vec::new();
-                for name in effects {
+                let named = effects.into_iter().map(|name| (name, NAMED_RESERVE));
+                for (name, reserve) in named.chain(optional.into_iter().map(|name| (name, FAMILY_RESERVE))) {
                     if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                     let name = name.replace('\\', "/");
                     let name = name.strip_prefix("effects/").unwrap_or(&name);
                     let name = name.strip_suffix(".efx").unwrap_or(name);
                     if !seen.insert(name.to_ascii_lowercase()) { continue; }
-                    if !worker.fx.can_preload_more() { break; }
+                    if !worker.fx.can_preload_more(reserve) { break; }
                     let id = worker.effect(name);
                     if id != 0 { roots.push(id); }
                 }
@@ -1100,6 +1107,12 @@ fn armed_tripmine_effect(time: i32, weapon: i32, flags: i32, bolt2: i32) -> Opti
     } else {
         Some("tripMine/laserMP")
     }
+}
+
+/// Effect names of these `CS_EFFECTS` indices, without `*` weather commands.
+fn server_effects(game: &ClientGameState, indices: impl IntoIterator<Item = i32>) -> Vec<String> {
+    indices.into_iter().filter_map(|index| game.effect_qpath(index))
+        .filter(|name| !name.is_empty() && !name.starts_with('*')).collect()
 }
 
 /// EV_PLAY_EFFECT's effectTypes_t table (cgs.effects registrations).
@@ -1832,10 +1845,25 @@ impl WeaponFx {
     pub fn preload_combat(&mut self, game: &ClientGameState, weapons: &[i32], force_mask: u32,
         flipkick: bool, flesh_marks: bool, drain_style: i32, sabers: &[jka_assets::saber::SaberDefinition],
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> (CombatMedia, mpsc::Receiver<CombatMedia>) {
-        let mut effects = Vec::<String>::new();
+        // Server effects and the fixed table come first, so weapon families
+        // cannot crowd out what the map itself plays.
+        let mut effects = server_effects(game, 1..64);
         let mut effect_prefixes = Vec::<String>::new();
         let mut sound_prefixes = Vec::<String>::new();
         let mut media = CombatMedia::default();
+        effects.extend(media_plan::fixed_effects(self.jk2_assets).iter().map(|name| (*name).to_owned()));
+        if !self.jk2_assets {
+            effects.extend(media_plan::PLAY_EFFECT_TYPES.filter_map(play_effect_type).map(str::to_owned));
+        }
+        media.shaders.extend(media_plan::fixed_shaders(self.jk2_assets).iter().map(|name| (*name).to_owned()));
+        media.sounds.extend(media_plan::fixed_sounds(self.jk2_assets));
+        let (chunks, break_sounds) = media_plan::break_media(game);
+        media.models.extend(chunks);
+        media.sounds.extend(break_sounds);
+        if !self.jk2_assets { media.models.extend(media_plan::gib_models(self.blood_mode)); }
+        for vehicle in game.vehicle_registration_order() {
+            effects.extend(self.vehicle_weapon_media(vehicle, &mut media));
+        }
         for &weapon in weapons {
             let (fx, sound) = match weapon {
                 1 => ("stunbaton", "baton"), 2 => ("melee", "melee"),
@@ -1898,17 +1926,7 @@ impl WeaponFx {
                 media.shaders.extend(["gfx/damage/rivetmark", "gfx/effects/saberDamageGlow"].map(str::to_owned));
             }
             if flesh_marks { media.shaders.insert("gfx/damage/saberglowmark".into()); }
-            for saber in sabers {
-                media.sounds.extend([&saber.sound_on, &saber.sound_off, &saber.sound_loop].into_iter().filter(|name| !name.is_empty()).cloned());
-                for group in [&saber.swing_sounds, &saber.hit_sounds, &saber.hit2_sounds, &saber.block_sounds, &saber.block2_sounds] {
-                    media.sounds.extend(group.iter().flatten().cloned());
-                }
-                effects.extend([&saber.blade_effect, &saber.blade_effect2].into_iter().filter_map(|name| name.clone()));
-                if self.saber_impact_fx {
-                    effects.extend([&saber.block_effect, &saber.block_effect2, &saber.hit_person_effect, &saber.hit_person_effect2, &saber.hit_other_effect, &saber.hit_other_effect2].into_iter().filter_map(|name| name.clone()));
-                }
-                if flesh_marks { media.shaders.extend([&saber.g2_marks_shader, &saber.g2_marks_shader2].into_iter().filter_map(|name| name.clone())); }
-            }
+            effects.extend(self.saber_definition_media(sabers, flesh_marks, &mut media));
         }
         if flipkick || weapons.contains(&2) {
             effect_prefixes.push("melee/".into());
@@ -1941,15 +1959,63 @@ impl WeaponFx {
         if force_mask & (1 << 13) == 0 && drain_style != 0 {
             effects.extend(if drain_style == 1 { ["mp/drain", "mp/drainwide"] } else { ["mp/drain_japro", "mp/drainwide_japro"] }.map(str::to_owned));
         }
-        // Registered server effects may be map-specific or mod-granted weapons.
-        for index in 1..64 {
-            if let Some(name) = game.effect_qpath(index) {
-                if !name.starts_with('*') && !name.is_empty() { effects.push(name); }
-            }
-        }
         let (reply, rx) = mpsc::sync_channel(1);
         let _ = self.worker_tx.send(FxWorkerCommand::Preload { effects, effect_prefixes, sound_prefixes, cancel, reply });
         (media, rx)
+    }
+
+    /// The same registration for names that arrive in play: `CS_EFFECTS`
+    /// indices, vehicles and sabers from changed configstrings. `None` when
+    /// there is no effect to register.
+    pub fn preload_registrations(&mut self, game: &ClientGameState, effects: impl IntoIterator<Item = i32>,
+        vehicles: &[String], sabers: &[jka_assets::saber::SaberDefinition], flesh_marks: bool,
+        media: &mut CombatMedia, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>)
+        -> Option<mpsc::Receiver<CombatMedia>> {
+        let mut effects = server_effects(game, effects);
+        if !effects.is_empty() {
+            let (chunks, break_sounds) = media_plan::break_media(game);
+            media.models.extend(chunks);
+            media.sounds.extend(break_sounds);
+        }
+        for vehicle in vehicles { effects.extend(self.vehicle_weapon_media(vehicle, media)); }
+        effects.extend(self.saber_definition_media(sabers, flesh_marks, media));
+        if effects.is_empty() { return None; }
+        let (reply, rx) = mpsc::sync_channel(1);
+        let _ = self.worker_tx.send(FxWorkerCommand::Preload { effects, effect_prefixes: Vec::new(),
+            sound_prefixes: Vec::new(), cancel, reply });
+        Some(rx)
+    }
+
+    /// Media of authored `.sab` overrides; returns their effects.
+    fn saber_definition_media(&self, sabers: &[jka_assets::saber::SaberDefinition], flesh_marks: bool,
+        media: &mut CombatMedia) -> Vec<String> {
+        let mut effects = Vec::new();
+        for saber in sabers {
+            media.sounds.extend([&saber.sound_on, &saber.sound_off, &saber.sound_loop].into_iter().filter(|name| !name.is_empty()).cloned());
+            for group in [&saber.swing_sounds, &saber.hit_sounds, &saber.hit2_sounds, &saber.block_sounds, &saber.block2_sounds] {
+                media.sounds.extend(group.iter().flatten().cloned());
+            }
+            effects.extend([&saber.blade_effect, &saber.blade_effect2].into_iter().filter_map(|name| name.clone()));
+            if self.saber_impact_fx {
+                effects.extend([&saber.block_effect, &saber.block_effect2, &saber.hit_person_effect, &saber.hit_person_effect2, &saber.hit_other_effect, &saber.hit_other_effect2].into_iter().filter_map(|name| name.clone()));
+            }
+            if flesh_marks { media.shaders.extend([&saber.g2_marks_shader, &saber.g2_marks_shader2].into_iter().filter_map(|name| name.clone())); }
+        }
+        effects
+    }
+
+    /// The `.vwp` media of every weapon a vehicle registers; returns its effects.
+    fn vehicle_weapon_media(&self, vehicle: &str, media: &mut CombatMedia) -> Vec<String> {
+        let mut effects = Vec::new();
+        let mut names = Vec::new();
+        self.vehicle_definitions.register_weapons_for_vehicle(vehicle, &mut names);
+        for weapon in names.iter().filter_map(|name| self.vehicle_definitions.weapon_definition(name)) {
+            effects.extend([&weapon.muzzle_fx, &weapon.shot_fx, &weapon.impact_fx].into_iter().flatten().cloned());
+            media.models.extend(weapon.model.clone());
+            media.sounds.extend(weapon.loop_sound.clone());
+            media.shaders.extend(weapon.g2_mark_shader.clone());
+        }
+        effects
     }
 
     pub fn retry_failed_assets(&mut self) -> Result<usize, String> {

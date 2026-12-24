@@ -96,9 +96,7 @@ impl ProjectionGpu {
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("View projection pipeline layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("View projection"), source: wgpu::ShaderSource::Wgsl(include_str!("view_projection.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline = UiShader::ViewProjection.render(device, &wgpu::RenderPipelineDescriptor {
             label: Some("View projection"), layout: Some(&pl),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },

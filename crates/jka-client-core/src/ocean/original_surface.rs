@@ -533,7 +533,7 @@ struct SurfaceSlot {
 
 impl SurfaceSlot {
     /// Colour passes: ready, admitted (or a qualified horizon) and not absorbed.
-    fn drawn(&self, admitted: u8, index: usize) -> bool {
+    fn drawn(&self, admitted: super::OceanSlotMask, index: usize) -> bool {
         self.ready && !self.absorbed && (admitted >> index & 1 != 0 || self.horizon)
     }
 }
@@ -1047,6 +1047,7 @@ impl OceanGpu {
     }
 
     pub fn original_surface_ready(&self, target: (u32, u32, u32, wgpu::TextureFormat)) -> bool {
+        if self.settings.backend == 4 { return self.tidewater_ready((target.2, target.3)); }
         self.settings.backend != 2 || self.blue_water.as_ref()
             .and_then(|blue| blue.original_surface.as_ref())
             .is_some_and(|surface| surface.config.can_reuse_renderer(SurfaceConfig::new(target, self.settings)))
@@ -1078,7 +1079,7 @@ impl OceanGpu {
         frame: u32,
         show_wireframe: bool,
         pvs: &[Option<OceanPvsTileMask>; OCEAN_MAX_SURFACES],
-        sky_pvs_mask: u8,
+        sky_pvs_mask: super::OceanSlotMask,
         sky_faces: Option<[&wgpu::TextureView; 6]>,
         water_distance: &wgpu::TextureView,
         camera_water_surface: f32,
@@ -1105,7 +1106,7 @@ impl OceanGpu {
     ) {
         if self.settings.backend == 4 {
             self.prepare_tidewater(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
-                sky_faces, sky_environment, sky_light, cloud, seconds, camera_water_surface, shore_timer);
+                sky_faces, sky_environment, sky_light, cloud, seconds, camera_water_surface, ninja_actors, ninja_load, shore_timer);
             return;
         }
         if self.settings.backend == 3 {
@@ -1211,7 +1212,7 @@ impl OceanGpu {
             // The Godot path gates sky continuation by the current camera's
             // BSP cluster. Merely having a sky contact on the map is NOT enough.
             let extension = (self.sky_extend_enabled
-                && index < 8 && sky_pvs_mask & (1u8 << index) != 0)
+                && sky_pvs_mask & (1 << index) != 0)
                 .then_some(self.sky_extend_regions[index])
                 .flatten();
             // The original native draw previously fell back to an unrestricted
@@ -1980,7 +1981,7 @@ impl OceanGpu {
 
     /// Debug counts reflect exactly the ready native slots admitted by the
     /// unified water pass, including sky-horizon continuation draws.
-    pub fn original_adaptive_mesh_counts(&self, admitted: u8) -> (u64, u64, u32, u32) {
+    pub fn original_adaptive_mesh_counts(&self, admitted: super::OceanSlotMask) -> (u64, u64, u32, u32) {
         let Some(renderer) = self.blue_water.as_ref().and_then(|blue| blue.original_surface.as_ref())
             else { return (0, 0, 0, 0); };
         let mut baseline = 0u64;
@@ -2027,19 +2028,19 @@ impl OceanGpu {
 
     /// Capture readiness is a resource property, unlike the current camera's
     /// pruned mesh/visibility. A pool becoming ready invalidates a face sweep.
-    pub fn capture_ninja_ready_mask(&self) -> u8 {
+    pub fn capture_ninja_ready_mask(&self) -> super::OceanSlotMask {
         let Some(surface) = self.blue_water.as_ref()
             .and_then(|blue| blue.original_surface.as_ref()) else { return 0; };
         if surface.config.ninja_mode == 0 { return 0; }
         let Some(ninja) = surface.ninja.as_ref() else { return 0; };
         // slot.ready is reset per view, so use the retained material binding.
         (0..surface.slots.len()).fold(0, |mask, index| {
-            if ninja.group(index).is_some() { mask | (1u8 << index) } else { mask }
+            if ninja.group(index).is_some() { mask | (1 << index) } else { mask }
         })
     }
 
     /// Pools with a prepared Ocean2 replacement for their authored water.
-    pub fn ninja_surface_owners(&self) -> u8 {
+    pub fn ninja_surface_owners(&self) -> super::OceanSlotMask {
         let Some(surface) = self.blue_water.as_ref()
             .and_then(|blue| blue.original_surface.as_ref()) else { return 0; };
         if surface.config.ninja_mode == 0 {
@@ -2049,7 +2050,7 @@ impl OceanGpu {
             if slot.as_ref().is_some_and(|slot| slot.ready
                 && slot.pruned.as_ref().is_some_and(|mesh| mesh.count != 0))
             {
-                owners | (1u8 << index)
+                owners | (1 << index)
             } else {
                 owners
             }
@@ -2427,7 +2428,7 @@ impl OceanGpu {
     }
 
     /// r_showtris OCEAN: draw the Blue Water clipmap. Uses the same admitted surfaces and selected first/outer LOD.
-    pub fn draw_original_wireframe<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: u8) {
+    pub fn draw_original_wireframe<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: super::OceanSlotMask) {
         if self.settings.backend == 3 {
             if let Some(lakes) = &self.lakes { lakes.draw_wireframe(pass, admitted); }
             return;
@@ -2458,7 +2459,7 @@ impl OceanGpu {
 
     /// Execute the expensive *original* material once per coarse pixel.
     /// Subsequent full-resolution geometry uses a cheap upscaler fragment.
-    pub fn encode_reduced_original_surface(&self, encoder: &mut wgpu::CommandEncoder, admitted: u8) {
+    pub fn encode_reduced_original_surface(&self, encoder: &mut wgpu::CommandEncoder, admitted: super::OceanSlotMask) {
         let Some(blue) = self.blue_water.as_ref() else { return; };
         let Some(renderer) = blue.original_surface.as_ref() else { return; };
         let (Some(target), Some(pipeline)) = (renderer.reduced.as_ref(), renderer.pipeline.reduced_pipeline.as_ref()) else { return; };
@@ -2495,7 +2496,7 @@ impl OceanGpu {
 
     /// The reduced image represents one water plane. Multiple ready pools can
     /// overlap in screen space, so use direct shading in those frames.
-    pub fn encode_coast_adaptive(&mut self, encoder: &mut wgpu::CommandEncoder, admitted: u8,
+    pub fn encode_coast_adaptive(&mut self, encoder: &mut wgpu::CommandEncoder, admitted: super::OceanSlotMask,
         camera: &crate::camera::Camera,
     ) -> Option<usize> {
         if !self.settings.ninja_coast_adaptive || self.settings.ninja_coast_deep_water <= 0.0
@@ -2554,7 +2555,7 @@ impl OceanGpu {
         Some(index)
     }
 
-    pub fn draw_original_near_detail<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: u8) {
+    pub fn draw_original_near_detail<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: super::OceanSlotMask) {
         let Some(blue) = self.blue_water.as_ref() else { return; };
         let Some(renderer) = blue.original_surface.as_ref() else { return; };
         let Some(pipeline) = renderer.pipeline.near_pipeline.as_ref() else { return; };
@@ -2578,7 +2579,7 @@ impl OceanGpu {
     pub fn draw_original_surfaces<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
-        admitted: u8,
+        admitted: super::OceanSlotMask,
         coast_adaptive: Option<usize>,
     ) -> (u32, u32, u64) {
         if let Some(lakes) = &self.lakes { return lakes.draw(pass, admitted); }

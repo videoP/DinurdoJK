@@ -747,19 +747,6 @@ pub(in crate::renderer) fn program_variant(
     }
 }
 
-/// Balanced-brace extraction keeps generated entries on the checked-in shading
-/// equations. Missing anchors fail loudly instead of silently changing output.
-fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
-    let start = source
-        .find(&format!("fn {name}("))
-        .expect("world shader function anchor");
-    let open = start
-        + source[start..]
-            .find('{')
-            .expect("world shader function body");
-    braced_body(&source[open + 1..]).expect("unterminated world shader function")
-}
-
 /// The source starts immediately after an opening brace.
 pub(super) fn braced_body(source: &str) -> Option<&str> {
     let mut depth = 1;
@@ -776,272 +763,7 @@ pub(super) fn braced_body(source: &str) -> Option<&str> {
     None
 }
 
-fn replace_function_body(source: &mut String, name: &str, replacement: &str) {
-    let body = function_body(source, name);
-    let start = body.as_ptr() as usize - source.as_ptr() as usize;
-    let end = start + body.len();
-    source.replace_range(start..end, replacement);
-}
-
-/// Reuse each authored tcMod equation but emit the actual sequence without a
-/// uniform loop or opcode interpreter. Parameters stay in the material buffer.
-fn specialized_tc_mods(source: &str, recipe: VertexRecipe) -> String {
-    use std::fmt::Write;
-    let original = function_body(source, "apply_tc_mods");
-    let begin = original
-        .find("        let a = material.mods")
-        .expect("tcMod operation anchor");
-    let end = original
-        .rfind("    }\n    return uv;")
-        .expect("tcMod loop end");
-    let operation = &original[begin..end];
-    let mut body = String::from("\n    var uv = base_uv;\n    let time = shader_stage_time();\n");
-    for (i, kind) in recipe.tc_mods.into_iter().enumerate() {
-        if kind == 0 {
-            continue;
-        }
-        let anchor = format!("if (kind == {kind}u) {{");
-        let start = operation.find(&anchor).expect("authored tcMod opcode");
-        let open = start + anchor.len();
-        let mut depth = 1;
-        let mut close = open;
-        for (offset, byte) in operation.as_bytes()[open..].iter().enumerate() {
-            match byte {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                _ => {}
-            }
-            if depth == 0 {
-                close = open + offset;
-                break;
-            }
-        }
-        let fixed = operation[open..close]
-            .replace("u32(b.y + 0.5)", &format!("{}u", recipe.stretch_funcs[i]));
-        let _ = writeln!(
-            body,
-            "    {{\nlet a = material.mods[{}u];\nlet b = material.mods[{}u];\n{fixed}\n    }}",
-            i * 2,
-            i * 2 + 1
-        );
-    }
-    body.push_str("    return uv;\n");
-    body
-}
-
-/// Source generation is bounded by encountered normalized recipes. The module
-/// retains reusable helper definitions; only the generated entries are compiled.
-// Compose only the live receiver. The GI-off Naga input and every GI-off
-// generated source are byte-for-byte unchanged.
-fn compose_live_gi_receiver(mut source: String) -> String {
-    const STUB: &str = "fn rc_receiver_covered(input: VertexOut) -> bool { return false; }";
-    const ADD: &str = "        if ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u {";
-    assert_eq!(source.matches(STUB).count(), 1, "live GI coverage anchor");
-    assert_eq!(source.matches(ADD).count(), 1, "live GI shading anchor");
-    source = source.replacen(STUB, include_str!("live_gi_receiver.wgsl"), 1);
-    source.replacen(ADD, concat!(
-        "        if (ENABLE_VOXEL_GI) {\n",
-        "            base = vec4<f32>(base.rgb + live_gi_indirect(input, albedo, surface_uv, weather, shared_frame, shared_pbr), base.a);\n",
-        "        }\n",
-        "        if ENABLE_CACHED_WORLD_GI && cached_world_debug_mode() != 0u && camera.render_flags.x == 0u {"), 1)
-}
-
-/// `vs_generated` emits the same line itself (see `generated_source`).
-fn compose_live_gi_vertex(mut source: String) -> String {
-    for surface in ["0xffffffffu", "legacy_dlight_surface_id"] {
-        // The AO line tells the main entries from `sky_vertex`, which has no vertex index.
-        let call = format!("    var output = world_vertex(input, instance_index, {surface});\n");
-        const AO: &str = "    let ao_uv = static_ao_vertex_uv(vertex_index, instance_index);\n";
-        let anchor = format!("{call}{AO}");
-        assert_eq!(source.matches(&anchor).count(), 1, "live GI vertex anchor");
-        source = source.replacen(&anchor, &format!("{call}    if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5) {{\n\
-            output.sky_dir_ao = vec4<f32>(material_gi_vertex_coord(vertex_index, instance_index), output.sky_dir_ao.w);\n    }}\n{AO}"), 1);
-    }
-    source
-}
-
-/// The raster Lean WGSL module with the live GI receiver, which its override
-/// compiles out when off. The fallback for every world stage except the ocean.
-pub(in crate::renderer) fn lean_world_source() -> String {
-    let source = crate::renderer::compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")))
-        .replace("\r\n", "\n");
-    with_live_gi(source)
-}
-
-/// Splice the live GI receiver into a composed Lean WGSL module, raster or RT.
-pub(in crate::renderer) fn with_live_gi(source: String) -> String {
-    compose_live_gi_vertex(compose_live_gi_receiver(source))
-}
-
-pub(in crate::renderer) fn generated_source(
-    v: WorldShaderVariantKey,
-    m: MaterialFragmentKey,
-) -> String {
-    use std::fmt::Write;
-    let mut source = crate::renderer::compose_world_shader(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")))
-        .replace("\r\n", "\n");
-    if v.live_gi {
-        source = compose_live_gi_receiver(source);
-    }
-    let mods = specialized_tc_mods(&source, m.vertex_recipe);
-    replace_function_body(&mut source, "apply_tc_mods", &mods);
-    let uv = match m.tc_gen {
-        0 => "input.uv".to_owned(),
-        1 => "input.lightmap_uv".to_owned(),
-        2 => "vec2<f32>(dot(input.position, material.vector_s.xyz), dot(input.position, material.vector_t.xyz))".to_owned(),
-        3 => "vec2<f32>(0.5 - reflected.z * 0.5, 0.5 - reflected.y * 0.5)".to_owned(),
-        _ => panic!("unsupported generated tcGen"),
-    };
-    let environment = if m.tc_gen == 3 {
-        "let n = normalize(input.normal);\nlet view = normalize(camera.camera_pos_time.xyz - input.position);\nlet reflected = reflect(-view, n);"
-    } else {
-        ""
-    };
-    replace_function_body(
-        &mut source,
-        "generated_uv",
-        &format!("\n{environment}\nreturn apply_tc_mods({uv}, input.position);\n"),
-    );
-    source = source
-        .replace(
-            "material.wave_funcs.x",
-            &format!("{}u", m.vertex_recipe.wave_funcs[0]),
-        )
-        .replace(
-            "material.wave_funcs.y",
-            &format!("{}u", m.vertex_recipe.wave_funcs[1]),
-        );
-
-    let GeneratedInterface { enhanced, has_wave, needs_color, needs_lm, needs_position, baked, fields } =
-        GeneratedInterface::new(v, m);
-    // Baked relight reads the per-surface sun fit resolved in the vertex stage
-    // from the surface-id stream (`world_vertex`), exactly like vs_main_legacy.
-    if has_wave {
-        // Additive source modulation uses the same rgbGen waveform already
-        // carried from the vertex shader. Do not re-run wave_value in the FS:
-        // generated stage programs intentionally evaluate it only in the VS.
-        let additive_wave_eval = format!(
-            // rgb_wave_glow == rgb_wave_color whenever this legacy path runs
-            // (JK2 encoded color disables it), so the VS value is exact.
-            "wave = rgb_wave_glow({}u, material.wave_rgb, shader_stage_time());",
-            m.vertex_recipe.wave_funcs[0],
-        );
-        assert!(source.contains(&additive_wave_eval), "additive waveform must remain vertex-only");
-        source = source.replace(&additive_wave_eval, "wave = generated_wave_color.x;");
-        // Keep the exact wave evaluator, including remap/clamp time, in the VS.
-        // A flat varying carries its per-stage result to the existing FS helper.
-        source = source.replacen("fn apply_wave_gens(", "fn vertex_wave_gens(", 1);
-        source.push_str("\nvar<private> generated_wave_color: vec4<f32>;\nfn apply_wave_gens(color: vec4<f32>) -> vec4<f32> {\nvar out = color;\nif ((material_flags() & MATERIAL_FLAG_RGB_WAVE) != 0u) { out = vec4<f32>(generated_wave_color.rgb, out.a); }\nif ((material_flags() & MATERIAL_FLAG_ALPHA_WAVE) != 0u) { out.a = generated_wave_color.a; }\nreturn out;\n}\n");
-    }
-    let mut generated = String::from(
-        "\nstruct GeneratedVertexOut {\n@builtin(position) @invariant clip_position: vec4<f32>,\n",
-    );
-    for (location, (name, ty)) in fields.iter().enumerate() {
-        let flat = if GeneratedInterface::flat(name, ty) {
-            "@interpolate(flat) "
-        } else {
-            ""
-        };
-        let _ = writeln!(generated, "@location({location}) {flat}{name}: {ty},");
-    }
-    let surface_id_input = if baked { "@location(6) legacy_dlight_surface_id: u32, " } else { "" };
-    let _ = writeln!(generated, "}};\n@vertex fn vs_generated(input: VertexIn, {surface_id_input}@builtin(instance_index) instance_index: u32, @builtin(vertex_index) vertex_index: u32) -> GeneratedVertexOut {{\nvar output: GeneratedVertexOut;");
-    if enhanced {
-        let surface_id = if baked { "legacy_dlight_surface_id" } else { "0xffffffffu" };
-        let _ = writeln!(generated, "let surface = world_vertex(input, instance_index, {surface_id});\noutput.clip_position = surface.clip_position;");
-        for (name, _) in &fields {
-            if *name != "wave_color" {
-                let _ = writeln!(generated, "output.{name} = surface.{name};");
-            }
-        }
-    } else {
-        generated.push_str("output.clip_position = camera.view_proj * vec4<f32>(input.position, 1.0);\noutput.uv = generated_uv(input);\n");
-        if needs_lm {
-            generated.push_str("output.lightmap_uv = input.lightmap_uv;\n");
-        }
-        if needs_color {
-            generated.push_str("output.color = input.color;\nif ((material_flags_w() & MATERIAL_FLAG_WORLD_SPECULAR_ALPHA) != 0u) { output.color.a = world_specular_alpha(input.position, input.normal, camera.camera_pos_time.xyz); }\n");
-        }
-        if needs_position {
-            generated.push_str("output.world_position = input.position;\n");
-        }
-        if v.legacy_fog {
-            generated.push_str("output.fog_row = local_fog_row(input.position);\n");
-        }
-        if v.static_bsp_ao {
-            generated.push_str("output.sky_dir_ao = vec4<f32>(vec3<f32>(0.0), input.static_ao);\n");
-        }
-    }
-    if v.live_gi {
-        generated.push_str("if (ENABLE_VOXEL_GI && voxel_gi.origin_enabled.w > 4.5) { output.sky_dir_ao = vec4<f32>(material_gi_vertex_coord(vertex_index, instance_index), output.sky_dir_ao.w); }\n");
-    }
-    if fields.iter().any(|(name, _)| *name == "static_ao_uv") {
-        generated.push_str("let ao_uv = static_ao_vertex_uv(vertex_index, instance_index);\nif (ao_uv.x >= 0.0) { output.static_ao_uv = ao_uv; output.sky_dir_ao.w = 3.0; }\n");
-    }
-    if has_wave {
-        generated.push_str("output.wave_color = vertex_wave_gens(vec4<f32>(1.0));\n");
-    }
-    generated.push_str("return output;\n}\n@fragment fn fs_generated(input: GeneratedVertexOut) -> @location(0) vec4<f32> {\n");
-    if has_wave {
-        generated.push_str("generated_wave_color = input.wave_color;\n");
-    }
-    if enhanced {
-        generated
-            .push_str("var surface: VertexOut;\nsurface.clip_position = input.clip_position;\n");
-        for (name, _) in &fields {
-            if *name != "wave_color" {
-                let _ = writeln!(generated, "surface.{name} = input.{name};");
-            }
-        }
-        let entry = if v.legacy_fog {
-            "fs_main_legacy_fog"
-        } else {
-            "fs_main"
-        };
-        generated.push_str(
-            &function_body(&source, entry)
-                .replace("input.", "surface.")
-                .replace("shade_surface(input)", "shade_surface(surface)"),
-        );
-    } else {
-        let mut body = function_body(&source, "fs_world_minimal").to_owned();
-        if !v.legacy_fog {
-            body = body.replace("input.fog_row", "0.0");
-        }
-        body = body
-            .replace(
-                "input.world_ao.xyz",
-                if needs_position {
-                    "input.world_position"
-                } else {
-                    "vec3<f32>(0.0)"
-                },
-            )
-            .replace(
-                "input.world_ao.w",
-                if v.static_bsp_ao {
-                    "input.sky_dir_ao.w"
-                } else {
-                    "1.0"
-                },
-            );
-        if !fields.iter().any(|(name, _)| *name == "static_ao_uv") {
-            body = body.replace("input.static_ao_uv", "vec2<f32>(-1.0)");
-        }
-        if !needs_color {
-            body = body.replace("input.color", "vec4<f32>(1.0)");
-        }
-        if !needs_lm {
-            body = body.replace("input.lightmap_uv", "vec2<f32>(-1.0)");
-        }
-        generated.push_str(&body);
-    }
-    generated.push_str("\n}\n");
-    source.push_str(&generated);
-    source
-}
-
-/// Both compilers must agree on the ordered locations and interpolation.
+/// The varyings of a generated stage pair, in location order.
 pub(super) struct GeneratedInterface {
     pub enhanced: bool,
     pub has_wave: bool,
@@ -1089,9 +811,7 @@ impl GeneratedInterface {
     }
 }
 
-/// Source-shape key: exactly the properties `generated_source` reads. This
-/// allows cheap reuse before formatting the complete ~world WGSL module for
-/// another material that differs only in uniforms/PSO override constants.
+/// What a generated stage reads of its variant and material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct GeneratedShape {
     variant: WorldShaderVariantKey,
@@ -1120,107 +840,33 @@ impl GeneratedShape {
     }
 }
 
-#[derive(Default)]
-pub(in crate::renderer) struct ProgramModules {
-    final_identity: std::sync::Arc<super::shader_input::FinalIdentityCache>,
-    /// Stage 1: structural cache, avoids rebuilding WGSL source altogether.
-    shapes: std::sync::Mutex<std::collections::HashMap<GeneratedShape, wgpu::ShaderModule>>,
-    /// Stage 2: *exact* generated WGSL. Different structural keys can still
-    /// produce byte-identical source. Only the PSO has distinct constants.
-    modules: std::sync::Mutex<std::collections::HashMap<String, wgpu::ShaderModule>>,
-}
-
-impl ProgramModules {
-    pub fn with_final_identity(final_identity: std::sync::Arc<super::shader_input::FinalIdentityCache>) -> Self {
-        Self { final_identity, ..Self::default() }
+/// The specialized base-pass PSO of one material.
+pub(in crate::renderer) fn material_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    variant: WorldShaderVariantKey,
+    key: PipelineKey,
+    material: MaterialFragmentKey,
+    // Display-space target (legacy_blend); every world entry honours it.
+    encoded_blend: bool,
+) -> wgpu::RenderPipeline {
+    let effective = program_variant(variant, material);
+    let minimal = uses_minimal_entry(material);
+    let traced = crate::pipeline_jobs::pipeline_trace_enabled();
+    let thread_id = std::thread::current().id();
+    if traced {
+        println!("[WORLD SPECIALIZED REQUEST BEGIN] thread={thread_id:?} key={key:?} material={material:?} variant={effective:?} format={format:?} samples={samples} minimal={minimal}");
     }
-    /// `original` is the variant family's module and `lean` is bsp_lean.wgsl.
-    pub fn shader(
-        &self,
-        device: &wgpu::Device,
-        original: &wgpu::ShaderModule,
-        lean: &wgpu::ShaderModule,
-        v: WorldShaderVariantKey,
-        m: MaterialFragmentKey,
-    ) -> wgpu::ShaderModule {
-        match m.program {
-            StageProgram::Specialized => return original.clone(),
-            StageProgram::GeneratedBasic | StageProgram::GeneratedEnhanced => {}
-            _ => return lean.clone(),
-        }
-        // This only runs on the world-pipeline compilation path, never when
-        // submitting draws. Serialize a module miss so concurrent PSO workers
-        // cannot redundantly parse/compile one shader module.
-        let shape = GeneratedShape::new(v, m);
-        let mut shapes = self.shapes.lock().unwrap();
-        if let Some(existing) = shapes.get(&shape) {
-            return existing.clone();
-        }
-        let source = generated_source(v, m);
-        let mut modules = self.modules.lock().unwrap();
-        let module = if let Some(existing) = modules.get(source.as_str()) {
-            existing.clone()
-        } else {
-            let compiled = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("JKA canonical generated world stage recipe"),
-                source: wgpu::ShaderSource::Wgsl(source.clone().into()),
-            });
-            modules.insert(source, compiled.clone());
-            compiled
-        };
-        shapes.insert(shape, module.clone());
-        module
+    let pipeline = crate::renderer::create_world_pipeline_specialized(
+        device, layout, format, key, samples, effective.legacy_fog, false, Some(effective),
+        false, false, Some(material), minimal, false, encoded_blend, false, None,
+    );
+    if traced {
+        println!("[WORLD SPECIALIZED REQUEST END] thread={thread_id:?}");
     }
-
-    pub fn module_count(&self) -> (usize, usize) {
-        (self.shapes.lock().unwrap().len(), self.modules.lock().unwrap().len())
-    }
-
-    pub fn pipeline(
-        &self,
-        device: &wgpu::Device,
-        layout: &wgpu::PipelineLayout,
-        original: &wgpu::ShaderModule,
-        lean: &wgpu::ShaderModule,
-        format: wgpu::TextureFormat,
-        samples: u32,
-        variant: WorldShaderVariantKey,
-        key: PipelineKey,
-        material: MaterialFragmentKey,
-        // Display-space target (legacy_blend); every world entry honours it.
-        encoded_blend: bool,
-    ) -> wgpu::RenderPipeline {
-        let effective = program_variant(variant, material);
-        let shader = self.shader(device, original, lean, effective, material);
-        let minimal = uses_minimal_entry(material);
-        let traced = crate::pipeline_jobs::pipeline_trace_enabled();
-        let thread_id = std::thread::current().id();
-        if traced {
-            println!("[WORLD SPECIALIZED REQUEST BEGIN] thread={thread_id:?} key={key:?} material={material:?} variant={effective:?} format={format:?} samples={samples} minimal={minimal}");
-        }
-        let pipeline = crate::renderer::create_world_pipeline_specialized(
-            device,
-            layout,
-            &shader,
-            format,
-            key,
-            samples,
-            effective.legacy_fog,
-            false,
-            Some(effective),
-            false,
-            None,
-            Some(material),
-            minimal,
-            false,
-            encoded_blend,
-            Some(&self.final_identity), None,
-        );
-        if traced {
-            println!("[WORLD SPECIALIZED REQUEST END] thread={thread_id:?}");
-        }
-        pipeline
-    }
+    pipeline
 }
 
 #[cfg(test)]

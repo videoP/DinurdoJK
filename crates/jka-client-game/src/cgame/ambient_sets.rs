@@ -71,6 +71,15 @@ fn two_ints<'a>(mut tokens: impl Iterator<Item = &'a str>) -> Option<(i32, i32)>
 }
 
 impl AmbientSets {
+    /// Every wave of one set, for registration (TaystJK CG_AS_Register ->
+    /// `AS_AddPrecacheEntry`), and whether it is a brush-model set, which plays
+    /// even with ambience switched off.
+    pub fn waves(&self, name: &str) -> Option<(bool, impl Iterator<Item = &str>)> {
+        let set = self.sets.get(&name.to_ascii_lowercase())?;
+        Some((set.kind == SetKind::BModel,
+            set.sub_waves.iter().chain(&set.looped_wave).map(String::as_str)))
+    }
+
     pub fn parse(text: &str) -> Self {
         let mut sets: HashMap<String, AmbientSet> = HashMap::new();
         let mut current: Option<String> = None;

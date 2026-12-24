@@ -196,10 +196,7 @@ impl LightningGpu {
                 count: None,
             })).collect::<Vec<_>>(),
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA 3D lightning compute"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("lightning_compute.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("JKA 3D lightning compute pipeline layout"),
             bind_group_layouts: &[Some(camera_layout), Some(&layout)],

@@ -4,27 +4,6 @@ use crate::renderer::{
     RenderError, Renderer,
 };
 
-// Isolated character previews share gameplay-format scene/MSAA pipelines.
-// When gameplay uses FP16 (or DLSS renders below display resolution), a
-// fullscreen sampling pass handles presentation without changing any PSOs.
-const PREVIEW_PRESENT_WGSL: &str = r#"
-@group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var samp: sampler;
-struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
-@vertex fn vs_main(@builtin(vertex_index) i: u32) -> Out {
-    let p = array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));
-    var v: Out;
-    v.position = vec4(p[i],0.0,1.0);
-    v.uv = vec2(p[i].x * 0.5 + 0.5, 0.5 - p[i].y * 0.5);
-    return v;
-}
-@fragment fn fs_main(v: Out) -> @location(0) vec4<f32> {
-    // Source sRGB is decoded by sampling; presentation sRGB is encoded by
-    // the attachment. FP16 input remains scene-linear without an extra gamma.
-    return textureSample(source, samp, v.uv);
-}
-"#;
-
 pub(in crate::renderer) struct PreviewPresent {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
@@ -65,10 +44,7 @@ impl PreviewPresent {
             label: Some("Profile display conversion pipeline layout"),
             bind_group_layouts: &[Some(&layout)], immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Profile display conversion shader"),
-            source: wgpu::ShaderSource::Wgsl(PREVIEW_PRESENT_WGSL.into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline = crate::renderer::ui_slang::UiShader::PreviewPresent.render(device, &wgpu::RenderPipelineDescriptor {
             label: Some("Profile display conversion"), layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"),

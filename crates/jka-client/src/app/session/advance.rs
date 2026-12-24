@@ -811,6 +811,7 @@ impl GameSession {
                 continuity: self.presented_player_state.as_ref().and_then(|ps| ps.field_i32("eFlags")).unwrap_or(0) & 8,
                 grounded: self.presented_player_state.as_ref().and_then(|ps| ps.field_i32("groundEntityNum"))
                     .is_some_and(|ground| ground != jka_movement::ENTITY_NONE),
+                size: 1.0,
             });
         }
         // Players first: NPCs only take the slots they leave free.
@@ -832,6 +833,7 @@ impl GameSession {
                 time_ms: target_server_time, continuity: entity.state.field_i32("eFlags").unwrap_or(0) & 8,
                 // A field at 0 (the world) is not always sent.
                 grounded: entity.state.field_i32("groundEntityNum").unwrap_or(0) != jka_movement::ENTITY_NONE,
+                size: 1.0,
             });
         }
         }
@@ -848,6 +850,7 @@ impl GameSession {
             records.clear();
             records.extend(actors.iter().map(|a| a.ninja_sample()));
             let wake_enabled = jka_river::river_ninja::wake_enabled();
+            const TR_SINE: i32 = 5;
             for entity in &self.presented_entities {
                 let kind = match entity.presentation_kind() {
                     // Rancors, vehicles and other NPCs have their own hull, not the player's.
@@ -863,6 +866,9 @@ impl GameSession {
                         }
                         continue;
                     }
+                    // func_bobbing (TR_SINE): moored boats and buoys ride the water, they do not plough it.
+                    EntityPresentationKind::Mover if !fog_requested
+                        && entity.state.field_i32("pos.trType") == Some(TR_SINE) => continue,
                     EntityPresentationKind::Mover => ActorKind::Mover,
                     EntityPresentationKind::Missile => ActorKind::Missile,
                     _ => continue,
@@ -889,7 +895,10 @@ impl GameSession {
                             let extent: [f32; 3] = std::array::from_fn(|i| (0..3).map(|j| axis[j][i].abs() * half[j]).sum());
                             // Beyond this size one round brush would push the whole wake window.
                             const MAX_WAKE_RADIUS: f32 = 512.0;
-                            let wake = wake_enabled && entity.state.field_i32("pos.trType").unwrap_or(0) != 0
+                            // Scripts hide models with EF_NODRAW and still move them.
+                            const EF_NODRAW: i32 = 1 << 8;
+                            let wake = wake_enabled && !matches!(entity.state.field_i32("pos.trType").unwrap_or(0), 0 | TR_SINE)
+                                && entity.state.field_i32("eFlags").unwrap_or(0) & EF_NODRAW == 0
                                 && extent[0].hypot(extent[1]) <= MAX_WAKE_RADIUS;
                             if !wake && !fog_requested { continue; }
                             (if wake { ActorKind::Mover } else { ActorKind::FogMover }, origin,
@@ -918,14 +927,17 @@ impl GameSession {
                 let (world, sheets) = self.weapon_fx.liquid_queries();
                 self.water_impacts.track_projectiles(super::water_impacts::Liquid { world, sheets },
                     &self.presented_entities, target_server_time, &self.client_game);
+                let (world, sheets) = self.weapon_fx.liquid_queries();
+                self.water_impacts.track_movers(super::water_impacts::Liquid { world, sheets }, records, target_server_time);
                 if let Some(fish)=fishing_wake {
                     // Use a moving primitive at the mean water plane. Ninja
                     // uses JKA Z-up map units and bounds, not the render pose.
                     let [x,y,z]=scene::jka_position(fish.origin);
                     let z=z-12.0;
+                    let half=14.0*fish.size;
                     records.push(ActorSample{
                         id:fish.id,kind:ActorKind::Impact,continuity:fish.continuity,time_ms:target_server_time,
-                        origin_map:[x,y,z],mins_map:[x-9.,y-9.,z-10.],maxs_map:[x+9.,y+9.,z+10.],
+                        origin_map:[x,y,z],mins_map:[x-half,y-half,z-10.],maxs_map:[x+half,y+half,z+10.],
                         velocity_map_s:fish.velocity.map(scene::jka_position),grounded:false,river_bones:None,
                     });
                 }

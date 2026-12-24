@@ -313,12 +313,15 @@ impl<'a> Lowering<'a> {
         }
         let mut place = self.place(buffer, after)?;
 
-        // Is it assigned to, possibly through one component?
+        // Is it assigned to, possibly through one component or a run of
+        // neighbouring ones (`.xyz`)?
         let mut component = None;
+        let mut width = 1;
         let mut end = place.end;
         if let (true, Some((_, _, false))) = (place.array.is_empty(), numeric(place.ty)) {
             if let Some(swizzle) = hlsl[end..].strip_prefix('.').map(|_| word_at(hlsl, end + 1)) {
-                component = Some(match swizzle { "x" => "0u".to_owned(), "y" => "4u".into(), "z" => "8u".into(), "w" => "12u".into(), _ => String::new() });
+                component = Some("xyzw".find(swizzle).map_or(String::new(), |first| format!("{}u", first * 4)));
+                width = swizzle.len();
                 end += 1 + swizzle.len();
             } else if hlsl[end..].starts_with('[') {
                 let close = closing(hlsl, end)?;
@@ -335,17 +338,19 @@ impl<'a> Lowering<'a> {
             return Ok(Some((self.load(buffer, &place)?, place.end)));
         }
         if !buffer.writable || !self.statement(at) || !place.array.is_empty() { return Err(unknown()); }
+        let mut ty = place.ty.to_owned();
         if let Some(component) = component {
             if component.is_empty() { return Err(unknown()); }
             write!(place.offset, " + {component}").unwrap();
-            place.ty = place.ty.trim_end_matches(|c: char| c.is_ascii_digit());
+            ty.truncate(ty.trim_end_matches(|c: char| c.is_ascii_digit()).len());
+            if width > 1 { write!(ty, "{width}").unwrap(); }
         }
-        if !self.layout(place.ty, &[])?.packed { return Err(format!("{} is packed differently on DX12", place.ty)); }
+        if !self.layout(&ty, &[])?.packed { return Err(format!("{ty} is packed differently on DX12")); }
         let value = skip_space(hlsl, end) + 1;
         let stop = top_level(hlsl, value..hlsl.len(), ';').ok_or_else(unknown)?;
         let value = self.text(value..stop)?;
         if value.trim_start().starts_with('{') { return Err(unknown()); }
-        Ok(Some((format!("{}.Store<{} >({}, {})", buffer.name, place.ty, place.offset, value.trim()), stop)))
+        Ok(Some((format!("{}.Store<{ty} >({}, {})", buffer.name, place.offset, value.trim()), stop)))
     }
 
     /// `InterlockedAdd(buffer[i], ...)`; `None` when the target is not a storage buffer.
@@ -358,8 +363,9 @@ impl<'a> Lowering<'a> {
         let close = closing(hlsl, after)?;
         let place = self.place(buffer, target + name.len())?;
         let comma = skip_space(hlsl, place.end);
-        // The byte-addressed atomics are unsigned; a signed Min or Max would differ.
-        if place.ty != "uint" || !place.array.is_empty() || !buffer.writable || !hlsl[comma..].starts_with(',') {
+        // The byte-addressed atomics are unsigned; only a signed Min or Max would differ.
+        let signed = place.ty == "int" && !matches!(word, "InterlockedMin" | "InterlockedMax");
+        if (place.ty != "uint" && !signed) || !place.array.is_empty() || !buffer.writable || !hlsl[comma..].starts_with(',') {
             return Err(format!("atomic `{}`", &hlsl[after - word.len()..=close]));
         }
         Ok(Some((format!("{name}.{word}({}, {})", place.offset, self.text(comma + 1..close)?.trim()), close + 1)))

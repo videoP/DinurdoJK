@@ -324,6 +324,7 @@ impl App {
             console_suggest_hint,
             console_help_hover: self.console_help_hover && self.overlay == OverlayMode::Console,
             chat_mode: self.chat_mode,
+            chat_tell_name: self.chat_tell_name(),
             chat_input: self.chat_input.clone(),
             chat_cursor: self.chat_cursor,
             chat_input_selected: self.chat_input_selected,

@@ -1605,6 +1605,7 @@ mod tests {
         ChatRecord {
             text: text.to_owned(),
             team: false,
+            private: false,
             created: std::time::Instant::now(),
             demo_elapsed_ms: None,
             chat_id: Some(1),

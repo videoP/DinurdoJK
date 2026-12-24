@@ -770,6 +770,7 @@ impl Renderer {
         world.local_shadows.batch_bounds_revision = world.local_shadows.batch_bounds_revision.wrapping_add(1);
         world.local_shadows.selection_position = None;
         world.ocean_gate_cache = None;
+        world.lake_reflection_pvs = None;
         world.coarse_all_batches = (0..world.coarse_batches.len()).collect();
         world.full_all_batches = if world.sky_portal.is_some() { (0..world.full_batches.len()).collect() } else { Vec::new() };
         world.coarse_visible_batches_by_cluster = world.visibility.as_ref().map(|vis|

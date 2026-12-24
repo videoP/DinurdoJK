@@ -16,6 +16,7 @@
 mod audio;
 mod camera;
 mod controls;
+mod costs;
 mod extensions;
 mod game;
 mod interface;
@@ -311,8 +312,8 @@ impl Rows {
     /// A control row. Its default comes from the cvar's registered default
     /// (`set_default` overrides rows whose cvar is not a plain value).
     fn row(&mut self, id: impl Into<Id>, label: &str, help: &str, cvar: &str, control: Control) {
-        let registered = (!cvar.is_empty()).then(|| crate::console::find(cvar)).flatten()
-            .map(|entry| entry.default.trim());
+        let entry = (!cvar.is_empty()).then(|| crate::console::find(cvar)).flatten();
+        let registered = entry.map(|entry| entry.default.trim());
         let default = registered.and_then(|text| match &control {
             Control::Switch(_) => Some(Value::Bool(!(text.is_empty() || text == "0"))),
             Control::Segmented { .. } | Control::Dropdown { .. } => text.parse().ok().map(Value::Index),
@@ -320,6 +321,10 @@ impl Rows {
             _ => None,
         });
         self.push(ItemKind::Row { label: label.to_owned(), control, enabled: true }, id.into(), help, cvar);
+        if let Some(item) = self.items.last_mut() {
+            item.values.cost = costs::gpu_cost(label, cvar);
+            item.values.reload = entry.map_or(page::Reload::None, |entry| costs::latch_reload(entry.latch));
+        }
         self.set_default(default);
     }
 
@@ -424,6 +429,10 @@ impl Rows {
     pub(in crate::app) fn pending_key(&mut self, key: &'static str) {
         if let Some(slot) = self.pending_keys.last_mut() {
             *slot = Some(key);
+        }
+        let reload = costs::pending_reload(key);
+        if let Some(item) = self.items.last_mut().filter(|_| reload != page::Reload::None) {
+            item.values.reload = reload;
         }
     }
 
@@ -1068,6 +1077,8 @@ impl App {
             "Updating renderer or awaiting display confirmation..."
         } else if restart {
             "Some settings need a renderer update. They remain pending until you use the footer."
+        } else if self.water_surface_status == crate::runtime::WaterSurfaceStatus::Compiling {
+            "Compiling water shaders. Stock water shows until they are ready."
         } else {
             "Settings apply immediately.  ESC closes Setup."
         };

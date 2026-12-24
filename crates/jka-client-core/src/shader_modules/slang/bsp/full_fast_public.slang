@@ -69,6 +69,14 @@ struct VanillaWakePlanes {
 
 [[vk::binding(6, 1)]] Texture2D<float4> sky_bk : register(t6, space1);
 
+[[vk::binding(7, 1)]] Texture2D<float4> sky_lf : register(t7, space1);
+
+[[vk::binding(8, 1)]] Texture2D<float4> sky_ft : register(t8, space1);
+
+[[vk::binding(9, 1)]] Texture2D<float4> sky_up : register(t9, space1);
+
+[[vk::binding(10, 1)]] Texture2D<float4> sky_dn : register(t10, space1);
+
 [[vk::binding(11, 1)]] SamplerState sky_sampler : register(s11, space1);
 #include "djk_shared/helpers__declarations_5d9000469ba1.slang"
 
@@ -117,6 +125,8 @@ static const uint MATERIAL_FLAG_LEGACY_SRGB = 0x20000000u;
 static const uint MATERIAL_FLAG_MASK_TEXTURE_ALPHA = 0x40000000u;
 
 static const uint MATERIAL_SURFACE_KIND_MASK = 0x00001f00u;
+
+static const uint MATERIAL_FLAG_SKYBOX = 0x00000001u;
 
 static const uint MATERIAL_FLAG_GLASS = 0x00020000u;
 
@@ -417,6 +427,16 @@ return fast_world_vertex(moved_shader_input(input), instance_index);
 [shader("vertex")]
 VertexOut vs_main(VertexIn input, uint instance_index : SV_InstanceID) {
 return fast_world_vertex(input, instance_index);
+}
+
+// Match the full world path/OpenJK sky semantics: authored sky BSP polygons are
+// an angular visibility mask, while the visible sky itself lives at zFar. In
+// reversed-Z, depth 0 is the camera far plane.
+[shader("vertex")]
+VertexOut vs_sky(VertexIn input, uint instance_index : SV_InstanceID) {
+    var output = fast_world_vertex(input, instance_index);
+    output.clip_position.z = 0.0;
+    return output;
 }
 #include "djk_shared/helpers__legacy_additive_source_594129e1c150.slang"
 
@@ -774,6 +794,114 @@ float4 fast_shade_surface(VertexOut input) {
         base
     );
     return result;
+}
+
+
+float2 sky_uv(float s, float t) {
+    // Quake 3 MakeSkyVec maps [-1,1] to [0,1] and flips T. Keep a tiny
+    // inset to avoid bilinear/trilinear sampling across a face edge.
+    return clamp(float2((s + 1.0) * 0.5, (1.0 - t) * 0.5), float2(0.001), float2(0.999));
+}
+
+// Cloud layer of a sky shader (R_InitSkyTexCoords). The view direction `d`
+// (JKA axes, z up) is projected onto a spherical shell `height` above a
+// 4096-unit-radius ground sphere, and the direction from the sphere's centre to
+// that point gives the base coordinates as two angles in radians. The stage's
+// tcMods are then applied on top, exactly like any other stage.
+float2 sky_cloud_uv(float3 d, float height) {
+    let radius = 4096.0;
+    let dd = dot(d, d);
+    let discriminant = d.z * d.z * radius * radius + dd * (2.0 * radius * height + height * height);
+    let p = (-2.0 * d.z * radius + 2.0 * sqrt(discriminant)) / (2.0 * dd);
+    var v = d * p;
+    v.z = v.z + radius;
+    v = normalize(v);
+    return float2(acos(clamp(v.x, -1.0, 1.0)), acos(clamp(v.y, -1.0, 1.0)));
+}
+
+float4 sky_cloud_color(VertexOut input, float3 d) {
+    // The engine never draws clouds on the bottom face of the sky box.
+    let a = abs(d);
+    if (d.z < 0.0 && a.z >= a.x && a.z >= a.y) {
+        discard;
+    }
+    let uv = apply_tc_mods(sky_cloud_uv(d, material.params.z), float3(0.0));
+    var stage_color = material.color;
+    if ((material.header.z & MATERIAL_FLAG_RGB_VERTEX) != 0u) {
+        stage_color = float4(stage_color.rgb * input.color.rgb, stage_color.a);
+    } else if ((material.header.z & MATERIAL_FLAG_RGB_ONE_MINUS_VERTEX) != 0u) {
+        stage_color = float4(stage_color.rgb * (float3(1.0) - input.color.rgb), stage_color.a);
+    }
+    if ((material.header.z & MATERIAL_FLAG_ALPHA_VERTEX) != 0u) {
+        stage_color.a = stage_color.a * input.color.a;
+    } else if ((material.header.z & MATERIAL_FLAG_ALPHA_ONE_MINUS_VERTEX) != 0u) {
+        stage_color.a = stage_color.a * (1.0 - input.color.a);
+    }
+    stage_color = apply_wave_gens(stage_color);
+    if ((material.header.w & MATERIAL_FLAG_BAKED_ADDITIVE) != 0u) { stage_color = float4(stage_color.rgb * input.color.rgb, stage_color.a); }
+    let base = textureSample(base_texture, base_sampler, uv) * stage_color;
+    if (material.params.x > 0.0 && base.a < material.params.x || material.params.x < 0.0 && base.a >= -material.params.x) {
+        discard;
+    }
+    return base;
+}
+
+// tr_sky.cpp draws the outer box with glColor3f(identityLight); pre-compensate the output
+// overbright gain. Bit 17: JK2 SDR (encoded-space halve), bit 18: linear halve.
+float4 outer_sky_identity_light(float4 color) {
+    let sky_flags = camera.render_flags.y;
+    if ((sky_flags & 131072u) != 0u) {
+        return float4(jk2_fast_decode(jk2_fast_encode(color.rgb) * 0.5), color.a);
+    }
+    if ((sky_flags & 262144u) != 0u) {
+        return float4(color.rgb * 0.5, color.a);
+    }
+    return color;
+}
+
+float4 fast_sky_box_raw(float3 d) {
+    let a = abs(d);
+    if (a.x >= a.y && a.x >= a.z) {
+        if (d.x >= 0.0) {
+            return textureSample(sky_rt, sky_sampler, sky_uv(-d.y / a.x, d.z / a.x));
+        }
+        return textureSample(sky_lf, sky_sampler, sky_uv(d.y / a.x, d.z / a.x));
+    }
+    if (a.y >= a.x && a.y >= a.z) {
+        if (d.y >= 0.0) {
+            return textureSample(sky_bk, sky_sampler, sky_uv(d.x / a.y, d.z / a.y));
+        }
+        return textureSample(sky_ft, sky_sampler, sky_uv(-d.x / a.y, d.z / a.y));
+    }
+    if (d.z >= 0.0) {
+        return textureSample(sky_up, sky_sampler, sky_uv(-d.y / a.z, -d.x / a.z));
+    }
+    return textureSample(sky_dn, sky_sampler, sky_uv(-d.y / a.z, d.x / a.z));
+}
+#include "djk_shared/helpers__star_nest_display_to_linear_608aedbc861f.slang"
+
+[shader("fragment")]
+float4 fs_sky(VertexOut input) : SV_Target0 {
+    // Convert the renderer's [x,z,-y] direction back to JKA coordinates.
+    let d = normalize(float3(input.sky_dir_ao.x, -input.sky_dir_ao.z, input.sky_dir_ao.y));
+    // The runtime override replaces sky cubemaps AND authored sky-cloud stages.
+    // World geometry is never touched. Restore the OpenJK sky on the next frame
+    // by switching this bit off; this requires no pipeline rebuild.
+    if ((camera.render_flags.y & 2u) != 0u) {
+        if (material.header.x == 4u) { discard; }
+        return experimental_star_nest_sky(d);
+    }
+    if (material.header.x == 4u) {
+        // A cloud-layer stage of the sky shader (tcGen sky cloud).
+        return sky_cloud_color(input, d);
+    }
+    if ((material.header.w & MATERIAL_FLAG_SKYBOX) == 0u) {
+        // skyParms "-" has no outerbox. OpenJK draws no skybox here, so leave
+        // the scene clear color visible (global-fog color when the BSP has one).
+        discard;
+    }
+
+    return outer_sky_identity_light(fast_sky_box_raw(d));
 }
 
 

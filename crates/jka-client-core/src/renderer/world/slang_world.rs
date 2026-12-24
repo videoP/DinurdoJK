@@ -1,6 +1,6 @@
 //! Slang SPIR-V input for BSP world and sky stages (native Vulkan or validated DX12 bridge).
 use super::{
-    CACHE_ROOT, cache_write_lock, hex_id, module,
+    CACHE_ROOT, cache_write_lock, hex_id, module, shared_cache_path,
     validate_khronos, slang_bridge_enabled, dx12_bridge_module, logical_binding_map,
 };
 use super::super::programs::{GeneratedInterface, braced_body};
@@ -36,6 +36,10 @@ pub(super) enum FragmentSource {
     LeanLiveGi,
     /// `fs_sky` / `fs_sky_outer`, box faces and cloud layers.
     Sky,
+    /// The reduced program of the companion cameras, on their own layout.
+    Companion,
+    /// `Lean` with the material map and shader cost views (fragments only).
+    Diagnostics,
     RtLean(bool),
     /// `RtLean` with the live GI receiver spliced in.
     RtLeanLiveGi(bool),
@@ -48,6 +52,8 @@ impl FragmentSource {
             Self::Lean => "lean",
             Self::LeanLiveGi => "lean-live-gi",
             Self::Sky => "sky-lean",
+            Self::Companion => "companion",
+            Self::Diagnostics => "diagnostics",
             Self::RtLean(false) => "rt-lean-scalar",
             Self::RtLean(true) => "rt-lean-glass",
             Self::RtLeanLiveGi(false) => "rt-lean-scalar-live-gi",
@@ -206,6 +212,18 @@ fn sky_source() -> &'static Source {
     SOURCE.get_or_init(|| make_source(include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/sky_lean.slang")), false))
 }
 
+fn companion_source() -> &'static Source {
+    static SOURCE: OnceLock<Source> = OnceLock::new();
+    SOURCE.get_or_init(|| make_source(include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_fast_public.slang")), false))
+}
+
+fn diagnostics_source() -> &'static Source {
+    static SOURCE: OnceLock<Source> = OnceLock::new();
+    SOURCE.get_or_init(|| make_source(concat!(
+        include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_lean_public.slang")),
+        include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/diagnostics.slang"))), false))
+}
+
 fn source(route: FragmentSource, indexed_lights: bool) -> Result<&'static Source, String> {
     static LIVE_GI: [OnceLock<Result<Source, String>>; 2] = [const { OnceLock::new() }; 2];
     static RT_LIVE_GI: [OnceLock<Result<Source, String>>; 2] = [const { OnceLock::new() }; 2];
@@ -231,6 +249,8 @@ fn template_source(route: FragmentSource, indexed_lights: bool) -> &'static Sour
     let slot = match route {
         FragmentSource::Lean | FragmentSource::Generated(..) => &LEAN[index],
         FragmentSource::Sky => return sky_source(),
+        FragmentSource::Companion => return companion_source(),
+        FragmentSource::Diagnostics => return diagnostics_source(),
         FragmentSource::RtLean(glass) => return rt_source(glass),
         FragmentSource::LeanLiveGi | FragmentSource::RtLeanLiveGi(_) => unreachable!("composed by source()"),
     };
@@ -369,7 +389,7 @@ float4 apply_wave_gens(float4 color) {
 }
 
 /// The vertex half of a generated material, appended to the same module text
-/// `fs_generated` is built from. Mirrors `programs::generated_source`.
+/// `fs_generated` is built from.
 fn generated_vertex(
     template: &str, v: WorldShaderVariantKey, material: MaterialFragmentKey,
 ) -> Result<String, String> {
@@ -564,8 +584,8 @@ static MAP_SCOPES: Mutex<Vec<Weak<MapStages>>> = Mutex::new(Vec::new());
 
 /// A source-level Slang failure is deterministic for its compiler identity
 /// (route, entry, source dependencies and defines). Remember a bounded set
-/// for the process so later PSOs sharing that stage go straight to the WGSL
-/// fallback instead of repeating a multi-second compile and its diagnostics.
+/// for the process so later PSOs sharing that stage fail at once
+/// instead of repeating a multi-second compile and its diagnostics.
 /// Only compiler errors qualify; binding remap/validation depends on the map.
 static FAILED_COMPILES: Mutex<std::collections::VecDeque<([u8; 32], String)>> =
     Mutex::new(std::collections::VecDeque::new());
@@ -651,17 +671,16 @@ pub(super) fn prepare_stage(
                 && constants.iter().any(|&(name, value)| name == "ENABLE_LEGACY_FOG" && value != 0.0)))
         && !source.text.contains("return legacy_fog_output(")
     {
-        return Err("selected Slang template lacks the opaque legacy fog blend; use WGSL fallback".into());
+        return Err("selected Slang template lacks the opaque legacy fog blend; regenerate it".into());
     }
     // Old private templates must not silently swallow the cached receiver.
-    // The shader-input router can fall back to the equivalent WGSL recipe.
     // Sky-only templates intentionally omit unreachable surface-GI helpers.
     // They receive the common world constants but do not consume cached GI.
     if !vertex && !matches!(route, FragmentSource::Sky)
         && constants.iter().any(|&(name, value)| name == "ENABLE_CACHED_WORLD_GI" && value != 0.0)
         && (!source.override_types.contains_key("ENABLE_CACHED_WORLD_GI")
             || !source.text.contains("cached_world_debug_mode")) {
-        return Err("selected Slang template lacks current cached World GI receiver controls; use WGSL fallback or regenerate the private template".into());
+        return Err("selected Slang template lacks current cached World GI receiver controls; regenerate the private template".into());
     }
     let defines = definitions(source, constants)?;
     let text = match route {
@@ -740,10 +759,11 @@ pub(super) fn prepare_stage(
             retain();
             return Ok(module);
         }
+        if bridge && route.is_rt() { return Err(super::BRIDGE_NO_RAY_QUERY.into()); }
         let (words, hit) = {
             let _lock = cache_write_lock(&slot);
             let existing = root.as_ref().zip(path.as_ref())
-                .and_then(|(root, path)| spirv_store::read(root, path, &digest, linked_digest.as_ref(), true))
+                .and_then(|(root, path)| read_stored(root, path, &digest, linked_digest.as_ref(), true))
                 .and_then(|(mut words, linked)| {
                     remap_bindings(&mut words, map).ok()?;
                     validate_fragment(&words, route).ok()?;
@@ -759,7 +779,7 @@ pub(super) fn prepare_stage(
                     let old = slot_digest(route, entry, defs, debug_slot);
                     let linked = crate::slang_runtime::module_digest(*identity, &defines);
                     // Never written again: converting it would pin its blob forever.
-                    spirv_store::read(root, &root.join(format!("{}.spv", hex_id(&old))), identity, linked.as_ref(), false)
+                    read_stored(root, &root.join(format!("{}.spv", hex_id(&old))), identity, linked.as_ref(), false)
                 };
                 let generated = matches!(route, FragmentSource::Generated(..));
                 if generated {
@@ -834,7 +854,7 @@ pub(super) fn prepare_stage(
                 route.name(), hex_id(&slot), hex_id(&actual_digest), hex_id(&output), words.len()*4);
         }
         let module = if bridge { dx12_bridge_module(device, words, entry)? }
-            else { module(device, words, entry, 3)? };
+            else { module(device, words, entry)? };
         if crate::pipeline_jobs::pipeline_trace_enabled() {
             eprintln!("[WORLD SLANG {}] route={} entry={entry} shader_cache_hit={hit} key={} defines={}/{}",
                 if vertex { "VERTEX" } else { "FRAGMENT" }, route.name(),
@@ -845,6 +865,14 @@ pub(super) fn prepare_stage(
     });
     drop(wait);
     result.clone()
+}
+
+/// [`spirv_store::read`], then the player's store for a test build (unconverted:
+/// it is never written).
+fn read_stored(root: &std::path::Path, path: &std::path::Path, id: &[u8; 32],
+    linked: Option<&[u8; 32]>, convert: bool) -> Option<(Vec<u32>, bool)> {
+    spirv_store::read(root, path, id, linked, convert).or_else(||
+        spirv_store::read(&shared_cache_path(root)?, &shared_cache_path(path)?, id, linked, false))
 }
 
 /// The legacy identity is deliberately byte-for-byte compatible, so a valid
@@ -965,7 +993,8 @@ fn report_miss(root: &std::path::Path, id: &str, record: &[String]) {
     }
     let current = fields(record.iter().map(String::as_str));
     let key = root.join(format!("{id}.key"));
-    let previous = std::fs::read_to_string(&key).ok();
+    let previous = std::fs::read_to_string(&key).ok()
+        .or_else(|| std::fs::read_to_string(shared_cache_path(&key)?).ok());
     let _ = std::fs::write(key, record.join("\n"));
     let cause = match previous {
         None => "new shader variant".to_owned(),

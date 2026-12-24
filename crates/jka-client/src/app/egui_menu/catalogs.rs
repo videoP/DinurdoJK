@@ -221,6 +221,16 @@ impl App {
                         }
                     }
                 }
+                CatalogPayload::MatchHistory(result) => {
+                    let page = &mut self.match_history;
+                    page.pending = false;
+                    page.selected = None;
+                    (page.records, page.error) = match result {
+                        Ok(records) => (records, None),
+                        Err(error) => (Vec::new(), Some(error)),
+                    };
+                    page.search_texts = page.records.iter().map(|record| record.search_text()).collect();
+                }
                 CatalogPayload::ChatLogDetail { path, detail } => {
                     // Selection can change while an older parse is in flight.
                     // Only the result for the currently requested path owns the

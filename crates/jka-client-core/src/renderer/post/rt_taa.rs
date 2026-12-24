@@ -1,5 +1,5 @@
 //! Optional regional temporal resolve over the existing MSAA RT scene.
-use crate::renderer::{pipeline_hash, weather, DynamicLightsMode, PipelineJobKey, Renderer};
+use crate::renderer::{pipeline_hash, DynamicLightsMode, PipelineJobKey, Renderer};
 
 pub(in crate::renderer) struct RtTaaResources {
     layout: wgpu::BindGroupLayout,
@@ -120,12 +120,7 @@ impl Renderer {
             let post_layout = self.post_layout.clone();
             let input_layout = resources.layout.clone();
             self.pipeline_jobs.request(key, "RT regional TAA", move || {
-                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("RT regional TAA shader"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        source().expect("RT TAA shader anchors").into(),
-                    ),
-                });
+                let shader = crate::renderer::slang_source::no_module(&device);
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("RT regional TAA/post layout"),
                     bind_group_layouts: &[Some(&post_layout), Some(&input_layout)],
@@ -150,59 +145,4 @@ pub(super) fn input_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-pub(super) fn source() -> Result<String, String> {
-    let post = weather::with_weather_surface(&weather::with_post_settings(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/post.wgsl"))));
-    let old = declaration(&post, "fn taa_resolve_bevy(")?;
-    let mut source = post.replacen(
-        old,
-        "fn taa_resolve_bevy(uv: vec2<f32>) -> TaaResolve { return rt_taa_resolve(uv); }",
-        1,
-    );
-    // The unused cloud entry point has its own texture binding; keep it out of
-    // the regional light group while preserving module validation.
-    source = source.replace(
-        "@group(1) @binding(0) var cloud_march_texture",
-        "@group(2) @binding(0) var cloud_march_texture",
-    );
-    source = source.replace("@group(1) @binding(1) var tess_cached_depth",
-        "@group(2) @binding(1) var tess_cached_depth");
-    let anchor = "    let taa = taa_resolve_bevy(input.uv);";
-    if !source.contains(anchor) {
-        return Err("missing TAA fragment hook".into());
-    }
-    source = source.replacen(anchor, "    if (settings.aa.w > 2.5) {\n        let affected = rt_taa_mask(input.uv, centre_depth);\n        let debug = select(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), affected);\n        return TaaFragmentOut(vec4<f32>(debug, 1.0), vec4<f32>(0.0));\n    }\n    let taa = taa_resolve_bevy(input.uv);", 1);
-    for name in ["PointLight", "ClusterRecord", "LightingSettings"] {
-        source.push_str(declaration(
-            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")),
-            &format!("struct {name} "),
-        )?);
-        source.push_str(";\n");
-    }
-    source.push_str(include_str!("../../rt_taa.wgsl"));
-    Ok(source)
-}
-
-fn declaration<'a>(source: &'a str, anchor: &str) -> Result<&'a str, String> {
-    let start = source
-        .find(anchor)
-        .ok_or_else(|| format!("missing {anchor}"))?;
-    let body = start
-        + source[start..]
-            .find('{')
-            .ok_or_else(|| format!("missing body {anchor}"))?;
-    let mut depth = 0;
-    for (offset, byte) in source.as_bytes()[body..].iter().enumerate() {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(&source[start..body + offset + 1]);
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(format!("unterminated {anchor}"))
-}
 

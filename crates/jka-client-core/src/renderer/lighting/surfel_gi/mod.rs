@@ -150,19 +150,6 @@ impl Moments {
         Self::Atlas(view, sampler)
     }
 
-    fn shader_source(atlas: bool) -> String {
-        let mut source =
-            concat!(include_str!("core.wgsl"), include_str!("packing.wgsl")).to_owned();
-        if atlas {
-            use std::fmt::Write as _;
-            writeln!(source, "const MOMENT_TILES: u32 = {MOMENT_TILES}u;").unwrap();
-            source.push_str(include_str!("moments_atlas.wgsl"));
-        } else {
-            source.push_str(include_str!("moments_buffer.wgsl"));
-        }
-        source
-    }
-
     fn sampled(&self) -> impl Iterator<Item = wgpu::BindGroupEntry<'_>> {
         match self {
             Self::Atlas(view, sampler) => [
@@ -271,7 +258,7 @@ impl Core {
     pub(in crate::renderer) fn new(
         device: &wgpu::Device,
         atlas: bool,
-        source: &str,
+        variant: screen_slang::SurfelVariant,
         capacity: u32,
         max_rays: u32,
         max_bytes: u64,
@@ -337,7 +324,7 @@ impl Core {
         {
             return Err("Wicked surfel cache needs larger compute/binding limits");
         }
-        let shader = screen_slang::surfel_program(device, "Wicked surfel cache core", SurfelShader::Core, source.to_owned());
+        let shader = screen_slang::surfel_program(SurfelShader::Core, variant);
         Ok(Self {
             surfels: storage(device, "Wicked packed surfels", surfels),
             alive: storage(device, "Surfel live IDs", alive),

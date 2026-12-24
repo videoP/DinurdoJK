@@ -378,7 +378,7 @@ impl Renderer {
         let mut boxes = std::mem::take(&mut self.water_boxes);
         boxes.clear();
         for a in &self.authored_ocean_definitions {
-            if boxes.len() == 8 {
+            if boxes.len() == crate::ocean::optics::MAX_VOLUMES {
                 break;
             }
             boxes.push(crate::ocean::WaterVolume {
@@ -391,7 +391,7 @@ impl Renderer {
             // `slot` is the index baked into the clipmap, which is what the
             // outline masks are keyed by (ocean_surfaces is pushed in slot order).
             for (slot, s) in world.ocean_surfaces.iter().enumerate() {
-                if boxes.len() == 8 {
+                if boxes.len() == crate::ocean::optics::MAX_VOLUMES {
                     break;
                 }
                 let centre = [

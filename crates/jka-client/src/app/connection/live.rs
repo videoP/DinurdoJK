@@ -639,6 +639,8 @@ impl App {
                 self.next_command_time = None;
                 // The packet's DemoMessage arrives after Gamestate; use those
                 // original bytes to start the next standalone recording.
+                self.archive_match();
+                self.auto_demo_new_map();
                 self.mark_demo_recording_map_change();
                 self.reset_remote_emotes();
                 let elapsed = self
@@ -753,7 +755,7 @@ impl App {
                     }
                     let own_client = self.net.as_ref().map(|net| net.session().client_num()).unwrap_or(-1);
                     let starts = self.emote_net_rx.on_snapshot(&snapshot, own_client);
-                    if self.fishing_network_allowed(){self.remote_fishing.on_snapshot(&snapshot, &starts);}
+                    if self.fishing_network_allowed(){self.remote_fishing.on_snapshot(&snapshot, &starts, own_client);}
                     else{self.remote_fishing.clear_casts();}
                     let catalog = crate::emotes::catalog(&self.base, self.game.as_deref()).unwrap_or_default();
                     crate::emotes::network::on_snapshot(&snapshot, own_client, &starts, &catalog);

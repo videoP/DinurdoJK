@@ -289,6 +289,12 @@ impl App {
         rows.cvar_switch("Face direction of motion",
             "In spectator third person, turn the chase camera toward the followed player's horizontal movement.",
             "cg_specCameraMotion", self.spectator_camera.motion_direction);
+        rows.cvar_switch("Record demos automatically",
+            "Every map on a server gets its own demo in the demos folder. Duel and team games start a new demo each round. A recording you start with /record is left alone. Old demos are not deleted for you.",
+            "cg_autoRecordDemo", self.auto_demo.enabled);
+        rows.cvar_switch("Save match history",
+            "Keep your result, kills, deaths and opponents after each match. Shown under History on the main menu and stored only on this PC. Warmup and matches without a kill or death are skipped.",
+            "cl_matchHistory", self.match_history_enabled);
     }
 
     pub(super) fn apply_game_setting(&mut self, id: GameId, value: Value) {

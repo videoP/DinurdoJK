@@ -158,11 +158,7 @@ fn dynamic_uniform_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry 
 }
 
 fn build_pipelines(device: &wgpu::Device) -> ClothGpuPipelines {
-    let source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/cloth_gpu.wgsl"));
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("JKA GPU cloth shader"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
+    let shader = crate::renderer::slang_source::no_module(device);
     let params_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("JKA GPU cloth params layout"),
         entries: &[dynamic_uniform_entry(0, std::mem::size_of::<Params>() as u64)],

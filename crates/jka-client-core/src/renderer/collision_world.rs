@@ -577,15 +577,11 @@ fn create_shitter_world_pipeline(
     image_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
     samples: u32,
-    shader_source: &str,
     label: &'static str,
     gray: bool,
     precomputed: bool,
 ) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-    });
+    let shader = crate::renderer::slang_source::no_module(device);
     let layouts = [Some(camera_layout), Some(image_layout)];
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
@@ -675,10 +671,9 @@ impl Renderer {
                 .and_then(|cached| cached.textured.as_mut())
             {
                 if textured.precomputed.is_none() {
-                    let shader = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/collision_world_textured.wgsl"));
                     textured.precomputed = Some([false, true].map(|gray| {
                         create_shitter_world_pipeline(&self.device, &self.camera_layout,
-                            &textured.image_layout, format, samples, shader,
+                            &textured.image_layout, format, samples,
                             if gray { "Shitter precomputed gray" } else { "Shitter precomputed orange" },
                             gray, true)
                     }));
@@ -761,12 +756,10 @@ impl Renderer {
         let format = self.scene_format();
         let pipeline = create_shitter_world_pipeline(
             &self.device, &self.camera_layout, &image_layout, format, self.msaa_samples,
-            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/collision_world_textured.wgsl")),
             "Native BSP orange-grid Shitter pipeline", false, false,
         );
         let gray_pipeline = create_shitter_world_pipeline(
             &self.device, &self.camera_layout, &image_layout, format, self.msaa_samples,
-            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/collision_world_textured.wgsl")),
             "Native BSP gray-grid Shitter pipeline", true, false,
         );
         if let Some(cached) = self.collision_world_pipeline.as_mut() {

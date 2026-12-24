@@ -589,9 +589,9 @@ impl RnmBake {
         }));
         if u64::from(limits.max_uniform_buffer_binding_size)<PACKED_INDEX_BYTES {return Err("World GI requires a 16 KiB uniform buffer binding".into());}
         split("buffers");
-        let module = super::trace::bake_module(device)?;
+        let module = super::trace::bake_module();
         let (fill,packed_fill)=if shared_blends.is_some() {
-            let program=crate::renderer::screen_slang::ComputeProgram::new(device,"RNM shared surfel reconstruction",include_str!("shared_fill.wgsl").to_owned(),String::new());
+            let program=crate::renderer::screen_slang::ComputeProgram::new("rnm_shared_fill",crate::renderer::slang_source::slang_file!("lighting/rnm_shared_fill"));
             (super::pipeline(device,&program,"bake_fill_shared"),super::pipeline(device,&program,"bake_fill_shared_packed"))
         }else{(super::pipeline(device,&module,"bake_fill_borders"),super::pipeline(device,&module,"bake_fill_borders_packed"))};
         let packed_work=PackedWork::new(device,super::pipeline(device,&module,"bake_resolve_packed"),packed_fill);

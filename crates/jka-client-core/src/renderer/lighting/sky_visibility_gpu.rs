@@ -3,13 +3,15 @@
 //! rays are evaluated by the original CPU reference, not approximated as opaque.
 use super::{StaticAoRenderTriangle, StaticAoTexelSample, AtomicBool, Ordering, Vec3};
 use crate::renderer::lighting::{direct_bake_submit_guard, ray_tracing::{create_rt_triangle_blas, rt_triangle_blas_build_entry, RayTracedTriangleBlas}};
+use crate::renderer::slang_source::{slang_file, SlangSource};
+use blue_water_gpu::shader_host::entry::{acceleration_structure, read, uniform, write};
 use rayon::prelude::*;
 use std::time::{Duration, Instant};
 use wgpu::BufferUsages as U;
 
 pub(super) const BATCH: usize = 32768;
 pub(super) const DEFAULT_BATCH: usize = 8192;
-const SHADER: &str = include_str!("sky_visibility_gpu.wgsl");
+const SHADER: &str = slang_file!("lighting/sky_visibility_bake");
 
 pub(super) fn record(report:&mut Vec<String>,line:String) {
     // Detailed per-page/setup output remains in the benchmark report.
@@ -49,8 +51,7 @@ impl<'a> Backend<'a> {
         let mut tlas=device.create_tlas(&wgpu::CreateTlasDescriptor{label:Some("sky visibility TLAS"),max_instances:blases.len() as u32,flags:wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,update_mode:wgpu::AccelerationStructureUpdateMode::Build});
         let identity=[1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.];
         for (i,(b,mask)) in blases.iter().zip(masks).enumerate(){tlas[i]=Some(wgpu::TlasInstance::new(&b.blas,identity,0,mask));}
-        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("sky visibility HW RT"),source:wgpu::ShaderSource::Wgsl(SHADER.into())});
-        let pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("sky visibility HW RT"),layout:None,module:&shader,entry_point:Some("main"),compilation_options:Default::default(),cache:None});
+        let pipeline=SlangSource::new(SHADER).compute_pipeline(device,"sky visibility HW RT","main",&[acceleration_structure(0),read(1),write(2),uniform(3)]);
         let buffer=|size,usage|device.create_buffer(&wgpu::BufferDescriptor{label:Some("sky visibility scratch"),size,usage,mapped_at_creation:false});
         let input=buffer((BATCH*32) as u64,U::STORAGE|U::COPY_DST);
         let output=buffer((BATCH*20) as u64,U::STORAGE|U::COPY_SRC);

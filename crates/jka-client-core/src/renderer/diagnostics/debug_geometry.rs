@@ -728,10 +728,10 @@ pub(in crate::renderer) fn create_ui_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     surface_format: wgpu::TextureFormat,
-    slang: Option<UiShader>,
+    slang: UiShader,
 ) -> wgpu::RenderPipeline {
     create_ui_color_pipeline(device, layout, shader, shader, surface_format,
-        "JKA UI pipeline", Some(wgpu::BlendState::ALPHA_BLENDING), slang)
+        "JKA UI pipeline", Some(wgpu::BlendState::ALPHA_BLENDING), Some(slang))
 }
 
 /// The UI vertex layout and blend with an extension HUD shader's own stages.
@@ -754,6 +754,7 @@ fn create_ui_color_pipeline(
     surface_format: wgpu::TextureFormat,
     label: &str,
     blend_state: Option<wgpu::BlendState>,
+    // `None`: an extension's own compiled stages.
     slang: Option<UiShader>,
 ) -> wgpu::RenderPipeline {
     let cache = crate::pipeline_cache::get();

@@ -14,7 +14,7 @@ use wgpu::util::DeviceExt;
 mod wake_debug;
 #[path = "river_ninja_impacts.rs"]
 mod wake_impacts;
-pub use wake_impacts::{impact_strength, projectile_wake_velocity, set_impact_strength, WakeImpacts, IMPACT_TRACKS, PROJECTILE_RADIUS};
+pub use wake_impacts::{DISPLACEMENT_MS, impact_strength, projectile_wake_velocity, set_impact_strength, WakeImpacts, IMPACT_TRACKS, PROJECTILE_RADIUS};
 
 /// The Fluid Ninja river presentation is always on when it is built in; there
 /// is no native fallback and no runtime toggle. This extends the actor
@@ -587,9 +587,32 @@ pub fn wake_points(t: &Track, out: &mut Vec<WakePoint>) {
 /// owner subtracts their travel, so a lone hull point would leave no churn.
 pub fn water_points(t: &Track, out: &mut Vec<WakePoint>) {
     if wake_owner() == Some(t.current.id) { return wake_points(t, out); }
+    if t.current.kind == ActorKind::Mover { return mover_points(t, out); }
     let mut hull = *t;
     hull.current.river_bones = None;
     wake_points(&hull, out);
+}
+
+/// Points along the edge of a mover's footprint: one brush at its centre would stay hidden under
+/// the model. Small movers keep the single hull point.
+fn mover_points(t: &Track, out: &mut Vec<WakePoint>) {
+    const POINTS: usize = 8;
+    const SMALL_HALF_EXTENT: f32 = 24.0;
+    let cur = t.current;
+    let half: [f32; 2] = std::array::from_fn(|i| 0.5 * (cur.maxs_map[i] - cur.mins_map[i]));
+    if half[0].max(half[1]) <= SMALL_HALF_EXTENT || !wake_enabled() { return wake_points(t, out); }
+    // The painter's brush is 1.4 radii across: neighbours just meet.
+    let bounds_radius_cm = 0.28 * (half[0] + half[1]) * CENTIMETRES_PER_MAP_UNIT;
+    if !bounds_radius_cm.is_finite() || bounds_radius_cm <= 0.0 { return; }
+    for k in 0..POINTS {
+        let (s, c) = (k as f32 * std::f32::consts::TAU / POINTS as f32).sin_cos();
+        let at = |o: [f32; 3]| [o[0] + c * half[0], o[1] + s * half[1], o[2]];
+        let p = at(cur.origin_map);
+        out.push(WakePoint { actor_id: cur.id, slot: (k + 1) as u8, continuity: cur.continuity, time_ms: cur.time_ms,
+            position_map: p, previous_map: t.previous.map(|old| at(old.origin_map)),
+            mins_map: [p[0], p[1], cur.mins_map[2]], maxs_map: [p[0], p[1], cur.maxs_map[2]],
+            source: jka_ninja::WakeTrackSource::Primitive { bounds_radius_cm } });
+    }
 }
 
 /// `wake_points` for consumers other than water (no `cg_waterwake` gate).
@@ -639,6 +662,7 @@ fn append_river_tracks(domain: Domain, t: &Track, points: &mut Vec<WakePoint>, t
     water_points(t, points);
     let rel = |p: [f32; 3]| { let a = relative_position(domain, p, 0.0); [a[0], a[1], a[2]] };
     for point in points.iter() {
+        if tracks.len() >= jka_ninja::WAKE_MAX_TRACKS { break; }
         let mut record = GpuTrack::from_track(domain, t);
         if point.joint() {
             let pos = rel(point.position_map);

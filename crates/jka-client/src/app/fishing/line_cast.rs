@@ -10,6 +10,8 @@ const FLY_PICKUP:f32=10.0;
 const FLY_START_CARRY:f32=5.0;
 /// Fly line that can be kept airborne; the rest has to be shot.
 const FLY_MAX_CARRY:f32=14.0;
+/// Slack left in hand while the fly is fished; more only when paid out.
+pub(super) const FLY_SLACK:f32=0.08;
 const FLY_REACH:[f32;2]=[4.0,18.0];
 const TENKARA_REACH:f32=7.2;
 /// Terminal fall of a laid-out line, m/s.
@@ -30,6 +32,7 @@ impl RodKind{
     pub(super) fn wire(self)->u8{match self{Self::Spin=>0,Self::Tenkara=>1,Self::Fly=>2}}
     /// Rod types this build does not know are shown as the spinning rod.
     pub(super) fn from_wire(rod:u8)->Self{match rod{1=>Self::Tenkara,2=>Self::Fly,_=>Self::Spin}}
+    pub(super) fn swish(self)->Sound{match self{Self::Spin=>Sound::Cast,Self::Tenkara=>Sound::TenkaraCast,Self::Fly=>Sound::FlyCast}}
     pub(super) fn casts_line(self)->bool{self!=Self::Spin}
     pub(super) fn next(self)->Self{match self{Self::Spin=>Self::Tenkara,Self::Tenkara=>Self::Fly,Self::Fly=>Self::Spin}}
     pub(super) fn pose(self,state:State)->Pose{
@@ -90,7 +93,7 @@ pub(super) fn layout_target(eye:Vec3,fwd:Vec3,reach:f32)->Vec3{
 /// leg at twice the loop's speed, from one side of the rod to the other.
 #[derive(Clone,Copy)]
 pub(super) struct Aerial{
-    axis:Vec3,from:f32,to:f32,time:f32,residual:Vec3,target:Vec3,
+    axis:Vec3,from:f32,to:f32,time:f32,residual:Vec3,target:Vec3,goal:Vec3,
     pub(super) e:f32,
     /// Line held in the air by the false casts so far.
     pub(super) carry:f32,
@@ -100,7 +103,7 @@ pub(super) struct Aerial{
     pub(super) signalled:bool,
     fresh:bool,
 }
-impl Default for Aerial{fn default()->Self{Self{axis:Vec3::ZERO,from:0.0,to:0.0,time:1.0,residual:Vec3::ZERO,target:Vec3::ZERO,
+impl Default for Aerial{fn default()->Self{Self{axis:Vec3::ZERO,from:0.0,to:0.0,time:1.0,residual:Vec3::ZERO,target:Vec3::ZERO,goal:Vec3::ZERO,
     e:0.0,carry:0.0,room:1.0,quality:1.0,signalled:false,fresh:false}}}
 impl Aerial{
     fn begin(&mut self,tip:Vec3,fly:Vec3,axis:Vec3,from:f32,to:f32,time:f32){
@@ -109,7 +112,7 @@ impl Aerial{
     }
     /// Start the forward loop from wherever the fly is now.
     pub(super) fn cast(&mut self,tip:Vec3,fly:Vec3,target:Vec3,reach:f32){
-        self.target=target;
+        self.target=target;self.goal=target;
         self.begin(tip,fly,target-tip,self.carry,target.distance(tip),0.28+0.045*reach);
     }
     /// The rod is still moving: keep the loop aimed at the same spot.
@@ -117,6 +120,8 @@ impl Aerial{
         let d=self.target-tip;self.axis=d.normalize_or_zero();self.to=d.length();
     }
     pub(super) fn target(&self)->Vec3{self.target}
+    /// Send the rest of the loop somewhere else.
+    pub(super) fn redirect(&mut self,goal:Vec3){self.goal=goal;}
     pub(super) fn advance(&mut self,dt:f32){self.e+=dt/self.time;self.residual*=(-dt*5.0).exp();}
     fn length(&self)->f32{lerp(self.from,self.to,self.e.clamp(0.0,1.0))}
     fn height(&self)->f32{let e=self.e.clamp(0.0,1.0);(0.25+0.03*self.length())*4.0*e*(1.0-e)}
@@ -139,10 +144,29 @@ impl Aerial{
 }
 impl Fishing{
     pub(super) fn can_pick_up(&self)->bool{self.rod.casts_line()&&!self.auto_retrieve&&self.line_out<=self.rod.pickup()}
+    /// Bite on the water: strike, or lift the line into the next cast.
+    pub(super) fn press_on_water(&mut self){
+        match self.bite.as_ref().map(|b| (b.phase,b.species,b.kg)) {
+            Some((Phase::Take,species,kg))=>{
+                let mut fight=Fight::new(species,kg,self.tip.distance(self.bobber),&mut self.rng);
+                fight.gear=self.rod.gear();
+                fight.start_line(self.tip,self.bobber);
+                fight.retain_paid_line(self.line_out,self.tip,self.bobber);
+                if let Some(w)=self.water{fight.preferred_depth=(w.height+self.wave_offset-self.bobber.y).max(0.12);}
+                self.fight=Some(fight);self.wheel_metres=0.0;
+                self.bite=None;self.fish_pos=self.bobber;self.wet_target=self.bobber;self.water_poll=0.0;
+                self.set(State::Fighting);self.notice_t=0.0;
+                self.report=None;
+            }
+            Some((Phase::Nibble,_,_))=>self.say(if self.rod.casts_line(){"Not yet - wait for the take"}else{"Not yet - wait for it to pull under"}),
+            _ if self.can_pick_up()=>self.start_back_cast(),
+            _=>{}, // holding cast now winds the empty line normally
+        }
+    }
     /// Line out once the tackle touches down.
     pub(super) fn landed_line(&self)->f32{
         let d=self.tip.distance(self.bobber);
-        match self.rod{RodKind::Spin=>d,RodKind::Tenkara=>TENKARA_LINE,RodKind::Fly=>d+0.4}.clamp(0.15,self.rod.line_limit())
+        match self.rod{RodKind::Spin=>d,RodKind::Tenkara=>TENKARA_LINE,RodKind::Fly=>d+FLY_SLACK}.clamp(0.15,self.rod.line_limit())
     }
     /// From the hand, off the water, or out of a forward loop (false cast).
     pub(super) fn start_back_cast(&mut self){
@@ -150,15 +174,16 @@ impl Fishing{
         let carry=match self.state{
             State::Flying=>{
                 let front=timing(old.e);
+                self.shake_dry(front*old.quality);
                 (old.carry*(0.7+0.3*front)+2.6*old.quality*front).clamp(FLY_REACH[0],FLY_MAX_CARRY)
             }
             State::Idle=>{self.bobber=self.tip;FLY_START_CARRY}
-            _=>{if self.water.is_some(){self.spray.emit(self.bobber,0.16,Vec3::ZERO,Vec3::Y);}self.line_out.clamp(FLY_REACH[0],FLY_PICKUP)}
+            _=>{if self.water.is_some(){self.spray.emit(self.bobber,0.16,Vec3::ZERO,Vec3::Y);self.sounds.push(Sound::Lift);}self.line_out.clamp(FLY_REACH[0],FLY_PICKUP)}
         };
         let carry=if self.rod==RodKind::Tenkara{TENKARA_LINE}else{carry};
         self.aerial=Aerial{carry,fresh:true,..Aerial::default()};
         self.bite=None;self.water=None;self.dip=0.0;self.vel=Vec3::ZERO;self.wheel_metres=0.0;self.power=0.0;self.notice_t=0.0;
-        self.set(State::Windup);self.sounds.push(Sound::Cast);
+        self.set(State::Windup);self.sounds.push(self.rod.swish());
     }
     pub(super) fn step_back_cast(&mut self,world:&mut impl TraceWorld,fwd:Vec3,dt:f32){
         let tip=self.tip;let a=&mut self.aerial;
@@ -177,23 +202,45 @@ impl Fishing{
     }
     pub(super) fn launch_line(&mut self,eye:Vec3,fwd:Vec3){
         let e=self.aerial.e;
-        let q=timing(e)*self.aerial.room;
-        self.power=if self.rod==RodKind::Tenkara{q}else{
-            // Shoot the slack in hand only as well as the back cast loaded.
-            let len=self.aerial.carry*(0.55+0.45*q)+6.0*(q-0.3).max(0.0);
-            ((len-FLY_REACH[0])/(FLY_REACH[1]-FLY_REACH[0])).clamp(0.0,1.0)
-        };
+        let q=timing(e)*self.aerial.room*self.whip.load();
+        self.shake_dry(q);
+        // A held button keeps the loop up in the air for another stroke.
+        let kept=self.whip.held;
+        self.power=self.cast_power(q,if kept{0.0}else{1.0});
         let reach=self.rod.reach(self.power);
-        self.aerial.quality=q;self.vel=Vec3::ZERO;
-        self.aerial.cast(self.tip,self.bobber,layout_target(eye,fwd,reach),reach);
+        self.aerial.quality=q;self.vel=Vec3::ZERO;self.whip.deliver=false;
+        let target=if kept{eye+(horizontal(fwd).normalize_or_zero()+Vec3::Y*0.05)*reach}else{layout_target(eye,fwd,reach)};
+        self.aerial.cast(self.tip,self.bobber,target,reach);
+        if kept{return}
+        if self.rod==RodKind::Fly&&q>0.4{self.sounds.push(Sound::Shoot);}
         if e<0.55{self.say("Too early - the line never straightened");}
         else if e>1.8{self.say("Too late - the line fell behind you");}
         else if self.aerial.room<0.99{self.say("No room behind for a full back cast");}
+    }
+    /// Strength of a stroke of quality `q`. `shoot` is how much of the slack in
+    /// hand gets to run: it needs a loaded rod and a loop still unrolling.
+    fn cast_power(&self,q:f32,shoot:f32)->f32{
+        if self.rod==RodKind::Tenkara{return q}
+        let len=self.aerial.carry*(0.55+0.45*q)+6.0*(q-0.3).max(0.0)*shoot;
+        ((len-FLY_REACH[0])/(FLY_REACH[1]-FLY_REACH[0])).clamp(0.0,1.0)
+    }
+    /// The button came up during a forward stroke: let the line go.
+    pub(super) fn deliver_line(&mut self,eye:Vec3,fwd:Vec3){
+        self.whip.deliver=false;
+        let e=self.aerial.e;
+        // A straight line has no pull left; it just settles where it is.
+        if self.state!=State::Flying||self.aerial.signalled||e>=1.0{return}
+        let q=self.aerial.quality;let t=((e-0.6)/0.4).clamp(0.0,1.0);
+        let shoot=1.0-t*t*(3.0-2.0*t);
+        self.power=self.cast_power(q,shoot);
+        self.aerial.redirect(layout_target(eye,fwd,self.rod.reach(self.power)));
+        if self.rod==RodKind::Fly&&q>0.4&&shoot>0.2{self.sounds.push(Sound::Shoot);}
     }
     /// Next fly position on a forward cast, and whether it can touch down.
     pub(super) fn step_forward_cast(&mut self,dt:f32)->(Vec3,bool){forward_step(&mut self.aerial,self.tip,self.bobber,dt)}
 }
 pub(super) fn forward_step(a:&mut Aerial,tip:Vec3,fly:Vec3,dt:f32)->(Vec3,bool){
+    let shift=(a.goal-a.target)*easing(9.0,dt);a.target+=shift;
     a.follow(tip);a.advance(dt);
     if a.e<1.0{(a.fly(tip),a.e>0.5)}else{(fly-Vec3::Y*LINE_FALL*dt,true)}
 }
@@ -214,6 +261,20 @@ mod tests{
         while a.e<1.0{let (next,_)=forward_step(&mut a,tip,fly,STEP);assert!(next.distance(fly)<1.0);fly=next;}
         assert!(fly.distance(target)<0.6);
         assert!(a.curve(tip,fly,0.0).distance(tip)<1e-4 && a.curve(tip,fly,1.0).distance(fly)<1e-4);
+    }
+    #[test]
+    fn releasing_a_held_cast_shoots_line_without_a_jump(){
+        let mut f=Fishing{rod:RodKind::Fly,state:State::Flick,tip:Vec3::new(0.0,3.0,0.0),bobber:Vec3::new(-10.0,4.0,0.0),..Fishing::default()};
+        f.aerial=Aerial{carry:10.0,e:1.05,..Aerial::default()};f.whip.held=true;
+        let (eye,fwd)=(Vec3::new(0.0,1.7,0.0),Vec3::new(1.0,-0.15,0.0));
+        f.launch_line(eye,fwd);f.set(State::Flying);
+        let kept=f.power;
+        for i in 0..200{
+            if i==15{f.whip.held=false;f.deliver_line(eye,fwd);}
+            if f.aerial.e>=1.0{break}
+            let (next,_)=f.step_forward_cast(STEP);assert!(next.distance(f.bobber)<1.2);f.bobber=next;
+        }
+        assert!(f.power>kept+0.2 && f.bobber.x>10.5 && f.bobber.y<2.0);
     }
     #[test]
     fn good_false_casts_add_line_and_bad_ones_do_not(){

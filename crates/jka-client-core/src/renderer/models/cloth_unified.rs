@@ -174,10 +174,7 @@ fn uniform_layout(device: &wgpu::Device, size: u64) -> wgpu::BindGroupLayout {
     })
 }
 fn build_pipelines(device: &wgpu::Device) -> Pipelines {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("JKA Unified Solver cloth"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../../cloth_unified.wgsl").into()),
-    });
+    let shader = crate::renderer::slang_source::no_module(device);
     let params_layout = uniform_layout(device, std::mem::size_of::<SolverParams>() as u64);
     let transfer_layout = uniform_layout(device, std::mem::size_of::<TransferUniform>() as u64);
     let mut layouts = Vec::with_capacity(KERNELS.len());

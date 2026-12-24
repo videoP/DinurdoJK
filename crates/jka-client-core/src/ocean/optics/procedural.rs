@@ -2,6 +2,8 @@
 //! the GPU once per optics-resource lifetime; sampling costs two RGBA8 texture
 //! reads instead of FFT normals and finite differences per receiver pixel.
 
+use crate::renderer::slang_source::{slang_file, SlangSource};
+
 pub(super) struct Pattern {
     pub(super) view: wgpu::TextureView,
     pub(super) sampler: wgpu::Sampler,
@@ -54,10 +56,7 @@ impl Pattern {
             layout: &layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.view) }],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Hybrid procedural caustics synthesis"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("procedural.wgsl").into()),
-        });
+        let shader = SlangSource::new(slang_file!("passes/hybrid_caustics_pattern")).compute(device, "main");
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Hybrid procedural caustics compute layout"),
             bind_group_layouts: &[Some(&layout)], immediate_size: 0,

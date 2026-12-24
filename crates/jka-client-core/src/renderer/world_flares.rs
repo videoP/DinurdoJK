@@ -138,7 +138,7 @@ const FLARE_OPAQUE_BLEND: BlendFunc = BlendFunc {
 const FLARE_STATE_BYTES: u64 = 16;
 
 #[derive(Clone, Copy)]
-struct FlareView {
+struct FlareView<'a> {
     view_proj: glam::Mat4,
     eye: glam::Vec3,
     forward: glam::Vec3,
@@ -146,6 +146,8 @@ struct FlareView {
     up: glam::Vec3,
     clip_plane: Option<[f32; 4]>,
     cluster: Option<usize>,
+    /// Overrides `cluster`: the clusters seen from any of several view points.
+    visible_clusters: Option<&'a [u64]>,
 }
 
 pub(super) struct WorldFlareRenderer {
@@ -464,21 +466,7 @@ impl WorldFlareRenderer {
         }));
         }
         if !self.compute_pipeline.as_ref().is_some_and(|(s, _)| *s == samples) {
-            let source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/world_flare_occlusion.wgsl"));
-            let load = if samples > 1 {
-                format!("var d = 0.0; for (var i = 0; i < {samples}; i = i + 1) {{ d = max(d, textureLoad(scene_depth, pixel, i)); }} return d;")
-            } else {
-                "return textureLoad(scene_depth, pixel, 0);".to_owned()
-            };
-            let wgsl = source.replace("DEPTH_DECL", if samples > 1 {
-                "var scene_depth: texture_depth_multisampled_2d"
-            } else {
-                "var scene_depth: texture_depth_2d"
-            }).replace("DEPTH_LOAD", &load);
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("RBSP world flare per-center depth compute"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            });
+            let shader = crate::renderer::slang_source::no_module(device);
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("RBSP world flare compute pipeline layout"),
                 bind_group_layouts: &[Some(&self.compute_layout.as_ref().unwrap().1)],
@@ -508,10 +496,7 @@ impl WorldFlareRenderer {
         let need_legacy = !enhanced || thermal_legacy;
         // Never specialize the Enhanced pipeline while rendering Legacy/Minimal.
         if need_legacy && self.stage_pipeline.is_empty() {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("RBSP legacy world flares"),
-                source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/world_flares.wgsl")).into()),
-            });
+            let shader = crate::renderer::slang_source::no_module(device);
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("RBSP world flare material layout"),
                 bind_group_layouts: &[Some(self.draw_layout.as_ref().unwrap()), Some(self.stage_layout.as_ref().unwrap())],
@@ -557,14 +542,8 @@ impl WorldFlareRenderer {
             }
         }
         if enhanced && self.enhanced_pipeline.is_none() {
-            // Reuse authored material binding layout and the legacy shader's
-            // color/wave/fog helpers, but render a procedural screen-space lens.
-            let source = format!("{}\n{}", include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/world_flares.wgsl")),
-                include_str!("../world_flares_enhanced.wgsl"));
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("RBSP enhanced screen-space lens flares"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
+            // A procedural screen-space lens on the authored material layout.
+            let shader = crate::renderer::slang_source::no_module(device);
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("RBSP enhanced lens flare layout"),
                 bind_group_layouts: &[Some(self.draw_layout.as_ref().unwrap()), Some(self.stage_layout.as_ref().unwrap())],
@@ -623,7 +602,7 @@ impl WorldFlareRenderer {
         self.draw_view(device, queue, encoder, color, resolve, depth, format, samples,
             FlareView {
                 view_proj: camera.view_projection(width, height), eye: camera.position,
-                forward, right, up, clip_plane: None, cluster: None,
+                forward, right, up, clip_plane: None, cluster: None, visible_clusters: None,
             }, width, height, visibility, pvs_enabled, fog_mode, thermal_glow);
     }
 
@@ -642,7 +621,7 @@ impl WorldFlareRenderer {
         let up = right.cross(forward).normalize_or_zero();
         self.draw_view(device, queue, encoder, color, None, depth, format, samples,
             FlareView { view_proj, eye: position, forward, right, up,
-                clip_plane: None, cluster: None },
+                clip_plane: None, cluster: None, visible_clusters: None },
             width, height, visibility, pvs_enabled, fog_mode, None);
     }
 
@@ -651,7 +630,8 @@ impl WorldFlareRenderer {
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView,
         depth: &wgpu::TextureView, format: wgpu::TextureFormat,
-        reflection: &PlanarReflectionView, width: u32, height: u32,
+        reflection: &PlanarReflectionView, visible_clusters: Option<&[u64]>,
+        width: u32, height: u32,
         visibility: Option<&jka_assets::bsp::Visibility>,
         pvs_enabled: bool, fog_mode: u8,
     ) {
@@ -664,7 +644,7 @@ impl WorldFlareRenderer {
             FlareView {
                 view_proj: reflection.view_proj, eye: reflection.camera_position,
                 forward, right, up, clip_plane: Some(reflection.plane),
-                cluster: reflection.cluster,
+                cluster: reflection.cluster, visible_clusters,
             }, width, height, visibility, pvs_enabled, fog_mode, None);
     }
 
@@ -673,7 +653,7 @@ impl WorldFlareRenderer {
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView,
         resolve: Option<&wgpu::TextureView>, depth: &wgpu::TextureView,
-        format: wgpu::TextureFormat, samples: u32, view: FlareView,
+        format: wgpu::TextureFormat, samples: u32, view: FlareView<'_>,
         width: u32, height: u32,
         visibility: Option<&jka_assets::bsp::Visibility>,
         pvs_enabled: bool, fog_mode: u8,
@@ -702,7 +682,11 @@ impl WorldFlareRenderer {
         let view_cluster = view.cluster.or_else(|| visibility.and_then(|v| v.cluster_at(scene::jka_position(view.eye.to_array()))));
         self.scratch.clear();
         for (flare, prepared) in self.candidates.iter().zip(&self.prepared) {
-            if pvs_enabled && visibility.is_some_and(|v| !v.visible(view_cluster, &flare.clusters)) {
+            if pvs_enabled && match view.visible_clusters {
+                Some(seen) => !flare.clusters.is_empty() && !flare.clusters.iter().any(|&c|
+                    seen.get(c / 64).is_none_or(|word| word & (1 << (c % 64)) != 0)),
+                None => visibility.is_some_and(|v| !v.visible(view_cluster, &flare.clusters)),
+            } {
                 self.last_pvs_rejected += 1;
                 continue;
             }

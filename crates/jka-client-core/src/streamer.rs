@@ -82,6 +82,7 @@ pub fn redact_stream_snapshot(snapshot: &mut UiSnapshot, options: StreamerSettin
         }
     }
     if options.hide_private_messages {
+        snapshot.chat_tell_name.clear();
         if matches!(snapshot.chat_mode, crate::ui::ChatMode::Direct(_)) && !snapshot.chat_input.is_empty() {
             snapshot.chat_input = CONSOLE_MASK.to_owned();
             snapshot.chat_cursor = snapshot.chat_input.len();

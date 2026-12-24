@@ -186,7 +186,7 @@ impl Renderer {
         // unavoidable 16F bandwidth and one tiny fullscreen resolve.
         let hdr_resolve = self.hdr_enabled;
         let rain_spatial_post = self.weather.rain.enabled && !self.weather.rain.fast_post;
-        let weather_air = self.weather.atmosphere.active() || self.weather.rain.acid_strength > 0.001;
+        let weather_air = self.weather.atmosphere.active();
         let rain_lens_copy = self.weather.rain.enabled
             && self.weather.rain.glass_enabled
             && self.weather.rain.fast_post;
@@ -255,7 +255,6 @@ impl Renderer {
         let other_linear_depth = self.thermal_vision != 0
             || self.realtime_sky_normals_active()
             || self.ssao_enabled
-            || self.rt_local_cache_wanted()
             || self.motion_vectors_wanted()
             || self.contact_shadows_enabled
             || fog_enabled
@@ -272,7 +271,7 @@ impl Renderer {
         // `other_linear_depth` terms, then rain); recorded by render_perf_capture.
         let linear_depth_reasons = [
             self.ssao_enabled,
-            self.rt_local_cache_wanted(),
+            false, // removed RT visibility cache; keeps the recorded bit order
             self.motion_vectors_wanted(),
             self.contact_shadows_enabled,
             fog_enabled,

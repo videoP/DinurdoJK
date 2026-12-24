@@ -13,7 +13,7 @@ const MAGIC: &[u8; 8] = b"JKAFPC01";
 const ROW: u32 = 4096;
 fn version()->u64 {
     static V:std::sync::OnceLock<u64>=std::sync::OnceLock::new();
-    *V.get_or_init(||super::cache_compat::fingerprint(&[include_bytes!("sky_openness_cache.rs"),include_bytes!("sky_transport.rs"),include_bytes!("lightmap_sun.rs"),include_bytes!("lightmap_sun.wgsl"),include_bytes!("../static_ao/bvh.rs")]))
+    *V.get_or_init(||super::cache_compat::fingerprint(&[include_bytes!("sky_openness_cache.rs"),include_bytes!("sky_transport.rs"),include_bytes!("lightmap_sun.rs"),include_bytes!("../static_ao/bvh.rs")]))
 }
 
 pub(super) const OPENNESS: (&str, &str) = ("relighting", "skyopen");

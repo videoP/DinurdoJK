@@ -1,27 +1,6 @@
 //! An installed-map image behind the existing 3D Profile preview.
 use wgpu::util::DeviceExt;
 
-const SHADER: &str = r#"
-@group(0) @binding(0) var backdrop:texture_2d<f32>;
-@group(0) @binding(1) var linear_sampler:sampler;
-@group(0) @binding(2) var<uniform> crop:vec4<f32>;
-struct Vertex { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }
-@vertex fn vs(@builtin(vertex_index) index:u32)->Vertex {
-    let points=array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));
-    let p=points[index]; var v:Vertex;
-    v.position=vec4(p,0.0,1.0); v.uv=vec2(p.x*0.5+0.5,0.5-p.y*0.5);return v;
-}
-@fragment fn fs(v:Vertex)->@location(0) vec4<f32> {
-    if crop.z > 0.5 {
-        let cell=vec2<u32>(floor(v.uv*crop.xy/12.0));
-        let shade=select(1.0,0.70,(cell.x+cell.y)%2u==1u);
-        return vec4(vec3(shade),1.0);
-    }
-    let uv=(v.uv-vec2(0.5))*crop.xy+vec2(0.5);
-    return vec4(textureSample(backdrop,linear_sampler,uv).rgb*0.72,1.0);
-}
-"#;
-
 pub(in crate::renderer) struct PreviewBackground {
     layout: wgpu::BindGroupLayout,
     group: wgpu::BindGroup,
@@ -192,10 +171,7 @@ impl PreviewBackground {
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Profile backdrop"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline = pipeline(device, &layout, &shader, format, samples);
         Ok(Self {
             layout,

@@ -235,7 +235,7 @@ pub(in crate::renderer) struct WorldBatch {
     /// one surface shares it, so a pass draws the surface once, not per face.
     pub(in crate::renderer) ocean_pool: Option<u8>,
     /// Pools eligible to replace this authored stage, including siblings and overlays.
-    pub(in crate::renderer) ocean_owners: u8,
+    pub(in crate::renderer) ocean_owners: crate::ocean::OceanSlotMask,
     /// Cold exact draw ownership; active only with a ready native river body.
     pub(in crate::renderer) river_owner: Option<u64>,
     pub(in crate::renderer) river_replaced: bool,
@@ -537,6 +537,17 @@ pub(in crate::renderer) struct PlanarReflectionView {
     pub(in crate::renderer) ndc_rect: (glam::Vec2, glam::Vec2),
 }
 
+/// Visibility of a lake capture: the union of the PVS of every water cluster on
+/// the lake's plane that the camera cluster can see.
+pub(in crate::renderer) struct LakeReflectionPvs {
+    pub(in crate::renderer) camera_cluster: usize,
+    pub(in crate::renderer) plane: [f32; 4],
+    /// Indices into `WorldGpu::full_batches`, in batch order.
+    pub(in crate::renderer) full_batches: Vec<usize>,
+    /// Bit per BSP cluster seen from that water.
+    pub(in crate::renderer) clusters: Vec<u64>,
+}
+
 pub(in crate::renderer) struct PlanarReflectionResources {
     pub(in crate::renderer) _color: wgpu::Texture,
     pub(in crate::renderer) color_views: Vec<wgpu::TextureView>,
@@ -737,8 +748,8 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) ocean_surfaces: Vec<crate::ocean::OceanSurface>,
     /// Conservative authored floor for each promoted surface, in slot order.
     pub(in crate::renderer) ocean_bottoms: Vec<f32>,
-    /// Whether FFT clipmaps were prepared when the map was loaded.
-    pub(in crate::renderer) ocean_meshes_built: bool,
+    /// Optional content this world was uploaded with.
+    pub(in crate::renderer) built: crate::runtime::WorldBuiltFeatures,
     /// All eligible faces (including candidates rejected by the surface cap).
     /// Keys are the same face keys used by the actual promotion pass.
     pub(in crate::renderer) ocean_promotion_decisions: BTreeMap<[u32; 6], OceanPromotionDecision>,
@@ -914,7 +925,10 @@ pub(in crate::renderer) struct WorldGpu {
     /// (camera cluster, bit per ocean slot whose original water faces that
     /// cluster can see). Gates the sky-extension ocean; see
     /// `Renderer::refresh_ocean_extension_gate`.
-    pub(in crate::renderer) ocean_gate_cache: Option<(usize, u8)>,
+    pub(in crate::renderer) ocean_gate_cache: Option<(usize, crate::ocean::OceanSlotMask)>,
+    /// What the lake's planar capture draws from the current camera cluster; see
+    /// `refresh_lake_reflection_pvs`. One entry, dropped when batches are rebuilt.
+    pub(in crate::renderer) lake_reflection_pvs: Option<LakeReflectionPvs>,
     pub(in crate::renderer) textures: Vec<GpuImage>,
     pub(in crate::renderer) footprint_mark_textures: [Option<usize>; 2],
     pub(in crate::renderer) lightmaps: Vec<GpuImage>,

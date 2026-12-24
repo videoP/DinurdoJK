@@ -472,11 +472,11 @@ impl ReefMap {
         if self.coral_views.is_none() {
             let maps=self.coral_maps.take();
             self.coral_views=Some([
-                coral_array(device,queue,maps.as_ref().map(|m|m.albedo.as_slice()),CORAL_ALBEDO),
-                coral_array(device,queue,maps.as_ref().map(|m|m.normal.as_slice()),CORAL_NORMAL),
-                coral_array(device,queue,maps.as_ref().map(|m|m.material.as_slice()),CORAL_MATERIAL),
-                coral_array(device,queue,None,CORAL_IMPOSTOR_ALBEDO),
-                coral_array(device,queue,None,CORAL_IMPOSTOR_NORMAL),
+                texture_array(device,queue,maps.as_ref().map(|m|m.albedo.as_slice()),CORAL_ALBEDO),
+                texture_array(device,queue,maps.as_ref().map(|m|m.normal.as_slice()),CORAL_NORMAL),
+                texture_array(device,queue,maps.as_ref().map(|m|m.material.as_slice()),CORAL_MATERIAL),
+                texture_array(device,queue,None,CORAL_IMPOSTOR_ALBEDO),
+                texture_array(device,queue,None,CORAL_IMPOSTOR_NORMAL),
             ]);
         }
         // The impostor bake: bind its atlases when it lands (the bind group is rebuilt, nothing else).
@@ -802,9 +802,9 @@ fn ao_template(cache:&mut Vec<Option<Arc<Vec<[[f32;3];3]>>>>,pack:&MeshPack,base
         Arc::new(indices.chunks_exact(12).map(|t|std::array::from_fn(|j|pos(u32::from_le_bytes(t[j*4..j*4+4].try_into().unwrap()) as usize))).collect())
     }))
 }
-/// One authored-coral texture array: every layer's mip chain as BC when the device supports it, else
+/// One authored texture array (the corals, the reef fish): every layer's mip chain as BC when the device supports it, else
 /// decoded to RGBA8. A 1x1 single-layer constant when the file is absent or malformed (or the option is off).
-fn coral_array(device:&wgpu::Device,queue:&wgpu::Queue,bytes:Option<&[u8]>,spec:MapSpec)->wgpu::TextureView {
+pub(in crate::renderer) fn texture_array(device:&wgpu::Device,queue:&wgpu::Queue,bytes:Option<&[u8]>,spec:MapSpec)->wgpu::TextureView {
     let (qpath,expected,bc_format,fallback)=spec;
     let srgb=bc_format==wgpu::TextureFormat::Bc3RgbaUnormSrgb;
     let rgba_format=if srgb {wgpu::TextureFormat::Rgba8UnormSrgb} else {wgpu::TextureFormat::Rgba8Unorm};
@@ -828,7 +828,7 @@ fn coral_array(device:&wgpu::Device,queue:&wgpu::Queue,bytes:Option<&[u8]>,spec:
     });
     match decoded {
         Some(Ok(view))=>view,
-        Some(Err(error))=>{eprintln!("[REEF] corals: {qpath}: {error}; drawn without its texture");create(rgba_format,1,1,1,1,&fallback)}
+        Some(Err(error))=>{eprintln!("[REEF] {qpath}: {error}; drawn without its texture");create(rgba_format,1,1,1,1,&fallback)}
         None=>create(rgba_format,1,1,1,1,&fallback),
     }
 }
@@ -841,7 +841,7 @@ fn impostor_array(device:&wgpu::Device,queue:&wgpu::Queue,bc:&[u8],size:u32,laye
         let surface=image_dds::Surface{width:size,height:size,depth:1,layers,mipmaps:mips,image_format,data:bc};
         match surface.decode_rgba8() {
             Ok(rgba)=>(if srgb {wgpu::TextureFormat::Rgba8UnormSrgb} else {wgpu::TextureFormat::Rgba8Unorm},std::borrow::Cow::Owned(rgba.data)),
-            Err(error)=>{eprintln!("[REEF] {label}: {error}");return coral_array(device,queue,None,spec);}
+            Err(error)=>{eprintln!("[REEF] {label}: {error}");return texture_array(device,queue,None,spec);}
         }
     };
     device.create_texture_with_data(queue,&wgpu::TextureDescriptor{label:Some(label),size:wgpu::Extent3d{width:size,height:size,depth_or_array_layers:layers},
@@ -908,7 +908,7 @@ impl Gpu {
         let copy_layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("Reef glow opaque depth copy"),entries:&[
             wgpu::BindGroupLayoutEntry{binding:0,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Depth,view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None}]});
         let copy_pipeline_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Reef glow over-water pipeline layout"),bind_group_layouts:&[Some(&layout),Some(&receiver_layout),Some(&copy_layout)],immediate_size:0});
-        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Tidewater reef material"),source:wgpu::ShaderSource::Wgsl(include_str!("../../ocean/reef/reef.wgsl").into())});
+        let shader=crate::renderer::slang_source::no_module(device);
         const V:[wgpu::VertexAttribute;3]=wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x4];
         const I:[wgpu::VertexAttribute;4]=wgpu::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4,6=>Float32x4];
         let make=|soft:bool|screen_slang::render(device,screen_slang::ScreenShader::Reef,&wgpu::RenderPipelineDescriptor{
@@ -1003,7 +1003,7 @@ impl Gpu {
         if self.wire.is_some() || !device.features().contains(wgpu::Features::POLYGON_MODE_LINE) {return;}
         const V:[wgpu::VertexAttribute;3]=wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x4];
         const I:[wgpu::VertexAttribute;4]=wgpu::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4,6=>Float32x4];
-        self.wire=Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
+        self.wire=Some(screen_slang::render(device,screen_slang::ScreenShader::Reef,&wgpu::RenderPipelineDescriptor{
             label:Some("Reef wireframe"),layout:Some(&self.layout),
             vertex:wgpu::VertexState{module:&self.shader,entry_point:Some("vs"),buffers:&[
                 Some(wgpu::VertexBufferLayout{array_stride:40,step_mode:wgpu::VertexStepMode::Vertex,attributes:&V}),
@@ -1015,7 +1015,7 @@ impl Gpu {
             depth_stencil:Some(wgpu::DepthStencilState{format:crate::renderer::depth_format(),depth_write_enabled:Some(false),depth_compare:Some(wgpu::CompareFunction::Always),stencil:Default::default(),bias:wgpu::DepthBiasState{constant:16,slope_scale:0.0,clamp:0.0}}),
             multisample:wgpu::MultisampleState{count:self.samples,..Default::default()},multiview_mask:None,cache:crate::pipeline_cache::get().as_ref(),
         }));
-        self.wire_impostor=Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
+        self.wire_impostor=Some(screen_slang::render(device,screen_slang::ScreenShader::Reef,&wgpu::RenderPipelineDescriptor{
             label:Some("Reef impostor wireframe"),layout:Some(&self.layout),
             vertex:wgpu::VertexState{module:&self.shader,entry_point:Some("vs_impostor"),buffers:&[
                 Some(wgpu::VertexBufferLayout{array_stride:64,step_mode:wgpu::VertexStepMode::Instance,attributes:&I}),

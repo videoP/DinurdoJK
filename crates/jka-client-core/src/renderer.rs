@@ -452,6 +452,8 @@ pub mod models;
 pub use models::static_impostors::{static_impostors_ready, MAX_LAYERS as STATIC_IMPOSTOR_MAX_LAYERS};
 pub mod neon_menu;
 pub mod screen_slang;
+mod compute_layouts;
+pub(crate) mod slang_source;
 pub mod overlay;
 pub mod chat_emoji;
 pub mod unicode_fonts;
@@ -500,7 +502,18 @@ pub fn install_shader_hosts() {
             blue_water_gpu::shader_host::Stage::Compute => Stage::Compute,
         })
     });
-    jka_ninja::slang_host::install(|device, source, entry| compile_host_slang(device, source, entry, Stage::Compute));
+    egui_wgpu::install_stages(|device, entry, stage| {
+        let stage = if stage == wgpu::ShaderStages::VERTEX { Stage::Vertex } else { Stage::Fragment };
+        compile_host_slang(device, slang_source::slang_file!("post_ui/egui"), entry, stage)
+            .unwrap_or_else(|error| panic!("egui shader {entry}: {error}"))
+    });
+    jka_ninja::slang_host::install(|device, source, entry, stage| {
+        compile_host_slang(device, source, entry, match stage {
+            jka_ninja::slang_host::Stage::Vertex => Stage::Vertex,
+            jka_ninja::slang_host::Stage::Fragment => Stage::Fragment,
+            jka_ninja::slang_host::Stage::Compute => Stage::Compute,
+        })
+    });
 }
 
 /// A Slang source whose bindings are numbered as in the caller's explicit bind group layouts.
@@ -575,7 +588,6 @@ use environment::surface_sprites::{
 };
 use environment::water::{
     is_upward_water_face, ocean_surface_key, water_surface_extent, OceanVisibility,
-    MAX_OCEAN_SURFACES,
 };
 use frame::early_submit::EarlyPresentTarget;
 use frame::studio_transition::StudioTransitionGpu;
@@ -596,9 +608,9 @@ use lighting::local_shadows::{
     create_local_shadow_resources, gpu_point_lights,
 };
 use lighting::ray_tracing::{
-    compose_world_shader, create_rt_receiver_bind_group, create_shadow_receiver_bind_group,
-    ray_traced_world_shader_source, rt_alpha_mask_source_from_gpu_vertices,
-    rt_alpha_storage_entries, rt_glass_source_from_gpu_vertices, rt_sampled_light_loops,
+    create_rt_receiver_bind_group, create_shadow_receiver_bind_group,
+    rt_alpha_mask_source_from_gpu_vertices,
+    rt_glass_source_from_gpu_vertices,
     RayTracedRigidMeshKey, RayTracedShadowResources, RtAlphaMaskSource, RtAlphaVertexGpu,
 };
 #[cfg(test)]
@@ -615,9 +627,8 @@ use lighting::shadow_resources::{
 };
 use lighting::upload::{upload_reflection_probes, upload_static_light_grid, upload_voxel_probe_gi};
 use models::pipelines::{
-    create_dynamic_model_pipeline_inner,
     create_reflection_world_pipeline, create_world_pipeline,
-    create_world_pipeline_specialized, create_world_wireframe_pipeline,
+    create_companion_world_pipeline, create_world_pipeline_specialized, create_world_wireframe_pipeline,
     world_base_fragment_entry,
     project_blob_shadow_mark,
 };
@@ -645,7 +656,6 @@ use post::color_lut::create_color_lut_texture;
 use post::crt::CrtResources;
 use post::pipelines::{
     create_bloom_pipeline,
-    create_post_color_pipeline,
     create_cull_debug_pipeline, create_dof_pipeline, create_gamma_post_pipeline,
     create_planar_debug_pipeline, create_post_pipeline, create_post_pipeline_for, create_rain_post_pipeline,
     create_legacy_global_fog_pipeline,
@@ -684,7 +694,7 @@ use targets::{
     TemporalSsrHistory, COMPANION_SCENE_FRAME_INTERVAL, COMPANION_SCENE_RING_SIZE,
 };
 use textures::{
-    create_shader_module_timed, create_texture_sampler, gpu_blend_factor,
+    create_texture_sampler, gpu_blend_factor,
     load_ui_key_atlas, timed_init_step, try_load_texture_asset,
     try_load_texture_asset_from_search_path, try_load_ui_font_asset, upload_texture,
     upload_texture_picmip, GpuImage, encoded_view_format,
@@ -773,8 +783,6 @@ use world::variants::{
 pub mod rt_models;
 #[path = "renderer/lighting/rt_receiver.rs"]
 pub mod rt_receiver;
-#[path = "renderer/lighting/rt_local_rate.rs"]
-pub mod rt_local_rate;
 #[cfg(test)]
 #[path = "renderer/tests/shader_audit.rs"]
 pub mod shader_audit;
@@ -1263,6 +1271,9 @@ struct Renderer {
     /// RenderSnapshot::free_spectator: the camera is a detached free-fly spectator. Fish keep their
     /// routine instead of fleeing it, and the Tidewater lens stays dry.
     free_spectator: bool,
+    /// RenderSnapshot::fish_seed and fish_claims for this frame.
+    fish_seed: Option<u32>,
+    fish_claims: Arc<Vec<marine_fish::FishClaim>>,
     /// This frame's camera/water classification (`classify_camera_water`).
     camera_water: CameraWater,
     /// Hybrid only: promoted pool under the eye, and how far its rasterized surface
@@ -1279,7 +1290,7 @@ struct Renderer {
     ocean_sky_infinite: bool,
     /// Bit per ocean slot: the sky-extension ocean may draw from the camera's
     /// current PVS cluster (see `refresh_ocean_extension_gate`).
-    ocean_extension_mask: u8,
+    ocean_extension_mask: crate::ocean::OceanSlotMask,
     upstream_shore_source: Option<Arc<crate::ocean::upstream_coast::Source>>,
     /// GPU occlusion query: how many ocean samples actually survived depth.
     ocean_visibility: OceanVisibility,
@@ -1297,8 +1308,7 @@ struct Renderer {
     world_pipeline_layout_lean: wgpu::PipelineLayout,
     fast_world_pipeline_layout: wgpu::PipelineLayout,
     // Lean Unified shader without the larger area/GI binding layout.
-    world_shader_lean: wgpu::ShaderModule,
-    fast_world_shader: wgpu::ShaderModule,
+    _world_layout_registrations: [world::shader_input::LayoutRegistration; 2],
     wireframe_supported: bool,
     wireframe_mask: u32,
     patch_curve_error: f32,
@@ -1790,6 +1800,8 @@ struct Renderer {
     /// Per compact group for the current reflection slot: (first packed
     /// entry, entry count). A drawn group's count is reset to 0.
     reflection_compact_groups: Vec<(u32, u32)>,
+    /// Visible (list position, compact group or `u32::MAX`) of one planar view.
+    reflection_visible_scratch: Vec<(u32, u32)>,
     /// Retained scratch for grouping visible mover batches into multi-draws.
     inline_visible_scratch: Vec<usize>,
     /// Visible transparent BSP stages deferred until promoted Godot water has
@@ -1832,8 +1844,6 @@ struct Renderer {
     dynamic_light_debug: bool,
     /// r_fragmentShaderMode (see `MaterialFragmentKey`).
     fragment_shader_mode: u8,
-    /// BSP shader source input A/B; independent of r_fragmentShaderMode.
-    shader_input_mode: u8,
     /// r_worldSortMode, 0 authored-sort baseline, 1 pipeline-first within safe opaque runs.
     world_sort_mode: u8,
     /// TaystJK-style sky box face PSOs, keyed by (scene format, MSAA).

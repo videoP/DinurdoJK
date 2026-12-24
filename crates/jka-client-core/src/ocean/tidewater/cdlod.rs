@@ -55,10 +55,15 @@ pub struct Cdlod {
     /// Everywhere else the upstream tree is unchanged. Camera pool only; None
     /// or 0 is the upstream tree.
     pub zone: Option<std::sync::Arc<super::shoreline::BreakZone>>,
-    pub zone_levels: u32,
+    pub zone_levels: f64,
     pub zone_reach: [f32; 2],
+    /// The same for the Fluid Ninja wake window: its box (min x, min z, max x,
+    /// max z) and levels (twNinjaMeshLevels).
+    pub wake: Option<([f64; 4], f64)>,
     config: CdlodConfig,
     far_range_factor: f64,
+    /// Cells per node side now (`set_lod`): config.grid_size, or fewer on low seas.
+    grid: u32,
     pub ranges: Vec<f64>,
     /// Upstream uMorph.array: (start, inverse morph range).
     pub u_morph: Vec<[f64; 2]>,
@@ -100,29 +105,9 @@ impl Cdlod {
             morph.push([start as f32, inv as f32, spacing as f32, 0.0]);
             prev = r;
         }
-        let g = config.grid_size;
-        let mut vertices = Vec::with_capacity((g as usize + 1).pow(2));
-        for j in 0..=g {
-            for i in 0..=g {
-                vertices.push([(i as f64 / g as f64) as f32, 0.0, (j as f64 / g as f64) as f32]);
-            }
-        }
-        // Quads in column strips: preserve vertex-cache order and alternating diagonals.
-        const STRIP: u32 = 8;
-        let mut indices = Vec::with_capacity(g as usize * g as usize * 6);
-        for i0 in (0..g).step_by(STRIP as usize) {
-            for j in 0..g {
-                for i in i0..(i0 + STRIP).min(g) {
-                    let a = j * (g + 1) + i;
-                    let b = a + 1;
-                    let c = a + g + 1;
-                    let d = c + 1;
-                    if (i + j) % 2 == 0 { indices.extend_from_slice(&[a, c, b, b, c, d]); }
-                    else { indices.extend_from_slice(&[a, c, d, a, d, b]); }
-                }
-            }
-        }
-        Self { zone: None, zone_levels: 0, zone_reach: [0.0; 2], config, far_range_factor: config.range_factor, ranges, u_morph, u_spacing, morph, vertices, indices,
+        let (vertices, indices) = grid_mesh(config.grid_size);
+        Self { zone: None, zone_levels: 0.0, zone_reach: [0.0; 2], wake: None, config, far_range_factor: config.range_factor,
+            grid: config.grid_size, ranges, u_morph, u_spacing, morph, vertices, indices,
             node_array: Vec::with_capacity(config.max_instances), lod_counts: vec![0; config.levels],
             cam: DVec3::ZERO, frustum: [DVec4::ZERO; 6] }
     }
@@ -130,26 +115,53 @@ impl Cdlod {
     /// DinurdoJK: tune distant selection without rebuilding the grid or changing
     /// the outer root coverage. Preserve LOD 0..2; ramp into the requested
     /// factor over LOD 3..6. Keep the final range at the upstream value.
-    /// Return true when the matching GPU morph uniform needs uploading.
-    pub fn set_far_range_factor(&mut self, factor: f64) -> bool {
+    ///
+    /// `grid` is the cells per node side (`grid_for`). Nodes and LOD distances
+    /// stay, so every cell grows by the same factor at every distance.
+    ///
+    /// Returns whether the GPU morph uniform and the grid buffers need uploading.
+    pub fn set_lod(&mut self, factor: f64, grid: u32) -> (bool, bool) {
         let factor = factor.clamp(1.0, self.config.range_factor);
-        if self.far_range_factor == factor { return false; }
+        let regrid = self.grid != grid;
+        if self.far_range_factor == factor && !regrid { return (false, false); }
         self.far_range_factor = factor;
+        if regrid {
+            self.grid = grid;
+            (self.vertices, self.indices) = grid_mesh(grid);
+        }
         let mut prev = 0.0;
         for l in 0..self.config.levels {
             let weight = if l + 1 == self.config.levels { 0.0 }
                 else { (l.saturating_sub(2) as f64 / 4.0).min(1.0) };
             let range_factor = self.config.range_factor
                 + (factor - self.config.range_factor) * weight;
-            let r = self.config.leaf_size * 2.0_f64.powi(l as i32) * range_factor;
+            let size = self.config.leaf_size * 2.0_f64.powi(l as i32);
+            let r = size * range_factor;
             let start = prev + (r - prev) * self.config.morph_start_ratio;
             let inv = 1.0 / (r - start).max(1e-3);
             self.ranges[l] = r;
             self.u_morph[l] = [start, inv];
+            self.u_spacing[l] = size / f64::from(self.grid);
             self.morph[l] = [start as f32, inv as f32, self.u_spacing[l] as f32, 0.0];
             prev = r;
         }
-        true
+        (true, regrid)
+    }
+
+    /// Cells per node side for a sea `wave_scale` times the reference height.
+    /// The vertex stage band-limits the waves to the vertex spacing, and in the
+    /// spectrum's tail the height that drops is proportional to amplitude x
+    /// spacing: a cell size over the amplitude keeps the reference sea's error,
+    /// in metres, at each distance. Even, as the morph folds cells in pairs, and
+    /// at least a quarter of the reference's. Higher seas keep the reference.
+    pub fn grid_for(&self, wave_scale: f64) -> u32 {
+        let full = self.config.grid_size;
+        (((wave_scale * f64::from(full) / 2.0).ceil() as u32).saturating_mul(2)).clamp(full / 4, full)
+    }
+
+    /// LOD levels the current grid is coarser than the reference's.
+    pub fn coarser_levels(&self) -> f64 {
+        (f64::from(self.config.grid_size) / f64::from(self.grid)).log2()
     }
 
     /// JS update(camera): frustum extraction is replaced by six caller-provided
@@ -185,7 +197,7 @@ impl Cdlod {
             };
             distance(a).partial_cmp(&distance(b)).unwrap_or(std::cmp::Ordering::Equal)
         });
-        if self.zone.is_some() && self.zone_levels > 0 { self.stitch(); }
+        if self.extra_levels() > 0.0 { self.stitch(); }
     }
 
     /// DinurdoJK: record per edge how many levels coarser the neighbour is.
@@ -294,28 +306,34 @@ impl Cdlod {
     fn range(&self, lod: i32) -> f64 {
         if lod >= 0 { self.ranges[lod as usize] } else { self.ranges[0] * 2.0_f64.powi(lod) }
     }
+    /// Most levels the break strip or the wake window can add this frame.
+    fn extra_levels(&self) -> f64 {
+        let zone = if self.zone.is_some() { self.zone_levels } else { 0.0 };
+        zone.max(self.wake.map_or(0.0, |(_, levels)| levels))
+    }
     /// Box test against LOD distance `r`. In the break strip the shader divides
     /// the distance by up to 2^zone_levels where a crest is breaking
-    /// (cdlodBreakLevels); a box touching the strip takes the full bias, so the
-    /// finer nodes are there.
+    /// (cdlodBreakLevels), in the wake window by up to 2^levels; a box touching
+    /// either takes the full bias, so the finer nodes are there.
     fn within(&self, b: Bounds, r: f64) -> bool {
-        let Some(zone) = self.zone.as_ref().filter(|_| self.zone_levels > 0) else {
-            return self.intersects_sphere(b, r);
-        };
+        if self.extra_levels() <= 0.0 { return self.intersects_sphere(b, r); }
         let c = self.cam;
         let dx = (b.min.x - c.x).max(0.0).max(c.x - b.max.x);
         let dz = (b.min.z - c.z).max(0.0).max(c.z - b.max.z);
         let d = (dx * dx + c.y * c.y + dz * dz).sqrt();
         let [shore, sea] = self.zone_reach.map(|v| v + BREAK_PAD);
-        let band = zone.overlaps(b.min.x, b.min.z, b.max.x, b.max.z, shore, sea);
-        (if band { d * 0.5_f64.powi(self.zone_levels as i32) } else { d }) <= r
+        let band = self.zone.as_ref().is_some_and(|zone| zone.overlaps(b.min.x, b.min.z, b.max.x, b.max.z, shore, sea));
+        let zone = if band { self.zone_levels } else { 0.0 };
+        let wake = self.wake.filter(|(w, _)| b.min.x < w[2] && b.max.x > w[0] && b.min.z < w[3] && b.max.z > w[1])
+            .map_or(0.0, |(_, levels)| levels);
+        d * 0.5_f64.powf(zone.max(wake)) <= r
     }
     fn select(&mut self, x: f64, z: f64, size: f64, lod: i32, height_bounds: Option<&HeightBounds<'_>>) -> bool {
         let b = self.bounds(x, z, size, height_bounds);
         if !self.within(b, self.range(lod)) { return false; }
         // True here is deliberate: a culled child must not trigger a coarse fallback.
         if !self.intersects_box(b) { return true; }
-        let finest = if self.zone.is_some() { -(self.zone_levels as i32) } else { 0 };
+        let finest = -(self.extra_levels().ceil() as i32);
         if lod <= finest || !self.within(b, self.range(lod - 1)) {
             self.add(x, z, size, lod);
             return true;
@@ -334,6 +352,31 @@ impl Cdlod {
 /// Margin on the break strip for the shader's slice frame against the CPU's
 /// cell-centre distances (metres).
 const BREAK_PAD: f32 = 0.5;
+/// One node's grid: positions in [0,1]^2 and its triangles.
+fn grid_mesh(g: u32) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let mut vertices = Vec::with_capacity((g as usize + 1).pow(2));
+    for j in 0..=g {
+        for i in 0..=g {
+            vertices.push([(i as f64 / g as f64) as f32, 0.0, (j as f64 / g as f64) as f32]);
+        }
+    }
+    // Quads in column strips: preserve vertex-cache order and alternating diagonals.
+    const STRIP: u32 = 8;
+    let mut indices = Vec::with_capacity(g as usize * g as usize * 6);
+    for i0 in (0..g).step_by(STRIP as usize) {
+        for j in 0..g {
+            for i in i0..(i0 + STRIP).min(g) {
+                let a = j * (g + 1) + i;
+                let b = a + 1;
+                let c = a + g + 1;
+                let d = c + 1;
+                if (i + j) % 2 == 0 { indices.extend_from_slice(&[a, c, b, b, c, d]); }
+                else { indices.extend_from_slice(&[a, c, d, a, d, b]); }
+            }
+        }
+    }
+    (vertices, indices)
+}
 /// Lod of a packed node (see `node_array`).
 fn unpack_lod(w: f32) -> i32 { (w as i32 & 31) - 8 }
 fn pack_vec4(values: &[[f32; 4]]) -> Vec<u8> {

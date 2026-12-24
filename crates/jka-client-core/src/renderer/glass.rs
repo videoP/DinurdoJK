@@ -1,6 +1,7 @@
 use super::{
     camera_depth_compare, draw_world_batch, DrawIndexedIndirectArgs, DynamicModelAlphaMode,
-    DynamicModelRenderer, DynamicModelVertex, Ghoul2GpuVertex, GpuVertex, Renderer, WorldBatch,
+    pipeline_hash, DynamicModelRenderer, DynamicModelVertex, Ghoul2GpuVertex, GpuVertex, PipelineJobKey,
+    Renderer, WorldBatch,
     WorldGpu, depth_format, DYNAMIC_MODEL_VERTEX_ATTRIBUTES, GHOUL2_GPU_VERTEX_ATTRIBUTES,
     VERTEX_ATTRIBUTES,
 };
@@ -52,23 +53,100 @@ impl Renderer {
             self.glass_world.as_mut().unwrap().settings = settings;
             return;
         }
+        self.glass_world = Some(self.glass_world_inputs(settings).build());
+    }
+
+    fn glass_world_inputs(&self, settings: crate::glass::Settings) -> WorldPipelineInputs {
+        let models = &self.dynamic_model_renderer;
+        WorldPipelineInputs {
+            device: self.device.clone(),
+            layouts: [
+                self.camera_layout.clone(),
+                self.surface_layout.clone(),
+                self.ocean_optics_layout.clone(),
+            ],
+            model: (models.pipeline_layout.clone(), models.shader.clone()),
+            skin: (models.skin_pipeline_layout.clone(), models.skin_shader.clone()),
+            key: (self.scene_format(), self.msaa_samples),
+            settings,
+        }
+    }
+
+    /// Builds what the first glass draw (Force shockwave, cloak, BSP pane)
+    /// otherwise creates inside its frame: the full-size capture targets and
+    /// their pipelines. Runs on pipeline workers while the map loads; returns
+    /// `(ready, failed, total)` and expects to be polled until they add up.
+    pub(in crate::renderer) fn poll_glass_media(&mut self, models_use_glass: bool) -> (u32, u32, u32) {
+        if !models_use_glass && !self.world.as_ref().is_some_and(|world| world.has_glass_primary) {
+            return (0, 0, 0);
+        }
+        let (mut ready, mut failed) = (0, 0);
+        let settings = crate::glass::settings();
+        // Same key as the frame's own check in `draw`, which stays the fallback.
+        let (width, height) = self.targets.render_size;
+        let key = (width.max(1), height.max(1), self.msaa_samples, self.scene_format());
+        if self.ocean_optics.key != key {
+            let job = PipelineJobKey::new("glass-optics", 0, pipeline_hash(&key));
+            if let Some(optics) = self.pipeline_jobs.take_ready::<crate::ocean::optics::Resources>(job) {
+                self.ocean_optics = optics;
+            } else if self.pipeline_jobs.is_failed(job) {
+                failed += 1;
+            } else {
+                let (device, output, ocean) = (self.device.clone(),
+                    self.ocean_optics_layout.clone(), self.ocean_layout.clone());
+                self.pipeline_jobs.request(job, "glass capture", move ||
+                    crate::ocean::optics::Resources::new(&device, &output, &ocean, key));
+            }
+        }
+        if self.ocean_optics.key == key {
+            self.ocean_optics.configure_background(
+                &self.device, &self.ocean_optics_layout, settings.needs_background());
+            ready += 1;
+        }
+        let key = (self.scene_format(), self.msaa_samples);
+        if self.glass_world.as_ref().is_none_or(|glass| glass.key != key) {
+            let job = PipelineJobKey::new("glass-world", 0, pipeline_hash(&key));
+            if let Some(glass) = self.pipeline_jobs.take_ready::<WorldPipeline>(job) {
+                self.glass_world = Some(glass);
+            } else if self.pipeline_jobs.is_failed(job) {
+                failed += 1;
+            } else {
+                let inputs = self.glass_world_inputs(settings);
+                self.pipeline_jobs.request(job, "glass transmission", move || inputs.build());
+            }
+        }
+        if self.glass_world.as_ref().is_some_and(|glass| glass.key == key) {
+            ready += 1;
+        }
+        (ready, failed, 2)
+    }
+}
+
+/// Owned handles, so the pipelines can be built on a worker.
+struct WorldPipelineInputs {
+    device: wgpu::Device,
+    /// Camera, surface and optics.
+    layouts: [wgpu::BindGroupLayout; 3],
+    model: (wgpu::PipelineLayout, wgpu::ShaderModule),
+    skin: (wgpu::PipelineLayout, wgpu::ShaderModule),
+    key: (wgpu::TextureFormat, u32),
+    settings: crate::glass::Settings,
+}
+
+impl WorldPipelineInputs {
+    fn build(self) -> WorldPipeline {
+        let Self { device, layouts: [camera_layout, surface_layout, optics_layout], model, skin, key, settings } = self;
         println!(
             "Liquid glass transmission: shared BSP/model optics"
         );
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Shared glass transmission"),
-                source: wgpu::ShaderSource::Wgsl(crate::glass::world_shader().into()),
-            });
-        let layout = self
-            .device
+        let shader = crate::renderer::slang_source::no_module(&device);
+        let layout = device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Glass transmission layout"),
                 bind_group_layouts: &[
-                    Some(&self.camera_layout),
-                    Some(&self.surface_layout),
-                    Some(&self.ocean_optics_layout),
+                    Some(&camera_layout),
+                    Some(&surface_layout),
+                    Some(&optics_layout),
                 ],
                 immediate_size: 0,
             });
@@ -76,7 +154,7 @@ impl Renderer {
             .into_iter()
             .map(|cull| {
                 let pipeline = screen_slang::render(
-                    &self.device,
+                    &device,
                     ScreenShader::GlassWorld,
                     &wgpu::RenderPipelineDescriptor {
                             label: Some("Glass transmission (all styles)"),
@@ -127,11 +205,10 @@ impl Renderer {
                 (cull, pipeline)
             })
             .collect();
-        let mask_layout = self
-            .device
+        let mask_layout = device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Glass geometry-only coverage layout"),
-                bind_group_layouts: &[Some(&self.camera_layout)],
+                bind_group_layouts: &[Some(&camera_layout)],
                 immediate_size: 0,
             });
         let masks = [CullMode::None, CullMode::Front, CullMode::Back]
@@ -140,7 +217,7 @@ impl Renderer {
                 (
                     cull,
                     mask_pipeline(
-                        &self.device,
+                        &device,
                         &mask_layout,
                         &shader,
                         std::mem::size_of::<GpuVertex>() as u64,
@@ -151,33 +228,32 @@ impl Renderer {
                 )
             })
             .collect();
-        let models = &self.dynamic_model_renderer;
         let md3_mask = mask_pipeline(
-            &self.device,
-            &models.pipeline_layout,
-            &models.shader,
+            &device,
+            &model.0,
+            &model.1,
             std::mem::size_of::<DynamicModelVertex>() as u64,
             &DYNAMIC_MODEL_VERTEX_ATTRIBUTES,
             CullMode::None,
             key.1,
         );
         let skin_mask = mask_pipeline(
-            &self.device,
-            &models.skin_pipeline_layout,
-            &models.skin_shader,
+            &device,
+            &skin.0,
+            &skin.1,
             std::mem::size_of::<Ghoul2GpuVertex>() as u64,
             &GHOUL2_GPU_VERTEX_ATTRIBUTES,
             CullMode::None,
             key.1,
         );
-        self.glass_world = Some(WorldPipeline {
+        WorldPipeline {
             key,
             pipelines,
             masks,
             md3_mask,
             skin_mask,
             settings,
-        });
+        }
     }
 }
 

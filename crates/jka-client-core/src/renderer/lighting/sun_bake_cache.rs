@@ -8,7 +8,7 @@ const MAGIC: &[u8; 8] = b"JKASUN04";
 const ROW: u32 = 4096;
 pub(super) fn version()->u64 {
     static V:std::sync::OnceLock<u64>=std::sync::OnceLock::new();
-    *V.get_or_init(||super::cache_compat::fingerprint(&[include_bytes!("sun_bake_cache.rs"),include_bytes!("sun_bake.rs"),include_bytes!("original_sun.rs"),include_bytes!("lightmap_sun.rs"),include_bytes!("lightmap_sun.wgsl"),include_bytes!("../static_ao/bvh.rs")]))
+    *V.get_or_init(||super::cache_compat::fingerprint(&[include_bytes!("sun_bake_cache.rs"),include_bytes!("sun_bake.rs"),include_bytes!("original_sun.rs"),include_bytes!("lightmap_sun.rs"),include_bytes!("../static_ao/bvh.rs")]))
 }
 
 fn checksum(bytes: &[u8]) -> u64 {

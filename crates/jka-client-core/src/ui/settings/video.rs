@@ -32,6 +32,9 @@ pub const OPENJK_R_MODES: [[u32; 2]; 13] = [
     [1600, 1200], [2048, 1536], [856, 480], [2400, 600],
 ];
 
+/// Upper bound of `r_snowSlopeDrift` and `r_sandSlopeDrift`.
+pub const SLOPE_DRIFT_MAX: f32 = 2.0;
+
 /// Fluid Ninja Sand level in JKA sand weather (`r_sand*`): the same parts as
 /// the `snow_*` settings of `VideoSettings`. Flake batching and view culling
 /// (`r_snowFlakeBatch`, `r_snowFlakeCull`) are shared.
@@ -43,6 +46,8 @@ pub struct SandWeatherSettings {
     pub ground_light: u8,
     /// `r_sandSkyContribution` 0..1, as `snow_sky_contribution`.
     pub sky_contribution: f32,
+    /// `r_sandSlopeDrift`, as `snow_slope_drift`.
+    pub slope_drift: f32,
     /// Undisturbed sand albedo, linear RGB (`r_sandGroundColor`).
     pub ground_color: [f32; 3],
     /// Dust and swirl colour, linear RGB (`r_sandCloudColor`); the default
@@ -71,7 +76,7 @@ pub struct SandWeatherSettings {
 impl Default for SandWeatherSettings {
     fn default() -> Self {
         Self {
-            ground: true, ground_light: 0, sky_contribution: 1.0, ground_color: SAND_GROUND_COLOR_DEFAULT, cloud_color: SAND_CLOUD_COLOR_DEFAULT,
+            ground: true, ground_light: 0, sky_contribution: 1.0, slope_drift: 1.0, ground_color: SAND_GROUND_COLOR_DEFAULT, cloud_color: SAND_CLOUD_COLOR_DEFAULT,
             dust: 1, swirls: 1, haze: true, fog: 0.0, density: 1.0,
             light_strength: 1.0, sun_color: SAND_SUN_COLOR_DEFAULT, sun_scale: 1.0, sky_color: SAND_SKY_COLOR_DEFAULT,
         }
@@ -597,12 +602,23 @@ pub struct VideoSettings {
     /// Undisturbed snow albedo, linear RGB (`r_snowGroundColor`); flakes take it at
     /// full brightness. The snow layer keeps UE's density blend as a gain over MI_Snow_Composite Color 1.
     pub snow_ground_color: [f32; 3],
+    /// How far slopes push the Fluid Ninja snow downhill (`r_snowSlopeDrift`): 0 wind only,
+    /// 1 as strongly as the UE Snow level's first stage.
+    pub snow_slope_drift: f32,
     /// Heat (lava, light emitters, lit sabers) and the snow ground (`r_snowMelt`): 0 ignore,
     /// 1 clear the snow, 2 clear it and leave slush and meltwater.
     pub snow_melt: u8,
     /// Snowdust and ground swirl colour, linear RGB (`r_snowCloudColor`). It
     /// replaces the hue of the Fluid Ninja volume materials and keeps their brightness.
     pub snow_cloud_color: [f32; 3],
+    /// `r_acidRainColor`: acid rain's drops, fumes and water on the lens.
+    pub acid_rain_color: [f32; 3],
+    /// `r_acidRainFog`: as `snow_fog`, in the acid rain colour.
+    pub acid_rain_fog: f32,
+    /// `r_acidRainHaze`: the low open-sky height fog in the acid colour.
+    pub acid_rain_haze: bool,
+    /// `r_acidRainFumes`: the blowing smoke sprites in the acid colour.
+    pub acid_rain_fumes: bool,
     /// Blowing snowdust while snowing (`r_snowDust`): 0 off, 1 the tall volumetric veil
     /// (FVOL), 2 TaystJK's smoke sprites.
     pub snow_dust: u8,
@@ -1317,8 +1333,13 @@ impl Default for VideoSettings {
             snow_ground_light: 0,
             snow_sky_contribution: 1.0,
             snow_ground_color: SNOW_GROUND_COLOR_DEFAULT,
+            snow_slope_drift: 1.0,
             snow_melt: 2,
             snow_cloud_color: SNOW_CLOUD_COLOR_DEFAULT,
+            acid_rain_color: ACID_RAIN_COLOR_DEFAULT,
+            acid_rain_fog: 0.0,
+            acid_rain_haze: true,
+            acid_rain_fumes: true,
             snow_dust: 1,
             snow_swirls: 1,
             snow_flake_density: 1.0,
@@ -1854,6 +1875,10 @@ pub const FOG_COLOR_DEFAULT: [f32; 3] = [0.767, 0.809, 0.854];
 pub const SNOW_GROUND_COLOR_DEFAULT: [f32; 3] = [0.62, 0.66, 0.72];
 /// MI_Snow_Composite Color 1, the UE snow color (`r_snowGroundColor` preset).
 pub const SNOW_GROUND_COLOR_UE: [f32; 3] = [0.330083, 0.578744, 0.708333];
+/// `r_acidRainColor` default: a yellow-green, brighter than the stock drops.
+pub const ACID_RAIN_COLOR_DEFAULT: [f32; 3] = [0.45, 0.85, 0.12];
+/// The retail `acidrain` cloud colour (`r_acidRainColor` preset).
+pub const ACID_RAIN_COLOR_STOCK: [f32; 3] = [0.34, 0.70, 0.34];
 /// `r_snowCloudColor` default: the snow ground default's hue at full brightness.
 pub const SNOW_CLOUD_COLOR_DEFAULT: [f32; 3] = [0.86, 0.92, 1.0];
 /// MI_HVOL_SIM_trail4_gray Albedo after HV SampleAlbedo saturation: the UE cyan

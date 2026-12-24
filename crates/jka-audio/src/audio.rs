@@ -135,7 +135,10 @@ const MAX_MUSIC_BYTES: usize = 64 * 1024 * 1024;
 /// Seconds for music to fade in/out or change level.
 const MUSIC_FADE_SECONDS: f32 = 1.5;
 const MAX_DECODED_SAMPLES: usize = 8 * 1024 * 1024;
-const MAX_CACHE_SAMPLES: usize = 32 * 1024 * 1024;
+// The stock weapon, player and effect sounds alone decode to about 38M samples;
+// 32M left the map-load preload no room for player voices.
+const MAX_CACHE_SAMPLES: usize = 48 * 1024 * 1024;
+const MAX_EMOTE_SAMPLES: usize = 16 * 1024 * 1024;
 // One-shot channel pool: snd_local.h MAX_CHANNELS. JK2MV has 96 since its
 // initial import; TaystJK raised OpenJK's 32 to 96 (e7467a834, default
 // s_UseOpenAL 0 software path). With 32, a busy fight kicked unrelated sounds
@@ -423,6 +426,12 @@ impl SoundAssets {
         source
     }
 
+    /// Room for optional preloads (voices, ambience). The last eighth of the
+    /// pool stays free, so sounds first heard in play do not evict each other.
+    pub fn preload_room(&self) -> bool {
+        self.cached_samples < MAX_CACHE_SAMPLES / 8 * 7
+    }
+
     pub fn install_gameplay_media(&mut self, source: Self) -> bool {
         if self.assets.index_token() != source.assets.index_token()
             || self.assets.asset_overrides_allowed() != source.assets.asset_overrides_allowed()
@@ -683,7 +692,7 @@ impl SoundAssets {
                 // Every idle sound is already evicted; everything left is playing.
                 // Do not mark the sound failed: it can load once a voice ends.
                 if self.cached_samples.saturating_add(sound.cache_cost()) > MAX_CACHE_SAMPLES {
-                    return Err("SFX cache limit reached (128 MiB)".into());
+                    return Err("SFX cache limit reached (192 MiB)".into());
                 }
                 self.prepare_registered(&sound);
                 let sound = Arc::new(sound);
@@ -747,14 +756,14 @@ impl SoundAssets {
         let sound = decode_asset(qpath, bytes)?;
         self.reserve_sound_cache(sound.cache_cost())?;
         if self.cached_samples.saturating_add(sound.cache_cost()) > MAX_CACHE_SAMPLES {
-            return Err("SFX cache limit reached (128 MiB)".into());
+            return Err("SFX cache limit reached (192 MiB)".into());
         }
         Ok(sound)
     }
     fn reserve_sound_cache(&mut self, incoming: usize) -> Result<(), String> {
         let emote_samples: usize = self.emote_usage.keys().filter_map(|key| self.cache.get(key)).map(|s| s.cache_cost()).sum();
         let mut excess = (self.cached_samples.saturating_add(incoming)).saturating_sub(MAX_CACHE_SAMPLES)
-            .max((emote_samples.saturating_add(incoming)).saturating_sub(MAX_CACHE_SAMPLES / 2));
+            .max((emote_samples.saturating_add(incoming)).saturating_sub(MAX_EMOTE_SAMPLES));
         let mut candidates: Vec<_> = self.emote_usage.iter().filter(|(key, _)| self.cache.get(*key).is_some_and(|s| Arc::strong_count(s) == 1))
             .map(|(key, age)| (crate::host::favorite_emote_asset(key), *age, key.clone())).collect();
         candidates.sort_unstable(); // Ordinary emotes age out before favorites.
@@ -777,7 +786,7 @@ impl SoundAssets {
                 excess = excess.saturating_sub(self.evict_cached(&key));
             }
         }
-        if self.cached_samples.saturating_add(incoming) > MAX_CACHE_SAMPLES { return Err("SFX cache limit reached (128 MiB)".into()); }
+        if self.cached_samples.saturating_add(incoming) > MAX_CACHE_SAMPLES { return Err("SFX cache limit reached (192 MiB)".into()); }
         Ok(())
     }
 

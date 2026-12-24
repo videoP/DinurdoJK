@@ -207,6 +207,7 @@ fn matches(declaration: &str, class: char, layout: wgt::BindingType) -> bool {
                 S::Uint => scalar.starts_with("uint"),
             }
         }
+        ('t', B::AccelerationStructure { .. }) => head == "RaytracingAccelerationStructure",
         ('u', B::StorageTexture { view_dimension, .. }) => {
             head.strip_prefix("RWTexture") == Some(dimension(view_dimension))
         }

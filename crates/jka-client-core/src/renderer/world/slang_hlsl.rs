@@ -368,8 +368,9 @@ fn flatten(hlsl: &str, m: &Member<'_>, path: String, out: &mut Vec<Varying>) -> 
 }
 
 pub fn adapt(hlsl: &str, entry: &str, stage: Io) -> Result<String, String> {
-    if find_word(hlsl, "RaytracingAccelerationStructure", 0).is_some() { return Err("ray tracing".into()); }
-    let hlsl = pad_uniforms(&hlsl.replace("\r\n", "\n"))?;
+    // Shader model 6.5 output names the stage in front of the entry, on its line.
+    let hlsl = hlsl.replace("\r\n", "\n").replace("[shader(\"vertex\")]", "").replace("[shader(\"pixel\")]", "");
+    let hlsl = pad_uniforms(&hlsl)?;
     check_uniforms(&hlsl)?;
     let hlsl = storage::lower(&hlsl)?.unwrap_or(hlsl);
     let mut out = String::with_capacity(hlsl.len() + 1024);

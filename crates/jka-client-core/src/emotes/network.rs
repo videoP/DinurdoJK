@@ -23,7 +23,7 @@ fn registry() -> &'static Registry {
         {
             let (id, key) = line.split_once('\t').expect("emote registry row");
             let id: u16 = id.parse().expect("emote registry ID");
-            assert!(id < crate::emote_net_codec::FISH_CAST_BASE && key.split('\t').count() == 2,
+            assert!(id < crate::emote_net_codec::FISH_TANGLE_BASE && key.split('\t').count() == 2,
                 "registry must not allocate reserved fishing, MATCH or STOP IDs");
             assert!(by_key.insert(key, id).is_none(), "duplicate emote identity");
             assert!(by_id.insert(id, key).is_none(), "duplicate emote wire ID");

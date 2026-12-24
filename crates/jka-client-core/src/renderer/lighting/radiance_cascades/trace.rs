@@ -2,7 +2,7 @@
 //! RNM bake, direct-cache and transport kernels, using the RT shadow TLAS and
 //! alpha tables. Connected through preview.rs and cached_bake.rs.
 use super::{emitters::{Emitter, MAX_EMITTERS}, static_scene::StaticScene, rigid_scene::{RigidScene, RIGID_ID_BASE}};
-use crate::renderer::{rt_models, lighting::ray_tracing::RayTracedShadowResources};
+use crate::renderer::lighting::ray_tracing::RayTracedShadowResources;
 use crate::renderer::screen_slang::{ComputeProgram, RcShader, rc_program};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -55,30 +55,9 @@ pub(in crate::renderer) struct Tracer { empty_rigid: wgpu::Buffer, empty_history
 }
 
 /// The bake module: shared hit shading, the RNM bake kernels, cached direct
-/// irradiance lookups and the transport graph (generate_rc.py `trace_bake_cached`).
-fn source() -> Result<String, String> {
-    let mut out = String::from("enable wgpu_ray_query;\n");
-    out.push_str(crate::material_flags::shader_constants());
-    out.push_str(include_str!("core_lib.wgsl"));
-    out.push_str(&include_str!("trace.wgsl").replace("outgoing += reflected(position,n,albedo);", "outgoing += bake_direct_reflected(position,n,albedo);"));
-    out.push_str(include_str!("emitters.wgsl"));
-    let donor = include_str!("../../../rt_core.wgsl");
-    // Extract the actual alpha-tested candidate implementation rather than
-    // copy it or silently force opaque. camera.camera_pos_time is ABI compatible.
-    for name in ["rt_tc_stretch_wave", "rt_alpha_repeat_coord", "rt_rgba_texel", "rt_sample_rgba",
-        "rt_sample_alpha", "rt_alpha_generated_uv", "rt_alpha_candidate_blocks"] {
-        out.push('\n');
-        out.push_str(rt_models::declaration(donor, &format!("fn {name}("))?);
-        out.push('\n');
-    }
-    out.push_str(include_str!("rnm_bake.wgsl"));
-    out.push_str(include_str!("rnm_direct_cache.wgsl"));
-    out.push_str(include_str!("transport.wgsl"));
-    out.push_str(include_str!("transport_direct_cache.wgsl"));
-    Ok(out)
-}
-pub(super) fn bake_module(device: &wgpu::Device) -> Result<ComputeProgram, String> {
-    Ok(rc_program(device,"RC lightmap bake tracer",RcShader::TraceBakeCached,source()?))
+/// irradiance lookups and the transport graph.
+pub(super) fn bake_module() -> ComputeProgram {
+    rc_program(RcShader::TraceBakeCached)
 }
 
 impl Tracer {

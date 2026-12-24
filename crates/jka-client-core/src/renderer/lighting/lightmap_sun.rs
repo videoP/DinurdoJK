@@ -1681,7 +1681,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
         h.write(b"celestial-distance-profile-shared-aa-v3");
         h.write(include_bytes!("sun_penumbra.rs"));
         h.write_u16(key.angular_diameter_cdeg);
-        if key.local_method==2 {h.write(b"gpu-coarse-sun-v1");h.write(include_bytes!("direct_gpu.rs"));}
+        if key.local_method==2 {h.write(b"gpu-coarse-sun-v1");h.write(include_bytes!("direct_gpu.rs"));h.write(include_bytes!("../../shader_modules/slang/lighting/direct_bake_rays.slang"));}
         h.finish()
     });
     let sun_disk = direct_bake_cache::sun(geometry, sun_disk_key, key).filter(|_|key.run&1==0);
@@ -1898,7 +1898,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             let mut hash = scene::FoldHasher::default();
             hash.write(b"sky-openness-v1");
             hash.write_u8(key.sky_method);
-            if key.sky_method != 0 { hash.write(include_bytes!("sky_visibility_gpu.wgsl")); hash.write(include_bytes!("sky_visibility_gpu.rs")); }
+            if key.sky_method != 0 { hash.write(include_bytes!("../../shader_modules/slang/lighting/sky_visibility_bake.slang")); hash.write(include_bytes!("sky_visibility_gpu.rs")); }
             hash.write(&cache.map_hash.to_le_bytes());
             hash.write(&inputs.to_le_bytes());
             hash.write(format!("{rays} {:?} {} {} {} {:?}", key.visibility, key.models, key.tinted, key.normals, key.sky_sizes).as_bytes());

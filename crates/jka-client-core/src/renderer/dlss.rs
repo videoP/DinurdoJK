@@ -362,10 +362,7 @@ impl DlssResources {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA DLSS copy shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("dlss_copy.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let cache = crate::pipeline_cache::get();
         let pipeline = |label, target| {
             let desc = wgpu::RenderPipelineDescriptor {

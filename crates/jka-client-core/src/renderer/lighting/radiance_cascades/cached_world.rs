@@ -15,12 +15,12 @@ use super::super::cache_compat;
 pub(super) fn version() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| cache_compat::fingerprint(&[
-        b"rnm-illumination-v2", include_bytes!("cached_world.rs"), include_bytes!("cached_bake.rs"), include_bytes!("direct_input.rs"), include_bytes!("direct_input.wgsl"),
-        include_bytes!("rnm_bake.rs"), include_bytes!("rnm_bake.wgsl"), include_bytes!("shared_surfels.rs"), include_bytes!("shared_fill.wgsl"), include_bytes!("transport.rs"), include_bytes!("transport.wgsl"), include_bytes!("trace.rs"),
-        include_bytes!("trace.wgsl"), include_bytes!("emitters.rs"), include_bytes!("emitters.wgsl"),
-        include_bytes!("static_scene.rs"), include_bytes!("sky_bake.rs"), include_bytes!("sky_bake.wgsl"),
-        include_bytes!("../../../rt_core.wgsl"),
-        include_bytes!("rnm_direct_cache.wgsl"),include_bytes!("transport_direct_cache.wgsl"),
+        b"rnm-illumination-v3", include_bytes!("cached_world.rs"), include_bytes!("cached_bake.rs"), include_bytes!("direct_input.rs"),
+        include_bytes!("rnm_bake.rs"), include_bytes!("shared_surfels.rs"), include_bytes!("transport.rs"), include_bytes!("trace.rs"),
+        include_bytes!("emitters.rs"), include_bytes!("static_scene.rs"), include_bytes!("sky_bake.rs"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/gi_direct_page.slang")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rnm_shared_fill.slang")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rc_sky_bake_generated.slang")),
         include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rc_trace_bake_cached_generated.slang")),
         include_bytes!("../../static_ao/atlas.rs"), include_bytes!("../../static_ao/bvh.rs"),
     ]))

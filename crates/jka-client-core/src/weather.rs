@@ -8,11 +8,10 @@ pub mod melt_impacts;
 pub mod open_sky;
 pub mod rain;
 pub mod rain_glass;
+pub mod slope;
 pub mod snow;
 pub mod wind_visuals;
 pub mod wake;
-#[cfg(test)]
-pub use rain::layout_tests as rain_layout;
 
 pub use atmosphere::AtmosphereSystem;
 pub use fog::{FogSystem, FroxelUniform, FROXEL_X, FROXEL_Y, FROXEL_Z};
@@ -36,72 +35,6 @@ pub fn full_brightness(color: [f32; 3]) -> [f32; 3] {
 }
 pub use cpu_field::CpuField;
 pub use wind_visuals::WindVisualSystem;
-
-const WEATHER_SURFACE_WGSL: &str = concat!(
-    include_str!("shader_modules/weather/column.wgsl"),
-    include_str!("weather_surface.wgsl"),
-);
-const WEATHER_SURFACE_WORLD_WGSL: &str = include_str!("weather_surface_world.wgsl");
-const WEATHER_WAKE_WGSL: &str = include_str!("weather_wake.wgsl");
-
-const MODEL_WEATHER_WGSL: &str = include_str!("model_weather.wgsl");
-
-const POST_SETTINGS_WGSL: &str = include_str!("post_settings.wgsl");
-
-/// `base` plus the post-process uniform block, for shaders that bind the post buffer.
-pub fn with_post_settings(base: &str) -> String {
-    // Reuse the upstream display math without its standalone capture bindings.
-    const DISPLAY_MARKER: &str = "// BLUE_WATER_DISPLAY_LIBRARY";
-    let base = if base.contains(DISPLAY_MARKER) {
-        let upstream = include_str!("../../../vendor/blue-water-sea-and-sky/sky/shaders/display.wgsl");
-        let library = upstream.split_once("const LOOK_EXPOSURE").unwrap().1;
-        let library = format!("const LOOK_EXPOSURE{}", library.split_once("@vertex").unwrap().0)
-            .replace("luminance(", "bw_display_luminance(")
-            .replace("display_grade(", "bw_display_grade(")
-            .replace("agx_contrast(", "bw_agx_contrast(")
-            .replace("agx(", "bw_agx(");
-        base.replace(DISPLAY_MARKER, &format!("{library}\n{}", jka_ninja::flame_demo_film_wgsl()))
-    } else {
-        base.to_owned()
-    };
-    format!("{POST_SETTINGS_WGSL}
-{base}")
-}
-
-/// `base` plus the shared weather maths (puddle shape, ripples, water BRDF) for
-/// shaders that keep their own bindings: the post pass, SSR trace and rain splashes.
-pub fn with_weather_surface(base: &str) -> String {
-    format!("{base}
-{WEATHER_SURFACE_WGSL}")
-}
-
-/// [`with_weather_surface`] for shaders that also declare the `weather_surface`
-/// uniform (the SSR trace), which adds the footstep wake ripples.
-pub fn with_bound_weather_surface(base: &str) -> String {
-    format!("{base}
-{WEATHER_SURFACE_WGSL}
-{WEATHER_WAKE_WGSL}")
-}
-
-/// `base` plus the shared weather maths and the entity wetness shading, for the
-/// model shaders (`md3`, `ghoul2_skin`). They carry no weather bindings of their
-/// own: the values ride in the entity-lighting uniform they already bind.
-pub fn with_model_weather(base: &str) -> String {
-    format!("{base}
-{}
-{WEATHER_SURFACE_WGSL}
-{MODEL_WEATHER_WGSL}
-{}", crate::foliage::shader(), include_str!("legacy_model_blend.wgsl"))
-}
-
-/// `base` plus the shared weather maths and forward weather shading for the world
-/// shaders, which share one set of module-scope bindings.
-pub fn with_world_weather(base: &str) -> String {
-    format!("{base}
-{WEATHER_SURFACE_WGSL}
-{WEATHER_WAKE_WGSL}
-{WEATHER_SURFACE_WORLD_WGSL}")
-}
 
 pub struct WeatherSystem {
     pub rain: RainSystem,

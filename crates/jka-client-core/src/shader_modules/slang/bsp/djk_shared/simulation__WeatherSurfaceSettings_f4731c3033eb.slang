@@ -12,6 +12,8 @@ struct WeatherSurfaceSettings {
     float4 wake_info;
     float4 wake_a[24];
     float4 wake_b[24];
+    // rgb: hue of the water, w: how much of it (acid rain, else 0).
+    float4 water_tint;
 };
 
 struct WeatherField {

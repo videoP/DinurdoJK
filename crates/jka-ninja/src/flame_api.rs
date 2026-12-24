@@ -135,6 +135,8 @@ pub struct FlameThrowerFrame<'a> {
     pub window_cm: [f32; 2],
     pub wind_cm_s: [f32; 2],
     pub game_delta: f64,
+    /// Ticks a second; the fire looks alike at every rate.
+    pub hz: f32,
 }
 
 pub struct FlameOutputs<'a> {

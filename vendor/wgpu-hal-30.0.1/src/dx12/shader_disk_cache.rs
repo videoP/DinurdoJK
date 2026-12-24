@@ -81,10 +81,12 @@ fn is_whole_container(bytes: &[u8]) -> bool {
 
 pub(super) fn load(compiler: &str, profile: &str, entry: &str, source: &str) -> Option<Vec<u8>> {
     let path = entry_path(compiler, profile, entry, source)?;
-    let bytes = std::fs::read(&path).ok()?;
-    if !is_whole_container(&bytes) {
-        return None;
-    }
+    let Some(bytes) = std::fs::read(&path).ok().filter(|bytes| is_whole_container(bytes)) else {
+        // Another build's cache that this one may only read, never refresh.
+        let shared = PathBuf::from(std::env::var_os("DINURDOJK_DX12_SHADER_CACHE_SHARED")?);
+        return std::fs::read(shared.join(path.file_name()?)).ok()
+            .filter(|bytes| is_whole_container(bytes));
+    };
     // Mark as recently used so eviction drops what no map needs any more.
     if let Ok(file) = std::fs::File::options().write(true).open(&path) {
         let _ = file.set_modified(std::time::SystemTime::now());

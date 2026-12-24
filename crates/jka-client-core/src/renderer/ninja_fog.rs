@@ -1,3 +1,4 @@
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use super::{AssetSearchPath, Mat4, Renderer, Vec3};
 use crate::ninja_fog_debug::{CM_PER_MAP_UNIT, FogSurface, Placement, SURFACE_SIZE};
 use bytemuck::{Pod, Zeroable};
@@ -413,7 +414,11 @@ impl FogGpu {
             }),
             renderer.msaa_samples > 1,
             FOG_MIST_VOLUME,
-            volume_shader_source(include_str!("ninja_fog_volume.wgsl")),
+            SlangSource::new(&[
+                slang_file!("passes/froxel_fog_generated"),
+                slang_file!("passes/ninja_fog_scatter"),
+                jka_ninja::fog_material_slang(),
+            ].join("\n")),
         );
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("JKA Ninja fog volume uniform"),
@@ -716,7 +721,7 @@ impl VolumePipelines {
         hvol: Option<HvolSource>,
         depth_multisampled: bool,
         config: VolumeConfig,
-        scatter_source: String,
+        scatter_source: SlangSource,
     ) -> Self {
         use wgpu::util::DeviceExt;
         let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
@@ -794,17 +799,6 @@ impl VolumePipelines {
                 },
             ],
         });
-        let module = |label, source: String| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            })
-        };
-        let scatter_module = module("JKA Ninja fog light scattering", scatter_source);
-        let integrate_module = module(
-            "JKA Ninja fog final integration",
-            format!("{VOLUME_COMMON_WGSL}\n{}", include_str!("ninja_fog_integrate.wgsl")),
-        );
         let pipeline_layout = |label, layouts: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -818,7 +812,7 @@ impl VolumePipelines {
                 "JKA Ninja fog light scattering pipeline layout",
                 &[Some(froxel_layout), Some(material_layout), Some(&scatter_layout)],
             )),
-            module: &scatter_module,
+            module: &scatter_source.compute(device, "ninja_light_scattering"),
             entry_point: Some("ninja_light_scattering"),
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::get().as_ref(),
@@ -829,12 +823,12 @@ impl VolumePipelines {
                 "JKA Ninja fog final integration pipeline layout",
                 &[Some(&integrate_layout)],
             )),
-            module: &integrate_module,
+            module: &SlangSource::new(slang_file!("passes/ninja_fog_integrate")).compute(device, "ninja_final_integration"),
             entry_point: Some("ninja_final_integration"),
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::get().as_ref(),
         });
-        let apply = apply_pipeline(device, scene_format, depth_multisampled, &apply_layout, "ninja_apply_fs", "");
+        let apply = apply_pipeline(device, scene_format, depth_multisampled, &apply_layout, "ninja_apply_fs");
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("JKA Ninja fog volume parameters"),
             size: std::mem::size_of::<VolumeParams>() as u64,
@@ -1060,19 +1054,10 @@ pub(in crate::renderer) fn encode_volume(
 /// Shared scene-depth and blending contract for the volumetric and analytical paths.
 pub(in crate::renderer) fn apply_pipeline(
     device: &wgpu::Device, scene_format: wgpu::TextureFormat, depth_multisampled: bool,
-    layout: &wgpu::BindGroupLayout, fragment: &str, extra: &str,
+    layout: &wgpu::BindGroupLayout, fragment: &str,
 ) -> wgpu::RenderPipeline {
-    let depth_source = if depth_multisampled {
-        include_str!("ninja_fog_depth_msaa.wgsl")
-    } else {
-        include_str!("ninja_fog_depth.wgsl")
-    };
-    let apply_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(fragment),
-        source: wgpu::ShaderSource::Wgsl(
-            format!("{VOLUME_COMMON_WGSL}\n{depth_source}\n{}\n{extra}", include_str!("ninja_fog_apply.wgsl")).into()
-        ),
-    });
+    let define = if depth_multisampled { "#define NINJA_DEPTH_MSAA\n" } else { "" };
+    let source = SlangSource::new(&format!("{define}{}", slang_file!("passes/ninja_fog_apply")));
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(fragment), bind_group_layouts: &[Some(layout)], immediate_size: 0,
     });
@@ -1080,13 +1065,13 @@ pub(in crate::renderer) fn apply_pipeline(
         label: Some("JKA Ninja fog apply"),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
-            module: &apply_module,
+            module: &source.vertex(device, "ninja_apply_vs"),
             entry_point: Some("ninja_apply_vs"),
             compilation_options: Default::default(),
             buffers: &[],
         },
         fragment: Some(wgpu::FragmentState {
-            module: &apply_module,
+            module: &source.fragment(device, fragment),
             entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &[Some(volume_composite_target(scene_format))],
@@ -1201,7 +1186,7 @@ pub(in crate::renderer) fn encode_volume_hvol(
 
 pub(in crate::renderer) const VOLUME_COMMON_WGSL: &str = include_str!("ninja_fog_volume_common.wgsl");
 
-/// LightScatteringCS module: host froxel lighting library, the Ninja material
+/// WGSL module of the HVOL path: host froxel lighting library, the Ninja material
 /// bridge and private material, then the UE-stage entry point.
 fn volume_shader_source(stage: &str) -> String {
     [

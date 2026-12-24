@@ -276,8 +276,12 @@ fn ocean_promotion_report(
                 else if !ocean_enabled { "INACTIVE (r_ocean is OFF)" }
                 else { "NOT OWNED BY THIS BATCH (check stage/face association)" }));
         } else {
-            lines.push(format!("PROMOTION: REJECTED: SURFACE CAP ({detail}; only top {} selected)",
-                crate::ocean::OCEAN_MAX_SURFACES));
+            lines.push(if decision.rank > crate::ocean::OCEAN_MAX_SURFACES {
+                format!("PROMOTION: REJECTED: SURFACE CAP ({detail}; only top {} selected)",
+                    crate::ocean::OCEAN_MAX_SURFACES)
+            } else {
+                format!("PROMOTION: REJECTED: OUTLINE BUDGET ({detail}; its outline does not fit)")
+            });
             lines.push("REPLACEMENT DRAW: AUTHORED STAGES (no ocean slot)".into());
         }
     } else if !upward {
@@ -1104,7 +1108,7 @@ impl Renderer {
             let key = inspector_ocean_face_key(source_vertices, source.bsp_shader_index);
             let decision = key.and_then(|key| world.ocean_promotion_decisions.get(&key).copied());
             Some(ocean_promotion_report(
-                world.ocean_meshes_built,
+                world.built.ocean,
                 self.ocean_enabled,
                 source.water_primary,
                 inspector_ocean_is_upward(source_vertices),
@@ -1815,14 +1819,14 @@ mod ocean_promotion_diagnostic_tests {
         InspectorVertex, OceanPromotionDecision};
 
     fn example() -> OceanPromotionDecision {
-        OceanPromotionDecision { rank: 12, total: 23, area: 5248.0, faces: 2, slot: None }
+        OceanPromotionDecision { rank: 40, total: 43, area: 5248.0, faces: 2, slot: None }
     }
 
     #[test]
     fn reports_cap_rejection_from_actual_rank() {
         let report = ocean_promotion_report(true, true, true, true, false, Some(example())).join(" ");
         assert!(report.contains("REJECTED: SURFACE CAP"));
-        assert!(report.contains("rank 12/23"));
+        assert!(report.contains("rank 40/43"));
         assert!(report.contains("AUTHORED STAGES"));
     }
 

@@ -518,25 +518,7 @@ impl Pipeline {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let depth_decl = if samples > 1 {
-            "@group(0) @binding(1) var depth_tex: texture_depth_multisampled_2d;"
-        } else {
-            "@group(0) @binding(1) var depth_tex: texture_depth_2d;"
-        };
-        let load = if samples > 1 {
-            format!(
-                "var d=0.; for(var i=0u;i<{samples}u;i++){{d=max(d,textureLoad(depth_tex,q,i32(i)));}} return d;"
-            )
-        } else {
-            "return textureLoad(depth_tex,q,0);".into()
-        };
-        let source = include_str!("field.wgsl")
-            .replace("// DEPTH_DECL", depth_decl)
-            .replace("// DEPTH_LOAD", &load);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("AO fields shader"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("AO fields layout"),
             bind_group_layouts: &[Some(&frame_layout), Some(&field_layout)],

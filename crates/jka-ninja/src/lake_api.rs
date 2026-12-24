@@ -28,10 +28,10 @@ pub struct LakeOutputs<'a> {
     pub pressure_divergence: Option<&'a wgpu::TextureView>,
 }
 
-/// WGSL contract for `lake_wake_wgsl()`: defines
-/// `fn ninja_lake_wake(vd: texture_2d<f32>, pd: texture_2d<f32>, flow: texture_2d<f32>,
-/// clamp_sampler: sampler, wrap_sampler: sampler, uv: vec2<f32>, world_cm: vec2<f32>,
-/// time: f32) -> vec4<f32>` returning (tangent-normal tilt along window U, along
+/// Slang contract for `lake_wake_slang()`: defines
+/// `float4 ninja_lake_wake(Texture2D<float4> vd, Texture2D<float4> pd, Texture2D<float4> flow_map,
+/// SamplerState clamp_sampler, SamplerState wrap_sampler, float2 uv, float2 world_cm,
+/// float time)` returning (tangent-normal tilt along window U, along
 /// window V, foam coverage 0..1, 0). `uv` is the window UV (U = +x, V = +y in the track frame),
 /// `world_cm` the absolute horizontal position in the same cm frame.
 pub const LAKE_WAKE_CONTRACT: () = ();

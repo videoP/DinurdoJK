@@ -199,7 +199,10 @@ void clear_hash(uint3 id : SV_DispatchThreadID) {
 // WGSL atomicExchange). Do not restore the intrinsic without testing that: the
 // in-process compiler would take the game down instead of falling back.
 int djk_atomic_swap(__ref int slot, int value) {
-    return spirv_asm { result:$$int = OpAtomicExchange &slot Device None $value; };
+    __target_switch {
+    case spirv: return spirv_asm { result:$$int = OpAtomicExchange &slot Device None $value; };
+    default: { int old; InterlockedExchange(slot, value, old); return old; }
+    }
 }
 
 [shader("compute")]

@@ -5,6 +5,8 @@ pub(crate) use display::AntiAliasingChoice;
 mod killfeed;
 mod vehicle_hud;
 mod match_stats;
+mod match_history;
+mod chat_tabs;
 mod chat_anim;
 mod chat_emoji_picker;
 mod chat_llm;
@@ -664,6 +666,11 @@ pub struct App {
     reconnect_target: Option<String>,
     /// Active native dm_26 recording, if /record is running.
     demo_recording: Option<DemoRecording>,
+    /// `cg_autoRecordDemo`.
+    auto_demo: demos::auto_record::AutoDemo,
+    /// `cl_matchHistory` and the History page showing it.
+    match_history_enabled: bool,
+    match_history: match_history::MatchHistoryPage,
     /// Pmove context for the loaded map (humanoid animation.cfg timings).
     map_movement: Option<jka_movement::PmoveContext>,
     center_print: Option<CenterPrintRecord>,
@@ -1098,6 +1105,7 @@ pub struct App {
     chat_emoji_picker: chat_emoji_picker::ChatEmojiPicker,
     chat_player_completion: Option<ChatPlayerCompletionCycle>,
     chat_lines: VecDeque<ChatRecord>,
+    chat_tabs: chat_tabs::ChatTabs,
     /// `cg_chatTranslate*`: received messages, pending and finished translations.
     chat_translation: chat_translation::ChatTranslation,
     chat_llm: chat_llm::ChatLlm,
@@ -1186,6 +1194,10 @@ pub struct App {
     applied_ocean: bool,
     /// Whether the resident GPU world was uploaded with the coral reef (r_reef above 0).
     applied_reef: bool,
+    /// Whether the resident GPU world holds simplified BSP-model LODs (r_md3AutoLod).
+    applied_bsp_model_lod: bool,
+    /// What the renderer reports for the selected water renderer.
+    water_surface_status: crate::runtime::WaterSurfaceStatus,
     /// Texture upload compression of the currently resident GPU world.
     applied_texture_compression: u8,
     /// Keep the native levelshot on both sides of a renderer restart, until

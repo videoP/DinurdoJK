@@ -1340,7 +1340,7 @@ app_cvars! {
                 "r_physicsHz",
                 "",
                 "30|60|120|240",
-                "Fixed timestep for client-side visual physics.",
+                "Fixed timestep for client-side visual physics and the flames over burning grass.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -1379,6 +1379,7 @@ app_cvars! {
                             return Err(format!("{name}: expected 30, 60, 120, or 240"));
                         }
                         self.video.client_physics_hz = requested;
+                        self.render_command(RenderCommand::SetPhysicsHz(requested));
                         self.mark_config_dirty();
                         self.publish_ui();
                     }

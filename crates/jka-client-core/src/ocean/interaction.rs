@@ -2,6 +2,7 @@
 //! Crest's world-space persistence, signed velocity inputs and edge damping.
 //! Reference provenance and licenses: THIRD_PARTY.md.
 use super::{OceanMasks, OceanSurface};
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::{
@@ -35,6 +36,8 @@ pub struct ActorSample {
     pub velocity: Option<[f32; 3]>,
     /// Standing on something: only then do feet press the grass down.
     pub grounded: bool,
+    /// How much water it moves: 1 for a player, by body length for a fish.
+    pub size: f32,
 }
 
 /// Collision-confirmed contact with an unpromoted BSP liquid surface.
@@ -68,9 +71,10 @@ impl ActorSample {
         let origin = jka_position(self.origin);
         // CROUCH_VIEWHEIGHT is 12, DEFAULT_VIEWHEIGHT 36 (remote records use 26).
         let top = if self.head_height < 20.0 { 16.0 } else { 40.0 };
+        let half = 15.0 * self.size;
         (
-            [origin[0] - 15.0, origin[1] - 15.0, origin[2] - 24.0],
-            [origin[0] + 15.0, origin[1] + 15.0, origin[2] + top],
+            [origin[0] - half, origin[1] - half, origin[2] - 24.0],
+            [origin[0] + half, origin[1] + half, origin[2] + top],
             self.velocity.map_or([0.0; 3], jka_position),
         )
     }
@@ -267,7 +271,7 @@ fn entry_impact(
     let radius = (14.0 * (speed / 200.0).sqrt()).clamp(14.0, 64.0);
     let gain = 0.08 * (14.0 / radius);
     Some(Input {
-        position: [origin.x, origin.z, radius, 1.0],
+        position: [origin.x, origin.z, radius, segment.current.size],
         motion: [
             incoming.x * gain,
             incoming.z * gain,
@@ -468,20 +472,18 @@ impl Simulation {
                 })
             })
             .collect();
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Ocean interactive wave port"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../ocean_interaction.wgsl").into()),
-        });
+        let shader = SlangSource::new(slang_file!("passes/ocean_interaction"));
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Ocean interaction compute layout"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
         let pipeline = |entry| {
+            let module = shader.compute(device, entry);
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
-                module: &shader,
+                module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: crate::pipeline_cache::get().as_ref(),
@@ -494,7 +496,7 @@ impl Simulation {
             params,
             groups,
             mask_pipeline: pipeline("coverage"),
-            step_pipeline: pipeline("step"),
+            step_pipeline: pipeline("step_waves"),
             publish_pipeline: pipeline("publish"),
         }
     }
@@ -729,7 +731,7 @@ impl InteractionGpu {
                 self.impacts.push_back(impact);
                 continue;
             }
-            impact.input.position[3] = self.strength;
+            impact.input.position[3] *= self.strength;
             slot.inputs[slot.count] = impact.input;
             slot.count += 1;
             slot.last_input = self.clock;
@@ -775,7 +777,7 @@ impl InteractionGpu {
                 continue;
             }
             slot.inputs[slot.count] = Input {
-                position: [sample.origin[0], sample.origin[2], 14.0, self.strength],
+                position: [sample.origin[0], sample.origin[2], 14.0, self.strength * sample.size],
                 motion: [v.x, v.z, heave, 0.0],
             };
             slot.count += 1;
@@ -787,7 +789,7 @@ impl InteractionGpu {
                 && self.clock - last_spray >= 0.14
             {
                 let interaction_gain = (self.strength / 30.0).max(0.0).sqrt();
-                let spray_strength = (horizontal_speed / 450.0 * interaction_gain).clamp(0.0, 2.0);
+                let spray_strength = (horizontal_speed / 450.0 * interaction_gain).clamp(0.0, 2.0) * sample.size;
                 if spray_strength > 0.01 {
                     self.push_splash_event(SplashEventGpu {
                         position: [
@@ -859,7 +861,7 @@ impl InteractionGpu {
                     let impact_speed =
                         (200.0 * (input.position[2] / 14.0).powi(2)).clamp(120.0, 8192.0);
                     let interaction_gain = (self.strength / 30.0).max(0.0).sqrt();
-                    let splash_strength = (impact_speed / 800.0 * interaction_gain).clamp(0.0, 2.0);
+                    let splash_strength = (impact_speed / 800.0 * interaction_gain).clamp(0.0, 2.0) * segment.current.size;
                     if splash_strength > 0.01 {
                         self.push_splash_event(SplashEventGpu {
                             position: [
@@ -1120,6 +1122,7 @@ mod tests {
             continuity: 0,
             velocity: None,
             grounded: true,
+            size: 1.0,
         }
     }
     #[test]

@@ -4,6 +4,8 @@
 use super::{StaticAoRenderTriangle, Vec3};
 use crate::renderer::lighting::ray_tracing::{create_rt_triangle_blas, rt_triangle_blas_build_entry, RayTracedTriangleBlas};
 use std::sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
+use crate::renderer::slang_source::{slang_file, SlangSource};
+use blue_water_gpu::shader_host::entry::{acceleration_structure, read, write};
 use wgpu::util::DeviceExt;
 
 #[path = "path_traced_direct.rs"]
@@ -17,123 +19,6 @@ const FALLBACK: f32 = -2.0;
 pub(super) fn ray(origin:Vec3, direction:Vec3, distance:f32)->Ray {
     [origin.extend(0.0).to_array(),direction.extend((distance-0.1).max(0.0)).to_array()]
 }
-const SHADER:&str = r#"
-enable wgpu_ray_query;
-struct Ray { origin: vec4<f32>, direction: vec4<f32> }
-@group(0) @binding(0) var scene: acceleration_structure;
-@group(0) @binding(1) var<storage,read> rays: array<Ray>;
-@group(0) @binding(2) var<storage,read_write> results: array<f32>;
-fn closest(r:Ray, mask:u32, limit:f32)->f32 {
-    var q: ray_query;
-    rayQueryInitialize(&q,scene,RayDesc(0x200u,mask,0.001,limit,r.origin.xyz,r.direction.xyz));
-    loop { if (!rayQueryProceed(&q)) { break; }
-        if (rayQueryGetCandidateIntersection(&q).kind == 1u) { rayQueryConfirmIntersection(&q); }
-    }
-    let h=rayQueryGetCommittedIntersection(&q);
-    if h.kind == 0u { return -1.0; }
-    return h.t;
-}
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id:vec3<u32>) {
-    let i=id.x;
-    if i>=arrayLength(&rays) {return;}
-    let r=rays[i];
-    if r.direction.w<=0.001 || dot(r.direction.xyz,r.direction.xyz)<0.5 {results[i]=-1.0;return;}
-    let hit=closest(r,1u,r.direction.w);
-    var limit=r.direction.w;
-    if hit>=0.0 {limit=min(limit,hit+0.001);}
-    if closest(r,2u,limit)>=0.0 {results[i]=-2.0;} else {results[i]=hit;}
-}
-"#;
-
-const FIXTURE_SHADER: &str = r#"
-struct Receiver { position: vec4<f32>, normal: vec4<f32> }
-@group(0) @binding(0) var scene: acceleration_structure;
-@group(0) @binding(1) var<storage,read> receivers: array<Receiver>;
-@group(0) @binding(2) var<storage,read> params: array<vec4<f32>>;
-@group(0) @binding(3) var<storage,read_write> results: array<vec4<f32>>;
-// params: normal/two-sided, quad center/half-y, quad axis-x/nx,
-// ny/AA/cutoff/quad radius; then position/radius and intensity/spread/falloff per piece.
-fn safe_normal(v:vec3<f32>)->vec3<f32> {let d=dot(v,v); if d<=1e-20 {return vec3(0.0);} return v*inverseSqrt(d);}
-fn vis(origin:vec3<f32>,dest:vec3<f32>,special:ptr<function,bool>,count:ptr<function,u32>)->f32 {
-    let delta=dest-origin; let distance=length(delta)-0.1;
-    if distance<=0.001 {return 1.0;}
-    *count = *count + 1u;
-    let r=Ray(vec4(origin,0.0),vec4(safe_normal(delta),distance));
-    let hit=closest(r,1u,distance);
-    var limit=distance; if hit>=0.0 {limit=min(limit,hit+0.001);}
-    if closest(r,2u,limit)>=0.0 {*special = true;}
-    return select(1.0,0.0,hit>=0.0);
-}
-fn form(center:vec3<f32>,ex:vec3<f32>,ey:vec3<f32>,p:vec3<f32>,n:vec3<f32>)->f32 {
-    let d=center-p; let corners=array<vec3<f32>,4>(d-ex-ey,d+ex-ey,d+ex+ey,d-ex+ey);
-    var clipped:array<vec3<f32>,8>; var len=0u;
-    for(var i=0u;i<4u;i++){let a=corners[i];let b=corners[(i+1u)%4u];let da=dot(a,n);let db=dot(b,n);
-        if da>0.0 {clipped[len]=a;len++;}
-        if (da>0.0)!=(db>0.0) {clipped[len]=a+(b-a)*(da/(da-db));len++;}
-    }
-    if len<3u {return 0.0;}
-    var sum=vec3(0.0);
-    for(var i=0u;i<len;i++){let a=safe_normal(clipped[i]);let b=safe_normal(clipped[(i+1u)%len]);
-        let x=clamp(dot(a,b),-1.0,1.0);let y=abs(x);
-        let v=(0.8543985+(0.4965155+0.0145206*y)*y)/(3.417594+(4.1616724+y)*y);
-        let k=select(0.5/sqrt(max(1.0-x*x,1e-7))-v,v,x>0.0);sum+=cross(a,b)*k;
-    }
-    return abs(dot(sum,n));
-}
-fn piece_weight(pr:vec4<f32>,e:vec4<f32>,p:vec3<f32>,n:vec3<f32>)->f32 {
-    let delta=pr.xyz-p;let d=length(delta);if d<=0.0001 || d>=pr.w {return 0.0;}
-    let toward=delta/d;let facing=max(dot(n,toward),0.0);let ln=params[0].xyz;
-    var emission=1.0;if dot(ln,ln)>0.5 {let v=dot(ln,-toward);emission=select(max(v,0.0),abs(v),params[0].w>0.5);}
-    if e.z>0.5 {return e.x*facing*emission/max(d*d+e.y*e.y,256.0);}
-    let f=max(1.0-d/pr.w,0.0);return e.x*facing*emission*f*f*0.35;
-}
-fn cutoff(incident:f32)->f32 {let c=params[3].z;if c<0.0 {return 1.0;}return clamp((incident*c-0.0009765625)/0.0009765625,0.0,1.0);}
-@compute @workgroup_size(64)
-fn fixture_main(@builtin(global_invocation_id) id:vec3<u32>){
-    let i=id.x;if i>=arrayLength(&receivers){return;}
-    let r=receivers[i];let p=r.position.xyz;let n=r.normal.xyz;let origin=p+n*0.5;
-    var special=false;var count=0u;var total=0.0;var lit=0.0;
-    let nx=u32(params[2].w);let ny=u32(params[3].x);let aa=params[3].y;
-    if nx>0u && ny>0u {
-        let ln=params[0].xyz;let center=params[1].xyz;let ex=params[2].xyz;let ey=cross(ln,safe_normal(ex))*params[1].w;
-        let side=dot(p-center,ln);let distance=length(center+ln*8.0-p);let radius=params[3].w;
-        if (params[0].w<0.5 && side<=0.0) || distance>=radius {results[i]=vec4(0.0);return;}
-        let scale=3.0*params[5].x/(4.0*max(length(ex),1.0)*max(params[1].w,1.0))*clamp(1.0-pow(distance/radius,8.0),0.0,1.0);
-        let full=form(center,ex,ey,p,n)*scale;let fade=cutoff(full);
-        if full<=0.0 || fade<=0.0 {results[i]=vec4(0.0);return;}
-        let sx=ex/f32(nx);let sy=ey/f32(ny);let offset=ln*select(-0.1,0.1,side>=0.0);
-        var weights:array<f32,16>;var pilot:array<f32,16>;
-        for(var y=0u;y<ny;y++){for(var x=0u;x<nx;x++){
-            let j=y*nx+x;let c=center+sx*(2.0*f32(x)+1.0-f32(nx))+sy*(2.0*f32(y)+1.0-f32(ny));
-            let w=form(c,sx,sy,p,n)*scale;weights[j]=w; if w>0.0 {pilot[j]=vis(origin,c+offset,&special,&count);total+=w;}
-        }}
-        for(var y=0u;y<ny;y++){for(var x=0u;x<nx;x++){
-            let j=y*nx+x;let w=weights[j];let v=pilot[j];if w<=0.0 {continue;}
-            var mixed=false;
-            if aa>=2.0 {
-                for(var yy=max(i32(y)-1,0);yy<=min(i32(y)+1,i32(ny)-1);yy++) {for(var xx=max(i32(x)-1,0);xx<=min(i32(x)+1,i32(nx)-1);xx++){
-                    let k=u32(yy)*nx+u32(xx);if weights[k]>0.0 && abs(pilot[k]-v)>0.0625 {mixed=true;}
-                }}
-            }
-            if !mixed {lit+=w*v;continue;}
-            let c=center+sx*(2.0*f32(x)+1.0-f32(nx))+sy*(2.0*f32(y)+1.0-f32(ny));let dx=sx*0.5;let dy=sy*0.5;
-            var st=0.0;var sl=0.0;
-            for(var cy=0u;cy<2u;cy++){for(var cx=0u;cx<2u;cx++){
-                let child=c+dx*(2.0*f32(cx)-1.0)+dy*(2.0*f32(cy)-1.0);let cw=form(child,dx,dy,p,n)*scale;
-                if cw>0.0 {st+=cw;sl+=cw*vis(origin,child+offset,&special,&count);}
-            }}
-            var cv=v;if st>0.0 {cv=sl/st;}lit+=w*cv;
-        }}
-        var resolved=0.0;if total>0.0 {resolved=full*clamp(lit/total,0.0,1.0);}
-        results[i]=vec4(full*fade,resolved*fade,f32(count),select(0.0,1.0,special));return;
-    }
-    for(var j=4u;j+1u<arrayLength(&params);j+=2u){total+=piece_weight(params[j],params[j+1u],p,n);}
-    let fade=cutoff(total);if fade<=0.0 || total<=0.0 {results[i]=vec4(0.0);return;}
-    for(var j=4u;j+1u<arrayLength(&params);j+=2u){let w=piece_weight(params[j],params[j+1u],p,n);if w>0.0 {lit+=w*vis(origin,params[j].xyz,&special,&count);}}
-    results[i]=vec4(total*fade,lit*fade,f32(count),select(0.0,1.0,special));
-}
-"#;
 const FIXTURE_BATCH: usize = 65536;
 #[path = "resident_photons.rs"]
 pub mod resident_photons;
@@ -179,15 +64,12 @@ impl GpuTrace {
             tlas[i] = Some(wgpu::TlasInstance::new(&b.blas, identity, hit_class, mask));
         }
         let pipeline=(!path_mode && !enable_photons).then(|| {
-            let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("direct bake ray queries"),source:wgpu::ShaderSource::Wgsl(SHADER.into())});
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("direct bake ray queries"),layout:None,module:&shader,entry_point:Some("main"),compilation_options:Default::default(),cache:None})
+            SlangSource::new(slang_file!("lighting/direct_bake_rays"))
+                .compute_pipeline(device,"direct bake ray queries","main",&[acceleration_structure(0),read(1),write(2)])
         });
         let fixture_pipeline=(!path_mode && !enable_photons).then(|| {
-            // Reuse the same closest-hit function and TLAS as the raw sun query.
-            let closest=SHADER.split("fn closest").nth(1).unwrap().split("@compute").next().unwrap();
-            let source=format!("enable wgpu_ray_query;\nstruct Ray {{ origin: vec4<f32>, direction: vec4<f32> }}\nfn closest{closest}\n{FIXTURE_SHADER}");
-            let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("direct fixture integration"),source:wgpu::ShaderSource::Wgsl(source.into())});
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("direct fixture integration"),layout:None,module:&shader,entry_point:Some("fixture_main"),compilation_options:Default::default(),cache:None})
+            SlangSource::new(slang_file!("lighting/direct_bake_fixture"))
+                .compute_pipeline(device,"direct fixture integration","fixture_main",&[acceleration_structure(0),read(1),read(2),write(3)])
         });
         let photon=if enable_photons {
             Some(resident_photons::Backend::new(device,&photon_normals,special.iter().any(|&v|v))?)

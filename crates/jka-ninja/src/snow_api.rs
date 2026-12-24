@@ -15,6 +15,21 @@ pub struct SnowTracks<'a> {
     pub frame_velocity_cm_s: [f32; 3],
 }
 
+/// Cells per side of the sim window's slope input, 39 cm each (the Snow level's
+/// Stage 1 sim reads its landscape every 33 cm).
+pub const SNOW_SLOPE_CELLS: usize = 128;
+
+/// Downhill push of the ground under the sim window: Composite's landscape term
+/// (UE VeloFromLandscapeGradient).
+#[derive(Clone, Copy)]
+pub struct SnowSlope<'a> {
+    /// Changes whenever `fill` would give the same window other values.
+    pub key: u64,
+    /// Writes the velocity (sim UV units, UE X/Y) at the cell centres, row by row, of the
+    /// window centred on a point in UE-facing world centimetres.
+    pub fill: &'a dyn Fn([f32; 2], &mut [[f32; 2]]),
+}
+
 /// BSP fragment templates that have a Ninja snow composition in Slang.
 #[derive(Clone, Copy)]
 pub enum SnowWorldSlang {
@@ -60,12 +75,7 @@ pub struct SnowImage {
     pub srgb: bool,
 }
 
-pub struct SnowMaterialShaders {
-    /// Humpy1 material functions for the renderer's snow shell.
-    pub humpy1: &'static str,
-    pub composite: &'static str,
-    /// SnowPatterns input material used by the full Snow demo.
-    pub density_pattern: &'static str,
+pub struct SnowMaterialImages {
     /// Humpy1 tile maps 1/2 and dedicated roughness map, in that order.
     pub surface_images: [SnowImage; 3],
     /// Amplitude noise, density input, and velocity-only input.

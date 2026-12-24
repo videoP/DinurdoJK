@@ -31,8 +31,8 @@ impl DirectInput {
         let (width,height,pages,bytes,local,sun)=Self::spec(device,state)?;
         let limits=device.limits();
         let texture=device.create_texture(&wgpu::TextureDescriptor{label:Some("GI direct irradiance input"),size:wgpu::Extent3d{width,height,depth_or_array_layers:pages},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba32Float,usage:wgpu::TextureUsages::STORAGE_BINDING|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});
-        let module=crate::renderer::screen_slang::ComputeProgram::new(device,"GI direct page adapter",include_str!("direct_input.wgsl").to_owned(),String::new());
-        let pipeline=module.pipeline(device,"pack_direct");
+        let pipeline=crate::renderer::screen_slang::ComputeProgram::new("gi_direct_page",
+            crate::renderer::slang_source::slang_file!("lighting/gi_direct_page")).pipeline(device,"pack_direct");
         // Supply format-compatible dummy inputs for absent components. They are
         // never sampled when their component is disabled by the page flags.
         let float_dummy=device.create_texture(&wgpu::TextureDescriptor{label:Some("GI missing direct component"),size:wgpu::Extent3d{width:1,height:1,depth_or_array_layers:3},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::R32Float,usage:wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]});

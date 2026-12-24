@@ -2,6 +2,7 @@
 mod assets;
 mod catalogs;
 mod chat_logs;
+mod match_history;
 mod demos;
 mod dialogs;
 mod editors;

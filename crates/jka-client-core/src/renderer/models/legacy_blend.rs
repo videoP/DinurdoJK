@@ -363,17 +363,7 @@ impl LegacyModelBlend {
             entries: &[image_entry, sampler_entry(1)],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("legacy model colour transfer"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "{}\n{}",
-                    include_str!("../../legacy_model_blend.wgsl"),
-                    if per_sample { TRANSFER_MSAA } else { TRANSFER }
-                )
-                .into(),
-            ),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&layout)],
@@ -549,12 +539,12 @@ impl DynamicModelRenderer {
                 if mask & (1 << mode.index()) == 0 {
                     continue;
                 }
-                let slots = if skin {
-                    &mut bank.skin
+                let (slots, stale) = if skin {
+                    (&mut bank.skin, &mut bank.stale_skin)
                 } else {
-                    &mut bank.model
+                    (&mut bank.model, &mut bank.stale_model)
                 };
-                if slots[mode.index()].is_some() {
+                if slots[mode.index()].is_some() && *stale & (1 << mode.index()) == 0 {
                     continue;
                 }
                 let key = PipelineJobKey::new(
@@ -566,6 +556,7 @@ impl DynamicModelRenderer {
                 );
                 if let Some(pipeline) = jobs.take_ready(key) {
                     slots[mode.index()] = Some(pipeline);
+                    *stale &= !(1 << mode.index());
                     continue;
                 }
                 let device = device.clone();
@@ -578,22 +569,7 @@ impl DynamicModelRenderer {
                 let fog = self.legacy_fog_compiled;
                 let wet = self.model_wet_compiled;
                 jobs.request(key, "legacy model display-space blend", move || {
-                    let source = crate::glass::model_shader(
-                        if skin {
-                            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ghoul2_skin.wgsl"))
-                        } else {
-                            include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/md3.wgsl"))
-                        },
-                        if skin { 3 } else { 2 },
-                    )
-                    .replace(
-                        "const LEGACY_ENCODED_BLEND: bool = false;",
-                        "const LEGACY_ENCODED_BLEND: bool = true;",
-                    );
-                    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("legacy model encoded source"),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    });
+                    let shader = crate::renderer::slang_source::no_module(&device);
                     if skin {
                         super::pipelines::create_ghoul2_skin_pipeline_variant(
                             &device,
@@ -642,10 +618,7 @@ impl DynamicModelRenderer {
             label: Some("legacy model bounded scene resolve"),
             entries: &[image_entry],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("legacy model bounded scene resolve"),
-            source: wgpu::ShaderSource::Wgsl(SCENE_RESOLVE.into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&layout)],
@@ -889,62 +862,6 @@ impl DynamicModelRenderer {
         resolve_bounds(encoder);
     }
 }
-
-// Preserve per-sample color/depth correspondence across legacy stage chains.
-// Resolving before a transfer would mix uncovered samples into subsequent
-// depth-equal/alpha-tested draws, leaving seams along geometry edges.
-const TRANSFER_MSAA: &str = r#"
-@group(0) @binding(0) var image: texture_multisampled_2d<f32>;
-@vertex fn vertex(@builtin(vertex_index) i:u32) -> @builtin(position) vec4<f32> {
-    let p = array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));
-    return vec4(p[i],0.0,1.0);
-}
-@fragment fn encode(@builtin(position) p:vec4<f32>, @builtin(sample_index) sample:u32) -> @location(0) vec4<f32> {
-    let c = textureLoad(image,vec2<i32>(p.xy),i32(sample));
-    return vec4(legacy_effect_encode(c.rgb),c.a);
-}
-@fragment fn decode(@builtin(position) p:vec4<f32>, @builtin(sample_index) sample:u32) -> @location(0) vec4<f32> {
-    let c = textureLoad(image,vec2<i32>(p.xy),i32(sample));
-    return vec4(legacy_effect_decode(c.rgb),c.a);
-}
-"#;
-
-// Both the sRGB view and the decoded FP16 target yield linear samples.
-// Average them in linear space, like the hardware scene resolve.
-const SCENE_RESOLVE: &str = r#"
-@group(0) @binding(0) var image: texture_multisampled_2d<f32>;
-@vertex fn vertex(@builtin(vertex_index) i:u32) -> @builtin(position) vec4<f32> {
-    let p = array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));
-    return vec4(p[i],0.0,1.0);
-}
-@fragment fn resolve(@builtin(position) p:vec4<f32>) -> @location(0) vec4<f32> {
-    let pixel = vec2<i32>(p.xy);
-    let count = textureNumSamples(image);
-    var sum = vec4<f32>(0.0);
-    for (var s = 0u; s < count; s = s + 1u) {
-        sum = sum + textureLoad(image, pixel, i32(s));
-    }
-    return sum / f32(count);
-}
-"#;
-
-const TRANSFER: &str = r#"
-@group(0) @binding(0) var image: texture_2d<f32>;
-@group(0) @binding(1) var image_sampler: sampler;
-@vertex fn vertex(@builtin(vertex_index) i:u32) -> @builtin(position) vec4<f32> {
-    let p = array<vec2<f32>,3>(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));
-    return vec4(p[i],0.0,1.0);
-}
-@fragment fn encode(@builtin(position) p:vec4<f32>) -> @location(0) vec4<f32> {
-    let c = textureLoad(image,vec2<i32>(p.xy),0);
-    return vec4(legacy_effect_encode(c.rgb),c.a);
-}
-@fragment fn decode(@builtin(position) p:vec4<f32>) -> @location(0) vec4<f32> {
-    let c = textureLoad(image,vec2<i32>(p.xy),0);
-    return vec4(legacy_effect_decode(c.rgb),c.a);
-}
-"#;
-
 
 #[cfg(test)]
 mod transfer_rect_tests {

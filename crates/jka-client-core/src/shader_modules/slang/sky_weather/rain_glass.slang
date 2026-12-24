@@ -23,6 +23,8 @@ struct RainGlassSettings {
     // This is deliberately NOT accumulated into mask UVs. Wind only biases the
     // local water flow/distortion below, so the whole RainyGlass image never pans.
     float4 wind_lens;
+    // rgb: colour of the water on the lens, w: how much of it (acid rain).
+    float4 tint;
 
 };
 
@@ -288,7 +290,15 @@ float4 fs_main(VertexOut input) : SV_Target0 {
     let glass_offset = (droplet_distortion + rivulet_distortion) * DISTORTION;
     // Convert +Y-up glass distortion back to the source texture's +Y-down UV.
     let source_offset = float2(glass_offset.x, -glass_offset.y);
-    let refracted = source_texture.Sample(source_sampler, clamp(source_uv + source_offset, float2(0.0), float2(1.0))).rgb * TINT;
+    var refracted = source_texture.Sample(source_sampler, clamp(source_uv + source_offset, float2(0.0), float2(1.0))).rgb * TINT;
+    if (settings.tint.w > 0.001) {
+        // Only the water absorbs, a little: almost clear in the middle of a drop,
+        // greener where its surface turns away and along running streaks.
+        let drop_rim = saturate(length(droplet_vector) * 1.4) * droplet_visibility;
+        let water = saturate(0.2 * droplet_visibility + 0.8 * drop_rim + 2.0 * length(rivulet_distortion));
+        let hue = settings.tint.rgb / max(max(settings.tint.r, max(settings.tint.g, settings.tint.b)), 0.001);
+        refracted *= lerp(float3(1.0), hue, 0.32 * water * settings.tint.w);
+    }
 
     // `amount` is DinurdoJK's existing camera-rain exposure placeholder. The
     // RainyGlass result itself is untouched at 1.0; this only fades the lens

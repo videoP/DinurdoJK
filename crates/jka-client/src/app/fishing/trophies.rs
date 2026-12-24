@@ -97,7 +97,7 @@ impl DropFish {
             },
             water::ReleaseContact::Water(p)=>{
                 // Local release only: swim a short distance and fade rather
-                // than injecting into the independent procedural fish schools.
+                // than injecting into the independent fish schools.
                 self.yaw=self.velocity.x.atan2(self.velocity.z);
                 self.position=p;self.velocity=Vec3::new(self.yaw.sin()*1.15,-0.5,self.yaw.cos()*1.15);
                 self.age=self.age.max(DROP_LIFE-0.8);self.wet=true;
@@ -105,7 +105,7 @@ impl DropFish {
         }
         true
     }
-    fn draw(&self,mesh:&visuals::Meshes,draws:&mut Vec<DynamicModelSurface>){
+    fn draw(&self,mesh:&visuals::Meshes,eye:Vec3,draws:&mut Vec<DynamicModelSurface>){
         let roll=if self.wet{0.0}else{std::f32::consts::FRAC_PI_2+0.6*(self.age*15.0).sin()*(1.0-self.age/5.0).clamp(0.0,1.0)};
         let q=Quat::from_rotation_y(self.yaw)*Quat::from_rotation_z(roll);
         // The mesh leaves the hook head-up, then tumbles onto its side.
@@ -113,7 +113,7 @@ impl DropFish {
         let basis=Mat3::from_quat((Quat::from_rotation_y(self.yaw)*Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)).slerp(q,fall));
         let flap=if self.wet{(self.age*18.0).sin()*0.09}else{(self.age*15.0).sin()*0.13*(1.0-self.age/5.0).clamp(0.0,1.0)};
         let alpha=((DROP_LIFE-self.age)/0.8).clamp(0.0,1.0);
-        mesh.draw_trophy(self.species,self.kg,self.position,basis,false,flap,alpha,draws);
+        mesh.draw_trophy(self.species,self.kg,self.position,basis,false,flap,if self.wet{self.age*2.5}else{0.0},alpha,eye,draws);
     }
 }
 impl App {
@@ -147,6 +147,19 @@ impl App {
                     .map(|anchor|Vec3::from_array(anchor.point)/U).filter(|p|p.is_finite()&&p.distance(origin)<1.5).unwrap_or(origin+Vec3::Y*0.25);
                 if self.fishing.drop_sling_slot(i,word,position){self.request_userinfo_send();self.publish_transient_ui();}
             }
+    }
+    /// `fishing test n`: the nth fish of the table on the hook, without a cast. It does not count as a record.
+    pub(in crate::app) fn test_catch(&mut self,number:usize){
+        if !self.fishing.active(){self.toggle_fishing();}
+        let f=&mut self.fishing;
+        if !matches!(f.state,State::Idle|State::Landing){return}
+        let species=number.clamp(1,SPECIES.len())-1;let [a,b]=SPECIES[species].kg;
+        f.catch=Some((species,(a+b)*0.5));f.forced_catch=true;f.new_best=false;f.land_from=f.tip;
+        f.set(State::Landing);
+        let mut shot_rng=f.rng;
+        f.chase_camera.begin_landing(&mut shot_rng,f.view_yaw_deg,fish_length_cm(species,(a+b)*0.5));
+        self.push_console_line(SPECIES[species].name);
+        self.publish_transient_ui();
     }
     pub(in crate::app) fn fishing_catch_command(&mut self,sling:bool){
         if self.fishing.state!=State::Landing || self.fishing.t<0.8{return}
@@ -190,7 +203,7 @@ impl App {
         if !(local||online)||self.front_end||self.loading.is_some(){return}
         // Online, the remote receiver owns the meshes for other players.
         if !f.trophies.has_local() && !online && !f.spray.active(){f.trophies.last=None;return}
-        let mut released=false;
+        let mut released:Option<f32>=None;
         let elapsed=f.trophies.last.replace(now).map_or(0.0,|last|now.saturating_duration_since(last).as_secs_f32());
         if !f.trophies.drops.is_empty(){
             if let Some(world)=self.map_collision.as_mut(){
@@ -203,8 +216,9 @@ impl App {
                         let wet=d.wet;
                         let keep=d.tick(world,&map,STEP);
                         if !wet && d.wet {
-                            spray.emit(d.position,0.46+0.1*d.kg.sqrt(),d.velocity,Vec3::Y);
-                            released=true;
+                            let strength=fish_splash(d.species,d.kg,0.8);
+                            spray.emit(d.position,strength,d.velocity,Vec3::Y);
+                            released=Some(released.map_or(strength,|r|r.max(strength)));
                         }
                         keep
                     });f.trophies.acc-=STEP;
@@ -212,14 +226,14 @@ impl App {
             }else{f.trophies.drops.clear();}
         }else{f.trophies.acc=0.0;}
         if let Some(session)=self.game_session.as_mut(){
-            if released {if let Some(sound)=session.sound_presenter.as_mut(){sound.play_local_effect(Sound::Splash.clips());}}
+            if let Some(strength)=released {if let Some(sound)=session.sound_presenter.as_mut(){sound.play_local_effect(splash_sound(strength).clips());}}
             if f.spray.active(){
                 let wakes=jka_river::river_ninja::wake_enabled().then_some((&mut session.water_impacts.ripples,session.cgame_time));
                 f.spray.draw(elapsed,self.camera.position/U,&mut f.trophies.draws,wakes);
             }
         }
         if let Some(mesh)=f.mesh.as_ref(){
-            for drop in &f.trophies.drops{drop.draw(mesh,&mut f.trophies.draws);}
+            for drop in &f.trophies.drops{drop.draw(mesh,self.camera.position/U,&mut f.trophies.draws);}
         }
         let Some(session)=self.game_session.as_ref()else{return};
         let Some(mesh)=f.mesh.as_ref().or_else(||self.remote_fishing.trophy_meshes())else{return};
@@ -251,7 +265,7 @@ impl App {
                     *Mat3::from_rotation_x(-0.095-movement*(0.09+0.06*phase.cos()))
                     *Mat3::from_rotation_y(-offset*0.4+sway)
                     *Mat3::from_rotation_z(0.20+0.05*stagger);
-                mesh.draw_trophy(species,kg,p,basis,true,sway*0.22,1.0,&mut f.trophies.draws);
+                mesh.draw_trophy(species,kg,p,basis,true,sway*0.22,0.0,1.0,self.camera.position/U,&mut f.trophies.draws);
             }
         }
     }

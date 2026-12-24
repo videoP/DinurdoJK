@@ -1,5 +1,5 @@
 //! HL2's underwater view for Source lake water. The
-//! surface seen from below is the `$bottommaterial` (source_water.wgsl); this
+//! surface seen from below is the `$bottommaterial` (blue-water-gpu lake.slang); this
 //! pass adds the water volume's range fog to everything drawn and, for the
 //! coast material, its `$underwateroverlay` Refract warp. See source_underwater.slang.
 use bytemuck::{Pod, Zeroable};
@@ -58,6 +58,10 @@ pub struct View {
     pub eye: Vec3,
     pub seconds: f32,
     pub fog: Fog,
+    /// Overlay strength, 0..1 (1 = HL2). 0 draws the fog alone.
+    pub shimmer: f32,
+    /// Eye distance (render units) of the full overlay; clear in its nearer half. 0 = everywhere.
+    pub shimmer_distance: f32,
 }
 
 pub struct SourceUnderwater {
@@ -210,7 +214,7 @@ impl SourceUnderwater {
         let material = view.fog;
         let (width, height) = (scene.key.0, scene.key.1);
         // The overlay samples the coast normal: the single array layer.
-        let overlay = normals;
+        let overlay = normals.filter(|_| view.shimmer > 0.0);
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| {
             eprintln!(
@@ -228,8 +232,8 @@ impl SourceUnderwater {
             inverse_view_projection: view.view_projection.inverse().to_cols_array_2d(),
             camera: view.eye.extend(0.0).to_array(),
             fog_color: [material.color[0], material.color[1], material.color[2], 1.0],
-            fog: [material.start, material.end, view.seconds, 0.0],
-            size: [width as f32, height as f32, pot_size as f32, 0.0],
+            fog: [material.start, material.end, view.seconds, view.shimmer],
+            size: [width as f32, height as f32, pot_size as f32, view.shimmer_distance],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let group = |pot: &wgpu::TextureView| {

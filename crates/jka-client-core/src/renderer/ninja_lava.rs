@@ -2,7 +2,7 @@
 //! following the water-promotion convention. The upward-facing sheet of a lava
 //! brush (all of its stages) is skipped in every colour pass and redrawn from a
 //! subdivided copy with the private Fluid Ninja lava material
-//! (`jka_ninja::lava_material_wgsl`, FNL 2 Lava_Sparse). The authored flat sheet
+//! (`jka_ninja::lava_material_slang`, FNL 2 Lava_Sparse). The authored flat sheet
 //! stays in the depth prepasses (AO, fog and Hi-Z inputs). Collision, contents
 //! and lava damage are untouched. Off (the default) allocates nothing.
 //!
@@ -17,6 +17,7 @@ pub mod patch;
 pub mod spurt;
 pub(in crate::renderer) use patch::draw_fluid_patches;
 
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use super::{aabb_intersects_clip_frustum, GpuVertex, Mat4, Renderer};
 use crate::scene::DrawBatch;
 use exposure::LavaExposure;
@@ -320,7 +321,7 @@ struct LavaGpu {
     flow_sampler: wgpu::Sampler,
     sim_sampler: wgpu::Sampler,
     layout: wgpu::PipelineLayout,
-    shader: wgpu::ShaderModule,
+    shader: SlangSource,
     pipelines: Option<LavaPipelines>,
     /// spawnlava / spawnslime surfaces; compiled while a patch of the kind exists.
     patch: Option<patch::PatchPipelines>,
@@ -706,7 +707,7 @@ impl Renderer {
             for (index, draw) in mesh.draws.iter().enumerate() {
                 if lava_draw_visible(draw, pvs, cluster, area_mask, view_proj) {
                     mesh.visible.push(index as u32);
-                    // Match the distance blend in ninja_lava.wgsl. A chunk
+                    // Match the distance blend in ninja_lava_surface.slang. A chunk
                     // straddling the threshold also needs a valid snapshot.
                     if !cache_needed {
                         let far = (camera_position - glam::Vec3::from_array(draw.min)).abs()
@@ -831,7 +832,6 @@ impl Renderer {
 
     fn create_ninja_lava(&self, acid: bool) -> Result<LavaGpu, String> {
         let images = jka_ninja::lava_images().ok_or("Fluid Ninja is not included in this build")?;
-        let material = jka_ninja::lava_material_wgsl().ok_or("Fluid Ninja is not included in this build")?;
         let mut assets = self.ninja_asset_path()?;
         let decode = |assets: &mut super::AssetSearchPath, spec: &jka_ninja::LavaImage| {
             let asset = assets.read(spec.qpath, 16 * 1024 * 1024).map_err(|error| error.to_string())?
@@ -935,10 +935,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&self.camera_layout), Some(&layout)],
             immediate_size: 0,
         });
-        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Ninja lava surface"),
-            source: wgpu::ShaderSource::Wgsl(format!("{material}\nconst FLUID_ACID: bool = {acid};\n{}\n{}", include_str!("ninja_lava.wgsl"), include_str!("ninja_slime.wgsl")).into()),
-        });
+        let shader = fluid_source(acid, "")?;
         jka_river::river_ninja::checked_scope(scope)?;
         Ok(LavaGpu {
             field, lod_cache, _inputs: inputs, _flow: flow, _idle_sim: idle_sim, uniform, bind_group,
@@ -946,6 +943,14 @@ impl Renderer {
             layout: pipeline_layout, shader, pipelines: None, patch: None, patch_resources: None,
         })
     }
+}
+
+/// The lava or slime surface module with its private material; `extra` holds the entry points another pass
+/// adds (hydraulic patches, heat haze).
+pub(super) fn fluid_source(acid: bool, extra: &str) -> Result<SlangSource, String> {
+    let material = jka_ninja::lava_material_slang().ok_or("Fluid Ninja is not included in this build")?;
+    Ok(SlangSource::new(&format!("{}\nstatic const bool FLUID_ACID = {acid};\n{extra}\n{material}",
+        slang_file!("effects/ninja_lava_surface"))))
 }
 
 impl LavaGpu {
@@ -1000,7 +1005,7 @@ fn fail_fluid(state: &mut NinjaLavaState, what: &str, error: &str) -> bool {
     false
 }
 
-fn lava_pipelines(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule,
+fn lava_pipelines(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &SlangSource,
     target: (wgpu::TextureFormat, wgpu::TextureFormat, u32)) -> Result<LavaPipelines, String> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let surface = lava_pipeline(device, layout, shader, target.0, target.2, LavaPipelineKind::Surface);
@@ -1019,7 +1024,7 @@ enum LavaPipelineKind {
     Wire,
 }
 
-fn lava_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule,
+fn lava_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &SlangSource,
     format: wgpu::TextureFormat, samples: u32, kind: LavaPipelineKind) -> wgpu::RenderPipeline {
     let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Float32x3, 5 => Float32x3];
     let (label, fragment, depth_write, depth_compare, polygon_mode) = match kind {
@@ -1034,7 +1039,7 @@ fn lava_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: shader,
+            module: &shader.vertex(device, "lava_vertex"),
             entry_point: Some("lava_vertex"),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<LavaVertex>() as u64,
@@ -1054,7 +1059,7 @@ fn lava_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &
         }),
         multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
         fragment: Some(wgpu::FragmentState {
-            module: shader,
+            module: &shader.fragment(device, fragment),
             entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {

@@ -74,8 +74,8 @@ def main():
     ids = [int(line.split("\t", 1)[0]) for line in old if line and not line.startswith("#")]
     additions = sorted(set(key for path in args.sources for key in scan(path)) - known)
     next_id = max(ids, default=-1) + 1
-    if next_id + len(additions) > 6080:  # FISH_CAST_BASE in emote_net_codec.rs
-        raise ValueError("registry exceeds protocol capacity (6080 and up are reserved)")
+    if next_id + len(additions) > 5568:  # FISH_APPROACH_BASE in emote_net_codec.rs
+        raise ValueError("registry exceeds protocol capacity (5568 and up are reserved)")
     if not old:
         old = ["# Permanent v2 wire IDs: append only; never reorder, reuse or delete IDs.", "# id<TAB>lowercase source EID<TAB>lowercase source variant_name"]
     old.extend(f"{next_id + i}\t{key}" for i, key in enumerate(additions))

@@ -2,10 +2,9 @@
 //! prepass, shadow caster, weather and light clustering passes. Each keeps its existing descriptor and falls back to it (models/native.rs).
 //! `groups` mirrors the sorted bindings of the pipeline layout.
 use super::models::native;
-use super::world::shader_input::{log_slang_fallback, SlangFallback};
 
 macro_rules! slang {
-    ($path:literal) => {
+    ($path:expr) => {
         include_str!(concat!(env!("OUT_DIR"), "/djk_slang/", $path, ".slang"))
     };
 }
@@ -244,8 +243,6 @@ pub enum ComputeShader {
     GlassBoundsFinalize,
     LightmapCompose,
     VertexSky,
-    /// Hardware RT local-light visibility cache.
-    RtLocalRate,
     /// Streamed HMM vertex distance fade.
     HmmFade,
     /// Same-surface filter of the live surfel lightmap atlas.
@@ -283,11 +280,6 @@ impl ComputeShader {
             VertexSky => (slang!("passes/vertex_sky_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7, 8]], (64, 1, 1)),
             SurfelAtlasFilter => (slang!("lighting/surfel_atlas_filter"), &[&[0, 1, 2, 3, 4]], (64, 1, 1)),
             HmmFade => (slang!("passes/hmm_fade_generated"), &[&[0, 1, 2, 3]], (64, 1, 1)),
-            RtLocalRate => (
-                slang!("lighting/rt_local_rate_generated"),
-                &[CAMERA, &[0, 1, 2, 3, 4, 5, 6, 7, 8], &[8, 9, 10, 11, 12, 13, 14]],
-                (8, 8, 1),
-            ),
         }
     }
 }
@@ -337,88 +329,80 @@ pub enum SurfelShader {
     Probes,
 }
 
-/// The port of one surfel GI module, matching the moments storage and the image
-/// format already chosen in its WGSL.
-fn surfel_source(shader: SurfelShader, wgsl: &str) -> String {
-    use SurfelShader::*;
-    macro_rules! pair {
-        ($texture:literal, $buffer:literal) => {
-            (slang!($texture), slang!($buffer))
-        };
-    }
-    let (texture, buffer) = match shader {
-        Core => pair!("lighting/surfel_core_texture_generated", "lighting/surfel_core_buffer_generated"),
-        Screen => pair!("lighting/surfel_screen_texture_generated", "lighting/surfel_screen_buffer_generated"),
-        Live => pair!("lighting/surfel_live_texture_generated", "lighting/surfel_live_buffer_generated"),
-        Entity => pair!("lighting/surfel_entity_texture_generated", "lighting/surfel_entity_buffer_generated"),
-        Atlas => pair!("lighting/surfel_atlas_texture_generated", "lighting/surfel_atlas_buffer_generated"),
-        Material => pair!("lighting/surfel_material_texture_generated", "lighting/surfel_material_buffer_generated"),
-        Probes => pair!("lighting/surfel_probes_texture_generated", "lighting/surfel_probes_buffer_generated"),
-    };
-    let source = compose(if wgsl.contains("var moments_storage") { texture } else { buffer });
-    if shader == Screen && !wgsl.contains("rg11b10ufloat") {
-        format!("#define DJK_GI_FORMAT \"rgba16f\"\n{source}")
-    } else {
-        source
-    }
+/// What the adapter supports, which decides the surfel modules' variants.
+#[derive(Clone, Copy)]
+pub struct SurfelVariant {
+    /// Depth moments in a filtered texture atlas instead of a buffer.
+    pub moments_atlas: bool,
+    /// Storage format of the gathered light and its denoised history.
+    pub image_format: wgpu::TextureFormat,
 }
 
-/// A WGSL compute module together with its Slang port.
+/// The passes that rely on a pipeline's own bind group layouts (`compute_layouts.rs`).
 pub struct ComputeProgram {
-    wgsl: String,
+    name: &'static str,
     slang: String,
-    module: wgpu::ShaderModule,
+    gi_format: wgpu::TextureFormat,
 }
 
 impl ComputeProgram {
-    pub fn new(device: &wgpu::Device, label: &str, wgsl: String, slang: String) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
-        });
-        Self { wgsl, slang, module }
+    pub fn new(name: &'static str, slang: &str) -> Self {
+        Self { name, slang: compose(slang), gi_format: wgpu::TextureFormat::Rgba16Float }
     }
 
-    /// For a pass that relies on `layout: None`.
     pub fn pipeline(&self, device: &wgpu::Device, entry: &str) -> wgpu::ComputePipeline {
-        if self.slang.is_empty() {
-            let reflected=reflect_compute(device,&self.wgsl,entry).ok();
-            let cache=crate::pipeline_cache::get();
-            return device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(entry),layout:reflected.as_ref().map(|(layout,_,_)|layout),module:&self.module,entry_point:Some(entry),compilation_options:Default::default(),cache:cache.as_ref()});
-        }
-        auto_layout_compute(device, &self.slang, &self.wgsl, &self.module, entry)
-    }
-
-    /// For a pass with its own layout; `groups` are its sorted bindings.
-    pub fn pipeline_with(
-        &self,
-        device: &wgpu::Device,
-        layout: &wgpu::PipelineLayout,
-        groups: &[&[u32]],
-        workgroup: (u32, u32, u32),
-        entry: &str,
-    ) -> wgpu::ComputePipeline {
-        let cache = crate::pipeline_cache::get();
-        let desc = wgpu::ComputePipelineDescriptor {
+        let layout = super::compute_layouts::find(self.name, entry, self.gi_format)
+            .unwrap_or_else(|| panic!("{} {entry} has no row in compute_layouts.rs", self.name));
+        let groups: Vec<_> = layout.groups.iter()
+            .map(|entries| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(entry), entries }))
+            .collect();
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(entry),
-            layout: Some(layout),
-            module: &self.module,
+            bind_group_layouts: &groups.iter().map(Some).collect::<Vec<_>>(),
+            immediate_size: 0,
+        });
+        let bindings: Vec<Vec<u32>> = layout.groups.iter()
+            .map(|entries| entries.iter().map(|item| item.binding).collect())
+            .collect();
+        let bindings: Vec<&[u32]> = bindings.iter().map(Vec::as_slice).collect();
+        let cache = crate::pipeline_cache::get();
+        native::compute(device, &self.slang, &bindings, layout.workgroup, &wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&pipeline_layout),
+            module: &super::slang_source::no_module(device),
             entry_point: Some(entry),
             compilation_options: Default::default(),
             cache: cache.as_ref(),
-        };
-        native::compute(device, &self.slang, groups, workgroup, &desc)
+        })
     }
 }
 
-pub fn surfel_program(
-    device: &wgpu::Device,
-    label: &str,
-    shader: SurfelShader,
-    wgsl: String,
-) -> ComputeProgram {
-    let slang = surfel_source(shader, &wgsl);
-    ComputeProgram::new(device, label, wgsl, slang)
+pub fn surfel_program(shader: SurfelShader, variant: SurfelVariant) -> ComputeProgram {
+    use SurfelShader::*;
+    macro_rules! pick {
+        ($name:literal) => {
+            if variant.moments_atlas {
+                (concat!("surfel_", $name, "_texture"), slang!(concat!("lighting/surfel_", $name, "_texture_generated")))
+            } else {
+                (concat!("surfel_", $name, "_buffer"), slang!(concat!("lighting/surfel_", $name, "_buffer_generated")))
+            }
+        };
+    }
+    let (name, source) = match shader {
+        Core => pick!("core"),
+        Screen => pick!("screen"),
+        Live => pick!("live"),
+        Entity => pick!("entity"),
+        Atlas => pick!("atlas"),
+        Material => pick!("material"),
+        Probes => pick!("probes"),
+    };
+    let mut program = ComputeProgram::new(name, source);
+    program.gi_format = variant.image_format;
+    if shader == Screen && variant.image_format != wgpu::TextureFormat::Rg11b10Ufloat {
+        program.slang.insert_str(0, "#define DJK_GI_FORMAT \"rgba16f\"\n");
+    }
+    program
 }
 
 /// The radiance cascades compute modules.
@@ -429,195 +413,10 @@ pub enum RcShader {
     Receivers,
 }
 
-pub fn rc_program(
-    device: &wgpu::Device,
-    label: &str,
-    shader: RcShader,
-    wgsl: String,
-) -> ComputeProgram {
-    let slang = compose(match shader {
-        RcShader::TraceBakeCached => slang!("lighting/rc_trace_bake_cached_generated"),
-        RcShader::Forward => slang!("lighting/rc_forward_generated"),
-        RcShader::Receivers => slang!("lighting/rc_receivers_generated"),
-    });
-    ComputeProgram::new(device, label, wgsl, slang)
-}
-
-/// A compute pipeline for a pass that relies on `layout: None`. The native stage
-/// cannot take part in wgpu's derivation, so the same layouts are written out
-/// from the WGSL; `get_bind_group_layout` keeps working for the callers.
-fn auto_layout_compute(
-    device: &wgpu::Device,
-    slang: &str,
-    wgsl: &str,
-    module: &wgpu::ShaderModule,
-    entry: &str,
-) -> wgpu::ComputePipeline {
-    let cache = crate::pipeline_cache::get();
-    let mut desc = wgpu::ComputePipelineDescriptor {
-        label: Some(entry),
-        layout: None,
-        module,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache: cache.as_ref(),
-    };
-    match reflect_compute(device, wgsl, entry) {
-        Ok((layout, groups, workgroup)) => {
-            desc.layout = Some(&layout);
-            let groups: Vec<&[u32]> = groups.iter().map(Vec::as_slice).collect();
-            native::compute(device, slang, &groups, workgroup, &desc)
-        }
-        Err(error) => {
-            log_slang_fallback(SlangFallback::Failed, &format!("compute {entry} layout: {error}"));
-            device.create_compute_pipeline(&desc)
-        }
+pub fn rc_program(shader: RcShader) -> ComputeProgram {
+    match shader {
+        RcShader::TraceBakeCached => ComputeProgram::new("rc_trace", slang!("lighting/rc_trace_bake_cached_generated")),
+        RcShader::Forward => ComputeProgram::new("rc_forward", slang!("lighting/rc_forward_generated")),
+        RcShader::Receivers => ComputeProgram::new("rc_receivers", slang!("lighting/rc_receivers_generated")),
     }
-}
-
-type Reflected = (wgpu::PipelineLayout, Vec<Vec<u32>>, (u32, u32, u32));
-
-/// Mirror of wgpu-core's derivation (validation.rs::derive_binding_type) for one
-/// compute entry; minimum sizes are left to the draw-time check.
-fn reflect_compute(device: &wgpu::Device, wgsl: &str, entry: &str) -> Result<Reflected, String> {
-    let module = naga::front::wgsl::parse_str(wgsl).map_err(|error| error.to_string())?;
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .map_err(|error| error.to_string())?;
-    let index = module
-        .entry_points
-        .iter()
-        .position(|point| point.name == entry && point.stage == naga::ShaderStage::Compute)
-        .ok_or("no such compute entry")?;
-    let usage = info.get_entry_point(index);
-    let mut groups: Vec<Vec<wgpu::BindGroupLayoutEntry>> = Vec::new();
-    for (handle, global) in module.global_variables.iter() {
-        let Some(binding) = global.binding.as_ref() else { continue };
-        if usage[handle].is_empty() {
-            continue;
-        }
-        let sampled = usage.sampling_set.iter().any(|key| key.image == handle);
-        let group = binding.group as usize;
-        if groups.len() <= group {
-            groups.resize_with(group + 1, Vec::new);
-        }
-        groups[group].push(wgpu::BindGroupLayoutEntry {
-            binding: binding.binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: binding_type(&module, global, sampled)?,
-            count: None,
-        });
-    }
-    for entries in &mut groups {
-        entries.sort_by_key(|entry| entry.binding);
-    }
-    let layouts: Vec<_> = groups
-        .iter()
-        .map(|entries| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(entry),
-                entries,
-            })
-        })
-        .collect();
-    let layouts: Vec<_> = layouts.iter().map(Some).collect();
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(entry),
-        bind_group_layouts: &layouts,
-        immediate_size: 0,
-    });
-    let bindings = groups
-        .iter()
-        .map(|entries| entries.iter().map(|entry| entry.binding).collect())
-        .collect();
-    let [x, y, z] = module.entry_points[index].workgroup_size;
-    Ok((layout, bindings, (x, y, z)))
-}
-
-fn binding_type(
-    module: &naga::Module,
-    global: &naga::GlobalVariable,
-    sampled: bool,
-) -> Result<wgpu::BindingType, String> {
-    use naga::{ImageClass, ImageDimension, StorageAccess, TypeInner};
-    match global.space {
-        naga::AddressSpace::Uniform => return Ok(buffer(wgpu::BufferBindingType::Uniform)),
-        naga::AddressSpace::Storage { access } => {
-            return Ok(buffer(wgpu::BufferBindingType::Storage {
-                read_only: access == StorageAccess::LOAD,
-            }));
-        }
-        _ => {}
-    }
-    Ok(match module.types[global.ty].inner {
-        TypeInner::Sampler { comparison } => wgpu::BindingType::Sampler(if comparison {
-            wgpu::SamplerBindingType::Comparison
-        } else {
-            wgpu::SamplerBindingType::Filtering
-        }),
-        TypeInner::AccelerationStructure { vertex_return } => {
-            wgpu::BindingType::AccelerationStructure { vertex_return }
-        }
-        TypeInner::Image { dim, arrayed, class } => {
-            let view_dimension = match (dim, arrayed) {
-                (ImageDimension::D1, _) => wgpu::TextureViewDimension::D1,
-                (ImageDimension::D2, false) => wgpu::TextureViewDimension::D2,
-                (ImageDimension::D2, true) => wgpu::TextureViewDimension::D2Array,
-                (ImageDimension::D3, _) => wgpu::TextureViewDimension::D3,
-                (ImageDimension::Cube, false) => wgpu::TextureViewDimension::Cube,
-                (ImageDimension::Cube, true) => wgpu::TextureViewDimension::CubeArray,
-            };
-            match class {
-                ImageClass::Sampled { kind, multi } => wgpu::BindingType::Texture {
-                    sample_type: match kind {
-                        naga::ScalarKind::Sint => wgpu::TextureSampleType::Sint,
-                        naga::ScalarKind::Uint => wgpu::TextureSampleType::Uint,
-                        _ => wgpu::TextureSampleType::Float { filterable: sampled },
-                    },
-                    view_dimension,
-                    multisampled: multi,
-                },
-                ImageClass::Depth { multi } => wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension,
-                    multisampled: multi,
-                },
-                ImageClass::Storage { format, access } => wgpu::BindingType::StorageTexture {
-                    access: if access == StorageAccess::LOAD {
-                        wgpu::StorageTextureAccess::ReadOnly
-                    } else if access == StorageAccess::STORE {
-                        wgpu::StorageTextureAccess::WriteOnly
-                    } else {
-                        wgpu::StorageTextureAccess::ReadWrite
-                    },
-                    format: storage_format(format)?,
-                    view_dimension,
-                },
-                ImageClass::External => return Err("external texture".into()),
-            }
-        }
-        _ => return Err(format!("unsupported binding {:?}", global.name)),
-    })
-}
-
-/// The storage formats the passes using `auto_layout_compute` declare.
-fn storage_format(format: naga::StorageFormat) -> Result<wgpu::TextureFormat, String> {
-    use naga::StorageFormat as S;
-    use wgpu::TextureFormat as T;
-    Ok(match format {
-        S::R16Float => T::R16Float,
-        S::R32Float => T::R32Float,
-        S::R32Uint => T::R32Uint,
-        S::Rg16Float => T::Rg16Float,
-        S::Rg32Float => T::Rg32Float,
-        S::Rg11b10Ufloat => T::Rg11b10Ufloat,
-        S::Rgba8Unorm => T::Rgba8Unorm,
-        S::Rgba16Float => T::Rgba16Float,
-        S::Rgba32Float => T::Rgba32Float,
-        S::Rgba32Uint => T::Rgba32Uint,
-        _ => return Err(format!("unmapped storage format {format:?}")),
-    })
 }

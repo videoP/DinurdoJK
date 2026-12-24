@@ -269,10 +269,7 @@ impl GrassMapGpu {
             return;
         }
         let pipeline = self.relight_pipeline.get_or_insert_with(|| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("grass root lightmap refresh"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("grass_relight.wgsl").into()),
-            });
+            let module = crate::renderer::slang_source::no_module(device);
             let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -487,6 +484,7 @@ pub struct GrassRenderer {
     interactions: InteractionState,
     burn: burn::BurnField,
     fire: Option<Box<fire::GrassFire>>,
+    physics_hz: u32,
     // Indexed by GPU precompute off/on.
     draw_paths: [GrassDrawPath; 2],
     clumps: Option<Box<ninja_clumps::NinjaClumps>>,
@@ -587,10 +585,7 @@ impl GrassRenderer {
             ],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("GodotGrass faithful fallback WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass.wgsl")).into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
 
         let prepared_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GodotGrass prepared blade layout"),
@@ -616,10 +611,7 @@ impl GrassRenderer {
                 ],
                 immediate_size: 0,
             });
-        let prepared_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("GodotGrass prepared WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_prepared.wgsl")).into()),
-        });
+        let prepared_shader = crate::renderer::slang_source::no_module(device);
 
         let prepare_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GodotGrass compute preparation layout"),
@@ -676,10 +668,7 @@ impl GrassRenderer {
                 ],
                 immediate_size: 0,
             });
-        let prepare_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("GodotGrass compute preparation WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_prepare.wgsl")).into()),
-        });
+        let prepare_shader = crate::renderer::slang_source::no_module(device);
         let prepare_pipeline = screen_slang::compute(device, ComputeShader::GrassPrepare, &wgpu::ComputePipelineDescriptor {
             label: Some("GodotGrass per-visible-blade preparation"),
             layout: Some(&prepare_pipeline_layout),
@@ -815,10 +804,7 @@ impl GrassRenderer {
                 wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&burn.view) },
             ],
         });
-        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("GodotGrass near shadow WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_shadow.wgsl")).into()),
-        });
+        let shadow_shader = crate::renderer::slang_source::no_module(device);
         let shadow_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("GodotGrass near shadow pipeline layout"),
@@ -856,6 +842,7 @@ impl GrassRenderer {
             interactions: InteractionState::default(),
             burn,
             fire: None,
+            physics_hz: 60,
             draw_paths: [
                 GrassDrawPath::new(pipeline_layout, shader, ScreenShader::Grass),
                 GrassDrawPath::new(prepared_pipeline_layout, prepared_shader, ScreenShader::GrassPrepared),
@@ -913,6 +900,9 @@ impl GrassRenderer {
         if let Some(fire) = &mut self.fire { fire.clear(); }
         if let Some(clumps) = &mut self.clumps { clumps.clear(); }
     }
+
+    /// `r_physicsHz`: how often the flames over burning grass move.
+    pub fn set_physics_hz(&mut self, hz: u32) { self.physics_hz = hz; }
 
     pub fn set_burning(&mut self, enabled: bool) {
         if self.burn.enabled() == enabled { return; }
@@ -1798,10 +1788,7 @@ impl GrassRenderer {
             self.tuft_shadows[slot] = Some(pipeline);
             return;
         }
-        let shader = self.tuft_shadow_shader.get_or_insert_with(|| device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Tesseract tuft alpha shadow WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/grass_tuft_shadow.wgsl")).into()),
-        })).clone();
+        let shader = self.tuft_shadow_shader.get_or_insert_with(|| crate::renderer::slang_source::no_module(device)).clone();
         let layout = self.tuft_shadow_layout.clone();
         let device = device.clone();
         jobs.request(key, "grass tuft alpha shadow", move || create_grass_shadow_pipeline_impl(&device, &layout, &shader, ScreenShader::GrassTuftShadow, reverse_z, true));

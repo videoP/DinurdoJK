@@ -1,6 +1,7 @@
 //! Hybrid Overgrowth surface presentation on Ninja fluid fields.
 #[path = "ninja_blood_ink.rs"]
 pub mod ink;
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use super::{Camera, Renderer, textures::GpuImage};
 use crate::ninja_blood::{
     blood_pigment, BloodPool, BloodScene, BloodVertex, ENABLED_BIT, FIRST_TICK_SECONDS,
@@ -445,7 +446,7 @@ impl BloodGpu {
         let desc = jka_ninja::blood_desc().ok_or("private blood solver not included")?;
         // No material fallback. Check before loading textures/allocating.
         let material =
-            jka_ninja::blood_material_wgsl().ok_or("UE blood material helpers are not included")?;
+            jka_ninja::blood_material_slang().ok_or("UE blood material helpers are not included")?;
         let specs = jka_ninja::blood_input_images().ok_or("private blood images not included")?;
         let mut search = super::AssetSearchPath::open_game(
             base,
@@ -508,12 +509,7 @@ impl BloodGpu {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Ninja Blood1"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!("{}\n{material}", include_str!("ninja_blood.wgsl")).into(),
-            ),
-        });
+        let shader = SlangSource::new(&format!("{}\n{material}", slang_file!("effects/blood_surface")));
         let mut pipelines = Vec::with_capacity(2);
         for format in [targets.0, targets.1] {
             let target = (format, targets.2, targets.3);
@@ -608,18 +604,19 @@ impl BloodGpu {
 }
 
 fn blood_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule, target: Target, cloud: bool) -> wgpu::RenderPipeline {
+    shader: &SlangSource, target: Target, cloud: bool) -> wgpu::RenderPipeline {
     let surface_layout = [Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<BloodVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
     })];
+    let (vertex, fragment) = if cloud { ("blood_cloud_vertex", "blood_cloud_fragment") } else { ("blood_vertex", "blood_fragment") };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(if cloud { "Ninja submerged blood cloud" } else { "Ninja Blood1 translucent surface" }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some(if cloud { "blood_cloud_vertex" } else { "blood_vertex" }),
+            module: &shader.vertex(device, vertex),
+            entry_point: Some(vertex),
             buffers: if cloud { &[] } else { &surface_layout },
             compilation_options: Default::default(),
         },
@@ -639,8 +636,8 @@ fn blood_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
             ..Default::default()
         },
         fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(if cloud { "blood_cloud_fragment" } else { "blood_fragment" }),
+            module: &shader.fragment(device, fragment),
+            entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: target.0,

@@ -350,7 +350,7 @@ CvarDef::new("r_ninjaWakePush", "1", "0..4", "Fluid Ninja actor wake push streng
     app.push_console_line(format!("^3r_ninjaWakePush:^7 {scale}"));
     Ok(())
 }),
-CvarDef::new("r_riverNinjaDebug", "0", "0|1", "Fluid Ninja river wake diagnostics. Logs actor capture, GPU contact, hash and painter samples once per second while the Fluid Ninja river is built in.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(jka_river::river_ninja::wake_debug_enabled()), |app, value| {
+CvarDef::new("r_riverNinjaDebug", "0", "0|1", "Fluid Ninja river wake diagnostics. Logs actor capture, GPU contact, hash and painter samples once per second while the Fluid Ninja river is built in. On lakes and Tidewater: the wake's state twice a second.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(jka_river::river_ninja::wake_debug_enabled()), |app, value| {
     let CvarValue::Bool(enabled) = value else { unreachable!() };
     jka_river::river_ninja::set_wake_debug(enabled);
     app.push_console_line(format!("^3r_riverNinjaDebug:^7 {}", if enabled { "ON" } else { "OFF" }));
@@ -462,7 +462,7 @@ CvarDef::new("r_riverTileGuard", "2", "1..4", "Sparse river guard ring in tiles 
     app.push_console_line(format!("^3r_riverTileGuard:^7 {} tiles", jka_river::river_tiles::guard_tiles()));
     Ok(())
 }),
-CvarDef::new("r_underwaterReflections", "1", "0|1", "Underwater surface reflections (live), Hybrid/Blue Water ocean and rivers: 1 the surface seen from below mirrors the submerged scene (screen traced) where it reflects, fully past Snell's window; 0 shows the water's own color there (cheaper: no trace).", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::ocean::underwater_reflections()), |app, value| {
+CvarDef::new("r_underwaterReflections", "1", "0|1", "Underwater surface reflections (live), Hybrid/Blue Water and Tidewater oceans, lakes and rivers: 1 the surface seen from below mirrors the submerged scene (screen traced) where it reflects, fully past Snell's window; 0 shows the water's own color there (cheaper: no trace).", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::ocean::underwater_reflections()), |app, value| {
     let CvarValue::Bool(enabled) = value else { unreachable!() };
     crate::ocean::set_underwater_reflections(enabled);
     app.push_console_line(format!("^3r_underwaterReflections:^7 {}", if enabled { "1 mirror the submerged scene" } else { "0 water color" }));

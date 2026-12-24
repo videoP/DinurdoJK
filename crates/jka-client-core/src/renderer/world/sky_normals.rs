@@ -121,10 +121,7 @@ impl Renderer {
         }
         let size = self.targets.render_size;
         if self.realtime_sky_normals.is_none() {
-            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("realtime sky normal prepass"),
-                source: wgpu::ShaderSource::Wgsl(crate::material_flags::depth_shader().into()),
-            });
+            let shader = crate::renderer::slang_source::no_module(&self.device);
             let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("realtime sky normal prepass"),
                 bind_group_layouts: &[Some(&self.camera_layout), Some(&self.surface_layout), Some(&self.planar_reflection_layout)],

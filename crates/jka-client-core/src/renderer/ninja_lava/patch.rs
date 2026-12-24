@@ -1,5 +1,5 @@
 //! Developer lava/slime patches (`spawnlava` / `spawnslime`): the shared
-//! hydraulic solver's surface drawn with the authored material (patch.wgsl):
+//! hydraulic solver's surface drawn with the authored material (ninja_lava_patch.slang):
 //! `ninja_lava_surface_with_sim` / `acid_shade_with_sim` with the idle trail
 //! texel and the solved velocity as the graph's SimVelocity (its flow-map
 //! motion input). Bubbles/upwelling are procedural GPU events with the
@@ -12,6 +12,7 @@
 //! the camera-window block list and, for sparse rivers, the water-mesh
 //! quadtree tiles. Resources and pipelines are created on the first frame a
 //! patch of the kind exists and released with the material.
+use crate::renderer::slang_source::slang_file;
 use super::{LavaGpu, NinjaLavaState};
 use crate::renderer::Renderer;
 use crate::river_runtime::{FluidKind, LiveRiver};
@@ -130,21 +131,13 @@ fn ensure_pipelines(
         return Ok(());
     }
     let resources = gpu.patch_resources.as_ref().ok_or("patch resources missing")?;
-    let material = jka_ninja::lava_material_wgsl().ok_or("Fluid Ninja is not included in this build")?;
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(if acid { "Ninja slime hydraulic patch" } else { "Ninja lava hydraulic patch" }),
-        source: wgpu::ShaderSource::Wgsl(format!(
-            "{material}\nconst FLUID_ACID: bool = {acid};\nconst FLUID_RIVER_CM: f32 = {:?};\nconst FLUID_BLOCK: u32 = {}u;\n{}\n{}\n{}\n{}\n{}",
-            jka_water::river::CENTIMETRES_PER_MAP_UNIT,
-            jka_river::river_blocks::BLOCK,
-            include_str!("../ninja_lava.wgsl"),
-            include_str!("../ninja_slime.wgsl"),
-            jka_water::river::NORMAL_CODEC,
-            jka_water::river::EDGE,
-            include_str!("patch.wgsl"),
-        ).into()),
-    });
+    let shader = super::fluid_source(acid, &format!(
+        "static const float FLUID_RIVER_CM = {:?};\nstatic const uint FLUID_BLOCK = {}u;\n{}",
+        jka_water::river::CENTIMETRES_PER_MAP_UNIT,
+        jka_river::river_blocks::BLOCK,
+        slang_file!("effects/ninja_lava_patch"),
+    ))?;
     let layout = |label, geometry| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
         bind_group_layouts: &[Some(camera_layout), Some(&gpu.group_layout), Some(geometry), Some(&resources.layout)],
@@ -159,7 +152,7 @@ fn ensure_pipelines(
             label: Some(label),
             layout: Some(layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &shader.vertex(device, vertex),
                 entry_point: Some(vertex),
                 buffers,
                 compilation_options: Default::default(),
@@ -176,7 +169,7 @@ fn ensure_pipelines(
             }),
             multisample: wgpu::MultisampleState { count: target.2, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &shader.fragment(device, fragment),
                 entry_point: Some(fragment),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],

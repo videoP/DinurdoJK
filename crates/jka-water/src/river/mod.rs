@@ -61,15 +61,11 @@ pub const SPARSE_WORKLIST_SHALLOW_SHADER: &str = concat!(
 );
 /// Octahedral 2x16 snorm normal codec of the packed sparse pool
 /// (r_riverStorageMode 2): `river_pack_normal` / `river_unpack_normal`.
-pub const NORMAL_CODEC: &str = include_str!("normal_codec.wgsl");
-/// The same codec for the Slang compute stages.
 pub const NORMAL_CODEC_SLANG: &str = include_str!("slang/normal_codec.slang");
 /// Prefix of every composed river Slang source: matrix convention, the
 /// shared WGSL-compatibility helpers and the texture helpers the ports use.
 pub const SLANG_HEADER: &str = include_str!("slang/header.slang");
 /// Smooth wet edge of drawn river/fluid sheets (`river_edge_*`, not Unreal).
-pub const EDGE: &str = include_str!("edge.wgsl");
-/// The same edge for the Slang water body.
 pub const EDGE_SLANG: &str = include_str!("slang/edge.slang");
 /// Sparse stages with derived history and WaterInfo (r_riverStorageMode 1),
 /// plus the workgroup-memory stage variants (shallow_sparse_shared.slang).

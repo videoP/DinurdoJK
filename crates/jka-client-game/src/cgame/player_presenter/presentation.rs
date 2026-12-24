@@ -223,7 +223,55 @@ pub(super) fn local_body_for_entity(
         }
 }
 
+/// `CS_PLAYERS` metadata as this client presents it: `cg_forceModel` first, then
+/// the Siege class model, which stays authoritative. `viewer` is only needed
+/// with forced models.
+pub(super) fn presented_client_info(
+    game: &ClientGameState,
+    client_num: usize,
+    siege_classes: &[jka_assets::siege::SiegeClassVisual],
+    forced_models: Option<&ForcedPlayerModels>,
+    viewer: Option<&crate::cgame::ClientInfo>,
+) -> Option<crate::cgame::ClientInfo> {
+    let mut info = game.client_info(client_num, siege_classes)?;
+    if let Some(forced) = forced_models {
+        forced.apply_to(&mut info, viewer);
+        // TaystJK applies Siege class forcedModel/forcedSkin after
+        // cg_forceModel, so class-required visuals remain authoritative.
+        if info.gametype == GT_SIEGE {
+            if let Some(class) = find_siege_class_visual(siege_classes, &info.siege_class) {
+                if !class.forced_model.is_empty() {
+                    info.model_name.clone_from(&class.forced_model);
+                }
+                if !class.forced_skin.is_empty() {
+                    info.skin_name.clone_from(&class.forced_skin);
+                }
+            }
+        }
+    }
+    Some(info)
+}
+
 impl PlayerPresenter {
+    /// CG_NewClientInfo/CG_RegisterClientModelname normalize team presentation
+    /// before model registration. Runs after any cg_forceModel rewrite, so model
+    /// caching and async requests see the final team skin.
+    pub(super) fn normalize_team_skin(&self, info: &mut crate::cgame::ClientInfo) {
+        info.team_color_override = if info.gametype >= crate::cgame::GT_TEAM
+            && info.gametype != crate::cgame::GT_SIEGE
+            && !info.jedi_v_merc
+        {
+            crate::cgame::validate_skin_for_team(
+                &info.model_name,
+                &mut info.skin_name,
+                info.team,
+                |qpath| self.assets.contains_qpath(qpath),
+            )
+        } else {
+            None
+        };
+    }
+
     /// TaystJK CG_Player: PW_CLOAKED drives a per-centity 2000ms transition.
     /// Update this even for the first-person body (which isn't rasterized).
     fn cloak_visual(&mut self, entity: &PresentedEntity, current_time: i32) -> CloakVisual {
@@ -663,30 +711,15 @@ impl PlayerPresenter {
                     );
                     continue;
                 };
-                let Some(mut info) = game.client_info(client_num, siege_classes) else {
+                let Some(info) = presented_client_info(
+                    game, client_num, siege_classes, forced_models, viewer_info.as_ref(),
+                ) else {
                     self.report_player_status(
                         entity.number,
                         format!("clientNum={client_num} submitted=0 reason=missing-client-info"),
                     );
                     continue;
                 };
-                if let Some(forced) = forced_models {
-                    forced.apply_to(&mut info, viewer_info.as_ref());
-                    // TaystJK applies Siege class forcedModel/forcedSkin after
-                    // cg_forceModel, so class-required visuals remain authoritative.
-                    if info.gametype == GT_SIEGE {
-                        if let Some(class) =
-                            find_siege_class_visual(siege_classes, &info.siege_class)
-                        {
-                            if !class.forced_model.is_empty() {
-                                info.model_name.clone_from(&class.forced_model);
-                            }
-                            if !class.forced_skin.is_empty() {
-                                info.skin_name.clone_from(&class.forced_skin);
-                            }
-                        }
-                    }
-                }
                 (client_num, info, None)
             };
 
@@ -1046,21 +1079,9 @@ impl PlayerPresenter {
         }
         self.poll_asset_completions();
 
-        // CG_NewClientInfo/CG_RegisterClientModelname normalize team presentation
-        // before model registration. Do the same here after any cg_forceModel
-        // rewrite, so model caching and async requests see the final team skin.
         let mut team_info = info.clone();
-        if npc_model_request.is_none()
-            && team_info.gametype >= crate::cgame::GT_TEAM
-            && team_info.gametype != crate::cgame::GT_SIEGE
-            && !team_info.jedi_v_merc
-        {
-            team_info.team_color_override = crate::cgame::validate_skin_for_team(
-                &team_info.model_name,
-                &mut team_info.skin_name,
-                team_info.team,
-                |qpath| self.assets.contains_qpath(qpath),
-            );
+        if npc_model_request.is_none() {
+            self.normalize_team_skin(&mut team_info);
         } else {
             team_info.team_color_override = None;
         }

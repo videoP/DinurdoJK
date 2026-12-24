@@ -49,6 +49,7 @@ incremental = false
 # arrayed image size query, which the Slang DX12 bridge needs.
 [patch.crates-io]
 naga = { path = "vendor/naga-30.0.0" }
+egui-wgpu = { path = "vendor/egui-wgpu-0.36.2" }
 wgpu-core = { path = "vendor/wgpu-core-30.0.1" }
 wgpu-hal = { path = "vendor/wgpu-hal-30.0.1" }
 wgpu-types = { path = "vendor/wgpu-types-30.0.1" }

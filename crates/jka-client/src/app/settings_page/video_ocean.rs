@@ -43,8 +43,16 @@ impl App {
             rows.note("Stock JKA water is active; promoted-ocean simulation and shading are off.", Tone::Dim);
             return title;
         }
-        if !self.applied_ocean {
-            rows.note("Ocean resources need Apply: this renderer started without them.", Tone::Warning);
+        if self.ocean_restart_required() {
+            rows.note("This map was loaded without promoted water. Stock water shows until you press the update button in the footer.", Tone::Warning);
+        } else {
+            use crate::runtime::WaterSurfaceStatus as Status;
+            match self.water_surface_status {
+                Status::Compiling => rows.note("Compiling this water renderer's shaders. Stock water shows until they are ready.", Tone::Warning),
+                Status::NoWater => rows.note("The loaded map has no water this renderer can replace.", Tone::Dim),
+                Status::Failed => rows.note("This water renderer's shaders could not be built. Stock water stays; see latest.log.", Tone::Warning),
+                Status::Off | Status::Ready => {}
+            }
         }
         self.marine_rows(rows);
         match self.video.ocean_settings.backend {
@@ -58,7 +66,7 @@ impl App {
     fn marine_rows(&self, rows: &mut Rows) {
         let reef = self.video.ocean_settings.reef;
         rows.section("Marine environment");
-        rows.cvar_slider("Procedural fish", "Tidewater fish, rays and turtles in suitable submerged habitats. 0 is none, 1 the original density. Adds or hides whole schools without reseeding the others; applies live.",
+        rows.cvar_slider("Fish", "Fish, rays and turtles in suitable submerged habitats. 0 is none, 1 the original density. Adds or hides whole schools without reseeding the others; applies live.",
             "r_marineFish", self.video.ocean_settings.marine_fish, 0.0, 4.0, 0.05);
         rows.set_default(Some(Value::Number(0.0)));
         rows.slider(act(|app, value| if let Value::Number(v) = value { app.edit_shared_ocean(|o| o.reef.density = v) }),
@@ -122,11 +130,16 @@ impl App {
         rows.set_default(Some(Value::Number(d.blue_water_waves.height)));
         tw!("Swell direction", "Shared ocean swell heading. The local wind sea follows Weather; the long swell follows this heading unless map authoring overrides it.", "r_blueWaterDirection", blue_water_waves.direction; -180.0, 180.0, 1.0);
         tw!("Whitecaps", "More whitecaps form at less compression and last longer. Independent of post-simulation foam brightness/gain.", "r_tidewaterWhitecaps", tidewater.whitecaps; 0.0, 1.0, 0.01);
+        tw!("Calm streaks", "Smooth lanes along the wind where the fine ripples fade out. 1 is the original Tidewater strength; 0 removes them (no cost).", "r_tidewaterSlicks", tidewater.slicks; 0.0, 1.0, 0.05);
         tw!("Wave updates (Hz)", "How often the wave FFT updates. 0 updates every frame. Between updates the last field is shown.", "r_tidewaterFftRate", tidewater.fft_rate; 0.0, 240.0, 1.0);
         rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.tidewater.fft_spread = on) }),
             "Spread wave updates", "Split each wave update over the frames of its period for an even frame cost instead of a spike every update.",
             "r_tidewaterFftSpread", o.tidewater.fft_spread);
         rows.set_default(Some(Value::Bool(d.tidewater.fft_spread)));
+        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.tidewater.lod_wave_height = on) }),
+            "Mesh detail follows wave height", "Larger ocean mesh cells when the waves are lower than the default sea. Off keeps the full mesh at any height.",
+            "r_tidewaterLodWaveHeight", o.tidewater.lod_wave_height);
+        rows.set_default(Some(Value::Bool(d.tidewater.lod_wave_height)));
         rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.tidewater.shore_break = on) }),
             "ShoreBreak", "Break incoming waves along mapped shores. Beach slopes carry the wash inland and steep banks throw spray.",
             "r_tidewaterShoreBreak", o.tidewater.shore_break);
@@ -146,6 +159,13 @@ impl App {
             "Sea lighting", "Tidewater: Tidewater's own water material. Ponlai: the same Tidewater waves, foam and simulation shaded with Ponlai's sea lighting (reflection lobe over the unresolved slopes, darkened horizon band, Beckmann sun glint, Lee et al. water body). Clarity and water colours apply to Tidewater lighting only.",
             "r_tidewaterPonlaiSea", &["Tidewater", "Ponlai"], usize::from(o.tidewater.ponlai_sea));
         rows.set_default(Some(Value::Index(usize::from(d.tidewater.ponlai_sea))));
+        if jka_ninja::INCLUDED {
+            rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_shared_ocean(|o| o.tidewater.ninja_wake = on) }),
+                "Fluid Ninja wake", "Ripples and foam from players, NPCs, moving objects and shots, in a 50 m window around the camera. Needs Water wake (Effects) not Off.",
+                "r_tidewaterNinjaWake", o.tidewater.ninja_wake);
+            rows.set_default(Some(Value::Bool(d.tidewater.ninja_wake)));
+            tw!("Wake height", "How far the Fluid Ninja wake raises the water surface. 1 is Fluid Ninja's own strength; 0 keeps the surface flat, with ripples and foam only.", "r_tidewaterNinjaWakeHeight", tidewater.ninja_wake_height; 0.0, 10.0, 0.25);
+        }
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.hybrid_transparency = n) }),
             "Clarity", "Shared ocean transparency. Lower means more suspended sediment and plankton (greener, murkier). Tidewater surface range: 0.3..2.",
             "r_hybridTransparency", o.hybrid_transparency.clamp(0.3, 2.0), 0.3, 2.0, 0.01);
@@ -180,6 +200,11 @@ impl App {
             rows.note("Map sea state active. Displayed sliders are saved shared values; the map modifies the effective Tidewater sea.", Tone::Dim);
         }
         rows.section("Underwater");
+        rows.switch(act(|_, value| if let Value::Bool(on) = value { crate::ocean::set_underwater_reflections(on) }),
+            "Underwater reflections",
+            "Surface mirrors the submerged scene from below, fully outside Snell's window. Screen traced: only what is on screen is mirrored, the rest is the water's color. Shared by oceans, lakes and rivers; this session.",
+            "r_underwaterReflections", crate::ocean::underwater_reflections());
+        rows.set_default(Some(Value::Bool(true)));
         rows.slider(act(|app, value| if let Value::Number(n) = value {
             app.edit_shared_ocean(|o| {
                 o.tidewater.shafts_strength = n;
@@ -260,7 +285,11 @@ impl App {
         lake!("Lake relief direction", "Drift direction of the relief. Degrees from +X toward world +Z.", direction, -180.0, 180.0, 1.0);
         lake!("Fog distance (feet)", "One fog distance above and below the surface. From above: underwater distance where the bed reaches the fog color (Source $fogend), also the depth below which submerged geometry is culled. Underwater: where fog reaches 95%.", opaque_depth, 0.25, 300.0, 0.25);
         rows.logarithmic_last();
-        lake!("Distortion", "Scales HL2 refraction and reflection amounts. Open water 0.5/0.25; the default 0.026 is exactly HL2. Fades out in shallow water.", cheap_refraction, 0.0, 0.05, 0.001);
+        lake!("Distortion", "Scales HL2 refraction and reflection amounts. Open water 0.5/0.25; the default 0.026 is exactly HL2. Fades out in shallow water. Surface only; Underwater shimmer is the view from below.", cheap_refraction, 0.0, 0.05, 0.001);
+        lake!("Underwater shimmer", "Half-Life 2's wobble and blur over the view while underwater. 1 is HL2, zero turns it off.", shimmer, 0.0, 1.0, 0.01);
+        if lake.shimmer > 0.0 {
+            lake!("Shimmer distance (feet)", "How far away the shimmer reaches full strength. The nearer half stays sharp and still. Zero shimmers everywhere, as HL2 does.", shimmer_distance, 0.0, 300.0, 1.0);
+        }
         rows.color(act(|app, value| if let Value::Color(rgb) = value {
                 app.edit_shared_ocean(|o| o.lake.deep_color = rgb);
             }),
@@ -277,6 +306,11 @@ impl App {
             "What the lake reflects. Independent of global reflection settings. Sky uses the environment. SSR traces the visible scene and falls back to sky. Planar renders a reduced-resolution world view and can include off-screen objects.",
             "", &["Sky", "SSR", "Planar"], usize::from(lake.reflection_mode.min(2)));
         rows.set_default(Some(Value::Index(usize::from(d.reflection_mode.min(2)))));
+        rows.switch(act(|_, value| if let Value::Bool(on) = value { crate::ocean::set_underwater_reflections(on) }),
+            "Underwater reflections",
+            "Surface mirrors the submerged scene from below, fully outside Snell's window. Screen traced: only what is on screen is mirrored, the rest is the water's color. Shared by oceans, lakes and rivers; this session.",
+            "r_underwaterReflections", crate::ocean::underwater_reflections());
+        rows.set_default(Some(Value::Bool(true)));
         rows.buttons("Restore every lake setting.", &[(act(|app, _| app.edit_shared_ocean(|o| o.lake = crate::ocean::LakeSettings::default())).into(), "Reset lake", false)]);
     }
 
@@ -414,7 +448,7 @@ impl App {
             "", &refraction.iter().map(|(_, l)| *l).collect::<Vec<_>>(), refraction.iter().position(|(m, _)| *m == current).unwrap_or(usize::MAX));
         rows.switch(act(|_, value| if let Value::Bool(on) = value { crate::ocean::set_underwater_reflections(on) }),
             "Underwater reflections",
-            "Surface mirrors the submerged scene from below. Screen traced outside Snell's window, in every underwater mode. Shared with rivers; this session.",
+            "Surface mirrors the submerged scene from below. Screen traced outside Snell's window, in every underwater mode. Shared with Tidewater, lakes and rivers; this session.",
             "r_underwaterReflections", crate::ocean::underwater_reflections());
         const HYBRID_UNDERWATER: [(u8, &str); 4] = [(0, "Blue Water"), (3, "Only submerged"), (1, "No motes"), (2, "Off/test")];
         let modes: &[(u8, &str)] = &HYBRID_UNDERWATER;

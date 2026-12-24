@@ -2,10 +2,10 @@
 //! Copyright (c) 2026 Bill Yang. MIT; see vendor/blue-water-sea-and-sky/LICENSE.
 use crate::original_surface::{
     buffer, entry_buffer, entry_sampler, entry_texture, placeholder, sampled, sampler,
-    storage, try_size_of_binding, uniform, SurfaceBoundary, SurfaceCamera,
+    storage, uniform, SurfaceBoundary, SurfaceCamera,
 };
 use bytemuck::{Pod, Zeroable};
-use naga_oil::compose::{NagaModuleDescriptor, ShaderDefValue, ShaderType};
+use crate::shader_host::{try_module, Stage};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -41,7 +41,7 @@ pub struct LakeUniforms {
     pub shallow_color: [f32; 4],
     pub deep_color: [f32; 4],
     pub ripples: [f32; 4],
-    /// x 1: the camera is underwater (the Source $bottommaterial); w 1: native sky irradiance.
+    /// x 1: the camera is underwater (the Source $bottommaterial); y 1: it mirrors the submerged scene; z: water depth in metres (0 unknown); w 1: native sky irradiance.
     pub underwater: [f32; 4],
 }
 impl LakeUniforms {
@@ -62,11 +62,15 @@ impl LakeUniforms {
 }
 
 /// Public builds have no Fluid Ninja lake wake: the contract function returns nothing.
-pub const NINJA_LAKE_WAKE_OFF: &str = "fn ninja_lake_wake(vd: texture_2d<f32>, pd: texture_2d<f32>, flow_map: texture_2d<f32>,
-    clamp_sampler: sampler, wrap_sampler: sampler, uv: vec2<f32>, world_cm: vec2<f32>, time: f32) -> vec4<f32> {
-    return vec4<f32>(0.0);
+const NINJA_LAKE_WAKE_OFF: &str = "
+float4 ninja_lake_wake(Texture2D<float4> vd, Texture2D<float4> pd, Texture2D<float4> flow_map, SamplerState clamp_sampler,
+    SamplerState wrap_sampler, float2 uv, float2 world_cm, float time) {
+    return float4(0.0);
 }
 ";
+
+/// Bytes of `lake.slang`'s object shadow uniform: eight 112-byte maps and 64 bytes of settings.
+const SHADOW_UNIFORM_BYTES: u64 = 8 * 112 + 64;
 
 /// Lake wake window uniform (binding 26): window centre (cm, track frame x/y),
 /// 1 / extent (cm), enabled; spare.
@@ -77,78 +81,50 @@ pub struct NinjaLakeWakeUniform {
     pub params: [f32; 4],
 }
 
-/// `ninja_wgsl`: the private `jka_ninja::lake_wake_wgsl()` (contract in
-/// jka-ninja lake_api.rs), or None for the inert public stand-in.
-pub fn module(ninja_wgsl: Option<&str>) -> wgpu::naga::Module {
-    if let Some(ninja) = ninja_wgsl {
-        // The private material is validated only here: on failure keep the lake
-        // without the Fluid Ninja wake rather than losing the lake material.
-        match compose_module(Some(ninja)) {
-            Ok(module) => return module,
-            Err(e) => eprintln!("[LAKE NINJA] wake material failed, lakes draw without it: {e}"),
-        }
-    }
-    compose_module(None).unwrap_or_else(|e| panic!("{e}"))
+struct LakeShaders {
+    vertex: wgpu::ShaderModule,
+    fragment: wgpu::ShaderModule,
+    wireframe: wgpu::ShaderModule,
 }
 
-fn compose_module(ninja_wgsl: Option<&str>) -> Result<wgpu::naga::Module, String> {
-    let mut composer = crate::shader_composer::composer().expect("lake shader modules");
-    let mut source = include_str!("../../../vendor/blue-water-sea-and-sky/ocean/shaders/lake.wgsl")
-        .replace("\r\n", "\n");
-    // Only the upstream vertex stage and helpers are used. Its own shading
-    // (`fragment`, `motion`) ends the file and is dropped; the lake material
-    // is the Source water fragment appended below.
-    let shading = source.find("@fragment\nfn fragment(").expect("upstream lake fragment");
-    source.truncate(shading);
-    source = source.replace("    photo_haze: vec4<f32>,", "    photo_haze: vec4<f32>,\n    frames: array<vec4<f32>, 10>,\n    clipmap: vec4<f32>,\n    deformation: vec4<f32>,\n    tint: vec4<f32>,\n    reflection: vec4<f32>,\n    base_color: vec4<f32>,\n    appearance: vec4<f32>,\n    transmission: vec4<f32>,\n    shallow_color: vec4<f32>,\n    deep_color: vec4<f32>,\n    ripples: vec4<f32>,");
-    source = source.replace("let world = vec3<f32>(input.position.x + lake.offset.x, input.position.y, input.position.z + lake.offset.y);",
-        "let world = jka_lake_world(input);");
-    source.push_str(include_str!("lake_deformation.wgsl"));
-    source.push_str(ninja_wgsl.unwrap_or(NINJA_LAKE_WAKE_OFF));
-    source.push('\n');
-    source.push_str(include_str!("lake_shared.wgsl"));
-    source.push_str(include_str!("source_water.wgsl"));
-    source = source.replace(
-        "    ripples: vec4<f32>,",
-        "    ripples: vec4<f32>,\n    underwater: vec4<f32>,",
-    );
-    // JKA supplies exact footprint masks and PVS, not upstream's terrain/sea-level bake.
-    let start = source.find("fn mask_led(").unwrap();
-    let end = source[start..].find("\n}").unwrap() + start + 2;
-    source.replace_range(
-        start..end,
-        "fn mask_led(distance: f32) -> f32 { return 0.0; }",
-    );
-    source = source.replace(
-        "camera.view_projection * vec4<f32>(pulled, 1.0)",
-        "jka_lake_project(drawn)",
-    );
-    source.push_str(crate::shader_composer::SURFACE_BOUNDARY_WGSL);
-    composer
-        .make_naga_module(NagaModuleDescriptor {
-            source: &source,
-            file_path: "JKA lake material",
-            shader_type: ShaderType::Wgsl,
-            shader_defs: [("LAKE_HIGH".into(), ShaderDefValue::Bool(true))].into(),
-            ..Default::default()
+impl LakeShaders {
+    /// `ninja_slang`: the private `jka_ninja::lake_wake_slang()` (contract in
+    /// jka-ninja lake_api.rs), or None for the inert public stand-in.
+    fn new(device: &wgpu::Device, ninja_slang: Option<&str>) -> Self {
+        if let Some(ninja) = ninja_slang {
+            // The private material is compiled only here: on failure keep the lake
+            // without the Fluid Ninja wake rather than losing the lake material.
+            match Self::compile(device, ninja) {
+                Ok(shaders) => return shaders,
+                Err(e) => eprintln!("[LAKE NINJA] wake material failed, lakes draw without it: {e}"),
+            }
+        }
+        Self::compile(device, NINJA_LAKE_WAKE_OFF).unwrap_or_else(|e| panic!("lake shader: {e}"))
+    }
+
+    fn compile(device: &wgpu::Device, wake: &str) -> Result<Self, String> {
+        let source = format!("{}\n{wake}", include_str!("lake.slang"));
+        Ok(Self {
+            vertex: try_module(device, &source, "vertex", Stage::Vertex)?,
+            fragment: try_module(device, &source, "jka_source_water_fragment", Stage::Fragment)?,
+            wireframe: try_module(device, &source, "jka_lake_wireframe", Stage::Fragment)?,
         })
-        .map_err(|e| e.emit_to_string(&composer))
+    }
 }
 
 fn lake_render_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
+    shaders: &LakeShaders,
     format: wgpu::TextureFormat,
     samples: u32,
-    fragment: &str,
     wireframe: bool,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("Blue Water lakes and ponds"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: shader,
+            module: &shaders.vertex,
             entry_point: Some("vertex"),
             compilation_options: Default::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
@@ -158,8 +134,8 @@ fn lake_render_pipeline(
             })],
         },
         fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(fragment),
+            module: if wireframe { &shaders.wireframe } else { &shaders.fragment },
+            entry_point: Some(if wireframe { "jka_lake_wireframe" } else { "jka_source_water_fragment" }),
             compilation_options: Default::default(),
             targets: &[Some(format.into())],
         }),
@@ -218,8 +194,7 @@ pub struct LakeBindings {
     pub material: wgpu::BindGroup,
 }
 impl LakePipeline {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, ninja_wgsl: Option<&str>) -> Self {
-        let m = module(ninja_wgsl);
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, ninja_slang: Option<&str>) -> Self {
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let frag = wgpu::ShaderStages::FRAGMENT;
         let t2 = wgpu::TextureViewDimension::D2;
@@ -288,25 +263,8 @@ impl LakePipeline {
             ],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Blue Water lake"),
-            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(m.clone())),
-        });
-        let create_pipeline = |wireframe| {
-            lake_render_pipeline(
-                device,
-                &layout,
-                &shader,
-                format,
-                samples,
-                if wireframe {
-                    "jka_lake_wireframe"
-                } else {
-                    "jka_source_water_fragment"
-                },
-                wireframe,
-            )
-        };
+        let shaders = LakeShaders::new(device, ninja_slang);
+        let create_pipeline = |wireframe| lake_render_pipeline(device, &layout, &shaders, format, samples, wireframe);
         let pipeline = create_pipeline(false);
         let wireframe = device
             .features()
@@ -321,9 +279,7 @@ impl LakePipeline {
             shadows: buffer(
                 device,
                 "lake disabled object shadows",
-                // The upstream shading that read these is dropped; the layout keeps
-                // the slots (min size None), so an unused one gets a placeholder.
-                try_size_of_binding(&m, 0, 1).unwrap_or(16),
+                SHADOW_UNIFORM_BYTES,
                 false,
             ),
             motion: buffer(device, "lake motion slot", 144, false),
@@ -331,7 +287,7 @@ impl LakePipeline {
             occluder_params: buffer(
                 device,
                 "lake occluder params",
-                try_size_of_binding(&m, 0, 9).unwrap_or(16),
+                64,
                 false,
             ),
             shadow_array: placeholder(
@@ -667,6 +623,7 @@ mod tests {
     /// Geometry, footprint/PVS clipping, clipmap seams and animation of the
     /// Source lake pipeline. Material appearance is not asserted here.
     #[test]
+    #[ignore = "needs the client's Slang compiler (shader_host::install)"]
     fn lake_geometry_respects_pvs_footprint_seams_and_speed() {
         futures_lite::future::block_on(async {
             let instance = wgpu::Instance::default();

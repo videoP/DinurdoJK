@@ -134,12 +134,17 @@ struct ProjectileState {
     trajectory: crate::cgame::Trajectory,
 }
 
+#[derive(Clone, Copy)]
+struct MoverState { id: u16, z: f32, time: i32, last_ring: Option<i32> }
+
 pub(in crate::app) struct WaterImpacts {
     pub(in crate::app) ripples: WakeImpacts,
     recent: [Recent; DEDUPE_COUNT],
     recent_next: usize,
     projectiles: Box<[ProjectileState]>,
     last_frame: Option<i32>,
+    /// Vertical motion of the brush models in the wake records, by entity.
+    movers: Vec<MoverState>,
     /// This frame's missile swept boxes for river solver bodies.
     pub(in crate::app) probes: Vec<ActorSample>,
 }
@@ -148,7 +153,7 @@ impl Default for WaterImpacts {
     fn default() -> Self {
         Self { ripples: WakeImpacts::default(), recent: [Recent::default(); DEDUPE_COUNT], recent_next: 0,
             projectiles: vec![ProjectileState::default(); MAX_GENTITIES].into_boxed_slice(), last_frame: None,
-            probes: Vec::new() }
+            movers: Vec::new(), probes: Vec::new() }
     }
 }
 
@@ -158,7 +163,38 @@ impl WaterImpacts {
         self.recent = [Recent::default(); DEDUPE_COUNT];
         self.projectiles.fill(ProjectileState::default());
         self.last_frame = None;
+        self.movers.clear();
         self.probes.clear();
+    }
+
+    /// Rings for travelling brush models (scripted func_static, lifts, doors) that sink into or
+    /// rise out of a liquid: the 2D wake fields see no stroke from vertical motion.
+    pub(in crate::app) fn track_movers(&mut self, liquid: Liquid<'_>, records: &[ActorSample], time: i32) {
+        /// Slower than this (map units/s) the water closes without a ripple.
+        const MIN_SPEED: f32 = 8.0;
+        let Liquid { mut world, sheets } = liquid;
+        let mut next = Vec::with_capacity(self.movers.len());
+        for r in records.iter().filter(|r| r.kind == ActorKind::Mover) {
+            let z = r.origin_map[2];
+            let old = self.movers.iter().find(|m| m.id == r.id && time >= m.time && time - m.time <= PROJECTILE_MAX_GAP).copied();
+            let mut state = MoverState { id: r.id, z, time, last_ring: old.and_then(|m| m.last_ring) };
+            if let Some(old) = old.filter(|m| m.time == time) { next.push(old); continue; }
+            let speed = old.map_or(0.0, |m| (m.z - z) * 1000.0 / (time - m.time) as f32);
+            let due = state.last_ring.is_none_or(|t| time - t >= jka_river::river_ninja::DISPLACEMENT_MS);
+            if speed.abs() >= MIN_SPEED && due {
+                let [x, y, _] = r.origin_map;
+                let (top, bottom) = (r.maxs_map[2], r.mins_map[2]);
+                let surface = world.as_deref_mut().and_then(|w| liquid_surface(w, x, y, top, bottom))
+                    .or_else(|| sheets.and_then(|s| s.liquid_height_near(x, y, 0.5 * (top + bottom), 0.5 * (top - bottom))));
+                if let Some(surface) = surface {
+                    let footprint = 0.25 * (r.maxs_map[0] - r.mins_map[0] + r.maxs_map[1] - r.mins_map[1]);
+                    self.ripples.push_displacement([x, y, surface], footprint, speed, contact_band(), time);
+                    state.last_ring = Some(time);
+                }
+            }
+            next.push(state);
+        }
+        self.movers = next;
     }
 
     /// CG_SailingExplosionIsDuplicate.

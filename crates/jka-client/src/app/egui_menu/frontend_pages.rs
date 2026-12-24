@@ -240,7 +240,7 @@ impl App {
                             FrontendPage::PlayDemo => "PLAY DEMO",
                             FrontendPage::Profile => "PROFILE",
                             FrontendPage::Controls => "CONTROLS",
-                            FrontendPage::ChatLogs => "CHAT LOGS",
+                            FrontendPage::ChatLogs => "HISTORY",
                             FrontendPage::DeveloperTools => "DEVELOPER TOOLS",
                             FrontendPage::AssetViewer => "ASSET VIEWER",
                             FrontendPage::Screenshots => "SCREENSHOTS",
@@ -540,8 +540,8 @@ impl App {
         }
         if menu_action(
             ui,
-            "Chat Logs",
-            "Browse saved server chat by mod, server, date, message type, or text.",
+            "History",
+            "Your chat logs and your matches: results, kills, deaths and opponents.",
             true,
         ) {
             self.frontend_page = FrontendPage::ChatLogs;

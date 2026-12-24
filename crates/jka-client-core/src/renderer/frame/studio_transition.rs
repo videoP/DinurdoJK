@@ -20,10 +20,7 @@ impl StudioTransitionGpu {
         size: wgpu::Extent3d,
         format: wgpu::TextureFormat,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Studio live demo GPU transition"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("studio_transition.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Studio transition source textures"),
             entries: &[

@@ -395,6 +395,19 @@ impl Visibility {
             })
     }
 
+    /// Every cluster at least one of `sources` can see, one bit per cluster.
+    pub fn union_pvs(&self, sources: &[usize]) -> Vec<u64> {
+        let mut union = vec![0_u64; self.clusters.div_ceil(64)];
+        for &from in sources.iter().filter(|&&from| from < self.clusters) {
+            union[from / 64] |= 1 << (from % 64);
+            let row = &self.bits[from * self.stride..][..self.clusters.div_ceil(8)];
+            for (index, &byte) in row.iter().enumerate() {
+                union[index / 8] |= u64::from(byte) << (index % 8 * 8);
+            }
+        }
+        union
+    }
+
     /// rd-vanilla `R_inPVS` for a target point whose leaf cluster is `to`.
     /// A target in solid (cluster -1) reads `mask[-1 >> 3] & (1 << 7)`: bit 7
     /// of the byte before the view's PVS row, i.e. the previous row's padding,

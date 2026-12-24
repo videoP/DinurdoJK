@@ -589,7 +589,10 @@ impl App {
         let defaults = VideoSettings::default();
         match field {
             PHYS_CLIENT_ENABLED => self.video.client_physics = defaults.client_physics,
-            PHYS_RATE => self.video.client_physics_hz = defaults.client_physics_hz,
+            PHYS_RATE => {
+                self.video.client_physics_hz = defaults.client_physics_hz;
+                self.render_command(crate::renderer::RenderCommand::SetPhysicsHz(defaults.client_physics_hz));
+            }
             PHYS_MAX_SUBSTEPS => {
                 self.video.client_physics_max_substeps = defaults.client_physics_max_substeps
             }

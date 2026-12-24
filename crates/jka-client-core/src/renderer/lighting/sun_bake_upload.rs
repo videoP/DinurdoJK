@@ -38,10 +38,7 @@ impl MaskUpload {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("baked sun alpha installation"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("sun_mask.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipelines = [
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Rgba8UnormSrgb,

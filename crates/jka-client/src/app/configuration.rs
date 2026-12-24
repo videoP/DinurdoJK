@@ -55,17 +55,9 @@ impl App {
         settings.resolution = stable.resolution;
         settings.resolution_desktop = stable.resolution_desktop;
         settings.resolution_mode = stable.resolution_mode;
-        // Grass can be disabled live. Preserve a pending enable as latched
-        // until the renderer has actually been restarted with the required map
-        // resources, but persist live disables immediately.
-        settings.grass = if self.video.grass && !self.applied_grass {
-            self.applied_grass
-        } else {
-            self.video.grass
-        };
-        // Archive the selected ocean preference even before Apply has prepared
-        // the current world's clipmaps. The next launch prepares with this value;
-        // substituting applied_ocean here silently lost pending enables on quit.
+        // Archive the selected grass and ocean preferences even before Apply has
+        // prepared the current world for them. The next launch prepares with these
+        // values; substituting applied_* here silently lost pending enables on quit.
         // OpenJK archives the pending CVAR_LATCH value. Overlay only console
         // latches here; unconfirmed menu display changes above remain last-good.
         self.apply_latched_values_to_settings(&mut settings);
@@ -125,6 +117,8 @@ impl App {
             clean_chatbox: self.clean_chatbox,
             streamer: self.streamer,
             chat_log: self.chat_log_enabled,
+            auto_record_demo: self.auto_demo.enabled,
+            match_history: self.match_history_enabled,
             ui_vgs: self.ui_vgs,
             jump_height_shade: self.jump_height_shade,
             screen_shake: self.screen_shake,

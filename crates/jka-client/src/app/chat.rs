@@ -242,6 +242,7 @@ impl App {
             return;
         }
         self.chat_mode = mode;
+        self.reset_chat_tab(mode);
         self.clear_chat_input();
         self.chat_emoji_picker.open = false;
         self.set_overlay(OverlayMode::Chat);
@@ -477,6 +478,8 @@ impl App {
             if let Some(net) = self.net.as_mut() {
                 if let Err(error) = net.session_mut().add_reliable_command(&command, false) {
                     self.push_console_line(format!("^1{error}"));
+                } else if let ChatMode::Direct(client) = self.chat_mode {
+                    self.note_private_sent(client);
                 }
             }
         }

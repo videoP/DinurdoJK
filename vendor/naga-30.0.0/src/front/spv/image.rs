@@ -200,6 +200,14 @@ pub(super) fn patch_comparison_type(
     if !flags.contains(SamplingFlags::COMPARISON) {
         return true;
     }
+    // DinurdoJK patch: an image declared as depth can be fetched, sampled and compared.
+    if let crate::TypeInner::Image {
+        class: crate::ImageClass::Depth { .. },
+        ..
+    } = arena[var.ty].inner
+    {
+        return true;
+    }
     if flags == SamplingFlags::all() {
         return false;
     }
@@ -400,7 +408,11 @@ impl<I: Iterator<Item = u32>> super::Frontend<I> {
                 }
                 spirv::ImageOperands::SAMPLE => {
                     let sample_expr = self.next()?;
-                    let sample_handle = self.lookup_expression.lookup(sample_expr)?.handle;
+                    // DinurdoJK patch: like the level above, the sample can
+                    // come from a loop or branch and then needs a local.
+                    let sample_lexp = self.lookup_expression.lookup(sample_expr)?;
+                    let sample_handle =
+                        self.get_expr_handle(sample_expr, sample_lexp, ctx, emitter, block, body_idx);
                     sample = Some(sample_handle);
                     words_left -= 1;
                 }

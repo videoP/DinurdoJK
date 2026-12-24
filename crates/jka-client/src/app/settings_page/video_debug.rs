@@ -23,7 +23,7 @@ const WIREFRAME: [(u32, &str, &str); 11] = [
     (u::wireframe::RIVER, "Wireframe: river", "The river grid after solved surface and wave displacement, including dry cells."),
     (u::wireframe::LAVA, "Wireframe: lava", "The promoted lava mesh after wave displacement: only the chunks drawn this frame."),
     (u::wireframe::REEF, "Wireframe: coral reef", "Actual visible coral and sponge triangles at their selected LOD, after sway and deformation."),
-    (u::wireframe::FISH, "Wireframe: procedural fish", "Animated marine fish triangles, using the same instances and LOD as the shaded pass."),
+    (u::wireframe::FISH, "Wireframe: fish", "Animated marine fish triangles, using the same instances and LOD as the shaded pass."),
     (u::wireframe::DEFORMATION, "Wireframe: surface deformation", "3D Snowflow/footprint shell geometry after deformation."),
 ];
 

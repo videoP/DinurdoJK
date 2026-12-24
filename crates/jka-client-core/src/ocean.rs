@@ -24,8 +24,8 @@ pub mod bathymetry;
 pub mod blue_water;
 pub use blue_water::{set_update_spread, update_spread};
 
-// r_underwaterReflections (live): seen from below, the Hybrid/Blue Water ocean
-// and the rivers mirror the submerged scene (screen traced) where the surface
+// r_underwaterReflections (live): seen from below, the Hybrid/Blue Water and Tidewater oceans
+// and the lakes and rivers mirror the submerged scene (screen traced) where the surface
 // reflects: totally past Snell's window. 0 keeps the water's own color there.
 static UNDERWATER_REFLECTIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub fn underwater_reflections() -> bool { UNDERWATER_REFLECTIONS.load(std::sync::atomic::Ordering::Relaxed) }
@@ -74,7 +74,13 @@ pub mod volume;
 pub mod footprint_index;
 pub use authoring::{AtmosphericWind, OceanAuthoring, OceanWind};
 pub const OCEAN_CASCADES: usize = 3;
-pub const OCEAN_MAX_SURFACES: usize = 8;
+/// Promoted water bodies per map; the rest, by area, keep their authored faces. Repeated by
+/// passes/ocean_optics.slang, sky_weather/rain_sim.slang, and blue-water-gpu's ReceiverParams
+/// with caustics_receiver.wgsl.
+pub const OCEAN_MAX_SURFACES: usize = 32;
+/// One bit per promoted slot.
+pub type OceanSlotMask = u32;
+const _: () = assert!(OCEAN_MAX_SURFACES <= OceanSlotMask::BITS as usize);
 /// Shared world-space sparse-footprint tile size. At the coastal bake's
 /// default 16-unit spacing this is a 16x16-cell allocation tile.
 pub const WATER_FOOTPRINT_TILE_SIZE: f32 = 256.0;
@@ -333,7 +339,9 @@ pub fn promoted_footprint_distance(
 }
 
 /// Capacity of the shape-mask triangle store, in vec4s. A triangle takes two.
-pub const OCEAN_MASK_VEC4S: usize = 512;
+pub const OCEAN_MASK_VEC4S: usize = 1024;
+/// Outline triangles one pool may hold: the length of `SurfaceBoundary::triangles`.
+pub const OCEAN_POOL_MASK_TRIANGLES: usize = 256;
 /// Coarse exact-acceleration grid for promoted-water outlines. Each tile uses
 /// two bits: 0 means test the source triangles, 1 is definitely outside and 2
 /// is definitely inside. Boundary tiles therefore retain the original answer.
@@ -818,6 +826,7 @@ impl OceanMasks {
     /// when they do not fit; the surface then fills its bounding box.
     pub fn push_surface(&mut self, slot: usize, triangles: &[MaskTriangle]) -> bool {
         if slot >= OCEAN_MAX_SURFACES || triangles.is_empty()
+            || triangles.len() > OCEAN_POOL_MASK_TRIANGLES
             || (self.triangles.len() / 2 + triangles.len()) * 2 > OCEAN_MASK_VEC4S
         {
             return false;
@@ -867,7 +876,7 @@ impl OceanMasks {
     }
 
     /// CPU twin of `ocean_mask_contains` in bsp.wgsl, rain_sim.wgsl and
-    /// ocean_optics.wgsl: whether the world xz point `p` lies on the slot's
+    /// ocean_optics.slang: whether the world xz point `p` lies on the slot's
     /// outline, with the same 0.75 unit growth. Unmasked slots contain everything.
     pub fn contains(&self, slot: usize, p: [f32; 2]) -> bool {
         if !self.is_masked(slot) {
@@ -1424,7 +1433,7 @@ impl OceanSettings {
     /// underwater mode. Call on settings resolved for GPU.
     pub fn surface_cull_depth(self) -> f32 {
         match self.backend {
-            // Source water's fog end (source_water.wgsl) below the displaced
+            // Source water's fog end (blue-water-gpu lake.slang) below the displaced
             // surface; the trough adds the amplitude.
             3 => (self.lake.opaque_depth * 0.3048 + self.lake.amplitude * 0.0254) * OCEAN_UNITS_PER_METER,
             // Tidewater: the water shader attenuates the bed once, along the
@@ -1574,9 +1583,10 @@ impl OceanSettings {
     }
 
     /// Any promoted water that consumes the shared Fluid Ninja actor wake:
-    /// the Ninja ocean material or the Source-lake Ninja wake.
+    /// the Ninja ocean material, or the Ninja wake window of the Source lakes or Tidewater.
     pub fn ninja_wake_requested(&self) -> bool {
         self.ninja_requested() || (self.backend == 3 && self.lake_ninja_wake)
+            || (self.backend == 4 && self.tidewater.ninja_wake_on())
     }
 
     /// r_hybridMaterial 4 with a nonzero FFT wave height. At height 0 mode 4
@@ -1716,7 +1726,7 @@ impl OceanEnvironment {
     }
 }
 
-/// Matches `OceanRenderSettings` in ocean_optics.wgsl.
+/// Matches `OceanRenderSettings` in ocean_optics.slang.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct OceanRenderUniform {
@@ -1737,6 +1747,8 @@ const OCEAN_FINE_TILE_VEC4S: usize = OCEAN_PRUNE_TILE_WORDS / 4;
 
 struct PromotedRenderSurface {
     descriptor: appearance::PromotedOcean,
+    /// Height of the authored water volume's floor; the plane itself without one.
+    bottom: f32,
 }
 
 /// Shared temporal mesh LOD policy; the simulation itself remains independent.
@@ -2073,13 +2085,15 @@ impl OceanGpu {
     pub fn set_promoted_surfaces<'a>(
         &mut self,
         descriptors: impl Iterator<Item = &'a appearance::PromotedOcean> + Clone,
+        bottoms: &[f32],
     ) {
+        let bottom = |p: &appearance::PromotedOcean| bottoms.get(p.index).copied().unwrap_or(p.surface.plane_height);
         if self.promoted_surfaces.len() == descriptors.clone().count()
-            && self.promoted_surfaces.iter().zip(descriptors.clone()).all(|(s, p)| s.descriptor == *p)
+            && self.promoted_surfaces.iter().zip(descriptors.clone()).all(|(s, p)| s.descriptor == *p && s.bottom == bottom(p))
         {
             return;
         }
-        self.promoted_surfaces = descriptors.map(|p| PromotedRenderSurface { descriptor: p.clone() }).collect();
+        self.promoted_surfaces = descriptors.map(|p| PromotedRenderSurface { descriptor: p.clone(), bottom: bottom(p) }).collect();
     }
 
     /// Hands the ocean the outlines of the world's promoted surfaces. They are

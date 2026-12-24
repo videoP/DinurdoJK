@@ -70,11 +70,10 @@ fn make_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat) -> ChromeP
     let signs_layout = layout("Frontend main-menu neon tubes", &[uniform(0), storage(1), storage(2)]);
     let blur_layout = layout("Frontend shared Jimenez bloom", &[texture(0), texture(1), sampler(2)]);
     let composite_layout = layout("Frontend neon emission composite", &[texture(0), texture(1), sampler(2)]);
-    let create = |name: &str, slang: UiShader, group: &wgpu::BindGroupLayout, source: &'static str, fragment: &str,
+    let create = |name: &str, slang: UiShader, group: &wgpu::BindGroupLayout, fragment: &str,
                   target_format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>,
                   vertices: &[Option<wgpu::VertexBufferLayout<'_>>]| {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(name),
-            source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(name), bind_group_layouts: &[Some(group)], immediate_size: 0 });
         slang.render(device, &wgpu::RenderPipelineDescriptor {
@@ -90,18 +89,17 @@ fn make_pipelines(device: &wgpu::Device, format: wgpu::TextureFormat) -> ChromeP
         })
     };
     let footer = create("Frontend lightless footer", UiShader::NeonFooter, &footer_layout,
-        include_str!("../../neon_menu/neon_footer.wgsl"), "fs_main", format, Some(OVER), &[]);
+        "fs_main", format, Some(OVER), &[]);
     let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Uint32x4];
     // Exactly the same fragment and HDR additive blending used by Main.
     let signs = create("Frontend shared neon signs", UiShader::NeonSigns, &signs_layout,
-        include_str!("../../neon_menu/neon_signs.wgsl"), "fs_main", HDR, Some(ADDITIVE),
+        "fs_main", HDR, Some(ADDITIVE),
         &[Some(wgpu::VertexBufferLayout { array_stride: 32, step_mode: wgpu::VertexStepMode::Instance,
             attributes: &attrs })]);
-    let blur_source = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_blur.wgsl"));
-    let blur_down = create("Frontend neon bloom down", UiShader::NeonBlur, &blur_layout, blur_source, "fs_down", HDR, None, &[]);
-    let blur_up = create("Frontend neon bloom up", UiShader::NeonBlur, &blur_layout, blur_source, "fs_up", HDR, None, &[]);
+    let blur_down = create("Frontend neon bloom down", UiShader::NeonBlur, &blur_layout, "fs_down", HDR, None, &[]);
+    let blur_up = create("Frontend neon bloom up", UiShader::NeonBlur, &blur_layout, "fs_up", HDR, None, &[]);
     let composite = create("Frontend neon bloom composite", UiShader::NeonChrome, &composite_layout,
-        include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/neon_menu/neon_chrome.wgsl")), "fs_main", format, Some(OVER), &[]);
+        "fs_main", format, Some(OVER), &[]);
     ChromePipelines { footer, signs, blur_down, blur_up, composite,
         footer_layout, signs_layout, blur_layout, composite_layout }
 }

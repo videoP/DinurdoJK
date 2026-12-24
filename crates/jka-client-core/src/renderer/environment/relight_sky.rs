@@ -198,10 +198,13 @@ impl Renderer {
         let extent = wgpu::Extent3d { width: layout.width, height: layout.height, depth_or_array_layers: 1 };
         if let Some(color) = color {
             let pipeline = slot.tint_pipeline.get_or_insert_with(|| {
-                let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("Relighting sky chromaticity"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("relight_sky_tint.wgsl").into()) });
-                self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("Relighting sky chromaticity"),
-                    layout: None, module: &shader, entry_point: Some("main"), compilation_options: Default::default(), cache: crate::pipeline_cache::get().as_ref() })
+                use blue_water_gpu::shader_host::entry::{loaded, output, uniform};
+                use crate::renderer::slang_source::{slang_file, SlangSource};
+                SlangSource::new(slang_file!("lighting/relight_sky_tint")).compute_pipeline(&self.device, "Relighting sky chromaticity", "main", &[
+                    loaded(0, wgpu::TextureViewDimension::D2),
+                    output(1, wgpu::TextureFormat::Rgba16Float, wgpu::TextureViewDimension::D2),
+                    uniform(2),
+                ])
             });
             use wgpu::util::DeviceExt;
             let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Relight sky tint"),

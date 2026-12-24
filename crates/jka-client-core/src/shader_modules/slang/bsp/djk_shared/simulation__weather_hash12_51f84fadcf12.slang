@@ -520,7 +520,10 @@ let porosity = weather_material_porosity();
     
     
     darkening *= 1.0 - 0.34 * lerp(0.65, 1.0, porosity) * clamp(weather.runoff, 0.0, 1.0);
-    return dry * max(darkening, 0.08);
+    // Acid water: damp ground takes a hint of its colour, puddles clearly more.
+    let dye = weather_surface.water_tint.w
+        * clamp(0.2 * soak + max(0.6 * weather.puddle, 0.25 * weather.runoff), 0.0, 0.7);
+    return dry * max(darkening, 0.08) * lerp(float3(1.0), weather_surface.water_tint.rgb, dye);
 }
 
 
@@ -655,7 +658,14 @@ let wetness = weather.wetness;
     let v = normalize(camera.camera_pos_time.xyz - input.world_position);
     let reflection = normalize(reflect(-v, n));
     let environment = weather_coat_environment(reflection, wetness, puddle);
-    return environment.radiance * weather_coat_strength(weather, max(dot(n, v), 0.0));
+    var coat = environment.radiance * weather_coat_strength(weather, max(dot(n, v), 0.0));
+    if (weather_surface.water_tint.w > 0.001) {
+        // Standing acid reflects green and scatters a little of the light back.
+        let dye = weather_surface.water_tint.w * clamp(puddle, 0.0, 1.0);
+        coat = coat * lerp(float3(1.0), weather_surface.water_tint.rgb, 0.7 * dye)
+            + weather_surface.water_tint.rgb * dot(environment.radiance, float3(0.2126, 0.7152, 0.0722)) * 0.16 * dye;
+    }
+    return coat;
 }
 
 

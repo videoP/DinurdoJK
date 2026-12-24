@@ -1,3 +1,4 @@
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use super::{FlameTarget, demo_bloom, resolve_scopes};
 
 pub(super) struct LocalPost {
@@ -5,7 +6,7 @@ pub(super) struct LocalPost {
     layer: wgpu::TextureView,
     glow: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    shader: wgpu::ShaderModule,
+    shader: SlangSource,
     bloom: demo_bloom::DemoBloom,
     composite: wgpu::RenderPipeline,
     inputs: wgpu::BindGroup,
@@ -15,17 +16,34 @@ pub(super) struct LocalPost {
 }
 
 fn composite_pipeline(
-    device: &wgpu::Device, shader: &wgpu::ShaderModule, target: FlameTarget, entry: &str,
+    device: &wgpu::Device, shader: &SlangSource, target: FlameTarget, entry: &str,
 ) -> wgpu::RenderPipeline {
+    let texture = |binding, filterable| wgpu::BindGroupLayoutEntry {
+        binding, visibility: wgpu::ShaderStages::FRAGMENT, count: None,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+        },
+    };
+    let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Fire Smoke local composite"),
+        entries: &[texture(0, true), texture(1, true), wgpu::BindGroupLayoutEntry {
+            binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, count: None,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        }],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Fire Smoke local composite"), bind_group_layouts: &[Some(&group)], immediate_size: 0,
+    });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("Fire Smoke local composite"),
-        layout: None,
+        layout: Some(&layout),
         vertex: wgpu::VertexState {
-            module: shader, entry_point: Some("fullscreen"), buffers: &[],
+            module: &shader.vertex(device, "fullscreen"), entry_point: Some("fullscreen"), buffers: &[],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
-            module: shader, entry_point: Some(entry), compilation_options: Default::default(),
+            module: &shader.fragment(device, entry), entry_point: Some(entry), compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: target.0, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::COLOR,
@@ -65,27 +83,7 @@ impl LocalPost {
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let layer = demo_bloom::texture(device, [size.0, size.1]);
         let glow = demo_bloom::texture(device, [size.0.div_ceil(2), size.1.div_ceil(2)]);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Fire Smoke local composite"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}\n{}",
-                include_str!("demo_bloom.wgsl"), jka_ninja::flame_demo_film_wgsl(),
-                "@fragment fn composite(input: Vertex) -> @location(0) vec4<f32> {
-                    let fire = textureLoad(source_image, vec2<i32>(input.position.xy), 0);
-                    let bloom = textureSampleLevel(coarser_bloom, bilinear, input.uv, 0.0).rgb;
-                    let color = fire.rgb + bloom;
-                    if (fire.a == 0.0 && all(color == vec3<f32>(0.0))) { discard; }
-                    return vec4<f32>(ninja_demo_film(color), fire.a);
-                }
-                // The scene target may be larger than the layer (DLSS output size).
-                @fragment fn composite_resampled(input: Vertex) -> @location(0) vec4<f32> {
-                    let fire = textureSampleLevel(source_image, bilinear, input.uv, 0.0);
-                    let bloom = textureSampleLevel(coarser_bloom, bilinear, input.uv, 0.0).rgb;
-                    let color = fire.rgb + bloom;
-                    if (fire.a == 0.0 && all(color == vec3<f32>(0.0))) { discard; }
-                    return vec4<f32>(ninja_demo_film(color), fire.a);
-                }",
-            ).into()),
-        });
+        let shader = SlangSource::new(slang_file!("effects/fire_layer_composite"));
         let composite = composite_pipeline(device, &shader, target, "composite");
         resolve_scopes(memory, validation)?;
 

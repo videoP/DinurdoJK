@@ -27,9 +27,7 @@ pub(in crate::renderer) struct SkyBake {
 
 impl SkyBake {
     pub(in crate::renderer) fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("RC sky bake"), source: wgpu::ShaderSource::Wgsl(include_str!("sky_bake.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let face = wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
@@ -75,10 +73,7 @@ impl SkyBake {
         match source {
         SkySource::Atmosphere(_, environment) => {
             let pipeline = self.atmosphere_pipeline.get_or_insert_with(|| {
-                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("RC atmosphere snapshot"),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("sky_atmosphere.wgsl").into()),
-                });
+                let shader = crate::renderer::slang_source::no_module(device);
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("RC atmosphere snapshot"), bind_group_layouts: &[Some(&environment.bind_group_layout)], immediate_size: 0,
                 });

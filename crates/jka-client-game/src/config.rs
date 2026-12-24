@@ -174,6 +174,10 @@ pub struct ClientPresentationSettings {
     pub streamer: crate::streamer::StreamerSettings,
     /// cl_chatLog: persist live server chat sessions as self-contained HTML.
     pub chat_log: bool,
+    /// TaystJK cg_autoRecordDemo: record every map (and round) on servers.
+    pub auto_record_demo: bool,
+    /// cl_matchHistory: keep a local record of finished matches.
+    pub match_history: bool,
     /// TaystJK ui_vgs: use the jaPRO VGS menu in place of stock team voice chat.
     pub ui_vgs: i32,
     /// r_jumpHeightShade: tint landing surfaces by jump height in jaPRO SP physics.
@@ -512,6 +516,8 @@ impl Default for ClientPresentationSettings {
             clean_chatbox: 0,
             streamer: crate::streamer::StreamerSettings::default(),
             chat_log: true,
+            auto_record_demo: false,
+            match_history: true,
             ui_vgs: 1,
             jump_height_shade: true,
             screen_shake: 1,

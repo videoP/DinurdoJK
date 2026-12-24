@@ -10,13 +10,16 @@ mod water;
 mod tackle;
 mod rod;
 mod line_cast;
+mod whip;
 mod blank;
 mod remote;
 mod trophies;
 mod reel_audio;
 mod chase_camera;
+mod approach;
 pub(in crate::app) use chase_camera::shoulder_view as fishing_shoulder_view;
 pub(super) use remote::RemoteFishing;
+use self::approach::{Claims,Visitor};
 use self::mechanics::{Bite,Fight,Outcome,Phase,Rng,Move};
 use self::line_cast::{Aerial,RodKind};
 use self::species::SPECIES;
@@ -38,7 +41,7 @@ const EMPTY_SPOOL_LIMIT:f32=60.0;
 const TANGLE_TIME:f32=0.3;
 // Effective terminal fall speed of the heavier weighted jig, in metres/sec.
 const LURE_SINK_RATE:f32=1.5;
-struct Species {name:&'static str,kg:[f32;2],lw:[f32;2],habitat:[f32;5],fight:f32,stamina:f32,time:u8,rarity:f32,anchor:[f32;3],mesh:&'static str}
+struct Species {name:&'static str,kg:[f32;2],lw:[f32;2],habitat:[f32;5],fight:f32,stamina:f32,time:u8,rarity:f32}
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
 enum State{#[default] Stowed,Idle,Windup,Flick,Flying,Floating,Fighting,Retrieving,Landing,Broken}
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
@@ -176,6 +179,10 @@ struct RodFrame { motion: RodMotion, origin: Vec3, basis: Mat3, tip: Vec3 }
 impl State {
     fn line_out(self) -> bool { matches!(self, Self::Flying|Self::Floating|Self::Fighting|Self::Retrieving|Self::Landing) }
 }
+/// Splash strength of a fish, by body length: `full` is that of a 90 cm one.
+fn fish_splash(species:usize,kg:f32,full:f32)->f32{full*(fish_length_cm(species,kg)/90.0).clamp(0.02,1.1)}
+/// The sound of a splash that strong.
+fn splash_sound(strength:f32)->Sound{if strength>=0.3{Sound::Splash}else{Sound::Plop}}
 fn fish_length_cm(species:usize,kg:f32)->f32{let f=&SPECIES[species];(kg*1000.0/f.lw[0]).powf(1.0/f.lw[1])}
 fn easing(rate:f32,dt:f32)->f32{1.0-(-rate*dt).exp()}
 fn horizontal(v:Vec3)->Vec3{Vec3::new(v.x,0.0,v.z)}
@@ -198,24 +205,40 @@ fn line_blocked(world:&mut impl TraceWorld,tip:Vec3,end:Vec3)->bool{
 #[derive(Clone,Copy)]
 struct Water {height:f32,depth:f32}
 #[derive(Clone,Copy)]
-enum Sound{Ready,Cast,Out,Plop,Bail,Splash,Flop,Snap,Reel,Drag,Strain,Snapshot}
-impl Sound{fn clips(self)->&'static [&'static str]{match self{Self::Ready|Self::Cast=>&["sound/japro/fishing/rod_swish_01.ogg","sound/japro/fishing/rod_swish_02.ogg","sound/japro/fishing/rod_swish_03.ogg","sound/japro/fishing/rod_swish_04.ogg","sound/japro/fishing/rod_swish_05.ogg"],Self::Out=>&["sound/japro/fishing/line_out_01.ogg"],Self::Plop=>&["sound/japro/fishing/plop_01.ogg","sound/japro/fishing/plop_02.ogg"],Self::Bail=>&["sound/japro/fishing/bail_click_01.ogg","sound/japro/fishing/bail_click_02.ogg","sound/japro/fishing/bail_click_03.ogg","sound/japro/fishing/bail_click_04.ogg"],Self::Splash=>&["sound/japro/fishing/fish_splash_01.ogg","sound/japro/fishing/fish_splash_02.ogg","sound/japro/fishing/fish_splash_03.ogg","sound/japro/fishing/fish_splash_04.ogg","sound/japro/fishing/fish_splash_05.ogg"],Self::Flop=>&["sound/japro/fishing/fish_flop_01.ogg","sound/japro/fishing/fish_flop_02.ogg","sound/japro/fishing/fish_flop_03.ogg","sound/japro/fishing/fish_flop_04.ogg"],Self::Snap=>&["sound/japro/fishing/line_snap_01.ogg","sound/japro/fishing/line_snap_02.ogg","sound/japro/fishing/line_snap_03.ogg","sound/japro/fishing/line_snap_04.ogg"],Self::Reel=>&["sound/japro/fishing/reel_wind.ogg"],Self::Drag=>&["sound/japro/fishing/reel_drag.ogg"],Self::Strain=>&["sound/japro/fishing/line_strain.ogg"],Self::Snapshot=>&["sound/interface/zoomstart.wav"]}}}
-const SOUNDS:[Sound;12]=[Sound::Ready,Sound::Cast,Sound::Out,Sound::Plop,Sound::Bail,Sound::Splash,Sound::Flop,Sound::Snap,Sound::Reel,Sound::Drag,Sound::Strain,Sound::Snapshot];
+enum Sound{Ready,Cast,TenkaraCast,FlyCast,Shoot,Lift,Lay,Strip,Out,Plop,Bail,Splash,Flop,Snap,Reel,Drag,Strain,Snapshot}
+impl Sound{
+/// Played when a clip is missing, as with an older asset pack.
+fn fallback(self)->&'static [&'static str]{match self{Self::TenkaraCast|Self::FlyCast=>Self::Cast.clips(),Self::Shoot=>Self::Out.clips(),Self::Lift=>Self::Plop.clips(),Self::Snap=>Self::Bail.clips(),_=>&[]}}
+fn clips(self)->&'static [&'static str]{match self{
+Self::TenkaraCast=>&["sound/japro/fishing/tenkara_swish_01.ogg","sound/japro/fishing/tenkara_swish_02.ogg","sound/japro/fishing/tenkara_swish_03.ogg"],
+Self::FlyCast=>&["sound/japro/fishing/fly_swish_01.ogg","sound/japro/fishing/fly_swish_02.ogg","sound/japro/fishing/fly_swish_03.ogg","sound/japro/fishing/fly_swish_04.ogg"],
+Self::Shoot=>&["sound/japro/fishing/fly_shoot_01.ogg","sound/japro/fishing/fly_shoot_02.ogg"],
+Self::Lift=>&["sound/japro/fishing/fly_lift_01.ogg","sound/japro/fishing/fly_lift_02.ogg"],
+Self::Lay=>&["sound/japro/fishing/fly_lay_01.ogg","sound/japro/fishing/fly_lay_02.ogg"],
+Self::Strip=>&["sound/japro/fishing/fly_strip_01.ogg","sound/japro/fishing/fly_strip_02.ogg","sound/japro/fishing/fly_strip_03.ogg"],
+Self::Ready|Self::Cast=>&["sound/japro/fishing/rod_swish_01.ogg","sound/japro/fishing/rod_swish_02.ogg","sound/japro/fishing/rod_swish_03.ogg","sound/japro/fishing/rod_swish_04.ogg","sound/japro/fishing/rod_swish_05.ogg"],Self::Out=>&["sound/japro/fishing/line_out_01.ogg"],Self::Plop=>&["sound/japro/fishing/plop_01.ogg","sound/japro/fishing/plop_02.ogg"],Self::Bail=>&["sound/japro/fishing/bail_click_01.ogg","sound/japro/fishing/bail_click_02.ogg","sound/japro/fishing/bail_click_03.ogg","sound/japro/fishing/bail_click_04.ogg"],Self::Splash=>&["sound/japro/fishing/fish_splash_01.ogg","sound/japro/fishing/fish_splash_02.ogg","sound/japro/fishing/fish_splash_03.ogg","sound/japro/fishing/fish_splash_04.ogg","sound/japro/fishing/fish_splash_05.ogg"],Self::Flop=>&["sound/japro/fishing/fish_flop_01.ogg","sound/japro/fishing/fish_flop_02.ogg","sound/japro/fishing/fish_flop_03.ogg","sound/japro/fishing/fish_flop_04.ogg"],Self::Snap=>&["sound/japro/fishing/line_snap_01.ogg","sound/japro/fishing/line_snap_02.ogg","sound/japro/fishing/line_snap_03.ogg","sound/japro/fishing/line_snap_04.ogg"],Self::Reel=>&["sound/japro/fishing/reel_wind.ogg"],Self::Drag=>&["sound/japro/fishing/reel_drag.ogg"],Self::Strain=>&["sound/japro/fishing/line_strain.ogg"],Self::Snapshot=>&["sound/interface/zoomstart.wav"]}}}
+const SOUNDS:[Sound;18]=[Sound::Ready,Sound::Cast,Sound::TenkaraCast,Sound::FlyCast,Sound::Shoot,Sound::Lift,Sound::Lay,Sound::Strip,Sound::Out,Sound::Plop,Sound::Bail,Sound::Splash,Sound::Flop,Sound::Snap,Sound::Reel,Sound::Drag,Sound::Strain,Sound::Snapshot];
 pub(super) struct Fishing{
     chase_camera:chase_camera::ChaseCamera,
     portrait_hook:Option<Vec3>,catch_popup_shown:bool,shutter_played:bool,
-    rod:RodKind,aerial:Aerial,tackle:Tackle,cast_id:u32,wave_sample:Option<(crate::ocean::FishingWaveSample,Instant)>,wave_offset:f32,wave_normal:Vec3,
+    rod:RodKind,aerial:Aerial,whip:whip::Whip,
+    /// How waterlogged a dry fly is, and fly line deliberately left loose.
+    wet:f32,slack:f32,tackle:Tackle,cast_id:u32,wave_sample:Option<(crate::ocean::FishingWaveSample,Instant)>,wave_offset:f32,wave_normal:Vec3,
     auto_retrieve:bool,empty_reel_rate:f32,reel_audio_cooldown:f32,holster_wait:Option<Instant>,
     state:State,t:f32,acc:f32,cast_signal:Option<f32>,network_cast_sent:bool,pose:Pose,power:f32,bobber:Vec3,vel:Vec3,tip:Vec3,tip_old:Vec3,origin:Vec3,basis:Mat3,
     bend:f32,bend_vel:f32,bend_dir:Vec3,load:f32,bail:f32,rotor:f32,crank:f32,crank_rate:f32,spool:f32,last_out:f32,line_out:f32,
     dip:f32,tangle:f32,water:Option<Water>,water_poll:f32,wet_target:Vec3,fish_pos:Vec3,land_from:Vec3,view_yaw_deg:f32,catch:Option<(usize,f32)>,bite:Option<Bite>,fight:Option<Fight>,rng:Rng,
     down:bool,wheel_metres:f32,primary_owners:std::collections::HashSet<String>,secondary_owners:std::collections::HashSet<String>,
     trophies:trophies::Trophies,
+    /// The biting fish on its way in, and what other players are told about it.
+    visitor:Option<Visitor>,claims:Claims,fish_signal:Option<u16>,
+    /// Tells the player whose line ours caught. The cast's STOP waits for it.
+    tangle_signal:Option<u16>,stop_waits:bool,
     pub(in crate::app) force_kg:f32, forced_catch:bool,
     best:[f32;SPECIES.len()], new_best:bool, spray:spray::Spray,
     hints:bool,strain_warned:bool,sounds:Vec<Sound>,sound_t:f32,report:Option<String>,notice:&'static str,notice_t:f32,request:u64,mesh:Option<visuals::Meshes>,draws:Arc<Vec<DynamicModelSurface>>,last:Option<Instant>,previous_motion:Option<RodMotion>,
 }
-impl Default for Fishing{fn default()->Self{Self{force_kg:0.0,forced_catch:false,best:[0.0;SPECIES.len()],new_best:false,spray:Default::default(),chase_camera:Default::default(),portrait_hook:None,catch_popup_shown:false,shutter_played:false,rod:RodKind::default(),aerial:Aerial::default(),tackle:Tackle::default(),cast_id:0,wave_sample:None,wave_offset:0.0,wave_normal:Vec3::Y,auto_retrieve:false,empty_reel_rate:0.0,reel_audio_cooldown:0.0,holster_wait:None,state:State::Stowed,t:0.0,acc:0.0,cast_signal:None,network_cast_sent:false,pose:pose(State::Stowed),power:0.0,bobber:Vec3::ZERO,vel:Vec3::ZERO,tip:Vec3::ZERO,tip_old:Vec3::ZERO,origin:Vec3::ZERO,basis:Mat3::IDENTITY,bend:0.0,bend_vel:0.0,bend_dir:-Vec3::Z,load:0.0,bail:0.0,rotor:0.0,crank:0.0,crank_rate:0.0,spool:0.0,last_out:0.0,line_out:0.0,dip:0.0,tangle:0.0,water:None,water_poll:0.0,wet_target:Vec3::ZERO,fish_pos:Vec3::ZERO,land_from:Vec3::ZERO,view_yaw_deg:0.0,catch:None,bite:None,fight:None,rng:Rng(12345),down:false,wheel_metres:0.0,primary_owners:Default::default(),secondary_owners:Default::default(),trophies:Default::default(),hints:true,strain_warned:false,sounds:Vec::new(),sound_t:0.0,report:None,notice:"",notice_t:0.0,request:0,mesh:None,draws:Arc::default(),last:None,previous_motion:None}}}
+impl Default for Fishing{fn default()->Self{Self{visitor:None,claims:Default::default(),fish_signal:None,tangle_signal:None,stop_waits:false,force_kg:0.0,forced_catch:false,best:[0.0;SPECIES.len()],new_best:false,spray:Default::default(),chase_camera:Default::default(),portrait_hook:None,catch_popup_shown:false,shutter_played:false,rod:RodKind::default(),aerial:Aerial::default(),whip:Default::default(),wet:0.0,slack:0.0,tackle:Tackle::default(),cast_id:0,wave_sample:None,wave_offset:0.0,wave_normal:Vec3::Y,auto_retrieve:false,empty_reel_rate:0.0,reel_audio_cooldown:0.0,holster_wait:None,state:State::Stowed,t:0.0,acc:0.0,cast_signal:None,network_cast_sent:false,pose:pose(State::Stowed),power:0.0,bobber:Vec3::ZERO,vel:Vec3::ZERO,tip:Vec3::ZERO,tip_old:Vec3::ZERO,origin:Vec3::ZERO,basis:Mat3::IDENTITY,bend:0.0,bend_vel:0.0,bend_dir:-Vec3::Z,load:0.0,bail:0.0,rotor:0.0,crank:0.0,crank_rate:0.0,spool:0.0,last_out:0.0,line_out:0.0,dip:0.0,tangle:0.0,water:None,water_poll:0.0,wet_target:Vec3::ZERO,fish_pos:Vec3::ZERO,land_from:Vec3::ZERO,view_yaw_deg:0.0,catch:None,bite:None,fight:None,rng:Rng(12345),down:false,wheel_metres:0.0,primary_owners:Default::default(),secondary_owners:Default::default(),trophies:Default::default(),hints:true,strain_warned:false,sounds:Vec::new(),sound_t:0.0,report:None,notice:"",notice_t:0.0,request:0,mesh:None,draws:Arc::default(),last:None,previous_motion:None}}}
 impl Fishing{
     pub(super) fn active(&self)->bool{self.state!=State::Stowed}
     pub(super) fn draws(&self)->&[DynamicModelSurface]{&self.draws}
@@ -242,8 +265,9 @@ impl Fishing{
         let camera_settings=self.chase_camera.settings;let rng=self.rng;let hints=self.hints;let tackle=self.tackle;let rod=self.rod;let cast_id=self.cast_id.wrapping_add(1);
         let best=self.best;let force_kg=self.force_kg;
         let trophies=std::mem::take(&mut self.trophies);
+        let mut claims=std::mem::take(&mut self.claims);claims.release_all();
         let mesh=if trophies.has_local() {self.mesh.take()} else {None};
-        *self=Self::default();self.best=best;self.force_kg=force_kg;self.rng=rng;self.hints=hints;self.tackle=tackle;self.rod=rod;self.cast_id=cast_id;self.trophies=trophies;self.mesh=mesh;self.chase_camera.settings=camera_settings;
+        *self=Self::default();self.best=best;self.force_kg=force_kg;self.rng=rng;self.hints=hints;self.tackle=tackle;self.rod=rod;self.cast_id=cast_id;self.trophies=trophies;self.claims=claims;self.mesh=mesh;self.chase_camera.settings=camera_settings;
     }
     pub(super) fn wave_request(&self)->Option<crate::ocean::FishingWaveRequest>{
         if !matches!(self.state,State::Floating|State::Fighting|State::Retrieving){return None;}
@@ -277,6 +301,8 @@ impl Fishing{
         // Only a lost hook triggers automatic winding. Use the normal held
         // reel speed and discard conflicting steps until retrieval is done.
         if self.auto_retrieve {self.wheel_metres=0.0;return self.rod.auto_rate();}
+        // The button still belongs to the cast until it is released.
+        if self.whip.held && self.state!=State::Fighting {self.wheel_metres=0.0;return 0.0}
         // A fixed line has nothing to wind; in a fight the hand gathers it.
         if self.rod==RodKind::Tenkara && self.state!=State::Fighting {self.wheel_metres=0.0;return 0.0}
         // Released spool wins over winding: free for empty tackle, light drag
@@ -307,11 +333,11 @@ impl Fishing{
     fn set_tackle(&mut self,rod:RodKind,tackle:Tackle){
         // A short cast line is simply gathered in the hand.
         let gather=self.can_pick_up()&&match self.state{
-            State::Floating=>self.bite.as_ref().is_none_or(|b|b.phase==Phase::Wait),State::Retrieving=>true,_=>false};
+            State::Floating=>self.bite.as_ref().is_none_or(|b|matches!(b.phase,Phase::Wait|Phase::Approach)),State::Retrieving=>true,_=>false};
         if gather{self.finish_retrieval();}
         if !matches!(self.state,State::Idle|State::Stowed){self.say("Retrieve the line before changing tackle");return;}
-        self.rod=rod;self.tackle=tackle;self.bend=0.0;self.bend_vel=0.0;self.previous_motion=None;
-        self.say(rod.setup(tackle));self.sounds.push(Sound::Bail);
+        self.rod=rod;self.tackle=tackle;self.bend=0.0;self.bend_vel=0.0;self.previous_motion=None;self.wet=0.0;
+        self.say(rod.setup(tackle));if self.state!=State::Stowed{self.sounds.push(Sound::Bail);}
     }
     fn action(&mut self,primary:bool,down:bool,source:Option<String>){
         let owners=if primary{&mut self.primary_owners}else{&mut self.secondary_owners};
@@ -327,28 +353,18 @@ impl Fishing{
                     State::Retrieving if self.can_pick_up()=>self.start_back_cast(),
                     State::Idle=>{self.power=0.0;self.notice_t=0.0;self.set(State::Windup);self.sounds.push(Sound::Bail)},
                     State::Floating=>{
-                        match self.bite.as_ref().map(|b| (b.phase,b.species,b.kg)) {
-                            Some((Phase::Take,species,kg))=>{
-                                let mut fight=Fight::new(species,kg,self.tip.distance(self.bobber),&mut self.rng);
-                                fight.gear=self.rod.gear();
-                                fight.start_line(self.tip,self.bobber);
-                                fight.retain_paid_line(self.line_out,self.tip,self.bobber);
-                                if let Some(w)=self.water{fight.preferred_depth=(w.height+self.wave_offset-self.bobber.y).max(0.12);}
-                                self.fight=Some(fight);self.wheel_metres=0.0;
-                                self.bite=None;self.fish_pos=self.bobber;self.wet_target=self.bobber;self.water_poll=0.0;
-                                self.set(State::Fighting);self.notice_t=0.0;
-                                self.report=None;
-                            }
-                            Some((Phase::Nibble,_,_))=>self.say(if self.rod.casts_line(){"Not yet - wait for the take"}else{"Not yet - wait for it to pull under"}),
-                            _ if self.can_pick_up()=>self.start_back_cast(),
-                            _=>{}, // holding cast now winds the empty line normally
-                        }
+                        self.press_on_water();
                     }
                     // A new press dismisses the catch; holding the reel button cannot dismiss it.
                     State::Landing if self.t>0.8=>{self.release_catch()},
                     _=>{}
                 }
-            }else if self.state==State::Windup{self.set(State::Flick)}
+                if self.rod.casts_line()&&self.state==State::Windup{self.whip=whip::Whip::press();}
+            }else{
+                if self.state==State::Windup{self.whip.button_stroke();self.set(State::Flick);}
+                self.whip.deliver=self.whip.held&&self.state==State::Flying;
+                self.whip.held=false;
+            }
         }else if held&&self.state==State::Landing&&self.t>0.8 {
             self.sling_catch();
         }else if !self.auto_retrieve && matches!(self.state,State::Floating|State::Fighting|State::Retrieving){
@@ -361,6 +377,7 @@ impl Fishing{
     // turning a half-charged windup into a cast.
     pub(super) fn drop_held_input(&mut self){
         self.primary_owners.clear();self.secondary_owners.clear();self.down=false;self.wheel_metres=0.0;
+        self.whip.deliver=self.whip.held&&self.state==State::Flying;self.whip.held=false;
         if self.state==State::Windup{self.set(State::Idle);}
     }
     fn contextual_action(&mut self,command:&str,down:bool,source:String,_wheel:bool){
@@ -398,27 +415,27 @@ impl Fishing{
         let Some(b)=self.bite.as_mut()else{return;};
         let was_waiting=b.phase==Phase::Wait;
         let old_dip=self.dip;
-        let approaching=b.approaching();
+        let was_approaching=b.phase==Phase::Approach;
         let (splash,miss)=b.step(dt,h,hour,deep,&mut self.dip,&mut self.rng);
-        if was_waiting && b.phase==Phase::Nibble {
+        if was_waiting && b.phase!=Phase::Wait {
             self.forced_catch=self.force_kg>0.0;
             if self.forced_catch {
                 b.force_weight(self.force_kg);
             }
         }
-        if b.phase!=Phase::Wait {
+        // During the approach `advance_visitor` moves the fish.
+        if matches!(b.phase,Phase::Nibble|Phase::Take) {
             let surface=self.water.map_or(self.bobber.y,|w|w.height+self.wave_offset);
             let length=fish_length_cm(b.species,b.kg)*0.01;
-            let angle=self.t*2.15;
-            let radius=(1.0-b.approach())*(0.52+length*0.45);
-            self.fish_pos=self.bobber+Vec3::new(angle.cos(),0.0,angle.sin())*radius;
-            self.fish_pos.y=self.bobber.y.min(surface-(0.05+length*0.1).min(water_depth*0.6));
-            if !approaching && b.approaching() && surface-self.fish_pos.y<0.45 {
-                self.spray.emit(horizontal(self.fish_pos)+Vec3::Y*surface,0.12,Vec3::ZERO,self.wave_normal);
+            self.fish_pos=approach::orbit(self.bobber,self.t*2.15,1.0-b.approach(),length,surface,water_depth);
+            if was_approaching && surface-self.fish_pos.y<0.45 {
+                self.spray.emit(horizontal(self.fish_pos)+Vec3::Y*surface,fish_splash(b.species,b.kg,0.3).min(0.12),Vec3::ZERO,self.wave_normal);
             }
             if surface-self.fish_pos.y<0.45 && (splash || (old_dip<0.18 && self.dip>=0.18)) {
-                self.spray.emit(horizontal(self.bobber)+Vec3::Y*surface,if splash{0.65}else{0.16},Vec3::ZERO,self.wave_normal);
-                self.sounds.push(if splash{Sound::Splash}else{Sound::Plop});
+                // Never less than the bobber itself going under.
+                let strength=if splash{fish_splash(b.species,b.kg,0.65).max(0.16)}else{0.16};
+                self.spray.emit(horizontal(self.bobber)+Vec3::Y*surface,strength,Vec3::ZERO,self.wave_normal);
+                self.sounds.push(splash_sound(strength));
             }else if splash{self.sounds.push(Sound::Bail);}
         }
         if miss{
@@ -432,12 +449,24 @@ impl Fishing{
         self.set(State::Broken);self.bend_vel=-5.6;self.wheel_metres=0.0;self.say(notice);self.notice_t=5.0;
         self.report=Some(format!("[fishing] {notice}"));self.sounds.push(Sound::Snap);
     }
-    /// The line crossed solid geometry, with or without a fish on it.
-    fn snap_tangled(&mut self){
+    /// Rod tip and tackle while the line can catch on something. Not during
+    /// a fly or tenkara cast, whose line is in the air behind the angler.
+    fn open_line(&self)->Option<(Vec3,Vec3)>{
+        (self.out()&&self.state!=State::Landing&&!(self.rod.casts_line()&&self.state==State::Flying)).then_some((self.tip,self.bobber))
+    }
+    /// Our line and another player's went through each other. `tell` is that
+    /// player when their client may not have noticed.
+    fn snap_on_line(&mut self,tell:Option<u16>){
+        self.snap_tangled("Line snapped - tangled with another line");
+        self.tangle_signal=tell.and_then(crate::emote_net_codec::fish_tangle_id);
+        self.stop_waits=self.tangle_signal.is_some();
+    }
+    /// The line caught on something, with or without a fish on it.
+    fn snap_tangled(&mut self,notice:&'static str){
         self.finish_fight(Outcome::Snapped); // lets a hooked fish swim away
         self.bite=None;self.dip=0.0;self.vel=Vec3::ZERO;self.tangle=0.0;
         if self.state==State::Broken{self.sounds.retain(|s|!matches!(s,Sound::Snap));}
-        self.snap_line("Line snapped - tangled");
+        self.snap_line(notice);
     }
     fn finish_fight(&mut self, outcome:Outcome){
         if outcome==Outcome::Fighting{return}
@@ -445,8 +474,9 @@ impl Fishing{
         self.dip=0.0;self.notice_t=0.0;
         let surface=self.water.map_or(self.bobber.y,|w|w.height+self.wave_offset);
         if surface-self.bobber.y<0.5 {
-            self.spray.emit(horizontal(self.bobber)+Vec3::Y*surface,0.6+f.kg.sqrt()*0.085,f.velocity,self.wave_normal);
-            self.sounds.push(Sound::Splash);
+            let strength=fish_splash(f.species,f.kg,0.9);
+            self.spray.emit(horizontal(self.bobber)+Vec3::Y*surface,strength,f.velocity,self.wave_normal);
+            self.sounds.push(splash_sound(strength));
         }
         if outcome!=Outcome::Caught {
             self.escape_fish(f.species,f.kg,horizontal(self.bobber)+Vec3::Y*self.bobber.y.min(surface),f.velocity);
@@ -510,10 +540,13 @@ impl Fishing{
         self.t+=dt;if self.state!=State::Retrieving{self.notice_t=(self.notice_t-dt).max(0.0);}self.sound_t-=dt;
         let wave_delta=self.advance_wave(dt);
         let eye=cam.position/U;let fwd=cam.forward();self.view_yaw_deg=cam.yaw.to_degrees();
+        self.step_whip(dt);
+        if self.whip.deliver{self.deliver_line(eye,fwd);}
         if self.state==State::Windup&&!self.rod.casts_line(){self.power=(self.power+dt/1.1).min(1.0)}
         if self.state==State::Floating {
             self.advance_bite(dt,hour);
-            if self.bite.as_ref().is_some_and(|b|b.phase!=Phase::Wait) {
+            self.advance_visitor(world,dt);
+            if self.bite.as_ref().is_some_and(|b|matches!(b.phase,Phase::Nibble|Phase::Take)) {
                 // Keep the inspecting fish on the water side of walls and piers.
                 let hit=trace(world,self.bobber,self.fish_pos,SOLID|BAD_LIQUID);
                 if hit.fraction<1.0 || hit.start_solid!=0 {self.fish_pos=self.bobber;}
@@ -522,7 +555,7 @@ impl Fishing{
 
         self.empty_reel_rate=0.0;
         let target=self.rod.pose(if self.state==State::Flick&&self.t<0.06{State::Windup}else{self.state});let k=easing(if self.state==State::Flick{28.0}else if self.state==State::Windup{7.0}else{5.0},dt);
-        self.pose.elev+=(target.elev-self.pose.elev)*k;self.pose.side+=(target.side-self.pose.side)*k;self.pose.hand=self.pose.hand.lerp(target.hand,k);
+        self.pose.elev+=(target.elev+self.whip.lean-self.pose.elev)*if self.whip.held{k.max(easing(14.0,dt))}else{k};self.pose.side+=(target.side-self.pose.side)*k;self.pose.hand=self.pose.hand.lerp(target.hand,k);
         let geometry=self.geometry();
         (self.origin,self.basis)=self.motion().transform(cam,hand,geometry.grip);
         let(mut bt,mut lt)=(0.0,0.15);match self.state{State::Fighting=>if let Some(f)=&self.fight{bt=f.bend_target();lt=(f.tension*1.25).min(1.0)},State::Retrieving=>bt=0.035,State::Windup=>bt=0.02+0.03*self.power,State::Flick=>{bt=if self.t<0.09{-0.2*(0.4+self.power)}else{0.0};lt=0.55},State::Floating=>bt=0.012+self.dip*0.07,State::Landing=>{bt=0.14;lt=0.5},_=>{}}
@@ -554,9 +587,9 @@ impl Fishing{
         if self.rod.casts_line()&&matches!(self.state,State::Windup|State::Flick){self.step_back_cast(world,fwd,dt);}
         if self.state==State::Flick&&self.t>0.09{
             if self.rod.casts_line(){self.launch_line(eye,fwd);}else{self.bobber=self.tip;self.vel=launch_velocity(eye,self.tip,fwd,self.power);}
-            self.cast_id=self.cast_id.wrapping_add(1);self.reset_wave();self.wheel_metres=0.0;self.water=None;self.bite=None;self.dip=0.0;self.water_poll=0.0;self.set(State::Flying);self.sounds.push(Sound::Cast);if self.rod==RodKind::Spin{self.sounds.push(Sound::Out);}
+            self.cast_id=self.cast_id.wrapping_add(1);self.reset_wave();self.wheel_metres=0.0;self.water=None;self.bite=None;self.dip=0.0;self.water_poll=0.0;self.set(State::Flying);self.sounds.push(self.rod.swish());if self.rod==RodKind::Spin{self.sounds.push(Sound::Out);}
             // A wall between the eye and the rod tip must not be bypassed.
-            let r=trace(world,hand.map_or(eye,|hand|hand.origin),self.tip,SOLID|BAD_LIQUID);if r.fraction<1.0||r.start_solid!=0{self.set(State::Idle);self.say("Cast blocked");}else if self.rod!=RodKind::Fly{self.cast_signal=Some(self.power);}
+            let r=trace(world,hand.map_or(eye,|hand|hand.origin),self.tip,SOLID|BAD_LIQUID);if r.fraction<1.0||r.start_solid!=0{self.set(State::Idle);self.say("Cast blocked");}else if self.rod!=RodKind::Fly&&!self.whip.held{self.aerial.signalled=true;self.cast_signal=Some(self.power);}
         }
         match self.state{
             State::Flying=>{
@@ -577,7 +610,7 @@ impl Fishing{
                             let q=self.aerial.quality;
                             self.bite=Some(Bite::new(&mut self.rng).presented(self.rod.rig(),q));
                             self.spray.emit(self.bobber,0.10+0.45*(1.0-q),Vec3::ZERO,Vec3::Y);
-                            if q<0.6{self.sounds.push(Sound::Plop);}
+                            self.sounds.push(if q<0.6{Sound::Plop}else{Sound::Lay});self.slack=line_cast::FLY_SLACK;
                         }else{
                             self.bite=Some(Bite::new(&mut self.rng));self.notice_t=0.0;
                             self.spray.emit(self.bobber,0.88+0.26*self.power,Vec3::ZERO,Vec3::Y);
@@ -591,7 +624,7 @@ impl Fishing{
                     water::Contact::Clear=>self.bobber=next,
                 }
                 // Only now is it certain that this was not a false cast.
-                if self.rod==RodKind::Fly&&!self.aerial.signalled&&(self.aerial.e>=line_cast::FALSE_CAST_END||self.state!=State::Flying){
+                if self.rod.casts_line()&&!self.aerial.signalled&&(self.aerial.e>=line_cast::FALSE_CAST_END&&!self.whip.held||self.state!=State::Flying){
                     self.aerial.signalled=true;self.cast_signal=Some(self.power);
                 }
                 if self.state==State::Flying {
@@ -606,11 +639,18 @@ impl Fishing{
                     let old=self.line_out;
                     self.line_out=(old-rate*dt).clamp(0.15,spool);
                     let surface=w.height+self.wave_offset;
+                    // The free hand gathers what the rod or a stroke pulled in,
+                    // so every lift of the rod moves the fly.
+                    if self.rod==RodKind::Fly&&!free{
+                        self.slack=(self.slack-rate*dt).clamp(line_cast::FLY_SLACK,spool);
+                        let taut=self.tip.distance(self.bobber)+self.slack;
+                        self.line_out=self.line_out.min(taut.max(self.line_out-2.0*dt)).max(0.15);
+                    }
                     let floor=(w.height-w.depth+0.04).max(surface-self.rod.max_depth());
                     let before=self.bobber;
                     let mut next=before;
                     if self.tackle==Tackle::Bobber{
-                        let target=surface+0.012+(self.t*2.1).sin()*0.008-self.dip*0.09;
+                        let target=surface+0.012+(self.t*2.1).sin()*0.008-self.dip*0.09-self.wet*0.05;
                         next.y+=(target-next.y)*easing(12.0,dt);
                         // The float stays on the surface. Shorter line pulls
                         // it horizontally toward the rod; extra line is slack.
@@ -639,12 +679,14 @@ impl Fishing{
                     // Only travel along the line is the player's doing. Waves
                     // move a float vertically, and a jig sinks by itself. The
                     // rod is still settling from the cast in the first second.
-                    if self.t>1.0 {
+                    if self.t>0.6 {
                         let jig=self.tackle==Tackle::SinkingLure;
                         let (moved,line)=(self.bobber-before,self.tip-before);
                         let (along,line)=if jig{(moved,line)}else{(horizontal(moved),horizontal(line))};
                         let pull=(along.dot(line.normalize_or_zero())/dt).min(3.0);
-                        if let Some(b)=self.bite.as_mut(){b.work(dt,pull,-moved.y/dt,jig);}
+                        self.soak(dt,pull>0.4);
+                        let ride=1.0-0.75*self.wet;
+                        if let Some(b)=self.bite.as_mut(){b.ride=ride;b.work(dt,pull,-moved.y/dt,jig);}
                     }
                     self.water_poll-=dt;
                     if self.water_poll<=0.0{
@@ -688,11 +730,10 @@ impl Fishing{
                     let near=surface-self.bobber.y<f.surface_clearance(depth)+0.09;
                     if breach || (near && !airborne && self.spray.cooldown<=0.0 && f.velocity.length()>0.18) {
                         let thrash=matches!(f.action,Move::Shake|Move::Circle|Move::Rise) || f.effort>0.50;
-                        let size=(fish_length_cm(f.species,f.kg)*0.01).clamp(0.2,1.45);
-                        let strength=if breach{if airborne{1.45}else{1.03}}else if thrash{0.50+size*0.32}else{0.18+size*0.09};
+                        let strength=fish_splash(f.species,f.kg,if breach{if airborne{1.45}else{1.03}}else if thrash{0.80}else{0.26});
                         self.spray.emit(horizontal(self.bobber)+Vec3::Y*surface,strength,f.velocity,self.wave_normal);
                         if breach || (thrash && self.sound_t<=0.0) {
-                            self.sounds.push(Sound::Splash); self.sound_t=0.72;
+                            self.sounds.push(splash_sound(strength)); self.sound_t=0.72;
                         }
                         self.spray.cooldown=if thrash{0.16}else{0.25};
                     }
@@ -737,15 +778,20 @@ impl Fishing{
                 if rate>0.0 && (self.tip.distance(self.bobber)<0.35 || self.line_out<=0.15){self.finish_retrieval();}
             },_=>{}
         }
-        let blocked=self.out()&&self.state!=State::Landing&&!(self.rod.casts_line()&&self.state==State::Flying)&&line_blocked(world,self.tip,self.bobber);
+        self.settle_visitor();
+        let blocked=self.open_line().is_some_and(|(tip,end)|line_blocked(world,tip,end));
         self.tangle=if blocked{self.tangle+dt}else{0.0};
-        if self.tangle>=TANGLE_TIME{self.snap_tangled();}
+        if self.tangle>=TANGLE_TIME{self.snap_tangled("Line snapped - tangled");}
         if !matches!(self.state,State::Floating|State::Retrieving){self.line_out=if self.out(){self.fight.as_ref().map_or_else(||self.tip.distance(self.bobber),|f|f.line_length)}else{0.0};}
         // Short discrete reel pulses can end between the old 100 ms clock
         // boundaries. Trigger on the first actual spool motion, then pace.
         self.reel_audio_cooldown=(self.reel_audio_cooldown-dt).max(0.0);
         let rate=self.actual_reel_rate();
         let reel=match self.rod{RodKind::Spin=>true,RodKind::Tenkara=>false,RodKind::Fly=>self.state==State::Fighting};
+        let strip=self.rod==RodKind::Fly&&self.down&&!self.whip.held&&matches!(self.state,State::Floating|State::Retrieving);
+        if strip && rate>0.5 && self.reel_audio_cooldown<=0.0{
+            self.sounds.push(Sound::Strip);self.reel_audio_cooldown=0.55;
+        }
         if reel && rate.abs()>0.03 && self.reel_audio_cooldown<=0.0{
             self.sounds.push(if rate>0.0{Sound::Reel}else{Sound::Drag});self.reel_audio_cooldown=0.10;
         }
@@ -828,7 +874,7 @@ impl App{
         true
     }
     pub(super) fn fishing_button(&mut self,verb:&str,down:bool,source:Option<String>)->bool{if !self.fishing.active()||!matches!(verb,"+attack"|"+altattack"){return false}let _=(down,source);true}
-    pub(super) fn tick_fishing(&mut self,now:Instant){if !self.fishing.active(){return}if self.fishing.last.is_none()&&self.overlay==OverlayMode::Console&&self.fishing_allowed(){return}if !self.fishing_allowed()||self.fishing.request!=self.latest_request_id||!(matches!(self.overlay,OverlayMode::Chat|OverlayMode::Console|OverlayMode::Vgs|OverlayMode::FishInventory)||self.overlay==OverlayMode::None&&self.captured){self.stop_fishing();self.publish_transient_ui();return}// Generic commands have one usercmd slot. Holster first and wait for
+    pub(super) fn tick_fishing(&mut self,now:Instant){if !self.fishing.active(){return}if self.fishing.last.is_none()&&self.overlay==OverlayMode::Console&&self.fishing_allowed()&&!super::lifecycle::headless(){return}if !self.fishing_allowed()||self.fishing.request!=self.latest_request_id||!(matches!(self.overlay,OverlayMode::Chat|OverlayMode::Console|OverlayMode::Vgs|OverlayMode::FishInventory)||self.overlay==OverlayMode::None&&self.captured||super::lifecycle::headless()){self.stop_fishing();self.publish_transient_ui();return}// Generic commands have one usercmd slot. Holster first and wait for
         // the server snapshot before allowing a cast/taunt. Never blindly
         // toggle an already holstered saber back on, or overwrite the toggle
         // with a taunt in the same usercmd.
@@ -897,21 +943,26 @@ impl App{
                     if !matches!(&s,Sound::Reel|Sound::Drag){let clips=s.clips();
                         // Vary between the recorded takes of each cue.
                         let take=(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.subsec_nanos()) as usize/1000)%clips.len();
-                        if matches!(s,Sound::Snap|Sound::Strain|Sound::Splash|Sound::Plop|Sound::Flop) {
-                            if !sound.play_local_effect(&[clips[take]]) && !sound.play_local_effect(clips) && matches!(s,Sound::Snap) {
-                                sound.play_local_effect(Sound::Bail.clips());
+                        // Only clicks share the interface channel, where each
+                        // new sound cuts off the one before it.
+                        if !matches!(s,Sound::Ready|Sound::Bail|Sound::Snapshot) {
+                            if !sound.play_local_effect(&[clips[take]]) && !sound.play_local_effect(clips) {
+                                sound.play_local_effect(s.fallback());
                             }
                         }else{sound.play_local_sound(&[clips[take]]);}}
                 }
             }else{f.sounds.clear();}
             let cast=f.cast_signal.take();
             if let Some(power)=cast {if self.net.is_some() && matches!(saber,Some((2,..))) && self.live_input.queue_emote_taunt(crate::emote_net_codec::fishing_cast_id(f.rod.wire(),f.tackle.wire(),power)){f.network_cast_sent=true;}}
+            // Only players who saw the cast can make use of this.
+            if let Some(id)=f.fish_signal.take(){if f.network_cast_sent{self.live_input.queue_aim_signal(id);}}
+            if f.tangle_signal.is_some_and(|id|!f.network_cast_sent||self.live_input.queue_aim_signal(id)){f.tangle_signal=None;}
             let report=f.report.take();
             if let Some(report)=report{self.push_console_line(report);}
             self.publish_transient_ui();
         }
-        if self.fishing.network_cast_sent && matches!(self.fishing.state,State::Idle|State::Landing|State::Broken) {
-            self.live_input.queue_emote_stop();self.fishing.network_cast_sent=false;
+        if self.fishing.network_cast_sent && (matches!(self.fishing.state,State::Idle|State::Landing)||self.fishing.state==State::Broken&&!self.fishing.stop_waits) {
+            self.live_input.queue_emote_stop();self.fishing.network_cast_sent=false;self.fishing.stop_waits=false;
         }
         let frame=self.fishing.render_rod_frame(aim,hand);
         self.fishing.portrait_hook=if third && self.fishing.portrait_requested(){
@@ -1149,7 +1200,8 @@ mod tests {
         for hooked in [false,true] {
             let mut f=floating(Phase::Take);
             if hooked{f.action(true,true,None);}
-            f.snap_tangled();
+            f.snap_on_line(Some(3));
+            assert!(f.stop_waits && f.tangle_signal.is_some() && f.open_line().is_none());
             assert!(f.state==State::Broken && f.fight.is_none() && f.bite.is_none());
             assert!(f.hud(|_|String::new()).unwrap().title.contains("tangled"));
             assert_eq!(f.sounds.iter().filter(|s|matches!(s,Sound::Snap)).count(),1);

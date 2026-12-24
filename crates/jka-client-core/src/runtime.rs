@@ -148,8 +148,38 @@ impl LapRecorder {
     }
 }
 
+/// Optional world content that is only built during a full world upload. The
+/// app compares these with the requested settings, so a feature the resident
+/// world lacks is always reported as pending instead of silently not drawing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorldBuiltFeatures {
+    /// Promoted water pools (every r_oceanType except 0).
+    pub ocean: bool,
+    /// Coral reef (r_reef above 0).
+    pub reef: bool,
+    /// Simplified LODs of compiled BSP models (r_md3AutoLod).
+    pub bsp_model_lod: bool,
+}
+
+/// What the promoted water surface is doing right now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WaterSurfaceStatus {
+    /// Stock water is selected, or no world is loaded.
+    #[default]
+    Off,
+    Ready,
+    /// Shaders are still compiling; stock water draws until they are ready.
+    Compiling,
+    /// The loaded map has no water the promoted renderers can replace.
+    NoWater,
+    /// The selected renderer could not be built; stock water stays.
+    Failed,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct WorldUploadTimings {
+    /// Set by a full world upload; `None` when only materials were updated.
+    pub built: Option<WorldBuiltFeatures>,
     /// Gap-free laps through `load_map`/`build_world`, for locating the cost
     /// of the single blocking render-thread upload.
     pub segments: LapRecorder,
@@ -263,6 +293,8 @@ pub struct PhotoProgress {
 
 pub enum UserEvent {
     FishingWave(crate::ocean::FishingWaveSample),
+    /// The visible fish that answers a `RenderSnapshot::fish_claims` entry.
+    FishPicked(crate::renderer::marine_fish::FishPick),
     Update(crate::updater::Event),
     /// Credential Manager enumeration completes on a separate thread; the main
     /// window must not wait for it to show its first interactive frame.
@@ -342,6 +374,7 @@ pub enum UserEvent {
     },
     /// Original authored-sun removal calibration result (not static-sun relighting progress).
     BakedSunAutoStatus(crate::renderer::BakedSunAutoStatus),
+    WaterSurfaceStatus(WaterSurfaceStatus),
     BakedSunDirectionStatus(crate::renderer::BakedSunDirectionStatus),
     /// Targeted current-BSP acoustic preparation requested by `snd_restart`.
     /// This does not rebuild or upload the rendered world.

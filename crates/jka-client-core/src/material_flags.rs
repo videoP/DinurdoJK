@@ -1,14 +1,12 @@
 //! MaterialUniform's two independent flag namespaces: header.z and header.w.
 //! Each entry owns its bits in that word, including packed fields. Unlisted bits
 //! are unassigned. Add meanings here, never in a CPU writer or shader consumer.
-//! The same macro emits Rust values and ordinary WGSL constants; no overrides,
-//! runtime translation or additional pipeline identities are introduced.
+//! The Slang shaders repeat these values as literals (`MATERIAL_FLAG_*`).
 
 macro_rules! material_word {
-    ($entries:ident, $wgsl:ident; $(#[doc = $doc:literal] $name:ident = $value:literal;)*) => {
+    ($entries:ident; $(#[doc = $doc:literal] $name:ident = $value:literal;)*) => {
         $(#[doc = $doc] pub const $name: u32 = $value;)*
         pub const $entries: &[(&str, u32)] = &[$((stringify!($name), $name)),*];
-        const $wgsl: &str = concat!($("const ", stringify!($name), ": u32 = ", stringify!($value), "u;\n"),*);
         const _: () = {
             let mut used = 0u32;
             let mut i = 0;
@@ -23,7 +21,7 @@ macro_rules! material_word {
     };
 }
 
-material_word! { HEADER_Z, WGSL_Z;
+material_word! { HEADER_Z;
     /// RGB uses vertex color (rgbGen vertex/exactVertex).
     MATERIAL_FLAG_RGB_VERTEX = 0x00000001;
     /// Multiply by the implicit BSP lightmap.
@@ -90,7 +88,7 @@ material_word! { HEADER_Z, WGSL_Z;
     MATERIAL_FLAG_EXTRA_STATIC_LIGHTSTYLE = 0x80000000;
 }
 
-material_word! { HEADER_W, WGSL_W;
+material_word! { HEADER_W;
     /// Authored skybox stage.
     MATERIAL_FLAG_SKYBOX = 0x00000001;
     /// Eligible for automatic detail texture.
@@ -142,20 +140,3 @@ material_word! { HEADER_W, WGSL_W;
 }
 
 pub const MATERIAL_SURFACE_KIND_SHIFT: u32 = 8;
-
-/// Called only while preparing shader modules. WGSL parses these as `const`,
-/// so flags remain ordinary compile-time integers on every rendering path.
-pub fn shader_constants() -> &'static str {
-    static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SOURCE.get_or_init(|| format!("{WGSL_Z}{WGSL_W}const MATERIAL_SURFACE_KIND_SHIFT: u32 = {MATERIAL_SURFACE_KIND_SHIFT}u;\n"))
-}
-
-pub fn depth_shader() -> &'static str {
-    static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SOURCE.get_or_init(|| format!("{}\n{}", shader_constants(), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/depth_prepass.wgsl"))))
-}
-
-pub fn shadow_shader() -> &'static str {
-    static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SOURCE.get_or_init(|| format!("{}\n{}", shader_constants(), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/shadow.wgsl"))))
-}

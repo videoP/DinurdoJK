@@ -6,7 +6,7 @@ use super::{
 };
 use crate::renderer::{
     TransientLight,
-    screen_slang::SurfelShader,
+    screen_slang::{surfel_program, SurfelShader, SurfelVariant},
     lighting::{
         radiance_cascades::{
             live_transport::{LiveTransport, Output, Targets},
@@ -67,7 +67,7 @@ pub(in crate::renderer) struct RcLamp {
 }
 
 /// Lamps follow FX lights so the saber reservation keeps priority under the
-/// shared cap. live.wgsl sampled_light finds the ones in reach with LampTree.
+/// shared cap. `sampled_light` (surfel_live_*_generated.slang) finds the ones in reach with LampTree.
 fn append_lamps(out: &mut Vec<Light>, lamps: &[RcLamp]) {
     for lamp in lamps {
         if out.len() >= MAX_LIGHTS {
@@ -247,61 +247,6 @@ pub(in crate::renderer) fn has_dynamic_sources(lights: &[TransientLight], bright
     !light_list(&sources, lights, brightness).is_empty()
 }
 
-/// Extract just the shared scene ABI / hit utilities. No RC cache or interval
-/// functions are compiled into this entry. Binding groups separate the
-/// already-existing scene tables (0) from the Wicked cache (1).
-fn shader_source(core_source: &str) -> Result<String, String> {
-    use crate::renderer::rt_models::declaration;
-    let donor = include_str!("../radiance_cascades/trace.wgsl");
-    let mut out = String::from("enable wgpu_ray_query;\n");
-    out.push_str(crate::material_flags::shader_constants());
-    out.push_str(&core_source.replace("@group(0)", "@group(1)"));
-    out.push_str(include_str!("live.wgsl"));
-    for name in [
-        "RtAlphaVertex",
-        "RtAlphaGeometry",
-        "RtAlphaMaterial",
-        "RtAlphaTexture",
-    ] {
-        out.push('\n');
-        out.push_str(declaration(donor, &format!("struct {name} {{"))?);
-        out.push('\n');
-    }
-    for binding in 3..=12 {
-        let prefix = format!("@group(0) @binding({binding}) ");
-        let line = donor
-            .lines()
-            .find(|line| line.starts_with(&prefix))
-            .ok_or_else(|| format!("missing shared hit binding {binding}"))?;
-        out.push_str(line);
-        out.push('\n');
-    }
-    for name in [
-        "closest",
-        "v3",
-        "v2",
-        "texture_pixel",
-        "sample_material",
-        "sky_radiance",
-    ] {
-        out.push_str(declaration(donor, &format!("fn {name}("))?);
-        out.push('\n');
-    }
-    let alpha = include_str!("../../../rt_core.wgsl");
-    for name in [
-        "rt_tc_stretch_wave",
-        "rt_alpha_repeat_coord",
-        "rt_rgba_texel",
-        "rt_sample_rgba",
-        "rt_sample_alpha",
-        "rt_alpha_generated_uv",
-        "rt_alpha_candidate_blocks",
-    ] {
-        out.push_str(declaration(alpha, &format!("fn {name}("))?);
-        out.push('\n');
-    }
-    Ok(out)
-}
 /// Elements in one half-resolution placement plane (Wicked's DTid grid).
 fn placement_plane(size: [u32; 2]) -> u64 {
     u64::from(size[0].div_ceil(2)) * u64::from(size[1].div_ceil(2))
@@ -460,7 +405,7 @@ impl Live {
             return Err("surfel screen gather exceeds buffer/dispatch limit".into());
         }
         let atlas = Moments::supports_atlas(device, adapter);
-        let core_source = Moments::shader_source(atlas);
+        let variant = SurfelVariant { moments_atlas: atlas, image_format: wgpu::TextureFormat::Rgba16Float };
         let mut transport = transport_scene.filter(|_| matches!(atlas_source, Some(AtlasSource::Lightmap(..)))).and_then(|scene| {
             LiveTransport::new(device, scene).map_err(|error| eprintln!("[GI transport] unavailable, using surfels: {error}")).ok()
         });
@@ -469,7 +414,7 @@ impl Live {
         let core = Core::new(
             device,
             atlas,
-            &core_source,
+            variant,
             capacity,
             max_rays,
             256 * 1024 * 1024,
@@ -481,27 +426,25 @@ impl Live {
             }
             let receiver = match source {
                 AtlasSource::Lightmap(source, size) => {
-                    Atlas::new(device, &core_source, source, size, transport.is_some())?
+                    Atlas::new(device, variant, source, size, transport.is_some())?
                 }
                 AtlasSource::Material(world, density) => {
-                    Atlas::new_material(device, queue, &core_source, world, density)?
+                    Atlas::new_material(device, queue, variant, world, density)?
                 }
             };
             (Resolve::Atlas(receiver), "spawn_atlas_surfels", 2 * placement_plane(size) * 4)
         } else {
-            let screen = screen::Screen::new(device, adapter, &core_source, size, shaded)?;
+            let screen = screen::Screen::new(device, adapter, variant, size, shaded)?;
             let bytes = screen.bytes;
             (Resolve::Screen(screen), "spawn_surfels", bytes)
         };
-        let source = shader_source(&core_source)?;
-        let shader = crate::renderer::screen_slang::surfel_program(device, "Wicked surfel GI ray/placement adapter", SurfelShader::Live, source.clone());
+        let shader = surfel_program(SurfelShader::Live, variant);
         let trace = pipeline(device, &shader, "trace_surfel_rays");
         let mut entity_probes = probe_source.filter(|_| shaded && l.max_storage_buffers_per_shader_stage >= 18)
             .and_then(|probe_source| {
                 // Probe validation must never disable the existing world GI.
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let entity_shader = crate::renderer::screen_slang::surfel_program(device, "Surfel model probe transport", SurfelShader::Entity,
-                    format!("{source}\n{}", include_str!("entity_probes.wgsl")));
+                let entity_shader = surfel_program(SurfelShader::Entity, variant);
                 let probes = super::entity_probes::EntityProbes::new(device, &entity_shader, &probe_source, transport.is_some());
                 if let Some(error) = crate::renderer::block_on(scope.pop()) {
                     eprintln!("[SurfelGI] model probe setup failed: {error}");

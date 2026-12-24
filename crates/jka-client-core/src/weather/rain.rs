@@ -118,6 +118,8 @@ pub struct WeatherSurfaceUniform {
     pub wake_info: [f32; 4],
     pub wake_a: [[f32; 4]; WAKE_MAX_EVENTS],
     pub wake_b: [[f32; 4]; WAKE_MAX_EVENTS],
+    /// Hue of the water on the ground (acid rain), and how much of it, else zero.
+    pub water_tint: [f32; 4],
 }
 
 /// Frame environment the surface shaders need besides the rain state itself.
@@ -179,7 +181,7 @@ struct RainRenderUniform {
     look: [f32; 4],
 }
 
-const RAIN_MAX_WATER_VOLUMES: usize = 8;
+const RAIN_MAX_WATER_VOLUMES: usize = crate::ocean::optics::MAX_VOLUMES;
 
 // How quickly the camera's exposure settles when it walks under or out from cover.
 const CAMERA_EXPOSURE_SECONDS: f32 = 0.6;
@@ -283,8 +285,12 @@ pub struct RainSystem {
     pub density_scale: f32,
     /// Runtime-only RGB color selected by the legacy effect (acid rain).
     pub tint: [f32; 3],
-    /// Additional post-process atmosphere applied when legacy acid rain is selected.
+    /// 1 while legacy acid rain is the falling rain, else 0.
     pub acid_strength: f32,
+    /// `r_acidRainHaze`: the low open-sky height fog in the acid colour.
+    pub acid_haze: bool,
+    /// `r_acidRainFumes`: the blowing smoke sprites in the acid colour.
+    pub acid_fumes: bool,
     /// `r_we freeze`: keep rendering the current particles without advancing them.
     pub frozen: bool,
     pub surface_wetness: f32,
@@ -396,6 +402,8 @@ impl RainSystem {
             density_scale: 1.0,
             tint: [1.0; 3],
             acid_strength: 0.0,
+            acid_haze: true,
+            acid_fumes: true,
             frozen: false,
             surface_wetness: 0.0,
             puddle_amount: 0.0,
@@ -492,6 +500,7 @@ impl RainSystem {
                 }
             }
         }
+        let tint = if self.acid() { [self.tint[0], self.tint[1], self.tint[2], 1.0] } else { [0.0; 4] };
         let glass = self
             .glass
             .as_mut()
@@ -516,7 +525,19 @@ impl RainSystem {
             amount,
             forward.y,
             wind_lens,
+            tint,
         );
+    }
+
+    /// Legacy acid rain is falling; `tint` is then its colour (`r_acidRainColor`).
+    pub fn acid(&self) -> bool {
+        self.acid_strength > 0.001
+    }
+
+    /// Grey distance haze of ordinary rain. Acid rain draws its own vapour
+    /// instead (the open-sky height fog and smoke sprites).
+    pub fn haze_strength(&self) -> f32 {
+        if self.acid() { 0.0 } else { self.intensity.haze_strength() }
     }
 
     pub fn lens_glass_active(&self) -> bool {
@@ -892,6 +913,12 @@ impl RainSystem {
                 wake_b: std::array::from_fn(|i| {
                     environment.wake.get(i).map_or([0.0; 4], WakeEvent::packed_shape)
                 }),
+                water_tint: if self.acid() {
+                    let peak = self.tint.into_iter().fold(0.001, f32::max);
+                    [self.tint[0] / peak, self.tint[1] / peak, self.tint[2] / peak, 1.0]
+                } else {
+                    [0.0; 4]
+                },
             }),
         );
     }
@@ -1132,7 +1159,13 @@ impl RainSystem {
             Vec3::new(0.72, 0.80, 0.90)
         };
         let sun_color = Vec3::from_array(sun_color).max(Vec3::splat(0.05));
-        let lit = (base * 0.72 + sun_color * 0.28) * sun_scale;
+        // Acid drops keep their own colour: sunlight would wash it out, and a dim
+        // scene would hide it.
+        let lit = if self.acid() {
+            tint * sun_scale.max(0.6)
+        } else {
+            (base * 0.72 + sun_color * 0.28) * sun_scale
+        };
         let render = RainRenderUniform {
             appearance: [streak_length, streak_width, opacity, splash_size],
             splash: [splash_time, viewport_width.max(1) as f32, viewport_height.max(1) as f32, self.puddle_amount],
@@ -1190,10 +1223,7 @@ fn create_rain_haze_resources(device: &wgpu::Device) -> RainHazeResources {
             filtering_sampler_entry_compute(5),
         ],
     });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("JKA rain haze exposure shader"),
-        source: wgpu::ShaderSource::Wgsl(super::with_post_settings(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/rain_haze_mask.wgsl"))).into()),
-    });
+    let shader = crate::renderer::slang_source::no_module(device);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("JKA rain haze exposure pipeline layout"),
         bind_group_layouts: &[Some(&layout)],
@@ -1663,10 +1693,7 @@ fn create_rain_gpu_resources(
         &wind_noise_view,
         &wind_noise_sampler,
     );
-    let sim_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("JKA GPU rain compute shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/rain_sim.wgsl")).into()),
-    });
+    let sim_shader = crate::renderer::slang_source::no_module(device);
     let sim_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("JKA GPU rain simulation pipeline layout"),
         bind_group_layouts: &[Some(&sim_layout)],
@@ -1717,10 +1744,7 @@ fn create_rain_gpu_resources(
         bind_group_layouts: &[Some(camera_layout), Some(&render_layout)],
         immediate_size: 0,
     });
-    let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("JKA GPU rain render shader"),
-        source: wgpu::ShaderSource::Wgsl(super::with_weather_surface(include_str!("../rain.wgsl")).into()),
-    });
+    let render_shader = crate::renderer::slang_source::no_module(device);
 
     RainGpuResources {
         _collision_texture: collision_texture,
@@ -1842,32 +1866,8 @@ fn create_rain_splash_pipeline(
 }
 
 #[cfg(test)]
-pub mod layout_tests {
+mod tests {
     use super::*;
-    use std::mem::{offset_of, size_of};
-
-    /// Byte size and member offsets of a named WGSL struct, as naga lays it out.
-    pub fn wgsl_struct_layout(source: &str, name: &str) -> (u32, Vec<(String, u32)>) {
-        let module = wgpu::naga::front::wgsl::parse_str(source)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
-        let (_, ty) = module
-            .types
-            .iter()
-            .find(|(_, ty)| 
-eform>());
-        let (particle, _) = wgsl_struct_layout(source, "RainParticle");
-        assert_eq!(particle as usize, size_of::<RainParticle>());
-        let (masks, members) = wgsl_struct_layout(source, "WaterMasks");
-        assert_eq!(masks as usize, size_of::<RainWaterMasks>());
-        for (name, rust_offset) in [
-            ("ranges", offset_of!(RainWaterMasks, ranges)),
-            ("bounds", offset_of!(RainWaterMasks, bounds)),
-            ("tiles", offset_of!(RainWaterMasks, tiles)),
-            ("triangles", offset_of!(RainWaterMasks, triangles)),
-        ] {
-            assert_eq!(offset_of_member(&members, name) as usize, rust_offset, "{name}");
-        }
-    }
 
     #[test]
     fn rain_glass_wind_is_projected_into_lens_space() {

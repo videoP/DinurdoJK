@@ -26,11 +26,15 @@ impl App {
         let typing = self.overlay == OverlayMode::Chat;
         let fade_ms = f64::from(settings.fade_time.max(0.5)) * 1000.0;
         let history_ms = f64::from(settings.history_time.max(settings.fade_time)) * 1000.0;
-        let recent_from = self.chat_lines.len().saturating_sub(usize::from(settings.history_lines));
+        // The tabs above the typing field filter what is shown while typing.
+        let tab = if typing { self.chat_tabs.tab } else { Default::default() };
+        let count = self.chat_lines.iter().filter(|line| tab.shows(line)).count();
+        let recent_from = count.saturating_sub(usize::from(settings.history_lines));
         let translation_display = self.chat_translation.settings.display;
         let chat_lines = self
             .chat_lines
             .iter()
+            .filter(|line| tab.shows(line))
             .enumerate()
             .filter_map(|(index, line)| {
                 let age_ms = match (demo_now, line.demo_elapsed_ms) {
@@ -160,6 +164,7 @@ impl App {
             self.chat_lines.push_back(ChatRecord {
                 text: entry.text.clone(),
                 team: entry.kind == DemoConsoleKind::TeamChat,
+                private: crate::streamer::is_private_message(&entry.text),
                 created: now,
                 demo_elapsed_ms: Some(f64::from(entry.elapsed_ms)),
                 chat_id: None,

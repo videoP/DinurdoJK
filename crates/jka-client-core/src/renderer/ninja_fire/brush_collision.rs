@@ -1,9 +1,10 @@
 //! BSP provider for the collision alpha of Fluid Ninja's MeshField capture.
 //! UE reads the scene distance field on the GPU (Ninja_SDF_ReadAndPaint); JKA
 //! has no distance field, so the solid brushes stand in for it and the
-//! per-texel work runs in a compute pass (`brush_capture.wgsl`). The CPU only
+//! per-texel work runs in a compute pass (`ninja_brush_capture.slang`). The CPU only
 //! picks the brushes near the field, when the field moves. `pack_brushes`
 //! and `BrushBuffer` are shared with the particle pools (`embers.rs`).
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use std::mem::size_of;
 
 use glam::Vec3;
@@ -104,10 +105,7 @@ impl CapturePipeline {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Ninja flame brush capture"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("brush_capture.wgsl").into()),
-        });
+        let module = SlangSource::new(slang_file!("effects/ninja_brush_capture")).compute(device, "capture_main");
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Ninja flame brush capture"),
             layout: Some(&pipeline_layout),

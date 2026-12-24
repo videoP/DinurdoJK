@@ -381,7 +381,7 @@ impl OceanGpu {
 impl OceanGpu {
     /// The ShoreBreak lip and curl, drawn right after the Tidewater water in
     /// the same pass. Returns the draw count.
-    pub fn draw_tidewater_shore<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: u8) -> u32 {
+    pub fn draw_tidewater_shore<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, admitted: crate::ocean::OceanSlotMask) -> u32 {
         self.tidewater.as_ref().map_or(0, |r| r.shore.draw(pass, &r.slots, admitted))
     }
 }
@@ -600,7 +600,7 @@ impl Shore {
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         slots: &'a [Option<Slot>],
-        admitted: u8,
+        admitted: crate::ocean::OceanSlotMask,
     ) -> u32 {
         let (Some(sim), Some(p), Some((index, _))) = (&self.active, &self.programs, self.pool)
         else {

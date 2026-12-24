@@ -1,5 +1,6 @@
 //! Renderer-owned molten mesh splashes. The same validated baked clip as blood,
 //! but the lava rupture clock owns the lifetime and the lava shader owns colour.
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use super::{FlameBurst, BUBBLE_VENTS};
 use crate::ninja_blood_air::spurt::Clip;
 use bytemuck::{Pod, Zeroable};
@@ -216,10 +217,7 @@ impl LavaSpurts {
             // but never imports the full material graph or acid entry points.
             // Compile separately so a splash-specific failure cannot disable the lava sheet.
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Ninja lava splash"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("spurt.wgsl").into()),
-            });
+            let shader = SlangSource::new(slang_file!("effects/ninja_lava_spurt"));
             let surface = pipeline(device, layout, &shader, target.0, target.2, false, diagnostic_depth);
             let glow = pipeline(device, layout, &shader, target.1, target.2, true, false);
             if let Err(error) = jka_river::river_ninja::checked_scope(scope) {
@@ -272,15 +270,16 @@ impl LavaSpurts {
     }
 }
 
-fn pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule,
+fn pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &SlangSource,
     format: wgpu::TextureFormat, samples: u32, glow: bool, diagnostic_depth: bool) -> wgpu::RenderPipeline {
     let vertices = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
     let instances = wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4];
+    let fragment = if glow { "lava_spurt_glow" } else { "lava_spurt_fragment" };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(if glow { "Ninja lava splash glow" } else { "Ninja lava splash surface" }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: shader, entry_point: Some("lava_spurt_vertex"),
+            module: &shader.vertex(device, "lava_spurt_vertex"), entry_point: Some("lava_spurt_vertex"),
             buffers: &[
                 Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex, attributes: &vertices }),
@@ -297,7 +296,7 @@ fn pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu:
         }),
         multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
         fragment: Some(wgpu::FragmentState {
-            module: shader, entry_point: Some(if glow { "lava_spurt_glow" } else { "lava_spurt_fragment" }),
+            module: &shader.fragment(device, fragment), entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
         }),

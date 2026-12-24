@@ -52,7 +52,6 @@ pub struct HudSegment {
 
 #[derive(Debug, Default)]
 struct JobSegments {
-    slang_requested: bool,
     outer: HudSegment,
     nested: Vec<HudSegment>,
     /// Known logical work in later passes, not yet assigned concrete slots.
@@ -75,8 +74,8 @@ impl WorldPipelineStageSnapshot {
         self.reused + self.built + self.unconfirmed
     }
 
-    pub(super) fn queue_job(&mut self, id: u64, slang_requested: bool) {
-        self.jobs.insert(id, JobSegments { slang_requested, ..Default::default() });
+    pub(super) fn queue_job(&mut self, id: u64) {
+        self.jobs.insert(id, JobSegments::default());
     }
 
     pub(super) fn remove_job(&mut self, id: u64) {
@@ -205,7 +204,6 @@ pub fn record_naga_input() {
         if let Some(job) = local.borrow().as_ref() {
             let mut burst = job.burst.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(segments) = burst.jobs.get_mut(&job.id) {
-                if !segments.slang_requested { return; }
                 let segment = match job.current {
                     Some(index) => &mut segments.nested[index],
                     None => &mut segments.outer,
@@ -520,11 +518,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_stays_on_the_actual_segment_and_respects_requested_mode() {
+    fn fallback_stays_on_the_actual_segment() {
         use wgpu::hal::djk_shader_progress::Inputs;
         let burst = BurstWorldProgress::default();
-        burst.lock().unwrap().queue_job(1, true);
-        burst.lock().unwrap().queue_job(2, false);
+        burst.lock().unwrap().queue_job(1);
+        burst.lock().unwrap().queue_job(2);
         {
             let _job = WorldJobProgressGuard::begin(Arc::clone(&burst), 1);
             let first = WorldPipelineStageGuard::begin(1, 2);
@@ -541,7 +539,7 @@ mod tests {
         }
         {
             let _job = WorldJobProgressGuard::begin(Arc::clone(&burst), 2);
-            record_shader_inputs(Inputs { naga: 2, slang: 0, unknown: 0 });
+            record_shader_inputs(Inputs { naga: 0, slang: 2, unknown: 0 });
         }
         let mut state = burst.lock().unwrap();
         state.finish_job(1);
@@ -556,8 +554,8 @@ mod tests {
     #[test]
     fn generic_job_marks_only_its_own_segment() {
         let burst = BurstWorldProgress::default();
-        burst.lock().unwrap().queue_job(1, true);
-        burst.lock().unwrap().queue_job(2, true);
+        burst.lock().unwrap().queue_job(1);
+        burst.lock().unwrap().queue_job(2);
         {
             let _job = WorldJobProgressGuard::begin(Arc::clone(&burst), 2);
             record_naga_input();
@@ -571,7 +569,7 @@ mod tests {
     #[test]
     fn announced_work_is_counted_once_and_unused_reservations_are_removed() {
         let burst = BurstWorldProgress::default();
-        burst.lock().unwrap().queue_job(1, true);
+        burst.lock().unwrap().queue_job(1);
         {
             let _job = WorldJobProgressGuard::begin(Arc::clone(&burst), 1);
             reserve_world_pipeline_work(5);
@@ -596,7 +594,7 @@ mod tests {
     #[test]
     fn later_discovery_adds_only_new_work() {
         let burst = BurstWorldProgress::default();
-        burst.lock().unwrap().queue_job(1, false);
+        burst.lock().unwrap().queue_job(1);
         let _job = WorldJobProgressGuard::begin(Arc::clone(&burst), 1);
         reserve_world_pipeline_work(2);
         let pass = ParallelWorldPipelinePass::begin(2).unwrap();
@@ -613,7 +611,7 @@ mod tests {
     #[test]
     fn burst_retains_completed_passes_and_drops_only_cancelled_work() {
         let burst = BurstWorldProgress::default();
-        burst.lock().unwrap().queue_job(1, true);
+        burst.lock().unwrap().queue_job(1);
         {
             let _job = WorldJobProgressGuard::begin(Arc::clone(&burst), 1);
             WorldPipelineStageGuard::begin(1, 2).finish("first", &1, true);
@@ -629,7 +627,7 @@ mod tests {
             // Cancel before the remaining two PSOs.
         }
         assert_eq!(burst.lock().unwrap().total, 3);
-        burst.lock().unwrap().queue_job(2, true);
+        burst.lock().unwrap().queue_job(2);
         {
             let _job = WorldJobProgressGuard::begin(Arc::clone(&burst), 2);
             WorldPipelineStageGuard::begin(1, 1).finish("third", &1, false);

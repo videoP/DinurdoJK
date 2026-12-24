@@ -7,7 +7,7 @@ pub mod move_lean;
 pub mod source_vtf;
 pub mod assets;
 pub use assets::types::EMOTE_GROUND_SHIFT_MAX;
-pub use assets::loading::{PlayerMediaSource, PlayerMediaPrepared};
+pub use assets::loading::{GameplayModelRequest, PlayerMediaSource, PlayerMediaPrepared};
 pub mod attachments;
 pub mod breath;
 pub mod bodies;

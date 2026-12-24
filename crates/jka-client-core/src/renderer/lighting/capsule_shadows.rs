@@ -220,7 +220,6 @@ struct ReceiverPipeline {
     pipeline: Option<wgpu::RenderPipeline>,
 }
 struct Gpu {
-    shader_input_mode: u8,
     format: wgpu::TextureFormat,
     samples: u32,
     width: u32,
@@ -1156,7 +1155,6 @@ impl CapsuleShadows {
         frame: &CapsuleFrame,
         models: &DynamicModelRenderer,
         camera_bind: &wgpu::BindGroup,
-        shader_input_mode: u8,
         rt_models: Option<&crate::renderer::rt_models::RtModelReceivers>,
         sun_map: Option<(Mat4, Vec3)>,
         current_csm: Option<&CapsuleSunCascades>,
@@ -1174,14 +1172,6 @@ impl CapsuleShadows {
             self.gpu = Some(Gpu::new(device, format, samples, width, height));
         }
         let g = self.gpu.as_mut().unwrap();
-        // Compiler changes invalidate only the lazily built PSOs. Keep the
-        // receiver/half-res textures, buffers and per-model asset cache.
-        if g.shader_input_mode != shader_input_mode {
-            g.shader_input_mode = shader_input_mode;
-            g.receiver_pipelines = Default::default();
-            g.maps = None;
-            g.maps_failed = false;
-        }
         let current_csm = current_csm.filter(|_| frame.groups.iter().any(|g| g.lights[..g.span[3] as usize].iter().any(|l| l.source[3] >= 2.0 && l.params[0] > 0.001)));
         let tiles = TileList::new(frame, width, height);
         let origin = tiles
@@ -1637,7 +1627,6 @@ impl Gpu {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
         );
         Self {
-            shader_input_mode: 0,
             format,
             samples,
             width,
@@ -1657,12 +1646,7 @@ impl Gpu {
     fn ensure_maps(&mut self, device: &wgpu::Device) -> bool {
         if self.maps.is_some() { return true; }
         if self.maps_failed { return false; }
-        let result = if self.shader_input_mode == 5 {
-            MapsGpu::new(device, self.format, self.samples, self.width, self.height)
-        } else {
-            Err(format!("needs Slang shader input (mode 5), current {}", self.shader_input_mode))
-        };
-        match result {
+        match MapsGpu::new(device, self.format, self.samples, self.width, self.height) {
             Ok(maps) => {
                 eprintln!("[CAPSULE SHADER] character shadow maps: Slang evaluate/gather/composite");
                 self.maps = Some(maps);

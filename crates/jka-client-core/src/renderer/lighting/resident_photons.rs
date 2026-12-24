@@ -2,8 +2,10 @@
 //! Only special-material IDs and final receiver irradiance cross to the CPU.
 use super::{GpuTrace, Ray, Vec3, AtomicBool, Ordering};
 use crate::renderer::lighting::direct_bake_submit_guard;
+use crate::renderer::slang_source::{slang_file, SlangSource};
+use blue_water_gpu::shader_host::entry::{acceleration_structure, read, uniform, write};
 use wgpu::{BufferUsages as U, util::DeviceExt};
-const SHADER:&str=include_str!("resident_photons.wgsl");
+const SHADER:&str=slang_file!("lighting/direct_bake_photons");
 const TRACE_BATCH:usize=32768;
 // Bound expensive gather dispatches so surface configuration can drain work.
 pub(in crate::renderer::lighting::lightmap_sun) const GATHER_BATCH:usize=65536;
@@ -46,9 +48,15 @@ impl Backend {
         if normals.len() as u64*16>u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size){return Err("resident photon normals exceed device limit".into());}
         let normal_data:Vec<_>=if normals.is_empty(){vec![[0.0f32;4]]}else{normals.iter().map(|n|n.extend(0.0).to_array()).collect()};
         let validation=d.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("resident direct photons"),source:wgpu::ShaderSource::Wgsl(SHADER.into())});
-        let pipeline=|entry:&str|d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some(entry),layout:None,module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache:None});
-        let backend=Self{emit:pipeline("emit_main"),patch:pipeline("patch_main"),link:pipeline("link_main"),compact:pipeline("compact_main"),gather:pipeline("gather_main"),normals:upload(d,"photon caster normals",bytemuck::cast_slice(&normal_data),U::STORAGE),has_special};
+        let shader=SlangSource::new(SHADER);
+        let pipeline=|entry:&str,entries:&[wgpu::BindGroupLayoutEntry]|shader.compute_pipeline(d,entry,entry,entries);
+        let backend=Self{
+            emit:pipeline("emit_main",&[acceleration_structure(0),read(1),read(2),write(3),write(4),uniform(5)]),
+            patch:pipeline("patch_main",&[write(3),read(9)]),
+            link:pipeline("link_main",&[write(3),uniform(5),write(6),write(8)]),
+            compact:pipeline("compact_main",&[write(3),write(6),write(7),write(8)]),
+            gather:pipeline("gather_main",&[write(3),uniform(5),write(6),write(7),write(8),read(10),write(11)]),
+            normals:upload(d,"photon caster normals",bytemuck::cast_slice(&normal_data),U::STORAGE),has_special};
         if let Some(error)=crate::renderer::block_on(validation.pop()){return Err(format!("resident photon shader validation: {error}"));}Ok(backend)
     }
 }

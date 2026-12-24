@@ -22,14 +22,6 @@ use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 const SLANG: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3_impostor.slang"));
-/// Required by the descriptor; used only if the Slang compile falls back, and then never marked ready.
-const FALLBACK_WGSL: &str = "
-@vertex fn vs_impostor() -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 2.0, 1.0); }
-@fragment fn fs_impostor() -> @location(0) vec4f { discard; return vec4f(0.0); }
-struct P { @location(0) d: f32, @location(1) m: vec2f, @location(2) r: vec4f };
-@fragment fn fs_impostor_prepass() -> P { discard; var p: P; return p; }
-@fragment fn fs_wireframe() -> @location(0) vec4f { discard; return vec4f(0.0); }
-";
 const CAMERA: &[u32] = &[0, 1, 2, 3, 4];
 /// Group 1: the material slots of model_camera.slang / model_lighting_interface.slang plus the two atlases and
 /// the fitted-card data.
@@ -130,9 +122,7 @@ impl StaticImpostorPass {
             bind_group_layouts: &[Some(camera), Some(&material_layout), None, None, Some(lighting)],
             immediate_size: 0,
         });
-        let fallback = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA static impostor fallback"), source: wgpu::ShaderSource::Wgsl(FALLBACK_WGSL.into()),
-        });
+        let no_module = crate::renderer::slang_source::no_module(device);
         let dummy = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("JKA static impostor unused base texture"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
@@ -141,7 +131,7 @@ impl StaticImpostorPass {
         let card_indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("JKA static impostor card indices"), contents: bytemuck::cast_slice(&CARD_INDICES), usage: wgpu::BufferUsages::INDEX,
         });
-        Self { material_layout, layout, fallback, color: None, prepass: None, wire: None, arrays: None, instances: None,
+        Self { material_layout, layout, fallback: no_module, color: None, prepass: None, wire: None, arrays: None, instances: None,
             count: 0, draw: false, frame: 0, scratch: Vec::new(), dummy, card_indices }
     }
 }

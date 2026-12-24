@@ -184,7 +184,7 @@ pub(super) fn lamps(geometry: &Geometry, common: Option<u64>, key: &Key) -> Opti
     let mut counts = page_counts(&key.local_sizes, key.locals.len().min(super::super::lightmap_local::MAX_LAYERS)+3)?;
     counts.extend(page_counts(&key.local_total_sizes, 3)?);
     let adaptive=!super::local_photons::is_photon(key.local_method) && super::adaptive_sun::enabled(key.cached_texel,key.aa,key.debug_layers);
-    let photon_version=if key.local_method==7 {super::super::cache_compat::fingerprint(&[include_bytes!("local_photons.rs"),include_bytes!("direct_gpu.rs"),include_bytes!("resident_photons.rs"),include_bytes!("resident_photons.wgsl")])} else if super::local_photons::is_photon(key.local_method) {super::super::cache_compat::fingerprint(&[include_bytes!("local_photons.rs")])} else if key.local_method==2 {super::super::cache_compat::fingerprint(&[include_bytes!("direct_gpu.rs")])} else if key.local_method==3 {super::super::cache_compat::fingerprint(&[include_bytes!("direct_gpu.rs"),include_bytes!("path_traced_direct.rs"),include_bytes!("path_traced_direct.wgsl")])} else {0};
+    let photon_version=if key.local_method==7 {super::super::cache_compat::fingerprint(&[include_bytes!("local_photons.rs"),include_bytes!("direct_gpu.rs"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_rays.slang"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_fixture.slang"),include_bytes!("resident_photons.rs"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_photons.slang")])} else if super::local_photons::is_photon(key.local_method) {super::super::cache_compat::fingerprint(&[include_bytes!("local_photons.rs")])} else if key.local_method==2 {super::super::cache_compat::fingerprint(&[include_bytes!("direct_gpu.rs"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_rays.slang"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_fixture.slang")])} else if key.local_method==3 {super::super::cache_compat::fingerprint(&[include_bytes!("direct_gpu.rs"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_rays.slang"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_fixture.slang"),include_bytes!("path_traced_direct.rs"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_paths.slang")])} else {0};
     let mut file=file_key(geometry, common, "lamps", &format!("{:?} {:?} {:?} {:016x} aa={} normals={} terminator={} adaptive={adaptive} local-source-index-v1 method={} photon={photon_version:016x}", key.local_sizes, key.local_total_sizes, key.locals, key.lamp_shape_hash, key.aa, key.normals, key.terminator,key.local_method), counts)?;
     if adaptive {file.variable_pages=key.local_total_sizes.len();}
     Some(file)
@@ -201,9 +201,9 @@ pub(super) fn fixture(geometry: &Geometry, common: Option<u64>, key: &Key,
     let shape = key.local_shapes.get(li)?;
     static BACKEND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let backend = *BACKEND.get_or_init(|| super::super::cache_compat::fingerprint(&[
-        include_bytes!("local_photons.rs"), include_bytes!("direct_gpu.rs"),
-        include_bytes!("resident_photons.rs"), include_bytes!("resident_photons.wgsl"),
-        include_bytes!("path_traced_direct.rs"), include_bytes!("path_traced_direct.wgsl"),
+        include_bytes!("local_photons.rs"), include_bytes!("direct_gpu.rs"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_rays.slang"),include_bytes!("../../shader_modules/slang/lighting/direct_bake_fixture.slang"),
+        include_bytes!("resident_photons.rs"), include_bytes!("../../shader_modules/slang/lighting/direct_bake_photons.slang"),
+        include_bytes!("path_traced_direct.rs"), include_bytes!("../../shader_modules/slang/lighting/direct_bake_paths.slang"),
     ]));
     let inputs = format!("fixture-v1 {product} page={page} sizes={sizes:?} texel={} index={index} light={light:?} shape={shape:?} aa={} normals={} terminator={} method={} hardware={hardware} backend={backend:016x}", key.cached_texel,key.aa,key.normals,key.terminator,key.local_method);
     file_key(geometry, common, "fixtures", &inputs, page_counts(sizes, 1)?)

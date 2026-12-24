@@ -65,6 +65,22 @@ impl Fishing {
                     key("fish_cast")
                 );
             }
+            // One stroke each way for as long as the button is held.
+            State::Flying if self.whip.held => {
+                let e = self.aerial.e;
+                hud.title = if e < 0.88 { "FORWARD CAST" } else if e < 1.45 { "PULL BACK NOW" } else { "LINE FALLING" }.into();
+                hud.power = Some((e / 1.45).min(1.0));
+                hud.line = self.aerial.carry;
+                hud.detail = if self.aerial.quality < 0.5 {
+                    "Weak stroke - wait for the line to straighten"
+                } else if self.dry_fly() && self.wet > 0.35 {
+                    "Fly still wet - keep casting to dry it"
+                } else if self.rod == RodKind::Fly {
+                    "Pull back for more line     Release to shoot"
+                } else {
+                    "Pull back again     Release to lay it down"
+                }.into();
+            }
             _ if self.notice_t > 0.0 => {
                 hud.title = self.notice.into();
                 hud.warning = self.state == State::Broken;
@@ -78,7 +94,7 @@ impl Fishing {
                 hud.detail = if self.aerial.room < 0.99 {
                     "No room behind for a full back cast".into()
                 } else {
-                    "Release when the line is straight behind you".into()
+                    "Push the mouse forward, or release".into()
                 };
             }
             State::Flying if self.rod == RodKind::Fly && !self.aerial.signalled => {
@@ -99,7 +115,7 @@ impl Fishing {
                     hud.detail = format!(
                         "{}   {}     {}   Tackle",
                         key("fish_cast"),
-                        if self.rod.casts_line() { "Hold for the back cast" } else { "Hold to cast" },
+                        if self.rod.casts_line() { "Hold and whip the mouse" } else { "Hold to cast" },
                         key("fish_cycle")
                     );
                 }
@@ -114,6 +130,11 @@ impl Fishing {
                     }
                 } else if self.water.is_some_and(|w| w.depth < 0.25) {
                     hud.title = "TOO SHALLOW".into();
+                } else if self.dry_fly() && self.wet > 0.6 {
+                    hud.title = "THE FLY IS SOAKED".into();
+                    if self.hints {
+                        hud.detail = "False cast to dry it".into();
+                    }
                 } else if self.rod.casts_line() {
                     hud.title = if self.tackle == Tackle::SinkingLure {
                         format!("Fly depth   {:.1} m", self.lure_depth())
@@ -124,7 +145,7 @@ impl Fishing {
                         hud.detail = if !self.can_pick_up() {
                             format!("{}   Strip line in", key("fish_cast"))
                         } else {
-                            format!("{}   Pick up and cast again", key("fish_cast"))
+                            format!("{}   Cast again     Lift the rod to twitch", key("fish_cast"))
                         };
                     }
                 } else if self.tackle == Tackle::SinkingLure {
@@ -159,6 +180,8 @@ impl App {
             catch: catch.map(|(i, kg)| fish(i, kg)),
             forced: f.forced_catch,
             best: f.new_best,
+            rod: f.rod.wire() as usize,
+            lure: usize::from(f.tackle == Tackle::SinkingLure),
             record: catch.map_or(0.0, |(i, _)| f.best[i]),
             slots: f.sling().map(|word| {
                 let (i, q) = unpack_fish(word)?;
@@ -216,6 +239,15 @@ impl App {
                         if self.fishing.catch.is_none() {
                             self.set_overlay(OverlayMode::None);
                         }
+                    }
+                    Some(Action::Rod(rod)) => {
+                        self.fishing.set_tackle(RodKind::from_wire(rod as u8), self.fishing.tackle);
+                        self.publish_transient_ui();
+                    }
+                    Some(Action::Lure(lure)) => {
+                        let tackle = if lure == 1 { Tackle::SinkingLure } else { Tackle::Bobber };
+                        self.fishing.set_tackle(self.fishing.rod, tackle);
+                        self.publish_transient_ui();
                     }
                     None => {}
                 }

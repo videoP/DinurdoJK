@@ -69,7 +69,7 @@ fn main() {
         let blood_dir = private.join("blood");
         if blood_dir.is_dir() {
             println!("cargo:rerun-if-changed={}", blood_dir.display());
-            if blood_dir.join("engine.wgsl").is_file() {
+            if private.join("slang/material/blood.slang").is_file() {
                 println!("cargo:rustc-cfg=djk_ninja_blood_engine");
             }
         }

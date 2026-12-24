@@ -1,5 +1,5 @@
 //! CPU fishing rules ported from Tidewater Bites.js, CatchMinigame.js, Game.js (MIT).
-use super::{species::SPECIES, Species};
+use super::{approach::APPROACH_SECONDS, species::SPECIES, Species};
 use glam::Vec3;
 
 #[derive(Clone, Copy)]
@@ -151,10 +151,10 @@ pub(super) enum Move { Rest, Run, Cut, Circle, Dive, Rush, Shake, Rise, Air }
 enum Style { Dart, Sprint, Dive, Jump, Heavy }
 fn style(species: usize) -> Style {
     match SPECIES[species].name {
-        "Tarpon" | "Mahi-mahi" | "Houndfish" | "Striped mullet" => Style::Jump,
-        "Crevalle jack" | "Great barracuda" | "Blackfin tuna" => Style::Sprint,
-        "Nassau grouper" | "Stoplight parrotfish" => Style::Heavy,
-        "Hogfish" | "Red snapper" | "Yellowtail snapper" => Style::Dive,
+        "Ocean sunfish" => Style::Jump,
+        "Black durgon" | "Scrawled filefish" => Style::Sprint,
+        "Napoleon wrasse" | "Queen parrotfish" => Style::Heavy,
+        "Redcoat" | "Hawaiian bigeye" | "Queen angelfish" => Style::Dive,
         _ => Style::Dart,
     }
 }
@@ -496,13 +496,15 @@ impl Fight {
 
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) enum Phase{Wait,Nibble,Take}
+pub(super) enum Phase{Wait,Approach,Nibble,Take}
 /// While waiting, `t` is a random amount of luck that `bite_rate` uses up, which
 /// gives every moment the same chance of a bite. Afterwards it is in seconds.
-pub(super) struct Bite{pub phase:Phase,t:f32,age:f32,technique:Technique,pulse:f32,nibbles:u32,pub species:usize,pub kg:f32,pub rig:Rig}
+pub(super) struct Bite{pub phase:Phase,t:f32,age:f32,technique:Technique,pulse:f32,nibbles:u32,pub species:usize,pub kg:f32,pub rig:Rig,
+    /// 1 for tackle riding as it should, less for a waterlogged fly.
+    pub ride:f32}
 impl Bite{
     fn luck(rng:&mut Rng)->f32{-(1.0-rng.next()*0.98).ln()}
-    pub fn new(rng:&mut Rng)->Self{Self{phase:Phase::Wait,t:Self::luck(rng),age:0.0,technique:Technique::new(),pulse:0.0,nibbles:0,species:0,kg:0.0,rig:Rig::default()}}
+    pub fn new(rng:&mut Rng)->Self{Self{phase:Phase::Wait,t:Self::luck(rng),age:0.0,technique:Technique::new(),pulse:0.0,nibbles:0,species:0,kg:0.0,rig:Rig::default(),ride:1.0}}
     /// A fly that lands softly is taken for food at first and then ignored; a
     /// line slapped on the water puts the fish down.
     pub fn presented(mut self,rig:Rig,quality:f32)->Self{
@@ -526,11 +528,12 @@ impl Bite{
     pub fn work(&mut self,dt:f32,pull:f32,drop:f32,jig:bool) {
         if self.phase==Phase::Wait {self.technique.step(dt,pull,drop,jig);}
     }
-    pub fn approaching(&self)->bool {self.phase==Phase::Nibble && self.pulse<0.0}
+    pub fn approaching(&self)->bool {self.phase==Phase::Approach || self.phase==Phase::Nibble && self.pulse<0.0}
     pub fn approach(&self)->f32 {
         // Enter once from outside. Between tentative bites the fish makes
         // shorter excursions, closing again before the next contact.
         if self.phase==Phase::Take {return 1.0}
+        if self.phase==Phase::Approach {return 0.0}
         if self.pulse<0.0 {return smooth(-2.4,0.0,self.pulse)}
         1.0-0.48*smooth(0.8,1.7,self.pulse)*smooth(0.0,0.45,self.t)
     }
@@ -539,12 +542,15 @@ impl Bite{
         if self.phase==Phase::Wait {
             // Current depth and habitat apply, not those at the splashdown.
             self.age+=dt;
-            if self.age>self.rig.settle {self.t-=dt*bite_rate(h,hour)*self.technique.appeal();}
+            let rate=bite_rate(h,hour)*self.technique.appeal()*self.ride;
+            // The approach comes out of the wait, so bites are no rarer for it.
+            if self.age>self.rig.settle&&rate>0.0 {self.t-=dt/(1.0/rate-APPROACH_SECONDS).max(1.0);}
         }else{self.t-=dt;}
-        match self.phase{Phase::Nibble=>{*dip=(self.pulse.clamp(0.0,1.0)*std::f32::consts::PI).sin().max(0.0)*0.45;self.pulse+=dt*3.2},Phase::Take=>*dip+=(1.4-*dip)*(1.0-(-dt*14.0).exp()),Phase::Wait=>*dip=(*dip-dt*3.0).max(0.0)}
+        match self.phase{Phase::Nibble=>{*dip=(self.pulse.clamp(0.0,1.0)*std::f32::consts::PI).sin().max(0.0)*0.45;self.pulse+=dt*3.2},Phase::Take=>*dip+=(1.4-*dip)*(1.0-(-dt*14.0).exp()),Phase::Wait|Phase::Approach=>*dip=(*dip-dt*3.0).max(0.0)}
         if self.t>0.0{return(false,false)}
         match self.phase{
-            Phase::Wait=>{let Some(i)=pick(h,hour,deep,self.rig.light,rng)else{self.t=Self::luck(rng);return(false,false)};self.species=i;let small=SPECIES[i].kg[0];self.kg=small+(roll(i,deep,rng)-small)*(1.0-0.4*self.rig.light);self.phase=Phase::Nibble;self.nibbles=if self.rig.single_take{1}else{1+(rng.next()*3.0).floor() as u32};self.t=1.45+rng.next()*0.8;self.pulse=-2.4;},
+            Phase::Wait=>{let Some(i)=pick(h,hour,deep,self.rig.light,rng)else{self.t=Self::luck(rng);return(false,false)};self.species=i;let small=SPECIES[i].kg[0];self.kg=small+(roll(i,deep,rng)-small)*(1.0-0.4*self.rig.light);self.phase=Phase::Approach;self.nibbles=if self.rig.single_take{1}else{1+(rng.next()*3.0).floor() as u32};self.t=APPROACH_SECONDS;},
+            Phase::Approach=>{self.phase=Phase::Nibble;self.t=1.45+rng.next()*0.8;self.pulse=-2.4;},
             Phase::Nibble=>{self.nibbles-=1;self.pulse=0.0;if self.nibbles>0{self.t=0.6+rng.next()*1.0;}else{self.phase=Phase::Take;self.t=(2.4-SPECIES[self.species].fight*0.5)*self.rig.window;return(true,false)}},
             Phase::Take=>{*self=Self::new(rng);return(false,true)}
         }(false,false)
@@ -560,12 +566,12 @@ mod line_tests {
         assert_eq!(deep_lure_bias(8.0,1.0),0.0);
         assert_eq!(deep_lure_bias(8.0,30.0),1.0);
         let habitat=[0.0,0.0,0.0,0.6,1.0];
-        let jack=&SPECIES[11];let grunt=&SPECIES[4];
-        assert!(weight(jack,habitat,12.0,1.0)>weight(jack,habitat,12.0,0.0));
-        assert!(weight(grunt,habitat,12.0,1.0)<weight(grunt,habitat,12.0,0.0));
+        let large=&SPECIES[22];let small=&SPECIES[4];
+        assert!(weight(large,habitat,12.0,1.0)>weight(large,habitat,12.0,0.0));
+        assert!(weight(small,habitat,12.0,1.0)<weight(small,habitat,12.0,0.0));
         let mut a=Rng(123);let mut b=a;
-        let shallow=roll(15,0.0,&mut a);let deep=roll(15,1.0,&mut b);
-        assert!(deep>shallow && deep<=SPECIES[15].kg[1]);
+        let shallow=roll(22,0.0,&mut a);let deep=roll(22,1.0,&mut b);
+        assert!(deep>shallow && deep<=SPECIES[22].kg[1]);
     }
     fn worked(seconds:f32,jig:bool,motion:impl Fn(f32)->(f32,f32))->Technique{
         let mut t=Technique::new();let dt=1.0/60.0;
@@ -591,6 +597,18 @@ mod line_tests {
             assert!(b.phase==Phase::Wait);
             for _ in 0..600 {b.step(1.0,[0.0;5],12.0,0.0,&mut dip,&mut r);}
             assert!(b.phase==Phase::Wait);
+        }
+    }
+    #[test]
+    fn a_bite_starts_with_an_approach() {
+        for seed in 1..50 {
+            let mut r=Rng(seed);let mut b=Bite::new(&mut r);let mut dip=0.0;
+            let mut step=|b:&mut Bite,dip:&mut f32|b.step(1.0/60.0,[1.0;5],12.0,0.0,dip,&mut r);
+            while b.phase==Phase::Wait {step(&mut b,&mut dip);}
+            assert!(b.phase==Phase::Approach && b.kg>0.0);
+            let mut seconds=0.0;
+            while b.phase==Phase::Approach {assert!(b.approaching() && b.approach()==0.0 && dip==0.0);step(&mut b,&mut dip);seconds+=1.0/60.0;}
+            assert!((seconds-APPROACH_SECONDS).abs()<0.1 && b.phase==Phase::Nibble && b.approaching());
         }
     }
     #[test]
@@ -622,7 +640,7 @@ mod line_tests {
     }
     #[test]
     fn geometry_controls_tension_and_payout_releases_it() {
-        let mut r=Rng(9);let mut f=Fight::new(1,1.0,10.0,&mut r);
+        let mut r=Rng(9);let mut f=Fight::new(15,1.0,10.0,&mut r);
         let fish=Vec3::new(10.0,0.0,0.0);f.start_line(Vec3::ZERO,fish);
         let initial=f.load_at(Vec3::ZERO,fish);
         assert!(f.load_at(-Vec3::X*0.5,fish)>initial);
@@ -635,7 +653,7 @@ mod line_tests {
     fn fixed_line_never_pays_out_and_a_light_reel_does() {
         let fish=Vec3::new(5.5,0.0,0.0);let dt=1.0/60.0;
         let run=|gear:Gear,reel:f32|{
-            let mut r=Rng(9);let mut f=Fight::new(1,1.0,5.5,&mut r);f.gear=gear;
+            let mut r=Rng(9);let mut f=Fight::new(15,1.0,5.5,&mut r);f.gear=gear;
             f.start_line(Vec3::ZERO,fish);f.line_length=f.line_length.min(5.0);
             let before=f.line_length;
             for _ in 0..60{f.propose(dt,reel,false,-Vec3::X,fish,0.0,2.0,&mut r);}
@@ -649,7 +667,7 @@ mod line_tests {
     }
     #[test]
     fn fresh_fish_cannot_be_landed_by_reeling_nearby() {
-        let mut r=Rng(9);let mut f=Fight::new(1,1.0,1.0,&mut r);
+        let mut r=Rng(9);let mut f=Fight::new(15,1.0,1.0,&mut r);
         let tip=Vec3::ZERO;let fish=Vec3::X;
         f.start_line(tip,fish);f.line_length=f.distance-0.55*f.compliance();
         f.tension=0.55;f.line_rate=1.3;
@@ -662,7 +680,7 @@ mod line_tests {
     #[test]
     fn tired_fish_surfaces_and_turns_before_landing() {
         let mut r=Rng(3);
-        let mut f=Fight::new(17,20.0,4.0,&mut r);
+        let mut f=Fight::new(22,20.0,4.0,&mut r);
         f.stamina=0.1;
         f.jump_delay=0.0;
         f.advance_move(0.016,0.1,3.0,&mut r);
@@ -688,7 +706,7 @@ mod line_tests {
             let mut rng=Rng(51);
             let tip=Vec3::Y*2.0;
             let mut fish=Vec3::new(20.0,-0.12,0.0);
-            let mut f=Fight::new(17,25.0,tip.distance(fish),&mut rng);
+            let mut f=Fight::new(22,25.0,tip.distance(fish),&mut rng);
             f.start_line(tip,fish);
             let mut outcome=Outcome::Fighting;
             for _ in 0..300 {
@@ -703,7 +721,7 @@ mod line_tests {
     #[test]
     fn reel_stalls_before_break_and_still_allows_payout() {
         let mut rng=Rng(3);
-        let mut f=Fight::new(17,24.0,8.0,&mut rng);
+        let mut f=Fight::new(22,24.0,8.0,&mut rng);
         f.recovery=0.02;
         assert_eq!(f.wind_distance(1.3,0.02,0.86,0.0),0.0);
         assert_eq!(f.wind_distance(1.3,0.02,0.45,1.0),0.0);
@@ -713,7 +731,7 @@ mod line_tests {
     #[test]
     fn prolonged_slack_and_overload_fail_without_free_fatigue() {
         for (tension,expected) in [(0.0,Outcome::Escaped),(1.4,Outcome::Snapped)] {
-            let mut r=Rng(9);let mut f=Fight::new(1,1.0,10.0,&mut r);
+            let mut r=Rng(9);let mut f=Fight::new(15,1.0,10.0,&mut r);
             let tip=Vec3::ZERO;let fish=Vec3::X*10.0;
             f.start_line(tip,fish);f.line_length=f.distance-tension*f.compliance();
             f.tension=tension;
@@ -725,7 +743,7 @@ mod line_tests {
     }
     #[test]
     fn slack_grace_recovery_and_visible_strain() {
-        let mut r=Rng(5);let mut f=Fight::new(1,1.0,10.0,&mut r);
+        let mut r=Rng(5);let mut f=Fight::new(15,1.0,10.0,&mut r);
         let tip=Vec3::ZERO;let fish=Vec3::X*10.0;
         f.line_length=11.0;f.tension=0.0;
         for _ in 0..24 {assert!(f.resolve(1.0/60.0,tip,fish,tip,&mut r)==Outcome::Fighting);}
@@ -745,7 +763,7 @@ mod line_tests {
     fn excess_line_accelerates_escape_and_restores_fish_energy() {
         let mut rng=Rng(4);
         for (extra,escaped) in [(0.03,false),(1.0,true)] {
-            let mut f=Fight::new(1,1.0,10.0,&mut rng);
+            let mut f=Fight::new(15,1.0,10.0,&mut rng);
             f.line_length=10.0+extra;
             f.stamina=0.4;
             let mut outcome=Outcome::Fighting;
@@ -761,7 +779,7 @@ mod line_tests {
     fn prolonged_slack_escape_has_a_predictable_limit() {
         let mut ticks=Vec::new();
         for seed in 1..33 {
-            let mut r=Rng(seed);let mut f=Fight::new(1,1.0,10.0,&mut r);
+            let mut r=Rng(seed);let mut f=Fight::new(15,1.0,10.0,&mut r);
             f.line_length=11.0;f.tension=0.0;
             let mut escaped=0;
             for i in 1..=220 {if f.resolve(1.0/60.0,Vec3::ZERO,Vec3::X*10.0,Vec3::ZERO,&mut r)==Outcome::Escaped{escaped=i;break;}}
@@ -772,7 +790,7 @@ mod line_tests {
     #[test]
     fn opposing_a_cut_builds_control_and_a_pump_only_recovers_earned_line() {
         let mut r=Rng(11);
-        let mut f=Fight::new(1,1.0,10.0,&mut r);
+        let mut f=Fight::new(15,1.0,10.0,&mut r);
         f.side=1.0;
         f.tension=0.55;
         for _ in 0..30 {
@@ -788,7 +806,7 @@ mod line_tests {
     }
     #[test]
     fn fish_is_not_attached_to_moving_tip() {
-        let mut r=Rng(9);let mut f=Fight::new(1,1.0,10.0,&mut r);
+        let mut r=Rng(9);let mut f=Fight::new(15,1.0,10.0,&mut r);
         let fish=Vec3::new(10.0,-0.1,0.0);f.start_line(Vec3::ZERO,fish);
         let next=f.propose(1.0/60.0,0.0,false,-Vec3::X,fish,0.0,2.0,&mut r);
         assert!(next.distance(fish)<0.1);

@@ -942,7 +942,7 @@ impl Renderer {
                     if stamps.len() >= super::wake_foam::MAX_STAMPS { break; }
                     let q = w.position_map;
                     stamps.push(super::wake_foam::Stamp { centre_cm: [q[0] * CM_PER_UNIT, q[1] * CM_PER_UNIT],
-                        radius_cm: FOAM_STAMP_RADIUS_CM, rate });
+                        radius_cm: super::wake_foam::stamp_radius_cm(tr, FOAM_STAMP_RADIUS_CM), rate });
                 }
             }
         }

@@ -461,6 +461,7 @@ impl GameSession {
         self.phase = SessionPhase::WaitingForMap;
         self.gameplay_media_finished = false;
         self.gameplay_media_load = None;
+        self.registered_media = Default::default();
         self.map_name = None;
         self.pending_snapshot = None;
         self.current_snapshot = None;

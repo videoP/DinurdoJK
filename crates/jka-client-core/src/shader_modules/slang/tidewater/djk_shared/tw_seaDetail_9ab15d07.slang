@@ -1,6 +1,11 @@
 #ifndef TW_SHARED_9AB15D07B87E
 #define TW_SHARED_9AB15D07B87E
 // ---- seaDetail
+// DinurdoJK: TW_SLICKS 0 compiles the calm streaks out (r_tidewaterSlicks 0): the slick bands and
+// the ripple damping of the windrows. Otherwise slickAmount scales both; upstream is 1.
+#ifndef TW_SLICKS
+#define TW_SLICKS 1
+#endif
 
 struct SeaDetailSample { float rough; float gust; float slick; float streak;};
 SeaDetailSample twMakeSeaDetailSample( float a0, float a1, float a2, float a3 ) {
@@ -28,9 +33,14 @@ SeaDetailSample seaDetailSample( float2 xz ) {
 	let across = dot( xz, float2( - w.y, w.x ) ) + ( g2 - 0.5 ) * 26.0;
 
 	// slicks: long bands, strongest in light wind, torn apart by gusts
-	let sl = seaDetailLoad( float2( along / 1100.0, across / 70.0 ) ).z;
-	let calmWind = smoothstep( 13.0, 4.0, frame.windSpeed );
-	let slick = smoothstep( 0.64, 0.76, sl ) * ( 1.0 - gust * 0.8 ) * calmWind * seaDetailParams.slickAmount;
+	var slick = 0.0;
+#if TW_SLICKS
+	if ( seaDetailParams.slickAmount > 0.0 ) {
+		let sl = seaDetailLoad( float2( along / 1100.0, across / 70.0 ) ).z;
+		let calmWind = smoothstep( 13.0, 4.0, frame.windSpeed );
+		slick = smoothstep( 0.64, 0.76, sl ) * ( 1.0 - gust * 0.8 ) * calmWind * seaDetailParams.slickAmount;
+	}
+#endif
 
 	// windrows: thin foam lines ~10 m apart that come and go along their length
 	let st = seaDetailLoad( float2( along / 380.0, across / 11.0 ) + float2( 0.13, 0.71 ) ).w;
@@ -40,7 +50,10 @@ SeaDetailSample seaDetailSample( float2 xz ) {
 
 	// windrows show mostly as smooth lanes (surfactant and debris collect in the convergence lines
 	// and damp the ripples), with only a trace of foam
-	let rough = lerp( 0.5, 1.5, gust ) * ( 1.0 - slick * 0.8 ) * ( 1.0 - streak / max( seaDetailParams.streakAmount, 1e-3 ) * 0.45 );
+	var rough = lerp( 0.5, 1.5, gust );
+#if TW_SLICKS
+	rough *= ( 1.0 - slick * 0.8 ) * ( 1.0 - streak / max( seaDetailParams.streakAmount, 1e-3 ) * 0.45 * seaDetailParams.slickAmount );
+#endif
 	return twMakeSeaDetailSample( rough, gust, slick, streak );
 }
 #endif

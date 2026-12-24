@@ -87,9 +87,7 @@ impl SinglePreview {
         });
         let black_sky = sky.create_view(&Default::default());
         let sky = super::sky_bake::SkyBake::new(device);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label:Some("RC raw irradiance preview"),source:wgpu::ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let buffer = crate::renderer::screen_slang::buffer;
         let display_layout = crate::renderer::screen_slang::single_group_layout(device, "RC preview display",
             wgpu::ShaderStages::FRAGMENT,

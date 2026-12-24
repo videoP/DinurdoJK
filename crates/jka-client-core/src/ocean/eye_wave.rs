@@ -67,7 +67,7 @@ fn main() {
         d = displacement_m(q);
     }
     let residual_m = length(q + d.xz - target_m);
-    // What ocean_optics.wgsl's jka_wave_height() reads here without the eye term:
+    // What ocean_optics.slang's jka_wave_height() reads here without the eye term:
     // the two large cascades at the un-inverted position.
     var naive_m = 0.0;
     if params.map_scales[0].z > 0.0 {

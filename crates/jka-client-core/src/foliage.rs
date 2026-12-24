@@ -4,24 +4,6 @@ use jka_assets::shader::Shader;
 /// Covers the maximum shader displacement on every axis (in renderer units).
 pub const BOUNDS_PADDING: f32 = 8.0;
 
-pub fn shader() -> &'static str {
-    static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SOURCE.get_or_init(|| format!("{}\n{}", crate::material_flags::shader_constants(), include_str!("foliage_wind.wgsl")))
-}
-
-/// World shader composition also includes the existing snow/footprint module.
-/// Models consume shader() directly without binding any world-only resources.
-pub fn surface_shader() -> String {
-    let deformation = format!("{}\n{}", include_str!("surface_deformation.wgsl"), include_str!("vanilla_water_wake.wgsl"));
-    if let Some(snow) = jka_ninja::snow_material_wgsl(jka_ninja::SnowProfile::Minimal) {
-        let deformation = deformation
-            .replace("fn ninja_snow_vertex_offset(", "fn ninja_snow_vertex_offset_stub(")
-            .replace("fn ninja_snow_material(", "fn ninja_snow_material_stub(");
-        return format!("{}\n{}\n{}\n{}\n{}", shader(), deformation, snow.humpy1, snow.composite, include_str!("ninja_snow_surface.wgsl"));
-    }
-    format!("{}\n{deformation}", shader())
-}
-
 /// All scene cameras share the existing grass wind texture. Vertex-stage
 /// consumers can sample it without extending each material's bind group.
 pub fn camera_layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {

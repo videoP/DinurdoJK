@@ -33,7 +33,7 @@ struct PostSettings {
     float4 rain; // enabled, intensity, distant haze strength, puddle accumulation
     float4 rain_occlusion; // min render X/Z, inverse heightfield extent X/Z
     float4 weather_look; // scattered puddle amount, wet grade amount, high-quality water, rain reaching camera (shared with RainyGlass lens exposure)
-    float4 legacy_weather; // unused (0), spacedust haze, acid-rain haze, 2D-precipitation-haze flag
+    float4 legacy_weather; // unused (0), spacedust haze, unused (0), 2D-precipitation-haze flag
     float4 snow_haze; // x 2D snow haze density/cloud count (zero in froxel mode)
     float4 underwater; // water surface Y above a submerged camera (-1e30 when not submerged), absorption distance, promoted ocean plane Y (no-receiver volumetric fog), its square half-extent (0 = off)
     float4 cloud_foreground; // lit saber blade count, promoted ocean fog centre X/Z, 1 / sky-portal scale (0 = no portal depth bound, negative = unscaled portal that just hides clouds)
@@ -193,10 +193,9 @@ void cs_main(uint3 gid : SV_DispatchThreadID, uint local_index : SV_GroupIndex, 
         return;
     }
     var exposure = 1.0;
-    // Acid rain also consumes this mask. Unlike the gust field, outdoor
-    // exposure is needed for every kind of shelter-sensitive precipitation.
-    if (settings.rain.x > 0.5 || settings.snow_haze.x > 0.001
-        || settings.legacy_weather.z > 0.001) {
+    // Unlike the gust field, outdoor exposure is needed for every kind of
+    // shelter-sensitive precipitation.
+    if (settings.rain.x > 0.5 || settings.snow_haze.x > 0.001) {
         let uv = (float2(float(gid.x), float(gid.y)) + float2(0.5))
             / float2(float(mask_dims.x), float(mask_dims.y));
         let depth_dims = djk_dimensions(linear_depth_texture, 0);

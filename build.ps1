@@ -91,6 +91,8 @@ if ($toolchainBin -and (Test-Path -LiteralPath (Join-Path $toolchainBin 'rustc.e
 #            less. For checking visuals and rough relative FPS against other -Faster
 #            builds. With -Output it is staged as DinurdoJK-Faster.exe, without a PDB,
 #            and never replaces the user's DinurdoJK.exe.
+#            Its shader caches are separate (cache\test_build, about 300 MB at most):
+#            it reads the player's shaders but never changes or deletes them.
 # -CompileCheck  cargo check: errors and warnings only, about 50 MB of writes. No exe, and
 #            -Output is ignored. Link errors and a few late compile errors only appear in
 #            a real build. (-Check is different: full fmt, tests and Clippy.)
@@ -338,6 +340,11 @@ $previousCargoIncremental = $env:CARGO_INCREMENTAL
 # its cache (over 1 GB more disk writes per build).
 if ($Fast) { $env:CARGO_INCREMENTAL = $null }
 if ($Faster -or $CompileCheck) { $env:CARGO_INCREMENTAL = '0' }
+# Baked in at compile time: a test build only reads the player's shader caches and
+# keeps its own in cache\test_build. -CompileCheck sets it too because it shares
+# target\faster; every other build must not inherit it. Restored in finally.
+$previousTestBuild = $env:DINURDOJK_TEST_BUILD
+$env:DINURDOJK_TEST_BUILD = if ($Faster -or $CompileCheck) { '1' } else { $null }
 # The auto-updater's Ed25519 verification key is baked in at compile time. It is
 # the public half of the signing pair, so it is committed in update-public-key.hex.
 # An already-set variable (CI, or a local key override) wins. Restored in finally.
@@ -497,6 +504,7 @@ try {
     $env:CARGO_ENCODED_RUSTFLAGS = $existingEncoded
     $env:Path = $existingPath
     $env:CARGO_INCREMENTAL = $previousCargoIncremental
+    $env:DINURDOJK_TEST_BUILD = $previousTestBuild
     $env:DINURDOJK_UPDATE_PUBLIC_KEY_HEX = $previousUpdateKey
     $buildWallClock.Stop()
     $cargoSeconds = if ($null -ne $cargoBuildElapsed) { $cargoBuildElapsed.TotalSeconds } else { [double]0 }

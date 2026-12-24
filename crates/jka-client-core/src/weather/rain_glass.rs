@@ -17,8 +17,6 @@ const MASK_CHANNELS: u32 = 4;
 const MASK_BYTES: usize = (MASK_SIZE * MASK_SIZE * MASK_CHANNELS) as usize;
 const DROPLET_MASK_QPATH: &str = "textures/japro/droplets.rgba";
 const RIVULET_MASK_QPATH: &str = "textures/japro/rivulets.rgba";
-const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/weather/rain_glass.wgsl"));
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RainGlassUniform {
@@ -28,6 +26,8 @@ struct RainGlassUniform {
     /// The shader uses this only to deform water that is already present in the
     /// authored masks; it never pans the mask domain itself.
     wind_lens: [f32; 4],
+    /// rgb = colour of the water on the lens, w = how much of it (0 = clear water).
+    tint: [f32; 4],
 }
 
 pub struct RainGlassResources {
@@ -135,10 +135,7 @@ impl RainGlassResources {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA RainyGlass WGSL"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let (source_texture, source_view) = create_source_texture(device, width, height, format);
         let bind_group = create_bind_group(
             device,
@@ -186,6 +183,7 @@ impl RainGlassResources {
         amount: f32,
         lens_up_alignment: f32,
         wind_lens: [f32; 4],
+        tint: [f32; 4],
     ) {
         if self.width != width || self.height != height || self.format != format {
             let format_changed = self.format != format;
@@ -219,6 +217,7 @@ impl RainGlassResources {
                 0.0,
             ],
             wind_lens,
+            tint,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 
@@ -450,7 +449,6 @@ fn create_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::weather::rain::layout_tests::wgsl_struct_layout;
     use std::mem::size_of;
 
     #[test]

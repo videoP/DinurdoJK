@@ -589,6 +589,7 @@ impl App {
         }
         self.egui_positional_audio_debug(ui);
         self.egui_console_chat_menu(ui.ctx());
+        self.egui_chat_tabs(ui.ctx());
         self.egui_chat_emoji_picker(ui.ctx());
         if !self.egui_menu_active() {
             // Noninteractive developer HUDs must not enter egui's input
@@ -807,7 +808,14 @@ impl App {
                     self.set_overlay(OverlayMode::Video);
                     return;
                 }
-                Some("chatlogs") | Some("chatlog") => FrontendPage::ChatLogs,
+                Some("chatlogs") | Some("chatlog") => {
+                    self.match_history.open = false;
+                    FrontendPage::ChatLogs
+                }
+                Some("matches") | Some("history") => {
+                    self.match_history.open = true;
+                    FrontendPage::ChatLogs
+                }
                 Some("devtools") => FrontendPage::DeveloperTools,
                 Some("assets") => FrontendPage::AssetViewer,
                 Some("pk3") | Some("packages") => {

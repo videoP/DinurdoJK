@@ -12,6 +12,7 @@
 // TW_PONLAI_SEA 0: Tidewater's own sea lighting only (r_tidewaterPonlaiSea off).
 // TW_SSR 0: no screen-space reflection march (r_hybridSSR off).
 // TW_FROZEN 0: no grease-ice / slush layer (r_tidewaterFrozen 0).
+// TW_SLICKS 0: no calm streaks (r_tidewaterSlicks 0); default in tw_seaDetail.
 #ifndef TW_SHOREBREAK
 #define TW_SHOREBREAK 1
 #endif
@@ -26,6 +27,20 @@
 #endif
 #ifndef TW_FROZEN
 #define TW_FROZEN 1
+#endif
+// TW_FROM_BELOW 0: the camera is well above the waves, so no pixel shows the surface's underside
+// (viewFromBelow is false there) and that shading compiles out. The seabed seen through the
+// water from above is not part of it.
+#ifndef TW_FROM_BELOW
+#define TW_FROM_BELOW 1
+#endif
+// TW_SEABED 0: water too deep to see anything in it: no bed trace, no scene behind the surface.
+#ifndef TW_SEABED
+#define TW_SEABED 1
+#endif
+// TW_NINJA_WAKE 1: the shared Fluid Ninja wake (set with its private source appended, tidewater.rs).
+#ifndef TW_NINJA_WAKE
+#define TW_NINJA_WAKE 0
 #endif
 // Source: src/ocean/WaterMaterial.js:151-741; entry points: vs, fs; stage: render.
 // Dependencies: WaterSurface.js:26-395; CDLOD.js:19-98; SeaDetail.js:20-84; MeshShader.js:44-387.
@@ -85,7 +100,10 @@ struct MaterialParams1 {
 	float floeScale;
 	// r_tidewaterFrozen: the calmed sea's wave height (m), for the floes' retreat from the shore
 	float waveHeight;
-	float3 _padFrozen;
+	// Single floats: a float3 would start a new row and make the block 128 bytes.
+	float _padFrozen0;
+	float _padFrozen1;
+	float _padFrozen2;
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<Frame> frame;
@@ -115,6 +133,7 @@ struct MaterialParams1 {
 [[vk::binding(14, 1)]] Texture2D<float4> waterSceneDepth;
 // DinurdoJK: client sky / shadow / pool clip (tw_client_interface.slang implementations).
 #include "djk_shared/tw_cloud_shadow.slang"
+#define TW_SKY_LIGHT 1
 #include "djk_shared/tw_client_djk_water.slang"
 #include "djk_shared/tw_common_a74bdbf8.slang"
 
@@ -242,6 +261,70 @@ float4 _waterSSR( float3 posV, float3 Rv, float y0, float ry ) {
 	return float4( color, weight );
 }
 
+// DinurdoJK: r_underwaterReflections. Upstream's underside mirrors open water only (one colour); in
+// a pool the walls, pillars and bed below belong there. Marches the ray reflected down off the
+// // surface through the opaque depth copy. Returns ( color, weight ), `dist` = metres to the hit,
+// `lastUV` = where the ray was last seen.
+
+static const float DJK_MIRROR_RANGE = 60.0;
+float4 _djkUnderwaterMirror( float3 posV, float3 R, out float dist, inout float2 lastUV ) {
+	dist = DJK_MIRROR_RANGE;
+	let Rv = ( mul( float4( R, 0.0 ), frame.view ) ).xyz;
+	if ( R.y > -1e-3 ) { return (float4)(0.0); }
+	var a = 0.0; var b = 0.0; var hit = false;
+	for ( var i = 1; i <= 20; i++ ) {
+		a = b;
+		let f = float( i ) / 20.0;
+		b = f * f * DJK_MIRROR_RANGE;
+		let p = posV + Rv * b;
+		if ( p.z > -0.05 ) { break; }
+		let uv = _waterProject( p );
+		lastUV = uv;
+		if ( any( uv < (float2)(0.0) ) || any( uv > (float2)(1.0) ) ) { break; }
+		let sz = _waterSceneZAt( uv );
+		// behind what is visible there, but not far behind it (the ray passes behind a player);
+		// rays toward the camera could only meet the unseen backs of things
+		if ( Rv.z < 0.5 && p.z < sz && sz - p.z < max( ( b - a ) * 1.3, 0.3 ) ) { hit = true; break; }
+	}
+	if ( ! hit ) { return (float4)(0.0); }
+	for ( var k = 0; k < 5; k++ ) {
+		let m = ( a + b ) * 0.5;
+		let p = posV + Rv * m;
+		if ( p.z < _waterSceneZAt( _waterProject( p ) ) ) { b = m; } else { a = m; }
+	}
+	dist = b;
+	let hitV = posV + Rv * b;
+	let uv = _waterProject( hitV );
+	lastUV = uv;
+	let gap = abs( _waterSceneZAt( uv ) - hitV.z );
+	let touch = smoothstep( max( b * 0.04, 0.3 ), max( b * 0.02, 0.15 ), gap );
+	let edge = smoothstep( 0.0, 0.12, uv.x ) * smoothstep( 1.0, 0.88, uv.x ) * smoothstep( 0.0, 0.12, uv.y ) * smoothstep( 1.0, 0.88, uv.y );
+	return float4( waterSceneColor.SampleLevel( smpLinearClamp, uv, 0.0 ).rgb,
+		touch * edge * smoothstep( 0.5, 0.1, Rv.z ) );
+}
+
+// What a ray that leaves the screen meets: unseen, so the average of the submerged scene around the
+// edge it left by. Weight 0 where nothing submerged is seen there (open sea keeps its one colour).
+float4 _djkMirrorOffscreen( float3 posV, float2 uv, out float dist ) {
+	let surfaceY = ( mul( float4( posV, 1.0 ), frame.invView ) ).y;
+	let center = clamp( uv, (float2)(0.07), (float2)(0.93) );
+	var sum = (float4)(0.0);
+	dist = 0.0;
+	for ( var i = 0; i < 9; i++ ) {
+		let at = center + float2( float( i % 3 ) - 1.0, float( i / 3 ) - 1.0 ) * 0.05;
+		let d = _waterSceneDepthAt( at );
+		if ( d <= 0.0 ) { continue; }
+		let z = viewDepth( d );
+		let p = float3( ( at.x * 2.0 - 1.0 ) * z / frame.proj[0][0], ( 1.0 - at.y * 2.0 ) * z / frame.proj[1][1], - z );
+		if ( ( mul( float4( p, 1.0 ), frame.invView ) ).y >= surfaceY ) { continue; }
+		sum += float4( waterSceneColor.SampleLevel( smpLinearClamp, at, 0.0 ).rgb, 1.0 );
+		dist += distance( p, posV );
+	}
+	let n = max( sum.a, 1.0 );
+	dist /= n;
+	return float4( sum.rgb / n, sum.a / 9.0 );
+}
+
 #if TW_WHALE_WATER
 // ---- whaleWater
 
@@ -272,6 +355,7 @@ float2 whaleWater( float2 xz ) {
 #include "djk_shared/tw_shore_field.slang"
 #include "djk_shared/tw_shore_foam.slang"
 #include "djk_shared/tw_sb_surface.slang"
+#include "djk_shared/tw_ninja_wake.slang"
 // ---- cdlod
 
 struct CdlodVertex { float2 worldXZ; float spacing; float morphK; float lod; float size;};
@@ -312,30 +396,40 @@ float4 cdlodLevel( int lod ) {
 	return m;
 }
 
+// LOD distance of a vertex at `w` with `n` break levels.
+float cdlodDistance( float2 w, float3 viewPos, float y0, float n ) {
+	return length( viewPos - float3( w.x, y0, w.y ) ) * exp2( -n );
+}
+
 // Place a point on LOD `lod`'s vertex lattice and morph it toward the next coarser
 // lattice, continuing level by level while a level is fully collapsed. The distance
-// is divided by 2^n (n = cdlodBreakLevels); a break-band level j < 0 also collapses
+// is divided by 2^n (n = cdlodBreakLevels, or the wake window's twNinjaMeshLevels); a break-band level j < 0 also collapses
 // while n < -j, at any distance, so its nodes fold onto the regular mesh until a
-// crest breaks there. Every node covering a point computes the same position.
-CdlodVertex cdlodPlace( float2 p, int lod, float3 viewPos, float y0 ) {
+// crest breaks there. Every node covering a point computes the same position: the
+// cell size (cdlod.rs grid_for) need not be a power of two, so positions are always
+// a whole cell number times the spacing, never a sum of steps.
+CdlodVertex cdlodPlace( float2 origin, float2 offset, int lod, float3 viewPos, float y0 ) {
 	var m = cdlodLevel( lod );
 	let h = m.z;
-	var w = floor( p / h + 1e-3 ) * h;
-	let n = cdlodBreakLevels( w );
-	let dist = length( viewPos - float3( w.x, y0, w.y ) ) * exp2( -n );
+	var w = floor( round( origin / h * 64. ) / 64. + offset / h + 1. / 256. ) * h;
+	let n = max( cdlodBreakLevels( w ), twNinjaMeshLevels( w ) );
+	var dist = cdlodDistance( w, viewPos, y0, n );
 	var spacing = h;
 	var morphK = 0.;
-	for ( int j = lod; j < lod + 4; j++ ) {
+	for ( int j = lod; j < 12; j++ ) {
 		if ( j != lod ) { m = cdlodLevel( j ); }
 		var k = clamp( ( dist - m.x ) * m.y, 0.0, 1.0 );
 		if ( j < 0 ) { k = max( k, saturate( float( -j ) - n ) ); }
 		if ( j == lod ) { morphK = k; }
 		spacing = m.z * ( k + 1.0 );
 		if ( k <= 0. ) { break; }
-		let odd = frac( round( w / m.z ) * 0.5 ) * 2.0;
-		w -= odd * m.z * k;
+		let cell = round( w / m.z );
+		w = ( cell - frac( cell * 0.5 ) * 2.0 * k ) * m.z;
 		// A partly collapsed level leaves every coarser level uncollapsed.
 		if ( k < 1. ) { break; }
+		// Now a vertex of the next level: morph on from its place, as a node of that
+		// level does, or the seam between the two opens.
+		dist = cdlodDistance( w, viewPos, y0, n );
 	}
 	CdlodVertex o = {};
 	o.worldXZ = w;
@@ -359,7 +453,7 @@ CdlodVertex cdlodMorph( float4 node, float2 grid, float3 viewPos, float y0 ) {
 	if ( grid.x >= 1. ) { coarser = max( coarser, ( edges >> 4 ) & 15 ); }
 	if ( grid.y <= 0. ) { coarser = max( coarser, ( edges >> 8 ) & 15 ); }
 	if ( grid.y >= 1. ) { coarser = max( coarser, ( edges >> 12 ) & 15 ); }
-	var o = cdlodPlace( node.xy + grid * node.z, lod + coarser, viewPos, y0 );
+	var o = cdlodPlace( node.xy, grid * node.z, lod + coarser, viewPos, y0 );
 	o.size = node.z;
 	return o;
 }
@@ -472,6 +566,8 @@ WaterSurfaceVertex waterSurfaceVertex( float4 node, float2 grid ) {
 
 	WaterSurfaceVertex o = {};
 	o.position = float3( worldXZ.x + total.x, y, worldXZ.y + total.z );
+	// DinurdoJK: the Fluid Ninja wake raises the mesh. `height` stays the sea's own (surf shading).
+	o.position += twNinjaDisplacement( o.position.xz, spacing );
 	o.lagXZ = worldXZ;
 	o.height = total.y;
 	o.depth = depth;
@@ -1353,6 +1449,12 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 	let whaleW = (float2)(0.0);
 #endif
 	foam = max( foam, whaleW.x );
+#if TW_NINJA_WAKE
+	let ninjaWake = twNinjaWakeAt( pos.xz, frame.time );
+	foam = max( foam, ninjaWake.z );
+#else
+	let ninjaWake = (float3)(0.0);
+#endif
 
 	// Which medium is the view ray in before it reaches this fragment? The water surface is a closed
 	// interface: a front face (its air side towards the camera) is seen from the air, a back face from
@@ -1360,16 +1462,20 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 	// clip plane, which is exactly how the clip plane slices the water. The winding can't be trusted
 	// in folds of the choppy / breaking surface: there, and well above or below the surface, the
 	// camera's own medium decides.
+#if TW_FROM_BELOW
 	let camH = frame.cameraPos.y - waterQueryCameraState().x;
 	let folded = surf.jacobian < 0.1;
 	let nearSurface = abs( camH ) < 1.5;
 	let viewFromBelow = twSelect( camH < 0.0, ! twIn.front, nearSurface && ! folded );
+#else
+	let viewFromBelow = false;
+#endif
 	let seenFromBelow = twSelect( 0.0, 1.0, viewFromBelow );
 	// shading normal on the viewer's side of the interface. Triangle winding can't be trusted
 	// (tiny self-intersections of the choppy FFT surface render as back faces seen from above),
 	// so pick the side from the camera and bend facets that face away to grazing instead of
 	// flipping them (a flipped normal turns a fold into a white sky-mirror patch).
-	let Nup = normalize( lerp( surf.normal, float3( 0.0, 1.0, 0.0 ), whaleW.y * 0.75 ) );
+	let Nup = normalize( lerp( surf.normal, float3( 0.0, 1.0, 0.0 ), whaleW.y * 0.75 ) + float3( ninjaWake.x, 0.0, ninjaWake.y ) );
 	let Nside = twSelect( Nup, - Nup, viewFromBelow );
 	let Nview = normalize( Nside + V * max( - dot( Nside, V ) + 0.03, 0.0 ) );
 #if TW_FROZEN
@@ -1507,6 +1613,7 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		let tDown = max( - Tv.y, 0.04 );
 		let surfViewZ = posV.z;
 
+#if TW_SEABED
 		// water column below the surface along the refracted ray (terrain, 2 refinements)
 		// DinurdoJK: upstream's terrain variant with the seabed from the depth copy (_djkSeabedHeightAt).
 		// Without it the end point sat 80 m down everywhere: far across the screen from the pixel, off the
@@ -1559,6 +1666,10 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 			}
 		}
 		pathLen = clamp( pathLen, 0.0, 400.0 );
+#else
+		let sceneCol = (float3)(0.0);
+		let pathLen = 400.0;
+#endif
 
 		// bubbles mixed into the water (the surf behind breakers, wakes): a strong scatterer, the water
 		// turns milky turquoise and the bottom disappears (WaterSurface.fragment aeration)
@@ -1705,8 +1816,25 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		let kS = sigT * ( 1.0 - min( Rr.y, 0.0 ) / muU );
 		let kA = sigT * ( 1.0 - min( Rr.y, 0.0 ) / 0.8 );
 		let eSunU = sunLight * ( 1.0 - fresnelDielectric( max( L.y, 0.02 ), 1.333 ) );
-		let deepCol = eSunU * ( sigS * phR + albedoMS * sigT * INV_PI ) / kS
-			+ twSkyIrradiance() * PI * ( sigS * ( 1.0 / ( 4.0 * PI ) ) + albedoMS * sigT * INV_PI ) / kA;
+		let deepSun = eSunU * ( sigS * phR + albedoMS * sigT * INV_PI ) / kS;
+		let deepAmb = twSkyIrradiance() * PI * ( sigS * ( 1.0 / ( 4.0 * PI ) ) + albedoMS * sigT * INV_PI ) / kA;
+		var deepCol = deepSun + deepAmb;
+		if ( twDjkClip.wake.z > 0.5 && F > 0.02 ) {
+			var mirrorD = 0.0;
+			var lastUV = screenUV;
+			let mirror = _djkUnderwaterMirror( posV, Rr, mirrorD, lastUV );
+			// the same light as above, only as far as the hit, and the hit through that much water
+			if ( mirror.a < 0.99 ) {
+				var offD = 0.0;
+				let off = _djkMirrorOffscreen( posV, lastUV, offD );
+				let toOff = off.rgb * exp( - sigT * offD )
+					+ deepSun * ( 1.0 - exp( - kS * offD ) ) + deepAmb * ( 1.0 - exp( - kA * offD ) );
+				deepCol = lerp( deepCol, toOff, off.a );
+			}
+			let toHit = mirror.rgb * exp( - sigT * mirrorD )
+				+ deepSun * ( 1.0 - exp( - kS * mirrorD ) ) + deepAmb * ( 1.0 - exp( - kA * mirrorD ) );
+			deepCol = lerp( deepCol, toHit, mirror.a );
+		}
 
 		// objects above the water seen through Snell's window (from the viewport)
 		let sceneDepthC = _waterSceneDepthAt( screenUV );

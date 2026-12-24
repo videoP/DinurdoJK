@@ -53,9 +53,41 @@ pub(in crate::app) struct MatchStats {
     last_force: Option<i32>,
     last_hits: Option<i32>,
     last_scan: Option<Instant>,
+    /// For the saved history: our own time in the match, without warmup.
+    first_play: Option<Instant>,
+    last_play: Option<Instant>,
+    score: i32,
+    team: i32,
+    /// A kill or death of ours outside warmup.
+    counted: bool,
+    /// The end screen was reached while we were playing.
+    finished: bool,
+}
+
+/// What `match_history` needs beside the scoreboard breakdown.
+pub(in crate::app) struct MatchPlay {
+    pub(in crate::app) seconds: u32,
+    pub(in crate::app) score: i32,
+    pub(in crate::app) team: i32,
+    pub(in crate::app) counted: bool,
+    pub(in crate::app) finished: bool,
 }
 
 impl MatchStats {
+    pub(in crate::app) fn play(&self) -> MatchPlay {
+        let seconds = match (self.first_play, self.last_play) {
+            (Some(first), Some(last)) => last.saturating_duration_since(first).as_secs(),
+            _ => 0,
+        };
+        MatchPlay {
+            seconds: seconds.min(u64::from(u32::MAX)) as u32,
+            score: self.score,
+            team: self.team,
+            counted: self.counted,
+            finished: self.finished,
+        }
+    }
+
     fn opponent(&mut self, client: i32) -> Option<&mut Opponent> {
         let index = usize::try_from(client).ok().filter(|&c| c < MAX_CLIENTS)?;
         if self.opponents.len() < MAX_CLIENTS {
@@ -155,6 +187,7 @@ impl App {
             .filter(|ps| ps.field_i32("clientNum") == Some(me))
             .and_then(|ps| ps.field_i32("groundEntityNum"))
             .is_some_and(|ground| ground == ENTITYNUM_NONE));
+        let warmup = self.match_warmup() != 0;
         let stats = &mut self.match_stats;
         stats.team_deaths[target_team.clamp(0, 3) as usize] += 1;
         if let (Some(attacker), Some(team)) = (attacker, attacker_team) {
@@ -166,6 +199,7 @@ impl App {
         // deaths only belong to our connected slot while we're playing.
         let Some(me) = me else { return };
         let now = Instant::now();
+        stats.counted |= !warmup && (target == me || attacker == Some(me));
         if attacker == Some(me) && target != me {
             stats.kills += 1;
             stats.streak += 1;
@@ -233,10 +267,21 @@ impl App {
         let attacker = ps.persistant[6];
         let force = ps.field_i32("fd.forcePower").unwrap_or(0);
         let hits = ps.persistant[1];
+        let score = ps.persistant[0];
+        let team = ps.persistant[3];
+        let intermission = ps.field_i32("pm_type") == Some(crate::cgame::PM_INTERMISSION);
         let origin = playerstate_vec3(ps, "origin");
         let angles = playerstate_vec3(ps, "viewangles");
 
         let stats = &mut self.match_stats;
+        stats.score = score;
+        if intermission {
+            stats.finished = true;
+        } else {
+            stats.team = team;
+            stats.first_play.get_or_insert(now);
+            stats.last_play = Some(now);
+        }
         if let Some((last_health, last_armor, last_spawn)) = stats.last_health {
             let lost = (last_health - health).max(0) + (last_armor - armor).max(0);
             if spawn == last_spawn && health > 0 && lost > 0 {

@@ -9,6 +9,8 @@
 //! One 512² RGBA16F pair (R = foam) per window: one compute dispatch A -> B and
 //! a 2 MB copy back per frame, at most `MAX_STAMPS` stamps.
 
+use crate::renderer::slang_source::{slang_file, SlangSource};
+
 pub const MAX_STAMPS: usize = 64;
 const SIZE: u32 = 512;
 /// Seconds for foam to fade to 1/e.
@@ -18,54 +20,6 @@ const SPREAD_PER_S: f32 = 1.5;
 /// Sim velocity unit -> drift cm/s (approximate: the Lake solver moves 3.4 cm per
 /// 60 Hz tick per unit; foam drifts a little slower than the water it rides).
 const DRIFT_CM_S: f32 = 150.0;
-
-const SHADER: &str = r"
-struct FoamParams {
-    window: vec4<f32>,   // centre cm (JKA x/y), extent cm, frame seconds
-    previous: vec4<f32>, // previous centre cm, fade factor, stamp count
-    sim: vec4<f32>,      // sim centre cm, 1 / sim extent cm, drift cm/s per unit (0 = none)
-    extra: vec4<f32>,    // x: neighbour blend this frame
-};
-@group(0) @binding(0) var<uniform> p: FoamParams;
-@group(0) @binding(1) var previous_foam: texture_2d<f32>;
-@group(0) @binding(2) var out_foam: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(3) var sim_vd: texture_2d<f32>;
-@group(0) @binding(4) var linear_clamp: sampler;
-@group(0) @binding(5) var<storage, read> stamps: array<vec4<f32>>; // centre cm, radius cm, foam per second
-
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = textureDimensions(out_foam);
-    if id.x >= size.x || id.y >= size.y { return; }
-    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(size);
-    let world = p.window.xy + (uv - 0.5) * p.window.z;
-    var velocity = vec2<f32>(0.0);
-    if p.sim.w > 0.0 {
-        let suv = (world - p.sim.xy) * p.sim.z + 0.5;
-        if all(suv > vec2<f32>(0.0)) && all(suv < vec2<f32>(1.0)) {
-            velocity = textureSampleLevel(sim_vd, linear_clamp, suv, 0.0).rg;
-        }
-    }
-    // Semi-Lagrangian: take the foam that drifted here, in the previous window frame.
-    let source = world - velocity * p.sim.w * p.window.w;
-    let puv = (source - p.previous.xy) / p.window.z + 0.5;
-    var foam = 0.0;
-    if all(puv > vec2<f32>(0.0)) && all(puv < vec2<f32>(1.0)) {
-        let texel = 1.0 / vec2<f32>(size);
-        let c = textureSampleLevel(previous_foam, linear_clamp, puv, 0.0).r;
-        let around = 0.25 * (textureSampleLevel(previous_foam, linear_clamp, puv + vec2<f32>(texel.x, 0.0), 0.0).r
-            + textureSampleLevel(previous_foam, linear_clamp, puv - vec2<f32>(texel.x, 0.0), 0.0).r
-            + textureSampleLevel(previous_foam, linear_clamp, puv + vec2<f32>(0.0, texel.y), 0.0).r
-            + textureSampleLevel(previous_foam, linear_clamp, puv - vec2<f32>(0.0, texel.y), 0.0).r);
-        foam = mix(c, around, p.extra.x) * p.previous.z;
-    }
-    for (var i = 0u; i < u32(p.previous.w); i++) {
-        let s = stamps[i];
-        let d = distance(world, s.xy);
-        foam += s.w * p.window.w * (1.0 - smoothstep(0.35 * s.z, s.z, d));
-    }
-    textureStore(out_foam, vec2<i32>(id.xy), vec4<f32>(min(foam, 1.25), 0.0, 0.0, 1.0));
-}";
 
 /// One stamp: centre (JKA cm x/y, the same frame as the window), radius cm, foam added per second.
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -116,8 +70,7 @@ impl WakeFoam {
             wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None },
         ]});
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("Ninja wake foam"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let module = SlangSource::new(slang_file!("passes/wake_foam")).compute(device, "main");
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("Ninja wake foam"),
             bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("Ninja wake foam"),
@@ -190,6 +143,13 @@ pub fn track_speed_cm_s(track: &jka_river::river_ninja::Track) -> f32 {
         (dt > 0.0).then(|| (c.origin_map[0] - p.origin_map[0]).hypot(c.origin_map[1] - p.origin_map[1]) / dt)
     })).unwrap_or(0.0);
     units * (100.0 / super::OCEAN_UNITS_PER_METER)
+}
+
+/// Foam stamp radius (cm) per wet point: `full`, less for a small fish or shot.
+pub fn stamp_radius_cm(track: &jka_river::river_ninja::Track, full: f32) -> f32 {
+    let c = &track.current;
+    if c.kind != jka_river::river_ninja::ActorKind::Impact { return full; }
+    (0.5 * (c.maxs_map[0] - c.mins_map[0]) * (4.0 / 3.0) * (100.0 / super::OCEAN_UNITS_PER_METER)).min(full)
 }
 
 /// Foam stamps for wet points of a moving actor: radius from the point's contact

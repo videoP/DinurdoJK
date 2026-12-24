@@ -76,10 +76,6 @@ macro_rules! video_scalar_cvars {
             |app, value| {
                 app.video.$first $(.$field)* = CvarScalar::from_cvar_value(value)?;
                 app.$after_set();
-                $(let required: fn(&App) -> bool = $restart;
-                if required(app) {
-                    app.push_console_line(concat!("^7", $name, " will be changed upon restarting.").to_owned());
-                })?
                 Ok(())
             },
         )$(.with_restart_requirement($restart))?;)*
@@ -207,6 +203,7 @@ mod hud_commands;
 pub(crate) mod hud_layout_cvars;
 pub(crate) mod japro_cvars;
 pub(crate) mod killfeed_cvars;
+pub(crate) mod history_cvars;
 pub(crate) mod jiggle_cvars;
 pub(crate) mod jiggle_bounds_cvars;
 pub(crate) mod anny_cvars;
@@ -335,6 +332,7 @@ pub(crate) fn cvar_definitions() -> &'static [&'static CvarDefinition] {
         definitions.extend(jiggle_bounds_cvars::DEFINITIONS.iter());
         definitions.extend(anny_cvars::DEFINITIONS.iter());
         definitions.extend(killfeed_cvars::DEFINITIONS.iter());
+        definitions.extend(history_cvars::DEFINITIONS.iter());
         definitions.extend(chat_translate_cvars::DEFINITIONS.iter());
         definitions.extend(chat_llm_cvars::DEFINITIONS.iter());
         definitions
@@ -512,7 +510,7 @@ mod tests {
 
     #[test]
     fn conditional_video_restarts_are_registered_with_the_cvar() {
-        for name in ["r_ocean", "r_reef", "r_grass", "r_ext_compress_textures"] {
+        for name in ["r_ocean", "r_oceanType", "r_reef", "r_grass", "r_md3AutoLod", "r_bspModelLod", "r_gpuDriven", "r_ext_compress_textures"] {
             assert!(cvar_registry().find(name).unwrap().restart_required.is_some(), "{name}");
         }
     }

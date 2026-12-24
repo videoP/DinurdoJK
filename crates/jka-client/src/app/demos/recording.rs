@@ -46,6 +46,8 @@ pub(in crate::app) struct DemoRecording {
     // All map segments belong to the path selected by the original /record.
     base_path: PathBuf,
     next_part: u32,
+    /// Started by `cg_autoRecordDemo`, not by the player.
+    pub(in crate::app) auto: bool,
     // The next DemoMessage contains the new map's real wire gamestate.
     rollover_pending: bool,
 }
@@ -62,6 +64,10 @@ impl App {
     pub(in crate::app) fn start_demo_recording(&mut self, requested_name: Option<&str>) {
         use jka_protocol::session::ConnectionState;
 
+        // An explicit /record takes over from an automatic recording.
+        if self.demo_recording.as_ref().is_some_and(|recording| recording.auto) {
+            self.stop_demo_recording();
+        }
         if self.demo_recording.is_some() {
             self.push_console_line("^3Already recording.".to_owned());
             return;
@@ -209,6 +215,7 @@ impl App {
             waiting_for_full_snapshot: !new_segment,
             base_path,
             next_part,
+            auto: false,
             rollover_pending: false,
         });
         if let Some(net) = self.net.as_mut() {

@@ -47,6 +47,16 @@ pub fn fog_mist_wgsl() -> &'static str {
     }"
 }
 
+pub fn fog_material_slang() -> &'static str {
+    "NinjaFogSample ninja_mist_material(float3 world, float ground, float3 eye, float3 sun, float3 ddx, float3 ddy, bool hvol) {
+        return djk_make_NinjaFogSample(0.0, float3(0.0), float3(0.0));
+    }
+    NinjaFogSample ninja_fog_density(float3 world_cm, float3 eye_cm, float3 base_cm, float width_cm, float height_cm, float time,
+        uint preset, float3 sky_rgb, float3 light_direction, bool extend, float3 world_ddx_cm, float3 world_ddy_cm) {
+        return djk_make_NinjaFogSample(0.0, float3(0.0), float3(0.0));
+    }"
+}
+
 pub fn fog_volume_wgsl() -> &'static str {
     "fn ninja_fog_density(world_cm: vec3<f32>, eye_cm: vec3<f32>, base_cm: vec3<f32>,
          width_cm: f32, height_cm: f32, time: f32, preset: u32, sky_rgb: vec3<f32>,
@@ -61,18 +71,15 @@ pub fn flame_mesh(_preset: FlamePreset) -> Option<FlameMesh> { None }
 pub fn flame_demo_film_slang() -> &'static str {
     "float3 ninja_demo_film(float3 color) { return color; }"
 }
-pub fn flame_demo_film_wgsl() -> &'static str {
-    "fn ninja_demo_film(color: vec3<f32>) -> vec3<f32> { return color; }"
-}
 pub fn flame_input_images(_preset: FlamePreset) -> FlameImages {
     FlameImages { simulation: [const { None }; FLAME_SIM_IMAGES], detail: None, volume_noise: None }
 }
 
 pub fn flame_volume_wgsl(_preset: FlamePreset) -> Option<String> { None }
 
-pub fn flame_material_wgsl(_preset: FlamePreset) -> String {
-    "fn ninja_flame_shade(uv: vec2<f32>, time: f32, depth_gap_cm: f32) -> vec4<f32> { return vec4<f32>(0.0); }
-     fn ninja_flame_offset_cm(uv: vec2<f32>, normal: vec3<f32>) -> vec3<f32> { return vec3<f32>(0.0); }".into()
+pub fn flame_material_slang(_preset: FlamePreset) -> String {
+    "float4 ninja_flame_shade(float2 uv, float time, float depth_gap_cm) { return float4(0.0); }
+     float3 ninja_flame_offset_cm(float2 uv, float3 normal) { return float3(0.0); }".into()
 }
 
 pub struct FlameField(std::convert::Infallible);
@@ -159,7 +166,7 @@ impl GrassField {
     pub fn step(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _frame: &crate::GrassFieldFrame<'_>) -> Result<bool, String> { match self.0 {} }
 }
 
-pub fn snow_material_wgsl(_profile: crate::SnowProfile) -> Option<crate::SnowMaterialShaders> {
+pub fn snow_material_images(_profile: crate::SnowProfile) -> Option<crate::SnowMaterialImages> {
     None
 }
 
@@ -175,6 +182,15 @@ pub fn snow_blizzard_assets(_level: crate::SnowLevel) -> Option<crate::SnowBlizz
 
 pub fn snow_volume_level_wgsl(_level: crate::SnowLevel) -> &'static str { "" }
 
+pub fn snow_volume_level_slang(_level: crate::SnowLevel) -> &'static str { "" }
+
+pub fn snow_drift_volume_slang() -> &'static str {
+    "NinjaSnowDustSample ninja_snow_dust_sample(float3 world_cm, float3 component_cm, float ground_cm, float3 world_ddx_cm,
+        float3 world_ddy_cm, float time, float3 sky_distant_lum, float4 wind_pan) {
+        return djk_make_NinjaSnowDustSample(0.0, float3(0.0), float3(0.0));
+    }"
+}
+
 pub fn snow_drift_volume_wgsl() -> &'static str {
     "fn ninja_snow_dust_sample(world_cm: vec3<f32>, component_cm: vec3<f32>, ground_cm: f32, world_ddx_cm: vec3<f32>, world_ddy_cm: vec3<f32>, time: f32, sky_distant_lum: vec3<f32>, wind_pan: vec4<f32>) -> NinjaSnowDustSample { return NinjaSnowDustSample(0.0, vec3<f32>(0.0), vec3<f32>(0.0)); }"
 }
@@ -189,7 +205,7 @@ impl SnowField {
     pub fn view(&self) -> &wgpu::TextureView { match self.0 {} }
     pub fn painter_view(&self) -> &wgpu::TextureView { match self.0 {} }
     pub fn set_direct_velocity(&mut self, _velocity: [f32; 2]) { match self.0 {} }
-    pub fn step(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _contacts: &[crate::SnowContact], _tracks: Option<crate::SnowTracks<'_>>, _origin_cm: [f32; 2], _previous_origin_cm: [f32; 2], _time: f32, _delta: f64, _reset: bool) -> Result<bool, String> { match self.0 {} }
+    pub fn step(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _contacts: &[crate::SnowContact], _tracks: Option<crate::SnowTracks<'_>>, _slope: Option<crate::SnowSlope<'_>>, _origin_cm: [f32; 2], _previous_origin_cm: [f32; 2], _time: f32, _delta: f64, _reset: bool) -> Result<bool, String> { match self.0 {} }
 }
 
 // Blood remains unavailable without both the private solver and its exact material.
@@ -197,7 +213,7 @@ use crate::blood_api::{BloodDesc, BloodOutputs, BloodSeed, BLOOD_SIM_IMAGES};
 pub fn blood_desc() -> Option<BloodDesc> { None }
 pub fn blood_input_images() -> Option<[crate::FlameImage; BLOOD_SIM_IMAGES]> { None }
 pub fn blood_material_available() -> bool { false }
-pub fn blood_material_wgsl() -> Option<String> { None }
+pub fn blood_material_slang() -> Option<&'static str> { None }
 pub struct BloodField(std::convert::Infallible);
 impl BloodField {
     pub fn new(_device: &wgpu::Device, _images: [&wgpu::TextureView; BLOOD_SIM_IMAGES], _seed: BloodSeed) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
@@ -247,10 +263,15 @@ impl CoastField {
 
 // Public-only builds never create the private lake wake field.
 pub fn lake_images() -> Option<crate::OceanImages> { None }
-pub fn lake_wake_wgsl() -> Option<String> { None }
+pub fn lake_wake_slang() -> Option<String> { None }
+#[derive(Clone)]
+pub struct LakeKernels(std::convert::Infallible);
+impl LakeKernels {
+    pub fn new(_device: &wgpu::Device) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
+}
 pub struct LakeField(std::convert::Infallible);
 impl LakeField {
-    pub fn new(_device: &wgpu::Device, _desc: &crate::LakeDesc, _images: [&wgpu::TextureView; 4]) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
+    pub fn new(_device: &wgpu::Device, _desc: &crate::LakeDesc, _images: [&wgpu::TextureView; 4], _kernels: &LakeKernels) -> Result<Self, String> { Err(NOT_INCLUDED.into()) }
     pub fn cell_cm(&self) -> f32 { match self.0 {} }
     pub fn shift(&mut self, _cells: [i32; 2]) { match self.0 {} }
     pub fn encode(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _frame: &crate::LakeFrame<'_>) -> Result<bool, String> { match self.0 {} }
@@ -258,7 +279,7 @@ impl LakeField {
 }
 
 pub fn lava_images() -> Option<crate::lava_api::LavaImages> { None }
-pub fn lava_material_wgsl() -> Option<String> { None }
+pub fn lava_material_slang() -> Option<&'static str> { None }
 pub fn lava_steam_wgsl() -> Option<&'static str> { None }
 
 pub struct LavaTrailField(std::convert::Infallible);

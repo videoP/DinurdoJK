@@ -79,10 +79,7 @@ impl AtmosphereSystem {
             bind_group_layouts: &[Some(camera_layout), Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA legacy atmosphere shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/atmosphere.wgsl")).into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         Self {
             uniform_buffer,
             bind_group,

@@ -875,11 +875,12 @@ impl FxSystem {
         id
     }
 
-    /// Leave substantial capacity for effects not known at gamestate (mods,
-    /// map events, subsequent clients). This is an optional preload budget,
-    /// not a new limit on ordinary effect registration.
-    pub fn can_preload_more(&self) -> bool {
-        self.effects.len() < MAX_EFFECTS / 2
+    /// Whether a preload may register another root while `reserve` slots stay
+    /// free for effects not known at gamestate (mods, map events, subsequent
+    /// clients). This is a preload budget, not a new limit on ordinary effect
+    /// registration.
+    pub fn can_preload_more(&self, reserve: usize) -> bool {
+        self.effects.len() + reserve < MAX_EFFECTS
     }
 
     /// Walk only registered roots and their resolved children; do not spawn FX.

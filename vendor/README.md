@@ -155,13 +155,23 @@ syn 3, which fails to compile.
 
 # naga vendor
 
-naga 30.0.0 as published, with six changes marked "DinurdoJK patch":
+naga 30.0.0 as published, with nine changes marked "DinurdoJK patch":
 
 - `src/front/spv/image.rs`: a SPIR-V size query on an arrayed image returns the
   layer count after the size. Upstream returns the size alone, so reading the
   layer component fails validation on the Slang DX12/Metal bridge.
 - `src/front/spv/image.rs`: a gather on a depth image is not splatted again.
   It already returns four values, so the splat made the module invalid.
+- `src/front/spv/image.rs` (`patch_comparison_type`): an image the module already
+  declares as depth is left alone. `adapt_for_naga` declares images that are both
+  fetched and compared that way; upstream panics on them.
+- `src/front/spv/mod.rs` (`parse_expr_binary_op`): `OpLogicalAnd` and
+  `OpLogicalOr` on vectors of booleans become `And` and `InclusiveOr`. Upstream
+  keeps the scalar-only operators and then rejects the module.
+- `src/front/spv/image.rs` (`parse_image_load`) and `mod.rs`
+  (`parse_atomic_expr_with_value`): a sample index or an atomic's value that was
+  computed in a loop or branch goes through `get_expr_handle`, like every other
+  operand. Upstream uses it directly and the backends print an undeclared name.
 - `src/back/hlsl/writer.rs`: 32-bit float literals are written with an `f`
   suffix. Unsuffixed, DXC can type an all-literal expression as `double`, and
   `log` then fails DXIL validation.

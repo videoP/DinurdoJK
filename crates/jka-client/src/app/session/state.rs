@@ -149,6 +149,7 @@ impl GameSession {
             phase: SessionPhase::WaitingForMap,
             gameplay_media_finished: false,
             gameplay_media_load: None,
+            registered_media: Default::default(),
             map_name: None,
             pending_snapshot: None,
             current_snapshot: None,

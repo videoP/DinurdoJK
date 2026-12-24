@@ -82,8 +82,13 @@ fn runtime_compile_core_cap() -> usize {
 }
 
 /// Whether frames are being shown while runtime compiles run. A loading screen
-/// waits for its compiles instead.
+/// waits for its compiles instead, and a hidden window shows none.
 static RUNTIME_COMPILE_YIELDS: AtomicBool = AtomicBool::new(false);
+
+/// See [`RUNTIME_COMPILE_YIELDS`].
+pub fn compiles_yield() -> bool {
+    RUNTIME_COMPILE_YIELDS.load(Ordering::Relaxed)
+}
 
 pub fn set_runtime_compile_mode(loading: bool, in_menu: bool) {
     RUNTIME_COMPILE_YIELDS.store(!loading, Ordering::Relaxed);
@@ -120,6 +125,11 @@ pub fn apply_compile_thread_priority() {
         let priority = if yields { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL };
         let _ = SetThreadPriority(GetCurrentThread(), priority);
     }
+}
+
+/// The most workers a batch may ever use, whatever the current mode.
+pub fn runtime_compile_max() -> usize {
+    RUNTIME_COMPILE_LOADING.min(runtime_compile_core_cap())
 }
 
 pub fn runtime_compile_limit() -> usize {
@@ -433,7 +443,6 @@ pub struct PipelineJobManager {
     burst_started_at: Option<Instant>,
     burst_needs_save: bool,
     burst_world: BurstWorldProgress,
-    slang_requested: bool,
     stopping: Arc<AtomicBool>,
 }
 
@@ -464,7 +473,6 @@ impl PipelineJobManager {
             burst_started_at: None,
             burst_needs_save: false,
             burst_world: BurstWorldProgress::default(),
-            slang_requested: false,
             stopping: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -523,7 +531,7 @@ impl PipelineJobManager {
         } else {
             Arc::clone(&self.burst_world)
         };
-        world_progress.lock().unwrap_or_else(|e| e.into_inner()).queue_job(id, self.slang_requested);
+        world_progress.lock().unwrap_or_else(|e| e.into_inner()).queue_job(id);
         if work_tx
             .send(WorkMessage::Compile {
                 id,
@@ -652,11 +660,6 @@ impl PipelineJobManager {
             finished: self.burst_finished,
             total: self.burst_total,
         })
-    }
-
-    /// Capture the preference when each job is queued, not when it finishes.
-    pub fn set_shader_input_mode(&mut self, mode: u8) {
-        self.slang_requested = mode == 5;
     }
 
     /// Poll the outer queue and its nested work as one HUD snapshot. The

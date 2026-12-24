@@ -1,10 +1,10 @@
-//! Original Tidewater procedural meshes exported offline; CPU deformation through
-//! the existing dynamic model route. Tackle retains the upstream material
-//! channels; fish retain their exported palette pending the fish skin port.
+//! Original Tidewater procedural tackle meshes exported offline; CPU deformation
+//! through the existing dynamic model route. Tackle retains the upstream material
+//! channels. The fish are the authored reef fish, posed from their swim loops and lit with the pack's normal map and roughness.
 use super::{Fishing,RodFrame,RodKind,State,Species,Tackle,U,SPECIES,blank::{Blank,fly_mesh},lerp,line_cast::Aerial,rod::Geometry};
-use crate::{camera::Camera,renderer::{DynamicModelSurface,DynamicModelVertex,DynamicModelAlphaMode,DynamicWireframeClass,ModelGeometrySource}};
+use crate::{camera::Camera,renderer::{marine_fish::models,DynamicModelSurface,DynamicModelVertex,DynamicModelAlphaMode,DynamicWireframeClass,Ghoul2GpuSkinning,ModelGeometrySource}};
 use glam::{Mat3,Quat,Vec3};
-use std::{path::Path,sync::Arc};
+use std::{path::{Path,PathBuf},sync::Arc};
 use jka_assets::pk3::AssetSearchPath;
 #[derive(Clone,Copy)]
 pub(super) struct Vertex{pub(super) p:Vec3,pub(super) n:Vec3,pub(super) color:[f32;3],pub(super) part:f32,pub(super) rough:f32,pub(super) metal:f32,pub(super) pattern:f32}
@@ -13,12 +13,12 @@ fn u32_at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap()
 // The external payload is untrusted. Bound the VFS read, validate the exact
 // layout and reject invalid vertices/indices before constructing a draw.
 const MAX_MESH_BYTES: usize = 8 * 1024 * 1024;
-fn read_mesh(b: &[u8], tackle: bool) -> Result<Mesh, &'static str> {
+fn read_mesh(b: &[u8]) -> Result<Mesh, &'static str> {
     if b.len() < 8 { return Err("truncated header"); }
     let nv = u32_at(b, 0) as usize;
     let ni = u32_at(b, 4) as usize;
     if nv == 0 || ni == 0 || ni % 3 != 0 { return Err("invalid mesh counts"); }
-    let stride = if tackle {52} else {40};
+    let stride = 52;
     let end = nv.checked_mul(stride).and_then(|n| n.checked_add(8)).ok_or("vertex size overflow")?;
     let size = ni.checked_mul(4).and_then(|n| n.checked_add(end)).ok_or("index size overflow")?;
     if size != b.len() { return Err("invalid mesh length"); }
@@ -26,7 +26,7 @@ fn read_mesh(b: &[u8], tackle: bool) -> Result<Mesh, &'static str> {
     for v in b[8..end].chunks_exact(stride) {
         let f: [f32;10] = std::array::from_fn(|i| f32::from_bits(u32_at(v, 4*i)));
         if f.iter().any(|x| !x.is_finite()) { return Err("non-finite vertex"); }
-        let [rough,metal,pattern]=if tackle {std::array::from_fn(|i|f32::from_bits(u32_at(v,40+4*i)))}else{[0.5,0.0,0.0]};
+        let [rough,metal,pattern]:[f32;3]=std::array::from_fn(|i|f32::from_bits(u32_at(v,40+4*i)));
         if !rough.is_finite() || !metal.is_finite() || !pattern.is_finite() || !(0.0..=1.0).contains(&rough) || !(0.0..=1.0).contains(&metal) || !(0.0..=14.0).contains(&pattern) {return Err("invalid tackle material");}
         verts.push(Vertex { p:Vec3::new(f[0],f[1],f[2]), n:Vec3::new(f[3],f[4],f[5]), color:[f[6],f[7],f[8]], part:f[9],rough,metal,pattern });
     }
@@ -36,15 +36,15 @@ fn read_mesh(b: &[u8], tackle: bool) -> Result<Mesh, &'static str> {
         if index as usize >= nv { return Err("index out of bounds"); }
         indices.push(index);
     }
-    if tackle { super::tackle::bake_patterns(&mut verts,&indices); }
+    super::tackle::bake_patterns(&mut verts,&indices);
     Ok(Mesh { verts, indices: Arc::new(indices) })
 }
-fn load_mesh(vfs: &mut AssetSearchPath, path: &str, tackle: bool) -> Result<Mesh, String> {
+fn load_mesh(vfs: &mut AssetSearchPath, path: &str) -> Result<Mesh, String> {
     let asset = vfs.read(path, MAX_MESH_BYTES).map_err(|e| format!("{path}: {e}"))?
         .ok_or_else(|| format!("missing {path}"))?;
-    read_mesh(&asset.bytes,tackle).map_err(|e| format!("{path}: {e}"))
+    read_mesh(&asset.bytes).map_err(|e| format!("{path}: {e}"))
 }
-pub(super) struct Meshes { rod:super::rod::Rod, tenkara:Blank, fly:Blank, flies:[Mesh;2], bobber:Mesh, lure:Mesh, fish:Vec<Mesh>, line:Arc<Vec<u32>> }
+pub(super) struct Meshes { rod:super::rod::Rod, tenkara:Blank, fly:Blank, flies:[Mesh;2], bobber:Mesh, lure:Mesh, assets:(PathBuf,Option<PathBuf>), line:Arc<Vec<u32>> }
 fn sinking_lure()->Mesh{
     // Faceted 12 cm weighted jig hanging from its top eye. Small geometry,
     // cached with tackle meshes, using the existing dynamic model material.
@@ -64,10 +64,9 @@ impl Meshes {
         let mut vfs = AssetSearchPath::open_game(base, game).map_err(|e| e.to_string())?;
         vfs.set_allow_asset_overrides(allow_overrides);
         let rod = super::rod::Rod::load(&mut vfs)?;
-        let bobber = load_mesh(&mut vfs, "models/japro/fishing/tidewater/bobber.bin",true)?;
-        let fish = SPECIES.iter().map(|species| load_mesh(&mut vfs, species.mesh,false)).collect::<Result<Vec<_>, _>>()?;
+        let bobber = load_mesh(&mut vfs, "models/japro/fishing/tidewater/bobber.bin")?;
         let line = Arc::new((0..48u32).flat_map(|i| {let a=i*2;[a,a+1,a+2,a+1,a+3,a+2,a+2,a+1,a,a+2,a+3,a+1]}).collect());
-        Ok(Self { rod, tenkara:Blank::tenkara(), fly:Blank::fly(), flies:[fly_mesh(true),fly_mesh(false)], bobber, lure:sinking_lure(), fish, line })
+        Ok(Self { rod, tenkara:Blank::tenkara(), fly:Blank::fly(), flies:[fly_mesh(true),fly_mesh(false)], bobber, lure:sinking_lure(), assets:(base.to_path_buf(),game.map(Path::to_path_buf)), line })
     }
 }
 pub(super) fn vertex(p:Vec3,n:Vec3,c:[f32;3],depth:bool)->DynamicModelVertex{
@@ -86,32 +85,13 @@ pub(super) fn tackle_vertex(p:Vec3,n:Vec3,v:&Vertex,depth:bool)->DynamicModelVer
 pub(super) fn surface(vertices:Vec<DynamicModelVertex>,indices:Arc<Vec<u32>>,label:&'static str,unlit:bool,origin:Vec3)->DynamicModelSurface{
     DynamicModelSurface{ min_light: false, geometry_source:ModelGeometrySource::Other,authored_lighting:!unlit,material_trace:Some(Arc::from(label)),entity_num:u16::MAX,wireframe_class:DynamicWireframeClass::Effect,raster_visible:true,portal_only:false,vertices:Arc::new(vertices),indices,lighting_origin:(!unlit).then(||crate::scene::jka_position((origin*U).to_array())),rt_rigid:None,ao_glm:None,rt_skinned_key:None,ghoul2_gpu:None,cloth_gpu:None,fx_gpu_sprites:None,authored_glow:false,texture:None,alpha_mode:if unlit{DynamicModelAlphaMode::BlendUnlitDepthWrite}else{DynamicModelAlphaMode::Opaque}}
 }
-fn fish_mesh(mesh:&Mesh,f:&Species,kg:f32,t:f32,eye:Vec3,hook:Vec3)->Vec<DynamicModelVertex>{
-    let length=(kg.max(0.001)*1000.0/f.lw[0]).powf(1.0/f.lw[1])/100.0;let yaw=(eye.x-hook.x).atan2(eye.z-hook.z)+(t*2.6).sin()*0.25*(-t*0.4).exp();let basis=Mat3::from_quat(Quat::from_rotation_y(yaw))*Mat3::from_cols(Vec3::Z,Vec3::X,Vec3::Y);let anchor=Vec3::from_array(f.anchor);let flap=(t*11.0).sin()*0.9*(-t*0.5).exp();
-    mesh.verts.iter().map(|v|{let mut p=v.p-anchor;let u=v.part.clamp(0.0,1.0);p.x+=flap*u*u*0.15;vertex(hook+basis*p*length,basis*v.n,v.color,false)}).collect()
-}
-// The upstream fish meshes face +Z. Anchor the animated mouth to the same
-// world position used by the line solver. The tail, not the mouth, wiggles.
-fn fighting_fish_mesh(mesh:&Mesh,f:&Species,kg:f32,beat:f32,velocity:Vec3,stamina:f32,surge:f32,shake:f32,bank:f32,hook:Vec3,tip:Vec3)->Vec<DynamicModelVertex>{
-    let length=(kg.max(0.001)*1000.0/f.lw[0]).powf(1.0/f.lw[1])/100.0;
-    let horizontal=Vec3::new(velocity.x,0.0,velocity.z);
-    let fallback=Vec3::new(hook.x-tip.x,0.0,hook.z-tip.z).normalize_or_zero();
-    let forward=if horizontal.length_squared()>0.0025{horizontal.normalize_or_zero()}else if fallback.length_squared()>0.5{fallback}else{Vec3::Z};
-    let yaw=forward.x.atan2(forward.z)+shake*0.38*(beat*0.58).sin();
-    let basis=Mat3::from_quat(Quat::from_rotation_y(yaw)*Quat::from_rotation_x((-velocity.y*0.30).clamp(-1.0,1.0))*
-        Quat::from_rotation_z(bank+0.85*(1.0-stamina*3.0).max(0.0)+shake*0.23*beat.sin()));
-    let anchor=Vec3::from_array(f.anchor);
-    let energy=stamina.clamp(0.0,1.0);
-    let amp=0.035+0.10*energy+0.082*surge+0.078*shake;
-    mesh.verts.iter().map(|v|{
-        let mut p=v.p-anchor;
-        let tail=(-p.z).clamp(0.0,1.0);
-        let phase=beat-tail*5.0;
-        p.x+=phase.sin()*amp*tail*tail;
-        p.y+=phase.cos()*0.045*tail*surge;
-        vertex(hook+basis*p*length,basis*v.n,v.color,false)
-    }).collect()
-}
+/// How a fish is drawn: held or hooked by the mouth, or placed by its middle.
+struct Body{length:f32,at:Vec3,basis:Mat3,by_mouth:bool,
+    /// Seconds into the authored swim loop.
+    swim:f32,alpha:f32}
+fn species_length(f:&Species,kg:f32)->f32{(kg.max(0.001)*1000.0/f.lw[0]).powf(1.0/f.lw[1])/100.0}
+/// Loop seconds per radian of `beat`: an ordinary swim beats 14 rad/s, a fight up to twice that.
+const SWIM:f32=0.12;
 impl Fishing{
     pub(super) fn rebuild_draws(&mut self,cam:Camera,first_person:bool,frame:&RodFrame){
         let motion=&frame.motion;
@@ -145,14 +125,11 @@ impl Fishing{
             // once here so the line and mouth share the same per-frame endpoint.
             let bobber=if self.state==State::Landing{self.presentation_hook(frame.tip,motion.t)}else{motion.bobber};
             if let Some(bite)=self.bite.as_ref().filter(|b|b.phase!=super::Phase::Wait) {
-                if let Some(mesh)=meshes.fish.get(bite.species) {
-                    let angle=self.t*2.15;
-                    let velocity=super::horizontal(bobber-self.fish_pos)*2.0
-                        +Vec3::new(-angle.sin(),0.0,angle.cos())*0.35;
-                    let verts=fighting_fish_mesh(mesh,&SPECIES[bite.species],bite.kg,motion.t*14.0,
-                        velocity,0.65,0.0,0.0,0.18,self.fish_pos,frame.tip);
-                    draws.push(surface(verts,Arc::clone(&mesh.indices),"Fishing approach",false,self.fish_pos));
-                }
+                let (kg,velocity,alpha)=match self.visitor.as_ref() {
+                    Some(v) if bite.phase==super::Phase::Approach=>(v.shown_kg(),v.velocity,v.alpha()),
+                    _=>(bite.kg,super::approach::orbit_velocity(bobber,self.fish_pos,self.t*2.15),1.0),
+                };
+                meshes.draw_visitor(bite.species,kg,self.fish_pos,velocity,alpha,motion.t*14.0,frame.tip,eye,&mut draws);
             }
             let fight=self.fight.as_ref();
             let chord=frame.tip.distance(bobber);
@@ -201,13 +178,10 @@ impl Fishing{
             }
             draws.push(surface(line,Arc::clone(&meshes.line),"Tidewater line",true,frame.origin));
             }
-            if self.state==State::Landing{if let Some((i,kg))=self.catch{if let Some(mesh)=meshes.fish.get(i){draws.push(surface(fish_mesh(mesh,&SPECIES[i],kg,motion.t,eye,bobber),Arc::clone(&mesh.indices),"Tidewater landed fish",false,bobber));}}}
+            if self.state==State::Landing{if let Some((i,kg))=self.catch{meshes.draw_landed(i,kg,motion.t,eye,bobber,&mut draws);}}
             else if let Some(f)=fight {
-                if let Some(mesh)=meshes.fish.get(f.species){
-                    let verts=fighting_fish_mesh(mesh,&SPECIES[f.species],f.kg,f.beat,f.facing+Vec3::Y*f.velocity.y,f.stamina,f.surge,
-                        if f.action==super::Move::Shake{1.0}else{f.slack_risk()},f.bank,bobber,frame.tip);
-                    draws.push(surface(verts,Arc::clone(&mesh.indices),"Tidewater hooked fish",false,bobber));
-                }
+                meshes.draw_swimming(f.species,f.kg,f.beat,f.facing+Vec3::Y*f.velocity.y,f.stamina,f.surge,
+                    if f.action==super::Move::Shake{1.0}else{f.slack_risk()},f.bank,bobber,frame.tip,eye,1.0,"Hooked fish",&mut draws);
             }
             else if self.rod.casts_line(){
                 // draw_aerial already placed the fly on a cast in the air.
@@ -290,21 +264,66 @@ impl Meshes {
 }
 
 impl Meshes {
-    pub(super) fn draw_trophy(&self,species:usize,kg:f32,position:Vec3,basis:Mat3,hanging:bool,flap:f32,alpha:f32,draws:&mut Vec<DynamicModelSurface>){
-        let (Some(mesh),Some(spec))=(self.fish.get(species),SPECIES.get(species))else{return};
-        let length=super::fish_length_cm(species,kg)*0.01;
+    /// Draws nothing until the species has been read in, or if its files are missing. `bend` moves the body sideways
+    /// and up in body lengths, given how far a point is behind the mouth (0..1).
+    fn draw_fish(&self,species:usize,body:Body,eye:Vec3,label:&'static str,draws:&mut Vec<DynamicModelSurface>,bend:impl Fn(f32)->[f32;2]){
+        let Some(model)=models::get(&self.assets.0,self.assets.1.as_deref(),species)else{return};
+        if body.alpha<=0.0{return}
+        let lod=models::Model::lod(eye.distance(body.at)/body.length.max(0.01));
+        let (bones,mouth)=model.pose(lod,body.swim,bend);
+        let mesh=model.mesh(lod);
+        let origin=body.at-if body.by_mouth{body.basis*mouth*body.length}else{Vec3::ZERO};
+        let mut draw=surface(Vec::new(),Arc::clone(&mesh.indices),label,false,body.at);
+        draw.ghoul2_gpu=Some(Ghoul2GpuSkinning{capsule_proxy:None,skin_gore:None,foliage_wind:false,mesh_key:Arc::clone(&mesh.key),
+            vertices:Arc::clone(&mesh.vertices),indices:Arc::clone(&mesh.indices),bones:Arc::new(bones),heat_bone:0,
+            axis:[body.basis.x_axis,body.basis.y_axis,body.basis.z_axis].map(|a|crate::scene::jka_position((a*body.length*U).to_array())),
+            origin:crate::scene::jka_position((origin*U).to_array()),color:[1.0,1.0,1.0,body.alpha],
+            uv_xform:[1.0,1.0,0.0,0.0],uv_cross:[0.0;4],specular:None,deform:Default::default(),env_map:false,
+            jiggle_offsets:Default::default(),source_material:Some(model.material.clone())});
+        draw.texture=Some(Arc::clone(&model.texture));
+        draw.alpha_mode=if body.alpha<0.999{DynamicModelAlphaMode::MaskBlend}else{DynamicModelAlphaMode::Mask};
+        draws.push(draw);
+    }
+    fn draw_landed(&self,species:usize,kg:f32,t:f32,eye:Vec3,hook:Vec3,draws:&mut Vec<DynamicModelSurface>){
+        let Some(f)=SPECIES.get(species)else{return};
+        let yaw=(eye.x-hook.x).atan2(eye.z-hook.z)+(t*2.6).sin()*0.25*(-t*0.4).exp();
+        let basis=Mat3::from_quat(Quat::from_rotation_y(yaw))*Mat3::from_cols(Vec3::Z,Vec3::X,Vec3::Y);
+        let flap=(t*11.0).sin()*0.9*(-t*0.5).exp();
+        let body=Body{length:species_length(f,kg),at:hook,basis,by_mouth:true,swim:t*0.5,alpha:1.0};
+        self.draw_fish(species,body,eye,"Landed fish",draws,|tail|[flap*tail*tail*0.15,0.0]);
+    }
+    /// The model faces +Z. Its mouth is at the position used by the line solver; the tail wiggles, not the mouth.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_swimming(&self,species:usize,kg:f32,beat:f32,velocity:Vec3,stamina:f32,surge:f32,shake:f32,bank:f32,hook:Vec3,tip:Vec3,eye:Vec3,alpha:f32,label:&'static str,draws:&mut Vec<DynamicModelSurface>){
+        let Some(f)=SPECIES.get(species)else{return};
+        let horizontal=Vec3::new(velocity.x,0.0,velocity.z);
+        let fallback=Vec3::new(hook.x-tip.x,0.0,hook.z-tip.z).normalize_or_zero();
+        let forward=if horizontal.length_squared()>0.0025{horizontal.normalize_or_zero()}else if fallback.length_squared()>0.5{fallback}else{Vec3::Z};
+        let yaw=forward.x.atan2(forward.z)+shake*0.38*(beat*0.58).sin();
+        let basis=Mat3::from_quat(Quat::from_rotation_y(yaw)*Quat::from_rotation_x((-velocity.y*0.30).clamp(-1.0,1.0))*
+            Quat::from_rotation_z(bank+0.85*(1.0-stamina*3.0).max(0.0)+shake*0.23*beat.sin()));
+        // The authored loop swims; a struggle bends the body further.
+        let amp=0.082*surge+0.078*shake;
+        let body=Body{length:species_length(f,kg),at:hook,basis,by_mouth:true,swim:beat*SWIM,alpha};
+        self.draw_fish(species,body,eye,label,draws,|tail|{
+            let phase=beat-tail*5.0;
+            [phase.sin()*amp*tail*tail,phase.cos()*0.045*tail*surge]
+        });
+    }
+    /// A fish near a lure, ours or another player's. Not drawn at zero alpha.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_visitor(&self,species:usize,kg:f32,position:Vec3,velocity:Vec3,alpha:f32,beat:f32,tip:Vec3,eye:Vec3,draws:&mut Vec<DynamicModelSurface>){
+        self.draw_swimming(species,kg,beat,velocity,0.65,0.0,0.0,0.18,position,tip,eye,alpha,"Fishing approach",draws);
+    }
+    /// `swim` is in seconds; a fish out of the water keeps still apart from `flap`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_trophy(&self,species:usize,kg:f32,position:Vec3,basis:Mat3,hanging:bool,flap:f32,swim:f32,alpha:f32,eye:Vec3,draws:&mut Vec<DynamicModelSurface>){
+        let Some(f)=SPECIES.get(species)else{return};
+        let length=species_length(f,kg);
         // Preserve species/relative size but prevent the largest offshore fish
         // from dragging through the floor when carried on a humanoid back.
         let length=if hanging{length.min(1.05)}else{length};
-        let anchor=if hanging{Vec3::from_array(spec.anchor)}else{Vec3::ZERO};
-        let verts=mesh.verts.iter().map(|v|{
-            let mut p=v.p-anchor;
-            p.x+=flap*v.part.clamp(0.0,1.0).powi(2);
-            let mut vert=vertex(position+basis*p*length,basis*v.n,v.color,false);
-            vert.color[3]=alpha;vert
-        }).collect();
-        let mut draw=surface(verts,Arc::clone(&mesh.indices),if hanging{"Tidewater slung fish"}else{"Tidewater released fish"},false,position);
-        if alpha<0.999 {draw.alpha_mode=DynamicModelAlphaMode::Blend;}
-        draws.push(draw);
+        let body=Body{length,at:position,basis,by_mouth:hanging,swim,alpha};
+        self.draw_fish(species,body,eye,if hanging{"Slung fish"}else{"Released fish"},draws,|tail|[flap*tail*tail,0.0]);
     }
 }

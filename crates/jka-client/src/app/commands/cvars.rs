@@ -81,7 +81,10 @@ impl App {
         };
         if def.entry.latch == crate::console::LatchScope::None {
             self.set_console_cvar(def.entry.name, value)?;
-            return Ok(ConsoleCvarSetResult::Applied);
+            // Stored, but the loaded map or renderer lacks what it needs: every
+            // console path prints the same latch message for it.
+            let pending = def.restart_required.is_some_and(|required| required(self));
+            return Ok(if pending { ConsoleCvarSetResult::Latched } else { ConsoleCvarSetResult::Applied });
         }
 
         let normalized = def.normalize_for_latch(value)?;

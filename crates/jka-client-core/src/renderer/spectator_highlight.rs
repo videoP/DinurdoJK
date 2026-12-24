@@ -110,12 +110,7 @@ impl SpectatorHighlightResources {
                 bind_group_layouts: &[Some(&self.mask_layout)],
                 immediate_size: 0,
             });
-            let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("JKA spectator outline composite shader"),
-                source: wgpu::ShaderSource::Wgsl(
-                    include_str!("../spectator_highlight.wgsl").into(),
-                ),
-            });
+            let composite_shader = crate::renderer::slang_source::no_module(device);
             self.composite_pipeline = Some(crate::renderer::screen_slang::render(
                 device,
                 crate::renderer::screen_slang::ScreenShader::SpectatorOutline,

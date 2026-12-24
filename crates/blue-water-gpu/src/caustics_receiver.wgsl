@@ -7,8 +7,8 @@ struct ReceiverParams {
     light: vec4<f32>, // linear color, active intensity
     plane: vec4<f32>, // native map plane, volume count, native units/metre, camera fade
     absorption: vec4<f32>,
-    minimum: array<vec4<f32>,8>,
-    maximum: array<vec4<f32>,8>,
+    minimum: array<vec4<f32>,32>,
+    maximum: array<vec4<f32>,32>,
 }
 @group(1) @binding(0) var<uniform> receiver: ReceiverParams;
 @group(1) @binding(3) var scene_color: texture_2d<f32>;

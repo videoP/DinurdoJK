@@ -87,6 +87,8 @@ pub(in crate::app) struct GameSession {
     pub(in crate::app) phase: SessionPhase,
     pub(in crate::app) gameplay_media_finished: bool,
     pub(in crate::app) gameplay_media_load: Option<super::gameplay_media::GameplayMediaLoad>,
+    /// Configstrings registered after the loading screen, loading in the background.
+    pub(in crate::app) registered_media: super::gameplay_media::RegisteredMedia,
     pub(in crate::app) map_name: Option<String>,
     pub(in crate::app) pending_snapshot: Option<ProtocolSnapshot>,
     pub(in crate::app) current_snapshot: Option<ProtocolSnapshot>,

@@ -44,7 +44,7 @@ impl Spray {
         }
         self.impacts.push(Impact {
             point,
-            strength: strength.clamp(0.08, 1.5),
+            strength: strength.clamp(0.015, 1.5),
             age: 0.0,
             drift: horizontal(drift).clamp_length_max(2.0),
             normal,
@@ -97,7 +97,9 @@ impl Spray {
             let tilt =
                 Quat::from_rotation_arc(Vec3::Y, hit.normal.try_normalize().unwrap_or(Vec3::Y));
             let center = hit.point + Vec3::Y * 0.014;
-            let r = 0.035 + (0.48 + s * 0.85) * t.sqrt();
+            // Below a bobber's plop (a tiny fish) the ring itself shrinks and pales.
+            let faint = (s / 0.12).min(1.0);
+            let r = 0.035 * faint + (0.48 * faint + s * 0.85) * t.sqrt();
             let width = (0.016 + 0.063 * s) * (1.0 - t * 0.68);
             let radial = |i: f32| {
                 let a = i * std::f32::consts::TAU / 24.0;
@@ -114,7 +116,7 @@ impl Spray {
                         center + b * (r + width),
                         center + a * (r + width),
                     ],
-                    fade * visibility * (0.48 + 0.26 * s),
+                    fade * visibility * faint * (0.48 + 0.26 * s),
                     [0.82, 0.94, 1.0],
                 );
                 // The trough under the crest reads against bright reflected skies.
@@ -126,7 +128,7 @@ impl Spray {
                         center + b * r,
                         center + a * r,
                     ],
-                    fade * visibility * 0.62,
+                    fade * visibility * faint * 0.62,
                     [0.06, 0.17, 0.23],
                 );
             }
@@ -185,6 +187,7 @@ impl Fishing {
             continuity: self.cast_id as i32,
             velocity: Some((fish.velocity * U).to_array()),
             grounded: false,
+            size: (fish_length_cm(fish.species, fish.kg) / 140.0).clamp(0.02, 1.2),
         })
     }
 }

@@ -144,7 +144,7 @@ impl LakeWakes {
                     0.8 + (impact_speed / 400.0).min(1.5)
                 } else {
                     (horizontal / 240.0).clamp(0.15, 1.5)
-                };
+                } * sample.size;
                 self.events.push_back(Event {
                     slot,
                     position: [
@@ -189,7 +189,7 @@ impl LakeWakes {
             if !(entry || moving) { continue; }
             let impact = sample.velocity.map_or(velocity.y.abs(), |v| v[1].abs().max(velocity.y.abs()));
             let strength = if entry { 0.8 + (impact / 400.0).min(1.5) }
-                else { (horizontal / 240.0).clamp(0.15, 1.5) };
+                else { (horizontal / 240.0).clamp(0.15, 1.5) } * sample.size;
             if self.events.len() == MAX_STAMPS { self.events.pop_front(); }
             self.events.push_back(Event {
                 slot: plane as u32 as usize,
@@ -254,6 +254,8 @@ mod tests {
             time_ms,
             continuity: 0,
             velocity: None,
+            grounded: true,
+            size: 1.0,
         }
     }
     fn body() -> [(usize, OceanSurface, Option<SkyExtension>); 1] {

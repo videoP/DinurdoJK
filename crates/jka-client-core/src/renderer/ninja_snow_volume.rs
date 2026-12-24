@@ -22,6 +22,7 @@
 //! JKA sand weather runs all of this as the Sand level (`SnowLevel::Sand`):
 //! MI_FVOL_PASSIVE_SandStorm, MI_HVOL_SIM_trail4 (a 20 m tall box) and that
 //! level's height fog.
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use super::environment::snow::{SnowSource, spawn_snow_shell_job};
 use super::ninja_fog::{
     VolumeApply, VolumeConfig, VolumeParams, VolumePipelines, VolumeTarget, VolumeView,
@@ -34,6 +35,7 @@ pub mod haze;
 use super::{AssetSearchPath, Mat4, Renderer, Vec2, Vec3};
 use crate::scene::DirectionalSun;
 use crate::surface_deformation::SNOW_SHELL_CHUNK_SIZE;
+use crate::weather::slope::SlopeField;
 use bytemuck::{Pod, Zeroable};
 use jka_ninja::{FogImage, SnowLevel};
 use std::sync::{Arc, mpsc};
@@ -78,6 +80,28 @@ const SAND_FOG: LevelFog = LevelFog {
     max_opacity: 0.05,
     albedo: [0.854993, 0.508881, 0.300544],
 };
+/// Acid rain's vapour, drawn by the same open-sky haze pass. My own values, not a
+/// level's: thicker than the snow's and low to the ground. The colour is
+/// `r_acidRainColor`.
+const ACID_FOG: LevelFog = LevelFog {
+    density: [0.05, 0.07],
+    falloff: [0.12, 0.6],
+    second_height_cm: 600.0,
+    inscattering: [0.0; 3],
+    max_opacity: 0.6,
+    albedo: [1.0; 3],
+};
+/// Sky and sun light on the vapour, and the far haze beyond the near range.
+const ACID_AMBIENT: f32 = 0.45;
+const ACID_SUN: f32 = 0.5;
+
+/// The rain colour (as picked, display space) as linear vapour, slightly greyed so
+/// it reads as mist rather than paint.
+pub(super) fn acid_vapour(tint: [f32; 3]) -> Vec3 {
+    let linear = Vec3::from_array(tint.map(|c| c.clamp(0.0, 1.0).powf(2.2)));
+    Vec3::splat(linear.dot(Vec3::new(0.2126, 0.7152, 0.0722))).lerp(linear, 0.75)
+}
+
 fn level_fog(level: SnowLevel) -> &'static LevelFog {
     match level { SnowLevel::Snow => &SNOW_FOG, SnowLevel::Sand => &SAND_FOG }
 }
@@ -125,6 +149,13 @@ fn hvol_cache_size(level: SnowLevel) -> [u32; 3] {
     match level { SnowLevel::Snow => [256, 51, 256], SnowLevel::Sand => [256, 102, 256] }
 }
 /// Level constants of ninja_snow_volume.wgsl and ninja_snow_hvol.wgsl.
+fn level_constants_slang(level: SnowLevel) -> String {
+    let [r, g, b] = level_fog(level).albedo;
+    format!("static const bool SNOW_CLOUD_KEEPS_HUE = {};\nstatic const float3 SNOW_FOG_ALBEDO = float3({r:.6}, {g:.6}, {b:.6});\n{}",
+        matches!(level, SnowLevel::Sand), jka_ninja::snow_volume_level_slang(level))
+}
+
+/// The same for the WGSL swirls (HVOL), with their box.
 fn level_constants_wgsl(level: SnowLevel) -> String {
     let (extent, resolution, keep_hue) = match level {
         SnowLevel::Snow => ("1000.0", "102.0", false),
@@ -231,6 +262,9 @@ pub(in crate::renderer) struct NinjaSnowVolumeState {
     pub(in crate::renderer) overcast_waiting: bool,
     /// `r_snowGroundColor`, linear RGB.
     pub(in crate::renderer) ground_color: [f32; 3],
+    /// `r_snowSlopeDrift`: how far slopes push the Stage 2 sim's snow downhill.
+    pub(in crate::renderer) slope_drift: f32,
+    slopes: Option<Slopes>,
     /// `r_snowMelt` 0..2 (0 in sand weather).
     pub(in crate::renderer) melt: u8,
     /// Where the snow has melted, while `melt` is on and snow covers the ground.
@@ -264,6 +298,13 @@ pub(in crate::renderer) struct NinjaSnowVolumeState {
     ground_fog_active: bool,
     active: bool,
     pub(in crate::renderer) trail_active: bool,
+}
+
+/// This map's slopes, from the weather field they were asked for.
+struct Slopes {
+    source: Arc<crate::weather::CpuField>,
+    job: Option<mpsc::Receiver<SlopeField>>,
+    built: Option<Arc<SlopeField>>,
 }
 
 struct HeightBuild {
@@ -440,10 +481,12 @@ impl Renderer {
         self.ninja_snow_volume.active
     }
 
-    /// The clouds of `r_snowDust 2` and `r_snowSwirls 2`.
+    /// The clouds of `r_snowDust 2` and `r_snowSwirls 2`, and acid rain's smoke.
     fn prepare_snow_clouds(&mut self, draw_world: bool, camera: Vec3, player: Option<Vec3>) -> bool {
         use super::snow_clouds::{CloudLight, GroundFog, Smoke};
         let snowing = self.weather.snow.enabled && self.weather.snow.density_scale > 0.001;
+        let acid = (self.weather.rain.enabled && self.weather.rain.acid() && self.weather.rain.acid_fumes)
+            .then(|| acid_vapour(self.weather.rain.tint));
         let state = &mut self.ninja_snow_volume;
         (state.smoke_active, state.ground_fog_active) = (false, false);
         let here = draw_world && self.world.is_some() && match state.placement {
@@ -451,7 +494,9 @@ impl Renderer {
             SnowDriftPlacement::SnowSurfaces => self.world.as_ref().is_some_and(|world| world.snow_shell.has_snow()),
             SnowDriftPlacement::Outside => snowing,
         };
-        let (smoke, fog) = (here && state.dust == CHEAP, here && state.swirls == CHEAP);
+        // Acid rain's blowing fumes are these sprites (`r_acidRainFumes`).
+        let acid_here = acid.is_some() && draw_world && self.world.is_some();
+        let (smoke, fog) = (acid_here || (here && state.dust == CHEAP), here && state.swirls == CHEAP);
         if !smoke { state.smoke = None; }
         if !fog { state.ground_fog = None; }
         // The client only tracks limbs while something uses them.
@@ -474,6 +519,10 @@ impl Renderer {
             color: Vec3::from_array(self.ninja_snow_volume.cloud_color),
         };
         let seconds = self.snow_wind_seconds();
+        let smoke_light = match acid {
+            Some(color) => CloudLight { ambient: Vec3::splat(CHEAP_AMBIENT), color, ..light },
+            None => light,
+        };
         if smoke {
             let state = &mut self.ninja_snow_volume;
             if state.smoke.as_ref().is_some_and(|smoke| smoke.key() != key) { state.smoke = None; }
@@ -491,7 +540,7 @@ impl Renderer {
             }
             if let Some(smoke) = &mut state.smoke {
                 state.smoke_active = smoke.prepare(&self.device, &mut self.pipeline_jobs, Some(&field), camera,
-                    self.weather_wind.sanitize().at(seconds), light, seconds);
+                    self.weather_wind.sanitize().at(seconds), smoke_light, seconds);
             }
         }
         if fog {
@@ -506,6 +555,40 @@ impl Renderer {
             }
         }
         self.ninja_snow_volume.smoke_active || self.ninja_snow_volume.ground_fog_active
+    }
+
+    /// Hands the Stage 2 sim this map's slopes (`r_snowSlopeDrift`, `r_sandSlopeDrift`),
+    /// built once on a worker. The strength is relative to the level's own wind, as in
+    /// the Snow level's Stage 1.
+    pub(in crate::renderer) fn sync_snow_slope(&mut self) {
+        let drift = self.ninja_snow_volume.slope_drift;
+        if !(drift > 0.0) || !self.surface_deformation.runs_ninja_composite() {
+            self.surface_deformation.set_ninja_slope(None);
+            return;
+        }
+        self.ensure_weather_occlusion();
+        let Some(field) = self.weather.rain.shared_field() else {
+            self.surface_deformation.set_ninja_slope(None);
+            return;
+        };
+        let slopes = &mut self.ninja_snow_volume.slopes;
+        if slopes.as_ref().is_none_or(|slopes| !Arc::ptr_eq(&slopes.source, field)) {
+            let (tx, rx) = mpsc::channel();
+            let source = Arc::clone(field);
+            spawn_snow_shell_job(move || { let _ = tx.send(SlopeField::build(&source)); });
+            *slopes = Some(Slopes { source: Arc::clone(field), job: Some(rx), built: None });
+        }
+        let built = slopes.as_mut().and_then(|slopes| {
+            match slopes.job.as_ref().map(mpsc::Receiver::try_recv) {
+                Some(Ok(field)) => { slopes.built = Some(Arc::new(field)); slopes.job = None; }
+                Some(Err(mpsc::TryRecvError::Disconnected)) => slopes.job = None,
+                Some(Err(mpsc::TryRecvError::Empty)) | None => {}
+            }
+            slopes.built.clone()
+        });
+        let level = self.surface_deformation.weather_level();
+        let strength = drift * stage2_direct_speed(level) / stage2_direct_speed(SnowLevel::Snow);
+        self.surface_deformation.set_ninja_slope(built.map(|slopes| (slopes, strength)));
     }
 
     /// Builds this map's open-sky volume once and binds it to the fog when done.
@@ -545,24 +628,30 @@ impl Renderer {
         });
         let light_sun = self.snow_sun();
         let seconds = self.snow_wind_seconds();
+        let acid = (self.weather.rain.enabled && self.weather.rain.acid() && self.weather.rain.acid_haze)
+            .then(|| acid_vapour(self.weather.rain.tint));
         let (heading, strength) = self.weather_wind.ue_heading(seconds);
         let state = &mut self.ninja_snow_volume;
         if state.map.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &source)) {
             *state = NinjaSnowVolumeState {
                 level: state.level, placement: state.placement, haze: state.haze, dust: state.dust, swirls: state.swirls, ground: state.ground,
                 ground_light: state.ground_light, sky_contribution: state.sky_contribution, ground_color: state.ground_color, melt: state.melt,
+                slope_drift: state.slope_drift,
                 cloud_color: state.cloud_color, light: state.light, ..Default::default()
             };
             state.map = Some(source.clone());
         }
         let snowing = self.weather.snow.enabled && self.weather.snow.density_scale > 0.001;
+        let snow_haze = jka_ninja::INCLUDED && state.haze && snowing;
+        // Snow's own haze wins if both fall at once.
+        let acid = acid.filter(|_| !snow_haze);
         let placement = match state.placement {
             SnowDriftPlacement::SnowSurfaces if jka_ninja::INCLUDED && has_snow_surfaces => SnowDriftPlacement::SnowSurfaces,
             SnowDriftPlacement::Outside if jka_ninja::INCLUDED && snowing => SnowDriftPlacement::Outside,
             _ => SnowDriftPlacement::Off,
         };
-        let placement = if state.dust == VOLUMETRIC || state.swirls == VOLUMETRIC { placement } else { SnowDriftPlacement::Off };
-        let haze_wanted = jka_ninja::INCLUDED && state.haze && snowing;
+        let placement = if acid.is_none() && (state.dust == VOLUMETRIC || state.swirls == VOLUMETRIC) { placement } else { SnowDriftPlacement::Off };
+        let haze_wanted = snow_haze || acid.is_some();
         let failed = state.failed;
         let swirls = state.swirls == VOLUMETRIC;
         let level = state.level;
@@ -622,11 +711,23 @@ impl Renderer {
                 state.analytical = Some(haze::Haze::new(&self.device, key));
             }
             let (sky_min, sky_inv_size) = state.open_sky.as_ref().map_or(([0.0; 4], [0.0; 4]), haze::OpenSky::params);
-            let scale = ambient_scale;
-            let albedo = Vec3::from_array(level_fog(level).albedo);
-            let sun = albedo * haze_sun(&light_sun);
-            state.analytical.as_ref().unwrap().prepare(&self.queue, level, height, camera_position.y, sky, haze::Light {
-                sky_min, sky_inv_size, ambient: (albedo * Vec3::from_array(ambient) * scale).extend(0.0).to_array(),
+            let (fog, ambient, sun) = match acid {
+                Some(vapour) => (
+                    HeightFog::of(&ACID_FOG, height).apply(camera_position.y, (vapour * ACID_AMBIENT).to_array()),
+                    vapour * ACID_AMBIENT,
+                    vapour * haze_sun(&light_sun) * ACID_SUN,
+                ),
+                None => {
+                    let albedo = Vec3::from_array(level_fog(level).albedo);
+                    (
+                        HeightFog::new(level, height).apply(camera_position.y, sky),
+                        albedo * Vec3::from_array(ambient) * ambient_scale,
+                        albedo * haze_sun(&light_sun),
+                    )
+                }
+            };
+            state.analytical.as_ref().unwrap().prepare(&self.queue, fog, haze::Light {
+                sky_min, sky_inv_size, ambient: ambient.extend(0.0).to_array(),
                 sun: sun.extend(0.0).to_array(),
                 direction: Vec3::from_array(light_sun.direction).normalize_or_zero().extend(0.0).to_array(),
             });
@@ -896,7 +997,7 @@ fn haze_sun(sun: &DirectionalSun) -> Vec3 {
 
 /// FExponentialHeightFogSceneInfo for the level, in map units.
 struct HeightFog {
-    level: SnowLevel,
+    medium: &'static LevelFog,
     density: [f32; 2],
     falloff: [f32; 2],
     height: [f32; 2],
@@ -904,9 +1005,12 @@ struct HeightFog {
 
 impl HeightFog {
     fn new(level: SnowLevel, ground: f32) -> Self {
-        let fog = level_fog(level);
+        Self::of(level_fog(level), ground)
+    }
+
+    fn of(fog: &'static LevelFog, ground: f32) -> Self {
         Self {
-            level,
+            medium: fog,
             density: fog.density.map(|v| v / 1000.0 * CM_PER_UNIT),
             falloff: fog.falloff.map(|v| v / 1000.0 * CM_PER_UNIT),
             height: [ground, ground + fog.second_height_cm / CM_PER_UNIT],
@@ -923,13 +1027,13 @@ impl HeightFog {
         };
         // FogInscatteringLuminance + SkyAtmosphereAmbientContributionColorScale (1)
         // * SkyAtmosphereHeightFogContribution (1) * GetViewDistanceSkyLightColor.
-        let color = std::array::from_fn::<f32, 3, _>(|i| level_fog(self.level).inscattering[i] + sky[i]);
+        let color = std::array::from_fn::<f32, 3, _>(|i| self.medium.inscattering[i] + sky[i]);
         VolumeApply {
             grid: [0.0, 1.0, 0.0, 0.0],
             fog_parameters: [collapsed(0), self.falloff[0], max_observer_height, 0.0],
             fog_parameters2: [collapsed(1), self.falloff[1], self.density[1], self.height[1]],
             fog_parameters3: [self.density[0], self.height[0], 0.0, 0.0],
-            fog_color: [color[0], color[1], color[2], 1.0 - level_fog(self.level).max_opacity],
+            fog_color: [color[0], color[1], color[2], 1.0 - self.medium.max_opacity],
         }
     }
 }
@@ -1184,15 +1288,12 @@ impl Gpu {
         let level = renderer.ninja_snow_volume.level;
         let constants = level_constants_wgsl(level);
         let constants = constants.as_str();
-        let scatter_source = [
-            host,
-            constants,
-            include_str!("ninja_snow_volume.wgsl"),
-            jka_ninja::snow_drift_volume_wgsl(),
-            super::ninja_fog::VOLUME_COMMON_WGSL,
-            include_str!("ninja_fog_volume.wgsl"),
-        ]
-        .join("\n");
+        let scatter_source = SlangSource::new(&[
+            slang_file!("passes/froxel_fog_generated"),
+            &level_constants_slang(level),
+            slang_file!("passes/ninja_snow_scatter"),
+            jka_ninja::snow_drift_volume_slang(),
+        ].join("\n"));
         let swirls = blue_noise.map(|blue_noise| {
             let source = [
                 host,

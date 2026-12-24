@@ -47,7 +47,7 @@ impl Forward {
         };
         let uniform_buffer=device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("RC transient GI ABI"),contents:bytemuck::bytes_of(&params),usage:wgpu::BufferUsages::UNIFORM});
         let gpu=VoxelProbeGiGpu{_point_texture:point,point_view,_area_texture:area,area_view,uniform_buffer};
-        let shader=crate::renderer::screen_slang::rc_program(device,"RC receiver pack",crate::renderer::screen_slang::RcShader::Forward,include_str!("forward.wgsl").to_owned());
+        let shader=crate::renderer::screen_slang::rc_program(crate::renderer::screen_slang::RcShader::Forward);
         Ok(Self{gpu,pipeline:super::pipeline(device,&shader,"pack"),size,cached_group:None})
     }
     pub(super) fn pack(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,receivers:&wgpu::Buffer,irradiance:&wgpu::Buffer,camera:[f32;4]) {

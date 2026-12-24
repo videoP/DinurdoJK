@@ -255,6 +255,7 @@ impl App {
         // in tick_network. Render frames can greatly outnumber those commands.
         self.tick_network(dt);
         self.poll_gameplay_media();
+        self.poll_registered_media();
         self.tick_japro_userinfo_updates();
         self.tick_demo_scrub_preview(now);
         let studio_scene_started = Instant::now();
@@ -730,6 +731,7 @@ impl App {
             self.last_demo_timeline_refresh = now;
         }
         self.tick_match_stats(now);
+        self.tick_auto_demo();
         let refresh_chat_anim = self.tick_chat_anim(now);
         let refresh_killfeed = self.tick_killfeed(now);
         let refresh_models = self.tick_model_downloads(now);

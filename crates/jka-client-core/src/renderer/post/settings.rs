@@ -184,6 +184,10 @@ impl Renderer {
             // so fog as bright as they are would hide them.
             self.weather.fog.set_snow_fog(effects.snow_ground_color, effects.snow_fog.min(crate::weather::fog::SNOW_FOG_MAX),
                 effects.snow_flake_density.min(crate::weather::SNOW_FLAKE_DENSITY_MAX));
+        } else if effects.acid_rain_fog > 0.001 && effects.rain && effects.legacy_acid_rain > 0.0 {
+            // The same outdoor fog as snow and sand, in the rain's colour.
+            let color = crate::renderer::ninja_snow_volume::acid_vapour(effects.rain_tint);
+            self.weather.fog.set_snow_fog(color.to_array(), effects.acid_rain_fog.min(crate::weather::fog::SNOW_FOG_MAX), 1.0);
         }
         let previous_sun = (self.sun_override, self.sky_sun_custom, self.sun_yaw, self.sun_pitch,
                             self.sun_intensity, self.sun_color);
@@ -378,6 +382,7 @@ impl Renderer {
         self.ninja_snow_volume.ground_light = effects.snow_ground_light.min(1);
         self.ninja_snow_volume.sky_contribution = effects.snow_sky_contribution;
         self.ninja_snow_volume.ground_color = effects.snow_ground_color;
+        self.ninja_snow_volume.slope_drift = effects.snow_slope_drift.clamp(0.0, crate::ui::SLOPE_DRIFT_MAX);
         self.ninja_snow_volume.melt = effects.snow_melt.min(2);
         self.ninja_snow_volume.cloud_color = effects.snow_cloud_color;
         self.ninja_snow_volume.light = super::super::ninja_snow_volume::SnowLightShift {
@@ -394,6 +399,8 @@ impl Renderer {
         };
         self.weather.rain.tint = effects.rain_tint.map(|channel| channel.clamp(0.0, 1.0));
         self.weather.rain.acid_strength = effects.legacy_acid_rain.clamp(0.0, 1.0);
+        self.weather.rain.acid_haze = effects.acid_rain_haze;
+        self.weather.rain.acid_fumes = effects.acid_rain_fumes;
         self.weather.rain.frozen = effects.rain_frozen;
         self.weather.snow.enabled = snow_enabled;
         self.weather.snow.density_scale = if snow_density_scale.is_finite() {

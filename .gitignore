@@ -28,6 +28,10 @@
 !/JK2_SUPPORT.md
 *.log
 
+# Python bytecode.
+__pycache__/
+*.pyc
+
 # Keep the Anny v1 authoring tool reproducible; generated data stays local.
 /tools/*
 !/tools/
@@ -60,3 +64,4 @@
 !/scripts/pk4_merge.py
 !/scripts/fetch_assets.py
 !/scripts/publish-assets.ps1
+!/scripts/backup-docs.ps1

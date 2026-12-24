@@ -8,14 +8,26 @@ const CAUSTIC_SIZE: [u32; 2] = [512, 256];
 const CAUSTIC_MIPS: [u32; 2] = [10, 9];
 const CAUSTIC_GRID: [u32; 2] = [436, 218]; // ceil([256,128] * (1 + 2 * 0.35))
 const CAUSTIC_STRENGTH: f32 = 0.75;
+/// Indices of the fine grid.
+const FINE_INDICES: u32 = CAUSTIC_GRID[0] * CAUSTIC_GRID[0] * 6;
+/// Two empty DrawIndexedIndirect records (count, instances, first, base, instance): the sort
+/// fills the index list from the front for one and from the back for the other.
+const SORTED_DRAWS: [u32; 10] = [0, 1, 0, 0, 0, 0, 1, FINE_INDICES, 0, 0];
+const WIDE_DRAW: u64 = 20;
 // UnderwaterLighting.js:15-16,37-46,112-145.
 const MAP_N: u32 = 512;
 const MAP_EXTENTS: [f32; 2] = [128.0, 1024.0];
 const REACH: f32 = 3.0;
+/// Camera travel (m) from the maps' centre that rebakes them without waiting for new waves.
+const MAP_RECENTRE_M: f32 = 4.0;
+/// The wave field and the sun direction the caustics were drawn for.
+type CausticKey = (u64, [u32; 3]);
 
 // Preserve the assembled module's declared dependency layout, as in QUERY.
 // The splat VS actually reads only slot 1; the FS reads no resources.
 const SPLAT: &[(u32, Kind)] = &[(0, TextureArray), (1, TextureArray), (2, Uniform)];
+const SORT: &[(u32, Kind)] = &[(0, TextureArray), (1, TextureArray), (2, Uniform), (3, Storage), (4, Storage)];
+const WIDE: &[(u32, Kind)] = &[(0, Texture)];
 const CAUSTIC_MIPS_A: &[(u32, Kind)] = &[
     (0, TextureArray), (1, StoreArray), (2, StoreArray), (3, StoreArray), (4, StoreArray), (5, StoreArray),
 ];
@@ -35,13 +47,15 @@ struct Splat {
     layout: wgpu::BindGroupLayout,
 }
 
-fn splat(device: &wgpu::Device, group0: &wgpu::BindGroupLayout, label: &'static str, src: &str) -> Result<Splat, String> {
+/// `sources` are the module with the vertex stage and the one with the fragment stage.
+fn splat(device: &wgpu::Device, group0: &wgpu::BindGroupLayout, label: &'static str, sources: [&str; 2], table: &[(u32, Kind)],
+    format: wgpu::TextureFormat, write_mask: wgpu::ColorWrites) -> Result<Splat, String> {
     use crate::slang_runtime::Stage;
-    let ids: Vec<u32> = SPLAT.iter().map(|entry| entry.0).collect();
+    let ids: Vec<u32> = table.iter().map(|entry| entry.0).collect();
     let groups: &[&[u32]] = &[&GROUP0, &ids];
-    let vs = stage(device, src, "vs", Stage::Vertex, groups, (1, 1, 1))?;
-    let fs = stage(device, src, "fs", Stage::Fragment, groups, (1, 1, 1))?;
-    let layout = group1_layout(device, label, SPLAT, wgpu::ShaderStages::VERTEX_FRAGMENT);
+    let vs = stage(device, sources[0], "vs", Stage::Vertex, groups, (1, 1, 1))?;
+    let fs = stage(device, sources[1], "fs", Stage::Fragment, groups, (1, 1, 1))?;
+    let layout = group1_layout(device, label, table, wgpu::ShaderStages::VERTEX_FRAGMENT);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label), bind_group_layouts: &[Some(group0), Some(&layout)], immediate_size: 0,
     });
@@ -55,8 +69,8 @@ fn splat(device: &wgpu::Device, group0: &wgpu::BindGroupLayout, label: &'static 
         fragment: Some(wgpu::FragmentState {
             module: &fs, entry_point: Some("fs"), compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: Some(wgpu::BlendState { color: add, alpha: add }), write_mask: wgpu::ColorWrites::ALL,
+                format,
+                blend: Some(wgpu::BlendState { color: add, alpha: add }), write_mask,
             })],
         }),
         primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
@@ -68,6 +82,10 @@ fn splat(device: &wgpu::Device, group0: &wgpu::BindGroupLayout, label: &'static 
 
 pub(super) struct LightingPipelines {
     splats: [[Splat; 2]; 2],
+    /// The steep part of Fine1: sorts its triangles, draws the wide ones at half size, adds them.
+    sort: Kernel,
+    wide: Splat,
+    add_wide: Splat,
     mips_a: [Kernel; 2],
     mips_b: [Kernel; 2],
     maps: [Kernel; 2],
@@ -88,13 +106,20 @@ impl LightingPipelines {
     }
 
     fn build_inner(device: &wgpu::Device, group0: &wgpu::BindGroupLayout) -> Result<Self, String> {
-        let s = |label, src| splat(device, group0, label, src);
+        let rgba = wgpu::TextureFormat::Rgba16Float;
+        let s = |label, src| splat(device, group0, label, [src; 2], SPLAT, rgba, wgpu::ColorWrites::ALL);
         let k = |label, src, table, workgroup| kernel(device, group0, label, src, table, workgroup);
         Ok(Self {
             splats: [
                 [s("Tidewater caustics Fine0", source!("Caustics__causticsFine0"))?, s("Tidewater caustics Fine1", source!("Caustics__causticsFine1"))?],
                 [s("Tidewater caustics Broad0", source!("Caustics__causticsBroad0"))?, s("Tidewater caustics Broad1", source!("Caustics__causticsBroad1"))?],
             ],
+            sort: k("Tidewater caustics Fine1 sort", source!("Caustics__causticsFine1_sort"), SORT, (8, 8, 1))?,
+            // Fine0's fragment stage is Fine1's, written to red.
+            wide: splat(device, group0, "Tidewater caustics Fine1 wide", [source!("Caustics__causticsFine1"), source!("Caustics__causticsFine0")],
+                SPLAT, wgpu::TextureFormat::R16Float, wgpu::ColorWrites::RED)?,
+            add_wide: splat(device, group0, "Tidewater caustics Fine1 add wide", [source!("Caustics__causticsFine1_wide"); 2],
+                WIDE, rgba, wgpu::ColorWrites::GREEN)?,
             mips_a: [
                 k("Tidewater fine caustics mips A", source!("Caustics__causticsFine_mips_A"), CAUSTIC_MIPS_A, (16, 16, 1))?,
                 k("Tidewater broad caustics mips A", source!("Caustics__causticsBroad_mips_A"), CAUSTIC_MIPS_A, (16, 16, 1))?,
@@ -193,6 +218,13 @@ pub(super) struct LightingResources {
     caustics: [CausticTexture; 2],
     indices: [wgpu::Buffer; 2],
     splat_groups: [[wgpu::BindGroup; 2]; 2],
+    /// Fine1's sorted index list and its two draws, reset from `sort_reset`.
+    sorted: wgpu::Buffer,
+    sorted_draws: wgpu::Buffer,
+    sort_reset: wgpu::Buffer,
+    sort_group: wgpu::BindGroup,
+    wide: wgpu::TextureView,
+    wide_group: wgpu::BindGroup,
     mips_a: [wgpu::BindGroup; 2],
     mips_b: [wgpu::BindGroup; 2],
     // [near/far][waves/level]
@@ -208,6 +240,12 @@ pub(super) struct LightingResources {
     /// Encoded for the current prepared view (WP13 post reads the producers
     /// directly; `ready` stays set across frames for the variant key).
     fresh: bool,
+    /// What the caustics and the maps were last drawn for.
+    caustic_key: Option<CausticKey>,
+    map_key: Option<(CausticKey, [u32; 3], [u32; 3])>,
+    /// The camera (x, z) and the windows' corners of the last bake.
+    map_centre: [f32; 2],
+    map_origin: [[f32; 2]; 2],
 }
 
 impl LightingResources {
@@ -226,6 +264,24 @@ impl LightingResources {
         }));
         let splat_groups = std::array::from_fn(|i| std::array::from_fn(|j| group(device, "Tidewater caustic splat", &p.splats[i][j].layout,
             &[V(&displacement.sampled), V(&derivatives.sampled), ocean.as_entire_binding()])));
+        let sorted = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Tidewater caustics Fine1 sorted"), size: u64::from(FINE_INDICES) * 4,
+            usage: U::INDEX | U::STORAGE, mapped_at_creation: false,
+        });
+        let draws = |label, usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label), contents: bytemuck::cast_slice(&SORTED_DRAWS), usage,
+        });
+        let sorted_draws = draws("Tidewater caustics Fine1 draws", U::INDIRECT | U::STORAGE | U::COPY_DST);
+        let sort_reset = draws("Tidewater caustics Fine1 draws reset", U::COPY_SRC);
+        let sort_group = group(device, "Tidewater caustics Fine1 sort", &p.sort.layout, &[V(&displacement.sampled), V(&derivatives.sampled),
+            ocean.as_entire_binding(), sorted.as_entire_binding(), sorted_draws.as_entire_binding()]);
+        let wide = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Tidewater caustics Fine1 wide"),
+            size: wgpu::Extent3d { width: CAUSTIC_SIZE[0] / 2, height: CAUSTIC_SIZE[0] / 2, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+        }).create_view(&Default::default());
+        let wide_group = group(device, "Tidewater caustics Fine1 wide", &p.add_wide.layout, &[V(&wide)]);
         let mips_a = std::array::from_fn(|i| {
             let views: Vec<_> = caustics[i].mips[..6].iter().map(V).collect();
             group(device, "Tidewater caustic mips A", &p.mips_a[i].layout, &views)
@@ -250,8 +306,9 @@ impl LightingResources {
         // even across map loads / OceanGpu instances. Not the TAA frame index.
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        Self { caustics, indices, splat_groups, mips_a, mips_b, maps, map_groups, caustics_params,
-            map_params, _underwater_params: underwater_params, receiver, generation, ready: false, fresh: false }
+        Self { caustics, indices, splat_groups, sorted, sorted_draws, sort_reset, sort_group, wide, wide_group, mips_a, mips_b, maps, map_groups, caustics_params,
+            map_params, _underwater_params: underwater_params, receiver, generation, ready: false, fresh: false,
+            caustic_key: None, map_key: None, map_centre: [0.0; 2], map_origin: [[0.0; 2]; 2] }
     }
 
     /// Zero the hook block (plane.z 0: receivers take identity) until this
@@ -264,7 +321,48 @@ impl LightingResources {
     }
 
     pub(super) fn encode(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, p: &LightingPipelines,
-        group0: &wgpu::BindGroup, frame: &Frame, plane: f32, bounds: [f32; 4], bounded: f32, sea_detail: [f32; 8], caustic_scale: f32) {
+        group0: &wgpu::BindGroup, (field, new_field): (u64, bool), spread: bool, frame: &Frame, plane: f32, bounds: [f32; 4], bounded: f32, sea_detail: [f32; 8], caustic_scale: f32, sort: bool) {
+        // DinurdoJK: the caustics are a function of the wave field and the sun, and the maps of
+        // those, the water's colour and their window. Upstream redraws both every frame; here
+        // they follow the wave field (r_tidewaterFftRate). With `spread`, in the two frames after it.
+        let bits = |v: [f32; 3]| v.map(f32::to_bits);
+        let caustic_key = (field, bits(frame.sun_dir));
+        let map_key = (caustic_key, bits(frame.water_absorption), bits(frame.water_scattering));
+        let hold = spread && new_field && self.ready;
+        let draw_caustics = self.caustic_key != Some(caustic_key) && !hold;
+        // The receivers fade over the maps' windows: a few metres off centre is out of sight.
+        let moved = (0..2).any(|a| (frame.camera_pos[[0, 2][a]] - self.map_centre[a]).abs() > MAP_RECENTRE_M);
+        let bake_maps = !self.ready || moved
+            || self.map_key != Some(map_key) && !hold && !(spread && draw_caustics);
+        if draw_caustics {
+        self.caustic_key = Some(caustic_key);
+        // DinurdoJK: a steep sea stretches the 4 m layer's triangles until each texel is under a
+        // hundred faint ones (4 ms). The compute pass drops those off the target and hands the
+        // widest to a half-size one.
+        if sort {
+            encoder.copy_buffer_to_buffer(&self.sort_reset, 0, &self.sorted_draws, 0, std::mem::size_of_val(&SORTED_DRAWS) as u64);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Tidewater caustics Fine1 sort"), timestamp_writes: None,
+                });
+                pass.set_pipeline(&p.sort.pipeline);
+                pass.set_bind_group(0, group0, &[]);
+                pass.set_bind_group(1, &self.sort_group, &[]);
+                pass.dispatch_workgroups(CAUSTIC_GRID[0].div_ceil(8), CAUSTIC_GRID[0].div_ceil(8), 1);
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Tidewater caustics Fine1 wide"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.wide, depth_slice: None, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })], ..Default::default()
+            });
+            pass.set_pipeline(&p.wide.pipeline);
+            pass.set_bind_group(0, group0, &[]);
+            pass.set_bind_group(1, &self.splat_groups[0][1], &[]);
+            pass.set_index_buffer(self.sorted.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed_indirect(&self.sorted_draws, WIDE_DRAW);
+        }
         // Caustics.js:124-142,171-180. One clear per scale, two focal depths.
         for i in 0..2 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -279,6 +377,14 @@ impl LightingResources {
             for j in 0..2 {
                 pass.set_pipeline(&p.splats[i][j].pipeline);
                 pass.set_bind_group(1, &self.splat_groups[i][j], &[]);
+                if sort && (i, j) == (0, 1) {
+                    pass.set_index_buffer(self.sorted.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed_indirect(&self.sorted_draws, 0);
+                    pass.set_pipeline(&p.add_wide.pipeline);
+                    pass.set_bind_group(1, &self.wide_group, &[]);
+                    pass.draw(0..3, 0..1);
+                    continue;
+                }
                 pass.draw_indexed(0..CAUSTIC_GRID[i] * CAUSTIC_GRID[i] * 6, 0, 0..1);
             }
         }
@@ -297,11 +403,16 @@ impl LightingResources {
                 pass.dispatch_workgroups(1, 1, 1);
             }
         }
+        }
+        if bake_maps {
+        self.map_key = Some(map_key);
+        self.map_centre = [frame.camera_pos[0], frame.camera_pos[2]];
         // UnderwaterLighting.js:195-210. One upload of both origins before both bakes.
-        let origin = MAP_EXTENTS.map(|extent| {
+        self.map_origin = MAP_EXTENTS.map(|extent| {
             let texel = extent / MAP_N as f32;
             [frame.camera_pos[0], frame.camera_pos[2]].map(|v| (v / texel).floor() * texel - extent / 2.0)
         });
+        let origin = self.map_origin;
         queue.write_buffer(&self.map_params, 0, bytemuck::cast_slice(&[
             origin[0][0], origin[0][1], origin[1][0], origin[1][1], REACH, 0.0, 0.0, 0.0,
         ]));
@@ -316,6 +427,8 @@ impl LightingResources {
                 pass.dispatch_workgroups(MAP_N / 8, MAP_N / 8, 1);
             }
         }
+        }
+        let origin = self.map_origin;
         let vec4 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         queue.write_buffer(&self.receiver, 0, bytemuck::bytes_of(&TidewaterHookParams {
             plane: [plane, OCEAN_UNITS_PER_METER, 1.0, frame.frame_index as f32],

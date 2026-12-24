@@ -22,6 +22,7 @@ pub mod volume;
 use brush_collision::{BrushCapture, CaptureEncode, CapturePipeline};
 use embers::{EmberCompute, EmberFrame, ParticlePool, PoolKind};
 use super::ninja_lava::BUBBLE_VENTS;
+use crate::renderer::slang_source::{slang_file, SlangSource};
 
 type FlameTarget = (wgpu::TextureFormat, u32, Option<wgpu::TextureFormat>);
 /// Surface presets draw into the Fire Smoke local post layer while it exists.
@@ -213,6 +214,8 @@ pub(in crate::renderer) struct NinjaFireState {
     /// Burning grass is on (its flames use the local post), and burns now.
     grass_resident: bool,
     grass_flames: bool,
+    /// The flames over grass wait for the world pass and read its depth buffer.
+    grass_late: bool,
     /// GPU MeshField brush capture, created when brush collision is first used.
     capture_pipeline: Option<CapturePipeline>,
     capture_failed: bool,
@@ -252,7 +255,7 @@ struct FlameGpu {
     desc: jka_ninja::FlameDesc,
     /// Additive sprite pipeline for the GPU particle pools, built on first use.
     ember_pipeline: Option<wgpu::RenderPipeline>,
-    shader: wgpu::ShaderModule,
+    shader: SlangSource,
     /// Heterogeneous-volume presentation (shared HVOL live shading).
     volume: Option<volume::SmokeVolume>,
     /// Heat haze gather/apply pipelines, built on first use.
@@ -627,8 +630,26 @@ impl NinjaFireState {
         (self.grass_resident, self.grass_flames) = (resident, flames);
     }
 
-    pub(in crate::renderer) fn wants_frame(&self) -> bool {
-        self.grass_flames || (self.scene.is_some() || !self.lava_bursts.is_empty())
+    /// Grass fires alone need no depth prepass, which draws the world a second time:
+    /// they are drawn between two halves of the world pass, from its own depth.
+    pub(in crate::renderer) fn plan_grass_late(&mut self, depth_readable: bool) -> bool {
+        self.grass_late = depth_readable && self.grass_flames && !self.fields_wanted();
+        self.grass_late
+    }
+
+    /// The late flames' layer and bloom. True if there is something to composite.
+    pub(in crate::renderer) fn encode_grass_late(&self, encoder: &mut wgpu::CommandEncoder, grass: &crate::grass::GrassRenderer) -> bool {
+        self.local_post.as_ref().is_some_and(|local| local.encode(encoder, |pass| grass.draw_flames(pass)))
+    }
+
+    pub(in crate::renderer) fn draw_grass_late(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(local) = &self.local_post { local.draw(pass); }
+    }
+
+    pub(in crate::renderer) fn wants_frame(&self) -> bool { self.grass_flames || self.fields_wanted() }
+
+    fn fields_wanted(&self) -> bool {
+        (self.scene.is_some() || !self.lava_bursts.is_empty())
             && FlamePreset::ALL.into_iter().zip(&self.slots).any(|(preset, slot)| {
                 slot.first_id.is_some() && !slot.failed && self.draining_or_emitting(preset)
             })
@@ -1373,9 +1394,10 @@ impl Renderer {
             }
         }
         if self.ninja_fire.grass_flames {
-            self.grass_renderer.prepare_flames(&self.device, &self.queue, &self.targets.linear_depth_view, view_proj, camera.position);
+            let depth = if self.ninja_fire.grass_late { (&self.targets.depth_view, true) } else { (&self.targets.linear_depth_view, false) };
+            self.grass_renderer.prepare_flames(&self.device, &self.queue, depth, view_proj, camera.position);
         }
-        self.ninja_fire.local_post_ready = surface_wanted && self.ninja_fire.local_post.as_ref()
+        self.ninja_fire.local_post_ready = surface_wanted && !self.ninja_fire.grass_late && self.ninja_fire.local_post.as_ref()
             .is_some_and(|local| local.encode(encoder, |pass| {
                 let grass = self.ninja_fire.grass_flames && self.grass_renderer.draw_flames(pass);
                 self.ninja_fire.draw_fields(pass) || grass
@@ -1572,18 +1594,7 @@ impl FlameGpu {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Ninja flame material"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "{}\n{}\n{}",
-                    include_str!("ninja_fire/ember_common.wgsl"),
-                    include_str!("ninja_fire.wgsl"),
-                    jka_ninja::flame_material_wgsl(preset),
-                )
-                .into(),
-            ),
-        });
+        let shader = flame_source(preset);
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: if matches!(binding, 1 | 3) {
@@ -1718,11 +1729,16 @@ const ADDITIVE_SPRITES: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
+/// The fire draw module: surface quad and mesh, heat haze and ember sprites, with `preset`'s material.
+fn flame_source(preset: FlamePreset) -> SlangSource {
+    SlangSource::new(&format!("{}\n{}", slang_file!("effects/ninja_fire"), jka_ninja::flame_material_slang(preset)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flame_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
+    shader: &SlangSource,
     target: FlameTarget,
     vertex_entry: &str,
     vertex_buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
@@ -1733,7 +1749,7 @@ fn flame_pipeline(
         label: Some("Ninja bonfire scene-linear surface"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: shader,
+            module: &shader.vertex(device, vertex_entry),
             entry_point: Some(vertex_entry),
             buffers: vertex_buffers,
             compilation_options: Default::default(),
@@ -1751,7 +1767,7 @@ fn flame_pipeline(
             ..Default::default()
         },
         fragment: Some(wgpu::FragmentState {
-            module: shader,
+            module: &shader.fragment(device, fragment_entry),
             entry_point: Some(fragment_entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {

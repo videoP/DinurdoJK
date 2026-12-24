@@ -6,6 +6,11 @@ use crate::app::egui_menu::{
 
 impl App {
     pub(in crate::app::egui_menu) fn egui_chat_log_browser_page(&mut self, ui: &mut egui::Ui) {
+        self.egui_history_tabs(ui);
+        if self.match_history.open {
+            self.egui_match_history_page(ui);
+            return;
+        }
         self.ensure_chat_log_browser_catalog();
 
         if self.ui_catalog.pending.chat_logs && self.chat_log_browser_entries.is_empty() {

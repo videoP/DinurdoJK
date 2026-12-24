@@ -125,6 +125,23 @@ pub fn composer_field(extent: f32, open: f32, w: u32, h: u32) -> ([f32; 4], f32)
       width + 8.0 * s, input_h], s)
 }
 
+/// Height reserved for the All / Team / Private row above the field (1080p).
+const TAB_ROW: f32 = 28.0;
+
+/// Top left of the chat tab row and its scale, before the HUD placement: above
+/// the field when docked, above the history box in the classic style. The tabs
+/// themselves are egui buttons (`app::chat_tabs`).
+pub fn tab_row(docked: bool, extent: [f32; 2], open: f32, w: u32, h: u32) -> ([f32; 2], f32) {
+    if docked {
+        let (field, s) = composer_field(extent[0], open, w, h);
+        ([field[0], field[1] - TAB_ROW * s], s)
+    } else {
+        let s = (h as f32 / 1080.0).clamp(0.6, 2.0);
+        let top = (CHATBOX_Y - 13.0 - 52.0 * extent[1]) / 480.0 * h as f32;
+        ([w as f32 * (30.0 / 640.0), top - TAB_ROW * s], s)
+    }
+}
+
 pub(in crate::ui) fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, small_font: Option<&ProportionalFont>, w: u32, h: u32) {
     // Renderer initialization and Render Studio source changes can expose a
     // 1x1 placeholder target while gamma/video settings are being applied.
@@ -180,11 +197,11 @@ pub(in crate::ui) fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, small_font:
     let lines = &lines[skip..];
 
     // The field takes the feed's bottom slot while open; the feed rises above it.
-    let rise = (input_h + 8.0 * s) * open;
+    let rise = (input_h + (8.0 + TAB_ROW) * s) * open;
     let feed_bottom = bottom - rise;
     let feed_top = feed_bottom - lines.len() as f32 * line_h;
     if open > 0.0 {
-        let top = if lines.is_empty() { bottom - input_h - 12.0 * s } else { feed_top - 10.0 * s };
+        let top = if lines.is_empty() { feed_bottom - 4.0 * s } else { feed_top - 10.0 * s };
         let panel_h = bottom + 6.0 * s - top;
         rect(out, x0 - 10.0 * s, top, width + 20.0 * s, panel_h, pal::fade(pal::SLAB_BOTTOM(), 0.70 * open), w, h);
         rect(out, x0 - 10.0 * s, top, (2.0 * s).max(1.0), panel_h, pal::fade(pal::ACCENT(), 0.55 * open), w, h);
@@ -241,7 +258,8 @@ pub(in crate::ui) fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, small_font:
     let (tag, tone) = match ui.chat_mode {
         ChatMode::Global => ("SAY".to_owned(), pal::ACCENT()),
         ChatMode::Team => ("TEAM".to_owned(), pal::TEAM_BLUE()),
-        ChatMode::Direct(client) => (format!("TELL #{client}"), pal::GOLD()),
+        ChatMode::Direct(client) if ui.chat_tell_name.is_empty() => (format!("TELL #{client}"), pal::GOLD()),
+        ChatMode::Direct(_) => (format!("TELL {}", ui.chat_tell_name.chars().take(18).collect::<String>()), pal::GOLD()),
     };
     let tag_px = 12.5 * s;
     let mut flex = Flex::new();

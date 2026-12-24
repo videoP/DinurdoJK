@@ -75,7 +75,7 @@ impl App {
 }
 
 commands! {
-    cmd_fishing ["fishing"] ("fishing [0|1|spin|tenkara|fly|release|sling|clear]", "Toggle fishing, stow/equip, pick a rod, release or sling a catch, or clear carried trophies. Offline or on any server.", CommandScope::Always) |self, command| {
+    cmd_fishing ["fishing"] ("fishing [0|1|spin|tenkara|fly|release|sling|clear|test <1-24>]", "Toggle fishing, stow/equip, pick a rod, release or sling a catch, clear carried trophies, or put a chosen fish on the hook to look at it. Offline or on any server.", CommandScope::Always) |self, command| {
         match command.split_whitespace().nth(1) {
             None => self.toggle_fishing(),
             Some("0") => { self.stop_fishing(); self.publish_transient_ui(); },
@@ -86,7 +86,8 @@ commands! {
             Some("release") => self.fishing_catch_command(false),
             Some("sling") => self.fishing_catch_command(true),
             Some("clear") => self.clear_fishing_trophies(),
-            _ => self.push_console_line("Usage: fishing [0|1|spin|tenkara|fly|release|sling|clear]"),
+            Some("test") => self.test_catch(command.split_whitespace().nth(2).and_then(|n| n.parse().ok()).unwrap_or(1)),
+            _ => self.push_console_line("Usage: fishing [0|1|spin|tenkara|fly|release|sling|clear|test <1-24>]"),
         }
         CommandResult::Handled
     }

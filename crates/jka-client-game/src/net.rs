@@ -952,6 +952,15 @@ impl LiveInput {
         self.replaced_taunt.is_some_and(|sent| sent.elapsed() <= std::time::Duration::from_millis(1500))
     }
 
+    /// Carries `id` in the aim alone for a moment: no taunt, no other command. Gives
+    /// way to anything already being sent.
+    pub fn queue_aim_signal(&mut self, id: u16) -> bool {
+        if self.jk2.is_some() || self.emote_tx.is_some() || self.generic_command.is_some()
+            || crate::emote_net_codec::payload(id).is_none() { return false; }
+        self.emote_tx = Some((id, Instant::now()));
+        true
+    }
+
     pub fn queue_emote_stop(&mut self) {
         if self.emote_tx.is_some() && self.generic_command == Some(27) {
             self.generic_command = None;
@@ -4903,6 +4912,23 @@ mod tests {
         let buttons = CommandButtons { active: &none, forced_moveup: false, idrive: true, any_key: false, talking: false };
         assert_eq!(input.create_cmd(&buttons).generic_command, 5);
         assert!(input.emote_tx.is_none());
+    }
+
+    #[test]
+    fn aim_signal_is_sent_without_a_taunt_and_never_replaces_one() {
+        let mut input = LiveInput::default();
+        let id = crate::emote_net_codec::fish_approach_id(3, 0.5).unwrap();
+        assert!(input.queue_aim_signal(id));
+        let none = HashSet::new();
+        let buttons = CommandButtons { active: &none, forced_moveup: false, idrive: true, any_key: false, talking: false };
+        let cmd = input.create_cmd(&buttons);
+        assert_eq!(cmd.generic_command, 0);
+        let pitch = (cmd.angles[0] as i16) as f32 * (360.0 / 65536.0);
+        let yaw = (cmd.angles[1] as i16) as f32 * (360.0 / 65536.0);
+        assert_eq!(crate::emote_net_codec::decode_snapshot_angles(yaw, pitch), Some(id));
+        let mut input = LiveInput::default();
+        assert!(input.queue_emote_taunt(42));
+        assert!(!input.queue_aim_signal(id));
     }
 
     #[test]

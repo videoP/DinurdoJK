@@ -47,10 +47,7 @@ impl ShaderComplexityTarget {
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         ));
         let multisampled_view = multisampled.as_ref().map(|t| t.create_view(&Default::default()));
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("BSP heatmap diagnostic compositor"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", crate::material_flags::shader_constants(), include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_complexity.wgsl"))).into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("BSP heatmap cost texture layout"),
             entries: &[wgpu::BindGroupLayoutEntry {

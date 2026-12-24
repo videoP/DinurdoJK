@@ -76,21 +76,15 @@ impl Renderer {
             label: Some("HW scene-only native UI pipeline layout"),
             bind_group_layouts: &[Some(&self.ui_texture_layout), Some(&gamma_layout)], immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("HW scene-only native UI shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/ui_scene_gamma.wgsl")).into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline = create_ui_pipeline(device, &layout, &shader, self.config.format,
-            Some(UiShader::UiSceneGamma));
+            UiShader::UiSceneGamma);
         let fx_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("HW scene-only encoded screen FX layout"),
             bind_group_layouts: &[Some(&self.screen_fx_texture_layout), Some(&gamma_layout)],
             immediate_size: 0,
         });
-        let fx_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("HW scene-only encoded screen FX shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/screen_fx_scene_gamma.wgsl")).into()),
-        });
+        let fx_shader = crate::renderer::slang_source::no_module(device);
         self.queue.write_buffer(&uniform, 0,
             bytemuck::cast_slice(&uniform_values(self.gamma, self.config.format.is_srgb())));
         self.queue.write_buffer(&encoded_uniform, 0,
@@ -156,10 +150,7 @@ impl Renderer {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("HW scene-only egui composite layout"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("HW scene-only egui composite shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/renderer/ui_gamma_composite.wgsl")).into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline = UiShader::GammaComposite.render(device, &wgpu::RenderPipelineDescriptor {
             label: Some("HW scene-only egui composite"), layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },

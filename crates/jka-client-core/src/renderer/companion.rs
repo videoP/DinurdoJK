@@ -235,54 +235,6 @@ impl Drop for CompanionRenderThread {
     }
 }
 
-pub(in crate::renderer) const COMPANION_BLIT_WGSL: &str = r#"
-@group(0) @binding(0) var scene_texture: texture_2d<f32>;
-
-struct VertexOut {
-    @builtin(position) position: vec4<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
-    var positions = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 3.0, -1.0),
-        vec2<f32>(-1.0,  3.0),
-    );
-    var out: VertexOut;
-    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
-    return out;
-}
-
-fn scene_load(position: vec4<f32>) -> vec3<f32> {
-    let dimensions = vec2<i32>(textureDimensions(scene_texture));
-    let pixel = clamp(vec2<i32>(position.xy), vec2<i32>(0), dimensions - vec2<i32>(1));
-    return textureLoad(scene_texture, pixel, 0).rgb;
-}
-
-// Same fitted ACES curve used by post.wgsl. The companion keeps its own tiny
-// presentation shader so HDR scene targets do not need to run the full main
-// post stack a second time.
-fn aces_fitted(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + vec3<f32>(b))) / (x * (c * x + vec3<f32>(d)) + vec3<f32>(e)), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-@fragment
-fn fs_ldr(in: VertexOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(scene_load(in.position), 1.0);
-}
-
-@fragment
-fn fs_hdr(in: VertexOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(aces_fitted(scene_load(in.position)), 1.0);
-}
-"#;
-
 pub(in crate::renderer) fn create_companion_blit_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -405,10 +357,7 @@ pub(in crate::renderer) fn companion_render_thread_main(
         bind_group_layouts: &[Some(&scene_layout)],
         immediate_size: 0,
     });
-    let scene_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("DinurdoJK companion scene blit shader"),
-        source: wgpu::ShaderSource::Wgsl(COMPANION_BLIT_WGSL.into()),
-    });
+    let scene_shader = crate::renderer::slang_source::no_module(&device);
     let scene_pipeline_ldr = create_companion_blit_pipeline(
         &device,
         &scene_pipeline_layout,

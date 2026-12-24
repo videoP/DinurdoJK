@@ -309,6 +309,12 @@ commands! {
         }
     }
 
+    cmd_reply ["reply", ] ("reply", "Open a private message to the last player who messaged you privately.", CommandScope::Always) |self, command| {
+        if command.split_whitespace().count() != 1 { return CommandResult::Unhandled; }
+        self.reply_to_private_message();
+        CommandResult::Handled
+    }
+
     // TaystJK Con_MessageMode4_f calls CG_LastAttacker and does not open
     // a chat box until CG_DamageFeedback has registered actual damage.
     cmd_messagemode4 ["messagemode4", ] ("messagemode4", "Open a private message to your last attacker.", CommandScope::Always) |self, command| {

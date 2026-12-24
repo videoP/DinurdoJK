@@ -1578,6 +1578,7 @@ pub struct PlayerMediaPrepared {
     textures: Textures,
     arcs: HashMap<usize, Arc<TextureData>>,
     pub uploads: Vec<Arc<TextureData>>,
+    pub modes: Vec<DynamicModelAlphaMode>,
     pub spurt: Option<Result<crate::ninja_blood_air::spurt::Clip, String>>,
 }
 
@@ -1586,6 +1587,7 @@ impl PlayerMediaSource {
         shaders: &std::collections::BTreeSet<String>, blood: bool, cancel: &std::sync::atomic::AtomicBool,
         progress: impl Fn(usize, usize, usize)) -> Result<PlayerMediaPrepared, String> {
         let mut uploads = Vec::new();
+        let mut modes = Vec::new();
         let paths = models.iter().filter(|path| path.to_ascii_lowercase().ends_with(".glm"))
             .map(|path| (path.as_str(), None, path.as_str()))
             .chain(sabers.iter().map(|s| (s.model.as_str(), s.custom_skin.as_deref(), s.name.as_str())));
@@ -1598,7 +1600,7 @@ impl PlayerMediaSource {
                     self.models.insert(key.clone(), Arc::new(model));
                 }
             }
-            if let Some(asset) = self.models.get(&key) { collect_gameplay_glm_textures(asset, &mut uploads); }
+            if let Some(asset) = self.models.get(&key) { collect_gameplay_glm_media(&asset.surfaces, &mut uploads, &mut modes); }
             progress(0, i + 1, total);
         }
         progress(0, 1, 1);
@@ -1631,12 +1633,27 @@ impl PlayerMediaSource {
             Some(crate::ninja_blood_air::spurt::Clip::load_from_assets(&mut self.assets))
         } else { None };
         progress(1, 1, 1);
-        Ok(PlayerMediaPrepared { source: self, textures, arcs, uploads, spurt })
+        Ok(PlayerMediaPrepared { source: self, textures, arcs, uploads, modes, spurt })
     }
 }
 
-fn collect_gameplay_glm_textures(asset: &SaberModelAsset, textures: &mut Vec<Arc<TextureData>>) {
-    for surface in &asset.surfaces {
+/// A character, NPC or vehicle model the gamestate names, loading on the asset
+/// workers under the exact key presentation will ask for.
+pub enum GameplayModelRequest {
+    Player(Box<crate::cgame::ClientInfo>),
+    Npc(Box<crate::cgame::NpcModelRequest>),
+    Vehicle { glm: String, skin: Option<String>, label: String },
+}
+
+/// Textures and Ghoul2 pipeline modes a loaded model draws with.
+fn collect_gameplay_glm_media(surfaces: &[PlayerSurfaceAsset], textures: &mut Vec<Arc<TextureData>>,
+    modes: &mut Vec<DynamicModelAlphaMode>) {
+    for surface in surfaces {
+        let stages = surface.stages.iter().map(|stage| stage.alpha_mode);
+        let overlay = surface.overlay.iter().map(|overlay| overlay.alpha_mode);
+        for mode in std::iter::once(surface.alpha_mode).chain(stages).chain(overlay) {
+            if !modes.contains(&mode) { modes.push(mode); }
+        }
         textures.extend(surface.texture.iter().cloned());
         if let Some(animation) = &surface.animation { textures.extend(animation.textures.iter().flatten().cloned()); }
         for stage in &surface.stages {
@@ -2031,11 +2048,17 @@ impl PlayerPresenter {
         true
     }
 
+    /// Hilts of `clients`, plus NPC hilts the server registered by `@name`.
     pub fn preload_equipped_sabers(&self, game: &crate::cgame::ClientGameState,
-        siege: &[jka_assets::siege::SiegeClassVisual]) -> Vec<SaberDefinition> {
+        siege: &[jka_assets::siege::SiegeClassVisual], clients: impl IntoIterator<Item = usize>,
+        npc_sabers: &[String]) -> Vec<SaberDefinition> {
         let mut definitions = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for client in 0..32 {
+        for name in npc_sabers {
+            let definition = self.saber_definitions.definition_or_default(name);
+            if seen.insert(definition.name.clone()) { definitions.push(definition); }
+        }
+        for client in clients {
             let Some(info) = game.client_info(client, siege) else { continue; };
             for definition in self.equipped_sabers(&info).into_iter().flatten() {
                 if !seen.insert(definition.name.clone()) { continue; }
@@ -2043,6 +2066,78 @@ impl PlayerPresenter {
             }
         }
         definitions
+    }
+
+    /// Queue the models of `clients` and of server-registered `characters`
+    /// (`glm*skin`) and `vehicles` (`$name`). TaystJK does this in
+    /// CG_RegisterClients and CG_RegisterGraphics. Empty with
+    /// `cg_asyncAssets 0`, where models load on first use as before.
+    pub fn request_gameplay_models(&mut self, game: &crate::cgame::ClientGameState,
+        siege: &[jka_assets::siege::SiegeClassVisual], forced: Option<&crate::cgame::ForcedPlayerModels>,
+        clients: impl IntoIterator<Item = usize>, characters: &[String], vehicles: &[String],
+        local_body_owner: Option<usize>) -> Vec<GameplayModelRequest> {
+        if !self.async_loading_enabled() { return Vec::new(); }
+        // Presentation sets the same owner every frame, but only once play starts.
+        self.set_local_body_owner(local_body_owner);
+        let viewer = forced.and_then(|_| usize::try_from(self.viewer_client).ok().or(local_body_owner))
+            .and_then(|client| game.client_info(client, siege));
+        let mut requests = Vec::new();
+        for client in clients {
+            let Some(mut info) = crate::cgame::player_presenter::presentation::presented_client_info(
+                game, client, siege, forced, viewer.as_ref()) else { continue; };
+            self.normalize_team_skin(&mut info);
+            info.local_body = local_body_owner == Some(client);
+            self.request_player_model(&info, &player_model_key(&info));
+            requests.push(GameplayModelRequest::Player(Box::new(info)));
+        }
+        for configured in characters {
+            let Ok(request) = game.character_model_request(configured, None) else { continue; };
+            self.request_npc_model(&request, &npc_model_key(&request));
+            requests.push(GameplayModelRequest::Npc(Box::new(request)));
+        }
+        for requested in vehicles {
+            let Ok((glm, skin, label)) = crate::cgame::player_presenter::resolve_vehicle_model_request(
+                &self.vehicle_definitions, requested) else { continue; };
+            let _ = self.load_static_glm_in_game(&glm, skin.as_deref(), &label);
+            requests.push(GameplayModelRequest::Vehicle { glm, skin, label });
+        }
+        requests
+    }
+
+    /// Drop finished requests, collecting what the renderer needs for them. A
+    /// failed player model is replaced by the fallback presentation would use.
+    pub fn poll_gameplay_models(&mut self, requests: &mut Vec<GameplayModelRequest>,
+        textures: &mut Vec<Arc<TextureData>>, modes: &mut Vec<DynamicModelAlphaMode>) {
+        if requests.is_empty() { return; }
+        self.poll_asset_completions();
+        let mut fallbacks = Vec::new();
+        requests.retain(|request| match request {
+            GameplayModelRequest::Player(info) => match self.lookup_model(&player_model_key(info)) {
+                ModelLookup::Ready(model) => { collect_gameplay_glm_media(&model.surfaces, textures, modes); false }
+                ModelLookup::Failed(_) => {
+                    let fallback = info.missing_model_fallback();
+                    if player_model_key(&fallback) != player_model_key(info) { fallbacks.push(fallback); }
+                    false
+                }
+                ModelLookup::Pending => true,
+                ModelLookup::Missing => false,
+            },
+            GameplayModelRequest::Npc(npc) => match self.lookup_model(&npc_model_key(npc)) {
+                ModelLookup::Ready(model) => { collect_gameplay_glm_media(&model.surfaces, textures, modes); false }
+                ModelLookup::Pending => true,
+                ModelLookup::Failed(_) | ModelLookup::Missing => false,
+            },
+            GameplayModelRequest::Vehicle { glm, skin, label } => {
+                match self.load_static_glm_in_game(glm, skin.as_deref(), label) {
+                    Ok(model) => { collect_gameplay_glm_media(&model.surfaces, textures, modes); false }
+                    Err(error) => crate::cgame::player_presenter::is_asset_pending(&error),
+                }
+            }
+        });
+        for info in fallbacks {
+            self.request_player_model(&info, &player_model_key(&info));
+            requests.push(GameplayModelRequest::Player(Box::new(info)));
+        }
     }
 
     pub(in crate::cgame::player_presenter) fn register_client_saber_assets(

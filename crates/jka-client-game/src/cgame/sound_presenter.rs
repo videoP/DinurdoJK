@@ -1038,8 +1038,32 @@ impl SoundPresenter {
     /// `spawnspeaker`: a VFS sound of any supported format, uncached.
     pub fn gameplay_media_source(&self) -> SoundAssets { self.assets.gameplay_media_source() }
 
-    pub fn install_gameplay_media(&mut self, source: SoundAssets) -> bool {
-        self.assets.install_gameplay_media(source)
+    pub fn install_gameplay_media(&mut self, source: SoundAssets, profiles: VoiceProfiles) -> bool {
+        if !self.assets.install_gameplay_media(source) { return false; }
+        for (key, profile) in profiles.0 { self.custom_sound_profiles.entry(key).or_insert(profile); }
+        true
+    }
+
+    /// Voices of `clients` and `npc_banks` (`*$dir` entries of CS_SOUNDS) and
+    /// the waves of the ambient sets named by these configstrings.
+    pub fn voice_plan(&self, game: &ClientGameState, siege: &[SiegeClassVisual],
+        clients: &[usize], npc_banks: Vec<String>, ambient_sets: &[u16]) -> VoicePlan {
+        let mut ambient = Vec::new();
+        for &index in ambient_sets {
+            let Some(name) = game.configstring(index).map(super::bytes_to_lossless_ascii) else { continue; };
+            let name = name.trim();
+            if name.is_empty() || index == CS_GLOBAL_AMBIENT_SET && name.eq_ignore_ascii_case("default") { continue; }
+            let Some((bmodel, waves)) = self.prep.ambient_sets.waves(name) else { continue; };
+            if bmodel || self.prep.game_sounds.ambient { ambient.extend(waves.map(str::to_owned)); }
+        }
+        let jk2 = jka_assets::pk3::active_jk2().is_some();
+        VoicePlan {
+            ambient,
+            npc_banks,
+            clients: clients.iter().filter_map(|&client| game.client_info(client, siege)).collect(),
+            team_voices: !jk2 && game.gametype() >= super::GT_TEAM,
+            jk2,
+        }
     }
 
     pub fn register_test_sound(&mut self, qpath: &str) -> Result<Arc<crate::audio::RegisteredSound>, String> {
@@ -2148,54 +2172,155 @@ impl SoundPresenter {
     }
 
     fn custom_sound_profile(&mut self, info: &crate::cgame::ClientInfo) -> Result<CustomSoundProfile, String> {
-        let key = format!("{}|{}|{}", info.model_name, info.skin_name, jka_assets::pk3::active_jk2().is_some()).to_ascii_lowercase();
+        let key = custom_sound_profile_key(info, jka_assets::pk3::active_jk2().is_some());
         if let Some(profile) = self.custom_sound_profiles.get(&key) {
             return Ok(profile.clone());
         }
 
-        let model = info.model_name.as_str();
-        let skin = info.skin_name.as_str();
-        let config_paths = if skin.is_empty() || skin.eq_ignore_ascii_case("default") {
-            vec![
-                format!("models/players/{model}/sounds.cfg"),
-                format!("models/players/{model}/sounds_default.cfg"),
-            ]
-        } else {
-            vec![
-                format!("models/players/{model}/sounds_{skin}.cfg"),
-                format!("models/players/{model}/sounds.cfg"),
-            ]
-        };
-
-        let mut profile = CustomSoundProfile {
-            sound_dir: None,
-            female: info.female,
-        };
-        for config in config_paths {
-            // An empty model (JK2 team server without `team_model`) makes an
-            // unopenable path; trap_FS_FOpenFile just finds no file there.
-            if let Ok(Some(text)) = self.assets.read_text(&config, MAX_SOUND_CONFIG_BYTES) {
-                let mut lines = text.lines();
-                if let Some(first) = lines.next() {
-                    let first = first.trim();
-                    if !first.is_empty() {
-                        profile.sound_dir = Some(first.to_owned());
-                    }
-                }
-                // OpenJK scans the last line for an 'f' gender marker.
-                if text.lines().last().is_some_and(|line| line.contains('f') || line.contains('F')) {
-                    profile.female = true;
-                }
-                break;
-            }
-        }
-
+        let profile = read_custom_sound_profile(&mut self.assets, info);
         self.custom_sound_profiles.insert(key, profile.clone());
         Ok(profile)
     }
 
 }
 
+/// CG_LoadCISounds: the voice set and gender a player's `sounds.cfg` names.
+fn read_custom_sound_profile(assets: &mut SoundAssets, info: &crate::cgame::ClientInfo) -> CustomSoundProfile {
+    let model = info.model_name.as_str();
+    let skin = info.skin_name.as_str();
+    let config_paths = if skin.is_empty() || skin.eq_ignore_ascii_case("default") {
+        vec![
+            format!("models/players/{model}/sounds.cfg"),
+            format!("models/players/{model}/sounds_default.cfg"),
+        ]
+    } else {
+        vec![
+            format!("models/players/{model}/sounds_{skin}.cfg"),
+            format!("models/players/{model}/sounds.cfg"),
+        ]
+    };
+
+    let mut profile = CustomSoundProfile {
+        sound_dir: None,
+        female: info.female,
+    };
+    for config in config_paths {
+        // An empty model (JK2 team server without `team_model`) makes an
+        // unopenable path; trap_FS_FOpenFile just finds no file there.
+        if let Ok(Some(text)) = assets.read_text(&config, MAX_SOUND_CONFIG_BYTES) {
+            let mut lines = text.lines();
+            if let Some(first) = lines.next() {
+                let first = first.trim();
+                if !first.is_empty() {
+                    profile.sound_dir = Some(first.to_owned());
+                }
+            }
+            // OpenJK scans the last line for an 'f' gender marker.
+            if text.lines().last().is_some_and(|line| line.contains('f') || line.contains('F')) {
+                profile.female = true;
+            }
+            break;
+        }
+    }
+    profile
+}
+
+fn custom_sound_profile_key(info: &crate::cgame::ClientInfo, jk2: bool) -> String {
+    format!("{}|{}|{jk2}", info.model_name, info.skin_name).to_ascii_lowercase()
+}
+
+/// Voices and ambience registered after the essential sounds, and only while
+/// [`SoundAssets::preload_room`] lasts: ambient set waves (CG_AS_Register),
+/// NPC banks (CG_PrecacheNPCSounds) and player voices (CG_LoadCISounds).
+#[derive(Default)]
+pub struct VoicePlan {
+    ambient: Vec<String>,
+    npc_banks: Vec<String>,
+    clients: Vec<crate::cgame::ClientInfo>,
+    /// Team games also register the siege/VGS voice lines.
+    team_voices: bool,
+    jk2: bool,
+}
+
+/// `sounds.cfg` results read by the worker, handed back with the sounds.
+#[derive(Default)]
+pub struct VoiceProfiles(HashMap<String, CustomSoundProfile>);
+
+impl VoicePlan {
+    pub fn is_empty(&self) -> bool {
+        self.ambient.is_empty() && self.npc_banks.is_empty() && self.clients.is_empty()
+    }
+
+    /// Runs on the media worker. Returns the number of sounds now resident.
+    pub fn register(&self, assets: &mut SoundAssets, cancel: &std::sync::atomic::AtomicBool,
+        progress: impl Fn(usize, usize)) -> (VoiceProfiles, usize) {
+        let mut profiles = VoiceProfiles::default();
+        // Each entry is one sound: the first candidate that exists.
+        let mut lines: Vec<Vec<String>> = self.ambient.iter().map(|path| vec![path.clone()]).collect();
+        for bank in &self.npc_banks {
+            // CG_HandleNPCSounds never registers the duel set for an NPC.
+            for stem in BASIC.iter().chain(COMBAT).chain(EXTRA).chain(JEDI) {
+                lines.push(vec![format!("sound/chars/{bank}/misc/{stem}")]);
+            }
+        }
+        let mut genders = [false; 2];
+        for info in &self.clients {
+            let profile = profiles.0.entry(custom_sound_profile_key(info, self.jk2))
+                .or_insert_with(|| read_custom_sound_profile(assets, info));
+            genders[usize::from(profile.female)] = true;
+            for stem in BASIC.iter().chain(DUEL) {
+                lines.push(player_custom_sound_candidates(profile, &info.model_name, stem, self.jk2));
+            }
+        }
+        if self.team_voices {
+            for (generic, _) in [("mp_generic_male", genders[0]), ("mp_generic_female", genders[1])]
+                .into_iter().filter(|(_, used)| *used) {
+                lines.extend(crate::vgs::SOUND_NAMES.iter()
+                    .map(|name| vec![format!("sound/chars/{generic}/misc/{}", name.trim_start_matches('*'))]));
+            }
+        }
+        let mut seen = HashSet::new();
+        lines.retain(|line| seen.insert(line.clone()));
+        let mut count = 0;
+        for (index, line) in lines.iter().enumerate() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) || !assets.preload_room() { break; }
+            if line.iter().any(|path| assets.register(path).is_ok()) { count += 1; }
+            progress(index + 1, lines.len());
+        }
+        (profiles, count)
+    }
+}
+
+
+// The custom sound tables of cg_players.c.
+const BASIC: &[&str] = &[
+    "death1", "death2", "death3", "jump1", "pain25", "pain50", "pain75", "pain100",
+    "falling1", "choke1", "choke2", "choke3", "gasp", "land1", "taunt", "roll",
+];
+const DUEL: &[&str] = &[
+    "anger1", "anger2", "anger3", "victory1", "victory2", "victory3",
+    "taunt1", "taunt2", "taunt3", "deflect1", "deflect2", "deflect3",
+    "gloat1", "gloat2", "gloat3",
+];
+const COMBAT: &[&str] = &[
+    "anger1", "anger2", "anger3", "victory1", "victory2", "victory3",
+    "confuse1", "confuse2", "confuse3", "pushed1", "pushed2", "pushed3",
+    "choke1", "choke2", "choke3", "ffwarn", "ffturn",
+];
+const EXTRA: &[&str] = &[
+    "chase1", "chase2", "chase3", "cover1", "cover2", "cover3", "cover4", "cover5",
+    "detected1", "detected2", "detected3", "detected4", "detected5", "lost1",
+    "outflank1", "outflank2", "escaping1", "escaping2", "escaping3",
+    "giveup1", "giveup2", "giveup3", "giveup4", "look1", "look2",
+    "sight1", "sight2", "sight3", "sound1", "sound2", "sound3",
+    "suspicious1", "suspicious2", "suspicious3", "suspicious4", "suspicious5",
+];
+const JEDI: &[&str] = &[
+    "combat1", "combat2", "combat3", "jdetected1", "jdetected2", "jdetected3",
+    "taunt1", "taunt2", "taunt3", "jchase1", "jchase2", "jchase3",
+    "jlost1", "jlost2", "jlost3", "deflect1", "deflect2", "deflect3",
+    "gloat1", "gloat2", "gloat3", "pushfail",
+];
 
 // Exact CG_CustomSound lookup family priority (cg_players.c). Basic sounds
 // precede duel sounds, which precede NPC combat/extra/jedi sounds. The latter
@@ -2203,34 +2328,6 @@ impl SoundPresenter {
 // The duel bank is separate from the NPC's four sound banks; NPCs do not get
 // one via CG_HandleNPCSounds, so overlapping *anger/*taunt1 names stay silent.
 fn npc_sound_bank_field(stem: &str) -> Option<&'static str> {
-    const BASIC: &[&str] = &[
-        "death1", "death2", "death3", "jump1", "pain25", "pain50", "pain75", "pain100",
-        "falling1", "choke1", "choke2", "choke3", "gasp", "land1", "taunt", "roll",
-    ];
-    const DUEL: &[&str] = &[
-        "anger1", "anger2", "anger3", "victory1", "victory2", "victory3",
-        "taunt1", "taunt2", "taunt3", "deflect1", "deflect2", "deflect3",
-        "gloat1", "gloat2", "gloat3",
-    ];
-    const COMBAT: &[&str] = &[
-        "anger1", "anger2", "anger3", "victory1", "victory2", "victory3",
-        "confuse1", "confuse2", "confuse3", "pushed1", "pushed2", "pushed3",
-        "choke1", "choke2", "choke3", "ffwarn", "ffturn",
-    ];
-    const EXTRA: &[&str] = &[
-        "chase1", "chase2", "chase3", "cover1", "cover2", "cover3", "cover4", "cover5",
-        "detected1", "detected2", "detected3", "detected4", "detected5", "lost1",
-        "outflank1", "outflank2", "escaping1", "escaping2", "escaping3",
-        "giveup1", "giveup2", "giveup3", "giveup4", "look1", "look2",
-        "sight1", "sight2", "sight3", "sound1", "sound2", "sound3",
-        "suspicious1", "suspicious2", "suspicious3", "suspicious4", "suspicious5",
-    ];
-    const JEDI: &[&str] = &[
-        "combat1", "combat2", "combat3", "jdetected1", "jdetected2", "jdetected3",
-        "taunt1", "taunt2", "taunt3", "jchase1", "jchase2", "jchase3",
-        "jlost1", "jlost2", "jlost3", "deflect1", "deflect2", "deflect3",
-        "gloat1", "gloat2", "gloat3", "pushfail",
-    ];
     if BASIC.contains(&stem) { Some("csSounds_Std") }
     else if DUEL.contains(&stem) { None } // NPC duelSounds[] is not registered by CG_HandleNPCSounds
     else if COMBAT.contains(&stem) { Some("csSounds_Combat") }

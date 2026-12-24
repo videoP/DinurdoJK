@@ -291,8 +291,11 @@ pub struct EntityMediaPrepared {
     source: EntityMediaSource,
     textures: Textures,
     arcs: HashMap<usize, Arc<TextureData>>,
+    chains: HashMap<String, Md3Chain>,
     pub uploads: Vec<Arc<TextureData>>,
+    /// FX material modes, then the modes of loaded MD3 surfaces.
     pub modes: Vec<crate::renderer::DynamicModelAlphaMode>,
+    pub model_modes: Vec<crate::renderer::DynamicModelAlphaMode>,
     pub screen: Vec<Arc<TextureData>>,
 }
 
@@ -307,16 +310,17 @@ impl EntityMediaSource {
         worker.fx_materials = std::mem::take(&mut self.materials);
         let mut uploads = Vec::new();
         let mut modes = Vec::new();
+        let mut model_modes = Vec::new();
         let mut screen = Vec::new();
         let model_total = models.len() + view_models.len();
         for (i, path) in models.iter().enumerate() {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
-            worker.preload_combat_model(path, &mut uploads);
+            worker.preload_combat_model(path, &mut uploads, &mut model_modes);
             progress(0, i + 1, model_total);
         }
         for (i, (weapon, path)) in view_models.iter().enumerate() {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("cancelled".into()); }
-            worker.preload_combat_view_weapon(*weapon, path, &mut uploads);
+            worker.preload_combat_view_weapon(*weapon, path, &mut uploads, &mut model_modes);
             progress(0, models.len() + i + 1, model_total);
         }
         progress(0, 1, 1);
@@ -329,7 +333,8 @@ impl EntityMediaSource {
         self.models = std::mem::take(&mut worker.md3_models);
         self.materials = std::mem::take(&mut worker.fx_materials);
         Ok(EntityMediaPrepared { source: self, textures: std::mem::replace(&mut worker.textures, Textures::new()),
-            arcs: std::mem::take(&mut worker.texture_arcs), uploads, modes, screen })
+            arcs: std::mem::take(&mut worker.texture_arcs), chains: std::mem::take(&mut worker.md3_chains),
+            uploads, modes, model_modes, screen })
     }
 }
 
@@ -2402,7 +2407,7 @@ impl EntityPresenter {
             }
             let gpu=if stage==0&&material.tc_mods.is_empty()&&program.is_none(){normal.as_ref().map(|normal|{
                 let vertices=self.prop_gpu_vertices.entry(path.into()).or_insert_with(||Arc::new(mesh.vertices.iter().map(|v|crate::renderer::Ghoul2GpuVertex{position:v.position,normal:v.normal,uv:v.uv,bone_indices:v.bones.map(|n|n as u32),weights:v.weights,weight_count:4,jiggle_region:u32::MAX,jiggle_weight:0.,jiggle_coord:4.}).collect())).clone();
-                crate::renderer::Ghoul2GpuSkinning{ capsule_proxy: None, skin_gore: None, foliage_wind: false,mesh_key:Arc::from(format!("{path}#native{}",section.first)),vertices,indices:indices.clone(),bones:bones.clone(),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,deform:Default::default(),env_map:false,jiggle_offsets:Default::default(),source_material:Some(crate::renderer::SourceMaterialParams{normal_map:Some(normal.clone()),phong_boost:0.15,phong_exponent:32.,phong_fresnel:[0.,0.5,1.],rimlight_boost:0.,rimlight_exponent:1.,half_lambert:false})}
+                crate::renderer::Ghoul2GpuSkinning{ capsule_proxy: None, skin_gore: None, foliage_wind: false,mesh_key:Arc::from(format!("{path}#native{}",section.first)),vertices,indices:indices.clone(),bones:bones.clone(),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,deform:Default::default(),env_map:false,jiggle_offsets:Default::default(),source_material:Some(crate::renderer::SourceMaterialParams{normal_map:Some(normal.clone()),phong_boost:0.15,phong_exponent:32.,phong_fresnel:[0.,0.5,1.],rimlight_boost:0.,rimlight_exponent:1.,half_lambert:false,volume_bump:false})}
             })}else{None};
             let masked=definition.as_ref().and_then(|s|s.stages.get(stage)).is_some_and(|s|!s.alpha_test.is_empty());
             draws.push(DynamicModelSurface{ min_light: false, geometry_source:crate::renderer::ModelGeometrySource::Md3,authored_lighting:false,material_trace:None,entity_num,wireframe_class:DynamicWireframeClass::Entity,raster_visible:true, portal_only: false,vertices:Arc::new(tinted),indices:Arc::clone(&indices),lighting_origin:if program.as_ref().is_some_and(|p|p.unlit){None}else{Some(origin)},rt_rigid:None,ao_glm: None, rt_skinned_key:None,ghoul2_gpu:gpu,cloth_gpu: None, fx_gpu_sprites:None,texture:material.texture,alpha_mode:if masked{DynamicModelAlphaMode::Mask}else{material.blend.custom_shader_alpha_mode()},authored_glow:material.authored_glow||program.as_ref().is_some_and(|p|p.unlit)});
@@ -3405,7 +3410,7 @@ impl EntityPresenter {
             normal.and_then(|name| self.load_texture_arc(&name, false)).map(|texture| {
                 let mut linear = (*texture).clone();
                 linear.srgb = false;
-                crate::renderer::SourceMaterialParams { normal_map: Some(Arc::new(linear)), phong_boost: 0.15, phong_exponent: 32., phong_fresnel: [0., 0.5, 1.], rimlight_boost: 0., rimlight_exponent: 1., half_lambert: false }
+                crate::renderer::SourceMaterialParams { normal_map: Some(Arc::new(linear)), phong_boost: 0.15, phong_exponent: 32., phong_fresnel: [0., 0.5, 1.], rimlight_boost: 0., rimlight_exponent: 1., half_lambert: false, volume_bump: false }
             })
         } else { None };
         let gpu_vertices = source_material.as_ref().map(|_| Arc::new(surface.vertices.iter().map(|v| crate::renderer::Ghoul2GpuVertex { position: v.position, normal: v.normal, uv: v.uv, bone_indices: [0; 4], weights: [1., 0., 0., 0.], weight_count: 1, jiggle_region: u32::MAX, jiggle_weight: 0., jiggle_coord: 4. }).collect()));
@@ -3610,37 +3615,46 @@ impl EntityPresenter {
         self.texture_arcs.extend(prepared.arcs.into_iter().map(|(i, arc)| (base + i, arc)));
         for (key, model) in source.models { self.md3_models.entry(key).or_insert(model); }
         for (key, material) in source.materials { self.fx_materials.entry(key).or_insert(material); }
+        for (key, chain) in prepared.chains { self.md3_chains.entry(key).or_insert(chain); }
         true
     }
 
-    pub fn preload_combat_model(&mut self, qpath: &str, textures: &mut Vec<Arc<TextureData>>) {
+    pub fn preload_combat_model(&mut self, qpath: &str, textures: &mut Vec<Arc<TextureData>>,
+        modes: &mut Vec<DynamicModelAlphaMode>) {
         if !qpath.to_ascii_lowercase().ends_with(".md3") { return; }
-        if let Ok(asset) = self.load_md3(qpath) {
-            for surface in &asset.surfaces {
-                textures.extend(surface.texture.iter().cloned());
-                for stage in &surface.extra_stages {
-                    textures.extend(stage.texture.iter().cloned());
-                    if let Some(animation) = &stage.animation { textures.extend(animation.frames.iter().cloned()); }
-                }
+        let Ok(base) = self.load_md3(qpath) else { return; };
+        // The authored `_1`/`_2` LODs would otherwise be read on first draw.
+        self.ensure_md3_chain(&base);
+        let chain = self.md3_chains.get(&*base.key);
+        let lods = chain.into_iter().flat_map(|chain| chain.lods[1..].iter().flatten());
+        for surface in std::iter::once(&base).chain(lods).flat_map(|asset| &asset.surfaces) {
+            if surface.invisible_without_override { continue; }
+            textures.extend(surface.texture.iter().cloned());
+            if !modes.contains(&surface.alpha_mode) { modes.push(surface.alpha_mode); }
+            for stage in &surface.extra_stages {
+                textures.extend(stage.texture.iter().cloned());
+                if let Some(animation) = &stage.animation { textures.extend(animation.frames.iter().cloned()); }
+                if !modes.contains(&stage.alpha_mode) { modes.push(stage.alpha_mode); }
             }
         }
     }
 
-    pub fn preload_combat_view_weapon(&mut self, weapon: i32, path: &str, textures: &mut Vec<Arc<TextureData>>) {
+    pub fn preload_combat_view_weapon(&mut self, weapon: i32, path: &str, textures: &mut Vec<Arc<TextureData>>,
+        modes: &mut Vec<DynamicModelAlphaMode>) {
         if path.is_empty() || !path.to_ascii_lowercase().ends_with(".md3") { return; }
-        self.preload_combat_model(path, textures);
+        self.preload_combat_model(path, textures, modes);
         let hand = replace_md3_suffix(path, "_hand.md3");
         if self.load_md3(&hand).is_err() {
-            self.preload_combat_model("models/weapons2/briar_pistol/briar_pistol_hand.md3", textures);
+            self.preload_combat_model("models/weapons2/briar_pistol/briar_pistol_hand.md3", textures, modes);
         } else {
-            self.preload_combat_model(&hand, textures);
+            self.preload_combat_model(&hand, textures, modes);
         }
         if weapon == WP_STUN_BATON {
             for path in ["models/weapons2/stun_baton/baton_barrel.md3", "models/weapons2/stun_baton/baton_barrel2.md3", "models/weapons2/stun_baton/baton_barrel3.md3"] {
-                self.preload_combat_model(path, textures);
+                self.preload_combat_model(path, textures, modes);
             }
         } else if matches!(weapon, WP_DISRUPTOR | WP_REPEATER | WP_FLECHETTE | WP_ROCKET_LAUNCHER | WP_CONCUSSION) {
-            self.preload_combat_model(&replace_md3_suffix(path, "_barrel.md3"), textures);
+            self.preload_combat_model(&replace_md3_suffix(path, "_barrel.md3"), textures, modes);
         }
     }
 

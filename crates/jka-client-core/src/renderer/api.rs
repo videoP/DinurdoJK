@@ -288,6 +288,9 @@ pub struct SourceMaterialParams {
     pub rimlight_exponent: f32,
     /// `$halflambert`: the diffuse term becomes `(N.L * 0.5 + 0.5)^2`.
     pub half_lambert: bool,
+    /// Also use the normal map, with a soft reflection, when the irradiance volume lights models. The older
+    /// materials keep their geometric normal there.
+    pub volume_bump: bool,
 }
 
 /// SkinGore UV damage map, kept per (entity, GLM mesh). The renderer
@@ -1078,6 +1081,10 @@ pub struct RenderSnapshot {
     /// Detached free-fly spectator (or free demo camera): no player body is in the water, so fish do not
     /// flee the camera and the Tidewater lens does not wet.
     pub free_spectator: bool,
+    /// The server's `sv_serverid`. With the server time it decides where every fish is, so all clients agree.
+    pub fish_seed: Option<u32>,
+    /// Fish that are away from their schools for a fishing line, ours or another player's.
+    pub fish_claims: Arc<Vec<crate::renderer::marine_fish::FishClaim>>,
     pub vanilla_wake_mode: u8,
     pub vanilla_wake_contacts: Arc<Vec<crate::ocean::interaction::VanillaWakeContact>>,
     pub ocean_actors: Arc<Vec<crate::ocean::interaction::ActorSample>>,
@@ -1223,6 +1230,7 @@ impl PostEffects {
             self.snow_ground_light = sand.ground_light;
             self.snow_sky_contribution = sand.sky_contribution;
             self.snow_ground_color = sand.ground_color;
+            self.snow_slope_drift = sand.slope_drift;
             self.snow_melt = 0;
             self.snow_cloud_color = sand.cloud_color;
             self.snow_dust = sand.dust;
@@ -1376,6 +1384,11 @@ pub struct PostEffects {
     pub legacy_weather_frozen: bool,
     /// 0..1 toxic atmospheric treatment for the selected legacy acid-rain cloud.
     pub legacy_acid_rain: f32,
+    /// `r_acidRainFog`: as `snow_fog`, in the acid rain colour.
+    pub acid_rain_fog: f32,
+    /// `r_acidRainHaze`, `r_acidRainFumes`.
+    pub acid_rain_haze: bool,
+    pub acid_rain_fumes: bool,
     pub rain_glass: bool,
     // The `snow_*` values below are the `r_sand*` ones in sand weather (`with_weather_level`).
     /// `r_snowDrift`: Fluid Ninja Snow snowdust placement, 0..2.
@@ -1392,6 +1405,8 @@ pub struct PostEffects {
     pub snow_sky_contribution: f32,
     /// `r_snowGroundColor`, linear RGB.
     pub snow_ground_color: [f32; 3],
+    /// `r_snowSlopeDrift`, see `VideoSettings::snow_slope_drift`.
+    pub snow_slope_drift: f32,
     /// `r_snowMelt` 0..2, see `VideoSettings::snow_melt`.
     pub snow_melt: u8,
     /// `r_snowCloudColor`, linear RGB.
@@ -1581,7 +1596,9 @@ pub enum RenderCommand {
     PreloadCombatMedia { textures: Vec<Arc<crate::materials::TextureData>>, screen: Vec<Arc<crate::materials::TextureData>>,
         icons: bool, cancel: Arc<std::sync::atomic::AtomicBool>, reply: std::sync::mpsc::SyncSender<Result<bool, String>> },
     PollGameplayBlood { cancel: Arc<std::sync::atomic::AtomicBool>, reply: std::sync::mpsc::SyncSender<Result<bool, String>> },
-    PollGameplayMediaPipelines { modes: Vec<DynamicModelAlphaMode>, cancel: Arc<std::sync::atomic::AtomicBool>, reply: std::sync::mpsc::SyncSender<(u32, u32, u32)> },
+    /// `modes` are FX materials (rigid model and sprite pipelines), `models` MD3
+    /// surfaces and `skins` Ghoul2 surfaces.
+    PollGameplayMediaPipelines { modes: Vec<DynamicModelAlphaMode>, models: Vec<DynamicModelAlphaMode>, skins: Vec<DynamicModelAlphaMode>, cancel: Arc<std::sync::atomic::AtomicBool>, reply: std::sync::mpsc::SyncSender<(u32, u32, u32)> },
     LoadStudioSource { id: u64, game: Option<PathBuf>, map: Box<PreparedMap>, video: crate::ui::VideoSettings, progress: Arc<crate::runtime::LoadProgress> },
     ReleaseStudioSources,
     RemoveStudioSource(u64),
@@ -1692,6 +1709,8 @@ pub enum RenderCommand {
     SetGrassStyle(u8),
     SetGrassQuality(u8),
     SetGrassBurning(bool),
+    /// `r_physicsHz`, for what the renderer simulates (flames over burning grass).
+    SetPhysicsHz(u32),
     SetGrassPrecompute(bool),
     SetGrassMidLod(bool),
     SetGrassFrontToBack(bool),

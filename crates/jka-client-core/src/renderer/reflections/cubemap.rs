@@ -7,7 +7,6 @@ use wgpu::util::DeviceExt;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 use crate::renderer::screen_slang::{self, ScreenShader};
-const SOURCE: &str = include_str!("cubemap.wgsl");
 #[path = "cubemap_view.rs"]
 pub mod view;
 
@@ -138,10 +137,7 @@ pub(in crate::renderer) fn create_brdf_lut(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> wgpu::TextureView {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("Rend2 environment integration"),
-        source: wgpu::ShaderSource::Wgsl(SOURCE.into()),
-    });
+    let shader = crate::renderer::slang_source::no_module(device);
     let pipeline = filter_pipeline(device, &shader, "fs_brdf");
     let lut = texture(device, "Rend2 environment BRDF LUT", 128, 1, 1);
     let view = lut.create_view(&Default::default());
@@ -249,18 +245,12 @@ impl Renderer {
         let pipelines = crate::renderer::world::pipelines::create_reflection_pipelines(
             &self.device,
             &self.world_pipeline_layout_lean,
-            &self.world_shader_lean,
             FORMAT,
             &world.coarse_batches,
             true,
             variant,
         );
-        let shader = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Rend2 cubemap convolution"),
-                source: wgpu::ShaderSource::Wgsl(SOURCE.into()),
-            });
+        let shader = crate::renderer::slang_source::no_module(&self.device);
         let downsample = filter_pipeline(&self.device, &shader, "fs_downsample");
         let prefilter = filter_pipeline(&self.device, &shader, "fs_prefilter");
         let size = captures[0].2.width();

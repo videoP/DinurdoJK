@@ -656,7 +656,9 @@ impl App {
             KeyCode::Enter | KeyCode::NumpadEnter if !event.repeat => self.submit_chat(),
             KeyCode::Tab => {
                 if !event.repeat {
-                    if self.chatbox_completion {
+                    if ctrl {
+                        self.cycle_chat_tab(self.modifiers.shift_key());
+                    } else if self.chatbox_completion {
                         self.complete_chat_player_name();
                     } else {
                         self.chat_player_completion = None;

@@ -40,6 +40,7 @@ pub(super) enum CatalogRequest {
     Demos { token: u64 },
     ChatLogs,
     ChatLogDetail { path: PathBuf },
+    MatchHistory,
     Profile,
     /// Tagged with the asset game it was listed for (`None` = JKA).
     SoloMaps { jk2: Option<u8>, console: bool },
@@ -71,6 +72,7 @@ pub(super) enum CatalogPayload {
     Jk2DemoDetails { token: u64, path: PathBuf, details: Result<jk2_demo_browser::Details, String> },
     Demos { token: u64, game: Option<PathBuf>, demos: Result<Vec<frontend::DemoEntry>, String> },
     ChatLogs(Result<Vec<ChatLogIndexEntry>, String>),
+    MatchHistory(Result<Vec<super::match_history::MatchRecord>, String>),
     ChatLogDetail { path: PathBuf, detail: Result<ChatLogDetail, String> },
     Profile(Result<ProfileCatalog, String>),
     SoloMaps { jk2: Option<u8>, console: bool, maps: Result<Vec<SoloMapEntry>, String> },
@@ -277,6 +279,11 @@ fn worker_main(jobs: Receiver<Job>, results: Sender<CatalogResult>) {
                 let _ = results.send(CatalogResult { generation: job.generation, payload });
                 continue;
             }
+            CatalogRequest::MatchHistory => {
+                let payload = CatalogPayload::MatchHistory(super::match_history::read_history(&job.base));
+                let _ = results.send(CatalogResult { generation: job.generation, payload });
+                continue;
+            }
             CatalogRequest::ChatLogDetail { path } => {
                 let path = path.clone();
                 let detail = crate::chat_log::read_browser_detail(&path);
@@ -332,7 +339,7 @@ fn worker_main(jobs: Receiver<Job>, results: Sender<CatalogResult>) {
                         CatalogRequest::ConsoleFiles => Some(CatalogPayload::ConsoleFiles(Err(error))),
                         CatalogRequest::DemoGames { .. } | CatalogRequest::Demos { .. } | CatalogRequest::Jk2DemoFolders { .. } | CatalogRequest::Jk2DemoRecordings { .. } | CatalogRequest::Jk2DemoDetails { .. } => unreachable!("demo requests handled before VFS"),
                         // Handled before VFS open above.
-                        CatalogRequest::ChatLogs | CatalogRequest::ChatLogDetail { .. } => None,
+                        CatalogRequest::ChatLogs | CatalogRequest::ChatLogDetail { .. } | CatalogRequest::MatchHistory => None,
                         CatalogRequest::Profile => Some(CatalogPayload::Profile(Err(error))),
                         CatalogRequest::SoloMaps { jk2, console } => Some(CatalogPayload::SoloMaps { jk2, console, maps: Err(error) }),
                         CatalogRequest::SourceMaps => Some(CatalogPayload::SourceMaps(Err(error))),
@@ -407,8 +414,8 @@ fn worker_main(jobs: Receiver<Job>, results: Sender<CatalogResult>) {
                 "asset viewer",
                 CatalogPayload::AssetViewer(frontend::scan_asset_viewer_assets(assets)),
             ),
-            CatalogRequest::ChatLogs | CatalogRequest::ChatLogDetail { .. } => {
-                unreachable!("chat log requests are handled before VFS open")
+            CatalogRequest::ChatLogs | CatalogRequest::ChatLogDetail { .. } | CatalogRequest::MatchHistory => {
+                unreachable!("history requests are handled before VFS open")
             }
             CatalogRequest::Profile => (
                 "profile",

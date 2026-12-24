@@ -383,23 +383,6 @@ pub(in crate::renderer) fn timed_init_step<T>(name: &str, step: impl FnOnce() ->
     value
 }
 
-/// `Device::create_shader_module` that logs modules slow enough to matter at
-/// startup (naga parse + validation of large WGSL), so the "[RENDER INIT]" lines
-/// show which module to split, trim or build off-thread.
-pub(in crate::renderer) fn create_shader_module_timed(
-    device: &wgpu::Device,
-    descriptor: wgpu::ShaderModuleDescriptor<'_>,
-) -> wgpu::ShaderModule {
-    let label = descriptor.label.unwrap_or("unlabeled").to_owned();
-    let started = Instant::now();
-    let module = device.create_shader_module(descriptor);
-    let ms = started.elapsed().as_secs_f64() * 1000.0;
-    if ms >= 4.0 {
-        rverbose!(1, "[RENDER INIT] shader module '{label}' {ms:.1} ms");
-    }
-    module
-}
-
 /// Packs the 27 `gfx/hud/keys/*` images `DF_DrawMovementKeys` draws into one
 /// `ui::KEY_ATLAS_COLUMNS`-wide atlas, in `ui::MOVEMENT_KEY_ART` order. They come
 /// from `japro-assets.pk3`, which is required in base, so the normal asset

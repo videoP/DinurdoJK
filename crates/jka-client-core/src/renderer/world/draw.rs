@@ -2,7 +2,7 @@
 use crate::renderer::WorldBatch;
 
 /// Keep authored stages until a pool that covers them owns the water draw.
-pub(in crate::renderer) fn ocean_suppresses_batch(owned_pools: u8, batch: &WorldBatch) -> bool {
+pub(in crate::renderer) fn ocean_suppresses_batch(owned_pools: crate::ocean::OceanSlotMask, batch: &WorldBatch) -> bool {
     owned_pools & batch.ocean_owners != 0
 }
 
@@ -53,9 +53,9 @@ mod bsp_model_surface_tests {
 /// Every face merged into one ocean surface points at the same pool, so a
 /// pass must draw it once. `drawn` is a per-pass bit set of pool ids; batches
 /// without a pool always pass.
-pub(in crate::renderer) fn claim_ocean_clipmap(drawn: &mut u8, batch: &WorldBatch) -> bool {
-    let Some(pool) = batch.ocean_pool.filter(|pool| *pool < 8) else { return true; };
-    let bit = 1u8 << pool;
+pub(in crate::renderer) fn claim_ocean_clipmap(drawn: &mut crate::ocean::OceanSlotMask, batch: &WorldBatch) -> bool {
+    let Some(pool) = batch.ocean_pool.filter(|pool| usize::from(*pool) < crate::ocean::OCEAN_MAX_SURFACES) else { return true; };
+    let bit = 1 << pool;
     let first = *drawn & bit == 0;
     *drawn |= bit;
     first

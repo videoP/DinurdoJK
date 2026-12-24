@@ -1,5 +1,7 @@
 //! GPU-resident per-receiver Monte Carlo direct-light integration. All buffers
 //! are bake-worker scratch, reused until the lighting job ends.
+use crate::renderer::slang_source::{slang_file, SlangSource};
+use blue_water_gpu::shader_host::entry::{acceleration_structure, read, write};
 use super::{GpuTrace, AtomicBool, Ordering, Vec3};
 use super::super::{StaticAoTexelSample, scene};
 use super::super::super::lightmap_local as local;
@@ -10,7 +12,7 @@ type Piece = [[f32;4];2];
 type ResultRow = [f32;4];
 type SourceParams = [[f32;4];6];
 pub(super) const MAX_SOURCES:usize=32;
-const SHADER: &str = include_str!("path_traced_direct.wgsl");
+const SHADER: &str = slang_file!("lighting/direct_bake_paths");
 
 pub(super) struct PathBake {
     pipeline: wgpu::ComputePipeline,
@@ -38,10 +40,10 @@ impl PathBake {
     pub(super) fn new(device:&wgpu::Device,tlas:&wgpu::Tlas,has_special:bool)->Self {
         use wgpu::BufferUsages as U;
         let shader = if has_special { std::borrow::Cow::Borrowed(SHADER) } else {
-            std::borrow::Cow::Owned(SHADER.replace("const HAS_SPECIAL: bool = true;", "const HAS_SPECIAL: bool = false;"))
+            std::borrow::Cow::Owned(SHADER.replace("static const bool HAS_SPECIAL = true;", "static const bool HAS_SPECIAL = false;"))
         };
-        let module=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("direct-only path tracing"),source:wgpu::ShaderSource::Wgsl(shader)});
-        let pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("direct-only path tracing"),layout:None,module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:None});
+        let pipeline=SlangSource::new(&shader).compute_pipeline(device,"direct-only path tracing","main",
+            &[acceleration_structure(0),read(1),read(2),read(3),write(4)]);
         let receiver=buffer(device,"direct path receivers",(RECEIVER_BATCH*32) as u64,U::STORAGE|U::COPY_DST);
         let params=buffer(device,"direct path parameters",(MAX_SOURCES*96) as u64,U::STORAGE|U::COPY_DST);
         let pieces=buffer(device,"direct path emitter pieces",32,U::STORAGE|U::COPY_DST);

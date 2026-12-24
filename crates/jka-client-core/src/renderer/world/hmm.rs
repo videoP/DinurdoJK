@@ -1053,10 +1053,7 @@ fn redirect(
 
 impl Fade {
     fn new(device: &wgpu::Device, vertex_buffer: &wgpu::Buffer, layout: &HmmPoolLayout, units: usize) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("HMM distance fade"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("hmm.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         use crate::renderer::screen_slang::{self, buffer};
         use wgpu::BufferBindingType::{Storage, Uniform};
         // Explicit layout: the Slang route cannot derive one.

@@ -31,7 +31,7 @@ impl StudioLensGpu {
             super::texture_entry(0),super::sampler_entry(1),wgpu::BindGroupLayoutEntry{binding:2,visibility:wgpu::ShaderStages::FRAGMENT,
                 ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
             super::uniform_entry(3,wgpu::ShaderStages::FRAGMENT)]});
-        let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("Studio lens"),source:wgpu::ShaderSource::Wgsl(include_str!("../studio_lens.wgsl").into())});
+        let shader=crate::renderer::slang_source::no_module(device);
         let pipeline_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Studio lens layout"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
         let pipeline=UiShader::StudioLens.render(device,&wgpu::RenderPipelineDescriptor{label:Some("Studio aperture DOF"),layout:Some(&pipeline_layout),
             vertex:wgpu::VertexState{module:&shader,entry_point:Some("vs_main"),compilation_options:Default::default(),buffers:&[]},

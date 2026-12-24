@@ -4228,7 +4228,8 @@ app_cvars! {
         runtime: CvarDef::new("r_md3AutoLod", "0", "0..1", "Generate missing model LODs (default 0): 0 uses authored MD3 LODs and leaves compiled BSP models full-detail; 1 generates missing MD3 LODs and prepares eligible BSP simplifications at the next map load. Authored MD3 LODs always take priority. Graphics presets never change this switch.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(bool_value(app.video.md3_auto_lod)),
             |app, value| App::cvar_set_r_md3autolod(app, APP_R_MD3AUTOLOD.entry.name, &value.to_string())
-        ).with_text_setter(App::cvar_set_r_md3autolod, None),
+        ).with_text_setter(App::cvar_set_r_md3autolod, None)
+            .with_restart_requirement(App::bsp_model_lod_restart_required),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 settings.md3_auto_lod = parse_bool(value).unwrap_or(settings.md3_auto_lod);
@@ -4255,7 +4256,8 @@ app_cvars! {
         runtime: CvarDef::new("r_bspModelLod", "", "0..1", "Session-only A/B override for baked BSP model LOD. 0 forces baked geometry to full detail; 1 allows it when r_md3AutoLod is also on. Never affects MD3 entities.", CvarType::String, CvarFlags::NONE, LatchScope::None,
             |app: &App| CvarValue::String(bool_value(app.video.bsp_model_lod)),
             |app, value| App::cvar_set_r_bspmodellod(app, APP_R_BSPMODELLOD.entry.name, &value.to_string())
-        ).with_text_setter(App::cvar_set_r_bspmodellod, None),
+        ).with_text_setter(App::cvar_set_r_bspmodellod, None)
+            .with_restart_requirement(App::bsp_model_lod_restart_required),
         config: CvarBinding { default: Some(|state| bool_value(state.video.bsp_model_lod)), ..CvarBinding::NONE },
         implementations: [impl App {
             fn cvar_set_r_bspmodellod(&mut self, name: &str, value: &str) -> Result<(), String> {
@@ -4602,7 +4604,8 @@ app_cvars! {
                 |app| CvarValue::String(App::cvar_get_r_gpudriven(app)),
                 |app, value| App::cvar_set_r_gpudriven(app, APP_R_GPUDRIVEN.entry.name, &value.to_string()),
             )
-            .with_text_setter(App::cvar_set_r_gpudriven, None),
+            .with_text_setter(App::cvar_set_r_gpudriven, None)
+            .with_restart_requirement(App::gpu_driven_restart_required),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
                     settings.gpu_driven = parse_bool(value).unwrap_or(settings.gpu_driven)

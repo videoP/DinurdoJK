@@ -185,10 +185,7 @@ impl Resources {
             ],
         });
         let bounds = Bounds::new(device, &mask, scene_depth);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Glass silhouette distance"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../glass_edges.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Glass edge compute layout"),
             bind_group_layouts: &[Some(&layout)],
@@ -405,10 +402,7 @@ impl Bounds {
                 wgpu::BindGroupEntry { binding: 4, resource: params.as_entire_binding() },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Glass coverage bounds"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../glass_bounds.wgsl").into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Glass coverage bounds"),
             bind_group_layouts: &[Some(&layout)],

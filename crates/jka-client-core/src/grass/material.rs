@@ -74,6 +74,7 @@ impl GrassRenderer {
         let ([x, y], strength) = self.wind;
         let speed = strength.max(0.0) * crate::ocean::AtmosphericWind::default().speed;
         let (flames, now) = self.burn.flames();
+        fire.front.hz = self.physics_hz.clamp(15, 240) as f32;
         fire.prepare(queue, flames, now, eye, view_proj, [x * speed, -y * speed], window);
         fire.prepare_ground(queue, self.burn.take_scorched());
     }
@@ -88,8 +89,8 @@ impl GrassRenderer {
         [fire.is_some(), fire.is_some_and(|fire| fire.front.active())]
     }
 
-    /// `depth`: this frame's radial scene depth.
-    pub fn prepare_flames(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, depth: &wgpu::TextureView, view_proj: glam::Mat4, eye: glam::Vec3) {
+    /// `depth`: this frame's radial scene depth, or (true) its depth buffer.
+    pub fn prepare_flames(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, depth: (&wgpu::TextureView, bool), view_proj: glam::Mat4, eye: glam::Vec3) {
         if let Some(fire) = &mut self.fire { fire.front.prepare_draw(device, queue, depth, view_proj, eye); }
     }
 

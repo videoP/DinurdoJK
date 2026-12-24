@@ -1,4 +1,5 @@
 //! Fire Smoke's standard Gaussian bloom at the demo's PostProcessQuality=3.
+use crate::renderer::slang_source::{slang_file, SlangSource};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt as _;
 
@@ -33,10 +34,8 @@ impl DemoBloom {
     ) -> Result<Self, String> {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Fire Smoke Gaussian bloom"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("demo_bloom.wgsl").into()),
-        });
+        let shader = SlangSource::new(slang_file!("effects/fire_demo_bloom"));
+        let vertex = shader.vertex(device, "fullscreen");
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Fire Smoke Gaussian bloom"),
             entries: &[
@@ -69,11 +68,11 @@ impl DemoBloom {
             label: Some(entry),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader, entry_point: Some("fullscreen"),
+                module: &vertex, entry_point: Some("fullscreen"),
                 buffers: &[], compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader, entry_point: Some(entry), compilation_options: Default::default(),
+                module: &shader.fragment(device, entry), entry_point: Some(entry), compilation_options: Default::default(),
                 targets: &[Some(FORMAT.into())],
             }),
             primitive: Default::default(),

@@ -60,7 +60,7 @@ pub fn start(
     let mut warnings = Vec::new();
     for (slot, footprint) in footprints
         .iter()
-        .take(super::OCEAN_MAX_SURFACES)
+        .take(super::surfaces::promoted_count(&footprints, &faces))
         .enumerate()
     {
         if faces[footprint.members[0]].authored_ocean.is_some() {

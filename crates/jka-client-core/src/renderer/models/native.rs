@@ -1,6 +1,6 @@
 //! Native Slang pipeline loader, plus the model and effect shader recipes. Keep the existing PSO descriptors, layouts,
 //! scheduling and WGSL compatibility route; only substitute compiled stages.
-use crate::renderer::world::shader_input::{prepare_capsule_stage, slang_bridge_enabled, record_compiler, log_slang_fallback, SlangFallback};
+use crate::renderer::world::shader_input::{prepare_capsule_stage, slang_bridge_enabled, record_compiler, log_slang_failure};
 use crate::slang_runtime::Stage;
 use std::collections::BTreeMap;
 use wgpu::hal::djk_shader_progress::{self as progress, Origin};
@@ -16,7 +16,6 @@ const LIGHTING: &[u32] = &[4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23
 const NONE: &[u32] = &[];
 const BONES: &[u32] = &[0,1];
 const GLASS: &[u32] = &[0,1,2,3,4,5,6,7];
-const FIXTURE: &[u32] = &[0,1,2];
 const GORE: &[u32] = &[0,1,2,3,10,11];
 const MOTION: &[u32] = &[16,17];
 
@@ -88,7 +87,7 @@ pub(in crate::renderer) struct TrackedPipeline {
     pub pipeline: wgpu::RenderPipeline,
     pub vertex: VertexStage,
 }
-pub(in crate::renderer) fn wgsl_tracked(device:&wgpu::Device,desc:&wgpu::RenderPipelineDescriptor<'_>)->TrackedPipeline {
+pub(in crate::renderer) fn as_given_tracked(device:&wgpu::Device,desc:&wgpu::RenderPipelineDescriptor<'_>)->TrackedPipeline {
     TrackedPipeline { pipeline:device.create_render_pipeline(desc), vertex:VertexStage {module:(*desc.vertex.module).clone(),slang:false,source_material:source_material(desc)} }
 }
 fn source_material(desc:&wgpu::RenderPipelineDescriptor<'_>)->bool {
@@ -97,15 +96,9 @@ fn source_material(desc:&wgpu::RenderPipelineDescriptor<'_>)->bool {
 pub(in crate::renderer) fn render(device:&wgpu::Device,recipe:Recipe<'_>,desc:&wgpu::RenderPipelineDescriptor<'_>)->wgpu::RenderPipeline {
     render_tracked(device,recipe,desc).pipeline
 }
-fn available(device:&wgpu::Device)->bool {
-    (device.adapter_info().backend==wgpu::Backend::Vulkan && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS))
-        || slang_bridge_enabled(device)
-}
-const UNAVAILABLE:&str="Slang backend unavailable (needs Vulkan passthrough, DX12 or Metal)";
 pub(in crate::renderer) fn render_tracked(device:&wgpu::Device, recipe:Recipe<'_>, desc:&wgpu::RenderPipelineDescriptor<'_>) -> TrackedPipeline {
     let vs_entry=desc.vertex.entry_point.unwrap_or("vs_main");
     let fs_entry=desc.fragment.as_ref().and_then(|fs|fs.entry_point).unwrap_or("");
-    if !available(device) { record_compiler(false,vs_entry,fs_entry,UNAVAILABLE); return wgsl_tracked(device,desc); }
     let native=(|| -> Result<_,String> {
         let mut vs_defines=defines(desc.vertex.compilation_options.constants)?;
         if recipe.tidewater { vs_defines.insert("DJK_ENABLE_TIDEWATER_LIGHTING".into(), "1".into()); }
@@ -122,8 +115,8 @@ pub(in crate::renderer) fn render_tracked(device:&wgpu::Device, recipe:Recipe<'_
     match native {
         Ok(pipeline)=> { record_compiler(true,vs_entry,fs_entry,if slang_bridge_enabled(device) { "bridged Slang source (see stage provenance)" } else { "native Slang" }); pipeline },
         Err(error)=> {
-            log_slang_fallback(SlangFallback::Failed,&format!("{:?} {vs_entry}/{fs_entry}: {error}",desc.label));
-            let fallback=wgsl_tracked(device,desc);
+            log_slang_failure(&format!("{:?} {vs_entry}/{fs_entry}: {error}",desc.label));
+            let fallback=as_given_tracked(device,desc);
             record_compiler(false,vs_entry,fs_entry,"pipeline fallback");
             fallback
         }
@@ -132,14 +125,13 @@ pub(in crate::renderer) fn render_tracked(device:&wgpu::Device, recipe:Recipe<'_
 
 pub(in crate::renderer) fn compute(device:&wgpu::Device,source:&str,groups:&[&[u32]],workgroup:(u32,u32,u32),desc:&wgpu::ComputePipelineDescriptor<'_>)->wgpu::ComputePipeline {
     let entry=desc.entry_point.expect("explicit compute entry");
-    if !available(device) { record_compiler(false,"",entry,UNAVAILABLE); return device.create_compute_pipeline(desc); }
     let native=(|| -> Result<_,String> {
         let module=prepare_capsule_stage(device,source,entry,Stage::Compute,&defines(desc.compilation_options.constants)?,groups,workgroup)?;
         scoped(device,true,||device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {module:&module,compilation_options:Default::default(),label:desc.label,layout:desc.layout,entry_point:desc.entry_point,cache:desc.cache}))
     })();
     match native {
         Ok(pipeline)=>{record_compiler(true,"",entry,if slang_bridge_enabled(device) { "bridged Slang compute source (see stage provenance)" } else { "native Slang compute" });pipeline},
-        Err(error)=>{log_slang_fallback(SlangFallback::Failed,&format!("compute {:?} {entry}: {error}",desc.label));record_compiler(false,"",entry,"pipeline fallback");device.create_compute_pipeline(desc)}
+        Err(error)=>{log_slang_failure(&format!("compute {:?} {entry}: {error}",desc.label));record_compiler(false,"",entry,"pipeline fallback");device.create_compute_pipeline(desc)}
     }
 }
 

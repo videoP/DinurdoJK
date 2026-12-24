@@ -115,6 +115,7 @@ impl App {
         rows.cvar_switch("Generate missing model LODs",
             "Builds LODs models lack. Generates missing MD3 LODs and eligible compiled BSP-model LODs (default off; independent of graphics presets). Authored _1/_2.md3 variants are always used. Off performs no BSP simplification work at map load; enabling it for a loaded map takes effect on the next map load.",
             "r_md3AutoLod", v.md3_auto_lod);
+        rows.pending_key("md3_auto_lod");
 
         ("Geometry".to_owned(), "World visibility, curved surfaces, heightmap meshing and model rendering.".to_owned())
     }

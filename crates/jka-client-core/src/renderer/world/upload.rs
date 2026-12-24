@@ -23,7 +23,7 @@ use crate::renderer::{
     WorldPipelineCompilePlan, WorldPipelineReuseCatalog, WorldShaderVariantKey,
     WorldUploadTimings, AUTO4_COLLAPSE_CACHE_BYTES, AUTO_DETAIL_ENABLED_BIT, CLUSTER_COUNT,
     LOCAL_SHADOW_CACHE_SLOTS, MAX_CLUSTER_LIGHTS, MAX_DYNAMIC_LIGHTS, MAX_LOCAL_SHADOW_LIGHTS,
-    MAX_OCEAN_SURFACES, PLANAR_REFLECTION_SLOTS,
+    PLANAR_REFLECTION_SLOTS,
 };
 use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
@@ -171,8 +171,6 @@ pub(in crate::renderer) fn build_world(
     surface_layout: &wgpu::BindGroupLayout,
     fast_surface_layout: &wgpu::BindGroupLayout,
     pipeline_layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    lean_shader: &wgpu::ShaderModule,
     shader_variant: WorldShaderVariantKey,
     surface_format: wgpu::TextureFormat,
     msaa_samples: u32,
@@ -201,19 +199,20 @@ pub(in crate::renderer) fn build_world(
     surface_deformation: &crate::surface_deformation::SurfaceDeformationGpu,
     grass_renderer: &GrassRenderer,
     surface_sprite_effect_renderer: &SurfaceSpriteEffectRenderer,
-    build_ocean_meshes: bool,
-    build_reef: bool,
+    build: crate::runtime::WorldBuiltFeatures,
     compress_pbr_companions: bool,
     picmip: u32,
     texture_compression: u8,
     mutable_images: &[usize],
-    prepare_bsp_model_lod: bool,
     pipeline_catalog: &WorldPipelineReuseCatalog,
     map: PreparedMap,
     reuse_world: Option<&WorldGpu>,
     requested_base_texture_count: usize,
     prefetch_lightmap_charts: bool,
 ) -> (WorldGpu, WorldUploadTimings) {
+    let crate::runtime::WorldBuiltFeatures {
+        ocean: build_ocean_meshes, reef: build_reef, bsp_model_lod: prepare_bsp_model_lod,
+    } = build;
     let device = &image_cache.device;
     let queue = &image_cache.queue;
     let mut segments = crate::runtime::LapRecorder::started();
@@ -833,13 +832,14 @@ pub(in crate::renderer) fn build_world(
             &water_face_triangles,
             crate::ocean::WATER_FOOTPRINT_TILE_SIZE,
         );
-        if footprints.len() > MAX_OCEAN_SURFACES {
+        let promoted_count = crate::ocean::surfaces::promoted_count(&footprints, &water_faces);
+        if footprints.len() > promoted_count {
             rverbose!(
                 1,
                 "Ocean: {} promoted water surfaces from {} faces; the {} smallest stay on their authored faces",
                 footprints.len(),
                 water_faces.len(),
-                footprints.len() - MAX_OCEAN_SURFACES,
+                footprints.len() - promoted_count,
             );
         }
         // Preserve the actual map-load selection decision for every candidate.
@@ -851,13 +851,13 @@ pub(in crate::renderer) fn build_world(
                 total: footprints.len(),
                 area: footprint.area(),
                 faces: footprint.members.len(),
-                slot: (index < MAX_OCEAN_SURFACES).then_some(index as u8),
+                slot: (index < promoted_count).then_some(index as u8),
             };
             for &member in &footprint.members {
                 ocean_promotion_decisions.insert(water_face_keys[member], decision);
             }
         }
-        for (slot, footprint) in footprints.iter().take(MAX_OCEAN_SURFACES).enumerate() {
+        for (slot, footprint) in footprints.iter().take(promoted_count).enumerate() {
             let authored = water_faces[footprint.members[0]].authored_ocean.is_some();
             // Use one stable representative for every face sharing this clipmap.
             // Choosing its largest member avoids PVS pieces changing tint,
@@ -1397,7 +1397,7 @@ pub(in crate::renderer) fn build_world(
         index_range: std::ops::Range<u32>,
         inline_baked_lightmap: bool,
         ocean_pool: Option<u8>,
-        ocean_owners: u8,
+        ocean_owners: crate::ocean::OceanSlotMask,
         river_owner: Option<u64>,
         fragment_key: MaterialFragmentKey,
         material_buffer: UniformSlot,
@@ -1455,7 +1455,7 @@ pub(in crate::renderer) fn build_world(
                 0
             };
             let surface_slot = surface_key.and_then(|key| ocean_pools.get(&key))
-                .map_or(0, |slot| 1u8 << *slot);
+                .map_or(0, |slot| 1 << *slot);
             let ocean_owners = overlay_slots | surface_slot;
             let ocean_pool = water_plane.and_then(|(plane, minimum, maximum)| {
                 ocean_pools.get(&ocean_surface_key(plane, minimum, maximum, source.bsp_shader_index)).copied()
@@ -2349,8 +2349,6 @@ pub(in crate::renderer) fn build_world(
             // culling buffers, lighting resources and other independent data.
             let device = device.clone();
             let layout = pipeline_layout.clone();
-            let shader = shader.clone();
-            let lean_shader = lean_shader.clone();
             let catalog = pipeline_catalog.clone();
             pending_pipelines = Some(std::thread::Builder::new()
                 .name("map-world-pso".into())
@@ -2358,7 +2356,7 @@ pub(in crate::renderer) fn build_world(
                     let started = Instant::now();
                     let never_cancel = std::sync::atomic::AtomicBool::new(false);
                     let compiled = create_world_pipeline_variant_from_plan(
-                        &device, &layout, &shader, &lean_shader, surface_format,
+                        &device, &layout, surface_format,
                         msaa_samples, shader_variant, &plan, &catalog, &never_cancel, true,
                     ).expect("uncancelled BSP map upload must create a complete variant");
                     (compiled, started.elapsed().as_secs_f64() * 1000.0)
@@ -2367,7 +2365,7 @@ pub(in crate::renderer) fn build_world(
         } else {
             let never_cancel = std::sync::atomic::AtomicBool::new(false);
             let compiled = create_world_pipeline_variant_from_plan(
-                device, pipeline_layout, shader, lean_shader, surface_format,
+                device, pipeline_layout, surface_format,
                 msaa_samples, shader_variant, &plan, pipeline_catalog, &never_cancel, false,
             ).expect("uncancelled BSP remap must create a complete variant");
             let mut variants = BTreeMap::new();
@@ -2927,7 +2925,7 @@ pub(in crate::renderer) fn build_world(
             ocean_surfaces,
             ocean_bottoms,
             thermal_liquids,
-            ocean_meshes_built: build_ocean_meshes,
+            built: build,
             ocean_promotion_decisions,
             promoted_oceans: upload_timings.promoted_oceans.clone(),
             ocean_masks: Arc::new(ocean_masks.clone()),
@@ -3042,6 +3040,7 @@ pub(in crate::renderer) fn build_world(
             full_all_batches,
             last_cluster: None,
             ocean_gate_cache: None,
+            lake_reflection_pvs: None,
             textures,
             footprint_mark_textures,
             lightmaps,

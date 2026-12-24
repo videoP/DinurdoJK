@@ -173,7 +173,7 @@ pub(super) fn lights(flames: &[Flame], now: i32, out: &mut Vec<TransientLight>) 
             color: [1.0, 0.42, 0.11],
             radius: 420.0,
             source_radius: 0.0,
-            intensity: (weight / 8.0).min(1.6) * flicker,
+            intensity: (weight / 18.0).min(1.6) * flicker,
             radial_exponent: None,
             spot: None,
             segment: None,

@@ -244,6 +244,10 @@ impl App {
         v.puddle_quality = d.puddle_quality;
         v.puddle_scatter = d.puddle_scatter;
         v.snow_cloud_color = d.snow_cloud_color;
+        v.acid_rain_color = d.acid_rain_color;
+        v.acid_rain_fog = d.acid_rain_fog;
+        v.acid_rain_haze = d.acid_rain_haze;
+        v.acid_rain_fumes = d.acid_rain_fumes;
         v.snow_dust = d.snow_dust;
         v.snow_flake_batch = d.snow_flake_batch;
         v.snow_flake_cull = d.snow_flake_cull;
@@ -255,6 +259,7 @@ impl App {
         v.snow_haze = d.snow_haze;
         v.snow_fog = d.snow_fog;
         v.snow_light_strength = d.snow_light_strength;
+        v.snow_slope_drift = d.snow_slope_drift;
         v.snow_melt = d.snow_melt;
         v.snow_sky_color = d.snow_sky_color;
         v.snow_sun_color = d.snow_sun_color;

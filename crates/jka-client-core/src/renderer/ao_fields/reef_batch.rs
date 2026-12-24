@@ -43,16 +43,12 @@ impl Batch {
                 },
             ],
         });
-        let (decl, load, slang, defines) = if samples > 1 {
-            ("@group(0) @binding(1) var depth_tex: texture_depth_multisampled_2d;",
-             format!("var d=0.; for(var i=0u;i<{samples}u;i++){{d=max(d,textureLoad(depth_tex,q,i32(i)));}} return d;"),
-             ScreenShader::ReefAoMsaa, format!("#define DJK_SAMPLES {samples}u\n"))
+        let (slang, defines) = if samples > 1 {
+            (ScreenShader::ReefAoMsaa, format!("#define DJK_SAMPLES {samples}u\n"))
         } else {
-            ("@group(0) @binding(1) var depth_tex: texture_depth_2d;", "return textureLoad(depth_tex,q,0);".into(),
-             ScreenShader::ReefAo, String::new())
+            (ScreenShader::ReefAo, String::new())
         };
-        let source = include_str!("reef_batch_generated.wgsl").replace("// DEPTH_DECL", decl).replace("// DEPTH_LOAD", &load);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("Reef AO field batch"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let shader = crate::renderer::slang_source::no_module(device);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Reef AO pipeline layout"), bind_group_layouts: &[Some(&frame_layout), Some(field_layout)], immediate_size: 0,
         });

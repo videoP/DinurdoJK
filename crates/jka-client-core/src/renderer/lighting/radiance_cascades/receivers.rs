@@ -36,8 +36,7 @@ impl Receivers {
             || count.div_ceil(dispatch_width).checked_mul(dispatch_width).is_none() {
             return Err("RC receiver dispatch exceeds device limits");
         }
-        let shader = crate::renderer::screen_slang::rc_program(device, "RC receiver reconstruct",
-            crate::renderer::screen_slang::RcShader::Receivers, include_str!("receivers.wgsl").to_owned());
+        let shader = crate::renderer::screen_slang::rc_program(crate::renderer::screen_slang::RcShader::Receivers);
         Ok(Self { pipeline:super::pipeline(device,&shader,"reconstruct"),
             buffer:super::storage(device,"RC receiver positions/normals",bytes),size,count,stride,dispatch_width })
     }

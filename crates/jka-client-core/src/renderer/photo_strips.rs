@@ -19,10 +19,7 @@ impl Projection {
     /// One pipeline per capture job. `regions` parameter slots; a region must
     /// not be rewritten until every submission that reads it has completed.
     pub(super) fn new(device: &wgpu::Device, cube: &wgpu::Texture, samples: u32, regions: u32) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Photo projection"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("photo_projection.wgsl").replace("SAMPLES_VALUE", &format!("{samples}u")).into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Photo projection"),
             entries: &[

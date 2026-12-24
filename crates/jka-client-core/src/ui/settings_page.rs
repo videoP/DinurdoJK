@@ -87,6 +87,60 @@ pub struct ItemValues {
     /// A hovered quality preset would change this row: the value it would
     /// become (empty when the row has no single target label).
     pub preview: Option<String>,
+    /// GPU cost of the feature, where it has one worth naming.
+    pub cost: Option<Cost>,
+    pub reload: Reload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostLevel {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cost {
+    pub level: CostLevel,
+    /// Timed on a GPU, rather than judged from what the feature draws.
+    pub measured: bool,
+}
+
+impl Cost {
+    fn name(self) -> &'static str {
+        match self.level {
+            CostLevel::Low => "Low",
+            CostLevel::Medium => "Medium",
+            CostLevel::High => "High",
+        }
+    }
+}
+
+/// What has to be loaded again before a change of this row shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reload {
+    #[default]
+    None,
+    /// Any change.
+    Map,
+    /// Only turning the feature on.
+    MapToEnable,
+    /// Only going to a higher step.
+    MapToRaise,
+    /// The renderer restarts (and loads the map again).
+    Renderer,
+}
+
+impl Reload {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Map => "needs map reload",
+            Self::MapToEnable => "map reload to turn on",
+            Self::MapToRaise => "map reload to raise",
+            Self::Renderer => "needs video restart",
+        }
+    }
 }
 
 /// Pinned quality-preset meter above the list (Video). Hovering a level
@@ -1296,6 +1350,7 @@ fn draw_content(p: &mut Painter, v: &SettingsView, l: &Layout) {
                 let warm = pending || preview;
                 let color = if !enabled { c.faint } else if warm { c.amber } else if hot { c.bright } else { c.text };
                 p.text(il.label_bounds(!sub.is_empty(), s), label, ROW_TEXT, color);
+                draw_cost_tag(p, il.label_bounds(!sub.is_empty(), s), label, &item.values, *enabled);
                 if !sub.is_empty() {
                     p.text([lb[0], lb[1] + 24.0 * s, lb[2], 16.0 * s], sub, size::SMALL,
                         if *enabled { alpha(c.dim, 0.85) } else { alpha(c.faint, 0.7) });
@@ -1677,6 +1732,38 @@ fn draw_option_help(p: &mut Painter, b: Bounds, help: &str, highlight: Range<usi
     y
 }
 
+fn cost_color(p: &Painter, cost: Cost) -> Rgba {
+    match cost.level {
+        CostLevel::Low => alpha(p.c.cyan, 0.75),
+        CostLevel::Medium => p.c.text,
+        CostLevel::High => p.c.magenta,
+    }
+}
+
+/// "High GPU cost · needs map reload" after a row's name, as far as it fits:
+/// the detail column always has both.
+fn draw_cost_tag(p: &mut Painter, b: Bounds, label: &str, values: &ItemValues, enabled: bool) {
+    let s = p.scale;
+    let mut x = b[0] + p.width(label, ROW_TEXT) + 14.0 * s;
+    let right = b[0] + b[2];
+    let dim = if enabled { 0.9 } else { 0.45 };
+    if let Some(cost) = values.cost {
+        let text = format!("{} GPU cost", cost.name());
+        let width = p.width(&text, size::MICRO);
+        if x + width > right {
+            return;
+        }
+        let color = cost_color(p, cost);
+        p.text([x, b[1], width + 2.0 * s, b[3]], &text, size::MICRO, alpha(color, color[3] * dim));
+        x += width + 12.0 * s;
+    }
+    let text = values.reload.label();
+    let width = p.width(text, size::MICRO);
+    if !text.is_empty() && x + width <= right {
+        p.text([x, b[1], width + 2.0 * s, b[3]], text, size::MICRO, alpha(p.c.dim, dim));
+    }
+}
+
 fn draw_detail(p: &mut Painter, v: &SettingsView, l: &Layout, d: Bounds) {
     let c = p.c;
     let s = p.scale;
@@ -1766,6 +1853,24 @@ fn draw_detail(p: &mut Painter, v: &SettingsView, l: &Layout, d: Bounds) {
     if let Some(r) = l.reset {
         neon_button(p, r, "Reset to default", false, true, v.hover == Some(Hit::Reset));
         y = r[1] + r[3];
+    }
+    let basis = values.cost.map(|cost| {
+        (format!("{} ({})", cost.name(), if cost.measured { "measured" } else { "estimate" }), cost_color(p, cost))
+    });
+    let reload = values.reload.label();
+    if basis.is_some() || !reload.is_empty() {
+        y += 10.0 * s;
+        let reload = (!reload.is_empty()).then(|| {
+            let mut text = reload.to_owned();
+            text[..1].make_ascii_uppercase();
+            (text, c.text)
+        });
+        for (caption, value) in [("GPU COST", basis), ("APPLYING", reload)] {
+            let Some((value, color)) = value else { continue };
+            spaced(p, [x, y, 80.0 * s, 22.0 * s], caption, size::MICRO, alpha(c.faint, 0.95), 1.6 * s);
+            p.text([x + 84.0 * s, y, max - 84.0 * s, 22.0 * s], &value, size::BODY, color);
+            y += 24.0 * s;
+        }
     }
     if let Some(target) = &values.preview {
         y += 14.0 * s;
@@ -1998,7 +2103,7 @@ mod tests {
         let mut v = view();
         v.focus = Some(1);
         assert!(layout(&v, 1920, 1080).reset.is_none());
-        v.items[1].values = ItemValues { current: "On".into(), default: "Off".into(), modified: true, resettable: true, pending: false, preview: None };
+        v.items[1].values = ItemValues { current: "On".into(), default: "Off".into(), modified: true, resettable: true, ..Default::default() };
         let l = layout(&v, 1920, 1080);
         assert_eq!(hit(&l, &v, centre(l.reset.unwrap())), Some(Hit::Reset));
     }

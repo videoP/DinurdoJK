@@ -118,10 +118,7 @@ impl WindVisualSystem {
             bind_group_layouts: &[Some(camera_layout), Some(&layout)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA atmospheric wind visual shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/wind_visuals.wgsl")).into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
         Self {
             uniform_buffer,
             layout,

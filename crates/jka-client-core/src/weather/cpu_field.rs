@@ -150,6 +150,13 @@ impl CpuField {
     /// Highest rain cover per texel, row by row (`WEATHER_NO_SURFACE_HEIGHT`: none).
     pub(super) fn cover_heights(&self) -> impl Iterator<Item = f32> + '_ { self.texels.iter().map(|t| t[0]) }
 
+    /// Heights of the storeys that can hold snow in one texel, highest first
+    /// (`WEATHER_NO_SURFACE_HEIGHT`: none).
+    pub(super) fn snow_storeys(&self, x: usize, z: usize) -> [f32; 3] {
+        let i = z * self.info.width as usize + x;
+        self.snow_ground.get(i).copied().unwrap_or([self.texels[i][1], WEATHER_NO_SURFACE_HEIGHT, WEATHER_NO_SURFACE_HEIGHT])
+    }
+
     /// XZ boxes of the blocks a hot surface can reach.
     pub(super) fn warm_blocks(&self) -> Vec<(glam::Vec2, glam::Vec2)> {
         if self.heat.is_empty() { return Vec::new(); }

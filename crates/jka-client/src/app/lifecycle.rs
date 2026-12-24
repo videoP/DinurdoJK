@@ -150,6 +150,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.applied_grass = self.video.grass;
         self.applied_ocean = self.video.ocean;
         self.applied_reef = self.video.ocean_settings.reef.enabled();
+        self.applied_bsp_model_lod = self.video.md3_auto_lod && self.video.bsp_model_lod;
         self.reset_egui_for_window(&window);
         let initial = self.render_snapshot();
         let initial_ui = self.ui_snapshot();
@@ -206,6 +207,7 @@ impl ApplicationHandler<UserEvent> for App {
         );
         match event {
             UserEvent::FishingWave(sample)=>self.fishing.accept_wave_sample(sample),
+            UserEvent::FishPicked(pick)=>self.accept_fish(pick),
             UserEvent::Update(event) => {
                 self.handle_update_event(event);
             }
@@ -735,6 +737,15 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::BakedSunDirectionStatus(status) => {
                 self.baked_sun_direction_status = status;
+                self.publish_ui();
+            }
+            UserEvent::WaterSurfaceStatus(status) => {
+                self.water_surface_status = status;
+                if status == crate::runtime::WaterSurfaceStatus::Failed {
+                    self.push_console_line(
+                        "^1Water renderer unavailable:^7 its shaders could not be built. Stock water stays; see latest.log.".to_owned());
+                }
+                self.egui_repaint_requested = true;
                 self.publish_ui();
             }
             UserEvent::BakedSunAutoStatus(status) => {
@@ -1786,6 +1797,12 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 self.rc_hit_table_needs_upload = rc_hit_table_needs_upload;
+                // The renderer is the authority on what the resident world holds.
+                if let Some(built) = upload_timings.built {
+                    self.applied_ocean = built.ocean && self.latest_prepare_options.ocean;
+                    self.applied_reef = built.reef;
+                    self.applied_bsp_model_lod = built.bsp_model_lod;
+                }
                 if self.shader_remap_upload {
                     // A resident material-stage update is not a new world. In
                     // particular do not print [MAP LOAD]/LOADED, restart demo
@@ -3646,6 +3663,10 @@ impl App {
                 }
                 return;
             }
+            // A held fly cast moves the rod instead of the view.
+            let delta = self
+                .fishing
+                .rod_mouse(delta, self.mouse_input.sensitivity * self.mouse_input.pitch);
             self.mouse_input_sequence = self.mouse_input_sequence.wrapping_add(1);
             if self.mouse_input_sequence == 0 {
                 self.mouse_input_sequence = 1;
@@ -3896,6 +3917,7 @@ impl App {
     /// Flush what must survive and end the process without orderly teardown.
     pub(in crate::app) fn exit_process(&mut self) -> ! {
         self.restore_gamma_before_exit();
+        self.archive_match();
         self.flush_config();
         if !self.background_jobs.flush_io(Duration::from_millis(500)) {
             eprintln!("Background I/O did not finish before fast exit");

@@ -167,6 +167,19 @@ impl App {
         if self.unfocused_muted() { 0. } else { self.audio.emote_music_volume }
     }
 
+    /// The mixer is built with its rate, so the menu applies `s_khz` with the
+    /// `snd_restart` it needs. The console keeps the separate command.
+    pub(in crate::app) fn set_mixer_rate_from_menu(&mut self, khz: &str) {
+        let before = self.audio.mix_khz;
+        if let Err(error) = self.set_console_cvar("s_khz", khz) {
+            self.push_console_error(format!("^1{error}"));
+        } else if self.audio.mix_khz != before
+            && self.game_session.as_ref().is_some_and(|session| session.sound_presenter.is_some())
+        {
+            self.restart_sound_subsystem();
+        }
+    }
+
     /// TaystJK/OpenJK `snd_restart`: reopen the physical audio subsystem and
     /// restore the current client-side sound configuration without touching
     /// the renderer or reconnecting/reloading the map.

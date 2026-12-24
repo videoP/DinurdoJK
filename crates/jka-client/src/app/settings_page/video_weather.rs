@@ -120,14 +120,39 @@ impl App {
             "r_we", &labels, selected);
         rows.reset_by(&authored, reset_env(u::ENV_ROW_RAIN));
         let current = self.effective_weather_type();
-        // Snow weather has no airborne dust or gust wisps.
-        if current != WeatherType::Snow {
+        // Snow weather and acid rain have no airborne dust or gust wisps.
+        if !matches!(current, WeatherType::Snow | WeatherType::AcidRain) {
             rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_wind_visuals(n) }),
                 "Wind visuals",
                 "Airborne dust and gust wisps. Camera-centred specks and sparse wisps; off by default, independent of Weather type. Driven by the atmospheric wind; sheltered areas are suppressed by the weather heightfield.",
                 "r_windVisuals", v.wind_visuals, 0.0, 1.0, 0.01);
             rows.display_last(&percent(v.wind_visuals));
             rows.reset_by(&percent(d.wind_visuals), reset_env(u::ENV_ROW_WIND_VISUALS));
+        }
+        if current == WeatherType::AcidRain {
+            rows.color(act(|app, value| if let Value::Color(rgb) = value {
+                    app.set_baked_field(|v| v.acid_rain_color = rgb);
+                    app.publish_ui();
+                }), "Acid rain color",
+                "Color of the drops and splashes, the fumes and haze, and the water on the lens. Presets: default yellow-green, the retail drop green.",
+                "r_acidRainColor", v.acid_rain_color, &[u::ACID_RAIN_COLOR_DEFAULT, u::ACID_RAIN_COLOR_STOCK]);
+            rows.reset_by(&crate::ui::color_picker::hex(d.acid_rain_color), act(|app, _| {
+                app.set_baked_field(|v| v.acid_rain_color = u::ACID_RAIN_COLOR_DEFAULT);
+                app.publish_ui();
+            }));
+            rows.slider(act(|app, value| if let Value::Number(n) = value {
+                    app.set_baked_field(|v| v.acid_rain_fog = n.clamp(0.0, crate::weather::fog::SNOW_FOG_MAX));
+                }), "Override map fog with acid fog",
+                "In acid rain, volumetric fog in the acid color replaces all of the map's fog. 0% keeps the map's fog. Fog mode, strength and color do not apply.",
+                "r_acidRainFog", v.acid_rain_fog, 0.0, crate::weather::fog::SNOW_FOG_MAX, 0.05);
+            rows.display_last(&fog_amount(v.acid_rain_fog));
+            rows.reset_by(&fog_amount(d.acid_rain_fog), act(|app, _| app.set_baked_field(|v| v.acid_rain_fog = VideoSettings::default().acid_rain_fog)));
+            rows.cvar_switch("Acid haze", "Low haze over ground open to the sky. Independent of the fog override.",
+                "r_acidRainHaze", v.acid_rain_haze);
+            rows.reset_by(on_off(d.acid_rain_haze), act(|app, _| app.set_baked_field(|v| v.acid_rain_haze = VideoSettings::default().acid_rain_haze)));
+            rows.cvar_switch("Acid fumes", "Puffs of fumes blowing past on the weather wind.",
+                "r_acidRainFumes", v.acid_rain_fumes);
+            rows.reset_by(on_off(d.acid_rain_fumes), act(|app, _| app.set_baked_field(|v| v.acid_rain_fumes = VideoSettings::default().acid_rain_fumes)));
         }
         if current.is_rain() {
             rows.switch(env(u::ENV_ROW_RAIN_GLASS, usize::from(v.rain_glass)), "Rain on lens",
@@ -205,6 +230,13 @@ impl App {
             "The low snow cloud over the ground around you. Volumetric is the Fluid Ninja cloud and needs the Ninja build. Ground fog is a flat sheet of fog that players push aside; it needs far less GPU work.",
             "r_snowSwirls", &SWIRL_CHOICES, &v.snow_swirls.to_string());
         rows.reset_by(cloud_label(&SWIRL_CHOICES, d.snow_swirls), act(|app, _| app.set_baked_field(|v| v.snow_swirls = VideoSettings::default().snow_swirls)));
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.set_baked_field(|v| v.snow_slope_drift = n.clamp(0.0, crate::ui::SLOPE_DRIFT_MAX));
+            }), "Downhill snow drift",
+            "How strongly snow drifts downhill on slopes, on top of the wind. Moves the marks in the ground and the volumetric swirl clouds. 0% is wind only.",
+            "r_snowSlopeDrift", v.snow_slope_drift, 0.0, crate::ui::SLOPE_DRIFT_MAX, 0.05);
+        rows.display_last(&percent(v.snow_slope_drift));
+        rows.reset_by(&percent(d.snow_slope_drift), act(|app, _| app.set_baked_field(|v| v.snow_slope_drift = VideoSettings::default().snow_slope_drift)));
         rows.cvar_choice("Blowing snowdust",
             "Snowdust in the air. Volumetric is the tall Fluid Ninja veil beyond the swirls and needs the Ninja build. Smoke sprites are the drifting puffs of TaystJK's fog weather; they need far less GPU work.",
             "r_snowDust", &DUST_CHOICES, &v.snow_dust.to_string());
@@ -341,6 +373,13 @@ impl App {
             "The low sand cloud over the ground around you. Volumetric is the Fluid Ninja cloud. Ground fog is a flat sheet of dust that players push aside; it needs far less GPU work.",
             "r_sandSwirls", &SWIRL_CHOICES, &v.swirls.to_string());
         rows.reset_by(cloud_label(&SWIRL_CHOICES, d.swirls), act(|app, _| app.set_baked_field(|v| v.sand.swirls = VideoSettings::default().sand.swirls)));
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.set_baked_field(|v| v.sand.slope_drift = n.clamp(0.0, crate::ui::SLOPE_DRIFT_MAX));
+            }), "Downhill sand drift",
+            "How strongly sand drifts downhill on slopes, on top of the wind. Moves the marks in the ground and the volumetric swirl clouds. 0% is wind only.",
+            "r_sandSlopeDrift", v.slope_drift, 0.0, crate::ui::SLOPE_DRIFT_MAX, 0.05);
+        rows.display_last(&percent(v.slope_drift));
+        rows.reset_by(&percent(d.slope_drift), act(|app, _| app.set_baked_field(|v| v.sand.slope_drift = VideoSettings::default().sand.slope_drift)));
         rows.cvar_choice("Blowing dust",
             "Dust in the air. Volumetric is the tall Fluid Ninja veil beyond the swirls. Smoke sprites are the drifting puffs of TaystJK's fog weather; they need far less GPU work.",
             "r_sandDust", &DUST_CHOICES, &v.dust.to_string());

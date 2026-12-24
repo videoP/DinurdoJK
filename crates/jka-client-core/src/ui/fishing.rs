@@ -37,11 +37,15 @@ pub struct Inventory {
     pub forced: bool,
     pub best: bool,
     pub record: f32,
+    pub rod: usize,
+    pub lure: usize,
     pub pointer: [f32; 2],
 }
 
 #[derive(Clone, Copy)]
 pub enum Action {
+    Rod(usize),
+    Lure(usize),
     Keep,
     Release,
     Drop(usize),
@@ -76,7 +80,16 @@ fn split([x, y, w, h]: Bounds, right: f32, gap: f32) -> (Bounds, Bounds) {
     ([x, y, w - right - gap, h], [x + w - right, y, right, h])
 }
 
+const RODS: [&str; 3] = ["Spinning", "Tenkara", "Fly"];
+
+fn columns<const N: usize>([x, y, w, h]: Bounds, gap: f32) -> [Bounds; N] {
+    let each = (w - gap * (N as f32 - 1.0)) / N as f32;
+    std::array::from_fn(|i| [x + (each + gap) * i as f32, y, each, h])
+}
+
 struct Layout {
+    rods: [Bounds; 3],
+    lures: [Bounds; 2],
     panel: Bounds,
     scale: f32,
     title: Bounds,
@@ -95,25 +108,26 @@ impl Inventory {
         let portrait = self.catch.is_some();
         let s = (h / 925.0).clamp(0.78, 1.85).min(w / 440.0).min(h / 535.0);
         let width = 396.0 * s;
-        let height = if portrait { 476.0 } else { 340.0 } * s;
+        let height = if portrait { 476.0 } else { 420.0 } * s;
         let x = if portrait {
             w - width - 22.0 * s
         } else {
             (w - width) * 0.5
         };
         let panel = [x, (h - height) * 0.5, width, height];
-        let [head, name, stats, actions, carried, a, b, c, d, footer] = if portrait {
-            rows(
+        let [head, name, stats, actions, rods, lures, carried, a, b, c, d, footer] = if portrait {
+            let [head, name, stats, actions, carried, a, b, c, d, footer] = rows(
                 panel,
                 s,
                 [28., 32., 25., 35., 22., 46., 46., 46., 46., 20.],
                 20.,
                 10.,
-            )
+            );
+            [head, name, stats, actions, [0.; 4], [0.; 4], carried, a, b, c, d, footer]
         } else {
-            let [head, carried, a, b, c, d, footer] =
-                rows(panel, s, [28., 22., 46., 46., 46., 46., 20.], 20., 10.);
-            [head, [0.; 4], [0.; 4], [0.; 4], carried, a, b, c, d, footer]
+            let [head, rods, lures, carried, a, b, c, d, footer] =
+                rows(panel, s, [28., 30., 30., 22., 46., 46., 46., 46., 20.], 20., 10.);
+            [head, [0.; 4], [0.; 4], [0.; 4], rods, lures, carried, a, b, c, d, footer]
         };
         let (title, close) = split(head, 66.0 * s, 8.0 * s);
         let (keep, release) = split(actions, (actions[2] - 10.0 * s) * 0.5, 10.0 * s);
@@ -122,6 +136,8 @@ impl Inventory {
             (info, [x, y + 6.0 * s, w, h - 12.0 * s])
         });
         Layout {
+            rods: columns(rods, 8.0 * s),
+            lures: columns(lures, 8.0 * s),
             panel,
             scale: s,
             title,
@@ -149,6 +165,10 @@ impl Inventory {
             if over(l.release) {
                 return Some(Action::Release);
             }
+        } else if let Some(i) = l.rods.iter().position(|b| over(*b)) {
+            return Some(Action::Rod(i));
+        } else if let Some(i) = l.lures.iter().position(|b| over(*b)) {
+            return Some(Action::Lure(i));
         }
         l.slots.iter().enumerate().find_map(|(i, (_, drop))| {
             (self.slots[i].is_some() && over(*drop)).then_some(Action::Drop(i))
@@ -210,6 +230,14 @@ fn inventory(p: &mut Painter<'_>, l: Layout, data: &Inventory) {
             c.cyan,
         );
         p.button(l.release, "Release", false, true, c.cyan);
+    } else {
+        for (i, b) in l.rods.into_iter().enumerate() {
+            p.button(b, RODS[i], i == data.rod, true, c.cyan);
+        }
+        let lures = if data.rod == 0 { ["Bobber", "Sinking lure"] } else { ["Dry fly", "Wet fly"] };
+        for (i, b) in l.lures.into_iter().enumerate() {
+            p.button(b, lures[i], i == data.lure, true, c.cyan);
+        }
     }
     p.text(l.carried, "ON BACK", size::SMALL, c.cyan);
     p.text_right(l.carried, &format!("{count} / 4"), size::BODY, c.text);

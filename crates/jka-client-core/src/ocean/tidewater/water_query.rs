@@ -7,6 +7,9 @@ use std::collections::HashMap;
 
 pub const MAX_QUERIES: usize = 64;
 pub const QUERY_BYTES: usize = MAX_QUERIES * 16;
+/// DinurdoJK: the water's sky irradiance and horizon colour after the query results
+/// (WaterSkyLight.slang), never read back.
+pub const SKY_LIGHT_BYTES: usize = 2 * 16;
 pub const READBACK_RING: usize = 3;
 pub const LENS_REACH: f64 = 0.35;
 // Three physical centreline samples per blade; slot zero remains the camera.

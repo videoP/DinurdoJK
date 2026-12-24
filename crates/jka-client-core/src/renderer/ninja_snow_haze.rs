@@ -1,5 +1,5 @@
 //! Snow height fog when there is no veil to share its scattering grid.
-use super::{HeightFog, SnowLevel, CM_PER_UNIT, SNOW_VOLUME};
+use super::{CM_PER_UNIT, SNOW_VOLUME};
 use crate::renderer::{Mat4, Vec3, ninja_fog::{VolumeApply, VolumeParams, apply_pipeline, draw_apply}};
 use crate::weather::open_sky::OpenSkyVolume;
 use bytemuck::{Pod, Zeroable};
@@ -95,7 +95,7 @@ impl Haze {
                 entry(7, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
             ],
         });
-        let pipeline = apply_pipeline(device, key.0, key.1, &layout, "snow_haze_fs", include_str!("ninja_snow_haze.wgsl"));
+        let pipeline = apply_pipeline(device, key.0, key.1, &layout, "snow_haze_fs");
         let buffer = |size| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("JKA snow haze"), size: size as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
@@ -114,8 +114,7 @@ impl Haze {
         }
     }
 
-    pub fn prepare(&self, queue: &wgpu::Queue, level: SnowLevel, height: f32, camera_y: f32, sky: [f32; 3], light: Light) {
-        let fog = HeightFog::new(level, height).apply(camera_y, sky);
+    pub fn prepare(&self, queue: &wgpu::Queue, fog: VolumeApply, light: Light) {
         queue.write_buffer(&self.fog, 0, bytemuck::bytes_of(&fog));
         queue.write_buffer(&self.light, 0, bytemuck::bytes_of(&light));
     }

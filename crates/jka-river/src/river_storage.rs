@@ -13,7 +13,7 @@
 //!   occupied tile's guard ring are evicted (SparseSimulation::evict).
 //!   80 B/cell. Bitwise identical state, surface and normals to mode 0.
 //! - 2 packed: mode 1 plus ComputeNormals output in one octahedral 2x16 snorm
-//!   word (jka-water normal_codec.wgsl), 68 B/cell. State and surface stay
+//!   word (jka-water slang/normal_codec.slang), 68 B/cell. State and surface stay
 //!   bitwise identical; normals are presentation-only and differ by ~1e-4 rad.
 //!
 //! The derivations rest on two facts of the sparse runtime: a committed bed

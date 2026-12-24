@@ -5,8 +5,8 @@ use super::{forward::Forward, preview::{PreviewKey, SinglePreview}, rnm_bake::Ba
 use crate::renderer::{GpuImage, WorldGpu, screen_slang::ComputeProgram};
 use wgpu::util::DeviceExt;
 
-pub(in crate::renderer) fn program(device: &wgpu::Device) -> ComputeProgram {
-    ComputeProgram::new(device, "GI source composition", include_str!("hybrid.wgsl").into(), include_str!("hybrid.slang").into())
+pub(in crate::renderer) fn program() -> ComputeProgram {
+    ComputeProgram::new("gi_hybrid", include_str!("hybrid.slang"))
 }
 fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) }
@@ -110,7 +110,7 @@ impl Combined {
             _ => return Err("GI model probe layouts differ".into()),
         };
         let forward = Forward::new(device,[1,1],4.0,w.atlas_layout(),forward_images,w.probe_volume(),probes.is_some(),true)?;
-        let program = program(device);
+        let program = program();
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new((1u64<<63)|(1u64<<62));
         let id = NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         Ok(Self { id,pages,forward,entity,probes,a:array_view(a),b:array_view(b),output,size,

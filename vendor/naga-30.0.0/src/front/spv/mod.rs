@@ -1088,6 +1088,15 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
         let p2_lexp = self.lookup_expression.lookup(p2_id)?;
         let right = self.get_expr_handle(p2_id, p2_lexp, ctx, emitter, block, body_idx);
 
+        // DinurdoJK patch: SPIR-V's logical operators also work on vectors of
+        // booleans, the IR's only on scalars. The bitwise ones cover both.
+        let result_ty = self.lookup_type.lookup(result_type_id)?.handle;
+        let op = match (op, &ctx.module.types[result_ty].inner) {
+            (crate::BinaryOperator::LogicalAnd, crate::TypeInner::Vector { .. }) => crate::BinaryOperator::And,
+            (crate::BinaryOperator::LogicalOr, crate::TypeInner::Vector { .. }) => crate::BinaryOperator::InclusiveOr,
+            _ => op,
+        };
+
         let expr = crate::Expression::Binary { op, left, right };
         self.lookup_expression.insert(
             result_id,
@@ -1531,7 +1540,9 @@ impl<I: Iterator<Item = u32>> Frontend<I> {
             self.get_exp_and_base_ty_handles(pointer_id, ctx, emitter, block, body_idx)?;
 
         log::trace!("\t\t\tlooking up value expr {value_id:?}");
-        let v_lexp_handle = self.lookup_expression.lookup(value_id)?.handle;
+        // DinurdoJK patch: the value can come from a loop or branch and then needs a local.
+        let v_lexp = self.lookup_expression.lookup(value_id)?;
+        let v_lexp_handle = self.get_expr_handle(value_id, v_lexp, ctx, emitter, block, body_idx);
 
         block.extend(emitter.finish(ctx.expressions));
         // Create an expression for our result

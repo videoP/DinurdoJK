@@ -11,7 +11,10 @@ use wgpu::hal::dx12;
 
 const VERSION: &str = "2026.8";
 const PROFILE: &str = "sm_6_0";
-/// First byte of a cache record that holds the reason a stage was refused.
+/// Inline ray queries, which wgpu only offers on DX12 devices with this shader model.
+const RAY_QUERY_PROFILE: &str = "sm_6_5";
+/// First byte of an old cache record that held the reason a stage was refused.
+/// Refusals are no longer stored: they would hide a later fix to the converter.
 const REFUSED: u8 = b'!';
 
 /// `DJK_SLANG_DX12=naga` sends every stage over the bridge, for comparisons.
@@ -35,7 +38,10 @@ pub(super) fn module(
 ) -> Option<wgpu::ShaderModule> {
     dump(source, entry, stage, defines, flags, identity);
     if !enabled(device) { return None; }
-    let result = hlsl(source, entry, stage, defines, flags, identity)
+    let ray_query = source.contains("RayQuery<");
+    if ray_query && !device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) { return None; }
+    let profile = if ray_query { RAY_QUERY_PROFILE } else { PROFILE };
+    let result = hlsl(source, entry, stage, defines, flags, profile, identity)
         .and_then(|hlsl| match slots {
             Some(slots) => slang_hlsl::renumber(&hlsl, |group, binding| {
                 slots.get(&naga::ResourceBinding { group, binding }).map(|slot| slot.binding)
@@ -53,30 +59,29 @@ pub(super) fn module(
 }
 
 fn hlsl(source: &str, entry: &str, stage: Stage, defines: &BTreeMap<String, String>,
-    flags: &[&str], identity: &[u8; 32]) -> Result<String, String> {
+    flags: &[&str], profile: &str, identity: &[u8; 32]) -> Result<String, String> {
     let mut key = Sha256::new();
     key.update(b"dinurdojk/slang-hlsl\0");
     key.update(slang_hlsl::VERSION.to_le_bytes());
     key.update(VERSION.as_bytes()); key.update([0]);
-    key.update(PROFILE.as_bytes()); key.update([0]);
+    key.update(profile.as_bytes()); key.update([0]);
     key.update(identity);
+    if profile == RAY_QUERY_PROFILE { key.update(b"\0entry-attributes-v2"); }
     let digest: [u8; 32] = key.finalize().into();
     let path = CACHE_ROOT.get().and_then(|root| root.parent())
         .map(|root| root.join("world_dx12_hlsl").join(format!("{}.hlsl", hex_id(&digest))));
     let _lock = cache_write_lock(&digest);
     if let Some(text) = path.as_ref().and_then(|path| read_cache(path, &digest))
+        .filter(|bytes| bytes.first() != Some(&REFUSED))
         .and_then(|bytes| String::from_utf8(bytes).ok()) {
-        return match text.strip_prefix(REFUSED as char) {
-            Some(reason) => Err(reason.to_owned()),
-            None => Ok(text),
-        };
+        return Ok(text);
     }
     let compile = || -> Result<String, String> {
         let source = slang_hlsl::number_resources(source)?;
         // The layout flag gives raw buffer loads the offsets they have on Vulkan.
         let mut hlsl_flags = vec!["-line-directive-mode", "none", "-fvk-use-gl-layout"];
         hlsl_flags.extend(flags.iter().filter(|flag| flag.starts_with("-matrix-layout-")));
-        let bytes = slang_runtime::compile_hlsl(&source, entry, stage, defines, &hlsl_flags, PROFILE, VERSION)?;
+        let bytes = slang_runtime::compile_hlsl(&source, entry, stage, defines, &hlsl_flags, profile, VERSION)?;
         let text = String::from_utf8(bytes).map_err(|_| "Slang HLSL is not UTF-8")?;
         slang_hlsl::adapt(text.trim_end_matches('\0'), entry, match stage {
             Stage::Vertex => slang_hlsl::Io::Vertex,
@@ -85,12 +90,8 @@ fn hlsl(source: &str, entry: &str, stage: Stage, defines: &BTreeMap<String, Stri
         })
     };
     let result = compile();
-    if let Some(path) = path.as_ref() {
-        let record = match &result {
-            Ok(text) => text.clone().into_bytes(),
-            Err(reason) => format!("{}{reason}", REFUSED as char).into_bytes(),
-        };
-        persist_cache(path, &digest, record);
+    if let (Some(path), Ok(text)) = (path.as_ref(), &result) {
+        persist_cache(path, &digest, text.clone().into_bytes());
     }
     result
 }

@@ -2,7 +2,7 @@
 use crate::renderer::{
     comparison_sampler_entry, depth_array_texture_entry, material_uniform, texture_entry_stages,
     nonfiltering_sampler_entry, rt_models, rt_receiver, unfilterable_texture_entry_stages,
-    uniform_entry, weather, Arc, DrawBatch, DynamicModelAlphaMode, DynamicModelSurface,
+    uniform_entry, Arc, DrawBatch, DynamicModelAlphaMode, DynamicModelSurface,
     DynamicModelVertex, DynamicShadowsMode, Ghoul2GpuVertex, GpuVertex, Hash, HashMap, HashSet,
     Hasher, InlineModelGpu, InlineModelInstance, MaterialUniform, Pod, RayTracedRigidInstance,
     RayTracedSkinnedMeshKey, RayTracedSkinnedPrepared, Renderer, ShadowResources, TextureData,
@@ -320,7 +320,7 @@ pub(in crate::renderer) struct RayTracedShadowResources {
     pub(in crate::renderer) model_receivers: Option<rt_models::RtModelReceivers>,
     pub(in crate::renderer) receiver_layout: wgpu::BindGroupLayout,
     pub(in crate::renderer) world_pipeline_layout_lean: wgpu::PipelineLayout,
-    pub(in crate::renderer) world_shader_lean: wgpu::ShaderModule,
+    _layout_registration: crate::renderer::world::shader_input::LayoutRegistration,
     pub(in crate::renderer) receiver_bind_group: wgpu::BindGroup,
     pub(in crate::renderer) _blas: wgpu::Blas,
     pub(in crate::renderer) static_mask_blas: Option<RayTracedMaskBlas>,
@@ -1113,20 +1113,6 @@ impl Renderer {
                     immediate_size: 0,
                 });
 
-        let world_shader_lean_source =
-            ray_traced_world_shader_source(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/bsp_lean.wgsl")))
-                .expect("RT Shadows: bsp_lean.wgsl transform must match the renderer shader");
-        let world_shader_lean_source = crate::renderer::world::programs::with_live_gi(
-            compose_world_shader(&world_shader_lean_source).replace("\r\n", "\n"));
-        rt_diagnostics::dump_shader("bsp-rt-lean", &world_shader_lean_source);
-        let world_shader_lean = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("JKA BSP shader lean (hardware ray-traced shadows)"),
-                source: wgpu::ShaderSource::Wgsl(
-                    world_shader_lean_source.into(),
-                ),
-            });
         let receiver = rt_receiver::RtReceiverResources::new(&self.device);
         let receiver_bind_group = create_rt_receiver_bind_group(
             &self.device,
@@ -1154,21 +1140,17 @@ impl Renderer {
         let masked_geometry_count = static_mask_geometry_count + inline_mask_geometry_count;
         let masked_triangle_count = static_mask_triangle_count + inline_mask_triangle_count;
 
-        if self.device.adapter_info().backend == wgpu::Backend::Vulkan
-            && self.device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS | wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-        {
-            crate::renderer::world::shader_input::register_rt_layouts(
-                &world_pipeline_layout_lean, &self.world_pipeline_layout_lean,
-                &rt_receiver_layout_entries(rt_diagnostics::config().receiver),
-            );
-        }
+        let layout_registration = crate::renderer::world::shader_input::register_rt_layout(
+            &world_pipeline_layout_lean, &self.world_pipeline_layout_lean,
+            &rt_receiver_layout_entries(rt_diagnostics::config().receiver),
+        );
 
         self.ray_traced_shadows = Some(RayTracedShadowResources {
             receiver,
             model_receivers: None,
             receiver_layout,
             world_pipeline_layout_lean,
-            world_shader_lean,
+            _layout_registration: layout_registration,
             receiver_bind_group,
             _blas: blas,
             static_mask_blas,
@@ -1859,260 +1841,6 @@ impl Renderer {
     }
 }
 
-/// Produce the hardware-ray-query BSP shader from the authoritative raster BSP
-/// shader. Keeping this as a narrow source transform means the RT variant shares
-/// every JKA lighting/material rule with the normal shader; sun and local-light
-/// visibility are replaced. The stock WGSL is still what all raster modes
-/// compile.
-/// Port Solari's select-before-visibility sampling into the authoritative JKA
-/// light evaluations. Full traces each candidate. Reduced budgets evaluate
-/// material contributions before selecting one shadow ray per 2/4 candidates.
-pub(in crate::renderer) fn rt_sampled_light_loops(source: &str) -> Result<String, String> {
-    const LOOP: &str = "for (var i = 0u; i < min(cluster.count, 64u); i += 1u) {";
-    const LIGHT: &str = "let light = dynamic_lights[cluster.indices[i]];";
-    let mut result = source.to_owned();
-    let starts = source
-        .match_indices(LOOP)
-        .map(|(start, _)| start)
-        .collect::<Vec<_>>();
-    if starts.is_empty() {
-        return Err("RT light loops not found".into());
-    }
-    for start in starts.into_iter().rev() {
-        let body = start + LOOP.len();
-        let mut depth = 1;
-        let end = source[body..]
-            .char_indices()
-            .find_map(|(offset, c)| {
-                if c == '{' {
-                    depth += 1;
-                }
-                if c == '}' {
-                    depth -= 1;
-                }
-                (depth == 0).then_some(body + offset)
-            })
-            .ok_or("unterminated RT light loop")?;
-        let original = &source[body..end];
-        if original.matches(LIGHT).count() != 1 {
-            return Err("RT light lookup anchor changed".into());
-        }
-        let mut sampled = original.replace(LIGHT,
-            "let light = rt_sample_local_emitter_seed(rt_source, input, cluster.indices[i], rt_sample_index, rt_count, rt_seed);");
-        for normal in ["normal", "n"] {
-            sampled = sampled.replace(
-                &format!("local_light_shadow_rgb(light, input.world_position, {normal})"),
-                &format!("rt_rate_local_shadow_rgb(light, input, {normal}, i, rt_sample_index)"));
-            sampled = sampled.replace(
-                &format!("rt_local_shadow_rgb(light, input.world_position, {normal})"),
-                &format!("rt_rate_local_shadow_rgb(light, input, {normal}, i, rt_sample_index)"));
-        }
-        let accumulators: &[&str] = if original.contains("result.diffuse_factor +=") {
-            &["result.diffuse_factor", "result.wet_specular"]
-        } else if original.contains("illumination +=") {
-            &["illumination"]
-        } else if original.contains("irradiance +=") {
-            &["irradiance"]
-        } else if original.contains("result +=") {
-            &["result"]
-        } else {
-            return Err("RT RIS contribution accumulator changed".into());
-        };
-        let normal = if original.contains("input.world_position, n)") { "n" } else { "normal" };
-        let mut candidate = sampled.replace("continue;", "break;")
-            .replace("let light = rt_sample_local_emitter_seed(rt_source, input, cluster.indices[i], rt_sample_index, rt_count, rt_seed);", "let light = rt_light;")
-            .replace("rt_rate_local_shadow_rgb(light, input, normal, i, rt_sample_index)",
-                "rt_ris_candidate_shadow_rgb(light, input.world_position, normal)")
-            .replace("rt_rate_local_shadow_rgb(light, input, n, i, rt_sample_index)",
-                "rt_ris_candidate_shadow_rgb(light, input.world_position, n)");
-        for (index, accumulator) in accumulators.iter().enumerate() {
-            candidate = candidate.replace(&format!("{accumulator} +="), &format!("rt_candidate_{index} +="));
-        }
-        let contribution = |index: usize| if index < accumulators.len() {
-            format!("rt_candidate_{index}")
-        } else { "vec3<f32>(0.0)".into() };
-        let mut static_add = String::new();
-        let mut selected_add = String::new();
-        for (index, accumulator) in accumulators.iter().enumerate() {
-            static_add.push_str(&format!("{accumulator} += rt_candidate_{index};\n"));
-            let field = if index == 0 { "contribution" } else { "specular" };
-            selected_add.push_str(&format!("{accumulator} += rt_reservoir.{field} * rt_visibility;\n"));
-        }
-        let reduced = format!(r#"
-    var rt_reservoir: RtRisReservoir;
-    var rt_rng = rt_emitter_seed(input) ^ 0x6A09E667u;
-    {LOOP}
-        let rt_source = dynamic_lights[cluster.indices[i]];
-        let rt_count = rt_local_sample_count(rt_source);
-        let rt_seed = rt_emitter_seed(input);
-        for (var rt_sample_index = 0u; rt_sample_index < rt_count; rt_sample_index += 1u) {{
-            let rt_light = rt_sample_local_emitter_seed(rt_source, input, cluster.indices[i], rt_sample_index, rt_count, rt_seed);
-            var rt_candidate_0 = vec3<f32>(0.0);
-            var rt_candidate_1 = vec3<f32>(0.0);
-            // A rejection exits this candidate, not the reservoir flush below.
-            loop {{ {candidate}
-                break;
-            }}
-            if (!ENABLE_RAY_TRACED_SHADOWS || rt_source.shadow.w < 0.5) {{ {static_add} }} else {{
-                rt_ris_update(&rt_reservoir, rt_light, {c0}, {c1}, &rt_rng);
-            }}
-            let rt_last = i + 1u == min(cluster.count, 64u) && rt_sample_index + 1u == rt_count;
-            if (rt_reservoir.count >= rt_ray_rate() || rt_last) {{
-                if (rt_reservoir.selected_target_function > 0.0) {{
-                    let rt_visibility = rt_local_shadow_rgb(rt_reservoir.light, input.world_position, {normal})
-                        * rt_ris_unbiased_weight(rt_reservoir);
-                    {selected_add}
-                }}
-                rt_reservoir.count = 0u;
-                rt_reservoir.weight_sum = 0.0;
-                rt_reservoir.selected_target_function = 0.0;
-            }}
-        }}
-    }}
-"#, c0 = contribution(0), c1 = contribution(1));
-        result.replace_range(start..end + 1, &reduced);
-    }
-    Ok(result)
-}
-
-/// A complete world shader: a variant's base source plus the modules every world
-/// variant shares (the weather maths and forward weather shading, and surface
-/// deformation).
-pub(in crate::renderer) fn compose_world_shader(base: &str) -> String {
-    // Raster BSP shaders do not declare ENABLE_RAY_TRACED_SHADOWS. Only the
-    // RT-transformed shader has that override, so specialize this guard while
-    // assembling the shared lamp-shadow receiver module. A runtime `if` cannot
-    // hide an undeclared WGSL identifier from the shader parser.
-    // Inferred map lamps always use raster moving-caster visibility, including
-    // when transient lights use RT.
-    let raster_receiver_guard =
-        "fn lamp_raster_receiver_culling_safe() -> bool { return true; }";
-    format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
-        weather::with_world_weather(base),
-        crate::foliage::surface_shader(),
-        include_str!("../../sky_fractal.wgsl"),
-        include_str!("lightmap_sun.wgsl"),
-        raster_receiver_guard,
-        include_str!("lightmap_local.wgsl"),
-        include_str!("shadow_coverage.wgsl")
-    )
-}
-
-pub(in crate::renderer) fn ray_traced_world_shader_source(base: &str) -> Result<String, String> {
-    ray_traced_world_shader_source_with_features(base, rt_diagnostics::config().receiver)
-}
-
-pub(in crate::renderer) fn ray_traced_world_shader_source_with_features(
-    base: &str,
-    features: ReceiverFeatures,
-) -> Result<String, String> {
-    const BINDING: &str =
-        "@group(3) @binding(7) var sky_admission_texture: texture_depth_2d_array;";
-    const CASCADE_FN: &str =
-        "fn cascaded_shadow_visibility(input: VertexOut, normal: vec3<f32>) -> f32 {";
-    const LOCAL_FN: &str = "fn local_light_shadow_visibility(light: PointLight, world_position: vec3<f32>, receiver_normal: vec3<f32>) -> f32 {";
-
-    if !base.contains(BINDING) {
-        return Err("group-3 sky-admission binding anchor not found".to_string());
-    }
-    if !base.contains(CASCADE_FN) {
-        return Err("cascaded_shadow_visibility anchor not found".to_string());
-    }
-    if !base.contains(LOCAL_FN) {
-        return Err("local_light_shadow_visibility anchor not found".to_string());
-    }
-    // Both checked-in shaders can have CRLF on Windows. Normalize only the
-    // generated RT variant so multiline source anchors are platform-independent.
-    let base = base.replace("\r\n", "\n");
-    let mut source = format!("enable wgpu_ray_query;\n{base}");
-    source = source.replacen(
-        "override ENABLE_CASCADED_SHADOWS: bool = false;",
-        "override ENABLE_CASCADED_SHADOWS: bool = false;\noverride ENABLE_RAY_TRACED_SHADOWS: bool = false;",
-        1,
-    );
-    source = source.replacen(
-        BINDING,
-        concat!(
-            "@group(3) @binding(7) var sky_admission_texture: texture_depth_2d_array;\n",
-            "@group(3) @binding(8) var rt_shadow_scene: acceleration_structure;\n",
-            "\nstruct RtAlphaVertex {\n    position_u: vec4<f32>,\n    normal_v: vec4<f32>,\n    lightmap_alpha: vec4<f32>,\n};\n\nstruct RtAlphaGeometry {\n    values: vec4<u32>,\n};\n\nstruct RtAlphaMaterial {\n    header: vec4<u32>,\n    vector_s: vec4<f32>,\n    vector_t: vec4<f32>,\n    mods: array<vec4<f32>, 8>,\n    color: vec4<f32>,\n    params: vec4<f32>,\n    texture: vec4<u32>,\n};\n\nstruct RtAlphaTexture {\n    values: vec4<u32>,\n};\n\n@group(3) @binding(9) var<storage, read> rt_alpha_vertices: array<RtAlphaVertex>;\n@group(3) @binding(10) var<storage, read> rt_alpha_indices: array<u32>;\n@group(3) @binding(11) var<storage, read> rt_alpha_geometries: array<RtAlphaGeometry>;\n@group(3) @binding(12) var<storage, read> rt_alpha_materials: array<RtAlphaMaterial>;\n@group(3) @binding(13) var<storage, read> rt_alpha_textures: array<RtAlphaTexture>;\n@group(3) @binding(14) var<storage, read> rt_alpha_texels: array<u32>;"
-        ),
-        1,
-    );
-
-    // The shared ray-query core (sampling, alpha-tested candidate handling,
-    // shadow-ray helpers). World/model receivers and the local visibility
-    // compute pass share the same source.
-    let mut rt_visibility = include_str!("../../rt_core.wgsl").replace("\r\n", "\n");
-    if !features.glass {
-        // Remove RGB traversal from the module itself. A runtime uniform branch
-        // still feeds both ray-query paths into the driver's compiler.
-        for name in ["rt_candidate_glass_throughput", "rt_trace_shadow_throughput"] {
-            replace_rt_declaration(&mut rt_visibility, &format!("fn {name}("), "")?;
-        }
-        // Remove the RGB branch of the shared query as well: WGSL validation
-        // resolves function references before specialization removes dead code.
-        const COLOR_BRANCH: &str = "            if (colored && material.texture.y != 0u) {\n                throughput *= rt_candidate_glass_throughput(candidate);\n                if (all(throughput < vec3<f32>(0.001))) {\n                    throughput = vec3<f32>(0.0);\n                    rayQueryTerminate(&query);\n                    break;\n                }\n            } else if (rt_alpha_candidate_blocks(candidate)) {";
-        if !rt_visibility.contains(COLOR_BRANCH) {
-            return Err("shared RT glass query branch anchor changed".into());
-        }
-        rt_visibility = rt_visibility.replace(COLOR_BRANCH,
-            "            if (rt_alpha_candidate_blocks(candidate)) {");
-        rt_visibility = rt_visibility.replace("select(0x204u, 0x200u, colored)", "0x204u");
-        replace_rt_declaration(&mut rt_visibility, "fn rt_local_shadow_rgb(",
-            "fn rt_local_shadow_rgb(light: PointLight, world_position: vec3<f32>, normal: vec3<f32>) -> vec3<f32> { return vec3<f32>(ray_traced_local_shadow_visibility(light, world_position, normal)); }")?;
-        // Keep the RGBA/alpha decoding and legacy glass-candidate classification:
-        // they match the CPU tables, even with RGB transmission compiled out.
-        let start = source.find("struct RasterGlassTriangle {")
-            .ok_or("raster glass declarations missing")?;
-        let end = source.find("fn sun_shadow_transmission(")
-            .ok_or("raster sun receiver missing")?;
-        source.replace_range(start..end, "");
-        replace_rt_declaration(&mut source, "fn sun_shadow_transmission(",
-            "fn sun_shadow_transmission(input: VertexOut, normal: vec3<f32>) -> vec3<f32> { if (!ENABLE_CASCADED_SHADOWS) { return vec3<f32>(1.0); } return vec3<f32>(cascaded_shadow_visibility(input, normal)); }")?;
-        replace_rt_declaration(&mut source, "fn local_light_shadow_rgb(",
-            "fn local_light_shadow_rgb(light: PointLight, world_position: vec3<f32>, receiver_normal: vec3<f32>) -> vec3<f32> { return vec3<f32>(local_light_shadow_visibility(light, world_position, receiver_normal)); }")?;
-    }
-    source = source.replacen(CASCADE_FN, &format!("{rt_visibility}{CASCADE_FN}"), 1);
-    source = source.replacen(
-        LOCAL_FN,
-        &format!(
-            "{LOCAL_FN}\n    if (ENABLE_RAY_TRACED_SHADOWS && light.shadow.w >= 0.5) {{\n        return ray_traced_local_shadow_visibility(light, world_position, receiver_normal);\n    }}"
-        ),
-        1,
-    );
-
-    // Static point/area lights retain cubemap shadows and raster glass. Only
-    // the runtime transient marker selects hardware local-light visibility.
-    const LOCAL_RGB_FN: &str = "fn local_light_shadow_rgb(light: PointLight, world_position: vec3<f32>, receiver_normal: vec3<f32>) -> vec3<f32> {";
-    source = source.replacen(LOCAL_RGB_FN,
-        &format!("{LOCAL_RGB_FN}\n    if (ENABLE_RAY_TRACED_SHADOWS && light.shadow.w >= 0.5) {{\n        return rt_local_shadow_rgb(light, world_position, receiver_normal);\n    }}"), 1);
-
-    // Sample before radius rejection and BRDF evaluation in every clustered
-    // receiver path (legacy, PBR and ocean). Stock shaders keep point lighting.
-    const CLUSTER_LIGHT: &str = "let light = dynamic_lights[cluster.indices[i]];";
-    if source.matches(CLUSTER_LIGHT).count() < 2 {
-        return Err("clustered emitter sampling anchors not found".to_string());
-    }
-    source = rt_sampled_light_loops(&source)?;
-    source.push_str(include_str!("../../rt_receiver_flags.wgsl"));
-    source.push_str(include_str!("../../rt_local_rate_surface.wgsl"));
-    source.push_str(include_str!("../../rt_local_rate_read.wgsl"));
-    source.push_str(include_str!("../../rt_solari_ris.wgsl"));
-    source.push_str("\nfn rt_rate_local_shadow_rgb(light: PointLight, input: VertexOut, normal: vec3<f32>, slot: u32, sample_index: u32) -> vec3<f32> {\n    if (light.shadow.w < 0.5) { return local_light_shadow_rgb(light, input.world_position, normal); }\n    return rt_local_shadow_rgb(light, input.world_position, normal);\n}\n");
-
-    Ok(source)
-}
-
-fn replace_rt_declaration(source: &mut String, anchor: &str, replacement: &str) -> Result<(), String> {
-    let declaration = rt_models::declaration(source, anchor)?;
-    let start = source.find(anchor).ok_or_else(|| format!("missing {anchor}"))?;
-    let end = start + declaration.len();
-    source.replace_range(start..end, replacement);
-    Ok(())
-}
-
 pub(in crate::renderer) fn rt_alpha_storage_entry<T: Pod>(
     binding: u32,
 ) -> wgpu::BindGroupLayoutEntry {
@@ -2278,7 +2006,7 @@ pub(in crate::renderer) fn create_rt_receiver_bind_group(
         },
         wgpu::BindGroupEntry {
             binding: 17,
-            resource: wgpu::BindingResource::TextureView(&receiver.local.published),
+            resource: wgpu::BindingResource::TextureView(&receiver.visibility_placeholder),
         },
     ];
     entries.extend(shadow.tidewater_receiver.entries(21));

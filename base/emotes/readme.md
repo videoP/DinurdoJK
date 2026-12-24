@@ -89,8 +89,8 @@ python scripts/update-emote-network-ids.py path/to/library.pk3
 The script reads metadata in place and only appends new assignments, in sorted
 EID/variation order. Commit the registry with the client update. Never delete,
 renumber, or reuse existing rows, even when removing an asset. The registry has
-6080 performance slots (0 through 6079); older clients ignore unknown additions.
-IDs from 6080 up are reserved for fishing casts, MATCH references and stop.
+5568 performance slots (0 through 5567); older clients ignore unknown additions.
+IDs from 5568 up are reserved for approaching fish, fishing casts, MATCH references and stop.
 
 | Setting | Meaning |
 | --- | --- |

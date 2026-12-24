@@ -135,14 +135,8 @@ impl CrtResources {
                 wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA crt-lottes-fast WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/crt_lottes_fast.wgsl")).into()),
-        });
-        let lottes_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("JKA crt-lottes WGSL"),
-            source: wgpu::ShaderSource::Wgsl(include_str!(concat!(env!("OUT_DIR"), "/djk_shaders/crt_lottes.wgsl")).into()),
-        });
+        let shader = crate::renderer::slang_source::no_module(device);
+        let lottes_shader = crate::renderer::slang_source::no_module(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("JKA CRT pipeline layout"),
             bind_group_layouts: &[Some(&layout)],

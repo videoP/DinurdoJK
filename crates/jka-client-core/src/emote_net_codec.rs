@@ -17,6 +17,14 @@ pub const FISH_ROD_COUNT: u16 = 4;
 pub const FISH_LURE_COUNT: u16 = 4;
 pub const FISH_POWER_LEVELS: u16 = 128;
 pub const FISH_CAST_BASE: u16 = MATCH_BASE_ID - FISH_ROD_COUNT * FISH_LURE_COUNT * FISH_POWER_LEVELS;
+// 5568..6079: a fish on its way to a landed cast, 32 species x 16 sizes. Sent in
+// the aim alone, without a taunt. Not catalog IDs.
+pub const FISH_SPECIES_COUNT: u16 = 32;
+pub const FISH_SIZE_LEVELS: u16 = 16;
+pub const FISH_APPROACH_BASE: u16 = FISH_CAST_BASE - FISH_SPECIES_COUNT * FISH_SIZE_LEVELS;
+// 5536..5567: this player's line caught the line of client 0..31. Sent in the aim
+// alone, shortly before STOP. Not catalog IDs.
+pub const FISH_TANGLE_BASE: u16 = FISH_APPROACH_BASE - MATCH_CLIENT_COUNT;
 // 8160..8163: the first fishing build's bobber casts, four strengths. Read only.
 const FISH_CAST_V1_BASE: u16 = 8160;
 
@@ -37,6 +45,28 @@ pub fn fishing_cast(id: u16) -> Option<(u8, u8, f32)> {
     }
     (FISH_CAST_V1_BASE..FISH_CAST_V1_BASE + 4).contains(&id)
         .then(|| (0, 0, f32::from(id - FISH_CAST_V1_BASE) / 3.0))
+}
+
+/// `size` is 0..1 within the species' weight range.
+pub fn fish_approach_id(species: usize, size: f32) -> Option<u16> {
+    let species = u16::try_from(species).ok().filter(|&species| species < FISH_SPECIES_COUNT)?;
+    let level = (size.clamp(0.0, 1.0) * f32::from(FISH_SIZE_LEVELS - 1)).round() as u16;
+    Some(FISH_APPROACH_BASE + species * FISH_SIZE_LEVELS + level)
+}
+
+/// Species and 0..1 size of an approaching fish.
+pub fn fish_approach(id: u16) -> Option<(usize, f32)> {
+    let value = (FISH_APPROACH_BASE..FISH_CAST_BASE).contains(&id).then(|| id - FISH_APPROACH_BASE)?;
+    Some((usize::from(value / FISH_SIZE_LEVELS), f32::from(value % FISH_SIZE_LEVELS) / f32::from(FISH_SIZE_LEVELS - 1)))
+}
+
+pub fn fish_tangle_id(client: u16) -> Option<u16> {
+    (client < MATCH_CLIENT_COUNT).then(|| FISH_TANGLE_BASE + client)
+}
+
+/// Client whose line the sender's line caught.
+pub fn fish_tangle(id: u16) -> Option<u16> {
+    (FISH_TANGLE_BASE..FISH_APPROACH_BASE).contains(&id).then(|| id - FISH_TANGLE_BASE)
 }
 
 pub fn match_reference_id(client: u16) -> Option<u16> {
@@ -112,6 +142,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn line_tangles_round_trip_apart_from_other_ids() {
+        for client in 0..MATCH_CLIENT_COUNT {
+            let id = fish_tangle_id(client).unwrap();
+            assert_eq!(fish_tangle(id), Some(client));
+            assert!(fish_approach(id).is_none() && fishing_cast(id).is_none() && match_source_client(id).is_none());
+        }
+        assert_eq!(fish_tangle_id(MATCH_CLIENT_COUNT), None);
+        assert_eq!(fish_tangle(FISH_TANGLE_BASE - 1), None);
+        assert_eq!(fish_tangle(FISH_APPROACH_BASE), None);
+    }
+
+    #[test]
     fn match_refs_round_trip_without_overlapping_stop() {
         for client in 0..MATCH_CLIENT_COUNT {
             let id = match_reference_id(client).unwrap();
@@ -143,6 +185,21 @@ mod tests {
         assert_eq!(fishing_cast(FISH_CAST_BASE - 1), None);
         assert_eq!(fishing_cast(MATCH_BASE_ID), None);
         assert_eq!(fishing_cast(8191), None); // STOP
+    }
+
+    #[test]
+    fn approaching_fish_round_trip_apart_from_casts() {
+        for species in 0..usize::from(FISH_SPECIES_COUNT) {
+            for level in 0..FISH_SIZE_LEVELS {
+                let size = f32::from(level) / f32::from(FISH_SIZE_LEVELS - 1);
+                let id = fish_approach_id(species, size).unwrap();
+                assert_eq!(fish_approach(id), Some((species, size)));
+                assert_eq!(fishing_cast(id), None);
+            }
+        }
+        assert_eq!(fish_approach_id(usize::from(FISH_SPECIES_COUNT), 0.0), None);
+        assert_eq!(fish_approach(FISH_APPROACH_BASE - 1), None);
+        assert_eq!(fish_approach(FISH_CAST_BASE), None);
     }
 
     #[test]

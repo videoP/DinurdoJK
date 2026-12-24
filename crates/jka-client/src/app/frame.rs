@@ -298,6 +298,8 @@ impl App {
         RenderSnapshot {
             scene_at: Instant::now(),
             fishing_wave: if !studio_demo&&!profile_scene&&!isolated_preview&&!self.front_end {self.fishing.wave_request()}else{None},
+            fish_seed: self.fish_seed(),
+            fish_claims: if !studio_demo&&!profile_scene&&!isolated_preview&&!self.front_end {self.fish_claims()}else{Default::default()},
             hitch_record: self.network.hitch_record,
             visibility_debug: crate::renderer::VisibilityDebugPolicy {
                 world_allowed,
@@ -313,8 +315,7 @@ impl App {
                 cull_debug: self.video.cull_debug,
             },
             window_focused: self.window_focused,
-            window_hidden: !self.window_focused && (self.window_occluded
-                || self.window.as_ref().and_then(|window| window.is_minimized()).unwrap_or(false)),
+            window_hidden: self.window_hidden(),
             background_world_ready_request: (!self.video_restart_in_flight()
                 && !self.renderer_restart_loading && self.renderer_restart_started.is_none()
                 && !self.shader_remap_upload && !studio_demo
@@ -608,14 +609,22 @@ impl App {
         }
     }
 
+    /// Minimized or fully covered, so no frame can be seen.
+    fn window_hidden(&self) -> bool {
+        !self.window_focused && (self.window_occluded
+            || self.window.as_ref().and_then(|window| window.is_minimized()).unwrap_or(false))
+    }
+
     pub(in crate::app) fn publish_snapshot(&self) {
         self.publish_snapshot_timed(false);
     }
 
     pub(in crate::app) fn publish_snapshot_timed(&self, trace: bool) -> f32 {
-        // Loading (16) and menus (8) can spare more cores than live play (4).
+        // Loading (16) and menus (8) can spare more cores than live play (4). A
+        // hidden window has no frame rate to protect: finish at full speed.
         crate::pipeline_jobs::set_runtime_compile_mode(
-            self.loading.is_some() || self.shader_cache.running(), self.front_end || self.egui_menu_active());
+            self.loading.is_some() || self.shader_cache.running() || self.window_hidden(),
+            self.front_end || self.egui_menu_active());
         crate::renderer::set_world_visibility_debug_allowed(self.world_visibility_debug_allowed());
         if let Some(render) = &self.render {
             let start = trace.then(Instant::now);

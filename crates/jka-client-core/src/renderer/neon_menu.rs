@@ -521,7 +521,7 @@ impl NeonMenu {
             }
         }
         if let Some(rain) = self.rain.as_mut() {
-            rain.prepare(&mut r.pipeline_jobs, &device, &queue, width, height, HDR, self.anim.time, 1.0, 0.0, [0.0; 4]);
+            rain.prepare(&mut r.pipeline_jobs, &device, &queue, width, height, HDR, self.anim.time, 1.0, 0.0, [0.0; 4], [0.0; 4]);
         }
 
         // Geometry from the Taffy layout, in pixels.
@@ -1087,14 +1087,6 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn validate(source: &str, name: &str) {
-        let module = wgpu::naga::front::wgsl::parse_str(source)
-            .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
-        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
-    }
 
     #[test]
     fn tv_homography_maps_corners_to_unit_square() {

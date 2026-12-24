@@ -515,6 +515,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetGrassStyle(..) => "SetGrassStyle",
         RenderCommand::SetGrassQuality(..) => "SetGrassQuality",
         RenderCommand::SetGrassBurning(..) => "SetGrassBurning",
+        RenderCommand::SetPhysicsHz(..) => "SetPhysicsHz",
         RenderCommand::SetGrassPrecompute(..) => "SetGrassPrecompute",
         RenderCommand::SetGrassMidLod(..) => "SetGrassMidLod",
         RenderCommand::SetGrassFrontToBack(..) => "SetGrassFrontToBack",
@@ -714,7 +715,11 @@ impl RenderThread {
         if backend == RendererBackend::Dx12 {
             // wgpu has no DX12 pipeline cache and DXC takes ~120 ms per large
             // shader, so the patched wgpu-hal keeps compiled bytecode here.
-            std::env::set_var("DINURDOJK_DX12_SHADER_CACHE", jka_assets::pk3::dinurdojk_cache_directory(&base).join("dx12"));
+            let (own, shared) = crate::pipeline_cache::shader_cache_directories(&base);
+            std::env::set_var("DINURDOJK_DX12_SHADER_CACHE", own.join("dx12"));
+            if let Some(shared) = shared {
+                std::env::set_var("DINURDOJK_DX12_SHADER_CACHE_SHARED", shared.join("dx12"));
+            }
             instance_desc.backend_options.dx12.shader_compiler = match &dxc_path {
                 Some(path) => wgpu::Dx12Compiler::DynamicDxc {
                     dxc_path: path.to_string_lossy().into_owned(),
@@ -1133,6 +1138,9 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         legacy_space_dust_count: 0,
         legacy_weather_frozen: false,
         legacy_acid_rain: 0.0,
+        acid_rain_fog: video.acid_rain_fog,
+        acid_rain_haze: video.acid_rain_haze,
+        acid_rain_fumes: video.acid_rain_fumes,
         rain_glass: video.rain_glass,
         snow_drift: video.snow_drift,
         snow_haze: video.snow_haze,
@@ -1141,6 +1149,7 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         snow_ground_light: video.snow_ground_light,
         snow_sky_contribution: video.snow_sky_contribution,
         snow_ground_color: video.snow_ground_color,
+        snow_slope_drift: video.snow_slope_drift,
         snow_melt: video.snow_melt,
         snow_cloud_color: video.snow_cloud_color,
         snow_dust: video.snow_dust,
@@ -1183,6 +1192,7 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
     renderer.grass_renderer.set_style(video.grass_style());
     renderer.grass_renderer.set_quality(video.grass_quality);
     renderer.grass_renderer.set_burning(video.grass_burning);
+    renderer.grass_renderer.set_physics_hz(video.client_physics_hz);
     renderer.set_grass_precompute(video.grass_precompute);
     renderer.set_grass_mid_lod(video.grass_mid_lod);
     renderer.set_grass_front_to_back(video.grass_front_to_back);
@@ -1231,7 +1241,6 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
     renderer.set_draw_inline_models(video.draw_inline_models);
     renderer.set_inline_transform_mode(video.inline_transform_mode);
     renderer.set_fragment_shader_mode(video.fragment_shader_mode);
-    renderer.set_shader_input_mode(5);
     renderer.world_sort_mode = video.world_sort_mode.min(1);
     renderer.post_specialize = video.post_specialize;
     renderer.color_clear_mode = video.color_clear_mode.min(2);
@@ -1296,7 +1305,7 @@ pub(in crate::renderer) fn render_thread_main(
     let renderer_init_started = Instant::now();
     #[cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))]
     {
-        super::world::shader_input::register_fragment_probe();
+        super::world::shader_input::register_stage_observers();
     }
     let mut renderer = match block_on(Renderer::new(
         window,
@@ -1389,6 +1398,7 @@ pub(in crate::renderer) fn render_thread_main(
     let mut last_sun_bake_status: Option<(u32, crate::renderer::SunBakeStage)> = None;
     // This is a one-event-per-change status channel, not per-frame telemetry.
     let mut last_baked_sun_auto_status: Option<crate::renderer::BakedSunAutoStatus> = None;
+    let mut last_water_status: Option<crate::runtime::WaterSurfaceStatus> = None;
     let mut last_baked_sun_direction_status: Option<crate::renderer::BakedSunDirectionStatus> = None;
 
     let mut stats_started = Instant::now();
@@ -2137,6 +2147,9 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::SetGrassQuality(quality)) => {
                         renderer.grass_renderer.set_quality(quality);
                     }
+                    Ok(RenderCommand::SetPhysicsHz(hz)) => {
+                        renderer.grass_renderer.set_physics_hz(hz);
+                    }
                     Ok(RenderCommand::SetGrassBurning(enabled)) => {
                         renderer.grass_renderer.set_burning(enabled);
                     }
@@ -2729,7 +2742,7 @@ pub(in crate::renderer) fn render_thread_main(
                         last_baked_sun_auto_status = None;
                     },
                     Ok(RenderCommand::GrowInlineInstances { map }) => {
-                        renderer.load_map(*map);
+                        renderer.regrow_map(*map);
                         last_baked_sun_auto_status = None;
                     }
                     Ok(RenderCommand::PollGameplayBlood { cancel, reply }) => {
@@ -2737,11 +2750,13 @@ pub(in crate::renderer) fn render_thread_main(
                         let _ = reply.send(renderer.poll_ninja_blood_media());
                         break;
                     }
-                    Ok(RenderCommand::PollGameplayMediaPipelines { modes, cancel, reply }) => {
+                    Ok(RenderCommand::PollGameplayMediaPipelines { modes, models, skins, cancel, reply }) => {
                         if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                         let counts = renderer.dynamic_model_renderer.poll_gameplay_media_pipelines(
-                            &mut renderer.pipeline_jobs, &renderer.device, &modes);
-                        let _ = reply.send(counts);
+                            &mut renderer.pipeline_jobs, &renderer.device, &modes, &models, &skins);
+                        let glass = renderer.poll_glass_media([&modes, &models, &skins].iter()
+                            .any(|modes| modes.contains(&crate::renderer::DynamicModelAlphaMode::Glass)));
+                        let _ = reply.send((counts.0 + glass.0, counts.1 + glass.1, counts.2 + glass.2));
                         // Draw the retained loading screen between polls.
                         break;
                     }
@@ -3137,6 +3152,8 @@ pub(in crate::renderer) fn render_thread_main(
                 renderer.dive_lamp_view = snapshot.player_view;
                 renderer.other_player_views = Arc::clone(&snapshot.other_player_views);
                 renderer.free_spectator = snapshot.free_spectator;
+                renderer.fish_seed = snapshot.fish_seed;
+                renderer.fish_claims = Arc::clone(&snapshot.fish_claims);
                 renderer.dynamic_model_renderer.static_impostor_frame = snapshot.static_impostors.clone();
                 renderer.render(
                     &frame_camera,
@@ -3185,6 +3202,7 @@ pub(in crate::renderer) fn render_thread_main(
                 }
             }
         }else if snapshot.fishing_wave.is_none(){fishing_wave_sent=None;}
+        for pick in renderer.marine_fish.take_picks() { let _ = proxy.send_event(UserEvent::FishPicked(pick)); }
         let sun_status = renderer.static_sun_bake_status();
         if last_sun_bake_status != Some(sun_status) {
             last_sun_bake_status = Some(sun_status);
@@ -3194,6 +3212,11 @@ pub(in crate::renderer) fn render_thread_main(
             });
         }
         let auto_status = renderer.baked_sun_auto_status();
+        let water_status = renderer.water_surface_status();
+        if last_water_status != Some(water_status) {
+            last_water_status = Some(water_status);
+            let _ = proxy.send_event(UserEvent::WaterSurfaceStatus(water_status));
+        }
         if last_baked_sun_auto_status != Some(auto_status) {
             last_baked_sun_auto_status = Some(auto_status);
             let _ = proxy.send_event(UserEvent::BakedSunAutoStatus(auto_status));

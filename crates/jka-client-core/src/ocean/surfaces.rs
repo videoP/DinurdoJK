@@ -68,6 +68,29 @@ pub fn water_surface_extent(
     )
 }
 
+/// How many of the area-sorted `footprints` are promoted. All slots share one
+/// outline budget, and an outline that does not fit draws as its whole bounding
+/// box. Past `ALWAYS_PROMOTED`, stop at the first one that does not fit, so it
+/// keeps its authored faces instead.
+pub fn promoted_count(footprints: &[super::WaterFootprint], faces: &[super::WaterFace]) -> usize {
+    const ALWAYS_PROMOTED: usize = 8;
+    let mut used = 0;
+    for (index, footprint) in footprints.iter().take(super::OCEAN_MAX_SURFACES).enumerate() {
+        let masked = faces[footprint.members[0]].authored_ocean.is_none()
+            && super::promoted_outline_needs_mask(
+                footprint.minimum, footprint.maximum, &footprint.triangles,
+            );
+        if !masked { continue; }
+        let count = footprint.triangles.len();
+        if count <= super::OCEAN_POOL_MASK_TRIANGLES && (used + count) * 2 <= super::OCEAN_MASK_VEC4S {
+            used += count;
+        } else if index >= ALWAYS_PROMOTED {
+            return index;
+        }
+    }
+    footprints.len().min(super::OCEAN_MAX_SURFACES)
+}
+
 pub fn ocean_surface_key(
     plane: f32,
     minimum: [f32; 2],
@@ -104,7 +127,7 @@ pub fn is_upward_water_face(source: &DrawBatch, vertices: &[GpuVertex]) -> bool 
 /// of a promoted ocean plane and inside that ocean's bounds. Such a sheet (e.g.
 /// costadelsol's `seph_surf` shore surf at y=2 and y=4 over the y=3 sea) only
 /// duplicates the surf and foam the FFT ocean already draws.
-pub fn overlay_ocean_slots(slice: &[GpuVertex], surfaces: &[super::OceanSurface]) -> u8 {
+pub fn overlay_ocean_slots(slice: &[GpuVertex], surfaces: &[super::OceanSurface]) -> super::OceanSlotMask {
     const PLANE_TOLERANCE: f32 = 1.05;
     const EDGE_TOLERANCE: f32 = 1.0;
     if slice.is_empty() {
@@ -125,7 +148,7 @@ pub fn overlay_ocean_slots(slice: &[GpuVertex], surfaces: &[super::OceanSurface]
             && low[2] >= ocean.minimum[1] - EDGE_TOLERANCE
             && high[0] <= ocean.maximum[0] + EDGE_TOLERANCE
             && high[2] <= ocean.maximum[1] + EDGE_TOLERANCE;
-        if covered { slots | (1u8 << slot) } else { slots }
+        if covered { slots | (1 << slot) } else { slots }
     })
 }
 

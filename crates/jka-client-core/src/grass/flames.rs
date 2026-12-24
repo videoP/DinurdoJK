@@ -16,30 +16,30 @@ use jka_ninja::ThrownFuel;
 use std::sync::Arc;
 
 const CM: f32 = 2.54;
-const CELLS: [u32; 2] = [1024, 384];
+const CELLS: [u32; 2] = [1024, 320];
 /// How far a window reaches, the radius of its arc (units) and its texel (cm).
-const RANGES: [(f32, f32, f32); 4] = [(260.0, 170.0, 2.6), (640.0, 410.0, 2.4), (1600.0, 1010.0, 3.6), (4200.0, 2400.0, 7.0)];
+const RANGES: [(f32, f32, f32); 4] = [(260.0, 170.0, 2.6), (640.0, 360.0, 2.4), (1600.0, 1010.0, 3.6), (4200.0, 2400.0, 7.0)];
 /// Fire comes no nearer than this to the eye, and dwindles before it does.
 const NEAREST: f32 = 60.0;
 const NEAR_FADE: f32 = 150.0;
 /// Fuel a window takes, and all there is.
-const WINDOW_FUEL: usize = 1024;
-const MAX_FUEL: usize = 2048;
+const WINDOW_FUEL: usize = 1536;
+const MAX_FUEL: usize = 3072;
 const MAX_EMBERS: usize = 2048;
 /// Lumps a burning spot throws a second.
-const FUEL_RATE: f32 = 4.2;
+const FUEL_RATE: f32 = 9.0;
 /// A window burns out this long after its last fuel; unused, all are dropped later.
 const BURN_OUT: f32 = 1.2;
 const KEEP_SECONDS: f32 = 45.0;
 /// Coarse picture of where the fuel is.
-const MAP: [usize; 2] = [128, 48];
+const MAP: [usize; 2] = [128, 40];
 const COLUMNS: u32 = 48;
 const LAYER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const GROUPS: &[&[u32]] = &[&[0, 1, 2, 3, 4, 5, 6, 7]];
 
 /// Forces of the turret's emitters: gravity, drag range and curl noise (cm/s², 1/s).
 const FUEL_GRAVITY: f32 = 900.0;
-const FUEL_CURL: f32 = 800.0;
+const FUEL_CURL: f32 = 500.0;
 
 /// A particle of `HiddenParticlesUsedAsNinjaInput`.
 struct Fuel { at: Vec3, drawn: Vec3, velocity: Vec3, floor: f32, age: f32, life: f32, size_cm: f32, drag: f32 }
@@ -53,7 +53,7 @@ struct EmberSprite { place: [f32; 4], along: [f32; 4], color: [f32; 4], shape: [
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Uniform { view_proj: [[f32; 4]; 4], eye_time: [f32; 4], window: [f32; 4], layer: [f32; 4], right: [f32; 4], up: [f32; 4] }
+struct Uniform { view_proj: [[f32; 4]; 4], eye_time: [f32; 4], window: [f32; 4], layer: [f32; 4], right: [f32; 4], up: [f32; 4], inverse: [[f32; 4]; 4], screen: [f32; 4] }
 
 struct Window {
     field: jka_ninja::FlameThrower,
@@ -68,6 +68,8 @@ struct Window {
     drawn: [f32; 2],
     mean: f32,
     since_fuel: f32,
+    /// In or near the view; out of it the fire holds still and costs nothing.
+    visible: bool,
     extent: [f32; 2],
 }
 
@@ -88,8 +90,13 @@ pub(super) struct FlameFront {
     random: u32,
     clock: f64,
     delta: f32,
+    /// Ticks a second, `r_physicsHz`.
+    pub(super) hz: f32,
+    /// Time since the fuel was last moved: it is needed once a tick, not every frame.
+    pending: f32,
     wind: Vec3,
     idle: f32,
+    embers_visible: bool,
 }
 
 impl FlameFront {
@@ -120,7 +127,7 @@ impl FlameFront {
             wrap: sampler("Grass flames wrap", wgpu::AddressMode::Repeat, wgpu::MipmapFilterMode::Linear),
             clamp: sampler("Grass flames clamp", wgpu::AddressMode::ClampToEdge, wgpu::MipmapFilterMode::Nearest),
             fuel: Vec::new(), embers: Vec::new(), sprites: Vec::new(),
-            random: 0x9e37_79b9, clock: 0.0, delta: 0.0, wind: Vec3::ZERO, idle: f32::MAX,
+            random: 0x9e37_79b9, clock: 0.0, delta: 0.0, hz: 60.0, pending: 0.0, wind: Vec3::ZERO, idle: f32::MAX, embers_visible: false,
         }
     }
 
@@ -149,8 +156,8 @@ impl FlameFront {
     }
 
     pub(super) fn active(&self) -> bool {
-        matches!((&self.windows, &self.pipelines), (Slot::Ready(_), Slot::Ready(_)))
-            && (self.idle < BURN_OUT || !self.embers.is_empty())
+        let (Slot::Ready(windows), Slot::Ready(_)) = (&self.windows, &self.pipelines) else { return false };
+        self.embers_visible || windows.iter().any(Window::burns)
     }
 
     pub(super) fn clear(&mut self) {
@@ -172,21 +179,41 @@ impl FlameFront {
     pub(super) fn prepare(&mut self, flames: &[Flame], now: i32, delta: f32, eye: Vec3, forward: Vec3, wind: [f32; 2]) {
         self.delta = delta;
         self.clock = f64::from(now.rem_euclid(4_000_000)) * 0.001;
-        self.wind = Vec3::new(wind[0], 0.0, wind[1]);
+        // Among the grass it blows less.
+        self.wind = Vec3::new(wind[0], 0.0, wind[1]) * 0.6;
         if flames.is_empty() && self.fuel.is_empty() && self.embers.is_empty() {
             self.idle += delta;
             if self.idle > KEEP_SECONDS && matches!(self.windows, Slot::Ready(_)) { self.windows = Slot::Pending; }
         } else {
-            self.throw(flames, now, delta, eye);
-            self.fly(delta);
-            self.idle = if self.fuel.is_empty() { self.idle + delta } else { 0.0 };
+            self.fly_embers(delta);
+            self.pending += delta;
+            if self.pending >= self.hz.recip() {
+                let step = std::mem::take(&mut self.pending).min(0.1);
+                self.throw(flames, now, step, eye);
+                self.fly_fuel(step);
+                self.idle = if self.fuel.is_empty() { self.idle + step } else { 0.0 };
+                if let Slot::Ready(windows) = &mut self.windows {
+                    let mut near = 0.0;
+                    for (window, &(far, radius, texel)) in windows.iter_mut().zip(&RANGES) {
+                        window.aim(&self.fuel, near, far, radius, texel, eye, forward);
+                        window.since_fuel = if window.fuel.is_empty() { window.since_fuel + step } else { 0.0 };
+                        near = far;
+                    }
+                }
+            }
         }
+        let gaze = forward.normalize_or_zero();
+        self.embers_visible = self.embers.iter().any(|ember| {
+            let apart = ember.at - eye;
+            apart.dot(gaze) > apart.length() * 0.3 || apart.length_squared() < 150.0 * 150.0
+        });
         let Slot::Ready(windows) = &mut self.windows else { return };
-        let mut near = 0.0;
-        for (window, &(far, radius, texel)) in windows.iter_mut().zip(&RANGES) {
-            window.aim(&self.fuel, near, far, radius, texel, eye, forward);
-            window.since_fuel = if window.fuel.is_empty() { window.since_fuel + delta } else { 0.0 };
-            near = far;
+        for (window, &(_, radius, _)) in windows.iter_mut().zip(&RANGES) {
+            window.visible = window.centre.is_some_and(|[along, _]| {
+                let turn = along / (radius * CM) - gaze.z.atan2(gaze.x);
+                let turn = turn - (turn / std::f32::consts::TAU).round() * std::f32::consts::TAU;
+                gaze.y.abs() > 0.75 || turn.abs() < window.extent[0] * 0.5 / (radius * CM) + 1.15
+            });
         }
     }
 
@@ -199,7 +226,7 @@ impl FlameFront {
             if !(0..FLAME_MS).contains(&age) || distance > RANGES[3].0 { continue; }
             let t = age as f32 / FLAME_MS as f32;
             // It stops at once: single late lumps would burn alone on the bare ground.
-            let envelope = (t * 8.0).min(1.0) * (1.0 - super::smoothstep(0.35, 0.8, t));
+            let envelope = (t * 8.0).min(1.0) * (1.0 - super::smoothstep(0.5, 0.9, t));
             if envelope < 0.2 && t > 0.3 { continue; }
             // The front flares up here and there, several metres of it at a time.
             let spot = Vec2::new(flame.position.x, flame.position.z) / 170.0;
@@ -208,16 +235,20 @@ impl FlameFront {
             let blast = if flame.blast { (1.0 - age as f32 / 900.0).max(0.0) } else { 0.0 };
             // Farther off, fewer and larger lumps.
             let coarse = (distance / 1300.0).clamp(1.0, 2.2);
-            let expected = FUEL_RATE * envelope * flame.size * surge * (1.0 + 3.0 * blast) * delta * room.sqrt() / coarse;
+            let expected = FUEL_RATE * envelope * flame.size * surge * (1.0 + 1.8 * blast) * delta * room.sqrt() / coarse;
             let mut count = (expected + self.roll()) as usize;
             while count > 0 && self.fuel.len() < MAX_FUEL {
                 count -= 1;
-                let at = flame.position + Vec3::new(self.roll() - 0.5, 0.0, self.roll() - 0.5) * 26.0 + Vec3::Y * 3.0;
-                let up = (330.0 + 420.0 * self.roll()) * (0.65 + 0.45 * surge) * (1.0 + 0.6 * blast);
-                let aside = 130.0 + 260.0 * blast;
-                let velocity = Vec3::new((self.roll() * 2.0 - 1.0) * aside, up, (self.roll() * 2.0 - 1.0) * aside) / CM + self.wind * 0.5;
-                // InitializeParticle: Lifetime 1.2..1.6, Uniform Sprite Size 4..20.
-                let (life, size, drag) = (1.2 + 0.4 * self.roll(), 4.0 + 16.0 * self.roll(), 0.4 + 0.2 * self.roll());
+                let at = flame.position + Vec3::new(self.roll() - 0.5, 0.0, self.roll() - 0.5) * 20.0 + Vec3::Y * 3.0;
+                // Grass burns about waist high, a third of the turret's jet: speeds by the root
+                // of that. Half of it stays low, a bed of fire that the tongues stand in.
+                let low = self.roll() < 0.5 - 0.4 * blast;
+                let up = if low { 40.0 + 80.0 * self.roll() } else { 120.0 + 170.0 * self.roll() } * (0.65 + 0.45 * surge) * (1.0 + 0.6 * blast);
+                let aside = 70.0 + 130.0 * blast;
+                let velocity = Vec3::new((self.roll() * 2.0 - 1.0) * aside, up, (self.roll() * 2.0 - 1.0) * aside) / CM + self.wind * 0.2;
+                // InitializeParticle has Lifetime 1.2..1.6, Uniform Sprite Size 4..20 for the jet.
+                let (life, drag) = (0.75 + 0.25 * self.roll(), 0.4 + 0.2 * self.roll());
+                let (life, size) = if low { (life * 0.7, 4.5 + 4.0 * self.roll()) } else { (life, 2.5 + 5.0 * self.roll()) };
                 self.fuel.push(Fuel { at, drawn: at, velocity, floor: flame.position.y, age: 0.0, life, size_cm: size * coarse, drag });
                 if distance > 2200.0 || self.embers.len() >= MAX_EMBERS { continue; }
                 // The turret's spawn rates: 80 and 180 embers to 250 lumps of fuel.
@@ -229,7 +260,7 @@ impl FlameFront {
     }
 
     fn ember(&mut self, at: Vec3, floor: f32, streak: bool, blast: f32) {
-        // Recipes of ninja_fire/ember_common.wgsl.
+        // Recipes of effects/ninja_embers.slang.
         let (a, b) = (self.roll(), self.roll());
         let (life, size, speed, color) = if streak {
             (1.4 + 0.6 * a, 2.0 + 6.0 * b, 550.0 + 300.0 * self.roll(), [10.0 + 70.0 * a, 0.3 * a, 0.0, self.roll()])
@@ -239,12 +270,12 @@ impl FlameFront {
         let heading = self.roll() * std::f32::consts::TAU;
         let lean = 0.15 + 0.5 * self.roll();
         let direction = Vec3::new(heading.cos() * lean, 1.0, heading.sin() * lean).normalize();
-        let velocity = direction * (speed * (1.0 + 0.5 * blast) / CM) + self.wind * 0.4;
+        let velocity = direction * (speed * 0.7 * (1.0 + 0.5 * blast) / CM) + self.wind * 0.4;
         let drag = 0.4 + 0.2 * self.roll();
         self.embers.push(Ember { at, velocity, floor, age: 0.0, life, size_cm: size, drag, color, streak });
     }
 
-    fn fly(&mut self, delta: f32) {
+    fn fly_fuel(&mut self, delta: f32) {
         let (time, wind) = (self.clock as f32, self.wind);
         for fuel in &mut self.fuel {
             fuel.age += delta;
@@ -253,6 +284,10 @@ impl FlameFront {
             advance(&mut fuel.at, &mut fuel.velocity, fuel.floor + 2.0, push / CM, fuel.drag, wind, delta);
         }
         self.fuel.retain(|fuel| fuel.age < fuel.life);
+    }
+
+    fn fly_embers(&mut self, delta: f32) {
+        let (time, wind) = (self.clock as f32, self.wind);
         for ember in &mut self.embers {
             ember.age += delta;
             let (gravity, noise) = if ember.streak { (400.0, 800.0) } else { (900.0, 1600.0) };
@@ -266,10 +301,10 @@ impl FlameFront {
     pub(super) fn encode(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
         let Slot::Ready(windows) = &mut self.windows else { return };
         let mut stepped = false;
-        for window in windows.iter_mut().filter(|window| window.since_fuel < BURN_OUT) {
+        for window in windows.iter_mut().filter(|window| window.burns()) {
             let Some(centre) = window.centre else { continue };
             match window.field.encode(queue, encoder, &jka_ninja::FlameThrowerFrame {
-                fuel: &window.fuel, window_cm: centre, wind_cm_s: [0.0; 2], game_delta: f64::from(self.delta),
+                fuel: &window.fuel, window_cm: centre, wind_cm_s: [0.0; 2], game_delta: f64::from(self.delta), hz: self.hz,
             }) {
                 Ok(true) => {
                     stepped = true;
@@ -287,8 +322,11 @@ impl FlameFront {
         if stepped { for fuel in &mut self.fuel { fuel.drawn = fuel.at; } }
     }
 
-    /// Bindings for this view. `depth`: radial scene depth, written before the flames.
-    pub(super) fn prepare_draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, depth: &wgpu::TextureView, view_proj: Mat4, eye: Vec3) {
+    /// Bindings for this view. `depth`: radial scene depth, or the depth buffer itself
+    /// (`hardware`), finished before the flames are drawn.
+    pub(super) fn prepare_draw(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, (depth, hardware): (&wgpu::TextureView, bool), view_proj: Mat4, eye: Vec3,
+    ) {
         if !self.active() { return; }
         let row = |index: usize| { let row = view_proj.row(index); Vec3::new(row.x, row.y, row.z).normalize_or_zero() };
         let (right, up) = (row(0), row(1));
@@ -315,13 +353,16 @@ impl FlameFront {
         }));
         if !self.sprites.is_empty() { queue.write_buffer(&self.embers_buffer, 0, bytemuck::cast_slice(&self.sprites)); }
         let (Slot::Ready(windows), Slot::Ready(parts)) = (&mut self.windows, &self.parts) else { return };
+        let inverse = view_proj.inverse().to_cols_array_2d();
+        let size = depth.texture();
+        let screen = [2.0 / size.width() as f32, 2.0 / size.height() as f32, f32::from(u8::from(hardware)), 0.0];
         for (window, &(_, radius, texel)) in windows.iter_mut().zip(&RANGES) {
             queue.write_buffer(&window.uniform, 0, bytemuck::bytes_of(&Uniform {
                 view_proj: view_proj.to_cols_array_2d(),
                 eye_time: eye.extend(self.clock as f32).to_array(),
                 window: [window.drawn[0], window.drawn[1], CELLS[0] as f32 * texel, CELLS[1] as f32 * texel],
-                layer: [radius, window.mean, 140.0, CM],
-                right: right.extend(0.0).to_array(), up: up.extend(0.0).to_array(),
+                layer: [radius, window.mean, 80.0, CM],
+                right: right.extend(0.0).to_array(), up: up.extend(0.0).to_array(), inverse, screen,
             }));
             // Before the first tick there is no picture yet; the embers need none.
             let field = window.field.velocity_density().unwrap_or(&parts.media.detail);
@@ -345,7 +386,7 @@ impl FlameFront {
     pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
         let (true, Slot::Ready(windows), Slot::Ready([flames, embers])) = (self.active(), &self.windows, &self.pipelines) else { return false };
         let mut drawn = false;
-        for window in windows.iter().rev().filter(|window| window.since_fuel < BURN_OUT && window.field.velocity_density().is_some()) {
+        for window in windows.iter().rev().filter(|window| window.burns() && window.field.velocity_density().is_some()) {
             let Some((_, _, group)) = &window.group else { continue };
             pass.set_pipeline(flames);
             pass.set_bind_group(0, group, &[]);
@@ -363,6 +404,8 @@ impl FlameFront {
 }
 
 impl Window {
+    fn burns(&self) -> bool { self.visible && self.since_fuel < BURN_OUT }
+
     fn new(device: &wgpu::Device, texel_cm: f32, parts: &Parts) -> Result<Self, String> {
         let map = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Grass flames distance"),
@@ -379,7 +422,7 @@ impl Window {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             }),
             map_view: map.create_view(&Default::default()), map,
-            group: None, fuel: Vec::new(), away: Vec::new(), centre: None, drawn: [0.0; 2], mean: 1.0, since_fuel: f32::MAX,
+            group: None, fuel: Vec::new(), away: Vec::new(), centre: None, drawn: [0.0; 2], mean: 1.0, since_fuel: f32::MAX, visible: false,
             extent: CELLS.map(|cells| cells as f32 * texel_cm),
         })
     }

@@ -915,8 +915,9 @@ impl App {
         let legacy_snow = self.world_effects.snow_override();
         let legacy_atmosphere = self.world_effects.atmosphere_override();
         let weather_wind = self.effective_weather_wind();
-        // Dust and gust wisps have no place in snow weather.
-        let wind_visuals = if self.effective_weather_type() == crate::world_effects::WeatherType::Snow {
+        // Dust and gust wisps have no place in snow or acid rain.
+        let weather = self.effective_weather_type();
+        let wind_visuals = if matches!(weather, crate::world_effects::WeatherType::Snow | crate::world_effects::WeatherType::AcidRain) {
             0.0
         } else {
             self.video.wind_visuals
@@ -1032,7 +1033,9 @@ impl App {
             rain: legacy_rain.is_some(),
             rain_intensity: legacy_rain.map_or(self.video.rain_intensity, |rain| rain.intensity),
             rain_density_scale: legacy_rain.map_or(1.0, |rain| rain.density_scale),
-            rain_tint: legacy_rain.map_or([1.0; 3], |rain| rain.tint),
+            rain_tint: legacy_rain.map_or([1.0; 3], |rain| {
+                if self.world_effects.acid_rain_strength() > 0.0 { self.video.acid_rain_color } else { rain.tint }
+            }),
             rain_frozen: legacy_rain.is_some_and(|rain| rain.frozen),
             snow: legacy_snow.is_some(),
             snow_density_scale: legacy_snow.map_or(1.0, |snow| snow.density_scale),
@@ -1041,6 +1044,9 @@ impl App {
             legacy_space_dust_count: legacy_atmosphere.space_dust_count,
             legacy_weather_frozen: legacy_atmosphere.frozen,
             legacy_acid_rain: self.world_effects.acid_rain_strength(),
+            acid_rain_fog: self.video.acid_rain_fog,
+            acid_rain_haze: self.video.acid_rain_haze,
+            acid_rain_fumes: self.video.acid_rain_fumes,
             rain_glass: self.video.rain_glass,
             snow_drift: self.video.snow_drift,
             snow_haze: self.video.snow_haze,
@@ -1049,6 +1055,7 @@ impl App {
             snow_ground_light: self.video.snow_ground_light,
             snow_sky_contribution: self.video.snow_sky_contribution,
             snow_ground_color: self.video.snow_ground_color,
+            snow_slope_drift: self.video.snow_slope_drift,
             snow_melt: self.video.snow_melt,
             snow_cloud_color: self.video.snow_cloud_color,
             snow_dust: self.video.snow_dust,

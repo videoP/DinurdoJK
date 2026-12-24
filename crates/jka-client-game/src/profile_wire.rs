@@ -73,11 +73,11 @@ pub fn encode_cosmetics(color: u8, value: PackedCosmetics) -> String {
 }
 
 /// Session-only fishing trophies. Zero is empty; low five bits are the stable
-/// Tidewater species table index plus one, next eight bits quantize its weight.
+/// species table index plus one, next eight bits quantize its weight.
 /// Keep the old 72 cosmetic bits intact (all 32 jaPRO bits are occupied).
 pub const FISH_SLING_SLOTS: usize = 4;
 pub type FishSling = [u16; FISH_SLING_SLOTS];
-pub const FISH_WIRE_SPECIES: u16 = 18;
+pub const FISH_WIRE_SPECIES: u16 = 24;
 
 pub fn pack_fish(species: usize, weight_fraction: f32) -> u16 {
     if species >= FISH_WIRE_SPECIES as usize || !weight_fraction.is_finite() { return 0; }
@@ -343,7 +343,7 @@ mod tests {
             assert_eq!(decode_fish_sling(&text.as_bytes()[..n]),[0;4]);
         }
         assert_eq!(encode_fish_sling(4,cosmetics,[0;4]),encode_cosmetics(4,cosmetics));
-        assert_eq!(unpack_fish(19),None);assert_eq!(unpack_fish(0x8001),None);
+        assert_eq!(unpack_fish(FISH_WIRE_SPECIES+1),None);assert_eq!(unpack_fish(0x8001),None);
     }
     #[test]
     fn compressed_ancestry_uses_two_coordinates_not_three_sparse_entries() {
