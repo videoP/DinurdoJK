@@ -54,8 +54,8 @@ impl Default for SmokeDustLook {
 }
 
 /// Fluid Ninja Sand level in JKA sand weather (`r_sand*`): the same parts as
-/// the `snow_*` settings of `VideoSettings`. Flake batching and view culling
-/// (`r_snowFlakeBatch`, `r_snowFlakeCull`) are shared.
+/// the `snow_*` settings of `VideoSettings`. Flake batching (`r_snowFlakeBatch`)
+/// is shared.
 #[derive(Debug, Clone, Copy)]
 pub struct SandWeatherSettings {
     /// Exposed ground becomes MI_Sand_Composite (`r_sandGround`).
@@ -86,8 +86,8 @@ pub struct SandWeatherSettings {
 impl Default for SandWeatherSettings {
     fn default() -> Self {
         Self {
-            ground: true, weather_light: 0, sky_contribution: 1.0, slope_drift: 1.0, color: SAND_COLOR_DEFAULT,
-            fog: 0.0, density: 1.0,
+            ground: true, weather_light: 1, sky_contribution: 1.0, slope_drift: 1.0, color: SAND_COLOR_DEFAULT,
+            fog: 1.0, density: 1.0,
             light_strength: 1.0, sun_color: SAND_SUN_COLOR_DEFAULT, sun_scale: 1.0, sky_color: SAND_SKY_COLOR_DEFAULT,
         }
     }
@@ -330,52 +330,28 @@ pub struct VideoSettings {
     pub hair_physics: u8,
     /// cg_hairSelfCollision: cg_hairPhysics 3 hair strands/cards collide with each other.
     pub hair_self_collision: bool,
-    pub jiggle_strength: f32,
-    pub jiggle_breast_strength: f32,
-    pub jiggle_glute_strength: f32,
-    /// Optional stomach motion, fitted only when abdominal fullness is present.
-    pub jiggle_stomach_strength: f32,
-    pub jiggle_stiffness: f32,
-    pub jiggle_damping: f32,
-    /// Deprecated legacy normalized remesh control kept for config compatibility.
-    pub jiggle_glute_coverage_height: f32,
-    /// Legacy normalized lower-trim cvar retained for config compatibility; the
-    /// explicit world-unit Z controls below own remesh/motion height tuning.
-    pub jiggle_glute_lift: f32,
-    /// Signed model-space Z offsets, in JKA units, from the automatically fitted
-    /// breast/glute remesh bounds. Bottom + raises the lower edge; top + raises
-    /// the upper edge. These affect cached promoted topology only.
-    pub jiggle_breast_remesh_bottom_z: f32,
-    pub jiggle_breast_remesh_top_z: f32,
-    pub jiggle_glute_remesh_bottom_z: f32,
-    pub jiggle_glute_remesh_top_z: f32,
-    /// Signed model-space Z offsets, in JKA units, from the default glute motion
-    /// envelope. These affect deformation weighting only, never topology.
-    pub jiggle_glute_jiggle_bottom_z: f32,
-    pub jiggle_glute_jiggle_top_z: f32,
-    /// Peak bind-pose mass added at the breast/glute region center, JKA units.
-    /// Baked into the promoted jiggle mesh (rebuilds player models).
+    /// How far each part moves, 0..2; 1 is natural.
+    pub jiggle_breast_amount: f32,
+    pub jiggle_glute_amount: f32,
+    pub jiggle_stomach_amount: f32,
+    /// Tight to loose, 0..1; 0.5 is natural.
+    pub jiggle_breast_looseness: f32,
+    pub jiggle_glute_looseness: f32,
+    pub jiggle_stomach_looseness: f32,
+    /// Body sliders, baked into the player model when it loads. Size 0 and
+    /// shape 0.5 keep the authored body.
     pub jiggle_breast_size: f32,
     pub jiggle_glute_size: f32,
+    pub jiggle_breast_shape: f32,
     pub body_muscle: f32,
     pub body_weight: f32,
-    pub body_proportions: f32,
     pub body_height: f32,
+    /// Belly starts from the authored body at 0.
+    pub body_belly: f32,
+    pub body_waist: f32,
+    pub body_hips: f32,
+    pub body_thighs: f32,
     pub body_age: f32,
-    pub body_details: jka_assets::body_shape::anny::Details,
-    /// Origin-acceleration kick multiplier; steady travel never contributes.
-    pub jiggle_locomotion: f32,
-    /// Locomotion impulse ceiling per 60 Hz step; scaled for r_physicsHz.
-    pub jiggle_impulse_cap: f32,
-    /// Gyroscopic orbit coupling, 0 = straight bounce.
-    pub jiggle_swirl: f32,
-    /// Per-region KawaiiPhysics multipliers stacked on jiggle_stiffness/damping.
-    pub jiggle_breast_stiffness: f32,
-    pub jiggle_breast_damping: f32,
-    pub jiggle_glute_stiffness: f32,
-    pub jiggle_glute_damping: f32,
-    pub jiggle_stomach_stiffness: f32,
-    pub jiggle_stomach_damping: f32,
     /// OpenJK cg_dismember: 0 off, 1 limbs only, 2 full.
     pub dismemberment: u8,
     /// cg_dismemberStyle: 0 authored seams (server limbs), 1 dynamic saber cuts.
@@ -563,6 +539,8 @@ pub struct VideoSettings {
     pub distance_cull_scale: f32,
     /// Experimental Star Nest procedural override of map-authored sky faces.
     pub sky_fractal_override: bool,
+    /// Aurora layer over any sky.
+    pub aurora: crate::aurora::Settings,
     pub sky_backend: u8,
     /// Session-only Blue Water GPU pass isolation; diagnostic, never archived.
     pub blue_sky_diag: u8,
@@ -632,8 +610,6 @@ pub struct VideoSettings {
     pub snow_flake_density: f32,
     /// Blizzard flakes drawn per simulated flake (`r_snowFlakeBatch`), 1 = off.
     pub snow_flake_batch: u32,
-    /// Draw only the blizzard flakes in view (`r_snowFlakeCull`).
-    pub snow_flake_cull: bool,
     /// Snow weather light (`r_snowLightStrength` 0..1): how far the sun and sky
     /// move toward the snow colours below while JKA snow weather is on. Every
     /// snow part reads the result; with relighting on, so does the map.
@@ -871,12 +847,26 @@ impl VideoSettings {
 }
 
 impl VideoSettings {
+    pub fn set_body_shape_params(&mut self, body: jka_assets::body_shape::BodyShapeParams) {
+        self.body_muscle = body.muscle;
+        self.body_weight = body.weight;
+        self.body_height = body.height;
+        self.body_belly = body.belly;
+        self.body_waist = body.waist;
+        self.body_hips = body.hips;
+        self.body_thighs = body.thighs;
+        self.body_age = body.age;
+    }
+
     pub fn body_shape_params(&self) -> jka_assets::body_shape::BodyShapeParams {
         jka_assets::body_shape::BodyShapeParams {
             muscle: self.body_muscle,
             weight: self.body_weight,
-            proportions: self.body_proportions,
             height: self.body_height,
+            belly: self.body_belly,
+            waist: self.body_waist,
+            hips: self.body_hips,
+            thighs: self.body_thighs,
             age: self.body_age,
         }
     }
@@ -1162,37 +1152,23 @@ impl Default for VideoSettings {
             jiggle_physics: 0,
             hair_physics: 2,
             hair_self_collision: false,
-            jiggle_strength: 1.0,
-            jiggle_breast_strength: 1.0,
-            jiggle_glute_strength: 1.0,
-            jiggle_stomach_strength: 0.0,
-            jiggle_stiffness: 1.0,
-            jiggle_damping: 1.0,
-            jiggle_glute_coverage_height: 1.0,
-            jiggle_glute_lift: 0.0,
-            jiggle_breast_remesh_bottom_z: 0.0,
-            jiggle_breast_remesh_top_z: 0.0,
-            jiggle_glute_remesh_bottom_z: 0.0,
-            jiggle_glute_remesh_top_z: 0.0,
-            jiggle_glute_jiggle_bottom_z: 0.0,
-            jiggle_glute_jiggle_top_z: 0.0,
+            jiggle_breast_amount: 1.0,
+            jiggle_glute_amount: 1.0,
+            jiggle_stomach_amount: 1.0,
+            jiggle_breast_looseness: 0.5,
+            jiggle_glute_looseness: 0.5,
+            jiggle_stomach_looseness: 0.5,
             jiggle_breast_size: 0.0,
             jiggle_glute_size: 0.0,
+            jiggle_breast_shape: 0.5,
             body_muscle: 0.5,
             body_weight: 0.5,
-            body_proportions: 0.5,
             body_height: 0.5,
+            body_belly: 0.0,
+            body_waist: 0.5,
+            body_hips: 0.5,
+            body_thighs: 0.5,
             body_age: 0.5,
-            body_details: Default::default(),
-            jiggle_locomotion: 1.0,
-            jiggle_impulse_cap: 0.5,
-            jiggle_swirl: 0.35,
-            jiggle_breast_stiffness: 1.0,
-            jiggle_breast_damping: 1.0,
-            jiggle_glute_stiffness: 1.0,
-            jiggle_glute_damping: 1.0,
-            jiggle_stomach_stiffness: 1.0,
-            jiggle_stomach_damping: 1.0,
             dismemberment: 0,
             dismember_style: 0,
             dismember_max: 24,
@@ -1310,6 +1286,7 @@ impl Default for VideoSettings {
             baked_indirect_highlight_preserve: 1.0,
             distance_cull_scale: 0.0,
             sky_fractal_override: false,
+            aurora: crate::aurora::Settings::default(),
             sky_backend: 0,
             blue_sky_diag: 0,
             blue_water_environment: crate::blue_water_environment::Settings::default(),
@@ -1330,9 +1307,9 @@ impl Default for VideoSettings {
             rain_intensity: RainIntensity::Rain,
             rain_glass: true,
             snow_drift: 2,
-            snow_fog: 0.0,
+            snow_fog: 1.0,
             snow_ground: true,
-            snow_weather_light: 0,
+            snow_weather_light: 1,
             snow_sky_contribution: 1.0,
             snow_ground_color: SNOW_GROUND_COLOR_DEFAULT,
             snow_slope_drift: 1.0,
@@ -1341,11 +1318,10 @@ impl Default for VideoSettings {
             acid_rain_color: ACID_RAIN_COLOR_DEFAULT,
             acid_rain_fog: 0.0,
             acid_rain_fumes: true,
-            ground_fog: 0.0,
+            ground_fog: 1.0,
             smoke_dust: SmokeDustLook::default(),
             snow_flake_density: 1.0,
             snow_flake_batch: 1,
-            snow_flake_cull: false,
             snow_light_strength: 1.0,
             snow_sun_color: SNOW_SUN_COLOR_DEFAULT,
             snow_sun_scale: 1.0,

@@ -91,10 +91,17 @@ static const float NO_GROUND = -1999.0;
 // read with bilinear filtering, which would hang a curtain of fog from one to the other.
 static const float2 CLIFF_M = float2(0.45, 0.9);
 
+// Drifts of snow and sand lean against the walls (walls.rs). The fog's top rises as they
+// do, by half their height, or they stand out of it.
+static const float DRIFT_M = 0.2;
+// Not far away (m): flat rays step over so thin a rise and leave spikes on the wall.
+static const float2 DRIFT_FADE = float2(6.0, 11.0);
+
 // Ground (map units over the base) and openness of one cell, smoothed over the cells
 // around it that belong to the same floor. The edge of a wall, ledge or prop takes the
-// floor beside it, so that the fog reaches it instead of climbing it. z is 0 at a cliff.
-float3 floor_at(int2 cell) {
+// floor beside it, so that the fog reaches it instead of climbing it. z is 0 at a cliff,
+// w the height of a drift here (m).
+float4 floor_at(int2 cell) {
     float2 raw[49];
     for (int i = 0; i < 49; i++) {
         raw[i] = ground.Load(int3((cell + int2(i % 7 - 3, i / 7 - 3)) & int(GRID - 1u), 0)).rg;
@@ -112,7 +119,7 @@ float3 floor_at(int2 cell) {
         level[n] = lowest > 1.0e5 ? 2.0 * NO_GROUND
             : own > NO_GROUND && own - lowest < LEDGE_M / M ? own : lowest;
     }
-    if (level[4] < NO_GROUND) { return float3(NO_GROUND, 0.0, 0.0); }
+    if (level[4] < NO_GROUND) { return float4(NO_GROUND, 0.0, 0.0, 0.0); }
     float apart = 0.0;
     for (int n = 0; n < 9; n++) { apart = max(apart, abs(level[n] - level[4])); }
     float3 sum = float3(0.0);
@@ -122,7 +129,22 @@ float3 floor_at(int2 cell) {
         float weight = exp(-0.3 * float(dot(at, at))) * step(abs(near.x - level[4]), LEDGE_M / M);
         sum += float3(near.x, abs(near.y), 1.0) * weight;
     }
-    return float3(sum.xy / max(sum.z, 1.0e-6), 1.0 - smoothstep(CLIFF_M.x, CLIFF_M.y, apart * M));
+    // Cells inside a wall carry the height of the floor beside it, but no open sky. They
+    // must not thin the fog in front of the wall: a third of open cells is enough.
+    sum.y = min(3.0 * sum.y, sum.z);
+    // The share of wall around: higher than a ledge, or the floor inside it. A third next
+    // to a straight wall, a sixth one cell on.
+    float2 wall = float2(0.0);
+    for (int i = 0; i < 49; i++) {
+        float2 at = float2(float(i % 7 - 3), float(i / 7 - 3));
+        float2 near = raw[i];
+        bool stands = near.x > NO_GROUND && ((near.x - level[4]) * M > LEDGE_M
+            || (abs(near.x - level[4]) * M < LEDGE_M && abs(near.y) < 0.02));
+        wall += float2(stands ? 1.0 : 0.0, 1.0) * exp(-0.2 * dot(at, at));
+    }
+    float level_ground = 1.0 - smoothstep(CLIFF_M.x, CLIFF_M.y, apart * M);
+    return float4(sum.xy / max(sum.z, 1.0e-6), level_ground,
+        DRIFT_M * saturate(3.0 * wall.x / wall.y) * level_ground * level_ground);
 }
 
 float carved(float2 uv) { return disturbance.SampleLevel(fog_clamp, uv, 0.0).r; }
@@ -131,7 +153,7 @@ float carved(float2 uv) { return disturbance.SampleLevel(fog_clamp, uv, 0.0).r; 
 float4 fog_bake_fs(FogQuad input) : SV_Target0 {
     float2 uv = input.uv;
     float2 xz = fog.window.xy + uv * fog.window.z;
-    float3 here = floor_at(int2(floor(xz / fog.window.z * float(GRID))));
+    float4 here = floor_at(int2(floor(xz / fog.window.z * float(GRID))));
 
     // Noise hills, fluid state (carved or piled up, plus the raised rim), banks of
     // coverage and the edge of the sphere around the player.
@@ -156,6 +178,8 @@ float4 fog_bake_fs(FogQuad input) : SV_Target0 {
     float amount = clamp(1.0 - sim.r, 0.0, 2.0) * edge * coverage * here.y * here.z * smoothstep(0.0, 1.0, sim.a);
     // Rim lift only where fog is left, or the gradient would fill the hole back in.
     float thick = fog.shape.z * amount * (lerp(0.4, 1.2, hills) + rim * WAKE_LIFT);
+    // Only where there is fog: none in a hole that was pushed into it.
+    thick += here.w * saturate(thick / 0.15) * (1.0 - smoothstep(DRIFT_FADE.x, DRIFT_FADE.y, dist));
     return float4(here.x * M, thick, 0.0, 0.0);
 }
 

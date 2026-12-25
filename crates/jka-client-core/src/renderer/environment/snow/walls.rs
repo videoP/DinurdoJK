@@ -606,8 +606,9 @@ fn project(tri: [GpuVertex; 3], w: Vec3, p: Vec2, y: f32, drift: Drift) -> GpuVe
         + Vec3::new(slope.x, 0., slope.y);
     // The composite drops snow from near-vertical authored surfaces.
     // Keep the curl in the geometry, but cap the shading slope so the
-    // exposed top stays snow covered right up to the wall.
-    let horizontal = xz(normal).clamp_length_max(1.08 * normal.y.max(0.0));
+    // exposed top stays covered right up to the wall. Sand is the stricter
+    // one: full above a normal of 0.725, gone below 0.67 (snow: 0.68, 0.55).
+    let horizontal = xz(normal).clamp_length_max(0.9 * normal.y.max(0.0));
     let normal = Vec3::new(horizontal.x, normal.y, horizontal.y).normalize_or_zero();
     GpuVertex {
         position: [p.x, y + drift.height, p.y],
@@ -731,7 +732,7 @@ mod tests {
         assert!(snow
             .iter()
             .any(|v| v.position[0] < 0. && v.position[1] >= 12.));
-        assert!(snow.iter().all(|v| v.normal[1] > 0.66));
+        assert!(snow.iter().all(|v| v.normal[1] > 0.73));
         let height = |x| {
             snow.iter()
                 .find(|v| (v.position[0] - x).abs() < 1. && v.position[2] == 0.)

@@ -1954,7 +1954,7 @@ settings_cvars! { NetworkSettings;
                     }
                     let (color, cape) = crate::global_cosmetics::parse_cvar(value)
                         .map_err(|error| format!("{name}: {error}"))?;
-                    if cape.starts_with("z3") { return Err(format!("{name}: malformed z3 payload")); }
+                    if ["z2", "z3", "z4", "z5", "z6"].iter().any(|tag| cape.starts_with(tag)) { return Err(format!("{name}: not a current body payload")); }
                     self.color2 = color;
                     self.global_cape = cape;
                     self.color2_packed = None;
@@ -1968,21 +1968,13 @@ settings_cvars! { NetworkSettings;
                 fn cvar_set_color2(&mut self, name: &str, value: &str) -> Result<(), String> {
                     (SETTINGS_COLOR2.set_text.unwrap())(&mut self.network, name, value)?;
                     if let Some((_, body)) = crate::profile_wire::BodyWire::decode(value.as_bytes()) {
-                        // Explicit /color2 z3 pastes should affect the local player
+                        // Explicit /color2 body pastes should affect the local player
                         // as well as the transmitted cvar, not just remote players.
                         let tuning = body.to_tuning();
-                        self.video.body_muscle = tuning.body_shape.muscle;
-                        self.video.body_weight = tuning.body_shape.weight;
-                        self.video.body_proportions = tuning.body_shape.proportions;
-                        self.video.body_height = tuning.body_shape.height;
-                        self.video.body_age = tuning.body_shape.age;
-                        self.video.body_details = tuning.body_details;
+                        self.video.set_body_shape_params(tuning.body_shape);
                         self.video.jiggle_breast_size = tuning.breast_size;
                         self.video.jiggle_glute_size = tuning.glute_size;
-                        self.video.jiggle_breast_remesh_bottom_z = tuning.breast_bottom_z;
-                        self.video.jiggle_breast_remesh_top_z = tuning.breast_top_z;
-                        self.video.jiggle_glute_remesh_bottom_z = tuning.glute_bottom_z;
-                        self.video.jiggle_glute_remesh_top_z = tuning.glute_top_z;
+                        self.video.jiggle_breast_shape = tuning.breast_shape;
                         self.last_profile_wire = Some(crate::profile_wire::BodyWire::from_tuning(self.current_profile_tuning()));
                         self.profile_preview_key = None;
                         self.publish_ui();

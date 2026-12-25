@@ -129,7 +129,7 @@ fn trace(geometry: &Geometry, sizes: &[[u32; 2]], cancel: &AtomicBool) -> Result
             return Ok(pages.into_iter().map(|page| page.into_iter().map(|v| v as u8).collect()).collect());
         }
     }
-    let SunTraceCasters { triangles, filters, bounce_normals, facing, patch_groups, sky } = casters;
+    let SunTraceCasters { triangles, filters, bounce_normals, facing, patch_groups, sky, .. } = casters;
     let solid = (!triangles.is_empty())
         .then(|| StaticAoBvh::build(Arc::new(triangles)).map(|bvh| bvh.with_facing(&facing).with_relight_patches(patch_groups)))
         .transpose()?;

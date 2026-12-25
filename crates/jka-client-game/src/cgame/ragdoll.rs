@@ -2536,7 +2536,8 @@ impl RagdollWorld {
 
     /// Sample dragged/rolling *dead* ragdoll collider bottoms after Rapier.
     /// A real BSP floor contact is still required before disturbing a pool.
-    pub fn corpse_smear_samples(&mut self, now: i32, duel: Option<(i32, i32)>) -> Vec<crate::ninja_blood::BloodDragSample> {
+    /// Bodies outside `wounded` still push existing blood, but add none.
+    pub fn corpse_smear_samples(&mut self, now: i32, duel: Option<(i32, i32)>, wounded: &HashSet<u16>) -> Vec<crate::ninja_blood::BloodDragSample> {
         if !self.active() { return Vec::new(); }
         let bodies = &self.bodies;
         let mut samples = Vec::new();
@@ -2558,10 +2559,12 @@ impl RagdollWorld {
                 let contact = low * RAPIER_TO_JKA - Vector::Z * point.radius_jka;
                 let current = [contact.x, contact.y, contact.z];
                 if let Some((previous, sampled_at)) = point.last.replace((current, now)) {
-                    let width_cm = super::weapon_fx::ground_deposit_size_cm(
-                        now.saturating_sub(instance.spawned_at),
-                        super::weapon_fx::CORPSE_GROUND_BLEED_DURATION_MS, super::weapon_fx::CORPSE_SMEAR_WIDTH_CM,
-                    );
+                    let width_cm = if wounded.contains(&entity) {
+                        super::weapon_fx::ground_deposit_size_cm(
+                            now.saturating_sub(instance.spawned_at),
+                            super::weapon_fx::CORPSE_GROUND_BLEED_DURATION_MS, super::weapon_fx::CORPSE_SMEAR_WIDTH_CM,
+                        )
+                    } else { 0.0 };
                     samples.push((previous, current, now.saturating_sub(sampled_at), width_cm));
                 }
             }

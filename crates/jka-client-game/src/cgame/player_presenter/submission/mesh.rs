@@ -1,9 +1,9 @@
 //! Submission mesh.
-use crate::cgame::jiggle::GluteShape;
 use crate::cgame::player_presenter::{
     Arc, Ghoul2GpuBone, Ghoul2GpuMeshSource, Ghoul2GpuVertex, GlmModel, GlmSurface, HashMap,
-    JiggleProfile, JiggleRemeshTuning, Matrix3x4, Vec3,
+    JiggleProfile, Matrix3x4, Vec3,
 };
+use jka_assets::body_shape::shapes::{weld_key, SizeField};
 
 pub(in crate::cgame::player_presenter) fn gpu_vertex_from_glm(
     surface: &GlmSurface,
@@ -171,43 +171,13 @@ pub(in crate::cgame::player_presenter) fn promoted_midpoint(
     }
 }
 
-pub(in crate::cgame::player_presenter) fn jiggle_promotion_weight(
-    vertex: &Ghoul2GpuVertex,
-    profile: &JiggleProfile,
-    tuning: JiggleRemeshTuning,
-) -> f32 {
-    // Size reshapes the cached surface but never expands the motion/remesh mask.
-    if vertex.jiggle_region == u32::MAX || vertex.jiggle_weight <= 0.0 {
-        return 0.0;
-    }
-    vertex.jiggle_weight
-        * profile.remesh_vertical_factor(vertex.jiggle_region, vertex.position[2], tuning)
-}
-
-pub(in crate::cgame::player_presenter) fn subdivide_jiggle_region(
-    source_vertices: &[Ghoul2GpuVertex],
-    source_indices: &[u32],
-    threshold: f32,
-    profile: &JiggleProfile,
-    tuning: JiggleRemeshTuning,
-) -> (Vec<Ghoul2GpuVertex>, Vec<u32>) {
-    subdivide_weighted(
-        source_vertices,
-        source_indices,
-        threshold,
-        |vertex| jiggle_promotion_weight(vertex, profile, tuning),
-        None,
-    )
-}
-
-/// Same guard-band subdivision, with an optional H selection that preserves
-/// existing midpoint geometry when I adds the posterior-thigh support patch.
+/// Split triangles whose corners carry more than `threshold` of `weights`,
+/// with a guard ring so the promoted area meets its surroundings exactly.
 fn subdivide_weighted(
     source_vertices: &[Ghoul2GpuVertex],
     source_indices: &[u32],
     threshold: f32,
-    promotion_weight: impl Fn(&Ghoul2GpuVertex) -> f32,
-    preserve_weight: Option<(&dyn Fn(&Ghoul2GpuVertex) -> f32, f32)>,
+    weights: &[f32],
 ) -> (Vec<Ghoul2GpuVertex>, Vec<u32>) {
     let triangles = source_indices
         .chunks_exact(3)
@@ -217,9 +187,7 @@ fn subdivide_weighted(
         .iter()
         .map(|triangle| {
             triangle.iter().any(|&index| {
-                source_vertices
-                    .get(index as usize)
-                    .is_some_and(|vertex| promotion_weight(vertex) > threshold)
+                weights.get(index as usize).is_some_and(|&weight| weight > threshold)
             })
         })
         .collect::<Vec<_>>();
@@ -245,40 +213,24 @@ fn subdivide_weighted(
     // skin to the exact midpoint of the two already-skinned source vertices.
     // Keeping the outer edge unsplit makes the promoted side and its low-res
     // neighbour use the exact same two skinned endpoints, eliminating the seam.
-    let make_core = |selected: &[bool]| {
-        triangles
-            .iter()
-            .enumerate()
-            .map(|(triangle_index, triangle)| {
-                selected[triangle_index]
-                    && [
-                        edge_key(triangle[0], triangle[1]),
-                        edge_key(triangle[1], triangle[2]),
-                        edge_key(triangle[2], triangle[0]),
-                    ]
-                    .into_iter()
-                    .all(|edge| {
-                        edge_triangles.get(&edge).is_some_and(|users| {
-                            users.len() == 2 && users.iter().all(|&index| selected[index])
-                        })
+    let core = triangles
+        .iter()
+        .enumerate()
+        .map(|(triangle_index, triangle)| {
+            selected[triangle_index]
+                && [
+                    edge_key(triangle[0], triangle[1]),
+                    edge_key(triangle[1], triangle[2]),
+                    edge_key(triangle[2], triangle[0]),
+                ]
+                .into_iter()
+                .all(|edge| {
+                    edge_triangles.get(&edge).is_some_and(|users| {
+                        users.len() == 2 && users.iter().all(|&index| selected[index])
                     })
-            })
-            .collect::<Vec<_>>()
-    };
-    let core = make_core(&selected);
-    let original_core = preserve_weight.map(|(weight, reference_threshold)| {
-        let original_selected = triangles
-            .iter()
-            .map(|triangle| {
-                triangle.iter().any(|&index| {
-                    source_vertices
-                        .get(index as usize)
-                        .is_some_and(|vertex| weight(vertex) > reference_threshold)
                 })
-            })
-            .collect::<Vec<_>>();
-        make_core(&original_selected)
-    });
+        })
+        .collect::<Vec<_>>();
 
     let mut vertices = source_vertices.to_vec();
     let mut edges = HashMap::<(u32, u32), u32>::new();
@@ -295,13 +247,7 @@ fn subdivide_weighted(
         ) else {
             continue;
         };
-        // Already-present H edges retain their original linear/curved choice.
-        // This freezes the accepted fold instead of relocating its guard ring.
-        let midpoint_core = original_core
-            .as_ref()
-            .filter(|original| users.iter().any(|&index| original[index]))
-            .unwrap_or(&core);
-        let curve_position = users.len() == 2 && users.iter().all(|&index| midpoint_core[index]);
+        let curve_position = users.len() == 2 && users.iter().all(|&index| core[index]);
         let index = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
         vertices.push(promoted_midpoint(&va, &vb, curve_position));
         edges.insert(key, index);
@@ -348,612 +294,128 @@ fn subdivide_weighted(
     (vertices, indices)
 }
 
-const BREAST_SECOND_PROMOTION_THRESHOLD: f32 = 0.39;
-const BREAST_REFERENCE_PROMOTION_THRESHOLD: f32 = 0.18;
-type PromotedGeometry = (Vec<Ghoul2GpuVertex>, Vec<u32>);
-
-/// Optional full breast bake is temporary: only the reduced draw mesh is kept
-/// in the GPU source. Existing shape/normals are sampled at its retained points.
-pub(in crate::cgame::player_presenter) struct JigglePromotion {
-    geometry: PromotedGeometry,
-    breast_reference: Option<PromotedGeometry>,
-}
-impl JigglePromotion {
-    fn plain(geometry: PromotedGeometry) -> Self {
-        Self {
-            geometry,
-            breast_reference: None,
-        }
-    }
+/// The body a model was shaped into, shared by all of its surfaces.
+#[derive(Clone, Copy, Default)]
+pub(in crate::cgame::player_presenter) struct BodyBake<'a> {
+    /// `JiggleRemeshTuning::fingerprint`; `None` for the authored body.
+    pub(in crate::cgame::player_presenter) key: Option<u64>,
+    /// Breast and glute size, with the model before it was applied. New vertices
+    /// sample the size shape themselves, which rounds it out.
+    pub(in crate::cgame::player_presenter) size: Option<(&'a SizeField, &'a GlmModel)>,
 }
 
-/// Two local passes: H's lower-fold/medial coverage and I's small thigh-rounding
-/// patch. jedi_zf: 520 -> 1,532 hip triangles (2.95x). Source motion bindings
-/// are only interpolated, never expanded or reweighted by the size slider.
+/// Promoted triangles stay within this multiple of the authored count.
+const PROMOTION_BUDGET: usize = 3;
+
+/// Up to two local passes where the surface jiggles or was resized. Motion
+/// bindings are only interpolated, never expanded or reweighted by size.
 /// The selected authored LOD also controls promotion: 2 / 1 / 0 passes.
-pub(in crate::cgame::player_presenter) fn promote_jiggle_mesh(
-    source_vertices: &[Ghoul2GpuVertex],
-    source_indices: &[u32],
-    profile: &JiggleProfile,
-    tuning: JiggleRemeshTuning,
+fn promote_mesh(
+    vertices: &[Ghoul2GpuVertex],
+    indices: &[u32],
     lod_index: usize,
-) -> JigglePromotion {
+    weight: impl Fn(&Ghoul2GpuVertex) -> f32,
+) -> Option<(Vec<Ghoul2GpuVertex>, Vec<u32>)> {
     // r_lodScale/r_lodbias choose this authored LOD upstream. Keep distant
-    // meshes on their original topology; size and motion still apply below.
+    // meshes on their original topology; size and motion still apply.
     if lod_index >= 2 {
-        return JigglePromotion::plain((source_vertices.to_vec(), source_indices.to_vec()));
+        return None;
     }
-    let carries = |glute| {
-        source_vertices.iter().any(|vertex| {
-            vertex.jiggle_weight > 0.0
-                && if glute {
-                    profile.is_glute_region(vertex.jiggle_region)
-                } else {
-                    profile.is_breast_region(vertex.jiggle_region)
-                }
-        })
+    let budget = indices.len().saturating_mul(PROMOTION_BUDGET);
+    // Dense or widely selected surfaces narrow each pass to its peak.
+    let split = |vertices: &[Ghoul2GpuVertex], indices: &[u32], widest: f32| {
+        let weights = vertices.iter().map(&weight).collect::<Vec<_>>();
+        std::iter::successors(Some(widest), |threshold| Some(threshold + 0.05))
+            .take_while(|&threshold| threshold < 1.0)
+            .map(|threshold| subdivide_weighted(vertices, indices, threshold, &weights))
+            .find(|(_, promoted)| promoted.len() <= budget)
+            .filter(|(_, promoted)| promoted.len() > indices.len())
     };
-    let breast_surface = carries(false);
-    let glute_surface = carries(true) && !breast_surface;
-    if let Some(shape) = glute_surface
-        .then(|| profile.glute_size_shape(1.0))
-        .flatten()
-    {
-        return JigglePromotion::plain(promote_glute_mesh(
-            source_vertices,
-            source_indices,
-            profile,
-            tuning,
-            &shape,
-            lod_index,
-        ));
-    }
-    let first = subdivide_jiggle_region(source_vertices, source_indices, 0.025, profile, tuning);
-    if lod_index == 1 {
-        return JigglePromotion::plain(first);
-    }
-    if breast_surface {
-        let weight = |vertex: &Ghoul2GpuVertex| jiggle_promotion_weight(vertex, profile, tuning);
-        let reference = subdivide_weighted(
-            &first.0,
-            &first.1,
-            BREAST_REFERENCE_PROMOTION_THRESHOLD,
-            &weight,
-            None,
-        );
-        let reduced = subdivide_weighted(
-            &first.0,
-            &first.1,
-            BREAST_SECOND_PROMOTION_THRESHOLD,
-            &weight,
-            Some((&weight, BREAST_REFERENCE_PROMOTION_THRESHOLD)),
-        );
-        return JigglePromotion {
-            geometry: reduced,
-            breast_reference: Some(reference),
-        };
-    }
-    JigglePromotion::plain(subdivide_jiggle_region(
-        &first.0, &first.1, 0.18, profile, tuning,
-    ))
-}
-
-fn promote_glute_mesh(
-    source_vertices: &[Ghoul2GpuVertex],
-    source_indices: &[u32],
-    profile: &JiggleProfile,
-    tuning: JiggleRemeshTuning,
-    shape: &GluteShape,
-    lod_index: usize,
-) -> (Vec<Ghoul2GpuVertex>, Vec<u32>) {
-    let weight = |vertex: &Ghoul2GpuVertex, round| {
-        shape.remesh_weight(
-            vertex.position,
-            vertex.normal,
-            jiggle_promotion_weight(vertex, profile, tuning),
-            round,
-            tuning.glute_bottom_z,
-            tuning.glute_top_z,
-        ) * profile.size_skin_gate(true, &vertex.bone_indices, &vertex.weights, vertex.weight_count)
-    };
-    let h_weight = |vertex: &Ghoul2GpuVertex| weight(vertex, false);
-    let i_weight = |vertex: &Ghoul2GpuVertex| weight(vertex, true);
-    // At the first threshold, I's extra patch is wholly inside H's selection.
-    // Reusing this common first pass preserves H's existing bind geometry.
-    let first = subdivide_weighted(source_vertices, source_indices, 0.025, &h_weight, None);
-    let budget = source_indices.len().saturating_mul(3);
-    if lod_index == 1 {
-        return if first.1.len() <= budget {
-            first
-        } else {
-            (source_vertices.to_vec(), source_indices.to_vec())
-        };
-    }
-    for step in 0..=8 {
-        let threshold = 0.80 + step as f32 * 0.025;
-        let second = subdivide_weighted(
-            &first.0,
-            &first.1,
-            threshold,
-            &i_weight,
-            Some((&h_weight, threshold)),
-        );
-        if second.1.len() <= budget {
-            return second;
+    let first = split(vertices, indices, 0.025)?;
+    if lod_index == 0 {
+        if let Some(second) = split(&first.0, &first.1, 0.39) {
+            return Some(second);
         }
     }
-    // Other skins/overlays can have different density: enforce the same cap.
-    if first.1.len() <= budget {
-        first
-    } else {
-        (source_vertices.to_vec(), source_indices.to_vec())
-    }
+    Some(first)
 }
 
-/// Light relaxation passes over the size displacement field (promoted core is
-/// ~4x denser than stock, so this stays well inside one stock-triangle ring).
-const JIGGLE_MASS_SMOOTH_ITERATIONS: usize = 3;
+fn size_displacement(field: &SizeField, profile: &JiggleProfile, vertex: &Ghoul2GpuVertex, near: &mut Vec<(f32, u32)>) -> Vec3 {
+    let count = vertex.weight_count.min(4) as usize;
+    let (breast, glute) = profile
+        .size_shares((0..count).map(|i| (vertex.bone_indices[i] as usize, vertex.weights[i])));
+    Vec3::from_array(field.displacement(vertex.position, breast, glute, near))
+}
 
-/// Bake the breast/glute size sliders into a promoted surface's bind pose.
-/// Displacement is averaged per welded position so UV/hard-normal seams move
-/// together. Positive glute size uses a smooth position field with waist/leg
-/// fades; other size paths pin open boundaries to avoid cracks. Normals get the
-/// delta between recomputed face normals after/before, preserving authored smoothing
-/// at size 0 and tilts it with the new shape.
-pub(in crate::cgame::player_presenter) fn inflate_jiggle_mass(
+/// Resize a promoted surface. Authored vertices take the position the whole
+/// model was given, so seams between surfaces stay shut; new ones sample the
+/// size shape. Normals follow the denser surface, except along open edges,
+/// where they match the neighbouring surface.
+fn resize_promoted_mesh(
     vertices: &mut [Ghoul2GpuVertex],
     front_indices: &[u32],
+    sized: &[Ghoul2GpuVertex],
+    field: &SizeField,
     profile: &JiggleProfile,
-    tuning: JiggleRemeshTuning,
 ) {
-    if tuning.breast_size == 0.0 && tuning.glute_size == 0.0 {
-        return;
-    }
-    let weld_key = |position: [f32; 3]| {
-        (
-            (position[0] * 256.0).round() as i32,
-            (position[1] * 256.0).round() as i32,
-            (position[2] * 256.0).round() as i32,
-        )
-    };
-    let mut groups = HashMap::<(i32, i32, i32), u32>::new();
+    let mut groups = HashMap::<[i32; 3], u32>::new();
     let group_of = vertices
         .iter()
         .map(|vertex| {
             let next = groups.len() as u32;
-            *groups.entry(weld_key(vertex.position)).or_insert(next)
+            *groups.entry(weld_key(vertex.position)).or_insert(next) as usize
         })
         .collect::<Vec<_>>();
-    let group_count = groups.len();
-
-    // Positive breast size shrink-wraps every vertex of a chest surface onto
-    // its side's egg (undersides/sides included, not just the motion mask).
-    let egg_wrap = tuning.breast_size > 0.0
-        && vertices
-            .iter()
-            .any(|vertex| vertex.jiggle_weight > 0.0 && profile.is_breast_region(vertex.jiggle_region));
-    // Candidate I is prepared once and evaluated for every vertex of a hips
-    // surface, including its cloth/skin openings and original clothing pieces.
-    let glute_shape = if (!egg_wrap || profile.uses_source_anatomy())
-        && tuning.glute_size > 0.0
-        && vertices.iter().any(|vertex| {
-            vertex.jiggle_weight > 0.0 && profile.is_glute_region(vertex.jiggle_region)
-        })
-    {
-        profile.glute_size_shape(tuning.glute_size)
-    } else {
-        None
-    };
-
-    let mut displacement = vec![Vec3::ZERO; group_count];
-    let mut members = vec![0u32; group_count];
-    // The nipple pass runs after smoothing: also track which welded vertices
-    // are genuinely breast-skinned so adjacent hands cannot get a nipple bump.
-    let mut breast_skin_gates = vec![0.0f32; group_count];
-    for (vertex, &group) in vertices.iter().zip(&group_of) {
-        let offset = if profile.uses_source_anatomy() && (egg_wrap || glute_shape.is_some()) {
-            let breast_gate = profile.size_skin_gate(
-                false, &vertex.bone_indices, &vertex.weights, vertex.weight_count,
-            );
-            let glute_gate = profile.size_skin_gate(
-                true, &vertex.bone_indices, &vertex.weights, vertex.weight_count,
-            );
-            breast_skin_gates[group as usize] =
-                breast_skin_gates[group as usize].max(breast_gate);
-            // Source bodies often share one mesh for both regions; blend their
-            // *independent* size fields, rather than letting a breast wrap
-            // suppress the glute slider for the whole combined surface.
-            let mut delta = Vec3::ZERO;
-            if egg_wrap {
-                delta += Vec3::from_array(profile.breast_egg_displacement(
-                    vertex.position, vertex.normal, tuning.breast_size,
-                )) * breast_gate;
-            }
-            if let Some(shape) = &glute_shape {
-                delta += Vec3::from_array(shape.displacement(vertex.position)) * glute_gate;
-            }
-            delta.to_array()
-        } else if egg_wrap {
-            profile.breast_egg_displacement(vertex.position, vertex.normal, tuning.breast_size)
-        } else if let Some(shape) = &glute_shape {
-            shape.displacement(vertex.position)
-        } else if vertex.jiggle_region != u32::MAX {
-            profile.size_displacement(
-                vertex.jiggle_region,
-                vertex.jiggle_weight,
-                vertex.position,
-                vertex.normal,
-                tuning,
-            )
-        } else {
-            continue;
-        };
-        displacement[group as usize] += Vec3::from_array(offset);
-        members[group as usize] += 1;
-    }
-    for (value, &count) in displacement.iter_mut().zip(&members) {
-        if count > 1 {
-            *value /= count as f32;
-        }
-    }
-
-    let triangles = front_indices
-        .chunks_exact(3)
-        .filter(|triangle| triangle.iter().all(|&index| (index as usize) < vertices.len()))
-        .map(|triangle| {
-            [
-                group_of[triangle[0] as usize],
-                group_of[triangle[1] as usize],
-                group_of[triangle[2] as usize],
-            ]
+    let mut near = Vec::new();
+    let after = vertices
+        .iter()
+        .enumerate()
+        .map(|(index, vertex)| match sized.get(index) {
+            Some(sized) => Vec3::from_array(sized.position),
+            None => Vec3::from_array(vertex.position) + size_displacement(field, profile, vertex, &mut near),
         })
         .collect::<Vec<_>>();
-    let mut edge_users = HashMap::<(u32, u32), u32>::new();
-    for triangle in &triangles {
-        for (a, b) in [
-            (triangle[0], triangle[1]),
-            (triangle[1], triangle[2]),
-            (triangle[2], triangle[0]),
-        ] {
-            if a != b {
-                *edge_users.entry((a.min(b), a.max(b))).or_default() += 1;
-            }
-        }
-    }
-    let mut pinned = vec![false; group_count];
-    let mut neighbours = vec![Vec::<u32>::new(); group_count];
-    for (&(a, b), &users) in &edge_users {
-        if users == 1 && glute_shape.is_none() {
-            pinned[a as usize] = true;
-            pinned[b as usize] = true;
-        }
-        neighbours[a as usize].push(b);
-        neighbours[b as usize].push(a);
-    }
-    for (value, &pin) in displacement.iter_mut().zip(&pinned) {
-        if pin {
-            *value = Vec3::ZERO;
-        }
-    }
-    let peak_before = displacement
-        .iter()
-        .map(|value| value.length())
-        .fold(0.0f32, f32::max);
-    if peak_before <= 0.0 {
-        return;
-    }
-
-    // Relax the displacement field over the welded surface: rounds the dome,
-    // removes facet steps inherited from the low-res base and the mask's
-    // cutoffs, and lets the bulge ease a few rings into its surroundings.
-    // Pinned seams stay at zero; the peak is restored afterwards so the slider
-    // keeps meaning "units at the peak".
-    // I is already shaped and faired. Relaxing or peak-rescaling its fitted field would
-    // flatten the approved upper fullness and move the waist/leg fades.
-    let smooth_iterations = if glute_shape.is_some() {
-        0
-    } else {
-        JIGGLE_MASS_SMOOTH_ITERATIONS
-    };
-    for _ in 0..smooth_iterations {
-        let previous = displacement.clone();
-        for group in 0..group_count {
-            if pinned[group] || neighbours[group].is_empty() {
-                continue;
-            }
-            let average = neighbours[group]
-                .iter()
-                .map(|&other| previous[other as usize])
-                .sum::<Vec3>()
-                / neighbours[group].len() as f32;
-            displacement[group] = previous[group].lerp(average, 0.5);
-        }
-    }
-    let peak_after = displacement
-        .iter()
-        .map(|value| value.length())
-        .fold(0.0f32, f32::max);
-    if glute_shape.is_none() && peak_after > 0.0001 {
-        let restore = peak_before / peak_after;
-        for value in &mut displacement {
-            *value *= restore;
-        }
-    }
-
-    let mut bind = vec![Vec3::ZERO; group_count];
-    let mut authored = vec![Vec3::ZERO; group_count];
-    for (vertex, &group) in vertices.iter().zip(&group_of) {
-        bind[group as usize] = Vec3::from_array(vertex.position);
-        authored[group as usize] += Vec3::from_array(vertex.normal);
-    }
-    // Nipple bump goes on after smoothing (which would flatten it), at the
-    // wrapped positions. Seams stay pinned.
-    if egg_wrap {
-        for group in 0..group_count {
-            if pinned[group] {
-                continue;
-            }
-            let wrapped = bind[group] + displacement[group];
-            let breast_gate = if profile.uses_source_anatomy() {
-                breast_skin_gates[group]
-            } else {
-                1.0
-            };
-            if breast_gate > 0.0 {
-                displacement[group] += Vec3::from_array(
-                    profile.breast_nipple_displacement(wrapped.to_array(), tuning.breast_size),
-                ) * breast_gate;
-            }
-        }
-    }
-    let mut before = vec![Vec3::ZERO; group_count];
-    let mut after = vec![Vec3::ZERO; group_count];
-    for triangle in &triangles {
-        let [a, b, c] = (*triangle).map(|group| group as usize);
-        let face_before = (bind[b] - bind[a]).cross(bind[c] - bind[a]);
-        let (pa, pb, pc) = (
-            bind[a] + displacement[a],
-            bind[b] + displacement[b],
-            bind[c] + displacement[c],
-        );
-        let face_after = (pb - pa).cross(pc - pa);
+    let mut fans = vec![[Vec3::ZERO; 2]; groups.len()];
+    let mut edge_users = HashMap::<(usize, usize), u32>::new();
+    for triangle in front_indices.chunks_exact(3) {
+        let corners = [triangle[0], triangle[1], triangle[2]].map(|index| index as usize);
+        let fan = |points: [Vec3; 3]| (points[1] - points[0]).cross(points[2] - points[0]);
+        let old = fan(corners.map(|i| Vec3::from_array(vertices[i].position)));
+        let new = fan(corners.map(|i| after[i]));
+        let [a, b, c] = corners.map(|i| group_of[i]);
         for group in [a, b, c] {
-            before[group] += face_before;
-            after[group] += face_after;
+            fans[group][0] += old;
+            fans[group][1] += new;
+        }
+        for (a, b) in [(a, b), (b, c), (c, a)] {
+            *edge_users.entry((a.min(b), a.max(b))).or_default() += 1;
         }
     }
-
-    for (vertex, &group) in vertices.iter_mut().zip(&group_of) {
-        let group = group as usize;
-        let offset = displacement[group];
-        if offset == Vec3::ZERO {
+    let mut open = vec![false; groups.len()];
+    for ((a, b), users) in edge_users {
+        if users == 1 {
+            open[a] = true;
+            open[b] = true;
+        }
+    }
+    for (index, vertex) in vertices.iter_mut().enumerate() {
+        let group = group_of[index];
+        vertex.position = after[index].to_array();
+        if let Some(sized) = sized.get(index).filter(|_| open[group]) {
+            vertex.normal = sized.normal;
             continue;
         }
-        vertex.position = (Vec3::from_array(vertex.position) + offset).to_array();
-        let mut normal_before = before[group].normalize_or_zero();
-        let mut normal_after = after[group].normalize_or_zero();
-        if normal_before == Vec3::ZERO || normal_after == Vec3::ZERO {
+        let [old, new] = fans[group].map(Vec3::normalize_or_zero);
+        if old == Vec3::ZERO || new == Vec3::ZERO {
             continue;
         }
-        // GLM winding is flipped for the renderer; orient the recomputed fan
-        // with the authored normals before taking the delta.
-        if normal_before.dot(authored[group]) < 0.0 {
-            normal_before = -normal_before;
-            normal_after = -normal_after;
-        }
-        let normal = (Vec3::from_array(vertex.normal) + (normal_after - normal_before))
-            .normalize_or_zero();
+        // GLM winding is flipped for the renderer; follow the authored side.
+        let authored = Vec3::from_array(vertex.normal);
+        let normal = (authored + (new - old) * if old.dot(authored) < 0.0 { -1.0 } else { 1.0 }).normalize_or_zero();
         if normal != Vec3::ZERO {
             vertex.normal = normal.to_array();
         }
     }
-}
-
-fn breast_bind_key(vertex: &Ghoul2GpuVertex) -> ([u32; 3], [u32; 3]) {
-    (
-        vertex.position.map(f32::to_bits),
-        vertex.normal.map(f32::to_bits),
-    )
-}
-
-// A material split through the breast is an internal seam, not a fixed chest
-// attachment. Detect matching cloth/skin pieces by their authored surface
-// names and shared boundary edges; no model-specific shape or path checks.
-const BREAST_SEAM_MIN_WEIGHT: f32 = 0.25;
-type BreastSeamEdge = ([i32; 3], [i32; 3]);
-type BreastBake = HashMap<([u32; 3], [u32; 3]), ([f32; 3], [f32; 3])>;
-
-fn breast_boundary_edges(
-    surface: &GlmSurface,
-    lod_index: usize,
-    profile: &JiggleProfile,
-) -> HashMap<BreastSeamEdge, f32> {
-    let points = surface
-        .vertices
-        .iter()
-        .enumerate()
-        .map(|(index, vertex)| {
-            let (region, weight, _) =
-                profile.gpu_vertex_binding(lod_index, surface.surface_index, index);
-            let weight = if profile.is_breast_region(region) {
-                weight
-            } else {
-                0.0
-            };
-            (
-                vertex.position.map(|value| (value * 256.0).round() as i32),
-                weight,
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut edges = HashMap::<BreastSeamEdge, (u32, f32)>::new();
-    for triangle in &surface.triangles {
-        if triangle.iter().any(|&index| index as usize >= points.len()) {
-            continue;
-        }
-        for (a, b) in [
-            (triangle[0], triangle[1]),
-            (triangle[1], triangle[2]),
-            (triangle[2], triangle[0]),
-        ] {
-            let (pa, wa) = points[a as usize];
-            let (pb, wb) = points[b as usize];
-            if pa == pb {
-                continue;
-            }
-            let key = if pa < pb { (pa, pb) } else { (pb, pa) };
-            let entry = edges.entry(key).or_default();
-            entry.0 += 1;
-            entry.1 = entry.1.max(wa.min(wb));
-        }
-    }
-    edges
-        .into_iter()
-        .filter_map(|(edge, (users, weight))| {
-            (users == 1).then_some((edge, weight))
-        })
-        .collect()
-}
-
-fn breast_seam_partner<'a>(
-    glm: &'a GlmModel,
-    lod_index: usize,
-    surface_index: usize,
-    profile: &JiggleProfile,
-    tuning: JiggleRemeshTuning,
-) -> Option<&'a GlmSurface> {
-    if tuning.breast_size <= 0.0 || !profile.gpu_supported() {
-        return None;
-    }
-    let name = glm.hierarchy.get(surface_index)?.name.to_ascii_lowercase();
-    let partner_name = name
-        .strip_suffix("_skin")
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("{name}_skin"));
-    let partner_index = glm
-        .hierarchy
-        .iter()
-        .position(|entry| entry.name.eq_ignore_ascii_case(&partner_name))?;
-    if !profile.affects_surface(lod_index, surface_index)
-        || !profile.affects_surface(lod_index, partner_index)
-    {
-        return None;
-    }
-    // Classify the material split on LOD0. Coarser LODs can remove the
-    // strongly weighted endpoints, but must keep the same connected bake.
-    let base = &glm.lods.first()?.surfaces;
-    let base_surface = base
-        .iter()
-        .find(|entry| entry.surface_index == surface_index)?;
-    let base_partner = base
-        .iter()
-        .find(|entry| entry.surface_index == partner_index)?;
-    let boundary = breast_boundary_edges(base_surface, 0, profile);
-    let other = breast_boundary_edges(base_partner, 0, profile);
-    if !boundary.iter().any(|(edge, &weight)| {
-        weight > BREAST_SEAM_MIN_WEIGHT
-            && other
-                .get(edge)
-                .is_some_and(|&weight| weight > BREAST_SEAM_MIN_WEIGHT)
-    }) {
-        return None;
-    }
-    let surfaces = &glm.lods.get(lod_index)?.surfaces;
-    let surface = surfaces
-        .iter()
-        .find(|entry| entry.surface_index == surface_index)?;
-    let partner = surfaces
-        .iter()
-        .find(|entry| entry.surface_index == partner_index)?;
-    let boundary = breast_boundary_edges(surface, lod_index, profile);
-    let other = breast_boundary_edges(partner, lod_index, profile);
-    boundary
-        .keys()
-        .any(|edge| other.contains_key(edge))
-        .then_some(partner)
-}
-
-fn bake_joined_breast_surfaces(
-    surface: &GlmSurface,
-    partner: &GlmSurface,
-    lod_index: usize,
-    profile: &JiggleProfile,
-    tuning: JiggleRemeshTuning,
-) -> Result<BreastBake, String> {
-    let mut pair = [surface, partner];
-    // Both requests for this pair must traverse the same welded graph/order.
-    pair.sort_by_key(|surface| surface.surface_index);
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    for source in pair {
-        if source.vertices.len() != source.texcoords.len() {
-            return Err(format!(
-                "GLM surface {} has mismatched vertices/texcoords",
-                source.surface_index
-            ));
-        }
-        let raw = (0..source.vertices.len())
-            .map(|index| gpu_vertex_from_glm(source, index, Some(profile), lod_index))
-            .collect::<Result<Vec<_>, _>>()?;
-        let front = append_surface_indices(source, false)?;
-        let JigglePromotion {
-            geometry,
-            breast_reference,
-        } = promote_jiggle_mesh(&raw, &front, profile, tuning, lod_index);
-        // LOD0 uses the same temporary dense bake as the reduced breast mesh.
-        // LOD1/2 use only their own one/no-pass topology.
-        let (bake_vertices, bake_indices) = breast_reference.unwrap_or(geometry);
-        let offset = u32::try_from(vertices.len())
-            .map_err(|_| "joined breast mesh exceeds GPU u32".to_owned())?;
-        indices.extend(bake_indices.into_iter().map(|index| index + offset));
-        vertices.extend(bake_vertices);
-    }
-    let keys = vertices.iter().map(breast_bind_key).collect::<Vec<_>>();
-    // Welding closes the common edge, so the existing bake pins only exterior
-    // attachments and relaxes a single displacement field across the material.
-    inflate_jiggle_mass(&mut vertices, &indices, profile, tuning);
-    Ok(keys
-        .into_iter()
-        .zip(vertices)
-        .map(|(key, vertex)| (key, (vertex.position, vertex.normal)))
-        .collect())
-}
-
-type JoinedBreastBakes = HashMap<(usize, usize), Arc<BreastBake>>;
-
-/// Registration-only reference fields. Each pair is baked once and both
-/// material pieces sample the same positions/normals; none of this extra
-/// geometry is kept in the model asset or uploaded to the GPU.
-pub(in crate::cgame::player_presenter) fn build_joined_breast_bakes(
-    glm: &GlmModel,
-    profile: Option<&JiggleProfile>,
-    tuning: JiggleRemeshTuning,
-) -> Result<JoinedBreastBakes, String> {
-    let mut bakes = JoinedBreastBakes::new();
-    let Some(profile) =
-        profile.filter(|profile| tuning.breast_size > 0.0 && profile.gpu_supported())
-    else {
-        return Ok(bakes);
-    };
-    for (lod_index, lod) in glm.lods.iter().enumerate() {
-        for surface in &lod.surfaces {
-            let key = (lod_index, surface.surface_index);
-            if bakes.contains_key(&key) {
-                continue;
-            }
-            let Some(partner) =
-                breast_seam_partner(glm, lod_index, surface.surface_index, profile, tuning)
-            else {
-                continue;
-            };
-            let bake = Arc::new(bake_joined_breast_surfaces(
-                surface, partner, lod_index, profile, tuning,
-            )?);
-            bakes.insert(key, Arc::clone(&bake));
-            bakes.insert((lod_index, partner.surface_index), bake);
-        }
-    }
-    Ok(bakes)
 }
 
 pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
@@ -962,8 +424,7 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
     surface: &GlmSurface,
     two_sided: bool,
     jiggle_profile: Option<&JiggleProfile>,
-    jiggle_remesh: JiggleRemeshTuning,
-    joined_breast_bake: Option<&BreastBake>,
+    body: BodyBake<'_>,
     scalp_hair: bool,
 ) -> Result<Arc<Ghoul2GpuMeshSource>, String> {
     if surface.vertices.len() != surface.texcoords.len() {
@@ -974,99 +435,75 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
             surface.texcoords.len()
         ));
     }
-    let mut vertices = Vec::with_capacity(surface.vertices.len());
-    for vertex_index in 0..surface.vertices.len() {
-        vertices.push(gpu_vertex_from_glm(
-            surface,
-            vertex_index,
-            jiggle_profile,
-            lod_index,
-        )?);
-    }
-
-    let cpu_indices = append_surface_indices(surface, two_sided)?;
-    let base_vertices = Arc::new(vertices.clone());
-    let promote = jiggle_profile.is_some_and(|profile| {
-        profile.gpu_supported() && profile.affects_surface(lod_index, surface.surface_index)
-    });
-    let (vertices, mut indices) = if promote {
-        // Promote only the front winding; append mirrored triangles afterwards
-        // for the rare two-sided material so midpoint topology is shared.
-        let front_count = surface.triangles.len() * 3;
-        let profile = jiggle_profile.expect("promoted jiggle mesh requires profile");
-        let promotion = promote_jiggle_mesh(
-            &vertices,
-            &cpu_indices[..front_count],
-            profile,
-            jiggle_remesh,
-            lod_index,
-        );
-        let (mut vertices, mut promoted) = promotion.geometry;
-        if let Some(baked) = joined_breast_bake.filter(|baked| {
-            vertices
-                .iter()
-                .all(|vertex| baked.contains_key(&breast_bind_key(vertex)))
-        }) {
-            // Only the baked geometry changes. UVs, skin and motion bindings
-            // stay on the existing reduced draw vertices.
-            for vertex in &mut vertices {
-                let &(position, normal) = &baked[&breast_bind_key(vertex)];
-                vertex.position = position;
-                vertex.normal = normal;
-            }
-        } else if let Some((mut reference_vertices, reference_indices)) = promotion.breast_reference
-        {
-            let keys = reference_vertices
-                .iter()
-                .map(breast_bind_key)
-                .collect::<Vec<_>>();
-            inflate_jiggle_mass(
-                &mut reference_vertices,
-                &reference_indices,
-                profile,
-                jiggle_remesh,
-            );
-            let baked = keys
-                .into_iter()
-                .zip(reference_vertices.iter())
-                .map(|(key, vertex)| (key, (vertex.position, vertex.normal)))
-                .collect::<HashMap<_, _>>();
-            // Retained midpoint geometry makes every key present. Keep a
-            // regular bake fallback for unusual authored seam/normal variants.
-            if !vertices
-                .iter()
-                .all(|vertex| baked.contains_key(&breast_bind_key(vertex)))
-            {
-                inflate_jiggle_mass(&mut vertices, &promoted, profile, jiggle_remesh);
-            } else {
-                for vertex in &mut vertices {
-                    let &(position, normal) = &baked[&breast_bind_key(vertex)];
-                    vertex.position = position;
-                    vertex.normal = normal;
-                }
-            }
-        } else {
-            inflate_jiggle_mass(&mut vertices, &promoted, profile, jiggle_remesh);
-        }
-        if two_sided {
-            let promoted_front = promoted.len();
-            for triangle in 0..promoted_front / 3 {
-                let base = triangle * 3;
-                promoted.extend_from_slice(&[
-                    promoted[base],
-                    promoted[base + 2],
-                    promoted[base + 1],
-                ]);
-            }
-        }
-        (vertices, promoted)
-    } else {
-        (vertices, cpu_indices.clone())
+    let gpu_vertices = |surface: &GlmSurface| {
+        (0..surface.vertices.len())
+            .map(|index| gpu_vertex_from_glm(surface, index, jiggle_profile, lod_index))
+            .collect::<Result<Vec<_>, _>>()
     };
+    let base_vertices = Arc::new(gpu_vertices(surface)?);
+    let cpu_indices = append_surface_indices(surface, two_sided)?;
+    let front = &cpu_indices[..surface.triangles.len() * 3];
 
-    // Keep capacity tight after midpoint generation; these Arcs live with the
-    // model asset for its whole residency.
-    indices.shrink_to_fit();
+    // Same surface before the size sliders moved it, if they did.
+    let unsized_surface = body.size.and_then(|(field, glm)| {
+        let before = glm
+            .lods
+            .get(lod_index)?
+            .surfaces
+            .iter()
+            .find(|before| before.surface_index == surface.surface_index)?;
+        before
+            .vertices
+            .iter()
+            .zip(&surface.vertices)
+            .any(|(before, after)| before.position != after.position)
+            .then_some((field, before))
+    });
+    let promoted = match jiggle_profile {
+        Some(profile)
+            if unsized_surface.is_some()
+                || profile.gpu_supported() && profile.affects_surface(lod_index, surface.surface_index) =>
+        {
+            let motion = |vertex: &Ghoul2GpuVertex| {
+                if vertex.jiggle_region == u32::MAX {
+                    0.0
+                } else {
+                    profile.promotion_weight(vertex.jiggle_region, vertex.jiggle_weight, vertex.position[2])
+                }
+            };
+            if let Some((field, before)) = unsized_surface {
+                let source = gpu_vertices(before)?;
+                let near = std::cell::RefCell::new(Vec::new());
+                let moved = |vertex: &Ghoul2GpuVertex| {
+                    size_displacement(field, profile, vertex, &mut near.borrow_mut()).length()
+                };
+                let peak = source.iter().map(moved).fold(0.0f32, f32::max).max(0.05);
+                promote_mesh(&source, front, lod_index, |vertex| motion(vertex).max(moved(vertex) / peak)).map(
+                    |(mut vertices, indices)| {
+                        resize_promoted_mesh(&mut vertices, &indices, &base_vertices, field, profile);
+                        (vertices, indices)
+                    },
+                )
+            } else {
+                promote_mesh(&base_vertices, front, lod_index, motion)
+            }
+        }
+        _ => None,
+    };
+    let sized = unsized_surface.is_some() && promoted.is_some();
+    // Append mirrored triangles after promotion for the rare two-sided
+    // material, so both windings share the new vertices.
+    let promoted = promoted.map(|(vertices, mut indices)| {
+        if two_sided {
+            for base in (0..indices.len()).step_by(3) {
+                indices.extend_from_slice(&[indices[base], indices[base + 2], indices[base + 1]]);
+            }
+        }
+        // These live with the model asset for its whole residency.
+        indices.shrink_to_fit();
+        (vertices, indices)
+    });
+
     let qpath = model_qpath.replace('\\', "/").to_ascii_lowercase();
     // The renderer keeps meshes by key: an updated download needs a new one.
     let download = jka_assets::downloaded::serial(&qpath)
@@ -1078,36 +515,18 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
         if two_sided { "#twosided" } else { "" },
     ));
     let base_key = if scalp_hair { Arc::<str>::from(format!("{base_key}#hair_scalp_v1")) } else { base_key };
-    let base_key = if jiggle_remesh.body_shape.is_neutral() && jiggle_remesh.body_details.is_neutral() {
-        base_key
-    } else {
-        Arc::<str>::from(format!("{base_key}#profile_universal_v1_{:016x}",
-            jka_assets::body_shape::anny::fingerprint(jiggle_remesh.body_shape, jiggle_remesh.body_details)))
-    };
-    let key = if promote {
-        Arc::<str>::from(format!(
-            "{base_key}#jiggle_source_skin_guard_v1{}#rb{:08x}#rt{:08x}#gb{:08x}#gt{:08x}#bs{:08x}#gs{:08x}",
-            if joined_breast_bake.is_some() { "#breast_joined_v1" } else { "" },
-            jiggle_remesh.breast_bottom_z.to_bits(),
-            jiggle_remesh.breast_top_z.to_bits(),
-            jiggle_remesh.glute_bottom_z.to_bits(),
-            jiggle_remesh.glute_top_z.to_bits(),
-            jiggle_remesh.breast_size.to_bits(),
-            jiggle_remesh.glute_size.to_bits(),
-        ))
-    } else {
-        Arc::clone(&base_key)
-    };
-    let vertices = if promote {
-        Arc::new(vertices)
-    } else {
-        Arc::clone(&base_vertices)
+    let base_key = match body.key {
+        Some(body) => Arc::<str>::from(format!("{base_key}#body_v2_{body:016x}")),
+        None => base_key,
     };
     let cpu_indices = Arc::new(cpu_indices);
-    let indices = if promote {
-        Arc::new(indices)
-    } else {
-        Arc::clone(&cpu_indices)
+    let (key, vertices, indices) = match promoted {
+        Some((vertices, indices)) => (
+            Arc::<str>::from(format!("{base_key}#promoted_v2")),
+            Arc::new(vertices),
+            Arc::new(indices),
+        ),
+        None => (Arc::clone(&base_key), Arc::clone(&base_vertices), Arc::clone(&cpu_indices)),
     };
     Ok(Arc::new(Ghoul2GpuMeshSource {
         ao_groups: std::sync::OnceLock::new(),
@@ -1117,6 +536,7 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
         key,
         vertices,
         indices,
+        sized,
     }))
 }
 
@@ -1126,8 +546,7 @@ pub(in crate::cgame::player_presenter) fn build_lod_gpu_meshes(
     surface_index: usize,
     two_sided: bool,
     jiggle_profile: Option<&JiggleProfile>,
-    jiggle_remesh: JiggleRemeshTuning,
-    joined_breast_bakes: &JoinedBreastBakes,
+    body: BodyBake<'_>,
     scalp_hair: bool,
 ) -> Result<Vec<Option<Arc<Ghoul2GpuMeshSource>>>, String> {
     glm.lods
@@ -1144,10 +563,7 @@ pub(in crate::cgame::player_presenter) fn build_lod_gpu_meshes(
                         surface,
                         two_sided,
                         jiggle_profile,
-                        jiggle_remesh,
-                        joined_breast_bakes
-                            .get(&(lod_index, surface_index))
-                            .map(Arc::as_ref),
+                        body,
                         scalp_hair,
                     )
                 })
@@ -1219,8 +635,8 @@ pub(in crate::cgame::player_presenter) fn player_model_key(
     let base = format!("{}|{}", info.model_qpath(), info.skin_qpath()).to_ascii_lowercase();
     if info.local_body {
         format!("{base}|body_local")
-    } else if let Some(ref profile) = info.body_wire {
-        format!("{base}|body_v1_{:016x}", profile.fingerprint())
+    } else if let Some(body) = info.body_wire.and_then(|wire| wire.to_tuning().fingerprint()) {
+        format!("{base}|body_v2_{body:016x}")
     } else {
         format!("{base}|body_default")
     }
@@ -1249,45 +665,48 @@ pub(in crate::cgame::player_presenter) fn static_model_key(
 }
 
 #[cfg(test)]
-mod source_morph_tests {
+mod promotion_tests {
     use super::*;
 
-    fn point(position: [f32; 3], bone: u32, glute: bool) -> Ghoul2GpuVertex {
-        Ghoul2GpuVertex {
-            position,
-            normal: [0.0, 1.0, 0.0],
-            uv: [0.0, 0.0],
-            bone_indices: [bone, 0, 0, 0],
-            weights: [1.0, 0.0, 0.0, 0.0],
-            weight_count: 1,
-            jiggle_region: if glute { 0 } else { u32::MAX },
-            jiggle_weight: if glute { 1.0 } else { 0.0 },
-            jiggle_coord: 0.0,
+    fn grid(size: usize) -> (Vec<Ghoul2GpuVertex>, Vec<u32>) {
+        let vertices = (0..size * size)
+            .map(|i| {
+                let (x, z) = ((i % size) as f32, (i / size) as f32);
+                let mut vertex: Ghoul2GpuVertex = bytemuck::Zeroable::zeroed();
+                vertex.position = [x, 0.0, z];
+                vertex.normal = [0.0, -1.0, 0.0];
+                vertex.weights[0] = 1.0;
+                vertex.weight_count = 1;
+                vertex.jiggle_region = u32::MAX;
+                vertex
+            })
+            .collect();
+        let mut indices = Vec::new();
+        for z in 0..size - 1 {
+            for x in 0..size - 1 {
+                let i = (z * size + x) as u32;
+                let up = i + size as u32;
+                indices.extend_from_slice(&[i, i + 1, up, i + 1, up + 1, up]);
+            }
         }
+        (vertices, indices)
     }
 
     #[test]
-    fn positive_glute_size_does_not_move_nearby_hand_on_a_shared_source_surface() {
-        let profile = JiggleProfile::source_size_test_profile();
-        // Different triangles on one mesh. The hand occupies the same volume
-        // as the glute at bind pose, but has unrelated GLA skin weights.
-        let mut vertices = vec![
-            point([2.98403537, 3.70633138, 40.7899405], 0, true),
-            point([3.4, 3.6, 40.5], 0, true),
-            point([2.7, 3.9, 40.0], 0, true),
-            point([3.02, 3.76, 40.73], 1, false),
-            point([3.45, 3.65, 40.45], 1, false),
-            point([2.75, 3.95, 39.95], 1, false),
-        ];
-        let original = vertices.iter().map(|v| v.position).collect::<Vec<_>>();
-        let indices = [0, 1, 2, 3, 4, 5];
-        let tuning = JiggleRemeshTuning { glute_size: 4.0, ..Default::default() };
-        inflate_jiggle_mass(&mut vertices, &indices, &profile, tuning);
-        assert!(vertices[..3].iter().zip(&original[..3]).any(|(v, p)| v.position != *p),
-            "hip-skinned points should still respond to the size slider");
-        for i in 3..6 {
-            assert_eq!(vertices[i].position, original[i], "hand vertex {i} must remain fixed");
+    fn promotion_keeps_authored_vertices_open_edges_and_the_budget() {
+        let (vertices, indices) = grid(9);
+        let everywhere = promote_mesh(&vertices, &indices, 0, |_| 1.0);
+        let middle = |v: &Ghoul2GpuVertex| 1.0 - ((v.position[0] - 4.0).hypot(v.position[2] - 4.0) / 3.0).min(1.0);
+        let local = promote_mesh(&vertices, &indices, 0, middle).unwrap();
+        assert!(everywhere.is_none_or(|(_, promoted)| promoted.len() <= indices.len() * PROMOTION_BUDGET));
+        assert!(local.1.len() > indices.len() && local.1.len() <= indices.len() * PROMOTION_BUDGET);
+        for (before, after) in vertices.iter().zip(&local.0) {
+            assert_eq!(before.position, after.position);
         }
+        let border = |p: [f32; 3]| [p[0], p[2]].iter().any(|&v| v == 0.0 || v == 8.0);
+        assert!(local.0[vertices.len()..].iter().all(|v| !border(v.position)));
+        assert!(promote_mesh(&vertices, &indices, 2, middle).is_none());
+        assert!(promote_mesh(&vertices, &indices, 0, |_| 0.0).is_none());
     }
 }
 

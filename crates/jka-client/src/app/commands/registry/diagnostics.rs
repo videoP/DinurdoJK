@@ -870,6 +870,24 @@ commands! {
         CommandResult::Handled
     }
 
+    cmd_sabermarktest ["sabermarktest"] ("sabermarktest [seconds]", "Cut an arc into the wall in view with a scripted blade, then hold it there. Needs r_saberMarks enhanced. Default 5 seconds.", CommandScope::Always) |self, command| {
+        let seconds = match command.split_whitespace().nth(1).map(str::parse::<f32>) {
+            None => 5.0,
+            Some(Ok(seconds)) if seconds > 0.0 => seconds,
+            Some(_) => { self.push_console_line("usage: sabermarktest [seconds]"); return CommandResult::Handled; }
+        };
+        if self.video.saber_marks != crate::ui::SaberMarkMode::Enhanced {
+            self.push_console_line("^3[SABER MARKS]^7 Set r_saberMarks enhanced first");
+            return CommandResult::Handled;
+        }
+        let eye = crate::scene::jka_position(self.camera.position.to_array());
+        let forward = crate::scene::jka_position(self.camera.forward().to_array());
+        let started = self.game_session.as_mut().filter(|_| !self.front_end)
+            .is_some_and(|session| session.weapon_fx.start_saber_mark_test(eye, forward, seconds));
+        self.push_console_line(if started { "^3[SABER MARKS]^7 Cutting" } else { "^3[SABER MARKS]^7 No loaded map or no wall in view" });
+        CommandResult::Handled
+    }
+
     cmd_ninjafire ["ninjafire", ] ("ninjafire [bonfire|candle|torch|logfire] [distance]", "Place a Fluid Ninja flame along the view in a loaded map. Aim at the desired source point. Distance defaults to 96 map units.", CommandScope::Always) |self, command| {
         if !jka_ninja::INCLUDED {
             self.push_console_line("^3[NINJA FIRE]^7 Fluid Ninja is not included in this build".to_owned());

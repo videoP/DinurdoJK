@@ -111,13 +111,14 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:DINURDOJK_NWH_SOURCE_B64)) {
             throw 'Missing release-signing Environment secret DINURDOJK_NWH_SOURCE_B64.'
           }
-          $relativePath = 'crates/jka-client-core/src/net/nwh_private.rs'
+          $relativePath = 'crates/jka-client-game/src/net/nwh_private.rs'
           if (Test-Path -LiteralPath $relativePath) {
             throw 'Private NWH source unexpectedly exists in repository checkout.'
           }
           $fileBytes = [Convert]::FromBase64String($env:DINURDOJK_NWH_SOURCE_B64.Trim())
           if ($fileBytes.Length -eq 0) { throw 'Empty private NWH source.' }
-          New-Item -ItemType Directory -Force (Split-Path $relativePath -Parent) | Out-Null
+          # Do not create the folder: it is tracked, so a missing one means the
+          # module moved, and this step must fail instead of building without it.
           $absolutePath = Join-Path (Get-Location).Path $relativePath
           [System.IO.File]::WriteAllBytes($absolutePath, $fileBytes)
           # No source content or key material is printed to Actions logs.
@@ -680,7 +681,7 @@ jobs:
           source = os.environ.get('DINURDOJK_NWH_SOURCE_B64', '').strip()
           if not source:
               raise SystemExit('Missing release-signing Environment secret DINURDOJK_NWH_SOURCE_B64')
-          path = Path('crates/jka-client-core/src/net/nwh_private.rs')
+          path = Path('crates/jka-client-game/src/net/nwh_private.rs')
           if path.exists():
               raise SystemExit('Private module unexpectedly exists')
           path.write_bytes(base64.b64decode(source, validate=True))
@@ -923,7 +924,7 @@ jobs:
           source = os.environ.get('DINURDOJK_NWH_SOURCE_B64', '').strip()
           if not source:
               raise SystemExit('Missing release-signing Environment secret DINURDOJK_NWH_SOURCE_B64')
-          path = Path('crates/jka-client-core/src/net/nwh_private.rs')
+          path = Path('crates/jka-client-game/src/net/nwh_private.rs')
           if path.exists():
               raise SystemExit('Private NWH file unexpectedly exists')
           path.write_bytes(base64.b64decode(source, validate=True))

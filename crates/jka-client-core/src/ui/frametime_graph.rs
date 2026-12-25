@@ -23,8 +23,9 @@ pub struct FrameGraphSummary {
     pub frozen: bool,
     pub cpu: Option<[f64; 5]>,
     pub shader: Option<crate::runtime::WorldShaderPrograms>,
-    pub world_draws: Option<u32>,
+    pub scene: Option<crate::performance::SceneCounts>,
     pub pipeline_counts: Option<(u32, u32)>,
+    /// `r_cullDebug` counts.
     pub cull: Option<[u32; 5]>,
     /// Measured hardware VS invocations / clipped primitives / FS invocations.
     /// Scope is the first primary BSP render pass (NOT all world passes).
@@ -105,7 +106,7 @@ fn graph_strip(
     shadow_text(p, [g[0], y, g[2] * 0.4, row_h], &title, LABEL, c.bright, false);
     let legend_w: f32 = PHASES.iter().map(|(name, _)| swatch + 6.0 * s + p.width(name, LABEL) + 18.0 * s).sum::<f32>() - 18.0 * s;
     let mut lx = g[0] + g[2] - legend_w;
-    for (name, color) in PHASES {
+    for (name, color) in po::STACK.map(|i| PHASES[i]) {
         let box_y = y + (row_h - swatch) * 0.5;
         p.fill([lx - 1.0, box_y - 1.0, swatch + 2.0, swatch + 2.0], [0.0, 0.0, 0.0, 0.8]);
         p.fill([lx, box_y, swatch, swatch], color);
@@ -138,8 +139,8 @@ fn graph_strip(
         let visible = (frame_ms.max(0.0) * px_per_ms).clamp(1.0, lane_h);
         let ceiling = cpu_bottom - visible;
         let mut top = cpu_bottom;
-        for (j, phase) in phases.iter().enumerate() {
-            let length = (phase.max(0.0) * px_per_ms).min(top - ceiling);
+        for j in po::STACK {
+            let length = (phases[j].max(0.0) * px_per_ms).min(top - ceiling);
             if length <= 0.0 {
                 continue;
             }
@@ -165,7 +166,7 @@ fn graph_strip(
         let age = history.gpu.readback_age_ms.map_or_else(|| "--".to_owned(), |v| format!("{v:.0}"));
         shadow_text(p, [g[0], label_y, g[2], SMALL_LINE * s],
             &format!("GPU frame, by readback time. Scale {} ms, age {age} ms", fmt_ms(gpu_axis)),
-            size::MICRO, c.dim, false);
+            size::MICRO, GPU_COLOR, false);
         let gpu_top = label_y + SMALL_LINE * s;
         let gpu_h = (bottom - gpu_top).max(1.0);
         p.fill([g[0], bottom - 1.0, g[2], 1.0], alpha(GPU_COLOR, 0.35));
@@ -190,7 +191,7 @@ fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Optio
         p.pane_title([x, y, w, TITLE_H * s], "RENDERER", if sm.frozen { "FROZEN · ASYNC · 30 HZ" } else { "ASYNC · 30 HZ" });
         y += TITLE_H * s + 2.0 * s;
 
-        subhead(p, [x, y, w, SMALL_LINE * s], "GPU PASSES MS · INCLUSIVE, NOT ADDITIVE");
+        subhead(p, [x, y, w, SMALL_LINE * s], "GPU PASSES MS · INCLUSIVE, NOT ADDITIVE", GPU_COLOR);
         y += SMALL_LINE * s;
         if let Some(passes) = gpu {
             let col_w = w / 4.0;
@@ -207,7 +208,7 @@ fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Optio
         }
         y += 4.0 * s;
 
-        subhead(p, [x, y, w, SMALL_LINE * s], "FRAME AND WORLD");
+        subhead(p, [x, y, w, SMALL_LINE * s], "FRAME AND WORLD", c.dim);
         y += SMALL_LINE * s;
         let mut rows: Vec<(&str, String)> = Vec::with_capacity(11);
         let d = sm.history.distribution;
@@ -223,12 +224,17 @@ fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Optio
         if let Some(shader) = sm.shader {
             let [general, special, minimal, shared, generated] = shader.binds;
             rows.push(("SHADER", format!("MODE {}/{} · BATCHES {} · PSOS GEN {} SPEC {}",
-                shader.requested, shader.active, sm.world_draws.unwrap_or_default(),
+                shader.requested, shader.active, sm.scene.unwrap_or_default().world_draws,
                 sm.pipeline_counts.map_or(0, |v| v.0), sm.pipeline_counts.map_or(0, |v| v.1))));
             rows.push(("BINDS", format!("GEN {general} · SPEC {special} · MIN {minimal} · SHARED {shared} · GENERATED {generated}")));
         }
+        if let Some(scene) = sm.scene {
+            rows.push(("SCENE", format!("WORLD TRI {} · MODEL TRI {} · CULLED PVS {} · VIEW {}", fmt_count(scene.world_triangles),
+                fmt_count(scene.model_triangles), scene.culled_pvs,
+                scene.culled_view.map_or_else(|| "ON GPU".to_owned(), |n| n.to_string()))));
+        }
         if let Some([visible, frustum, hiz, pvs, area]) = sm.cull {
-            rows.push(("CULL", format!("VIS {visible} · FRUSTUM {frustum} · HI-Z {hiz} · PVS {pvs} · AREA {area}")));
+            rows.push(("CULL DEBUG", format!("VIS {visible} · FRUSTUM {frustum} · HI-Z {hiz} · PVS {pvs} · AREA {area}")));
         }
         rows.push(("PRIMARY BSP", match sm.bsp {
             Some((mode, [vs, tris, fs])) => {
@@ -236,7 +242,7 @@ fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Optio
                 format!("MODE {mode} · VS {} · TRI {} · FS {} · {:.2}× SCREEN",
                     fmt_count(vs), fmt_count(tris), fmt_count(fs), fs as f64 / screen)
             }
-            None => "PIPELINE STATS -- · UNSUPPORTED OR WAITING".to_owned(),
+            None => "PIPELINE STATS -- · NOT MEASURED IN THIS BLEND MODE, OR WAITING".to_owned(),
         }));
         if let Some(([vs, tris, fs], passed)) = sm.ocean {
             let ratio = if passed > 0 { format!("{:.2}×", fs as f64 / passed as f64) } else { "--".to_owned() };

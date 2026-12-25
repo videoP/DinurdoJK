@@ -186,8 +186,11 @@ impl PartialEq for BakedFxMesh {
 pub enum LightningContact {
     Cast(u32),
     WideCast(u32),
+    /// An overlapping wide cast already supplied this caster's visible
+    /// strands. Keep the draw slot so other FX indices stay valid.
+    Covered,
     Surface { normal: [f32; 3], material: StrikeMaterial, tips: [([f32; 3], StrikeMaterial); 3] },
-    Player { tips: [[f32; 3]; 3] },
+    Player { tips: [[f32; 3]; 3], group: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,8 +241,8 @@ pub enum FxDraw {
     /// shape to connect the current blade base/tip to the previous sample.
     Quad { positions: [[f32; 3]; 4], uvs: [[f32; 2]; 4], rgba: [u8; 4], shader: Arc<str> },
     /// Arbitrary indexed two-sided mesh with per-vertex colour. This is used by
-    /// smooth cosmetic FX that need more than a quad (for example enhanced
-    /// saber melt relief) without adding a bespoke renderer hot path.
+    /// smooth cosmetic FX that need more than a quad without adding
+    /// a bespoke renderer hot path.
     Mesh {
         positions: Vec<[f32; 3]>,
         uvs: Vec<[f32; 2]>,
@@ -248,8 +251,8 @@ pub enum FxDraw {
         shader: Arc<str>,
     },
     /// Opaque, depth-writing relief mesh with real normals and no texture (vertex
-    /// colour only). `lighting_origin` picks the BSP light-grid sample. Used by
-    /// the enhanced saber melt so raised slag is shaded by the scene lights.
+    /// colour only). `lighting_origin` picks the BSP light-grid sample. Used
+    /// for cosmetic relief that the scene lights must shade.
     LitMesh {
         positions: Vec<[f32; 3]>,
         normals: Vec<[f32; 3]>,

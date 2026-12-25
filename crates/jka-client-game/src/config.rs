@@ -559,7 +559,14 @@ pub fn load_client_presentation_settings(
                 "r_blueWaterTransparency", "r_blueWaterWaterColor", "r_blueWaterFogColor", "r_blueWaterPrepareGodotMesh", "r_oceanBackend",
                 "cg_emoteCubic", "r_jiggleSolver", "r_jiggleJPStiffness", "r_jiggleJPDrag", "r_jiggleJPAirDrag",
                 "r_jiggleJPStretch", "r_jiggleJPSoften", "r_jiggleJPGravity", "r_lavaWake", "r_lavaWakeNoise",
-                "r_lavaClipmap", "r_lavaDynamicUpdates", "r_glassStyle", "r_glassWaviness", "r_glassAnimationSpeed"]
+                "r_lavaClipmap", "r_lavaDynamicUpdates", "r_glassStyle", "r_glassWaviness", "r_glassAnimationSpeed",
+                "r_bodyAnny", "r_bodyAging", "r_bodyProportions", "r_jiggleStrength", "r_jiggleStiffness", "r_jiggleDamping",
+                "r_jiggleBreastStrength", "r_jiggleGluteStrength", "r_jiggleStomachStrength",
+                "r_jiggleBreastStiffness", "r_jiggleGluteStiffness", "r_jiggleStomachStiffness",
+                "r_jiggleBreastDamping", "r_jiggleGluteDamping", "r_jiggleStomachDamping",
+                "r_jiggleGluteCoverageHeight", "r_jiggleGluteLift", "r_jiggleLocomotion", "r_jiggleImpulseCap", "r_jiggleSwirl",
+                "r_jiggleBreastRemeshBottomZ", "r_jiggleBreastRemeshTopZ", "r_jiggleGluteRemeshBottomZ",
+                "r_jiggleGluteRemeshTopZ", "r_jiggleGluteJiggleBottomZ", "r_jiggleGluteJiggleTopZ"]
                 .iter().any(|name| assignment.name.eq_ignore_ascii_case(name))
         {
             continue;
@@ -599,10 +606,22 @@ pub fn load_video_settings(primary: &Path) -> VideoSettings {
 
     let mut context = cvars::VideoLoadState::default();
     let text = strip_cfg_comments(&text);
+    let mut legacy_aging = None;
+    let mut has_age = false;
     for assignment in config_assignments(&text) {
+        if assignment.name.eq_ignore_ascii_case("r_bodyAging") {
+            legacy_aging = assignment.value.trim().parse::<f32>().ok().filter(|v| v.is_finite());
+            continue;
+        }
+        has_age |= assignment.name.eq_ignore_ascii_case("r_bodyAge");
         if let Some(def) = crate::registry_catalog::catalog().definition(&assignment.name) {
             def.load_video(&mut settings, &assignment.value, &mut context);
         }
+    }
+    // The one-sided slider used 0 for the authored body. A centered age wins
+    // over it regardless of the order of assignments in the config.
+    if let Some(aging) = legacy_aging.filter(|_| !has_age) {
+        settings.body_age = 0.5 + 0.5 * aging.clamp(0.0, 1.0);
     }
     // Legacy configs saved a separate on/off flag followed by a nonzero
     // strength even when disabled. Preserve that OFF state during migration,
@@ -1512,6 +1531,22 @@ mod tests {
     }
 
     #[test]
+    fn centered_age_migrates_one_sided_aging() {
+        let path = std::env::temp_dir().join(format!("jka-age-{}.cfg", std::process::id()));
+        for (cfg, expected) in [
+            ("seta r_bodyAging 0", 0.5),
+            ("seta r_bodyAging 0.5", 0.75),
+            ("seta r_bodyAging 1", 1.0),
+            ("seta r_bodyAge 0.25\nseta r_bodyAging 1", 0.25),
+            ("seta r_bodyAging 1\nseta r_bodyAge 0", 0.0),
+        ] {
+            std::fs::write(&path, cfg).unwrap();
+            assert_eq!(load_video_settings(&path).body_age, expected, "{cfg}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn legacy_csm_shadow_modes_migrate_to_realistic() {
         use crate::ui::DynamicShadowsMode;
         let path = std::env::temp_dir().join(format!(
@@ -1974,8 +2009,7 @@ mod tests {
                 "seta cg_thirdPersonSpecialCam \"1\"\n",
                 "seta cg_thirdPersonTargetDamp \"0.61\"\n",
                 "seta cg_thirdPersonVertOffset \"21\"\n",
-                "seta cg_drawCrosshair \"7\"\n",
-                "seta cg_crosshairImage \"99\"\n",
+                "seta cg_drawCrosshair \"99\"\n",
                 "seta cg_crosshairSize \"36\"\n",
                 "seta cg_crosshairColor \"64 128 255 200\"\n",
                 "seta cg_hudHealth \"bl 40 -72 1.25\"\n",
@@ -2015,9 +2049,8 @@ mod tests {
         assert!(loaded.third_person.special_cam);
         assert!((loaded.third_person.target_damp - 0.61).abs() < 1e-6);
         assert!((loaded.third_person.vert_offset - 21.0).abs() < 1e-6);
-        assert_eq!(loaded.crosshair.style, crate::ui::CROSSHAIR_STYLE_LINE);
-        // An out-of-range image id is clamped to the last image crosshair.
-        assert_eq!(loaded.crosshair.image, crate::ui::CROSSHAIR_IMAGE_COUNT);
+        // An out-of-range value is clamped to the last crosshair.
+        assert_eq!(loaded.crosshair.style, crate::ui::CROSSHAIR_STYLE_MAX);
         assert!((loaded.crosshair.size - 36.0).abs() < 1e-6);
         assert_eq!(loaded.crosshair.color, [64, 128, 255, 200]);
         assert_eq!(
@@ -2071,7 +2104,6 @@ mod tests {
         presentation.third_person.target_damp = 0.7;
         presentation.third_person.vert_offset = 18.0;
         presentation.crosshair.style = 4;
-        presentation.crosshair.image = 7;
         presentation.crosshair.size = 32.0;
         presentation.crosshair.color = [20, 140, 255, 210];
         presentation.hud_layout.health = HudElementLayout {
@@ -2123,7 +2155,6 @@ mod tests {
         assert!(text.contains("seta cg_thirdPersonTargetDamp \"0.700\""));
         assert!(text.contains("seta cg_thirdPersonVertOffset \"18.000\""));
         assert!(text.contains("seta cg_drawCrosshair \"4\""));
-        assert!(text.contains("seta cg_crosshairImage \"7\""));
         assert!(text.contains("seta cg_crosshairSize \"32.000\""));
         assert!(text.contains("seta cg_crosshairColor \"20 140 255 210\""));
         assert!(text.contains("seta cg_hudHealth \"tl 48.000 64.000 1.250 1.000 1.000\""));

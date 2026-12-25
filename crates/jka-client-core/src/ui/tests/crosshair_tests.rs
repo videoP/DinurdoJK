@@ -67,7 +67,7 @@ fn dot_crosshair_is_circular_and_exactly_centered() {
         build_crosshair(
             &mut vertices,
             CrosshairSettings {
-                style: 2,
+                style: CROSSHAIR_SHAPE_BASE + 2,
                 size: 24.0,
                 color: [255, 255, 255, 255],
                 ..CrosshairSettings::default()
@@ -134,8 +134,7 @@ fn image_crosshair_is_a_centered_atlas_quad() {
     let (width, height) = (1280_u32, 720_u32);
     let mut vertices = Vec::new();
     let crosshair = CrosshairSettings {
-        style: 1,
-        image: 3,
+        style: 2,
         size: 32.0,
         size_scale: false,
         ..CrosshairSettings::default()
@@ -151,7 +150,7 @@ fn image_crosshair_is_a_centered_atlas_quad() {
     assert!(((min_x + max_x) * 0.5 - width as f32 * 0.5).abs() < 0.01);
     assert!(((min_y + max_y) * 0.5 - height as f32 * 0.5).abs() < 0.01);
 
-    // Image 3 is the third crosshair, after the two lagometer cells.
+    // Value 2 is `crosshairc`, the third image, after the two lagometer cells.
     let (uv0, uv1) = icon_cell_uv(ICON_CROSSHAIR_BASE + 2);
     let u_min = vertices
         .iter()
@@ -165,18 +164,13 @@ fn image_crosshair_is_a_centered_atlas_quad() {
 }
 
 #[test]
-fn image_zero_and_out_of_range_fall_back_to_the_shape() {
-    for image in [0, CROSSHAIR_IMAGE_COUNT + 1] {
-        let mut vertices = Vec::new();
-        let crosshair = CrosshairSettings {
-            style: 2,
-            image,
-            ..CrosshairSettings::default()
-        };
-        build_crosshair(&mut vertices, crosshair, None, None, 1.0, 1280, 720);
-        assert!(vertices.iter().all(|vertex| vertex.textured == 0.0));
-        assert_eq!(vertices.len(), 16 * 3);
-    }
+fn crosshair_values_follow_the_stock_image_numbering() {
+    let index = |style| CrosshairSettings { style, ..CrosshairSettings::default() }.image_index();
+    assert_eq!(index(0), None);
+    assert_eq!(index(1), Some(1));
+    assert_eq!(index(9), Some(9));
+    assert_eq!(index(10), Some(0));
+    assert_eq!(index(CROSSHAIR_SHAPE_BASE + 1), None);
 }
 
 #[test]
@@ -210,7 +204,6 @@ fn line_shape_forces_static_without_changing_the_archived_dynamic_preference() {
     for saved_mode in [0, 1, 2] {
         let mut crosshair = CrosshairSettings {
             style: CROSSHAIR_STYLE_LINE,
-            image: 0,
             dynamic: saved_mode,
             ..CrosshairSettings::default()
         };
@@ -218,13 +211,7 @@ fn line_shape_forces_static_without_changing_the_archived_dynamic_preference() {
         assert_eq!(crosshair.effective_dynamic_mode(), 0);
         assert_eq!(crosshair.dynamic, saved_mode);
 
-        // An explicitly selected stock image is not the line shape.
-        crosshair.image = 1;
-        assert!(!crosshair.is_line_shape());
-        assert_eq!(crosshair.effective_dynamic_mode(), saved_mode);
-
-        // Switching back to an ordinary shape restores the saved mode.
-        crosshair.image = 0;
+        // Switching back to another crosshair restores the saved mode.
         crosshair.style = 1;
         assert!(!crosshair.is_line_shape());
         assert_eq!(crosshair.effective_dynamic_mode(), saved_mode);

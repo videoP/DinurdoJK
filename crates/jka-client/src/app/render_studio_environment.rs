@@ -248,7 +248,6 @@ impl App {
         v.acid_rain_fog = d.acid_rain_fog;
         v.acid_rain_fumes = d.acid_rain_fumes;
         v.snow_flake_batch = d.snow_flake_batch;
-        v.snow_flake_cull = d.snow_flake_cull;
         v.snow_flake_density = d.snow_flake_density;
         v.snow_ground = d.snow_ground;
         v.snow_ground_color = d.snow_ground_color;

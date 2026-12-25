@@ -51,7 +51,7 @@ pub(super) enum CatalogRequest {
     StudioBspMaps,
     StudioCinematics {token:u64,allow_overrides:bool},
     ProfileIcon { key: String, model: String, skin: String },
-    /// `gfx/2d/crosshair*` thumbnail for the settings picker, by `cg_crosshairImage`.
+    /// `gfx/2d/crosshair*` thumbnail for the settings picker, by letter (1 = `a`).
     CrosshairImage { index: u8 },
     ShaderNames,
     /// `source` is the cache key echoed back; `max_px` bounds the decode.

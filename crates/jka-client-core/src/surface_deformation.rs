@@ -875,11 +875,6 @@ impl SurfaceDeformationGpu {
                 self.upload_world_uniform(queue);
                 return;
             }
-            // TEMP-SNOWEXP
-            if ninja.valid && std::env::var_os("DJK_SNOW_FREEZE").is_some() {
-                static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-                if STARTED.get_or_init(Instant::now).elapsed().as_secs() >= 4 { return; }
-            }
             let composite = ninja.profile.is_composite();
             if !composite && ninja.contacts.is_empty() { return; }
             let next_origin = if composite {

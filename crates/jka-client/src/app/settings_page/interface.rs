@@ -89,11 +89,10 @@ const SWATCHES: [[u8; 3]; 8] = [
     [255, 255, 255], [255, 64, 64], [64, 255, 96], [64, 220, 255],
     [255, 230, 64], [255, 80, 220], [255, 160, 40], [0, 0, 0],
 ];
-/// Crosshair shapes offered (Box, 6, stays valid but is not offered).
-const SHAPES: [(u8, &str); 6] = [
-    (1, "Classic"), (2, "Dot"), (3, "Plus"), (4, "Plus with dot"), (5, "Brackets"),
-    (crate::ui::CROSSHAIR_STYLE_LINE, "Line"),
-];
+/// Drawn crosshair shapes offered after the stock images, as offsets from
+/// `CROSSHAIR_SHAPE_BASE`: classic, dot, plus, plus with dot, brackets and line
+/// (box, 6, stays valid but is not offered).
+const SHAPES: [u8; 6] = [1, 2, 3, 4, 5, 7];
 const DIRECTIONS: [(u32, &str); 6] = [
     (crate::ui::SHELPER_W, "W"), (crate::ui::SHELPER_WA, "WA"), (crate::ui::SHELPER_WD, "WD"),
     (crate::ui::SHELPER_A, "A"), (crate::ui::SHELPER_D, "D"), (crate::ui::SHELPER_CENTER, "Center"),
@@ -206,7 +205,7 @@ impl App {
             "Click a crosshair to use it; click it again to turn the crosshair off.",
             &tiles, selected, self.crosshair, self.strafe_helper.line_width);
         let ch = &self.crosshair;
-        if ch.style == crate::ui::CROSSHAIR_STYLE_LINE && ch.image == 0 {
+        if ch.is_line_shape() {
             rows.cvar_slider("Line width",
                 "Width of the line crosshair. jaPRO draws it with the strafehelper line width, so this also sets the strafehelper lines; Size stretches its length.",
                 "cg_strafeHelperLineWidth", self.strafe_helper.line_width, 0.25, 5.0, 0.05);
@@ -263,21 +262,15 @@ impl App {
 
     /// Crosshair picker tiles (images the assets provide, then shapes) and
     /// the selected one.
-    fn crosshair_tiles(&self) -> (Vec<(u8, u8)>, Option<usize>) {
-        let style = self.crosshair.style;
-        let image = self.crosshair.image;
-        let mut tiles: Vec<(u8, u8)> = (1..=crate::ui::CROSSHAIR_IMAGE_COUNT)
-            .filter(|index| !self.ui_catalog.icons_missing.contains(&Self::crosshair_image_key(*index)))
-            .map(|index| (style.max(1), index))
+    fn crosshair_tiles(&self) -> (Vec<u8>, Option<usize>) {
+        let count = crate::ui::CROSSHAIR_IMAGE_COUNT;
+        // Letter order `a..j`; `a` is value 10, `b` is 1 (`value % 10`).
+        let mut tiles: Vec<u8> = (1..=count)
+            .filter(|number| !self.ui_catalog.icons_missing.contains(&Self::crosshair_image_key(*number)))
+            .map(|number| if number == 1 { count } else { number - 1 })
             .collect();
-        tiles.extend(SHAPES.iter().map(|&(id, _)| (id, 0)));
-        let selected = if style == 0 {
-            None
-        } else if image != 0 {
-            tiles.iter().position(|&(_, tile_image)| tile_image == image)
-        } else {
-            tiles.iter().position(|&(tile_style, tile_image)| tile_image == 0 && tile_style == style)
-        };
+        tiles.extend(SHAPES.iter().map(|shape| crate::ui::CROSSHAIR_SHAPE_BASE + shape));
+        let selected = tiles.iter().position(|&style| style == self.crosshair.style);
         (tiles, selected)
     }
 
@@ -867,23 +860,10 @@ impl App {
             }
             (Crosshair, Value::Index(k)) => {
                 let (tiles, selected) = self.crosshair_tiles();
-                let Some(&(tile_style, tile_image)) = tiles.get(k) else { return };
-                let (style, image) = (self.crosshair.style, self.crosshair.image);
-                // Clicking the active crosshair turns it off; cg_drawCrosshair
-                // stays the on/off switch in every mode.
-                let (next_style, next_image) = if selected == Some(k) {
-                    (0, image)
-                } else if tile_image != 0 {
-                    (style.max(1), tile_image)
-                } else {
-                    (tile_style, 0)
-                };
-                if next_style != style {
-                    set(self, "cg_drawCrosshair", next_style.to_string());
-                }
-                if next_image != image {
-                    set(self, "cg_crosshairImage", next_image.to_string());
-                }
+                let Some(&tile) = tiles.get(k) else { return };
+                // Clicking the active crosshair turns it off.
+                let style = if selected == Some(k) { 0 } else { tile };
+                set(self, "cg_drawCrosshair", style.to_string());
             }
             (LeadMode, Value::Index(k)) => {
                 set(self, "cg_leadIndicator", ["0", "1", "100"].get(k).copied().unwrap_or("0").to_owned());

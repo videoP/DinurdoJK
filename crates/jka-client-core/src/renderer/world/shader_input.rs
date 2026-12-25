@@ -74,10 +74,6 @@ fn report_dx12_stage(label: Option<&str>, stage: &str, entry: &str, bridge: bool
 }
 
 static CACHE_ROOT: OnceLock<PathBuf> = OnceLock::new();
-/// A test build's own cache directory and the player's, which it only reads.
-static SHARED_CACHE: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
-/// SPIR-V and HLSL kept by test builds; their Vulkan cache has its own cap.
-const TEST_BUILD_BYTES: u64 = 40 << 20;
 static SLANG_PIPELINES: AtomicU64 = AtomicU64::new(0);
 static NAGA_PIPELINES: AtomicU64 = AtomicU64::new(0);
 
@@ -232,49 +228,12 @@ fn validate_khronos(words: &[u32]) -> Result<(), String> {
 
 pub(in crate::renderer) fn install_cache_root(base: &Path) -> Result<(), String> {
     let isolated = crate::pipeline_cache::shader_test_root(base)?;
-    let (own, shared) = crate::pipeline_cache::shader_cache_directories(base);
-    if let Some(shared) = shared.filter(|_| isolated.is_none()) {
-        let directory = own.clone();
-        let _ = std::thread::Builder::new().name("test-shader-cache-trim".into())
-            .spawn(move || trim_test_cache(&directory));
-        let _ = SHARED_CACHE.set((own.clone(), shared));
-    }
-    let root = isolated.unwrap_or(own).join("world_spirv");
+    let root = isolated.unwrap_or_else(|| jka_assets::pk3::dinurdojk_cache_directory(base)).join("world_spirv");
     if std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT").is_some() {
         eprintln!("[SHADER PROFILE] isolated world cache={}", root.display());
     }
     let _ = CACHE_ROOT.set(root);
     Ok(())
-}
-
-/// The player's copy of a file in a test build's cache. Read it only.
-fn shared_cache_path(path: &Path) -> Option<PathBuf> {
-    let (own, shared) = SHARED_CACHE.get()?;
-    Some(shared.join(path.strip_prefix(own).ok()?))
-}
-
-/// Delete a test build's oldest shader files past its budget. A file that goes
-/// missing during use is an ordinary cache miss.
-fn trim_test_cache(own: &Path) {
-    let mut folders = vec![own.join("world_spirv"), own.join("world_dx12_hlsl")];
-    let (mut files, mut total) = (Vec::new(), 0);
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
-                folders.push(entry.path());
-            } else {
-                total += meta.len();
-                files.push((meta.modified().ok(), meta.len(), entry.path()));
-            }
-        }
-    }
-    if total <= TEST_BUILD_BYTES { return; }
-    files.sort();
-    for (_, len, path) in files {
-        if total <= TEST_BUILD_BYTES * 3 / 4 { break; }
-        if std::fs::remove_file(path).is_ok() { total -= len; }
-    }
 }
 
 fn hex_id(id: &[u8; 32]) -> String {
@@ -299,10 +258,6 @@ fn read_cache(path: &Path, id: &[u8; 32]) -> Option<Vec<u8>> {
 }
 
 fn read_stage_cache(path: &Path, id: &[u8; 32], linked: Option<&[u8; 32]>) -> Option<(Vec<u8>, bool)> {
-    read_stage_file(path, id, linked).or_else(|| read_stage_file(&shared_cache_path(path)?, id, linked))
-}
-
-fn read_stage_file(path: &Path, id: &[u8; 32], linked: Option<&[u8; 32]>) -> Option<(Vec<u8>, bool)> {
     let _profile = crate::slang_runtime::ShaderProfile::new("spv.read_checksum");
     let mut bytes = std::fs::read(path).ok()?;
     let data_len = bytes.len().checked_sub(32)?;

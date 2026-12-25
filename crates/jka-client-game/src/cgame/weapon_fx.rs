@@ -7,6 +7,7 @@ use super::impact_saber_definition;
 mod storm;
 pub use storm::StormScene;
 use super::{
+    bleeding::{is_bloodless_target, HitBlood},
     custom_saber_rgb, event_presenter::EventDispatchResult, ClientGameState, PresentationEvent,
     PresentedEntity, SABER_BLACK,
 };
@@ -290,8 +291,6 @@ const SABER_GLOW_LIFETIME_MS: i32 = 1_500;
 const SABER_MARK_MAX: usize = 768;
 /// Enhanced mode: minimum spacing of the stock contact spark burst per blade.
 const ENHANCED_SPARK_INTERVAL_MS: i32 = 110;
-/// Enhanced mode: minimum spacing of bubble-pop / droplet-landing sparks.
-const ENHANCED_MELT_SPARK_INTERVAL_MS: i32 = 80;
 const MAX_SABER_BLADES: usize = 8;
 
 // Enhanced marks deliberately remain presentation-only. Rapier is a rigid-body
@@ -1144,6 +1143,31 @@ fn play_effect_type(parm: i32) -> Option<&'static str> {
 
 /// cg_localents.c LE_PUFF: a sprite drifting on TR_LINEAR that fades and
 /// grows over its life.
+/// State of `sabermarktest`.
+#[derive(Clone, Copy, Debug)]
+struct MeltTest {
+    eye: [f32; 3],
+    centre: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    started: i32,
+    duration_ms: i32,
+}
+
+impl MeltTest {
+    /// Offset on the wall, units right and up: the rising arc of the Episode I
+    /// blast door for the first 70 %, then a held blade under it.
+    fn path(t: f32) -> [f32; 2] {
+        const ARC: f32 = 0.70;
+        if t < ARC {
+            let a = (1.0 - t / ARC) * 1.35;
+            [15.0 - 36.0 * a.sin(), 7.0 - 30.0 * (1.0 - a.cos())]
+        } else {
+            [6.0 + (t - ARC) * 5.0, -13.0]
+        }
+    }
+}
+
 /// Stable per-blade id for the melt simulation's contact strokes.
 fn melt_stroke_id(key: SaberTrailKey) -> u32 {
     (u32::from(key.entity_num) << 16) | (u32::from(key.saber_num) << 8) | u32::from(key.blade_num)
@@ -1703,7 +1727,8 @@ pub struct WeaponFx {
     mark_count: usize,
     footprints: FootprintMode,
     melt: SaberMelt,
-    last_melt_spark_ms: i32,
+    melt_scene: Option<std::sync::Arc<crate::saber_melt::MeltScene>>,
+    melt_test: Option<MeltTest>,
     /// OpenJK cg_saberTrail: 0=off, 1=normal, 2=high-frequency/special mode.
     /// WGPU currently renders value 2 with the normal authored blur material
     /// rather than the legacy stencil-refraction path.
@@ -1829,7 +1854,8 @@ impl WeaponFx {
             footprints: FootprintMode::default(),
             mark_surfaces: None,
             melt: SaberMelt::new(),
-            last_melt_spark_ms: i32::MIN / 2,
+            melt_scene: None,
+            melt_test: None,
             saber_trail: 1,
             saber_trail_history: HashMap::new(),
             saber_trail_segments: Vec::new(),
@@ -2082,6 +2108,7 @@ impl WeaponFx {
             }
             if !matches!(mode, SaberMarkMode::Enhanced) {
                 self.melt.clear();
+                self.melt_test = None;
             }
         }
     }
@@ -2101,6 +2128,7 @@ impl WeaponFx {
         self.saber_wall_sound_debounce.clear();
         self.saber_wall_marks.clear();
         self.melt.clear();
+        self.melt_test = None;
     }
 
     pub fn set_mark_surfaces(&mut self, surfaces: Option<std::sync::Arc<jka_assets::bsp::MarkSurfaces>>) {
@@ -2462,6 +2490,7 @@ impl WeaponFx {
         self.saber_wall_sound_debounce.clear();
         self.saber_wall_marks.clear();
         self.melt.clear();
+        self.melt_test = None;
         self.time = time;
         self.fresh_time = true;
     }
@@ -2521,6 +2550,7 @@ impl WeaponFx {
             self.saber_wall_marks.clear();
             self.efx_world_marks.clear();
             self.melt.clear();
+            self.melt_test = None;
         }
         self.missile_fx.retain(|_, state| {
             time <= state.last_time.saturating_add(CONTINUOUS_FX_BACKFILL_MAX_MS * 4)
@@ -3253,6 +3283,8 @@ impl WeaponFx {
         self.append_score_plums(&mut frame);
         if matches!(self.saber_marks, SaberMarkMode::Enhanced) {
             self.append_enhanced_melt(&mut frame);
+        } else {
+            self.melt_scene = None;
         }
         if let Some(start) = phase_start.as_mut() {
             self.last_end_frame_cpu_ms[1] = start.elapsed().as_secs_f64() * 1000.0;
@@ -4082,18 +4114,18 @@ impl WeaponFx {
                 let markable = self
                     .mark_surfaces
                     .as_ref()
-                    .is_none_or(|surfaces| surfaces.has_markable_surface(hit.end, hit_normal));
+                    .is_some_and(|surfaces| surfaces.has_markable_surface(hit.end, hit_normal));
                 if can_mark && markable {
                     // Sample only at the contact point (not on the main
                     // render path). Colors are cached in touched melt chunks.
                     let wall_color = self.mark_surfaces.as_ref()
                         .and_then(|surfaces| surfaces.sample_base_color(hit.end, hit_normal));
-                    let heat = self.melt.contact_colored(
+                    let heat = self.melt.contact(
                         melt_stroke_id(key),
                         hit.end,
                         hit_normal,
                         self.time,
-                        self.collision_world.as_mut(),
+                        self.mark_surfaces.as_deref(),
                         wall_color,
                     );
                     if previous.have_old_pos {
@@ -4316,15 +4348,50 @@ impl WeaponFx {
 
     fn append_enhanced_melt(&mut self, frame: &mut FxFrame) {
         let time = self.time;
-        let sparks = self.melt.update(time, self.collision_world.as_mut());
-        for spark in sparks {
-            if time.saturating_sub(self.last_melt_spark_ms) < ENHANCED_MELT_SPARK_INTERVAL_MS {
-                break;
-            }
-            self.last_melt_spark_ms = time;
-            self.play("sparks/spark_nosnd", spark.origin, spark.normal);
-        }
+        self.advance_saber_mark_test();
+        self.melt.update(time, self.mark_surfaces.as_deref());
         self.melt.emit(time, self.view_origin, &mut frame.draws, &mut self.immediate_lights);
+        self.melt_scene = Some(std::sync::Arc::new(self.melt.scene(time, self.view_origin)));
+    }
+
+    /// Enhanced saber marks for the renderer; `None` while the mode is off.
+    pub fn saber_melt_scene(&self) -> Option<std::sync::Arc<crate::saber_melt::MeltScene>> {
+        self.melt_scene.clone()
+    }
+
+    /// `sabermarktest`: a scripted blade cuts an arc into the surface the view
+    /// faces, then holds below it, through the same contact path as a saber.
+    /// Returns whether there is a surface to cut.
+    pub fn start_saber_mark_test(&mut self, eye: [f32; 3], forward: [f32; 3], seconds: f32) -> bool {
+        let Some(world) = self.collision_world.as_mut() else { return false };
+        let forward = normalize3(forward);
+        let hit = world.trace(TraceQuery {
+            start: eye, end: madd3(eye, forward, 1024.0), mins: [0.0; 3], maxs: [0.0; 3],
+            pass_entity: -1, mask: SABER_CONTACT_MASK,
+        });
+        if hit.fraction >= 1.0 { return false; }
+        let right = normalize3(cross3(forward, [0.0, 0.0, 1.0]));
+        self.melt_test = Some(MeltTest {
+            eye, centre: hit.end, right, up: cross3(right, forward),
+            started: self.time, duration_ms: (seconds.clamp(0.1, 60.0) * 1000.0) as i32,
+        });
+        true
+    }
+
+    fn advance_saber_mark_test(&mut self) {
+        let Some(test) = self.melt_test else { return };
+        let key = SaberTrailKey { entity_num: 1023, saber_num: 0, blade_num: 0 }; // ENTITYNUM_NONE
+        let t = self.time.saturating_sub(test.started) as f32 / test.duration_ms as f32;
+        if !(0.0..1.0).contains(&t) {
+            self.finish_melt_stroke(key);
+            self.saber_contact_history.remove(&key);
+            self.melt_test = None;
+            return;
+        }
+        let [x, y] = MeltTest::path(t);
+        let target = madd3(madd3(test.centre, test.right, x), test.up, y);
+        let ray = sub3(target, test.eye);
+        self.saber_world_contact(key, test.eye, ray, length3(ray) + 16.0, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5126,37 +5193,15 @@ impl WeaponFx {
         self.entity_event_prepared(event, &prepared)
     }
 
-    fn note_blood_hit(&mut self, event: &PresentationEvent, prepared: &PreparedFxEvent) {
-        let victim = || event.state.field_i32("otherEntityNum")
-            .filter(|number| (0..ENTITY_WORLD).contains(number)).map(|number| number as u16);
-        let time = event.server_time;
-        if let PreparedFxEvent::SaberHit { count, origin, dir, person: true, .. } = prepared {
-            self.ninja_blood.note_hit(victim(), time, *origin, *dir, (*count).clamp(1, 3) as i32);
-            return;
-        }
-        match event.event {
-            // Only confirmed projectile flesh impacts. WP_MELEE (2),
-            // WP_STUN_BATON (1), and unknown/overloaded temp-event flags are
-            // not evidence of a bleeding wound.
-            EntityEvent::EV_MISSILE_HIT if !event.event_only_entity
-                && (4..=WP_TURRET).contains(&event.state.field_i32("weapon").unwrap_or(0)) =>
-            {
-                self.ninja_blood.note_hit(victim(), time, event.position, jka_movement::byte_to_dir(event.parm), 1);
-            }
-            // Unlike missile events, EV_DISRUPTOR_HIT uses weapon=1 as the
-            // actual flesh flag, not the stun-baton weapon number.
-            EntityEvent::EV_DISRUPTOR_HIT
-                if event.state.field_i32("weapon") == Some(1) =>
-            {
-                self.ninja_blood.note_hit(None, time, event.position, jka_movement::byte_to_dir(event.parm), 1);
-            }
-            EntityEvent::EV_PAIN
-                if !matches!(prepared, PreparedFxEvent::MechanicalVehiclePain)
-                    && matches!(event.state.field_i32("eType"), Some(super::ET_PLAYER | super::ET_NPC)) =>
-            {
-                self.ninja_blood.note_pain(event.entity_num, time, event.position, event.parm);
-            }
-            _ => {}
+    /// Feed `cg_blood` spray with an event's shared [`HitBlood`] verdict.
+    pub fn note_hit_blood(&mut self, event: &PresentationEvent, blood: &HitBlood) {
+        if !self.blood_mode_enabled() { return; }
+        if let Some(wound) = blood.wound {
+            self.ninja_blood.note_hit(wound.victim, event.server_time, wound.origin, wound.dir, wound.count);
+        } else if event.event == EntityEvent::EV_PAIN && !blood.bloodless
+            && matches!(event.state.field_i32("eType"), Some(super::ET_PLAYER | super::ET_NPC))
+        {
+            self.ninja_blood.note_pain(event.entity_num, event.server_time, event.position, event.parm);
         }
     }
 
@@ -5165,11 +5210,8 @@ impl WeaponFx {
         event: &PresentationEvent,
         prepared: &PreparedFxEvent,
     ) -> Option<EventDispatchResult> {
-        if self.blood_mode > 0 && !self.jk2_assets && crate::ninja_blood::enabled() && crate::fx::simulation_enabled() {
-            self.note_blood_hit(event, prepared);
-        }
         match prepared {
-            PreparedFxEvent::None | PreparedFxEvent::MechanicalVehiclePain => None,
+            PreparedFxEvent::None => None,
             PreparedFxEvent::SaberHit { effect, count, origin, dir, .. } => {
                 // jaPRO EV_SABER_HIT never consults cg_blood: the stock flesh
                 // effect (sparks and its Ghoul2 wound decals) plays at 0 too.
@@ -5395,10 +5437,9 @@ impl WeaponFx {
 #[derive(Debug, Clone)]
 pub enum PreparedFxEvent {
     None,
-    MechanicalVehiclePain,
     SaberHit {
-        person: bool,
-        mechanical_vehicle: bool,
+        /// The victim is a droid or mechanical vehicle.
+        bloodless: bool,
         effect: String,
         count: usize,
         origin: [f32; 3],
@@ -5463,8 +5504,8 @@ pub enum PreparedFxEvent {
 }
 
 impl PreparedFxEvent {
-    pub fn is_mechanical_saber_hit(&self) -> bool {
-        matches!(self, Self::SaberHit { mechanical_vehicle: true, .. })
+    pub fn is_bloodless_saber_hit(&self) -> bool {
+        matches!(self, Self::SaberHit { bloodless: true, .. })
     }
 }
 
@@ -5473,7 +5514,7 @@ const PLAYER_HULL_MINS: [f32; 3] = [-15.0, -15.0, -24.0 + 8.0]; // DEFAULT_MINS_
 const PLAYER_HULL_MAXS: [f32; 3] = [15.0, 15.0, 40.0]; // DEFAULT_MAXS_2
 
 
-fn saber_event_direction(event: &PresentationEvent) -> [f32; 3] {
+pub(super) fn saber_event_direction(event: &PresentationEvent) -> [f32; 3] {
     let mut dir = super::entity_vec3(&event.state, "angles").unwrap_or([0.0; 3]);
     if dir == [0.0; 3] {
         dir[1] = 1.0;
@@ -5481,7 +5522,7 @@ fn saber_event_direction(event: &PresentationEvent) -> [f32; 3] {
     dir
 }
 
-fn saber_event_origin(event: &PresentationEvent) -> [f32; 3] {
+pub(super) fn saber_event_origin(event: &PresentationEvent) -> [f32; 3] {
     super::entity_vec3(&event.state, "origin").unwrap_or(event.position)
 }
 
@@ -5489,28 +5530,6 @@ fn saber_event_origin(event: &PresentationEvent) -> [f32; 3] {
 pub struct FxEventAssets<'a> {
     pub sabers: &'a SaberDefinitions,
     pub vehicles: Option<&'a VehicleDefinitions>,
-}
-
-fn is_mechanical_vehicle(
-    game: &ClientGameState,
-    definitions: Option<&VehicleDefinitions>,
-    entity: &jka_protocol::gamestate::EntityState,
-) -> bool {
-    let Some(definitions) = definitions else { return false };
-    if entity.field_i32("eType") != Some(super::ET_NPC)
-        || entity.field_i32("NPC_class") != Some(super::CLASS_VEHICLE)
-    {
-        return false;
-    }
-    let Some(model) = entity.field_i32("modelindex").and_then(|index| game.model_qpath(index)) else {
-        return false;
-    };
-    let Some(name) = model.strip_prefix('$').and_then(|name| name.split('*').next()) else {
-        return false;
-    };
-    definitions.get(name).and_then(|definition| definition.vehicle_type.as_deref()).is_some_and(|kind| {
-        ["VH_WALKER", "VH_SPEEDER", "VH_FIGHTER"].iter().any(|mechanical| kind.eq_ignore_ascii_case(mechanical))
-    })
 }
 
 pub fn prepare_entity_event(
@@ -5522,20 +5541,11 @@ pub fn prepare_entity_event(
     let state = &event.state;
     let saber_definitions = assets.sabers;
     match event.event {
-        EntityEvent::EV_PAIN if is_mechanical_vehicle(game, assets.vehicles, state) => {
-            PreparedFxEvent::MechanicalVehiclePain
-        }
         EntityEvent::EV_SABER_HIT => {
-            // Use the victim's .veh metadata when available. Unknown targets
-            // retain the flesh flag supplied by OpenJK/TaystJK.
-            let mechanical_vehicle = assets.vehicles.is_some()
-                && state.field_i32("otherEntityNum")
-                    .filter(|number| (0..ENTITY_WORLD).contains(number))
-                    .and_then(|number| game.entities.get(number as usize))
-                    .filter(|victim| victim.current_valid)
-                    .and_then(|victim| victim.current_state.as_ref())
-                    .is_some_and(|victim| is_mechanical_vehicle(game, assets.vehicles, victim));
-            let parm = if mechanical_vehicle { 0 } else { event.parm };
+            // Vehicles need .veh metadata, and the server flags every
+            // thrown-saber hit as flesh. Unknown targets retain that flag.
+            let bloodless = is_bloodless_target(event, game, assets.vehicles);
+            let parm = if bloodless { 0 } else { event.parm };
             // OpenJK codemp/cgame/cg_event.c EV_SABER_HIT.
             let mut hit_person = "saber/blood_sparks_mp.efx".to_owned();
             let mut hit_person_small = "saber/blood_sparks_25_mp.efx".to_owned();
@@ -5576,8 +5586,7 @@ pub fn prepare_entity_event(
                 count,
                 origin,
                 dir,
-                person: parm != 0,
-                mechanical_vehicle,
+                bloodless,
             }
         }
         EntityEvent::EV_SABER_BLOCK => {
@@ -7148,8 +7157,8 @@ mod event_beam_tests {
     }
 
     #[test]
-    fn mechanical_vehicle_uses_non_flesh_saber_fx_and_ignores_blood_from_pain() {
-        use crate::cgame::{CLASS_VEHICLE, CS_MODELS, ET_NPC};
+    fn mechanical_vehicle_uses_non_flesh_saber_fx_and_never_bleeds() {
+        use crate::cgame::{bleeding::prepare_hit_blood, CLASS_VEHICLE, CS_MODELS, ET_NPC};
 
         let root = std::env::temp_dir().join(format!("djk-vehicle-saber-{}", std::process::id()));
         let dir = root.join("ext_data/vehicles");
@@ -7181,24 +7190,27 @@ mod event_beam_tests {
             ("eType", ET_NPC as u32), ("NPC_class", CLASS_VEHICLE as u32), ("modelindex", 1),
         ]);
         let hit = event(EntityEvent::EV_SABER_HIT, 3, &[("otherEntityNum", u32::from(pain.entity_num))]);
+        let mut shot = event(EntityEvent::EV_MISSILE_HIT, 0, &[
+            ("weapon", 5), ("otherEntityNum", u32::from(pain.entity_num)),
+        ]);
+        shot.event_only_entity = false;
         let victim = game.entity_mut(pain.entity_num).unwrap();
         victim.current_state = Some(pain.state.clone());
         victim.current_valid = true;
         for (name, _, mechanical) in cases {
             game.set_configstring(CS_MODELS + 1, format!("${name}*default").into_bytes());
             let prepared = prepare_entity_event(&hit, &game, &[], assets);
-            assert_eq!(prepared.is_mechanical_saber_hit(), mechanical, "{name}");
-            let PreparedFxEvent::SaberHit { person, effect, .. } = prepared else {
+            assert_eq!(prepared.is_bloodless_saber_hit(), mechanical, "{name}");
+            let PreparedFxEvent::SaberHit { effect, .. } = prepared else {
                 panic!("no saber effect for {name}");
             };
-            assert_eq!(person, !mechanical, "{name}");
             let expected = if mechanical { "saber/saber_cut.efx" } else { "saber/blood_sparks_25_mp.efx" };
             assert_eq!(effect, expected, "{name}");
-            assert_eq!(
-                matches!(prepare_entity_event(&pain, &game, &[], assets), PreparedFxEvent::MechanicalVehiclePain),
-                mechanical,
-                "{name}",
-            );
+            for hit in [&hit, &shot] {
+                let blood = prepare_hit_blood(hit, &game, assets.vehicles);
+                assert_eq!((blood.bloodless, blood.wound.is_none()), (mechanical, mechanical), "{name}");
+            }
+            assert_eq!(prepare_hit_blood(&pain, &game, assets.vehicles).bloodless, mechanical, "{name}");
         }
     }
 

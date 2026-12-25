@@ -352,6 +352,10 @@ pub struct PipelineJobStats {
 /// start on demand and exit after this quiet period, so an idle game holds no
 /// compiler workspaces instead of one per pool thread.
 const IDLE_WORKER_EXIT: Duration = Duration::from_secs(20);
+/// Jobs build whole renderers, whose descriptor-heavy frames overflow the
+/// 2 MB thread default (the Ninja ocean surface needs more than that).
+/// Windows only reserves this; pages are committed as they are touched.
+const COMPILE_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// One queue of the elastic pool: the shared receiver, the live worker count
 /// and the most recent activity, which idle workers compare against.
@@ -391,7 +395,7 @@ impl WorkerPool {
         };
         let (rx, live, last_work) = (Arc::clone(&self.rx), Arc::clone(&self.live), Arc::clone(&self.last_work));
         let (done_tx, stopping, world_worker) = (done_tx.clone(), Arc::clone(stopping), self.world);
-        let spawned = thread::Builder::new().name(name).spawn(move || {
+        let spawned = thread::Builder::new().name(name).stack_size(COMPILE_STACK_BYTES).spawn(move || {
             compile_worker(rx, live, last_work, done_tx, stopping, world_worker);
         });
         if spawned.is_err() {

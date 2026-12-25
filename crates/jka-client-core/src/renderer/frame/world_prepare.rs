@@ -144,11 +144,15 @@ impl Renderer {
                             || (!self.draw_inline_models && batch.is_inline_entity)
                             || hidden_inline_batch(batch, &world.inline_models)
                             || !batch_area_visible(batch, mask)
-                            || !main_view_aabb_visible(batch.bounds_min, batch.bounds_max)
                             || batch.river_replaced || ocean_suppresses_batch(ocean_owners, batch)
                         {
                             continue;
                         }
+                        if !main_view_aabb_visible(batch.bounds_min, batch.bounds_max) {
+                            info.world_frustum_rejected += 1;
+                            continue;
+                        }
+                        info.world_triangles += u64::from((batch.indexed_range.end - batch.indexed_range.start) / 3);
                         if world.shitter_prepared {
                             // Map prep already grouped every face under the gray
                             // or orange stand-in: one range per AUTO recipe.

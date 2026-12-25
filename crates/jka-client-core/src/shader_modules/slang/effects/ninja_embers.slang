@@ -30,8 +30,10 @@ struct EmberRecipe {
 struct EmberParams {
     float4 previous;
     float4 anchor;
+    // w: azimuth of the saber sparks' wall normal.
     float4 air;
     float4 curl_offset;
+    // w: height (z) of that normal.
     float4 curl_pan;
     float4 rates;
     uint4 misc;
@@ -113,6 +115,24 @@ if ((kind == 0u)) {
             float4(2.0, 0.05, 0.0, 0.0), float4(8.0, 0.2, 0.0, 0.5),
             0.0, float2(320.0, 650.0), 900.0, float2(0.4, 0.6), 1600.0,
             0.0, 1.0, 0.0, 0.2, 1.0
+        );
+    }
+    // Saber sparks (host recipes, drawn by saber_sparks.slang): thin streaks,
+    // and fewer heavy drops of molten metal.
+    if ((kind == 3u)) {
+        return djk_make_EmberRecipe(
+            float2(0.30, 1.1), float2(0.35, 1.05),
+            float4(1.0), float4(1.0),
+            1.0, float2(250.0, 2100.0), 5200.0, float2(0.6, 2.2), 130.0,
+            1.0, 1.0, 0.0, 1.0, 1.0
+        );
+    }
+    if ((kind == 4u)) {
+        return djk_make_EmberRecipe(
+            float2(0.7, 1.3), float2(1.2, 2.2),
+            float4(1.0), float4(1.0),
+            1.0, float2(40.0, 420.0), 5200.0, float2(0.2, 0.5), 0.0,
+            1.0, 1.0, 0.0, 1.0, 1.0
         );
     }
     
@@ -297,10 +317,21 @@ let recipe = ember_recipe(kind);
     let spin = 6.2831853 * em_random(uid, seed, kind + 1u, 7u);
     let vertical = lerp(-0.35, 0.95, em_random(uid, seed, kind + 1u, 11u));
     let horizontal = sqrt(1.0 - vertical * vertical);
-    let direction = float3(horizontal * cos(spin), horizontal * sin(spin), vertical);
-    let speed = lerp(recipe.launch_speed.x, recipe.launch_speed.y, em_random(uid, seed, kind + 1u, 8u));
+    var direction = float3(horizontal * cos(spin), horizontal * sin(spin), vertical);
+    var offset = float3(cos(around) * radius, sin(around) * radius, 0.0);
+    var speed = lerp(recipe.launch_speed.x, recipe.launch_speed.y, em_random(uid, seed, kind + 1u, 8u));
+    if ((kind >= 3u)) {
+        // Off the wall: a wide cone around its normal, most sparks slow.
+        let normal_z = em.curl_pan.w;
+        let normal_xy = sqrt(max(1.0 - normal_z * normal_z, 0.0));
+        let normal = float3(normal_xy * cos(em.air.w), normal_xy * sin(em.air.w), normal_z);
+        direction = normalize(direction + normal * 1.05);
+        offset = offset * 0.16 + normal * 3.0;
+        let share = em_random(uid, seed, kind + 1u, 12u);
+        speed = lerp(recipe.launch_speed.x, recipe.launch_speed.y, share * share);
+    }
     EmberParticle particle = (EmberParticle)0;
-    particle.position_age = float4(origin + float3(cos(around) * radius, sin(around) * radius, 0.0), 0.0);
+    particle.position_age = float4(origin + offset, 0.0);
     particle.velocity_lifetime = float4(direction * speed,
         lerp(recipe.lifetime.x, recipe.lifetime.y, em_random(uid, seed, kind + 1u, 9u)));
     particle.color = color;

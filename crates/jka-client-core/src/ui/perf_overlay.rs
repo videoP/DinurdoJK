@@ -2,7 +2,7 @@
 //! console-neon card styling and the right-hand section column.
 //!
 //! Two builders share this module. The column (frame card, breakdown, input
-//! latency, present mode, system, threads, client) is transient UI rebuilt
+//! latency, present mode, scene, threads, client) is transient UI rebuilt
 //! with the 2 Hz telemetry. The frame graph strip and the renderer counters
 //! card are render-thread geometry rebuilt at 30 Hz (`ui/frametime_graph.rs`).
 //! Both draw plain `UiVertex` quads through `ui::kit`, so they share one look,
@@ -34,7 +34,9 @@ const CELL: f32 = 20.0;
 const CELL_GAP: f32 = 24.0;
 const METER: f32 = 30.0;
 const PASS: f32 = 30.0;
-const SEGMENTS: f32 = 22.0;
+const SEGMENTS: f32 = 24.0;
+/// Label line above a segmented bar.
+const BAR_LABEL: f32 = 22.0;
 const HERO_H: f32 = 52.0;
 const GRAPH_H: f32 = 76.0;
 const TEXT: f32 = 15.5;
@@ -45,16 +47,36 @@ const TEXT_HERO: f32 = 54.0;
 const TEXT_LOW: f32 = 27.0;
 const THREAD_ROWS: usize = 10;
 
+// One colour per kind of thing: blue CPU work, gray waiting, green GPU,
+// yellow map and scene, purple memory. The theme's red means a problem.
+const CPU_COLOR: Rgba = [0.33, 0.62, 1.00, 1.0];
+pub(in crate::ui) const GPU_COLOR: Rgba = [0.36, 0.85, 0.48, 1.0];
+const SCENE_COLOR: Rgba = [0.96, 0.80, 0.32, 1.0];
+const MEMORY_COLOR: Rgba = [0.72, 0.52, 1.00, 1.0];
+const WAIT_COLOR: Rgba = [0.52, 0.55, 0.64, 1.0];
+
 /// Prepare, Wait (swapchain acquire), Encode, Submit, Present, Other/pacing.
 pub(in crate::ui) const PHASES: [(&str, Rgba); 6] = [
-    ("Prepare", [0.35, 0.66, 1.00, 1.0]),
-    ("Wait", [0.28, 0.86, 0.84, 1.0]),
-    ("Encode", [0.67, 0.58, 1.00, 1.0]),
-    ("Submit", [0.44, 0.90, 0.56, 1.0]),
-    ("Present", [1.00, 0.72, 0.24, 1.0]),
-    ("Other", [0.50, 0.56, 0.66, 1.0]),
+    ("Prepare", [0.20, 0.40, 0.92, 1.0]),
+    ("Wait", [0.74, 0.76, 0.82, 1.0]),
+    ("Encode", CPU_COLOR),
+    ("Submit", [0.62, 0.84, 1.00, 1.0]),
+    ("Present", WAIT_COLOR),
+    ("Other", [0.35, 0.37, 0.45, 1.0]),
 ];
-pub(in crate::ui) const GPU_COLOR: Rgba = [0.67, 0.58, 1.0, 1.0];
+/// Drawing order of `PHASES`: work first, then waiting.
+pub(in crate::ui) const STACK: [usize; 6] = [0, 2, 3, 1, 4, 5];
+
+/// Main thread tick in order. Server is the solo game only; View is camera,
+/// crosshair and visibility; Scene builds the snapshot the renderer draws.
+const MAIN_STAGES: [(&str, Rgba); 6] = [
+    ("Network", [0.20, 0.32, 0.78, 1.0]),
+    ("Server", [0.20, 0.46, 0.98, 1.0]),
+    ("Game", [0.30, 0.62, 1.00, 1.0]),
+    ("View", [0.26, 0.76, 0.96, 1.0]),
+    ("Scene", [0.56, 0.84, 1.00, 1.0]),
+    ("UI", [0.80, 0.92, 1.00, 1.0]),
+];
 
 /// Overlay text and spacing scale; nominal sizes are points at 1080 lines.
 pub(in crate::ui) fn overlay_scale(h: u32) -> f32 {
@@ -114,11 +136,11 @@ impl ColumnInputs {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::ui) enum Section { Card, Breakdown, Latency, Display, System, Threads, Client, Cull }
+pub(in crate::ui) enum Section { Card, Breakdown, Latency, Display, Scene, Threads, Client, Cull }
 
 impl Section {
     const ALL: [Self; 8] = [Self::Card, Self::Breakdown, Self::Latency, Self::Display,
-        Self::System, Self::Threads, Self::Client, Self::Cull];
+        Self::Scene, Self::Threads, Self::Client, Self::Cull];
 
     fn shown(self, i: &ColumnInputs) -> bool {
         let bit = match self {
@@ -126,7 +148,7 @@ impl Section {
             Self::Breakdown => bits::BREAKDOWN,
             Self::Latency => bits::LATENCY,
             Self::Display => bits::PRESENT | bits::RESOLUTION,
-            Self::System => bits::SYSTEM,
+            Self::Scene => bits::SCENE,
             Self::Threads => bits::THREADS,
             Self::Client => bits::CLIENT,
             Self::Cull => return i.cull,
@@ -139,13 +161,14 @@ impl Section {
         let rows = |n: usize| n as f32 * ROW;
         let cells = |n: usize| n.div_ceil(2) as f32 * CELL;
         match self {
-            Self::Card => HERO_H + 8.0 + HEAD_H + 2.0 + GRAPH_H + 10.0 + 3.0 * METER + 2.0 * 7.0,
-            Self::Breakdown => HEAD_H + SEGMENTS + cells(6) + 6.0 + rows(2) + LEAD + HEAD_H
+            Self::Card => HERO_H + 8.0 + GRAPH_H + 10.0 + BAR_LABEL + SEGMENTS + 3.0 * METER + 3.0 * 7.0
+                + if i.flags & bits::BREAKDOWN != 0 { BAR_LABEL + SEGMENTS + 2.0 * cells(6) + 7.0 } else { 0.0 },
+            Self::Breakdown => HEAD_H
                 + if i.gpu { TOP_GPU_PASSES as f32 * PASS } else { ROW },
             Self::Latency => HEAD_H + SEGMENTS + cells(4) + 6.0 + rows(3),
             Self::Display => HEAD_H + rows((i.flags & bits::PRESENT != 0) as usize
                 + (i.flags & bits::RESOLUTION != 0) as usize),
-            Self::System => HEAD_H + rows(3),
+            Self::Scene => HEAD_H + ROW + cells(SCENE_CELLS),
             Self::Threads => HEAD_H + SEGMENTS + cells(4) + 6.0 + rows(i.threads.clamp(1, THREAD_ROWS))
                 + if i.threads > THREAD_ROWS { HEAD_H } else { 0.0 },
             Self::Client => 4.0 * HEAD_H + 3.0 * LEAD
@@ -154,6 +177,7 @@ impl Section {
         }
     }
 }
+const SCENE_CELLS: usize = 5;
 const CLIENT_CELLS: usize = 8;
 const GHOUL2_CELLS: usize = 8;
 const EFFECT_CELLS: usize = 16;
@@ -255,10 +279,10 @@ pub(in crate::ui) fn card_fit(p: &mut Painter, b: Bounds, body: impl FnOnce(&mut
 }
 
 /// Small dim caption with a hairline filling the rest of the row.
-pub(in crate::ui) fn subhead(p: &mut Painter, b: Bounds, label: &str) {
+pub(in crate::ui) fn subhead(p: &mut Painter, b: Bounds, label: &str, color: Rgba) {
     let c = p.c;
     let tw = p.width(label, size::MICRO);
-    p.text(b, label, size::MICRO, c.dim);
+    p.text(b, label, size::MICRO, color);
     let x = b[0] + tw + 8.0 * p.scale;
     if x < b[0] + b[2] {
         p.fill([x, b[1] + b[3] * 0.5, b[0] + b[2] - x, 1.0], alpha(c.cyan, 0.10));
@@ -313,10 +337,10 @@ pub(in crate::ui) fn build_perf_column(out: &mut Vec<UiVertex>, ui: &UiSnapshot,
         let mut col = Column { s: p.scale, x: b[0], y: b[1], w: b[2], p: &mut p };
         match section {
             Section::Card => frame_card(&mut col, ui),
-            Section::Breakdown => breakdown(&mut col, ui),
+            Section::Breakdown => gpu_passes(&mut col, ui),
             Section::Latency => latency(&mut col, ui),
             Section::Display => display(&mut col, ui, w, h),
-            Section::System => system(&mut col, ui),
+            Section::Scene => scene(&mut col, ui),
             Section::Threads => threads(&mut col, ui),
             Section::Client => client(&mut col, ui),
             Section::Cull => culling(&mut col, ui),
@@ -342,10 +366,10 @@ impl Column<'_, '_> {
     }
     fn space(&mut self, height: f32) { self.y += height * self.s; }
 
-    fn head(&mut self, title: &str, detail: &str) {
+    fn head(&mut self, title: &str, detail: &str, color: Rgba) {
         let c = self.p.c;
         let b = self.line(HEAD_H);
-        self.p.text(b, title, TEXT_HEAD, c.cyan);
+        self.p.text(b, title, TEXT_HEAD, color);
         self.p.text_right(b, detail, TEXT_HEAD, c.dim);
     }
 
@@ -361,7 +385,7 @@ impl Column<'_, '_> {
         self.p.text_right([b[0], b[1], right, b[3]], value, size, color);
         if !tag.is_empty() {
             right -= self.p.width(value, size) + 8.0 * self.s;
-            self.p.text_right([b[0], b[1], right, b[3]], tag, TEXT_TAG, c.amber);
+            self.p.text_right([b[0], b[1], right, b[3]], tag, TEXT_TAG, c.danger);
         }
     }
     fn row(&mut self, label: &str, value: &str, unit: &str) {
@@ -391,13 +415,24 @@ impl Column<'_, '_> {
     fn segments(&mut self, parts: impl Iterator<Item = (f32, Rgba)>, total: f32) {
         let c = self.p.c;
         let b = self.line(SEGMENTS);
-        let bar = [b[0], b[1] + 3.0 * self.s, b[2], 14.0 * self.s];
+        let bar = [b[0], b[1] + 2.0 * self.s, b[2], 18.0 * self.s];
         self.p.fill(bar, alpha(c.bar, 1.0));
         let (mut x, end) = (bar[0], bar[0] + bar[2]);
         for (value, color) in parts {
             let width = if total > 0.0 { (value.max(0.0) / total * bar[2]).min(end - x) } else { 0.0 };
             self.p.fill([x, bar[1], width, bar[3]], color);
             x += width.max(0.0);
+        }
+    }
+
+    /// Value row over a segmented bar, with an optional legend.
+    fn split_bar(&mut self, label: &str, value: f32, tag: &str, parts: [(&str, f32, Rgba); 6], legend: bool) {
+        let bright = self.p.c.bright;
+        let b = self.line(BAR_LABEL);
+        self.value(b, label, &ms(value), "ms", bright, TEXT, tag);
+        self.segments(parts.iter().map(|&(_, v, color)| (v, color)), parts.iter().map(|part| part.1).sum());
+        if legend {
+            self.cells(&parts.map(|(name, v, color)| (Some(color), name, ms(v), "ms")));
         }
     }
 
@@ -449,7 +484,7 @@ fn phase_graph(p: &mut Painter, b: Bounds, bins: &[[f32; 6]; SPARK_BINS], axis: 
         let x = b[0] + i as f32 * col;
         let ceiling = b[1] + b[3] - (total * per_ms).clamp(1.0, b[3]);
         let mut top = b[1] + b[3];
-        for (value, (_, color)) in phases.iter().zip(PHASES) {
+        for (value, color) in STACK.map(|i| (phases[i], PHASES[i].1)) {
             let length = (value.max(0.0) * per_ms).min(top - ceiling);
             if length > 0.0 {
                 top -= length;
@@ -471,7 +506,6 @@ fn frame_card(col: &mut Column, ui: &UiSnapshot) {
     let (s, c) = (col.s, col.p.c);
     let perf = &ui.perf;
     let d = perf.history.distribution;
-    let warm = d.count > 0;
     let frame = if perf.fps > 0.0 { (1000.0 / perf.fps) as f32 } else { 0.0 };
 
     let b = col.line(HERO_H);
@@ -479,62 +513,62 @@ fn frame_card(col: &mut Column, ui: &UiSnapshot) {
     col.p.text(b, &fps, TEXT_HERO, c.bright);
     let unit_x = b[0] + col.p.width(&fps, TEXT_HERO) + 6.0 * s;
     col.p.text([unit_x, b[1] + 22.0 * s, 40.0 * s, 24.0 * s], "fps", 16.6, c.cyan);
-    col.p.text_right([b[0], b[1] + 2.0 * s, b[2], 16.0 * s], "1% low", TEXT_HEAD, c.dim);
-    let low_x = b[0] + b[2] * 0.6;
-    col.p.text_right([low_x, b[1] + 19.0 * s, b[2] * 0.4, 28.0 * s], &low(d.low_1_fps), TEXT_LOW, c.bright);
+    // Current / 1% low / lowest of the last two seconds. Rates are FPS; ms is
+    // for the parts of a frame.
+    const LOW_W: f32 = 78.0;
+    for (i, (label, value)) in [("1% low", d.low_1_fps), ("2 s lowest", perf.history.lowest_fps)].into_iter().enumerate() {
+        let right = b[0] + b[2] - (1 - i) as f32 * LOW_W * s;
+        let left = right - (LOW_W - 8.0) * s;
+        let text = low(value);
+        col.p.text_right([left, b[1] + 2.0 * s, right - left, 16.0 * s], label, TEXT_HEAD, c.dim);
+        col.p.text_right([left, b[1] + 19.0 * s, right - left, 28.0 * s], &text, TEXT_LOW, c.bright);
+        let slash = right - col.p.width(&text, TEXT_LOW) - 5.0 * s;
+        col.p.text_right([left, b[1] + 19.0 * s, slash - left, 28.0 * s], "/", TEXT_LOW, c.dim);
+    }
     col.space(8.0);
-
-    let b = col.line(HEAD_H);
-    let label_w = col.p.width("Frame time", TEXT_HEAD) + 5.0 * s;
-    col.p.text(b, "Frame time", TEXT_HEAD, c.dim);
-    col.p.text([b[0] + label_w, b[1], b[2] * 0.4, b[3]], &format!("{} ms", ms(frame)), TEXT_HEAD, c.bright);
-    let worst = if warm { format!("{} ms", ms(d.worst_ms)) } else { MISSING.to_owned() };
-    col.p.text_right(b, &worst, TEXT_HEAD, c.amber);
-    let worst_w = col.p.width(&worst, TEXT_HEAD) + 5.0 * s;
-    col.p.text_right([b[0], b[1], b[2] - worst_w, b[3]], "worst", TEXT_HEAD, c.dim);
-    col.space(2.0);
     let b = col.line(GRAPH_H);
     phase_graph(col.p, b, &perf.history.bins, perf.history.axis_ms, hitch_ms(&d));
     col.space(10.0);
 
-    // Render thread work: prepare, encode, submit. Acquire and Present
-    // mostly wait for the GPU or the compositor; the breakdown shows them.
+    let split = ui.video.draw_fps & bits::BREAKDOWN != 0;
+
+    // Render thread. The bar is the whole frame; the value is only work:
+    // Wait and Present mostly wait for the GPU or the compositor.
     let phases = perf.history.phase_ms;
     let cpu = phases[0] + phases[2] + phases[3];
     let gpu = perf.history.gpu.mean_ms;
     let limit = crate::performance::limit(frame, cpu, gpu);
-    let tint = |on: bool| if on { c.amber } else { c.cyan };
     let tag = |on: bool| if on { "limit" } else { "" };
-    let on = limit == Some(Limit::Cpu);
-    col.meter("CPU", &ms(cpu), "ms", tag(on), cpu / frame, tint(on));
+    col.split_bar(if split { "CPU, render thread" } else { "CPU" }, cpu, tag(limit == Some(Limit::Cpu)),
+        STACK.map(|i| (PHASES[i].0, phases[i], PHASES[i].1)), split);
     col.space(7.0);
-    let on = limit == Some(Limit::Gpu);
-    col.meter("GPU", &gpu.map_or_else(|| MISSING.to_owned(), ms), "ms", tag(on), gpu.unwrap_or(0.0) / frame, tint(on));
-    col.space(7.0);
-    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (text, fraction) = perf.vram.map_or_else(|| (MISSING.to_owned(), 0.0), |[used, budget]|
-        (format!("{:.1} / {:.1}", gib(used), gib(budget)), used as f32 / budget.max(1) as f32));
-    col.meter("VRAM", &text, "GB", "", fraction, if fraction > 0.95 { c.danger } else { c.magenta });
+    if split {
+        let stages = perf.main_stages_ms;
+        col.split_bar("CPU, main thread", stages.iter().sum(), "",
+            std::array::from_fn(|i| (MAIN_STAGES[i].0, stages[i], MAIN_STAGES[i].1)), true);
+        col.space(7.0);
+    }
+    col.meter("GPU", &gpu.map_or_else(|| MISSING.to_owned(), ms), "ms", tag(limit == Some(Limit::Gpu)),
+        gpu.unwrap_or(0.0) / frame, GPU_COLOR);
+    for (label, bytes) in [("VRAM", perf.vram), ("RAM", perf.ram)] {
+        col.space(7.0);
+        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        let (text, fraction) = match bytes {
+            None | Some([0, _]) => (MISSING.to_owned(), 0.0),
+            Some([used, 0]) => (format!("{:.1}", gib(used)), 0.0),
+            Some([used, total]) => (format!("{:.1} / {:.1}", gib(used), gib(total)), used as f32 / total as f32),
+        };
+        col.meter(label, &text, "GB", "", fraction, if fraction > 0.95 { c.danger } else { MEMORY_COLOR });
+    }
 }
 
-fn breakdown(col: &mut Column, ui: &UiSnapshot) {
-    let history = &ui.perf.history;
-    let phases = history.phase_ms;
-    col.head("Breakdown, render thread", "");
-    col.segments(phases.iter().zip(PHASES).map(|(v, (_, color))| (*v, color)), phases.iter().sum());
-    let cells: Vec<_> = phases.iter().zip(PHASES)
-        .map(|(v, (name, color))| (Some(color), name, ms(*v), "ms")).collect();
-    col.cells(&cells);
-    col.space(6.0);
-    col.row("Game thread", &ms(ui.perf.client_total_ms as f32), "ms");
-    col.row("0.1% low", &low(history.distribution.low_01_fps), "fps");
-    col.space(LEAD);
-    col.head("Slowest GPU passes", "may overlap");
+fn gpu_passes(col: &mut Column, ui: &UiSnapshot) {
+    col.head("Slowest GPU passes", "may overlap", GPU_COLOR);
     if ui.perf.gpu_ms.is_none() {
         col.row("GPU timing not available yet", "", "");
         return;
     }
-    let gpu = history.gpu;
+    let gpu = ui.perf.history.gpu;
     let fresh = gpu.readback_age_ms.is_some_and(|age| age <= 1000.0);
     let ranked = &gpu.ranked[..if fresh { gpu.ranked_count } else { 0 }];
     let axis = gpu.frame_span_ms.unwrap_or(0.0).max(ranked.first().map_or(0.0, |pass| pass.ms)).max(0.000_001);
@@ -542,7 +576,7 @@ fn breakdown(col: &mut Column, ui: &UiSnapshot) {
     for pass in ranked {
         let b = col.line(PASS);
         col.value([b[0], b[1], b[2], ROW * col.s], &pass_name(pass.name), &ms(pass.ms), "ms", c.bright, TEXT_ROW, "");
-        col.track([b[0], b[1] + 23.0 * col.s, b[2], 3.0 * col.s], pass.ms / axis, c.cyan);
+        col.track([b[0], b[1] + 23.0 * col.s, b[2], 3.0 * col.s], pass.ms / axis, GPU_COLOR);
     }
 }
 
@@ -556,10 +590,10 @@ fn pass_name(label: &str) -> String {
 }
 
 const LATENCY_PARTS: [(&str, Rgba); 4] = [
-    ("Simulate", [0.35, 0.66, 1.00, 1.0]),
-    ("Latch", [0.67, 0.58, 1.00, 1.0]),
-    ("Render", [0.44, 0.90, 0.56, 1.0]),
-    ("Display", [1.00, 0.72, 0.24, 1.0]),
+    ("Simulate", PHASES[0].1),
+    ("Latch", PHASES[2].1),
+    ("Render", PHASES[3].1),
+    ("Display", WAIT_COLOR),
 ];
 
 /// Mouse event to screen. The client times event to simulation to view latch
@@ -584,7 +618,7 @@ fn latency(col: &mut Column, ui: &UiSnapshot) {
             present as f32, q.cpu_present_ms as f32, display), present as f32)),
         _ => None,
     };
-    col.head("Input latency", if fresh { "mouse" } else if measured.is_some() { "last mouse move" } else { "move the mouse" });
+    col.head("Input latency", if fresh { "mouse" } else if measured.is_some() { "last mouse move" } else { "move the mouse" }, CPU_COLOR);
     let (parts, total) = measured.map_or(([0.0; 4], 0.0), |(m, _)| m);
     col.segments(parts.into_iter().zip(LATENCY_PARTS).map(|(v, (_, color))| (v, color)), total);
     let cells: Vec<_> = LATENCY_PARTS.iter().enumerate().map(|(i, (name, color))| {
@@ -598,7 +632,7 @@ fn latency(col: &mut Column, ui: &UiSnapshot) {
         (Some(_), Some(_)) => col.row("Input to screen", &short_ms(total), "ms"),
         (Some(_), None) => col.row("Input to screen", MISSING, "ms"),
         (None, _) if q.presentmon.mode_label().is_some() => col.row("Input to screen", MISSING, "ms"),
-        (None, _) => col.row_color("Input to screen", &q.presentmon.unavailable(), "", c.amber),
+        (None, _) => col.row_color("Input to screen", &q.presentmon.unavailable(), "", c.dim),
     }
     col.row("Input to present", &opt_ms(measured.map(|(_, present)| present)), "ms");
     col.row("Worst to present", &opt_ms(q.input_event_to_present_call_max_ms.map(|v| v as f32)), "ms");
@@ -607,12 +641,12 @@ fn latency(col: &mut Column, ui: &UiSnapshot) {
 fn display(col: &mut Column, ui: &UiSnapshot, w: u32, h: u32) {
     let c = col.p.c;
     let flags = ui.video.draw_fps;
-    col.head("Display", "");
+    col.head("Display", "", c.bright);
     if flags & bits::PRESENT != 0 {
         let pm = ui.perf.presentmon;
         match pm.mode_label() {
             Some(mode) => col.row("Present mode", mode, ""),
-            None => col.row_color("Present mode", &pm.unavailable(), "", c.amber),
+            None => col.row_color("Present mode", &pm.unavailable(), "", c.dim),
         }
     }
     if flags & bits::RESOLUTION != 0 {
@@ -620,14 +654,21 @@ fn display(col: &mut Column, ui: &UiSnapshot, w: u32, h: u32) {
     }
 }
 
-fn system(col: &mut Column, ui: &UiSnapshot) {
-    let q = &ui.perf;
-    col.head("System", "");
-    let ram = if q.ram_bytes == 0 { MISSING.to_owned() } else { format!("{:.1}", q.ram_bytes as f64 / (1u64 << 30) as f64) };
-    col.row("RAM", &ram, "GB");
-    col.row("World draws", &fmt_count(u64::from(q.world_draws)), "");
+fn scene(col: &mut Column, ui: &UiSnapshot) {
+    let q = ui.perf.scene;
+    col.head("Scene", "", SCENE_COLOR);
     let map = ui.perf_map.trim_start_matches("maps/").trim_end_matches(".bsp");
     col.row("Map", if map.is_empty() { MISSING } else { map }, "");
+    // The GPU culls after this count, so it is only an upper bound there.
+    let bound = if q.culled_view.is_none() { "<" } else { "" };
+    let cells: [_; SCENE_CELLS] = [
+        (None, "World draws", fmt_count(u64::from(q.world_draws)), ""),
+        (None, "World tris", format!("{bound}{}", fmt_count(q.world_triangles)), ""),
+        (None, "PVS culled", fmt_count(u64::from(q.culled_pvs)), ""),
+        (None, "View culled", q.culled_view.map_or_else(|| "on GPU".to_owned(), |n| fmt_count(u64::from(n))), ""),
+        (None, "Model tris", fmt_count(q.model_triangles), ""),
+    ];
+    col.cells(&cells);
 }
 
 /// Main (game), Render, the engine's own worker pools, everything else
@@ -655,8 +696,8 @@ fn threads(col: &mut Column, ui: &UiSnapshot) {
     let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
     let groups = thread_groups(&ui.threads);
     let busy = groups.iter().sum::<f32>() / 100.0;
-    col.head("Threads", &format!("{busy:.1} of {cores} cores busy"));
-    let names = [("Game", PHASES[0].1), ("Render", PHASES[1].1), ("Workers", PHASES[2].1), ("Other", PHASES[5].1)];
+    col.head("Threads", &format!("{busy:.1} of {cores} cores busy"), CPU_COLOR);
+    let names = [("Game", PHASES[0].1), ("Render", PHASES[2].1), ("Workers", PHASES[3].1), ("Other", WAIT_COLOR)];
     col.segments(groups.into_iter().zip(names).map(|(v, (_, color))| (v, color)), cores as f32 * 100.0);
     let cells: Vec<_> = groups.iter().zip(names)
         .map(|(v, (name, color))| (Some(color), name, format!("{v:.0}"), "%")).collect();
@@ -668,10 +709,10 @@ fn threads(col: &mut Column, ui: &UiSnapshot) {
     for thread in &listed[range] {
         let b = col.line(ROW);
         let name = super::diagnostics::compact_thread_name(&thread.name);
-        let color = if thread.busy_percent >= 75.0 { c.amber } else if thread.idle_updates > 0 { c.dim } else { c.bright };
+        let color = if thread.busy_percent >= 75.0 { c.danger } else if thread.idle_updates > 0 { c.dim } else { c.bright };
         col.p.text([b[0], b[1], 112.0 * s, b[3]], &name, TEXT_ROW, c.dim);
         col.p.text_right(b, &format!("{:.0}%", thread.busy_percent), TEXT_ROW, color);
-        let bar = if thread.busy_percent >= 75.0 { c.amber } else { c.cyan };
+        let bar = if thread.busy_percent >= 75.0 { c.danger } else { CPU_COLOR };
         col.track([b[0] + 120.0 * s, b[1] + 8.0 * s, b[2] - 164.0 * s, 5.0 * s], thread.busy_percent / 100.0, bar);
     }
     if pages > 1 {
@@ -685,7 +726,7 @@ fn client(col: &mut Column, ui: &UiSnapshot) {
     let cell = |label: &'static str, value: String, unit: &'static str| (None, label, value, unit);
     let time = |label: &'static str, value: f64| (None, label, ms(value as f32), "ms");
     let count = |label: &'static str, value: u64| (None, label, fmt_count(value), "");
-    col.head("Client", &format!("{} ms", ms(q.client_total_ms as f32)));
+    col.head("Client", &format!("{} ms", ms(q.client_total_ms as f32)), CPU_COLOR);
     let cells: [_; CLIENT_CELLS] = [
         time("Snapshot", q.client_snapshot_ms), time("Events", q.client_events_ms),
         time("Entities", q.client_entity_present_ms), time("Players", q.client_player_present_ms),
@@ -694,7 +735,7 @@ fn client(col: &mut Column, ui: &UiSnapshot) {
     ];
     col.cells(&cells);
     col.space(LEAD);
-    col.head("Ghoul2", "");
+    col.head("Ghoul2", "", SCENE_COLOR);
     let cells: [_; GHOUL2_CELLS] = [
         count("Poses", u64::from(q.ghoul2_pose_evals)), count("Surfaces", u64::from(q.ghoul2_surfaces)),
         count("Motion", u64::from(q.ghoul2_motion_pose_evals)), time("Motion", q.ghoul2_motion_pose_ms),
@@ -708,7 +749,7 @@ fn client(col: &mut Column, ui: &UiSnapshot) {
     let lods = q.ghoul2_lod_counts;
     col.value(b, "Per LOD", &format!("{} / {} / {} / {}", lods[0], lods[1], lods[2], lods[3]), "", bright, TEXT_ROW, "");
     col.space(LEAD);
-    col.head("Effects", "");
+    col.head("Effects", "", SCENE_COLOR);
     let cells: [_; EFFECT_CELLS] = [
         time("Update", q.client_fx_ms), time("Tessellate", q.client_fx_tessellate_ms),
         cell("GPU", q.gpu_fx_sprites_ms.map_or_else(|| MISSING.to_owned(), |v| ms(v as f32)), "ms"),
@@ -722,7 +763,7 @@ fn client(col: &mut Column, ui: &UiSnapshot) {
     ];
     col.cells(&cells);
     col.space(LEAD);
-    col.head("Dynamic models and workers", "");
+    col.head("Dynamic models and workers", "", SCENE_COLOR);
     let mode = |parallel: bool| if parallel { "workers" } else { "inline" }.to_owned();
     let cells: [_; WORK_CELLS] = [
         time("Repack", q.dynamic_model_prepare_ms), count("Surfaces", u64::from(q.dynamic_model_surfaces)),
@@ -739,7 +780,7 @@ fn client(col: &mut Column, ui: &UiSnapshot) {
 fn culling(col: &mut Column, ui: &UiSnapshot) {
     let q = &ui.perf;
     let c = col.p.c;
-    col.head("Culling", "r_cullDebug");
+    col.head("Culling", "r_cullDebug", SCENE_COLOR);
     let cells: Vec<_> = [
         ("Visible", q.cull_visible), ("Frustum", q.cull_frustum_rejected), ("Hi-Z", q.cull_hiz_rejected),
         ("PVS", q.cull_pvs_rejected), ("Area", q.cull_area_rejected),

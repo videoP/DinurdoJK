@@ -83,8 +83,6 @@ pub struct SnowSystem {
     pub flake_density: f32,
     /// Blizzard flakes drawn per simulated flake (`r_snowFlakeBatch`).
     pub flake_batch: u32,
-    /// Blizzard: draw only the flakes in view (`r_snowFlakeCull`).
-    pub flake_cull: bool,
     /// Previous precipitation anchor. Falling flakes are carried by ordinary
     /// horizontal camera translation so the local weather volume cannot develop
     /// a sparse leading edge while the player moves through it.
@@ -128,7 +126,6 @@ impl SnowSystem {
             density_scale: 1.0,
             flake_density: 1.0,
             flake_batch: 1,
-            flake_cull: false,
             frozen: false,
             world_anchor: None,
             blizzard,
@@ -257,9 +254,9 @@ impl SnowSystem {
         device: &wgpu::Device,
     ) {
         let density = self.flake_density;
-        let (batch, cull) = (self.flake_batch, self.flake_cull);
+        let batch = self.flake_batch;
         if let Some(blizzard) = self.blizzard.as_mut().filter(|blizzard| blizzard.usable()) {
-            blizzard.set_strategy(batch, cull);
+            blizzard.set_batch(batch);
             blizzard.reserve(device, density);
             blizzard.ensure_pipelines(jobs, device);
             if blizzard.usable() {
@@ -371,7 +368,7 @@ impl SnowSystem {
         );
     }
 
-    pub fn dispatch_simulation(&mut self, encoder: &mut wgpu::CommandEncoder, camera_bind_group: &wgpu::BindGroup) {
+    pub fn dispatch_simulation(&mut self, encoder: &mut wgpu::CommandEncoder) {
         if !self.enabled {
             if let Some(blizzard) = self.blizzard.as_mut() {
                 blizzard.suspend();
@@ -380,7 +377,7 @@ impl SnowSystem {
         }
         if self.blizzard_active() {
             if let Some(blizzard) = self.blizzard.as_mut() {
-                blizzard.dispatch(encoder, camera_bind_group);
+                blizzard.dispatch(encoder);
             }
             return;
         }

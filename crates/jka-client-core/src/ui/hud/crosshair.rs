@@ -1,7 +1,7 @@
 //! Hud crosshair.
 use crate::ui::{
     disc, gameplay_hud_visible, icon_cell_uv, rect, rect_outline, textured_rect_with_source,
-    CrosshairSettings, ProportionalFont, UiSnapshot, UiVertex, CROSSHAIR_IMAGE_COUNT,
+    CrosshairSettings, ProportionalFont, UiSnapshot, UiVertex, CROSSHAIR_SHAPE_BASE,
     CROSSHAIR_STRENGTH_MAX, CROSSHAIR_STYLE_LINE, ICON_CROSSHAIR_BASE, ICON_FORCE_BASE,
     ICON_TEXTURE_SOURCE, SHELPER_CROSSHAIR,
 };
@@ -293,9 +293,9 @@ pub fn build_crosshair_vertices(
 }
 
 /// CG_DrawCrosshair: scale in virtual 640x480 units only when requested.
-/// cg_drawCrosshair 10 remains physical pixels; image 10 represents that art.
+/// jaPRO keeps cg_drawCrosshair 10 in physical pixels.
 fn crosshair_size_factor(settings: CrosshairSettings, vehicle: bool, w: u32, h: u32) -> f32 {
-    if !settings.size_scale || settings.image == 10 { return 1.0; }
+    if !settings.size_scale || settings.style == 10 { return 1.0; }
     super::layout::hud_art_scale(w, h) * if vehicle { 2.0 } else { 1.0 }
 }
 
@@ -446,11 +446,11 @@ fn build_crosshair_impl(
         rect(out, x - thickness * 0.5, y, thickness, height, c, w, h);
     };
 
-    if (1..=CROSSHAIR_IMAGE_COUNT).contains(&crosshair.image) {
+    if let Some(image) = crosshair.image_index() {
         // The retail artwork carries transparent padding, so the image is drawn
         // `size` pixels square, which matches the apparent size of the shapes above.
         let side = crosshair.size.clamp(4.0, 96.0) * size_factor;
-        let index = ICON_CROSSHAIR_BASE + usize::from(crosshair.image) - 1;
+        let index = ICON_CROSSHAIR_BASE + image;
         let shader_authored = shader_flags
             .and_then(|flags| flags.get(index).copied()).unwrap_or(false);
         let (uv0, uv1) = if shader_authored { ([0.0, 0.0], [1.0, 1.0]) }
@@ -506,7 +506,7 @@ fn build_crosshair_impl(
         return;
     }
 
-    match crosshair.style {
+    match crosshair.style.saturating_sub(CROSSHAIR_SHAPE_BASE) {
         // Classic split cross: the shape DinurdoJK used before this setting.
         1 => {
             hbar(out, cx - half, cy, arm);

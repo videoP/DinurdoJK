@@ -390,7 +390,7 @@ impl NetworkSettings {
     }
 
     /// On servers without extended RGB, change *only* the numeric saber prefix;
-    /// never drop an authored z1/z3 or TaystJK cosmetic suffix.
+    /// never drop an authored z1/z6 or TaystJK cosmetic suffix.
     fn color_value_with_base(value: &str, base: u8) -> String {
         let digits = value.bytes().take_while(|c| c.is_ascii_digit()).count();
         format!("{base}{}", &value[digits..])
@@ -3814,7 +3814,7 @@ mod tests {
             });
         let mut body = crate::profile_wire::BodyWire::neutral();
         body.channels[0] = 10;
-        let packed_body = body.encode(4).expect("small body profile must fit");
+        let packed_body = body.encode(4);
         network.set_cvar("color1", &packed_cosmetics).expect("registered cvar").expect("valid cvar");
         network.set_cvar("color2", &packed_body).expect("registered cvar").expect("valid cvar");
         assert_eq!(network.cvar_value("color1").as_deref(), Some(packed_cosmetics.as_str()));

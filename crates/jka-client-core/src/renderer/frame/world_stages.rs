@@ -232,6 +232,7 @@ impl Renderer {
         info: &mut FrameInfo,
         inline_draws: &mut InlineDrawScratch,
         fluid_sheets: bool,
+        saber_melt: bool,
         reef_over_water: Option<bool>,
     ) {
         let &WorldStage { ref view, world, active, effective_area_mask, lighting, shadow_receiver } = stage;
@@ -422,6 +423,10 @@ impl Renderer {
                     draw_fluid_patches(&mut glow_pass, &self.ninja_lava, &self.live_rivers, water, &self.camera_bind_group, world, true);
                     draw_fluid_patches(&mut glow_pass, &self.ninja_slime, &self.live_rivers, water, &self.camera_bind_group, world, true);
                 }
+            }
+            // Saber cuts and their sparks. They rebind groups 0 and 1, as the corals do.
+            if saber_melt {
+                self.saber_melt.draw(&mut glow_pass, true);
             }
             // Authored corals' emissive maps. Last: it rebinds groups 0 and 1.
             if let Some(over_water) = reef_over_water {

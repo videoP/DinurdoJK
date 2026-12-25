@@ -1674,7 +1674,7 @@ impl GameSession {
         // This is a model-space projection, not an extra billboard in the FX pass.
         if crate::fx::render_enabled() {
             self.player_presenter.add_authored_ghoul2_decals(
-                &fx_frame.ghoul2_decals, &self.presented_entities, target_server_time,
+                &fx_frame.ghoul2_decals, &self.presented_entities, &self.client_game, target_server_time,
             );
         }
 

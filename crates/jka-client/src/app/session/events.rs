@@ -698,6 +698,7 @@ impl GameSession {
             duel_hidden,
             sound,
             fx,
+            blood,
             visual,
         } = prepared;
         // Keep discovery, protocol bookkeeping, diagnostics and extensions
@@ -712,7 +713,7 @@ impl GameSession {
             self.player_presenter.apply_entity_event(
                 &event,
                 target_server_time,
-                fx.is_mechanical_saber_hit(),
+                &blood,
             );
             self.entity_presenter.note_shield_hit(&event);
             self.note_out_of_ammo(&event);
@@ -751,6 +752,7 @@ impl GameSession {
             self.weapon_fx.sync_vehicle_weapons(&self.client_game);
             let owners = self.client_game.combat_event_owner_mask(&event);
             if owners != 0 { self.weapon_fx.set_combat_scope(owners); }
+            self.weapon_fx.note_hit_blood(&event, &blood);
             let fx_dispatch = self.weapon_fx.entity_event_prepared(&event, &fx);
             if owners != 0 { self.weapon_fx.set_combat_scope(0); }
             let sound_dispatch_started = Instant::now();

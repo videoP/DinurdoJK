@@ -347,7 +347,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         let across = safe_normalize(transverse, lateral);
         // Foreshorten the canvas when looking down a cast so its near
         // edge does not turn into a screen-wide sheet of glow.
-        let projected = span * max(length(transverse), 0.12);
+        // Looking down the cast, retain a small visible core on body-bound
+        // strands. Bound the extra width near the hand and on long casts.
+        let core = kind == 4u ? min(span*0.32, 60.0) : 0.0;
+        let projected = max(span * max(length(transverse), 0.12), core);
         if (style == 7u) {
             // Direct port on one 16:9 canvas. The stock additive stage
             // composites the shader's black background into the world.

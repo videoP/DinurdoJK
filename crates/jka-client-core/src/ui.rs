@@ -1220,12 +1220,11 @@ pub struct HudState {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CrosshairSettings {
-    /// 0 disables the crosshair. Non-zero values select a local HUD shape
+    /// `cg_drawCrosshair`. 0 is off; 1..=10 draw the stock image
+    /// `CG_DrawCrosshair` picks (`value % 10`: 1 = `crosshairb` .. 9 =
+    /// `crosshairj`, 10 = `crosshaira`); 11..=17 are DinurdoJK's drawn shapes
     /// (`CROSSHAIR_STYLE_LINE` is jaPRO's strafehelper line crosshair).
     pub style: u8,
-    /// 0 draws the `style` shape; 1..=`CROSSHAIR_IMAGE_COUNT` draws the stock
-    /// `gfx/2d/crosshair{a..j}` image instead (while `style` is not 0).
-    pub image: u8,
     /// TaystJK `cg_crossHairScope`: 0 classic Disruptor mask + insert,
     /// 1 no mask (show the normal crosshair), 2 full-screen mask without insert.
     /// The scope's ammo ticks and charge bar remain visible in all three modes.
@@ -1256,12 +1255,17 @@ pub struct CrosshairSettings {
 }
 
 impl CrosshairSettings {
+    /// Index into `CROSSHAIR_IMAGE_NAMES` of the stock image `style` draws.
+    pub fn image_index(&self) -> Option<usize> {
+        (1..=CROSSHAIR_IMAGE_COUNT)
+            .contains(&self.style)
+            .then(|| usize::from(self.style % CROSSHAIR_IMAGE_COUNT))
+    }
+
     /// The jaPRO line is a fixed screen-center strafehelper reference, not a
-    /// muzzle-projected aiming crosshair. An image override still uses the
-    /// ordinary crosshair path even when the saved shape is Line.
+    /// muzzle-projected aiming crosshair.
     pub fn is_line_shape(&self) -> bool {
         self.style == CROSSHAIR_STYLE_LINE
-            && !(1..=CROSSHAIR_IMAGE_COUNT).contains(&self.image)
     }
 
     /// Effective placement only; keep the archived cg_dynamicCrosshair setting
@@ -1271,9 +1275,12 @@ impl CrosshairSettings {
     }
 }
 
-/// Highest `cg_drawCrosshair` shape: the jaPRO strafehelper line (`SHELPER_CROSSHAIR`).
-pub const CROSSHAIR_STYLE_LINE: u8 = 7;
-/// Shape ids `cg_drawCrosshair` accepts, 0 (off) through the line.
+/// Drawn shape `n` is `cg_drawCrosshair` `CROSSHAIR_SHAPE_BASE + n`, above the
+/// stock images.
+pub const CROSSHAIR_SHAPE_BASE: u8 = CROSSHAIR_IMAGE_COUNT;
+/// Highest shape: the jaPRO strafehelper line (`SHELPER_CROSSHAIR`).
+pub const CROSSHAIR_STYLE_LINE: u8 = CROSSHAIR_SHAPE_BASE + 7;
+/// Highest value `cg_drawCrosshair` accepts.
 pub const CROSSHAIR_STYLE_MAX: u8 = CROSSHAIR_STYLE_LINE;
 /// Largest `cg_crosshairStrength`: 200%.
 pub const CROSSHAIR_STRENGTH_MAX: f32 = 2.0;
@@ -1281,7 +1288,7 @@ pub const CROSSHAIR_STRENGTH_MAX: f32 = 2.0;
 pub const CROSSHAIR_IMAGE_COUNT: u8 = 10;
 /// Largest TaystJK `cg_crossHairScope` value (full-screen mask).
 pub const CROSSHAIR_SCOPE_MAX: u8 = 2;
-/// `gfx/2d` names of the image crosshairs, `cg_crosshairImage` 1.. in order.
+/// `gfx/2d` names of the image crosshairs, `a` first.
 pub const CROSSHAIR_IMAGE_NAMES: [&str; CROSSHAIR_IMAGE_COUNT as usize] = [
     "gfx/2d/crosshaira",
     "gfx/2d/crosshairb",
@@ -1317,7 +1324,6 @@ impl Default for CrosshairSettings {
     fn default() -> Self {
         Self {
             style: 1,
-            image: 0,
             scope_mode: 0,
             size: 24.0,
             size_scale: true, // TaystJK default
@@ -1627,9 +1633,11 @@ pub struct PerfStats {
     pub presentmon: crate::presentmon::Snapshot,
     /// Process dedicated VRAM use and OS budget in bytes.
     pub vram: Option<[u64; 2]>,
-    /// Process working set in bytes; 0 while the system section is hidden.
-    pub ram_bytes: u64,
-    pub world_draws: u32,
+    /// Process working set and installed RAM in bytes, while the card is shown.
+    pub ram: Option<[u64; 2]>,
+    /// Mean main thread time per tick by `MAIN_STAGES`, with the breakdown.
+    pub main_stages_ms: [f32; 6],
+    pub scene: crate::performance::SceneCounts,
     pub fps: f64,
     pub frame_ms: f64,
     pub cpu_prepare_ms: f64,

@@ -560,10 +560,10 @@ impl ApplicationHandler<UserEvent> for App {
                     early_submit: stats.early_submit,
                     presentmon: stats.presentmon,
                     vram: stats.vram,
-                    ram_bytes: if self.video.draw_fps & crate::performance::overlay::SYSTEM != 0 {
-                        super::process_memory::working_set_bytes()
-                    } else { 0 },
-                    world_draws: stats.world_draws,
+                    ram: (self.video.draw_fps & crate::performance::overlay::CARD != 0)
+                        .then(super::process_memory::used_and_installed),
+                    main_stages_ms: self.hitch.take_main_stages(),
+                    scene: stats.scene,
                     fps: stats.fps,
                     frame_ms: stats.frame_ms,
                     cpu_prepare_ms: stats.cpu_prepare_ms,

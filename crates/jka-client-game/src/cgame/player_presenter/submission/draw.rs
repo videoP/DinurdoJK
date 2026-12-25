@@ -367,7 +367,8 @@ impl PlayerPresenter {
                     profile.gpu_supported()
                         && profile.affects_surface(lod_index, surface.surface_index)
                 });
-                let (draw_key, draw_vertices, draw_indices) = if gpu_jiggle_surface {
+                let promoted_shape = gpu_mesh.sized && !Self::is_cloth_surface(glm, surface, hair_cloth);
+                let (draw_key, draw_vertices, draw_indices) = if gpu_jiggle_surface || promoted_shape {
                     (&gpu_mesh.key, &gpu_mesh.vertices, &gpu_mesh.indices)
                 } else {
                     (
@@ -745,8 +746,6 @@ impl PlayerPresenter {
                 texture,
                 alpha_mode,
             });
-            self.push_profile_selection(&mut draws, overlay_at - 1, gpu_mesh,
-                preview_remesh && gpu_mesh.key != gpu_mesh.base_key);
             if tinted && asset.entity_tint {
                 Self::push_tint_overlay(&mut draws, overlay_at, asset, rgba[3],
                                 jka_assets::shader::shader_time(stage_seconds, asset.shader_time_offset, asset.shader_clamp_time));

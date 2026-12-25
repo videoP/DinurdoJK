@@ -115,7 +115,6 @@ Additional build options:
 
 ```powershell
 .\build.ps1 -Fast
-.\build.ps1 -Faster
 .\build.ps1 -Check
 .\build.ps1 -Dlss
 ```
@@ -149,5 +148,7 @@ Original game assets are not included in this repository.
 ## Credits
 
 DinurdoJK uses code and technical references from OpenJK, TaystJK, jaPRO, JK2MV, MVSDK and other open-source projects.
+
+Body shape sliders use Antonia Polygon by Olaf Delgado-Friedrichs and contributors (CC BY 3.0, modified) and Vitruvian by Sean Buckley and Olaf Delgado-Friedrichs (CC0). The younger end of the Age slider uses proportions and surface offsets derived from Vitruvian's [Age_Baby morph](https://github.com/Upliner/CharMorph-Vitruvian/blob/c252d1fc7f00ba59d87b66b3d32fa3471fc6ee44/morphs/L2/Age_Baby.npy).
 
 AI-assisted development is used extensively throughout the project.

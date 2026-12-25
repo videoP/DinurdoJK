@@ -1139,6 +1139,7 @@ pub struct RenderSnapshot {
     /// offset each frame so it composes with the late-latched view.
     pub camera_shake: Option<crate::camera::CameraShake>,
     pub ninja_blood: Option<crate::ninja_blood::BloodScene>,
+    pub saber_melt: Option<Arc<crate::saber_melt::MeltScene>>,
     pub ninja_fire: Option<crate::ninja_fire_debug::FireScene>,
 }
 
@@ -1330,6 +1331,7 @@ pub struct PostEffects {
     /// Keep high-luminance baked pools bright (heuristic; no light-source separation).
     pub baked_indirect_highlight_preserve: f32,
     pub sky_fractal_override: bool,
+    pub aurora: crate::aurora::Settings,
     pub sky_backend: u8,
     /// Existing effective day clock, also used by cached Ponlai.
     pub ponlai_hour: f32,
@@ -1412,8 +1414,6 @@ pub struct PostEffects {
     pub snow_flake_density: f32,
     /// `r_snowFlakeBatch` 1..16: flakes drawn per simulated flake.
     pub snow_flake_batch: u32,
-    /// `r_snowFlakeCull`: draw only the flakes in view.
-    pub snow_flake_cull: bool,
     /// `r_snowLightStrength` 0..1: how far snow weather shifts the sun and sky.
     pub snow_light_strength: f32,
     /// `r_snowSunColor`, linear RGB.
@@ -2147,6 +2147,11 @@ pub(in crate::renderer) struct FrameInfo {
     pub(in crate::renderer) world_ocean_culled: u32,
     pub(in crate::renderer) world_ocean_culled_triangles: u32,
     pub(in crate::renderer) world_encoded_batches: u32,
+    /// Triangles of the main camera BSP draws that survived CPU culling.
+    pub(in crate::renderer) world_triangles: u64,
+    pub(in crate::renderer) world_pvs_culled: u32,
+    /// The GPU does the view culling, so the CPU counts stop at the PVS.
+    pub(in crate::renderer) world_gpu_culled: bool,
     /// Main world pass base-program binds: specialized (r_fragmentShaderMode 1) vs general.
     pub(in crate::renderer) world_specialized_binds: u32,
     pub(in crate::renderer) world_general_binds: u32,
@@ -2195,6 +2200,17 @@ pub(in crate::renderer) struct FrameInfo {
 }
 
 impl FrameInfo {
+    pub(in crate::renderer) fn scene_counts(&self) -> crate::performance::SceneCounts {
+        crate::performance::SceneCounts {
+            world_draws: self.world_encoded_batches,
+            world_triangles: self.world_triangles,
+            model_triangles: self.dynamic_model_indices / 3,
+            culled_pvs: self.world_pvs_culled,
+            culled_view: (!self.world_gpu_culled).then(|| self.world_frustum_rejected
+                .saturating_add(self.world_face_plane_rejected_batches).saturating_add(self.world_ocean_culled)),
+        }
+    }
+
     #[inline]
     pub(in crate::renderer) fn perf_count_hidden_world_stage(&mut self, material_index: u32, indices: u32) {
         self.perf_inline_hidden_stage_batches += 1;

@@ -18,25 +18,15 @@ strip = true
 lto = true
 codegen-units = 1
 
-# -Fast: optimized iteration (original ThinLTO settings), no incremental cache. ThinLTO
-# re-optimizes every library object in each build even when only the app changed, so the
-# cache cost ~740 MB of writes for jka-client-core and ~440 MB for DinurdoJK per build
-# (dep-graph.bin + query-cache.bin) and saved almost nothing.
-# -Faster: AI/internal iteration. Optimized like -Fast but without LTO, so only the changed
-# crates and their dependents are rebuilt. Slower in game than -Fast; compare its FPS only
-# with other -Faster builds.
-# -CompileCheck: cargo check with the faster profile (shares target/faster, makes no exe).
+# -Fast: everyday build. Optimized, but no LTO, so only the changed crates and their
+# dependents are rebuilt. For final FPS numbers use the release profile.
+# No incremental cache.
+# -CompileCheck: cargo check with the same profile (shares target/fast, makes no exe).
 # Each profile has its own target/<profile> folder; no automatic cache cleanup.
 [profile.fast]
 inherits = "release"
-lto = "thin"
-codegen-units = 16
-incremental = false
-
-[profile.faster]
-inherits = "release"
-# No debug info, like -Fast: the PDB is ~590 MB with it (Rust symbol data, not
-# controlled by the debug level) and is written twice per build.
+# No debug info: the PDB is ~590 MB with it (Rust symbol data, not controlled by
+# the debug level) and is written twice per build.
 debug = false
 lto = "off"
 codegen-units = 16

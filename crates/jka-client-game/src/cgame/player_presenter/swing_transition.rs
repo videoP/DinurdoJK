@@ -10,14 +10,25 @@ pub fn saber_swing_fix() -> u8 { MODE.load(Ordering::Relaxed) }
 pub fn set_saber_swing_fix(mode: u8) { MODE.store(mode.min(2), Ordering::Relaxed); }
 pub fn animation_blend_enabled() -> bool { ANIM_BLEND.load(Ordering::Relaxed) }
 pub fn set_animation_blend(enabled: bool) { ANIM_BLEND.store(enabled, Ordering::Relaxed); }
+// 0 = OpenJK matrix lerp, 1 = smooth, 2 = no blend (see jka_assets ArmBlend).
+static ARM_BLEND: AtomicU8 = AtomicU8::new(1);
+pub fn arm_blend_mode() -> u8 { ARM_BLEND.load(Ordering::Relaxed) }
+pub fn set_arm_blend_mode(mode: u8) { ARM_BLEND.store(mode.min(2), Ordering::Relaxed); }
+pub(super) fn arm_blend() -> jka_assets::ghoul2::ArmBlend {
+    use jka_assets::ghoul2::ArmBlend;
+    match arm_blend_mode() { 0 => ArmBlend::OpenJk, 1 => ArmBlend::Smooth, _ => ArmBlend::Snap }
+}
 // Diagnostic: log JK2 CG_G2PlayerAngles inputs/outputs every frame.
 static JK2_ANGLE_DEBUG: AtomicBool = AtomicBool::new(false);
 pub fn jk2_angle_debug() -> bool { JK2_ANGLE_DEBUG.load(Ordering::Relaxed) }
 pub fn set_jk2_angle_debug(enabled: bool) { JK2_ANGLE_DEBUG.store(enabled, Ordering::Relaxed); }
 
-pub(super) fn split_boundary(previous: (i32, i32), next: (i32, i32)) -> bool {
-    previous.0 >= 0 && previous.1 >= 0
-        && (previous.0 != previous.1) != (next.0 != next.1)
+/// Whether BG_G2ClientSpineAngles removes the Motion bolt's lean from the
+/// spine this frame. It needs both the installed and the entity's (legs, torso)
+/// animations to be split, so it turns on one frame after a swing starts.
+pub(super) fn spine_corrected(installed: (i32, i32), entity: (i32, i32)) -> bool {
+    installed.0 >= 0 && installed.1 >= 0
+        && installed.0 != installed.1 && entity.0 != entity.1
 }
 
 const SPINE: [&str; 3] = ["lower_lumbar", "upper_lumbar", "thoracic"];
@@ -33,9 +44,16 @@ pub(super) struct SpineTransition {
     duration: i32,
     last_time: Option<i32>,
     mode: u8,
+    corrected: bool,
 }
 
 impl SpineTransition {
+    /// Record this frame's `spine_corrected`; true when it switched, which is
+    /// the frame the spine angles jump.
+    pub(super) fn correction_switched(&mut self, corrected: bool) -> bool {
+        std::mem::replace(&mut self.corrected, corrected) != corrected
+    }
+
     /// Candidate B carries only the procedural spine-angle discontinuity into
     /// the new animation's blend window. Aim and native angle state still
     /// advance normally; the residual reaches exactly zero at the blend end.
@@ -43,7 +61,7 @@ impl SpineTransition {
         mode: u8, eligible: bool, boundary: bool, duration: i32) {
         if !eligible || self.mode != mode || self.last_time.is_some_and(|last|
             time < last || time.saturating_sub(last) > 250) {
-            *self = Self { mode, ..Self::default() };
+            *self = Self { mode, corrected: self.corrected, ..Self::default() };
         }
         if !eligible { return; }
         let count = result.commands().len();
@@ -85,12 +103,20 @@ mod tests {
         result
     }
     #[test]
-    fn detects_only_split_full_body_boundaries() {
-        assert!(split_boundary((851,330),(281,281)));
-        assert!(split_boundary((281,281),(851,330)));
-        assert!(!split_boundary((851,330),(851,331)));
-        assert!(!split_boundary((281,281),(338,338)));
-        assert!(!split_boundary((-1,-1),(281,281)));
+    fn fires_on_the_frame_the_spine_correction_switches() {
+        let mut state = SpineTransition::default();
+        // (installed, entity): the installed pair lags one frame.
+        for (installed, entity, expected) in [
+            ((1103,1103),(1103,1103),false),
+            ((1103,1103),(1103,330),false), // swing starts, not corrected yet
+            ((1103,330),(1103,330),true),
+            ((1103,330),(1103,281),false),
+            ((1103,281),(281,281),true),    // full body: correction drops at once
+            ((281,281),(281,281),false),
+        ] {
+            assert_eq!(state.correction_switched(spine_corrected(installed, entity)), expected);
+        }
+        assert!(!spine_corrected((-1,-1),(851,330)));
     }
     #[test]
     fn preserves_start_and_reaches_native_angles_at_blend_end() {

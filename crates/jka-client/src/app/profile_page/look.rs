@@ -10,7 +10,6 @@ use crate::ui::color_picker;
 use crate::ui::flex::Bounds;
 use crate::ui::kit::{Thumb, Tone};
 use crate::ui::profile_page::{Align, Widget};
-use jka_assets::body_shape::anny::{Details, EXTRA_CONTROLS, FACIAL_CONTROLS, LOCAL_CONTROLS, LOCAL_COUNT};
 use std::collections::BTreeMap;
 
 const SKIN_FILTERS: [&str; 4] = ["Original", "Red", "Blue", "RGB"];
@@ -30,27 +29,20 @@ const MODEL_COLORS: [[u8; 3]; 10] = [
     [255, 255, 255], [255, 96, 96], [255, 170, 80], [255, 236, 110], [120, 230, 120],
     [90, 210, 230], [100, 140, 255], [190, 120, 255], [255, 120, 200], [110, 110, 120],
 ];
-const MACROS: [(&str, &str); 5] = [
-    ("Muscle", "r_bodyMuscle"),
-    ("Weight", "r_bodyWeight"),
-    ("Proportions", "r_bodyProportions"),
-    ("Height", "r_bodyHeight"),
-    ("Age", "r_bodyAge"),
+/// The body sliders: cvar, label and the authored value.
+const BODY_SLIDERS: [(SliderId, &str, &str, f32); 11] = [
+    (SliderId::Age, "r_bodyAge", "Age", 0.5),
+    (SliderId::Fat, "r_bodyWeight", "Body fat", 0.5),
+    (SliderId::Muscle, "r_bodyMuscle", "Muscle", 0.5),
+    (SliderId::Belly, "r_bodyBelly", "Belly", 0.0),
+    (SliderId::Waist, "r_bodyWaist", "Waist", 0.5),
+    (SliderId::Hips, "r_bodyHips", "Hips", 0.5),
+    (SliderId::Thighs, "r_bodyThighs", "Thighs", 0.5),
+    (SliderId::Glute, "r_jiggleGluteSize", "Glute size", 0.0),
+    (SliderId::Breast, "r_jiggleBreastSize", "Breast size", 0.0),
+    (SliderId::BreastShape, "r_jiggleBreastShape", "Breast shape", 0.5),
+    (SliderId::Height, "r_bodyHeight", "Height", 0.5),
 ];
-
-fn anny_title(name: &str) -> String {
-    match name {
-        "gender" => "Gender".to_owned(),
-        "cupsize" => "Breast size (cup)".to_owned(),
-        "firmness" => "Breast firmness".to_owned(),
-        _ => name.trim_end_matches("-incr").replace('-', " "),
-    }
-}
-
-enum BodyRow {
-    Head(String),
-    Slider(SliderId, String),
-}
 
 impl App {
     fn profile_current_model(&self) -> String {
@@ -376,8 +368,7 @@ impl App {
         // Body shape owns the right column.
         let rw = 330.0 * s;
         let rx = st[0] + st[2] - 16.0 * s - rw;
-        let body = [rx, st[1] + 16.0 * s, rw, st[3] - 32.0 * s];
-        self.profile_body_panel(b, f, body);
+        self.profile_body_panel(b, s, [rx, st[1] + 16.0 * s, rw]);
 
         // Saber hands at the bottom of the left column, the left hand (dual
         // sabers only) under the right.
@@ -427,152 +418,47 @@ impl App {
         let model = self.profile_current_model();
         let model = model.split('/').next().unwrap_or_default().to_ascii_uppercase();
         b.text([tx, st[1] + st[3] - 50.0 * s, tw, 34.0 * s], model, 22.0, Tone::Text);
-        let hint = if self.profile_page.body_group.is_empty() {
-            "Drag to turn \u{b7} wheel to zoom \u{b7} click a body part to shape it".to_owned()
-        } else {
-            format!("Shaping: {} \u{b7} click empty space for the whole body", self.profile_page.body_group)
-        };
+        let hint = "Drag to turn \u{b7} wheel to zoom";
         b.text([tx, st[1] + st[3] - 72.0 * s, tw, 20.0 * s], hint, 11.0, Tone::Accent);
     }
 
-    fn profile_body_panel(&mut self, b: &mut Build, f: &Frame, panel: Bounds) {
-        let s = f.s;
+    /// `at` is the panel's left, top and width; its rows set the height.
+    fn profile_body_panel(&mut self, b: &mut Build, s: f32, at: [f32; 3]) {
+        let model = self.profile_current_model();
+        let info = crate::cgame::ClientInfo::solo_model(&model);
+        let female = self.asset_preview_player_presenter.as_ref()
+            .and_then(|presenter| presenter.profile_body_female(&info));
+        if let Some(female) = female {
+            self.profile_page.body_model = Some((model.clone(), female));
+        }
+        let Some((_, female)) = self.profile_page.body_model.clone().filter(|(shown, _)| *shown == model) else { return };
+        let row = 28.0 * s;
+        let young = self.video.body_age < 0.5;
+        let shown = BODY_SLIDERS.iter().filter(|(id, ..)| match id {
+            SliderId::Breast | SliderId::BreastShape => female && !young,
+            SliderId::Glute | SliderId::Belly => !young,
+            _ => true,
+        });
+        let panel = [at[0], at[1], at[2], 84.0 * s + shown.clone().count() as f32 * row];
         let (x, w) = (panel[0] + 12.0 * s, panel[2] - 24.0 * s);
         let mut y = panel[1] + 8.0 * s;
-        let bottom = panel[1] + panel[3] - 10.0 * s;
         b.add(Widget::Plate { b: panel });
         b.area(panel, Action::Block);
-        let group = self.profile_page.body_group.clone();
-        let region = match group.as_str() {
-            "" => "Whole body".to_owned(),
-            "all" => "All controls".to_owned(),
-            "facial actions" => "Facial actions".to_owned(),
-            other => other.to_owned(),
-        };
-        b.heading([x, y, w, 20.0 * s], "BODY SHAPE", region.clone());
+        b.heading([x, y, w, 20.0 * s], "BODY", "");
         y += 28.0 * s;
-        let row = 28.0 * s;
-        let global = group.is_empty() || group == "all";
-        // The breast/glute offsets need the model's own mesh anchors.
-        let stage = f.stage;
-        if (global || group == "breast") && self.profile_anchor(stage, 5).is_some() {
-            let spec = self.profile_slider_shown(SliderId::Breast);
-            b.slider([x, y, w, row], SliderId::Breast, "Breast size", spec, format!("{:+.1} u", spec.value));
+        for &(id, _, label, _) in shown {
+            let spec = self.profile_slider_shown(id);
+            let text = if id == SliderId::Age {
+                format!("{:.3}", spec.value)
+            } else if spec.min < 0.0 {
+                format!("{:+.1}", spec.value)
+            } else {
+                format!("{:.2}", spec.value)
+            };
+            b.slider([x, y, w, row], id, label, spec, text);
             y += row;
         }
-        if (global || group == "buttocks") && self.profile_anchor(stage, 6).is_some() {
-            let spec = self.profile_slider_shown(SliderId::Glute);
-            b.slider([x, y, w, row], SliderId::Glute, "Glute size", spec, format!("{:+.1} u", spec.value));
-            y += row;
-        }
-        let current = self.profile_current_model();
-        let info = crate::cgame::ClientInfo::solo_model(&current);
-        let available = self.asset_preview_player_presenter.as_ref()
-            .is_some_and(|presenter| presenter.profile_body_shape_available(&info));
-        if !available {
-            b.add(Widget::Paragraph { b: [x, y + 4.0 * s, w, 40.0 * s],
-                text: "Anny shaping needs a mapped humanoid skeleton.".to_owned(), size: 11.0, tone: Tone::Dim });
-            return;
-        }
-        y += 4.0 * s;
-        let open = self.profile_popup_open(&PopupKind::BodyRegion);
-        b.select([x, y, w, 30.0 * s], &region, open, true, PopupKind::BodyRegion,
-            Action::BodyRegionStep(-1), Action::BodyRegionStep(1));
-        y += 36.0 * s;
-        let search = self.profile_page.body_search.clone();
-        self.profile_field_widget(b, [x, y, w, 32.0 * s], FieldId::BodySearch, &search, "Find a slider");
-        y += 40.0 * s;
-        let needle = search.trim().to_ascii_lowercase();
-        let searching = !needle.is_empty();
-        let matches = |text: &str| !searching || text.to_ascii_lowercase().contains(&needle);
-        if global && matches("gender") {
-            let spec = self.profile_slider_shown(SliderId::Detail(0));
-            b.slider([x, y, w, row], SliderId::Detail(0), "Gender", spec, format!("{:.2}", spec.value));
-            y += row;
-        }
-        let mut rows: Vec<BodyRow> = Vec::new();
-        if global {
-            let macros: Vec<_> = MACROS.iter().enumerate().filter(|(_, (t, _))| matches(t)).map(|(k, (t, _))| (k, *t)).collect();
-            if !macros.is_empty() {
-                rows.push(BodyRow::Head("PHENOTYPES".to_owned()));
-                rows.extend(macros.into_iter().map(|(k, t)| BodyRow::Slider(SliderId::Macro(k), t.to_owned())));
-            }
-            if !searching || ["african", "asian", "caucasian", "blend", "ancestry"].iter().any(|n| n.contains(needle.as_str())) {
-                rows.push(BodyRow::Head("APPEARANCE BLEND".to_owned()));
-                rows.push(BodyRow::Slider(SliderId::Ancestry(0), "African blend".to_owned()));
-                rows.push(BodyRow::Slider(SliderId::Ancestry(1), "Asian blend".to_owned()));
-                rows.push(BodyRow::Slider(SliderId::Ancestry(2), "Caucasian blend".to_owned()));
-            }
-        }
-        if group == "breast" || group == "all" {
-            let mut head = false;
-            for (i, name) in EXTRA_CONTROLS.iter().enumerate() {
-                if i == 0 || (3..=5).contains(&i) || (group != "all" && !matches!(i, 1 | 2)) {
-                    continue;
-                }
-                let title = anny_title(name);
-                if !matches(&format!("{name} {title}")) {
-                    continue;
-                }
-                if !head {
-                    rows.push(BodyRow::Head("BREAST".to_owned()));
-                    head = true;
-                }
-                rows.push(BodyRow::Slider(SliderId::Detail(i), title));
-            }
-        }
-        if !group.is_empty() {
-            let mut previous = "";
-            for (i, &(name, part)) in LOCAL_CONTROLS.iter().enumerate() {
-                if (group != "all" && part != group) || !matches(&format!("{part} {name}")) {
-                    continue;
-                }
-                if previous != part {
-                    rows.push(BodyRow::Head(part.to_ascii_uppercase()));
-                    previous = part;
-                }
-                rows.push(BodyRow::Slider(SliderId::Detail(6 + i), anny_title(name)));
-            }
-            if group == "facial actions" || group == "all" {
-                let facial: Vec<_> = FACIAL_CONTROLS.iter().enumerate().filter(|(_, n)| matches(n)).collect();
-                if !facial.is_empty() {
-                    rows.push(BodyRow::Head("FACIAL ACTIONS".to_owned()));
-                    rows.extend(facial.into_iter().map(|(i, n)| BodyRow::Slider(SliderId::Detail(6 + LOCAL_COUNT + i), anny_title(n))));
-                }
-            }
-        }
-        let buttons_y = bottom - 30.0 * s;
-        let list = [x, y, w, (buttons_y - 8.0 * s - y).max(row)];
-        let visible = ((list[3] / row).floor() as usize).max(1);
-        let max_first = rows.len().saturating_sub(visible);
-        let first = self.profile_page.body_first.min(max_first);
-        self.profile_page.body_first = first;
-        for (k, item) in rows.iter().enumerate().skip(first).take(visible) {
-            let rb = [x, list[1] + (k - first) as f32 * row, w - 8.0 * s, row];
-            match item {
-                BodyRow::Head(text) => b.heading([rb[0], rb[1] + 4.0 * s, rb[2], rb[3] - 4.0 * s], text, ""),
-                BodyRow::Slider(id, label) => {
-                    let spec = self.profile_slider_shown(*id);
-                    let text = match id {
-                        SliderId::Ancestry(_) => format!("{:.0}%", spec.value * 100.0),
-                        _ => format!("{:.2}", spec.value),
-                    };
-                    b.slider(rb, *id, label, spec, text);
-                    if matches!(id, SliderId::Ancestry(_)) {
-                        b.tip(rb, &["The three Anny appearance weights total 100%",
-                            "Moving one shares the rest between the other two"]);
-                    }
-                }
-            }
-        }
-        if rows.is_empty() && searching {
-            b.text([x, list[1], w, row], "No sliders match.", 11.0, Tone::Faint);
-        }
-        b.list(list, ListId::Body);
-        b.scrollbar(ListId::Body, [x, list[1], w + 4.0 * s, list[3]], first, rows.len(), visible);
-        let half = (w - 8.0 * s) * 0.5;
-        b.button([x, buttons_y, half, 30.0 * s], "Reset part", false, true, Action::ResetPart);
-        b.button([x + half + 8.0 * s, buttons_y, half, 30.0 * s], "Reset body", false, true, Action::ResetBody);
+        b.button([x, y + 8.0 * s, w, 30.0 * s], "Reset body", false, true, Action::ResetBody);
     }
 
     // -------------------------------------------------------------- popups --
@@ -618,24 +504,6 @@ impl App {
         for item in crate::japro_cg::cosmetics_in_group(group) {
             items.push((item.label.to_owned(), String::new(), self.network.cosmetics & item.bit != 0,
                 Action::CosmeticSet(group, Some(item.bit))));
-        }
-    }
-
-    fn profile_body_regions() -> Vec<(String, String)> {
-        let mut groups: Vec<&str> = LOCAL_CONTROLS.iter().map(|c| c.1).collect();
-        groups.sort_unstable();
-        groups.dedup();
-        let mut out = vec![(String::new(), "Whole body".to_owned())];
-        out.extend(groups.into_iter().map(|g| (g.to_owned(), g.to_owned())));
-        out.push(("facial actions".to_owned(), "Facial actions".to_owned()));
-        out.push(("all".to_owned(), "All controls".to_owned()));
-        out
-    }
-
-    pub(super) fn profile_region_items(&self, items: &mut Vec<(String, String, bool, Action)>) {
-        for (value, label) in Self::profile_body_regions() {
-            let selected = value == self.profile_page.body_group;
-            items.push((label, String::new(), selected, Action::BodyRegionSet(value)));
         }
     }
 
@@ -738,60 +606,26 @@ impl App {
     // ------------------------------------------------------------- sliders --
 
     pub(super) fn profile_slider_spec(&self, id: SliderId) -> SliderSpec {
-        let (min, max, step, default, value, defer) = match id {
-            SliderId::Breast => (-2.0, 3.0, 0.1, 0.0, self.video.jiggle_breast_size, false),
-            SliderId::Glute => (-2.0, 4.0, 0.1, 0.0, self.video.jiggle_glute_size, false),
-            SliderId::Macro(k) => {
-                let value = [self.video.body_muscle, self.video.body_weight, self.video.body_proportions,
-                    self.video.body_height, self.video.body_age][k];
-                (0.0, 1.0, 0.05, 0.5, value, true)
-            }
-            SliderId::Ancestry(which) => {
-                let d = self.video.body_details;
-                let sum: f32 = d.0[3..6].iter().sum();
-                let value = if sum > 0.0 { d.0[3 + which] / sum } else { 1.0 / 3.0 };
-                (0.0, 1.0, 1.0 / 63.0, 1.0 / 3.0, value, true)
-            }
-            SliderId::Detail(index) => {
-                let range = Details::range(index);
-                let default = if index < 6 { Details::default().0[index] } else { 0.0 };
-                (*range.start(), *range.end(), 0.05, default, self.video.body_details.0[index], true)
-            }
+        let video = &self.video;
+        let (min, max, step, default, value) = match id {
+            SliderId::Fat => (0.0, 1.0, 0.05, 0.5, video.body_weight),
+            SliderId::Muscle => (0.0, 1.0, 0.05, 0.5, video.body_muscle),
+            SliderId::Belly => (0.0, 1.0, 0.05, 0.0, video.body_belly),
+            SliderId::Waist => (0.0, 1.0, 0.05, 0.5, video.body_waist),
+            SliderId::Hips => (0.0, 1.0, 0.05, 0.5, video.body_hips),
+            SliderId::Thighs => (0.0, 1.0, 0.05, 0.5, video.body_thighs),
+            SliderId::BreastShape => (0.0, 1.0, 0.05, 0.5, video.jiggle_breast_shape),
+            SliderId::Height => (0.0, 1.0, 0.05, 0.5, video.body_height),
+            SliderId::Age => (0.0, 1.0, crate::profile_wire::AGE_STEP, 0.5, video.body_age),
+            SliderId::Breast => (-2.0, 3.0, 0.1, 0.0, video.jiggle_breast_size),
+            SliderId::Glute => (-2.0, 4.0, 0.1, 0.0, video.jiggle_glute_size),
         };
-        SliderSpec { min, max, step, default, value, defer }
+        SliderSpec { min, max, step, default, value, defer: true }
     }
 
     pub(super) fn profile_slider_set(&mut self, id: SliderId, value: f32) {
-        let result = match id {
-            SliderId::Breast => self.set_console_cvar("r_jiggleBreastSize", &value.to_string()),
-            SliderId::Glute => self.set_console_cvar("r_jiggleGluteSize", &value.to_string()),
-            SliderId::Macro(k) => self.set_console_cvar(MACROS[k].1, &value.to_string()),
-            SliderId::Ancestry(which) => {
-                // A simplex: moving one weight rescales the other two, keeping
-                // their ratio, so the three always total 100%. All three are
-                // exposed: a weight scaled to zero can only come back through
-                // its own slider. Two zero weights share the rest evenly.
-                let mut details = self.video.body_details;
-                let sum: f32 = details.0[3..6].iter().sum();
-                let ratios = if sum > 0.0 { [details.0[3] / sum, details.0[4] / sum, details.0[5] / sum] } else { [1.0 / 3.0; 3] };
-                let current = ratios[which];
-                let mut result = ratios;
-                result[which] = value;
-                let other_total = 1.0 - current;
-                for i in 0..3 {
-                    if i != which {
-                        result[i] = (1.0 - value) * if other_total > 0.00001 { ratios[i] / other_total } else { 0.5 };
-                    }
-                }
-                details.0[3..6].copy_from_slice(&result);
-                self.set_console_cvar("r_bodyAnny", &details.encode())
-            }
-            SliderId::Detail(index) => {
-                let mut details = self.video.body_details;
-                details.0[index] = value;
-                self.set_console_cvar("r_bodyAnny", &details.encode())
-            }
-        };
+        let Some((_, cvar, ..)) = BODY_SLIDERS.iter().find(|(slider, ..)| *slider == id) else { return };
+        let result = self.set_console_cvar(cvar, &value.to_string());
         if let Err(error) = result {
             self.console_status = error;
         }
@@ -932,11 +766,6 @@ impl App {
     // ------------------------------------------------------------- actions --
 
     fn profile_stage_model(&mut self, value: &str) {
-        // A new rig starts on the whole body: the old model's region may
-        // not exist on it.
-        self.profile_page.body_group.clear();
-        self.profile_page.body_first = 0;
-        self.profile_body_highlight = None;
         self.focus_profile_studio_camera("");
         self.profile_model_staged = if value.eq_ignore_ascii_case(&self.solo_client_info.model_cvar()) {
             None
@@ -944,51 +773,14 @@ impl App {
             Some(value.to_owned())
         };
         self.profile_preview_key = None;
-        self.profile_studio_world_anchors[5] = None;
-        self.profile_studio_world_anchors[6] = None;
     }
 
-    fn profile_reset_body(&mut self, whole: bool) {
-        let group = self.profile_page.body_group.clone();
-        let mut details = self.video.body_details;
-        let defaults = Details::default();
-        let set = |app: &mut Self, cvar: &str, value: &str| {
-            if let Err(error) = app.set_console_cvar(cvar, value) {
-                app.console_status = error;
-            }
-        };
-        if whole {
-            for (_, cvar) in MACROS {
-                set(self, cvar, "0.5");
-            }
-            for (cvar, value) in [("r_bodyAnny", ""), ("r_jiggleBreastSize", "0"), ("r_jiggleGluteSize", "0")] {
-                set(self, cvar, value);
-            }
-            self.profile_preview_key = None;
-            return;
-        }
-        if group.is_empty() || group == "all" {
-            for (_, cvar) in MACROS {
-                set(self, cvar, "0.5");
-            }
-            details.0[..6].copy_from_slice(&defaults.0[..6]);
-        }
-        if group == "breast" {
-            details.0[1..=2].copy_from_slice(&defaults.0[1..=2]);
-            set(self, "r_jiggleBreastSize", "0");
-        }
-        if group == "buttocks" {
-            set(self, "r_jiggleGluteSize", "0");
-        }
-        for (i, &(_, part)) in LOCAL_CONTROLS.iter().enumerate() {
-            if group == "all" || group == part {
-                details.0[6 + i] = 0.0;
+    fn profile_reset_body(&mut self) {
+        for (_, cvar, _, authored) in BODY_SLIDERS {
+            if let Err(error) = self.set_console_cvar(cvar, &authored.to_string()) {
+                self.console_status = error;
             }
         }
-        if group == "all" || group == "facial actions" {
-            details.0[6 + LOCAL_COUNT..].fill(0.0);
-        }
-        set(self, "r_bodyAnny", &details.encode());
         self.profile_preview_key = None;
     }
 
@@ -1051,22 +843,7 @@ impl App {
                 }
             }
             Action::CosmeticSet(group, bit) => self.profile_action_cosmetic(group, bit),
-            Action::BodyRegionStep(step) => {
-                let regions = Self::profile_body_regions();
-                let values: Vec<&str> = regions.iter().map(|(v, _)| v.as_str()).collect();
-                if let Some(next) = cycle(&values, &self.profile_page.body_group.clone(), step).map(str::to_owned) {
-                    self.profile_look_action(Action::BodyRegionSet(next));
-                }
-            }
-            Action::BodyRegionSet(group) => {
-                if group != self.profile_page.body_group {
-                    self.focus_profile_studio_camera(&group);
-                }
-                self.profile_page.body_group = group;
-                self.profile_page.body_first = 0;
-            }
-            Action::ResetPart => self.profile_reset_body(false),
-            Action::ResetBody => self.profile_reset_body(true),
+            Action::ResetBody => self.profile_reset_body(),
             Action::ForceModelMode(mode) => {
                 let (old, ally, enemy) = self.profile_force_model_state();
                 let own = self.solo_client_info.model_cvar();

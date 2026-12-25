@@ -274,6 +274,7 @@ impl Renderer {
         // settings are installed. Otherwise the first slider change writes the
         // previous moon intensity, and moon-only changes may never upload it.
         self.sky_fractal_override = effects.sky_fractal_override;
+        self.aurora.settings = effects.aurora.sanitize();
         if self.sky_backend != effects.sky_backend.min(2) {
             self.cloud_history_valid = false;
         }
@@ -413,7 +414,6 @@ impl Renderer {
             effects.snow_flake_density.clamp(0.0, crate::weather::SNOW_FLAKE_DENSITY_MAX)
         } else { 1.0 };
         self.weather.snow.flake_batch = effects.snow_flake_batch.clamp(1, 16);
-        self.weather.snow.flake_cull = effects.snow_flake_cull;
         self.weather.atmosphere.set_space_dust(effects.legacy_space_dust_count, effects.legacy_weather_frozen);
         self.weather.rain.puddle_quality = effects.puddle_quality;
         self.weather.rain.puddle_scatter = effects.puddle_scatter.clamp(0.0, 1.0);

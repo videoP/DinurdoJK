@@ -2382,6 +2382,8 @@ impl Renderer {
             river_promotion_claims: Vec::new(),
             river_promotion_active: 0,
             ninja_blood: Default::default(),
+            saber_melt: Default::default(),
+            aurora: Default::default(),
             ninja_fire: Default::default(),
             ninja_snow_volume: Default::default(),
             ninja_snow_berms: Default::default(),

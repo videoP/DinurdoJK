@@ -939,6 +939,210 @@ app_cvars! {
 
 
 
+    APP_R_AURORA {
+        runtime: CvarDef::new("r_aurora", "0", "0|1|2",
+            "Aurora layer over any sky: 0 off, 1 at night (by the sky clock, or a dark skybox when the sky has none), 2 always. Not drawn with r_fastsky.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_aurora")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORA.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56011, |state| state.video.aurora.text("r_aurora"))),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_aurora(app: &mut Self, name: &str, value: &str) -> Result<(), String> {
+                app.video.aurora.set_text(name, value)?;
+                app.sync_post_effects();
+                app.mark_config_dirty();
+                app.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
+    APP_R_AURORASTYLE {
+        runtime: CvarDef::new("r_auroraStyle", "1", "1|2|3",
+            "Aurora look: 1 curtains (folded sheets with rays), 2 Nimitz (bright bands across the sky), 3 arc (one soft ribbon).",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraStyle")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORASTYLE.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56012, |state| state.video.aurora.text("r_auroraStyle"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORABRIGHTNESS {
+        runtime: CvarDef::new("r_auroraBrightness", "1 1 1", "0..4",
+            "Aurora brightness. Per style: one value sets the selected style, three set curtains, nimitz and arc.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraBrightness")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORABRIGHTNESS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56013, |state| state.video.aurora.text("r_auroraBrightness"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORAACTIVITY {
+        runtime: CvarDef::new("r_auroraActivity", "0.5", "0..1",
+            "Aurora activity, calm arcs (0) to a fast rippling storm (1). Curtains style only.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraActivity")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORAACTIVITY.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56014, |state| state.video.aurora.text("r_auroraActivity"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORASPEED {
+        runtime: CvarDef::new("r_auroraSpeed", "1 1 1", "0..5",
+            "Aurora speed: 0 frozen, 1 normal. Per style: one value sets the selected style, three set curtains, nimitz and arc.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraSpeed")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORASPEED.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56015, |state| state.video.aurora.text("r_auroraSpeed"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORAPALETTE {
+        runtime: CvarDef::new("r_auroraPalette", "0 0 0", "0..5",
+            "Aurora colours: 0 natural, 1 green to purple, 2 red, 3 blue, 4 pink, 5 custom (r_auroraLowColor and r_auroraHighColor). Per style: one value sets the selected style, three set curtains, nimitz and arc.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraPalette")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORAPALETTE.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56016, |state| state.video.aurora.text("r_auroraPalette"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORALOWCOLOR {
+        runtime: CvarDef::new("r_auroraLowColor", "3cff82 3cff82 3cff82", "rrggbb",
+            "Aurora colour at the lower edge, with r_auroraPalette 5. Per style: one value sets the selected style, three set curtains, nimitz and arc.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraLowColor")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORALOWCOLOR.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56017, |state| state.video.aurora.text("r_auroraLowColor"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORAHIGHCOLOR {
+        runtime: CvarDef::new("r_auroraHighColor", "aa3cff aa3cff aa3cff", "rrggbb",
+            "Aurora colour at the top, with r_auroraPalette 5. Per style: one value sets the selected style, three set curtains, nimitz and arc.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraHighColor")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORAHIGHCOLOR.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56018, |state| state.video.aurora.text("r_auroraHighColor"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORASATURATION {
+        runtime: CvarDef::new("r_auroraSaturation", "1 1 1", "0..2",
+            "Aurora colour strength: 0 grey, 1 normal, 2 vivid. Per style: one value sets the selected style, three set curtains, nimitz and arc.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraSaturation")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORASATURATION.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56019, |state| state.video.aurora.text("r_auroraSaturation"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORAHORIZON {
+        runtime: CvarDef::new("r_auroraHorizon", "0.1 0.1 0.1", "0..0.8",
+            "How high above the horizon the aurora fades in: 0 reaches the horizon, 0.8 keeps it overhead. Per style: one value sets the selected style, three set curtains, nimitz and arc.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraHorizon")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORAHORIZON.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56020, |state| state.video.aurora.text("r_auroraHorizon"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORAHEIGHT {
+        runtime: CvarDef::new("r_auroraHeight", "1 1 1", "0.25..3",
+            "Aurora ray height, 1 normal. Per style: one value sets the selected style, three set curtains, nimitz and arc.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraHeight")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORAHEIGHT.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56021, |state| state.video.aurora.text("r_auroraHeight"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORADIRECTION {
+        runtime: CvarDef::new("r_auroraDirection", "0 0 0", "0..360",
+            "Turns the aurora around the sky, in degrees. Per style: one value sets the selected style, three set curtains, nimitz and arc.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraDirection")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORADIRECTION.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56022, |state| state.video.aurora.text("r_auroraDirection"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORAAMOUNT {
+        runtime: CvarDef::new("r_auroraAmount", "0.5", "0..1",
+            "How much of the sky the curtains fill: 0 a few ribbons, 1 a full sky. Curtains style only.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraAmount")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORAAMOUNT.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56023, |state| state.video.aurora.text("r_auroraAmount"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AURORASHARPNESS {
+        runtime: CvarDef::new("r_auroraSharpness", "0.5", "0..1",
+            "Aurora rays: 0 soft glow, 1 crisp streaks. Curtains style only.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.aurora.text("r_auroraSharpness")),
+            |app, value| App::cvar_set_aurora(app, APP_R_AURORASHARPNESS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_aurora, None),
+        config: CvarBinding {
+            load_video: Some(|settings, name, value, _context| { let _ = settings.aurora.set_text(name, value); }),
+            archive: Some((56024, |state| state.video.aurora.text("r_auroraSharpness"))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
     APP_R_SKYFRACTAL {
         runtime: CvarDef::new(
                 "r_skyFractal", "", "0|1",

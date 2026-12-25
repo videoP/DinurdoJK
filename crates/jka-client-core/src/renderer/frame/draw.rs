@@ -2615,7 +2615,7 @@ impl Renderer {
             self.gpu_profiler
                 .write_encoder_timestamp(&mut encoder, GpuPass::SnowSim, false);
         }
-        self.weather.snow.dispatch_simulation(&mut encoder, &self.camera_bind_group);
+        self.weather.snow.dispatch_simulation(&mut encoder);
         if self.weather.snow.enabled {
             self.gpu_profiler
                 .write_encoder_timestamp(&mut encoder, GpuPass::SnowSim, true);
@@ -2684,6 +2684,24 @@ impl Renderer {
             let format = if plan.use_post { self.scene_format() } else { self.config.format };
             self.encode_ninja_blood(&mut encoder, camera, view_proj, format);
         }
+        let saber_melt_active = self.world.is_some() && !collision_world_only && !competitive_no_world && {
+            let format = if plan.use_post { self.scene_format() } else { self.config.format };
+            self.encode_saber_melt(&mut encoder, camera, view_proj, format, frame_delta)
+        };
+        let aurora_target = (if plan.use_post { self.scene_format() } else { self.config.format }, self.msaa_samples);
+        let aurora_sky_visible = !preparation_only && !collision_world_only && self.aurora.settings.mode != 0
+            && self.world.as_ref().is_some_and(|world| {
+                let active = active_batch_selection(world, self.pvs_mode);
+                sky_portal_view.is_some() || active.indices.iter().any(|&index| {
+                    let batch = &active.batches[index];
+                    batch.source.pipeline.class == DrawClass::Sky && !batch.is_inline_entity && batch_area_visible(batch, area_mask)
+                })
+            });
+        self.encode_aurora(&mut encoder, aurora_sky_visible, &crate::renderer::aurora::Frame {
+            target: aurora_target, size: [render_width, render_height],
+            view_proj, portal_view_proj: sky_portal_view.map(|(_, matrix)| matrix),
+            time: frame_time, dt: frame_delta,
+        });
 
         self.encode_hiz(&pass_view, &mut encoder, &mut info, &plan);
 
@@ -3276,6 +3294,9 @@ impl Renderer {
                 menu_scene_checkpoint = Some(Instant::now());
             }
             info.world_pvs_batches = u32::try_from(active.indices.len()).unwrap_or(u32::MAX);
+            info.world_pvs_culled = u32::try_from(original_active.candidate_count
+                .saturating_sub(original_active.indices.len())).unwrap_or(u32::MAX);
+            info.world_gpu_culled = self.gpu_driven_enabled;
             if capture_api_calls {
                 info.perf_world_material_stages =
                     vec![crate::renderer::api::WorldStagePerf::default(); world.material_debug.entries.len()];
@@ -3596,6 +3617,12 @@ impl Renderer {
                             draw_world_batch_secondary(&mut sky_pass, batch, 0..1);
                         }
                     }
+                }
+                if self.aurora.active() {
+                    let clouds = self.blue_water_sky.as_ref().and_then(|sky| sky.cloud_panorama());
+                    self.aurora.draw(&mut sky_pass, aurora_target, true, clouds, indices.iter().map(|&index| &portal_batches[index])
+                        .filter(|batch| !batch.is_inline_entity && batch.source.pipeline.class == DrawClass::Sky
+                            && !(batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug))));
                 }
                 drop(sky_pass);
                 if self.world_flares_mode != 0 && !frame_probe.skip_legacy_world_effects
@@ -4144,6 +4171,7 @@ impl Renderer {
                         continue;
                     }
                 }
+                info.world_triangles += u64::from(batch.indexed_range.end.saturating_sub(batch.indexed_range.start) / 3);
                 let capture_decal = super::plan::WorldTransparencyOrder::capture_decal(
                     glass_capture_needed, batch.source.pipeline.offset, batch.source.late_sorted_material,
                 );
@@ -4807,6 +4835,23 @@ impl Renderer {
                     pass.draw(0..6, 0..1);
                 }
             }
+            // Behind the clouds: it reads the cached panorama's coverage, and authored cloud layers follow.
+            // An opaque layer is itself the painted sky and would cover it: then it goes over all of them.
+            let aurora_last = sky_cloud_batches.iter().flatten().any(|cloud| cloud.source.pipeline.blend == BlendMode::Opaque);
+            let draw_aurora = |pass: &mut wgpu::RenderPass<'_>| {
+                if !self.aurora.active() || sky_portal_drawn {
+                    return;
+                }
+                let clouds = self.blue_water_sky.as_ref().and_then(|sky| sky.cloud_panorama());
+                self.aurora.draw(pass, aurora_target, false, clouds, active.indices.iter().map(|&index| &active.batches[index])
+                    .filter(|batch| batch.source.pipeline.class == DrawClass::Sky && !batch.is_inline_entity
+                        && batch_area_visible(batch, effective_area_mask)
+                        && !(batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug))));
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            };
+            if !aurora_last {
+                draw_aurora(&mut pass);
+            }
             // Cloud layers in authored stage order over the box: 8x8 cells per
             // face (6 vertices each), faces rt, bk, lf, ft, up (no bottom).
             for cloud in sky_cloud_batches.iter().flatten() {
@@ -4819,6 +4864,9 @@ impl Renderer {
                 pass.set_pipeline(pipeline);
                 if capture_api_calls { info.perf_encode_calls.draw = info.perf_encode_calls.draw.saturating_add(1); }
                 pass.draw(0..8 * 8 * 6, 0..5);
+            }
+            if aurora_last {
+                draw_aurora(&mut pass);
             }
             self.inline_visible_scratch = inline_visible;
             // Keep projected lighting after authored world stages. The ocean
@@ -6068,8 +6116,9 @@ impl Renderer {
                 ninja_fire_active && self.ninja_fire.draw(&mut pass)
             };
             let ninja_blood_drawn = ninja_blood_active && self.ninja_blood.draw(&mut pass, false);
+            let saber_melt_drawn = saber_melt_active && self.saber_melt.draw(&mut pass, false);
             let lava_embers_drawn = ninja_lava_active && self.ninja_lava_embers.draw(&mut pass);
-            if ninja_fire_drawn || ninja_blood_drawn || lava_embers_drawn || burnt_ground_drawn {
+            if ninja_fire_drawn || ninja_blood_drawn || saber_melt_drawn || lava_embers_drawn || burnt_ground_drawn {
                 pass.set_bind_group(0,&self.camera_bind_group,&[]);
                 pass.set_bind_group(2,rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group),&[]);
                 pass.set_bind_group(3,world_shadow_receiver_bind_group,&[]);
@@ -6453,7 +6502,7 @@ impl Renderer {
             if self.glow_mode.authored() {
                 let mut inline_draws = std::mem::take(&mut self.inline_draw_scratch);
                 self.encode_authored_glow(&stage, &mut encoder, &mut info, &mut inline_draws,
-                    ninja_lava_active || ninja_slime_active, reef_visible.then_some(reef_glow_over_water));
+                    ninja_lava_active || ninja_slime_active, saber_melt_active, reef_visible.then_some(reef_glow_over_water));
                 self.inline_draw_scratch = inline_draws;
             }
             if self.shader_complexity_enabled {

@@ -782,7 +782,7 @@ app_cvars! {
     }
 
     APP_R_GROUNDFOGDENSITY {
-        runtime: CvarDef::new("r_groundFogDensity", "0", "0..4",
+        runtime: CvarDef::new("r_groundFogDensity", "1", "0..4",
             "Ground fog of snow and sand weather, a low layer that players push aside. 0 off, at 1 the ground still shows through seen from above.",
             CvarType::Float { min: 0.0, max: crate::ui::GROUND_FOG_MAX }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Float(app.video.ground_fog),
@@ -1127,24 +1127,8 @@ app_cvars! {
         implementations: []
     }
 
-    APP_R_SNOWFLAKECULL {
-        runtime: CvarDef::new("r_snowFlakeCull", "0", "0..1",
-            "Blizzard optimization: 1 draws only the flakes in view (a small compute pass each frame picks them).",
-            CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
-            |app: &App| CvarValue::Int(i32::from(app.video.snow_flake_cull)),
-            |app, value| {
-                let CvarValue::Int(value) = value else { unreachable!() };
-                app.video.snow_flake_cull = value != 0;
-                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
-            }),
-        config: CvarBinding { load_video: Some(|settings, _, value, _| {
-            if let Ok(v) = value.trim().parse::<u8>() { settings.snow_flake_cull = v != 0; }
-        }), archive: Some((87, |state| u8::from(state.video.snow_flake_cull).to_string())), ..CvarBinding::NONE },
-        implementations: []
-    }
-
     APP_R_SNOWFOG {
-        runtime: CvarDef::new("r_snowFog", "0", "0..4", "While it snows, replace map fog with volumetric fog in the snow color. 0 keeps the map's fog, higher is thicker. Thickness also follows r_snowFlakeDensity; r_drawfog and r_fogStrength are not used.",
+        runtime: CvarDef::new("r_snowFog", "1", "0..4", "While it snows, replace map fog with volumetric fog in the snow color. 0 keeps the map's fog, higher is thicker. Thickness also follows r_snowFlakeDensity; r_drawfog and r_fogStrength are not used.",
             CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Float(app.video.snow_fog),
             |app, value| {
@@ -1175,7 +1159,7 @@ app_cvars! {
     }
 
     APP_R_SANDWEATHERLIGHT {
-        runtime: CvarDef::new("r_sandWeatherLight", "0", "0..1",
+        runtime: CvarDef::new("r_sandWeatherLight", "1", "0..1",
             "Map light in sand weather: 0 as the map has it, 1 weather light: the light takes the sky color where the sky reaches (r_sandSkyContribution), and the sun dims with the sand amount (r_sandDensity). Relighting adds its own sun on top.",
             CvarType::Int { min: 0, max: 1 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(app.video.sand.weather_light as _),
@@ -1241,7 +1225,7 @@ app_cvars! {
     }
 
     APP_R_SANDFOG {
-        runtime: CvarDef::new("r_sandFog", "0", "0..4", "In sand weather, replace map fog with volumetric fog in the sand color. 0 keeps the map's fog, higher is thicker. Thickness also follows r_sandDensity; r_drawfog and r_fogStrength are not used.",
+        runtime: CvarDef::new("r_sandFog", "1", "0..4", "In sand weather, replace map fog with volumetric fog in the sand color. 0 keeps the map's fog, higher is thicker. Thickness also follows r_sandDensity; r_drawfog and r_fogStrength are not used.",
             CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Float(app.video.sand.fog),
             |app, value| {

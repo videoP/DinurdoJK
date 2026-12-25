@@ -8,7 +8,7 @@
 //! unmapped SPIR-V, and a check. It is only appended to, and shortened at
 //! startup. A line whose code is gone, or that was cut short, is an ordinary
 //! miss.
-use super::{hex_id, shared_cache_path, spirv_store};
+use super::{hex_id, spirv_store};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
@@ -55,10 +55,6 @@ fn programs(root: &Path) -> MutexGuard<'static, Programs> {
     static PROGRAMS: OnceLock<Mutex<Programs>> = OnceLock::new();
     PROGRAMS.get_or_init(|| {
         let mut programs = Programs::default();
-        // A test build also knows the player's programs, which it only reads.
-        if let Some(text) = shared_cache_path(&root.join(FILE)).and_then(|path| std::fs::read_to_string(path).ok()) {
-            read(&mut programs, &text);
-        }
         let path = root.join(FILE);
         if let Ok(text) = std::fs::read_to_string(&path) {
             if text.len() > MAX_BYTES {
@@ -77,7 +73,7 @@ fn programs(root: &Path) -> MutexGuard<'static, Programs> {
 /// The unmapped SPIR-V last stored for `program`.
 pub(super) fn find(root: &Path, program: &Id) -> Option<Vec<u32>> {
     let content = *programs(root).get(program)?;
-    let code = spirv_store::code(root, &content).or_else(|| spirv_store::code(&shared_cache_path(root)?, &content))?;
+    let code = spirv_store::code(root, &content)?;
     Some(code.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect())
 }
 

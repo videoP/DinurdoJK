@@ -5,7 +5,6 @@ cg_chatboxcompletion
 cg_chatsounds
 cg_crosshaircolor
 cg_crosshairidentifytarget
-cg_crosshairimage
 cg_crosshairsize
 cg_crosshairstrength
 cg_dismember
@@ -308,13 +307,7 @@ r_grassprecompute
 r_halation
 r_hdr
 r_hizocclusion
-r_jigglebreaststrength
-r_jiggledamping
-r_jiggleglutelift
-r_jiggleglutestrength
 r_jigglephysics
-r_jigglestiffness
-r_jigglestrength
 r_jumpheightshade
 r_lightmap
 r_locallightshadows

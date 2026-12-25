@@ -136,6 +136,7 @@ impl PlayerPresenter {
         self.speed_trail_history.clear();
         self.gore.clear();
         self.skin_gore.clear();
+        self.wounded.clear();
         self.pending_gore.clear();
         self.skin_gore_pains.clear();
         self.saber_gore_hits.clear();
@@ -152,8 +153,6 @@ impl PlayerPresenter {
         self.vehicle_snaps.clear();
         self.vehicle_animations.clear();
         self.profile_bone_smooth_history = None;
-        self.profile_body_pick = None;
-        self.profile_selection = Default::default();
         self.force_grip_targets.clear();
         self.force_gripped_entities.clear();
         self.pending_impulse_ragdolls.clear();
@@ -233,7 +232,7 @@ impl PlayerPresenter {
         pbr: bool,
         shared_shaders: Option<Arc<BTreeMap<String, Shader>>>,
     ) -> Result<Self, String> {
-        jka_assets::body_shape::anny::configure_assets(&assets);
+        jka_assets::body_shape::shapes::configure_assets(&assets);
         let animations = load_humanoid_animations(&mut assets)?;
         let anim_events =
             jka_assets::animevents::load_humanoid_animation_events(&mut assets, &animations)
@@ -369,6 +368,7 @@ impl PlayerPresenter {
             gore_limit: 0,
             skin_gore_enabled: false,
             skin_gore: Default::default(),
+            wounded: Default::default(),
             gore: Vec::new(),
             pending_gore: Vec::new(),
             skin_gore_pains: Vec::new(),
@@ -420,8 +420,6 @@ impl PlayerPresenter {
             logged_first_draw: false,
             skinning_mode: Ghoul2SkinningMode::Gpu,
             preview_cpu_remesh: false,
-            profile_body_pick: None,
-            profile_selection: Default::default(),
             early_frustum_cull: true,
             rt_shadow_casters_enabled: false,
             capsule_proxy_enabled: false,

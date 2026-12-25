@@ -458,6 +458,7 @@ fn resolve_draw_material<'a>(draw: &'a FxDraw, view: &FxView,
 ) -> Option<usize> {
     if append_shitter_blade(draw, view, shitter_blades) { return None; }
     let shader = match draw {
+        FxDraw::Lightning { contact: super::system::LightningContact::Covered, .. } => return None,
         FxDraw::Sprite { shader, .. }
         | FxDraw::SaberGlow { shader, .. }
         | FxDraw::OrientedQuad { shader, .. }
@@ -779,6 +780,7 @@ fn tessellate_gpu_particles_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
                 let mut ends = [b; 5];
                 let mut seeds = [path_seed; 5];
                 let (normal, code) = match *contact {
+                    LightningContact::Covered => continue,
                     LightningContact::Cast(_) | LightningContact::WideCast(_) => (a, 0.0),
                     LightningContact::Surface { normal, material, tips } => {
                         // Compute reads the path seed from layer zero. The
@@ -789,7 +791,8 @@ fn tessellate_gpu_particles_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
                         }
                         (scene::render_position(normal), material as u8 as f32)
                     }
-                    LightningContact::Player { tips } => {
+                    LightningContact::Player { tips, group } => {
+                        seeds[0] += f32::from(group) * 2.4;
                         ends[1..4].copy_from_slice(&tips.map(scene::render_position));
                         (a, 4.0)
                     }

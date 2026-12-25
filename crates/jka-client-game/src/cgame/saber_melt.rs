@@ -1,120 +1,112 @@
-//! Enhanced saber-mark melt: a presentation-only molten-surface simulation.
+//! Enhanced saber-mark melt: a presentation-only simulation of a blade burning
+//! into a wall, after the blast-door scene of Episode I.
 //!
-//! A blade held against a wall injects heat into a small height/heat field that
-//! is anchored to the struck plane (think Qui-Gon burning through the blast
-//! door). Per field node the sim tracks:
+//! Each struck plane carries a sparse, chunked field anchored to it:
 //!
-//! * `heat`  - cools exponentially; drives glow, fluidity and melting.
-//! * `carve` - how far the surface has melted away. Saturates at 1.0, so a held
-//!   blade digs a groove to a fixed maximum depth and then only keeps it hot.
-//! * `mass`  - displaced molten material. Pushed out to the melt front (lips),
-//!   it flows while hot (down the wall under tangent gravity, in rivulets),
-//!   and freezes in place as the heat leaves, leaving slag lips and runs.
-//! * `soot`  - permanent scorch discolouration around the heat.
+//! * `heat` - white at the blade; cools fast while white and slowly once amber.
+//! * `cut`  - the thin slot the blade leaves. Saturates at 1.
+//! * `foam` - how far the metal around the slot has boiled up. Its dose grows
+//!   with dwell time, so the foam band widens while the blade is held.
+//! * `warm` - glow inside the foam. It fills the whole band and outlives the
+//!   heat of the slot, so the foam stays lit from within while the slot reddens.
 //!
-//! Surfaces are sparse chunked grids so an arbitrarily long cut keeps a fixed
-//! cost. Each chunk is probed against the collision world once when created so
-//! the relief conforms to the real surface and never spills past a door edge.
-//! After the metal has sat cold for a while every chunk eases back to the
-//! original geometry and is dropped.
+//! On walls, `Drip`s run out of the lower edge of hot foam and freeze as lobes
+//! and hanging drops. When a chunk is created its square is projected onto the
+//! drawn world triangles, exactly as the stock marks are, so the melt lies on
+//! curved patches and trims and stops at a door edge.
+//! After a while cold every chunk eases back to the original wall.
 //!
-//! Rendering is split in two: an opaque, depth-writing lit relief skin (with
-//! geometry clipped to the burn footprint and sunk into the supporting BSP
-//! at its contour) and a separate additive emissive layer. Nothing here touches gameplay or prediction.
+//! The field is coarse on purpose. `renderer::saber_melt` draws the bubbles,
+//! the ragged slot and the spatter per pixel from it. Nothing here touches
+//! gameplay or prediction.
 
 use crate::fx::system::{FxDraw, FxLight, FxLightKind};
-use jka_movement::{TraceQuery, TraceWorld, ENTITY_NONE, ENTITY_WORLD};
-use std::collections::HashMap;
+use crate::saber_melt::{
+    MeltContact, MeltPoint, MeltScene, MeltSurface, MeltTexels, MeltTile, CELL_UNITS, MAX_TILES, TILE_BORDER, TILE_CELLS, TILE_NODES,
+    TILE_VERTICES,
+};
+use jka_assets::bsp::{MarkBuffer, MarkSurfaces};
+use std::{collections::HashMap, sync::Arc};
 
 type Vec3 = [f32; 3];
 
-const CONTENTS_SOLID: i32 = 0x0000_0001;
-const CONTENTS_TERRAIN: i32 = 0x0000_1000;
-
 // ---- Field layout -----------------------------------------------------------
-/// Node spacing in world units.
-const CELL: f32 = 0.75;
+const CELL: f32 = CELL_UNITS;
 /// Nodes per chunk edge.
-const CH: usize = 16;
+const CH: usize = TILE_CELLS;
 const CH_I: i32 = CH as i32;
 const N: usize = CH * CH;
-/// Padded gather covers nodes -OFF..=CH+OFF: two smoothing passes plus the
-/// normal stencil each reach one node beyond the vertices.
-const OFF: usize = 3;
-const OFF_I: i32 = OFF as i32;
-const PAD: usize = CH + 2 * OFF + 1;
-const PP: usize = PAD * PAD;
-/// World-unit spacing of the collision probes that make the relief conform.
-const PROBE_STRIDE: usize = 2;
-const PROBES: usize = CH / PROBE_STRIDE + 1;
-const PROBE_REACH: f32 = 3.0;
-const PROBE_TOLERANCE: f32 = 1.6;
+/// Nodes per mesh cell: the spacing of the foam's relief.
+const MESH_STRIDE: usize = 2;
 
 const F_HEAT: usize = 0;
-const F_CARVE: usize = 1;
-const F_MASS: usize = 2;
-const F_SOOT: usize = 3;
-const F_BASE: usize = 4;
+const F_CUT: usize = 1;
+const F_FOAM: usize = 2;
+const F_WARM: usize = 3;
+const FIELDS: usize = 4;
 
 // ---- Simulation tuning ------------------------------------------------------
 const STEP_MS: i32 = 20;
+/// Nodes across the widest foam profile, with room to spare.
+const AXIS: usize = 2 * (3.0 * FOAM_SIGMA_FULL / CELL) as usize + 3;
 const STEP_S: f32 = STEP_MS as f32 * 0.001;
 const MAX_STEPS_PER_UPDATE: i32 = 8;
 const HEAT_MAX: f32 = 1.6;
-/// Heat per second injected at the blade centre.
-const HEAT_RATE: f32 = 1.3;
-/// Minimum heat per blade-width of travel, so fast swipes still melt a line.
-const LINE_HEAT: f32 = 0.20;
-/// The blade footprint starts as a thin line and widens as heat soaks in.
-const SIGMA_START: f32 = 0.42;
-const SIGMA_FULL: f32 = 1.10;
-const SIGMA_WIDEN_MS: f32 = 1800.0;
-const HEAT_DIFFUSE: f32 = 0.06;
-const COOL_TAU_S: f32 = 2.3;
-const MELT_START: f32 = 0.30;
-const MELT_FULL: f32 = 0.95;
-const CARVE_RATE: f32 = 3.2;
-const FLUID_START: f32 = 0.16;
-const FLUID_FULL: f32 = 0.65;
-const FLOW_SPREAD: f32 = 7.0;
-const FLOW_GRAVITY: f32 = 2.4;
-const COLD_PEAK: f32 = 0.03;
-const ACTIVE_PEAK: f32 = 0.008;
+/// Slot profile (world units) and its dose: per second held, per unit travelled.
+/// The travel dose keeps fast swipes cutting a line.
+const CUT_SIGMA: f32 = 0.60;
+const CUT_RATE: f32 = 9.0;
+const CUT_TRAVEL: f32 = 0.85;
+/// Foam profile; it widens with dwell.
+const FOAM_SIGMA_START: f32 = 1.45;
+const FOAM_SIGMA_FULL: f32 = 2.35;
+const FOAM_WIDEN_MS: f32 = 1500.0;
+const FOAM_RATE: f32 = 7.0;
+const FOAM_TRAVEL: f32 = 0.15;
+/// Heat at the slot and, as a share of it, in the foam around it.
+const HEAT_RATE: f32 = 5.0;
+const HEAT_TRAVEL: f32 = 0.55;
+const HEAT_FOAM_SHARE: f32 = 0.60;
+/// Cooling per second: linear loss plus a radiative term in heat squared.
+const COOL_LINEAR: f32 = 0.12;
+const COOL_RADIATIVE: f32 = 0.34;
+const HEAT_DIFFUSE: f32 = 0.05;
+/// Foam warmth: dose relative to the foam dose, loss per second, and its share
+/// in the peak that keeps a chunk simulated.
+const WARM_GAIN: f32 = 2.2;
+const WARM_COOL: f32 = 0.13;
+const WARM_COOL_LINEAR: f32 = 0.018;
+const WARM_PEAK_SHARE: f32 = 0.5;
+/// Hot foam keeps creeping outward after the blade has moved on.
+const FOAM_CREEP: f32 = 0.030;
+const COLD_PEAK: f32 = 0.05;
+const ACTIVE_PEAK: f32 = 0.03;
 const COLD_HOLD_MS: f32 = 14_000.0;
 const REVERT_MS: f32 = 12_000.0;
+/// The slow fade moves on every so many steps: each move uploads the tile.
+const REVERT_STEPS: i32 = 5;
 const EVICT_REVERT_MS: f32 = 2_500.0;
 const STROKE_BREAK_MS: i32 = 140;
+/// A stroke counts as touching (sparks, contact light) for this long.
+const CONTACT_LIVE_MS: i32 = 60;
 const SURFACE_PLANE_TOLERANCE: f32 = 0.9;
 const SURFACE_NORMAL_DOT: f32 = 0.985;
+/// A curved wall stays on one plane until it has turned or receded this far.
+const CURVE_NORMAL_DOT: f32 = 0.80;
+const CURVE_HEIGHT: f32 = 24.0;
+/// Largest gap between a contact and the drawn surface it belongs to.
+const LAYER_TOLERANCE: f32 = 3.5;
+/// Nodes the projected square reaches past its chunk on every side.
+const PROJECT_MARGIN: f32 = 2.0;
 
-const MAX_SURFACES: usize = 8;
-const MAX_CHUNKS: usize = 64;
-const HARD_MAX_CHUNKS: usize = 96;
-const MAX_BUBBLES_PER_CHUNK: usize = 14;
-const MAX_DROPLETS: usize = 24;
-const MAX_EVENTS_PER_UPDATE: usize = 6;
+const MAX_DRIPS: usize = 28;
+const DRIP_CHANCE_PER_STEP: f32 = 0.12;
 
-// ---- Look tuning ------------------------------------------------------------
-/// World units of relief per unit of frozen/molten mass.
-const LIP_HEIGHT: f32 = 3.4;
-/// Groove depth used for shading normals (true BSP cutting is not supported;
-/// the visible scorch/slag edge is embedded, with a normal-mapped cavity).
-const GROOVE_DEPTH: f32 = 1.9;
-/// Solid scorch is CLIPPED rather than alpha-blended. At the last contour
-/// vertex, push the mesh just behind the BSP surface so grazing angles have
-/// no hovering rim. Interior displacement stays positive.
-const SKIN_BIAS: f32 = 0.025;
-const EDGE_EMBED: f32 = 0.055;
-const SKIN_CONTOUR: f32 = 0.16;
-const GLOW_LIFT: f32 = 0.035;
-/// Only high-detail tessellate chunks close to the camera; this does not
-/// increase the cost of heat simulation or collision probes.
-const NEAR_MESH_DISTANCE: f32 = 480.0;
-/// Wall albedo controls the *pigment* of cooled char, never the emissive core.
-const WALL_COLOR_STRENGTH: f32 = 0.38;
+const MAX_SURFACES: usize = 12;
+const MAX_CHUNKS: usize = 140;
+const HARD_MAX_CHUNKS: usize = MAX_TILES;
+
 const EMIT_RANGE: f32 = 6000.0;
-const DROPLET_GRAVITY: f32 = 620.0;
-const DROPLET_LIFE_MS: i32 = 1200;
 
 #[inline]
 fn add(a: Vec3, b: Vec3) -> Vec3 {
@@ -151,40 +143,15 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
-fn lerp3(a: Vec3, b: Vec3, t: f32) -> Vec3 {
-    [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
+/// Adds a dose to a field that saturates at 1.
+fn saturate_dose(value: f32, dose: f32) -> f32 {
+    1.0 - (1.0 - value) * (-dose).exp()
 }
-
-/// Material albedo is expressed in linear RGB. Darken/desaturate it into
-/// char; normalize extreme luminances so white stone does not turn into white
-/// soot and dark metal does not become an invisible pure-black rim.
-fn burnt_material_color(wall: Vec3) -> Vec3 {
-    let luma = (wall[0] * 0.2126 + wall[1] * 0.7152 + wall[2] * 0.0722).clamp(0.0, 1.0);
-    let neutral = [luma; 3];
-    let muted = lerp3(neutral, wall, 0.48);
-    let brightness = 0.085 + 0.027 * luma.sqrt();
-    let denom = luma.max(0.045);
-    std::array::from_fn(|i| (brightness * (muted[i] / denom).clamp(0.45, 1.50)).clamp(0.035, 0.16))
+fn node_index(gi: i32, gj: i32) -> usize {
+    gj.rem_euclid(CH_I) as usize * CH + gi.rem_euclid(CH_I) as usize
 }
-
-fn hash2(i: i32, j: i32) -> f32 {
-    let mut h = (i as u32).wrapping_mul(0x9E37_79B1) ^ (j as u32).wrapping_mul(0x85EB_CA6B);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x2C1B_3C6D);
-    h ^= h >> 12;
-    h = h.wrapping_mul(0x297A_2D39);
-    h ^= h >> 15;
-    (h & 0x00FF_FFFF) as f32 / 16_777_216.0
-}
-
-fn value_noise(x: f32, y: f32) -> f32 {
-    let (xi, yi) = (x.floor(), y.floor());
-    let (fx, fy) = (x - xi, y - yi);
-    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
-    let (xi, yi) = (xi as i32, yi as i32);
-    let a = lerp(hash2(xi, yi), hash2(xi + 1, yi), sx);
-    let b = lerp(hash2(xi, yi + 1), hash2(xi + 1, yi + 1), sx);
-    lerp(a, b, sy)
+fn chunk_key(gi: i32, gj: i32) -> (i32, i32) {
+    (gi.div_euclid(CH_I), gj.div_euclid(CH_I))
 }
 
 struct Rng(u32);
@@ -202,77 +169,82 @@ impl Rng {
     }
 }
 
-/// Blackbody-ish ramp: dull red -> orange -> yellow -> hot white.
-fn blackbody(t: f32) -> Vec3 {
-    // Steel: it works up through a dull red glow, cherry, orange, then yellow,
-    // and only reaches white-hot at the very top of the range.
-    const STOPS: [(f32, Vec3); 8] = [
-        (0.0, [0.0, 0.0, 0.0]),
-        (0.12, [0.07, 0.004, 0.0]),
-        (0.30, [0.32, 0.028, 0.002]),
-        (0.55, [0.70, 0.10, 0.006]),
-        (0.85, [1.0, 0.30, 0.03]),
-        (1.15, [1.0, 0.58, 0.12]),
-        (1.42, [1.0, 0.84, 0.46]),
-        (1.60, [1.0, 0.96, 0.80]),
-    ];
-    let t = t.clamp(0.0, 1.6);
-    for pair in STOPS.windows(2) {
-        let (t0, c0) = pair[0];
-        let (t1, c1) = pair[1];
-        if t <= t1 {
-            return lerp3(c0, c1, (t - t0) / (t1 - t0));
-        }
-    }
-    STOPS[STOPS.len() - 1].1
-}
-
 // ---- Data -------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
-struct Bubble {
-    /// Chunk-local node coordinates.
-    x: f32,
-    y: f32,
-    born: i32,
-    life: i32,
-    radius: f32,
-    amp: f32,
-}
-
 struct Chunk {
-    f: [[f32; N]; 5],
-    valid: [bool; N],
-    /// Peak heat after the last step.
+    id: u64,
+    f: [[f32; N]; FIELDS],
+    mesh: Arc<Vec<MeltPoint>>,
+    bounds: [f32; 4],
+    /// Peak heat (or scaled foam warmth) after the last step.
     peak: f32,
     cold_ms: f32,
     /// 0 = fully present, 1 = fully reverted.
     revert: f32,
-    bubbles: Vec<Bubble>,
-    last_pop_ms: i32,
     touched_ms: i32,
     /// Over the chunk budget: skip the cold hold and revert quickly, then drop.
     evicting: bool,
-    /// Low-frequency local material albedo, sampled from BSP UVs at contact.
-    wall_color: Option<Vec3>,
+    /// Bumped when this chunk or a neighbour in its border changed.
+    revision: u64,
+    texels: Option<(u64, Arc<MeltTexels>)>,
+    /// Emission centre of a revision: strength and place, if it is hot enough.
+    hot: Option<(u64, Option<(f32, Vec3)>)>,
 }
 
 impl Chunk {
-    fn empty(now: i32) -> Self {
+    fn new(id: u64, now: i32, mesh: Vec<MeltPoint>) -> Self {
         Self {
-            f: [[0.0; N]; 5],
-            valid: [true; N],
+            id,
+            f: [[0.0; N]; FIELDS],
+            bounds: bounds_of(&mesh),
+            mesh: Arc::new(mesh),
             peak: 0.0,
             cold_ms: 0.0,
             revert: 0.0,
-            bubbles: Vec::new(),
-            last_pop_ms: i32::MIN / 2,
             touched_ms: now,
             evicting: false,
-            wall_color: None,
+            revision: 1,
+            texels: None,
+            hot: None,
         }
     }
+
+    fn presence(&self) -> f32 {
+        1.0 - smoothstep(0.0, 1.0, self.revert)
+    }
 }
+
+/// Sphere around a tile's mesh, with room for the raised foam.
+fn bounds_of(mesh: &[MeltPoint]) -> [f32; 4] {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in mesh {
+        for i in 0..3 {
+            lo[i] = lo[i].min(p.position[i]);
+            hi[i] = hi[i].max(p.position[i]);
+        }
+    }
+    let half = scale(sub(hi, lo), 0.5);
+    let centre = add(lo, half);
+    [centre[0], centre[1], centre[2], dot(half, half).sqrt() + 3.0]
+}
+
+/// Bit `(dy + 1) * 3 + dx + 1` for each chunk whose tile, border included,
+/// shows a node of this chunk. Bit 4 is the chunk itself.
+const SEEN_BY: [u16; N] = {
+    let mut seen = [0_u16; N];
+    let mut i = 0;
+    while i < N {
+        let (x, y) = (i % CH, i / CH);
+        let columns = 0b010 | (x <= TILE_BORDER) as u16 | ((x >= CH - TILE_BORDER) as u16) << 2;
+        let mut mask = columns << 3;
+        if y <= TILE_BORDER { mask |= columns; }
+        if y >= CH - TILE_BORDER { mask |= columns << 6; }
+        seen[i] = mask;
+        i += 1;
+    }
+    seen
+};
 
 struct Surface {
     origin: Vec3,
@@ -283,10 +255,12 @@ struct Surface {
     grav: [f32; 2],
     chunks: HashMap<(i32, i32), Chunk>,
     touched_ms: i32,
+    wall_color: Option<Vec3>,
+    seed: f32,
 }
 
 impl Surface {
-    fn new(origin: Vec3, n: Vec3, now: i32) -> Self {
+    fn new(origin: Vec3, n: Vec3, now: i32, seed: f32) -> Self {
         let up = [0.0, 0.0, 1.0];
         let mut u = cross(up, n);
         if dot(u, u) < 0.04 {
@@ -303,53 +277,116 @@ impl Surface {
         let g = sub([0.0, 0.0, -1.0], scale(n, dot([0.0, 0.0, -1.0], n)));
         let mag = dot(g, g).sqrt();
         let grav = if mag > 0.25 { [dot(g, u), dot(g, v)] } else { [0.0, 0.0] };
-        Self { origin, n, u, v, grav, chunks: HashMap::new(), touched_ms: now }
+        Self { origin, n, u, v, grav, chunks: HashMap::new(), touched_ms: now, wall_color: None, seed }
     }
 
     fn node_pos(&self, gx: f32, gy: f32, h: f32) -> Vec3 {
         add(add(self.origin, scale(self.u, gx * CELL)), add(scale(self.v, gy * CELL), scale(self.n, h)))
     }
 
-    fn to_node(&self, p: Vec3) -> (f32, f32, f32) {
+    fn to_node(&self, p: Vec3) -> (f32, f32) {
         let d = sub(p, self.origin);
-        (dot(d, self.u) / CELL, dot(d, self.v) / CELL, dot(d, self.n))
+        (dot(d, self.u) / CELL, dot(d, self.v) / CELL)
+    }
+
+    fn spot(&self, p: Vec3) -> Spot {
+        let (x, y) = self.to_node(p);
+        Spot { x, y, h: dot(sub(p, self.origin), self.n) }
     }
 
     fn matches(&self, p: Vec3, n: Vec3) -> bool {
         dot(self.n, n) >= SURFACE_NORMAL_DOT && dot(sub(p, self.origin), self.n).abs() <= SURFACE_PLANE_TOLERANCE
+    }
+
+    /// The contact lies on the curved continuation of this surface.
+    fn continues(&self, p: Vec3, n: Vec3) -> bool {
+        let h = dot(sub(p, self.origin), self.n);
+        if dot(self.n, n) < CURVE_NORMAL_DOT || h.abs() > CURVE_HEIGHT {
+            return false;
+        }
+        let (x, y) = self.to_node(p);
+        // One node holds one layer: a second wall behind it needs its own surface.
+        !self.chunks.contains_key(&chunk_key(x.floor() as i32, y.floor() as i32))
+            || self.height_at(x, y, h).is_some_and(|drawn| (drawn - h).abs() <= LAYER_TOLERANCE)
+    }
+
+    /// Height of the drawn surface over the plane near a node position; of
+    /// several layers the one closest to `h`.
+    fn height_at(&self, x: f32, y: f32, h: f32) -> Option<f32> {
+        let key = chunk_key(x.floor() as i32, y.floor() as i32);
+        let local = [x - (key.0 * CH_I) as f32, y - (key.1 * CH_I) as f32];
+        self.chunks.get(&key)?.mesh.iter()
+            .map(|p| ((p.local[0] - local[0]).hypot(p.local[1] - local[1]), dot(sub(p.position, self.origin), self.n)))
+            .filter(|(d, _)| *d <= 4.0)
+            .min_by(|a, b| (a.0 * CELL + (a.1 - h).abs()).total_cmp(&(b.0 * CELL + (b.1 - h).abs())))
+            .map(|(_, height)| height)
+    }
+
+    fn value(&self, field: usize, gi: i32, gj: i32) -> f32 {
+        self.chunks.get(&chunk_key(gi, gj)).map_or(0.0, |c| c.f[field][node_index(gi, gj)])
+    }
+
+    /// Marks a chunk and everything whose border shows it for upload.
+    fn dirty(&mut self, key: (i32, i32)) {
+        self.touch(key, 0x1ff);
+    }
+
+    /// Marks the chunks around `key` that a `SEEN_BY` mask names.
+    fn touch(&mut self, key: (i32, i32), mask: u16) {
+        for bit in (0..9).filter(|bit| mask >> bit & 1 != 0) {
+            if let Some(c) = self.chunks.get_mut(&(key.0 + bit % 3 - 1, key.1 + bit / 3 - 1)) {
+                c.revision += 1;
+            }
+        }
+    }
+}
+
+/// A place on a surface: node coordinates and height over the plane.
+#[derive(Clone, Copy, Debug)]
+struct Spot {
+    x: f32,
+    y: f32,
+    h: f32,
+}
+
+impl Spot {
+    fn lerp(self, to: Self, t: f32) -> Self {
+        Self { x: lerp(self.x, to.x, t), y: lerp(self.y, to.y, t), h: lerp(self.h, to.h, t) }
     }
 }
 
 #[derive(Clone, Copy)]
 struct StrokeState {
     surface: usize,
-    x: f32,
-    y: f32,
+    spot: Spot,
+    position: Vec3,
     last_ms: i32,
     born_ms: i32,
 }
 
+/// Molten metal running down a wall: it draws a thin trail and ends in a drop.
 #[derive(Clone, Copy, Debug)]
-struct Droplet {
-    pos: Vec3,
-    vel: Vec3,
-    born: i32,
-}
-
-/// Something the caller should turn into a regular FX (sparks).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MeltSpark {
-    pub origin: Vec3,
-    pub normal: Vec3,
+struct Drip {
+    surface: usize,
+    spot: Spot,
+    /// Radius of the final drop, world units.
+    radius: f32,
+    /// World units per second.
+    speed: f32,
+    travelled: f32,
+    length: f32,
+    wander: f32,
 }
 
 pub struct SaberMelt {
     surfaces: Vec<Surface>,
     strokes: HashMap<u32, StrokeState>,
-    droplets: Vec<Droplet>,
+    drips: Vec<Drip>,
+    marks: MarkBuffer,
+    halo: Arc<str>,
     rng: Rng,
+    next_id: u64,
     sim_ms: i32,
-    last_update_ms: i32,
     started: bool,
 }
 
@@ -359,86 +396,17 @@ impl Default for SaberMelt {
     }
 }
 
-/// 3x3 chunk neighbourhood used for gathers.
-struct Neighborhood<'a> {
-    nb: [Option<&'a Chunk>; 9],
-}
-
-impl<'a> Neighborhood<'a> {
-    fn new(surface: &'a Surface, key: (i32, i32)) -> Self {
-        let mut nb = [None; 9];
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                nb[((dy + 1) * 3 + dx + 1) as usize] = surface.chunks.get(&(key.0 + dx, key.1 + dy));
-            }
-        }
-        Self { nb }
-    }
-
-    /// Chunk + linear node index for a node in this chunk's local (possibly
-    /// out-of-range by one) coordinates.
-    fn at(&self, lx: i32, ly: i32) -> Option<(&'a Chunk, usize)> {
-        let cx = if lx < 0 { 0 } else if lx >= CH_I { 2 } else { 1 };
-        let cy = if ly < 0 { 0 } else if ly >= CH_I { 2 } else { 1 };
-        let chunk = self.nb[cy * 3 + cx]?;
-        let ix = lx.rem_euclid(CH_I) as usize;
-        let iy = ly.rem_euclid(CH_I) as usize;
-        Some((chunk, iy * CH + ix))
-    }
-}
-
-struct Padded {
-    heat: [f32; PP],
-    carve: [f32; PP],
-    mass: [f32; PP],
-    soot: [f32; PP],
-    base: [f32; PP],
-    valid: [bool; PP],
-    revert: [f32; PP],
-}
-
-impl Padded {
-    fn gather(nh: &Neighborhood) -> Self {
-        let mut p = Self {
-            heat: [0.0; PP],
-            carve: [0.0; PP],
-            mass: [0.0; PP],
-            soot: [0.0; PP],
-            base: [0.0; PP],
-            valid: [false; PP],
-            revert: [1.0; PP],
-        };
-        for py in 0..PAD {
-            for px in 0..PAD {
-                let i = py * PAD + px;
-                if let Some((c, n)) = nh.at(px as i32 - OFF_I, py as i32 - OFF_I) {
-                    p.heat[i] = c.f[F_HEAT][n];
-                    p.carve[i] = c.f[F_CARVE][n];
-                    p.mass[i] = c.f[F_MASS][n];
-                    p.soot[i] = c.f[F_SOOT][n];
-                    p.base[i] = c.f[F_BASE][n];
-                    p.valid[i] = c.valid[n];
-                    p.revert[i] = c.revert;
-                }
-            }
-        }
-        p
-    }
-}
-
-fn displaced(heat: f32, carve: f32) -> f32 {
-    (smoothstep(MELT_START, MELT_FULL, heat) - carve).max(0.0) * (1.0 - (-CARVE_RATE * STEP_S).exp())
-}
-
 impl SaberMelt {
     pub fn new() -> Self {
         Self {
             surfaces: Vec::new(),
             strokes: HashMap::new(),
-            droplets: Vec::new(),
+            drips: Vec::new(),
+            marks: MarkBuffer::default(),
+            halo: "gfx/effects/whiteGlow".into(),
             rng: Rng(0x2F6E_2B1D),
+            next_id: 1,
             sim_ms: 0,
-            last_update_ms: 0,
             started: false,
         }
     }
@@ -446,7 +414,7 @@ impl SaberMelt {
     pub fn clear(&mut self) {
         self.surfaces.clear();
         self.strokes.clear();
-        self.droplets.clear();
+        self.drips.clear();
         self.started = false;
     }
 
@@ -461,162 +429,178 @@ impl SaberMelt {
 
     // ---- Contact ------------------------------------------------------------
 
-    /// Feed one blade/world contact. Returns the heat now at the contact node.
-    pub fn contact<W: TraceWorld>(
+    /// Feed one blade/world contact. `wall_color` is the linear albedo of the
+    /// struck material when known. Returns the heat now at the contact node.
+    pub fn contact(
         &mut self,
         stroke: u32,
         position: Vec3,
         normal: Vec3,
         now: i32,
-        world: Option<&mut W>,
-    ) -> f32 {
-        self.contact_colored(stroke, position, normal, now, world, None)
-    }
-
-    /// Same melt physics, with a material-color sample from the struck BSP
-    /// base texture. `None` preserves the neutral appearance on test geometry.
-    pub fn contact_colored<W: TraceWorld>(
-        &mut self,
-        stroke: u32,
-        position: Vec3,
-        normal: Vec3,
-        now: i32,
-        mut world: Option<&mut W>,
+        drawn: Option<&MarkSurfaces>,
         wall_color: Option<Vec3>,
     ) -> f32 {
         let normal = normalize(normal);
-        let previous = self.strokes.get(&stroke).copied();
+        let previous = self.strokes.get(&stroke).copied()
+            .filter(|s| now.saturating_sub(s.last_ms) <= STROKE_BREAK_MS);
         let si = match previous {
-            Some(state)
-                if now.saturating_sub(state.last_ms) <= STROKE_BREAK_MS
-                    && self.surfaces.get(state.surface).is_some_and(|s| s.matches(position, normal)) =>
-            {
-                state.surface
-            }
+            Some(state) if self.surfaces.get(state.surface)
+                .is_some_and(|s| s.matches(position, normal) || s.continues(position, normal)) => state.surface,
             _ => self.surface_for(position, normal, now),
         };
-        let (x, y, _) = self.surfaces[si].to_node(position);
-        let dt_ms = previous
-            .filter(|s| s.surface == si)
-            .map_or(16, |s| now.saturating_sub(s.last_ms).clamp(4, 50));
-        let amount = HEAT_RATE * dt_ms as f32 * 0.001;
-
-        let born_ms = match previous {
-            Some(s) if s.surface == si && now.saturating_sub(s.last_ms) <= STROKE_BREAK_MS => s.born_ms,
-            _ => now,
-        };
-        let widen = smoothstep(0.0, SIGMA_WIDEN_MS, now.saturating_sub(born_ms) as f32);
-        let sigma = lerp(SIGMA_START, SIGMA_FULL, widen) / CELL;
-        let (x0, y0) = match previous {
-            Some(s) if s.surface == si && now.saturating_sub(s.last_ms) <= STROKE_BREAK_MS => (s.x, s.y),
-            _ => (x, y),
-        };
-        let length = ((x - x0).powi(2) + (y - y0).powi(2)).sqrt();
-        let substeps = ((length / (sigma * 0.6)).ceil() as usize).clamp(1, 96);
-        // A quick swipe would otherwise spread the frame's heat over a long path
-        // and barely warm it. Guarantee a minimum heat per unit of travel so the
-        // blade always leaves at least a melted line.
-        let per_sub = if length > 0.05 {
-            let travel = (length / substeps as f32 / (sigma * 0.6)).min(1.0);
-            (amount / substeps as f32).max(LINE_HEAT * travel)
-        } else {
-            amount
-        };
-        for k in 1..=substeps {
-            let t = k as f32 / substeps as f32;
-            self.deposit(si, lerp(x0, x, t), lerp(y0, y, t), per_sub, sigma, now, world.as_deref_mut(), wall_color);
+        // Read again: making room for a surface renumbers the others.
+        let previous = previous.and_then(|_| self.strokes.get(&stroke).copied());
+        let surface = &self.surfaces[si];
+        let spot = surface.spot(position);
+        // Where the blade was, on this surface. Around a curve the line goes on
+        // across the hand-over; past a corner it starts afresh.
+        let from = previous.and_then(|s| {
+            if s.surface == si { return Some(s.spot); }
+            let turned = self.surfaces.get(s.surface).is_none_or(|old| dot(old.n, surface.n) < 0.5);
+            let spot = surface.spot(s.position);
+            (!turned && spot.h.abs() <= CURVE_HEIGHT).then_some(spot)
+        });
+        let previous = previous.filter(|_| from.is_some());
+        if let Some(color) = wall_color {
+            let surface = &mut self.surfaces[si];
+            surface.wall_color = Some(surface.wall_color.map_or(color, |old| {
+                std::array::from_fn(|i| lerp(old[i], color[i], 0.02))
+            }));
         }
-        self.strokes.insert(stroke, StrokeState { surface: si, x, y, last_ms: now, born_ms });
+        let seconds = previous.map_or(16, |s| now.saturating_sub(s.last_ms).clamp(4, 50)) as f32 * 0.001;
+        let born_ms = previous.map_or(now, |s| s.born_ms);
+        let widen = smoothstep(0.0, FOAM_WIDEN_MS, now.saturating_sub(born_ms) as f32);
+        let foam_sigma = lerp(FOAM_SIGMA_START, FOAM_SIGMA_FULL, widen);
+
+        let from = from.unwrap_or(spot);
+        let length = (spot.x - from.x).hypot(spot.y - from.y) * CELL;
+        let substeps = ((length / (CUT_SIGMA * 0.7)).ceil() as usize).clamp(1, 160);
+        let share = seconds / substeps as f32;
+        let travel = length / substeps as f32;
+        let dose = Dose {
+            heat: (HEAT_RATE * share).max(HEAT_TRAVEL * travel),
+            cut: (CUT_RATE * share).max(CUT_TRAVEL * travel),
+            foam: (FOAM_RATE * share).max(FOAM_TRAVEL * travel),
+            foam_sigma,
+        };
+        self.deposit(si, from, spot, substeps, &dose, now, drawn);
+        self.strokes.insert(stroke, StrokeState { surface: si, spot, position, last_ms: now, born_ms });
         self.surfaces[si].touched_ms = now;
-        self.heat_at(si, x, y)
+        self.surfaces[si].value(F_HEAT, spot.x.round() as i32, spot.y.round() as i32)
     }
 
     fn surface_for(&mut self, position: Vec3, normal: Vec3, now: i32) -> usize {
         if let Some(i) = self.surfaces.iter().position(|s| s.matches(position, normal)) {
             return i;
         }
+        let curved = (0..self.surfaces.len()).filter(|&i| self.surfaces[i].continues(position, normal))
+            .max_by(|&a, &b| dot(self.surfaces[a].n, normal).total_cmp(&dot(self.surfaces[b].n, normal)));
+        if let Some(i) = curved {
+            return i;
+        }
         if self.surfaces.len() >= MAX_SURFACES {
-            // Drop the coldest, least recently touched surface and fix strokes.
+            // Drop the least recently touched surface.
             let victim = (0..self.surfaces.len())
                 .min_by_key(|&i| self.surfaces[i].touched_ms)
                 .unwrap_or(0);
-            self.surfaces.swap_remove(victim);
-            let moved = self.surfaces.len();
-            self.strokes.retain(|_, s| s.surface != victim);
-            for s in self.strokes.values_mut() {
-                if s.surface == moved {
-                    s.surface = victim;
-                }
-            }
+            self.remove_surface(victim);
         }
-        self.surfaces.push(Surface::new(position, normal, now));
+        let seed = self.rng.range(0.0, 512.0).floor();
+        self.surfaces.push(Surface::new(position, normal, now, seed));
         self.surfaces.len() - 1
     }
 
-    fn heat_at(&self, si: usize, x: f32, y: f32) -> f32 {
-        let (gi, gj) = (x.round() as i32, y.round() as i32);
-        self.surfaces[si]
-            .chunks
-            .get(&(gi.div_euclid(CH_I), gj.div_euclid(CH_I)))
-            .map_or(0.0, |c| c.f[F_HEAT][gj.rem_euclid(CH_I) as usize * CH + gi.rem_euclid(CH_I) as usize])
+    /// Strokes and drips refer to surfaces by index; keep them consistent.
+    fn remove_surface(&mut self, victim: usize) {
+        self.surfaces.swap_remove(victim);
+        let moved = self.surfaces.len();
+        self.strokes.retain(|_, s| s.surface != victim);
+        self.drips.retain(|d| d.surface != victim);
+        for s in self.strokes.values_mut().filter(|s| s.surface == moved) {
+            s.surface = victim;
+        }
+        for d in self.drips.iter_mut().filter(|d| d.surface == moved) {
+            d.surface = victim;
+        }
     }
 
-    fn deposit<W: TraceWorld>(
-        &mut self,
-        si: usize,
-        cx: f32,
-        cy: f32,
-        amount: f32,
-        sigma: f32,
-        now: i32,
-        mut world: Option<&mut W>,
-        wall_color: Option<Vec3>,
-    ) {
-        let reach = (3.0 * sigma).ceil() as i32;
-        let (ci, cj) = (cx.round() as i32, cy.round() as i32);
-        let (lo_x, hi_x) = ((ci - reach).div_euclid(CH_I), (ci + reach).div_euclid(CH_I));
-        let (lo_y, hi_y) = ((cj - reach).div_euclid(CH_I), (cj + reach).div_euclid(CH_I));
-        for ky in lo_y..=hi_y {
-            for kx in lo_x..=hi_x {
-                self.ensure_chunk(si, (kx, ky), now, world.as_deref_mut());
+    /// Burns the line `from..to` in `substeps` stamps. The profiles are
+    /// Gaussians, so each stamp needs them per row and column only, and the
+    /// saturating fields can take the sum of all doses at the end.
+    #[allow(clippy::too_many_arguments)]
+    fn deposit(&mut self, si: usize, from: Spot, to: Spot, substeps: usize, dose: &Dose, now: i32, drawn: Option<&MarkSurfaces>) {
+        let reach_units = 3.0 * dose.foam_sigma;
+        let reach = (reach_units / CELL).ceil() as i32;
+        // Cut and foam dose per node of every chunk touched.
+        let mut doses: Vec<((i32, i32), Box<[[f32; N]; 2]>)> = Vec::new();
+        for k in 1..=substeps {
+            let spot = from.lerp(to, k as f32 / substeps as f32);
+            let (cx, cy) = (spot.x, spot.y);
+            let (ci, cj) = (cx.round() as i32, cy.round() as i32);
+            // Per offset from the centre node: squared distance, slot, foam.
+            let axis = |centre: i32, at: f32| -> [[f32; 3]; AXIS] {
+                std::array::from_fn(|i| {
+                    let d2 = ((centre - reach + i as i32) as f32 - at).powi(2) * CELL * CELL;
+                    [d2, (-d2 / (2.0 * CUT_SIGMA * CUT_SIGMA)).exp(), (-d2 / (2.0 * dose.foam_sigma * dose.foam_sigma)).exp()]
+                })
+            };
+            let (columns, rows) = (axis(ci, cx), axis(cj, cy));
+            let (lo, hi) = (chunk_key(ci - reach, cj - reach), chunk_key(ci + reach, cj + reach));
+            for ky in lo.1..=hi.1 {
+                for kx in lo.0..=hi.0 {
+                    self.ensure_chunk(si, (kx, ky), spot, now, drawn);
+                }
+            }
+            let surface = &mut self.surfaces[si];
+            for ky in lo.1..=hi.1 {
+                for kx in lo.0..=hi.0 {
+                    let Some(chunk) = surface.chunks.get_mut(&(kx, ky)) else { continue };
+                    chunk.cold_ms = 0.0;
+                    chunk.evicting = false;
+                    chunk.touched_ms = now;
+                    let entry = doses.iter().position(|(key, _)| *key == (kx, ky)).unwrap_or_else(|| {
+                        doses.push(((kx, ky), Box::new([[0.0; N]; 2])));
+                        doses.len() - 1
+                    });
+                    let [cut_dose, foam_dose] = &mut *doses[entry].1;
+                    for gj in (cj - reach).max(ky * CH_I)..=(cj + reach).min(ky * CH_I + CH_I - 1) {
+                        let row = rows[(gj - cj + reach) as usize];
+                        for gi in (ci - reach).max(kx * CH_I)..=(ci + reach).min(kx * CH_I + CH_I - 1) {
+                            let column = columns[(gi - ci + reach) as usize];
+                            if row[0] + column[0] > reach_units * reach_units {
+                                continue;
+                            }
+                            let idx = node_index(gi, gj);
+                            let (slot, foam) = (row[1] * column[1], row[2] * column[2]);
+                            let heat = &mut chunk.f[F_HEAT][idx];
+                            // The foam only glows amber; the slot goes on to white.
+                            let foam_limit = lerp(0.62, 1.0, foam * foam) * HEAT_MAX * foam;
+                            let warmed = *heat + dose.heat * HEAT_FOAM_SHARE * foam;
+                            *heat = (heat.max(warmed.min(foam_limit)) + dose.heat * slot).min(HEAT_MAX);
+                            chunk.peak = chunk.peak.max(*heat);
+                            cut_dose[idx] += dose.cut * slot;
+                            foam_dose[idx] += dose.foam * foam;
+                        }
+                    }
+                }
             }
         }
-        let two_sigma_sq = 2.0 * sigma * sigma;
-        let max_d2 = (3.0 * sigma).powi(2);
         let surface = &mut self.surfaces[si];
-        if let Some(color) = wall_color {
-            // One filtered color per touched chunk. Keep it stable as the blade
-            // moves; a long stroke can still transition between different
-            // painted areas without storing a material texture per vertex.
-            for ky in lo_y..=hi_y { for kx in lo_x..=hi_x {
-                if let Some(chunk) = surface.chunks.get_mut(&(kx, ky)) {
-                    chunk.wall_color = Some(chunk.wall_color.map_or(color, |old| lerp3(old, color, 0.08)));
-                }
-            } }
-        }
-        for gj in (cj - reach)..=(cj + reach) {
-            for gi in (ci - reach)..=(ci + reach) {
-                let d2 = (gi as f32 - cx).powi(2) + (gj as f32 - cy).powi(2);
-                if d2 > max_d2 {
-                    continue;
-                }
-                let key = (gi.div_euclid(CH_I), gj.div_euclid(CH_I));
-                let Some(chunk) = surface.chunks.get_mut(&key) else { continue };
-                let idx = gj.rem_euclid(CH_I) as usize * CH + gi.rem_euclid(CH_I) as usize;
-                if !chunk.valid[idx] {
-                    continue;
-                }
-                let heat = &mut chunk.f[F_HEAT][idx];
-                *heat = (*heat + amount * (-d2 / two_sigma_sq).exp()).min(HEAT_MAX);
-                chunk.peak = chunk.peak.max(*heat);
-                chunk.cold_ms = 0.0;
-                chunk.evicting = false;
-                chunk.touched_ms = now;
+        for (key, dose) in doses {
+            let Some(chunk) = surface.chunks.get_mut(&key) else { continue };
+            let mut mask = 0;
+            for i in (0..N).filter(|&i| dose[1][i] > 0.0) {
+                chunk.f[F_CUT][i] = saturate_dose(chunk.f[F_CUT][i], dose[0][i]);
+                chunk.f[F_FOAM][i] = saturate_dose(chunk.f[F_FOAM][i], dose[1][i]);
+                chunk.f[F_WARM][i] = saturate_dose(chunk.f[F_WARM][i], dose[1][i] * WARM_GAIN);
+                mask |= SEEN_BY[i];
             }
+            surface.touch(key, mask);
         }
     }
 
-    fn ensure_chunk<W: TraceWorld>(&mut self, si: usize, key: (i32, i32), now: i32, world: Option<&mut W>) {
+    /// `spot`: the place on this surface that asks for the chunk.
+    fn ensure_chunk(&mut self, si: usize, key: (i32, i32), spot: Spot, now: i32, drawn: Option<&MarkSurfaces>) {
         if self.surfaces[si].chunks.contains_key(&key) {
             return;
         }
@@ -625,46 +609,32 @@ impl SaberMelt {
         }
         // Fading chunks still count; never let a runaway stroke grow unbounded.
         while self.chunk_count() >= HARD_MAX_CHUNKS {
-            let before = self.chunk_count();
-            self.drop_coldest_now();
-            if self.chunk_count() == before {
-                break;
-            }
+            self.drop_oldest_now();
         }
-        let chunk = make_chunk(&self.surfaces[si], key, now, world);
+        let mesh = drawn.map(|drawn| conform(&self.surfaces[si], key, spot, drawn, &mut self.marks)).unwrap_or_default();
+        let chunk = Chunk::new(self.next_id, now, mesh);
+        self.next_id += 1;
         self.surfaces[si].chunks.insert(key, chunk);
+        self.surfaces[si].dirty(key);
     }
 
-    fn drop_coldest_now(&mut self) {
-        let mut victim: Option<(usize, (i32, i32), i32)> = None;
-        for (si, s) in self.surfaces.iter().enumerate() {
-            for (key, c) in &s.chunks {
-                let rank = c.touched_ms;
-                if victim.is_none_or(|(_, _, best)| rank < best) {
-                    victim = Some((si, *key, rank));
-                }
-            }
-        }
-        if let Some((si, key, _)) = victim {
+    fn drop_oldest_now(&mut self) {
+        let victim = self.surfaces.iter().enumerate()
+            .flat_map(|(si, s)| s.chunks.iter().map(move |(key, c)| (c.touched_ms, si, *key)))
+            .min();
+        if let Some((_, si, key)) = victim {
             self.surfaces[si].chunks.remove(&key);
+            self.surfaces[si].dirty(key);
         }
     }
 
     /// Ask the coldest, oldest chunk to fade out quickly (no popping).
     fn evict_chunk(&mut self) {
-        let mut victim: Option<(usize, (i32, i32), (i32, i32))> = None; // surface, key, (quantised peak, touched)
-        for (si, s) in self.surfaces.iter().enumerate() {
-            for (key, c) in &s.chunks {
-                if c.evicting {
-                    continue;
-                }
-                let rank = ((c.peak * 1000.0) as i32, c.touched_ms);
-                if victim.is_none_or(|(_, _, best)| rank < best) {
-                    victim = Some((si, *key, rank));
-                }
-            }
-        }
-        if let Some((si, key, _)) = victim {
+        let victim = self.surfaces.iter().enumerate()
+            .flat_map(|(si, s)| s.chunks.iter().filter(|(_, c)| !c.evicting)
+                .map(move |(key, c)| ((c.peak * 1000.0) as i32, c.touched_ms, si, *key)))
+            .min();
+        if let Some((_, _, si, key)) = victim {
             if let Some(c) = self.surfaces[si].chunks.get_mut(&key) {
                 c.evicting = true;
             }
@@ -673,933 +643,681 @@ impl SaberMelt {
 
     // ---- Simulation ---------------------------------------------------------
 
-    /// Advance the fixed-step simulation to `now` and animate droplets.
-    /// Returns sparks the caller should spawn.
-    pub fn update<W: TraceWorld>(&mut self, now: i32, mut world: Option<&mut W>) -> Vec<MeltSpark> {
-        let mut sparks = Vec::new();
+    /// Advance the fixed-step simulation to `now`.
+    pub fn update(&mut self, now: i32, drawn: Option<&MarkSurfaces>) {
         if self.started && now < self.sim_ms - 100 {
             self.clear();
         }
         if !self.started {
             self.started = true;
             self.sim_ms = now;
-            self.last_update_ms = now;
         }
         if now - self.sim_ms > STEP_MS * MAX_STEPS_PER_UPDATE {
             self.sim_ms = now - STEP_MS * MAX_STEPS_PER_UPDATE;
         }
         while self.sim_ms + STEP_MS <= now {
             self.sim_ms += STEP_MS;
-            self.step(self.sim_ms, &mut sparks, world.as_deref_mut());
+            for si in 0..self.surfaces.len() {
+                self.step_surface(si);
+            }
+            self.step_drips(self.sim_ms, drawn);
         }
-        self.update_droplets(now, &mut sparks, world);
-        self.last_update_ms = now;
-
         self.strokes.retain(|_, s| now.saturating_sub(s.last_ms) <= 400);
-        if self.surfaces.iter().any(|s| s.chunks.is_empty()) {
-            // Strokes reference surface indices; only drop empty surfaces that
-            // no live stroke points at, keeping indices stable.
-            let mut i = self.surfaces.len();
-            while i > 0 {
-                i -= 1;
-                if self.surfaces[i].chunks.is_empty() && !self.strokes.values().any(|s| s.surface == i) {
-                    let last = self.surfaces.len() - 1;
-                    self.surfaces.swap_remove(i);
-                    for s in self.strokes.values_mut() {
-                        if s.surface == last {
-                            s.surface = i;
-                        }
-                    }
-                }
-            }
-        }
-        sparks.truncate(MAX_EVENTS_PER_UPDATE);
-        sparks
-    }
-
-    fn step<W: TraceWorld>(&mut self, now: i32, sparks: &mut Vec<MeltSpark>, mut world: Option<&mut W>) {
-        let decay = (-STEP_S / COOL_TAU_S).exp();
-        let mut wanted: Vec<(usize, (i32, i32))> = Vec::new();
-        for si in 0..self.surfaces.len() {
-            let surface = &self.surfaces[si];
-            let active: Vec<(i32, i32)> = surface
-                .chunks
-                .keys()
-                .copied()
-                .filter(|&(kx, ky)| {
-                    (-1..=1).any(|dy| {
-                        (-1..=1).any(|dx| {
-                            surface.chunks.get(&(kx + dx, ky + dy)).is_some_and(|c| c.peak >= ACTIVE_PEAK)
-                        })
-                    })
-                })
-                .collect();
-
-            let mut results: Vec<((i32, i32), Box<[[f32; N]; 4]>)> = Vec::with_capacity(active.len());
-            for &key in &active {
-                let nh = Neighborhood::new(surface, key);
-                let p = Padded::gather(&nh);
-                results.push((key, step_chunk(surface, key, &p, decay)));
-            }
-
-            let surface = &mut self.surfaces[si];
-            for (key, out) in results {
-                let chunk = surface.chunks.get_mut(&key).expect("active chunk exists");
-                chunk.f[F_HEAT] = out[0];
-                chunk.f[F_CARVE] = out[1];
-                chunk.f[F_MASS] = out[2];
-                chunk.f[F_SOOT] = out[3];
-                chunk.peak = chunk.f[F_HEAT].iter().copied().fold(0.0, f32::max);
-                if chunk.peak < ACTIVE_PEAK {
-                    chunk.peak = 0.0;
-                }
-                // Grow into neighbours when molten mass or heat reaches an edge.
-                let live = |n: usize| chunk.f[F_MASS][n] > 0.05 || chunk.f[F_HEAT][n] > 0.05;
-                let (mut left, mut right, mut down, mut up) = (false, false, false, false);
-                for i in 0..CH {
-                    left |= live(i * CH);
-                    right |= live(i * CH + CH - 1);
-                    down |= live(i);
-                    up |= live((CH - 1) * CH + i);
-                }
-                for (hit, dx, dy) in [(left, -1, 0), (right, 1, 0), (down, 0, -1), (up, 0, 1)] {
-                    if hit {
-                        wanted.push((si, (key.0 + dx, key.1 + dy)));
-                    }
-                }
-            }
-
-            // Bubbles, droplets, revert timers.
-            let keys: Vec<(i32, i32)> = surface.chunks.keys().copied().collect();
-            let mut drop_keys = Vec::new();
-            for key in keys {
-                let (gravity_mag, n_world) = (surface.grav[0].hypot(surface.grav[1]), surface.n);
-                let (u, v, origin) = (surface.u, surface.v, surface.origin);
-                let grav = surface.grav;
-                let chunk = surface.chunks.get_mut(&key).expect("key exists");
-                // Pop expired bubbles.
-                let mut popped = Vec::new();
-                chunk.bubbles.retain(|b| {
-                    if now >= b.born + b.life {
-                        popped.push(*b);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                for b in popped {
-                    if now - chunk.last_pop_ms >= 70 && sparks.len() < MAX_EVENTS_PER_UPDATE {
-                        chunk.last_pop_ms = now;
-                        let gx = (key.0 * CH_I) as f32 + b.x;
-                        let gy = (key.1 * CH_I) as f32 + b.y;
-                        let p = add(add(origin, scale(u, gx * CELL)), scale(v, gy * CELL));
-                        sparks.push(MeltSpark { origin: madd(p, n_world, SKIN_BIAS + 0.6), normal: n_world });
-                    }
-                }
-                if chunk.peak >= 0.55 {
-                    for _ in 0..2 {
-                        let lx = 3 + (self.rng.next() * (CH as f32 - 6.0)) as usize;
-                        let ly = 3 + (self.rng.next() * (CH as f32 - 6.0)) as usize;
-                        let n = ly * CH + lx;
-                        let (h, c, m) = (chunk.f[F_HEAT][n], chunk.f[F_CARVE][n], chunk.f[F_MASS][n]);
-                        if h > 0.62 && c > 0.35 && chunk.bubbles.len() < MAX_BUBBLES_PER_CHUNK && self.rng.next() < 0.10 {
-                            let life = self.rng.range(320.0, 780.0) as i32;
-                            chunk.bubbles.push(Bubble {
-                                x: lx as f32,
-                                y: ly as f32,
-                                born: now,
-                                life,
-                                radius: self.rng.range(1.3, 2.6),
-                                amp: self.rng.range(0.35, 0.85) * h.min(1.2),
-                            });
-                        }
-                        if gravity_mag > 0.4
-                            && m > 0.5
-                            && h > 0.5
-                            && self.droplets.len() < MAX_DROPLETS
-                            && self.rng.next() < 0.05
-                        {
-                            chunk.f[F_MASS][n] -= 0.22;
-                            let gx = (key.0 * CH_I) as f32 + lx as f32;
-                            let gy = (key.1 * CH_I) as f32 + ly as f32;
-                            let p = add(add(origin, scale(u, gx * CELL)), scale(v, gy * CELL));
-                            let down = normalize(add(scale(u, grav[0]), scale(v, grav[1])));
-                            self.droplets.push(Droplet {
-                                pos: madd(p, n_world, SKIN_BIAS + 0.5),
-                                vel: madd(scale(down, 26.0), n_world, 6.0),
-                                born: now,
-                            });
-                        }
-                    }
-                }
-                // Cold timers / revert.
-                if chunk.peak >= COLD_PEAK || !chunk.bubbles.is_empty() {
-                    chunk.cold_ms = 0.0;
-                    chunk.revert = (chunk.revert - STEP_S * 1.5).max(0.0);
-                } else {
-                    chunk.cold_ms += STEP_MS as f32;
-                    if chunk.evicting || chunk.cold_ms > COLD_HOLD_MS {
-                        let span = if chunk.evicting { EVICT_REVERT_MS } else { REVERT_MS };
-                        chunk.revert += STEP_MS as f32 / span;
-                        if chunk.revert >= 1.0 {
-                            drop_keys.push(key);
-                        }
-                    }
-                }
-            }
-            for key in drop_keys {
-                surface.chunks.remove(&key);
-            }
-        }
-
-        wanted.sort_unstable();
-        wanted.dedup();
-        for (si, key) in wanted {
-            if si < self.surfaces.len() && !self.surfaces[si].chunks.contains_key(&key) {
-                self.ensure_chunk(si, key, now, world.as_deref_mut());
+        for i in (0..self.surfaces.len()).rev() {
+            if self.surfaces[i].chunks.is_empty() && !self.strokes.values().any(|s| s.surface == i) {
+                self.remove_surface(i);
             }
         }
     }
 
-    fn update_droplets<W: TraceWorld>(&mut self, now: i32, sparks: &mut Vec<MeltSpark>, mut world: Option<&mut W>) {
-        let dt = (now - self.last_update_ms).clamp(0, 100) as f32 * 0.001;
-        if dt <= 0.0 {
+    fn step_surface(&mut self, si: usize) {
+        let surface = &mut self.surfaces[si];
+        let active: Vec<(i32, i32)> = surface.chunks.iter()
+            .filter(|(_, c)| c.peak >= ACTIVE_PEAK).map(|(key, _)| *key).collect();
+        let results: Vec<_> = active.iter().map(|&key| (key, step_chunk(surface, key))).collect();
+        for (key, [heat, foam]) in results {
+            let chunk = surface.chunks.get_mut(&key).expect("active chunk exists");
+            let (mut warmest, mut hottest, mut mask) = (0.0_f32, 0.0_f32, 0);
+            for i in 0..N {
+                let warm = (chunk.f[F_WARM][i] * (1.0 - WARM_COOL * STEP_S) - WARM_COOL_LINEAR * STEP_S).max(0.0);
+                if heat[i] != chunk.f[F_HEAT][i] || foam[i] != chunk.f[F_FOAM][i] || warm != chunk.f[F_WARM][i] {
+                    mask |= SEEN_BY[i];
+                }
+                chunk.f[F_WARM][i] = warm;
+                warmest = warmest.max(warm);
+                hottest = hottest.max(heat[i]);
+            }
+            chunk.f[F_HEAT] = heat;
+            chunk.f[F_FOAM] = foam;
+            chunk.peak = hottest.max(warmest * WARM_PEAK_SHARE);
+            surface.touch(key, mask);
+        }
+        for &key in &active {
+            self.maybe_drip(si, key);
+        }
+
+        let fades = self.sim_ms / STEP_MS % REVERT_STEPS == 0;
+        let surface = &mut self.surfaces[si];
+        let mut changed = Vec::new();
+        for (&key, chunk) in &mut surface.chunks {
+            let before = chunk.revert;
+            if chunk.peak >= COLD_PEAK {
+                chunk.cold_ms = 0.0;
+                chunk.revert = (chunk.revert - STEP_S * 1.5).max(0.0);
+            } else {
+                chunk.cold_ms += STEP_MS as f32;
+                if chunk.evicting {
+                    chunk.revert += STEP_MS as f32 / EVICT_REVERT_MS;
+                } else if fades && chunk.cold_ms > COLD_HOLD_MS {
+                    chunk.revert += (STEP_MS * REVERT_STEPS) as f32 / REVERT_MS;
+                }
+            }
+            if chunk.revert != before {
+                changed.push(key);
+            }
+        }
+        for key in changed {
+            surface.dirty(key);
+        }
+        surface.chunks.retain(|_, c| c.revert < 1.0);
+    }
+
+    /// Hot foam lets go of a drip somewhere along its lower edge.
+    fn maybe_drip(&mut self, si: usize, key: (i32, i32)) {
+        let surface = &self.surfaces[si];
+        let mag = surface.grav[0].hypot(surface.grav[1]);
+        if mag < 0.4 || self.drips.len() >= MAX_DRIPS || surface.chunks[&key].peak < 0.45
+            || self.rng.next() > DRIP_CHANCE_PER_STEP
+        {
             return;
         }
-        self.droplets.retain_mut(|d| {
-            if now - d.born > DROPLET_LIFE_MS {
-                return false;
-            }
-            d.vel[2] -= DROPLET_GRAVITY * dt;
-            let next = madd(d.pos, d.vel, dt);
-            if let Some(w) = world.as_deref_mut() {
-                let hit = w.trace(TraceQuery {
-                    start: d.pos,
-                    mins: [0.0; 3],
-                    maxs: [0.0; 3],
-                    end: next,
-                    pass_entity: ENTITY_NONE,
-                    mask: CONTENTS_SOLID | CONTENTS_TERRAIN,
-                });
-                if hit.fraction < 1.0 {
-                    if sparks.len() < MAX_EVENTS_PER_UPDATE {
-                        sparks.push(MeltSpark { origin: madd(hit.end, hit.normal, 0.3), normal: hit.normal });
-                    }
-                    return false;
-                }
-            }
-            d.pos = next;
-            true
+        let gi = key.0 * CH_I + (self.rng.next() * CH as f32) as i32;
+        let gj = key.1 * CH_I + (self.rng.next() * CH as f32) as i32;
+        let foam = surface.value(F_FOAM, gi, gj);
+        let below = surface.value(F_FOAM, gi + (surface.grav[0] / mag * 3.0).round() as i32,
+            gj + (surface.grav[1] / mag * 3.0).round() as i32);
+        if foam < 0.45 || below > foam * 0.55 || surface.value(F_HEAT, gi, gj) < 0.16 {
+            return;
+        }
+        let Some(h) = surface.height_at(gi as f32, gj as f32, 0.0) else { return };
+        let spot = Spot { x: gi as f32, y: gj as f32, h };
+        self.drips.push(Drip {
+            surface: si,
+            spot,
+            radius: self.rng.range(0.95, 1.7),
+            speed: self.rng.range(3.0, 8.0),
+            travelled: 0.0,
+            length: self.rng.range(1.5, 7.5),
+            wander: self.rng.range(-0.18, 0.18),
         });
+    }
+
+    fn step_drips(&mut self, now: i32, drawn: Option<&MarkSurfaces>) {
+        for index in (0..self.drips.len()).rev() {
+            let mut drip = self.drips[index];
+            let grav = self.surfaces[drip.surface].grav;
+            let mag = grav[0].hypot(grav[1]).max(1.0e-3);
+            let t = (drip.travelled / drip.length).min(1.0);
+            // Slows as it freezes.
+            let step = drip.speed * lerp(1.0, 0.25, t) * STEP_S;
+            let (dx, dy) = (grav[0] / mag, grav[1] / mag);
+            drip.spot.x += (dx - dy * drip.wander) * step / CELL;
+            drip.spot.y += (dy + dx * drip.wander) * step / CELL;
+            let Spot { x, y, h } = drip.spot;
+            drip.spot.h = self.surfaces[drip.surface].height_at(x, y, h).unwrap_or(h);
+            drip.travelled += step;
+            // A thin neck that swells into the drop at the end.
+            let radius = drip.radius * lerp(0.62, 1.0, smoothstep(0.55, 1.0, t));
+            self.stamp_drip(&drip, radius, now, drawn);
+            if drip.travelled >= drip.length {
+                self.drips.swap_remove(index);
+            } else {
+                self.drips[index] = drip;
+            }
+        }
+    }
+
+    fn stamp_drip(&mut self, drip: &Drip, radius: f32, now: i32, drawn: Option<&MarkSurfaces>) {
+        let reach = (radius * 2.0 / CELL).ceil() as i32;
+        let (ci, cj) = (drip.spot.x.round() as i32, drip.spot.y.round() as i32);
+        let (lo, hi) = (chunk_key(ci - reach, cj - reach), chunk_key(ci + reach, cj + reach));
+        for ky in lo.1..=hi.1 {
+            for kx in lo.0..=hi.0 {
+                self.ensure_chunk(drip.surface, (kx, ky), drip.spot, now, drawn);
+            }
+        }
+        let surface = &mut self.surfaces[drip.surface];
+        for gj in cj - reach..=cj + reach {
+            for gi in ci - reach..=ci + reach {
+                let d2 = ((gi as f32 - drip.spot.x).powi(2) + (gj as f32 - drip.spot.y).powi(2)) * CELL * CELL;
+                // 0.5 (the shader's foam contour) falls near `radius`.
+                let profile = (-0.75 * d2 / (radius * radius)).exp();
+                let Some(chunk) = surface.chunks.get_mut(&chunk_key(gi, gj)) else { continue };
+                let idx = node_index(gi, gj);
+                let foam = &mut chunk.f[F_FOAM][idx];
+                *foam = foam.max(profile * 0.95);
+                let heat = &mut chunk.f[F_HEAT][idx];
+                *heat = heat.max(profile * 0.42);
+                let heat = *heat;
+                let warm = &mut chunk.f[F_WARM][idx];
+                *warm = warm.max((profile * 1.4).min(0.9));
+                chunk.peak = chunk.peak.max(heat);
+                chunk.cold_ms = 0.0;
+            }
+        }
+        for ky in lo.1..=hi.1 {
+            for kx in lo.0..=hi.0 {
+                surface.dirty((kx, ky));
+            }
+        }
     }
 
     // ---- Presentation -------------------------------------------------------
 
-    /// Append relief/glow geometry, droplets and heat lights for `now`.
-    pub fn emit(&self, now: i32, view: Vec3, draws: &mut Vec<FxDraw>, lights: &mut Vec<FxLight>) {
-        let mut hot: Vec<(f32, Vec3)> = Vec::new();
-        for surface in &self.surfaces {
-            // One detail level per continuous wall plane avoids T-junctions
-            // when neighbouring chunks share a seam at the LOD threshold.
-            let detail = if surface.chunks.keys().any(|&(kx, ky)| {
-                let c = surface.node_pos((kx * CH_I + CH_I / 2) as f32,
-                                         (ky * CH_I + CH_I / 2) as f32, 0.0);
-                let d = sub(c, view);
-                dot(d, d) < NEAR_MESH_DISTANCE * NEAR_MESH_DISTANCE
-            }) { 2 } else { 1 };
-            for (&key, chunk) in &surface.chunks {
-                let centre = surface.node_pos(
-                    (key.0 * CH_I) as f32 + CH as f32 * 0.5,
-                    (key.1 * CH_I) as f32 + CH as f32 * 0.5,
-                    0.0,
-                );
+    /// The fields for the renderer. Unchanged tiles are shared, not rebuilt.
+    pub fn scene(&mut self, now: i32, view: Vec3) -> MeltScene {
+        let mut scene = MeltScene { time_ms: now, ..MeltScene::default() };
+        for (si, surface) in self.surfaces.iter_mut().enumerate() {
+            scene.surfaces.push(MeltSurface {
+                origin: surface.origin, normal: surface.n, u: surface.u, v: surface.v,
+                wall_color: surface.wall_color, seed: surface.seed,
+            });
+            let keys: Vec<(i32, i32)> = surface.chunks.keys().copied().collect();
+            for key in keys {
+                let centre = surface.node_pos((key.0 * CH_I + CH_I / 2) as f32, (key.1 * CH_I + CH_I / 2) as f32, 0.0);
                 let d = sub(centre, view);
-                if dot(d, d) > EMIT_RANGE * EMIT_RANGE {
+                // Pieces that face away are dropped one by one in the shader.
+                if dot(d, d) > EMIT_RANGE * EMIT_RANGE || dot(d, surface.n) > 0.85 * dot(d, d).sqrt() {
                     continue;
                 }
-                emit_chunk(surface, key, chunk, now, detail, draws);
-                if chunk.peak > 0.22 {
-                    let (mut best, mut at) = (0.0_f32, 0usize);
-                    for (i, &h) in chunk.f[F_HEAT].iter().enumerate() {
-                        if h > best {
-                            best = h;
-                            at = i;
-                        }
-                    }
-                    let gx = (key.0 * CH_I) as f32 + (at % CH) as f32;
-                    let gy = (key.1 * CH_I) as f32 + (at / CH) as f32;
-                    hot.push((best, surface.node_pos(gx, gy, 1.6)));
+                if surface.chunks[&key].mesh.is_empty() {
+                    continue;
                 }
+                let revision = surface.chunks[&key].revision;
+                let texels = match &surface.chunks[&key].texels {
+                    Some((built, texels)) if *built == revision => Arc::clone(texels),
+                    _ => {
+                        let texels = Arc::new(gather(surface, key));
+                        surface.chunks.get_mut(&key).expect("key exists").texels = Some((revision, Arc::clone(&texels)));
+                        texels
+                    }
+                };
+                if !texels.visible {
+                    continue;
+                }
+                scene.tiles.push(MeltTile { id: surface.chunks[&key].id, revision, surface: si, key, texels,
+                    bounds: surface.chunks[&key].bounds,
+                    mesh: Arc::clone(&surface.chunks[&key].mesh) });
+            }
+        }
+        scene.contacts.extend(self.strokes.iter()
+            .filter(|(_, s)| now.saturating_sub(s.last_ms) <= CONTACT_LIVE_MS)
+            .map(|(&stroke, s)| MeltContact { stroke, origin: s.position, normal: self.surfaces[s.surface].n }));
+        scene
+    }
+
+    /// The hottest spots light the room and carry a soft halo. The halo stands
+    /// in for bloom while `r_glow` is off.
+    pub fn emit(&mut self, now: i32, view: Vec3, draws: &mut Vec<FxDraw>, lights: &mut Vec<FxLight>) {
+        let mut hot: Vec<(f32, Vec3, usize)> = Vec::new();
+        for (si, surface) in self.surfaces.iter_mut().enumerate() {
+            let keys: Vec<(i32, i32)> = surface.chunks.iter()
+                .filter(|(_, c)| c.peak >= 0.12 && c.revert <= 0.0).map(|(key, _)| *key).collect();
+            for key in keys {
+                let chunk = &surface.chunks[&key];
+                let revision = chunk.revision;
+                let spot = match chunk.hot {
+                    Some((at, spot)) if at == revision => spot,
+                    _ => {
+                        let spot = hot_spot(surface, key);
+                        surface.chunks.get_mut(&key).expect("key exists").hot = Some((revision, spot));
+                        spot
+                    }
+                };
+                let Some((strength, at)) = spot else { continue };
+                let d = sub(at, view);
+                if dot(d, d) > EMIT_RANGE * EMIT_RANGE || dot(d, surface.n) > 0.0 {
+                    continue;
+                }
+                hot.push((strength, at, si));
             }
         }
         hot.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for &(heat, origin) in hot.iter().take(4) {
-            let h = (heat / 1.25).clamp(0.0, 1.0);
-            let flicker = 0.94 + (now as f32 * 0.031 + origin[0] * 0.7).sin() * 0.06;
-            lights.push(FxLight {
-                kind: FxLightKind::SaberMark,
-                origin,
-                spot: None,
-                segment: None,
-                blade_segments: None,
-                radius: 34.0 + 84.0 * h,
-                source_radius: 0.0,
-                rgb: [flicker * h.powf(1.5), (0.16 + 0.22 * h) * flicker * h.powf(1.5), 0.03 * flicker * h.powf(1.5)],
-            });
-        }
-        for d in &self.droplets {
-            let tail = madd(d.pos, d.vel, -0.035);
-            draws.push(FxDraw::Line {
-                start: tail,
-                end: d.pos,
-                width: 0.32,
-                rgba: [255, 150, 40, 255],
-                shader: "gfx/effects/whiteGlow".into(),
-            });
-            draws.push(FxDraw::Sprite { shader_time: 0.0,
-                origin: d.pos,
-                radius: 0.8,
+        for (i, &(heat, at, si)) in hot.iter().enumerate() {
+            let surface = &self.surfaces[si];
+            let h = heat.clamp(0.0, 1.0);
+            let flicker = 0.95 + (now as f32 * 0.031 + at[0] * 0.7).sin() * 0.05;
+            if i < 4 {
+                let power = flicker * h * 0.55;
+                lights.push(FxLight {
+                    kind: FxLightKind::SaberMark,
+                    origin: madd(at, surface.n, 5.0),
+                    spot: None,
+                    segment: None,
+                    blade_segments: None,
+                    radius: 36.0 + 70.0 * h,
+                    source_radius: 0.0,
+                    rgb: [power, 0.36 * power, 0.06 * power],
+                });
+            }
+            let k = flicker * h * 0.22;
+            draws.push(FxDraw::OrientedQuad {
+                shader_time: 0.0,
+                origin: madd(at, surface.n, 1.4),
+                axis: [surface.n, surface.u, surface.v],
+                radius: 13.0 + 9.0 * h,
                 rotation: 0.0,
-                rgba: [255, 190, 90, 255],
-                shader: "gfx/effects/whiteGlow".into(),
+                rgba: [(255.0 * k) as u8, (70.0 * k) as u8, (4.0 * k) as u8, 255],
+                shader: Arc::clone(&self.halo),
             });
         }
     }
 }
 
-// ---- Chunk creation (collision conformance) -----------------------------------
-
-fn probe<W: TraceWorld>(s: &Surface, world: &mut W, gi: i32, gj: i32) -> Option<f32> {
-    let p = s.node_pos(gi as f32, gj as f32, 0.0);
-    let hit = world.trace(TraceQuery {
-        start: madd(p, s.n, PROBE_REACH),
-        mins: [0.0; 3],
-        maxs: [0.0; 3],
-        end: madd(p, s.n, -PROBE_REACH),
-        pass_entity: ENTITY_NONE,
-        mask: CONTENTS_SOLID | CONTENTS_TERRAIN,
-    });
-    if hit.fraction >= 1.0 || hit.start_solid != 0 || hit.all_solid != 0 || hit.entity != ENTITY_WORLD {
-        return None;
-    }
-    if dot(normalize(hit.normal), s.n) < 0.85 {
-        return None;
-    }
-    let offset = PROBE_REACH - hit.fraction * 2.0 * PROBE_REACH;
-    (offset.abs() <= PROBE_TOLERANCE).then_some(offset)
+/// What one contact sub-step adds at the centre of its profiles.
+struct Dose {
+    heat: f32,
+    cut: f32,
+    foam: f32,
+    foam_sigma: f32,
 }
 
-fn make_chunk<W: TraceWorld>(s: &Surface, key: (i32, i32), now: i32, world: Option<&mut W>) -> Chunk {
-    let mut chunk = Chunk::empty(now);
-    let Some(world) = world else { return chunk };
-    let mut grid = [[None::<f32>; PROBES]; PROBES];
-    for (b, row) in grid.iter_mut().enumerate() {
-        for (a, cell) in row.iter_mut().enumerate() {
-            *cell = probe(
-                s,
-                world,
-                key.0 * CH_I + (a * PROBE_STRIDE) as i32,
-                key.1 * CH_I + (b * PROBE_STRIDE) as i32,
-            );
-        }
+/// Strength and place of a chunk's emission.
+fn hot_spot(surface: &Surface, key: (i32, i32)) -> Option<(f32, Vec3)> {
+    // Heat-weighted centre, so halo and light glide along the cut.
+    let (mut sum, mut cx, mut cy) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for (i, &h) in surface.chunks[&key].f[F_HEAT].iter().enumerate() {
+        let w = h * h;
+        sum += w;
+        cx += w * (i % CH) as f32;
+        cy += w * (i / CH) as f32;
     }
-    for y in 0..CH {
-        for x in 0..CH {
-            let (ca, cb) = (x / PROBE_STRIDE, y / PROBE_STRIDE);
-            let corners = [grid[cb][ca], grid[cb][ca + 1], grid[cb + 1][ca], grid[cb + 1][ca + 1]];
-            let idx = y * CH + x;
-            match corners {
-                [Some(c00), Some(c10), Some(c01), Some(c11)] => {
-                    let fx = (x % PROBE_STRIDE) as f32 / PROBE_STRIDE as f32;
-                    let fy = (y % PROBE_STRIDE) as f32 / PROBE_STRIDE as f32;
-                    chunk.f[F_BASE][idx] = lerp(lerp(c00, c10, fx), lerp(c01, c11, fx), fy);
-                }
-                _ => chunk.valid[idx] = false,
+    if sum < 0.25 {
+        return None;
+    }
+    let (x, y) = ((key.0 * CH_I) as f32 + cx / sum, (key.1 * CH_I) as f32 + cy / sum);
+    let h = surface.height_at(x, y, 0.0)?;
+    // Mean emission over the chunk: small far corners stay dim.
+    Some(((sum / N as f32).sqrt() * 1.9, surface.node_pos(x, y, h)))
+}
+
+fn gather(surface: &Surface, key: (i32, i32)) -> MeltTexels {
+    let near: [Option<(&Chunk, f32)>; 9] = std::array::from_fn(|i| {
+        surface.chunks.get(&(key.0 + i as i32 % 3 - 1, key.1 + i as i32 / 3 - 1)).map(|c| (c, c.presence()))
+    });
+    // Node range each neighbour contributes: left or lower, own, right or upper.
+    let spans = [(0, CH - TILE_BORDER..CH), (1, 0..CH), (2, 0..TILE_BORDER + 1)];
+    let mut field = Vec::with_capacity(TILE_NODES * TILE_NODES);
+    for (down, rows) in spans.clone() {
+        for y in rows {
+            for (across, columns) in spans.clone() {
+                let Some((chunk, presence)) = near[down * 3 + across] else {
+                    field.resize(field.len() + columns.len(), [0.0; 4]);
+                    continue;
+                };
+                let row = y * CH;
+                field.extend(columns.map(|x| std::array::from_fn::<f32, 4, _>(|k| chunk.f[k][row + x] * presence)));
             }
         }
     }
-    chunk
+    let glows = field.iter().any(|t| t[F_HEAT] > 0.0 || t[F_WARM] > 0.0);
+    // The shader drops cells below this level.
+    let visible = (0..=CH).any(|y| {
+        let row = (y + TILE_BORDER) * TILE_NODES + TILE_BORDER;
+        field[row..=row + CH].iter().any(|t| t[F_CUT].max(t[F_FOAM]) >= 0.01)
+    });
+    MeltTexels { field, visible, glows }
+}
+
+// ---- Chunk creation (conformance to the drawn world) ---------------------------
+
+/// The drawn triangles under a chunk, clipped to it by the stock mark projector
+/// and then to the cells of the foam relief.
+fn conform(s: &Surface, key: (i32, i32), spot: Spot, drawn: &MarkSurfaces, marks: &mut MarkBuffer) -> Vec<MeltPoint> {
+    let first = [(key.0 * CH_I) as f32, (key.1 * CH_I) as f32];
+    // The projector drops what reaches less than half a unit into its square, so
+    // that is larger than the chunk; `mesh_cells` cuts at the exact edge.
+    let (lo, hi) = (-PROJECT_MARGIN, CH as f32 + PROJECT_MARGIN);
+    // Wound as CG_CreateSaberMarks does: axis1 x axis2 points into the wall.
+    let quad = [[lo, hi], [hi, hi], [hi, lo], [lo, lo]]
+        .map(|c| s.node_pos(first[0] + c[0], first[1] + c[1], spot.h));
+    drawn.project(&quad, scale(s.n, -1.0), marks);
+    // Pieces as (node x, node y, height over the plane).
+    let mut pieces: Vec<(Vec<Vec3>, Vec3)> = Vec::new();
+    for (polygon, normal) in marks.iter() {
+        let piece: Vec<Vec3> = polygon.iter().map(|&p| {
+            let at = s.spot(p);
+            [at.x - first[0], at.y - first[1], at.h]
+        }).collect();
+        // The projector also reaches layers behind and in front. Keep what a
+        // slope of 45 degrees or a small step can connect with the contact.
+        let centre = scale(piece.iter().fold([0.0; 3], |sum, &p| add(sum, p)), 1.0 / piece.len() as f32);
+        let away = (centre[0] + first[0] - spot.x).hypot(centre[1] + first[1] - spot.y) * CELL;
+        if (centre[2] - spot.h).abs() <= away + LAYER_TOLERANCE {
+            pieces.push((piece, normal));
+        }
+    }
+    // Dense geometry gets by without the finer relief cells.
+    let mut stride = MESH_STRIDE;
+    loop {
+        let mesh = mesh_cells(s, first, &pieces, stride);
+        if mesh.len() <= TILE_VERTICES || stride >= CH {
+            let mut mesh = mesh;
+            mesh.truncate(TILE_VERTICES);
+            return mesh;
+        }
+        stride *= 2;
+    }
+}
+
+fn mesh_cells(s: &Surface, first: [f32; 2], pieces: &[(Vec<Vec3>, Vec3)], stride: usize) -> Vec<MeltPoint> {
+    let mut mesh = Vec::new();
+    let (mut polygon, mut scratch) = (Vec::new(), Vec::new());
+    for (piece, normal) in pieces {
+        let range = |axis: usize| {
+            let lo = piece.iter().map(|p| p[axis]).fold(f32::INFINITY, f32::min).clamp(0.0, CH as f32);
+            let hi = piece.iter().map(|p| p[axis]).fold(f32::NEG_INFINITY, f32::max).clamp(0.0, CH as f32);
+            (lo / stride as f32).floor() as usize..(hi / stride as f32).ceil() as usize
+        };
+        for cy in range(1) {
+            for cx in range(0) {
+                polygon.clear();
+                polygon.extend_from_slice(piece);
+                for (axis, cell) in [(0, cx), (1, cy)] {
+                    let lo = (cell * stride) as f32;
+                    clip(&polygon, &mut scratch, axis, lo, 1.0);
+                    clip(&scratch, &mut polygon, axis, lo + stride as f32, -1.0);
+                }
+                let at = |p: Vec3| MeltPoint {
+                    position: s.node_pos(first[0] + p[0], first[1] + p[1], p[2]),
+                    local: [p[0], p[1]],
+                    normal: *normal,
+                    cell: (cy * stride / MESH_STRIDE * (CH / MESH_STRIDE) + cx * stride / MESH_STRIDE) as u8,
+                };
+                for i in 2..polygon.len() {
+                    mesh.extend([at(polygon[0]), at(polygon[i - 1]), at(polygon[i])]);
+                }
+            }
+        }
+    }
+    mesh
+}
+
+/// Keeps the part of a convex polygon where `side * (p[axis] - at) >= 0`.
+fn clip(input: &[Vec3], out: &mut Vec<Vec3>, axis: usize, at: f32, side: f32) {
+    out.clear();
+    for (i, &a) in input.iter().enumerate() {
+        let b = input[(i + 1) % input.len()];
+        let (da, db) = (side * (a[axis] - at), side * (b[axis] - at));
+        if da >= 0.0 {
+            out.push(a);
+        }
+        if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
+            let t = da / (da - db);
+            let mut p = [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+            p[axis] = at;
+            out.push(p);
+        }
+    }
 }
 
 // ---- One chunk simulation step ------------------------------------------------
 
-fn step_chunk(surface: &Surface, key: (i32, i32), p: &Padded, decay: f32) -> Box<[[f32; N]; 4]> {
-    let mut out = Box::new([[0.0_f32; N]; 4]);
-    let grav = surface.grav;
-    let dirs: [(isize, f32, f32); 4] = [(-1, -1.0, 0.0), (1, 1.0, 0.0), (-(PAD as isize), 0.0, -1.0), (PAD as isize, 0.0, 1.0)];
-
-    let flux = |from: usize, to: usize, dx: f32, dy: f32| -> f32 {
-        let m = p.mass[from];
-        if m <= 0.0 || !p.valid[to] {
-            return 0.0;
+/// New heat and foam. The slot itself only changes under the blade.
+fn step_chunk(surface: &Surface, key: (i32, i32)) -> [[f32; N]; 2] {
+    /// One node of the four neighbours on every side.
+    const P: usize = CH + 2;
+    let chunk = &surface.chunks[&key];
+    let near = [(-1, 0), (1, 0), (0, -1), (0, 1)].map(|(dx, dy)| surface.chunks.get(&(key.0 + dx, key.1 + dy)));
+    let padded = |field: usize| {
+        let mut grid = [0.0_f32; P * P];
+        let own = &chunk.f[field];
+        let at = |side: usize, node: usize| near[side].map_or(0.0, |c| c.f[field][node]);
+        for i in 0..CH {
+            grid[(i + 1) * P + 1..(i + 1) * P + 1 + CH].copy_from_slice(&own[i * CH..(i + 1) * CH]);
+            grid[(i + 1) * P] = at(0, i * CH + CH - 1);
+            grid[(i + 1) * P + CH + 1] = at(1, i * CH);
+            grid[i + 1] = at(2, (CH - 1) * CH + i);
+            grid[(CH + 1) * P + i + 1] = at(3, i);
         }
-        let fluid = smoothstep(FLUID_START, FLUID_FULL, p.heat[from]);
-        if fluid <= 0.0 {
-            return 0.0;
-        }
-        let gi = key.0 * CH_I + (from % PAD) as i32 - OFF_I;
-        let gj = key.1 * CH_I + (from / PAD) as i32 - OFF_I;
-        // Rivulets: noise varies across the gravity direction, slowly along it.
-        let (gx, gy) = (grav[0], grav[1]);
-        let glen = gx.hypot(gy);
-        let visc = if glen > 0.01 {
-            let (ax, ay) = (gx / glen, gy / glen);
-            let along = gi as f32 * ax + gj as f32 * ay;
-            let across = -(gi as f32) * ay + gj as f32 * ax;
-            0.70 + 0.65 * value_noise(across * 0.40, along * 0.03)
-        } else {
-            1.0
-        };
-        let spread = FLOW_SPREAD * (m - p.mass[to]).max(0.0);
-        let pull = FLOW_GRAVITY * (gx * dx + gy * dy).max(0.0) * m * visc;
-        ((spread + pull) * fluid * STEP_S).min(m * 0.24)
+        grid
     };
-
+    let (heat, foam) = (padded(F_HEAT), padded(F_FOAM));
+    let mut out = [[0.0_f32; N]; 2];
     for y in 0..CH {
         for x in 0..CH {
-            let n = y * CH + x;
-            let i = (y + OFF) * PAD + (x + OFF);
-            if !p.valid[i] {
-                continue;
-            }
-            let h = p.heat[i];
-            // Heat: diffusion (insulated at invalid neighbours) and cooling.
-            let mut sum = 0.0;
-            for &(o, _, _) in &dirs {
-                let j = (i as isize + o) as usize;
-                sum += if p.valid[j] { p.heat[j] } else { h };
-            }
-            let mut nh = (h + HEAT_DIFFUSE * (sum * 0.25 - h)) * decay;
-            if nh < 0.004 {
-                nh = 0.0;
-            }
-
-            // Carve saturates at 1.0: melting stops at the maximum level.
-            let c = p.carve[i];
-            let target = smoothstep(MELT_START, MELT_FULL, h);
-            let nc = c + (target - c).max(0.0) * (1.0 - (-CARVE_RATE * STEP_S).exp());
-
-            // Mass: displaced material pushed in from melting neighbours, then
-            // fluid flow between neighbours.
-            let mut mass = p.mass[i];
-            let share_here = 0.40 * (0.15 + 1.35 * (1.0 - c).powi(2));
-            for &(o, dx, dy) in &dirs {
-                let j = (i as isize + o) as usize;
-                if p.valid[j] {
-                    mass += displaced(p.heat[j], p.carve[j]) * share_here;
-                    mass += flux(j, i, -dx, -dy);
-                }
-                mass -= flux(i, j, dx, dy);
-            }
-            mass = mass.clamp(0.0, 2.4);
-            if mass < 0.0015 {
-                mass = 0.0;
-            }
-
-            let soot = p.soot[i].max(smoothstep(0.16, 0.65, h)).max(nc);
-            out[0][n] = nh;
-            out[1][n] = nc;
-            out[2][n] = mass;
-            out[3][n] = soot;
+            let (n, c) = (y * CH + x, (y + 1) * P + x + 1);
+            let h = heat[c];
+            let heat_sum = heat[c - 1] + heat[c + 1] + heat[c - P] + heat[c + P];
+            let foam_max = foam[c].max(foam[c - 1]).max(foam[c + 1]).max(foam[c - P]).max(foam[c + P]);
+            let cooled = h * (1.0 - (COOL_LINEAR + COOL_RADIATIVE * h * h) * STEP_S);
+            let nh = cooled + HEAT_DIFFUSE * (heat_sum * 0.25 - h);
+            out[0][n] = if nh < 0.01 { 0.0 } else { nh };
+            out[1][n] = foam[c] + (foam_max - foam[c]) * FOAM_CREEP * smoothstep(0.35, 0.9, h);
         }
     }
     out
 }
 
-// ---- Emission ---------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-struct Vertex {
-    pos: Vec3,
-    /// The world-space BSP support point before any raised geometry.
-    wall_pos: Vec3,
-    normal: Vec3,
-    skin: [u8; 4],
-    glow: [u8; 3],
-    /// Opaque polygon's signed contour value; never used as framebuffer alpha.
-    coverage: f32,
-    valid: bool,
-}
-
-/// Bilinear sampling of the existing coarse simulation onto the *render-only*
-/// grid. The padded grid includes neighbouring chunks, so seams stay stable.
-fn field_at(field: &[f32; PP], x: f32, y: f32) -> f32 {
-    let x = (x + OFF as f32).clamp(0.0, (PAD - 1) as f32);
-    let y = (y + OFF as f32).clamp(0.0, (PAD - 1) as f32);
-    let ix = (x.floor() as usize).min(PAD - 2);
-    let iy = (y.floor() as usize).min(PAD - 2);
-    let tx = x - ix as f32;
-    let ty = y - iy as f32;
-    let i = iy * PAD + ix;
-    lerp(lerp(field[i], field[i + 1], tx), lerp(field[i + PAD], field[i + PAD + 1], tx), ty)
-}
-
-/// Collision probes are shared by the simulation and the visual mesh. Never
-/// interpolate across a missing support sample: doing so was responsible for
-/// see-through wedges spilling over wall and door edges.
-fn supported_at(p: &Padded, x: f32, y: f32) -> bool {
-    let x = x + OFF as f32;
-    let y = y + OFF as f32;
-    let ix = x.floor() as usize;
-    let iy = y.floor() as usize;
-    if ix >= PAD - 1 || iy >= PAD - 1 { return false; }
-    let fx = x - ix as f32;
-    let fy = y - iy as f32;
-    let i = iy * PAD + ix;
-    p.valid[i]
-        && (fx <= 1.0e-5 || p.valid[i + 1])
-        && (fy <= 1.0e-5 || p.valid[i + PAD])
-        && (fx <= 1.0e-5 || fy <= 1.0e-5 || p.valid[i + PAD + 1])
-}
-
-fn edge_vertex(a: Vertex, b: Vertex, surface_normal: Vec3) -> Vertex {
-    let denominator = b.coverage - a.coverage;
-    let t = if denominator.abs() < 1.0e-7 {
-        0.5
-    } else {
-        ((SKIN_CONTOUR - a.coverage) / denominator).clamp(0.0, 1.0)
-    };
-    let wall_pos = lerp3(a.wall_pos, b.wall_pos, t);
-    let mut rgb = [0u8; 4];
-    let mut glow = [0u8; 3];
-    for j in 0..3 {
-        rgb[j] = lerp(a.skin[j] as f32, b.skin[j] as f32, t).round() as u8;
-        glow[j] = lerp(a.glow[j] as f32, b.glow[j] as f32, t).round() as u8;
-    }
-    rgb[3] = 255;
-    // Genuine contour, not a transparent vertex floating above the BSP.
-    Vertex {
-        pos: madd(wall_pos, surface_normal, -EDGE_EMBED),
-        wall_pos,
-        normal: surface_normal,
-        skin: rgb,
-        glow,
-        coverage: SKIN_CONTOUR,
-        valid: true,
-    }
-}
-
-/// Clip an indexed triangle to the opaque burn contour. Retain the original
-/// vertex indices and cache cut-edge intersections so adjacent triangles use
-/// *exactly* the same edge vertices (no cracks or duplicate seam geometry).
-fn clip_skin_triangle(
-    tri: [usize; 3], input: &[Vertex], output: &mut Vec<Vertex>,
-    input_remap: &mut [u32], cut_edges: &mut HashMap<(usize, usize), u32>,
-    indices: &mut Vec<u32>, normal: Vec3,
-) {
-    if tri.iter().any(|&i| !input[i].valid) { return; }
-    // A clipped triangle has at most four vertices. Stack storage avoids
-    // thousands of short heap allocations per frame in active melt fields.
-    let mut polygon = [0u32; 4];
-    let mut count = 0usize;
-    for j in 0..3 {
-        let a = tri[j];
-        let b = tri[(j + 1) % 3];
-        let inside_a = input[a].coverage >= SKIN_CONTOUR;
-        let inside_b = input[b].coverage >= SKIN_CONTOUR;
-        if inside_a {
-            let index = if input_remap[a] == u32::MAX {
-                let id = output.len() as u32;
-                input_remap[a] = id;
-                output.push(input[a]);
-                id
-            } else { input_remap[a] };
-            polygon[count] = index;
-            count += 1;
-        }
-        if inside_a != inside_b {
-            let edge = (a.min(b), a.max(b));
-            let index = *cut_edges.entry(edge).or_insert_with(|| {
-                let id = output.len() as u32;
-                output.push(edge_vertex(input[a], input[b], normal));
-                id
-            });
-            polygon[count] = index;
-            count += 1;
-        }
-    }
-    if count >= 3 {
-        for j in 1..count - 1 {
-            indices.extend_from_slice(&[polygon[0], polygon[j], polygon[j + 1]]);
-        }
-    }
-}
-
-/// Separable [1 2 1]/4 blur on the padded grid (edges keep their value).
-fn blur3x3(f: &mut [f32; PP]) {
-    let src = *f;
-    for y in 1..PAD - 1 {
-        for x in 1..PAD - 1 {
-            let i = y * PAD + x;
-            f[i] = (src[i - 1] + 2.0 * src[i] + src[i + 1]) * 0.25;
-        }
-    }
-    let src = *f;
-    for y in 1..PAD - 1 {
-        for x in 1..PAD - 1 {
-            let i = y * PAD + x;
-            f[i] = (src[i - PAD] + 2.0 * src[i] + src[i + PAD]) * 0.25;
-        }
-    }
-}
-
-fn emit_chunk(surface: &Surface, key: (i32, i32), chunk: &Chunk, now: i32, detail: usize, draws: &mut Vec<FxDraw>) {
-    let nh = Neighborhood::new(surface, key);
-    let p = Padded::gather(&nh);
-    let (kx, ky) = (key.0 * CH_I, key.1 * CH_I);
-
-    let mut amp = [0.0_f32; PP];
-    let mut hs = [0.0_f32; PP];
-    for py in 0..PAD {
-        for px in 0..PAD {
-            let i = py * PAD + px;
-            let noise = hash2(kx + px as i32 - OFF_I, ky + py as i32 - OFF_I);
-            let r = (p.revert[i] * 1.35 - noise * 0.35).clamp(0.0, 1.0);
-            amp[i] = 1.0 - r * r * (3.0 - 2.0 * r);
-            hs[i] = p.mass[i] * LIP_HEIGHT;
-        }
-    }
-    let mut bubble_glow = [0.0_f32; PP];
-    for b in &chunk.bubbles {
-        let tau = ((now - b.born) as f32 / b.life as f32).clamp(0.0, 1.0);
-        let swell = (tau.powf(0.55) * std::f32::consts::FRAC_PI_2).sin();
-        let r = b.radius.ceil() as i32 + 1;
-        for oy in -r..=r {
-            for ox in -r..=r {
-                let (nx, ny) = (b.x.round() as i32 + ox, b.y.round() as i32 + oy);
-                if !(-OFF_I..=CH_I + OFF_I).contains(&nx) || !(-OFF_I..=CH_I + OFF_I).contains(&ny) { continue; }
-                let d2 = (nx as f32 - b.x).powi(2) + (ny as f32 - b.y).powi(2);
-                let k = 1.0 - d2 / (b.radius * b.radius);
-                if k <= 0.0 { continue; }
-                let i = (ny + OFF_I) as usize * PAD + (nx + OFF_I) as usize;
-                let dome = b.amp * swell * k * k;
-                hs[i] += dome * amp[i];
-                bubble_glow[i] += dome;
-            }
-        }
-    }
-    let mut ht = [0.0_f32; PP];
-    for i in 0..PP {
-        ht[i] = hs[i] - p.carve[i] * GROOVE_DEPTH * amp[i];
-    }
-    for _ in 0..2 {
-        blur3x3(&mut hs);
-        blur3x3(&mut ht);
-    }
-
-    let light_dir = normalize([0.35, 0.45, 0.82]);
-    let width = CH * detail + 1;
-    let step = 1.0 / detail as f32;
-    let mut verts: Vec<Vertex> = Vec::with_capacity(width * width);
-    for y in 0..width {
-        for x in 0..width {
-            let fx = x as f32 * step;
-            let fy = y as f32 * step;
-            let valid = supported_at(&p, fx, fy);
-            let a = field_at(&amp, fx, fy);
-            let heat = field_at(&p.heat, fx, fy) * a;
-            let carve = field_at(&p.carve, fx, fy);
-            let mass = field_at(&p.mass, fx, fy);
-            let soot = field_at(&p.soot, fx, fy);
-            let structure = (soot * 0.8).max(carve * 1.2).max((mass * 3.0).min(1.0));
-            let coverage = if valid { structure.clamp(0.0, 1.0) * a } else { 0.0 };
-            let gx = kx as f32 + fx;
-            let gy = ky as f32 + fy;
-            let wall_pos = surface.node_pos(gx, gy, field_at(&p.base, fx, fy));
-            let crest = smoothstep(0.10, 1.4, field_at(&hs, fx, fy));
-            let grain = value_noise(gx * 0.8, gy * 0.8);
-            // Fine relief is *render only* and stable in absolute chunk-space.
-            // Gate it by slag mass / coverage so it cannot lift the perimeter.
-            let detail_h = (grain - 0.5) * 0.26 * crest * smoothstep(SKIN_CONTOUR, 0.65, coverage);
-            let surface_h = field_at(&hs, fx, fy).max(0.0) + detail_h;
-            let boundary = !supported_at(&p, fx - step, fy)
-                || !supported_at(&p, fx + step, fy)
-                || !supported_at(&p, fx, fy - step)
-                || !supported_at(&p, fx, fy + step);
-            let tapered = if boundary { 0.0 } else { smoothstep(SKIN_CONTOUR, 0.64, coverage) };
-            let height = surface_h * tapered + SKIN_BIAS * tapered - EDGE_EMBED * (1.0 - tapered);
-            let pos = madd(wall_pos, surface.n, height);
-
-            // High-frequency shading now samples the doubled render grid rather
-            // than the 0.75-unit simulation grid. The groove normal remains a
-            // shading-only recess, while its polygonal outline is truly clipped.
-            let dx = (field_at(&ht, fx + step, fy) - field_at(&ht, fx - step, fy)) / (2.0 * CELL * step);
-            let dy = (field_at(&ht, fx, fy + step) - field_at(&ht, fx, fy - step)) / (2.0 * CELL * step);
-            let nt = normalize([-dx, -dy, 1.0]);
-            let relief_normal = normalize(add(add(scale(surface.u, nt[0]), scale(surface.v, nt[1])), scale(surface.n, nt[2])));
-            let normal = normalize(lerp3(surface.n, relief_normal, tapered));
-
-            // Avoid the old almost-black outline: clipped boundary vertices
-            // used to inherit a 0.014 charcoal base and a 0.35x cavity shadow.
-            // The perimeter is recessed into the BSP; a narrow soot transition
-            // is enough without painting a thick black outline on the wall.
-            let relief_mix = (crest * 0.55 + grain * 0.25).clamp(0.0, 1.0);
-            let mut albedo = lerp3([0.082, 0.062, 0.050], [0.128, 0.099, 0.078], relief_mix);
-            let cooked = smoothstep(0.08, 0.5, carve + mass);
-            albedo = lerp3(scale(albedo, 0.85), albedo, cooked);
-            if let Some(wall) = chunk.wall_color {
-                albedo = lerp3(albedo, burnt_material_color(wall), WALL_COLOR_STRENGTH);
-            }
-            let rim = 1.0 - smoothstep(SKIN_CONTOUR, 0.50, coverage);
-            let cavity = 1.0 - 0.18 * carve;
-            let relief = dot(sub(normal, surface.n), light_dir);
-            let shaped = (1.0 + 1.6 * relief).clamp(0.70, 1.5) * cavity;
-            let shade = lerp(shaped, 1.0, rim * 0.80);
-            let ember = blackbody(heat);
-            let warm = (heat * 1.2).clamp(0.0, 1.0);
-            let rgb = lerp3(scale(albedo, shade), scale(ember, 0.55), warm);
-            let skin = [
-                (rgb[0] * 255.0).clamp(0.0, 255.0) as u8,
-                (rgb[1] * 255.0).clamp(0.0, 255.0) as u8,
-                (rgb[2] * 255.0).clamp(0.0, 255.0) as u8,
-                255, // No blended edges: contour clipping provides coverage.
-            ];
-
-            let gate = smoothstep(0.02, 0.30, heat);
-            let fluid = smoothstep(FLUID_START, FLUID_FULL, heat);
-            let e = blackbody(heat + mass * 0.10 * fluid + field_at(&bubble_glow, fx, fy) * 0.18 * fluid);
-            let intensity = gate * (0.92 + 0.08 * (now as f32 * 0.02 + gx * 1.7 + gy * 1.3).sin());
-            let glow = [
-                (e[0] * intensity * 255.0).clamp(0.0, 255.0) as u8,
-                (e[1] * intensity * 255.0).clamp(0.0, 255.0) as u8,
-                (e[2] * intensity * 255.0).clamp(0.0, 255.0) as u8,
-            ];
-            verts.push(Vertex { pos, wall_pos, normal, skin, glow, coverage, valid });
-        }
-    }
-
-    let mut remap = vec![u32::MAX; verts.len()];
-    let mut cut_edges = HashMap::new();
-    let mut skin_verts = Vec::with_capacity(width * width + width * 4);
-    let mut indices = Vec::with_capacity(6 * (width - 1) * (width - 1));
-    for b in 0..width - 1 {
-        for a in 0..width - 1 {
-            let v00 = b * width + a;
-            let v10 = v00 + 1;
-            let v01 = v00 + width;
-            let v11 = v01 + 1;
-            let tris = if (a + b) % 2 == 0 {
-                [[v00, v10, v11], [v00, v11, v01]]
-            } else {
-                [[v00, v10, v01], [v10, v11, v01]]
-            };
-            for tri in tris {
-                clip_skin_triangle(tri, &verts, &mut skin_verts, &mut remap, &mut cut_edges, &mut indices, surface.n);
-            }
-        }
-    }
-    if indices.is_empty() { return; }
-    let centre = surface.node_pos((kx + CH_I / 2) as f32, (ky + CH_I / 2) as f32, 3.0);
-    draws.push(FxDraw::LitMesh {
-        positions: skin_verts.iter().map(|v| v.pos).collect(),
-        normals: skin_verts.iter().map(|v| v.normal).collect(),
-        rgba: skin_verts.iter().map(|v| v.skin).collect(),
-        indices: indices.clone(),
-        lighting_origin: centre,
-    });
-    // Same clipped contour, different pass. Additive glow is allowed to fade,
-    // but cannot create independent see-through polygons beyond the solid mark.
-    if skin_verts.iter().any(|v| v.glow.iter().any(|&c| c > 4)) {
-        draws.push(FxDraw::Mesh {
-            positions: skin_verts.iter().map(|v| madd(v.pos, surface.n, GLOW_LIFT)).collect(),
-            uvs: vec![[0.5, 0.5]; skin_verts.len()],
-            rgba: skin_verts.iter().map(|v| [v.glow[0], v.glow[1], v.glow[2], 255]).collect(),
-            indices,
-            shader: "$melt_glow".into(),
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jka_movement::TraceResult;
 
-    /// Infinite wall facing +X at x = 0.
-    struct Wall;
-    impl TraceWorld for Wall {
-        fn trace(&mut self, q: TraceQuery) -> TraceResult {
-            let mut r = TraceResult::clear(q.end);
-            let (s, e) = (q.start[0], q.end[0]);
-            if (s > 0.0) != (e > 0.0) || s == 0.0 {
-                let t = if (s - e).abs() < 1.0e-6 { 0.0 } else { s / (s - e) };
-                r.fraction = t.clamp(0.0, 1.0);
-                r.end = [0.0, q.start[1] + (q.end[1] - q.start[1]) * t, q.start[2] + (q.end[2] - q.start[2]) * t];
-                r.normal = [1.0, 0.0, 0.0];
-                r.entity = ENTITY_WORLD;
-            }
-            r
-        }
-        fn point_contents(&mut self, _p: Vec3, _e: i32) -> i32 {
-            0
+    /// Drawn wall in the x = 0 plane facing +x, from y = -1000 to `end`.
+    fn wall_to(end: f32) -> MarkSurfaces {
+        let c = [[0.0, -1000.0, -1000.0], [0.0, end, -1000.0], [0.0, end, 1000.0], [0.0, -1000.0, 1000.0]];
+        MarkSurfaces::from_world_triangles([[c[0], c[1], c[2]], [c[0], c[2], c[3]]].map(|t| (t, NORMAL)))
+    }
+
+    fn wall() -> MarkSurfaces {
+        wall_to(1000.0)
+    }
+
+    const PILLAR: f32 = 60.0;
+
+    /// Drawn pillar around the z axis, 5 degrees per facet like a patch.
+    fn pillar() -> MarkSurfaces {
+        let at = |i: i32, z: f32| {
+            let a = (i as f32 * 5.0).to_radians();
+            [PILLAR * a.cos(), PILLAR * a.sin(), z]
+        };
+        MarkSurfaces::from_world_triangles((0..72).flat_map(|i| {
+            let a = (i as f32 * 5.0 + 2.5).to_radians();
+            let c = [at(i, -100.0), at(i + 1, -100.0), at(i + 1, 100.0), at(i, 100.0)];
+            [[c[0], c[1], c[2]], [c[0], c[2], c[3]]].map(|t| (t, [a.cos(), a.sin(), 0.0]))
+        }))
+    }
+
+    const NORMAL: Vec3 = [1.0, 0.0, 0.0];
+
+    /// Moves the blade from `a` to `b` (y, z on the wall) and steps along.
+    fn stroke(melt: &mut SaberMelt, drawn: &MarkSurfaces, a: [f32; 2], b: [f32; 2], from_ms: i32, to_ms: i32) {
+        let mut now = from_ms;
+        while now <= to_ms {
+            let t = (now - from_ms) as f32 / (to_ms - from_ms).max(1) as f32;
+            melt.contact(1, [0.0, lerp(a[0], b[0], t), lerp(a[1], b[1], t)], NORMAL, now, Some(drawn), None);
+            melt.update(now, Some(drawn));
+            now += 8;
         }
     }
 
-    fn hold(melt: &mut SaberMelt, from_ms: i32, to_ms: i32) {
-        let mut world = Wall;
-        let mut t = from_ms;
-        while t < to_ms {
-            melt.contact(1, [0.0, 10.0, 50.0], [1.0, 0.0, 0.0], t, Some(&mut world));
-            melt.update(t, Some(&mut world));
-            t += 16;
-        }
-    }
-
-    fn max_field(melt: &SaberMelt, field: usize) -> f32 {
-        melt.surfaces
-            .iter()
-            .flat_map(|s| s.chunks.values())
-            .flat_map(|c| c.f[field].iter().copied())
-            .fold(0.0, f32::max)
+    /// Nodes of a field above `level`, as an area in square units.
+    fn area(melt: &SaberMelt, field: usize, level: f32) -> f32 {
+        melt.surfaces.iter().flat_map(|s| s.chunks.values())
+            .flat_map(|c| c.f[field].iter()).filter(|&&v| v > level).count() as f32 * CELL * CELL
     }
 
     #[test]
-    fn colored_material_char_is_muted_and_never_black() {
-        let sandstone = burnt_material_color([0.55, 0.27, 0.08]);
-        let metal = burnt_material_color([0.10, 0.19, 0.40]);
-        assert!(sandstone[0] > sandstone[2]);
-        assert!(metal[2] > metal[0]);
-        assert!(sandstone.iter().all(|c| *c >= 0.035));
-    }
-
-    #[test]
-    fn caches_impact_albedo_without_affecting_heat_simulation() {
+    fn foam_band_is_several_times_wider_than_the_cut() {
         let mut melt = SaberMelt::new();
-        let mut wall = Wall;
-        let heat = melt.contact_colored(1, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0],
-            100, Some(&mut wall), Some([0.6, 0.3, 0.1]));
-        assert!(heat > 0.0);
-        assert!(melt.surfaces.iter().flat_map(|surface| surface.chunks.values())
-            .any(|chunk| chunk.wall_color.is_some()));
+        stroke(&mut melt, &wall(), [0.0, 0.0], [40.0, 0.0], 1000, 3000);
+        let (cut, foam) = (area(&melt, F_CUT, 0.5), area(&melt, F_FOAM, 0.5));
+        assert!(cut > 20.0, "the blade leaves a slot: {cut}");
+        assert!(foam > cut * 2.0, "foam {foam} must frame the slot {cut}");
     }
 
     #[test]
-    fn held_blade_melts_to_a_bounded_depth_and_raises_lips() {
+    fn foam_grows_with_dwell() {
         let mut melt = SaberMelt::new();
-        hold(&mut melt, 1000, 4000);
-        let carve = max_field(&melt, F_CARVE);
-        let mass = max_field(&melt, F_MASS);
-        assert!(carve > 0.9, "dwell should reach the melt depth, got {carve}");
-        assert!(carve <= 1.0 + 1.0e-4, "melting must saturate");
-        assert!(mass > 0.05, "displaced material should form lips, got {mass}");
-        let mut world = Wall;
+        stroke(&mut melt, &wall(), [0.0, 0.0], [0.0, 0.0], 1000, 1200);
+        let early = area(&melt, F_FOAM, 0.5);
+        stroke(&mut melt, &wall(), [0.0, 0.0], [0.0, 0.0], 1208, 3000);
+        assert!(area(&melt, F_FOAM, 0.5) > early * 1.5);
+    }
+
+    #[test]
+    fn fast_swipe_still_cuts_an_unbroken_line() {
+        let mut melt = SaberMelt::new();
+        stroke(&mut melt, &wall(), [0.0, 0.0], [60.0, 0.0], 1000, 1064);
+        for i in 2..78 {
+            assert!(melt.surfaces[0].value(F_CUT, i, 0).max(melt.surfaces[0].value(F_CUT, -i, 0)) > 0.4, "gap at node {i}");
+        }
+    }
+
+    #[test]
+    fn slot_cools_from_white_but_foam_stays_amber() {
+        let mut melt = SaberMelt::new();
+        stroke(&mut melt, &wall(), [0.0, 0.0], [0.0, 0.0], 1000, 2500);
+        assert!(melt.surfaces[0].value(F_HEAT, 0, 0) > 1.3);
+        for now in (2520..5500).step_by(20) {
+            melt.update(now, Some(&wall()));
+        }
+        let heat = melt.surfaces[0].value(F_HEAT, 0, 0);
+        assert!((0.2..0.9).contains(&heat), "three seconds on it glows amber: {heat}");
+    }
+
+    #[test]
+    fn mark_reverts_and_frees_everything() {
+        let mut melt = SaberMelt::new();
+        stroke(&mut melt, &wall(), [0.0, 0.0], [20.0, 0.0], 1000, 1500);
         assert!(melt.chunk_count() > 0);
-        melt.update(4000, Some(&mut world));
-    }
-
-    #[test]
-    fn cools_holds_then_reverts_to_nothing() {
-        let mut melt = SaberMelt::new();
-        hold(&mut melt, 1000, 4000);
-        assert!(max_field(&melt, F_HEAT) > 0.5);
-        let mut world = Wall;
-        let mut t = 4000;
-        let mut saw_cool = false;
-        while t < 4000 + 40_000 {
-            t += 20;
-            melt.update(t, Some(&mut world));
-            if t == 4000 + 12_000 {
-                assert!(max_field(&melt, F_HEAT) < COLD_PEAK, "should be cold after 12 s");
-                assert!(max_field(&melt, F_CARVE) > 0.5, "cooled relief persists for a while");
-                saw_cool = true;
-            }
+        let drawn = wall();
+        for now in (1500..80_000).step_by(20) {
+            melt.update(now, Some(&drawn));
         }
-        assert!(saw_cool);
-        assert_eq!(melt.chunk_count(), 0, "everything reverts to the original surface");
+        assert_eq!(melt.chunk_count(), 0);
+        assert!(melt.surfaces.is_empty() && melt.drips.is_empty());
     }
 
     #[test]
-    fn emits_lit_relief_and_glow_while_hot() {
+    fn drips_run_down_only() {
         let mut melt = SaberMelt::new();
-        hold(&mut melt, 1000, 2500);
-        let mut draws = Vec::new();
-        let mut lights = Vec::new();
-        melt.emit(2500, [200.0, 0.0, 50.0], &mut draws, &mut lights);
-        assert!(draws.iter().any(|d| matches!(d, FxDraw::LitMesh { .. })));
-        assert!(draws.iter().any(|d| matches!(d, FxDraw::Mesh { shader, .. } if shader.as_ref() == "$melt_glow")));
-        assert!(!lights.is_empty());
-        for d in &draws {
-            if let FxDraw::LitMesh { positions, normals, rgba, indices, .. } = d {
-                assert_eq!(positions.len(), normals.len());
-                assert_eq!(positions.len(), rgba.len());
-                assert!(indices.iter().all(|&i| (i as usize) < positions.len()));
-                // At the footprint perimeter the mesh deliberately sinks
-                // slightly *into* the wall; its raised interior stays outside.
-                assert!(positions.iter().any(|p| p[0] > 0.10));
-                assert!(positions.iter().any(|p| p[0] < -0.01));
-                assert!(rgba.iter().all(|c| c[3] == 255));
-            }
+        stroke(&mut melt, &wall(), [0.0, 0.0], [30.0, 0.0], 1000, 4000);
+        for now in (4000..8000).step_by(20) {
+            melt.update(now, Some(&wall()));
+        }
+        let s = &melt.surfaces[0];
+        let reach = |down: bool| s.chunks.iter().flat_map(|(key, c)| c.f[F_FOAM].iter().enumerate()
+            .filter(|(_, &f)| f > 0.5)
+            .map(|(i, _)| s.node_pos(0.0, (key.1 * CH_I) as f32 + (i / CH) as f32, 0.0)[2]))
+            .fold(0.0_f32, |m, z| m.max(if down { -z } else { z }));
+        assert!(reach(true) > reach(false) + 1.0, "down {} up {}", reach(true), reach(false));
+    }
+
+    #[test]
+    fn mesh_stops_at_a_ledge() {
+        let mut melt = SaberMelt::new();
+        stroke(&mut melt, &wall_to(12.0), [8.0, 0.0], [11.5, 0.0], 1000, 1800);
+        let scene = melt.scene(1800, [200.0, 0.0, 0.0]);
+        assert!(!scene.tiles.is_empty());
+        for p in scene.tiles.iter().flat_map(|t| t.mesh.iter()) {
+            assert!(p.position[1] <= 12.0 + 1.0e-3 && p.position[0].abs() < 1.0e-3, "off the wall: {:?}", p.position);
         }
     }
 
+    /// A seam just inside a chunk's edge must not cost the strip next to it.
     #[test]
-    fn no_geometry_past_the_edge_of_the_surface() {
-        struct Ledge;
-        impl TraceWorld for Ledge {
-            fn trace(&mut self, q: TraceQuery) -> TraceResult {
-                let mut r = Wall.trace(q);
-                if r.fraction < 1.0 && r.end[1] > 12.0 {
-                    r = TraceResult::clear(q.end);
+    fn a_seam_near_a_chunk_edge_leaves_no_crack() {
+        let seam = 0.3;
+        let half = |a: f32, b: f32| {
+            let c = [[0.0, a, -500.0], [0.0, b, -500.0], [0.0, b, 500.0], [0.0, a, 500.0]];
+            [[c[0], c[1], c[2]], [c[0], c[2], c[3]]].map(|t| (t, NORMAL))
+        };
+        let drawn = MarkSurfaces::from_world_triangles(half(-500.0, seam).into_iter().chain(half(seam, 500.0)));
+        let mut melt = SaberMelt::new();
+        melt.contact(1, [0.0; 3], NORMAL, 1000, Some(&drawn), None);
+        let edge = CH as f32 * CELL;
+        for chunk in melt.surfaces[0].chunks.values() {
+            let area: f32 = chunk.mesh.chunks_exact(3).map(|t| {
+                let n = cross(sub(t[1].position, t[0].position), sub(t[2].position, t[0].position));
+                dot(n, n).sqrt() * 0.5
+            }).sum();
+            assert!((area - edge * edge).abs() < 0.1, "covers {area} of {}", edge * edge);
+        }
+    }
+
+    #[test]
+    fn a_curved_wall_is_followed_without_gaps() {
+        let (mut melt, drawn) = (SaberMelt::new(), pillar());
+        // 90 degrees around the pillar in a third of a second.
+        for i in 0..=40 {
+            let a = (i as f32 * 2.25).to_radians();
+            let n = [a.cos(), a.sin(), 0.0];
+            melt.contact(1, scale(n, PILLAR), n, 1000 + i * 8, Some(&drawn), None);
+        }
+        assert!(melt.surfaces.len() <= 4, "{} planes for a quarter turn", melt.surfaces.len());
+        for i in 0..=80 {
+            let a = (i as f32 * 1.125).to_radians();
+            let p = [PILLAR * a.cos(), PILLAR * a.sin(), 0.0];
+            let cut = melt.surfaces.iter().map(|s| {
+                let at = s.spot(p);
+                s.value(F_CUT, at.x.round() as i32, at.y.round() as i32)
+            }).fold(0.0, f32::max);
+            assert!(cut > 0.35, "gap at {} degrees: {cut}", i as f32 * 1.125);
+        }
+        // Everything lies on the facets: between their inner and outer radius.
+        let inner = PILLAR * 2.5_f32.to_radians().cos();
+        for p in melt.surfaces.iter().flat_map(|s| s.chunks.values()).flat_map(|c| c.mesh.iter()) {
+            let r = p.position[0].hypot(p.position[1]);
+            assert!((inner - 0.01..=PILLAR + 0.01).contains(&r), "off the pillar: {r}");
+        }
+    }
+
+    #[test]
+    fn neighbouring_tiles_agree_on_their_shared_nodes() {
+        let mut melt = SaberMelt::new();
+        stroke(&mut melt, &wall(), [-20.0, -9.0], [20.0, 9.0], 1000, 2000);
+        let scene = melt.scene(2000, [200.0, 0.0, 0.0]);
+        let mut shared = 0;
+        for a in &scene.tiles {
+            for b in scene.tiles.iter().filter(|b| b.key == (a.key.0 + 1, a.key.1)) {
+                for row in 0..TILE_NODES {
+                    for x in 0..2 * TILE_BORDER + 1 {
+                        assert_eq!(a.texels.field[row * TILE_NODES + TILE_CELLS + x], b.texels.field[row * TILE_NODES + x]);
+                        shared += 1;
+                    }
                 }
-                r
-            }
-            fn point_contents(&mut self, _p: Vec3, _e: i32) -> i32 {
-                0
             }
         }
+        assert!(shared > 0);
+    }
+
+    #[test]
+    fn cold_tiles_are_not_rebuilt() {
         let mut melt = SaberMelt::new();
-        let mut world = Ledge;
-        for t in (1000..2500).step_by(16) {
-            melt.contact(1, [0.0, 11.0, 50.0], [1.0, 0.0, 0.0], t, Some(&mut world));
-            melt.update(t, Some(&mut world));
+        stroke(&mut melt, &wall(), [0.0, 0.0], [10.0, 0.0], 1000, 1200);
+        for now in (1200..26_000).step_by(20) {
+            melt.update(now, Some(&wall()));
         }
-        let mut draws = Vec::new();
-        let mut lights = Vec::new();
-        melt.emit(2500, [200.0, 0.0, 50.0], &mut draws, &mut lights);
-        for d in &draws {
-            if let FxDraw::LitMesh { positions, rgba, .. } = d {
-                assert!(positions.iter().all(|p| p[1] <= 13.5), "do not emit relief beyond the ledge");
-                assert!(rgba.iter().all(|c| c[3] == 255), "solid scorch cannot be see-through");
-            }
-        }
-    }
-    #[test]
-    fn clipped_contour_is_opaque_and_embedded() {
-        let n = [1.0, 0.0, 0.0];
-        let make = |coverage: f32, x: f32, y: f32| Vertex {
-            pos: [1.5, x, y], wall_pos: [0.0, x, y], normal: n,
-            skin: [30, 25, 20, 255], glow: [12, 3, 0], coverage, valid: true,
-        };
-        let v = [make(1.0, 0.0, 0.0), make(0.0, 1.0, 0.0), make(0.0, 0.0, 1.0)];
-        let mut dst = Vec::new();
-        let mut remap = [u32::MAX; 3];
-        let mut cuts = HashMap::new();
-        let mut indices = Vec::new();
-        clip_skin_triangle([0, 1, 2], &v, &mut dst, &mut remap, &mut cuts, &mut indices, n);
-        assert_eq!(indices.len(), 3);
-        assert_eq!(cuts.len(), 2);
-        for vertex in &dst {
-            assert_eq!(vertex.skin[3], 255);
-        }
-        for &v in cuts.values() {
-            assert!((dst[v as usize].pos[0] + EDGE_EMBED).abs() < 1.0e-5);
+        let view = [200.0, 0.0, 0.0];
+        let first = melt.scene(26_000, view);
+        melt.update(26_020, Some(&wall()));
+        let second = melt.scene(26_020, view);
+        assert!(!first.tiles.is_empty());
+        for (a, b) in first.tiles.iter().zip(&second.tiles) {
+            assert!(a.revision == b.revision && Arc::ptr_eq(&a.texels, &b.texels));
         }
     }
 
     #[test]
-    fn clipped_triangles_never_span_unsupported_collision_vertices() {
-        let n = [1.0, 0.0, 0.0];
-        let make = |valid: bool| Vertex {
-            pos: [0.0; 3], wall_pos: [0.0; 3], normal: n,
-            skin: [0, 0, 0, 255], glow: [0; 3], coverage: 1.0, valid,
-        };
-        let v = [make(true), make(true), make(false)];
-        let mut dst = Vec::new();
-        let mut remap = [u32::MAX; 3];
-        let mut cuts = HashMap::new();
-        let mut indices = Vec::new();
-        clip_skin_triangle([0, 1, 2], &v, &mut dst, &mut remap, &mut cuts, &mut indices, n);
-        assert!(indices.is_empty());
+    fn tile_budget_holds_under_long_strokes() {
+        let mut melt = SaberMelt::new();
+        let mut now = 1000;
+        for row in 0..12 {
+            let z = row as f32 * 14.0;
+            stroke(&mut melt, &wall(), [0.0, z], [400.0, z], now, now + 400);
+            now += 416;
+            assert!(melt.chunk_count() <= HARD_MAX_CHUNKS);
+        }
     }
-
 }

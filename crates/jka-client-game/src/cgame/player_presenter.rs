@@ -2,7 +2,7 @@
 pub mod source_player;
 pub mod swim_tilt;
 pub mod swing_transition;
-pub use swing_transition::{animation_blend_enabled, set_animation_blend, saber_swing_fix, set_saber_swing_fix, jk2_angle_debug, set_jk2_angle_debug};
+pub use swing_transition::{arm_blend_mode, set_arm_blend_mode, animation_blend_enabled, set_animation_blend, saber_swing_fix, set_saber_swing_fix, jk2_angle_debug, set_jk2_angle_debug};
 pub mod move_lean;
 pub mod source_vtf;
 pub mod assets;
@@ -30,7 +30,6 @@ pub use presentation::collision_world_equipment_texture;
 pub mod previews;
 pub mod studio_camera;
 pub use studio_camera::ProfileAttachmentFrame;
-pub mod profile_selection;
 pub mod emote_props;
 pub mod emote_effects;
 pub mod emote_taunt;
@@ -89,7 +88,7 @@ use pose::{foot_bolts_timed, model_bolt_origin_timed, skin_surface_timed};
 use sabers::state::{EntityPlayerState, SaberBladeLengthKey, SaberBladeLengthState};
 use state::resolve_vehicle_model_request;
 use submission::mesh::{
-    build_joined_breast_bakes, build_lod_gpu_meshes, gpu_bones_with_heat_sources, is_asset_pending, player_model_key,
+    build_lod_gpu_meshes, BodyBake, gpu_bones_with_heat_sources, is_asset_pending, player_model_key,
     sibling_default_skin_qpath, static_model_key, ASSET_PENDING,
 };
 use view::{
@@ -375,6 +374,9 @@ pub struct PlayerPresenter {
     /// 0 off / 1 legacy / 2 upstream SkinGore damage maps.
     skin_gore_enabled: bool,
     skin_gore: crate::cgame::skin_gore::SkinGoreMaps,
+    /// Entities with a confirmed bleeding hit this life. Follows `skin_gore`'s
+    /// lifetime; only these ragdolls and corpses leave blood.
+    wounded: HashSet<u16>,
     gore: Vec<super::player_gore::Gore>,
     pending_gore: Vec<super::player_gore::PendingGore>,
     skin_gore_pains: Vec<(u16, i32, i32)>,
@@ -434,8 +436,7 @@ pub struct PlayerPresenter {
     /// cg_hairPhysics: 0 off, 1 authored only, 2 authored and promoted native GLM hair,
     /// 3 authored springs + native GLM hair as CPU cloth (else as 2).
     hair_physics_mode: u8,
-    /// Topology-only breast/glute height offsets. A change invalidates the cached
-    /// player-model meshes so wireframe and promoted geometry update immediately.
+    /// The local player's body. A change rebuilds the cached player models.
     jiggle_remesh: JiggleRemeshTuning,
     /// Experimental presentation-only cloth on authored cape/cloak/robe surfaces.
     cloth: AsyncClothSystem,
@@ -493,8 +494,6 @@ pub struct PlayerPresenter {
     skinning_mode: Ghoul2SkinningMode,
     /// Profile-only CPU skinning of the *promoted* mesh; never affects live drawing.
     preview_cpu_remesh: bool,
-    profile_body_pick: Option<previews::BodyPick>,
-    profile_selection: profile_selection::ProfileSelection,
     early_frustum_cull: bool,
     /// When true, camera-culled Ghoul2 models may still be submitted as
     /// shadow-only RT casters. Normal RT-off presentation is unchanged.

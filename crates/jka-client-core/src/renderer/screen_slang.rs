@@ -277,7 +277,7 @@ impl ComputeShader {
             GlassBoundsFinalize => (slang!("passes/glass_bounds_generated"), &[&[0, 1, 2, 3, 4]], (1, 1, 1)),
             LightmapCompose => (
                 slang!("passes/lightmap_compose_generated"),
-                &[&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]],
+                &[&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]],
                 (8, 8, 1),
             ),
             VertexSky => (slang!("passes/vertex_sky_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7, 8]], (64, 1, 1)),

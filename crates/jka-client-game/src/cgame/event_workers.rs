@@ -15,6 +15,7 @@ use crate::{
 };
 
 use super::{
+    bleeding::{prepare_hit_blood, HitBlood},
     event_presenter::{prepare_event_visual, PreparedEventVisual},
     sound_presenter::{prepare_sound_event, PreparedSoundEvent, SoundPrepData},
     weapon_fx::{prepare_entity_event, FxEventAssets, PreparedFxEvent},
@@ -29,6 +30,7 @@ pub struct PreparedPresentationEvent {
     pub duel_hidden: bool,
     pub sound: Option<PreparedSoundEvent>,
     pub fx: PreparedFxEvent,
+    pub blood: HitBlood,
     pub visual: PreparedEventVisual,
 }
 
@@ -90,14 +92,17 @@ fn prepare_one(
         else { prepare_entity_event(&event, game, siege_classes, fx_assets) };
     // Non-flesh saber impacts use the sound authored in the effect.
     let sound = sound_prep
-        .filter(|_| !duel_hidden && !fx.is_mechanical_saber_hit())
+        .filter(|_| !duel_hidden && !fx.is_bloodless_saber_hit())
         .map(|prep| prepare_sound_event(&event, game, siege_classes, prep));
+    let blood = if duel_hidden { HitBlood::default() }
+        else { prepare_hit_blood(&event, game, fx_assets.vehicles) };
     let visual = prepare_event_visual(&event, game);
     PreparedPresentationEvent {
         event,
         duel_hidden,
         sound,
         fx,
+        blood,
         visual,
     }
 }

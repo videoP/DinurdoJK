@@ -14,138 +14,26 @@ use jka_assets::ghoul2::{
 };
 use std::collections::HashMap;
 
-#[path = "jiggle/glute_shape.rs"]
-pub mod glute_shape;
 #[path = "jiggle/tickrate.rs"]
 pub mod tickrate;
-pub use glute_shape::GluteShape;
 
 const RESET_DT: f32 = 0.100;
 const TELEPORT_DISTANCE: f32 = 96.0;
-/// Reference tick rate for the locomotion impulse cvar (JKA units at 60 Hz).
+/// Reference tick rate for IMPULSE_CAP (JKA units at 60 Hz).
 const IMPULSE_REFERENCE_HZ: f32 = 60.0;
-/// Swirl turn rate at r_jiggleSwirl 1, rad/s: about the ~3 Hz natural
+/// How strongly the entity's own origin acceleration (start/stop, jump, landing,
+/// direction change) kicks the tissue. Constant-velocity travel never contributes.
+const LOCOMOTION: f32 = 1.0;
+/// Dinurdo input extension: maximum locomotion kick magnitude per reference 60 Hz
+/// step. Scales with dt to preserve the maximum velocity impulse.
+const IMPULSE_CAP: f32 = 0.5;
+/// Gyroscopic coupling that bends the anchor-relative velocity around the model
+/// depth axis, mirrored per side, turning straight bounces into elliptical
+/// orbits without adding energy.
+const SWIRL: f32 = 0.35;
+/// Swirl turn rate at SWIRL 1, rad/s: about the ~3 Hz natural
 /// frequency of the auto profile, where straight bounces open into loops.
 const SWIRL_RATE: f32 = 18.0;
-/// Vertical inset (JKA units, each end) of the breast size footprint inside
-/// the motion mask.
-const BREAST_SIZE_BOTTOM_INSET: f32 = 1.0;
-const BREAST_SIZE_TOP_INSET: f32 = 0.3;
-/// Size inflation is zero within GAP |x| of the body midline (JKA units) and
-/// full at FULL. Breasts nearly meet at the base; glutes keep a cleft.
-const BREAST_MIDLINE_GAP: f32 = 0.0;
-const BREAST_MIDLINE_FULL: f32 = 0.9;
-const GLUTE_MIDLINE_GAP: f32 = 0.35;
-const GLUTE_MIDLINE_FULL: f32 = 1.9;
-
-/// Breast size (positive) is a shrink-wrap onto a per-side "egg": a piecewise
-/// ellipsoid (tighter lower half, longer upper half sheared back into the
-/// chest) that grows, projects and drops with the slider. Chest vertices
-/// inside it move outward along rays from a point inside the chest until they
-/// reach its surface. Tuned against reference profiles with the offline
-/// ortho preview (jedi_hf, size +3, "candidate J").
-struct BreastEgg;
-impl BreastEgg {
-    /// Ray origin offsets from the region center: behind (+Y) / above (+Z).
-    const ORIGIN_BACK: f32 = 2.0;
-    const ORIGIN_UP: f32 = 0.5;
-    /// Egg center: x = region x * OUT, y = region y - (FWD0 + FWD*s),
-    /// z = region z - (DROP0 + DROP*s).
-    const OUT: f32 = 1.10;
-    const FWD0: f32 = -0.5;
-    const FWD: f32 = 0.55;
-    const DROP0: f32 = 0.1;
-    const DROP: f32 = 0.15;
-    /// Radii = base + per-size-unit growth: lateral, depth (projection),
-    /// lower, upper. ("candidate L": J plus +0.5 projection, -0.2 width at +3.)
-    const RX: (f32, f32) = (2.6, 0.38);
-    const RY: (f32, f32) = (2.2, 0.717);
-    const RZ_LOWER: (f32, f32) = (2.6, 0.50);
-    const RZ_UPPER: (f32, f32) = (3.6, 0.70);
-    /// Upper half leans back into the chest by this much depth per unit up.
-    const SHEAR_UP: f32 = 0.6;
-    /// The wrap fades out from this normalized height of the upper half to
-    /// the egg top, so the upper slope blends into the chest (no lip where
-    /// the egg tip meets the upper chest).
-    const TOP_FADE: f32 = 0.65;
-    /// Vertices never cross to within this |x| of the midline.
-    const MIDLINE: f32 = 0.05;
-    /// Size below which the wrap fades in, so tiny sizes don't jump.
-    const FADE_IN: f32 = 0.75;
-    /// Subtle nipple: Gaussian bump at the egg's forward tip, which points
-    /// slightly outward and down. Added after smoothing.
-    const NIPPLE_HEIGHT: f32 = 0.2;
-    const NIPPLE_RADIUS: f32 = 0.55;
-    const TIP_OUT: f32 = 0.25;
-    const TIP_DOWN: f32 = 0.15;
-}
-
-/// One side's egg for a given breast size.
-struct EggShape {
-    side: RegionSide,
-    center: [f32; 3],
-    origin: [f32; 3],
-    rx: f32,
-    ry: f32,
-    rz_lower: f32,
-    rz_upper: f32,
-}
-
-impl EggShape {
-    fn new(region: &RegionSpec, size: f32) -> Self {
-        let c = region.center;
-        let grow = |(base, per_unit): (f32, f32)| base + per_unit * size;
-        Self {
-            side: region.side,
-            center: [
-                c[0] * BreastEgg::OUT,
-                c[1] - (BreastEgg::FWD0 + BreastEgg::FWD * size),
-                c[2] - (BreastEgg::DROP0 + BreastEgg::DROP * size),
-            ],
-            origin: [c[0], c[1] + BreastEgg::ORIGIN_BACK, c[2] + BreastEgg::ORIGIN_UP],
-            rx: grow(BreastEgg::RX),
-            ry: grow(BreastEgg::RY),
-            rz_lower: grow(BreastEgg::RZ_LOWER),
-            rz_upper: grow(BreastEgg::RZ_UPPER),
-        }
-    }
-
-    fn contains(&self, point: [f32; 3]) -> bool {
-        let d = sub(point, self.center);
-        let (rz, shear) = if d[2] > 0.0 {
-            (self.rz_upper, BreastEgg::SHEAR_UP)
-        } else {
-            (self.rz_lower, 0.0)
-        };
-        let dy = d[1] - shear * d[2].abs();
-        (d[0] / self.rx).powi(2) + (dy / self.ry).powi(2) + (d[2] / rz).powi(2) < 1.0
-    }
-}
-
-/// Exit point of the ray from `origin` through `position` out of a convex
-/// shape that contains `position`: bracket, then bisect.
-fn ray_exit(position: [f32; 3], origin: [f32; 3], contains: impl Fn([f32; 3]) -> bool) -> Option<[f32; 3]> {
-    let ray = sub(position, origin);
-    let ray_length = length(ray);
-    if ray_length <= 0.0001 {
-        return None;
-    }
-    let ray = mul(ray, 1.0 / ray_length);
-    let (mut lo, mut hi) = (0.0f32, 0.25f32);
-    while contains(add(position, mul(ray, hi))) && hi < 64.0 {
-        lo = hi;
-        hi *= 2.0;
-    }
-    for _ in 0..24 {
-        let mid = (lo + hi) * 0.5;
-        if contains(add(position, mul(ray, mid))) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Some(add(position, mul(ray, hi)))
-}
 /// Dinurdo extension (not KawaiiPhysics): per positive size unit, the region
 /// stiffness input is divided by (1 + STIFFNESS * size) and the travel limit
 /// grows by (1 + TRAVEL * size). At +3: stiffness / 1.3, travel x1.45.
@@ -160,36 +48,14 @@ const NO_GPU_JIGGLE_REGION: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy)]
 pub struct JiggleTuning {
-    pub overall_strength: f32,
-    pub breast_strength: f32,
-    pub glute_strength: f32,
-    pub stomach_strength: f32,
-    pub stiffness_scale: f32,
-    pub damping_scale: f32,
-    /// Signed model-space Z offsets (JKA units) applied only to the glute motion
-    /// envelope. Bottom + raises the lower edge; top - lowers the upper edge.
-    pub glute_jiggle_bottom_z: f32,
-    pub glute_jiggle_top_z: f32,
-    /// How strongly the entity's own origin acceleration (start/stop, jump,
-    /// landing, direction change) kicks the tissue. Constant-velocity travel
-    /// never contributes at any setting.
-    pub locomotion: f32,
-    /// Dinurdo input extension: maximum locomotion kick magnitude per reference 60 Hz
-    /// step. Scales with dt to preserve the maximum velocity impulse.
-    /// Zero removes locomotion impulses while animated secondary motion stays.
-    pub impulse_cap: f32,
-    /// Gyroscopic coupling that bends the anchor-relative velocity around the
-    /// model depth axis, mirrored per side, turning straight bounces into
-    /// elliptical/circular orbits without adding energy.
-    pub swirl: f32,
-    /// KawaiiPhysics per-region multipliers, stacked on stiffness_scale /
-    /// damping_scale.
-    pub breast_stiffness: f32,
-    pub breast_damping: f32,
-    pub glute_stiffness: f32,
-    pub glute_damping: f32,
-    pub stomach_stiffness: f32,
-    pub stomach_damping: f32,
+    /// How far each body part moves; 1 is natural.
+    pub breast_amount: f32,
+    pub glute_amount: f32,
+    pub stomach_amount: f32,
+    /// 0 tight, 0.5 natural, 1 loose, per body part.
+    pub breast_looseness: f32,
+    pub glute_looseness: f32,
+    pub stomach_looseness: f32,
     /// Size sliders (same values as JiggleRemeshTuning); see
     /// SIZE_STIFFNESS_PER_UNIT / SIZE_TRAVEL_PER_UNIT.
     pub breast_size: f32,
@@ -197,75 +63,73 @@ pub struct JiggleTuning {
 }
 
 
+/// A player's body, baked into the model when it is registered.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JiggleRemeshTuning {
-    /// Universal bind-space humanoid shape, applied once before anatomical fitting/promotion.
     pub body_shape: jka_assets::body_shape::BodyShapeParams,
-    pub body_details: jka_assets::body_shape::anny::Details,
-    /// Signed model-space Z offsets in JKA units from the auto-fitted remesh bounds.
-    pub breast_bottom_z: f32,
-    pub breast_top_z: f32,
-    pub glute_bottom_z: f32,
-    pub glute_top_z: f32,
-    /// Peak bind-pose mass added (+) or removed (-) at the region center, in
-    /// JKA units. Baked into the cached promoted mesh.
+    /// Zero is the authored body. The values are the slider positions that
+    /// `customization/body/shapes.bin` was baked for.
     pub breast_size: f32,
     pub glute_size: f32,
+    /// 0 natural, 0.5 the model's own, 1 round and lifted.
+    pub breast_shape: f32,
 }
 
 impl Default for JiggleRemeshTuning {
     fn default() -> Self {
-        Self {
-            body_shape: Default::default(),
-            body_details: Default::default(),
-            breast_bottom_z: 0.0,
-            breast_top_z: 0.0,
-            glute_bottom_z: 0.0,
-            glute_top_z: 0.0,
-            breast_size: 0.0,
-            glute_size: 0.0,
-        }
+        Self { body_shape: Default::default(), breast_size: 0.0, glute_size: 0.0, breast_shape: 0.5 }
     }
 }
 
 impl JiggleRemeshTuning {
     pub fn clamped(self) -> Self {
-        Self {
-            body_shape: self.body_shape.clamped(),
-            body_details: self.body_details.clamped(),
-            breast_bottom_z: self.breast_bottom_z.clamp(-8.0, 8.0),
-            breast_top_z: self.breast_top_z.clamp(-8.0, 8.0),
-            glute_bottom_z: self.glute_bottom_z.clamp(-8.0, 8.0),
-            glute_top_z: self.glute_top_z.clamp(-8.0, 8.0),
-            breast_size: self.breast_size.clamp(-2.0, 3.0),
-            glute_size: self.glute_size.clamp(-2.0, 4.0),
+        let body_shape = self.body_shape.clamped();
+        if body_shape.is_young() {
+            return Self { body_shape, ..Self::default() };
         }
+        let clamp = |value: f32, low, high| if value.is_finite() { value.clamp(low, high) } else { 0.0 };
+        Self {
+            body_shape,
+            breast_size: clamp(self.breast_size, -2.0, 3.0),
+            glute_size: clamp(self.glute_size, -2.0, 4.0),
+            breast_shape: if self.breast_shape.is_finite() { self.breast_shape.clamp(0.0, 1.0) } else { 0.5 },
+        }
+    }
+
+    /// Cache key of the shaped bind pose; `None` for the authored body.
+    pub fn fingerprint(self) -> Option<u64> {
+        let tuning = self.clamped();
+        (tuning != Self::default()).then(|| {
+            let shape = tuning.body_shape;
+            let bytes = [
+                shape.muscle, shape.weight, shape.height, shape.belly, shape.waist, shape.hips, shape.thighs, shape.age,
+                tuning.breast_size, tuning.glute_size, tuning.breast_shape,
+            ]
+                .map(f32::to_le_bytes)
+                .concat();
+            jka_assets::body_shape::model_fingerprint(&bytes)
+        })
     }
 }
 impl Default for JiggleTuning {
     fn default() -> Self {
         Self {
-            overall_strength: 1.0,
-            breast_strength: 1.0,
-            glute_strength: 1.0,
-            stomach_strength: 0.0,
-            stiffness_scale: 1.0,
-            damping_scale: 1.0,
-            glute_jiggle_bottom_z: 0.0,
-            glute_jiggle_top_z: 0.0,
-            locomotion: 1.0,
-            impulse_cap: 0.5,
-            swirl: 0.35,
-            breast_stiffness: 1.0,
-            breast_damping: 1.0,
-            glute_stiffness: 1.0,
-            glute_damping: 1.0,
-            stomach_stiffness: 1.0,
-            stomach_damping: 1.0,
+            breast_amount: 1.0,
+            glute_amount: 1.0,
+            stomach_amount: 1.0,
+            breast_looseness: 0.5,
+            glute_looseness: 0.5,
+            stomach_looseness: 0.5,
             breast_size: 0.0,
             glute_size: 0.0,
         }
     }
+}
+
+/// Stiffness, damping and travel multipliers of a tight/loose slider.
+fn looseness_response(looseness: f32) -> (f32, f32, f32) {
+    let loose = (looseness - 0.5) * 2.0;
+    (3.0f32.powf(-loose), 2.0f32.powf(-loose), 1.0 + if loose > 0.0 { 0.6 * loose } else { 0.5 * loose })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,6 +170,25 @@ struct RegionSpec {
     semantic: SemanticMask,
     /// Motion-only partition; keep authored breast size geometry unchanged.
     motion_bottom_z: Option<f32>,
+}
+
+/// The body part whose sliders a region follows.
+enum BodyPart {
+    Breast,
+    Glute,
+    Stomach,
+}
+
+impl RegionSpec {
+    fn part(&self) -> BodyPart {
+        if self.name.contains("glute") {
+            BodyPart::Glute
+        } else if self.name == "stomach" {
+            BodyPart::Stomach
+        } else {
+            BodyPart::Breast
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -425,24 +308,9 @@ pub struct JiggleProfile {
     /// The compact GPU vertex payload stores one region per vertex. Profiles
     /// with overlapping regions retain exact behavior through the CPU fallback.
     gpu_compatible: bool,
-    /// Source rebinding can merge arms, hands, and hips into one GLM surface.
-    /// Keep stock JKA's authored surface-specific size shaping unchanged.
-    source_anatomy: bool,
 }
 
 impl JiggleProfile {
-    #[cfg(test)]
-    pub fn source_size_test_profile() -> Self {
-        let mut profile = Self::worker_test_profile();
-        profile.source_anatomy = true;
-        let region = &mut profile.regions[0];
-        region.name = "glute_left".into();
-        region.semantic.allowed_bones = vec![0]; // synthetic pelvis
-        region.center = [0.0, 3.22789141, 37.4822428 + GLUTE_APEX_CENTER_OFFSET];
-        region.radius = [4.74686644, 1.0, 6.4];
-        profile
-    }
-
     #[cfg(test)]
     pub fn worker_test_profile() -> Self {
         Self {
@@ -455,17 +323,19 @@ impl JiggleProfile {
                 motion_bottom_z: None,
                 semantic: SemanticMask { allowed_bones: vec![0], facing_y: -1.0 },
             }],
-            lod_masks: vec![], gpu_compatible: true, source_anatomy: false,
+            lod_masks: vec![], gpu_compatible: true,
         }
     }
 
     /// Build the stock `_humanoid` profile from Raven's chest/hip helpers.
+    /// `body_fat` is the body shape slider: above 0.5 the stomach jiggles too.
     pub fn auto_humanoid(
         glm: &GlmModel,
         gla: &GlaAnimation,
         native_pivots: Option<&[[f32; 3]]>,
+        body_fat: f32,
     ) -> Result<Option<Self>, String> {
-        Self::auto_anatomical(glm, gla, AnatomyReference::Raven { native_pivots })
+        Self::auto_anatomical(glm, gla, AnatomyReference::Raven { native_pivots }, body_fat)
     }
 
     /// Source meshes have the same rebound `_humanoid` skin weights but no
@@ -476,8 +346,9 @@ impl JiggleProfile {
         glm: &GlmModel,
         gla: &GlaAnimation,
         native_pivots: Option<&[[f32; 3]]>,
+        body_fat: f32,
     ) -> Result<Option<Self>, String> {
-        Self::auto_anatomical(glm, gla, AnatomyReference::Source { native_pivots })
+        Self::auto_anatomical(glm, gla, AnatomyReference::Source { native_pivots }, body_fat)
     }
 
     /// Common anatomical fitting for stock JKA and Source-rebound GLMs.
@@ -487,6 +358,7 @@ impl JiggleProfile {
         glm: &GlmModel,
         gla: &GlaAnimation,
         reference: AnatomyReference<'_>,
+        body_fat: f32,
     ) -> Result<Option<Self>, String> {
         if !glm.anim_name.to_ascii_lowercase().contains("_humanoid") {
             return Ok(None);
@@ -688,6 +560,7 @@ impl JiggleProfile {
                 allowed_bones,
                 bottom,
                 top,
+                body_fat,
             ) {
                 let boundaries = stomach_boundaries(glm, 0, &region.surfaces);
                 let has_interior = glm.lods[0].surfaces.iter().any(|surface| {
@@ -739,14 +612,13 @@ impl JiggleProfile {
             });
             if regions.is_empty() { return Ok(None) }
         }
-        Self::compile(regions, glm, gla, matches!(reference, AnatomyReference::Source { .. })).map(Some)
+        Self::compile(regions, glm, gla).map(Some)
     }
 
     fn compile(
         mut regions: Vec<RegionSpec>,
         glm: &GlmModel,
         gla: &GlaAnimation,
-        source_anatomy: bool,
     ) -> Result<Self, String> {
         let mut lod_masks = Vec::with_capacity(glm.lods.len());
         let mut gpu_compatible = regions.len() <= MAX_GPU_JIGGLE_REGIONS;
@@ -853,41 +725,77 @@ impl JiggleProfile {
             region.anchor_terms = compile_region_anchor(glm, gla, region)?;
         }
 
-        Ok(Self { regions, lod_masks, gpu_compatible, source_anatomy })
+        Ok(Self { regions, lod_masks, gpu_compatible })
     }
 
-    pub fn uses_source_anatomy(&self) -> bool {
-        self.source_anatomy
-    }
-
-    /// Source conversion may combine the entire body in one mesh. Positive size
-    /// shaping is intentionally broader than the motion mask (to include thigh
-    /// and cloth fades), but must NEVER reshape a nearby hand/arm just because
-    /// it happens to overlap the butt/chest in bind-pose coordinates.
-    ///
-    /// Use the *same semantic bone sets* as the existing detector, applied to
-    /// the model's global GLA skin indices. Weight-based fade avoids seams
-    /// across hips/thighs while rejecting unrelated appendages entirely.
-    pub fn size_skin_gate(
-        &self,
-        glute: bool,
-        indices: &[u32; 4],
-        weights: &[f32; 4],
-        count: u32,
-    ) -> f32 {
-        if !self.source_anatomy {
-            return 1.0;
+    /// How much a vertex belongs to the chest and to the hips (0..1 each), from
+    /// its skeleton bones and weights. Size shapes reach further than the motion
+    /// mask, but must never reshape a hand or arm that merely overlaps them in the
+    /// bind pose. The fade avoids a hard split where skin weights are mixed.
+    pub fn size_shares(&self, influences: impl Iterator<Item = (usize, f32)>) -> (f32, f32) {
+        let (mut breast, mut glute) = (0.0, 0.0);
+        for (bone, weight) in influences {
+            let belongs = |part: &str| {
+                self.regions
+                    .iter()
+                    .any(|region| region.name.contains(part) && region.semantic.allowed_bones.contains(&bone))
+            };
+            let weight = weight.max(0.0);
+            breast += if belongs("breast") { weight } else { 0.0 };
+            glute += if belongs("glute") { weight } else { 0.0 };
         }
-        let category = if glute { "glute" } else { "breast" };
-        let weight = (0..count.min(4) as usize)
-            .filter(|&i| self.regions.iter().any(|region| {
-                region.name.contains(category)
-                    && region.semantic.allowed_bones.contains(&(indices[i] as usize))
-            }))
-            .map(|i| weights[i].max(0.0))
-            .sum::<f32>()
-            .clamp(0.0, 1.0);
-        smoothstep(0.08, 0.40, weight)
+        (smoothstep(0.08, 0.40, breast), smoothstep(0.08, 0.40, glute))
+    }
+
+    pub fn glm_size_shares(&self, surface: &GlmSurface, vertex: usize) -> (f32, f32) {
+        self.size_shares(surface.vertices[vertex].weights.iter().filter_map(|weight| {
+            Some((*surface.bone_references.get(weight.local_bone_index)?, weight.weight))
+        }))
+    }
+
+    /// Where the breast and glute size shapes attach on this model. `visible`
+    /// tells which surfaces are drawn.
+    pub fn size_landmarks(
+        &self,
+        glm: &GlmModel,
+        gla: &GlaAnimation,
+        native_pivots: Option<&[[f32; 3]]>,
+        visible: impl Fn(usize) -> bool,
+    ) -> jka_assets::body_shape::shapes::SizeLandmarks {
+        let points = |hips: bool| {
+            let visible = &visible;
+            glm.lods.iter().take(1).flat_map(move |lod| &lod.surfaces).flat_map(move |surface| {
+                let named = glm
+                    .hierarchy
+                    .get(surface.surface_index)
+                    .is_some_and(|entry| !entry.name.starts_with('*') && !entry.name.contains("_cap_"));
+                let count = if named && visible(surface.surface_index) { surface.vertices.len() } else { 0 };
+                (0..count).filter_map(move |index| {
+                    let (chest, hip) = self.glm_size_shares(surface, index);
+                    ((if hips { hip } else { chest }) > 0.5).then_some(surface.vertices[index].position)
+                })
+            })
+        };
+        let breast = self.regions.iter().find(|region| region.name.contains("breast")).and_then(|region| {
+            let [x, _, z] = region.center;
+            let front = points(false)
+                .filter(|p| (p[2] - z).abs() < 0.8)
+                .map(|p| p[1])
+                .fold(f32::INFINITY, f32::min);
+            front.is_finite().then_some([x.abs(), front, z])
+        });
+        let glute = self.regions.iter().any(|region| region.name.contains("glute")).then(|| {
+            let thigh = source_joint_z(gla, native_pivots, find_bone(gla, "lfemurYZ")?);
+            let rear = points(true)
+                .filter(|p| (p[2] - thigh).abs() < 5.0 && p[0] > 0.74 && p[0] < 6.0)
+                .max_by(|a, b| a[1].total_cmp(&b[1]))?;
+            let width = points(true)
+                .filter(|p| (p[2] - rear[2]).abs() < 1.2)
+                .map(|p| p[0].abs())
+                .fold(0.0, f32::max);
+            Some([width, rear[1], rear[2]])
+        });
+        jka_assets::body_shape::shapes::SizeLandmarks { breast, glute: glute.flatten() }
     }
 
     pub fn affects_surface(&self, lod_index: usize, surface_index: usize) -> bool {
@@ -936,303 +844,34 @@ impl JiggleProfile {
     ) -> [[f32; 4]; MAX_GPU_JIGGLE_REGIONS] {
         let mut packed = [[0.0f32; 4]; MAX_GPU_JIGGLE_REGIONS];
         for (index, offset) in offsets.iter().take(MAX_GPU_JIGGLE_REGIONS).enumerate() {
-            // Bake global/regional strength into the vector itself. This frees the
-            // .w lanes for the two explicit glute-height controls without growing
-            // SkinDraw or the per-draw storage buffer.
-            let strength = self.region_strength(index, tuning);
-            packed[index] = [
-                offset[0] * strength,
-                offset[1] * strength,
-                offset[2] * strength,
-                0.0,
-            ];
+            // The .w lanes are the shader's glute height offsets, unused.
+            let strength = self.region_amount(index, tuning);
+            packed[index] = [offset[0] * strength, offset[1] * strength, offset[2] * strength, 0.0];
         }
-        let glute_count = self
-            .regions
-            .iter()
-            .filter(|region| region.name.to_ascii_lowercase().contains("glute"))
-            .count();
-        let radius = if glute_count == 0 {
-            1.0
-        } else {
-            self.regions
-                .iter()
-                .filter(|region| region.name.to_ascii_lowercase().contains("glute"))
-                .map(|region| region.radius[2].max(0.0001))
-                .sum::<f32>()
-                / glute_count as f32
-        };
-        // GPU vertices store normalized region Z. Convert the user-facing JKA-unit
-        // offsets back to normalized deltas once per draw.
-        packed[0][3] = (tuning.glute_jiggle_bottom_z / radius).clamp(-1.5, 1.5);
-        packed[1][3] = (tuning.glute_jiggle_top_z / radius).clamp(-1.5, 1.5);
         packed
     }
 
-    fn region_strength(&self, region_index: usize, tuning: JiggleTuning) -> f32 {
-        let regional = self.regions.get(region_index).map_or(1.0, |region| {
-            if region.name.to_ascii_lowercase().contains("glute") {
-                tuning.glute_strength
-            } else if region.name == "stomach" {
-                tuning.stomach_strength
-            } else {
-                tuning.breast_strength
-            }
-        });
-        (regional * tuning.overall_strength).clamp(0.0, 4.0)
+    fn region_amount(&self, region_index: usize, tuning: JiggleTuning) -> f32 {
+        self.regions.get(region_index).map_or(0.0, |region| match region.part() {
+            BodyPart::Breast => tuning.breast_amount,
+            BodyPart::Glute => tuning.glute_amount,
+            BodyPart::Stomach => tuning.stomach_amount,
+        })
     }
 
-    fn glute_vertical_factor(&self, region_index: usize, coord: f32, tuning: JiggleTuning) -> f32 {
-        let Some(region) = self.regions.get(region_index) else { return 1.0 };
-        if !region.name.to_ascii_lowercase().contains("glute") {
-            return 1.0;
+    /// The glute motion fades out toward the thigh.
+    fn glute_vertical_factor(&self, region_index: usize, coord: f32) -> f32 {
+        match self.regions.get(region_index) {
+            Some(region) if region.name.contains("glute") => smoothstep(-0.70, -0.15, coord),
+            _ => 1.0,
         }
-        let radius = region.radius[2].max(0.0001);
-        let bottom = (tuning.glute_jiggle_bottom_z / radius).clamp(-1.5, 1.5);
-        let top = (tuning.glute_jiggle_top_z / radius).clamp(-1.5, 1.5);
-
-        // Preserve the old lower glute fade at zero offset, but express its
-        // translation in model units. Positive bottom Z raises the entire lower
-        // fade. A negative top Z adds an upper fade/cut before the fitted mask's
-        // natural +radius edge; positive top Z leaves the original fitted cap.
-        let lower = smoothstep(-0.70 + bottom, -0.15 + bottom, coord);
-        let upper = if top < 0.0 {
-            1.0 - smoothstep(0.65 + top, 1.0 + top, coord)
-        } else {
-            1.0
-        };
-        lower * upper
     }
 
-    /// Topology-only vertical gate for promoted jiggle geometry. The cvars are
-    /// signed model-space offsets in JKA units; zero reproduces the current
-    /// breast ellipsoid and glute lower-trim boundary.
-    pub fn remesh_vertical_factor(
-        &self,
-        region_index: u32,
-        model_z: f32,
-        tuning: JiggleRemeshTuning,
-    ) -> f32 {
+    /// How much a moving vertex needs a denser mesh (0..1).
+    pub fn promotion_weight(&self, region_index: u32, weight: f32, model_z: f32) -> f32 {
         let Some(region) = self.regions.get(region_index as usize) else { return 0.0 };
-        if region.name == "stomach" { return 1.0; }
-        let radius = region.radius[2].max(0.0001);
-        let local_z = model_z - region.center[2];
-        let glute = region.name.to_ascii_lowercase().contains("glute");
-        let (bottom_offset, top_offset) = if glute {
-            (tuning.glute_bottom_z, tuning.glute_top_z)
-        } else {
-            (tuning.breast_bottom_z, tuning.breast_top_z)
-        };
-        let lower = if glute { -0.70 * radius } else { -radius } + bottom_offset;
-        let upper = radius + top_offset;
-        if upper <= lower || local_z < lower || local_z > upper {
-            return 0.0;
-        }
-        if glute {
-            let full = (-0.15 * radius) + bottom_offset;
-            smoothstep(lower, full.max(lower + 0.001), local_z)
-        } else {
-            1.0
-        }
-    }
-
-    /// Bind-pose displacement for the breast/glute size sliders, peak = slider
-    /// value in JKA units. The profile is a flat-topped dome over the region's
-    /// X/Z ellipse (not the pointed (1-r^2)^2 mask weight, which grew a cone),
-    /// pushed mostly along the surface normal with an outward lateral bias so
-    /// added mass widens and rounds instead of projecting forward.
-    pub fn size_displacement(
-        &self,
-        region_index: u32,
-        weight: f32,
-        position: [f32; 3],
-        normal: [f32; 3],
-        tuning: JiggleRemeshTuning,
-    ) -> [f32; 3] {
-        let Some(region) = self.regions.get(region_index as usize) else { return [0.0; 3] };
-        // Breast/glute size controls must never inflate the abdomen.
-        if region.name == "stomach" { return [0.0; 3]; }
-        if weight <= 0.0 {
-            return [0.0; 3];
-        }
-        let glute = region.name.to_ascii_lowercase().contains("glute");
-        let size = if glute { tuning.glute_size } else { tuning.breast_size };
-        if size == 0.0 {
-            return [0.0; 3];
-        }
-        let nx = (position[0] - region.center[0]) / region.radius[0].max(0.0001);
-        // The breast motion mask reaches lower than the visible mass; inset the
-        // size footprint's lower edge, keep the upper edge high so the
-        // expansion starts up near the upper chest.
-        let local_z = position[2] - region.center[2];
-        let size_radius_z = if glute {
-            region.radius[2]
-        } else if local_z < 0.0 {
-            region.radius[2] - BREAST_SIZE_BOTTOM_INSET
-        } else {
-            region.radius[2] - BREAST_SIZE_TOP_INSET
-        };
-        let nz = local_z / size_radius_z.max(0.0001);
-        let r = (nx * nx + nz * nz).sqrt();
-        if r >= 1.0 {
-            return [0.0; 3];
-        }
-        // Broad plateau, then a zero-slope falloff: full, wide volume rather
-        // than the mask's pointed (1-r^2)^2.
-        let dome = 1.0 - smoothstep(0.25, 1.0, r);
-        let shape = if glute {
-            // Same lower trim as the motion envelope so the upper thigh does not
-            // thicken, plus an upper fade before the hips/torso seam.
-            smoothstep(-0.70, -0.15, nz) * (1.0 - smoothstep(0.45, 0.90, nz))
-        } else {
-            // Full from the center down; the upper slope eases toward the
-            // clavicle without starting the bulge low.
-            1.0 - 0.40 * smoothstep(0.05, 0.95, nz)
-        };
-        let facing_y = region.semantic.facing_y;
-        // Fade out on surfaces turning away from the region facing, instead of
-        // stepping to zero where the mask's facing cutoff drops them.
-        let facing = smoothstep(0.03, 0.40, normal[1] * facing_y);
-        // Breasts may nearly meet at the base; glutes keep a defined cleft.
-        let (gap, full) = if glute {
-            (GLUTE_MIDLINE_GAP, GLUTE_MIDLINE_FULL)
-        } else {
-            (BREAST_MIDLINE_GAP, BREAST_MIDLINE_FULL)
-        };
-        let medial = smoothstep(gap, full, position[0].abs());
-        let amount = size * dome * shape * facing * medial;
-        if amount == 0.0 {
-            return [0.0; 3];
-        }
-        let side_sign = match region.side {
-            RegionSide::PositiveX => 1.0,
-            RegionSide::NegativeX => -1.0,
-            RegionSide::Center => 0.0,
-        };
-        // Widen about the region's own center: the outer half pushes outward,
-        // the inner half toward the midline (fills the cleavage gap). The
-        // inward push eases off near x = 0 so the two sides can meet without
-        // crossing.
-        let inner = nx * side_sign < 0.0;
-        let medial_ease = if inner {
-            smoothstep(gap, full + 0.6, position[0].abs())
-        } else {
-            1.0
-        };
-        let lateral = nx.clamp(-1.0, 1.0) * 0.32 * medial_ease;
-        // Breast mass hangs: the lower half pushes increasingly downward, and
-        // the whole mass tilts further down as size grows (gravity).
-        let sag = if glute {
-            0.0
-        } else {
-            let lower = 1.0 - smoothstep(-0.5, 0.3, nz);
-            -(0.10 + 0.25 * lower) - 0.05 * size.max(0.0)
-        };
-        // Mostly along the surface normal (inflation rounds and widens), less
-        // straight-forward projection than before (that read as tubular).
-        let direction = [
-            normal[0] * 0.70 + lateral,
-            normal[1] * 0.70 + facing_y * 0.28,
-            normal[2] * 0.70 + sag,
-        ];
-        let direction_length = length(direction);
-        if direction_length <= 0.0001 {
-            return [0.0; 3];
-        }
-        mul(direction, amount / direction_length)
-    }
-
-    pub fn is_breast_region(&self, region_index: u32) -> bool {
-        self.regions
-            .get(region_index as usize)
-            .is_some_and(|region| region.name.to_ascii_lowercase().contains("breast"))
-    }
-
-    /// Positive breast size: shrink-wrap `position` outward onto its side's
-    /// egg (see `BreastEgg`). Applies to every chest vertex, not only the
-    /// motion mask, so undersides and sides can fill; vertices outside the
-    /// egg, behind the ray origin or facing backward never move.
-    pub fn breast_egg_displacement(
-        &self,
-        position: [f32; 3],
-        normal: [f32; 3],
-        size: f32,
-    ) -> [f32; 3] {
-        let Some(egg) = self.breast_egg(position, size) else {
-            return [0.0; 3];
-        };
-        if position[1] > egg.origin[1] || normal[1] > 0.5 || !egg.contains(position) {
-            return [0.0; 3];
-        }
-        let Some(mut target) = ray_exit(position, egg.origin, |point| egg.contains(point)) else {
-            return [0.0; 3];
-        };
-        // Each side may meet the midline (cleavage) but never cross it.
-        target[0] = match egg.side {
-            RegionSide::PositiveX => target[0].max(position[0].min(BreastEgg::MIDLINE)),
-            RegionSide::NegativeX => target[0].min(position[0].max(-BreastEgg::MIDLINE)),
-            RegionSide::Center => target[0],
-        };
-        let height = (target[2] - egg.center[2]) / egg.rz_upper.max(0.0001);
-        let top_fade = 1.0 - smoothstep(BreastEgg::TOP_FADE, 1.0, height);
-        mul(
-            sub(target, position),
-            top_fade * smoothstep(0.0, BreastEgg::FADE_IN, size),
-        )
-    }
-
-    /// Subtle nipple bump for an already wrapped position (see `BreastEgg`).
-    pub fn breast_nipple_displacement(&self, position: [f32; 3], size: f32) -> [f32; 3] {
-        let Some(egg) = self.breast_egg(position, size) else {
-            return [0.0; 3];
-        };
-        let side = match egg.side {
-            RegionSide::PositiveX => 1.0,
-            RegionSide::NegativeX => -1.0,
-            RegionSide::Center => 0.0,
-        };
-        let tip = [BreastEgg::TIP_OUT * side, -1.0, -BreastEgg::TIP_DOWN];
-        let tip = mul(tip, 1.0 / length(tip));
-        // Tip lies in the lower half (no shear), so this is on the egg surface.
-        let apex = add(egg.center, [tip[0] * egg.rx, tip[1] * egg.ry, tip[2] * egg.rz_lower]);
-        let outward = [tip[0] / egg.rx, tip[1] / egg.ry, tip[2] / egg.rz_lower];
-        let outward = mul(outward, 1.0 / length(outward));
-        let falloff = (-(distance(position, apex) / BreastEgg::NIPPLE_RADIUS).powi(2)).exp();
-        mul(
-            outward,
-            BreastEgg::NIPPLE_HEIGHT * falloff * smoothstep(0.0, BreastEgg::FADE_IN, size),
-        )
-    }
-
-    pub fn is_glute_region(&self, region_index: u32) -> bool {
-        self.regions
-            .get(region_index as usize)
-            .is_some_and(|region| region.name.to_ascii_lowercase().contains("glute"))
-    }
-
-    /// Candidate I's positive glute size field, prepared once per cached hips
-    /// surface. Position-only evaluation preserves cloth/skin openings and
-    /// leaves jiggle weights unchanged. Negative sizes use `size_displacement`.
-    pub fn glute_size_shape(&self, size: f32) -> Option<GluteShape> {
-        if size <= 0.0 {
-            return None;
-        }
-        self.regions
-            .iter()
-            .find(|region| region.name.to_ascii_lowercase().contains("glute"))
-            .map(|region| GluteShape::new(region.center, region.radius, size))
-    }
-
-    /// The egg for the breast region on `position`'s side, if any.
-    fn breast_egg(&self, position: [f32; 3], size: f32) -> Option<EggShape> {
-        if size <= 0.0 {
-            return None;
-        }
-        let side = if position[0] >= 0.0 { RegionSide::PositiveX } else { RegionSide::NegativeX };
-        self.regions
-            .iter()
-            .find(|region| region.side == side && region.name.to_ascii_lowercase().contains("breast"))
-            .map(|region| EggShape::new(region, size))
+        let coord = (model_z - region.center[2]) / region.radius[2].max(0.0001);
+        weight * self.glute_vertical_factor(region_index as usize, coord)
     }
 
     pub fn deform_surface(
@@ -1273,8 +912,8 @@ impl JiggleProfile {
                     .and_then(|(&dominant, &coord)| (dominant as usize == region_index).then_some(coord))
                     .unwrap_or(0.0);
                 let effective_weight = weight
-                    * self.region_strength(region_index, tuning)
-                    * self.glute_vertical_factor(region_index, coord, tuning);
+                    * self.region_amount(region_index, tuning)
+                    * self.glute_vertical_factor(region_index, coord);
                 offset[0] += region_offset[0] * effective_weight;
                 offset[1] += region_offset[1] * effective_weight;
                 offset[2] += region_offset[2] * effective_weight;
@@ -1286,30 +925,6 @@ impl JiggleProfile {
         // Deliberately retain Ghoul2's authored/fast-path normal here.  The initial
         // deformation amplitudes are small, and recomputing triangle normals would
         // destroy hard/smoothed normal choices authored into the GLM.
-    }
-
-    /// Animated chest/glute callout, derived from the *fitted* soft-tissue regions,
-    /// not from guessed proportions or fixed screen coordinates. Average both
-    /// sides to give each slider one stable anchor as the character turns.
-    pub fn studio_body_anchor(
-        &self,
-        glute: bool,
-        pose: &[Matrix3x4],
-        axis: [[f32; 3]; 3],
-        origin: [f32; 3],
-    ) -> Option<[f32; 3]> {
-        let name = if glute { "glute" } else { "breast" };
-        let mut total = [0.0f32; 3];
-        let mut count = 0u32;
-        for region in self.regions.iter().filter(|region| region.name.contains(name)) {
-            if let Some(point) = region_anchor(region, pose, axis, origin) {
-                for i in 0..3 {
-                    total[i] += point[i] + origin[i];
-                }
-                count += 1;
-            }
-        }
-        (count != 0).then(|| total.map(|v| v / count as f32))
     }
 
     pub fn region_count(&self) -> usize {
@@ -1413,23 +1028,12 @@ impl JiggleSystem {
         self.hz = hz;
         self.max_substeps = tickrate::catch_up_steps(max_substeps, hz);
         self.tuning = JiggleTuning {
-            overall_strength: tuning.overall_strength.clamp(0.0, 2.0),
-            breast_strength: tuning.breast_strength.clamp(0.0, 2.0),
-            glute_strength: tuning.glute_strength.clamp(0.0, 2.0),
-            stomach_strength: tuning.stomach_strength.clamp(0.0, 2.0),
-            stiffness_scale: tuning.stiffness_scale.clamp(0.0, 3.0),
-            damping_scale: tuning.damping_scale.clamp(0.0, 3.0),
-            glute_jiggle_bottom_z: tuning.glute_jiggle_bottom_z.clamp(-8.0, 8.0),
-            glute_jiggle_top_z: tuning.glute_jiggle_top_z.clamp(-8.0, 8.0),
-            locomotion: tuning.locomotion.clamp(0.0, 2.0),
-            impulse_cap: tuning.impulse_cap.clamp(0.0, 3.0),
-            swirl: tuning.swirl.clamp(0.0, 1.0),
-            breast_stiffness: tuning.breast_stiffness.clamp(0.0, 3.0),
-            breast_damping: tuning.breast_damping.clamp(0.0, 3.0),
-            glute_stiffness: tuning.glute_stiffness.clamp(0.0, 3.0),
-            glute_damping: tuning.glute_damping.clamp(0.0, 3.0),
-            stomach_stiffness: tuning.stomach_stiffness.clamp(0.0, 3.0),
-            stomach_damping: tuning.stomach_damping.clamp(0.0, 3.0),
+            breast_amount: tuning.breast_amount.clamp(0.0, 2.0),
+            glute_amount: tuning.glute_amount.clamp(0.0, 2.0),
+            stomach_amount: tuning.stomach_amount.clamp(0.0, 2.0),
+            breast_looseness: tuning.breast_looseness.clamp(0.0, 1.0),
+            glute_looseness: tuning.glute_looseness.clamp(0.0, 1.0),
+            stomach_looseness: tuning.stomach_looseness.clamp(0.0, 1.0),
             breast_size: tuning.breast_size.clamp(-2.0, 3.0),
             glute_size: tuning.glute_size.clamp(-2.0, 4.0),
         };
@@ -1540,13 +1144,7 @@ impl JiggleSystem {
                 let origin_at = lerp(state.latch_origin, origin, fraction);
                 let delta = sub(origin_at, step_origin);
                 let kick = step_origin_delta.map_or(([0.0; 3], false), |previous| {
-                    locomotion_input(
-                        delta,
-                        previous,
-                        tuning.locomotion,
-                        tuning.impulse_cap,
-                        fixed_step,
-                    )
+                    locomotion_input(delta, previous, LOCOMOTION, IMPULSE_CAP, fixed_step)
                 });
                 kicks.push(kick);
                 step_origin = origin_at;
@@ -1582,37 +1180,26 @@ impl JiggleSystem {
                     RegionSide::NegativeX => -1.0,
                     RegionSide::Center => 0.0,
                 };
-                let swirl_angle = tuning.swirl * SWIRL_RATE * fixed_step * side_sign;
-                let (region_stiffness, region_damping, region_size) =
-                    if region.name.to_ascii_lowercase().contains("glute") {
-                        (
-                            tuning.glute_stiffness,
-                            tuning.glute_damping,
-                            tuning.glute_size,
-                        )
-                    } else if region.name == "stomach" {
-                        (tuning.stomach_stiffness, tuning.stomach_damping, 0.0)
-                    } else {
-                        (
-                            tuning.breast_stiffness,
-                            tuning.breast_damping,
-                            tuning.breast_size,
-                        )
-                    };
-                // Dinurdo extension, not KawaiiPhysics: added size scales the
-                // inputs (like moving the region stiffness slider and the
-                // travel limit), leaving the solver step itself untouched.
+                let swirl_angle = SWIRL * SWIRL_RATE * fixed_step * side_sign;
+                let (looseness, region_size) = match region.part() {
+                    BodyPart::Breast => (tuning.breast_looseness, tuning.breast_size),
+                    BodyPart::Glute => (tuning.glute_looseness, tuning.glute_size),
+                    BodyPart::Stomach => (tuning.stomach_looseness, 0.0),
+                };
+                // Dinurdo extension, not KawaiiPhysics: looseness and added size
+                // scale the inputs, leaving the solver step itself untouched.
+                let (region_stiffness, region_damping, region_travel) = looseness_response(looseness);
                 let added = region_size.max(0.0);
-                let size_stiffness = 1.0 / (1.0 + SIZE_STIFFNESS_PER_UNIT * added);
-                let region_stiffness = region_stiffness * size_stiffness;
-                let max_offset = region.max_offset * (1.0 + SIZE_TRAVEL_PER_UNIT * added);
+                let region_stiffness = region_stiffness / (1.0 + SIZE_STIFFNESS_PER_UNIT * added);
+                let max_offset =
+                    region.max_offset * region_travel * (1.0 + SIZE_TRAVEL_PER_UNIT * added);
 
                 // Dinurdo rate conversion: slider inputs describe the existing
                 // 60 Hz response. Convert after region/size multipliers, leaving
                 // the KawaiiPhysics equations and world-unit travel limits alone.
                 let kawaii = tickrate::reference_response(
-                    (region.stiffness * tuning.stiffness_scale * region_stiffness).clamp(0.0, 0.999),
-                    (region.damping * tuning.damping_scale * region_damping).clamp(0.0, 0.999),
+                    (region.stiffness * region_stiffness).clamp(0.0, 0.999),
+                    (region.damping * region_damping).clamp(0.0, 0.999),
                     fixed_step,
                 );
 
@@ -2102,13 +1689,21 @@ fn fit_semantic_region(
 /// against a line between lower/upper abdominal bands, so thickness, posture,
 /// and a flat or sloping stomach alone cannot enable motion. Require broad
 /// fullness on both sides, rather than a single protruding vertex/accessory.
+/// Body fat softens any abdomen, however flat it was authored.
 fn fit_stomach_region(
     glm: &GlmModel,
     surfaces: Vec<String>,
     allowed_bones: Vec<usize>,
     bottom: f32,
     top: f32,
+    body_fat: f32,
 ) -> Option<RegionSpec> {
+    // 0 for a lean body, 1 for the authored one, then up to 1 of added softness.
+    let lean = (body_fat * 2.0).clamp(0.0, 1.0);
+    let softness = (body_fat * 2.0 - 1.0).clamp(0.0, 1.0);
+    if lean == 0.0 {
+        return None;
+    }
     let height = top - bottom;
     if !height.is_finite() || height < 4.0 {
         return None;
@@ -2191,15 +1786,22 @@ fn fit_stomach_region(
         .iter()
         .map(|s| s.3)
         .fold(f32::NEG_INFINITY, f32::max);
-    if fullness.len() < 4
-        || fullness_max_t - fullness_min_t < 0.10
-        || !fullness.iter().any(|s| s.0 < -scale)
-        || !fullness.iter().any(|s| s.0 > scale)
-    {
+    let full = fullness.len() >= 4
+        && fullness_max_t - fullness_min_t >= 0.10
+        && fullness.iter().any(|s| s.0 < -scale)
+        && fullness.iter().any(|s| s.0 > scale);
+    if !full && softness == 0.0 {
         return None;
     }
-    fullness.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let (_, bulge, depth, _) = fullness[fullness.len() / 2];
+    // Detection already establishes fullness. Do not almost mute valid
+    // sparse bellies a second time at the detection threshold.
+    let (depth, authored) = if full {
+        fullness.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (_, bulge, depth, _) = fullness[fullness.len() / 2];
+        (depth, smoothstep(0.0, 1.5 * scale, bulge))
+    } else {
+        ((lower_depth + upper_depth) * 0.5, 0.0)
+    };
     Some(RegionSpec {
         name: "stomach".into(),
         surfaces,
@@ -2210,9 +1812,7 @@ fn fit_stomach_region(
         stiffness: 0.12,
         damping: 0.22,
         max_offset: 0.85 * scale,
-        // Detection already establishes fullness. Do not almost mute valid
-        // sparse bellies a second time at the detection threshold.
-        strength: smoothstep(0.0, 1.5 * scale, bulge),
+        strength: (authored * lean).max(softness),
         side: RegionSide::Center,
         semantic,
         motion_bottom_z: None,
@@ -2461,7 +2061,7 @@ mod tests {
     fn stock_jka_still_fits_from_raven_markers() {
         let gla = synthetic_source_gla();
         let glm = synthetic_raven_glm();
-        let profile = JiggleProfile::auto_humanoid(&glm, &gla, None)
+        let profile = JiggleProfile::auto_humanoid(&glm, &gla, None, 0.5)
             .unwrap().expect("Raven fixture should have four regions");
         assert_eq!(profile.region_count(), 4);
         assert!(profile.affects_surface(0, 0));
@@ -2534,9 +2134,9 @@ mod tests {
                 };
                 let start = add_test_abdomen(&mut glm, bulge, slope);
                 let profile = if source {
-                    JiggleProfile::auto_source_humanoid(&glm, &gla, None)
+                    JiggleProfile::auto_source_humanoid(&glm, &gla, None, 0.5)
                 } else {
-                    JiggleProfile::auto_humanoid(&glm, &gla, None)
+                    JiggleProfile::auto_humanoid(&glm, &gla, None, 0.5)
                 }
                 .unwrap()
                 .unwrap();
@@ -2553,31 +2153,9 @@ mod tests {
                     assert_eq!(region, index as u32);
                     assert!(weight > 0.1);
                     assert_eq!(coord, 4.0); // never uses glute height controls
-                    let base = JiggleTuning::default();
-                    assert_eq!(profile.gpu_offsets(&[[1.0; 3]; 5], base)[index], [0.0; 4]);
-                    let enabled = JiggleTuning {
-                        stomach_strength: 1.0,
-                        breast_strength: 0.0,
-                        glute_strength: 0.0,
-                        ..base
-                    };
                     assert_eq!(
-                        profile.gpu_offsets(&[[1.0; 3]; 5], enabled)[index],
+                        profile.gpu_offsets(&[[1.0; 3]; 5], JiggleTuning::default())[index],
                         [1.0, 1.0, 1.0, 0.0]
-                    );
-                    assert_eq!(
-                        profile.size_displacement(
-                            region,
-                            weight,
-                            [0.0, -7.0, 44.0],
-                            [0.0, -1.0, 0.0],
-                            JiggleRemeshTuning {
-                                breast_size: 3.0,
-                                glute_size: 4.0,
-                                ..Default::default()
-                            }
-                        ),
-                        [0.0; 3]
                     );
                     assert_eq!(profile.gpu_vertex_binding(0, 0, start).1, 0.0); // open edge pinned
                 }
@@ -2616,7 +2194,7 @@ mod tests {
                     .extend([[i, i + 1, i + 4], [i + 1, i + 5, i + 4]]);
             }
         }
-        let profile = JiggleProfile::auto_humanoid(&glm, &gla, None)
+        let profile = JiggleProfile::auto_humanoid(&glm, &gla, None, 0.5)
             .unwrap()
             .unwrap();
         let stomach = profile
@@ -2637,7 +2215,7 @@ mod tests {
     fn stomach_motion_crosses_uv_and_material_seams_without_changing_breast_shape() {
         let gla = synthetic_source_gla();
         let mut glm = synthetic_raven_glm();
-        let baseline = JiggleProfile::auto_humanoid(&glm, &gla, None)
+        let baseline = JiggleProfile::auto_humanoid(&glm, &gla, None, 0.5)
             .unwrap()
             .unwrap();
         add_test_abdomen(&mut glm, 3.0, 0.0);
@@ -2672,7 +2250,7 @@ mod tests {
         }
         glm.lods[0].surfaces[0] = lower;
         glm.lods[0].surfaces.push(upper);
-        let profile = JiggleProfile::auto_humanoid(&glm, &gla, None)
+        let profile = JiggleProfile::auto_humanoid(&glm, &gla, None, 0.5)
             .unwrap()
             .unwrap();
         let stomach = profile
@@ -2728,9 +2306,9 @@ mod tests {
                 .map(|bone| [0.0, 0.0, bone.base_pose[2][3] + 20.0])
                 .collect::<Vec<_>>();
             let profile = if source {
-                JiggleProfile::auto_source_humanoid(&glm, &gla, Some(&pivots))
+                JiggleProfile::auto_source_humanoid(&glm, &gla, Some(&pivots), 0.5)
             } else {
-                JiggleProfile::auto_humanoid(&glm, &gla, Some(&pivots))
+                JiggleProfile::auto_humanoid(&glm, &gla, Some(&pivots), 0.5)
             }
             .unwrap()
             .unwrap();
@@ -2760,7 +2338,7 @@ mod tests {
                     _ => vertex.position[1] = -15.0,
                 }
             }
-            let profile = JiggleProfile::auto_source_humanoid(&glm, &gla, None)
+            let profile = JiggleProfile::auto_source_humanoid(&glm, &gla, None, 0.5)
                 .unwrap()
                 .unwrap();
             assert!(!profile.regions.iter().any(|r| r.name == "stomach"));
@@ -2772,7 +2350,7 @@ mod tests {
         let gla = synthetic_source_gla();
         let mut glm = synthetic_source_glm();
         let start = add_test_abdomen(&mut glm, 3.0, 0.0);
-        let profile = JiggleProfile::auto_source_humanoid(&glm, &gla, None)
+        let profile = JiggleProfile::auto_source_humanoid(&glm, &gla, None, 0.5)
             .unwrap()
             .unwrap();
         let identity = [
@@ -2783,12 +2361,7 @@ mod tests {
         let pose = vec![identity; gla.skeleton.len()];
         let axis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         {
-            let tuning = JiggleTuning {
-                stomach_strength: 1.25,
-                breast_strength: 0.0,
-                glute_strength: 0.0,
-                ..Default::default()
-            };
+            let tuning = JiggleTuning { stomach_amount: 1.25, stomach_looseness: 0.8, ..Default::default() };
             let mut system = JiggleSystem::default();
             system.set_config(true, 60, 4, tuning);
             for (time, x) in [(0, 0.0), (17, 0.0), (34, 1.0)] {
@@ -2822,9 +2395,9 @@ mod tests {
     #[test]
     fn source_and_raven_share_anatomical_motion_parameters() {
         let gla = synthetic_source_gla();
-        let raven = JiggleProfile::auto_humanoid(&synthetic_raven_glm(), &gla, None)
+        let raven = JiggleProfile::auto_humanoid(&synthetic_raven_glm(), &gla, None, 0.5)
             .unwrap().unwrap();
-        let source = JiggleProfile::auto_source_humanoid(&synthetic_source_glm(), &gla, None)
+        let source = JiggleProfile::auto_source_humanoid(&synthetic_source_glm(), &gla, None, 0.5)
             .unwrap().unwrap();
         for source_region in &source.regions {
             let stock = raven.regions.iter()
@@ -2841,8 +2414,8 @@ mod tests {
     fn source_jiggle_uses_geometry_not_raven_surface_names() {
         let gla = synthetic_source_gla();
         let glm = synthetic_source_glm();
-        assert!(JiggleProfile::auto_humanoid(&glm, &gla, None).unwrap().is_none());
-        let profile = JiggleProfile::auto_source_humanoid(&glm, &gla, None)
+        assert!(JiggleProfile::auto_humanoid(&glm, &gla, None, 0.5).unwrap().is_none());
+        let profile = JiggleProfile::auto_source_humanoid(&glm, &gla, None, 0.5)
             .expect("Source profile compilation")
             .expect("Source profile should detect weighted torso and hips");
         assert_eq!(profile.region_count(), 4);
@@ -2858,27 +2431,46 @@ mod tests {
     }
 
     #[test]
-    fn source_size_morph_rejects_unrelated_bones_in_a_shared_body_mesh() {
+    fn size_shares_reject_unrelated_bones_in_a_shared_body_mesh() {
         let gla = synthetic_source_gla();
-        let source = JiggleProfile::auto_source_humanoid(&synthetic_source_glm(), &gla, None)
+        let source = JiggleProfile::auto_source_humanoid(&synthetic_source_glm(), &gla, None, 0.5)
             .unwrap().unwrap();
-        let stock = JiggleProfile::auto_humanoid(&synthetic_raven_glm(), &gla, None)
+        let stock = JiggleProfile::auto_humanoid(&synthetic_raven_glm(), &gla, None, 0.5)
             .unwrap().unwrap();
-        // Synthetic model's pelvis (0) and thoracic (3) share one Source
-        // body mesh with unrelated vertices (10 stands in for a hand bone).
-        let bones = |bone| [bone, 0, 0, 0];
-        let weights = [1.0, 0.0, 0.0, 0.0];
-        assert_eq!(source.size_skin_gate(true, &bones(0), &weights, 1), 1.0);
-        assert_eq!(source.size_skin_gate(true, &bones(3), &weights, 1), 0.0);
-        assert_eq!(source.size_skin_gate(true, &bones(10), &weights, 1), 0.0);
-        assert_eq!(source.size_skin_gate(false, &bones(3), &weights, 1), 1.0);
-        assert_eq!(source.size_skin_gate(false, &bones(10), &weights, 1), 0.0);
-        // A partial hip influence gets a smooth fade rather than creating a
-        // hard split where neighboring vertices have mixed skin weights.
-        let midway = source.size_skin_gate(true, &[0, 10, 0, 0], &[0.24, 0.76, 0.0, 0.0], 2);
-        assert!(midway > 0.0 && midway < 1.0);
-        // JKA retains its old surface-local shape semantics unchanged.
-        assert_eq!(stock.size_skin_gate(true, &bones(10), &weights, 1), 1.0);
+        for profile in [source, stock] {
+            // Pelvis (0) and thoracic (3) share one mesh with unrelated
+            // vertices (10 stands in for a hand bone).
+            assert_eq!(profile.size_shares([(0, 1.0)].into_iter()), (0.0, 1.0));
+            assert_eq!(profile.size_shares([(3, 1.0)].into_iter()), (1.0, 0.0));
+            assert_eq!(profile.size_shares([(10, 1.0)].into_iter()), (0.0, 0.0));
+            // A partial hip influence fades instead of splitting the surface.
+            let (_, midway) = profile.size_shares([(0, 0.24), (10, 0.76)].into_iter());
+            assert!(midway > 0.0 && midway < 1.0);
+        }
+    }
+
+    #[test]
+    fn body_fat_softens_a_flat_stomach_and_a_lean_body_keeps_it_still() {
+        let gla = synthetic_source_gla();
+        let stomach = |bulge: f32, body_fat: f32| {
+            let mut glm = synthetic_raven_glm();
+            add_test_abdomen(&mut glm, bulge, 0.0);
+            JiggleProfile::auto_humanoid(&glm, &gla, None, body_fat).unwrap().unwrap()
+                .regions.iter().find(|region| region.name == "stomach").map(|region| region.strength)
+        };
+        assert_eq!(stomach(0.0, 0.5), None);
+        assert_eq!(stomach(0.0, 1.0), Some(1.0));
+        assert!((stomach(0.0, 0.75).unwrap() - 0.5).abs() < 0.001);
+        assert_eq!(stomach(3.0, 0.0), None);
+        assert!(stomach(3.0, 0.25).unwrap() < stomach(3.0, 0.5).unwrap());
+    }
+
+    #[test]
+    fn middle_looseness_keeps_the_natural_response() {
+        assert_eq!(looseness_response(0.5), (1.0, 1.0, 1.0));
+        let (tight, loose) = (looseness_response(0.0), looseness_response(1.0));
+        assert!(tight.0 > 1.0 && tight.1 > 1.0 && tight.2 < 1.0);
+        assert!(loose.0 < 1.0 && loose.1 < 1.0 && loose.2 > 1.0);
     }
 
     #[test]
@@ -2893,11 +2485,11 @@ mod tests {
                 vertex.position[2] += 20.0;
             }
         }
-        assert!(JiggleProfile::auto_source_humanoid(&glm, &gla, None).unwrap().is_none());
+        assert!(JiggleProfile::auto_source_humanoid(&glm, &gla, None, 0.5).unwrap().is_none());
         let pivots = gla.skeleton.iter().map(|bone| {
             [bone.base_pose[0][3], bone.base_pose[1][3], bone.base_pose[2][3] + 20.0]
         }).collect::<Vec<_>>();
-        let profile = JiggleProfile::auto_source_humanoid(&glm, &gla, Some(&pivots))
+        let profile = JiggleProfile::auto_source_humanoid(&glm, &gla, Some(&pivots), 0.5)
             .unwrap().expect("native pivots must track shifted anatomy");
         assert_eq!(profile.region_count(), 4);
     }

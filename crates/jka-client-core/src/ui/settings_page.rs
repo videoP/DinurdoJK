@@ -69,9 +69,9 @@ pub enum ItemKind {
     Progress { fraction: f32, text: String },
     /// A Settings search hit.
     Result { label: String, path: String, preview: String },
-    /// Crosshair tiles: (cg_drawCrosshair style, cg_crosshairImage); drawn
+    /// Crosshair tiles, one `cg_drawCrosshair` value each; drawn
     /// with the HUD's own crosshair routine on `base`.
-    Crosshairs { tiles: Vec<(u8, u8)>, selected: Option<usize>, base: crate::ui::CrosshairSettings, line_width: f32 },
+    Crosshairs { tiles: Vec<u8>, selected: Option<usize>, base: crate::ui::CrosshairSettings, line_width: f32 },
     /// Multi-line text box, `rows` lines tall, word-wrapped.
     TextArea { field: FieldView, hint: String, rows: u8 },
 }
@@ -1388,7 +1388,7 @@ fn draw_content(p: &mut Painter, v: &SettingsView, l: &Layout) {
                 }
             }
             ItemKind::Crosshairs { tiles, selected, base, line_width } => {
-                for (k, (tb, &(style, image))) in il.parts.iter().zip(tiles).enumerate() {
+                for (k, (tb, &style)) in il.parts.iter().zip(tiles).enumerate() {
                     let sel = *selected == Some(k);
                     let tile_hot = v.hover == Some(Hit::Segment(i, k));
                     p.fill(*tb, c.field);
@@ -1398,7 +1398,7 @@ fn draw_content(p: &mut Painter, v: &SettingsView, l: &Layout) {
                     }
                     p.outline(*tb, if sel { (2.0 * s).max(1.0) } else { 1.0 },
                         if sel { c.cyan } else if tile_hot { alpha(c.cyan, 0.6) } else { alpha(c.faint, 0.4) });
-                    let sample = crate::ui::CrosshairSettings { style: style.max(1), image, size: 40.0, ..*base };
+                    let sample = crate::ui::CrosshairSettings { style, size: 40.0, ..*base };
                     p.crosshair(*tb, sample, *line_width);
                 }
             }

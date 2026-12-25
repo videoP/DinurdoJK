@@ -41,13 +41,9 @@ impl App {
     fn profile_remesh_tuning(video: &crate::ui::VideoSettings) -> crate::cgame::jiggle::JiggleRemeshTuning {
         crate::cgame::jiggle::JiggleRemeshTuning {
             body_shape: video.body_shape_params(),
-            body_details: video.body_details,
             breast_size: video.jiggle_breast_size,
             glute_size: video.jiggle_glute_size,
-            breast_bottom_z: video.jiggle_breast_remesh_bottom_z,
-            breast_top_z: video.jiggle_breast_remesh_top_z,
-            glute_bottom_z: video.jiggle_glute_remesh_bottom_z,
-            glute_top_z: video.jiggle_glute_remesh_top_z,
+            breast_shape: video.jiggle_breast_shape,
         }
     }
 
@@ -62,23 +58,12 @@ impl App {
             video.client_physics_hz,
             video.client_physics_max_substeps,
             crate::cgame::jiggle::JiggleTuning {
-                overall_strength: video.jiggle_strength,
-                breast_strength: video.jiggle_breast_strength,
-                glute_strength: video.jiggle_glute_strength,
-                stomach_strength: video.jiggle_stomach_strength,
-                stiffness_scale: video.jiggle_stiffness,
-                damping_scale: video.jiggle_damping,
-                glute_jiggle_bottom_z: video.jiggle_glute_jiggle_bottom_z,
-                glute_jiggle_top_z: video.jiggle_glute_jiggle_top_z,
-                locomotion: video.jiggle_locomotion,
-                impulse_cap: video.jiggle_impulse_cap,
-                swirl: video.jiggle_swirl,
-                breast_stiffness: video.jiggle_breast_stiffness,
-                breast_damping: video.jiggle_breast_damping,
-                glute_stiffness: video.jiggle_glute_stiffness,
-                glute_damping: video.jiggle_glute_damping,
-                stomach_damping: video.jiggle_stomach_damping,
-                stomach_stiffness: video.jiggle_stomach_stiffness,
+                breast_amount: video.jiggle_breast_amount,
+                glute_amount: video.jiggle_glute_amount,
+                stomach_amount: video.jiggle_stomach_amount,
+                breast_looseness: video.jiggle_breast_looseness,
+                glute_looseness: video.jiggle_glute_looseness,
+                stomach_looseness: video.jiggle_stomach_looseness,
                 breast_size: video.jiggle_breast_size,
                 glute_size: video.jiggle_glute_size,
             },
@@ -112,13 +97,8 @@ impl App {
         let body = crate::profile_wire::BodyWire::from_tuning(self.current_profile_tuning());
         let encoded = if body.is_neutral() {
             crate::global_cosmetics::encode(self.network.color2, &self.network.global_cape)
-        } else if let Some(encoded) = body.encode(self.network.color2) {
-            encoded
         } else {
-            // Do not transmit stale body data when the updated profile no
-            // longer fits. Fall back to saber color, never partial deformations.
-            self.push_console_error("color2: body profile exceeds the 220-character wire limit; sending saber color only".to_owned());
-            self.network.color2.to_string()
+            body.encode(self.network.color2)
         };
         if self.network.color2_value() != encoded {
             self.network.set_cvar("color2", &encoded)

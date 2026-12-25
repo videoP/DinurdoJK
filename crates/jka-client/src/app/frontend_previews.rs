@@ -71,29 +71,16 @@ impl ProfileStudioCamera {
     }
 }
 
-/// One configuration for the anatomical *region*, not one for each Anny
-/// slider. Actual animated Ghoul2 anchors override these height fallbacks.
-/// The back-facing presets are deliberate (capes, glutes); eyes/ears obtain
-/// a closer frontal or three-quarter view.
+/// Camera framing of a cosmetic slot or saber hand. Actual animated Ghoul2
+/// anchors override these height fallbacks; capes are seen from behind.
 fn studio_focus_preset(region: &str) -> (f32, f32, f32, Option<usize>, f32) {
     match region {
-        "cosmetic:head" | "head" => (165.0, 0.60, 37.0, Some(0), 0.0),
-        "cosmetic:face" | "eyes" | "eyebrows" | "nose" | "mouth" | "chin"
-        | "forehead" | "cheek" | "facial actions" => (180.0, 0.52, 35.0, Some(1), 0.0),
-        "ears" => (130.0, 0.53, 34.0, Some(1), 0.0),
-        "neck" => (170.0, 0.68, 31.0, Some(0), -10.0),
-        "breast" => (175.0, 0.68, 19.0, Some(5), 0.0),
-        "torso" => (172.0, 0.78, 15.0, Some(5), -5.0),
-        "stomach" => (175.0, 0.76, 8.0, Some(5), -13.0),
-        "arms" => (155.0, 0.80, 16.0, Some(3), 9.0),
-        "hands" | "saber:right" => (163.0, 0.68, 5.0, Some(3), 0.0),
+        "cosmetic:head" => (165.0, 0.60, 37.0, Some(0), 0.0),
+        "cosmetic:face" => (180.0, 0.52, 35.0, Some(1), 0.0),
+        "saber:right" => (163.0, 0.68, 5.0, Some(3), 0.0),
         "saber:left" => (197.0, 0.68, 5.0, Some(4), 0.0),
         "saber:both" => (180.0, 0.87, 8.0, Some(3), 9.0),
-        "hip" | "pelvis" => (170.0, 0.78, 7.0, Some(6), 3.0),
-        "buttocks" => (0.0, 0.70, 7.0, Some(6), 0.0),
         "cosmetic:back" => (0.0, 0.82, 22.0, Some(2), -14.0),
-        "legs" => (168.0, 0.85, -3.0, None, 0.0),
-        "feet" => (165.0, 0.65, -18.0, None, 0.0),
         _ => (180.0, 1.0, -11.0, None, 0.0),
     }
 }
@@ -103,11 +90,10 @@ mod profile_studio_camera_tests {
     use super::{studio_focus_preset, ProfileStudioCamera};
 
     #[test]
-    fn body_and_cosmetic_views_select_the_expected_side() {
-        assert_eq!(studio_focus_preset("buttocks").0, 0.0);
+    fn cosmetic_views_select_the_expected_side() {
         assert_eq!(studio_focus_preset("cosmetic:back").0, 0.0);
-        assert!(studio_focus_preset("cosmetic:face").1 < studio_focus_preset("torso").1);
-        assert_eq!(studio_focus_preset("feet").3, None);
+        assert!(studio_focus_preset("cosmetic:face").1 < studio_focus_preset("").1);
+        assert_eq!(studio_focus_preset("").3, None);
     }
 
     #[test]
@@ -375,7 +361,7 @@ impl App {
         let (yaw, zoom, fallback_y, anchor_index, vertical_adjust) = studio_focus_preset(region);
         let anchor = anchor_index.and_then(|idx|
             self.profile_studio_world_anchors.get(idx).copied().flatten());
-        let (height, lateral) = if region.is_empty() || region == "all" || region == "global" {
+        let (height, lateral) = if region.is_empty() {
             (-11.0, 0.0)
         } else {
             // Anchors are JKA-space world points, already placed and skinned.
@@ -383,16 +369,15 @@ impl App {
             // every step of its walking animation (which would bob the eye).
             let y = anchor.map_or(fallback_y, |point| point[2] + vertical_adjust);
             let z = anchor.map_or(0.0, |point| -point[1]);
-            // Body-shape sliders float on the right, cosmetic popovers on the
-            // left. Frame the character toward the *opposite* side so the
-            // active editor does not obscure the area being inspected.
+            // Cosmetic popovers open on the left. Frame the character toward the
+            // opposite side so they do not cover it.
             let side = if region.starts_with("cosmetic:") { -6.0 } else { 4.0 };
             (y, z + side)
         };
         let camera = &mut self.profile_studio_camera;
         camera.target_height = height;
         camera.target_lateral = lateral;
-        camera.target_pitch = if region.is_empty() || region == "all" || region == "global" { 5.0 } else { 0.0 };
+        camera.target_pitch = if region.is_empty() { 5.0 } else { 0.0 };
         camera.target_yaw = yaw;
         camera.target_zoom = zoom;
         self.profile_studio_spin_velocity = 0.0;
@@ -613,17 +598,10 @@ impl App {
         } else {
             force_animation.or(profile_ready_name).unwrap_or(walk_animation)
         };
-        let paused_at = if studio_eval.is_none() {
-            self.profile_page.preview_paused_at
-        } else {
-            None
-        };
         let preview_emote = if let Some((_, emote, _, _)) = studio_eval.as_ref() {
             emote.clone()
-        } else if paused_at.is_none() {
-            crate::emotes::active_preview()
         } else {
-            None
+            crate::emotes::active_preview()
         };
         let with_sabers = (studio_saber || matches!(force_power, Some(15) | Some(16) | Some(17)))
             && (studio_eval.is_some() || preview_emote.is_none());
@@ -635,8 +613,7 @@ impl App {
         let animation_elapsed = if force_power.is_some() {
             self.profile_force_preview_started.elapsed()
         } else {
-            paused_at.unwrap_or_else(Instant::now)
-                .saturating_duration_since(self.profile_preview_started)
+            self.profile_preview_started.elapsed()
         };
         // Preview the staged skin without mutating the live model cvar or
         // sending any userinfo until Profile actually closes.
@@ -674,8 +651,8 @@ impl App {
         } else { String::new() };
         let key = (
             format!(
-                "{}:{}:{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{:.2}:{:.2}:{:.2}:{:.2}:{:?}",
-                format!("{animation_name}:{emote_tag:?}:{:?}:{studio_range:?}", self.profile_body_highlight),
+                "{}:{}:{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{:.2}:{:.2}:{:?}",
+                format!("{animation_name}:{emote_tag:?}:{studio_range:?}"),
                 preview_model,
                 self.network.saber1,
                 self.network.saber2,
@@ -688,9 +665,7 @@ impl App {
                 self.network.cosmetics,
                 self.profile_studio_head_look[0],
                 self.profile_studio_head_look[1],
-                self.video.jiggle_breast_size,
-                self.video.jiggle_glute_size,
-                (self.video.body_shape_params(), jka_assets::body_shape::anny::fingerprint(self.video.body_shape_params(), self.video.body_details)),
+                self.current_profile_tuning().fingerprint(),
             ) + actors_tag.as_str(),
             (self.profile_preview_yaw * 10.0).round() as i32,
             (self.profile_preview_zoom * 1000.0).round() as i32,
@@ -760,24 +735,18 @@ impl App {
                 presenter.set_early_frustum_cull(false);
                 presenter.set_lod_bias(self.video.ghoul2_lod_bias);
                 presenter.set_lod_scale(self.video.lod_scale);
-                presenter.set_ghoul2_anim_smooth(if studio_eval.is_some() || paused_at.is_some() {
+                presenter.set_ghoul2_anim_smooth(if studio_eval.is_some() {
                     0.0
                 } else {
                     self.video.ghoul2_anim_smooth
                 });
                 // Profile and Render Studio have their own presenter, but use
-                // gameplay's shape tuning. Let hair follow the frozen skeleton
-                // during inspection so orbiting can't pull at world-space springs.
-                presenter.set_hair_physics_mode(if paused_at.is_some() {
-                    0
-                } else {
-                    self.video.hair_physics
-                });
+                // gameplay's shape tuning.
+                presenter.set_hair_physics_mode(self.video.hair_physics);
                 Self::apply_video_jiggle_config(&self.video, presenter);
                 // No stale requests from a prior Profile frame should leak into
                 // the current isolated saber preview.
                 let _ = presenter.drain_fx_requests();
-                presenter.set_profile_body_highlight(self.profile_body_highlight.as_deref());
                 presenter.studio_pose_blend = lead_blend.clone();
                 let (draws, anchors) = presenter.present_profile_player_preview(
                     &info,

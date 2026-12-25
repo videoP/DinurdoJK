@@ -166,9 +166,6 @@ impl App {
             rows.display_last(&percent(v.rain_grade));
             rows.reset_by(&percent(d.rain_grade), reset_env(u::ENV_ROW_RAIN_GRADE));
         }
-        if current.uses_footprints() {
-            self.footprint_row(rows, &d);
-        }
         if current == WeatherType::Snow {
             self.snow_ground_rows(rows, &d);
         }
@@ -215,7 +212,7 @@ impl App {
         rows.logarithmic_last();
         rows.display_last(&percent(v.snow_flake_density));
         rows.reset_by(&percent(d.snow_flake_density), act(|app, _| app.set_baked_field(|v| v.snow_flake_density = VideoSettings::default().snow_flake_density)));
-        self.flake_strategy_rows(rows, d);
+        self.flake_strategy_rows(rows);
         self.ground_fog_row(rows, d);
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.set_baked_field(|v| v.snow_slope_drift = n.clamp(0.0, crate::ui::SLOPE_DRIFT_MAX));
@@ -301,7 +298,7 @@ impl App {
                 "Map light keeps the map's own light. Weather light gives it the snow sky color (Snow weather light above) and dims the sun by the snow amount. Relighting adds its own sun on top.",
                 "r_snowWeatherLight", &[("0", "Map light"), ("1", "Weather light")],
                 &v.snow_weather_light.to_string());
-            rows.reset_by("Map light", act(|app, _| app.set_baked_field(|v| v.snow_weather_light = 0)));
+            rows.reset_by("Weather light", act(|app, _| app.set_baked_field(|v| v.snow_weather_light = 1)));
             if v.snow_weather_light != 0 {
                 rows.subsettings(|rows| {
                     rows.slider(act(|app, value| if let Value::Number(n) = value {
@@ -322,20 +319,16 @@ impl App {
     }
 
     /// Blizzard and sandstorm particle optimizations, shared by both weathers.
-    fn flake_strategy_rows(&self, rows: &mut Rows, d: &VideoSettings) {
+    fn flake_strategy_rows(&self, rows: &mut Rows) {
         let v = &self.video;
         const BATCHES: [u32; 4] = [1, 4, 8, 16];
         let batch = BATCHES.iter().position(|b| *b == v.snow_flake_batch).unwrap_or(0);
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 if let Some(&batch) = BATCHES.get(k) { app.set_baked_field(|v| v.snow_flake_batch = batch); }
             }), "Flake batching",
-            "Optimization. Simulates one flake and draws several clustered around it, saving simulation time and memory. The number of flakes on screen stays the same.",
+            "Optimization for heavy snow or sand. Simulates one flake and draws several clustered around it; the number on screen and the drawing cost stay the same. Saves memory only above about 200% snow density (330% sand).",
             "r_snowFlakeBatch", &["Off", "4x", "8x", "16x"], batch);
         rows.reset_by("Off", act(|app, _| app.set_baked_field(|v| v.snow_flake_batch = 1)));
-        rows.cvar_switch("Skip unseen flakes",
-            "Optimization. A small compute pass picks the flakes in view so the rest are not drawn. Flakes behind walls still count as in view.",
-            "r_snowFlakeCull", v.snow_flake_cull);
-        rows.reset_by(on_off(d.snow_flake_cull), act(|app, _| app.set_baked_field(|v| v.snow_flake_cull = VideoSettings::default().snow_flake_cull)));
     }
 
     /// The ground fog, one density for snow and sand.
@@ -372,7 +365,7 @@ impl App {
         rows.logarithmic_last();
         rows.display_last(&percent(v.density));
         rows.reset_by(&percent(d.density), act(|app, _| app.set_baked_field(|v| v.sand.density = VideoSettings::default().sand.density)));
-        self.flake_strategy_rows(rows, d_all);
+        self.flake_strategy_rows(rows);
         self.ground_fog_row(rows, d_all);
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.set_baked_field(|v| v.sand.slope_drift = n.clamp(0.0, crate::ui::SLOPE_DRIFT_MAX));
@@ -448,7 +441,7 @@ impl App {
                 "Map light keeps the map's own light. Weather light gives it the sand sky color and dims the sun by the sand amount. Relighting adds its own sun on top.",
                 "r_sandWeatherLight", &[("0", "Map light"), ("1", "Weather light")],
                 &v.weather_light.to_string());
-            rows.reset_by("Map light", act(|app, _| app.set_baked_field(|v| v.sand.weather_light = 0)));
+            rows.reset_by("Weather light", act(|app, _| app.set_baked_field(|v| v.sand.weather_light = 1)));
             if v.weather_light != 0 {
                 rows.subsettings(|rows| {
                     rows.slider(act(|app, value| if let Value::Number(n) = value {
@@ -463,7 +456,7 @@ impl App {
         });
     }
 
-    /// Footprints, shared by Weather and Surface.
+    /// Footprints, on the Surface page.
     pub(super) fn footprint_row(&self, rows: &mut Rows, d: &VideoSettings) {
         let current = FOOTPRINTS.iter().position(|m| *m == self.video.footprints).unwrap_or(2);
         rows.dropdown(act(|app, value| if let Value::Index(k) = value {

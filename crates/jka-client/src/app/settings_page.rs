@@ -702,9 +702,9 @@ impl Rows {
         }
     }
 
-    /// Crosshair picker tiles: (cg_drawCrosshair style, cg_crosshairImage);
+    /// Crosshair picker tiles, one cg_drawCrosshair value each;
     /// picking applies `Value::Index(k)`.
-    pub(in crate::app) fn crosshairs(&mut self, id: impl Into<Id>, help: &str, tiles: &[(u8, u8)],
+    pub(in crate::app) fn crosshairs(&mut self, id: impl Into<Id>, help: &str, tiles: &[u8],
         selected: Option<usize>, base: crate::ui::CrosshairSettings, line_width: f32) {
         self.push(ItemKind::Crosshairs { tiles: tiles.to_vec(), selected, base, line_width }, id.into(), help, "");
     }

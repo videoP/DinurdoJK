@@ -316,7 +316,7 @@ impl PlayerPresenter {
     }
 
     pub fn physics_corpse_smear_samples(&mut self, time: i32, duel: Option<(i32, i32)>) -> Vec<crate::ninja_blood::BloodDragSample> {
-        self.ragdolls.corpse_smear_samples(time, duel)
+        self.ragdolls.corpse_smear_samples(time, duel, &self.wounded)
     }
 
     pub fn physics_debris_models(&self, time: i32) -> Vec<crate::cgame::weapon_fx::ChunkModel> {

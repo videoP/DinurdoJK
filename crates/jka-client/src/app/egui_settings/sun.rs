@@ -26,6 +26,7 @@ impl App {
             v.relight_sun_color_mode != d.relight_sun_color_mode,
             v.fast_sky != d.fast_sky,
             v.sky_fractal_override != d.sky_fractal_override,
+            v.aurora != d.aurora,
             s.moon_custom != e.moon_custom,
             s.quality != e.quality,
             differs(s.moon_phase, e.moon_phase),
@@ -80,6 +81,7 @@ impl App {
         // r_fastsky also needs its dedicated render-thread command.
         let reset_fastsky = v.fast_sky != d.fast_sky;
         v.sky_fractal_override = d.sky_fractal_override;
+        v.aurora = d.aurora;
         reset_sky_look(v, authored);
 
         // Reset appearance without changing the Relight map master switch.

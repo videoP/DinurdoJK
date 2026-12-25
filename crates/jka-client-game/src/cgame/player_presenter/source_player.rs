@@ -524,11 +524,11 @@ fn finish_source_player_model(
         &rig.glm, &gla, rig.native_pivots.as_deref(),
     );
     let mut body_shape_binding = None;
-    if body_shape_available && (!jiggle_remesh.body_shape.is_neutral() || !jiggle_remesh.body_details.is_neutral()) {
+    if body_shape_available {
         let original = rig.native_pivots.clone();
-        if let Some(pivots) = jka_assets::body_shape::anny::apply_profile(
-            &mut rig.glm, &gla, jiggle_remesh.body_shape, jiggle_remesh.body_details, original.as_deref(),
-        )? {
+        if let Some(pivots) = super::assets::loading::shape_body(
+            &mut rig.glm, &gla, descriptor.female, jiggle_remesh, original.as_deref(), &|_| true, model_name,
+        ) {
             body_shape_binding = Some(Arc::new(jka_assets::body_shape::BodyShapeBinding::new(
                 &gla, original.as_deref(), &pivots,
             )?));
@@ -571,30 +571,43 @@ fn finish_source_player_model(
     // additional spring bones from surface or material names.
     let source_native_pivots = rig.native_pivots.map(Arc::new);
     let source_jiggles = (!rig.source_jiggles.is_empty()).then(|| Arc::new(rig.source_jiggles));
-    let glm = Arc::new(rig.glm);
+    let mut glm = Arc::new(rig.glm);
     // Source geometry is already rebound and weighted to _humanoid. The
     // stock GLM auto detector requires Raven helper surfaces, which Source
     // models don't have; use the anatomical Source detector instead.
-    let jiggle = match JiggleProfile::auto_source_humanoid(
-        &glm,
-        &gla,
-        source_native_pivots.as_deref().map(Vec::as_slice),
-    ) {
-        Ok(Some(profile)) => {
-            devprintln!(
-                2,
-                "SOURCE PLAYER JIGGLE: {model_name} auto regions={}",
-                profile.region_count(),
-            );
-            Some(Arc::new(profile))
-        }
-        Ok(None) => None,
-        Err(error) => {
-            rverbose!(1, "SOURCE PLAYER JIGGLE AUTO WARNING: {model_name}: {error}");
-            None
+    let young = jiggle_remesh.body_shape.is_young();
+    let jiggle = if young {
+        None
+    } else {
+        match JiggleProfile::auto_source_humanoid(
+            &glm,
+            &gla,
+            source_native_pivots.as_deref().map(Vec::as_slice),
+            jiggle_remesh.body_shape.stomach_softness(),
+        ) {
+            Ok(Some(profile)) => {
+                devprintln!(
+                    2,
+                    "SOURCE PLAYER JIGGLE: {model_name} auto regions={}",
+                    profile.region_count(),
+                );
+                Some(Arc::new(profile))
+            }
+            Ok(None) => None,
+            Err(error) => {
+                rverbose!(1, "SOURCE PLAYER JIGGLE AUTO WARNING: {model_name}: {error}");
+                None
+            }
         }
     };
-    let joined_breast_bakes = build_joined_breast_bakes(&glm, jiggle.as_deref(), jiggle_remesh)?;
+    let size = super::assets::loading::size_body(
+        &mut glm, &gla, jiggle.as_deref(), descriptor.female, jiggle_remesh,
+        source_native_pivots.as_deref().map(Vec::as_slice), &|_| true, model_name,
+    );
+    let body = BodyBake {
+        key: jiggle_remesh.fingerprint(),
+        size: size.as_ref().map(|(field, before)| (field, before.as_ref())),
+    };
 
     let mut surfaces = Vec::with_capacity(rig.surfaces.len());
     let ue_normals = descriptor.ue_surface_normals();
@@ -638,8 +651,7 @@ fn finish_source_player_model(
                     surface_index,
                     two_sided,
                     jiggle.as_deref(),
-                    jiggle_remesh,
-                    &joined_breast_bakes,
+                    body,
                     false,
                 )?,
             });
@@ -668,8 +680,7 @@ fn finish_source_player_model(
                 surface_index,
                 false,
                 jiggle.as_deref(),
-                jiggle_remesh,
-                &joined_breast_bakes,
+                body,
                 false,
             )?,
         });
@@ -715,7 +726,7 @@ fn finish_source_player_model(
         source_native_pivots,
         source_imported: true,
         source_jiggles,
-        source_jiggles_enabled: descriptor.jigglebones,
+        source_jiggles_enabled: descriptor.jigglebones && !young,
         emote_contacts: Default::default(),
         blob_bind_radius: Default::default(),
         // A Source player is driven by `players/_humanoid/`, so it takes the

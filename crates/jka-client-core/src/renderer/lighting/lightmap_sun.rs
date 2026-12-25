@@ -38,6 +38,9 @@ pub mod sky_visibility_gpu;
 #[path = "sun_penumbra.rs"]
 pub mod sun_penumbra;
 
+#[path = "buried_luxels.rs"]
+pub mod buried_luxels;
+
 /// Choose a bake-only Rayon worker count without touching any of the game's
 /// other thread pools. The automatic policy budgets for the main thread, the
 /// render thread, one audio callback thread, this bake's coordinator(s), and
@@ -95,6 +98,8 @@ pub(in crate::renderer) struct Geometry {
     /// `lightmap_charts` started on a background thread during world upload,
     /// so the first frame's lightmap cache does not compute it inline.
     chart_prefetch: Arc<std::sync::Mutex<Option<ChartPrefetch>>>,
+    /// `buried_luxels` by what they depend on, for the next sun direction. The last few.
+    buried: Arc<std::sync::Mutex<Vec<(u64, Arc<buried_luxels::Moves>)>>>,
 }
 
 /// Background computation of `Geometry::lightmap_charts` for one size set.
@@ -254,6 +259,7 @@ impl Geometry {
             vertex_gpu_indices: Arc::new(vertex_gpu_indices),
             disk_cache: None,
             chart_prefetch: Arc::new(std::sync::Mutex::new(None)),
+            buried: Arc::default(),
         }
     }
 
@@ -963,13 +969,17 @@ fn fill_chart_border(values: &mut [f32], size: [u32; 2]) {
         let y = i / size[0] as usize;
         let mut sum = 0.0;
         let mut count = 0;
-        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-            let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-            if nx >= 0 && ny >= 0 && nx < size[0] as i32 && ny < size[1] as i32 {
-                let v = original[ny as usize * size[0] as usize + nx as usize];
-                if v >= 0.0 {
-                    sum += v;
-                    count += 1;
+        // The corner of a bilinear footprint may only touch its chart diagonally.
+        for ring in [[(-1, 0), (1, 0), (0, -1), (0, 1)], [(-1, -1), (1, -1), (-1, 1), (1, 1)]] {
+            if count > 0 { break; }
+            for (dx, dy) in ring {
+                let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                if nx >= 0 && ny >= 0 && nx < size[0] as i32 && ny < size[1] as i32 {
+                    let v = original[ny as usize * size[0] as usize + nx as usize];
+                    if v >= 0.0 {
+                        sum += v;
+                        count += 1;
+                    }
                 }
             }
         }
@@ -1574,6 +1584,8 @@ struct SunTraceCasters {
     filters: Vec<Option<(usize, [GpuVertex; 3], bool)>>,
     bounce_normals: Vec<Vec3>,
     facing: Vec<[f32; 3]>,
+    /// The visible side of one-sided surfaces, zero for the others (`buried_luxels`).
+    outward: Vec<[f32; 3]>,
     patch_groups: Vec<u32>,
     sky: Vec<StaticAoRenderTriangle>,
 }
@@ -1583,9 +1595,13 @@ fn collect_sun_trace_casters(geometry: &Geometry, key: &Key) -> Result<SunTraceC
     let mut filters = Vec::new();
     let mut bounce_normals = Vec::new();
     let mut facing = Vec::new();
+    let mut outward = Vec::new();
     let mut patch_groups = Vec::new();
     let mut sky = Vec::new();
-    for (index, batch) in geometry.batches.iter().enumerate() {
+    // World only, like q3map2: inline *N batches are here to receive light. Their
+    // compiled pose is often not where they rest (a START_OPEN lift), and the live
+    // shadow maps draw them where they are.
+    for (index, batch) in geometry.batches.iter().enumerate().take(geometry.world_batch_count) {
         if !key.models && geometry.model_materials[index] {
             continue;
         }
@@ -1632,22 +1648,22 @@ fn collect_sun_trace_casters(geometry: &Geometry, key: &Key) -> Result<SunTraceC
                 triangles.push(triangle);
                 let patch = patch_group_at(&geometry.patch_groups, batch.vertices.start + tri_index as u32 * 3);
                 patch_groups.push(patch);
-                let mut oriented = Vec3::ZERO;
-                if key.sky_transport || patch != 0 {
-                    let p = v.map(|v| Vec3::from_array(v.position));
-                    let mut n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
-                    let authored = v.iter().fold(Vec3::ZERO, |n, v| n + Vec3::from_array(v.normal));
-                    let dot = n.dot(authored);
-                    if dot < 0.0 { n = -n; }
-                    if patch != 0 && dot.abs() >= 1.0e-3 { oriented = n; }
-                    if key.sky_transport { bounce_normals.push(n); }
-                }
-                facing.push(oriented.to_array());
+                let p = v.map(|v| Vec3::from_array(v.position));
+                let mut n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+                let authored = v.iter().fold(Vec3::ZERO, |n, v| n + Vec3::from_array(v.normal));
+                let dot = n.dot(authored);
+                if dot < 0.0 { n = -n; }
+                let known = dot.abs() >= 1.0e-3;
+                if key.sky_transport { bounce_normals.push(n); }
+                facing.push(if patch != 0 && known { n } else { Vec3::ZERO }.to_array());
+                let one_sided = patch == 0 && known && !masked && !translucent
+                    && batch.pipeline.cull != crate::materials::CullMode::None;
+                outward.push(if one_sided { n } else { Vec3::ZERO }.to_array());
                 filters.push((masked || translucent).then_some((index, v, translucent)));
             }
         }
     }
-    Ok(SunTraceCasters { triangles, filters, bounce_normals, facing, patch_groups, sky })
+    Ok(SunTraceCasters { triangles, filters, bounce_normals, facing, outward, patch_groups, sky })
 }
 
 /// White-sky transport surface test: None = cutout, Some(t) = hit with transmission t.
@@ -1688,7 +1704,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     let local_disk = direct_bake_cache::lamps(geometry, common_disk_key, key).filter(|_|key.run&1==0);
     let cached_sun = sun_disk.as_ref().filter(|_|key.run==0).and_then(|disk| disk.read());
     let cached_lamps = if reuse.local {None} else {local_disk.as_ref().filter(|_|key.run==0).and_then(|disk| disk.read())};
-    let SunTraceCasters { triangles, filters, bounce_normals, facing, patch_groups, sky } = casters;
+    let SunTraceCasters { triangles, filters, bounce_normals, facing, outward, patch_groups, sky } = casters;
     // Sky-openness disk-cache inputs: occluders, sky surfaces and the alpha /
     // translucent filters. Receivers and normals are hashed from the samples.
     let openness_inputs = (key.run&1 == 0 && key.sky == 2 && geometry.disk_cache.is_some()).then(|| {
@@ -1763,6 +1779,33 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     let mask = |pages: &mut Vec<Vec<Option<StaticAoTexelSample>>>| {
         if let Some(scope)=scope {for page in pages {page.par_iter_mut().for_each(|sample| {if sample.as_ref().is_some_and(|s|!scope.includes(&[s.position])){*sample=None;}});}}
     };
+    let unbury = |pages: &mut [Vec<Option<StaticAoTexelSample>>], sizes: &[[u32; 2]], band: bool, curved: bool| {
+        let Some(bvh) = solid.as_ref().filter(|_| pages.iter().any(|page| !page.is_empty())) else { return; };
+        use std::hash::Hasher as _;
+        let mut hash = scene::FoldHasher::default();
+        hash.write(format!("{sizes:?} {:?} {band} {curved}", (key.normals, key.models, key.visibility)).as_bytes());
+        let id = hash.finish();
+        let known = scope.is_none().then(|| geometry.buried.lock().ok()?.iter()
+            .find(|(other, _)| *other == id).map(|(_, moves)| Arc::clone(moves))).flatten();
+        let moves = known.unwrap_or_else(|| {
+            let started = Instant::now();
+            let mut moves = Vec::new();
+            for (page, (samples, size)) in pages.iter().zip(sizes).enumerate() {
+                if cancel.load(Ordering::Relaxed) { return Arc::default(); }
+                moves.extend(buried_luxels::find(page as u32, samples, size[0] as usize, bvh, &outward,
+                    |index, bary| transport_surface(index, bary) == Some(0.0)));
+            }
+            rverbose!(1, "[WorldLighting] {} of {} luxels are behind walls ({:.1} ms)", moves.len(),
+                pages.iter().flatten().flatten().count(), started.elapsed().as_secs_f64() * 1000.0);
+            let moves = Arc::new(moves);
+            if let (None, Ok(mut buried)) = (&scope, geometry.buried.lock()) {
+                if buried.len() >= 4 { buried.remove(0); }
+                buried.push((id, Arc::clone(&moves)));
+            }
+            moves
+        });
+        buried_luxels::apply(pages, &moves);
+    };
     let receivers = geometry.sun_receivers(key.normals);
     // Sky irradiance and sky visibility must use the same selected Phong
     // receiver normals as the sun. Reconstructing geometric face normals here
@@ -1827,6 +1870,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                 }
             });
     }
+    if key.bake_sun && cached_sun.is_none() { unbury(&mut samples, &key.sizes, false, key.terminator); }
     let toward = -Vec3::from_array(key.direction).normalize_or_zero();
     let distance_profile = key.bake_sun && key.angular_diameter_cdeg != 0 && key.cloud_coverage_steps == 0;
     let resolved_grid = super::cached_world_layout::resolved_aa_grid(key.aa);
@@ -1896,7 +1940,9 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
         let openness_cache = openness_inputs.zip(geometry.disk_cache.as_ref()).filter(|_|key.sky_method != 2).map(|(inputs, cache)| {
             use std::hash::Hasher;
             let mut hash = scene::FoldHasher::default();
-            hash.write(b"sky-openness-v1");
+            hash.write(b"sky-openness-v2");
+            // The samples below are hashed before `unbury` moves them.
+            hash.write(include_bytes!("buried_luxels.rs"));
             hash.write_u8(key.sky_method);
             if key.sky_method != 0 { hash.write(include_bytes!("../../shader_modules/slang/lighting/sky_visibility_bake.slang")); hash.write(include_bytes!("sky_visibility_gpu.rs")); }
             hash.write(&cache.map_hash.to_le_bytes());
@@ -1932,6 +1978,11 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
             let (n,t,b)=sky_basis(sample);sky_ray(sample,n,t,b,i,rays)
         };
         let sky_span=if key.sky_transport {50}else{100};
+        let openness_started = Instant::now();
+        let cached_visibility = openness_cache.as_ref().filter(|_|key.run==0)
+            .and_then(|(path, disk_key, _)| super::sky_openness_cache::read(path, *disk_key, &key.sky_sizes, 1));
+        let openness_hit = cached_visibility.is_some();
+        if !openness_hit { unbury(&mut base_samples, &key.sky_sizes, true, false); }
         let traced_visibility = |from:u32,span:u32| -> Vec<Vec<f32>> {
             let sky_total = base_samples.iter().map(|texels| texels.len() as u32).sum::<u32>().max(1);
             let sky_done = AtomicU32::new(0);
@@ -1948,10 +1999,6 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
                 open / rays as f32
             }).collect()).collect()
         };
-        let openness_started = Instant::now();
-        let cached_visibility = openness_cache.as_ref().filter(|_|key.run==0)
-            .and_then(|(path, disk_key, _)| super::sky_openness_cache::read(path, *disk_key, &key.sky_sizes, 1));
-        let openness_hit = cached_visibility.is_some();
         if let (true, Some((path, _, map))) = (openness_hit, openness_cache.as_ref()) {
             super::sky_openness_cache::prune(path, map, super::sky_openness_cache::OPENNESS);
         }
@@ -2055,6 +2102,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
         rasterize_lightmap_band(&charted,&key.local_sizes,LIGHTMAP_GUTTER_REACH)
     };
     mask(&mut full_samples);mask(&mut low_samples);
+    unbury(&mut full_samples,&key.local_total_sizes,true,false);unbury(&mut low_samples,&key.local_sizes,true,false);
     let lights=key.locals.len();
     // Every lamp enters the RGB sums; only the first ones keep their own layer.
     let layers=lights.min(super::lightmap_local::MAX_LAYERS);
@@ -3979,6 +4027,11 @@ mod tests {
             "sky-only receivers must not carry a stale directional sun trace");
         assert_eq!(pages[0][4 * 32 + 4], 0.0, "roof blocks the sun");
         assert_eq!(pages[0][4 * 32 + 24], 1.0, "open floor receives the sun");
+        let mut mover_geometry = geometry.clone();
+        mover_geometry.batches.swap(1, 2);
+        mover_geometry.world_batch_count = 2;
+        let mover = trace(&mover_geometry, &key, &cancel, &progress, None).unwrap().sun;
+        assert_eq!(mover[0][4 * 32 + 4], 1.0, "a mover's compiled pose casts no baked shadow");
         let cloudy_key = Key { cloud_coverage_steps: 20, ..key.clone() };
         let cloudy = trace(&geometry, &cloudy_key, &cancel, &progress, None).unwrap().sun;
         assert!(

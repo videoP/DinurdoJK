@@ -10,6 +10,9 @@
 //!   feeds the turret's flame simulation and is not ported.
 //! - Burning Man sparks: NS_Sparks_DecorationOnly2 (NS_PASSIVE_Sparks), the
 //!   pawn's decoration emitter.
+//! - Saber sparks: not from the assets. DinurdoJK recipes (kinds 3 and 4) that
+//!   run the ember integrator for a blade cutting a wall; they leave along the
+//!   wall normal and fall. Drawn by `saber_sparks.rs`.
 //!
 //! DinurdoJK substitutions for the turret embers (also in
 //! DinurdoJK-ninja/UPSTREAM.md, "Turret embers"):
@@ -69,6 +72,7 @@ pub(super) const SPARK_CURL_BYTES: usize = 64 * 64 * 64 * 12;
 pub(super) enum PoolKind {
     TurretEmbers,
     BurningManSparks,
+    SaberSparks,
 }
 
 impl PoolKind {
@@ -79,6 +83,7 @@ impl PoolKind {
             Self::TurretEmbers => [(0, 80.0, 2.0), (1, 180.0, 3.0)],
             // Level override of User.SpawnRate: 50/s.
             Self::BurningManSparks => [(2, 50.0, 1.5), (2, 0.0, 0.0)],
+            Self::SaberSparks => [(3, 34_000.0, 1.1), (4, 1500.0, 1.3)],
         }
     }
 
@@ -87,6 +92,7 @@ impl PoolKind {
         match self {
             Self::TurretEmbers => (13, 4.0, Vec3::new(0.1, 0.0, 0.0)),
             Self::BurningManSparks => (11, 8.0, Vec3::new(2.0, 1.0, 1.0)),
+            Self::SaberSparks => (17, 6.0, Vec3::new(0.4, 0.2, 0.0)),
         }
     }
 }
@@ -293,6 +299,8 @@ pub(super) struct ParticlePool {
     history: VecDeque<(f32, Vec3)>,
     gathered: Option<(usize, Vec3, Vec3)>,
     ticks: u32,
+    /// Saber sparks: unit wall normal in the local (Z up) frame.
+    launch_normal: Vec3,
 }
 
 impl ParticlePool {
@@ -357,6 +365,7 @@ impl ParticlePool {
             kind, frame_cm, scale, seed, capacity, curl: curl.clone(), buffers, counters, args, params, brushes,
             brush_count: 0, draw, sim_groups, args_group, draw_groups, current: 0, ticked: false, awake: false,
             previous_anchor: None, history: VecDeque::new(), gathered: None, ticks: 0,
+            launch_normal: Vec3::X,
         })
     }
 
@@ -371,6 +380,11 @@ impl ParticlePool {
         self.previous_anchor = None;
     }
 
+    /// Saber sparks leave along this normal (JKA axes, which are the local axes).
+    pub(super) fn set_launch_normal(&mut self, normal: Vec3) {
+        self.launch_normal = normal.normalize_or(Vec3::X);
+    }
+
     /// Host multiplier on the drawn sprite size (default 1: sqrt(s) of the authored size).
     pub(super) fn set_sprite_multiplier(&self, queue: &wgpu::Queue, multiplier: f32) {
         let size = self.scale.sqrt() * multiplier / CM_PER_MAP_UNIT;
@@ -381,7 +395,7 @@ impl ParticlePool {
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
         compute: &EmberCompute, frame: &EmberFrame<'_>,
     ) {
-        self.awake = self.kind != PoolKind::TurretEmbers
+        self.awake = self.kind == PoolKind::BurningManSparks
             || frame.anchor.distance(frame.camera) * CM_PER_MAP_UNIT <= ASLEEP_DISTANCE_CM;
         if !self.awake {
             self.previous_anchor = None;
@@ -399,6 +413,7 @@ impl ParticlePool {
         }
         let air = Vec3::from_array(crate::scene::jka_position(frame.wind_cm_s)) / self.scale;
         let (curl_seed, frequency, pan) = self.kind.curl();
+        let launch = self.launch_normal;
         let curl_offset = Vec3::new(0.65, 0.125, 0.37) * (4096.0 * seeded_noise(curl_seed, self.seed, 0, 1));
         let fuel = frame.fuel.clamp(0.0, 1.0);
         let slots = self.kind.slots();
@@ -413,9 +428,9 @@ impl ParticlePool {
             let floats: [f32; 24] = [
                 from.x, from.y, from.z, step,
                 to.x, to.y, to.z, time,
-                air.x, air.y, air.z, 0.0,
+                air.x, air.y, air.z, launch.y.atan2(launch.x),
                 curl_offset.x, curl_offset.y, curl_offset.z, frequency,
-                pan.x, pan.y, pan.z, 0.0,
+                pan.x, pan.y, pan.z, launch.z,
                 rates[0], rates[1], slots[0].0 as f32, slots[1].0 as f32,
             ];
             let mut bytes = Vec::with_capacity(PARAMS_BYTES as usize);

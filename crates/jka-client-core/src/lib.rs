@@ -96,6 +96,8 @@ pub mod grass;
 pub mod glass;
 pub mod surface_deformation;
 pub mod ninja_blood;
+pub mod saber_melt;
+pub mod aurora;
 pub mod ninja_blood_air;
 pub mod ninja_fire_debug;
 pub mod ninja_fire_reactions;

@@ -6,7 +6,7 @@ mod jiggle;
 
 use jiggle::{JiggleProfile, JiggleSystem, JiggleTuning};
 use jka_assets::{
-    body_shape::{anny, BodyShapeParams},
+    body_shape::{procedural, shapes, BodyShapeParams},
     ghoul2::*,
     pk3::AssetSearchPath,
     skeleton::{humanoid_reference, HumanoidRig},
@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "target/release/base".into());
     let mut assets = AssetSearchPath::open_game(Path::new(&base), None)?;
     assets.set_allow_asset_overrides(true);
-    anny::configure_assets(&assets);
+    shapes::configure_assets(&assets);
     let mut read = |q: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         Ok(assets
             .read(q, 128 * 1024 * 1024)?
@@ -76,38 +76,23 @@ fn probe(
     native: Option<&[[f32; 3]]>,
     source: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for pregnant in [false, true] {
+    for fat in [false, true] {
         let mut glm = original.clone();
-        let pivots = if pregnant {
-            anny::apply(
-                &mut glm,
-                gla,
-                BodyShapeParams::default(),
-                anny::Details::parse("stomach-pregnant-incr=1")?,
-                native,
-            )?
-        } else {
-            native.map(|v| v.to_vec())
-        };
+        let params = BodyShapeParams { weight: if fat { 1.0 } else { 0.5 }, ..Default::default() };
+        let female = matches!(model, "jedi_hf" | "jedi_zf" | "source_juliet");
+        let pivots = procedural::apply(&mut glm, gla, female, params, native, &|_| true)?
+            .or_else(|| native.map(|v| v.to_vec()));
         let profile = if source {
-            JiggleProfile::auto_source_humanoid(&glm, gla, pivots.as_deref())
+            JiggleProfile::auto_source_humanoid(&glm, gla, pivots.as_deref(), params.stomach_softness())
         } else {
-            JiggleProfile::auto_humanoid(&glm, gla, pivots.as_deref())
+            JiggleProfile::auto_humanoid(&glm, gla, pivots.as_deref(), params.stomach_softness())
         }?;
         let Some(profile) = profile else {
-            println!("{model} pregnant={pregnant} NO PROFILE");
+            println!("{model} fat={fat} NO PROFILE");
             continue;
         };
-        let offsets = profile.gpu_offsets(
-            &vec![[1.0; 3]; profile.region_count()],
-            JiggleTuning {
-                stomach_strength: 1.0,
-                breast_strength: 0.0,
-                glute_strength: 0.0,
-                ..Default::default()
-            },
-        );
-        let stomach = offsets.iter().position(|offset| offset[0] > 0.0);
+        // The stomach follows the paired breast and glute regions.
+        let stomach = (profile.region_count() > 4).then_some(4);
         let mut selected = Vec::new();
         if let Some(stomach) = stomach {
             for surface in &glm.lods[0].surfaces {
@@ -126,11 +111,11 @@ fn probe(
             .map(|v| v.0)
             .fold(f32::NEG_INFINITY, f32::max);
         let peak = selected.iter().map(|v| v.1).fold(0.0, f32::max);
-        let expected = pregnant || model == "reelo";
+        let expected = fat || model == "reelo";
         // The neutral Source donor may already have authored fullness;
         // only the known flat stock meshes are negative fixtures.
-        if !source || pregnant {
-            assert_eq!(stomach.is_some(), expected, "{model} pregnant={pregnant}");
+        if !source || fat {
+            assert_eq!(stomach.is_some(), expected, "{model} fat={fat}");
         }
         if expected {
             let lumbar = gla
@@ -157,10 +142,7 @@ fn probe(
                     true,
                     60,
                     4,
-                    JiggleTuning {
-                        stomach_strength: 1.0,
-                        ..Default::default()
-                    },
+                    JiggleTuning::default(),
                 );
                 for (time, travel) in [(0, 0.0), (17, 0.0), (34, 1.0)] {
                     system.simulate_snapshot(
@@ -183,7 +165,7 @@ fn probe(
                 );
             }
         }
-        println!("{model} pregnant={pregnant} stomach={stomach:?} gpu={} vertices={} z={min_z:.2}..{max_z:.2} peak={peak:.3}",
+        println!("{model} fat={fat} stomach={stomach:?} gpu={} vertices={} z={min_z:.2}..{max_z:.2} peak={peak:.3}",
                 profile.gpu_supported(), selected.len());
     }
     Ok(())

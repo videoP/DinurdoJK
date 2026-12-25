@@ -15,9 +15,10 @@ See `bench/plans/README.txt`. It calls this script once per launch.
 
 ## Steps
 
-1. **Build** (about 1 min per change; ThinLTO, ~2% below a full release build.
-   Use plain `build.ps1` for final numbers; `-Faster` has no LTO and measured ~23% slower at CPU-bound spots, so
-   compare it only with other `-Faster` builds, for rough A/B, through `JKA_BENCH_EXE`):
+1. **Build.** `-Fast` has no LTO and measured ~23% slower than ThinLTO at a CPU-bound
+   spot (2026-10-11, not re-measured), so compare its numbers only with other `-Fast`
+   builds. Use plain `build.ps1` (full release) for final numbers, through
+   `JKA_BENCH_EXE`:
    `powershell.exe -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Fast -Output target\release`
    The bench uses `target/release/DinurdoJK.exe` (build.ps1 copies nothing
    without `-Output`); the bench script copies it to a

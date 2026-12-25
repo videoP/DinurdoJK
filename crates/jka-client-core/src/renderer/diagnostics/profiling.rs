@@ -1,7 +1,7 @@
 //! Diagnostics profiling.
 use crate::renderer::{mpsc, Receiver, TryRecvError};
 
-pub(in crate::renderer) const GPU_PASS_COUNT: usize = 87;
+pub(in crate::renderer) const GPU_PASS_COUNT: usize = 88;
 
 pub(in crate::renderer) const GPU_QUERY_COUNT: u32 = (GPU_PASS_COUNT * 2) as u32;
 
@@ -162,6 +162,8 @@ pub(in crate::renderer) enum GpuPass {
     // Snowfall: simulation (and the flake cull) before depth, sprites inside World.
     SnowSim = 85,
     SnowDraw = 86,
+    // Independent pre-world interval: the rows of the aurora sky texture.
+    Aurora = 87,
 }
 
 impl GpuPass {
@@ -259,6 +261,7 @@ impl GpuPass {
         Self::ReefImpostors,
         Self::SnowSim,
         Self::SnowDraw,
+        Self::Aurora,
     ];
 
     pub(in crate::renderer) fn label(self) -> &'static str {
@@ -288,6 +291,7 @@ impl GpuPass {
             Self::RainSim => "rain_sim",
             Self::SnowSim => "snow_sim",
             Self::SnowDraw => "snow_draw",
+            Self::Aurora => "aurora",
             Self::RainDraw => "rain_draw",
             Self::RainHaze => "rain_haze",
             Self::RainLens => "rain_lens",

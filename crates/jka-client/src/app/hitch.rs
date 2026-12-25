@@ -286,6 +286,7 @@ impl TickTiming {
 pub(super) struct HitchRecorder {
     pub pending: TickTiming,
     completed: TickTiming,
+    main_stages: ([f32; 6], u32),
     started: Instant,
     connection_key: Option<(Instant, i32)>,
     recording_connection: Option<serde_json::Value>,
@@ -305,6 +306,7 @@ impl Default for HitchRecorder {
         Self {
             pending: TickTiming::default(),
             completed: TickTiming::default(),
+            main_stages: Default::default(),
             started: Instant::now(),
             connection_key: None,
             recording_connection: None,
@@ -349,6 +351,21 @@ impl HitchRecorder {
         }
         self.completed = t;
         t.active
+    }
+
+    /// Sum the finished tick into the overlay's `MAIN_STAGES`.
+    pub(super) fn add_main_stages(&mut self) {
+        let t = &self.pending;
+        let stages = [t.network, t.server + t.local_snapshot, t.playback,
+            t.post_playback + t.camera + t.crosshair + t.visibility, t.scene_build + t.scene_publish, t.ui_tail];
+        for (sum, stage) in self.main_stages.0.iter_mut().zip(stages) { *sum += stage; }
+        self.main_stages.1 += 1;
+    }
+
+    /// Mean milliseconds per tick since the last call.
+    pub(super) fn take_main_stages(&mut self) -> [f32; 6] {
+        let (sums, ticks) = std::mem::take(&mut self.main_stages);
+        sums.map(|sum| sum / ticks.max(1) as f32)
     }
 
     pub(super) fn clear(&mut self) {

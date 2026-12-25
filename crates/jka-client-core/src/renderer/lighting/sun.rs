@@ -18,7 +18,7 @@ pub(super) fn overcast_direct_fraction(coverage_steps: u8) -> f32 {
 /// Twilight starts shortly before sunset and reaches full darkness ~10 degrees
 /// below the horizon. Using the existing celestial direction keeps manual time,
 /// locked axes and system-time sampling on exactly the same schedule.
-pub(super) fn vanilla_sky_night_fraction(sun_travel_y: f32) -> f32 {
+pub(in crate::renderer) fn vanilla_sky_night_fraction(sun_travel_y: f32) -> f32 {
     let t = ((sun_travel_y + 0.04) / 0.22).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }

@@ -606,51 +606,6 @@ impl App {
             }
             PHYS_JIGGLE => self.video.jiggle_physics = defaults.jiggle_physics,
             PHYS_HAIR => self.video.hair_physics = defaults.hair_physics,
-            PHYS_JIGGLE_STRENGTH => self.video.jiggle_strength = defaults.jiggle_strength,
-            PHYS_JIGGLE_BREAST => {
-                self.video.jiggle_breast_strength = defaults.jiggle_breast_strength
-            }
-            PHYS_JIGGLE_STOMACH => self.video.jiggle_stomach_strength = defaults.jiggle_stomach_strength,
-            PHYS_JIGGLE_STOMACH_STIFFNESS => self.video.jiggle_stomach_stiffness = defaults.jiggle_stomach_stiffness,
-            PHYS_JIGGLE_STOMACH_DAMPING => self.video.jiggle_stomach_damping = defaults.jiggle_stomach_damping,
-            PHYS_JIGGLE_GLUTE => self.video.jiggle_glute_strength = defaults.jiggle_glute_strength,
-            PHYS_JIGGLE_STIFFNESS => self.video.jiggle_stiffness = defaults.jiggle_stiffness,
-            PHYS_JIGGLE_DAMPING => self.video.jiggle_damping = defaults.jiggle_damping,
-            PHYS_JIGGLE_GLUTE_LIFT => self.video.jiggle_glute_lift = defaults.jiggle_glute_lift,
-            PHYS_JIGGLE_BREAST_REMESH_BOTTOM_Z => {
-                self.video.jiggle_breast_remesh_bottom_z = defaults.jiggle_breast_remesh_bottom_z
-            }
-            PHYS_JIGGLE_BREAST_REMESH_TOP_Z => {
-                self.video.jiggle_breast_remesh_top_z = defaults.jiggle_breast_remesh_top_z
-            }
-            PHYS_JIGGLE_GLUTE_REMESH_BOTTOM_Z => {
-                self.video.jiggle_glute_remesh_bottom_z = defaults.jiggle_glute_remesh_bottom_z
-            }
-            PHYS_JIGGLE_GLUTE_REMESH_TOP_Z => {
-                self.video.jiggle_glute_remesh_top_z = defaults.jiggle_glute_remesh_top_z
-            }
-            PHYS_JIGGLE_GLUTE_JIGGLE_BOTTOM_Z => {
-                self.video.jiggle_glute_jiggle_bottom_z = defaults.jiggle_glute_jiggle_bottom_z
-            }
-            PHYS_JIGGLE_GLUTE_JIGGLE_TOP_Z => {
-                self.video.jiggle_glute_jiggle_top_z = defaults.jiggle_glute_jiggle_top_z
-            }
-            PHYS_JIGGLE_BREAST_SIZE => self.video.jiggle_breast_size = defaults.jiggle_breast_size,
-            PHYS_JIGGLE_GLUTE_SIZE => self.video.jiggle_glute_size = defaults.jiggle_glute_size,
-            PHYS_JIGGLE_LOCOMOTION => self.video.jiggle_locomotion = defaults.jiggle_locomotion,
-            PHYS_JIGGLE_SWIRL => self.video.jiggle_swirl = defaults.jiggle_swirl,
-            PHYS_JIGGLE_BREAST_STIFFNESS => {
-                self.video.jiggle_breast_stiffness = defaults.jiggle_breast_stiffness
-            }
-            PHYS_JIGGLE_BREAST_DAMPING => {
-                self.video.jiggle_breast_damping = defaults.jiggle_breast_damping
-            }
-            PHYS_JIGGLE_GLUTE_STIFFNESS => {
-                self.video.jiggle_glute_stiffness = defaults.jiggle_glute_stiffness
-            }
-            PHYS_JIGGLE_GLUTE_DAMPING => {
-                self.video.jiggle_glute_damping = defaults.jiggle_glute_damping
-            }
             PHYS_DISMEMBERMENT => self.video.dismemberment = defaults.dismemberment,
             PHYS_DISMEMBER_STYLE => self.video.dismember_style = defaults.dismember_style,
             PHYS_DISMEMBER_MAX => self.video.dismember_max = defaults.dismember_max,

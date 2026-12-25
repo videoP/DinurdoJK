@@ -37,6 +37,7 @@ pub static HITCH_SCENE: Mutex<Option<SceneSample>> = Mutex::new(None);
 
 pub const SPARK_BINS: usize = 72;
 pub const TOP_GPU_PASSES: usize = 5;
+pub const LOWEST_SECONDS: f32 = 2.0;
 /// Ten seconds, so the 0.1% low has its 1000 frames from 100 FPS up.
 pub const DEFAULT_WINDOW_SECONDS: u8 = 10;
 static WINDOW_SECONDS: AtomicU8 = AtomicU8::new(DEFAULT_WINDOW_SECONDS);
@@ -51,7 +52,7 @@ pub fn set_freeze_graph(value: bool) { FREEZE_GRAPH.store(value, Ordering::Relax
 /// levels are only named combinations of these bits.
 pub mod overlay {
     pub const COUNTER: u16 = 1;
-    /// FPS, 1% low, phase graph, CPU / GPU / VRAM bars.
+    /// FPS, 1% low, 2 s lowest, phase graph, CPU / GPU / VRAM / RAM bars.
     pub const CARD: u16 = 2;
     pub const GRAPH: u16 = 4;
     pub const CLIENT: u16 = 8;
@@ -60,30 +61,31 @@ pub mod overlay {
     /// Present mode from Windows PresentMon (ETW).
     pub const PRESENT: u16 = 64;
     pub const BREAKDOWN: u16 = 128;
-    pub const SYSTEM: u16 = 256;
+    /// Map, draws, triangles and culling.
+    pub const SCENE: u16 = 256;
     /// In no level: static information, for screenshots only.
     pub const RESOLUTION: u16 = 512;
     pub const LATENCY: u16 = 1024;
     pub const ALL: u16 = 2047;
     /// Sections stacked in the right-hand column (2 Hz telemetry, transient UI).
-    pub const COLUMN: u16 = CARD | BREAKDOWN | LATENCY | PRESENT | RESOLUTION | SYSTEM | THREADS | CLIENT;
+    pub const COLUMN: u16 = CARD | BREAKDOWN | LATENCY | PRESENT | RESOLUTION | SCENE | THREADS | CLIENT;
     /// Sections the render thread builds into its own 30 Hz vertex buffer.
     pub const RENDER_THREAD: u16 = GRAPH | RENDERER;
 
     pub const SECTIONS: [(u16, &str, &str); 11] = [
         (COUNTER, "FPS counter", "Corner number. Hidden while any other right-hand section is shown."),
-        (CARD, "Frame card", "FPS, 1% low, frame graph split by phase, CPU, GPU and VRAM. Turns GPU timing on while shown, which costs a little frame time."),
-        (BREAKDOWN, "Breakdown", "Render thread time by phase, game thread, 0.1% low and the slowest GPU passes. Turns GPU timing on while shown."),
+        (CARD, "Frame card", "FPS, 1% low, lowest FPS of the last 2 seconds, frame graph, render thread time split by phase, GPU, VRAM and RAM. Turns GPU timing on while shown, which costs a little frame time."),
+        (BREAKDOWN, "Breakdown", "Adds phase times and the main thread by stage to the frame card, and lists the slowest GPU passes. Turns GPU timing on while shown."),
         (LATENCY, "Input latency", "Mouse input to screen, split into simulation, view latch, present and display. The display part comes from a Windows trace (PresentMon) and may need admin or Performance Log Users."),
         (PRESENT, "Present mode", "Legacy flip, independent flip, composed and so on, from a Windows trace (PresentMon). May need admin or Performance Log Users."),
-        (SYSTEM, "System", "RAM, world draws and map."),
+        (SCENE, "Scene", "Map, world draws, triangles and how many draws were culled."),
         (GRAPH, "Large frame graph", "Frame times along the bottom of the screen, each column split by phase."),
         (THREADS, "Threads", "CPU cores in use by thread group, then every live thread. Paged with r_perfThreadPage. Samples threads only while shown."),
         (CLIENT, "Client and effects", "Client frame, Ghoul2, effects and event worker timings."),
         (RENDERER, "Renderer counters", "GPU passes, percentiles, shader binds, culling and pipeline statistics. Turns GPU timing and queries on while shown."),
         (RESOLUTION, "Resolution", "Render size. Not part of any level."),
     ];
-    pub const FULL: u16 = CARD | BREAKDOWN | LATENCY | PRESENT | SYSTEM;
+    pub const FULL: u16 = CARD | BREAKDOWN | LATENCY | PRESENT | SCENE;
     pub const DEVELOPER: u16 = FULL | GRAPH | THREADS | CLIENT | RENDERER;
     pub const PRESETS: [(u16, &str); 5] = [
         (0, "Off"), (COUNTER, "FPS"), (CARD, "Basic"), (FULL, "Full"), (DEVELOPER, "Developer"),
@@ -141,6 +143,18 @@ pub struct Distribution {
     pub low_01_fps: Option<f32>,
 }
 
+/// Main camera BSP submission, plus every dynamic model.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SceneCounts {
+    pub world_draws: u32,
+    pub world_triangles: u64,
+    pub model_triangles: u64,
+    pub culled_pvs: u32,
+    /// Outside the view, facing away or hidden by water. `None` when the GPU
+    /// culls: `world_triangles` is then the count before that culling.
+    pub culled_view: Option<u32>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuPassCost {
     pub name: &'static str,
@@ -166,13 +180,15 @@ pub struct HudHistory {
     pub bins: [[f32; 6]; SPARK_BINS],
     /// Mean phases over the last second; they sum to the mean frame time.
     pub phase_ms: [f32; 6],
+    /// Slowest frame of the last `LOWEST_SECONDS`, as FPS.
+    pub lowest_fps: Option<f32>,
     pub axis_ms: f32,
     pub gpu: GpuSummary,
 }
 impl Default for HudHistory {
     fn default() -> Self {
         Self { distribution: Distribution::default(), bins: [[0.0; 6]; SPARK_BINS],
-            phase_ms: [0.0; 6], axis_ms: 1.0, gpu: GpuSummary::default() }
+            phase_ms: [0.0; 6], lowest_fps: None, axis_ms: 1.0, gpu: GpuSummary::default() }
     }
 }
 

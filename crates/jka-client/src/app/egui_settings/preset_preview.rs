@@ -55,6 +55,7 @@ fn row_for_preset_cvar(name: &str) -> Option<theme::Reset> {
         "r_vignette" => Reset::Video(ui::VIDEO_ROW_VIGNETTE),
         "r_filmGrain" => Reset::Video(ui::VIDEO_ROW_FILM_GRAIN),
         "fx_physics" => Reset::Video(ui::VIDEO_ROW_FX_PHYSICS),
+        "r_saberMarks" => Reset::Video(ui::VIDEO_ROW_SABER_MARKS),
         "r_drawfog" => Reset::Environment(ui::ENV_ROW_FOG_MODE),
         "r_sunVisibility" => Reset::Environment(ui::ENV_ROW_SUN_VISIBILITY),
         "r_clouds" => Reset::Environment(ui::ENV_ROW_CLOUDS),
@@ -88,7 +89,7 @@ pub(in crate::app) fn preset_cvar_section(name: &str) -> Option<VideoSection> {
         | "r_entityAmbientLighting" | "r_dynamicLights" | "r_promoteFxLights"
         | "r_contactShadows" | "r_localLightShadows" | "cg_shadows" => S::Lighting,
         "r_pbr" | "r_cubeMapping" | "r_genNormalMaps" | "r_deluxeMapping" | "r_deluxeSpecular" => S::Materials,
-        "fx_physics" | "r_reflectionQuality" => S::Effects,
+        "fx_physics" | "r_reflectionQuality" | "r_saberMarks" => S::Effects,
         "r_hdr" | "r_floatLightmap" | "r_tonemap" | "r_autoExposure"
         | "r_colorLut" | "r_colorLutStrength" => S::Color,
         "r_glow" | "r_halation" | "r_motionBlur" | "r_dofMode" | "r_depthOfField"
@@ -248,6 +249,11 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
             Some("medium") => "Medium".to_owned(),
             Some("high") => "High".to_owned(),
             Some("ultra") => "Ultra".to_owned(),
+            _ => return None,
+        },
+        Reset::Video(ui::VIDEO_ROW_SABER_MARKS) => match preset_value(preset, "r_saberMarks") {
+            Some("legacy") => "Legacy".to_owned(),
+            Some("enhanced") => "Enhanced".to_owned(),
             _ => return None,
         },
         Reset::Environment(ui::ENV_ROW_FOG_MODE) => match preset_value(preset, "r_drawfog") {

@@ -31,6 +31,8 @@ pub(crate) fn digest(text: &str) -> String {
     // compatibility digest focused on pre-existing behavior; each addition has
     // a dedicated load/archive test below.
     let projected = text
+        // cg_crosshairImage was folded into cg_drawCrosshair; keep the old layout.
+        .replace(", scope_mode: ", ", image: 0, scope_mode: ")
         .replace(", cloud_quality: 4", "")
         .replace(", marine_fish: 0.0", "")
         .replace(", reflected_light: 1.0, reflected_light_reach: 20.0", "")
@@ -72,25 +74,13 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", console_notify_lines: 3", "")
         .replace(", score_spectator_guess: true", "")
         .replace(", steam_audio_hrtf_interpolation: 0", "")
-        .replace(", jiggle_glute_coverage_height: 1.0", "")
-        .replace(", jiggle_breast_remesh_bottom_z: 0.0", "")
-        .replace(", jiggle_breast_remesh_top_z: 0.0", "")
-        .replace(", jiggle_glute_remesh_bottom_z: 0.0", "")
-        .replace(", jiggle_glute_remesh_top_z: 0.0", "")
-        .replace(", jiggle_glute_jiggle_bottom_z: 0.0", "")
-        .replace(", jiggle_glute_jiggle_top_z: 0.0", "")
+        .replace(", jiggle_breast_amount: 1.0, jiggle_glute_amount: 1.0, jiggle_stomach_amount: 1.0", ", jiggle_strength: 1.0")
+        .replace(", jiggle_breast_looseness: 0.5, jiggle_glute_looseness: 0.5, jiggle_stomach_looseness: 0.5", "")
         .replace(", jiggle_breast_size: 0.0", "")
-        .replace(", jiggle_glute_size: 0.0", "")
-        .replace(", jiggle_locomotion: 1.0", "")
-        .replace(", jiggle_impulse_cap: 0.5", "")
-        .replace(", jiggle_swirl: 0.35", "")
-        .replace(", jiggle_breast_stiffness: 1.0", "")
-        .replace(", jiggle_breast_damping: 1.0", "")
-        .replace(", jiggle_glute_stiffness: 1.0", "")
-        .replace(", jiggle_glute_damping: 1.0", "")
-        .replace(", jiggle_stomach_strength: 0.0", "")
-        .replace(", jiggle_stomach_stiffness: 1.0", "")
-        .replace(", jiggle_stomach_damping: 1.0", "")
+        .replace(", jiggle_glute_size: 0.0, jiggle_breast_shape: 0.5", "")
+        .replace(", body_muscle: 0.5, body_weight: 0.5, body_height: 0.5, body_belly: 0.0, body_waist: 0.5, body_hips: 0.5, body_thighs: 0.5, body_age: 0.5", "")
+        // Removed jiggle controls; keep the old layout.
+        .replace(", dismemberment: ", ", jiggle_breast_strength: 1.0, jiggle_glute_strength: 1.0, jiggle_stiffness: 1.0, jiggle_damping: 1.0, jiggle_glute_lift: 0.0, dismemberment: ")
         // New flare settings did not exist in the frozen pre-registry settings.
         .replace(", world_flares: false", "")
         .replace(", saber_flares: true", "")
@@ -196,24 +186,23 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta s_underwater ")
                     && !line.starts_with("seta s_riverVolume ")
                     && !line.starts_with("seta s_steamAudioHrtfInterpolation ")
-                    && !line.starts_with("seta r_jiggleBreastRemeshBottomZ ")
-                    && !line.starts_with("seta r_jiggleBreastRemeshTopZ ")
-                    && !line.starts_with("seta r_jiggleGluteRemeshBottomZ ")
-                    && !line.starts_with("seta r_jiggleGluteRemeshTopZ ")
-                    && !line.starts_with("seta r_jiggleGluteJiggleBottomZ ")
-                    && !line.starts_with("seta r_jiggleGluteJiggleTopZ ")
                     && !line.starts_with("seta r_jiggleBreastSize ")
                     && !line.starts_with("seta r_jiggleGluteSize ")
-                    && !line.starts_with("seta r_jiggleLocomotion ")
-                    && !line.starts_with("seta r_jiggleImpulseCap ")
-                    && !line.starts_with("seta r_jiggleSwirl ")
-                    && !line.starts_with("seta r_jiggleBreastStiffness ")
-                    && !line.starts_with("seta r_jiggleBreastDamping ")
-                    && !line.starts_with("seta r_jiggleGluteStiffness ")
-                    && !line.starts_with("seta r_jiggleGluteDamping ")
-                    && !line.starts_with("seta r_jiggleStomachStrength ")
-                    && !line.starts_with("seta r_jiggleStomachStiffness ")
-                    && !line.starts_with("seta r_jiggleStomachDamping ")
+                    && !line.starts_with("seta r_jiggleBreastAmount ")
+                    && !line.starts_with("seta r_jiggleGluteAmount ")
+                    && !line.starts_with("seta r_jiggleStomachAmount ")
+                    && !line.starts_with("seta r_jiggleBreastLooseness ")
+                    && !line.starts_with("seta r_jiggleGluteLooseness ")
+                    && !line.starts_with("seta r_jiggleStomachLooseness ")
+                    && !line.starts_with("seta r_bodyMuscle ")
+                    && !line.starts_with("seta r_bodyWeight ")
+                    && !line.starts_with("seta r_bodyHeight ")
+                    && !line.starts_with("seta r_bodyBelly ")
+                    && !line.starts_with("seta r_bodyWaist ")
+                    && !line.starts_with("seta r_bodyHips ")
+                    && !line.starts_with("seta r_bodyThighs ")
+                    && !line.starts_with("seta r_bodyAge ")
+                    && !line.starts_with("seta r_jiggleBreastShape ")
                     && !line.starts_with("seta cl_serverFilters ")
                     // New controls are outside the frozen pre-registry archive.
                     && !line.starts_with("seta r_blueCloudQuality ")
@@ -271,7 +260,7 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                 let cvar_name = line.split_whitespace().next().unwrap_or_default();
                 if matches!(cvar_name, "cg_predictbackend" | "cg_snapmode" | "r_detailtexture"
                     | "r_cascadedshadows" | "r_entityshadowlight" | "r_entitysunlighting"
-                    | "r_sunoverride" | "r_voxelprobegi") {
+                    | "r_sunoverride" | "r_voxelprobegi" | "cg_crosshairimage") {
                     return false; // No longer registered; previous behavior is intentionally gone.
                 }
                 name != "config-matrix.txt" || (cvar_name != "r_hdr" && crate::app::cvar_registry().find(cvar_name).is_some())
@@ -281,7 +270,7 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
     }
     if name.ends_with(".cfg") {
         // Retired lighting cvars are hardcoded to their defaults and no longer archived.
-        const RETIRED: [&str; 6] = ["seta r_rtDenoiser ", "seta r_sunOverride ", "seta r_entitySunLighting ",
+        const RETIRED: [&str; 7] = ["seta cg_crosshairImage ", "seta r_rtDenoiser ", "seta r_sunOverride ", "seta r_entitySunLighting ",
             "seta r_voxelProbeGI ", "seta r_cascadedShadows ", "seta r_entityShadowLight "];
         expected = expected.lines().filter(|line| !RETIRED.iter().any(|key| line.starts_with(key))).map(|line| format!("{line}\n")).collect();
     }
@@ -565,66 +554,27 @@ fn spectator_guess_cvar_addition_loads_and_archives() {
 }
 
 #[test]
-fn jiggle_glute_coverage_height_cvar_addition_loads_and_archives() {
+fn jiggle_sliders_load_and_archive_per_part() {
+    assert!(crate::app::cvar_registry().find("r_jiggleStrength").is_none());
+    assert!(crate::app::cvar_registry().find("r_jiggleStiffness").is_none());
     let fixture = Fixture::new();
     let path = fixture.0.join("input.cfg");
-    fs::write(&path, "seta r_jiggleGluteCoverageHeight 0.72\n").unwrap();
+    fs::write(&path, "seta r_jiggleGluteAmount 1.5\nseta r_jiggleStrength 2\nseta r_jiggleBreastLooseness 0.25\nseta r_jiggleStomachLooseness 7\nseta r_jiggleStiffness 2\n").unwrap();
     let settings = config::load_video_settings(&path);
-    assert!((settings.jiggle_glute_coverage_height - 0.72).abs() < f32::EPSILON);
-    config::save_video_settings(
-        &path,
-        settings,
-        &crate::keybinds::Bindings::default(),
-        &config::ClientPresentationSettings::default(),
-        &config::AudioSettings::default(),
-    )
-    .unwrap();
-    assert!(fs::read_to_string(&path)
-        .unwrap()
-        .contains("seta r_jiggleGluteCoverageHeight \"0.720\""));
-}
-
-#[test]
-fn stomach_jiggle_is_opt_in_and_loads_and_archives_independently() {
-    assert_eq!(crate::ui::VideoSettings::default().jiggle_stomach_strength, 0.0);
-    let fixture = Fixture::new();
-    let path = fixture.0.join("stomach.cfg");
-    fs::write(&path, "seta r_jiggleStomachStrength 1.25\nseta r_jiggleStomachStiffness 0.6\nseta r_jiggleStomachDamping 1.8\n").unwrap();
-    let settings = config::load_video_settings(&path);
-    assert_eq!(settings.jiggle_stomach_strength, 1.25);
-    assert_eq!(settings.jiggle_stomach_stiffness, 0.6);
-    assert_eq!(settings.jiggle_stomach_damping, 1.8);
-    assert_eq!(settings.jiggle_breast_strength, 1.0);
-    assert_eq!(settings.jiggle_glute_strength, 1.0);
+    assert_eq!(settings.jiggle_breast_amount, 1.0);
+    assert_eq!(settings.jiggle_glute_amount, 1.5);
+    assert_eq!(settings.jiggle_breast_looseness, 0.25);
+    assert_eq!(settings.jiggle_glute_looseness, 0.5);
+    assert_eq!(settings.jiggle_stomach_looseness, 1.0);
     config::save_video_settings(&path, settings, &crate::keybinds::Bindings::default(),
         &config::ClientPresentationSettings::default(), &config::AudioSettings::default()).unwrap();
     let saved = fs::read_to_string(&path).unwrap();
-    for line in ["seta r_jiggleStomachStrength \"1.250\"", "seta r_jiggleStomachStiffness \"0.600\"",
-        "seta r_jiggleStomachDamping \"1.800\""] {
+    for line in ["seta r_jiggleGluteAmount \"1.500\"", "seta r_jiggleBreastLooseness \"0.250\"", "seta r_jiggleGluteLooseness \"0.500\"",
+        "seta r_jiggleStomachLooseness \"1.000\""] {
         assert!(saved.contains(line), "{line}");
     }
-    let reloaded = config::load_video_settings(&path);
-    assert_eq!(reloaded.jiggle_stomach_strength, 1.25);
-    assert_eq!(reloaded.jiggle_stomach_stiffness, 0.6);
-    assert_eq!(reloaded.jiggle_stomach_damping, 1.8);
-}
-
-#[test]
-fn jiggle_impulse_cap_loads_and_archives() {
-    let fixture = Fixture::new();
-    let path = fixture.0.join("input.cfg");
-    fs::write(&path, "seta r_jiggleImpulseCap 0.25\n").unwrap();
-    let settings = config::load_video_settings(&path);
-    assert_eq!(settings.jiggle_impulse_cap, 0.25);
-    config::save_video_settings(
-        &path,
-        settings,
-        &crate::keybinds::Bindings::default(),
-        &config::ClientPresentationSettings::default(),
-        &config::AudioSettings::default(),
-    ).unwrap();
-    assert!(fs::read_to_string(&path).unwrap().contains("seta r_jiggleImpulseCap \"0.250\""));
-    assert_eq!(config::load_video_settings(&path).jiggle_impulse_cap, 0.25);
+    assert!(!saved.contains("r_jiggleStiffness"));
+    assert!(!saved.contains("r_jiggleStrength"));
 }
 
 #[test]

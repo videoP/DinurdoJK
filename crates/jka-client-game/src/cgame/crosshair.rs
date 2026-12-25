@@ -142,9 +142,20 @@ fn cloaked(state: &EntityState) -> bool {
 pub(super) fn lightning_enemy(game: &ClientGameState, caster: u16, target: &PresentedEntity) -> bool {
     let a = i32::from(caster);
     let b = i32::from(target.number);
-    if a == b || target.entity_type != ET_PLAYER || b >= MAX_CLIENTS as i32
+    if a == b
         || cloaked(&target.state) || field_i32(&target.state, "eFlags") & (super::EF_DEAD | (1 << 8)) != 0
     {
+        return false;
+    }
+    if target.entity_type == ET_NPC {
+        // Match the NPC allegiance used by CG_DrawCrosshair. An unassigned
+        // team is common on spawned NPCs. Vehicles use separate pilot rules.
+        let team = field_i32(&target.state, "teamowner");
+        let friendly = if game.gametype() == GT_SIEGE { client_team(game, a) } else { NPCTEAM_PLAYER };
+        return field_i32(&target.state, "NPC_class") != CLASS_VEHICLE
+            && (team == 0 || team != friendly);
+    }
+    if target.entity_type != ET_PLAYER || b >= MAX_CLIENTS as i32 {
         return false;
     }
     match game.gametype() {

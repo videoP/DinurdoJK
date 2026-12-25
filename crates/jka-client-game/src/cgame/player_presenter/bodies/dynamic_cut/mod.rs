@@ -26,8 +26,7 @@ use crate::cgame::player_presenter::{
     PlayerFxRequest, PlayerPresenter,
 };
 use crate::renderer::DynamicModelAlphaMode;
-use crate::cgame::player_presenter::submission::mesh::build_gpu_mesh_source;
-use crate::cgame::jiggle::JiggleRemeshTuning;
+use crate::cgame::player_presenter::submission::mesh::{build_gpu_mesh_source, BodyBake};
 use crate::cgame::player_gore::{impact_position, PendingGore};
 use crate::cgame::ragdoll::{body_segment_spec, RagdollCut, RagdollCutGroup};
 use jka_assets::ghoul2::{GlaAnimation, GlmLod, GlmModel, GlmSurface, GlmSurfaceHierarchy};
@@ -1098,7 +1097,7 @@ fn build_cut_model(
             .flatten()
             .next()
             .is_some_and(|mesh| mesh.base_key.contains("#twosided"));
-        let mesh = build_gpu_mesh_source(&tag, 0, &surface, two_sided, None, JiggleRemeshTuning::default(), None, false)?;
+        let mesh = build_gpu_mesh_source(&tag, 0, &surface, two_sided, None, BodyBake::default(), false)?;
         assets.push(cut_surface_asset(template, mesh));
         lod_surfaces.push(surface);
     }
@@ -1115,7 +1114,7 @@ fn build_cut_model(
         });
         cap.surface_index = index;
         // Two-sided: a cap must never vanish to back-face culling.
-        let mesh = build_gpu_mesh_source(&tag, 0, &cap, true, None, JiggleRemeshTuning::default(), None, false)?;
+        let mesh = build_gpu_mesh_source(&tag, 0, &cap, true, None, BodyBake::default(), false)?;
         assets.push(PlayerSurfaceAsset {
             surface_index: index,
             scalp_hair: false,

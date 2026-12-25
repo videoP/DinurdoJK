@@ -411,6 +411,7 @@ impl FrameTimeGraph {
         self.history.bins = [[0.0; 6]; performance::SPARK_BINS];
         let mut worst = [0.0_f32; performance::SPARK_BINS];
         let (mut phases, mut recent) = ([0.0_f64; 6], 0_u32);
+        let mut slowest = 0.0_f32;
         for (at, sample) in &self.samples {
             let age = now.saturating_duration_since(*at).as_secs_f32();
             if let Some(i) = performance::bucket(age, self.window_s as f32, worst.len()) {
@@ -419,11 +420,13 @@ impl FrameTimeGraph {
                     self.history.bins[i] = sample.phases;
                 }
             }
+            if age <= performance::LOWEST_SECONDS { slowest = slowest.max(sample.elapsed_ms); }
             if age <= 1.0 {
                 recent += 1;
                 for (sum, phase) in phases.iter_mut().zip(sample.phases) { *sum += f64::from(phase); }
             }
         }
+        self.history.lowest_fps = (slowest > 0.0).then(|| 1000.0 / slowest);
         self.history.phase_ms = phases.map(|sum| (sum / f64::from(recent.max(1))) as f32);
         let mut result = GpuSummary::default();
         result.readback_age_ms = self.gpu_received.map(|at| now.saturating_duration_since(at).as_secs_f32()*1000.0);
@@ -606,9 +609,10 @@ impl FrameTimeGraph {
             cpu: previous_info.map(|info| [info.cpu_prepare_ms, info.cpu_acquire_ms,
                 info.cpu_encode_ms, info.cpu_submit_ms, info.cpu_present_ms]),
             shader: previous_info.map(|info| info.world_shader_programs),
-            world_draws: previous_info.map(|info| info.world_encoded_batches),
+            scene: previous_info.map(|info| info.scene_counts()),
             pipeline_counts: previous_info.map(|info| info.world_pipeline_counts),
-            cull: previous_info.map(|info| [info.cull_visible, info.cull_frustum_rejected,
+            // Filled only while r_cullDebug runs.
+            cull: previous_info.filter(|_| ui_state.video.cull_debug != ui::CullDebugMode::Off).map(|info| [info.cull_visible, info.cull_frustum_rejected,
                 info.cull_hiz_rejected, info.cull_pvs_rejected, info.cull_area_rejected]),
             bsp: self.stats_latest.map(|v| (v.shader_mode, [v.vertex_invocations,
                 v.clipped_primitives, v.fragment_invocations])),

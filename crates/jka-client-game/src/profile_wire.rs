@@ -1,12 +1,11 @@
 //! DinurdoJK client-side appearance overlay in *existing* protocol-26 color fields.
 //! The numeric prefix remains the ordinary saber color. This is NOT a server
 //! protocol extension: it works only if the game server relays c1/c2 verbatim.
-//! Never treat a hash as a recoverable encoding of a name or of Anny values.
-use jka_assets::body_shape::{anny::{Details, DETAIL_COUNT}, BodyShapeParams};
+//! Never treat a hash as a recoverable encoding of a name or of body values.
+use jka_assets::body_shape::BodyShapeParams;
 use crate::cgame::jiggle::JiggleRemeshTuning;
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-const MAX_VALUE: usize = 220; // Conservative per-field safety bound, including saber digit.
 const HASH_MASK: u32 = (1 << 20) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -147,175 +146,76 @@ fn split_color(value: &[u8]) -> Option<(i32, &[u8])> {
 }
 
 const CHANNELS: usize = 11;
+const BODY_TAG: &str = "z6";
+const AGE_CHANNEL: usize = 9;
+// Preserve every Profile slider stop, including the authored midpoint.
+const AGE_STEPS: u8 = 40;
+pub const AGE_STEP: f32 = 1.0 / AGE_STEPS as f32;
+/// (min, max, authored) of muscle, body fat, height, breast size, glute size,
+/// belly, waist, hips, thighs, age, breast shape.
 const RANGES: [(f32, f32, f32); CHANNELS] = [
-    (0., 1., 0.5), (0., 1., 0.5), (0., 1., 0.5), (0., 1., 0.5), (0., 1., 0.5),
-    (-2., 3., 0.), (-2., 4., 0.),
-    (-8., 8., 0.), (-8., 8., 0.), (-8., 8., 0.), (-8., 8., 0.),
+    (0., 1., 0.5), (0., 1., 0.5), (0., 1., 0.5), (-2., 3., 0.), (-2., 4., 0.),
+    (0., 1., 0.), (0., 1., 0.5), (0., 1., 0.5), (0., 1., 0.5), (0., 1., 0.5), (0., 1., 0.5),
 ];
-fn quant(v: f32, lo: f32, hi: f32) -> u8 {
-    (((v.clamp(lo, hi) - lo) / (hi - lo) * 63.).round() as u8).min(63)
+fn steps(i: usize) -> u8 {
+    if i == AGE_CHANNEL { AGE_STEPS } else { 63 }
 }
-fn dequant(q: u8, lo: f32, hi: f32, neutral: f32) -> f32 {
-    if q == quant(neutral, lo, hi) { neutral } else { lo + f32::from(q) * (hi - lo) / 63. }
+fn quant(i: usize, value: f32) -> u8 {
+    let (lo, hi, neutral) = RANGES[i];
+    let q = ((value.clamp(lo, hi) - lo) / (hi - lo) * f32::from(steps(i))).round() as u8;
+    // Typed values below neutral must retain the young profile restrictions.
+    if i == AGE_CHANNEL && value < neutral { q.min(AGE_STEPS / 2 - 1) } else { q }
+}
+fn dequant(i: usize, q: u8) -> f32 {
+    let (lo, hi, neutral) = RANGES[i];
+    if q == quant(i, neutral) { neutral } else { lo + f32::from(q) * (hi - lo) / f32::from(steps(i)) }
 }
 
-/// All geometric deformation controls, lossily quantized at six bits each.
-/// Sparse Anny indices must be sorted/unique, and the decoder rejects malformed
-/// or truncated payloads rather than applying a partial appearance.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The body sliders at six bits each: one base64url character per slider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BodyWire {
     pub channels: [u8; CHANNELS],
-    /// Two barycentric coordinates; third is inferred as 63 - a - b.
-    /// None means the equal-weight default (including all-zero legacy input).
-    pub ancestry: Option<[u8; 2]>,
-    pub details: Vec<(u16, u8)>,
 }
 
-/// Anny normalizes the three ancestral artist-blend weights. Quantize their
-/// simplex onto a 63-step triangular lattice using the largest-remainder
-/// method, preserving the sum exactly and avoiding negative third weights.
-fn pack_ancestry(values: [f32; 3]) -> Option<[u8; 2]> {
-    // Every equal triplet renders the neutral 1/3-1/3-1/3 blend. Preserve
-    // the actual neutral default on reception, without spending any bits.
-    if values[0] == values[1] && values[1] == values[2] { return None; }
-    let sum = values.iter().copied().sum::<f32>();
-    if sum <= 0.0 { return None; }
-    let normalized = values.map(|v| v.clamp(0.0, 1.0) / sum);
-    let desired = normalized.map(|v| v * 63.0);
-    let mut q = desired.map(|v| v.floor() as u8);
-    let left = 63_u8.saturating_sub(q.iter().sum::<u8>());
-    let mut order = [0usize, 1, 2];
-    order.sort_by(|&i, &j| (desired[j] - f32::from(q[j]))
-        .total_cmp(&(desired[i] - f32::from(q[i]))).then(i.cmp(&j)));
-    for &i in order.iter().take(usize::from(left)) { q[i] += 1; }
-    if q == [21, 21, 21] { None } else { Some([q[0], q[1]]) }
-}
 impl BodyWire {
     pub fn neutral() -> Self {
-        Self { channels: std::array::from_fn(|i| {
-            let (lo, hi, neutral) = RANGES[i]; quant(neutral, lo, hi)
-        }), ancestry: None, details: Vec::new() }
+        Self::from_tuning(JiggleRemeshTuning::default())
     }
     pub fn is_neutral(&self) -> bool { *self == Self::neutral() }
     pub fn from_tuning(tuning: JiggleRemeshTuning) -> Self {
         let tuning = tuning.clamped();
         let p = tuning.body_shape;
-        let values = [p.muscle, p.weight, p.proportions, p.height, p.age,
-            tuning.breast_size, tuning.glute_size,
-            tuning.breast_bottom_z, tuning.breast_top_z,
-            tuning.glute_bottom_z, tuning.glute_top_z];
-        let channels = std::array::from_fn(|i| quant(values[i], RANGES[i].0, RANGES[i].1));
-        let defaults = Details::default();
-        let clamped_details = tuning.body_details.clamped();
-        let d = &clamped_details.0;
-        let ancestry = pack_ancestry([d[3], d[4], d[5]]);
-        let details = d.iter().enumerate().filter_map(|(i, &value)| {
-            if (3..=5).contains(&i) { return None; } // Encoded together.
-            let range = Details::range(i);
-            let (lo, hi) = (*range.start(), *range.end());
-            let q = quant(value, lo, hi);
-            (q != quant(defaults.0[i], lo, hi)).then_some((i as u16, q))
-        }).collect();
-        Self { channels, ancestry, details }
+        let values = [
+            p.muscle, p.weight, p.height, tuning.breast_size, tuning.glute_size,
+            p.belly, p.waist, p.hips, p.thighs, p.age, tuning.breast_shape,
+        ];
+        Self { channels: std::array::from_fn(|i| quant(i, values[i])) }
     }
     pub fn to_tuning(&self) -> JiggleRemeshTuning {
-        let mut output = JiggleRemeshTuning::default();
-        let vals = std::array::from_fn::<_, CHANNELS, _>(|i| {
-            dequant(self.channels[i], RANGES[i].0, RANGES[i].1, RANGES[i].2)
-        });
-        output.body_shape = BodyShapeParams {
-            muscle: vals[0], weight: vals[1], proportions: vals[2], height: vals[3], age: vals[4],
-        };
-        output.breast_size = vals[5];
-        output.glute_size = vals[6];
-        output.breast_bottom_z = vals[7];
-        output.breast_top_z = vals[8];
-        output.glute_bottom_z = vals[9];
-        output.glute_top_z = vals[10];
-        if let Some([a, b]) = self.ancestry {
-            let c = 63u8.saturating_sub(a).saturating_sub(b); // Decoder validates simplex bounds.
-            output.body_details.0[3] = f32::from(a) / 63.0;
-            output.body_details.0[4] = f32::from(b) / 63.0;
-            output.body_details.0[5] = f32::from(c) / 63.0;
-        }
-        for &(index, q) in &self.details {
-            let index = usize::from(index);
-            if index >= DETAIL_COUNT { continue; }
-            let range = Details::range(index);
-            let neutral = Details::default().0[index];
-            output.body_details.0[index] = dequant(q, *range.start(), *range.end(), neutral);
-        }
-        output
+        let [muscle, weight, height, breast_size, glute_size, belly, waist, hips, thighs, age, breast_shape] =
+            std::array::from_fn(|i| dequant(i, self.channels[i]));
+        JiggleRemeshTuning {
+            body_shape: BodyShapeParams { muscle, weight, height, belly, waist, hips, thighs, age },
+            breast_size,
+            glute_size,
+            breast_shape,
+        }.clamped()
     }
-    /// A stable presentation cache discriminator, not transmitted or decoded as
-    /// a substitute for the actual values.
-    pub fn fingerprint(&self) -> u64 {
-        let bytes = self.payload();
-        bytes.iter().fold(0xcbf29ce484222325_u64, |hash, &b| {
-            (hash ^ u64::from(b)).wrapping_mul(0x100000001b3)
-        })
+    pub fn encode(&self, color: u8) -> String {
+        let body: String = self.channels.iter().map(|&q| ALPHABET[usize::from(q & 63)] as char).collect();
+        format!("{color}{BODY_TAG}{body}")
     }
-    fn payload(&self) -> Vec<u8> {
-        // 11 * 6 = 66 bits. The six trailing bits carry a v2 tag and
-        // the presence bit for the 12-bit ancestry simplex coordinates.
-        let mut bits: u128 = 0;
-        for &channel in &self.channels { bits = (bits << 6) | u128::from(channel & 63); }
-        bits = (bits << 6) | (0b101100 | u128::from(self.ancestry.is_some()));
-        let mut raw = Vec::with_capacity(9 + 2 * self.details.len() + if self.ancestry.is_some() { 2 } else { 0 });
-        for i in (0..9).rev() { raw.push((bits >> (i * 8)) as u8); }
-        if let Some([a, b]) = self.ancestry {
-            // 6+6 bits, then four canonical zero padding bits.
-            raw.push((a << 2) | (b >> 4));
-            raw.push((b & 15) << 4);
-        }
-        for &(id, q) in &self.details {
-            let packed = (id << 6) | u16::from(q & 63);
-            raw.extend_from_slice(&packed.to_be_bytes());
-        }
-        raw
-    }
-    pub fn encode(&self, color: u8) -> Option<String> {
-        let result = format!("{color}z3{}", encode64(&self.payload()));
-        (result.len() <= MAX_VALUE).then_some(result)
-    }
+    /// Older body formats used different age semantics.
     pub fn decode(value: &[u8]) -> Option<(i32, Self)> {
         let (color, suffix) = split_color(value)?;
-        if value.len() > MAX_VALUE { return None; }
-        let data = suffix.strip_prefix(b"z3".as_slice())?;
-        let raw = decode64(data)?;
-        if raw.len() < 9 { return None; }
-        let mut bits = raw[..9].iter().fold(0u128, |v, &b| (v << 8) | u128::from(b));
-        let tag = (bits & 63) as u8;
-        // Only the current two-coordinate ancestry payload is valid.
-        if tag & 0b111110 != 0b101100 { return None; }
-        let ancestry_present = tag & 1 != 0;
-        bits >>= 6;
+        let body: &[u8; CHANNELS] = suffix.strip_prefix(BODY_TAG.as_bytes())?.try_into().ok()?;
         let mut channels = [0; CHANNELS];
-        for ch in channels.iter_mut().rev() { *ch = (bits & 63) as u8; bits >>= 6; }
-        let mut cursor = 9;
-        let ancestry = if ancestry_present {
-            if raw.len() < 11 { return None; }
-            let a = raw[9] >> 2;
-            let b = ((raw[9] & 3) << 4) | (raw[10] >> 4);
-            if raw[10] & 15 != 0 || u16::from(a) + u16::from(b) > 63 { return None; }
-            cursor = 11;
-            Some([a, b])
-        } else { None };
-        if (raw.len() - cursor) % 2 != 0 { return None; }
-        let mut details = Vec::with_capacity((raw.len() - cursor) / 2);
-        let mut last = None;
-        for pair in raw[cursor..].chunks_exact(2) {
-            let word = u16::from_be_bytes([pair[0], pair[1]]);
-            let index = word >> 6;
-            if usize::from(index) >= DETAIL_COUNT || last.is_some_and(|prev| index <= prev)
-                || (3..=5).contains(&index) { return None; }
-            let q = (word & 63) as u8;
-            details.push((index, q));
-            last = Some(index);
+        for (channel, &byte) in channels.iter_mut().zip(body) {
+            *channel = ALPHABET.iter().position(|&b| b == byte)? as u8;
         }
-        Some((color, Self { channels, ancestry, details }))
+        if channels[AGE_CHANNEL] > AGE_STEPS { return None; }
+        Some((color, Self { channels }))
     }
-
 }
 
 #[cfg(test)]
@@ -346,76 +246,65 @@ mod tests {
         assert_eq!(unpack_fish(FISH_WIRE_SPECIES+1),None);assert_eq!(unpack_fish(0x8001),None);
     }
     #[test]
-    fn compressed_ancestry_uses_two_coordinates_not_three_sparse_entries() {
-        let mut a = JiggleRemeshTuning::default();
-        a.body_details.0[3..6].copy_from_slice(&[0.1, 0.3, 0.6]);
-        let wire = BodyWire::from_tuning(a);
-        assert!(wire.ancestry.is_some());
-        assert!(!wire.details.iter().any(|&(id,_)| (3..=5).contains(&id)));
-        let encoded = wire.encode(4).unwrap();
-        assert!(encoded.starts_with("4z3"));
-        assert_eq!(encoded.len(), 18); // 9-byte header + 2-byte ancestry = 15 chars + z3 + color
-        let decoded = BodyWire::decode(encoded.as_bytes()).unwrap().1.to_tuning();
-        let d = &decoded.body_details.0[3..6];
-        assert!((d.iter().sum::<f32>() - 1.0).abs() < 0.0001);
-        for i in 0..3 { assert!((d[i] - a.body_details.0[3+i]).abs() <= 1.0 / 63.0); }
-        a.body_details.0[3..6].copy_from_slice(&[0.2, 0.6, 1.2]);
-        // Input is clamped to [0,1] before creating barycentric coordinates.
-        let second = BodyWire::from_tuning(a).encode(4).unwrap();
-        assert!(BodyWire::decode(second.as_bytes()).is_some());
-    }
-    #[test]
-    fn neutral_and_scaled_equal_ancestry_require_zero_extra_bits() {
-        let mut a = JiggleRemeshTuning::default();
-        a.body_details.0[3..6].copy_from_slice(&[0.7, 0.7, 0.7]);
-        assert_eq!(BodyWire::from_tuning(a), BodyWire::neutral());
-        a.body_details.0[3..6].copy_from_slice(&[0.0, 0.0, 0.0]);
-        assert_eq!(BodyWire::from_tuning(a), BodyWire::neutral());
-        assert_eq!(BodyWire::neutral().encode(2).unwrap().len(), 15);
-    }
-    #[test]
-    fn rejects_obsolete_z2_payloads() {
-        let payload = BodyWire::neutral().payload();
-        let old = format!("4z2{}", encode64(&payload));
-        assert!(BodyWire::decode(old.as_bytes()).is_none());
-    }
-    #[test]
-    fn rejects_individual_ancestry_entries_in_current_format() {
-        let mut payload = BodyWire::neutral().payload();
-        payload.extend_from_slice(&((3u16 << 6) | 31u16).to_be_bytes());
-        let bad = format!("4z3{}", encode64(&payload));
-        assert!(BodyWire::decode(bad.as_bytes()).is_none());
-    }
-    #[test]
-    fn reject_non_simplex_or_noncanonical_ancestry() {
-        let mut a = JiggleRemeshTuning::default();
-        a.body_details.0[3] = 1.0;
-        let mut raw = BodyWire::from_tuning(a).payload();
-        raw[9] = 63 << 2;
-        raw[10] = 1 << 4; // 63+1 exceeds simplex
-        assert!(BodyWire::decode(format!("4z3{}", encode64(&raw)).as_bytes()).is_none());
-        raw[9] = 0;
-        raw[10] = 1; // noncanonical padding
-        assert!(BodyWire::decode(format!("4z3{}", encode64(&raw)).as_bytes()).is_none());
-    }
-    #[test]
-    fn body_neutral_and_sparse_roundtrip() {
+    fn body_roundtrip() {
         let neutral = BodyWire::neutral();
-        let wire = neutral.encode(2).unwrap();
-        assert_eq!(wire.len(), 15);
-        assert_eq!(BodyWire::decode(wire.as_bytes()), Some((2, neutral.clone())));
-        assert!(neutral.to_tuning().body_shape.is_neutral());
-        let mut t = JiggleRemeshTuning::default();
-        t.breast_size = 1.2;
-        t.body_details.0[15] = 0.4;
-        t.body_details.0[DETAIL_COUNT - 1] = 1.0;
-        let encoded = BodyWire::from_tuning(t).encode(4).unwrap();
-        let (_, decoded) = BodyWire::decode(encoded.as_bytes()).unwrap();
-        assert!(decoded.to_tuning().breast_size > 1.0);
-        assert!(decoded.to_tuning().body_details.0[15] > 0.3);
-        assert!(decoded.to_tuning().body_details.0[DETAIL_COUNT - 1] > 0.95);
-        let mut broken = encoded.into_bytes();
-        broken.pop();
-        assert!(BodyWire::decode(&broken).is_none());
+        let wire = neutral.encode(2);
+        assert_eq!(wire.len(), 14);
+        assert_eq!(BodyWire::decode(wire.as_bytes()), Some((2, neutral)));
+        assert_eq!(neutral.to_tuning(), JiggleRemeshTuning::default());
+        let tuning = JiggleRemeshTuning {
+            body_shape: BodyShapeParams { muscle: 0.1, weight: 0.9, height: 0.7, belly: 0.4, waist: 0.2, hips: 0.8, thighs: 0.3, age: 0.6 },
+            breast_size: 1.2,
+            glute_size: -1.0,
+            breast_shape: 0.75,
+        };
+        let encoded = BodyWire::from_tuning(tuning).encode(4);
+        let decoded = BodyWire::decode(encoded.as_bytes()).unwrap().1.to_tuning();
+        assert!((decoded.body_shape.muscle - 0.1).abs() < 0.01);
+        assert!((decoded.body_shape.weight - 0.9).abs() < 0.01);
+        assert!((decoded.body_shape.height - 0.7).abs() < 0.01);
+        let (sent, got) = (tuning.body_shape, decoded.body_shape);
+        for (a, b) in [(sent.belly, got.belly), (sent.waist, got.waist), (sent.hips, got.hips),
+            (sent.thighs, got.thighs), (sent.age, got.age), (tuning.breast_shape, decoded.breast_shape)] {
+            assert!((a - b).abs() < 0.01);
+        }
+        assert!((decoded.breast_size - 1.2).abs() < 0.05);
+        assert!((decoded.glute_size + 1.0).abs() < 0.05);
+    }
+    #[test]
+    fn centered_age_preserves_slider_steps_and_filters_young_profiles() {
+        for step in 0..=AGE_STEPS {
+            let age = f32::from(step) / f32::from(AGE_STEPS);
+            let tuning = JiggleRemeshTuning {
+                body_shape: BodyShapeParams { age, ..Default::default() },
+                ..Default::default()
+            };
+            let encoded = BodyWire::from_tuning(tuning).encode(4);
+            assert!(encoded.starts_with("4z6"));
+            let mut wire = BodyWire::decode(encoded.as_bytes()).unwrap().1;
+            let received = wire.to_tuning().body_shape;
+            assert_eq!(received.is_young(), age < 0.5);
+            assert_eq!(received.age, age);
+            if received.is_young() {
+                for index in [3, 4, 5, 10] { wire.channels[index] = 63; }
+                assert_eq!(wire.to_tuning(), JiggleRemeshTuning { body_shape: received, ..Default::default() });
+            }
+        }
+        let mut typed = JiggleRemeshTuning::default();
+        typed.body_shape.age = 0.499;
+        assert!(BodyWire::from_tuning(typed).to_tuning().body_shape.is_young());
+    }
+    #[test]
+    fn body_rejects_truncated_and_older_formats() {
+        let encoded = BodyWire::neutral().encode(4);
+        assert!(BodyWire::decode(&encoded.as_bytes()[..encoded.len() - 1]).is_none());
+        assert!(BodyWire::decode(format!("{encoded}A").as_bytes()).is_none());
+        for tag in ["z2", "z3", "z4", "z5"] {
+            assert!(BodyWire::decode(encoded.replace(BODY_TAG, tag).as_bytes()).is_none());
+        }
+        assert!(BodyWire::decode(b"4z6ab*deAAAAAAA").is_none());
+        let mut invalid = BodyWire::neutral();
+        invalid.channels[AGE_CHANNEL] = AGE_STEPS + 1;
+        assert!(BodyWire::decode(invalid.encode(4).as_bytes()).is_none());
     }
 }

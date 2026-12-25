@@ -1,4 +1,5 @@
 //! Events.
+use crate::cgame::bleeding::HitBlood;
 use crate::cgame::player_presenter::{
     body_queue_model1_weapon, BodyQueueCopyState, EntityEvent, Ghoul2ServerCommand,
     PlayerPresenter, PresentationEvent, ET_BODY, MAX_CLIENTS, WP_SABER,
@@ -53,6 +54,11 @@ impl PlayerPresenter {
                 // Duplicate the persistent UV injuries with the corpse, then
                 // reset the live player's damage for its next spawn.
                 self.skin_gore.body_queue_copy(source_client, body_entity);
+                if self.wounded.remove(&source_client) {
+                    self.wounded.insert(body_entity);
+                } else {
+                    self.wounded.remove(&body_entity);
+                }
                 self.gore.retain(|mark| mark.entity != body_entity);
                 for mark in &mut self.gore {
                     if mark.entity == source_client {
@@ -106,6 +112,7 @@ impl PlayerPresenter {
                 source.ghoul2_weapon = None;
                 self.thrown_sabers.remove(&source_client);
                 self.skin_gore.clear_entity(source_client);
+                self.wounded.remove(&source_client);
                 self.gore.retain(|mark| mark.entity != source_client);
                 self.pending_gore.retain(|hit| hit.entity != source_client);
                 self.saber_gore_hits.retain(|attacker, hit| *attacker != source_client && hit.target != source_client);
@@ -140,6 +147,7 @@ impl PlayerPresenter {
                 self.force_gesture_anim.remove(&entity);
                 self.last_gpu.remove(&entity);
                 self.skin_gore.clear_entity(entity);
+                self.wounded.remove(&entity);
                 self.gore.retain(|mark| mark.entity != entity);
                 self.pending_gore.retain(|hit| hit.entity != entity);
                 self.saber_gore_hits.retain(|attacker, hit| *attacker != entity && hit.target != entity);
@@ -158,9 +166,12 @@ impl PlayerPresenter {
         &mut self,
         event: &PresentationEvent,
         current_time: i32,
-        mechanical_saber_hit: bool,
+        blood: &HitBlood,
     ) {
         self.observe_impulse_event(event);
+        if let Some(victim) = blood.wound.and_then(|wound| wound.victim) {
+            self.wounded.insert(victim);
+        }
         let state = &event.state;
         let until = event.server_time.saturating_add(1000);
         match event.event {
@@ -224,11 +235,11 @@ impl PlayerPresenter {
                 return;
             }
             EntityEvent::EV_GHOUL2_MARK => {
-                self.add_gore_mark(event);
+                self.add_gore_mark(event, blood.bloodless);
                 return;
             }
             EntityEvent::EV_SABER_HIT => {
-                self.note_saber_gore_hit(event, current_time, mechanical_saber_hit);
+                self.note_saber_gore_hit(event, current_time, blood.bloodless);
                 return;
             }
             EntityEvent::EV_PAIN
@@ -254,7 +265,7 @@ impl PlayerPresenter {
             EntityEvent::EV_MISSILE_HIT | EntityEvent::EV_MISSILE_MISS
                 if state.field_i32("trickedentindex").unwrap_or(0) != 0 =>
             {
-                self.add_gore_mark(event);
+                self.add_gore_mark(event, blood.bloodless);
                 return;
             }
             EntityEvent::EV_BODYFADE => {

@@ -594,7 +594,7 @@ impl Renderer {
                 .speedometer
                 .as_ref()
                 .is_some_and(|ui| !ui.graph_pics.is_empty())
-            || self.ui_state.crosshair.image != 0
+            || self.ui_state.crosshair.image_index().is_some()
             || self.ui_state.force_select.is_some()
             || self.ui_state.weapon_select.is_some()
             || self.ui_state.inventory_select.is_some()
@@ -3661,16 +3661,16 @@ pub(in crate::renderer) fn load_ui_proportional_font(
     (texture, metrics)
 }
 
-/// Clean UI font for the scoreboard and kill feed: a packaged
-/// `fonts/ui_clean.ttf`/`.otf` when present, else Segoe UI Semibold, Segoe UI
-/// or Arial from the system. `None` keeps those surfaces on the JKA font.
+/// Clean UI font for the menus, scoreboard and kill feed: the Noto Sans that
+/// dinurdo-assets.pk4 ships. Without that pack: Segoe UI Semibold, Segoe UI or
+/// Arial from the system. `None` keeps those surfaces on the JKA font.
 pub(in crate::renderer) fn load_ui_clean_font(
     base: &Path,
     game: Option<&Path>,
 ) -> (TextureData, Option<ui::ProportionalFont>) {
     const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
     let mut assets = AssetSearchPath::open_game(base, game).ok();
-    let packaged = ["fonts/ui_clean.ttf", "fonts/ui_clean.otf"].into_iter().filter_map(|path| {
+    let packaged = ["fonts/NotoSans-Regular.ttf"].into_iter().filter_map(|path| {
         let bytes = assets.as_mut()?.read(path, MAX_FONT_BYTES).ok().flatten()?.bytes;
         Some((path.to_owned(), bytes))
     });

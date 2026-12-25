@@ -206,7 +206,6 @@ pub(crate) mod killfeed_cvars;
 pub(crate) mod history_cvars;
 pub(crate) mod jiggle_cvars;
 pub(crate) mod jiggle_bounds_cvars;
-pub(crate) mod anny_cvars;
 pub(crate) mod material_cvars;
 mod media;
 pub(crate) mod movement_cvars;
@@ -330,7 +329,6 @@ pub(crate) fn cvar_definitions() -> &'static [&'static CvarDefinition] {
         definitions.extend(material_cvars::DEFINITIONS.iter());
         definitions.extend(jiggle_cvars::DEFINITIONS.iter());
         definitions.extend(jiggle_bounds_cvars::DEFINITIONS.iter());
-        definitions.extend(anny_cvars::DEFINITIONS.iter());
         definitions.extend(killfeed_cvars::DEFINITIONS.iter());
         definitions.extend(history_cvars::DEFINITIONS.iter());
         definitions.extend(chat_translate_cvars::DEFINITIONS.iter());
@@ -703,7 +701,7 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(cvar_registry().archived().count(), 416);
+        assert_eq!(cvar_registry().archived().count(), 415);
         assert!(cvar_registry().find("cg_remoteSmoothing").is_none());
         let smooth = cvar_registry().find("cg_smoothClients").unwrap();
         assert_eq!(smooth.entry.default, "1");

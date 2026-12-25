@@ -69,7 +69,7 @@ video_cvars! {
     |app| { app.mark_config_dirty(); app.publish_ui(); };
 
     DRAW_FPS, APP_DRAW_FPS, "cg_drawFPS", "1", "0..2047 bitmask",
-    "Performance overlay sections (add together): 1 FPS counter, 2 frame card, 4 large frame graph, 8 client and effects, 16 threads, 32 renderer counters, 64 present mode, 128 breakdown, 256 system, 512 resolution, 1024 input latency. Levels: 2 basic, 1474 full, 1534 developer. 2, 32 and 128 turn GPU timing on while shown. 64 and 1024 run a Windows trace that may need admin. Window/freeze: cg_drawFPSWindow, cg_drawFPSFreeze.",
+    "Performance overlay sections (add together): 1 FPS counter, 2 frame card, 4 large frame graph, 8 client and effects, 16 threads, 32 renderer counters, 64 present mode, 128 breakdown, 256 scene, 512 resolution, 1024 input latency. Levels: 2 basic, 1474 full, 1534 developer. 2, 32 and 128 turn GPU timing on while shown. 64 and 1024 run a Windows trace that may need admin. Window/freeze: cg_drawFPSWindow, cg_drawFPSFreeze.",
     CvarType::Int { min: 0, max: 2047 }, Int, draw_fps, |value: i32| crate::performance::overlay::sanitize(value as u16),
     |app| { app.mark_config_dirty(); app.publish_ui(); };
 

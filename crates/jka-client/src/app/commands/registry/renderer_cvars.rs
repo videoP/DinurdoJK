@@ -6429,7 +6429,7 @@ app_cvars! {
     }
 
     APP_R_SABERMARKS {
-        runtime: CvarDef::new("r_saberMarks", "", "off|legacy|enhanced", "Saber/world contact effects: off, OpenJK-compatible marks, or a smooth heat-accumulating molten relief/sludge effect.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_sabermarks(app)), |app, value| App::cvar_set_r_sabermarks(app, APP_R_SABERMARKS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_sabermarks, None),
+        runtime: CvarDef::new("r_saberMarks", "", "off|legacy|enhanced", "Saber/world contact effects: off, OpenJK-compatible marks, or a white-hot cut with molten foam, drips and sparks that cools off.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_sabermarks(app)), |app, value| App::cvar_set_r_sabermarks(app, APP_R_SABERMARKS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_sabermarks, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
                     {

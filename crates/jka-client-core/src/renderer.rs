@@ -418,6 +418,8 @@ pub fn ponlai_sun_toward(hour: f32) -> [f64; 3] {
 }
 pub mod dive_lamp;
 pub mod ninja_blood;
+mod saber_melt;
+mod aurora;
 pub mod ninja_fire;
 pub mod ninja_hvol;
 pub mod ninja_snow_volume;
@@ -1238,6 +1240,8 @@ struct Renderer {
     river_promotion_claims: Vec<live_river::PromotionClaim>,
     river_promotion_active: u8,
     ninja_blood: ninja_blood::NinjaBloodState,
+    saber_melt: saber_melt::SaberMeltState,
+    aurora: aurora::AuroraState,
     ninja_fire: ninja_fire::NinjaFireState,
     ninja_snow_volume: ninja_snow_volume::NinjaSnowVolumeState,
     ninja_snow_berms: ninja_snow_berm::NinjaSnowBermState,

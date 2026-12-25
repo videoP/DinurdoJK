@@ -8,7 +8,7 @@ pub(super) fn version() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| super::super::cache_compat::fingerprint(&[
         b"direct-cache-v2", include_bytes!("direct_bake_cache.rs"), include_bytes!("lightmap_sun.rs"),
-        include_bytes!("lightmap_local.rs"), include_bytes!("adaptive_sun.rs"), include_bytes!("sky_transport.rs"),
+        include_bytes!("lightmap_local.rs"), include_bytes!("adaptive_sun.rs"), include_bytes!("sky_transport.rs"), include_bytes!("buried_luxels.rs"),
         include_bytes!("../static_ao/bvh.rs"), include_bytes!("../static_ao/adaptive_density.rs"),
     ]))
 }

@@ -15,6 +15,9 @@ pub(in crate::cgame::player_presenter) struct Ghoul2GpuMeshSource {
     pub(in crate::cgame::player_presenter) key: Arc<str>,
     pub(in crate::cgame::player_presenter) vertices: Arc<Vec<Ghoul2GpuVertex>>,
     pub(in crate::cgame::player_presenter) indices: Arc<Vec<u32>>,
+    /// The breast or glute size reshaped this surface: `vertices` is the smoother
+    /// version of it, also without jiggle.
+    pub(in crate::cgame::player_presenter) sized: bool,
 }
 
 /// Textures for an authored shader `animMap`/`oneShotAnimMap`, decoded once

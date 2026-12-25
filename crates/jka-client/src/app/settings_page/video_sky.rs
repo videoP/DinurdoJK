@@ -7,6 +7,7 @@ use crate::app::egui_menu::VideoSection;
 use crate::app::App;
 use crate::blue_water_environment::Settings as Sky;
 use crate::ui as u;
+use crate::ui::color_picker;
 use crate::ui::kit::Tone;
 use crate::ui::VideoSettings;
 
@@ -15,6 +16,11 @@ fn clock(time: f32) -> String {
     let hours = minutes / 60;
     let hh = hours % 12;
     format!("{}:{:02} {}", if hh == 0 { 12 } else { hh }, minutes % 60, if hours < 12 { "AM" } else { "PM" })
+}
+
+fn set_aurora_color(app: &mut App, cvar: &str, rgb: [f32; 3]) {
+    let [r, g, b] = color_picker::to_bytes(rgb);
+    let _ = app.set_console_cvar(cvar, &format!("{r:02x}{g:02x}{b:02x}"));
 }
 
 /// Place one moon axis by hand, starting the other from the automatic position.
@@ -103,6 +109,45 @@ impl App {
             "r_fastsky", &["Fastsky", "Vanilla", "Blue Water", "Space", "Ponlai (cached)"], sky_mode);
     }
 
+    fn aurora_rows(&self, rows: &mut Rows) {
+        use crate::aurora::{Look, Settings, PALETTES};
+        let aurora = &self.video.aurora;
+        rows.cvar_choice("Aurora", "Northern lights over any sky except Fastsky. Night shows them after dark.",
+            "r_aurora", &[("0", "Off"), ("1", "Night"), ("2", "Always")], &aurora.mode.to_string());
+        if aurora.mode == 0 { return; }
+        rows.cvar_choice("Aurora style", "Curtains: folded sheets with rays. Nimitz: bright bands across the sky. Arc: one soft ribbon. Each style keeps its own settings.",
+            "r_auroraStyle", &[("1", "Curtains"), ("2", "Nimitz"), ("3", "Arc")], &aurora.style.to_string());
+        let (look, d) = (aurora.look(), Look::DEFAULT);
+        let mut slider = |label, help, cvar, value, default, [min, max]: [f32; 2], step| {
+            rows.cvar_slider(label, help, cvar, value, min, max, step);
+            rows.set_default(Some(Value::Number(default)));
+        };
+        slider("Aurora brightness", "Brightness of the northern lights.", "r_auroraBrightness", look.brightness, d.brightness, [0.0, Settings::MAX_BRIGHTNESS], 0.05);
+        slider("Aurora speed", "0 is frozen, 1 is normal.", "r_auroraSpeed", look.speed, d.speed, [0.0, Settings::MAX_SPEED], 0.05);
+        slider("Aurora height", "How tall the rays are.", "r_auroraHeight", look.height, d.height, Settings::HEIGHT, 0.05);
+        slider("Aurora direction", "Turns the aurora around the sky, in degrees.", "r_auroraDirection", look.direction, d.direction, [0.0, 360.0], 1.0);
+        slider("Aurora horizon fade", "0 reaches the horizon; higher keeps the aurora overhead.", "r_auroraHorizon", look.horizon, d.horizon, [0.0, Settings::MAX_HORIZON], 0.01);
+        if aurora.style == 1 {
+            let d = Settings::default();
+            slider("Aurora amount", "From a few ribbons to a full sky.", "r_auroraAmount", aurora.amount, d.amount, [0.0, 1.0], 0.05);
+            slider("Aurora activity", "From calm arcs to a fast, rippling storm.", "r_auroraActivity", aurora.activity, d.activity, [0.0, 1.0], 0.05);
+            slider("Aurora ray sharpness", "From a soft glow to crisp streaks.", "r_auroraSharpness", aurora.sharpness, d.sharpness, [0.0, 1.0], 0.05);
+        }
+        slider("Aurora saturation", "From grey to vivid.", "r_auroraSaturation", look.saturation, d.saturation, [0.0, Settings::MAX_SATURATION], 0.05);
+        rows.dropdown(act(|app, value| if let Value::Index(k) = value { let _ = app.set_console_cvar("r_auroraPalette", &k.to_string()); }),
+            "Aurora colours", "Natural keeps the style's own colours. Custom adds a lower and an upper colour.",
+            "r_auroraPalette", &PALETTES, usize::from(look.palette));
+        rows.set_default(Some(Value::Index(0)));
+        if usize::from(look.palette) == PALETTES.len() - 1 {
+            rows.color(act(|app, value| if let Value::Color(rgb) = value { set_aurora_color(app, "r_auroraLowColor", rgb) }),
+                "Aurora lower colour", "Colour at the lower edge.", "r_auroraLowColor", color_picker::from_bytes(look.low), &[]);
+            rows.set_default(Some(Value::Color(color_picker::from_bytes(d.low))));
+            rows.color(act(|app, value| if let Value::Color(rgb) = value { set_aurora_color(app, "r_auroraHighColor", rgb) }),
+                "Aurora upper colour", "Colour at the top of the rays.", "r_auroraHighColor", color_picker::from_bytes(look.high), &[]);
+            rows.set_default(Some(Value::Color(color_picker::from_bytes(d.high))));
+        }
+    }
+
     pub(super) fn sky_rows(&self, rows: &mut Rows) -> (String, String) {
         if self.studio_graphics_native() {
             self.sky_mode_row(rows);
@@ -126,6 +171,7 @@ impl App {
         self.world_lighting_rows(rows, developer);
 
         self.sky_mode_row(rows);
+        self.aurora_rows(rows);
         self.sky_light_rows(rows, developer);
         let ponlai = v.sky_backend == 2 && v.fast_sky == 0 && !v.sky_fractal_override;
         let moon = v.sun_override || v.sky_backend == 1 || ponlai;

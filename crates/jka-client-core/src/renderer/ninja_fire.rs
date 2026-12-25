@@ -14,6 +14,7 @@ pub mod brush_collision;
 pub mod demo_bloom;
 pub mod embers;
 pub mod lava_embers;
+pub(in crate::renderer) mod saber_sparks;
 pub mod heat_haze;
 mod jet;
 pub use heat_haze::lava::{enabled as lava_haze_enabled, set_enabled as set_lava_haze_enabled,
@@ -1933,7 +1934,7 @@ impl FlameDraw {
 
 // Callers push validation first and memory second. Pop both in reverse order,
 // even if the inner scope has an error.
-fn resolve_scopes(
+pub(in crate::renderer) fn resolve_scopes(
     memory: wgpu::ErrorScopeGuard,
     validation: wgpu::ErrorScopeGuard,
 ) -> Result<(), String> {

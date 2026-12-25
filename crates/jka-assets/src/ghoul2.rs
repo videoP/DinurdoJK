@@ -3,6 +3,9 @@
 //! Layout and decode rules are ported from OpenJK's `mdx_format.h`,
 //! `tr_model.cpp`, and `MC_UnCompressQuat` in `qcommon/matcomp.cpp`.
 
+mod rotation_blend;
+pub use rotation_blend::ArmBlend;
+
 const MDXM_VERSION: i32 = 6;
 const MDXA_VERSION: i32 = 6;
 const MDXM_HEADER_SIZE: usize = 164;
@@ -823,6 +826,9 @@ struct Ghoul2BoneCalc {
     blend_old_frame: i32,
     blend_mode: bool,
     blend_lerp: f32,
+    /// The incoming animation when the blend began (see `rotation_blend`).
+    blend_incoming: Ghoul2BoneFrame,
+    arm_chain: Option<rotation_blend::ArmChain>,
 }
 
 impl Default for Ghoul2BoneCalc {
@@ -833,6 +839,8 @@ impl Default for Ghoul2BoneCalc {
             blend_old_frame: 0,
             blend_mode: false,
             blend_lerp: 0.0,
+            blend_incoming: Ghoul2BoneFrame::default(),
+            arm_chain: None,
         }
     }
 }
@@ -1028,6 +1036,9 @@ pub struct Ghoul2Animator {
     bone_anims: Vec<Ghoul2BoneAnim>,
     bone_angle_postmult: Vec<Option<Matrix3x4>>,
     bone_angle_replace: Vec<Option<Matrix3x4>>,
+    /// Bones from either upper arm down, where `arm_blend` applies.
+    arm_bones: Vec<bool>,
+    arm_blend: ArmBlend,
 }
 
 impl Ghoul2Animator {
@@ -1036,7 +1047,13 @@ impl Ghoul2Animator {
             bone_anims: (0..gla.num_bones()).map(Ghoul2BoneAnim::inactive).collect(),
             bone_angle_postmult: vec![None; gla.num_bones()],
             bone_angle_replace: vec![None; gla.num_bones()],
+            arm_bones: (0..gla.num_bones()).map(|bone| is_arm_bone(gla, bone)).collect(),
+            arm_blend: ArmBlend::default(),
         }
+    }
+
+    pub fn set_arm_blend(&mut self, mode: ArmBlend) {
+        self.arm_blend = mode;
     }
 
     pub fn bone_index(gla: &GlaAnimation, bone_name: &str) -> Option<usize> {
@@ -1440,6 +1457,7 @@ impl Ghoul2Animator {
             Ghoul2BoneCalc::default()
         };
 
+        let parent_arm = calc.arm_chain.take();
         let num_frames = i32::try_from(gla.num_frames).map_err(|_| "GLA frame count exceeds i32")?;
         let bone_anim = &mut self.bone_anims[bone_index];
         if bone_anim.flags & BONE_ANIM_BLEND != 0 {
@@ -1449,6 +1467,13 @@ impl Ghoul2Animator {
                 calc.blend_old_frame = bone_anim.blend_lerp_frame;
                 calc.blend_lerp = elapsed as f32 / bone_anim.blend_time as f32;
                 calc.blend_mode = true;
+                calc.blend_incoming = calc.frame;
+                if bone_anim.is_animating() {
+                    // A copy: sampling the past must not end a live override.
+                    let mut incoming = *bone_anim;
+                    g2_timing_model(&mut incoming, bone_anim.blend_start, num_frames,
+                        &mut calc.blend_incoming)?;
+                }
             } else {
                 calc.blend_mode = false;
             }
@@ -1476,18 +1501,26 @@ impl Ghoul2Animator {
             old_blend_matrix = lerp_matrix(blend_a, blend_b, old_backlerp, old_frontlerp);
         }
 
-        let mut local = if calc.frame.backlerp == 0.0 {
-            gla.decompress_bone(calc.frame.current_frame as usize, bone_index)?
-        } else {
-            let frontlerp = 1.0 - calc.frame.backlerp;
-            let new_matrix = gla.decompress_bone(calc.frame.new_frame as usize, bone_index)?;
-            let current_matrix = gla.decompress_bone(calc.frame.current_frame as usize, bone_index)?;
-            lerp_matrix(new_matrix, current_matrix, calc.frame.backlerp, frontlerp)
-        };
+        let mut local = sample_bone_frame(gla, &calc.frame, bone_index)?;
 
         if calc.blend_mode {
-            let blend_frontlerp = 1.0 - calc.blend_lerp;
-            local = lerp_matrix(local, old_blend_matrix, calc.blend_lerp, blend_frontlerp);
+            // Deliberate difference from OpenJK: its matrix lerp flips an arm
+            // that starts near 180 degrees from its target. Every other bone,
+            // and an arm with a closer target, still uses it.
+            let arm = if self.arm_bones[bone_index] && self.arm_blend != ArmBlend::OpenJk {
+                let incoming = sample_bone_frame(gla, &calc.blend_incoming, bone_index)?;
+                let base = &gla.skeleton[bone_index].base_pose;
+                rotation_blend::blend_arm(self.arm_blend, parent_arm.as_ref(), &old_blend_matrix,
+                    &incoming, &local, [base[0][3], base[1][3], base[2][3]], calc.blend_lerp)
+            } else {
+                None
+            };
+            if let Some((blended, chain)) = arm {
+                local = blended;
+                calc.arm_chain = Some(chain);
+            } else {
+                local = lerp_matrix(local, old_blend_matrix, calc.blend_lerp, 1.0 - calc.blend_lerp);
+            }
         }
 
         // OpenJK tr_ghoul2.cpp G2_TransformBone: BONE_ANGLES_REPLACE does NOT
@@ -1689,6 +1722,34 @@ fn g2_timing_model(
     validate_frame_index(inherited.current_frame, num_frames, "currentFrame")?;
     validate_frame_index(inherited.new_frame, num_frames, "newFrame")?;
     Ok(())
+}
+
+fn is_arm_bone(gla: &GlaAnimation, mut bone: usize) -> bool {
+    // Bounded by the bone count, so a malformed parent cycle still ends.
+    for _ in 0..gla.num_bones() {
+        let name = &gla.skeleton[bone].name;
+        if name.eq_ignore_ascii_case("rhumerus") || name.eq_ignore_ascii_case("lhumerus") {
+            return true;
+        }
+        match usize::try_from(gla.skeleton[bone].parent) {
+            Ok(parent) => bone = parent,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn sample_bone_frame(
+    gla: &GlaAnimation,
+    frame: &Ghoul2BoneFrame,
+    bone: usize,
+) -> Result<Matrix3x4, String> {
+    let current = gla.decompress_bone(frame.current_frame as usize, bone)?;
+    if frame.backlerp == 0.0 {
+        return Ok(current);
+    }
+    let new = gla.decompress_bone(frame.new_frame as usize, bone)?;
+    Ok(lerp_matrix(new, current, frame.backlerp, 1.0 - frame.backlerp))
 }
 
 fn lerp_matrix(a: Matrix3x4, b: Matrix3x4, a_weight: f32, b_weight: f32) -> Matrix3x4 {

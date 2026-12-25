@@ -100,8 +100,6 @@ const EVICT_AFTER_WRITTEN: u64 = 32 << 20;
 const RETIRE_ACTIVITY: u64 = 1 << 20;
 /// The count on disk is updated once per this much.
 const ACTIVITY_STEP: u64 = 1 << 20;
-/// Budget of a test build, whose cache only holds what the shared one lacks.
-const SHARED_READER_BYTES: u64 = 224 << 20;
 const ACTIVITY_FILE: &str = "gc.activity";
 const OWNER_PREFIX: &str = "fs-";
 /// A file's modification time is its last use, refreshed at most this often.
@@ -400,7 +398,7 @@ fn set_scan_priority(scanning: bool) {
 fn evict_oldest(dir: &Path, payloads: &Path) -> io::Result<()> {
     let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.gc");
     set_scan_priority(true);
-    let mut budget = if shared_directory().is_some() { SHARED_READER_BYTES } else { MAX_BYTES };
+    let mut budget = MAX_BYTES;
     let ages = dir.join(AGES_FILE);
     let since = fs::metadata(&ages).and_then(|meta| meta.modified())
         .or_else(|_| fs::write(&ages, b"").map(|()| SystemTime::now()))?;
@@ -538,20 +536,6 @@ fn directory() -> Option<&'static PathBuf> {
     }))
 }
 
-/// Another build's cache that this one may only read
-/// (`DINURDOJK_VK_PIPELINE_CACHE_SHARED`). Set together with [`directory`].
-fn shared_directory() -> Option<&'static PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    directory()?;
-    DIR.get_or_init(|| std::env::var_os("DINURDOJK_VK_PIPELINE_CACHE_SHARED").map(PathBuf::from)).as_ref()
-}
-
-/// The entry `name` of the shared cache, leaving even its age alone.
-fn read_shared(name: &str, max: usize) -> Option<(Vec<u8>, PayloadId, EntryKind)> {
-    let dir = shared_directory()?;
-    load_entry(&dir.join(name), &dir.join(PAYLOADS), max, false)
-}
-
 // Native binaries use driver-provided exact keys, not the legacy hash lookup.
 // Keep them in the same directory, payload store, checksum format and budget.
 // Callers generate names using only fixed prefixes and hex key bytes.
@@ -562,8 +546,7 @@ pub(super) fn binary_directory_available() -> bool {
 pub(super) fn read_binary_bounded(name: &str, max: usize) -> Option<Vec<u8>> {
     let _profile = super::pipeline_cache_progress::ShaderProfile::new("vk.binary_read_reconstruct");
     let dir = directory()?;
-    read_entry_bounded(&dir.join(name), &dir.join(PAYLOADS), max)
-        .or_else(|| read_shared(name, max)).map(|(data, _, _)| data)
+    read_entry_bounded(&dir.join(name), &dir.join(PAYLOADS), max).map(|(data, _, _)| data)
 }
 
 pub(super) fn write_binary(name: &str, data: &[u8]) -> io::Result<()> {
@@ -581,7 +564,6 @@ pub(super) fn write_binary(name: &str, data: &[u8]) -> io::Result<()> {
             }
             true
         }
-        None if read_shared(name, data.len()).is_some_and(|(old, _, _)| old == data) => return Ok(()),
         _ => false,
     };
     drop(compare);
@@ -698,8 +680,7 @@ pub(super) fn open(raw: &ash::Device, validation_key: [u8; 16], owner: Option<u6
     }
     let name = owned_name(owner, &format!("{:016x}{:016x}.bin", lanes[0], lanes[1]));
     let path = dir.join(&name);
-    let loaded = read_entry(&path, &dir.join(PAYLOADS))
-        .or_else(|| read_shared(&name, MAX_ENTRY_BYTES));
+    let loaded = read_entry(&path, &dir.join(PAYLOADS));
     let mut info = vk::PipelineCacheCreateInfo::default();
     if let Some((bytes, _, _)) = &loaded {
         info = info.initial_data(bytes);

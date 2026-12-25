@@ -1538,6 +1538,7 @@ impl PlayerPresenter {
         // its first frame, then Rapier freezes that skinning pose internally.
         let rapier_corpse = corpse_ragdoll_requested && self.ragdolls.active();
         let anim_blend = super::animation_blend_enabled();
+        runtime.animation.animator.set_arm_blend(super::swing_transition::arm_blend());
         let swing_fix = if anim_blend { super::saber_swing_fix() } else { 0 };
         let swing_eligible = jk2_version.is_none() && model.humanoid && entity.entity_type == ET_PLAYER
             && entity.state.field_i32("weapon") == Some(WP_SABER)
@@ -1548,8 +1549,9 @@ impl PlayerPresenter {
         let previous_anims = runtime.animation.client_animation_ids();
         let next_anims = (entity.state.field_i32("legsAnim").unwrap_or(0),
             entity.state.field_i32("torsoAnim").unwrap_or(0));
-        let swing_boundary = swing_eligible
-            && super::swing_transition::split_boundary(previous_anims, next_anims)
+        let spine_switched = runtime.spine_transition.correction_switched(
+            super::swing_transition::spine_corrected(previous_anims, next_anims));
+        let swing_boundary = swing_eligible && spine_switched
             && (jka_assets::animation::is_saber_animation(previous_anims.1)
                 || jka_assets::animation::is_saber_animation(next_anims.1));
         let swing_blend_ms = if jka_assets::animation::is_flipping_animation(previous_anims.1)
@@ -2182,7 +2184,7 @@ impl PlayerPresenter {
                 impulse_ragdoll.map(|impulse| impulse.seed_velocity),
                 current_time,
             )?;
-            if crate::ninja_blood::enabled() && !jk2_body {
+            if crate::ninja_blood::enabled() && !jk2_body && self.wounded.contains(&entity.number) {
                 // NinjaLive_BloodOrb2 selects calf_l/calf_r from the skeletal mesh.
                 let calves = [("calf_l", "ltibia"), ("calf_r", "rtibia")].map(|(name, jka)| {
                     let index = Ghoul2Animator::bone_index(&model.gla, name)

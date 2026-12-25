@@ -435,8 +435,7 @@ pub struct App {
     /// Head-look control from cursor position on the Studio stage (-1..1).
     profile_studio_head_look: [f32; 2],
     /// Animated JKA-space anchors: head, face, back, hands, fitted breast/glute centers.
-    profile_studio_world_anchors: [Option<[f32; 3]>; 7],
-    profile_body_highlight: Option<String>,
+    profile_studio_world_anchors: [Option<[f32; 3]>; 5],
     /// Stage-anchored cosmetic chooser (0 closed, jaPRO groups 1..=3).
     profile_studio_cosmetic_group: u8,
     profile_studio_show_saber: bool,
@@ -447,7 +446,7 @@ pub struct App {
     /// Selected model/skin shown in Profile until exit commits the model cvar once.
     profile_model_staged: Option<String>,
     /// Settings-page thumbnails of the `gfx/2d/crosshair{a..j}` image crosshairs,
-    /// keyed by `cg_crosshairImage` (1..=10).
+    /// keyed by letter (1 = `a` .. 10 = `j`).
     crosshair_image_textures: HashMap<u8, egui::TextureHandle>,
     profile_name_input: String,
     /// Debounced force-power preview request: (power index, last click time).

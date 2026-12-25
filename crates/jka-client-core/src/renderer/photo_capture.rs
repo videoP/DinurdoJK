@@ -653,6 +653,7 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
     source.set_ninja_fire_scene(snap.ninja_fire.clone(), snap.weather_server_time_ms);
     source.install_ninja_fire_capture_state(&scene.fire);
     source.set_ninja_blood_scene(snap.ninja_blood.clone());
+    source.set_saber_melt_scene(snap.saber_melt.clone());
         source.vanilla_wake_mode = snap.vanilla_wake_mode;
     source.vanilla_wake_contacts = Arc::clone(&snap.vanilla_wake_contacts);
     source.river_actors = Arc::clone(&snap.ocean_actors);

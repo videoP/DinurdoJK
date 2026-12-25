@@ -407,6 +407,11 @@ impl AtmosphereRenderer {
         if !self.baked.active || !self.baked.panorama_clouds_only || !self.clouds.panorama_enabled() { return false; }
         self.clouds.panorama_display().is_some_and(|(_, group)| self.baked.bind_panorama(pass, group, portal))
     }
+    /// The cached cloud panorama while it is drawn: what lies behind it reads its coverage.
+    pub fn cloud_panorama(&self) -> Option<(&wgpu::BindGroupLayout, &wgpu::BindGroup)> {
+        if !self.baked.active || !self.clouds_active || !self.clouds.panorama_enabled() { return None; }
+        self.clouds.panorama_display()
+    }
     pub fn bind_portal<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) -> bool {
         if !self.baked.active { return false; }
         if self.clouds.panorama_enabled() {

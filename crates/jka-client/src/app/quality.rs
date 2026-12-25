@@ -101,6 +101,7 @@ impl QualityPreset {
                     "r_ambientOcclusion" => *value = "2",
                     "cg_shadows" => *value = "2",
                     "r_grass" => *value = "1",
+                    "r_saberMarks" => *value = "enhanced",
                     "r_reflectionQuality" => *value = "low",
                     "r_glow" => *value = "authored",
                     "fx_physics" => *value = "2",
@@ -196,6 +197,7 @@ impl QualityPreset {
                 ("r_cloudShadows", "0"),
                 ("r_grass", "0"),
                 ("r_ocean", "0"),
+                ("r_saberMarks", "legacy"),
                 ("r_oceanUpdates", "24"),
                 ("r_footprints", "off"),
                 ("r_reflectionQuality", "off"),
@@ -245,6 +247,7 @@ impl QualityPreset {
                 ("r_cloudShadows", "1"),
                 ("r_grass", "0"),
                 ("r_ocean", "0"),
+                ("r_saberMarks", "legacy"),
                 ("r_oceanUpdates", "30"),
                 ("r_footprints", "2d"),
                 ("r_reflectionQuality", "legacy"),
@@ -497,6 +500,16 @@ mod tests {
                     "{} changed its authored {name} value", preset.label());
             }
             assert_eq!(settings.iter().filter(|(name, _)| *name == "r_dlss").count(), 1);
+        }
+    }
+
+    #[test]
+    fn enhanced_saber_marks_start_at_medium() {
+        for (preset, expected) in [
+            (QualityPreset::Shitter, "legacy"), (QualityPreset::Minimal, "legacy"), (QualityPreset::Low, "legacy"),
+            (QualityPreset::Medium, "enhanced"), (QualityPreset::High, "enhanced"), (QualityPreset::Ultra, "enhanced"),
+        ] {
+            assert!(preset.settings().contains(&("r_saberMarks", expected)), "{}", preset.label());
         }
     }
 

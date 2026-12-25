@@ -26,7 +26,6 @@
 //! - CurlNoiseForce strength: grows with wind speed and gust strength, up to
 //!   the authored value in a gale (`curl_scale`).
 //! - `r_snowFlakeBatch`: one simulated flake is drawn several times, clustered.
-//! - `r_snowFlakeCull`: a compute pass lists the flakes in view each frame.
 use crate::camera::Camera;
 use crate::pipeline_jobs::{hash_config, PipelineJobKey, PipelineJobManager};
 use crate::slang_runtime::Stage;
@@ -36,9 +35,8 @@ use jka_ninja::SnowLevel;
 
 const PARTICLE_BYTES: u64 = 64;
 const PARAMS_BYTES: u64 = 96;
-const ARGS_BYTES: u64 = 52;
+const ARGS_BYTES: u64 = 40;
 const DRAW_BYTES: u64 = 64;
-const CULL_ARGS_BYTES: u64 = 16;
 /// Particle pool step; the pool grows with `r_snowFlakeDensity` (`capacity_for`).
 const CAPACITY_STEP: u32 = 65_536;
 /// What the two levels author differently on the host side.
@@ -72,12 +70,10 @@ const EMITTER_SEED: u32 = 0x5b1a_7c3d;
 const UPDATE_ARGS: u64 = 0;
 const SPAWN_ARGS: u64 = 12;
 const DRAW_ARGS: u64 = 24;
-const CULL_DISPATCH_ARGS: u64 = 40;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Sorted bindings per group, for the Slang binding remap.
 const SIM_GROUPS: &[&[u32]] = &[&[0, 1, 2, 3, 4, 5, 6, 7], &[0]];
-const DRAW_GROUPS: &[&[u32]] = &[&[0, 1, 2, 3, 4], &[0, 1, 2, 3, 7]];
-const CULL_GROUPS: &[&[u32]] = &[&[0, 1, 2, 3, 4], &[0, 1, 4, 5, 6]];
+const DRAW_GROUPS: &[&[u32]] = &[&[0, 1, 2, 3, 4], &[0, 1, 2, 7]];
 
 /// Live flakes at SpawnRate x density x the longest lifetime (.5 s), plus room
 /// for a long frame of births, in whole steps.
@@ -103,16 +99,6 @@ fn curl_scale(level: SnowLevel, wind: crate::ocean::OceanWind, seconds: f32) -> 
     ((0.5 + speed * (0.3 + wind.gust)) / values(level).curl_swirl_mps).clamp(0.015, 1.0)
 }
 
-/// The cull pass's visible-flake list, one index per simulated flake.
-fn visible_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Ninja snow blizzard visible"),
-        size: u64::from(capacity) * 4,
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    })
-}
-
 fn particle_buffers(device: &wgpu::Device, capacity: u32) -> [wgpu::Buffer; 2] {
     ["Ninja snow blizzard particles A", "Ninja snow blizzard particles B"].map(|label| {
         device.create_buffer(&wgpu::BufferDescriptor {
@@ -127,7 +113,7 @@ fn particle_buffers(device: &wgpu::Device, capacity: u32) -> [wgpu::Buffer; 2] {
 #[allow(clippy::too_many_arguments)]
 fn draw_groups(
     device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffers: &[wgpu::Buffer; 2], draw_uniform: &wgpu::Buffer,
-    weather_height: &wgpu::TextureView, air_gaps: &wgpu::TextureView, visible: &wgpu::Buffer,
+    weather_height: &wgpu::TextureView, air_gaps: &wgpu::TextureView,
 ) -> [wgpu::BindGroup; 2] {
     std::array::from_fn(|index| device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Ninja snow blizzard sprites"),
@@ -136,26 +122,7 @@ fn draw_groups(
             wgpu::BindGroupEntry { binding: 0, resource: buffers[index].as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: draw_uniform.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(weather_height) },
-            wgpu::BindGroupEntry { binding: 3, resource: visible.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(air_gaps) },
-        ],
-    }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cull_groups(
-    device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffers: &[wgpu::Buffer; 2], draw_uniform: &wgpu::Buffer,
-    counters: &wgpu::Buffer, visible: &wgpu::Buffer, cull_args: &wgpu::Buffer,
-) -> [wgpu::BindGroup; 2] {
-    std::array::from_fn(|index| device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Ninja snow blizzard cull"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: buffers[index].as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: draw_uniform.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: counters.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: visible.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 6, resource: cull_args.as_entire_binding() },
         ],
     }))
 }
@@ -165,12 +132,6 @@ struct SimPipelines {
     update: wgpu::ComputePipeline,
     spawn: wgpu::ComputePipeline,
     end: wgpu::ComputePipeline,
-}
-
-struct DrawPipelines {
-    sprites: wgpu::RenderPipeline,
-    /// None when it failed to compile: every flake is drawn.
-    cull: Option<wgpu::ComputePipeline>,
 }
 
 enum Slot<T> {
@@ -228,17 +189,6 @@ fn build_sim(
     })
 }
 
-fn build_cull(device: &wgpu::Device, source: &str, layout: &wgpu::PipelineLayout) -> Result<wgpu::ComputePipeline, String> {
-    let module = crate::renderer::prepare_slang_stage(
-        device, source, "bz_cull", Stage::Compute, &Default::default(), CULL_GROUPS, (64, 1, 1),
-    )?;
-    let cache = crate::pipeline_cache::get();
-    scoped(device, true, || device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("bz_cull"), layout: Some(layout), module: &module, entry_point: Some("bz_cull"),
-        compilation_options: Default::default(), cache: cache.as_ref(),
-    }))
-}
-
 fn build_draw(
     device: &wgpu::Device, source: &str, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, samples: u32,
 ) -> Result<wgpu::RenderPipeline, String> {
@@ -259,7 +209,7 @@ fn build_draw(
         label: Some("Ninja snow blizzard sprites"),
         layout: Some(layout),
         vertex: wgpu::VertexState { module: &vs, entry_point: Some("bz_vs"), compilation_options: Default::default(), buffers: &[] },
-        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, cull_mode: None, ..Default::default() },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: Some(false),
@@ -286,8 +236,6 @@ pub struct BlizzardSystem {
     sim_pipeline_layout: wgpu::PipelineLayout,
     args_pipeline_layout: wgpu::PipelineLayout,
     draw_pipeline_layout: wgpu::PipelineLayout,
-    cull_pipeline_layout: wgpu::PipelineLayout,
-    cull_layout: wgpu::BindGroupLayout,
     curl: wgpu::TextureView,
     wrap: wgpu::Sampler,
     buffers: [wgpu::Buffer; 2],
@@ -303,16 +251,10 @@ pub struct BlizzardSystem {
     air_gaps: wgpu::TextureView,
     /// Particles each pool buffer holds.
     capacity: u32,
-    visible: wgpu::Buffer,
-    cull_args: wgpu::Buffer,
-    cull_groups: [wgpu::BindGroup; 2],
-    /// `r_snowFlakeBatch` and `r_snowFlakeCull`.
+    /// `r_snowFlakeBatch`.
     batch: u32,
-    cull: bool,
-    /// This frame draws the cull pass's list.
-    culling: bool,
     sim: Slot<SimPipelines>,
-    draw: Slot<DrawPipelines>,
+    draw: Slot<wgpu::RenderPipeline>,
     format: wgpu::TextureFormat,
     samples: u32,
     /// Buffer the last tick wrote (what the sprites draw).
@@ -370,18 +312,10 @@ impl BlizzardSystem {
                     sample_type: wgpu::TextureSampleType::Float { filterable: false },
                     view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
                 }),
-                entry(3, v, storage_ty(true)),
                 entry(7, v, wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: false },
                     view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false,
                 }),
-            ],
-        });
-        let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Ninja snow blizzard cull"),
-            entries: &[
-                entry(0, c, storage_ty(true)), entry(1, c, uniform_ty()), entry(4, c, storage_ty(true)),
-                entry(5, c, storage_ty(false)), entry(6, c, storage_ty(false)),
             ],
         });
         let pipeline_layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(
@@ -390,7 +324,6 @@ impl BlizzardSystem {
         let sim_pipeline_layout = pipeline_layout("Ninja snow blizzard simulation", &[Some(&sim_layout)]);
         let args_pipeline_layout = pipeline_layout("Ninja snow blizzard bookkeeping", &[Some(&sim_layout), Some(&args_layout)]);
         let draw_pipeline_layout = pipeline_layout("Ninja snow blizzard sprites", &[Some(camera_layout), Some(&draw_layout)]);
-        let cull_pipeline_layout = pipeline_layout("Ninja snow blizzard cull", &[Some(camera_layout), Some(&cull_layout)]);
 
         if assets.curl16.len() != 16 * 16 * 16 * 8 {
             return Err(format!("TilingCurl16 expected {} bytes, got {}", 16 * 16 * 16 * 8, assets.curl16.len()));
@@ -436,11 +369,7 @@ impl BlizzardSystem {
         let draw_uniform = make("Ninja snow blizzard draw", DRAW_BYTES, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         queue.write_buffer(&args, 0, &[0u8; ARGS_BYTES as usize]);
         queue.write_buffer(&draw_uniform, 0, &[0u8; DRAW_BYTES as usize]);
-        let visible = visible_buffer(device, capacity);
-        let cull_args = make("Ninja snow blizzard cull indirect", CULL_ARGS_BYTES,
-            storage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST);
-        let draw_groups = draw_groups(device, &draw_layout, &buffers, &draw_uniform, weather_height, air_gaps, &visible);
-        let cull_groups = cull_groups(device, &cull_layout, &buffers, &draw_uniform, &counters, &visible, &cull_args);
+        let draw_groups = draw_groups(device, &draw_layout, &buffers, &draw_uniform, weather_height, air_gaps);
         let args_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Ninja snow blizzard arguments"),
             layout: &args_layout,
@@ -454,7 +383,7 @@ impl BlizzardSystem {
             level, assets, sim_layout, sim_pipeline_layout, args_pipeline_layout, draw_pipeline_layout, curl, wrap,
             buffers, counters, args, params, draw_uniform, sim_groups, args_group, draw_groups,
             draw_layout, weather_height: weather_height.clone(), air_gaps: air_gaps.clone(), capacity,
-            cull_pipeline_layout, cull_layout, visible, cull_args, cull_groups, batch: 1, cull: false, culling: false,
+            batch: 1,
             sim: Slot::Pending, draw: Slot::Pending, format, samples,
             current: 0, ticked: false, previous_owner: None, pending: 0.0, tick: 0, queued: false, reset: true,
         })
@@ -483,13 +412,12 @@ impl BlizzardSystem {
             device, &self.sim_layout, &self.params, &self.buffers, &self.counters, &self.curl, &self.wrap, weather_height, air_gaps,
         );
         self.draw_groups = draw_groups(
-            device, &self.draw_layout, &self.buffers, &self.draw_uniform, weather_height, air_gaps, &self.visible,
+            device, &self.draw_layout, &self.buffers, &self.draw_uniform, weather_height, air_gaps,
         );
     }
 
-    /// Flakes drawn per simulated flake, and whether to draw only those in view.
-    pub fn set_strategy(&mut self, batch: u32, cull: bool) {
-        self.cull = cull;
+    /// Flakes drawn per simulated flake.
+    pub fn set_batch(&mut self, batch: u32) {
         if batch != self.batch {
             // The drawn instance count follows the next tick, so restart.
             self.batch = batch.max(1);
@@ -509,12 +437,8 @@ impl BlizzardSystem {
             device, &self.sim_layout, &self.params, &self.buffers, &self.counters, &self.curl, &self.wrap,
             &self.weather_height, &self.air_gaps,
         );
-        self.visible = visible_buffer(device, capacity);
         self.draw_groups = draw_groups(
-            device, &self.draw_layout, &self.buffers, &self.draw_uniform, &self.weather_height, &self.air_gaps, &self.visible,
-        );
-        self.cull_groups = cull_groups(
-            device, &self.cull_layout, &self.buffers, &self.draw_uniform, &self.counters, &self.visible, &self.cull_args,
+            device, &self.draw_layout, &self.buffers, &self.draw_uniform, &self.weather_height, &self.air_gaps,
         );
         self.suspend();
     }
@@ -568,7 +492,7 @@ impl BlizzardSystem {
         }
         if matches!(self.draw, Slot::Pending) {
             let key = PipelineJobKey::new("snow blizzard draw", 0, hash_config(&(self.level, self.format, self.samples)));
-            match jobs.take_ready::<Result<DrawPipelines, String>>(key) {
+            match jobs.take_ready::<Result<wgpu::RenderPipeline, String>>(key) {
                 Some(Ok(pipelines)) => self.draw = Slot::Ready(pipelines),
                 Some(Err(error)) => {
                     log::warn!("[NINJA SNOW] {:?} particle sprites unavailable ({error})", self.level);
@@ -578,15 +502,8 @@ impl BlizzardSystem {
                     let device = device.clone();
                     let source = self.assets.draw;
                     let layout = self.draw_pipeline_layout.clone();
-                    let cull_layout = self.cull_pipeline_layout.clone();
                     let (format, samples) = (self.format, self.samples);
-                    jobs.request(key, "snow blizzard sprites", move || build_draw(&device, source, &layout, format, samples)
-                        .map(|sprites| DrawPipelines {
-                            sprites,
-                            cull: build_cull(&device, source, &cull_layout)
-                                .map_err(|error| log::warn!("[NINJA SNOW] flake cull unavailable ({error})"))
-                                .ok(),
-                        }));
+                    jobs.request(key, "snow blizzard sprites", move || build_draw(&device, source, &layout, format, samples));
                 }
             }
         }
@@ -648,43 +565,18 @@ impl BlizzardSystem {
         }
         // Presentation lead: time since the drawn tick.
         let lead = if frozen || ticked_now { 0.0 } else { self.pending };
-        self.culling = self.cull && matches!(&self.draw, Slot::Ready(draw) if draw.cull.is_some());
         let (field_uv, field_size) = field_of(occlusion);
         let floats = [lead, light.x, light.y, light.z];
-        let options = [self.batch, u32::from(self.culling), field_size[0], field_size[1]];
+        let options = [self.batch, 0, field_size[0], field_size[1]];
         let mut draw = [0u8; DRAW_BYTES as usize];
         draw[..16].copy_from_slice(bytemuck::cast_slice(&floats));
         draw[16..32].copy_from_slice(bytemuck::cast_slice(&options));
         draw[32..48].copy_from_slice(bytemuck::cast_slice(&field_uv));
         draw[48..].copy_from_slice(bytemuck::cast_slice(&flake_color));
         queue.write_buffer(&self.draw_uniform, 0, &draw);
-        if self.culling {
-            // The pass counts the instances up from none.
-            queue.write_buffer(&self.cull_args, 0, bytemuck::cast_slice(&[6u32, 0, 0, 0]));
-        }
     }
 
-    pub fn dispatch(&mut self, encoder: &mut wgpu::CommandEncoder, camera_bind_group: &wgpu::BindGroup) {
-        self.dispatch_tick(encoder);
-        self.dispatch_cull(encoder, camera_bind_group);
-    }
-
-    fn dispatch_cull(&self, encoder: &mut wgpu::CommandEncoder, camera_bind_group: &wgpu::BindGroup) {
-        let Slot::Ready(DrawPipelines { cull: Some(cull), .. }) = &self.draw else { return };
-        if !self.culling || !self.ticked {
-            return;
-        }
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Ninja snow blizzard cull"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(cull);
-        pass.set_bind_group(0, camera_bind_group, &[]);
-        pass.set_bind_group(1, &self.cull_groups[self.current], &[]);
-        pass.dispatch_workgroups_indirect(&self.args, CULL_DISPATCH_ARGS);
-    }
-
-    fn dispatch_tick(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn dispatch(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Slot::Ready(sim) = &self.sim else { return };
         if !std::mem::take(&mut self.queued) {
             return;
@@ -715,14 +607,10 @@ impl BlizzardSystem {
         if !self.ticked {
             return;
         }
-        pass.set_pipeline(&draw.sprites);
+        pass.set_pipeline(draw);
         pass.set_bind_group(0, camera_bind_group, &[]);
         pass.set_bind_group(1, &self.draw_groups[self.current], &[]);
-        if self.culling {
-            pass.draw_indirect(&self.cull_args, 0);
-        } else {
-            pass.draw_indirect(&self.args, DRAW_ARGS);
-        }
+        pass.draw_indirect(&self.args, DRAW_ARGS);
     }
 }
 

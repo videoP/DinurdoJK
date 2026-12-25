@@ -7,7 +7,7 @@ S = pathlib.Path(os.environ.get('DJK_SHADER_BENCH', pathlib.Path(tempfile.gettem
 (S/'out').mkdir(parents=True, exist_ok=True)
 argv = sys.argv[1:]; cut = argv.index('--'); cmds = argv[cut+1:]
 p = argparse.ArgumentParser(); p.add_argument('label'); p.add_argument('cache')
-p.add_argument('--exe', default=r'C:\Games\JK\DinurdoJK-Faster.exe'); p.add_argument('--set', action='append', default=[])
+p.add_argument('--exe', default=r'C:\Games\JK\DinurdoJK.exe'); p.add_argument('--set', action='append', default=[])
 p.add_argument('--env', action='append', default=[]); p.add_argument('--timeout', type=float, default=100)
 a = p.parse_args(argv[:cut])
 cache = S/'cache'/a.cache; cache.mkdir(parents=True, exist_ok=True)

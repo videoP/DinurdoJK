@@ -287,6 +287,7 @@ fn apply_snapshot_overlays(renderer: &mut Renderer, snapshot: &RenderSnapshot) {
     renderer.set_cloud_foreground(&snapshot.cloud_foreground);
     renderer.set_ninja_fire_scene(snapshot.ninja_fire.clone(), snapshot.weather_server_time_ms);
     renderer.set_ninja_blood_scene(snapshot.ninja_blood.clone());
+    renderer.set_saber_melt_scene(snapshot.saber_melt.clone());
 }
 
 // Frame-local consumers must still run for every rendered frame, including
@@ -714,11 +715,8 @@ impl RenderThread {
         if backend == RendererBackend::Dx12 {
             // wgpu has no DX12 pipeline cache and DXC takes ~120 ms per large
             // shader, so the patched wgpu-hal keeps compiled bytecode here.
-            let (own, shared) = crate::pipeline_cache::shader_cache_directories(&base);
-            std::env::set_var("DINURDOJK_DX12_SHADER_CACHE", own.join("dx12"));
-            if let Some(shared) = shared {
-                std::env::set_var("DINURDOJK_DX12_SHADER_CACHE_SHARED", shared.join("dx12"));
-            }
+            let cache = jka_assets::pk3::dinurdojk_cache_directory(&base);
+            std::env::set_var("DINURDOJK_DX12_SHADER_CACHE", cache.join("dx12"));
             instance_desc.backend_options.dx12.shader_compiler = match &dxc_path {
                 Some(path) => wgpu::Dx12Compiler::DynamicDxc {
                     dxc_path: path.to_string_lossy().into_owned(),
@@ -1096,6 +1094,7 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         baked_indirect_power: effective_lighting.baked_indirect_power,
         baked_indirect_highlight_preserve: effective_lighting.baked_indirect_highlight_preserve,
         sky_fractal_override: video.sky_fractal_override,
+        aurora: video.aurora,
         sky_backend: video.sky_backend,
         ponlai_hour: video.relight_time,
         blue_water_environment: effective_lighting.blue_water_environment,
@@ -1153,7 +1152,6 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         smoke_dust: video.smoke_dust,
         snow_flake_density: video.snow_flake_density,
         snow_flake_batch: video.snow_flake_batch,
-        snow_flake_cull: video.snow_flake_cull,
         snow_light_strength: video.snow_light_strength,
         snow_sun_color: video.snow_sun_color,
         snow_sun_scale: video.snow_sun_scale,
@@ -1368,6 +1366,7 @@ pub(in crate::renderer) fn render_thread_main(
     renderer.set_cloud_foreground(&snapshot.cloud_foreground);
     renderer.set_ninja_fire_scene(snapshot.ninja_fire.clone(), snapshot.weather_server_time_ms);
     renderer.set_ninja_blood_scene(snapshot.ninja_blood.clone());
+    renderer.set_saber_melt_scene(snapshot.saber_melt.clone());
     let ready_ms = renderer_init_started.elapsed().as_secs_f64() * 1000.0;
     if ready_ms > 3000.0 {
         eprintln!("[RENDER INIT SLOW] base {base_init_ms:.1} ms, ready after video state {ready_ms:.1} ms");
@@ -3781,7 +3780,7 @@ pub(in crate::renderer) fn render_thread_main(
                     presentmon: presentmon.snapshot(),
                     vram: (overlay_flags & crate::performance::overlay::CARD != 0)
                         .then(|| vram_monitor.sample(&renderer.adapter)).flatten(),
-                    world_draws: last_info.world_encoded_batches,
+                    scene: last_info.scene_counts(),
                     fps,
                     frame_ms: last_info.frame_ms,
                     cpu_prepare_ms: last_info.cpu_prepare_ms,

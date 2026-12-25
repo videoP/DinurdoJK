@@ -188,47 +188,20 @@ impl App {
 
     fn soft_tissue_rows(&self, rows: &mut Rows) {
         let v = &self.video;
-        rows.section("Soft tissue (experimental)");
-        rows.cvar_choice("Jiggle physics",
-            "Who gets soft-tissue size and motion. Breast/glute size and breast/glute/stomach secondary motion, by the loaded model's authored sex. Client physics must also be on.",
+        rows.section("Jiggle (experimental)");
+        rows.cvar_choice("Who jiggles",
+            "By the sex of the loaded model. Needs client physics.",
             "r_jigglePhysics", &[("0", "Off"), ("1", "Female"), ("2", "Male"), ("3", "Both")], &v.jiggle_physics.to_string());
-        for (label, tip, current, max, cvar) in [
-            ("Overall motion", "Global multiplier for all soft-tissue displacement.", v.jiggle_strength, 2.0, "r_jiggleStrength"),
-            ("Breast motion", "Multiplier for chest-region displacement only.", v.jiggle_breast_strength, 2.0, "r_jiggleBreastStrength"),
-            ("Stomach motion", "Belly displacement. Only on models with detected abdominal fullness; zero disables it.", v.jiggle_stomach_strength, 2.0, "r_jiggleStomachStrength"),
-            ("Glute motion", "Multiplier for glute-region displacement only.", v.jiggle_glute_strength, 2.0, "r_jiggleGluteStrength"),
-            ("Locomotion kick", "How much your own acceleration throws the tissue. Start/stop, jumps, landings and direction changes; steady running adds no lag, and walk/run bounce comes from the animated body.", v.jiggle_locomotion, 2.0, "r_jiggleLocomotion"),
-            ("Swirl", "Bends straight bounces into orbits. Mirrored elliptical/circular motion; energy-neutral, so damping still settles it. 0 = straight bounce.", v.jiggle_swirl, 1.0, "r_jiggleSwirl"),
+        for (part, note, amount, amount_cvar, looseness, looseness_cvar) in [
+            ("Breast", "", v.jiggle_breast_amount, "r_jiggleBreastAmount", v.jiggle_breast_looseness, "r_jiggleBreastLooseness"),
+            ("Glute", "", v.jiggle_glute_amount, "r_jiggleGluteAmount", v.jiggle_glute_looseness, "r_jiggleGluteLooseness"),
+            ("Stomach", " The stomach only moves on a body with some fat.", v.jiggle_stomach_amount, "r_jiggleStomachAmount", v.jiggle_stomach_looseness, "r_jiggleStomachLooseness"),
         ] {
-            rows.cvar_slider(label, tip, cvar, current, 0.0, max, 0.01);
+            rows.cvar_slider(&format!("{part} amount"), &format!("How far it moves. 0 none, 1 natural.{note}"),
+                amount_cvar, amount, 0.0, 2.0, 0.01);
+            rows.cvar_slider(&format!("{part} tight / loose"), &format!("0 tight, 0.5 natural, 1 loose.{note}"),
+                looseness_cvar, looseness, 0.0, 1.0, 0.01);
         }
-        rows.section("Remesh Z bounds");
-        for (label, tip, current, cvar) in [
-            ("Breast remesh bottom Z", "Offset the lower breast remesh edge. Positive raises it; negative lowers it within the fitted mask.", v.jiggle_breast_remesh_bottom_z, "r_jiggleBreastRemeshBottomZ"),
-            ("Breast remesh top Z", "Offset the upper breast remesh edge. Negative lowers it; positive raises it within the fitted mask.", v.jiggle_breast_remesh_top_z, "r_jiggleBreastRemeshTopZ"),
-            ("Glute remesh bottom Z", "Offset the lower glute remesh edge. Positive raises it; negative lowers it toward the fitted mask boundary.", v.jiggle_glute_remesh_bottom_z, "r_jiggleGluteRemeshBottomZ"),
-            ("Glute remesh top Z", "Offset the upper glute remesh edge. Negative lowers it; positive raises it within the fitted mask.", v.jiggle_glute_remesh_top_z, "r_jiggleGluteRemeshTopZ"),
-            ("Glute jiggle bottom Z", "Move the lower glute motion falloff. Positive keeps motion higher; negative allows it toward the upper thigh. Changes motion weighting only, never geometry.", v.jiggle_glute_jiggle_bottom_z, "r_jiggleGluteJiggleBottomZ"),
-            ("Glute jiggle top Z", "Move the upper glute motion limit. Negative lowers the moving region; positive leaves room up to the fitted mask cap. Changes motion weighting only, never geometry.", v.jiggle_glute_jiggle_top_z, "r_jiggleGluteJiggleTopZ"),
-        ] {
-            rows.cvar_slider(label, tip, cvar, current, -8.0, 8.0, 0.05);
-            rows.display_last(&format!("{current:+.2} u"));
-        }
-        rows.section("KawaiiPhysics");
-        rows.note("Overall multipliers apply to every region; breast/glute/stomach multipliers stack on top.", Tone::Faint);
-        for (label, tip, current, cvar) in [
-            ("Overall stiffness", "Stiffness multiplier for all regions. Higher pulls the soft point toward the animated pose faster.", v.jiggle_stiffness, "r_jiggleStiffness"),
-            ("Overall damping", "Damping multiplier for all regions. Higher removes secondary velocity faster.", v.jiggle_damping, "r_jiggleDamping"),
-            ("Breast stiffness", "Breast-only stiffness multiplier. Lower = slower, heavier bounce; higher = quicker and tighter.", v.jiggle_breast_stiffness, "r_jiggleBreastStiffness"),
-            ("Breast damping", "Breast-only damping multiplier. Lower bounces longer; higher settles sooner.", v.jiggle_breast_damping, "r_jiggleBreastDamping"),
-            ("Stomach stiffness", "Stomach-only stiffness multiplier. Lower gives a slower, heavier bounce.", v.jiggle_stomach_stiffness, "r_jiggleStomachStiffness"),
-            ("Stomach damping", "Stomach-only damping multiplier. Higher settles motion sooner.", v.jiggle_stomach_damping, "r_jiggleStomachDamping"),
-            ("Glute stiffness", "Glute-only stiffness multiplier. Lower = slower, heavier bounce; higher = quicker and tighter.", v.jiggle_glute_stiffness, "r_jiggleGluteStiffness"),
-            ("Glute damping", "Glute-only damping multiplier. Lower bounces longer; higher settles sooner.", v.jiggle_glute_damping, "r_jiggleGluteDamping"),
-        ] {
-            rows.cvar_slider(label, tip, cvar, current, 0.0, 3.0, 0.01);
-        }
-
     }
 
     fn limb_cloth_rows(&self, rows: &mut Rows, d: &VideoSettings) {

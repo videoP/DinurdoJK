@@ -21,6 +21,21 @@ pub(in crate::app) fn working_set_bytes() -> u64 {
     0
 }
 
+/// Working set and installed memory in bytes.
+pub(in crate::app) fn used_and_installed() -> [u64; 2] {
+    static INSTALLED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let installed = *INSTALLED.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            let mut kib = 0u64;
+            // SAFETY: writes one u64.
+            if unsafe { ffi::GetPhysicallyInstalledSystemMemory(&raw mut kib) } != 0 { return kib * 1024; }
+        }
+        0
+    });
+    [working_set_bytes(), installed]
+}
+
 #[cfg(windows)]
 mod ffi {
     #![allow(non_snake_case, clippy::upper_case_acronyms)]
@@ -53,6 +68,7 @@ mod ffi {
     unsafe extern "system" {
         pub fn VirtualQuery(address: *const core::ffi::c_void, buffer: *mut MemoryBasicInformation, length: usize) -> usize;
         pub fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        pub fn GetPhysicallyInstalledSystemMemory(kib: *mut u64) -> i32;
         pub fn K32QueryWorkingSetEx(process: *mut core::ffi::c_void, buffer: *mut WorkingSetExInformation, size: u32) -> i32;
         pub fn GetProcessHeaps(count: u32, heaps: *mut *mut core::ffi::c_void) -> u32;
         pub fn ReadProcessMemory(process: *mut core::ffi::c_void, base: *const core::ffi::c_void,

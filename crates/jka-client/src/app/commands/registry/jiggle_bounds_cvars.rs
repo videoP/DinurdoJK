@@ -1,4 +1,4 @@
-//! Typed world-space jiggle/remesh Z tuning, size and solver-shape cvars.
+//! Body shape, size, jiggle amount and jiggle looseness cvars.
 use super::{cvar_prelude::*, CvarDefinition};
 
 // Keep the declaration owned by VideoSettings, then bind that exact typed cvar
@@ -62,152 +62,89 @@ macro_rules! jiggle_float_cvars {
 }
 
 jiggle_float_cvars! {
-    SETTINGS_R_JIGGLESTOMACHSTRENGTH, APP_R_JIGGLESTOMACHSTRENGTH => (
-        "r_jiggleStomachStrength", jiggle_stomach_strength,
-        "0", "0..2", 0.0, 2.0,
-        "Optional stomach motion; only fitted abdominal fullness jiggles. Zero disables it. Works with either solver.",
-        10435
-    );
-    SETTINGS_R_JIGGLESTOMACHSTIFFNESS, APP_R_JIGGLESTOMACHSTIFFNESS => (
-        "r_jiggleStomachStiffness", jiggle_stomach_stiffness,
-        "1", "0..3", 0.0, 3.0,
-        "KawaiiPhysics stomach stiffness multiplier (stacks with r_jiggleStiffness).",
-        10436
-    );
-    SETTINGS_R_JIGGLESTOMACHDAMPING, APP_R_JIGGLESTOMACHDAMPING => (
-        "r_jiggleStomachDamping", jiggle_stomach_damping,
-        "1", "0..3", 0.0, 3.0,
-        "KawaiiPhysics stomach damping multiplier (stacks with r_jiggleDamping).",
-        10437
-    );
     SETTINGS_R_BODYMUSCLE, APP_R_BODYMUSCLE => (
         "r_bodyMuscle", body_muscle, "0.5", "0..1", 0.0, 1.0,
-        "Anny muscle phenotype; 0.5 preserves the original body.",
+        "Muscle; 0.5 is the model's own body.",
         10440
     );
     SETTINGS_R_BODYWEIGHT, APP_R_BODYWEIGHT => (
         "r_bodyWeight", body_weight, "0.5", "0..1", 0.0, 1.0,
-        "Anny weight phenotype; 0.5 preserves the original body.",
+        "Body fat; 0.5 is the model's own body.",
         10441
-    );
-    SETTINGS_R_BODYPROPORTIONS, APP_R_BODYPROPORTIONS => (
-        "r_bodyProportions", body_proportions, "0.5", "0..1", 0.0, 1.0,
-        "Anny proportions phenotype; 0.5 preserves the original body.",
-        10442
     );
     SETTINGS_R_BODYHEIGHT, APP_R_BODYHEIGHT => (
         "r_bodyHeight", body_height, "0.5", "0..1", 0.0, 1.0,
-        "Anny height phenotype; 0.5 original. Cosmetic, collision bounds unchanged.",
+        "Height; 0.5 is the model's own. Cosmetic, collision bounds unchanged.",
         10444
+    );
+    SETTINGS_R_BODYBELLY, APP_R_BODYBELLY => (
+        "r_bodyBelly", body_belly, "0", "0..1", 0.0, 1.0,
+        "Belly: 0 is the model's own, 1 is full-term pregnant.",
+        10442
+    );
+    SETTINGS_R_BODYWAIST, APP_R_BODYWAIST => (
+        "r_bodyWaist", body_waist, "0.5", "0..1", 0.0, 1.0,
+        "Waist width; 0.5 is the model's own.",
+        10443
+    );
+    SETTINGS_R_BODYHIPS, APP_R_BODYHIPS => (
+        "r_bodyHips", body_hips, "0.5", "0..1", 0.0, 1.0,
+        "Hip width; 0.5 is the model's own.",
+        10445
+    );
+    SETTINGS_R_BODYTHIGHS, APP_R_BODYTHIGHS => (
+        "r_bodyThighs", body_thighs, "0.5", "0..1", 0.0, 1.0,
+        "Thigh thickness; 0.5 is the model's own.",
+        10447
     );
     SETTINGS_R_BODYAGE, APP_R_BODYAGE => (
         "r_bodyAge", body_age, "0.5", "0..1", 0.0, 1.0,
-        "Anny age phenotype in the demo's 0..1 range; 0.5 preserves the original body. Cosmetic; gameplay bounds unchanged.",
-        10443
-    );
-    SETTINGS_R_JIGGLEBREASTREMESHBOTTOMZ, APP_R_JIGGLEBREASTREMESHBOTTOMZ => (
-        "r_jiggleBreastRemeshBottomZ",
-        jiggle_breast_remesh_bottom_z,
-        "0", "-8..8", -8.0, 8.0,
-        "Breast remesh lower-edge Z offset in JKA model units; topology only.",
-        10420
-    );
-    SETTINGS_R_JIGGLEBREASTREMESHTOPZ, APP_R_JIGGLEBREASTREMESHTOPZ => (
-        "r_jiggleBreastRemeshTopZ",
-        jiggle_breast_remesh_top_z,
-        "0", "-8..8", -8.0, 8.0,
-        "Breast remesh upper-edge Z offset in JKA model units; topology only.",
-        10421
-    );
-    SETTINGS_R_JIGGLEGLUTEREMESHBOTTOMZ, APP_R_JIGGLEGLUTEREMESHBOTTOMZ => (
-        "r_jiggleGluteRemeshBottomZ",
-        jiggle_glute_remesh_bottom_z,
-        "0", "-8..8", -8.0, 8.0,
-        "Glute remesh lower-edge Z offset in JKA model units; topology only.",
-        10422
-    );
-    SETTINGS_R_JIGGLEGLUTEREMESHTOPZ, APP_R_JIGGLEGLUTEREMESHTOPZ => (
-        "r_jiggleGluteRemeshTopZ",
-        jiggle_glute_remesh_top_z,
-        "0", "-8..8", -8.0, 8.0,
-        "Glute remesh upper-edge Z offset in JKA model units; topology only.",
-        10423
-    );
-    SETTINGS_R_JIGGLEGLUTEJIGGLEBOTTOMZ, APP_R_JIGGLEGLUTEJIGGLEBOTTOMZ => (
-        "r_jiggleGluteJiggleBottomZ",
-        jiggle_glute_jiggle_bottom_z,
-        "0", "-8..8", -8.0, 8.0,
-        "Glute motion lower-edge Z offset in JKA model units; does not change topology.",
-        10424
-    );
-    SETTINGS_R_JIGGLEGLUTEJIGGLETOPZ, APP_R_JIGGLEGLUTEJIGGLETOPZ => (
-        "r_jiggleGluteJiggleTopZ",
-        jiggle_glute_jiggle_top_z,
-        "0", "-8..8", -8.0, 8.0,
-        "Glute motion upper-edge Z offset in JKA model units; does not change topology.",
-        10425
+        "Age from young (0) through the original model (0.5) to old (1). Collision bounds stay unchanged.",
+        10448
     );
     SETTINGS_R_JIGGLEBREASTSIZE, APP_R_JIGGLEBREASTSIZE => (
-        "r_jiggleBreastSize",
-        jiggle_breast_size,
-        "0", "-2..3", -2.0, 3.0,
-        "Breast mass added at the region center in JKA units (negative reduces); bakes into the promoted GPU-skinned mesh.",
+        "r_jiggleBreastSize", jiggle_breast_size, "0", "-2..3", -2.0, 3.0,
+        "Breast size of female models; 0 is the model's own.",
         10426
     );
+    SETTINGS_R_JIGGLEBREASTSHAPE, APP_R_JIGGLEBREASTSHAPE => (
+        "r_jiggleBreastShape", jiggle_breast_shape, "0.5", "0..1", 0.0, 1.0,
+        "Breast shape of female models: 0 natural, 0.5 the model's own, 1 round and lifted.",
+        10449
+    );
     SETTINGS_R_JIGGLEGLUTESIZE, APP_R_JIGGLEGLUTESIZE => (
-        "r_jiggleGluteSize",
-        jiggle_glute_size,
-        "0", "-2..4", -2.0, 4.0,
-        "Glute mass added at the region center in JKA units (negative reduces); bakes into the promoted GPU-skinned mesh.",
+        "r_jiggleGluteSize", jiggle_glute_size, "0", "-2..4", -2.0, 4.0,
+        "Glute size; 0 is the model's own.",
         10427
     );
-    SETTINGS_R_JIGGLELOCOMOTION, APP_R_JIGGLELOCOMOTION => (
-        "r_jiggleLocomotion",
-        jiggle_locomotion,
-        "1", "0..2", 0.0, 2.0,
-        "Soft-tissue kick from the player's own acceleration (start/stop, jump, landing); steady running never adds lag.",
+    SETTINGS_R_JIGGLEBREASTAMOUNT, APP_R_JIGGLEBREASTAMOUNT => (
+        "r_jiggleBreastAmount", jiggle_breast_amount, "1", "0..2", 0.0, 2.0,
+        "How far the breast jiggle moves: 0 none, 1 natural.",
         10428
     );
-    SETTINGS_R_JIGGLEIMPULSECAP, APP_R_JIGGLEIMPULSECAP => (
-        "r_jiggleImpulseCap",
-        jiggle_impulse_cap,
-        "0.5", "0..3", 0.0, 3.0,
-        "Maximum locomotion impulse per physics step in JKA units at 60 Hz, scaled for r_physicsHz. Lower tames steps/start-stop/jumps/landings; 0 disables those inputs while animated jiggle continues. Dinurdo input extension for both solvers.",
-        10434
-    );
-    SETTINGS_R_JIGGLESWIRL, APP_R_JIGGLESWIRL => (
-        "r_jiggleSwirl",
-        jiggle_swirl,
-        "0.35", "0..1", 0.0, 1.0,
-        "Mirrored orbit coupling: bends straight bounces into elliptical/circular motion without adding energy.",
-        10429
-    );
-    SETTINGS_R_JIGGLEBREASTSTIFFNESS, APP_R_JIGGLEBREASTSTIFFNESS => (
-        "r_jiggleBreastStiffness",
-        jiggle_breast_stiffness,
-        "1", "0..3", 0.0, 3.0,
-        "KawaiiPhysics stiffness multiplier for breast regions only (stacks with r_jiggleStiffness).",
-        10430
-    );
-    SETTINGS_R_JIGGLEBREASTDAMPING, APP_R_JIGGLEBREASTDAMPING => (
-        "r_jiggleBreastDamping",
-        jiggle_breast_damping,
-        "1", "0..3", 0.0, 3.0,
-        "KawaiiPhysics damping multiplier for breast regions only (stacks with r_jiggleDamping).",
+    SETTINGS_R_JIGGLEGLUTEAMOUNT, APP_R_JIGGLEGLUTEAMOUNT => (
+        "r_jiggleGluteAmount", jiggle_glute_amount, "1", "0..2", 0.0, 2.0,
+        "How far the glute jiggle moves: 0 none, 1 natural.",
         10431
     );
-    SETTINGS_R_JIGGLEGLUTESTIFFNESS, APP_R_JIGGLEGLUTESTIFFNESS => (
-        "r_jiggleGluteStiffness",
-        jiggle_glute_stiffness,
-        "1", "0..3", 0.0, 3.0,
-        "KawaiiPhysics stiffness multiplier for glute regions only (stacks with r_jiggleStiffness).",
+    SETTINGS_R_JIGGLESTOMACHAMOUNT, APP_R_JIGGLESTOMACHAMOUNT => (
+        "r_jiggleStomachAmount", jiggle_stomach_amount, "1", "0..2", 0.0, 2.0,
+        "How far the stomach jiggle moves: 0 none, 1 natural.",
+        10435
+    );
+    SETTINGS_R_JIGGLEBREASTLOOSENESS, APP_R_JIGGLEBREASTLOOSENESS => (
+        "r_jiggleBreastLooseness", jiggle_breast_looseness, "0.5", "0..1", 0.0, 1.0,
+        "Breast jiggle: 0 tight, 0.5 natural, 1 loose.",
+        10430
+    );
+    SETTINGS_R_JIGGLEGLUTELOOSENESS, APP_R_JIGGLEGLUTELOOSENESS => (
+        "r_jiggleGluteLooseness", jiggle_glute_looseness, "0.5", "0..1", 0.0, 1.0,
+        "Glute jiggle: 0 tight, 0.5 natural, 1 loose.",
         10432
     );
-    SETTINGS_R_JIGGLEGLUTEDAMPING, APP_R_JIGGLEGLUTEDAMPING => (
-        "r_jiggleGluteDamping",
-        jiggle_glute_damping,
-        "1", "0..3", 0.0, 3.0,
-        "KawaiiPhysics damping multiplier for glute regions only (stacks with r_jiggleDamping).",
-        10433
+    SETTINGS_R_JIGGLESTOMACHLOOSENESS, APP_R_JIGGLESTOMACHLOOSENESS => (
+        "r_jiggleStomachLooseness", jiggle_stomach_looseness, "0.5", "0..1", 0.0, 1.0,
+        "Stomach jiggle: 0 tight, 0.5 natural, 1 loose.",
+        10436
     );
 }

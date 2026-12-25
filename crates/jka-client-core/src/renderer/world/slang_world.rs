@@ -1,6 +1,6 @@
 //! Slang SPIR-V input for BSP world and sky stages (native Vulkan or validated DX12 bridge).
 use super::{
-    CACHE_ROOT, cache_write_lock, hex_id, module, shared_cache_path,
+    CACHE_ROOT, cache_write_lock, hex_id, module,
     validate_khronos, slang_bridge_enabled, dx12_bridge_module, logical_binding_map,
 };
 use super::super::programs::{GeneratedInterface, braced_body};
@@ -196,10 +196,6 @@ fn make_source(template: &'static str, indexed_lights: bool) -> Source {
 /// The Ninja snow compositions live in the private repository; builds without
 /// it use the checked-in public template.
 fn snow_template(private: jka_ninja::SnowWorldSlang, public: &'static str) -> &'static str {
-    // TEMP-SNOWEXP
-    if let (jka_ninja::SnowWorldSlang::Lean, Ok(path)) = (private, std::env::var("DJK_SNOW_EXP")) {
-        if let Ok(text) = std::fs::read_to_string(&path) { log::warn!("[SNOWEXP] {path}"); return Box::leak(text.into_boxed_str()); }
-    }
     jka_ninja::snow_world_slang(private).unwrap_or(public)
 }
 
@@ -751,7 +747,7 @@ impl Program {
                 for (open, _) in &self.late { defines.insert(format!("DJK_{}", reduce::LATE[*open as usize]), "open".into()); }
                 (root, root.join(format!("{}.spv", hex_id(&slot_digest(route, entry, &defines, false)))))
             });
-            let own = shelf.as_ref().and_then(|(root, path)| Some(read_stored(root, path, &self.id, None, false)?.0));
+            let own = shelf.as_ref().and_then(|(root, path)| Some(spirv_store::read(root, path, &self.id, None, false)?.0));
             let stored = own.is_some();
             let code: Arc<[u32]> = if let Some(code) = own.or_else(|| programs::find(root?, &self.id)) { code } else {
                 compiled = true;
@@ -888,7 +884,7 @@ pub(super) fn prepare_stage(
         let (words, hit) = {
             let _lock = cache_write_lock(&slot);
             let existing = root.as_ref().zip(path.as_ref())
-                .and_then(|(root, path)| read_stored(root, path, &digest, linked_digest.as_ref(), true))
+                .and_then(|(root, path)| spirv_store::read(root, path, &digest, linked_digest.as_ref(), true))
                 .and_then(|(mut words, linked)| {
                     remap_bindings(&mut words, map).ok()?;
                     validate_fragment(&words, route).ok()?;
@@ -912,7 +908,7 @@ pub(super) fn prepare_stage(
                     let old = slot_digest(route, entry, defs, debug_slot);
                     let linked = crate::slang_runtime::module_digest(*identity, &defines);
                     // Never written again: converting it would pin its blob forever.
-                    read_stored(root, &root.join(format!("{}.spv", hex_id(&old))), identity, linked.as_ref(), false)
+                    spirv_store::read(root, &root.join(format!("{}.spv", hex_id(&old))), identity, linked.as_ref(), false)
                 };
                 let generated = matches!(route, FragmentSource::Generated(..));
                 if generated {
@@ -1017,14 +1013,6 @@ pub(super) fn prepare_stage(
     });
     drop(wait);
     result.clone()
-}
-
-/// [`spirv_store::read`], then the player's store for a test build (unconverted:
-/// it is never written).
-fn read_stored(root: &std::path::Path, path: &std::path::Path, id: &[u8; 32],
-    linked: Option<&[u8; 32]>, convert: bool) -> Option<(Vec<u32>, bool)> {
-    spirv_store::read(root, path, id, linked, convert).or_else(||
-        spirv_store::read(&shared_cache_path(root)?, &shared_cache_path(path)?, id, linked, false))
 }
 
 /// The legacy identity is deliberately byte-for-byte compatible, so a valid
@@ -1145,8 +1133,7 @@ fn report_miss(root: &std::path::Path, id: &str, record: &[String]) {
     }
     let current = fields(record.iter().map(String::as_str));
     let key = root.join(format!("{id}.key"));
-    let previous = std::fs::read_to_string(&key).ok()
-        .or_else(|| std::fs::read_to_string(shared_cache_path(&key)?).ok());
+    let previous = std::fs::read_to_string(&key).ok();
     let _ = std::fs::write(key, record.join("\n"));
     let cause = match previous {
         None => "new shader variant".to_owned(),

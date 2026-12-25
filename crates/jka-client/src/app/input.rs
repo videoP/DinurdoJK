@@ -226,8 +226,7 @@ impl App {
         self.profile_preview_yaw = 180.0;
         self.profile_preview_zoom = 1.0;
         self.profile_studio_head_look = [0.0; 2];
-        self.profile_studio_world_anchors = [None; 7];
-        self.profile_body_highlight = None;
+        self.profile_studio_world_anchors = [None; 5];
         self.profile_studio_cosmetic_group = 0;
         self.profile_preview_key = None;
         self.begin_asset_preview_player_presenter();

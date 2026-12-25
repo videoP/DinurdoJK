@@ -188,6 +188,9 @@ impl App {
         let dt = now.duration_since(self.previous_tick);
         self.previous_tick = now;
         let trace = self.network.hitch_record;
+        // Stage laps for the overlay's main thread bar, or for hitch recording.
+        let main_split = self.video.draw_fps & crate::performance::overlay::BREAKDOWN != 0;
+        let timed = trace || main_split;
         let app_ticks = self.video.draw_fps & crate::performance::overlay::RENDERER != 0;
         let active = self.hitch.finish_interval(now, dt, entered, trace);
         if app_ticks {
@@ -267,7 +270,7 @@ impl App {
         }
         self.tick_render_studio_audio();
         self.tick_menu_ambience();
-        if trace { self.hitch.pending.network = lap(); }
+        if timed { self.hitch.pending.network = lap(); }
 
         // `/map`/`/devmap` now runs a tiny authoritative one-client server.
         // Advance that authority first, publish a decoded snapshot, then let
@@ -317,12 +320,12 @@ impl App {
                     Err(error) => local_movement_error = Some(error),
                 }
             }
-            if trace { self.hitch.pending.server = lap(); }
+            if timed { self.hitch.pending.server = lap(); }
             if local_movement_error.is_none() {
                 self.push_local_snapshot(false);
             }
         }
-        if trace { self.hitch.pending.local_snapshot = lap(); }
+        if timed { self.hitch.pending.local_snapshot = lap(); }
         if let Some(error) = local_movement_error {
             self.console_status = format!("MOVEMENT ERROR: {error}");
             self.set_overlay(OverlayMode::Game);
@@ -383,7 +386,7 @@ impl App {
                     self.publish_ui();
                 }
             }
-            if trace {
+            if timed {
                 let t = &mut self.hitch.pending;
                 t.playback = lap();
                 if let Some(session) = &self.game_session {
@@ -485,7 +488,7 @@ impl App {
             self.publish_transient_ui();
         }
 
-        if trace { self.hitch.pending.post_playback = lap(); }
+        if timed { self.hitch.pending.post_playback = lap(); }
         self.tick_water_wetness(now);
         self.refresh_authored_oceans();
         self.update_sailing_debug();
@@ -496,12 +499,12 @@ impl App {
 
         // Like CG_ScanForCrosshairEntity, trace once with the presented
         // entities and latest angles. Mouse events only reproject the reticle.
-        if trace { self.hitch.pending.camera = lap(); }
+        if timed { self.hitch.pending.camera = lap(); }
         self.tick_fishing(now);
         self.tick_remote_fishing();
         self.tick_fishing_trophies(now);
         self.update_crosshair_target(now);
-        if trace { self.hitch.pending.crosshair = lap(); }
+        if timed { self.hitch.pending.crosshair = lap(); }
         self.update_model_placement();
         if self.video.depth_of_field_strength > 0.001
             && self.video.dof_mode == ui::DofMode::On && self.video.dof_autofocus {
@@ -590,9 +593,9 @@ impl App {
         self.ensure_inline_instance_capacity();
         let snapshot_started = Instant::now();
         self.dispatch_photo_capture();
-        if trace { self.hitch.pending.visibility = lap(); }
-        let built = self.publish_snapshot_timed(trace);
-        if trace {
+        if timed { self.hitch.pending.visibility = lap(); }
+        let built = self.publish_snapshot_timed(timed);
+        if timed {
             let t = &mut self.hitch.pending;
             let total = lap();
             t.scene_build = built;
@@ -754,8 +757,9 @@ impl App {
         if self.config_dirty && self.last_config_write.elapsed() >= Duration::from_millis(250) {
             self.queue_config_save();
         }
-        if trace { self.hitch.pending.ui_tail = lap(); }
-        if trace || app_ticks { self.hitch.pending.active = now.elapsed().as_secs_f32() * 1000.0; }
+        if timed { self.hitch.pending.ui_tail = lap(); }
+        if timed || app_ticks { self.hitch.pending.active = now.elapsed().as_secs_f32() * 1000.0; }
+        if main_split { self.hitch.add_main_stages(); }
     }
 
     fn sync_coastal_debug(&mut self) {

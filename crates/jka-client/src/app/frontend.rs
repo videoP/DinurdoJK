@@ -394,7 +394,7 @@ pub(super) fn read_profile_icon(
     None
 }
 
-/// One `gfx/2d/crosshair*` image (`cg_crosshairImage` 1..=10) for the settings picker.
+/// One `gfx/2d/crosshair*` image (1 = `a` .. 10 = `j`) for the settings picker.
 /// Tries the engine's TGA-first order; the VFS picks the winning package.
 pub(super) fn read_crosshair_image(assets: &mut AssetSearchPath, index: u8) -> Option<LevelshotAsset> {
     let name = *crate::ui::CROSSHAIR_IMAGE_NAMES.get(usize::from(index).checked_sub(1)?)?;

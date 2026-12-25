@@ -34,7 +34,6 @@ const STATUS_SECS: f32 = 4.0;
 pub(in crate::app) enum FieldId {
     Name,
     ModelSearch,
-    BodySearch,
     PresetName,
     EmoteSearch,
     /// Rename an emote wheel category (index).
@@ -45,7 +44,6 @@ pub(in crate::app) enum FieldId {
 pub(in crate::app) enum ListId {
     Library,
     Variants,
-    Body,
     Emotes,
     Categories,
     Popup,
@@ -58,7 +56,6 @@ pub(in crate::app) enum PopupKind {
     Hilt(usize),
     SaberColor(usize),
     Cosmetic(u8),
-    BodyRegion,
     ForceModel(u8),
     Preset,
     EmoteCategory(String),
@@ -67,11 +64,17 @@ pub(in crate::app) enum PopupKind {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) enum SliderId {
-    Breast,
+    Fat,
+    Muscle,
+    Belly,
+    Waist,
+    Hips,
+    Thighs,
     Glute,
-    Macro(usize),
-    Ancestry(usize),
-    Detail(usize),
+    Breast,
+    BreastShape,
+    Height,
+    Age,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,7 +87,7 @@ pub(in crate::app) enum Action {
     Slider(SliderId),
     /// The colour picker of the model or a blade.
     Picker(PickerTarget),
-    /// Pointer over the character stage: orbit, zoom, pick.
+    /// Pointer over the character stage: orbit and zoom.
     Stage,
     /// A click on a surface that must not fall through.
     Block,
@@ -101,9 +104,6 @@ pub(in crate::app) enum Action {
     SaberStock(usize, i32),
     CosmeticStep(u8, i32),
     CosmeticSet(u8, Option<u32>),
-    BodyRegionStep(i32),
-    BodyRegionSet(String),
-    ResetPart,
     ResetBody,
     ForceModelMode(u8),
     ForceModelStep(u8, i32),
@@ -211,16 +211,14 @@ pub(in crate::app) struct ProfilePageUi {
     // Scroll positions (first row or item).
     library_first: usize,
     variant_first: usize,
-    body_first: usize,
     emote_first: usize,
     category_first: usize,
     popup_first: usize,
     // Look
     look_others: bool,
-    body_group: String,
-    body_search: String,
-    /// Stop the preview clock while inspecting a body shape selection.
-    pub(in crate::app) preview_paused_at: Option<Instant>,
+    /// Model and sex the body panel last showed; keeps it up while a slider
+    /// change reloads that model.
+    body_model: Option<(String, bool)>,
     // Force
     preset_name: String,
     presets: Option<(u8, Vec<super::profile_force::ForcePreset>)>,
@@ -256,7 +254,6 @@ impl ProfilePageUi {
         match list {
             ListId::Library => &mut self.library_first,
             ListId::Variants => &mut self.variant_first,
-            ListId::Body => &mut self.body_first,
             ListId::Emotes => &mut self.emote_first,
             ListId::Categories => &mut self.category_first,
             ListId::Popup => &mut self.popup_first,
@@ -562,7 +559,6 @@ impl App {
             PopupKind::Multipart(part) => self.profile_multipart_items(*part, &mut items),
             PopupKind::Hilt(hand) => self.profile_hilt_items(*hand, &mut items),
             PopupKind::Cosmetic(group) => self.profile_cosmetic_items(*group, &mut items),
-            PopupKind::BodyRegion => self.profile_region_items(&mut items),
             PopupKind::ForceModel(slot) => self.profile_force_model_items(*slot, &mut items),
             PopupKind::Preset => self.profile_preset_items(&mut items),
             PopupKind::EmoteCategory(id) => self.profile_emote_category_items(id, &mut items),
@@ -610,7 +606,6 @@ impl App {
             PopupKind::Multipart(part) => self.profile_multipart_items(*part, &mut items),
             PopupKind::Hilt(hand) => self.profile_hilt_items(*hand, &mut items),
             PopupKind::Cosmetic(group) => self.profile_cosmetic_items(*group, &mut items),
-            PopupKind::BodyRegion => self.profile_region_items(&mut items),
             PopupKind::ForceModel(slot) => self.profile_force_model_items(*slot, &mut items),
             PopupKind::Preset => self.profile_preset_items(&mut items),
             PopupKind::EmoteCategory(id) => self.profile_emote_category_items(id, &mut items),
@@ -627,21 +622,6 @@ impl App {
     pub(in crate::app) fn tick_profile_page(&mut self) {
         let now = Instant::now();
         let visible = self.profile_page_visible();
-        let inspecting_body = visible && self.profile_selected_section == SECTION_LOOK
-            && !self.profile_page.body_group.is_empty();
-        match (inspecting_body, self.profile_page.preview_paused_at) {
-            (true, None) => {
-                self.profile_page.preview_paused_at = Some(now);
-                self.profile_preview_key = None;
-            }
-            (false, Some(paused_at)) => {
-                let paused_since = paused_at.max(self.profile_preview_started);
-                self.profile_preview_started += now.saturating_duration_since(paused_since);
-                self.profile_page.preview_paused_at = None;
-                self.profile_preview_key = None;
-            }
-            _ => {}
-        }
         if !visible {
             let ui = &mut self.profile_page;
             if ui.active {
@@ -760,18 +740,6 @@ impl App {
             self.profile_preview_key = None;
         }
         self.tick_profile_studio_camera(dt);
-        // Body-part highlight follows the Look tab's selected region.
-        let highlight = (self.profile_selected_section == SECTION_LOOK && !self.profile_page.look_others
-            && !self.profile_page.body_group.is_empty()
-            && self.profile_page.body_group != "all" && self.profile_page.body_group != "facial actions")
-            .then(|| self.profile_page.body_group.clone());
-        if self.profile_body_highlight != highlight {
-            self.profile_body_highlight = highlight;
-            self.profile_preview_key = None;
-        }
-        if self.profile_page.preview_paused_at.is_some() {
-            return;
-        }
         let stage = self.profile_page.stage;
         let p = self.profile_page.pointer;
         let over_stage = self.profile_page.stage_drag.is_none()
@@ -884,10 +852,7 @@ impl App {
                     }
                     used = true;
                 }
-                if let Some(drag) = self.profile_page.stage_drag.take() {
-                    if !drag.moved {
-                        self.profile_stage_click(drag.start);
-                    }
+                if self.profile_page.stage_drag.take().is_some() {
                     used = true;
                 }
                 if used {
@@ -1060,7 +1025,7 @@ impl App {
             .find(|(b, list)| contains(*b, p) && (!popup_open || *list == ListId::Popup))
             .map(|(_, list)| *list);
         if let Some(list) = list {
-            let steps = notches.abs().ceil() as usize * if matches!(list, ListId::Body | ListId::Popup) { 3 } else { 1 };
+            let steps = notches.abs().ceil() as usize * if list == ListId::Popup { 3 } else { 1 };
             let first = self.profile_page.scroll_mut(list);
             *first = if notches < 0.0 { first.saturating_add(steps) } else { first.saturating_sub(steps) };
         } else if !popup_open && contains(self.profile_page.stage, p) {
@@ -1170,7 +1135,6 @@ impl App {
         match id {
             FieldId::Name => self.profile_name_input.clone(),
             FieldId::ModelSearch => self.profile_model_search.clone(),
-            FieldId::BodySearch => ui.body_search.clone(),
             FieldId::PresetName => ui.preset_name.clone(),
             FieldId::EmoteSearch => ui.emote_search.clone(),
             FieldId::Category(_) => ui.category_text.clone(),
@@ -1184,10 +1148,6 @@ impl App {
             FieldId::ModelSearch => {
                 self.profile_model_search = text;
                 ui.library_first = 0;
-            }
-            FieldId::BodySearch => {
-                ui.body_search = text;
-                ui.body_first = 0;
             }
             FieldId::PresetName => ui.preset_name = text.chars().take(64).collect(),
             FieldId::EmoteSearch => {
@@ -1286,52 +1246,11 @@ impl App {
         }
         self.profile_selected_section = section;
         self.profile_page.popup = None;
-        let group = if section == SECTION_LOOK && !self.profile_page.look_others {
-            self.profile_page.body_group.clone()
-        } else {
-            String::new()
-        };
-        self.focus_profile_studio_camera(&group);
+        self.focus_profile_studio_camera("");
         self.profile_preview_key = None;
         if section != SECTION_EMOTES {
             crate::emotes::stop();
             self.profile_stop_emote_audio();
-        }
-    }
-
-    /// Stage click without a drag: pick the body region under the pointer
-    /// (Look), or clear it on empty space.
-    fn profile_stage_click(&mut self, p: [f32; 2]) {
-        if self.profile_selected_section != SECTION_LOOK || self.profile_page.look_others {
-            return;
-        }
-        let (camera, rect) = self.profile_view();
-        if rect[2] < 2.0 || rect[3] < 2.0 {
-            return;
-        }
-        let ndc = glam::Vec3::new(2.0 * (p[0] - rect[0]) / rect[2] - 1.0, 1.0 - 2.0 * (p[1] - rect[1]) / rect[3], 0.5);
-        let point = camera.view_projection(rect[2] as u32, rect[3] as u32).inverse().project_point3(ndc);
-        let direction = (point - camera.position).normalize_or_zero();
-        let mut origin = crate::scene::jka_position(camera.position.to_array());
-        let mut direction = crate::scene::jka_position(direction.to_array());
-        // The presenter posed the body in the preview's local frame.
-        if self.profile_page.scene.is_some() {
-            origin = self.profile_world_to_local(origin, false).unwrap_or(origin);
-            direction = self.profile_world_to_local(direction, true).unwrap_or(direction);
-        }
-        let display = self.profile_model_staged.clone().unwrap_or_else(|| self.solo_client_info.model_cvar());
-        let info = crate::cgame::ClientInfo::solo_model(&display);
-        let picked = self.asset_preview_player_presenter.as_ref()
-            .and_then(|presenter| presenter.pick_profile_body(&info, origin, direction));
-        let group = picked.unwrap_or_default();
-        if self.profile_page.body_group != group {
-            self.profile_page.body_group = group.to_owned();
-            self.profile_page.body_search.clear();
-            self.profile_page.body_first = 0;
-            self.focus_profile_studio_camera(group);
-        }
-        if picked.is_some() {
-            self.profile_studio_spin_velocity = 0.0;
         }
     }
 

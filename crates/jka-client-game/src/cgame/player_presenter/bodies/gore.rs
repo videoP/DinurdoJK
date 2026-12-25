@@ -31,7 +31,7 @@ pub(in crate::cgame::player_presenter) struct SaberGoreBlade {
 
 impl PlayerPresenter {
     pub(in crate::cgame::player_presenter) fn note_saber_gore_hit(
-        &mut self, event: &PresentationEvent, now: i32, mechanical_vehicle: bool,
+        &mut self, event: &PresentationEvent, now: i32, bloodless: bool,
     ) {
         if !self.gore_marks_enabled() || self.assets.jk2_version().is_some() {
             return;
@@ -48,13 +48,13 @@ impl PlayerPresenter {
         if attacker == target {
             return;
         }
-        if mechanical_vehicle && self.skin_gore_enabled {
+        if bloodless && self.skin_gore_enabled {
             self.saber_gore_hits.remove(&attacker);
             return;
         }
         devprintln!(2, "SABER GORE: hit attacker={attacker} target={target} parm={}", event.parm);
         let time = now.max(event.server_time);
-        let flesh_hit_time = (event.parm != 0 && !mechanical_vehicle).then_some(event.server_time);
+        let flesh_hit_time = (event.parm != 0 && !bloodless).then_some(event.server_time);
         let hit = self.saber_gore_hits.entry(attacker).or_insert(SaberGoreHit {
             target,
             time,
@@ -266,7 +266,7 @@ impl PlayerPresenter {
     }
 
     /// `CG_G2MarkEvent`: burn a decal onto the hit player's model.
-    pub(in crate::cgame::player_presenter) fn add_gore_mark(&mut self, event: &PresentationEvent) {
+    pub(in crate::cgame::player_presenter) fn add_gore_mark(&mut self, event: &PresentationEvent, bloodless: bool) {
         const WP_BRYAR_PISTOL: i32 = 4;
         const WP_BLASTER: i32 = 5;
         const WP_DISRUPTOR: i32 = 6;
@@ -277,7 +277,8 @@ impl PlayerPresenter {
         const WP_CONCUSSION: i32 = 15;
         const WP_BRYAR_OLD: i32 = 16;
         const WP_TURRET: i32 = 18;
-        if !self.gore_marks_enabled() {
+        // Droids and mechanical vehicles keep only the stock burn marks.
+        if !self.gore_marks_enabled() || bloodless && self.skin_gore_enabled {
             return;
         }
         let state = &event.state;
@@ -373,6 +374,7 @@ impl PlayerPresenter {
         &mut self,
         decals: &[crate::fx::system::FxDecalSpawn],
         entities: &[crate::cgame::PresentedEntity],
+        game: &crate::cgame::ClientGameState,
         now: i32,
     ) {
         if decals.is_empty() || !self.gore_marks_enabled() { return; }
@@ -387,7 +389,9 @@ impl PlayerPresenter {
                     let d2 = hit.iter().zip(decal.origin).map(|(a,b)|(a-b)*(a-b)).sum::<f32>();
                     Some((entity, d2, hit))
                 }).min_by(|a,b| a.1.total_cmp(&b.1));
-                if let Some((entity, _, hit)) = nearest {
+                if let Some((entity, _, hit)) = nearest.filter(|&(entity, ..)| {
+                    !crate::cgame::bleeding::is_bloodless_entity(game, Some(&self.vehicle_definitions), entity)
+                }) {
                     if let Some(snaps) = self.last_gpu.get(&entity) {
                         self.skin_gore.add_damage(entity, snaps, hit, decal.radius, 1.0);
                     }

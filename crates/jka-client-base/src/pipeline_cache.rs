@@ -55,18 +55,6 @@ fn read_blob(path: &Path) -> Option<(Vec<u8>, u64)> {
     (sum == stored && !bytes.is_empty()).then_some((bytes, sum))
 }
 
-/// A `build.ps1 -Faster` / `-CompileCheck` build, marked at compile time so no
-/// file name or launch option decides it. Its shader caches live in
-/// `cache/test_build`; the player's own are read but never written or deleted.
-pub const TEST_BUILD: bool = option_env!("DINURDOJK_TEST_BUILD").is_some();
-
-/// Where this build keeps its shader caches, and the player's cache directory
-/// when that is a different one it may only read.
-pub fn shader_cache_directories(base: &Path) -> (PathBuf, Option<PathBuf>) {
-    let live = jka_assets::pk3::dinurdojk_cache_directory(base);
-    if TEST_BUILD { (live.join("test_build"), Some(live)) } else { (live, None) }
-}
-
 /// Shared strict isolation check for Vulkan and world SPIR-V.
 pub fn shader_test_root(base: &Path) -> Result<Option<PathBuf>, String> {
     Ok(if let Some(path) = std::env::var_os("DINURDOJK_VK_CACHE_TEST_ROOT") {
@@ -130,17 +118,9 @@ pub fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo, base: &Path) -> 
     if info.backend == wgpu::Backend::Vulkan
         && std::env::var("JKA_PIPELINE_CACHE_BLOB").map_or(true, |value| value.trim() != "1")
     {
-        let (own, shared) = shader_cache_directories(base);
-        let dir = test_root.clone().unwrap_or_else(|| own.join("vulkan").join(&key));
-        // Read-only second lookup of a test build; an isolated run has none.
-        match shared.filter(|_| test_root.is_none()) {
-            Some(shared) => {
-                let shared = shared.join("vulkan").join(&key);
-                eprintln!("[PIPELINE CACHE] test build: writes {}, only reads {}", dir.display(), shared.display());
-                std::env::set_var("DINURDOJK_VK_PIPELINE_CACHE_SHARED", shared);
-            }
-            None => std::env::remove_var("DINURDOJK_VK_PIPELINE_CACHE_SHARED"),
-        }
+        let dir = test_root.clone().unwrap_or_else(|| {
+            jka_assets::pk3::dinurdojk_cache_directory(base).join("vulkan").join(&key)
+        });
         rverbose!(1, "[PIPELINE CACHE] per-pipeline files in {}", dir.display());
         if test_root.is_some() {
             eprintln!("[PIPELINE CACHE] isolated Vulkan test directory={}", dir.display());
@@ -149,7 +129,7 @@ pub fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo, base: &Path) -> 
         *SLOT.write().unwrap_or_else(|e| e.into_inner()) = None;
         return Ok(());
     }
-    let path = test_root.clone().unwrap_or_else(|| shader_cache_directories(base).0).join(format!("{key}.bin"));
+    let path = test_root.clone().unwrap_or_else(|| jka_assets::pk3::dinurdojk_cache_directory(base)).join(format!("{key}.bin"));
     if test_root.is_some() {
         // Some pipeline descriptors have no explicit cache even in blob mode.
         // Give them an isolated per-pipeline directory too.

@@ -516,6 +516,13 @@ impl App {
                     .as_ref()
                     .and_then(|session| session.weapon_fx.ninja_blood_scene())
             },
+            saber_melt: if isolated_preview || self.front_end {
+                None
+            } else {
+                self.game_session
+                    .as_ref()
+                    .and_then(|session| session.weapon_fx.saber_melt_scene())
+            },
             ninja_fire: if isolated_preview || self.front_end {
                 None
             } else {

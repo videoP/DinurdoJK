@@ -8,7 +8,7 @@ use crate::cgame::player_presenter::source_player::{
     self, build_source_player_model, source_descriptor_qpath,
 };
 use crate::cgame::player_presenter::{
-    asset_jobs, build_joined_breast_bakes, build_lod_gpu_meshes, materials, openjk_default_gla, parse_gla,
+    asset_jobs, build_lod_gpu_meshes, BodyBake, materials, openjk_default_gla, parse_gla,
     player_model_key, static_model_key, AlphaGen, Arc, AssetPriority, AssetRegistry, AssetSearchPath,
     AssetSource, AssetState,BTreeMap, DynamicModelAlphaMode, GlaAnimation, HashMap, JiggleProfile, JiggleRemeshTuning,
     Mutex, OnceLock, PlayerModelAsset, PlayerPresenter, PlayerSurfaceAsset, Requested,
@@ -1083,6 +1083,62 @@ fn surface_flags_with_overrides(name: &str, flags: u32, overrides: &[SurfOverrid
         .map_or(flags, |&(_, off)| (flags & !(G2SURFACEFLAG_OFF | G2SURFACEFLAG_NODESCENDANTS)) | off)
 }
 
+/// Every whole-body slider, before anything is fitted to the model. Returns the
+/// moved joints when height or age changed. A failure keeps the authored body.
+pub(in crate::cgame::player_presenter) fn shape_body(
+    glm: &mut jka_assets::ghoul2::GlmModel,
+    gla: &GlaAnimation,
+    female: bool,
+    tuning: JiggleRemeshTuning,
+    native_pivots: Option<&[[f32; 3]]>,
+    visible: &dyn Fn(usize) -> bool,
+    label: &str,
+) -> Option<Vec<[f32; 3]>> {
+    if tuning.body_shape.is_neutral() {
+        return None;
+    }
+    jka_assets::body_shape::procedural::apply(glm, gla, female, tuning.body_shape, native_pivots, visible)
+        .unwrap_or_else(|error| {
+            println!("PLAYER BODY SHAPE WARNING: {label}: {error}");
+            None
+        })
+}
+
+/// Breast size and shape and glute size, after the jiggle regions were fitted. Returns the size
+/// shape and the model without it, which the denser jiggle mesh starts from.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::cgame::player_presenter) fn size_body(
+    glm: &mut Arc<jka_assets::ghoul2::GlmModel>,
+    gla: &GlaAnimation,
+    jiggle: Option<&JiggleProfile>,
+    female: bool,
+    tuning: JiggleRemeshTuning,
+    native_pivots: Option<&[[f32; 3]]>,
+    visible: &dyn Fn(usize) -> bool,
+    label: &str,
+) -> Option<(jka_assets::body_shape::shapes::SizeField, Arc<jka_assets::ghoul2::GlmModel>)> {
+    use jka_assets::body_shape::shapes::{apply_size, SizeField};
+    let tuning = tuning.clamped();
+    if tuning.breast_size == 0.0 && tuning.glute_size == 0.0 && tuning.breast_shape == 0.5 {
+        return None;
+    }
+    let jiggle = jiggle?;
+    let landmarks = jiggle.size_landmarks(glm, gla, native_pivots, visible);
+    let mut sized = glm.as_ref().clone();
+    let field = SizeField::new(female, landmarks, tuning.breast_size, tuning.breast_shape, tuning.glute_size).and_then(|field| {
+        let Some(field) = field else { return Ok(None) };
+        apply_size(&mut sized, &field, |surface, vertex| jiggle.glm_size_shares(surface, vertex))?;
+        Ok(Some(field))
+    });
+    match field {
+        Ok(field) => field.map(|field| (field, std::mem::replace(glm, Arc::new(sized)))),
+        Err(error) => {
+            println!("PLAYER BODY SIZE WARNING: {label}: {error}");
+            None
+        }
+    }
+}
+
 fn build_character_model(
     source: &mut dyn ModelSource,
     model_qpath: String,
@@ -1106,14 +1162,46 @@ fn build_character_model(
     };
     let animation_gla = source.load_gla(&gla_qpath)?;
     let (gla, retargeter) = mesh_skeleton_binding(&glm, &animation_gla)?;
-    // Restore the universal-body-shaping whole-body path. Anny adds details;
-    // its donor skeleton must not drive this model's height and age.
+    let skin_map = if let Some(skin_qpath) = requested_skin_qpath.as_deref() {
+        let skin = match source.load_skin(skin_qpath) {
+            Ok(skin) => Some(skin),
+            Err(primary_error) => {
+                if let Some(fallback) = fallback_skin_qpath.as_deref() {
+                    rverbose!(
+                        1,
+                        "PLAYER SKIN FALLBACK: {skin_qpath}: {primary_error}; trying {fallback}"
+                    );
+                    Some(source.load_skin(fallback)?)
+                } else {
+                    // Ghoul2 skin handle 0: an NPC model remains valid when an
+                    // appended skin fails to register; embedded GLM shaders win.
+                    rverbose!(
+                        1,
+                        "NPC APPENDED SKIN WARNING: {skin_qpath}: {primary_error}; using model shaders"
+                    );
+                    None
+                }
+            }
+        };
+        skin.map_or_else(HashMap::new, skin_first_match_map)
+    } else {
+        HashMap::new()
+    };
+
+    // Hidden alternates (skin `*off`, `.surf`, bolts, limb caps) follow the body
+    // but must not push the worn clothing around.
+    let visible: Vec<bool> = glm.hierarchy.iter().map(|surface| {
+        let name = surface.name.to_ascii_lowercase();
+        !name.starts_with('*') && !name.contains("_cap_")
+            && surface_flags_with_overrides(&surface.name, surface.flags, &surf_overrides) == 0
+            && !skin_map.get(&name).is_some_and(|shader| shader.eq_ignore_ascii_case("*off"))
+    }).collect();
+    let visible = |surface: usize| visible.get(surface).copied().unwrap_or(false);
     let mut glm = glm;
     let body_shape_available = jka_assets::body_shape::procedural::supports(&glm, &gla, None);
-    let body_shape_pivots = if body_shape_available && (!jiggle_remesh.body_shape.is_neutral() || !jiggle_remesh.body_details.is_neutral()) {
-        jka_assets::body_shape::anny::apply_profile(
-            Arc::make_mut(&mut glm), &gla, jiggle_remesh.body_shape, jiggle_remesh.body_details, None,
-        )?.map(Arc::new)
+    let body_shape_pivots = if body_shape_available {
+        jka_assets::body_shape::procedural::refine_belly(Arc::make_mut(&mut glm), &gla, None, jiggle_remesh.body_shape);
+        shape_body(Arc::make_mut(&mut glm), &gla, female, jiggle_remesh, None, &visible, &model_qpath).map(Arc::new)
     } else { None };
     let body_shape_binding = body_shape_pivots.as_deref().map(|p| {
         jka_assets::body_shape::BodyShapeBinding::new(&gla, None, p).map(Arc::new)
@@ -1189,8 +1277,10 @@ fn build_character_model(
         devprintln!(2, "PLAYER HAIR PHYSICS: {model_qpath} auto surfaces={promoted_hair} scalp={}", scalp_hair_surfaces.len());
     }
 
-    let jiggle = if humanoid {
-        match JiggleProfile::auto_humanoid(&glm, &gla, body_shape_pivots.as_deref().map(Vec::as_slice)) {
+    let jiggle = if humanoid && !jiggle_remesh.body_shape.is_young() {
+        match JiggleProfile::auto_humanoid(
+            &glm, &gla, body_shape_pivots.as_deref().map(Vec::as_slice), jiggle_remesh.body_shape.stomach_softness(),
+        ) {
             Ok(Some(profile)) => {
                 devprintln!(
                     2,
@@ -1209,37 +1299,18 @@ fn build_character_model(
         None
     };
 
-    let skin_map = if let Some(skin_qpath) = requested_skin_qpath.as_deref() {
-        let skin = match source.load_skin(skin_qpath) {
-            Ok(skin) => Some(skin),
-            Err(primary_error) => {
-                if let Some(fallback) = fallback_skin_qpath.as_deref() {
-                    rverbose!(
-                        1,
-                        "PLAYER SKIN FALLBACK: {skin_qpath}: {primary_error}; trying {fallback}"
-                    );
-                    Some(source.load_skin(fallback)?)
-                } else {
-                    // Ghoul2 skin handle 0: an NPC model remains valid when an
-                    // appended skin fails to register; embedded GLM shaders win.
-                    rverbose!(
-                        1,
-                        "NPC APPENDED SKIN WARNING: {skin_qpath}: {primary_error}; using model shaders"
-                    );
-                    None
-                }
-            }
-        };
-        skin.map_or_else(HashMap::new, skin_first_match_map)
-    } else {
-        HashMap::new()
+    let size = size_body(
+        &mut glm, &gla, jiggle.as_deref(), female, jiggle_remesh,
+        body_shape_pivots.as_deref().map(Vec::as_slice), &visible, &model_qpath,
+    );
+    let body = BodyBake {
+        key: jiggle_remesh.fingerprint(),
+        size: size.as_ref().map(|(field, before)| (field, before.as_ref())),
     };
-
     let lod = glm
         .lods
         .first()
         .ok_or_else(|| format!("{model_qpath} has no GLM LODs"))?;
-    let joined_breast_bakes = build_joined_breast_bakes(&glm, jiggle.as_deref(), jiggle_remesh)?;
     let mut surfaces = Vec::with_capacity(lod.surfaces.len());
     for surface in &lod.surfaces {
         let hierarchy = glm.hierarchy.get(surface.surface_index).ok_or_else(|| {
@@ -1290,8 +1361,7 @@ fn build_character_model(
                 surface.surface_index,
                 two_sided,
                 jiggle.as_deref(),
-                jiggle_remesh,
-                &joined_breast_bakes,
+                body,
                 scalp_hair_surfaces.contains(&surface.surface_index),
             )?,
         });
@@ -1547,8 +1617,7 @@ pub(in crate::cgame::player_presenter) fn build_static_glm(
                 surface.surface_index,
                 material.two_sided,
                 None,
-                JiggleRemeshTuning::default(),
-                &HashMap::new(),
+                BodyBake::default(),
                 false,
             )?,
         });

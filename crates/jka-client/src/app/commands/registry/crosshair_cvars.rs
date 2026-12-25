@@ -142,47 +142,6 @@ app_cvars! {
         ]
     }
 
-    APP_CG_CROSSHAIRIMAGE {
-        runtime: CvarDef::new("cg_crosshairImage", "", "0..10", "Image crosshair: 0 draws the cg_drawCrosshair shape; 1..10 draws gfx/2d/crosshaira..crosshairj (j needs japro-assets.pk3). cg_drawCrosshair 0 still hides it.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cg_crosshairimage(app)), |app, value| App::cvar_set_cg_crosshairimage(app, APP_CG_CROSSHAIRIMAGE.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cg_crosshairimage, None),
-        config: CvarBinding {
-                load_presentation: Some(|settings, _name, value| {
-                    if let Ok(image) = value.trim().parse::<u8>() {
-                        settings.crosshair.image = image.min(crate::ui::CROSSHAIR_IMAGE_COUNT);
-                    }
-                }),
-                archive: Some((230, |state| {
-                    let presentation = state.presentation;
-                    format!("{}", presentation.crosshair.image)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_cg_crosshairimage(&self) -> String {
-                    self.crosshair.image.to_string()
-                }
-                fn cvar_set_cg_crosshairimage(&mut self, _name: &str, value: &str) -> Result<(), String> {
-                    {
-                        let error = || {
-                            format!(
-                                "cg_crosshairImage: expected an integer from 0 to {}",
-                                ui::CROSSHAIR_IMAGE_COUNT
-                            )
-                        };
-                        let image = value.trim().parse::<u8>().map_err(|_| error())?;
-                        if image > ui::CROSSHAIR_IMAGE_COUNT {
-                            return Err(error());
-                        }
-                        self.crosshair.image = image;
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                    }
-                    Ok(())
-                }
-            }
-        ]
-    }
-
     APP_CG_CROSSHAIRSIZE {
         runtime: CvarDef::new(
                 "cg_crosshairSize",
@@ -317,7 +276,7 @@ app_cvars! {
     }
 
     APP_CG_DRAWCROSSHAIR {
-        runtime: CvarDef::new("cg_drawCrosshair", "", "0..7", "Crosshair shape: 0 off; 1 classic; 2 dot; 3 plus; 4 classic+dot; 5 brackets; 6 box; 7 line (jaPRO strafehelper line crosshair). A non-zero cg_crosshairImage draws that image instead of the shape.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cg_drawcrosshair(app)), |app, value| App::cvar_set_cg_drawcrosshair(app, APP_CG_DRAWCROSSHAIR.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cg_drawcrosshair, None),
+        runtime: CvarDef::new("cg_drawCrosshair", "", "0..17", "Crosshair: 0 off; 1..9 stock images crosshairb..crosshairj and 10 crosshaira, as in JKA (j needs japro-assets.pk3); 11 classic; 12 dot; 13 plus; 14 classic+dot; 15 brackets; 16 box; 17 jaPRO strafehelper line.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cg_drawcrosshair(app)), |app, value| App::cvar_set_cg_drawcrosshair(app, APP_CG_DRAWCROSSHAIR.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cg_drawcrosshair, None),
         config: CvarBinding {
                 load_presentation: Some(|settings, _name, value| {
                     if let Ok(style) = value.trim().parse::<u8>() {

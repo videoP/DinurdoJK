@@ -5,7 +5,7 @@ S = pathlib.Path(os.environ.get('DJK_SHADER_BENCH', pathlib.Path(tempfile.gettem
 here = pathlib.Path(__file__).parent
 p = argparse.ArgumentParser(); p.add_argument('--games', type=int, default=2); p.add_argument('--gap', type=float, default=.3)
 p.add_argument('--rounds', type=int, default=1); p.add_argument('--map', default='costadelsol')
-p.add_argument('--exe', default=r'C:\Games\JK\DinurdoJK-Faster.exe'); p.add_argument('--set', action='append', default=[])
+p.add_argument('--exe', default=r'C:\Games\JK\DinurdoJK.exe'); p.add_argument('--set', action='append', default=[])
 a = p.parse_args()
 def launch(label, cache):
     sets = [x for s in a.set for x in ('--set', s)]

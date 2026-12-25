@@ -403,7 +403,7 @@ impl App {
             lagometer_settings: self.japro_cg.lagometer,
             video: self.video,
             perf: self.perf,
-            perf_map: if self.video.draw_fps & crate::performance::overlay::SYSTEM != 0 {
+            perf_map: if self.video.draw_fps & crate::performance::overlay::SCENE != 0 {
                 self.game_session.as_ref().and_then(|session| session.map_name.clone()).unwrap_or_default()
             } else { String::new() },
             threads: self.threads.clone(),

@@ -3885,8 +3885,6 @@ impl EntityPresenter {
             self.fx_materials.insert(key, material.clone());
             return material;
         }
-        // Engine-built material: untextured vertex-colour additive (enhanced
-        // saber melt glow). Not an authored shader, so it never hits the loaders.
         // DestroHook-style rope: the core/glow use untextured vertex-colour
         // alpha blending. No PK3 shader required (especially on vanilla maps).
         if key == "$grapple_rope" {
@@ -3899,26 +3897,6 @@ impl EntityPresenter {
                 rgb_one_minus_vertex: false, alpha_one_minus_vertex: false,
                 tc_mods: Vec::new(), shader_time_offset: 0.0,
                 shader_clamp_time: None, authored_glow: false, alpha_test: 0.0,
-            }];
-        }
-        if key == "$melt_glow" {
-            return vec![FxMaterial {
-                animation: None,
-                texture: None,
-                blend: FxBlend::Add,
-                rgb_identity_light: false,
-                rgb_vertex: true,
-                alpha_vertex: false,
-                rgb_const: [1.0; 3],
-                alpha_const: 1.0,
-                rgb_wave: None,
-                alpha_wave: None,
-                rgb_one_minus_vertex: false,
-                alpha_one_minus_vertex: false,
-                tc_mods: Vec::new(),
-                shader_time_offset: 0.0,
-                shader_clamp_time: None,
-                authored_glow: false, alpha_test: 0.0,
             }];
         }
         if let Some(materials) = self.fx_materials.get(&key) {

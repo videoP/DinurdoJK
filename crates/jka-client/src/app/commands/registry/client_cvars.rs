@@ -301,6 +301,23 @@ app_cvars! {
         config: CvarBinding::NONE,
         implementations: []
     }
+    APP_CG_ARMBLENDFIX {
+        runtime: CvarDef::new(
+            "cg_armBlendFix", "1", "0|1|2",
+            "Saber swing arm A/B/C test, live: 0 OpenJK blend (red D swing can flip the saber for a frame), 1 smooth arm blend, 2 no arm blend. Only affects arms more than 90 degrees from the new animation. Session-only.",
+            CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app| CvarValue::String(crate::cgame::player_presenter::arm_blend_mode().to_string()),
+            |_app, value| {
+                let mode = value.to_string().trim().parse::<u8>()
+                    .map_err(|_| "cg_armBlendFix expects 0, 1, or 2".to_owned())?;
+                if mode > 2 { return Err("cg_armBlendFix expects 0, 1, or 2".to_owned()); }
+                crate::cgame::player_presenter::set_arm_blend_mode(mode);
+                Ok(())
+            },
+        ),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
     APP_CG_SABERSWINGFIX {
         runtime: CvarDef::new(
             "cg_saberSwingFix", "2", "0|1|2",

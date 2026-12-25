@@ -4,7 +4,6 @@ param(
     [switch]$Check,
     [switch]$Fetch,
     [switch]$Fast,
-    [switch]$Faster,
     [switch]$CompileCheck,
     [switch]$NoDlss,
     [switch]$CacheAudit,
@@ -84,20 +83,13 @@ if ($toolchainBin -and (Test-Path -LiteralPath (Join-Path $toolchainBin 'rustc.e
 # Build modes ---------------------------------------------------------------
 # (no flag)  Cargo 'release' profile: fat LTO, codegen-units=1. Use it for final FPS
 #            numbers and shipping. A one-line change costs ~6.5 min (the LTO step).
-# -Fast      Optimized iteration: ThinLTO, codegen-units=16, no incremental cache
-#            (see [profile.fast] in Cargo.toml).
-#            For the user's own playing and FPS numbers.
-# -Faster    AI/internal iteration: optimized, but no LTO, so it builds quicker and writes
-#            less. For checking visuals and rough relative FPS against other -Faster
-#            builds. With -Output it is staged as DinurdoJK-Faster.exe, without a PDB,
-#            and never replaces the user's DinurdoJK.exe.
-#            Its shader caches are separate (cache\test_build, about 300 MB at most):
-#            it reads the player's shaders but never changes or deletes them.
+# -Fast      The everyday build: optimized, no LTO, codegen-units=16, no incremental
+#            cache (see [profile.fast] in Cargo.toml). With -Output it replaces
+#            DinurdoJK.exe (and its .pdb) there.
 # -CompileCheck  cargo check: errors and warnings only, about 50 MB of writes. No exe, and
 #            -Output is ignored. Link errors and a few late compile errors only appear in
 #            a real build. (-Check is different: full fmt, tests and Clippy.)
-# Each profile has its own cache (target\fast, target\faster). -CompileCheck uses
-# target\faster.
+# -Fast and -CompileCheck share target\fast.
 # None of them builds jka-probe. Without -Output nothing is copied anywhere: the exe
 # stays where Cargo writes it, target\<mode>\DinurdoJK.exe (plain release builds
 # land in target\release, Cargo's own folder for that profile).
@@ -108,16 +100,13 @@ if ($toolchainBin -and (Test-Path -LiteralPath (Join-Path $toolchainBin 'rustc.e
 # -NoDlss    Omit DLSS support and its SDK requirements.
 # Toggling DLSS changes Cargo's feature fingerprint and retains another cache.
 # Keep nvngx_dlss.dll in DinurdoJK/dependencies/ when building with -Output.
-if (([int][bool]$Fast + [int][bool]$Faster + [int][bool]$CompileCheck) -gt 1) { throw 'Choose only one of -Fast, -Faster and -CompileCheck.' }
-if (($Fast -or $Faster -or $CompileCheck) -and $Configuration -eq 'Debug') {
-    throw 'For -Fast, -Faster or -CompileCheck, omit -Configuration Debug.'
+if ($Fast -and $CompileCheck) { throw 'Choose only one of -Fast and -CompileCheck.' }
+if (($Fast -or $CompileCheck) -and $Configuration -eq 'Debug') {
+    throw 'For -Fast or -CompileCheck, omit -Configuration Debug.'
 }
-if ($Fast) {
+if ($Fast -or $CompileCheck) {
     $buildMode = 'fast'
     $profileArguments = @('--profile', 'fast')
-} elseif ($Faster -or $CompileCheck) {
-    $buildMode = 'faster'
-    $profileArguments = @('--profile', 'faster')
 } elseif ($Configuration -eq 'Release') {
     $buildMode = 'release'
     $profileArguments = @('--release')
@@ -147,9 +136,7 @@ if ($Output) {
         throw "-Output takes a folder, not an exe path (the exe is staged with its DLLs and base\): $Output"
     }
 }
-# A staged -Faster exe gets its own name so it never replaces the user's game.
-$executableName = if ($Faster -and $Output) { 'DinurdoJK-Faster.exe' } else { 'DinurdoJK.exe' }
-$executable = Join-Path $runtimeDirectory $executableName
+$executable = Join-Path $runtimeDirectory 'DinurdoJK.exe'
 $previousExecutable = "$executable.prev"
 if ($VercidiumViewer) {
     $vercidiumDevSdk = Join-Path (Split-Path -Parent $PSScriptRoot) 'vericidium audio\3d\native\dev\windows'
@@ -333,18 +320,12 @@ function Sync-SlangRuntime {
     }
 }
 
-# Keep the two profiles' incremental settings deterministic and independent of
+# Keep the profile's incremental setting deterministic and independent of
 # the caller's environment. Original values are restored in finally.
 $previousCargoIncremental = $env:CARGO_INCREMENTAL
 # -Fast must not inherit '1': it overrides Cargo.toml and makes every crate rewrite
 # its cache (over 1 GB more disk writes per build).
-if ($Fast) { $env:CARGO_INCREMENTAL = $null }
-if ($Faster -or $CompileCheck) { $env:CARGO_INCREMENTAL = '0' }
-# Baked in at compile time: a test build only reads the player's shader caches and
-# keeps its own in cache\test_build. -CompileCheck sets it too because it shares
-# target\faster; every other build must not inherit it. Restored in finally.
-$previousTestBuild = $env:DINURDOJK_TEST_BUILD
-$env:DINURDOJK_TEST_BUILD = if ($Faster -or $CompileCheck) { '1' } else { $null }
+if ($Fast -or $CompileCheck) { $env:CARGO_INCREMENTAL = '0' }
 # The auto-updater's Ed25519 verification key is baked in at compile time. It is
 # the public half of the signing pair, so it is committed in update-public-key.hex.
 # An already-set variable (CI, or a local key override) wins. Restored in finally.
@@ -468,8 +449,7 @@ try {
             }
         }
         # The pdb only exists for profiles that emit one.
-        # -Faster's stays in target\faster: copying it would overwrite the user's.
-        if (-not $Faster) { Sync-RuntimeFile (Join-Path $buildDirectory 'DinurdoJK.pdb') }
+        Sync-RuntimeFile (Join-Path $buildDirectory 'DinurdoJK.pdb')
         Write-Host "`nBuilt ($buildMode): $executable"
         return
     }
@@ -480,8 +460,7 @@ try {
     $modeLabel = if ($dlssEnabled) { "$buildMode+dlss" } else { $buildMode }
     Set-Content -LiteralPath "$executable.mode" -Value "$modeLabel $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -Encoding ascii
     Write-Host "`nBuilt ($buildMode): $executable"
-    if ($Fast) { Write-Host '(-Fast: ThinLTO, codegen-units 16, incremental OFF)' }
-    if ($Faster) { Write-Host '(-Faster: optimized, no LTO, incremental OFF; compare FPS only with other -Faster builds)' }
+    if ($Fast) { Write-Host '(-Fast: optimized, no LTO, codegen-units 16, incremental OFF)' }
 } finally {
     # Normal builds never recursively scan target output or query NTFS file IDs.
     # Full file sizes and hard-link accounting are opt-in via -CacheAudit.
@@ -504,7 +483,6 @@ try {
     $env:CARGO_ENCODED_RUSTFLAGS = $existingEncoded
     $env:Path = $existingPath
     $env:CARGO_INCREMENTAL = $previousCargoIncremental
-    $env:DINURDOJK_TEST_BUILD = $previousTestBuild
     $env:DINURDOJK_UPDATE_PUBLIC_KEY_HEX = $previousUpdateKey
     $buildWallClock.Stop()
     $cargoSeconds = if ($null -ne $cargoBuildElapsed) { $cargoBuildElapsed.TotalSeconds } else { [double]0 }

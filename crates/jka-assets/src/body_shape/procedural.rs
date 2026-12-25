@@ -1,12 +1,11 @@
 //! Automatic, bind-space body shaping for humanoid Ghoul2 meshes.
 //!
-//! Unlike the optional offline Anny grid, this has no vertex/topology or model-name
-//! dependency. Joints and vertices are transformed from the model's OWN bind pose,
-//! and weighted anatomy regions prevent the arms/legs from inheriting torso fat.
-//! This is intentionally a conservative anatomical approximation, NOT Anny's
-//! fixed template topology or a semantic classifier for arbitrary creatures.
-use super::{cross, dot, normalize, sub, BodyShapeParams};
-use crate::ghoul2::{GlaAnimation, GlmModel};
+//! No vertex, topology or model-name dependency: joints and vertices are
+//! transformed from the model's OWN bind pose. Flesh is measured displacements
+//! (see `shapes.rs`). Age changes proportions below neutral and posture above it.
+use super::shapes::{add, displace_lod, mul, Joints, Tissue, WeldedMesh};
+use super::{dot, sub, BodyShapeParams};
+use crate::ghoul2::{GlaAnimation, GlmModel, GlmSurface, GlmVertex, GlmWeight};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,19 +44,16 @@ fn region(name: &str) -> Region {
     }
     Region::Torso
 }
-fn smooth(x: f32) -> f32 { let t = x.clamp(0.0, 1.0); t*t*(3.0-2.0*t) }
-fn bump(z: f32, at: f32, radius: f32) -> f32 {
-    let d = (z-at).abs() / radius.max(0.001);
-    1.0 - smooth(d)
-}
-fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b-a)*t }
 fn dist(a: [f32;3], b: [f32;3]) -> f32 { dot(sub(a,b),sub(a,b)).sqrt() }
-fn add(a: [f32;3], b: [f32;3]) -> [f32;3] { std::array::from_fn(|i|a[i]+b[i]) }
-fn mul(a: [f32;3], s:f32) -> [f32;3] { a.map(|v|v*s) }
 fn nearest_radial(p:[f32;3], a:[f32;3], b:[f32;3]) -> [f32;3] {
     let axis=sub(b,a);
     let t=(dot(sub(p,a),axis)/dot(axis,axis).max(1e-6)).clamp(0.0,1.0);
     sub(p,add(a,mul(axis,t)))
+}
+fn limb_radial(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let first = nearest_radial(p, a, b);
+    let second = nearest_radial(p, b, c);
+    if dot(first, first) <= dot(second, second) { first } else { second }
 }
 
 /// The skeleton supplies landmarks; no model names, precomputed blendshapes or
@@ -66,7 +62,7 @@ fn nearest_radial(p:[f32;3], a:[f32;3], b:[f32;3]) -> [f32;3] {
 struct Anatomy {
     original: Vec<[f32;3]>,
     kinds: Vec<Region>,
-    pelvis:[f32;3], chest:[f32;3], neck:[f32;3], head:[f32;3],
+    pelvis:[f32;3], neck:[f32;3], head:[f32;3],
     shoulders:[[f32;3];2], elbows:[[f32;3];2], wrists:[[f32;3];2],
     hips:[[f32;3];2], knees:[[f32;3];2], ankles:[[f32;3];2],
     ground:f32,
@@ -103,22 +99,23 @@ impl Anatomy {
             dist(shoulders[0],shoulders[1])<2.0 || dist(hips[0],hips[1])<2.0 ||
             dist(shoulders[0],elbows[0])<2.0 || dist(hips[0],knees[0])<2.0 { return None; }
         Some(Self { original:p, kinds:gla.skeleton.iter().map(|b|region(&b.name)).collect(),
-            pelvis,chest,neck,head,shoulders,elbows,wrists,hips,knees,ankles,ground,params:params.clamped() })
+            pelvis,neck,head,shoulders,elbows,wrists,hips,knees,ankles,ground,params:params.clamped() })
     }
-    fn joint_changes(&self) -> bool {
-        let p=self.params;
-        p.height!=0.5 || p.proportions!=0.5 || p.age!=0.5
+    fn joint_changes(&self) -> bool { self.params.height!=0.5 || self.params.age!=0.5 }
+    // Ratios measured from Vitruvian Age_Baby by scripts/measure_body_age.py.
+    // Apply them around this rig's joints. Absolute donor displacements would
+    // carry over its bind pose and move the feet off the ground.
+    fn young_scale(&self, ratio: f32) -> f32 {
+        1.0 + (ratio - 1.0) * self.params.young_share()
     }
     fn scales(&self) -> [f32;4] { // leg, torso, head, arm
-        let p=self.params;
-        let height=(p.height-0.5)*2.0;
-        let proportions=(p.proportions-0.5)*2.0;
-        let child=((0.5-p.age)*2.0).max(0.0);
-        let elder=((p.age-0.5)*2.0).max(0.0);
-        [1.0+0.24*proportions+0.28*height-0.27*child-0.04*elder,
-         1.0-0.19*proportions+0.23*height-0.16*child-0.08*elder,
-         1.0+0.19*child+0.04*height-0.025*elder,
-         1.0+0.10*proportions+0.20*height-0.20*child-0.035*elder]
+        let height=(self.params.height-0.5)*2.0;
+        [
+            (1.0+0.28*height) * self.young_scale(0.2454),
+            (1.0+0.23*height) * self.young_scale(0.2936),
+            (1.0+0.04*height) * self.young_scale(0.3843),
+            (1.0+0.20*height) * self.young_scale(0.2635),
+        ]
     }
     fn map_z(&self,z:f32) -> f32 {
         let [leg,torso,head,_]=self.scales();
@@ -128,21 +125,39 @@ impl Anatomy {
         else { base+(hip-base)*leg+(self.neck[2]-hip)*torso+(z-self.neck[2])*head }
     }
     fn core(&self,p:[f32;3]) -> [f32;3] {
-        let prop=(self.params.proportions-0.5)*2.0;
-        let child=((0.5-self.params.age)*2.0).max(0.0);
-        let elder=((self.params.age-0.5)*2.0).max(0.0);
-        let torso_t=smooth((p[2]-self.pelvis[2])/(self.chest[2]-self.pelvis[2]).max(1.0));
-        let head_t=smooth((p[2]-self.neck[2])/(self.head[2]-self.neck[2]).max(1.0));
-        let width=(1.0+prop*lerp(-0.07,0.13,torso_t)-0.14*child*(1.0-head_t)
-            +0.11*child*head_t).clamp(0.65,1.5);
-        let depth=(1.0+0.04*prop-0.07*child+0.11*child*head_t).clamp(0.7,1.5);
-        // Elderly upper-back rounding is subtle, preserving the authored facing axis (-Y).
-        let forward= -elder*0.045*(self.neck[2]-self.pelvis[2])*smooth((p[2]-self.chest[2])/(self.head[2]-self.chest[2]).max(1.0));
-        [self.pelvis[0]+(p[0]-self.pelvis[0])*width,
-         self.pelvis[1]+(p[1]-self.pelvis[1])*depth+forward,
-         self.map_z(p[2])]
+        let z = self.map_z(p[2]);
+        if !self.params.is_young() { return [p[0], p[1], z]; }
+        let hips = (self.hips[0][2] + self.hips[1][2]) * 0.5;
+        let shoulders = (self.shoulders[0][2] + self.shoulders[1][2]) * 0.5;
+        let t = ((p[2] - hips) / (shoulders - hips).max(1e-4)).clamp(0.0, 1.0);
+        let width = self.young_scale(0.3251 + (0.2438 - 0.3251) * t);
+        [
+            self.pelvis[0] + (p[0] - self.pelvis[0]) * width,
+            self.pelvis[1] + (p[1] - self.pelvis[1]) * self.young_scale(0.4018),
+            z,
+        ]
+    }
+    /// Forward bend of an old back at a height of the authored body, growing
+    /// from the waist to the skull.
+    fn stoop(&self,z:f32) -> [f32;3] {
+        let elder = self.params.elder();
+        if elder == 0.0 { return [0.;3]; }
+        let torso=self.head[2]-self.pelvis[2];
+        let t=((z-self.pelvis[2]-0.12*torso)/(0.88*torso)).clamp(0.0,1.0);
+        [0.,-0.125*elder*torso*t.powf(1.8),-0.035*elder*torso*t.powf(1.5)]
     }
     fn map(&self,p:[f32;3], r:Region) -> [f32;3] {
+        // Limbs and head follow the back as a whole.
+        let bend=self.stoop(match r {
+            Region::LeftArm => self.shoulders[0][2],
+            Region::RightArm => self.shoulders[1][2],
+            Region::LeftLeg|Region::RightLeg => self.pelvis[2],
+            Region::Head => self.head[2],
+            Region::Torso => p[2],
+        });
+        add(self.stretch(p,r),bend)
+    }
+    fn stretch(&self,p:[f32;3], r:Region) -> [f32;3] {
         match r {
             Region::LeftArm|Region::RightArm => {
                 let i=usize::from(r==Region::RightArm);
@@ -152,14 +167,16 @@ impl Anatomy {
                 let scale=self.scales()[3];
                 // Centerline deformation applies to the shoulder; whole limb
                 // follows at the original angle with updated length.
-                add(new,[old[0]*scale,old[1]*scale,old[2]*scale])
+                let stretched = add(new, mul(old, scale));
+                if !self.params.is_young() { return stretched; }
+                let radial = limb_radial(p, origin, self.elbows[i], self.wrists[i]);
+                let thickness = self.young_scale(0.3742) / self.young_scale(0.2635);
+                add(stretched, mul(radial, scale * (thickness - 1.0)))
             }
             Region::LeftLeg|Region::RightLeg => {
                 let i=usize::from(r==Region::RightLeg);
                 let origin=self.hips[i];
-                let first=nearest_radial(p,origin,self.knees[i]);
-                let second=nearest_radial(p,self.knees[i],self.ankles[i]);
-                let radial=if dot(first,first)<=dot(second,second) {first}else{second};
+                let radial=limb_radial(p,origin,self.knees[i],self.ankles[i]);
                 // Lengthen the rest centerline along its authored directions.
                 // A Z-only stretch changes the bind splay angle while keeping
                 // the stock inward walking rotations, making the feet cross.
@@ -167,7 +184,14 @@ impl Anatomy {
                 // or feet; beyond the ankle, the whole foot follows its pivot.
                 let center=sub(p,radial);
                 let shift=sub(self.core(origin),origin);
-                add(p,add(shift,mul(sub(center,origin),self.scales()[0]-1.0)))
+                let stretched = add(p,add(shift,mul(sub(center,origin),self.scales()[0]-1.0)));
+                if !self.params.is_young() { return stretched; }
+                // Below the ankle scale the foot with the leg length, so the
+                // sole stays on the bind ground at the authored height.
+                let shin = (self.knees[i][2] - self.ankles[i][2]).max(1e-4);
+                let t = ((p[2] - self.ankles[i][2]) / (0.25 * shin)).clamp(0.0, 1.0);
+                let radius = 0.2454 + (0.3221 - 0.2454) * t;
+                add(stretched, mul(radial, self.young_scale(radius) - 1.0))
             }
             Region::Head => {
                 let skull=self.head;
@@ -179,39 +203,21 @@ impl Anatomy {
             Region::Torso => self.core(p),
         }
     }
-    fn tissue(&self,p:[f32;3],r:Region)->[f32;3] {
-        let fat=(self.params.weight-0.5)*2.0;
-        let muscle=(self.params.muscle-0.5)*2.0;
-        if fat==0.0 && muscle==0.0 {return p;}
-        match r {
-            Region::Torso => {
-                let d=sub(p,self.pelvis);
-                let hip=bump(p[2],self.pelvis[2]+1.0,(self.chest[2]-self.pelvis[2])*0.48);
-                let belly=bump(p[2],lerp(self.pelvis[2],self.chest[2],0.38),(self.chest[2]-self.pelvis[2])*0.48);
-                let chest=bump(p[2],self.chest[2],(self.chest[2]-self.pelvis[2])*0.40);
-                let axial=1.0+fat*(0.21*belly+0.11*hip+0.075*chest)+muscle*(0.055*belly+0.15*chest);
-                let depth=1.0+fat*(0.27*belly+0.16*hip+0.09*chest)+muscle*(0.045*belly+0.10*chest);
-                [self.pelvis[0]+d[0]*axial,self.pelvis[1]+d[1]*depth,p[2]]
-            }
-            Region::LeftArm|Region::RightArm|Region::LeftLeg|Region::RightLeg => {
-                let i=usize::from(matches!(r,Region::RightArm|Region::RightLeg));
-                let (a,b,c)=if matches!(r,Region::LeftArm|Region::RightArm) {
-                    (self.shoulders[i],self.elbows[i],self.wrists[i])
-                }else{(self.hips[i],self.knees[i],self.ankles[i])};
-                let first=nearest_radial(p,a,b);let second=nearest_radial(p,b,c);
-                let radial=if dot(first,first)<=dot(second,second) {first}else{second};
-                let factor=if matches!(r,Region::LeftArm|Region::RightArm) {
-                    0.19*muscle+0.075*fat
-                }else{0.125*muscle+0.125*fat};
-                // Avoid inflating joint tips and hard silhouette transitions.
-                let along=dist(p,a)/dist(a,c).max(0.001);
-                let soften=lerp(0.55,1.0,smooth(along*4.0)) * lerp(1.0,0.45,smooth((along-0.8)*5.0));
-                add(p,mul(radial,(factor*soften).clamp(-0.32,0.32)))
-            }
-            Region::Head => p,
-        }
+    /// Joints in the segment order of `shapes.bin`.
+    fn segment_joints(&self) -> Joints {
+        let hip=[self.pelvis[0],self.pelvis[1],0.5*(self.hips[0][2]+self.hips[1][2])];
+        let limbs=|i:usize| [
+            (self.shoulders[i],Some(self.elbows[i])),(self.elbows[i],Some(self.wrists[i])),(self.wrists[i],None),
+            (self.hips[i],Some(self.knees[i])),(self.knees[i],Some(self.ankles[i])),(self.ankles[i],None),
+        ];
+        let (left,right)=(limbs(0),limbs(1));
+        std::array::from_fn(|i| match i {
+            0 => (hip,Some(self.neck)),
+            1 => (self.head,None),
+            2..=7 => left[i-2],
+            _ => right[i-8],
+        })
     }
-    fn vertex(&self,p:[f32;3],r:Region)->[f32;3] {self.map(self.tissue(p,r),r)}
 }
 
 /// All models with usable humanoid anatomy are eligible, regardless of paths or
@@ -220,80 +226,128 @@ pub fn supports(glm:&GlmModel,gla:&GlaAnimation,native:Option<&[[f32;3]]>)->bool
     Anatomy::build(glm,gla,native,BodyShapeParams::default()).is_some()
 }
 
+/// Stock bodies have a handful of triangles between belt and chest, which turns
+/// a round belly into a wedge. Split the long edges there before shaping. An edge
+/// splits by its position alone, so seams and neighbouring surfaces stay closed.
+pub fn refine_belly(glm:&mut GlmModel,gla:&GlaAnimation,native:Option<&[[f32;3]]>,params:BodyShapeParams) {
+    if params.clamped().belly==0.0 {return;}
+    let Some(shape)=Anatomy::build(glm,gla,native,params) else {return};
+    let hip=0.5*(shape.hips[0][2]+shape.hips[1][2]);
+    let torso=shape.neck[2]-hip;
+    let inside=|p:[f32;3]| p[0].abs()<0.42*torso && p[2]>hip-0.22*torso && p[2]<hip+0.66*torso;
+    let split=|a:[f32;3],b:[f32;3]| inside(a) && inside(b) && dist(a,b)>0.03*torso;
+    for lod in &mut glm.lods {
+        for surface in &mut lod.surfaces {
+            for _ in 0..2 {refine_surface(surface,&split);}
+        }
+    }
+}
+
+fn refine_surface(surface:&mut GlmSurface,split:&dyn Fn([f32;3],[f32;3])->bool) {
+    let count=surface.vertices.len();
+    if surface.texcoords.len()!=count || surface.triangles.iter().flatten().any(|&i|i as usize>=count) {return;}
+    let mut middles=HashMap::<[u32;2],u32>::new();
+    let mut triangles=Vec::with_capacity(surface.triangles.len());
+    for &face in &surface.triangles {
+        let mut middle=[None;3];
+        for (k,slot) in middle.iter_mut().enumerate() {
+            let (a,b)=(face[k],face[(k+1)%3]);
+            if !split(surface.vertices[a as usize].position,surface.vertices[b as usize].position) {continue;}
+            let edge=[a.min(b),a.max(b)];
+            if let Some(&made)=middles.get(&edge) {*slot=Some(made);continue;}
+            let made=surface.vertices.len() as u32;
+            let vertex=halfway(&surface.vertices[a as usize],&surface.vertices[b as usize]);
+            let (ta,tb)=(surface.texcoords[a as usize],surface.texcoords[b as usize]);
+            surface.vertices.push(vertex);
+            surface.texcoords.push([0.5*(ta[0]+tb[0]),0.5*(ta[1]+tb[1])]);
+            middles.insert(edge,made);
+            *slot=Some(made);
+        }
+        // Turn the triangle so its split edges come first.
+        let turn=(0..3).find(|&t|match [middle[t],middle[(t+1)%3],middle[(t+2)%3]] {
+            [None,None,None]|[Some(_),None,None]|[Some(_),Some(_),_] => true,
+            _ => false,
+        }).unwrap_or(0);
+        let [a,b,c]=std::array::from_fn(|k|face[(k+turn)%3]);
+        match std::array::from_fn(|k|middle[(k+turn)%3]) {
+            [Some(ab),Some(bc),Some(ca)] => triangles.extend([[a,ab,ca],[ab,b,bc],[ca,bc,c],[ab,bc,ca]]),
+            [Some(ab),Some(bc),None] => triangles.extend([[ab,b,bc],[a,ab,bc],[a,bc,c]]),
+            [Some(ab),None,None] => triangles.extend([[a,ab,c],[ab,b,c]]),
+            _ => triangles.push([a,b,c]),
+        }
+    }
+    surface.triangles=triangles;
+}
+
+/// The vertex between two others, with their strongest four shared bones.
+fn halfway(a:&GlmVertex,b:&GlmVertex) -> GlmVertex {
+    let mut weights=Vec::<GlmWeight>::with_capacity(8);
+    for w in a.weights.iter().chain(&b.weights) {
+        match weights.iter_mut().find(|own|own.local_bone_index==w.local_bone_index) {
+            Some(own) => own.weight+=0.5*w.weight,
+            None => weights.push(GlmWeight{local_bone_index:w.local_bone_index,weight:0.5*w.weight}),
+        }
+    }
+    let total:f32=weights.iter().map(|w|w.weight).sum();
+    weights.sort_by(|x,y|y.weight.total_cmp(&x.weight));
+    weights.truncate(4);
+    let kept:f32=weights.iter().map(|w|w.weight).sum();
+    if kept>0.0 {for w in &mut weights {w.weight*=total/kept;}}
+    let normal=super::normalize(add(a.normal,b.normal));
+    GlmVertex{
+        normal:if dot(normal,normal)>0.0 {normal} else {a.normal},
+        position:mul(add(a.position,b.position),0.5),
+        weights,
+    }
+}
+
 /// Deform every LOD once during model registration. The topology, UVs, weights,
 /// surface indices, and animation files are unchanged. New joint pivots are
-/// returned only for height/proportions/age, which require animation rebasing.
-pub fn apply(glm:&mut GlmModel,gla:&GlaAnimation,params:BodyShapeParams,native:Option<&[[f32;3]]>)
-    -> Result<Option<Vec<[f32;3]>>,String> {
+/// returned only for height and age, which require animation rebasing.
+/// `visible` tells which surfaces are drawn: hidden alternates must not push the
+/// worn clothing around. An error leaves the model as it was.
+pub fn apply(glm:&mut GlmModel,gla:&GlaAnimation,female:bool,params:BodyShapeParams,native:Option<&[[f32;3]]>,
+    visible:&dyn Fn(usize)->bool) -> Result<Option<Vec<[f32;3]>>,String> {
     let Some(shape)=Anatomy::build(glm,gla,native,params) else {
         return Err("model has no recognizable humanoid bind anatomy".into());
     };
+    let params=shape.params;
     if params.is_neutral(){return Ok(None);}
-    for lod in &mut glm.lods {
-        // Weld across material splits using the original *bit-exact* positions:
-        // seam vertices may have distinct bone weights and must still meet.
-        let mut weld=HashMap::<[u32;3],usize>::new();
-        let mut before=Vec::<[f32;3]>::new();
-        let mut sum=Vec::<[f32;3]>::new();
-        let mut count=Vec::<u32>::new();
-        let mut ids=Vec::with_capacity(lod.surfaces.len());
-        for surf in &lod.surfaces {
-            let mut surface_ids=Vec::with_capacity(surf.vertices.len());
-            for vertex in &surf.vertices {
-                let key=vertex.position.map(|n|if n==0.0{0}else{n.to_bits()});
-                let id=*weld.entry(key).or_insert_with(|| {
-                    let id=before.len();before.push(vertex.position);sum.push([0.;3]);count.push(0);id
-                });
-                let mut changed=[0.;3]; let mut total=0.0;
-                for w in &vertex.weights {
-                    if let Some(&bone)=surf.bone_references.get(w.local_bone_index) {
-                        if let Some(&kind)=shape.kinds.get(bone) {
-                            if w.weight>0.0 && w.weight.is_finite() {
-                                let mapped=shape.vertex(vertex.position,kind);
-                                for k in 0..3 {changed[k]+=w.weight*(mapped[k]-vertex.position[k]);}
-                                total+=w.weight;
-                            }
+    let tissue=if Tissue::needed(params) {Some(Tissue::new(female,&shape.segment_joints(),params)?)} else {None};
+    let part=|bone:usize| match shape.kinds.get(bone) {
+        Some(Region::LeftArm) => 1, Some(Region::RightArm) => 2, Some(Region::Head) => 3, _ => 0,
+    };
+    let mut lods=Vec::with_capacity(glm.lods.len());
+    for lod in &glm.lods {
+        // Seam vertices may have distinct bone weights and must still meet.
+        let mesh=WeldedMesh::new(lod,part,|surface| tissue.is_some() && visible(surface))?;
+        let mut field=tissue.as_ref().map_or_else(||vec![[0.;3];mesh.positions.len()],|t|t.displace(&mesh));
+        if shape.joint_changes() {
+            let mut moved=vec![([0.;3],0.0f32);field.len()];
+            for (surf,ids) in lod.surfaces.iter().zip(&mesh.ids) {
+                for (vertex,&id) in surf.vertices.iter().zip(ids) {
+                    let id=id as usize;
+                    let from=add(mesh.positions[id],field[id]);
+                    let (mut sum,mut total)=([0.;3],0.0);
+                    for w in &vertex.weights {
+                        let kind=surf.bone_references.get(w.local_bone_index).and_then(|&bone|shape.kinds.get(bone));
+                        if let Some(&kind)=kind.filter(|_|w.weight>0.0 && w.weight.is_finite()) {
+                            sum=add(sum,mul(shape.map(from,kind),w.weight));
+                            total+=w.weight;
                         }
                     }
-                }
-                if total>1e-5 { for k in 0..3 { sum[id][k]+=changed[k]/total; } }
-                else {let mapped=shape.vertex(vertex.position,Region::Torso);
-                    for k in 0..3 {sum[id][k]+=mapped[k]-vertex.position[k];} }
-                count[id]+=1;
-                surface_ids.push(id);
-            }
-            ids.push(surface_ids);
-        }
-        for (s,groups) in lod.surfaces.iter_mut().zip(&ids) {
-            for (v,&id) in s.vertices.iter_mut().zip(groups) {
-                let inv=1.0/count[id] as f32;
-                for k in 0..3 {v.position[k]+=sum[id][k]*inv;}
-                if !v.position.iter().all(|x|x.is_finite()) {return Err("nonfinite procedural shape vertex".into());}
-            }
-        }
-        // Reconstruct geometric normal deltas, but keep original hard edges and
-        // authored normal detail. Seam positions use shared accumulated normals.
-        let mut old_faces=vec![[0.;3];before.len()];
-        let mut new_faces=vec![[0.;3];before.len()];
-        for (surf,groups) in lod.surfaces.iter().zip(&ids) {
-            for face in &surf.triangles {
-                let [a,b,c]=face.map(|i|i as usize);
-                if [a,b,c].iter().any(|&v|v>=groups.len()) {return Err("invalid procedural shape triangle".into());}
-                let old=cross(sub(before[groups[b]],before[groups[a]]),sub(before[groups[c]],before[groups[a]]));
-                let new=cross(sub(surf.vertices[b].position,surf.vertices[a].position),sub(surf.vertices[c].position,surf.vertices[a].position));
-                for i in [a,b,c] { for k in 0..3 {old_faces[groups[i]][k]+=old[k];new_faces[groups[i]][k]+=new[k];} }
-            }
-        }
-        for (surf,groups) in lod.surfaces.iter_mut().zip(ids) {
-            for (v,id) in surf.vertices.iter_mut().zip(groups) {
-                let old=normalize(old_faces[id]);let new=normalize(new_faces[id]);
-                if dot(old,old)>0.0 && dot(new,new)>0.0 {
-                    let sign=if dot(old,v.normal)<0.0 {-1.0}else{1.0};
-                    v.normal=normalize(std::array::from_fn(|k|v.normal[k]+sign*(new[k]-old[k])));
+                    let to=if total>1e-5 {mul(sum,1.0/total)} else {shape.map(from,Region::Torso)};
+                    moved[id].0=add(moved[id].0,sub(to,mesh.positions[id]));
+                    moved[id].1+=1.0;
                 }
             }
+            for (value,(sum,count)) in field.iter_mut().zip(moved) {*value=mul(sum,1.0/count);}
         }
+        let mut shaped=lod.clone();
+        displace_lod(&mut shaped,&mesh.ids,&mesh.positions,&field)?;
+        lods.push(shaped);
     }
+    glm.lods=lods;
     if shape.joint_changes() {
         Ok(Some(shape.original.iter().zip(&shape.kinds).enumerate().map(|(i,(&p,&r))| {
             // Entity origin and its root-space attachment frame must never
@@ -306,6 +360,7 @@ pub fn apply(glm:&mut GlmModel,gla:&GlaAnimation,params:BodyShapeParams,native:O
 
 #[cfg(test)]
 mod tests {
+    use super::super::{cross, normalize};
     use super::*;
     use crate::ghoul2::{GlmLod, GlmSurface, GlmVertex, GlmWeight};
     use crate::skeleton::{humanoid_reference,HumanoidRig};
@@ -326,40 +381,87 @@ mod tests {
         let gla=humanoid_reference(HumanoidRig::Jka53);
         let mut glm=model();let original=glm.clone();
         assert!(supports(&glm,&gla,None));
-        assert!(apply(&mut glm,&gla,BodyShapeParams::default(),None).unwrap().is_none());
+        assert!(apply(&mut glm,&gla,true,BodyShapeParams::default(),None,&|_|true).unwrap().is_none());
         assert_eq!(glm.lods[0].surfaces[0].vertices[0].position,original.lods[0].surfaces[0].vertices[0].position);
     }
     #[test]
     fn tissue_keeps_joint_pivots_and_seams_welded() {
         let gla=humanoid_reference(HumanoidRig::Jka53);let mut glm=model();
         let p=BodyShapeParams{weight:1.0,muscle:1.0,..Default::default()};
-        assert!(apply(&mut glm,&gla,p,None).unwrap().is_none());
+        assert!(apply(&mut glm,&gla,true,p,None,&|_|true).unwrap().is_none());
         for (a,b) in glm.lods[0].surfaces[0].vertices.iter().zip(&glm.lods[0].surfaces[1].vertices) {
             assert_eq!(a.position,b.position);
             assert!(a.normal.iter().all(|x|x.is_finite()));
         }
+        assert_ne!(glm.lods[0].surfaces[0].vertices[0].position,model().lods[0].surfaces[0].vertices[0].position);
     }
     #[test]
-    fn height_and_age_retarget_joint_links() {
+    fn height_retargets_joint_links() {
         let gla=humanoid_reference(HumanoidRig::Jka53);let mut glm=model();
-        let pivots=apply(&mut glm,&gla,BodyShapeParams{height:1.0,age:0.0,..Default::default()},None).unwrap().unwrap();
+        let pivots=apply(&mut glm,&gla,true,BodyShapeParams{height:1.0,..Default::default()},None,&|_|true).unwrap().unwrap();
         assert_eq!(pivots.len(),53);
         let old=gla.skeleton[13].base_pose[2][3]-gla.skeleton[1].base_pose[2][3];
         assert!((pivots[13][2]-pivots[1][2]-old).abs()>0.05);
         assert!(pivots.iter().flatten().all(|x|x.is_finite()));
-    }    #[test]
+    }
+    #[test]
+    fn young_age_scales_from_the_ground_and_retargets_the_rig() {
+        for rig in [HumanoidRig::Jka53, HumanoidRig::Jk2_72] {
+            let gla = humanoid_reference(rig);
+            let mut glm = model();
+            glm.num_bones = gla.skeleton.len();
+            let params = BodyShapeParams { age: 0.0, ..Default::default() };
+            let shape = Anatomy::build(&glm, &gla, None, params).unwrap();
+            assert!(Tissue::needed(params));
+            let pivots = apply(&mut glm, &gla, false, params, None, &|_| true).unwrap().unwrap();
+            assert_eq!(pivots[0], shape.original[0]);
+            let pelvis = landmark(&gla, &["pelvis", "hips"]).unwrap();
+            let head = landmark(&gla, &["cranium", "head"]).unwrap();
+            let ratio = |i: usize| (pivots[i][2] - shape.ground) / (shape.original[i][2] - shape.ground);
+            assert!((ratio(pelvis) - (0.7 + 0.3 * 0.2454)).abs() < 1e-5);
+            assert!(ratio(head) > ratio(pelvis) && ratio(head) < 1.0);
+            assert_eq!(shape.map_z(shape.ground), shape.ground);
+        }
+    }
+    #[test]
+    fn age_bends_the_back_forward_and_leaves_the_legs() {
+        let gla=humanoid_reference(HumanoidRig::Jka53);let mut glm=model();
+        let pivots=apply(&mut glm,&gla,true,BodyShapeParams{age:1.0,..Default::default()},None,&|_|true).unwrap().unwrap();
+        let moved=|names:&[&str]| {
+            let i=landmark(&gla,names).unwrap();
+            sub(pivots[i],std::array::from_fn(|k|gla.skeleton[i].base_pose[k][3]))
+        };
+        assert!(moved(&["cranium"])[1]<-1.0);
+        assert_eq!(moved(&["ltalus"]),[0.;3]);
+        assert_eq!(moved(&["lradius"]),moved(&["lhand"]));
+    }
+    #[test]
+    fn a_belly_gets_triangles_without_opening_seams() {
+        let gla=humanoid_reference(HumanoidRig::Jka53);let mut glm=model();
+        refine_belly(&mut glm,&gla,None,BodyShapeParams::default());
+        assert_eq!(glm.lods[0].surfaces[0].triangles.len(),2);
+        refine_belly(&mut glm,&gla,None,BodyShapeParams{belly:0.5,..Default::default()});
+        let surface=&glm.lods[0].surfaces[0];
+        assert!(surface.triangles.len()>2);
+        assert_eq!(surface.vertices.len(),surface.texcoords.len());
+        let area:f32=surface.triangles.iter().map(|t| {
+            let [a,b,c]=t.map(|i|surface.vertices[i as usize].position);
+            let n=cross(sub(b,a),sub(c,a));0.5*dot(n,n).sqrt()
+        }).sum();
+        assert!((area-12.0).abs()<1e-3);
+        for (a,b) in surface.vertices.iter().zip(&glm.lods[0].surfaces[1].vertices) {assert_eq!(a.position,b.position);}
+        assert!(surface.vertices.iter().all(|v|(v.weights.iter().map(|w|w.weight).sum::<f32>()-1.0).abs()<1e-5));
+    }
+    #[test]
     fn leg_length_changes_preserve_bind_directions_on_both_rigs() {
         for rig in [HumanoidRig::Jka53,HumanoidRig::Jk2_72] {
             let gla=humanoid_reference(rig);
             let mut glm=model();glm.num_bones=gla.skeleton.len();
-            for (height,proportions,age) in [
-                (1.,0.5,0.5),(0.,0.5,0.5),(0.5,1.,0.5),(0.5,0.,0.5),
-                (0.5,0.5,0.),(0.5,0.5,1.),(1.,1.,1.),(0.,0.,0.),
-            ] {
-                let params=BodyShapeParams{height,proportions,age,..Default::default()};
+            for height in [0.,0.25,0.75,1.] {
+                let params=BodyShapeParams{height,..Default::default()};
                 let shape=Anatomy::build(&glm,&gla,None,params).unwrap();
                 let mut shaped=glm.clone();
-                let pivots=apply(&mut shaped,&gla,params,None).unwrap().unwrap();
+                let pivots=apply(&mut shaped,&gla,true,params,None,&|_|true).unwrap().unwrap();
                 for side in ["l","r"] {
                     let ids=[format!("{side}femuryz"),format!("{side}tibia"),format!("{side}talus")]
                         .map(|name|landmark(&gla,&[&name]).unwrap());
@@ -401,8 +503,8 @@ mod tests {
         let original:Vec<_>=gla.skeleton.iter().map(|b|b.base_pose.map(|row|row[3])).collect();
         assert!(supports(&glm,&gla,None));
         assert!(supports(&glm,&gla,Some(&original)));
-        let pivots=apply(&mut glm,&gla,
-            BodyShapeParams{proportions:0.9,..Default::default()},Some(&original)).unwrap().unwrap();
+        let pivots=apply(&mut glm,&gla,true,
+            BodyShapeParams{height:0.9,..Default::default()},Some(&original),&|_|true).unwrap().unwrap();
         assert_eq!(pivots.len(),72);
         assert_eq!(pivots[0],original[0]);
         assert!(pivots.iter().flatten().all(|x|x.is_finite()));
@@ -412,18 +514,18 @@ mod tests {
         let gla=humanoid_reference(HumanoidRig::Jka53);
         let mut glm=model();glm.num_bones=1;
         assert!(!supports(&glm,&gla,None));
-        assert!(apply(&mut glm,&gla,BodyShapeParams::default(),None).is_err());
+        assert!(apply(&mut glm,&gla,true,BodyShapeParams::default(),None,&|_|true).is_err());
     }
     #[test]
     fn shape_extremes_preserve_faces_weights_and_uvs() {
         let gla=humanoid_reference(HumanoidRig::Jka53);
         let original=model();
         for p in [
-            BodyShapeParams{muscle:0.,weight:0.,height:0.,age:0.,proportions:0.},
-            BodyShapeParams{muscle:1.,weight:1.,height:1.,age:1.,proportions:1.},
+            BodyShapeParams{muscle:0.,weight:0.,height:0.,waist:0.,hips:0.,thighs:0.,..Default::default()},
+            BodyShapeParams{muscle:1.,weight:1.,height:1.,belly:1.,waist:1.,hips:1.,thighs:1.,age:1.},
         ] {
             let mut glm=original.clone();
-            let joints=apply(&mut glm,&gla,p,None).unwrap().unwrap();
+            let joints=apply(&mut glm,&gla,true,p,None,&|_|true).unwrap().unwrap();
             assert_eq!(joints.len(),gla.skeleton.len());
             for (old,new) in original.lods[0].surfaces.iter().zip(&glm.lods[0].surfaces) {
                 assert_eq!(old.triangles,new.triangles);

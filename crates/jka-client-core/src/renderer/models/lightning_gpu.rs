@@ -418,11 +418,20 @@ impl LightningGpu {
                 let origin=Vec3::from_slice(&p.origin[..3]);
                 let end_pos=Vec3::from_slice(&p.left[..3]);
                 if !origin.is_finite() || !end_pos.is_finite() { continue; }
-                // Authored EFX sometimes repeats almost identical paths. They
-                // shouldn't become overlapping white beams after GPU expansion.
+                // Nearby shoulder, torso and leg hits are distinct. Only merge
+                // actor contacts when the entire group repeats. Keep scenery
+                // deduplication separate so it can't erase a character hit.
+                let body = chunk[4].up[2] == -4.0;
                 let duplicate = self.pending.iter().any(|previous| {
-                    (Vec3::from_slice(&previous.start[..3])-origin).length_squared()<12.0*12.0 &&
-                    (Vec3::from_slice(&previous.end[..3])-end_pos).length_squared()<24.0*24.0
+                    if body != (previous.contact[3] == 4.0)
+                        || (Vec3::from_slice(&previous.start[..3])-origin).length_squared() >= 12.0*12.0 {
+                        return false;
+                    }
+                    let distance = (Vec3::from_slice(&previous.end[..3])-end_pos).length_squared();
+                    if !body { return distance < 24.0*24.0; }
+                    distance < 4.0 && previous.tips.iter().zip(&chunk[1..4]).all(|(old, tip)| {
+                        Vec3::from_slice(old).distance_squared(Vec3::from_slice(&tip.left)) < 4.0
+                    })
                 });
                 if duplicate { continue; }
                 let color = chunk[1].color;

@@ -22,6 +22,7 @@ pub mod saber_throw;
 
 pub mod item_presenter;
 pub mod weapon_fx;
+pub mod bleeding;
 pub mod media_plan;
 pub mod grapple;
 pub mod saber_melt;
@@ -237,7 +238,7 @@ pub struct ClientInfo {
     /// DinurdoJK v1 packed c1 cosmetics, independent of jaPRO's server c5.
     pub packed_cosmetics: Option<crate::profile_wire::PackedCosmetics>,
     pub fish_sling: crate::profile_wire::FishSling,
-    /// Reversible, bounded and quantized Anny/mesh parameters from packed c2.
+    /// Reversible, bounded and quantized body sliders from packed c2.
     pub body_wire: Option<crate::profile_wire::BodyWire>,
     /// Local viewer's settings are exact; remote wire settings are quantized.
     pub local_body: bool,

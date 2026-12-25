@@ -17,6 +17,9 @@ pub struct StormScene<'a> {
 const SOLID: i32 = 1 | 0x1000;
 const WATER: i32 = 4;
 const MAX_PROBES: usize = 24; // Same ceiling as LightningGpu.
+                              // Several generations of the 50-60 ms wide effect overlap. Budget the
+                              // visible fan per caster per published FX tick, independent of cg_fxFPS.
+const BODY_GROUPS: u8 = 3;
 
 fn trace(world: &mut CollisionWorld, from: Vec3, to: Vec3, mask: i32) -> jka_movement::TraceResult {
     world.trace(TraceQuery {
@@ -200,13 +203,23 @@ fn body_contacts(
     origin: Vec3,
     start: Vec3,
     time: i32,
+    group: Option<u8>,
 ) -> Option<[Vec3; 4]> {
     let front = (start - origin).try_normalize()?;
     let side = front.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
     let phase = time.rem_euclid(10000) as f32 * std::f32::consts::TAU / 1000.0;
     let probes: [Vec3; 4] = std::array::from_fn(|i| {
         let a = phase * (1.3 + 0.2 * i as f32) + i as f32 * 2.4;
-        origin + front * 14.0 + side * (a.cos() * 15.0) + Vec3::Z * (8.0 + a.sin() * 18.0)
+        let (x, z) = if let Some(g) = group {
+            // Sweep separate patches on the left, right and lower body.
+            // Avoid twelve beams retracing the same four skinned vertices.
+            let angle = a + 2.4 * f32::from(g);
+            let (cx, cz) = [(-9.0, 14.0), (9.0, 13.0), (0.0, -4.0)][g as usize];
+            (cx + angle.cos() * 9.0, cz + angle.sin() * 13.0)
+        } else {
+            (a.cos() * 15.0, 8.0 + a.sin() * 18.0)
+        };
+        origin + front * 14.0 + side * x + Vec3::Z * z
     });
     let mut nearest = [Vec3::ZERO; 4];
     let mut scores = [f32::INFINITY; 4];
@@ -247,29 +260,27 @@ fn body_contacts(
 }
 
 impl StormScene<'_> {
-    fn player_contact(
+    fn actor_contact(
         &self,
         world: &mut CollisionWorld,
-        owners: u32,
+        number: u16,
+        group: Option<u8>,
         start: Vec3,
         aim: Vec3,
         time: i32,
         hidden: u32,
     ) -> Option<(Vec3, LightningContact)> {
-        if owners.count_ones() != 1 {
-            return None;
-        }
-        let number = owners.trailing_zeros() as u16;
-        let players = self.followed.into_iter().chain(self.entities);
-        let caster = players.clone().find(|e| e.number == number)?;
-        let wide = caster.state.field_i32("activeForcePass") == Some(3);
+        let actors = self.followed.into_iter().chain(self.entities);
+        let caster = actors.clone().find(|e| e.number == number)?;
+        let wide = group.is_some();
         let forward = Vec3::from_array(angles_to_axis(caster.angles)[0]);
         let ray = (aim - start).try_normalize()?;
         let mut best = None;
         let mut score = f32::INFINITY;
-        for target in players {
-            if target.number >= 32
-                || hidden & (1u32 << target.number) != 0
+        for target in actors {
+            // Only client slots have hidden-combat bits. NPCs typically
+            // live above that range and are identified by entity number.
+            if (target.number < 32 && hidden & (1u32 << target.number) != 0)
                 || !crate::cgame::crosshair::lightning_enemy(self.game, number, target)
             {
                 continue;
@@ -278,7 +289,7 @@ impl StormScene<'_> {
             let delta = origin + Vec3::Z * 7.0 - start;
             let distance = delta.length();
             let along = delta.dot(ray);
-            if distance < 4.0 || along <= 0.0 {
+            if distance < 4.0 || (!wide && along <= 0.0) {
                 continue;
             }
             let miss = (delta - ray * along).length();
@@ -292,18 +303,20 @@ impl StormScene<'_> {
                 .wrapping_sub(time);
             let shocked = (1..=2000).contains(&shock);
             if wide {
-                // Only divert nearby lanes. One electrified enemy should
-                // not absorb the entire wide fan.
-                if distance > 320.0
-                    || delta.dot(forward) < 0.5 * distance
-                    || miss > 24.0 + distance * 0.23
-                {
+                // ForceShootLightning tests the caster's forward cone.
+                // The authored fan rays are random and can all miss an
+                // enemy under the crosshair, especially at long range.
+                let center = origin + Vec3::Z * 7.0 - Vec3::from_array(caster.origin);
+                let range = center.length();
+                let ahead = center.dot(forward);
+                if range > 320.0 || ahead < 0.5 * range {
                     continue;
                 }
-            } else if distance > 2048.0 || miss > 32.0 {
-                continue;
-            }
-            if !shocked && miss > 15.0 {
+                // Without a replicated shock, require a central target.
+                if !shocked && (center - forward * ahead).length() > 16.0 + range * 0.30 {
+                    continue;
+                }
+            } else if distance > 2048.0 || miss > if shocked { 32.0 } else { 15.0 } {
                 continue;
             }
             let cost = miss + distance * 0.035 + if shocked { 0.0 } else { 45.0 };
@@ -311,7 +324,7 @@ impl StormScene<'_> {
                 continue;
             }
             let Some([primary, mut a, mut b, mut c]) =
-                body_contacts(self.models, target.number, origin, start, time)
+                body_contacts(self.models, target.number, origin, start, time, group)
             else {
                 continue;
             };
@@ -328,6 +341,7 @@ impl StormScene<'_> {
                 primary,
                 LightningContact::Player {
                     tips: [a, b, c].map(|p| p.to_array()),
+                    group: group.unwrap_or(0),
                 },
             ));
         }
@@ -341,7 +355,8 @@ impl WeaponFx {
             return;
         };
         let mut count = 0;
-        for draw in draws {
+        let mut focused = [0u8; 32];
+        for draw in draws.iter_mut().rev() {
             let FxDraw::Lightning {
                 style: 8,
                 start,
@@ -357,31 +372,46 @@ impl WeaponFx {
                 LightningContact::WideCast(mask) => (mask, true),
                 _ => continue,
             };
+            let owner = (owners.count_ones() == 1).then(|| owners.trailing_zeros() as usize);
+            let groups = owner.filter(|_| wide).map(|i| focused[i]);
+            if groups.is_some_and(|g| g > BODY_GROUPS) {
+                *contact = LightningContact::Covered;
+                continue;
+            }
             if count == MAX_PROBES {
-                break;
+                continue;
             }
             count += 1;
             let from = Vec3::from_array(*start);
             let aim = Vec3::from_array(*end);
-            let resolved = scene
-                .player_contact(
+            if let Some(i) = owner {
+                if groups == Some(BODY_GROUPS) {
+                    // Leave one peripheral discharge in the environment.
+                    focused[i] += 1;
+                } else if let Some((point, hit)) = scene.actor_contact(
                     world,
-                    owners,
+                    i as u16,
+                    groups,
                     from,
                     aim,
                     self.time,
                     self.hidden_combat_owners,
-                )
-                .or_else(|| {
-                    Cast {
-                        world,
-                        sheets: self.mark_surfaces.as_deref(),
-                        start: from,
-                        jk2: jka_assets::pk3::active_jk2().is_some(),
+                ) {
+                    *end = point.to_array();
+                    *contact = hit;
+                    if wide {
+                        focused[i] += 1;
                     }
-                    .world_contact(aim, wide, self.time)
-                });
-            if let Some((to, hit)) = resolved {
+                    continue;
+                }
+            }
+            let mut cast = Cast {
+                world,
+                sheets: self.mark_surfaces.as_deref(),
+                start: from,
+                jk2: jka_assets::pk3::active_jk2().is_some(),
+            };
+            if let Some((to, hit)) = cast.world_contact(aim, wide, self.time) {
                 *end = to.to_array();
                 *contact = hit;
             }

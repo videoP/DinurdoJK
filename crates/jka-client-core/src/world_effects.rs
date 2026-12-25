@@ -183,10 +183,6 @@ impl WeatherType {
     pub fn is_rain(self) -> bool {
         matches!(self, Self::LightRain | Self::Rain | Self::AcidRain | Self::HeavyRain)
     }
-
-    pub fn uses_footprints(self) -> bool {
-        matches!(self, Self::Snow | Self::Sand)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

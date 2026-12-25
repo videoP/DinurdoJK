@@ -1025,31 +1025,6 @@ impl RainSystem {
         self.water_field_dirty = true;
         self.cpu_field = Some(Arc::new(CpuField::with_detail(built.info, built.surface_field, built.cover_detail, built.spread, built.heat)
             .with_snow_ground(built.snow_ground, built.glow)));
-        if std::env::var_os("DJK_SHELTER_CHECK").is_some() { // TEMP-SNOWEXP
-            let field = self.cpu_field.as_ref().unwrap();
-            let (w, h) = (built.info.width as usize, built.info.height as usize);
-            let (mut below, mut zero, mut total, mut bad, mut worst) = (0u64, 0u64, 0u64, 0u64, 0.0f32);
-            let mut seed = 1u32;
-            let mut rnd = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 };
-            for n in 0..3_000_000u32 {
-                let (u, v) = (rnd(), rnd());
-                let x = built.info.min_xz[0] + u / built.info.inv_extent_xz[0];
-                let z = built.info.min_xz[1] + v / built.info.inv_extent_xz[1];
-                let bx = ((u * w as f32) as usize / 4).min(w / 8 * 2 - 1);
-                let bz = ((v * h as f32) as usize / 4).min(h / 8 * 2 - 1);
-                let level = built.shelter[bz / 2 * (w / 8) + bx / 2][(bz & 1) * 2 + (bx & 1)];
-                // Heights near the limit, and the storeys' own floors.
-                let y = if n % 2 == 0 && level > -1.0e6 { level - rnd() * 60.0 } else {
-                    let s = field.snow_storeys((u * w as f32) as usize, (v * h as f32) as usize)[(n as usize / 2) % 3];
-                    if s <= WEATHER_NO_SURFACE_HEIGHT + 1.0 { continue; }
-                    s
-                };
-                let e = field.surface_exposure([x, y, z]);
-                if n % 2 == 1 { total += 1; if e == 0.0 { zero += 1; if y < level { below += 1; } } }
-                if y < level && e > 0.0 { bad += 1; worst = worst.max(e); }
-            }
-            log::warn!("[SHELTER] {w}x{h} floors={total} unexposed={zero} caught={below} WRONG={bad} worst={worst}");
-        }
         self.occlusion = WeatherOcclusionCache::Ready(built.info);
         rverbose!(
             1,
