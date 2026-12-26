@@ -945,7 +945,7 @@ app_cvars! {
                 "r_physics",
                 "",
                 "0..1",
-                "Master switch for client-side visual physics (ragdolls, cloth, jiggle, props).",
+                "Master switch for client-side visual physics (ragdolls, cloth, props). Jiggle has its own setting, r_jigglePhysics.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,

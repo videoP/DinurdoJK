@@ -68,7 +68,6 @@ pub(in crate::app) const PHYS_DISMEMBERMENT: u8 = 27;
 pub(in crate::app) const PHYS_DISMEMBER_MAX: u8 = 28;
 pub(in crate::app) const PHYS_DISMEMBER_LIFETIME: u8 = 29;
 pub(in crate::app) const PHYS_DISMEMBER_STYLE: u8 = 80;
-pub(in crate::app) const PHYS_JIGGLE: u8 = 30;
 pub(in crate::app) const PHYS_HAIR: u8 = 61;
 pub(in crate::app) const PHYS_RAGDOLL_JOINT_MODEL: u8 = 62;
 pub(in crate::app) const PHYS_BREAKABLES: u8 = 63;

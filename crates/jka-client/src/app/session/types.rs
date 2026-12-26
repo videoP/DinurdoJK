@@ -274,6 +274,8 @@ pub(in crate::app) struct GameSession {
     pub(in crate::app) dynamic_models: Arc<Vec<DynamicModelSurface>>,
     /// This frame's misc_model_static billboards for the renderer's impostor pass.
     pub(in crate::app) static_impostors: Option<Arc<crate::renderer::StaticImpostorFrame>>,
+    /// The misc_model_static props missing from `dynamic_models` because the renderer keeps them.
+    pub(in crate::app) static_props: Option<Arc<crate::renderer::StaticPropFrame>>,
     pub(in crate::app) client_perf: ClientFramePerf,
     /// CG_Mover inline BSP models for the current presentation frame.
     pub(in crate::app) inline_models: Arc<Vec<crate::renderer::InlineModelInstance>>,

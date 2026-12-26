@@ -71,7 +71,7 @@ fn fx_survives_raster_rt_and_back_preparation() {
             cloth_gpu: None, fx_gpu_sprites: Some(FxGpuSprites {
                 resident: None,
                 instances: Arc::new(vec![FxGpuSpriteInstance::zeroed(); 2]),
-                blob_shadow: false, ground_marker: false, lightning: false, rope: false,
+                blob_shadow: false, ground_marker: false, lightning: false, rope: false, saber: false,
             }),
             texture: None,
             alpha_mode: DynamicModelAlphaMode::AdditiveOne,

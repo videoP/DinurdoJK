@@ -24,6 +24,7 @@ pub const MATERIAL_SNOW: u32 = 14;
 pub const CONTENTS_SOLID: u32 = 0x0000_0001;
 pub const CONTENTS_TERRAIN: u32 = 0x0000_1000;
 pub const SURF_SKY: u32 = 0x0000_2000;
+pub const SURF_SLICK: u32 = 0x0000_4000;
 pub const SURF_NODRAW: u32 = 0x0020_0000;
 pub const SURF_NODLIGHT: u32 = 0x0080_0000;
 /// JKA: material is visible only while RDF_ForceSightOn is active.
@@ -1237,11 +1238,12 @@ impl DebugVolumeMesh {
     }
 }
 
-/// Trigger volumes and clip-only brushes of one map.
+/// Trigger volumes, clip brushes and slick faces of one map.
 #[derive(Debug, Clone, Default)]
 pub struct DebugVolumes {
     pub triggers: DebugVolumeMesh,
     pub clips: DebugVolumeMesh,
+    pub slicks: DebugVolumeMesh,
 }
 
 fn trigger_color(classname: &[u8]) -> [u8; 4] {
@@ -1345,12 +1347,8 @@ impl Bsp {
         Ok((mesh, format!("{info}; {solid_count} solid, {clip_count} clip, {terrain_count} terrain (contents may overlap)")))
     }
 
-    /// Builds the trigger-volume and clip-brush overlay meshes once per map.
-    ///
-    /// Triggers are the brush models of entities whose classname starts with
-    /// `trigger_`; clip brushes are any brush whose contents carry a clip flag.
-    /// Only those brushes are triangulated, so the cost scales with the
-    /// handful of clip/trigger brushes rather than the whole map.
+    /// Builds trigger, clip and slick overlays once per map. Clip contents
+    /// apply to the brush, while movement traces read SURF_SLICK per side.
     pub fn debug_volumes(&self) -> Result<DebugVolumes> {
         let world = self
             .models
@@ -1387,17 +1385,31 @@ impl Bsp {
             }
         }
 
-        for (brush_index, brush) in self.brushes.iter().enumerate() {
+        let has_slicks = self.shaders.iter().any(|s| s.surface_flags & SURF_SLICK != 0);
+        for brush in &self.brushes {
             let Some(shader) = self.shaders.get(brush.shader) else { continue };
-            if shader.contents & CONTENTS_CLIP_MASK == 0 || shader.contents & CONTENTS_TERRAIN != 0 {
+            let clip = shader.contents & CONTENTS_CLIP_MASK != 0
+                && shader.contents & CONTENTS_TERRAIN == 0;
+            if !clip && !has_slicks {
                 continue;
             }
-            self.append_brush_debug_volume(
-                &mut volumes.clips,
-                brush_index,
-                extent,
-                clip_color(shader.contents),
-            )?;
+            for side_index in brush.sides.clone() {
+                let slick = has_slicks
+                    && self.shaders[self.brush_sides[side_index].shader].surface_flags & SURF_SLICK != 0;
+                if !clip && !slick {
+                    continue;
+                }
+                let polygon = brush_side_polygon(self, brush, side_index, extent)?;
+                if polygon.len() < 3 {
+                    continue;
+                }
+                if clip {
+                    volumes.clips.push_polygon(&polygon, clip_color(shader.contents));
+                }
+                if slick {
+                    volumes.slicks.push_polygon(&polygon, [32, 200, 255, 255]);
+                }
+            }
         }
         Ok(volumes)
     }
@@ -2221,6 +2233,24 @@ mod acoustic_tests {
             lightmaps: Vec::new(),
             light_grid: None,
         }
+    }
+
+    #[test]
+    fn debug_slicks_only_cover_flagged_faces_even_on_clip_brushes() {
+        let mut bsp = cube_bsp(0, 0x10);
+        assert!(bsp.debug_volumes().unwrap().slicks.is_empty());
+        bsp.shaders.push(Shader {
+            name: b"textures/test/slick".to_vec(),
+            surface_flags: SURF_SLICK,
+            contents: 0x10,
+        });
+        bsp.brush_sides[4].shader = 1;
+        let volumes = bsp.debug_volumes().unwrap();
+        assert_eq!(volumes.clips.positions.len(), 24);
+        assert_eq!(volumes.slicks.positions.len(), 4);
+        assert!(volumes.slicks.positions.iter().all(|p| p[2] == 1.0));
+        assert_eq!(volumes.slicks.triangle_indices.len(), 6);
+        assert_eq!(volumes.slicks.line_indices.len(), 8);
     }
 
     #[test]

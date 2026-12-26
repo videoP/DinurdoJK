@@ -302,7 +302,7 @@ impl DynamicModelRenderer {
         raw_colors.clear();
         self.draws.clear();
         self.fx_sprite_draws.clear();
-        self.fx_rope_present = false;
+        self.fx_shapes_mixed = false;
         self.resident_fx_draws.clear();
         self.resident_fx_slots.clear();
         self.resident_fx_frame = None;

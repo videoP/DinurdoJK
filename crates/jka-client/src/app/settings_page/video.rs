@@ -304,7 +304,7 @@ impl App {
     /// Defer relight bakes while a native slider is held on a section that
     /// bakes; release clears it.
     pub(super) fn settings_sync_relight_defer(&mut self) {
-        let defer = self.settings_page.drag.is_some()
+        let defer = (self.settings_page.drag.is_some() || self.settings_page.wheel.is_some())
             && self.setup_selected == SETUP_TAB_VIDEO
             && defers_relight_bake(self.video_section);
         if self.relight_bake_deferred != defer {

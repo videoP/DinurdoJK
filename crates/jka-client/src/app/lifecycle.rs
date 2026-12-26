@@ -733,15 +733,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if request_id != self.latest_request_id {
                     return;
                 }
-                let mut changed = false;
-                if let Some(loading) = &mut self.loading {
-                    if loading.request_id == request_id {
-                        loading.update_worker(task, completed, total);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    self.publish_ui();
+                // `tick` publishes it.
+                if let Some(loading) = self.loading.as_mut().filter(|loading| loading.request_id == request_id) {
+                    loading.update_worker(task, completed, total);
+                    loading.note_worker_progress();
                 }
             }
             UserEvent::SunBakeProgress { completed, stage } => {
@@ -1577,7 +1572,8 @@ impl ApplicationHandler<UserEvent> for App {
                                     self.console_status = format!("COMMAND RATE ERROR: {error}");
                                 }
                                 server.camera(&mut self.camera);
-                                match self.build_local_game_session(&server) {
+                                let prepared = self.take_local_cgame_prep(request_id);
+                                match self.build_local_game_session(&server, prepared) {
                                     Ok(mut session) => {
                                         if let Some(snapshot) = server.take_snapshot(true) {
                                             session.snapshots = 1;
@@ -1608,6 +1604,7 @@ impl ApplicationHandler<UserEvent> for App {
                         self.reset_input_after_world_upload();
                     }
                 }
+                self.local_cgame_prep = None;
                 prepared_laps.lap("frontend/local game setup");
                 if self.pending_frontend_map_launch {
                     self.pending_frontend_map_launch = false;
@@ -1727,6 +1724,8 @@ impl ApplicationHandler<UserEvent> for App {
                     started.elapsed().as_secs_f64() * 1000.0
                 );
                 self.loading = None;
+                // It was started for a world that will not arrive.
+                if let Some(session) = self.game_session.as_mut() { session.gameplay_media_load = None; }
 
                 if self.front_end && self.frontend_background_request_id == Some(request_id) {
                     self.shader_cache_map_failed(request_id);

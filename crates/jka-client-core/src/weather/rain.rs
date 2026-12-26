@@ -351,6 +351,8 @@ pub struct RainSystem {
     /// Setup > Environment > Rain on lens. Separate from `enabled` so the lens
     /// can be turned off without losing the rain itself.
     pub glass_enabled: bool,
+    /// Extend the glass bead pattern to steep opaque BSP surfaces.
+    pub surface_beads: u8,
 }
 
 impl RainSystem {
@@ -437,6 +439,7 @@ impl RainSystem {
             glass: None,
             glass_disabled: false,
             glass_enabled: true,
+            surface_beads: 0,
         }
     }
 
@@ -593,9 +596,9 @@ impl RainSystem {
             .clamp(0.0, 1.0)
     }
 
-    pub fn start_map_occlusion(&mut self, source: Option<WeatherOcclusionSource>) {
-        self.occlusion = source
-            .map(start_weather_occlusion_build)
+    pub fn start_map_occlusion(&mut self, job: Option<WeatherOcclusionJob>) {
+        self.occlusion = job
+            .map(WeatherOcclusionJob::into_cache)
             .unwrap_or(WeatherOcclusionCache::Unavailable);
         self.cpu_field = None;
         self.water_volumes.clear();
@@ -862,7 +865,9 @@ impl RainSystem {
             ),
             WeatherOcclusionCache::Pending(_) | WeatherOcclusionCache::Building(_) | WeatherOcclusionCache::Unavailable => ([0.0; 4], 0, 0, 0),
         };
-        // .z: 1 field ready, 2 the melt mask melts weather snow, 4 it leaves meltwater.
+        // .z: 1 field ready, 2 melt snow, 4 leave meltwater, 8 procedural beads, 16 tiled beads.
+        // Several readers use the entire word as the field-ready check.
+        let beads = if active != 0 { u32::from(self.surface_beads.min(2)) << 3 } else { 0 };
         let melt = match environment.snow_melt {
             _ if active == 0 => 0,
             0 => 0,
@@ -888,7 +893,7 @@ impl RainSystem {
                 ],
                 occlusion_uv,
                 // .w: snow ground sky color RGB8 and the weather light sun cut (otherwise unused).
-                occlusion_size: [width, height, active | melt, environment.snow_sky_sun_cut],
+                occlusion_size: [width, height, active | melt | beads, environment.snow_sky_sun_cut],
                 look: {
                     let high = self.puddle_quality.is_high();
                     [
@@ -1304,17 +1309,41 @@ fn create_rain_haze_mask_bind_group(
 }
 
 
-pub fn start_weather_occlusion_build(source: WeatherOcclusionSource) -> WeatherOcclusionCache {
-    let source = Arc::new(source);
-    let worker_source = Arc::clone(&source);
-    match thread::Builder::new()
-        .name("jka-weather-field".into())
-        .spawn(move || build_weather_occlusion_cpu(&worker_source))
-    {
-        Ok(handle) => WeatherOcclusionCache::Building(handle),
-        Err(error) => {
-            eprintln!("Could not start weather-occlusion worker: {error}; falling back to synchronous first-use build");
-            WeatherOcclusionCache::Pending(source)
+/// The CPU solve of a prepared map's weather field, started by the map worker.
+/// Clones share one solve: the first world upload takes its result, and a later
+/// upload of the same prepared map solves again from the shared source.
+#[derive(Debug, Clone)]
+pub struct WeatherOcclusionJob {
+    source: Arc<WeatherOcclusionSource>,
+    solve: Arc<std::sync::Mutex<Option<JoinHandle<Option<WeatherOcclusionBuildResult>>>>>,
+}
+
+impl WeatherOcclusionJob {
+    pub fn start(source: WeatherOcclusionSource) -> Self {
+        let source = Arc::new(source);
+        let solve = Self::spawn(&source).map_err(|error| {
+            eprintln!("Could not start weather-occlusion worker: {error}; the world upload tries again");
+        }).ok();
+        Self { source, solve: Arc::new(std::sync::Mutex::new(solve)) }
+    }
+
+    fn spawn(source: &Arc<WeatherOcclusionSource>) -> std::io::Result<JoinHandle<Option<WeatherOcclusionBuildResult>>> {
+        let source = Arc::clone(source);
+        thread::Builder::new()
+            .name("jka-weather-field".into())
+            .spawn(move || build_weather_occlusion_cpu(&source))
+    }
+
+    pub fn source(&self) -> &WeatherOcclusionSource { &self.source }
+
+    fn into_cache(self) -> WeatherOcclusionCache {
+        let started = self.solve.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        match started.map_or_else(|| Self::spawn(&self.source), Ok) {
+            Ok(handle) => WeatherOcclusionCache::Building(handle),
+            Err(error) => {
+                eprintln!("Could not start weather-occlusion worker: {error}; falling back to synchronous first-use build");
+                WeatherOcclusionCache::Pending(self.source)
+            }
         }
     }
 }
@@ -1324,21 +1353,22 @@ pub fn build_weather_occlusion_cpu(source: &WeatherOcclusionSource) -> Option<We
     let brush_count = source.brushes.len();
     let triangle_count = source.triangles.len();
     let topography_triangle_count = source.topography_triangles.len();
-    let (layers, snow_ground, air_gaps) = thread::scope(|scope| {
+    let (layers, snow_ground, air_gaps, sky_cover) = thread::scope(|scope| {
         let ground = scope.spawn(|| super::field::build_snow_ground(source));
         let gaps = scope.spawn(|| super::field::build_air_gaps(source));
+        let cover = scope.spawn(|| super::field::build_sky_cover(source));
         let layers = super::field::build_surface_layers(source);
         (
             layers,
             ground.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
             gaps.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            cover.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
         )
     });
     let (info, surface_field, cover_detail, spread) = layers?;
     let shelter = super::field::build_shelter(info, &surface_field, &cover_detail, &spread);
     let heat = super::field::build_heat(source, &snow_ground);
     let glow = source.glow.iter().map(|&[x, y, z]| Vec3::new(x, z, -y)).collect();
-    let sky_cover = super::field::build_sky_cover(source);
     Some(WeatherOcclusionBuildResult {
         info,
         surface_field,

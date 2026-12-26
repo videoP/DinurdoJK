@@ -205,6 +205,8 @@ pub struct SettingsView {
     pub focus: Option<usize>,
     pub open: Option<usize>,
     pub drag: Option<usize>,
+    /// The slider the mouse wheel changes while the pointer is on its row.
+    pub selected: Option<usize>,
     /// The slider whose value box is being typed into, and its text.
     pub number_edit: Option<(usize, FieldView)>,
     /// The colour-picker part being dragged (in the open picker).
@@ -1334,6 +1336,10 @@ fn draw_content(p: &mut Painter, v: &SettingsView, l: &Layout) {
                     p.hgradient(b, alpha(c.cyan, 0.08), alpha(c.cyan, 0.015));
                     p.fill([b[0], b[1] + 10.0 * s, 2.0 * s, b[3] - 20.0 * s], alpha(c.cyan, 0.85));
                 }
+                if v.selected == Some(i) {
+                    p.hgradient(b, alpha(c.cyan, 0.14), alpha(c.cyan, 0.04));
+                    p.outline(b, 1.0, alpha(c.cyan, 0.7));
+                }
                 let lb = il.label;
                 let sub = subtitle(&item.help);
                 let pending = item.values.pending;
@@ -2056,6 +2062,7 @@ mod tests {
             focus: None,
             open: None,
             drag: None,
+            selected: None,
             number_edit: None,
             picking: None,
             flash: None,

@@ -1287,7 +1287,7 @@ fn build_character_model(
                     "PLAYER JIGGLE: {model_qpath} auto regions={}",
                     profile.region_count(),
                 );
-                Some(Arc::new(profile))
+                Some(Arc::new(profile.with_body(female, jiggle_remesh)))
             }
             Ok(None) => None,
             Err(error) => {

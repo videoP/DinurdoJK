@@ -4335,6 +4335,23 @@ app_cvars! {
         }]
     }
 
+    APP_R_STATICMD3BUFFER {
+        runtime: CvarDef::new("r_staticMd3Buffer", "", "0..1", "Static map MD3 props (misc_model_static): 1 keeps every placed prop lit in a resident GPU buffer and only lists the visible ones; 0 sends the visible props every frame. r_staticMd3Instances 1 and hardware RT shadows take priority. Session only, default 1.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |app: &App| CvarValue::String(bool_value(app.video.static_md3_buffer)),
+            |app, value| App::cvar_set_r_staticmd3buffer(app, APP_R_STATICMD3BUFFER.entry.name, &value.to_string())
+        ).with_text_setter(App::cvar_set_r_staticmd3buffer, None),
+        config: CvarBinding { default: Some(|state| bool_value(state.video.static_md3_buffer)), ..CvarBinding::NONE },
+        implementations: [impl App {
+            fn cvar_set_r_staticmd3buffer(&mut self, name: &str, value: &str) -> Result<(), String> {
+                self.video.static_md3_buffer = Self::parse_cvar_bool(name, value)?;
+                self.console_status = format!("STATIC MD3 GPU BUFFER: {}",
+                    if self.video.static_md3_buffer { "ON" } else { "OFF" });
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
     APP_R_STATICMD3INSTANCES {
         runtime: CvarDef::new("r_staticMd3Instances", "", "0..1", "A/B: 0 original misc_model_static CPU MD3 path; 1 GPU-resident model-space geometry and per-placement transforms for repeated opaque/masked props. Existing CPU PVS/frustum/LOD culling remains; unusual stages and RT fall back. Session only, default 0.", CvarType::String, CvarFlags::NONE, LatchScope::None,
             |app: &App| CvarValue::String(bool_value(app.video.static_md3_instances)),
@@ -5760,27 +5777,28 @@ app_cvars! {
         ]
     }
     APP_R_MODERNSABERS {
-        runtime: CvarDef::new("r_modernSabers", "", "0..1", "Continuous view-facing saber glow ribbon; 0 keeps the OpenJK-compatible sprite-chain presentation.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_modernsabers(app)), |app, value| App::cvar_set_r_modernsabers(app, APP_R_MODERNSABERS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_modernsabers, None),
+        runtime: CvarDef::new("r_modernSabers", "", "0..8", "Sabers as one emissive beam, with core and glow fitted to film stills: 1 Luke ROTJ (white core inside a full-colour layer), 2 Luke ANH (soft), 3 Yoda / Qui-Gon (thin and crisp), 4 Mace ROTS (thick, saturated), 5 Maul TPM (thin, faint wide glow), 6 Rey (coloured core, little glow), 7 Leia (soft, wide glow), 8 Kylo (unstable). 0 keeps the OpenJK-compatible sprite chain.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_modernsabers(app)), |app, value| App::cvar_set_r_modernsabers(app, APP_R_MODERNSABERS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_modernsabers, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
                     {
-                        settings.modern_sabers = parse_bool(value).unwrap_or(settings.modern_sabers)
+                        settings.modern_sabers = parse_saber_style(value).unwrap_or(settings.modern_sabers)
                     }
                 }),
                 archive: Some((132, |state| {
                     let settings = state.video;
-                    format!("{}", u8::from(settings.modern_sabers))
+                    settings.modern_sabers.to_string()
                 })),
                 ..CvarBinding::NONE
             },
         implementations: [
             impl App {
                 fn cvar_get_r_modernsabers(&self) -> String {
-                    bool_value(self.video.modern_sabers)
+                    self.video.modern_sabers.to_string()
                 }
                 fn cvar_set_r_modernsabers(&mut self, name: &str, value: &str) -> Result<(), String> {
                     {
-                        self.video.modern_sabers = Self::parse_cvar_bool(name, value)?;
+                        self.video.modern_sabers = parse_saber_style(value)
+                            .ok_or_else(|| format!("{name} expects 0..{}", crate::fx::system::SABER_STYLES.len()))?;
                         if let Some(session) = self.game_session.as_mut() {
                             session
                                 .weapon_fx
@@ -5789,18 +5807,62 @@ app_cvars! {
                         self.mark_config_dirty();
                         self.publish_ui();
                         self.console_status = format!(
-                            "MODERN SABER RENDERING: {}",
-                            if self.video.modern_sabers {
-                                "ON"
-                            } else {
-                                "OFF (OPENJK)"
-                            }
+                            "MODERN SABERS: {}",
+                            crate::fx::system::saber_style_name(self.video.modern_sabers)
                         );
                     }
                     Ok(())
                 }
             }
         ]
+    }
+
+    APP_R_SABERFLICKER {
+        runtime: CvarDef::new(
+            "r_saberFlicker", "1", "0..2",
+            "Flicker of every lit saber blade, classic or modern. 1 is the stock strength, 0 a steady blade.",
+            CvarType::Float { min: 0.0, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Float(crate::fx::system::saber_flicker()),
+            |app, value| {
+                let CvarValue::Float(strength) = value else { unreachable!() };
+                crate::fx::system::set_saber_flicker(strength);
+                app.mark_config_dirty();
+                Ok(())
+            },
+        ),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| {
+                if let Ok(v) = value.trim().parse::<f32>() { crate::fx::system::set_saber_flicker(v); }
+            }),
+            archive: Some((468, |_state| format!("{:.2}", crate::fx::system::saber_flicker()))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_SABERHEATHAZE {
+        runtime: CvarDef::new(
+            "r_saberHeatHaze", "1", "0..3",
+            "Strength of the hot air around every lit saber blade, classic or modern; it bends the scene behind the blade. 0 is off.",
+            CvarType::Float { min: 0.0, max: 3.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app| CvarValue::Float(crate::renderer::saber_heat_haze()),
+            |app, value| {
+                let CvarValue::Float(strength) = value else { unreachable!() };
+                crate::renderer::set_saber_heat_haze(strength);
+                app.mark_config_dirty();
+                Ok(())
+            },
+        ),
+        config: CvarBinding {
+            load_video: Some(|_settings, _name, value, _context| {
+                if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) {
+                    crate::renderer::set_saber_heat_haze(v.clamp(0.0, 3.0));
+                }
+            }),
+            archive: Some((467, |_state| format!("{:.2}", crate::renderer::saber_heat_haze()))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
     }
 
     APP_R_SABERCOREMODE {
@@ -6961,5 +7023,13 @@ app_cvars! {
                 }
             }
         }]
+    }
+}
+
+/// `r_modernSabers`: 0, a look number, or on/off from when it was a switch.
+fn parse_saber_style(value: &str) -> Option<u8> {
+    match value.trim().parse::<u8>() {
+        Ok(style) => (usize::from(style) <= crate::fx::system::SABER_STYLES.len()).then_some(style),
+        Err(_) => parse_bool(value).map(u8::from),
     }
 }

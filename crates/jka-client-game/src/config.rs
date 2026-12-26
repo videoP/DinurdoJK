@@ -69,6 +69,9 @@ pub struct ClientPresentationSettings {
     pub palette: crate::palette::Profile,
     pub smooth_clients: u8,
     pub game_launch_screen: GameLaunchScreen,
+    /// `ui_simpleMainMenu`: plain black behind the menus, with no background
+    /// map and no foreground player.
+    pub simple_main_menu: bool,
     pub third_person: ThirdPersonSettings,
     pub spectator_camera: SpectatorCameraSettings,
     pub first_person_lightsaber: bool,
@@ -457,6 +460,7 @@ impl Default for ClientPresentationSettings {
             palette: crate::palette::Profile::default(),
             smooth_clients: 1,
             game_launch_screen: GameLaunchScreen::default(),
+            simple_main_menu: false,
             third_person: ThirdPersonSettings::default(),
             spectator_camera: SpectatorCameraSettings::default(),
             first_person_lightsaber: true,

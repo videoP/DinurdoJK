@@ -20,6 +20,7 @@ pub mod shader_input;
 pub mod scene_target;
 pub mod sky_normals;
 pub mod settings;
+pub mod transfer_tiles;
 pub mod types;
 pub mod upload;
 pub mod reef;

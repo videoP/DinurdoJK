@@ -117,7 +117,8 @@ struct Md3SurfaceAsset {
     invisible_without_override: bool,
     /// Extra authored passes, kept with the cached MD3 so remaps can replace
     /// materials without ever discarding the source geometry.
-    extra_stages: Vec<Md3ExtraStage>,
+    primary_stage: Option<Arc<Md3Stage>>,
+    extra_stages: Vec<Arc<Md3Stage>>,
     two_sided_indices: Option<Arc<Vec<u32>>>,
     authored_lighting: bool,
     /// `deformVertexes` of the surface shader. Every pass of such a surface is
@@ -128,7 +129,7 @@ struct Md3SurfaceAsset {
 const IDENTITY_UV: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 #[derive(Clone)]
-struct Md3ExtraStage {
+struct Md3Stage {
     index: usize,
     texture: Option<Arc<TextureData>>,
     animation: Option<crate::fx::draw::FxTextureAnimation>,
@@ -142,6 +143,75 @@ struct Md3ExtraStage {
     alpha_const: f32,
     tc_gen: TcGen,
     tc_mods: Vec<TcMod>,
+}
+
+/// Only animated draws retain a reference to their registered shader stage.
+struct StaticLayer {
+    order: u8,
+    animated: Option<Arc<Md3Stage>>,
+}
+
+impl Md3Stage {
+    fn animated(&self) -> bool {
+        self.animation.is_some() || matches!(self.tc_gen, TcGen::Environment)
+            || matches!(self.rgb_gen, RgbGen::Wave(_)) || matches!(self.alpha_gen, AlphaGen::Wave(_))
+            || self.tc_mods.iter().any(|op| !matches!(op, TcMod::Scale(..) | TcMod::Transform(_)))
+    }
+
+    /// Always start from the cached, unmodified pose. In-flight snapshots retain their own
+    /// vertex data. An animMap alone can keep sharing the entire vertex stream.
+    /// `last` holds a static prop's previous result: while a pulsing colour stays on the same step,
+    /// the same allocation goes out again and the renderer neither packs nor uploads it.
+    fn apply(&self, draw: &mut DynamicModelSurface, seconds: f32, camera: Option<[f32; 3]>, opacity: f32,
+        last: Option<&mut Option<Arc<Vec<DynamicModelVertex>>>>) {
+        if self.animated() {
+            draw.geometry_source = crate::renderer::ModelGeometrySource::AnimatedMd3;
+        }
+        let time = jka_assets::shader::shader_time(seconds, self.shader_time_offset, self.shader_clamp_time);
+        if let Some(animation) = &self.animation {
+            if let Some(texture) = animation.frames.get(animation.frame_index(time)) {
+                draw.texture = Some(Arc::clone(texture));
+            }
+        }
+        let uv = !matches!(self.tc_gen, TcGen::Base) || !self.tc_mods.is_empty();
+        let wave = matches!(self.rgb_gen, RgbGen::Wave(_)) || matches!(self.alpha_gen, AlphaGen::Wave(_));
+        if !uv && !wave {
+            if last.is_some() { draw.geometry_source = crate::renderer::ModelGeometrySource::Md3; }
+            return;
+        }
+        let mut color = draw.vertices.first().map_or([1.0; 4], |v| v.color);
+        if let RgbGen::Wave(w) = self.rgb_gen {
+            color[..3].fill(md3_wave_value(w, time));
+        }
+        if let AlphaGen::Wave(w) = self.alpha_gen {
+            color[3] = md3_wave_value(w, time) * opacity;
+        }
+        if let Some(skin) = draw.ghoul2_gpu.as_mut() {
+            skin.color = color;
+            let m = stage_uv_affine(&self.tc_mods, time);
+            skin.uv_xform = [m[0], m[3], m[4], m[5]];
+            skin.uv_cross = [m[2], m[1], 0.0, 0.0];
+            skin.env_map = matches!(self.tc_gen, TcGen::Environment);
+            for op in &self.tc_mods {
+                if let TcMod::Turb { amplitude, phase, frequency, .. } = *op {
+                    skin.uv_cross[2] = amplitude;
+                    skin.uv_cross[3] = (phase + time * frequency).rem_euclid(1.0);
+                }
+            }
+        }
+        let last = last.filter(|_| !uv);
+        if let Some(kept) = last.as_ref().and_then(|last| last.as_ref())
+            .filter(|kept| kept.first().is_some_and(|vertex| vertex.color == color)) {
+            draw.vertices = Arc::clone(kept);
+            draw.geometry_source = crate::renderer::ModelGeometrySource::Md3;
+            return;
+        }
+        for vertex in Arc::make_mut(&mut draw.vertices) {
+            if wave { vertex.color = color; }
+            if uv { vertex.uv = md3_stage_uv_at_time(vertex, self, camera, time); }
+        }
+        if let Some(last) = last { *last = Some(Arc::clone(&draw.vertices)); }
+    }
 }
 
 struct Md3Asset {
@@ -413,8 +483,15 @@ pub struct EntityPresenter {
     /// Emitting visible props in this order makes same-texture surfaces of
     /// different props adjacent, so the renderer merges them into one draw.
     static_draw_order: Vec<StaticDrawRef>,
+    /// `r_staticMd3Buffer`. Only sessions whose snapshots carry the frame turn it on.
+    static_prop_buffer: bool,
+    /// Built from `static_props` on first use, dropped with them.
+    static_resident: Option<ResidentStaticProps>,
+    /// This frame's resident props, until `take_static_props`.
+    static_prop_frame: Option<Arc<crate::renderer::StaticPropFrame>>,
     /// Per-frame LOD chosen for each static prop (`u8::MAX` = culled).
     static_lod_scratch: Vec<u8>,
+    static_waves: StaticWaves,
     static_candidate_scratch: Vec<usize>,
     /// Immutable, map-local spatial hierarchy of misc_model_static bounds.
     /// The tree prunes whole frustum/distance/PVS groups before LOD selection;
@@ -464,6 +541,114 @@ struct StaticDrawRef {
     surface: u32,
 }
 
+/// The static props the renderer keeps on the GPU (`r_staticMd3Buffer`), and this view's share of them.
+struct ResidentStaticProps {
+    set: Arc<crate::renderer::StaticPropSet>,
+    /// Parallel to `static_draw_order`: the index in `set`, or `CPU_STATIC_PROP`.
+    slots: Vec<u32>,
+    /// `chosen` LODs that `frame` and `rest` were made for.
+    chosen: Vec<u8>,
+    frame: Arc<crate::renderer::StaticPropFrame>,
+    /// Original CPU sequence, including a flag for additive layers also in the buffer.
+    rest: Vec<(StaticDrawRef, bool)>,
+}
+
+const CPU_STATIC_PROP: u32 = u32::MAX;
+/// Resident geometry limit per map; surfaces past it stay on the per-frame path.
+const MAX_RESIDENT_STATIC_BYTES: usize = 48 * 1024 * 1024;
+
+impl ResidentStaticProps {
+    fn build(props: &[StaticProp], order: &[StaticDrawRef]) -> Self {
+        let mut bytes = 0;
+        let mut resident = Vec::new();
+        let slots = order.iter().map(|entry| {
+            let surface = static_draw_surface(props, entry);
+            if !crate::renderer::StaticPropSet::eligible(surface) {
+                return CPU_STATIC_PROP;
+            }
+            let size = std::mem::size_of_val(surface.vertices.as_slice()) + std::mem::size_of_val(surface.indices.as_slice());
+            if bytes + size > MAX_RESIDENT_STATIC_BYTES { return CPU_STATIC_PROP; }
+            bytes += size;
+            resident.push((placed_static_surface(surface, entry.lod), entry.lod));
+            resident.len() as u32 - 1
+        }).collect();
+        devprintln!(1, "STATIC MODELS: {} of {} surface(s) (all LODs) resident, {:.1} MiB",
+            resident.len(), order.len(), bytes as f64 / (1024.0 * 1024.0));
+        let set = Arc::new(crate::renderer::StaticPropSet::new(resident));
+        Self {
+            frame: Arc::new(crate::renderer::StaticPropFrame::new(Arc::clone(&set), Vec::new())),
+            set, slots, chosen: Vec::new(), rest: Vec::new(),
+        }
+    }
+
+    /// Follow this frame's LOD choice. The frame Arc only changes when the choice does.
+    fn choose(&mut self, order: &[StaticDrawRef], chosen: &[u8]) {
+        if self.chosen == chosen { return; }
+        self.chosen.clear();
+        self.chosen.extend_from_slice(chosen);
+        self.rest.clear();
+        let mut visible = Vec::with_capacity(self.frame.visible.len());
+        for (entry, &slot) in order.iter().zip(&self.slots) {
+            if chosen[entry.prop as usize] != entry.lod { continue; }
+            if slot == CPU_STATIC_PROP {
+                self.rest.push((*entry, false));
+            } else {
+                visible.push(slot);
+                // Keep the original surface for transfer bounds, weather and ordered fallback.
+                if self.set.surfaces[slot as usize].surface.alpha_mode == DynamicModelAlphaMode::AdditiveOne {
+                    self.rest.push((*entry, true));
+                }
+            }
+        }
+        let first_add = visible.partition_point(|&i|
+            self.set.surfaces[i as usize].surface.alpha_mode != DynamicModelAlphaMode::AdditiveOne);
+        visible[first_add..].sort_by_key(|&i| {
+            let s = &self.set.surfaces[i as usize].surface;
+            (s.authored_glow, s.texture.as_ref().map(Arc::as_ptr))
+        });
+        if visible != self.frame.visible {
+            self.frame = Arc::new(crate::renderer::StaticPropFrame::new(Arc::clone(&self.set), visible));
+        }
+    }
+}
+
+/// Last vertices of each animated static surface seen, by prop, LOD and surface. Cleared when the
+/// props are rebuilt, so it never holds more than one copy of the map's animated surfaces.
+type StaticWaves = HashMap<(u32, u8, u32), Option<Arc<Vec<DynamicModelVertex>>>>;
+
+impl StaticDrawRef {
+    fn animation<'a>(&self, props: &'a [StaticProp]) -> Option<&'a Md3Stage> {
+        let layers = &props[self.prop as usize].layers;
+        layers[self.lod as usize][self.surface as usize].animated.as_deref()
+    }
+
+    fn present(&self, props: &[StaticProp], seconds: f32, camera: Option<[f32; 3]>, waves: &mut StaticWaves) -> DynamicModelSurface {
+        let mut draw = placed_static_surface(static_draw_surface(props, self), self.lod);
+        if let Some(stage) = self.animation(props) {
+            stage.apply(&mut draw, seconds, camera, 1.0, Some(waves.entry((self.prop, self.lod, self.surface)).or_default()));
+        }
+        draw
+    }
+}
+
+fn static_draw_surface<'a>(props: &'a [StaticProp], entry: &StaticDrawRef) -> &'a DynamicModelSurface {
+    let prop = &props[entry.prop as usize];
+    let surfaces = match entry.lod {
+        0 => &prop.surfaces,
+        lod => prop.lods[usize::from(lod) - 1].as_ref().unwrap_or(&prop.surfaces),
+    };
+    &surfaces[entry.surface as usize]
+}
+
+fn placed_static_surface(surface: &DynamicModelSurface, lod: u8) -> DynamicModelSurface {
+    let mut surface = surface.clone();
+    if lod != 0 {
+        // RT and AO use stable LOD0 caster geometry.
+        surface.rt_rigid = None;
+    }
+    surface
+}
+
 /// One placed `misc_model_static` with its world-space surfaces already built.
 struct StaticProp {
     surfaces: Vec<DynamicModelSurface>,
@@ -474,7 +659,7 @@ struct StaticProp {
     lods: [Option<Vec<DynamicModelSurface>>; 2],
     gpu_lods: [Option<Vec<Option<DynamicModelSurface>>>; 2],
     /// Shader-stage index of each surface, per LOD (0 = `surfaces`).
-    layers: [Vec<u8>; 3],
+    layers: [Vec<StaticLayer>; 3],
     lod_count: usize,
     lod_radius: f32,
     origin: [f32; 3],
@@ -747,7 +932,11 @@ impl EntityPresenter {
             static_model_source: Arc::default(),
             static_props: None,
             static_draw_order: Vec::new(),
+            static_prop_buffer: false,
+            static_resident: None,
+            static_prop_frame: None,
             static_lod_scratch: Vec::new(),
+            static_waves: StaticWaves::new(),
             static_candidate_scratch: Vec::new(),
             static_visibility_tree: StaticVisibilityTree::default(),
             static_md3_bvh: false,
@@ -891,6 +1080,18 @@ impl EntityPresenter {
         }
     }
 
+    /// Keep the static props on the GPU instead of sending the visible ones every frame. The caller
+    /// must pass `take_static_props` on to the renderer.
+    pub fn set_static_prop_buffer(&mut self, enabled: bool) {
+        self.static_prop_buffer = enabled;
+        if !enabled { self.static_resident = None; }
+    }
+
+    /// This frame's resident static props, drawn in addition to the returned surfaces.
+    pub fn take_static_props(&mut self) -> Option<Arc<crate::renderer::StaticPropFrame>> {
+        self.static_prop_frame.take()
+    }
+
     /// Runtime switch; the original per-prop scan is restored immediately at 0.
     /// The tree can stay cached for the next A/B switch without affecting draws.
     pub fn set_static_md3_bvh(&mut self, enabled: bool) {
@@ -957,6 +1158,10 @@ impl EntityPresenter {
         }
         self.md3_chains = chains;
         self.fx_materials.clear();
+        // Remapping can turn a baked model into an animated one.
+        self.static_billboards.clear();
+        self.static_billboard_quads.clear();
+        self.entity_billboard_quads.clear();
         // Pretransformed static props contain old material/visibility decisions.
         // Rebuild once using the retained model and geometry caches.
         self.static_props = None;
@@ -976,6 +1181,7 @@ impl EntityPresenter {
         }
         self.static_model_source = models;
         self.static_props = None;
+        self.static_resident = None;
         // Billboards are per map: a custom map may ship another model under a stock path (the disk cache keys
         // by content, so a model seen before is not re-baked).
         self.static_billboards.clear();
@@ -1046,12 +1252,20 @@ impl EntityPresenter {
     fn billboard_for(&mut self, model: &str) -> Option<Arc<static_impostor::Billboard>> {
         let key = model.to_ascii_lowercase();
         if let Some(slot) = self.static_billboards.get(&key) { return slot.clone(); }
+        // An animated base cannot be baked. Animated overlays stay on the mesh.
+        // Leave no slot for an old bake to fill after a shader remap.
+        if self.md3_models.get(&key).is_some_and(|model| model.surfaces.iter().any(|s|
+            s.primary_stage.as_ref().is_some_and(|stage| stage.animated()))) {
+            return None;
+        }
         // The bake reads the model at the identity placement (renderer space = the billboard's model space).
         let identity = ItemDraw { model: model.to_owned(), origin: [0.0; 3],
             axis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], rgba: [1.0; 4], custom_shader: None };
         let mut base_layers = Vec::new();
-        let job = self.present_md3_ref_entity_layers(1023, &identity, Some(0), Some(&mut base_layers)).ok()
-            .and_then(|base| static_impostor::job(&key, &base, &base_layers));
+        let base = self.present_md3_ref_entity_layers(1023, &identity, Some(0), Some(&mut base_layers)).ok()?;
+        if base_layers.iter().any(|layer| layer.order == 0 && layer.animated.is_some()) { return None; }
+        let order: Vec<_> = base_layers.iter().map(|layer| layer.order).collect();
+        let job = static_impostor::job(&key, &base, &order);
         if let Some(job) = job { self.impostor_worker.queue(job); }
         self.static_billboards.insert(key, None);
         None
@@ -1061,6 +1275,7 @@ impl EntityPresenter {
         &mut self,
         view: Option<Ghoul2PresentationView>,
     ) -> Vec<DynamicModelSurface> {
+        self.static_prop_frame = None;
         if !self.draw_map_models || self.static_model_source.placements.is_empty() {
             return Vec::new();
         }
@@ -1069,6 +1284,8 @@ impl EntityPresenter {
             self.static_props_rt = self.rt_rigid_casters_enabled;
             let props = self.build_static_props();
             self.static_props = Some(props);
+            self.static_resident = None;
+            self.static_waves.clear();
         }
         // R_inPVS(vieworg, cullorg): the view cluster's PVS row, areamask
         // ignored as in jaPRO. A view in solid (no cluster) keeps every prop,
@@ -1136,13 +1353,31 @@ impl EntityPresenter {
             for prop in props { chosen.push(select_lod(prop)); }
         }
         let mut draws = Vec::new();
-        for entry in &self.static_draw_order {
+        let mut waves = std::mem::take(&mut self.static_waves);
+        let seconds = self.md3_shader_seconds.unwrap_or_else(|| self.material_clock.elapsed().as_secs_f32());
+        let camera = view.map(|v| v.camera_position());
+        // RT needs every caster in the ordinary list; instancing replaces the same surfaces.
+        let resident = self.static_prop_buffer && !self.rt_rigid_casters_enabled && !self.static_md3_instances;
+        if resident {
+            let resident = self.static_resident
+                .get_or_insert_with(|| ResidentStaticProps::build(props, &self.static_draw_order));
+            resident.choose(&self.static_draw_order, &chosen);
+            draws.extend(resident.rest.iter().map(|(entry, buffered_additive)| {
+                let mut draw = entry.present(props, seconds, camera, &mut waves);
+                if *buffered_additive {
+                    draw.geometry_source = crate::renderer::ModelGeometrySource::BufferedMd3Additive;
+                }
+                draw
+            }));
+            if !resident.set.surfaces.is_empty() {
+                // Also when nothing is visible, so the GPU copy survives a look at the sky.
+                self.static_prop_frame = Some(Arc::clone(&resident.frame));
+            }
+        }
+        let ordinary = if resident { &[][..] } else { self.static_draw_order.as_slice() };
+        for entry in ordinary {
             if chosen[entry.prop as usize] != entry.lod { continue; }
             let prop = &props[entry.prop as usize];
-            let surfaces = match entry.lod {
-                0 => &prop.surfaces,
-                lod => prop.lods[usize::from(lod) - 1].as_ref().unwrap_or(&prop.surfaces),
-            };
             // The resident path uses the *same* PVS, distance, frustum and LOD
             // decisions as A. It swaps only eligible source geometry for an
             // instanced transform, leaving all unusual material stages intact.
@@ -1154,12 +1389,10 @@ impl EntityPresenter {
                 }.and_then(|level| level.get(entry.surface as usize))
                     .and_then(Option::as_ref)
             } else { None };
-            let mut surface = gpu.unwrap_or(&surfaces[entry.surface as usize]).clone();
-            if entry.lod != 0 {
-                // RT and AO use stable LOD0 caster geometry.
-                surface.rt_rigid = None;
-            }
-            draws.push(surface);
+            draws.push(match gpu {
+                Some(draw) => placed_static_surface(draw, entry.lod),
+                None => entry.present(props, seconds, camera, &mut waves),
+            });
         }
         // Billboards after the meshes, grouped by model so each model's quads share one texture run.
         if let Some(view) = view {
@@ -1173,11 +1406,24 @@ impl EntityPresenter {
             let mut atlases: Vec<Arc<crate::renderer::StaticImpostorAtlas>> = Vec::new();
             let mut instances = Vec::with_capacity(far.len());
             let mut overflow = Vec::new();
+            let mut overlays = Vec::new();
             for &index in &far {
                 let prop = &props[index];
                 let (Some(Some(billboard)), Some(template)) = (self.static_billboards.get(&prop.model_key), prop.surfaces.first()) else { continue };
-                // The glow layers are not in the bake: they stay mesh over the billboard (JKA authored glow).
-                draws.extend(prop.surfaces.iter().filter(|surface| surface.authored_glow).cloned());
+                // The mesh the billboard took over from: its coarsest LOD.
+                let lod = if self.static_skip_lods { 0 } else {
+                    prop.lods.iter().rposition(Option::is_some).map_or(0, |level| level + 1)
+                };
+                let surfaces = if lod == 0 { &prop.surfaces } else { prop.lods[lod - 1].as_ref().unwrap_or(&prop.surfaces) };
+                for (surface_index, (surface, layer)) in surfaces.iter().zip(&prop.layers[lod]).enumerate() {
+                    if layer.animated.is_none() && !surface.authored_glow { continue; }
+                    let mut draw = placed_static_surface(surface, lod as u8);
+                    if let Some(stage) = &layer.animated {
+                        let key = (index as u32, lod as u8, surface_index as u32);
+                        stage.apply(&mut draw, seconds, camera, 1.0, Some(waves.entry(key).or_default()));
+                    }
+                    overlays.push(draw);
+                }
                 let atlas = match atlases.last() {
                     Some(last) if Arc::ptr_eq(last, &billboard.atlas) => atlases.len() - 1,
                     _ if atlases.len() >= crate::renderer::STATIC_IMPOSTOR_MAX_LAYERS => { overflow.push(index); continue }
@@ -1187,6 +1433,8 @@ impl EntityPresenter {
                 instance.atlas = atlas as u32;
                 instances.push(instance);
             }
+            group_additive_runs(&mut overlays, additive_key);
+            draws.append(&mut overlays);
             let pass = self.static_impostor_pass;
             self.static_impostor_frame = (!instances.is_empty()).then(|| Arc::new(crate::renderer::StaticImpostorFrame { atlases, instances, draw: pass }));
             if pass { far = overflow; }
@@ -1228,6 +1476,7 @@ impl EntityPresenter {
                     }));
             }
         }
+        self.static_waves = waves;
         self.static_lod_scratch = chosen;
         self.static_candidate_scratch = candidates;
         if (self.md3_lod_debug || self.occlusion_stats) && self.md3_static_report_at
@@ -1235,7 +1484,8 @@ impl EntityPresenter {
             println!("MD3 STATIC A/B: BVH={} total_props={} candidates={} nodes_tested={} nodes_pruned={} props_pruned={} broadphase_us={} visible_LODs=[{},{},{}] billboards={} submitted_surfaces={} total_present_us={} (MD3 Hi-Z NOT wired)",
                 u8::from(self.static_md3_bvh), props.len(), candidate_count,
                 tree_tested, tree_pruned, hierarchy_skipped_props, tree_us,
-                lod_counts[0], lod_counts[1], lod_counts[2], lod_counts[3], draws.len(),
+                lod_counts[0], lod_counts[1], lod_counts[2], lod_counts[3],
+                draws.len() + self.static_prop_frame.as_ref().map_or(0, |frame| frame.opaque_count),
                 present_started.map(|t| t.elapsed().as_micros()).unwrap_or(0));
             self.md3_static_report_at = Some(Instant::now());
         }
@@ -1270,8 +1520,9 @@ impl EntityPresenter {
                 custom_shader: None,
             };
             // The base draw carries the rigid source when RT or AO is enabled.
-            let mut layers: [Vec<u8>; 3] = Default::default();
-            let surfaces = match self.present_md3_ref_entity_layers(1023, &submission, None, Some(&mut layers[0])) {
+            // Pin LOD0 so a far initial camera cannot substitute another LOD's materials.
+            let mut layers: [Vec<StaticLayer>; 3] = Default::default();
+            let surfaces = match self.present_md3_ref_entity_layers(1023, &submission, Some(0), Some(&mut layers[0])) {
                 Ok(surfaces) => surfaces,
                 Err(error) => {
                     if self.logged_unsupported.insert(format!("static:{}", placement.model)) {
@@ -1286,7 +1537,7 @@ impl EntityPresenter {
             let repeated = frequencies.get(&placement.model.to_ascii_lowercase())
                 .is_some_and(|count| *count >= 2);
             let gpu_surfaces = if repeated {
-                self.static_md3_gpu_surfaces(&submission, None, &surfaces)
+                self.static_md3_gpu_surfaces(&submission, Some(0), &surfaces)
             } else { vec![None; surfaces.len()] };
             gpu_surfaces_total += gpu_surfaces.iter().filter(|s| s.is_some()).count();
             let mut gpu_lods: [Option<Vec<Option<DynamicModelSurface>>>; 2] = [None, None];
@@ -1416,7 +1667,7 @@ impl EntityPresenter {
                 // even opaque overlays may use depthEqual or exact stage order.
                 let single_stage = stage.is_none() && surface_asset.extra_stages.is_empty();
                 // A deformed surface already is a GPU draw.
-                if single_stage && draw.ghoul2_gpu.is_none() && matches!(draw.alpha_mode,
+                if single_stage && surface_asset.primary_stage.is_none() && draw.ghoul2_gpu.is_none() && matches!(draw.alpha_mode,
                     DynamicModelAlphaMode::Opaque | DynamicModelAlphaMode::Mask)
                     && source.frame_vertices(0).is_some_and(|vertices| vertices.iter().all(|v| {
                         v.normal.iter().all(|n| n.is_finite())
@@ -1433,7 +1684,7 @@ impl EntityPresenter {
                             position: v.position, normal: v.normal, uv: v.uv,
                             bone_indices: [0; 4], weights: [1.0, 0.0, 0.0, 0.0],
                             weight_count: 1, jiggle_region: u32::MAX,
-                            jiggle_weight: 0.0, jiggle_coord: 4.0,
+                            jiggle_weight: 0.0, jiggle_slope: 0,
                         }).collect();
                         let indices = surface_asset.two_sided_indices.as_ref()
                             .unwrap_or(&surface_asset.cached_indices);
@@ -2406,7 +2657,7 @@ impl EntityPresenter {
                 }
             }
             let gpu=if stage==0&&material.tc_mods.is_empty()&&program.is_none(){normal.as_ref().map(|normal|{
-                let vertices=self.prop_gpu_vertices.entry(path.into()).or_insert_with(||Arc::new(mesh.vertices.iter().map(|v|crate::renderer::Ghoul2GpuVertex{position:v.position,normal:v.normal,uv:v.uv,bone_indices:v.bones.map(|n|n as u32),weights:v.weights,weight_count:4,jiggle_region:u32::MAX,jiggle_weight:0.,jiggle_coord:4.}).collect())).clone();
+                let vertices=self.prop_gpu_vertices.entry(path.into()).or_insert_with(||Arc::new(mesh.vertices.iter().map(|v|crate::renderer::Ghoul2GpuVertex{position:v.position,normal:v.normal,uv:v.uv,bone_indices:v.bones.map(|n|n as u32),weights:v.weights,weight_count:4,jiggle_region:u32::MAX,jiggle_weight:0.,jiggle_slope:0}).collect())).clone();
                 crate::renderer::Ghoul2GpuSkinning{ capsule_proxy: None, skin_gore: None, foliage_wind: false,mesh_key:Arc::from(format!("{path}#native{}",section.first)),vertices,indices:indices.clone(),bones:bones.clone(),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,deform:Default::default(),env_map:false,jiggle_offsets:Default::default(),source_material:Some(crate::renderer::SourceMaterialParams{normal_map:Some(normal.clone()),phong_boost:0.15,phong_exponent:32.,phong_fresnel:[0.,0.5,1.],rimlight_boost:0.,rimlight_exponent:1.,half_lambert:false,volume_bump:false})}
             })}else{None};
             let masked=definition.as_ref().and_then(|s|s.stages.get(stage)).is_some_and(|s|!s.alpha_test.is_empty());
@@ -2438,7 +2689,7 @@ impl EntityPresenter {
                     normal: if length.is_finite() && length > 1.0e-10 { v.normal } else { [0.0, 0.0, 1.0] },
                     bone_indices: [0; 4], weights: [1.0, 0.0, 0.0, 0.0],
                     weight_count: 1, jiggle_region: u32::MAX,
-                    jiggle_weight: 0.0, jiggle_coord: 4.0,
+                    jiggle_weight: 0.0, jiggle_slope: 0,
                 }
             }).collect();
             (Arc::new(vertices), md3_two_sided_indices(&surface_asset.cached_indices, two_sided))
@@ -2524,54 +2775,46 @@ impl EntityPresenter {
         (vertices, indices)
     }
 
-    /// Additional authored MD3 shader stages. This is deliberately stage-driven:
-    /// no model/shader-name special cases, and source vertices survive remaps.
-    /// The first selected stage uses the existing primary material path.
+    /// Finish the primary draw and submit extra passes in authored order. Static props
+    /// defer only time/view-dependent work until after visibility and LOD selection.
     #[allow(clippy::too_many_arguments)]
-    fn present_md3_extra_stages(
+    fn present_md3_stages(
         &mut self, draws: &mut Vec<DynamicModelSurface>,
         asset: &Md3Asset, surface_asset: &Md3SurfaceAsset,
         entity_num: u16, frame: usize, axis: [[f32; 3]; 3],
         origin: [f32; 3], scale: f32, entity_color: [f32; 4], depth_hack: f32,
-        opacity: f32,
+        opacity: f32, mut layers: Option<&mut Vec<StaticLayer>>,
     ) {
         let camera = self.md3_lod_view.map(|view| view.camera_position());
-        let seconds = self.md3_shader_seconds
-            .unwrap_or_else(|| self.material_clock.elapsed().as_secs_f32());
-        for stage in &surface_asset.extra_stages {
-            let stage_time = jka_assets::shader::shader_time(
-                seconds, stage.shader_time_offset, stage.shader_clamp_time,
-            );
-            let mut stage_color = md3_stage_color_at_time(stage, entity_color, stage_time);
+        let seconds = self.md3_shader_seconds.unwrap_or_else(|| self.material_clock.elapsed().as_secs_f32());
+        let mut finish = |draw: &mut DynamicModelSurface, order: usize, stage: Option<&Arc<Md3Stage>>, alpha| {
+            if let Some(layers) = layers.as_deref_mut() {
+                let animated = stage.filter(|s| s.animated()).cloned();
+                let deferred = animated.is_some();
+                layers.push(StaticLayer { order: order.min(255) as u8, animated });
+                if deferred {
+                    draw.geometry_source = crate::renderer::ModelGeometrySource::AnimatedMd3;
+                    return;
+                }
+            }
+            if let Some(stage) = stage {
+                stage.apply(draw, seconds, camera, alpha, None);
+            }
+        };
+        finish(draws.last_mut().unwrap(), 0, surface_asset.primary_stage.as_ref(), entity_color[3] * opacity);
+        for (order, stage) in surface_asset.extra_stages.iter().enumerate() {
+            let mut stage_color = md3_stage_color(stage, entity_color);
             stage_color[3] *= opacity;
             let (vertices, indices) = self.md3_geometry(
                 asset, surface_asset, entity_num, stage.index + 1, frame,
                 axis, origin, scale, stage_color, depth_hack,
             );
-            let vertices = if matches!(stage.tc_gen, TcGen::Base) && stage.tc_mods.is_empty() {
-                vertices
-            } else {
-                Arc::new(vertices.iter().map(|vertex| {
-                    let mut transformed = *vertex;
-                    transformed.uv = md3_stage_uv_at_time(vertex, stage, camera, stage_time);
-                    transformed
-                }).collect())
-            };
             let indices = surface_asset.two_sided_indices.as_ref()
                 .map(Arc::clone).unwrap_or(indices);
-            let mut ghoul2_gpu = if depth_hack != 0.0 { None } else {
+            let ghoul2_gpu = if depth_hack != 0.0 { None } else {
                 self.md3_deform_skinning(asset, surface_asset, frame, surface_asset.two_sided_indices.is_some(),
-                    surface_asset.deforms, axis, origin, scale, stage_color,
-                    stage_uv_affine(&stage.tc_mods, stage_time), matches!(stage.tc_gen, TcGen::Environment))
+                    surface_asset.deforms, axis, origin, scale, stage_color, IDENTITY_UV, false)
             };
-            if let Some(skin) = ghoul2_gpu.as_mut() {
-                for tc_mod in &stage.tc_mods {
-                    if let TcMod::Turb { amplitude, phase, frequency, .. } = *tc_mod {
-                        skin.uv_cross[2] = amplitude;
-                        skin.uv_cross[3] = (phase + stage_time * frequency).rem_euclid(1.0);
-                    }
-                }
-            }
             draws.push(DynamicModelSurface {
                 min_light: false,
                 geometry_source: crate::renderer::ModelGeometrySource::Md3,
@@ -2592,12 +2835,11 @@ impl EntityPresenter {
                 rt_skinned_key: None,
                 ghoul2_gpu,
                 cloth_gpu: None, fx_gpu_sprites: None,
-                texture: stage.animation.as_ref()
-                    .and_then(|animation| animation.frames.get(animation.frame_index(stage_time)))
-                    .cloned().or_else(|| stage.texture.clone()),
+                texture: stage.texture.clone(),
                 alpha_mode: blend_for_alpha(stage.alpha_mode, opacity),
                 authored_glow: stage.authored_glow,
             });
+            finish(draws.last_mut().unwrap(), order + 1, Some(stage), opacity);
         }
     }
 
@@ -2670,7 +2912,7 @@ impl EntityPresenter {
         entity_num: u16,
         submission: &ItemDraw,
         forced_lod: Option<usize>,
-        mut layers: Option<&mut Vec<u8>>,
+        mut layers: Option<&mut Vec<StaticLayer>>,
     ) -> Result<Vec<DynamicModelSurface>, String> {
         let asset = self.select_md3(&submission.model, submission.origin, 0, 1.0, forced_lod, false)?;
         if submission.custom_shader.is_some_and(|shader| self.is_noop_shader(shader)) {
@@ -2753,13 +2995,10 @@ impl EntityPresenter {
                 authored_glow,
             });
             if submission.custom_shader.is_none() {
-                self.present_md3_extra_stages(
+                self.present_md3_stages(
                     &mut draws, &asset, surface_asset, entity_num, 0, submission.axis,
-                    submission.origin, 1.0, submission.rgba, 0.0, 1.0,
+                    submission.origin, 1.0, submission.rgba, 0.0, 1.0, layers.as_deref_mut(),
                 );
-            }
-            if let Some(layers) = layers.as_deref_mut() {
-                layers.extend((0..draws.len() - layers.len()).map(|stage| stage.min(255) as u8));
             }
         }
         Ok(draws)
@@ -2880,9 +3119,9 @@ impl EntityPresenter {
 
                 authored_glow: surface_asset.authored_glow,
             });
-            self.present_md3_extra_stages(
+            self.present_md3_stages(
                 &mut draws, &asset, surface_asset, entity.number, frame, axis,
-                entity.origin, scale, color, 0.0, 1.0,
+                entity.origin, scale, color, 0.0, 1.0, None,
             );
         }
         if !raster_visible {
@@ -2891,11 +3130,14 @@ impl EntityPresenter {
         if let (true, Some(billboard), Some(template)) = (far, billboard, draws.first().cloned()) {
             let axis: [[f32; 3]; 3] = axis.map(|row| row.map(|c| c * scale));
             let rt = self.rt_rigid_casters_enabled;
-            // The glow layers are not in the bake: they stay mesh over the billboard (JKA authored glow). RT and
-            // AO keep the LOD0 casters, as for the static billboards.
             let casters = rt || self.ao_fields_enabled;
-            draws.retain(|draw| draw.authored_glow || (casters && (rt || draw.rt_rigid.is_some())));
-            for draw in draws.iter_mut().filter(|draw| !draw.authored_glow) { draw.raster_visible = false; }
+            draws.retain_mut(|draw| {
+                if draw.authored_glow || draw.geometry_source == crate::renderer::ModelGeometrySource::AnimatedMd3 {
+                    return true;
+                }
+                draw.raster_visible = false;
+                casters && (rt || draw.rt_rigid.is_some())
+            });
             // Without the instanced pass the CPU quad; the instance goes out either way so the renderer readies it.
             if let (false, Some(view)) = (self.static_impostor_pass, self.md3_lod_view) {
                 let tile = static_impostor::tile(&billboard, entity.origin, axis, view.camera_position());
@@ -3146,9 +3388,9 @@ impl EntityPresenter {
                 authored_glow: !flat_equipment && surface_asset.authored_glow,
             });
             if !flat_equipment {
-                self.present_md3_extra_stages(
+                self.present_md3_stages(
                     &mut draws, &asset, surface_asset, entity_num, 0, axis,
-                    origin, 1.0, [1.0; 4], 1.0, alpha,
+                    origin, 1.0, [1.0; 4], 1.0, alpha, None,
                 );
             }
         }
@@ -3232,9 +3474,9 @@ impl EntityPresenter {
 
                 authored_glow: surface_asset.authored_glow,
             });
-            self.present_md3_extra_stages(
+            self.present_md3_stages(
                 &mut draws, &asset, surface_asset, entity_num, frame, axis,
-                origin, 1.0, rgba, 0.0, 1.0,
+                origin, 1.0, rgba, 0.0, 1.0, None,
             );
         }
         Ok(draws)
@@ -3350,14 +3592,22 @@ impl EntityPresenter {
         let two_sided_indices = two_sided.then(|| md3_two_sided_indices(&cached_indices, true));
         let shader_time_offset = self.shader_remaps.time_offset_for(&effective);
         let shader_clamp_time = definition.as_ref().and_then(|shader| shader.clamp_time);
+        let mut primary_stage = None;
         let mut extra_stages = Vec::new();
         if !invisible_without_override && alpha_mode != DynamicModelAlphaMode::Glass {
             if let Some(shader) = definition.as_ref() {
                 let first = shader.primary().map(|stage| stage as *const Stage);
                 for (index, stage) in shader.stages.iter().enumerate() {
-                    if Some(stage as *const Stage) == first || stage.image.is_empty()
-                        || !md3_extra_stage_supported(stage)
-                    {
+                    let primary = Some(stage as *const Stage) == first;
+                    if primary {
+                        // Preserve the primary's original entity tint, lighting and blend policy.
+                        if stage.video || (stage.animation.is_none() && stage.tc_mods.is_empty()
+                            && !matches!(stage.tc_gen, TcGen::Environment)
+                            && !matches!(stage.rgb_gen, RgbGen::Wave(_))
+                            && !matches!(stage.alpha_gen, AlphaGen::Wave(_))) {
+                            continue;
+                        }
+                    } else if stage.image.is_empty() || !md3_extra_stage_supported(stage) {
                         continue;
                     }
                     // This is an authored raster stage, never an implicit model
@@ -3365,13 +3615,13 @@ impl EntityPresenter {
                     if stage.image.starts_with('$') && !stage.image.eq_ignore_ascii_case("$whiteimage") {
                         continue;
                     }
-                    let texture = if stage.image.eq_ignore_ascii_case("$whiteimage") {
+                    let texture = if primary {
+                        texture.clone()
+                    } else if stage.image.eq_ignore_ascii_case("$whiteimage") {
                         None
                     } else {
                         Some(self.load_texture_arc_or_missing(&stage.image, stage.clamp, "MD3 STAGE"))
                     };
-                    // Animated MD3 overlay stages previously disappeared
-                    // entirely, preventing authored pulse/blink effects.
                     let animation = stage.animation.as_ref().map(|animation| {
                         let frames = animation.frames.iter().map(|image| {
                             self.load_texture_arc_or_missing(image, stage.clamp, "MD3 ANIMMAP")
@@ -3380,7 +3630,7 @@ impl EntityPresenter {
                             fps: animation.fps, one_shot: animation.one_shot, frames,
                         }
                     });
-                    extra_stages.push(Md3ExtraStage {
+                    let material = Arc::new(Md3Stage {
                         index, texture, animation, shader_time_offset, shader_clamp_time,
                         alpha_mode: md3_stage_alpha_mode(stage),
                         authored_glow: stage.glow,
@@ -3391,13 +3641,15 @@ impl EntityPresenter {
                         tc_gen: stage.tc_gen,
                         tc_mods: stage.tc_mods.clone(),
                     });
+                    if primary { primary_stage = Some(material); }
+                    else { extra_stages.push(material); }
                 }
             }
         }
         // The GPU path has no vector texture coordinates; such a surface keeps its rest shape.
         let deforms = definition.as_ref()
             .filter(|shader| !invisible_without_override && !shader.auto_sprite && !shader.auto_sprite2
-                && extra_stages.iter().all(|stage: &Md3ExtraStage| !matches!(stage.tc_gen, TcGen::Vector(..))))
+                && primary_stage.iter().chain(&extra_stages).all(|stage| !matches!(stage.tc_gen, TcGen::Vector(..))))
             .map_or_else(VertexDeforms::default, |shader| shader.deforms);
         let foliage_wind = definition.as_ref()
             .is_some_and(|shader| crate::foliage::promotes_shader(&effective, shader));
@@ -3413,10 +3665,10 @@ impl EntityPresenter {
                 crate::renderer::SourceMaterialParams { normal_map: Some(Arc::new(linear)), phong_boost: 0.15, phong_exponent: 32., phong_fresnel: [0., 0.5, 1.], rimlight_boost: 0., rimlight_exponent: 1., half_lambert: false, volume_bump: false }
             })
         } else { None };
-        let gpu_vertices = source_material.as_ref().map(|_| Arc::new(surface.vertices.iter().map(|v| crate::renderer::Ghoul2GpuVertex { position: v.position, normal: v.normal, uv: v.uv, bone_indices: [0; 4], weights: [1., 0., 0., 0.], weight_count: 1, jiggle_region: u32::MAX, jiggle_weight: 0., jiggle_coord: 4. }).collect()));
+        let gpu_vertices = source_material.as_ref().map(|_| Arc::new(surface.vertices.iter().map(|v| crate::renderer::Ghoul2GpuVertex { position: v.position, normal: v.normal, uv: v.uv, bone_indices: [0; 4], weights: [1., 0., 0., 0.], weight_count: 1, jiggle_region: u32::MAX, jiggle_weight: 0., jiggle_slope: 0 }).collect()));
         Md3SurfaceAsset { foliage_wind, surface_index, cached_indices, texture, alpha_mode,
             authored_glow, source_material, gpu_vertices, material_trace, invisible_without_override,
-            extra_stages, two_sided_indices, authored_lighting, deforms }
+            primary_stage, extra_stages, two_sided_indices, authored_lighting, deforms }
     }
 
     fn refresh_md3_materials(&mut self, old: &Md3Asset) -> Md3Asset {
@@ -3631,6 +3883,9 @@ impl EntityPresenter {
             if surface.invisible_without_override { continue; }
             textures.extend(surface.texture.iter().cloned());
             if !modes.contains(&surface.alpha_mode) { modes.push(surface.alpha_mode); }
+            if let Some(animation) = surface.primary_stage.as_ref().and_then(|stage| stage.animation.as_ref()) {
+                textures.extend(animation.frames.iter().cloned());
+            }
             for stage in &surface.extra_stages {
                 textures.extend(stage.texture.iter().cloned());
                 if let Some(animation) = &stage.animation { textures.extend(animation.frames.iter().cloned()); }
@@ -4259,17 +4514,19 @@ fn md3_stage_alpha_mode(stage: &Stage) -> DynamicModelAlphaMode {
     mode
 }
 
-fn md3_stage_color(stage: &Md3ExtraStage, entity: [f32; 4]) -> [f32; 4] {
+fn md3_stage_color(stage: &Md3Stage, entity: [f32; 4]) -> [f32; 4] {
     md3_stage_color_at_time(stage, entity, 0.0)
 }
 
+/// TaystJK RB_CalcWaveColor: the colour is a byte, `Q_ftol(255 * glow)`.
 fn md3_wave_value(wave: jka_assets::shader::Wave, seconds: f32) -> f32 {
-    (wave.base + wave.amplitude * crate::fx::draw::fx_wave(
+    let glow = (wave.base + wave.amplitude * crate::fx::draw::fx_wave(
         wave.func, crate::fx::draw::fx_wave_phase(wave, seconds),
-    )).clamp(0.0, 1.0)
+    )).clamp(0.0, 1.0);
+    (255.0 * glow).trunc() / 255.0
 }
 
-fn md3_stage_color_at_time(stage: &Md3ExtraStage, entity: [f32; 4], seconds: f32) -> [f32; 4] {
+fn md3_stage_color_at_time(stage: &Md3Stage, entity: [f32; 4], seconds: f32) -> [f32; 4] {
     let rgb = match stage.rgb_gen {
         RgbGen::Vertex | RgbGen::ExactVertex | RgbGen::LightingDiffuseEntity => [entity[0], entity[1], entity[2]],
         RgbGen::OneMinusVertex => [1.0 - entity[0], 1.0 - entity[1], 1.0 - entity[2]],
@@ -4290,13 +4547,13 @@ fn md3_stage_color_at_time(stage: &Md3ExtraStage, entity: [f32; 4], seconds: f32
 /// TaystJK tr_shade_calc.cpp RB_CalcEnvironmentTexCoords, in JKA axes;
 /// world and view positions are stored in the renderer's Y-up axes.
 fn md3_stage_uv(
-    vertex: &DynamicModelVertex, stage: &Md3ExtraStage, camera: Option<[f32; 3]>,
+    vertex: &DynamicModelVertex, stage: &Md3Stage, camera: Option<[f32; 3]>,
 ) -> [f32; 2] {
     md3_stage_uv_at_time(vertex, stage, camera, 0.0)
 }
 
 fn md3_stage_uv_at_time(
-    vertex: &DynamicModelVertex, stage: &Md3ExtraStage,
+    vertex: &DynamicModelVertex, stage: &Md3Stage,
     camera: Option<[f32; 3]>, seconds: f32,
 ) -> [f32; 2] {
     let mut uv = match stage.tc_gen {
@@ -4590,7 +4847,8 @@ fn md3_lod_for_view(
 /// write depth and do not blend, so props may be interleaved freely as long as
 /// a coincident later stage of the same surface stays behind its earlier one:
 /// sort by (mode, stage layer, glow, texture). Every other mode keeps the
-/// original per-prop submission order (the sort is stable).
+/// original per-prop submission order (the sort is stable), except that
+/// neighbouring additive surfaces are grouped by texture.
 fn static_draw_order(props: &[StaticProp]) -> Vec<StaticDrawRef> {
     let mut entries = Vec::new();
     for (prop_index, prop) in props.iter().enumerate() {
@@ -4607,7 +4865,7 @@ fn static_draw_order(props: &[StaticProp]) -> Vec<StaticDrawRef> {
                 let key = if class == 2 { (2, 0, false, 0) } else {
                     (
                         class,
-                        prop.layers[lod].get(surface_index).copied().unwrap_or(0),
+                        prop.layers[lod][surface_index].order,
                         surface.authored_glow,
                         surface.texture.as_ref().map_or(0, |texture| Arc::as_ptr(texture) as usize),
                     )
@@ -4621,7 +4879,24 @@ fn static_draw_order(props: &[StaticProp]) -> Vec<StaticDrawRef> {
         }
     }
     entries.sort_by_key(|(key, _)| *key);
-    entries.into_iter().map(|(_, entry)| entry).collect()
+    let mut order: Vec<_> = entries.into_iter().map(|(_, entry)| entry).collect();
+    group_additive_runs(&mut order, |entry| additive_key(static_draw_surface(props, entry)));
+    order
+}
+
+/// Adding light gives the same sum in any order, so each unbroken run of additive surfaces can be
+/// grouped by texture. Nothing moves past a surface of another mode.
+fn group_additive_runs<T>(items: &mut [T], key: impl Fn(&T) -> Option<(usize, bool, usize)>) {
+    for run in items.chunk_by_mut(|a, b| key(a).is_some() && key(b).is_some()) {
+        run.sort_by_key(&key);
+    }
+}
+
+fn additive_key(surface: &DynamicModelSurface) -> Option<(usize, bool, usize)> {
+    matches!(surface.alpha_mode, DynamicModelAlphaMode::Additive | DynamicModelAlphaMode::AdditiveOne).then(|| (
+        surface.alpha_mode.index(), surface.authored_glow,
+        surface.texture.as_ref().map_or(0, |texture| Arc::as_ptr(texture) as usize),
+    ))
 }
 
 fn flipped_md3_indices(source: &[u32]) -> Vec<u32> {
@@ -4858,7 +5133,7 @@ mod tests {
                 alpha_mode: DynamicModelAlphaMode::Opaque, authored_glow: true,
                 source_material:None,gpu_vertices:None,
                 material_trace: Arc::from("synthetic"), invisible_without_override: false,
-                extra_stages: Vec::new(), two_sided_indices: None, authored_lighting: false,
+                primary_stage: None, extra_stages: Vec::new(), two_sided_indices: None, authored_lighting: false,
                 deforms: VertexDeforms::default(),
             }],
         }));
@@ -5103,6 +5378,69 @@ mod tests {
     }
 
     #[test]
+    fn resident_static_props_draw_the_same_surfaces_in_the_same_order() {
+        let (_fixture, mut presenter) = synthetic_md3_presenter();
+        presenter.set_static_models(test_static_props(128));
+        let signature = |draws: &[DynamicModelSurface]| draws.iter().map(|draw| {
+            (Arc::as_ptr(&draw.vertices) as usize, Arc::as_ptr(&draw.indices) as usize, draw.alpha_mode as u8,
+                draw.lighting_origin.map(|o| o.map(f32::to_bits)), draw.authored_glow, draw.rt_rigid.is_some())
+        }).collect::<Vec<_>>();
+        let view = |forward| Some(Ghoul2PresentationView::new(
+            scene::render_position([0.0; 3]), scene::render_position(forward), 1.2, 16.0 / 9.0, 800.0));
+        let mut last_set: Option<Arc<crate::renderer::StaticPropSet>> = None;
+        for forward in [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] {
+            presenter.set_static_prop_buffer(false);
+            let expected = presenter.present_static_models(view(forward));
+            assert!(presenter.take_static_props().is_none());
+            presenter.set_static_prop_buffer(true);
+            let rest = presenter.present_static_models(view(forward));
+            let frame = presenter.take_static_props().expect("resident even when nothing is visible");
+            // Resident surfaces are opaque or alpha-tested, which the draw order puts first.
+            assert_eq!(signature(&expected), signature(&frame.expand(&rest)));
+            assert_eq!(frame.vertices, frame.visible_surfaces().map(|prop| prop.surface.vertices.len() as u64).sum::<u64>());
+
+            // An unchanged view hands out the same frame, a new one keeps the set.
+            presenter.present_static_models(view(forward));
+            assert!(Arc::ptr_eq(&frame, &presenter.take_static_props().unwrap()));
+            presenter.present_static_models(view([0.0, 1.0, 0.0]));
+            assert!(Arc::ptr_eq(&frame.set, &presenter.take_static_props().unwrap().set));
+            assert!(last_set.replace(Arc::clone(&frame.set)).is_none_or(|last| !Arc::ptr_eq(&last, &frame.set)));
+        }
+        // RT and instancing take over; a hidden prop class submits nothing.
+        presenter.set_static_md3_instances(true);
+        presenter.present_static_models(None);
+        assert!(presenter.take_static_props().is_none());
+        presenter.set_static_md3_instances(false);
+        presenter.rt_rigid_casters_enabled = true;
+        presenter.present_static_models(None);
+        assert!(presenter.take_static_props().is_none());
+        presenter.rt_rigid_casters_enabled = false;
+        presenter.set_draw_map_models(false);
+        assert!(presenter.present_static_models(None).is_empty() && presenter.take_static_props().is_none());
+    }
+
+    #[test]
+    fn additive_runs_group_by_texture_without_crossing_other_modes() {
+        use DynamicModelAlphaMode::{AdditiveOne, Modulate};
+        let (_fixture, mut presenter) = synthetic_md3_presenter();
+        presenter.set_static_models(test_static_props(1));
+        let base = presenter.present_static_models(None).remove(0);
+        let textures: Vec<_> = (0..2).map(|_| presenter.load_texture_arc_or_missing("missing", false, "TEST"))
+            .map(|texture| Arc::new((*texture).clone())).collect();
+        let mut draws: Vec<_> = [(0, AdditiveOne), (1, AdditiveOne), (0, AdditiveOne), (1, Modulate), (1, AdditiveOne),
+            (0, AdditiveOne), (1, AdditiveOne)].into_iter().map(|(texture, alpha_mode)| {
+            let mut draw = base.clone();
+            draw.texture = Some(Arc::clone(&textures[texture]));
+            draw.alpha_mode = alpha_mode;
+            draw
+        }).collect();
+        group_additive_runs(&mut draws, additive_key);
+        let count = |range: std::ops::Range<usize>| draws[range].windows(2)
+            .filter(|pair| !Arc::ptr_eq(pair[0].texture.as_ref().unwrap(), pair[1].texture.as_ref().unwrap())).count();
+        assert_eq!((draws[3].alpha_mode, count(0..3), count(4..7)), (Modulate, 1, 1));
+    }
+
+    #[test]
     fn static_bvh_off_does_not_build_or_fill_hierarchy_storage() {
         let (_fixture, mut presenter) = synthetic_md3_presenter();
         presenter.set_static_models(test_static_props(128));
@@ -5167,18 +5505,66 @@ mod tests {
     fn static_md3_multistage_stays_on_original_draw_path() {
         let (_fixture, mut presenter) = synthetic_md3_presenter();
         let asset = Arc::get_mut(presenter.md3_models.get_mut("synthetic.md3").unwrap()).unwrap();
-        asset.surfaces[0].extra_stages.push(Md3ExtraStage {
+        asset.surfaces[0].extra_stages.push(Arc::new(Md3Stage {
             index: 1, texture: None, animation: None,
             shader_time_offset: 0.0, shader_clamp_time: None,
             alpha_mode: DynamicModelAlphaMode::Opaque,
             authored_glow: false, rgb_gen: RgbGen::Identity, alpha_gen: AlphaGen::Identity,
             rgb_const: [1.0; 3], alpha_const: 1.0, tc_gen: TcGen::Base, tc_mods: vec![],
-        });
+        }));
         presenter.set_static_models(test_static_props(2));
         presenter.set_static_md3_instances(true);
         let draws = presenter.present_static_models(None);
         assert_eq!(draws.len(), 4);
         assert!(draws.iter().all(|draw| draw.ghoul2_gpu.is_none()));
+    }
+
+    #[test]
+    fn md3_visible_stages_follow_shader_time_with_unchanged_lod_and_on_seek() {
+        let (_fixture, mut presenter) = synthetic_md3_presenter();
+        let script = r#"
+moving
+{
+    {
+        map $whiteimage
+        tcMod scroll 1 0
+    }
+    {
+        map $whiteimage
+        blendFunc GL_ONE GL_ONE
+        rgbGen wave sin 0.5 0.5 0 1
+        tcMod scroll 0 -1
+    }
+}
+"#;
+        Arc::make_mut(&mut presenter.shaders).extend(jka_assets::shader::parse(script).unwrap());
+        let mut remaps = scene::ShaderRemapState::default();
+        assert!(remaps.apply("test", "moving", Some(1.0)));
+        presenter.set_shader_remaps(remaps);
+        presenter.set_static_models(test_static_props(1));
+        presenter.set_static_prop_buffer(true);
+        presenter.md3_shader_seconds = Some(1.0);
+        let a = presenter.present_static_models(None);
+        assert_eq!(a.len(), 2);
+        assert!(presenter.take_static_props().is_none());
+        presenter.md3_shader_seconds = Some(1.25);
+        let b = presenter.present_static_models(None);
+        assert_eq!(a[0].vertices[0].uv, [0.2, 0.8]);
+        assert!((b[0].vertices[0].uv[0] - 0.45).abs() < 1e-6);
+        assert!((b[1].vertices[0].uv[1] - 1.55).abs() < 1e-6);
+        assert!(b[1].vertices[0].color[0] > 0.99);
+        let axis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let entity = presenter.present_static_md3(7, "synthetic.md3", [0.; 3], axis, [1.; 4], 0).unwrap();
+        assert_eq!(entity[0].vertices[0].uv, b[0].vertices[0].uv);
+        presenter.md3_shader_seconds = Some(1.0);
+        let c = presenter.present_static_models(None);
+        for i in 0..2 {
+            assert_eq!(a[i].vertices[0].position, b[i].vertices[0].position);
+            assert_eq!(a[i].vertices[0].normal, b[i].vertices[0].normal);
+            assert!(Arc::ptr_eq(&a[i].indices, &b[i].indices));
+            assert_eq!(a[i].vertices[0].uv, c[i].vertices[0].uv);
+            assert_eq!(a[i].vertices[0].color, c[i].vertices[0].color);
+        }
     }
 
     #[test]
@@ -5295,7 +5681,7 @@ models/map_objects/mp/medpac_mp
         assert_eq!(md3_stage_alpha_mode(&stages[2]), DynamicModelAlphaMode::DstColorAdd);
         assert!(md3_extra_stage_supported(&stages[1]));
         assert!(md3_extra_stage_supported(&stages[2]));
-        let stage = Md3ExtraStage {
+        let stage = Md3Stage {
             index: 1, texture: None, animation: None,
             shader_time_offset: 0.0, shader_clamp_time: None,
             alpha_mode: md3_stage_alpha_mode(&stages[1]), authored_glow: false,
@@ -5343,7 +5729,7 @@ models/map_objects/factory/glass_b
         assert_eq!(md3_stage_alpha_mode(&shader.stages[1]), DynamicModelAlphaMode::BlendUnlit);
         assert!(md3_extra_stage_supported(&shader.stages[1]));
         assert!(matches!(shader.stages[0].rgb_gen, RgbGen::LightingDiffuse));
-        let stage = Md3ExtraStage {
+        let stage = Md3Stage {
             index: 1, texture: None, animation: None,
             shader_time_offset: 0.0, shader_clamp_time: None,
             alpha_mode: md3_stage_alpha_mode(&shader.stages[1]),

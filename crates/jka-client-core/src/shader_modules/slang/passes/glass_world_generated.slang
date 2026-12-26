@@ -68,6 +68,19 @@ struct GlassSettings {
 
 [[vk::binding(7, 2)]] Texture2D<float4> glass_background_scene : register(t7, space2);
 
+// Prefix of WeatherSurfaceUniform in weather/rain.rs. Only the transmission
+// fragment reads the weather group. The geometry mask stays camera-only.
+struct PaneWeather {
+    float4 amount_distance;
+    float4 puddle;
+    float4 occlusion_uv;
+    uint4 occlusion_size;
+};
+[[vk::binding(4, 3)]] Texture2D<float4> weather_occlusion_height : register(t4, space3);
+[[vk::binding(5, 3)]] ConstantBuffer<PaneWeather> weather_surface : register(b5, space3);
+#include "djk_shared/weather_column.slang"
+#include "djk_shared/weather_glass.slang"
+
 Material djk_value_material() { Material m; m.header = material.header; m.vector_s = material.vector_s; m.vector_t = material.vector_t; m.mods[0] = material.mods[0]; m.mods[1] = material.mods[1]; m.mods[2] = material.mods[2]; m.mods[3] = material.mods[3]; m.mods[4] = material.mods[4]; m.mods[5] = material.mods[5]; m.mods[6] = material.mods[6]; m.mods[7] = material.mods[7]; m.color = material.color; m.params = material.params; m.pbr_params0 = material.pbr_params0; m.pbr_params1 = material.pbr_params1; m.reflection_probe = material.reflection_probe; m.planar_plane = material.planar_plane; m.wave_rgb = material.wave_rgb; m.wave_alpha = material.wave_alpha; m.wave_funcs = material.wave_funcs; m.ocean_color = material.ocean_color; return m; }
 
 float4 glass_mask_value(float3 world, float3 normal, float3 eye, float3 forward);
@@ -246,6 +259,9 @@ let dims=float2(textureDimensions(glass_scene));
     let v=normalize(eye-world);
     let original_n=normalize(world_normal);
     var n=djk_select(-original_n,original_n,dot(original_n,v)>=0.0);
+    let water = pane_rain(world, original_n, true);
+    // Bend the existing ray before the displacement cap and foreground guard.
+    if (water.w > 0.0) n = normalize(n + water.xyz * 0.24);
 
     let surface_depth=max(dot(world-eye,forward),0.0);
     let background_depth=textureLoad(glass_depth,int2(fragment.xy),0).r;
@@ -335,5 +351,5 @@ let dims=float2(textureDimensions(glass_scene));
         }
         result=lerp(result,float3(1.0),intensity);
     }
-    return float4(lerp(clear,result,glass_settings.appearance.z),1.0);
+    return float4(lerp(clear,pane_highlight(result, water),glass_settings.appearance.z),1.0);
 }

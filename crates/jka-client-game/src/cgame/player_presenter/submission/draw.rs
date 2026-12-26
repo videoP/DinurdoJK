@@ -5,9 +5,10 @@ use crate::cgame::player_presenter::{
     DynamicModelSurface, DynamicModelVertex, DynamicWireframeClass, Ghoul2GpuSkinning,
     Ghoul2SkinnedSurface, Ghoul2SkinningMode, GlaAnimation, GlmModel, HashMap, HashSet, Instant,
     JiggleProfile, Matrix3x4, PlayerPresenter, PlayerSurfaceAsset, ResolvedStage, StageFrame,
-    Ghoul2GpuMeshSource,
+    Ghoul2GpuMeshSource, Ghoul2GpuVertex,
     TextureData,
 };
+use crate::cgame::jiggle::JiggleTuning;
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
 /// CPU preview of exactly the promoted bind-pose mesh used by GPU Ghoul2.
@@ -67,29 +68,32 @@ fn deform_profile_promoted_jiggle(
     offsets: &[[f32; 4]; crate::cgame::jiggle::MAX_GPU_JIGGLE_REGIONS],
     skinned: &mut Ghoul2SkinnedSurface,
 ) {
-    fn smoothstep(lo: f32, hi: f32, value: f32) -> f32 {
-        let t = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    }
     for (vertex, binding) in skinned.vertices.iter_mut().zip(mesh.vertices.iter()) {
         let region = binding.jiggle_region as usize;
         if region >= offsets.len() || binding.jiggle_weight <= 0.0 {
             continue;
         }
-        let mut weight = binding.jiggle_weight;
-        if binding.jiggle_coord.abs() < 2.0 {
-            let bottom = offsets[0][3];
-            let top = offsets[1][3];
-            let lower = smoothstep(-0.70 + bottom, -0.15 + bottom, binding.jiggle_coord);
-            let upper = if top < 0.0 {
-                1.0 - smoothstep(0.65 + top, 1.0 + top, binding.jiggle_coord)
-            } else {
-                1.0
-            };
-            weight *= lower * upper;
-        }
+        let weight = binding.jiggle_weight;
         for component in 0..3 {
             vertex.position[component] += offsets[region][component] * weight;
+        }
+    }
+}
+
+/// Tilt the shading with the jiggle, like the GPU skinning shaders. `bindings`
+/// are the vertices that `skinned` was made from.
+fn tilt_jiggle_normals(
+    bindings: &[Ghoul2GpuVertex],
+    offsets: &[[f32; 4]; crate::cgame::jiggle::MAX_GPU_JIGGLE_REGIONS],
+    pose: &[Matrix3x4],
+    skinned: &mut Ghoul2SkinnedSurface,
+) {
+    for (vertex, binding) in skinned.vertices.iter_mut().zip(bindings) {
+        let Some(&[x, y, z, _]) = offsets.get(binding.jiggle_region as usize) else { continue };
+        let Some(bone) = pose.get(binding.bone_indices[0] as usize) else { continue };
+        if binding.jiggle_weight > 0.0 {
+            let slope = jka_assets::ghoul2::transform_normal(bone, binding.unpacked_jiggle_slope());
+            vertex.normal = Ghoul2GpuVertex::jiggle_tilt(vertex.normal, [x, y, z], slope);
         }
     }
 }
@@ -117,7 +121,7 @@ impl PlayerPresenter {
         glm: &GlmModel,
         gla: &GlaAnimation,
         surface_assets: &[PlayerSurfaceAsset],
-        jiggle_profile: Option<&JiggleProfile>,
+        jiggle: Option<(&JiggleProfile, JiggleTuning)>,
         pose: &[Matrix3x4],
         lod_index: usize,
         axis: [[f32; 3]; 3],
@@ -132,7 +136,7 @@ impl PlayerPresenter {
             glm,
             gla,
             surface_assets,
-            jiggle_profile,
+            jiggle,
             pose,
             lod_index,
             axis,
@@ -156,7 +160,7 @@ impl PlayerPresenter {
         glm: &GlmModel,
         gla: &GlaAnimation,
         surface_assets: &[PlayerSurfaceAsset],
-        jiggle_profile: Option<&JiggleProfile>,
+        jiggle: Option<(&JiggleProfile, JiggleTuning)>,
         pose: &[Matrix3x4],
         lod_index: usize,
         axis: [[f32; 3]; 3],
@@ -172,7 +176,7 @@ impl PlayerPresenter {
             glm,
             gla,
             surface_assets,
-            jiggle_profile,
+            jiggle,
             pose,
             lod_index,
             axis,
@@ -193,7 +197,7 @@ impl PlayerPresenter {
         glm: &GlmModel,
         gla: &GlaAnimation,
         surface_assets: &[PlayerSurfaceAsset],
-        jiggle_profile: Option<&JiggleProfile>,
+        jiggle: Option<(&JiggleProfile, JiggleTuning)>,
         pose: &[Matrix3x4],
         lod_index: usize,
         axis: [[f32; 3]; 3],
@@ -235,7 +239,9 @@ impl PlayerPresenter {
             })
             .collect::<Vec<_>>();
 
-        let jiggle_profile = jiggle_profile.filter(|_| self.jiggle.enabled());
+        let jiggle = jiggle.filter(|_| self.jiggle.enabled());
+        let jiggle_profile = jiggle.map(|(profile, _)| profile);
+        let jiggle_tuning = jiggle.map_or_else(|| self.jiggle.tuning(), |(_, tuning)| tuning);
         let jiggle_offsets = jiggle_profile.map(|profile| {
             self.jiggle.simulate(
                 entity_num,
@@ -245,12 +251,13 @@ impl PlayerPresenter {
                 axis,
                 origin,
                 self.stage_time_ms,
+                jiggle_tuning,
             )
         });
         let gpu_jiggle_offsets =
             if let (Some(profile), Some(offsets)) = (jiggle_profile, jiggle_offsets.as_deref()) {
                 if profile.gpu_supported() {
-                    profile.gpu_offsets(offsets, self.jiggle.tuning())
+                    profile.gpu_offsets(offsets, jiggle_tuning)
                 } else {
                     Default::default()
                 }
@@ -331,9 +338,10 @@ impl PlayerPresenter {
                             lod_index,
                             surface.surface_index,
                             offsets,
-                            self.jiggle.tuning(),
+                            jiggle_tuning,
                             &mut skinned,
                         );
+                        tilt_jiggle_normals(&gpu_mesh.base_vertices, &gpu_jiggle_offsets, pose, &mut skinned);
                     }
                 }
                 if cloth_candidate {
@@ -630,14 +638,16 @@ impl PlayerPresenter {
                         // Promoted topology: use the bindings interpolated for
                         // *each* new vertex, just like the gameplay GPU path.
                         deform_profile_promoted_jiggle(mesh, &gpu_jiggle_offsets, skinned_surface);
+                        tilt_jiggle_normals(&mesh.vertices, &gpu_jiggle_offsets, pose, skinned_surface);
                     } else {
                         profile.deform_surface(
                             lod_index,
                             surface.surface_index,
                             offsets,
-                            self.jiggle.tuning(),
+                            jiggle_tuning,
                             skinned_surface,
                         );
+                        tilt_jiggle_normals(&mesh.base_vertices, &gpu_jiggle_offsets, pose, skinned_surface);
                     }
                 }
             }
@@ -746,6 +756,10 @@ impl PlayerPresenter {
                 texture,
                 alpha_mode,
             });
+            // Cloth has its own topology and no body part.
+            if self.preview_cpu_remesh && remesh.is_none() {
+                self.push_profile_highlight(&mut draws, overlay_at - 1, gpu_mesh, preview_remesh);
+            }
             if tinted && asset.entity_tint {
                 Self::push_tint_overlay(&mut draws, overlay_at, asset, rgba[3],
                                 jka_assets::shader::shader_time(stage_seconds, asset.shader_time_offset, asset.shader_clamp_time));

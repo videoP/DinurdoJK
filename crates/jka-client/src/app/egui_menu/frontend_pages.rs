@@ -149,7 +149,9 @@ impl App {
         if matches!(
             self.frontend_page,
             FrontendPage::Profile | FrontendPage::AssetViewer | FrontendPage::RenderStudio | FrontendPage::Screenshots
-        ) {
+        ) || self.simple_main_menu
+        {
+            // Simple menu: no stage to reveal; the renderer clears to black.
             return;
         }
         let now = std::time::Instant::now();

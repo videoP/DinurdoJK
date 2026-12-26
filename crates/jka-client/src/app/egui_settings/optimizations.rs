@@ -19,6 +19,7 @@ pub(in crate::app) const OPTIMIZATION_CVARS: &[(&str, &str, &str)] = &[
     ("r_ghoul2Skinning", "gpu", "cpu"),
     ("r_inlineTransform", "gpu", "cpu"),
     ("r_ghoul2BatchDraws", "1", "0"),
+    ("r_staticMd3Buffer", "1", "0"),
     ("r_staticMd3Instances", "0", "0"),
     ("r_staticMd3Bvh", "0", "0"),
     ("r_fxOcclusion", "0", "0"),

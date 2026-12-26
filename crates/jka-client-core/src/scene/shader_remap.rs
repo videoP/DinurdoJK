@@ -419,6 +419,16 @@ fn resolve_remap_targets(
     let mut replacements = BTreeMap::<String, SurfaceMaterial>::new();
 
     let promotion_targets = state.promotion.values().filter_map(Option::as_ref);
+    // Replacements mostly reuse the authored material's own images (its stages
+    // minus the caustics, say), so copy those out of the prepared map and decode
+    // only the new ones, in parallel: this runs on the main thread.
+    textures.set_seed(materials::TextureSeed::new(map));
+    let names: Vec<String> = state.redirects.values().chain(promotion_targets.clone())
+        .map(|target| canonical_shader_name(target))
+        .collect();
+    textures.predecode(&assets, &materials::primary_texture_requests(
+        &names, &map.shader_library, options.omit_environment_stages,
+    ));
     for target in state.redirects.values().chain(promotion_targets) {
         if replacements.contains_key(target) {
             continue;
@@ -455,6 +465,7 @@ fn resolve_remap_targets(
         offset_material_textures(&mut material, texture_base);
         replacements.insert(target.clone(), material);
     }
+    textures.finish_predecoded();
 
     Ok((replacements, textures))
 }
@@ -486,7 +497,9 @@ pub fn apply_shader_remaps_in_place(
         return Ok(());
     }
 
+    let started = std::time::Instant::now();
     let (replacements, mut textures) = resolve_remap_targets(map, root, game, options, state)?;
+    let targets_ms = started.elapsed().as_secs_f64() * 1000.0;
     // Promotion overrides keep the BSP's vertex ranges, which is all a river
     // plan owns, so only an R_RemapShader can invalidate its hydraulic claim.
     if state.has_authored_remaps() {
@@ -545,6 +558,12 @@ pub fn apply_shader_remaps_in_place(
             .warnings
             .into_iter()
             .map(|warning| format!("shader remap: {warning}")),
+    );
+    rverbose!(
+        2,
+        "[SHADER REMAP] {} replacement(s) resolved in {targets_ms:.1} ms, draw lists rebuilt in {:.1} ms",
+        replacements.len(),
+        started.elapsed().as_secs_f64() * 1000.0 - targets_ms
     );
     Ok(())
 }

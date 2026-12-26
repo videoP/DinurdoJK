@@ -7,6 +7,7 @@ pub mod melt;
 pub mod melt_impacts;
 pub mod open_sky;
 pub mod rain;
+pub(crate) mod rain_beads;
 pub mod rain_glass;
 pub mod slope;
 pub mod snow;
@@ -16,7 +17,7 @@ pub mod wake;
 pub use atmosphere::AtmosphereSystem;
 pub use fog::{FogSystem, FroxelUniform, FROXEL_X, FROXEL_Y, FROXEL_Z};
 pub use rain::{
-    rain_haze_mask_dimensions, RainSystem, WeatherOcclusionCache, WeatherSurfaceEnvironment,
+    rain_haze_mask_dimensions, RainSystem, WeatherOcclusionCache, WeatherOcclusionJob, WeatherSurfaceEnvironment,
     WeatherSurfaceUniform,
     RAIN_PUDDLE_EPSILON, RAIN_SKY_BLEND_CEILING, RAIN_SKY_BLEND_WINDOW, RAIN_WETNESS_EPSILON,
     RAIN_WETNESS_FADE_END, RAIN_WETNESS_FADE_START,

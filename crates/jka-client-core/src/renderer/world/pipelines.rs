@@ -731,6 +731,11 @@ pub(in crate::renderer) fn material_uniform(
     if source.glass_primary {
         out.header[3] |= MATERIAL_FLAG_GLASS;
         out.ocean_color = [source.glass_tint[0], source.glass_tint[1], source.glass_tint[2], source.glass_reflectance];
+    } else if source.competitive_primary_stage
+        && u32::from(source.surface_material) == jka_assets::bsp::MATERIAL_GLASS
+        && !source.texture_is_lightmap && !source.water && !source.water_overlay
+    {
+        out.header[3] |= MATERIAL_FLAG_RAIN_GLASS;
     }
     out.color = source.color;
     // TaystJK rd-vanilla/tr_shade_calc.cpp RB_CalcDiffuseColor evaluates

@@ -518,32 +518,10 @@ fn finish_source_player_model(
     retargeter: Option<Arc<jka_assets::skeleton::PoseRetargeter>>,
     jiggle_remesh: JiggleRemeshTuning,
 ) -> Result<PlayerModelAsset, String> {
-    // Converted Source meshes use the same restored whole-body deformation as
-    // native GLMs. Preserve native pivots as the SOURCE baseline for rebasing.
-    let body_shape_available = jka_assets::body_shape::procedural::supports(
-        &rig.glm, &gla, rig.native_pivots.as_deref(),
-    );
-    let mut body_shape_binding = None;
-    if body_shape_available {
-        let original = rig.native_pivots.clone();
-        if let Some(pivots) = super::assets::loading::shape_body(
-            &mut rig.glm, &gla, descriptor.female, jiggle_remesh, original.as_deref(), &|_| true, model_name,
-        ) {
-            body_shape_binding = Some(Arc::new(jka_assets::body_shape::BodyShapeBinding::new(
-                &gla, original.as_deref(), &pivots,
-            )?));
-            // Hair jiggle bones inherit the shifted Ghoul2 anatomical anchor.
-            if let Some(before) = original.as_deref() {
-                for jiggle_bone in &mut rig.source_jiggles {
-                    let parent = jiggle_bone.parent_gla;
-                    for k in 0..3 {
-                        jiggle_bone.rest_frame[k][3] += pivots[parent][k] - before[parent][k];
-                    }
-                }
-            }
-            rig.native_pivots = Some(pivots);
-        }
-    }
+    // This also fits the model to the donor's height, so it must come before the
+    // body sliders: run after them it undid Height and left their joints at the
+    // old size. The tags then follow the shaped body, as on native GLMs.
+    //
     // A Source `.mdl` has no Ghoul2 tag surfaces, so without these the character
     // has no bolts at all and the saber, weapon flash and jetpack silently vanish.
     let bolts = match source.read_optional(&descriptor.bolt_donor, MAX_GLM_BYTES)? {
@@ -567,6 +545,35 @@ fn finish_source_player_model(
             0
         }
     };
+    // Converted Source meshes use the same restored whole-body deformation as
+    // native GLMs. Preserve native pivots as the SOURCE baseline for rebasing.
+    let body_shape_available = jka_assets::body_shape::procedural::supports(
+        &rig.glm, &gla, rig.native_pivots.as_deref(),
+    );
+    // Tags follow the body but must not push clothing around.
+    let worn: Vec<bool> = rig.glm.hierarchy.iter().map(|surface| !surface.name.starts_with('*')).collect();
+    let worn = |surface: usize| worn.get(surface).copied().unwrap_or(false);
+    let mut body_shape_binding = None;
+    if body_shape_available {
+        let original = rig.native_pivots.clone();
+        if let Some(pivots) = super::assets::loading::shape_body(
+            &mut rig.glm, &gla, descriptor.female, jiggle_remesh, original.as_deref(), &worn, model_name,
+        ) {
+            body_shape_binding = Some(Arc::new(jka_assets::body_shape::BodyShapeBinding::new(
+                &gla, original.as_deref(), &pivots,
+            )?));
+            // Hair jiggle bones inherit the shifted Ghoul2 anatomical anchor.
+            if let Some(before) = original.as_deref() {
+                for jiggle_bone in &mut rig.source_jiggles {
+                    let parent = jiggle_bone.parent_gla;
+                    for k in 0..3 {
+                        jiggle_bone.rest_frame[k][3] += pivots[parent][k] - before[parent][k];
+                    }
+                }
+            }
+            rig.native_pivots = Some(pivots);
+        }
+    }
     // Source/UE imports keep only their authored jigglebones: never infer
     // additional spring bones from surface or material names.
     let source_native_pivots = rig.native_pivots.map(Arc::new);
@@ -591,7 +598,7 @@ fn finish_source_player_model(
                     "SOURCE PLAYER JIGGLE: {model_name} auto regions={}",
                     profile.region_count(),
                 );
-                Some(Arc::new(profile))
+                Some(Arc::new(profile.with_body(descriptor.female, jiggle_remesh)))
             }
             Ok(None) => None,
             Err(error) => {

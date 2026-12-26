@@ -185,7 +185,7 @@ fn expand_slang(
                 }
                 // Post/SSR and the BSP material must decode the same height pages; bakes,
                 // models and the BSP material must apply the same weather light.
-                let path = if matches!(name, "weather_cover.slang" | "weather_column.slang" | "weather_light.slang") {
+                let path = if matches!(name, "weather_cover.slang" | "weather_column.slang" | "weather_light.slang" | "weather_glass.slang") {
                     directory.parent().and_then(Path::parent)
                         .ok_or_else(|| bad("missing Slang family root"))?
                         .join("bsp/djk_shared").join(name)

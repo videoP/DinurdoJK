@@ -1,6 +1,13 @@
 //! Weather cvars: declarative runtime and config bindings.
 use super::cvar_prelude::*;
 
+fn rain_bead_mode(value: &str) -> Option<u8> {
+    match value.trim() {
+        "2" => Some(2),
+        other => parse_bool(other).map(u8::from),
+    }
+}
+
 app_cvars! {
     APP_R_DRAWFOG {
         runtime: CvarDef::new("r_drawfog", "", "0|1|2|3", "Fog rendering: 0 off, 1 legacy (authored fog redrawn in post), 2 legacy (per-surface EXP2 fog, JKA default), 3 volumetric.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_drawfog(app)), |app, value| App::cvar_set_r_drawfog(app, APP_R_DRAWFOG.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_drawfog, None),
@@ -722,6 +729,32 @@ app_cvars! {
                     self.sync_post_effects();
                     self.mark_config_dirty();
                     self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_RAINSURFACEBEADS {
+        runtime: CvarDef::new(
+            "r_rainSurfaceBeads", "", "0..2",
+            "Rain beads on exposed opaque walls. 0 off, 1 procedural, 2 tiled normal map. Glass is independent.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.rain_surface_beads.to_string()),
+            |app, value| App::cvar_set_r_rainsurfacebeads(app, APP_R_RAINSURFACEBEADS.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_r_rainsurfacebeads, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                settings.rain_surface_beads = rain_bead_mode(value).unwrap_or(settings.rain_surface_beads)
+            }),
+            archive: Some((418, |state| state.video.rain_surface_beads.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_r_rainsurfacebeads(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.set_rain_surface_beads(rain_bead_mode(value)
+                        .ok_or_else(|| format!("{name}: expected 0, 1 or 2"))?);
                     Ok(())
                 }
             }

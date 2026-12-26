@@ -16,6 +16,7 @@ use std::{
 };
 
 use jka_protocol::commands::info_value;
+use rayon::prelude::*;
 
 const MAX_HTTP_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -133,32 +134,34 @@ fn local_pk3_checksums(base_dir: &Path, active_game_dir: Option<&Path>) -> Resul
     let roots = jka_assets::pk3::configured_filesystem_roots(base_dir);
     let dirs = jka_assets::pk3::filesystem_search_dirs(base_dir, active_game_dir, &roots);
 
-    let mut checksums = HashSet::new();
+    let mut paths = Vec::new();
     for dir in dirs {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("scan {} for PK3s: {error}", dir.display())),
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !entry.file_type().is_ok_and(|kind| kind.is_file())
-                || !jka_assets::pk3::package_available_for_download(&path)
-                || !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"))
-            {
-                continue;
-            }
-            match jka_assets::pak_checksum::pk3_checksum(&path) {
-                Ok(checksum) => { checksums.insert(checksum); }
-                Err(error) => crate::logging::write_line_with_path(
+        paths.extend(entries.flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pk3"))));
+    }
+    // The main thread waits for this on every gamestate; the files are independent.
+    Ok(paths.par_iter().filter_map(|path| {
+        if !jka_assets::pk3::package_available_for_download(path) { return None; }
+        match jka_assets::pak_checksum::pk3_checksum(path) {
+            Ok(checksum) => Some(checksum),
+            Err(error) => {
+                crate::logging::write_line_with_path(
                     crate::logging::Level::Error,
                     format_args!("[DOWNLOAD] ignoring unreadable PK3 {}: {error}", path.display()),
                     path.clone(),
-                ),
+                );
+                None
             }
         }
-    }
-    Ok(checksums)
+    }).collect())
 }
 
 pub fn verify_pk3_checksum(path: &Path, expected: i32) -> Result<(), String> {

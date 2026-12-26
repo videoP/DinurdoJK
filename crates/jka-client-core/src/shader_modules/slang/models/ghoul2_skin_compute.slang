@@ -105,16 +105,16 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
         bone_base
     );
     let jiggle_weight = asfloat(input.params.z);
-    let jiggle_coord = asfloat(input.params.w);
-    if (jiggle_weight > 0.0 && input.params.y < 5u) {
-        let effective_weight = jiggle_effective_weight(draw, jiggle_weight, jiggle_coord);
-        model_position += jiggle_offset(draw, input.params.y) * effective_weight;
-    }
-
     var model_normal = transform_vector(
         bones[bone_base + input.bone_indices.x],
         input.normal_uv_y.xyz
     );
+    if (jiggle_weight > 0.0 && input.params.y < 5u) {
+        let offset = jiggle_offset(draw, input.params.y);
+        model_position += offset * jiggle_weight;
+        model_normal = jiggle_tilt(model_normal, offset,
+            transform_vector(bones[bone_base + input.bone_indices.x], jiggle_slope(input.params.w)));
+    }
     let original_uv = float2(input.position_uv_x.w, input.normal_uv_y.w);
     skin_deform(draw_index, original_uv, model_position, model_normal);
     let world = model_to_world(draw, model_position);

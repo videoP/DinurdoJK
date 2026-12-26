@@ -258,6 +258,7 @@ impl App {
         // Multiplayer advances flipkick only when an actual usercmd is authored
         // in tick_network. Render frames can greatly outnumber those commands.
         self.tick_network(dt);
+        if self.loading.as_mut().is_some_and(|loading| loading.take_progress_publish(now)) { self.publish_ui(); }
         self.poll_gameplay_media();
         self.poll_registered_media();
         self.tick_japro_userinfo_updates();

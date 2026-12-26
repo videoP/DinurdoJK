@@ -3,13 +3,15 @@
 //! control writes the real userinfo/renderer cvars; the model itself is
 //! staged and committed when Profile closes (`sync_profile_preview_mode`).
 use super::{
-    cycle, plain, rgb_f, Action, Build, FieldId, Frame, ListId, PickerTarget, PopupKind, SliderId, SliderSpec,
+    cycle, plain, rgb_f, Action, Build, FieldId, Frame, JigglePart, ListId, PickerTarget, PopupKind, SliderId,
+    SliderSpec,
 };
 use crate::app::{App, ProfileModelEntry};
 use crate::ui::color_picker;
 use crate::ui::flex::Bounds;
 use crate::ui::kit::{Thumb, Tone};
 use crate::ui::profile_page::{Align, Widget};
+use jka_assets::body_shape::procedural::BodyArea;
 use std::collections::BTreeMap;
 
 const SKIN_FILTERS: [&str; 4] = ["Original", "Red", "Blue", "RGB"];
@@ -44,7 +46,95 @@ const BODY_SLIDERS: [(SliderId, &str, &str, f32); 11] = [
     (SliderId::Height, "r_bodyHeight", "Height", 0.5),
 ];
 
+/// A part's two bits of `r_jigglePhysics`, in menu order.
+const JIGGLE_WHO: [(u8, &str); 4] = [(0, "Off"), (2, "Male"), (1, "Female"), (3, "Both")];
+
+/// A part's strength and softness cvars.
+fn jiggle_cvars(part: JigglePart) -> [&'static str; 2] {
+    match part {
+        JigglePart::Breast => ["r_jiggleBreastAmount", "r_jiggleBreastSoftness"],
+        JigglePart::Glute => ["r_jiggleGluteAmount", "r_jiggleGluteSoftness"],
+        JigglePart::Stomach => ["r_jiggleStomachAmount", "r_jiggleStomachSoftness"],
+    }
+}
+
+fn slider_label(id: SliderId) -> Option<&'static str> {
+    match id {
+        SliderId::JiggleStrength(_) => Some("jiggle strength"),
+        SliderId::JiggleFirmness(_) => Some("jiggle firmness"),
+        _ => BODY_SLIDERS.iter().find(|(slider, ..)| *slider == id).map(|(_, _, label, _)| *label),
+    }
+}
+
+/// One row of the body panel.
+enum BodyRow {
+    Slider(SliderId, &'static str),
+    Jiggle(JigglePart),
+}
+
+/// Whether a slider is offered for this body.
+fn body_slider_shown(id: SliderId, young: bool) -> bool {
+    match id {
+        SliderId::Breast | SliderId::BreastShape | SliderId::Glute | SliderId::Belly => !young,
+        _ => true,
+    }
+}
+
 impl App {
+    /// The offered sliders that shape a body part, most direct first.
+    pub(super) fn profile_area_sliders(&self, area: BodyArea) -> Vec<SliderId> {
+        let female = self.profile_page.body_model.as_ref().is_some_and(|(_, female)| *female);
+        let sliders: &[SliderId] = match area {
+            BodyArea::Head => &[SliderId::Age],
+            // A male chest picks Muscle first.
+            BodyArea::Chest if female => &[SliderId::Breast, SliderId::BreastShape, SliderId::Muscle],
+            BodyArea::Chest => &[SliderId::Muscle, SliderId::Breast, SliderId::BreastShape],
+            BodyArea::Back | BodyArea::Arm => &[SliderId::Muscle, SliderId::Fat],
+            BodyArea::Stomach => &[SliderId::Belly, SliderId::Fat],
+            BodyArea::Side => &[SliderId::Waist, SliderId::Fat],
+            BodyArea::Hips => &[SliderId::Hips, SliderId::Waist],
+            BodyArea::Seat => &[SliderId::Glute, SliderId::Hips],
+            BodyArea::Thigh => &[SliderId::Thighs],
+            BodyArea::LowerLeg => &[SliderId::Height],
+        };
+        let young = self.video.body_age < 0.5;
+        if young && matches!(area, BodyArea::Chest | BodyArea::Hips | BodyArea::Seat) {
+            return Vec::new();
+        }
+        sliders.iter().copied().filter(|id| body_slider_shown(*id, young)).collect()
+    }
+
+    /// The body parts to tint: the clicked one, or those the selected slider
+    /// shapes most directly.
+    pub(super) fn profile_highlight_areas(&self) -> Vec<BodyArea> {
+        use BodyArea::*;
+        let Some(id) = self.profile_page.selected.filter(|_| self.profile_selected_shown()) else {
+            return Vec::new();
+        };
+        if let SliderId::JiggleStrength(part) | SliderId::JiggleFirmness(part) = id {
+            return vec![match part {
+                JigglePart::Breast => Chest,
+                JigglePart::Glute => Seat,
+                JigglePart::Stomach => Stomach,
+            }];
+        }
+        let offered = |area: BodyArea| self.profile_area_sliders(area);
+        if let Some(area) = self.profile_page.selected_area.filter(|area| offered(*area).contains(&id)) {
+            return vec![area];
+        }
+        // Its sides alone barely show from the front.
+        if id == SliderId::Waist {
+            return vec![Stomach, Side];
+        }
+        let all = [Head, Chest, Back, Stomach, Side, Hips, Seat, Arm, Thigh, LowerLeg];
+        let direct: Vec<_> = all.into_iter().filter(|area| offered(*area).first() == Some(&id)).collect();
+        if direct.is_empty() {
+            all.into_iter().filter(|area| offered(*area).contains(&id)).collect()
+        } else {
+            direct
+        }
+    }
+
     fn profile_current_model(&self) -> String {
         self.profile_model_staged.clone().unwrap_or_else(|| self.solo_client_info.model_cvar())
     }
@@ -170,8 +260,11 @@ impl App {
         }
         y += 38.0 * s;
 
-        // Skins of the selected (single-part) character.
-        if parts.is_none() && variants_here.len() > 1 {
+        // Skins of the selected (single-part) character, under the model grid.
+        let show_skins = parts.is_none() && variants_here.len() > 1;
+        let skins_h = if show_skins { 138.0 * s } else { 0.0 };
+        if show_skins {
+            let mut y = bottom - 130.0 * s;
             b.heading([a[0], y, a[2], 22.0 * s], "SKINS", format!("{} \u{b7} {}", current_model, variants_here.len()));
             y += 26.0 * s;
             let (tw, th, gap) = (72.0 * s, 88.0 * s, 6.0 * s);
@@ -194,7 +287,6 @@ impl App {
                     format!("{}-{} of {}  \u{b7}  wheel to scroll", first + 1, (first + visible).min(variants_here.len()), variants_here.len()),
                     9.5, Tone::Faint, Align::Right);
             }
-            y += th + 18.0 * s;
         }
 
         if self.ui_catalog.pending.profile {
@@ -205,7 +297,7 @@ impl App {
             b.text([a[0], y, a[2], 24.0 * s], "No characters match this search.", 11.0, Tone::Dim);
             return;
         }
-        let grid_h = (bottom - y).max(60.0 * s);
+        let grid_h = (bottom - skins_h - y).max(60.0 * s);
         let gap = 8.0 * s;
         let cols = (((a[2] + gap) / (104.0 * s)).floor() as usize).max(1);
         let tile_w = (a[2] - (cols - 1) as f32 * gap) / cols as f32;
@@ -289,6 +381,21 @@ impl App {
         b.check([a[0], y, a[2], 30.0 * s], "Hide other players' cosmetics", flags & HIDE != 0, Action::HideCosmetics);
         y += 36.0 * s;
         b.check([a[0], y, a[2], 30.0 * s], "Seasonal cosmetics", flags & SEASONAL != 0, Action::Seasonal);
+        y += 48.0 * s;
+        b.heading([a[0], y, a[2], 22.0 * s], "JIGGLE PHYSICS", "");
+        y += 28.0 * s;
+        b.text([a[0], y, a[2], 22.0 * s], "Show jiggle physics for other players?", 11.5, Tone::Dim);
+        y += 28.0 * s;
+        let others = self.video.jiggle_others;
+        for (k, (value, label, tip)) in [
+            (1u8, "Inherit", "The parts you turned on, at natural strength and firmness"),
+            (2, "Inherit (full)", "The parts you turned on, with your strength and firmness too"),
+            (0, "Off", "Only your character jiggles"),
+        ].into_iter().enumerate() {
+            let chip = [a[0] + k as f32 * (cw + 6.0 * s), y, cw, 30.0 * s];
+            b.chip(chip, label, others == value, Action::JiggleOthers(value));
+            b.tip(chip, &[tip]);
+        }
     }
 
     fn profile_force_model_state(&self) -> (u8, String, String) {
@@ -327,41 +434,35 @@ impl App {
         let st = f.stage;
         let x = st[0] + 16.0 * s;
         let lw = 300.0 * s;
-        // Name and model colour.
+        // Name.
         let y = st[1] + 16.0 * s;
-        let name_h = 112.0 * s;
+        let name_h = 72.0 * s;
         b.add(Widget::Plate { b: [x, y, lw, name_h] });
         b.area([x, y, lw, name_h], Action::Block);
         b.heading([x + 12.0 * s, y + 8.0 * s, lw - 24.0 * s, 20.0 * s], "PLAYER NAME", "");
         let name = self.profile_name_input.clone();
         self.profile_field_widget(b, [x + 12.0 * s, y + 30.0 * s, lw - 24.0 * s, 32.0 * s], FieldId::Name, &name, "Player name");
-        b.text([x + 12.0 * s, y + 72.0 * s, 120.0 * s, 30.0 * s], "Model color", 11.5, Tone::Dim);
-        let rgb = self.network.char_color;
-        let hit = b.act(Action::Open(PopupKind::ModelColor));
-        let white = rgb == [255; 3];
-        b.add(Widget::Swatch { b: [x + 132.0 * s, y + 74.0 * s, 92.0 * s, 26.0 * s], rgb: rgb_f(rgb),
-            label: if white { "Original".to_owned() } else { format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]) },
-            selected: self.profile_popup_open(&PopupKind::ModelColor), hit });
-        b.tip([x + 132.0 * s, y + 74.0 * s, 92.0 * s, 26.0 * s], &["char_color_red/green/blue", "Right-click restores the original colours"]);
 
-        // One box per cosmetic slot beside the body, each wired to the
+        // One box for the three cosmetic slots, each row wired to the
         // animated bolt it dresses (jaPRO cp_cosmetics; TaystJK hat/cape).
         let bw = lw;
-        let bh = 58.0 * s;
-        for ((group, label, _), (height, joint)) in COSMETIC_GROUPS.into_iter().zip([(0.25, 0usize), (0.36, 1), (0.51, 2)]) {
-            let by = (st[1] + st[3] * height - bh * 0.5).max(y + name_h + 12.0 * s);
-            let bb = [x, by, bw, bh];
+        let row = 34.0 * s;
+        let bh = 32.0 * s + COSMETIC_GROUPS.len() as f32 * row;
+        let by = (st[1] + st[3] * 0.36 - bh * 0.5).max(y + name_h + 12.0 * s);
+        b.add(Widget::Plate { b: [x, by, bw, bh] });
+        b.area([x, by, bw, bh], Action::Block);
+        b.heading([x + 10.0 * s, by + 4.0 * s, bw - 20.0 * s, 18.0 * s], "COSMETICS", "");
+        for (k, ((group, label, _), joint)) in COSMETIC_GROUPS.into_iter().zip([0usize, 1, 2]).enumerate() {
+            let ry = by + 28.0 * s + k as f32 * row;
             if let Some(anchor) = self.profile_anchor(st, joint) {
-                b.add(Widget::Callout { from: [bb[0] + bb[2], bb[1] + bh * 0.5], to: anchor });
+                b.add(Widget::Callout { from: [x + bw, ry + 14.0 * s], to: anchor });
             }
-            b.add(Widget::Plate { b: bb });
-            b.area(bb, Action::Block);
-            b.heading([x + 10.0 * s, by + 4.0 * s, bw - 20.0 * s, 18.0 * s], &label.to_ascii_uppercase(), "");
+            b.text([x + 10.0 * s, ry, 74.0 * s, 28.0 * s], label, 11.5, Tone::Dim);
             let value = crate::japro_cg::cosmetics_in_group(group)
                 .find(|item| self.network.cosmetics & item.bit != 0)
                 .map_or("None", |item| item.label);
             let open = self.profile_popup_open(&PopupKind::Cosmetic(group));
-            b.select([x + 10.0 * s, by + 24.0 * s, bw - 20.0 * s, 28.0 * s], value, open, true, PopupKind::Cosmetic(group),
+            b.select([x + 84.0 * s, ry, bw - 94.0 * s, 28.0 * s], value, open, true, PopupKind::Cosmetic(group),
                 Action::CosmeticStep(group, -1), Action::CosmeticStep(group, 1));
         }
 
@@ -370,44 +471,37 @@ impl App {
         let rx = st[0] + st[2] - 16.0 * s - rw;
         self.profile_body_panel(b, s, [rx, st[1] + 16.0 * s, rw]);
 
-        // Saber hands at the bottom of the left column, the left hand (dual
-        // sabers only) under the right.
+        // Both saber hands in one box at the bottom of the left column; the
+        // left hand (dual sabers only) under the right.
         let (mode, dual, _) = self.profile_saber_mode_state();
         let hw = bw;
-        let (right_h, left_h, gap) = (112.0 * s, 74.0 * s, 10.0 * s);
-        let stack = right_h + if dual { gap + left_h } else { 0.0 };
-        let top = st[1] + st[3] - 16.0 * s - stack;
+        let hands = if dual { 2 } else { 1 };
+        let row = 38.0 * s;
+        let sh = 64.0 * s + hands as f32 * row;
+        let top = st[1] + st[3] - 16.0 * s - sh;
         let right_edge = x + hw;
-        for hand in 0..2usize {
-            if hand == 1 && !dual {
-                continue;
-            }
-            let hb = if hand == 0 { [x, top, hw, right_h] } else { [x, top + right_h + gap, hw, left_h] };
-            b.add(Widget::Plate { b: hb });
-            b.area(hb, Action::Block);
-            b.heading([hb[0] + 10.0 * s, hb[1] + 4.0 * s, hw - 20.0 * s, 18.0 * s],
-                if hand == 0 { "SABER 1" } else { "SABER 2" }, "");
-            let mut ry = hb[1] + 26.0 * s;
-            if hand == 0 {
-                let cw = (hw - 20.0 * s - 12.0 * s) / 3.0;
-                for (m, label) in ["Single", "Dual", "Staff"].into_iter().enumerate() {
-                    b.chip([hb[0] + 10.0 * s + m as f32 * (cw + 6.0 * s), ry, cw, 28.0 * s], label, mode == m as u8,
-                        Action::SaberMode(m as u8));
-                }
-                ry += 38.0 * s;
-            }
+        b.add(Widget::Plate { b: [x, top, hw, sh] });
+        b.area([x, top, hw, sh], Action::Block);
+        b.heading([x + 10.0 * s, top + 4.0 * s, hw - 20.0 * s, 18.0 * s], if dual { "SABERS" } else { "SABER" }, "");
+        let cw = (hw - 20.0 * s - 12.0 * s) / 3.0;
+        for (m, label) in ["Single", "Dual", "Staff"].into_iter().enumerate() {
+            b.chip([x + 10.0 * s + m as f32 * (cw + 6.0 * s), top + 26.0 * s, cw, 28.0 * s], label, mode == m as u8,
+                Action::SaberMode(m as u8));
+        }
+        for hand in 0..hands {
+            let ry = top + 64.0 * s + hand as f32 * row;
             let current = if hand == 0 { self.network.saber1.clone() } else { self.network.saber2.clone() };
             let shown = plain(self.profile_sabers.iter().find(|e| e.name.eq_ignore_ascii_case(&current))
                 .map(Self::profile_saber_label).unwrap_or(current.as_str()));
             let sw = 80.0 * s;
             let open = self.profile_popup_open(&PopupKind::Hilt(hand));
-            b.select([hb[0] + 10.0 * s, ry, hw - 30.0 * s - sw, 32.0 * s], &shown, open, true, PopupKind::Hilt(hand),
+            b.select([x + 10.0 * s, ry, hw - 30.0 * s - sw, 32.0 * s], &shown, open, true, PopupKind::Hilt(hand),
                 Action::HiltStep(hand, -1), Action::HiltStep(hand, 1));
             let (color_mode, rgb) = self.profile_saber_color(hand);
             let label = STOCK.iter().find(|(v, _, _)| *v == color_mode).map_or_else(
                 || format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]), |(_, name, _)| (*name).to_owned());
             let hit = b.act(Action::Open(PopupKind::SaberColor(hand)));
-            let sb = [hb[0] + hw - 10.0 * s - sw, ry + 3.0 * s, sw, 26.0 * s];
+            let sb = [x + hw - 10.0 * s - sw, ry + 3.0 * s, sw, 26.0 * s];
             b.add(Widget::Swatch { b: sb, rgb: rgb_f(rgb), label, selected: self.profile_popup_open(&PopupKind::SaberColor(hand)), hit });
             b.tip(sb, &["Blade colour", "Right-click resets to blue"]);
         }
@@ -418,7 +512,11 @@ impl App {
         let model = self.profile_current_model();
         let model = model.split('/').next().unwrap_or_default().to_ascii_uppercase();
         b.text([tx, st[1] + st[3] - 50.0 * s, tw, 34.0 * s], model, 22.0, Tone::Text);
-        let hint = "Drag to turn \u{b7} wheel to zoom";
+        let selected = self.profile_page.selected.filter(|_| self.profile_selected_shown());
+        let hint = match selected.and_then(slider_label) {
+            Some(label) => format!("Wheel changes {label} \u{b7} click empty space to zoom"),
+            None => "Drag to turn \u{b7} wheel to zoom \u{b7} click a body part to pick its slider".to_owned(),
+        };
         b.text([tx, st[1] + st[3] - 72.0 * s, tw, 20.0 * s], hint, 11.0, Tone::Accent);
     }
 
@@ -431,34 +529,117 @@ impl App {
         if let Some(female) = female {
             self.profile_page.body_model = Some((model.clone(), female));
         }
-        let Some((_, female)) = self.profile_page.body_model.clone().filter(|(shown, _)| *shown == model) else { return };
+        if self.profile_page.body_model.as_ref().is_none_or(|(shown, _)| *shown != model) {
+            let panel = [at[0], at[1], at[2], 40.0 * s];
+            b.add(Widget::Plate { b: panel });
+            b.area(panel, Action::Block);
+            self.profile_body_heading(b, s, [panel[0] + 12.0 * s, panel[1] + 8.0 * s, panel[2] - 24.0 * s]);
+            return;
+        }
         let row = 28.0 * s;
         let young = self.video.body_age < 0.5;
-        let shown = BODY_SLIDERS.iter().filter(|(id, ..)| match id {
-            SliderId::Breast | SliderId::BreastShape => female && !young,
-            SliderId::Glute | SliderId::Belly => !young,
-            _ => true,
-        });
-        let panel = [at[0], at[1], at[2], 84.0 * s + shown.clone().count() as f32 * row];
+        let rows = self.profile_body_rows(young);
+        let panel = [at[0], at[1], at[2], 84.0 * s + rows.len() as f32 * row];
         let (x, w) = (panel[0] + 12.0 * s, panel[2] - 24.0 * s);
+        let indent = 18.0 * s;
         let mut y = panel[1] + 8.0 * s;
         b.add(Widget::Plate { b: panel });
         b.area(panel, Action::Block);
-        b.heading([x, y, w, 20.0 * s], "BODY", "");
+        self.profile_body_heading(b, s, [x, y, w]);
         y += 28.0 * s;
-        for &(id, _, label, _) in shown {
-            let spec = self.profile_slider_shown(id);
-            let text = if id == SliderId::Age {
-                format!("{:.3}", spec.value)
-            } else if spec.min < 0.0 {
-                format!("{:+.1}", spec.value)
-            } else {
-                format!("{:.2}", spec.value)
-            };
-            b.slider([x, y, w, row], id, label, spec, text);
+        for body_row in rows {
+            match body_row {
+                BodyRow::Slider(id, label) => {
+                    let spec = self.profile_slider_shown(id);
+                    let text = if id == SliderId::Age {
+                        format!("{:.3}", spec.value)
+                    } else if spec.min < 0.0 {
+                        format!("{:+.1}", spec.value)
+                    } else {
+                        format!("{:.2}", spec.value)
+                    };
+                    let inset = match id {
+                        SliderId::JiggleStrength(_) | SliderId::JiggleFirmness(_) => indent,
+                        _ => 0.0,
+                    };
+                    b.slider([x + inset, y, w - inset, row], id, label, spec, text);
+                }
+                BodyRow::Jiggle(part) => {
+                    let lx = x + indent + 10.0 * s;
+                    let cx = lx + 58.0 * s;
+                    let gap = 4.0 * s;
+                    let cw = (x + w - cx - 3.0 * gap) / 4.0;
+                    b.text([lx, y, 58.0 * s, row], "Jiggle", 11.0, Tone::Dim);
+                    let who = self.profile_jiggle_who(part);
+                    for (k, (value, label)) in JIGGLE_WHO.into_iter().enumerate() {
+                        b.chip([cx + k as f32 * (cw + gap), y + 3.0 * s, cw, row - 6.0 * s], label, who == value,
+                            Action::JiggleWho(part, value));
+                    }
+                    b.tip([lx, y, x + w - lx, row], &[
+                        "Which characters jiggle, by their model's sex",
+                        "Other players: see the Other players tab",
+                        if part == JigglePart::Stomach { "The stomach only moves on a body with some fat" }
+                        else { "Strength and firmness below are for your character" },
+                    ]);
+                }
+            }
             y += row;
         }
-        b.button([x, y + 8.0 * s, w, 30.0 * s], "Reset body", false, true, Action::ResetBody);
+        let bw = (w - 8.0 * s) * 0.5;
+        b.button([x, y + 8.0 * s, bw, 30.0 * s], "Reset body", false, true, Action::ResetBody);
+        let off = [x + bw + 8.0 * s, y + 8.0 * s, bw, 30.0 * s];
+        b.button(off, "All jiggle off", false, self.video.jiggle_physics != 0, Action::JiggleAllOff);
+        b.tip(off, &["r_jigglePhysics 0", "For every character; your choices are cleared"]);
+    }
+
+    /// The body box title with the model's RGB colour (`char_color_*`).
+    fn profile_body_heading(&self, b: &mut Build, s: f32, [x, y, w]: [f32; 3]) {
+        let sw = 100.0 * s;
+        b.heading([x, y, w - sw - 8.0 * s, 20.0 * s], "BODY", "");
+        let rgb = self.network.char_color;
+        let hit = b.act(Action::Open(PopupKind::ModelColor));
+        let sb = [x + w - sw, y - 2.0 * s, sw, 24.0 * s];
+        b.add(Widget::Swatch { b: sb, rgb: rgb_f(rgb), label: "RGB Color".to_owned(),
+            selected: self.profile_popup_open(&PopupKind::ModelColor), hit });
+        b.tip(sb, &["char_color_red/green/blue", "Right-click restores the original colours"]);
+    }
+
+    fn profile_jiggle_who(&self, part: JigglePart) -> u8 {
+        (self.video.jiggle_physics >> (2 * part as u8)) & 3
+    }
+
+    fn profile_set_jiggle_mask(&mut self, mask: u8) {
+        if let Err(error) = self.set_console_cvar("r_jigglePhysics", &mask.to_string()) {
+            self.console_status = error;
+        }
+        self.profile_preview_key = None;
+    }
+
+    /// The body sliders, each jiggling part followed by its jiggle settings.
+    fn profile_body_rows(&self, young: bool) -> Vec<BodyRow> {
+        let mut rows = Vec::new();
+        let jiggle = |rows: &mut Vec<BodyRow>, part| {
+            rows.push(BodyRow::Jiggle(part));
+            if self.profile_jiggle_who(part) != 0 {
+                rows.push(BodyRow::Slider(SliderId::JiggleStrength(part), "Strength"));
+                rows.push(BodyRow::Slider(SliderId::JiggleFirmness(part), "Firmness"));
+            }
+        };
+        for (id, _, label, _) in BODY_SLIDERS {
+            if body_slider_shown(id, young) {
+                rows.push(BodyRow::Slider(id, label));
+            }
+            if young {
+                continue;
+            }
+            match id {
+                SliderId::Belly => jiggle(&mut rows, JigglePart::Stomach),
+                SliderId::Glute => jiggle(&mut rows, JigglePart::Glute),
+                SliderId::BreastShape => jiggle(&mut rows, JigglePart::Breast),
+                _ => {}
+            }
+        }
+        rows
     }
 
     // -------------------------------------------------------------- popups --
@@ -619,12 +800,33 @@ impl App {
             SliderId::Age => (0.0, 1.0, crate::profile_wire::AGE_STEP, 0.5, video.body_age),
             SliderId::Breast => (-2.0, 3.0, 0.1, 0.0, video.jiggle_breast_size),
             SliderId::Glute => (-2.0, 4.0, 0.1, 0.0, video.jiggle_glute_size),
+            SliderId::JiggleStrength(part) => (0.0, 2.0, 0.05, 1.0, match part {
+                JigglePart::Breast => video.jiggle_breast_amount,
+                JigglePart::Glute => video.jiggle_glute_amount,
+                JigglePart::Stomach => video.jiggle_stomach_amount,
+            }),
+            // Firmness is the softness cvar turned around; subtracting from 0
+            // never shows "-0.0".
+            SliderId::JiggleFirmness(part) => (-1.0, 1.0, 0.1, 0.0, 0.0 - match part {
+                JigglePart::Breast => video.jiggle_breast_softness,
+                JigglePart::Glute => video.jiggle_glute_softness,
+                JigglePart::Stomach => video.jiggle_stomach_softness,
+            }),
         };
-        SliderSpec { min, max, step, default, value, defer: true }
+        // Jiggle settings apply while dragging; body shape waits for release.
+        let defer = !matches!(id, SliderId::JiggleStrength(_) | SliderId::JiggleFirmness(_));
+        SliderSpec { min, max, step, default, value, defer }
     }
 
     pub(super) fn profile_slider_set(&mut self, id: SliderId, value: f32) {
-        let Some((_, cvar, ..)) = BODY_SLIDERS.iter().find(|(slider, ..)| *slider == id) else { return };
+        let (cvar, value) = match id {
+            SliderId::JiggleStrength(part) => (jiggle_cvars(part)[0], value),
+            SliderId::JiggleFirmness(part) => (jiggle_cvars(part)[1], 0.0 - value),
+            _ => {
+                let Some((_, cvar, ..)) = BODY_SLIDERS.iter().find(|(slider, ..)| *slider == id) else { return };
+                (*cvar, value)
+            }
+        };
         let result = self.set_console_cvar(cvar, &value.to_string());
         if let Err(error) = result {
             self.console_status = error;
@@ -844,6 +1046,17 @@ impl App {
             }
             Action::CosmeticSet(group, bit) => self.profile_action_cosmetic(group, bit),
             Action::ResetBody => self.profile_reset_body(),
+            Action::JiggleWho(part, who) => {
+                let shift = 2 * part as u8;
+                let mask = (self.video.jiggle_physics & !(3 << shift)) | (who << shift);
+                self.profile_set_jiggle_mask(mask);
+            }
+            Action::JiggleAllOff => self.profile_set_jiggle_mask(0),
+            Action::JiggleOthers(mode) => {
+                if let Err(error) = self.set_console_cvar("r_jiggleOtherPlayers", &mode.to_string()) {
+                    self.console_status = error;
+                }
+            }
             Action::ForceModelMode(mode) => {
                 let (old, ally, enemy) = self.profile_force_model_state();
                 let own = self.solo_client_info.model_cvar();

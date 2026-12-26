@@ -64,6 +64,7 @@ impl Renderer {
                 self.camera_layout.clone(),
                 self.surface_layout.clone(),
                 self.ocean_optics_layout.clone(),
+                self.shadow_receiver_layout.clone(),
             ],
             model: (models.pipeline_layout.clone(), models.shader.clone()),
             skin: (models.skin_pipeline_layout.clone(), models.skin_shader.clone()),
@@ -135,8 +136,8 @@ pub(super) fn world_job(key: (wgpu::TextureFormat, u32)) -> PipelineJobKey {
 /// Owned handles, so the pipelines can be built on a worker.
 pub(super) struct WorldPipelineInputs {
     device: wgpu::Device,
-    /// Camera, surface and optics.
-    layouts: [wgpu::BindGroupLayout; 3],
+    /// Camera, surface, optics and the existing weather receiver.
+    layouts: [wgpu::BindGroupLayout; 4],
     model: (wgpu::PipelineLayout, wgpu::ShaderModule),
     skin: (wgpu::PipelineLayout, wgpu::ShaderModule),
     key: (wgpu::TextureFormat, u32),
@@ -145,7 +146,7 @@ pub(super) struct WorldPipelineInputs {
 
 impl WorldPipelineInputs {
     pub(super) fn build(self) -> WorldPipeline {
-        let Self { device, layouts: [camera_layout, surface_layout, optics_layout], model, skin, key, settings } = self;
+        let Self { device, layouts: [camera_layout, surface_layout, optics_layout, receiver_layout], model, skin, key, settings } = self;
         println!(
             "Liquid glass transmission: shared BSP/model optics"
         );
@@ -157,6 +158,7 @@ impl WorldPipelineInputs {
                     Some(&camera_layout),
                     Some(&surface_layout),
                     Some(&optics_layout),
+                    Some(&receiver_layout),
                 ],
                 immediate_size: 0,
             });

@@ -164,7 +164,7 @@ fn local_game_loads_eal_before_live_toggles_and_sound_restart() {
         [jka_movement::SaberMovementInfo::equipped_default(), jka_movement::SaberMovementInfo::default()],
         &[], &[], &[], None, None,
     ).unwrap();
-    let session = app.build_local_game_session(&server).unwrap();
+    let session = app.build_local_game_session(&server, None).unwrap();
     let info = session.sound_presenter.as_ref().unwrap().info().unwrap();
     assert_eq!(info.eal_file.as_deref(), Some("eagle/ffa3.eal"));
     assert!(!info.eal_effects_active);
@@ -420,6 +420,11 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
     )
     .unwrap();
     assert_eq!(app.console_cvar_value("r_worldGI").as_deref(), Some("0"));
+    assert!(!app.video.draw_slicks);
+    app.set_console_cvar("r_drawSlicks", "1").unwrap();
+    assert!(app.video.draw_slicks);
+    app.execute_command_line("reset r_drawSlicks");
+    assert!(!app.video.draw_slicks);
     app.set_console_cvar("r_worldGI", "8.2").unwrap();
     assert_eq!(app.console_cvar_value("r_worldGI").as_deref(), Some("8.2"));
     app.execute_command_line("reset r_worldGI");
@@ -436,6 +441,7 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
     // Preserve the historical values of removed cvars in the frozen runtime vector.
     let mut old_predict_backend = -1i32;
     let mut old_snap_mode = -1i32;
+    let mut old_jiggle_mode = 0u8;
     for name in &names {
         if *name == "cg_predictbackend" {
             for value in INPUTS { old_predict_backend = jka_protocol::commands::atoi(value.as_bytes()).clamp(-1, 1); }
@@ -443,6 +449,19 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
         }
         if *name == "cg_snapmode" {
             for value in INPUTS { old_snap_mode = jka_protocol::commands::atoi(value.as_bytes()).clamp(-1, 4); }
+            continue;
+        }
+        if *name == "r_jigglephysics" {
+            // Historical 0..3 selector; the cvar is now a bit mask.
+            for value in INPUTS {
+                old_jiggle_mode = match value.trim().to_ascii_lowercase().as_str() {
+                    "0" | "off" | "false" => 0,
+                    "1" | "female" | "f" => 1,
+                    "2" | "male" | "m" => 2,
+                    "3" | "both" | "on" | "true" => 3,
+                    _ => old_jiggle_mode,
+                };
+            }
             continue;
         }
         if *name == "r_detailtexture" {
@@ -465,6 +484,7 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
                     "cg_predictbackend" => Some(old_predict_backend.to_string()),
                     "cg_snapmode" => Some(old_snap_mode.to_string()),
                     "r_detailtexture" => Some("auto".to_owned()),
+                    "r_jigglephysics" => Some(old_jiggle_mode.to_string()),
                     _ => app.console_cvar_value(name),
                 })
                 .collect();
@@ -580,6 +600,7 @@ fn assert_command_encoding_ab_controls(app: &mut App) {
         ("r_modelPrepareThreads", "2", "0"),
         ("r_md3GeometryCache", "1", "0"),
         ("r_staticMd3Instances", "0", "1"),
+        ("r_staticMd3Buffer", "1", "0"),
         ("r_staticMd3Bvh", "0", "1"),
         ("r_staticMd3PvsFallback", "1", "0"),
         ("r_occlusionStats", "0", "1"),

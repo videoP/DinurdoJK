@@ -240,6 +240,7 @@ impl App {
         v.weather_wind_custom = d.weather_wind_custom;
         v.wind_visuals = d.wind_visuals;
         v.rain_glass = d.rain_glass;
+        v.rain_surface_beads = d.rain_surface_beads;
         v.rain_grade = d.rain_grade;
         v.puddle_quality = d.puddle_quality;
         v.puddle_scatter = d.puddle_scatter;
@@ -312,6 +313,7 @@ impl App {
         v.shader_complexity = false;
         v.draw_triggers = false;
         v.draw_clip_brushes = false;
+        v.draw_slicks = false;
         v.blue_sky_diag = 0;
         v.contact_shadow_debug = 0;
         v.ssr_debug = 0;

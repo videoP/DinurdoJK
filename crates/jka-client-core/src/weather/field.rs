@@ -100,9 +100,11 @@ pub(super) fn build_surface_layers(
         [WEATHER_NO_SURFACE_HEIGHT, WEATHER_NO_SURFACE_HEIGHT, 0.0, 0.0];
         grid.width * grid.height
     ];
-    let layers = build_topography(&grid, source, MIN_PHYSICAL_UPNESS);
     // Puddles need level floors; a shelter line crosses ramps as well.
-    let mut floors = build_topography(&grid, source, MIN_SHELTER_UPNESS);
+    let (layers, mut floors) = rayon::join(
+        || build_topography(&grid, source, MIN_PHYSICAL_UPNESS),
+        || build_topography(&grid, source, MIN_SHELTER_UPNESS),
+    );
     rasterize_blockers(&grid, source, |_| true, |offset, top, bottom| {
         field[offset][0] = field[offset][0].max(top);
         limit_clearance(&mut floors[offset], top, bottom);

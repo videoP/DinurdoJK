@@ -80,7 +80,7 @@ pub(in crate::renderer) fn source_fresnel(material: Option<&SourceMaterialParams
 
 /// Everything needed to swap the baked map sun in a lightgrid sample for the
 /// runtime sun. Its inputs key the cached entity-grid update.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::renderer) struct EntitySunRelight {
     /// Unit direction toward the sun baked into the lightgrid.
     pub(in crate::renderer) map_toward_sun: [f32; 3],
@@ -104,7 +104,7 @@ pub(in crate::renderer) fn sample_entity_classic_light(
 
 /// One runtime dynamic light as classic entity lighting consumes it: the
 /// `dlight_t` that R_SetupEntityLighting walks.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::renderer) struct EntityDlight {
     /// Renderer coordinates.
     pub(in crate::renderer) position: Vec3,
@@ -171,6 +171,22 @@ pub(in crate::renderer) fn add_entity_dlights(
     light.direction = direction.normalize_or_zero().to_array();
 }
 
+/// Everything in an entity's classic light except the runtime dynamic lights.
+/// `origin` is the JKA-space lighting origin, as `sample_entity_classic_light` takes it.
+pub(in crate::renderer) fn sample_entity_base_light(
+    grid: &scene::ClassicEntityLightGrid,
+    origin: [f32; 3],
+    relight: Option<EntitySunRelight>,
+    weather_light: Option<&EntityWeatherLight>,
+) -> Option<scene::ClassicEntityLight> {
+    let mut light = sample_entity_classic_light(grid, origin, relight)?;
+    // Baked light only, like the BSP lightmap; dynamic lights keep their color.
+    if let Some(weather_light) = weather_light {
+        light.apply_weather_light(weather_light.hue, weather_light.share(scene::render_position(origin)), weather_light.map_sun_cut);
+    }
+    Some(light)
+}
+
 /// Classic entity lighting for one prepare pass, memoized on the lighting
 /// origin. Every surface of a multi-part model shares that origin
 /// (RF_LIGHTING_ORIGIN), so a player's head, torso, legs and weapon cost one
@@ -233,12 +249,8 @@ impl EntityLightMemo {
                 return light;
             }
         }
-        let mut light = sample_entity_classic_light(grid, origin, relight);
+        let mut light = sample_entity_base_light(grid, origin, relight, self.weather_light.as_ref());
         if let Some(light) = light.as_mut() {
-            // Baked light only, like the BSP lightmap; dynamic lights keep their color.
-            if let Some(weather_light) = &self.weather_light {
-                light.apply_weather_light(weather_light.hue, weather_light.share(scene::render_position(origin)), weather_light.map_sun_cut);
-            }
             add_entity_dlights(
                 light,
                 Vec3::from_array(scene::render_position(origin)),
@@ -516,6 +528,8 @@ pub(in crate::renderer) struct FxGpuSpritePreparedDraw {
     pub(in crate::renderer) authored_glow: bool,
     pub(in crate::renderer) lightning: bool,
     pub(in crate::renderer) rope: bool,
+    /// Modern saber blades (fx_saber.slang).
+    pub(in crate::renderer) saber: bool,
     /// Render-space AABB of this draw's billboards; `None` for lightning and
     /// ropes, whose instances are not billboards.
     pub(in crate::renderer) bounds: Option<([f32; 3], [f32; 3])>,
@@ -523,6 +537,22 @@ pub(in crate::renderer) struct FxGpuSpritePreparedDraw {
     /// water's surface, so it is drawn before the water, not after.
     pub(in crate::renderer) submerged: bool,
 }
+
+impl FxGpuSpritePreparedDraw {
+    /// The vertex and fragment module this draw needs.
+    pub(in crate::renderer) fn shader(&self) -> super::pipelines::FxShader {
+        use super::pipelines::FxShader;
+        if self.rope { FxShader::Rope } else if self.saber { FxShader::Saber } else { FxShader::Sprite }
+    }
+
+    pub(in crate::renderer) fn vertices(&self) -> u32 {
+        if self.lightning || self.rope { 144 } else { 6 }
+    }
+}
+
+/// Which saber pipeline: `DynamicModelRenderer::fx_saber_pipelines` holds one of each.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::renderer) enum SaberPipeline { Scene, Glow, Mirror, Wireframe }
 
 /// Which translucent FX sprites a phase draws, relative to an opaque,
 /// depth-writing water surface. Such water fails the depth test of anything
@@ -707,6 +737,8 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// Bit per `DynamicModelAlphaMode::index` with a prepared MD3 draw this frame.
     pub(in crate::renderer) model_alpha_mask: u32,
     pub(in crate::renderer) fx_sprite_shader: Option<wgpu::ShaderModule>,
+    /// Modern saber blades, by `SaberPipeline`; compiled for the first lit blade.
+    pub(in crate::renderer) fx_saber_pipelines: [Option<wgpu::RenderPipeline>; 4],
     pub(in crate::renderer) fx_rope_shader: Option<wgpu::ShaderModule>,
     pub(in crate::renderer) fx_rope_pipeline: Option<wgpu::RenderPipeline>,
     pub(in crate::renderer) fx_rope_wireframe_pipeline: Option<wgpu::RenderPipeline>,
@@ -783,7 +815,8 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) fx_sprite_draws: Vec<FxGpuSpritePreparedDraw>,
     pub(in crate::renderer) fx_water_split: std::cell::Cell<FxWaterSplit>,
     /// Frame-local fast gate: ordinary FX uses its original single-pipeline loop.
-    pub(in crate::renderer) fx_rope_present: bool,
+    /// A rope or a saber blade is drawn, so the FX runs switch pipelines.
+    pub(in crate::renderer) fx_shapes_mixed: bool,
     pub(in crate::renderer) lightning_gpu: Option<super::lightning_gpu::LightningGpu>,
     pub(in crate::renderer) lightning_gpu_attempted: bool,
     /// Allocated only after the first eligible resident particle is submitted.
@@ -819,6 +852,9 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// This frame's misc_model_static billboards (RenderSnapshot::static_impostors) and their instanced pass.
     pub(in crate::renderer) static_impostor_frame: Option<Arc<crate::renderer::StaticImpostorFrame>>,
     pub(in crate::renderer) static_impostors: Option<super::static_impostors::StaticImpostorPass>,
+    /// This frame's resident misc_model_static props (RenderSnapshot::static_props) and their buffer region.
+    pub(in crate::renderer) static_prop_frame: Option<Arc<crate::renderer::StaticPropFrame>>,
+    pub(in crate::renderer) static_props: super::static_props::StaticPropBuffer,
     pub(in crate::renderer) motion: super::motion::ObjectMotion,
     pub(in crate::renderer) motion_layout: wgpu::BindGroupLayout,
     pub(in crate::renderer) skin_motion_pipeline_layout: wgpu::PipelineLayout,

@@ -10,6 +10,7 @@ use crate::renderer::{
     LEGACY_DLIGHT_SURFACE_ID_ATTRIBUTES, RT_RECEIVER_RAW_COLOR_ATTRIBUTES, VERTEX_ATTRIBUTES,
 };
 use crate::renderer::lighting::rt_diagnostics;
+use super::types::SaberPipeline;
 use super::native::{self, Variant, Recipe};
 use crate::renderer::reflections::planar::PLANAR_COLOR_FORMAT;
 
@@ -57,6 +58,7 @@ impl DynamicModelRenderer {
         self.fx_sprite_wireframe_pipeline = None;
         self.fx_rope_pipeline = None;
         self.fx_rope_wireframe_pipeline = None;
+        self.fx_saber_pipelines = Default::default();
         self.fx_sprite_surface_format = surface_format;
         self.fx_sprite_samples = samples;
         self.skin_wireframe_pipeline = None;
@@ -143,6 +145,7 @@ impl DynamicModelRenderer {
         self.fx_sprite_wireframe_pipeline = None;
         self.fx_rope_pipeline = None;
         self.fx_rope_wireframe_pipeline = None;
+        self.fx_saber_pipelines = Default::default();
         self.fx_sprite_opaque_pipeline = None;
         self.fx_sprite_mask_pipeline = None;
         self.fx_sprite_blend_pipeline = None;
@@ -501,6 +504,7 @@ impl DynamicModelRenderer {
             self.camera_portal_skin_source_pipelines = Default::default();
             self.planar_fx_sprite_pipelines = Default::default();
             self.planar_fx_rope_pipeline = None;
+            self.fx_saber_pipelines[SaberPipeline::Mirror as usize] = None;
         }
         let tidewater = self.tidewater_receiver.generation().is_some();
         let config = pipeline_hash(&(format, 1u32, self.legacy_fog_compiled, self.model_wet_compiled, self.tidewater_receiver.generation().is_some()));
@@ -598,7 +602,7 @@ impl DynamicModelRenderer {
             if mode == DynamicModelAlphaMode::Glass { continue; }
             let index = mode.index();
             if self.planar_fx_sprite_pipelines[index].is_some()
-                || !self.fx_sprite_draws.iter().any(|draw| draw.alpha_mode == mode && !draw.rope)
+                || !self.fx_sprite_draws.iter().any(|draw| draw.alpha_mode == mode && draw.shader() == FxShader::Sprite)
             { continue; }
             let Some(shader) = self.fx_sprite_shader.as_ref() else { continue; };
             let key = PipelineJobKey::new("planar-fx-sprite", index as u32, fx_config);
@@ -616,7 +620,10 @@ impl DynamicModelRenderer {
                 });
             }
         }
-        if self.fx_rope_present && self.planar_fx_rope_pipeline.is_none() {
+        if self.fx_sprite_draws.iter().any(|draw| draw.saber) {
+            self.ensure_fx_saber_pipeline(jobs, device, SaberPipeline::Mirror, format, 1);
+        }
+        if self.fx_sprite_draws.iter().any(|draw| draw.rope) && self.planar_fx_rope_pipeline.is_none() {
             if let Some(shader) = self.fx_rope_shader.as_ref() {
                 let key = PipelineJobKey::new("planar-fx-rope", 0, fx_config);
                 if let Some(ready) = jobs.take_ready(key) {
@@ -744,6 +751,32 @@ impl DynamicModelRenderer {
             create_fx_sprite_pipeline(&device, &layout, &shader, format,
                 samples, DynamicModelAlphaMode::BlendUnlit, fog,
                 zero_alpha_discard, false, FxShader::Rope)
+        });
+    }
+
+    /// One pipeline of the modern saber blade, compiled in the background.
+    pub(in crate::renderer) fn ensure_fx_saber_pipeline(
+        &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device,
+        variant: SaberPipeline, format: wgpu::TextureFormat, samples: u32,
+    ) {
+        let index = variant as usize;
+        if self.fx_saber_pipelines[index].is_some() { return; }
+        let fog = self.legacy_fog_compiled;
+        let key = PipelineJobKey::new("fx-saber", index as u32, pipeline_hash(&(format, samples, fog)));
+        if let Some(pipeline) = jobs.take_ready::<wgpu::RenderPipeline>(key) {
+            self.fx_saber_pipelines[index] = Some(pipeline);
+            return;
+        }
+        let device = device.clone();
+        let layout = self.pipeline_layout.clone();
+        jobs.request(key, "modern saber blade", move || {
+            let shader = crate::renderer::slang_source::no_module(&device);
+            if variant == SaberPipeline::Wireframe {
+                return create_fx_sprite_wireframe_pipeline(&device, &layout, &shader, format, samples, FxShader::Saber);
+            }
+            // The glow replay blurs its picture: fogged light must not add fog colour.
+            create_fx_sprite_pipeline(&device, &layout, &shader, format, samples, DynamicModelAlphaMode::AdditiveOne,
+                fog, false, variant == SaberPipeline::Glow, FxShader::Saber)
         });
     }
 
@@ -914,6 +947,9 @@ impl DynamicModelRenderer {
                     });
                 }
             }
+        }
+        if self.fx_sprite_draws.iter().any(|draw| draw.saber) {
+            self.ensure_fx_saber_pipeline(jobs, device, SaberPipeline::Wireframe, surface_format, samples);
         }
         // Rope wireframe remains lazy even when r_showtris is enabled.
         if self.fx_sprite_draws.iter().any(|draw| draw.rope)
@@ -1387,11 +1423,13 @@ pub(in crate::renderer) fn project_blob_shadow_mark(
 }
 
 /// Which FX vertex/fragment module a sprite pipeline was built from.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::renderer) enum FxShader {
     /// Instanced quads and GPU lightning ribbons.
     Sprite,
     Rope,
+    /// Modern saber blades.
+    Saber,
     /// Storage-pulled particles: no vertex buffer, extra bind group.
     Resident,
 }
@@ -1400,12 +1438,14 @@ impl FxShader {
     fn recipe(self) -> Recipe<'static> {
         const SPRITE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/fx_sprite.slang"));
         const ROPE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/fx_rope.slang"));
+        const SABER: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/fx_saber.slang"));
         const RESIDENT: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/fx_resident_sprite.slang"));
         const CAMERA: &[u32] = &[0, 1, 2, 3, 4];
         const MATERIAL: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
         let (source, groups): (&'static str, &'static [&'static [u32]]) = match self {
             Self::Sprite => (SPRITE, &[CAMERA, MATERIAL]),
             Self::Rope => (ROPE, &[CAMERA, MATERIAL]),
+            Self::Saber => (SABER, &[CAMERA, MATERIAL]),
             Self::Resident => (RESIDENT, &[CAMERA, MATERIAL, &[0, 1, 2]]),
         };
         Recipe { tidewater: false, vertex: source, fragment: source, groups }
@@ -1512,7 +1552,8 @@ pub(in crate::renderer) fn create_fx_sprite_pipeline(
             },
             targets: &[Some(wgpu::ColorTargetState {
                 format: surface_format,
-                blend: fx_sprite_blend(alpha_mode),
+                blend: if kind == FxShader::Saber { Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING) }
+                    else { fx_sprite_blend(alpha_mode) },
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

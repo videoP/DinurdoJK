@@ -1059,6 +1059,8 @@ pub const VIDEO_ROW_DRAW_TRIGGERS: usize = 76;
 
 pub const VIDEO_ROW_DRAW_CLIP_BRUSHES: usize = 77;
 
+pub const VIDEO_ROW_DRAW_SLICKS: usize = 124;
+
 pub const VIDEO_ROW_FX_PHYSICS: usize = 78;
 
 pub const VIDEO_ROW_FX_LOD: usize = 79;

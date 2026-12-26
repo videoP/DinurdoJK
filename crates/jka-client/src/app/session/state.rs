@@ -252,6 +252,7 @@ impl GameSession {
             screen_fx: Arc::new(Vec::new()),
             dynamic_models: Arc::new(Vec::new()),
             static_impostors: None,
+            static_props: None,
             client_perf: ClientFramePerf::default(),
             inline_models: Arc::new(Vec::new()),
             logged_entity_summary: false,

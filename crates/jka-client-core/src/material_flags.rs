@@ -109,6 +109,8 @@ material_word! { HEADER_W;
     MATERIAL_SURFACE_KIND_MASK = 0x00001f00;
     /// Stage over weather snow/sand: fades with the cover. On the opaque base: a $lightmap stage follows.
     MATERIAL_FLAG_WEATHER_GROUND_OVERLAY = 0x00002000;
+    /// First authored BSP glass stage receives rain once across the stage stack.
+    MATERIAL_FLAG_RAIN_GLASS = 0x00004000;
     /// Dynamic lights are applied at the authored lightmap stage.
     MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP = 0x00010000;
     /// Promoted primary glass stage.

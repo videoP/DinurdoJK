@@ -193,6 +193,7 @@ impl App {
                 session.weapon_fx = crate::cgame::weapon_fx::WeaponFx::new(fx_assets);
                 session.sound_presenter = None;
                 session.dynamic_models = Arc::new(Vec::new());
+                session.static_props = None;
                 session.fx_draws.clear();
                 session.fx_runner_draws.clear();
                 session.fx_light_promoter.invalidate_materials();

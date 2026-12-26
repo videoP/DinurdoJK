@@ -551,6 +551,7 @@ impl DynamicModelRenderer {
             model_glow_pipelines: Default::default(),
             model_alpha_mask: 0,
             fx_sprite_shader: None,
+            fx_saber_pipelines: Default::default(),
             fx_rope_shader: None,
             fx_rope_pipeline: None,
             fx_rope_wireframe_pipeline: None,
@@ -603,7 +604,7 @@ impl DynamicModelRenderer {
             fx_sprite_instance_capacity,
             fx_sprite_draws: Vec::new(),
             fx_water_split: std::cell::Cell::new(super::types::FxWaterSplit::Off),
-            fx_rope_present: false,
+            fx_shapes_mixed: false,
             lightning_gpu: None,
             lightning_gpu_attempted: false,
             resident_fx: None,
@@ -631,6 +632,8 @@ impl DynamicModelRenderer {
             object_motion: false,
             static_impostor_frame: None,
             static_impostors: None,
+            static_prop_frame: None,
+            static_props: Default::default(),
             motion: Default::default(),
             motion_layout,
             skin_motion_pipeline_layout,
@@ -717,7 +720,11 @@ impl DynamicModelRenderer {
         source: crate::renderer::ModelGeometrySource, vertices: usize, indices: usize) {
         if self.capture_prepare {
             use crate::renderer::ModelGeometrySource;
-            let source = if source == ModelGeometrySource::TranslatedFx { ModelGeometrySource::Fx } else { source };
+            let source = match source {
+                ModelGeometrySource::TranslatedFx => ModelGeometrySource::Fx,
+                ModelGeometrySource::AnimatedMd3 | ModelGeometrySource::BufferedMd3Additive => ModelGeometrySource::Md3,
+                other => other,
+            };
             let count = &mut self.perf_prepare.cpu_sources[source as usize];
             count.surfaces += 1;
             count.vertices += vertices as u64;

@@ -90,6 +90,9 @@ impl App {
             "r_ghoul2BatchDraws", &["Off", "Adaptive", "Force"], current);
         rows.reset_by(["Off", "Adaptive", "Force"][Ghoul2BatchMode::ALL.iter().position(|m| *m == d.ghoul2_batch_draws).unwrap_or(1)],
             vreset(u::VIDEO_ROW_GHOUL2_BATCH_DRAWS));
+        rows.cvar_switch("Static MD3 GPU buffer",
+            "Keeps the map's MD3 props on the GPU, already lit, instead of sending the visible ones every frame. The picture is the same. Ray-traced shadows and Render Studio use the per-frame path.",
+            "r_staticMd3Buffer", v.static_md3_buffer);
         rows.cvar_switch("Static MD3 GPU instances (A/B)",
             "Instanced repeated map MD3s (experimental). Resident mesh + instance transforms for repeated misc_model_static MD3s through the Ghoul2 GPU batching path. CPU frustum/PVS/distance/LOD is unchanged; RT casters and complex shader stages stay on the baseline. Default off.",
             "r_staticMd3Instances", v.static_md3_instances);

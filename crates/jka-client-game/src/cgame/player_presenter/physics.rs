@@ -206,17 +206,11 @@ impl PlayerPresenter {
     pub fn set_jiggle_config(
         &mut self,
         enabled: bool,
-        sex_filter: u8,
         hz: u32,
         max_substeps: u32,
         tuning: crate::cgame::jiggle::JiggleTuning,
         remesh: JiggleRemeshTuning,
     ) {
-        let sex_filter = sex_filter.min(3);
-        if self.jiggle_sex_filter != sex_filter {
-            self.jiggle_sex_filter = sex_filter;
-            self.jiggle.clear();
-        }
         let remesh = remesh.clamped();
         if self.jiggle_remesh != remesh {
             // The async worker caches an immutable profile per model. A new
@@ -240,17 +234,14 @@ impl PlayerPresenter {
         self.jiggle.set_config(enabled, hz, max_substeps, tuning);
     }
 
-    pub(in crate::cgame::player_presenter) fn jiggle_profile_for_sex<'a>(
+    /// The profile and tuning of one body, unless none of its parts move.
+    pub(in crate::cgame::player_presenter) fn active_jiggle_profile<'a>(
         &self,
         profile: Option<&'a crate::cgame::jiggle::JiggleProfile>,
-        female: bool,
-    ) -> Option<&'a crate::cgame::jiggle::JiggleProfile> {
-        profile.filter(|_| match self.jiggle_sex_filter {
-            1 => female,
-            2 => !female,
-            3 => true,
-            _ => false,
-        })
+        own: bool,
+    ) -> Option<(&'a crate::cgame::jiggle::JiggleProfile, crate::cgame::jiggle::JiggleTuning)> {
+        let tuning = self.jiggle.tuning().for_body(own);
+        profile.filter(|profile| profile.any_part_moves(tuning)).map(|profile| (profile, tuning))
     }
 
     pub fn set_cloth_config(&mut self, config: ClothConfig) {
@@ -956,7 +947,7 @@ impl PlayerPresenter {
             cloth_gpu: None, fx_gpu_sprites: Some(FxGpuSprites {
                 resident: None,
                 instances: Arc::new(instances),
-                blob_shadow: true, ground_marker, lightning: false, rope: false,
+                blob_shadow: true, ground_marker, lightning: false, rope: false, saber: false,
             }),
             texture: Some(texture),
             // OpenJK registers `markShadow` as a shader and lets the renderer

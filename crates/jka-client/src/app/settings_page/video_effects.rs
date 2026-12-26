@@ -88,15 +88,21 @@ impl App {
             "r_markcount", v.mark_count as f32, 0.0, 4096.0, 1.0);
 
         rows.section("Sabers & flares");
-        rows.switch(step(u::VIDEO_ROW_MODERN_SABERS, usize::from(v.modern_sabers)), "Modern saber rendering",
-            "A continuous glow ribbon instead of sprites. Uses the stock saber shaders as a view-facing ribbon instead of OpenJK's chain of glow sprites; authored line/glow textures and additive blend rules are preserved. Off is the OpenJK-compatible presentation.",
-            "", v.modern_sabers);
-        rows.reset_by(on_off(d.modern_sabers), vreset(u::VIDEO_ROW_MODERN_SABERS));
+        rows.cvar_dropdown("Saber blades",
+            "Classic is the OpenJK-compatible chain of glow sprites. The others draw each blade as one glowing beam, with core and glow fitted to that film. Luke (ROTJ) has a white core inside a second, full-colour layer. Applies to every player's saber on your screen; blade colours stay their own.",
+            "r_modernSabers", &SABER_BLADES, &v.modern_sabers.to_string());
+        rows.reset_by(crate::fx::system::saber_style_name(d.modern_sabers), vreset(u::VIDEO_ROW_MODERN_SABERS));
+        rows.cvar_slider("Saber flicker",
+            "How much every lit saber blade flickers, Classic or not. 1 is the stock strength, 0 is a steady blade. Also calms or wakes the crackle of Kylo's blade.",
+            "r_saberFlicker", crate::fx::system::saber_flicker(), 0.0, 2.0, 0.05);
+        rows.cvar_slider("Saber heat haze",
+            "Strength of the hot air that bends the scene behind every lit saber blade, Classic or not. 0 is off.",
+            "r_saberHeatHaze", crate::renderer::saber_heat_haze(), 0.0, 3.0, 0.05);
         rows.cvar_choice("Legacy saber core",
-            "Core drawn inside legacy sabers. Original = normal OpenJK core only; SBAK = thin pulsing 0.8..0.9-unit core only; Both = normal plus thin pulsing core; Glow only = neither core. The legacy glow remains in every mode. Does not affect Modern sabers.",
+            "Core drawn inside legacy sabers. Original = normal OpenJK core only; SBAK = thin pulsing 0.8..0.9-unit core only; Both = normal plus thin pulsing core; Glow only = neither core. The legacy glow remains in every mode. Only for Classic blades.",
             "r_saberCoreMode", &[("0", "Original"), ("1", "SBAK"), ("2", "Both"), ("3", "Glow only")], &v.saber_core_mode.to_string());
         rows.preset_key(R::Video(u::VIDEO_ROW_SABER_CORE_MODE));
-        rows.disable_last(v.modern_sabers);
+        rows.disable_last(v.modern_sabers > 0);
         let flares = v.world_flare_mode();
         rows.cvar_choice("Map flares",
             "Authored BSP world flares. Off hides them; Legacy keeps the original textured shader sprites; Enhanced replaces their look with a mu6k/ShaderToy-style procedural lens flare. Authored position, BSP tint, shader image/color, occlusion and fog remain in use. Saber clash flares are separate.",
@@ -297,7 +303,7 @@ impl App {
             "r_ninjaFireEmbers", crate::ninja_fire_debug::embers());
         rows.disable_last(!ninja);
         rows.cvar_switch("Heat haze",
-            "Shimmer behind Ninja flames. The scene behind them wavers in the rising hot air. Cheap: only the pixels under the flames are touched.",
+            "Shimmer above Ninja flames. The scene behind them wavers in the rising hot air; the flames stay sharp.",
             "r_ninjaFireHeatHaze", crate::ninja_fire_debug::heat_haze());
         rows.disable_last(!ninja);
 
@@ -329,3 +335,10 @@ impl App {
         rows.pending_key("reflections");
     }
 }
+
+/// `r_modernSabers` values and their names.
+const SABER_BLADES: [(&str, &str); 9] = {
+    use crate::fx::system::SABER_STYLES as S;
+    [("0", "Classic"), ("1", S[0].name), ("2", S[1].name), ("3", S[2].name), ("4", S[3].name),
+        ("5", S[4].name), ("6", S[5].name), ("7", S[6].name), ("8", S[7].name)]
+};

@@ -47,9 +47,9 @@ pub(in crate::cgame::player_presenter) fn gpu_vertex_from_glm(
             .map_err(|_| format!("GLM skeleton bone index {skeleton_bone} exceeds GPU u32"))?;
         weights[weight_index] = weight.weight;
     }
-    let (jiggle_region, jiggle_weight, jiggle_coord) = jiggle_profile
+    let (jiggle_region, jiggle_weight) = jiggle_profile
         .map(|profile| profile.gpu_vertex_binding(lod_index, surface.surface_index, vertex_index))
-        .unwrap_or((u32::MAX, 0.0, 4.0));
+        .unwrap_or((u32::MAX, 0.0));
     Ok(Ghoul2GpuVertex {
         position: vertex.position,
         normal: vertex.normal,
@@ -59,7 +59,7 @@ pub(in crate::cgame::player_presenter) fn gpu_vertex_from_glm(
         weight_count: vertex.weights.len() as u32,
         jiggle_region,
         jiggle_weight,
-        jiggle_coord,
+        jiggle_slope: 0,
     })
 }
 
@@ -123,7 +123,7 @@ pub(in crate::cgame::player_presenter) fn blend_gpu_influences(
 pub(in crate::cgame::player_presenter) fn promoted_midpoint(
     a: &Ghoul2GpuVertex,
     b: &Ghoul2GpuVertex,
-    curve_position: bool,
+    curve: f32,
 ) -> Ghoul2GpuVertex {
     let pa = Vec3::from_array(a.position);
     let pb = Vec3::from_array(b.position);
@@ -132,27 +132,17 @@ pub(in crate::cgame::player_presenter) fn promoted_midpoint(
     let linear = (pa + pb) * 0.5;
     let projected_a = linear - na * (linear - pa).dot(na);
     let projected_b = linear - nb * (linear - pb).dot(nb);
-    let curved = if curve_position {
-        linear.lerp((projected_a + projected_b) * 0.5, 0.75)
-    } else {
-        // Surface boundaries/UV seams must remain on the source edge so an
-        // adjacent unpromoted surface cannot develop a crack.
-        linear
-    };
+    // Zero on surface boundaries and UV seams: they must remain on the source
+    // edge so an adjacent unpromoted surface cannot develop a crack.
+    let curved = linear.lerp((projected_a + projected_b) * 0.5, 0.75 * curve);
     let normal = (na + nb).normalize_or_zero();
     let (bone_indices, weights, weight_count) = blend_gpu_influences(a, b);
-    let (jiggle_region, jiggle_weight, jiggle_coord) = match (a.jiggle_region, b.jiggle_region) {
-        (ra, rb) if ra == rb => (
-            ra,
-            (a.jiggle_weight + b.jiggle_weight) * 0.5,
-            (a.jiggle_coord + b.jiggle_coord) * 0.5,
-        ),
-        (u32::MAX, rb) => (rb, b.jiggle_weight * 0.5, b.jiggle_coord),
-        (ra, u32::MAX) => (ra, a.jiggle_weight * 0.5, a.jiggle_coord),
-        (ra, _) if a.jiggle_weight >= b.jiggle_weight => {
-            (ra, a.jiggle_weight * 0.5, a.jiggle_coord)
-        }
-        (_, rb) => (rb, b.jiggle_weight * 0.5, b.jiggle_coord),
+    let (jiggle_region, jiggle_weight) = match (a.jiggle_region, b.jiggle_region) {
+        (ra, rb) if ra == rb => (ra, (a.jiggle_weight + b.jiggle_weight) * 0.5),
+        (u32::MAX, rb) => (rb, b.jiggle_weight * 0.5),
+        (ra, u32::MAX) => (ra, a.jiggle_weight * 0.5),
+        (ra, _) if a.jiggle_weight >= b.jiggle_weight => (ra, a.jiggle_weight * 0.5),
+        (_, rb) => (rb, b.jiggle_weight * 0.5),
     };
     Ghoul2GpuVertex {
         position: curved.to_array(),
@@ -167,7 +157,7 @@ pub(in crate::cgame::player_presenter) fn promoted_midpoint(
         weight_count,
         jiggle_region,
         jiggle_weight,
-        jiggle_coord,
+        jiggle_slope: 0,
     }
 }
 
@@ -232,6 +222,15 @@ fn subdivide_weighted(
         })
         .collect::<Vec<_>>();
 
+    // Corners shared with the flat surroundings. Rounding starts one ring inside
+    // them, so the promoted area does not bulge out of its rim.
+    let mut rim = vec![false; source_vertices.len()];
+    for (triangle, _) in triangles.iter().zip(&core).filter(|(_, core)| !**core) {
+        for &index in triangle {
+            rim[index as usize] = true;
+        }
+    }
+
     let mut vertices = source_vertices.to_vec();
     let mut edges = HashMap::<(u32, u32), u32>::new();
     for (&key, users) in &edge_triangles {
@@ -247,9 +246,13 @@ fn subdivide_weighted(
         ) else {
             continue;
         };
-        let curve_position = users.len() == 2 && users.iter().all(|&index| core[index]);
+        let curve = if users.len() == 2 && users.iter().all(|&index| core[index]) {
+            [a, b].iter().map(|&index| if rim[index as usize] { 0.0 } else { 0.5 }).sum()
+        } else {
+            0.0
+        };
         let index = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
-        vertices.push(promoted_midpoint(&va, &vb, curve_position));
+        vertices.push(promoted_midpoint(&va, &vb, curve));
         edges.insert(key, index);
     }
 
@@ -305,7 +308,44 @@ pub(in crate::cgame::player_presenter) struct BodyBake<'a> {
 }
 
 /// Promoted triangles stay within this multiple of the authored count.
-const PROMOTION_BUDGET: usize = 3;
+const PROMOTION_BUDGET: usize = 4;
+/// Units over which the wanted detail falls from full to none past the moving area.
+const DETAIL_FALLOFF: f32 = 6.0;
+
+/// Spread `weights` along the mesh so the first pass reaches past the moving
+/// area and the density steps down gradually.
+fn spread_detail(vertices: &[Ghoul2GpuVertex], indices: &[u32], weights: &[f32]) -> Vec<f32> {
+    let mut edges = indices
+        .chunks_exact(3)
+        .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+        .map(|(a, b)| (a.min(b) as usize, a.max(b) as usize))
+        .collect::<Vec<_>>();
+    edges.sort_unstable();
+    edges.dedup();
+    let edges = edges
+        .into_iter()
+        .map(|(a, b)| {
+            let length = Vec3::from_array(vertices[a].position).distance(Vec3::from_array(vertices[b].position));
+            (a, b, length / DETAIL_FALLOFF)
+        })
+        .collect::<Vec<_>>();
+    let mut detail = weights.to_vec();
+    loop {
+        let mut changed = false;
+        for &(a, b, loss) in &edges {
+            for (from, to) in [(a, b), (b, a)] {
+                let reached = detail[from] - loss;
+                if reached > detail[to] + 0.001 {
+                    detail[to] = reached;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return detail;
+        }
+    }
+}
 
 /// Up to two local passes where the surface jiggles or was resized. Motion
 /// bindings are only interpolated, never expanded or reweighted by size.
@@ -323,21 +363,89 @@ fn promote_mesh(
     }
     let budget = indices.len().saturating_mul(PROMOTION_BUDGET);
     // Dense or widely selected surfaces narrow each pass to its peak.
-    let split = |vertices: &[Ghoul2GpuVertex], indices: &[u32], widest: f32| {
-        let weights = vertices.iter().map(&weight).collect::<Vec<_>>();
+    let split = |vertices: &[Ghoul2GpuVertex], indices: &[u32], widest: f32, weights: &[f32]| {
         std::iter::successors(Some(widest), |threshold| Some(threshold + 0.05))
             .take_while(|&threshold| threshold < 1.0)
-            .map(|threshold| subdivide_weighted(vertices, indices, threshold, &weights))
+            .map(|threshold| subdivide_weighted(vertices, indices, threshold, weights))
             .find(|(_, promoted)| promoted.len() <= budget)
             .filter(|(_, promoted)| promoted.len() > indices.len())
     };
-    let first = split(vertices, indices, 0.025)?;
+    let wanted = |vertices: &[Ghoul2GpuVertex]| vertices.iter().map(&weight).collect::<Vec<_>>();
+    let first = split(vertices, indices, 0.025, &spread_detail(vertices, indices, &wanted(vertices)))?;
     if lod_index == 0 {
-        if let Some(second) = split(&first.0, &first.1, 0.39) {
+        if let Some(second) = split(&first.0, &first.1, 0.39, &wanted(&first.0)) {
             return Some(second);
         }
     }
     Some(first)
+}
+
+/// Fill in how the jiggle weight changes around each moving vertex: the average
+/// over its triangles, shared by copies at one position so UV seams do not show.
+/// Open edges stay flat and match the neighbouring surface.
+fn write_jiggle_slopes(vertices: &mut [Ghoul2GpuVertex], front_indices: &[u32]) {
+    if vertices.iter().all(|vertex| vertex.jiggle_weight <= 0.0) {
+        return;
+    }
+    let mut groups = HashMap::<[i32; 3], u32>::new();
+    let group_of = vertices
+        .iter()
+        .map(|vertex| {
+            let next = groups.len() as u32;
+            *groups.entry(weld_key(vertex.position)).or_insert(next)
+        })
+        .collect::<Vec<_>>();
+    let mut slopes = HashMap::<(u32, u32), (Vec3, f32)>::new();
+    let mut edge_users = HashMap::<(u32, u32), u32>::new();
+    for triangle in front_indices.chunks_exact(3) {
+        let corners = [triangle[0], triangle[1], triangle[2]].map(|index| vertices[index as usize]);
+        let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|index| group_of[index as usize]);
+        for (a, b) in [(a, b), (b, c), (c, a)] {
+            if a != b {
+                *edge_users.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        let [pa, pb, pc] = corners.map(|corner| Vec3::from_array(corner.position));
+        let (ab, ac) = (pb - pa, pc - pa);
+        let normal = ab.cross(ac);
+        let twice_area = normal.length();
+        if twice_area < 1.0e-6 {
+            continue;
+        }
+        for (index, corner) in corners.iter().enumerate() {
+            let region = corner.jiggle_region;
+            // Once per region that moves this triangle.
+            if corner.jiggle_weight <= 0.0
+                || corners[..index].iter().any(|other| other.jiggle_region == region && other.jiggle_weight > 0.0)
+            {
+                continue;
+            }
+            let [wa, wb, wc] =
+                corners.map(|other| if other.jiggle_region == region { other.jiggle_weight } else { 0.0 });
+            // The weight's gradient in the triangle's plane, times twice its area.
+            let slope = (ac.cross(normal) * (wb - wa) + normal.cross(ab) * (wc - wa)) / twice_area;
+            for group in [a, b, c] {
+                let sum = slopes.entry((group, region)).or_default();
+                sum.0 += slope;
+                sum.1 += twice_area;
+            }
+        }
+    }
+    let mut open = vec![false; groups.len()];
+    for ((a, b), users) in edge_users {
+        if users == 1 {
+            open[a as usize] = true;
+            open[b as usize] = true;
+        }
+    }
+    for (vertex, &group) in vertices.iter_mut().zip(&group_of) {
+        if vertex.jiggle_weight <= 0.0 || open[group as usize] {
+            continue;
+        }
+        if let Some((slope, area)) = slopes.get(&(group, vertex.jiggle_region)) {
+            vertex.jiggle_slope = Ghoul2GpuVertex::pack_jiggle_slope((*slope / *area).to_array());
+        }
+    }
 }
 
 fn size_displacement(field: &SizeField, profile: &JiggleProfile, vertex: &Ghoul2GpuVertex, near: &mut Vec<(f32, u32)>) -> Vec3 {
@@ -440,9 +548,11 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
             .map(|index| gpu_vertex_from_glm(surface, index, jiggle_profile, lod_index))
             .collect::<Result<Vec<_>, _>>()
     };
-    let base_vertices = Arc::new(gpu_vertices(surface)?);
     let cpu_indices = append_surface_indices(surface, two_sided)?;
     let front = &cpu_indices[..surface.triangles.len() * 3];
+    let mut base_vertices = gpu_vertices(surface)?;
+    write_jiggle_slopes(&mut base_vertices, front);
+    let base_vertices = Arc::new(base_vertices);
 
     // Same surface before the size sliders moved it, if they did.
     let unsized_surface = body.size.and_then(|(field, glm)| {
@@ -464,13 +574,7 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
             if unsized_surface.is_some()
                 || profile.gpu_supported() && profile.affects_surface(lod_index, surface.surface_index) =>
         {
-            let motion = |vertex: &Ghoul2GpuVertex| {
-                if vertex.jiggle_region == u32::MAX {
-                    0.0
-                } else {
-                    profile.promotion_weight(vertex.jiggle_region, vertex.jiggle_weight, vertex.position[2])
-                }
-            };
+            let motion = |vertex: &Ghoul2GpuVertex| vertex.jiggle_weight;
             if let Some((field, before)) = unsized_surface {
                 let source = gpu_vertices(before)?;
                 let near = std::cell::RefCell::new(Vec::new());
@@ -493,7 +597,8 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
     let sized = unsized_surface.is_some() && promoted.is_some();
     // Append mirrored triangles after promotion for the rare two-sided
     // material, so both windings share the new vertices.
-    let promoted = promoted.map(|(vertices, mut indices)| {
+    let promoted = promoted.map(|(mut vertices, mut indices)| {
+        write_jiggle_slopes(&mut vertices, &indices);
         if two_sided {
             for base in (0..indices.len()).step_by(3) {
                 indices.extend_from_slice(&[indices[base], indices[base + 2], indices[base + 1]]);
@@ -522,7 +627,7 @@ pub(in crate::cgame::player_presenter) fn build_gpu_mesh_source(
     let cpu_indices = Arc::new(cpu_indices);
     let (key, vertices, indices) = match promoted {
         Some((vertices, indices)) => (
-            Arc::<str>::from(format!("{base_key}#promoted_v2")),
+            Arc::<str>::from(format!("{base_key}#promoted_v3")),
             Arc::new(vertices),
             Arc::new(indices),
         ),
@@ -707,6 +812,23 @@ mod promotion_tests {
         assert!(local.0[vertices.len()..].iter().all(|v| !border(v.position)));
         assert!(promote_mesh(&vertices, &indices, 2, middle).is_none());
         assert!(promote_mesh(&vertices, &indices, 0, |_| 0.0).is_none());
+    }
+
+    #[test]
+    fn jiggle_slope_tilts_the_normal_like_the_moved_surface() {
+        let (mut vertices, indices) = grid(9);
+        for vertex in &mut vertices {
+            vertex.jiggle_region = 0;
+            vertex.jiggle_weight = 0.1 + 0.05 * vertex.position[0];
+        }
+        write_jiggle_slopes(&mut vertices, &indices);
+        let slope = vertices[40].unpacked_jiggle_slope();
+        assert!((slope[0] - 0.05).abs() < 0.002 && slope[1].abs() < 0.002 && slope[2].abs() < 0.002);
+        assert_eq!(vertices[0].jiggle_slope, 0); // open edge
+        // Moving along -Y by 2 * weight turns the plane y = 0 into y = -2w(x).
+        let tilted = Ghoul2GpuVertex::jiggle_tilt([0.0, -1.0, 0.0], [0.0, -2.0, 0.0], slope);
+        let expected = Vec3::new(-0.1, -1.0, 0.0).normalize();
+        assert!(Vec3::from_array(tilted).distance(expected) < 0.005, "{tilted:?}");
     }
 }
 

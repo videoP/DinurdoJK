@@ -1335,6 +1335,12 @@ impl Renderer {
             let entry = bounds.entry(model.entity_num).or_insert((min,max));
             entry.0 = entry.0.min(min); entry.1 = entry.1.max(max);
         }
+        for prop in self.dynamic_model_renderer.static_prop_frame.iter().flat_map(|props| props.visible_surfaces())
+            .filter(|prop| entities.is_none_or(|e| e.contains(&prop.surface.entity_num))) {
+            let (min,max) = (Vec3::from_array(prop.bounds.0),Vec3::from_array(prop.bounds.1));
+            let entry = bounds.entry(prop.surface.entity_num).or_insert((min,max));
+            entry.0 = entry.0.min(min); entry.1 = entry.1.max(max);
+        }
         let Some(world)=self.world.as_mut() else {return;};
         let mut masks_changed=false;
         let mut rendered_faces=0u32;

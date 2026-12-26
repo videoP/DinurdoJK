@@ -30,10 +30,17 @@ impl App {
         self.publish_ui();
     }
 
+    pub(in crate::app) fn set_draw_slicks(&mut self, enabled: bool) {
+        self.video.draw_slicks = enabled;
+        self.sync_debug_volumes();
+        self.console_status = format!("DRAW SLICKS: {}", if enabled { "ON" } else { "OFF" });
+    }
+
     pub(in crate::app) fn sync_debug_volumes(&mut self) {
         self.render_command(RenderCommand::SetDebugVolumes {
             triggers: self.video.draw_triggers,
             clips: self.video.draw_clip_brushes,
+            slicks: self.video.draw_slicks,
         });
         self.publish_ui();
     }
@@ -138,6 +145,13 @@ impl App {
 
     pub(in crate::app) fn set_puddle_scatter(&mut self, amount: f32) {
         self.video.puddle_scatter = amount.clamp(0.0, 1.0);
+        self.sync_post_effects();
+        self.mark_config_dirty();
+        self.publish_ui();
+    }
+
+    pub(in crate::app) fn set_rain_surface_beads(&mut self, mode: u8) {
+        self.video.rain_surface_beads = mode.min(2);
         self.sync_post_effects();
         self.mark_config_dirty();
         self.publish_ui();
@@ -1048,6 +1062,7 @@ impl App {
             acid_rain_fog: self.video.acid_rain_fog,
             acid_rain_fumes: self.video.acid_rain_fumes,
             rain_glass: self.video.rain_glass,
+            rain_surface_beads: self.video.rain_surface_beads,
             snow_drift: self.video.snow_drift,
             snow_fog: self.video.snow_fog,
             snow_ground: self.video.snow_ground,
@@ -1455,21 +1470,9 @@ impl App {
                 );
             }
             ui::VIDEO_ROW_MODERN_SABERS => {
-                self.video.modern_sabers = !self.video.modern_sabers;
-                if let Some(session) = self.game_session.as_mut() {
-                    session
-                        .weapon_fx
-                        .set_modern_sabers(self.video.modern_sabers);
-                }
-                self.mark_config_dirty();
-                self.console_status = format!(
-                    "MODERN SABER RENDERING: {}",
-                    if self.video.modern_sabers {
-                        "ON"
-                    } else {
-                        "OFF (OPENJK)"
-                    }
-                );
+                let styles = crate::fx::system::SABER_STYLES.len() as i32 + 1;
+                let style = (i32::from(self.video.modern_sabers) + direction).rem_euclid(styles);
+                let _ = self.set_console_cvar("r_modernSabers", &style.to_string());
             }
             ui::VIDEO_ROW_SABER_CORE_MODE => {
                 let mode = (self.video.saber_core_mode as i32 + direction).rem_euclid(4);
@@ -1814,6 +1817,7 @@ impl App {
                     }
                 );
             }
+            ui::VIDEO_ROW_DRAW_SLICKS => self.set_draw_slicks(!self.video.draw_slicks),
             ui::VIDEO_ROW_DRAW_ENTITIES => {
                 self.set_draw_entities(!self.video.draw_entities);
                 self.console_status = format!(

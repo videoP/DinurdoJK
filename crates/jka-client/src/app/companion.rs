@@ -381,7 +381,8 @@ impl App {
         }
 
         let ctx = companion.egui_ctx.clone();
-        let raw_input = companion.egui_state.take_egui_input(companion.window.as_ref());
+        let mut raw_input = companion.egui_state.take_egui_input(companion.window.as_ref());
+        crate::app::slider_wheel::begin(&ctx, &mut raw_input);
         // Consume the dirty bit for this build. Interactions that happen while
         // constructing the frame may set it again to request one follow-up frame.
         companion.repaint_requested = false;
@@ -391,7 +392,11 @@ impl App {
             shapes,
             pixels_per_point,
             ..
-        } = ctx.run_ui(raw_input, |ui| self.build_companion_ui(ui, &mut companion));
+        } = ctx.run_ui(raw_input, |ui| {
+            self.build_companion_ui(ui, &mut companion);
+            crate::app::slider_wheel::outline(ui.ctx());
+        });
+        crate::app::slider_wheel::end(&ctx, &platform_output);
         companion
             .egui_state
             .handle_platform_output(companion.window.as_ref(), platform_output);

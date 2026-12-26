@@ -97,7 +97,7 @@ fn probe(
         if let Some(stomach) = stomach {
             for surface in &glm.lods[0].surfaces {
                 for (i, vertex) in surface.vertices.iter().enumerate() {
-                    let (region, weight, _) =
+                    let (region, weight) =
                         profile.gpu_vertex_binding(0, surface.surface_index, i);
                     if region as usize == stomach && weight > 0.01 {
                         selected.push((vertex.position[2], weight));

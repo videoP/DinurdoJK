@@ -52,6 +52,10 @@ pub(in crate::renderer) fn live_csm_region(
             for vertex in model.vertices.iter() {let p=Vec3::from_array(vertex.position);min=min.min(p);max=max.max(p);}
             if min.is_finite() {add_box(min.to_array(),max.to_array());}
         }
+        for prop in renderer.static_prop_frame.iter().flat_map(|props| props.visible_surfaces())
+            .filter(|prop| entities.is_none_or(|e| e.contains(&prop.surface.entity_num))) {
+            add_box(prop.bounds.0, prop.bounds.1);
+        }
     }
     if !low.is_finite() {return [1.0,1.0,-1.0,-1.0];}
     let pad=0.02;

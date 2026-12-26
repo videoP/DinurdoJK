@@ -15,10 +15,7 @@ pub mod demo_bloom;
 pub mod embers;
 pub mod lava_embers;
 pub(in crate::renderer) mod saber_sparks;
-pub mod heat_haze;
 mod jet;
-pub use heat_haze::lava::{enabled as lava_haze_enabled, set_enabled as set_lava_haze_enabled,
-    debug_mode as lava_haze_debug_mode, set_debug_mode as set_lava_haze_debug_mode};
 pub mod local_post;
 pub mod volume;
 use brush_collision::{BrushCapture, CaptureEncode, CapturePipeline};
@@ -202,12 +199,8 @@ pub(in crate::renderer) struct NinjaFireState {
     ember_compute_failed: bool,
     spark_curl: Option<wgpu::TextureView>,
     spark_curl_failed: bool,
-    /// 1 / RMS of the TilingCurl64 xy lanes (heat haze normalisation).
-    spark_curl_inv_rms: f32,
-    /// r_ninjaFireHeatHaze resources, created on first use.
-    heat_haze: Option<heat_haze::HeatHaze>,
-    heat_haze_failed: bool,
-    lava_haze: heat_haze::lava::LavaHazeState,
+    /// The flame layer could not be drawn after the heat haze.
+    late_composite_failed: bool,
     /// This frame the flame composite moves from the world pass to the HDR
     /// post point, after the heat haze has refracted the background.
     composite_after_haze: bool,
@@ -319,8 +312,8 @@ struct FlameGpu {
     shader: SlangSource,
     /// Heterogeneous-volume presentation (shared HVOL live shading).
     volume: Option<volume::SmokeVolume>,
-    /// Heat haze gather/apply pipelines, built on first use.
-    haze: Option<heat_haze::HazePipelines>,
+    /// Adds the hot air over the flames to the heat haze, built on first use.
+    haze: Option<wgpu::RenderPipeline>,
 }
 
 /// A pop field's GPU resources without its per-pop CPU state.
@@ -337,6 +330,8 @@ struct FlameDraw {
     brush_capture: BrushCapture,
     body_placement_offset: Option<Vec3>,
     simulated_centre_cm: Vec3,
+    /// Box around the flame quad and the hot air above it, in map units.
+    haze_box: (Vec3, Vec3),
     airflow: FlameAirflow,
     /// Turret embers emitted by this source (r_ninjaFireEmbers).
     embers: Option<ParticlePool>,
@@ -752,8 +747,8 @@ impl NinjaFireState {
     /// Decide, before the world pass, whether the flame composite waits for
     /// the heat haze at the HDR post point this frame.
     pub(in crate::renderer) fn plan_heat_haze(&mut self, use_post: bool) {
-        self.composite_after_haze = use_post && crate::ninja_fire_debug::heat_haze() && !self.heat_haze_failed
-            && self.spark_curl.is_some() && self.local_post.is_some() && self.local_post_ready;
+        self.composite_after_haze = use_post && crate::ninja_fire_debug::heat_haze() && !self.late_composite_failed
+            && self.local_post.is_some() && self.local_post_ready;
     }
 
     pub(in crate::renderer) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -1027,22 +1022,13 @@ impl Renderer {
         if embers_enabled || sparks_wanted {
             self.ensure_ninja_ember_compute();
         }
-        // The heat haze shares the sparks' TilingCurl64 as its noise.
-        let haze_wanted = crate::ninja_fire_debug::heat_haze() && !self.ninja_fire.heat_haze_failed;
-        if !crate::ninja_fire_debug::heat_haze() {
-            // Release the render-size scratch while the haze is off.
-            self.ninja_fire.heat_haze = None;
-        }
-        if ((sparks_wanted && self.ninja_fire.ember_compute.is_some()) || haze_wanted)
+        if sparks_wanted && self.ninja_fire.ember_compute.is_some()
             && self.ninja_fire.spark_curl.is_none() && !self.ninja_fire.spark_curl_failed
         {
             match self.load_ninja_spark_curl() {
-                Ok((curl, inv_rms)) => {
-                    self.ninja_fire.spark_curl = Some(curl);
-                    self.ninja_fire.spark_curl_inv_rms = inv_rms;
-                }
+                Ok(curl) => self.ninja_fire.spark_curl = Some(curl),
                 Err(error) => {
-                    log::warn!("[NINJA FIRE] Burning Man sparks and heat haze unavailable ({error})");
+                    log::warn!("[NINJA FIRE] Burning Man sparks unavailable ({error})");
                     self.ninja_fire.spark_curl_failed = true;
                 }
             }
@@ -1420,6 +1406,15 @@ impl Renderer {
                         draw.bindings = Some((depth.clone(), group));
                     }
                     let centre = draw.simulated_centre_cm / CM_PER_MAP_UNIT;
+                    let half_width = right * (0.5 * plane.width_cm / CM_PER_MAP_UNIT);
+                    let half_height = plane_up * (0.5 * plane.height_cm / CM_PER_MAP_UNIT);
+                    // The haze quad rises HAZE_RISE above the flame quad.
+                    let (bottom, top) = (centre - half_height, centre + half_height * (1.0 + 2.0 * HAZE_RISE));
+                    let corners = [bottom - half_width, bottom + half_width, top - half_width, top + half_width];
+                    draw.haze_box = (
+                        corners.into_iter().fold(Vec3::INFINITY, Vec3::min) - Vec3::splat(4.0),
+                        corners.into_iter().fold(Vec3::NEG_INFINITY, Vec3::max) + Vec3::splat(4.0),
+                    );
                     let uniform = FlameUniform {
                         view_proj: view_proj.to_cols_array_2d(),
                         centre: centre.extend(0.0).to_array(),
@@ -1513,101 +1508,77 @@ impl Renderer {
         if !keep { self.ninja_fire.jets = None; }
     }
 
-    fn load_ninja_spark_curl(&self) -> Result<(wgpu::TextureView, f32), String> {
+    fn load_ninja_spark_curl(&self) -> Result<wgpu::TextureView, String> {
         let mut search = super::AssetSearchPath::open_game(&self.base, self.detail_texture_game.as_deref())
             .map_err(|error| error.to_string())?;
         let bytes = search.read(embers::SPARK_CURL_QPATH, embers::SPARK_CURL_BYTES)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("required local vector field missing: {}", embers::SPARK_CURL_QPATH))?;
         let rgba16f = embers::curl_rgba16f(&bytes.bytes)?;
-        let view = embers::curl_texture(&self.device, &self.queue, "Ninja Burning Man TilingCurl64", 64, &rgba16f)?;
-        Ok((view, heat_haze::curl_inv_rms(&bytes.bytes)))
+        embers::curl_texture(&self.device, &self.queue, "Ninja Burning Man TilingCurl64", 64, &rgba16f)
+    }
+}
+
+/// Share of the flame quad's height the hot air rises above it (HAZE_RISE in the shader).
+const HAZE_RISE: f32 = 0.5;
+
+/// The flames' part of the heat haze (r_ninjaFireHeatHaze).
+impl NinjaFireState {
+    /// Whether the flame layer waits for the haze this frame. Asked once.
+    pub(in crate::renderer) fn take_haze_composite(&mut self) -> bool {
+        std::mem::take(&mut self.composite_after_haze)
     }
 
-    /// r_ninjaFireHeatHaze on the HDR scene before post: refract the
-    /// background over the drawn surface-flame quads only, then composite the
-    /// flame layer on top so the flame itself stays sharp. Takes disjoint
-    /// renderer fields: the frame's SMAA target keeps `self` mutably borrowed
-    /// where this runs.
-    pub(in crate::renderer) fn encode_ninja_fire_heat_haze(
-        fire: &mut NinjaFireState,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        scene: &wgpu::TextureView,
-        scene_texture: &wgpu::Texture,
-    ) {
-        if !std::mem::take(&mut fire.composite_after_haze) {
-            return;
-        }
-        Self::encode_heat_haze_passes(fire, device, queue, encoder, scene, scene_texture);
-        // The world pass skipped the flame this frame; it must always land.
-        if let Some(local) = fire.local_post.as_mut() {
-            if let Err(error) = local.draw_onto_scene(device, encoder, scene, scene_texture.format()) {
-                log::warn!("[NINJA FIRE] Heat haze unavailable ({error})");
-                fire.heat_haze_failed = true;
-            }
+    /// Lands the flame layer the world pass left out, on top of the moved background.
+    pub(in crate::renderer) fn composite_after_haze(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
+        scene: &wgpu::TextureView, format: wgpu::TextureFormat) {
+        if let Some(Err(error)) = self.local_post.as_mut().map(|local| local.draw_onto_scene(device, encoder, scene, format)) {
+            log::warn!("[NINJA FIRE] Composite after the heat haze unavailable ({error})");
+            self.late_composite_failed = true;
         }
     }
 
-    fn encode_heat_haze_passes(
-        fire: &mut NinjaFireState,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        scene: &wgpu::TextureView,
-        scene_texture: &wgpu::Texture,
-    ) {
-        let scene_format = scene_texture.format();
-        let scene_size = [scene_texture.width(), scene_texture.height()];
-        if fire.heat_haze_failed {
-            return;
+    /// Surface presets whose flames `draw_fields` draws this frame.
+    fn hazing(&self) -> impl Iterator<Item = &FlameGpu> {
+        FlamePreset::ALL.into_iter().zip(&self.slots).filter_map(|(preset, slot)| slot.gpu.as_ref()
+            .filter(|gpu| gpu.volume.is_none() && self.draining_or_emitting(preset)))
+    }
+
+    /// Screen area of the hot air over all drawn flames.
+    pub(in crate::renderer) fn haze_bounds(&self, view_proj: Mat4) -> Option<super::heat_haze::ScreenRect> {
+        super::heat_haze::ScreenRect::of_boxes(self.hazing().flat_map(|gpu| &gpu.fields)
+            .filter(|draw| draw.bindings.is_some()).map(|draw| draw.haze_box), view_proj)
+    }
+
+    pub(in crate::renderer) fn ensure_haze_pipelines(&mut self, device: &wgpu::Device, shared_layout: &wgpu::BindGroupLayout) -> Result<(), String> {
+        for gpu in self.slots.iter_mut().filter_map(|slot| slot.gpu.as_mut())
+            .filter(|gpu| gpu.volume.is_none() && gpu.haze.is_none() && gpu.fields.iter().any(|draw| draw.bindings.is_some())) {
+            let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Ninja flame heat haze"),
+                bind_group_layouts: &[Some(&gpu.layout), None, Some(shared_layout)],
+                immediate_size: 0,
+            });
+            let pipeline = super::heat_haze::source_pipeline(device, "Ninja flame heat haze", &layout,
+                (&gpu.shader.vertex(device, "haze_vertex"), "haze_vertex"),
+                (&gpu.shader.fragment(device, "haze_gather"), "haze_gather"), &[]);
+            resolve_scopes(memory, validation)?;
+            gpu.haze = Some(pipeline);
         }
-        let (Some(local), Some(curl)) = (fire.local_post.as_ref(), fire.spark_curl.as_ref()) else { return };
-        if fire.heat_haze.is_none() {
-            match heat_haze::HeatHaze::new(device) {
-                Ok(haze) => fire.heat_haze = Some(haze),
-                Err(error) => {
-                    log::warn!("[NINJA FIRE] Heat haze unavailable ({error})");
-                    fire.heat_haze_failed = true;
-                    return;
-                }
+        Ok(())
+    }
+
+    /// Adds the flames' hot air to the vectors; group 2 is already bound.
+    pub(in crate::renderer) fn draw_haze(&self, pass: &mut wgpu::RenderPass<'_>) {
+        for gpu in self.hazing() {
+            let Some(pipeline) = &gpu.haze else { continue; };
+            pass.set_pipeline(pipeline);
+            for (_, group) in gpu.fields.iter().filter_map(|draw| draw.bindings.as_ref()) {
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..6, 0..1);
             }
         }
-        let haze = fire.heat_haze.as_mut().expect("heat haze initialized");
-        // Same selection as `draw_fields`: drawn surface presets only.
-        let burning: Vec<PlayerEffect> = fire.players.iter().filter(|fire| fire.burns()).map(|fire| fire.effect).collect();
-        let promoted_smoke = fire.scene.as_ref().is_some_and(|scene| !scene.promoted_smoke.is_empty());
-        let drawn = |preset: FlamePreset| !preset.body_driven()
-            || burning.iter().any(|effect| effect.presets().contains(&preset))
-            || (preset == PROMOTED_SMOKE_PRESET && promoted_smoke);
-        let mut any = false;
-        for (preset, slot) in FlamePreset::ALL.into_iter().zip(&mut fire.slots) {
-            let Some(gpu) = slot.gpu.as_mut()
-                .filter(|gpu| gpu.volume.is_none() && drawn(preset)
-                    && gpu.fields.iter().any(|draw| draw.bindings.is_some())) else {
-                continue;
-            };
-            if let Err(error) = gpu.ensure_haze_pipelines(device, &haze.layout, scene_format) {
-                log::warn!("[NINJA FIRE] Heat haze unavailable ({error})");
-                fire.heat_haze_failed = true;
-                return;
-            }
-            any = true;
-        }
-        if !any {
-            return;
-        }
-        haze.prepare(
-            device, queue, scene, scene_size, local.layer(), local.size(),
-            curl, fire.spark_curl_inv_rms, fire.time,
-        );
-        let fields = FlamePreset::ALL.into_iter().zip(&fire.slots)
-            .filter_map(|(preset, slot)| slot.gpu.as_ref().filter(|gpu| gpu.volume.is_none() && drawn(preset)))
-            .filter_map(|gpu| gpu.haze.as_ref().map(|pipelines| (pipelines, &gpu.fields)))
-            .flat_map(|(pipelines, fields)| fields.iter()
-                .filter_map(move |draw| draw.bindings.as_ref().map(|(_, group)| (pipelines, group))));
-        haze.encode(encoder, scene, fields);
     }
 }
 
@@ -1921,6 +1892,7 @@ impl FlameDraw {
             brush_capture: BrushCapture::default(),
             body_placement_offset: None,
             simulated_centre_cm: Vec3::ZERO,
+            haze_box: (Vec3::ZERO, Vec3::ZERO),
             airflow: FlameAirflow::default(),
             embers: None,
             sparks: None,

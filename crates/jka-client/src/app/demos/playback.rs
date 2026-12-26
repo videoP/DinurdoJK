@@ -504,6 +504,7 @@ impl GameSession {
         self.fx_blades = Arc::new(Vec::new());
         self.fx_surfaces = Arc::new(Vec::new());
         self.dynamic_models = Arc::new(Vec::new());
+        self.static_props = None;
         self.inline_models = Arc::new(Vec::new());
         self.clear_event_stats();
     }
@@ -1925,6 +1926,8 @@ impl App {
             // (its frames do not carry the impostor list).
             playback.entity_presenter.set_static_impostor_pass(
                 crate::renderer::static_impostors_ready() && !studio_scene);
+            // Render Studio copies the plain surface list, so it needs the props in it.
+            playback.entity_presenter.set_static_prop_buffer(self.video.static_md3_buffer && !studio_scene);
             playback.entity_presenter.set_md3_lod_settings(
                 ghoul2_view, self.video.lod_scale, self.video.ghoul2_lod_bias,
                 self.video.md3_auto_lod, self.video.md3_lod_debug,
@@ -2466,6 +2469,7 @@ impl App {
                     }
                     crate::fx::system::FxDraw::Line { .. }
                     | crate::fx::system::FxDraw::Lightning { .. }
+                    | crate::fx::system::FxDraw::SaberBeam { .. }
                     | crate::fx::system::FxDraw::Rope { .. } => playback.client_perf.fx_lines += 1,
                     crate::fx::system::FxDraw::Quad { .. } => playback.client_perf.fx_quads += 1,
                     crate::fx::system::FxDraw::Mesh { .. }

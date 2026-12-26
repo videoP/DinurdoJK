@@ -36,6 +36,7 @@ impl Renderer {
             &self.shadow_resources.tidewater_receiver,
             &self.shadow_resources.water_caustics,
             &self.shadow_resources.snow_melt_view,
+            self.shadow_resources.rain_beads.as_ref().unwrap_or(&self.shadow_resources.snow_melt_fallback),
         );
         if let Some(rt) = self.ray_traced_shadows.as_mut() {
             rt.receiver_bind_group = create_rt_receiver_bind_group(
@@ -55,6 +56,10 @@ impl Renderer {
         frame_time: f32,
         camera_position: Vec3,
     ) -> bool {
+        if self.weather.rain.surface_beads == 2 && self.shadow_resources.rain_beads.is_none() {
+            self.shadow_resources.rain_beads = Some(weather::rain_beads::create_tile(&self.device, &self.queue));
+            self.rebuild_weather_surface_receiver_bind_group();
+        }
         self.weather
             .rain
             .advance_surface_wetness(frame_time, camera_position.to_array())

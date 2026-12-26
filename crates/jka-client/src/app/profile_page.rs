@@ -19,6 +19,7 @@ use crate::ui::color_picker::{self, Part};
 use crate::ui::flex::{contains, Bounds};
 use crate::ui::kit::{EditResult, FieldEdit, FieldView, ScrollDrag, Scrollbar, Tone};
 use crate::ui::profile_page::{Align, HitId, ProfileView, Widget};
+use jka_assets::body_shape::procedural::BodyArea;
 use std::time::Instant;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -29,6 +30,8 @@ pub(in crate::app) const SECTION_FORCE: usize = 2;
 pub(in crate::app) const SECTION_EMOTES: usize = 5;
 const TABS: [(usize, &str); 3] = [(SECTION_LOOK, "LOOK"), (SECTION_FORCE, "FORCE"), (SECTION_EMOTES, "EMOTES")];
 const STATUS_SECS: f32 = 4.0;
+/// A slider turned with the wheel applies after this pause.
+const WHEEL_REST: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum FieldId {
@@ -75,6 +78,16 @@ pub(in crate::app) enum SliderId {
     BreastShape,
     Height,
     Age,
+    /// Viewer settings for every character, not part of this body.
+    JiggleStrength(JigglePart),
+    JiggleFirmness(JigglePart),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) enum JigglePart {
+    Breast,
+    Glute,
+    Stomach,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +118,11 @@ pub(in crate::app) enum Action {
     CosmeticStep(u8, i32),
     CosmeticSet(u8, Option<u32>),
     ResetBody,
+    /// A part's two bits of `r_jigglePhysics`.
+    JiggleWho(JigglePart, u8),
+    JiggleAllOff,
+    /// `r_jiggleOtherPlayers`.
+    JiggleOthers(u8),
     ForceModelMode(u8),
     ForceModelStep(u8, i32),
     ForceModelSet(u8, String),
@@ -202,6 +220,16 @@ pub(in crate::app) struct ProfilePageUi {
     scrollbars: Vec<(ListId, Scrollbar)>,
     picker: Option<PickerDrag>,
     stage_drag: Option<StageDrag>,
+    /// The slider the wheel changes, picked by clicking it or the body.
+    selected: Option<SliderId>,
+    /// The body part clicked to select it.
+    selected_area: Option<BodyArea>,
+    /// Body parts tinted in the preview.
+    pub(in crate::app) highlight: Vec<BodyArea>,
+    /// A wheel change waiting for the wheel to rest (body remeshes are costly).
+    wheel: Option<(SliderId, f32, Instant)>,
+    /// Part of a notch from a fine-grained wheel.
+    wheel_rest: f32,
     /// Last slider-label click, for double-click reset.
     label_click: Option<(SliderId, Instant)>,
     /// A slider value being typed into its value box.
@@ -508,6 +536,8 @@ impl App {
             popup: b.popup,
             tips: if tooltip_ok { std::mem::take(&mut b.tips) } else { Vec::new() },
             drag: ui.drag.map(|d| d.hit),
+            selected: ui.selected.and_then(|id| b.actions.iter().position(|a| *a == Action::Slider(id)))
+                .map(|hit| hit as HitId),
         };
         ui.actions = std::mem::take(&mut b.actions);
         ui.lists = std::mem::take(&mut b.lists);
@@ -622,10 +652,16 @@ impl App {
     pub(in crate::app) fn tick_profile_page(&mut self) {
         let now = Instant::now();
         let visible = self.profile_page_visible();
+        if !visible || self.profile_page.wheel.is_some_and(|(_, _, at)| now.duration_since(at) >= WHEEL_REST) {
+            self.profile_commit_wheel();
+        }
         if !visible {
             let ui = &mut self.profile_page;
             if ui.active {
                 ui.active = false;
+                ui.selected = None;
+                ui.selected_area = None;
+                ui.highlight.clear();
                 ui.view = None;
                 ui.popup = None;
                 ui.focus = None;
@@ -740,6 +776,11 @@ impl App {
             self.profile_preview_key = None;
         }
         self.tick_profile_studio_camera(dt);
+        let highlight = self.profile_highlight_areas();
+        if self.profile_page.highlight != highlight {
+            self.profile_page.highlight = highlight;
+            self.profile_preview_key = None;
+        }
         let stage = self.profile_page.stage;
         let p = self.profile_page.pointer;
         let over_stage = self.profile_page.stage_drag.is_none()
@@ -852,7 +893,10 @@ impl App {
                     }
                     used = true;
                 }
-                if self.profile_page.stage_drag.take().is_some() {
+                if let Some(drag) = self.profile_page.stage_drag.take() {
+                    if !drag.moved {
+                        self.profile_stage_click(drag.start);
+                    }
                     used = true;
                 }
                 if used {
@@ -872,6 +916,7 @@ impl App {
     }
 
     fn profile_click(&mut self, p: [f32; 2]) -> bool {
+        self.profile_commit_wheel();
         let inside = contains(self.profile_page.region, p);
         // A click anywhere commits a focused field (its blur).
         let hit = self.profile_hit(p);
@@ -909,6 +954,7 @@ impl App {
         }
         match action {
             Action::Slider(id) => {
+                self.profile_select_slider(Some(id));
                 let track = self.profile_page.view.as_ref()
                     .and_then(|v| v.widgets.iter().find_map(|w| match w {
                         Widget::Slider { track, hit: h, .. } if *h == hit => Some(*track),
@@ -977,6 +1023,7 @@ impl App {
     /// Right/middle click: reset a slider or swatch, copy a model report, or
     /// (right only) lower a Force power.
     fn profile_alt_click(&mut self, p: [f32; 2], button: MouseButton) -> bool {
+        self.profile_commit_wheel();
         if button == MouseButton::Right && self.profile_force_right_click(p) {
             self.refresh_profile_view();
             self.publish_ui();
@@ -1028,6 +1075,10 @@ impl App {
             let steps = notches.abs().ceil() as usize * if list == ListId::Popup { 3 } else { 1 };
             let first = self.profile_page.scroll_mut(list);
             *first = if notches < 0.0 { first.saturating_add(steps) } else { first.saturating_sub(steps) };
+        } else if self.profile_page.drag.is_some() {
+            return true;
+        } else if !popup_open && contains(self.profile_page.stage, p) && self.profile_selected_shown() {
+            self.profile_wheel_slider(notches);
         } else if !popup_open && contains(self.profile_page.stage, p) {
             self.profile_preview_zoom = (self.profile_preview_zoom * (-notches * 0.12).exp()).clamp(0.45, 2.5);
             self.profile_studio_camera.target_zoom = self.profile_preview_zoom;
@@ -1213,7 +1264,79 @@ impl App {
         if let Some(staged) = self.profile_page.drag.filter(|d| d.id == id).and_then(|d| d.staged) {
             spec.value = staged;
         }
+        if let Some((_, staged, _)) = self.profile_page.wheel.filter(|(at, ..)| *at == id) {
+            spec.value = staged;
+        }
         spec
+    }
+
+    pub(super) fn profile_select_slider(&mut self, id: Option<SliderId>) {
+        self.profile_page.selected = id;
+        self.profile_page.selected_area = None;
+        self.profile_page.wheel_rest = 0.0;
+    }
+
+    /// The selected slider is on the page.
+    pub(super) fn profile_selected_shown(&self) -> bool {
+        self.profile_page.view.as_ref().is_some_and(|view| view.selected.is_some())
+    }
+
+    /// Turn the selected slider; `profile_commit_wheel` applies it.
+    fn profile_wheel_slider(&mut self, notches: f32) {
+        let Some(id) = self.profile_page.selected else { return };
+        self.profile_page.wheel_rest += notches;
+        let whole = self.profile_page.wheel_rest.trunc();
+        self.profile_page.wheel_rest -= whole;
+        if whole == 0.0 {
+            return;
+        }
+        self.profile_page.number = None;
+        let spec = self.profile_slider_shown(id);
+        // About fifty notches from end to end, never less than one step.
+        let step = spec.step * ((spec.max - spec.min) / (50.0 * spec.step)).round().max(1.0);
+        let value = ((spec.value + whole * step) / spec.step).round() * spec.step;
+        self.profile_page.wheel = Some((id, value.clamp(spec.min, spec.max), Instant::now()));
+    }
+
+    pub(super) fn profile_commit_wheel(&mut self) {
+        let Some((id, value, _)) = self.profile_page.wheel.take() else { return };
+        if (value - self.profile_slider_spec(id).value).abs() > f32::EPSILON {
+            self.profile_slider_set(id, value);
+        }
+    }
+
+    /// A click on the stage without a drag: select a slider of the body part
+    /// under it, the next one when that part is clicked again. Empty space
+    /// clears the selection, so the wheel zooms.
+    fn profile_stage_click(&mut self, p: [f32; 2]) {
+        if self.profile_selected_section != SECTION_LOOK || self.profile_page.look_others {
+            return;
+        }
+        let area = self.profile_pick_body(p);
+        let next = area.and_then(|area| {
+            let sliders = self.profile_area_sliders(area);
+            let at = sliders.iter().position(|id| Some(*id) == self.profile_page.selected);
+            sliders.get(at.map_or(0, |at| (at + 1) % sliders.len())).copied()
+        });
+        self.profile_select_slider(next);
+        self.profile_page.selected_area = area.filter(|_| next.is_some());
+    }
+
+    fn profile_pick_body(&self, p: [f32; 2]) -> Option<BodyArea> {
+        let (camera, view) = self.profile_view();
+        if view[2] < 2.0 || view[3] < 2.0 {
+            return None;
+        }
+        let ndc = glam::Vec3::new(2.0 * (p[0] - view[0]) / view[2] - 1.0, 1.0 - 2.0 * (p[1] - view[1]) / view[3], 0.5);
+        let point = camera.view_projection(view[2] as u32, view[3] as u32).inverse().project_point3(ndc);
+        let mut direction = crate::scene::jka_position((point - camera.position).normalize_or_zero().to_array());
+        let mut origin = crate::scene::jka_position(camera.position.to_array());
+        // The presenter posed the body in the preview's local frame.
+        if self.profile_page.scene.is_some() {
+            origin = self.profile_world_to_local(origin, false)?;
+            direction = self.profile_world_to_local(direction, true)?;
+        }
+        self.asset_preview_player_presenter.as_ref()?.pick_profile_body(origin, direction)
     }
 
     // ------------------------------------------------------------ actions --

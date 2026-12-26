@@ -2246,6 +2246,9 @@ pub struct VoicePlan {
 #[derive(Default)]
 pub struct VoiceProfiles(HashMap<String, CustomSoundProfile>);
 
+/// Sounds decoded ahead of their registration by the media worker.
+pub const PREDECODE_BATCH: usize = 64;
+
 impl VoicePlan {
     pub fn is_empty(&self) -> bool {
         self.ambient.is_empty() && self.npc_banks.is_empty() && self.clients.is_empty()
@@ -2284,6 +2287,9 @@ impl VoicePlan {
         let mut count = 0;
         for (index, line) in lines.iter().enumerate() {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) || !assets.preload_room() { break; }
+            if index % PREDECODE_BATCH == 0 {
+                assets.predecode(&lines[index..lines.len().min(index + PREDECODE_BATCH)], cancel);
+            }
             if line.iter().any(|path| assets.register(path).is_ok()) { count += 1; }
             progress(index + 1, lines.len());
         }

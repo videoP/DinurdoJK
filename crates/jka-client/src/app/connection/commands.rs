@@ -52,20 +52,24 @@ impl App {
         video: &crate::ui::VideoSettings,
         presenter: &mut crate::cgame::player_presenter::PlayerPresenter,
     ) {
+        // Two bits per part (female, male). Jiggle has its own solver, so
+        // r_physics does not gate it.
+        let who: [u8; 3] = std::array::from_fn(|part| (video.jiggle_physics >> (2 * part)) & 3);
         presenter.set_jiggle_config(
-            video.client_physics && video.jiggle_physics != 0,
-            video.jiggle_physics,
+            who != [0; 3],
             video.client_physics_hz,
             video.client_physics_max_substeps,
             crate::cgame::jiggle::JiggleTuning {
                 breast_amount: video.jiggle_breast_amount,
                 glute_amount: video.jiggle_glute_amount,
                 stomach_amount: video.jiggle_stomach_amount,
-                breast_looseness: video.jiggle_breast_looseness,
-                glute_looseness: video.jiggle_glute_looseness,
-                stomach_looseness: video.jiggle_stomach_looseness,
-                breast_size: video.jiggle_breast_size,
-                glute_size: video.jiggle_glute_size,
+                breast_softness: video.jiggle_breast_softness,
+                glute_softness: video.jiggle_glute_softness,
+                stomach_softness: video.jiggle_stomach_softness,
+                swirl: video.jiggle_swirl,
+                move_kick: video.jiggle_move_kick,
+                who,
+                others: video.jiggle_others,
             },
             Self::profile_remesh_tuning(video),
         );

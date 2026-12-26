@@ -730,6 +730,7 @@ impl App {
                 errors.extend(sound.retry_failed_assets().err());
             }
         }
+        self.local_cgame_prep = None;
         if let Some(prepared) = self.live_cgame_prepared.as_mut() {
             errors.extend(prepared.player_presenter.adopt_downloaded_models(replaced).err());
             errors.extend(prepared.entity_presenter.adopt_downloaded_models(replaced).err());

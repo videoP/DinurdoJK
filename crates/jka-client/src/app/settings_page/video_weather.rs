@@ -149,6 +149,12 @@ impl App {
                 "Water on the camera itself. Droplets and rivulets refract the finished scene and fade out under shelter; HUD and menus stay undistorted.",
                 "", v.rain_glass);
             rows.reset_by(on_off(d.rain_glass), reset_env(u::ENV_ROW_RAIN_GLASS));
+            const BEADS: [(&str, &str); 3] = [("0", "Off"), ("1", "Procedural"), ("2", "Tiled")];
+            rows.cvar_choice("Rain beads on walls",
+                "Procedural animates individual drops. Tiled samples a repeating normal map with scrolling trails. Both leave glass and puddles unchanged.",
+                "r_rainSurfaceBeads", &BEADS, &v.rain_surface_beads.to_string());
+            rows.reset_by(BEADS[d.rain_surface_beads as usize].1,
+                act(|app, _| app.set_rain_surface_beads(VideoSettings::default().rain_surface_beads)));
             let current = PUDDLES.iter().position(|p| *p == v.puddle_quality).unwrap_or(1);
             rows.choice(env(u::ENV_ROW_PUDDLE_WATER, current), "Puddle water",
                 "How puddles and wet ground are shaded. High uses the ocean's water response (Fresnel, sun and light glints) and streaked reflections of neon and lit surfaces; the cost is only on wet pixels.",

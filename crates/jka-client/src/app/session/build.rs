@@ -1,6 +1,23 @@
 //! Session build.
 use crate::app::{App, Arc, EntityPresenter, GameSession, LocalServer, Path, PlayerPresenter, Instant};
 
+/// `App::build_cgame_cpu_assets`: Siege data, player and entity presenters, FX reader.
+pub(in crate::app) type CgameCpuAssets = (
+    jka_assets::siege::SiegeCatalog,
+    Vec<jka_assets::siege::SiegeClassVisual>,
+    PlayerPresenter,
+    EntityPresenter,
+    jka_assets::pk3::AssetSearchPath,
+);
+
+/// CGame assets for a local map, built beside the map preparation.
+pub(in crate::app) struct LocalCgamePrep {
+    request_id: u64,
+    pbr: bool,
+    allow_asset_overrides: bool,
+    assets: std::sync::mpsc::Receiver<Result<CgameCpuAssets, String>>,
+}
+
 impl App {
     fn cached_echo_geometry(
         &self,
@@ -31,13 +48,7 @@ impl App {
         pbr: bool,
         allow_asset_overrides: bool,
     ) -> Result<
-        (
-            jka_assets::siege::SiegeCatalog,
-            Vec<jka_assets::siege::SiegeClassVisual>,
-            PlayerPresenter,
-            EntityPresenter,
-            jka_assets::pk3::AssetSearchPath,
-        ),
+        CgameCpuAssets,
         String,
     > {
         Self::build_cgame_cpu_assets_cancellable(
@@ -60,13 +71,7 @@ impl App {
         allow_asset_overrides: bool,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<
-        (
-            jka_assets::siege::SiegeCatalog,
-            Vec<jka_assets::siege::SiegeClassVisual>,
-            PlayerPresenter,
-            EntityPresenter,
-            jka_assets::pk3::AssetSearchPath,
-        ),
+        CgameCpuAssets,
         String,
     > {
         let cancelled = || {
@@ -116,19 +121,22 @@ impl App {
         source: String,
         demo_bytes: Vec<u8>,
     ) -> Result<GameSession, String> {
-        self.build_game_session_with_game(qpath, source, demo_bytes, self.game.as_deref())
+        self.build_game_session_with_game(qpath, source, demo_bytes, self.game.as_deref(), None)
     }
 
     pub(in crate::app) fn build_game_session_with_game(
         &self, qpath: String, source: String, demo_bytes: Vec<u8>, game: Option<&Path>,
+        prepared: Option<CgameCpuAssets>,
     ) -> Result<GameSession, String> {
-        let (siege_catalog, siege_classes, player_presenter, entity_presenter, fx_assets) =
-            Self::build_cgame_cpu_assets(
+        let (siege_catalog, siege_classes, player_presenter, entity_presenter, fx_assets) = match prepared {
+            Some(prepared) => prepared,
+            None => Self::build_cgame_cpu_assets(
                 &self.base,
                 game,
                 self.video.pbr,
                 self.video.allow_asset_overrides,
-            )?;
+            )?,
+        };
         let mut session = GameSession::new(
             qpath,
             source,
@@ -219,17 +227,42 @@ impl App {
         ))
     }
 
+    /// Start the asset side of a local map's CGame while its map prepares.
+    pub(in crate::app) fn start_local_cgame_prep(&mut self, request_id: u64) {
+        let (base, game) = (self.base.clone(), self.game.clone());
+        let (pbr, allow_asset_overrides) = (self.video.pbr, self.video.allow_asset_overrides);
+        let (tx, assets) = std::sync::mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new().name("jka-local-cgame-prep".into()).spawn(move || {
+            let _ = tx.send(Self::build_cgame_cpu_assets(&base, game.as_deref(), pbr, allow_asset_overrides));
+        });
+        self.local_cgame_prep = spawned.is_ok()
+            .then_some(LocalCgamePrep { request_id, pbr, allow_asset_overrides, assets });
+    }
+
+    /// The assets prepared for `request_id`, unless the settings or mounted
+    /// packages they were built from changed. The caller then builds them itself.
+    pub(in crate::app) fn take_local_cgame_prep(&mut self, request_id: u64) -> Option<CgameCpuAssets> {
+        let prep = self.local_cgame_prep.take().filter(|prep| prep.request_id == request_id
+            && prep.pbr == self.video.pbr && prep.allow_asset_overrides == self.video.allow_asset_overrides)?;
+        let assets = prep.assets.recv().ok()?.ok()?;
+        let mounted = jka_assets::pk3::AssetSearchPath::open_game(&self.base, self.game.as_deref()).ok()?;
+        (assets.4.index_token() == mounted.index_token()).then_some(assets)
+    }
+
     /// Build CGame for the in-process one-client server. The local authority
     /// publishes decoded snapshots/configstrings at the same boundary as the
     /// network decoder, so presentation/FX never needs a solo-only branch.
     pub(in crate::app) fn build_local_game_session(
         &self,
         server: &LocalServer,
+        prepared: Option<CgameCpuAssets>,
     ) -> Result<GameSession, String> {
-        let mut session = self.build_game_session(
+        let mut session = self.build_game_session_with_game(
             format!("local:{}", server.map_name()),
             "in-process local server".to_owned(),
             Vec::new(),
+            self.game.as_deref(),
+            prepared,
         )?;
         session.live = true;
         session.local = true;

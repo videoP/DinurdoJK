@@ -3,31 +3,41 @@ use super::cvar_prelude::*;
 
 app_cvars! {
     APP_R_JIGGLEPHYSICS {
-        runtime: CvarDef::new("r_jigglePhysics", "", "0|1|2|3", "Soft-tissue targets by reported player sex: 0 Off, 1 Female, 2 Male, 3 Both.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_jigglephysics(app)), |app, value| App::cvar_set_r_jigglephysics(app, APP_R_JIGGLEPHYSICS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_jigglephysics, None),
+        runtime: CvarDef::new(
+            "r_jigglePhysics", "0", "0..63",
+            "Jiggle by reported player sex, added up: 1 female breasts, 2 male breasts, 4 female glutes, 8 male glutes, 16 female stomach, 32 male stomach. 0 turns all jiggle off.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.jiggle_physics.to_string()),
+            |app, value| App::set_jiggle_physics(app, APP_R_JIGGLEPHYSICS.entry.name, &value.to_string()),
+        ).with_text_setter(App::set_jiggle_physics, None),
         config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    settings.jiggle_physics = VideoSettings::parse_jiggle_mode(value).unwrap_or(settings.jiggle_physics);
-                }),
-                archive: Some((213, |state| {
-                    let settings = state.video;
-                    settings.jiggle_physics.to_string()
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_jigglephysics(&self) -> String {
-                    self.video.jiggle_physics.to_string()
+            load_video: Some(|settings, _name, value, _context| {
+                settings.jiggle_physics = VideoSettings::parse_jiggle_mask(value).unwrap_or(settings.jiggle_physics);
+            }),
+            archive: Some((213, |state| state.video.jiggle_physics.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_JIGGLEOTHERPLAYERS {
+        runtime: CvarDef::new(
+            "r_jiggleOtherPlayers", "1", "0|1|2",
+            "Jiggle of other players: 0 Off, 1 Inherit your on/off choices at natural strength and firmness, 2 Inherit your strength and firmness too.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.jiggle_others.to_string()),
+            |app, value| App::set_jiggle_others(app, APP_R_JIGGLEOTHERPLAYERS.entry.name, &value.to_string()),
+        ).with_text_setter(App::set_jiggle_others, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Some(mode) = value.trim().parse::<u8>().ok().filter(|&mode| mode <= 2) {
+                    settings.jiggle_others = mode;
                 }
-                fn cvar_set_r_jigglephysics(&mut self, name: &str, value: &str) -> Result<(), String> {
-                    self.video.jiggle_physics = VideoSettings::parse_jiggle_mode(value)
-                        .ok_or_else(|| format!("{name}: expected 0 Off, 1 Female, 2 Male, or 3 Both"))?;
-                    self.mark_config_dirty();
-                    self.publish_ui();
-                    Ok(())
-                }
-            }
-        ]
+            }),
+            archive: Some((10454, |state| state.video.jiggle_others.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
     }
 
     APP_CG_HAIRPHYSICS {
@@ -90,5 +100,23 @@ app_cvars! {
                 }
             }
         ]
+    }
+}
+
+impl App {
+    fn set_jiggle_others(&mut self, name: &str, value: &str) -> Result<(), String> {
+        self.video.jiggle_others = value.trim().parse::<u8>().ok().filter(|&mode| mode <= 2)
+            .ok_or_else(|| format!("{name}: expected 0 Off, 1 Inherit, or 2 Inherit (full)"))?;
+        self.mark_config_dirty();
+        self.publish_ui();
+        Ok(())
+    }
+
+    fn set_jiggle_physics(&mut self, name: &str, value: &str) -> Result<(), String> {
+        self.video.jiggle_physics = VideoSettings::parse_jiggle_mask(value)
+            .ok_or_else(|| format!("{name}: expected 0..63"))?;
+        self.mark_config_dirty();
+        self.publish_ui();
+        Ok(())
     }
 }

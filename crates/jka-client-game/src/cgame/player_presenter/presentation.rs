@@ -2614,7 +2614,7 @@ impl PlayerPresenter {
                 &model.glm,
                 &model.gla,
                 body_surfaces,
-                self.jiggle_profile_for_sex(model.jiggle.as_deref(), model.female),
+                self.active_jiggle_profile(model.jiggle.as_deref(), info.local_body),
                 &pose,
                 body_lod,
                 render_axis,

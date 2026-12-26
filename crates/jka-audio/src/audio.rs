@@ -661,6 +661,48 @@ impl SoundAssets {
         None
     }
 
+    /// Read and decode the first available sound of every line on several
+    /// threads. `register()` then takes the results in the caller's order, so
+    /// cache limits, fallbacks and errors work as in a serial registration.
+    /// The decoded samples are held until then: pass bounded batches.
+    pub fn predecode(&mut self, lines: &[Vec<String>], cancel: &std::sync::atomic::AtomicBool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).min(8).min(lines.len());
+        if threads < 2 { return; }
+        let next = AtomicUsize::new(0);
+        let (cache, predecoded, predecode_errors, failed) =
+            (&self.cache, &self.predecoded, &self.predecode_errors, &self.failed);
+        let finished: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads).map(|_| {
+                let mut worker = Self::new(self.assets.fork());
+                worker.mixer_rate = self.mixer_rate;
+                let next = &next;
+                scope.spawn(move || {
+                    let mut results = Vec::new();
+                    while let Some(line) = lines.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if cancel.load(Ordering::Relaxed) { break; }
+                        for qpath in line {
+                            let key = qpath.replace('\\', "/").to_ascii_lowercase();
+                            if cache.contains_key(&key) || predecoded.contains_key(&key) { break; }
+                            if predecode_errors.contains_key(&key) || failed.contains(&key) { continue; }
+                            let Some(job) = worker.stage_decode(&key) else { continue };
+                            let result = job.decode();
+                            let usable = result.decoded.as_ref().map(|sound| worker.prepare_registered(sound)).is_ok();
+                            results.push(result);
+                            if usable { break; }
+                        }
+                    }
+                    (results, worker.predecode_errors)
+                })
+            }).collect();
+            workers.into_iter().filter_map(|worker| worker.join().ok()).collect()
+        });
+        for (results, errors) in finished {
+            self.queue_predecoded(results);
+            self.predecode_errors.extend(errors);
+        }
+    }
+
     /// Queue worker codec results without mutating the live cache yet.
     /// `register()` commits the matching result when its event reaches ordered
     /// dispatch, so worker preparation cannot reorder cache-limit decisions.

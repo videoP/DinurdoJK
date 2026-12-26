@@ -111,6 +111,19 @@ impl App {
         Some(camera)
     }
 
+    /// The view that sprites of the preview face, in its local frame: the real
+    /// camera, also while Profile stands in the world.
+    pub(in crate::app) fn profile_fx_view(&self) -> crate::fx::draw::FxView {
+        let mut view = crate::fx::draw::FxView::from_camera(&self.asset_preview_camera());
+        if self.frontend_page != FrontendPage::RenderStudio && self.profile_preview_active {
+            if let Some(origin) = self.profile_world_to_local(view.origin, false) {
+                view.origin = origin;
+                view.axis = view.axis.map(|axis| self.profile_world_to_local(axis, true).unwrap_or(axis));
+            }
+        }
+        view
+    }
+
     /// Move freshly presented local-frame surfaces into the world.
     pub(in crate::app) fn transform_profile_draws(&self, draws: &mut [DynamicModelSurface]) {
         let Some((alpha, t)) = self.profile_scene_xform() else { return };
@@ -125,6 +138,20 @@ impl App {
                 for vertex in Arc::make_mut(&mut surface.vertices).iter_mut() {
                     vertex.position = to_world(vertex.position, !translated);
                     vertex.normal = to_world(vertex.normal, false);
+                }
+            }
+            // Saber blades and other sprites have no CPU vertices, only instances.
+            if let Some(sprites) = surface.fx_gpu_sprites.as_mut() {
+                let beam = sprites.saber;
+                for sprite in Arc::make_mut(&mut sprites.instances).iter_mut() {
+                    let turn = |v: &mut [f32; 4], translate: bool| {
+                        let p = to_world([v[0], v[1], v[2]], translate);
+                        v[..3].copy_from_slice(&p);
+                    };
+                    turn(&mut sprite.origin, true);
+                    turn(&mut sprite.left, false);
+                    // A saber beam keeps its radii here, not a direction.
+                    if !beam { turn(&mut sprite.up, false); }
                 }
             }
             if let Some(origin) = surface.lighting_origin.as_mut() {

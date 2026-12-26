@@ -153,6 +153,8 @@ impl PlayerPresenter {
         self.vehicle_snaps.clear();
         self.vehicle_animations.clear();
         self.profile_bone_smooth_history = None;
+        self.profile_body_pick = None;
+        self.profile_highlight = Default::default();
         self.force_grip_targets.clear();
         self.force_gripped_entities.clear();
         self.pending_impulse_ragdolls.clear();
@@ -384,7 +386,6 @@ impl PlayerPresenter {
             local_body_owner: None,
             jiggle: super::AsyncJiggleSystem::default(),
             preview_source_jiggles: HashMap::new(),
-            jiggle_sex_filter: 0,
             hair_physics_mode: 2,
             jiggle_remesh: JiggleRemeshTuning::default(),
             cloth: super::AsyncClothSystem::default(),
@@ -420,6 +421,8 @@ impl PlayerPresenter {
             logged_first_draw: false,
             skinning_mode: Ghoul2SkinningMode::Gpu,
             preview_cpu_remesh: false,
+            profile_body_pick: None,
+            profile_highlight: Default::default(),
             early_frustum_cull: true,
             rt_shadow_casters_enabled: false,
             capsule_proxy_enabled: false,

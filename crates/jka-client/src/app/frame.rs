@@ -303,6 +303,7 @@ impl App {
                 debug_world_vertex_alpha_one: self.video.debug_world_vertex_alpha_one,
                 draw_triggers: self.video.draw_triggers,
                 draw_clip_brushes: self.video.draw_clip_brushes,
+                draw_slicks: self.video.draw_slicks,
                 cull_debug: self.video.cull_debug,
             },
             window_focused: self.window_focused,
@@ -456,6 +457,9 @@ impl App {
             dynamic_models,
             static_impostors: if studio_demo || profile_scene || isolated_preview || self.front_end { None }
                 else { self.game_session.as_ref().and_then(|s| s.static_impostors.clone()) },
+            // The rest of the session's `dynamic_models`: goes wherever snapshot_dynamic_models takes those.
+            static_props: if self.profile_preview_active && !studio_demo && !profile_scene { None }
+                else { self.game_session.as_ref().and_then(|s| s.static_props.clone()) },
             player_water: if isolated_preview {
                 Arc::new(Default::default())
             } else {

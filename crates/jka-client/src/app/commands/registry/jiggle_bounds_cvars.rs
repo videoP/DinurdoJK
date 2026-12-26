@@ -1,4 +1,4 @@
-//! Body shape, size, jiggle amount and jiggle looseness cvars.
+//! Body shape, size, jiggle amount and jiggle softness cvars.
 use super::{cvar_prelude::*, CvarDefinition};
 
 // Keep the declaration owned by VideoSettings, then bind that exact typed cvar
@@ -99,17 +99,17 @@ jiggle_float_cvars! {
     );
     SETTINGS_R_BODYAGE, APP_R_BODYAGE => (
         "r_bodyAge", body_age, "0.5", "0..1", 0.0, 1.0,
-        "Age from young (0) through the original model (0.5) to old (1). Collision bounds stay unchanged.",
+        "Age below 0.5 changes proportions at the selected height. 0.5 is neutral, 1 is old with a stoop.",
         10448
     );
     SETTINGS_R_JIGGLEBREASTSIZE, APP_R_JIGGLEBREASTSIZE => (
         "r_jiggleBreastSize", jiggle_breast_size, "0", "-2..3", -2.0, 3.0,
-        "Breast size of female models; 0 is the model's own.",
+        "Breast size; 0 is the model's own.",
         10426
     );
     SETTINGS_R_JIGGLEBREASTSHAPE, APP_R_JIGGLEBREASTSHAPE => (
         "r_jiggleBreastShape", jiggle_breast_shape, "0.5", "0..1", 0.0, 1.0,
-        "Breast shape of female models: 0 natural, 0.5 the model's own, 1 round and lifted.",
+        "Breast shape: 0 natural, 0.5 the model's own, 1 round and lifted.",
         10449
     );
     SETTINGS_R_JIGGLEGLUTESIZE, APP_R_JIGGLEGLUTESIZE => (
@@ -132,19 +132,29 @@ jiggle_float_cvars! {
         "How far the stomach jiggle moves: 0 none, 1 natural.",
         10435
     );
-    SETTINGS_R_JIGGLEBREASTLOOSENESS, APP_R_JIGGLEBREASTLOOSENESS => (
-        "r_jiggleBreastLooseness", jiggle_breast_looseness, "0.5", "0..1", 0.0, 1.0,
-        "Breast jiggle: 0 tight, 0.5 natural, 1 loose.",
+    SETTINGS_R_JIGGLEBREASTSOFTNESS, APP_R_JIGGLEBREASTSOFTNESS => (
+        "r_jiggleBreastSoftness", jiggle_breast_softness, "0", "-1..1", -1.0, 1.0,
+        "Breast jiggle on top of body fat and muscle: -1 firmer, 0 as the body, 1 softer.",
         10430
     );
-    SETTINGS_R_JIGGLEGLUTELOOSENESS, APP_R_JIGGLEGLUTELOOSENESS => (
-        "r_jiggleGluteLooseness", jiggle_glute_looseness, "0.5", "0..1", 0.0, 1.0,
-        "Glute jiggle: 0 tight, 0.5 natural, 1 loose.",
+    SETTINGS_R_JIGGLEGLUTESOFTNESS, APP_R_JIGGLEGLUTESOFTNESS => (
+        "r_jiggleGluteSoftness", jiggle_glute_softness, "0", "-1..1", -1.0, 1.0,
+        "Glute jiggle on top of body fat and muscle: -1 firmer, 0 as the body, 1 softer.",
         10432
     );
-    SETTINGS_R_JIGGLESTOMACHLOOSENESS, APP_R_JIGGLESTOMACHLOOSENESS => (
-        "r_jiggleStomachLooseness", jiggle_stomach_looseness, "0.5", "0..1", 0.0, 1.0,
-        "Stomach jiggle: 0 tight, 0.5 natural, 1 loose.",
+    SETTINGS_R_JIGGLESTOMACHSOFTNESS, APP_R_JIGGLESTOMACHSOFTNESS => (
+        "r_jiggleStomachSoftness", jiggle_stomach_softness, "0", "-1..1", -1.0, 1.0,
+        "Stomach jiggle on top of body fat and muscle: -1 firmer, 0 as the body, 1 softer.",
         10436
+    );
+    SETTINGS_R_JIGGLESWIRL, APP_R_JIGGLESWIRL => (
+        "r_jiggleSwirl", jiggle_swirl, "0.35", "0..1", 0.0, 1.0,
+        "Jiggle: bend straight bounces into small loops. 0 is plain KawaiiPhysics.",
+        10450
+    );
+    SETTINGS_R_JIGGLEMOVEKICK, APP_R_JIGGLEMOVEKICK => (
+        "r_jiggleMoveKick", jiggle_move_kick, "1", "0..1", 0.0, 1.0,
+        "Jiggle from movement: 1 only when speed changes, 0 the steady drag of plain KawaiiPhysics.",
+        10451
     );
 }

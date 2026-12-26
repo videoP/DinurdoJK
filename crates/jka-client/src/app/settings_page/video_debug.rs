@@ -104,6 +104,10 @@ impl App {
             "Invisible collision brushes. Player clip orange, shot clip magenta, monster/bot clip yellow. Static buffers, two draws, no cost while off. Not saved between sessions.",
             "", v.draw_clip_brushes);
         rows.reset_by(on_off(d.draw_clip_brushes), vreset(u::VIDEO_ROW_DRAW_CLIP_BRUSHES));
+        rows.switch(step(u::VIDEO_ROW_DRAW_SLICKS, usize::from(v.draw_slicks)), "Draw slicks",
+            "Highlight brush faces marked SURF_SLICK in ice blue. Available offline or on cheats-enabled servers. Resets when you quit.",
+            "", v.draw_slicks);
+        rows.reset_by(on_off(d.draw_slicks), vreset(u::VIDEO_ROW_DRAW_SLICKS));
         rows.switch(step(u::VIDEO_ROW_DRAW_ENTITIES, usize::from(v.draw_entities)), "Draw entities",
             "NetRadiant-style entity overlay. A colored box and classname label above every map entity, colored by category, with lines to its target/targetname links. Rebuilt every tick while on. Not saved between sessions.",
             "", v.draw_entities);

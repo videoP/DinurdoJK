@@ -494,7 +494,8 @@ impl App {
         if (ctx.zoom_factor() - zoom).abs() > 0.001 {
             ctx.set_zoom_factor(zoom);
         }
-        let raw_input = state.take_egui_input(&window);
+        let mut raw_input = state.take_egui_input(&window);
+        crate::app::slider_wheel::begin(&ctx, &mut raw_input);
         let present_token = self.frontend_stage_token();
         let egui::FullOutput {
             platform_output,
@@ -507,8 +508,12 @@ impl App {
                 crate::thread_activity::ThreadSlot::Main,
                 crate::thread_activity::Task::UiBuild,
             );
-            ctx.run_ui(raw_input, |ui| self.build_egui_menu(ui))
+            ctx.run_ui(raw_input, |ui| {
+                self.build_egui_menu(ui);
+                crate::app::slider_wheel::outline(ui.ctx());
+            })
         };
+        crate::app::slider_wheel::end(&ctx, &platform_output);
         state.handle_platform_output(&window, platform_output);
         // OS cursor ownership is centralized after egui's platform output.
         // Eg. opening Map Mods and switching to captured ENT edit must not

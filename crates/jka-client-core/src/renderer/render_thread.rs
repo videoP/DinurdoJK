@@ -269,6 +269,7 @@ fn enforce_visibility_debug_policy(
         renderer.set_debug_world_vertex_alpha_one(policy.world_allowed && policy.debug_world_vertex_alpha_one);
         renderer.debug_volumes.triggers_enabled = policy.world_allowed && policy.draw_triggers;
         renderer.debug_volumes.clips_enabled = policy.world_allowed && policy.draw_clip_brushes;
+        renderer.debug_volumes.slicks_enabled = policy.world_allowed && policy.draw_slicks;
         if !policy.world_allowed {
             renderer.debug_volumes.entities_enabled = false;
         }
@@ -620,6 +621,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::UnloadMap => "UnloadMap",
         RenderCommand::GrowInlineInstances { .. } => "GrowInlineInstances",
         RenderCommand::PreloadCombatMedia { .. } => "PreloadCombatMedia",
+        RenderCommand::PrepareGameplayBlood => "PrepareGameplayBlood",
         RenderCommand::PollGameplayBlood { .. } => "PollGameplayBlood",
         RenderCommand::PollGameplayMediaPipelines { .. } => "PollGameplayMediaPipelines",
         RenderCommand::LoadMap { .. } => "LoadMap",
@@ -999,6 +1001,7 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
     renderer.shader_complexity_enabled = video.shader_complexity;
     renderer.debug_volumes.triggers_enabled = video.draw_triggers;
     renderer.debug_volumes.clips_enabled = video.draw_clip_brushes;
+    renderer.debug_volumes.slicks_enabled = video.draw_slicks;
     renderer.set_pvs_mode(video.pvs_mode);
     renderer.set_face_plane_cull(video.face_plane_cull);
     renderer.set_gamma_method(
@@ -1139,6 +1142,7 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         acid_rain_fog: video.acid_rain_fog,
         acid_rain_fumes: video.acid_rain_fumes,
         rain_glass: video.rain_glass,
+        rain_surface_beads: video.rain_surface_beads,
         snow_drift: video.snow_drift,
         snow_fog: video.snow_fog,
         snow_ground: video.snow_ground,
@@ -1573,8 +1577,27 @@ pub(in crate::renderer) fn render_thread_main(
     let mut studio_scene_loads: Vec<StudioSceneLoad> = Vec::new();
     let mut photo_worker: Option<JoinHandle<()>> = None;
     let mut fluid_jobs = super::fluid_spawn::FluidJobs::default();
+    // Phase starts of the current iteration: top, commands, frame, after the frame.
+    let mut iteration_marks = [Instant::now(); 4];
+    // Command time by name in the current iteration; filled only for this log.
+    let mut iteration_commands = std::collections::BTreeMap::<&'static str, (u32, Duration)>::new();
 
     loop {
+        let iteration_ended = Instant::now();
+        if iteration_ended.duration_since(iteration_marks[0]) >= Duration::from_millis(60)
+            && crate::logging::renderer_verbose_enabled(2) {
+            let [top, commands, frame, after] = iteration_marks;
+            let ms = |from: Instant, to: Instant| to.saturating_duration_since(from).as_secs_f64() * 1000.0;
+            println!("[RENDER LOOP] slow iteration {:.1} ms: before commands {:.1} | commands and uploads {:.1} | frame {:.1} | after frame {:.1}",
+                ms(top, iteration_ended), ms(top, commands), ms(commands, frame), ms(frame, after), ms(after, iteration_ended));
+            let mut slowest: Vec<_> = iteration_commands.iter().filter(|(_, (_, time))| time.as_millis() > 0).collect();
+            slowest.sort_by_key(|(_, (_, time))| std::cmp::Reverse(*time));
+            for (name, (count, time)) in slowest.into_iter().take(8) {
+                println!("[RENDER LOOP]   {name} x{count}: {:.1} ms", time.as_secs_f64() * 1000.0);
+            }
+        }
+        iteration_commands.clear();
+        iteration_marks = [iteration_ended; 4];
         // Shader/pipeline initialization must not stop presentation of an
         // already-playing source. Join only finished jobs on the render owner.
         let mut i = 0;
@@ -1723,13 +1746,14 @@ pub(in crate::renderer) fn render_thread_main(
             return;
         }
         loop_sections.top_ms = lap(&mut loop_mark);
+        iteration_marks[1..].fill(Instant::now());
         {
             let _activity = crate::thread_activity::activity(
                 crate::thread_activity::ThreadSlot::Render,
                 crate::thread_activity::Task::RenderCommands,
             );
             if let Some((request_id, started, name, map, studio_world)) = deferred_load_map.take() {
-                renderer.reset_ninja_blood_media();
+                renderer.reset_ninja_blood_for_upload();
                 let map: Box<PreparedMap> = map;
                 let triangles = map.triangles;
                 let batches = map.batches.len();
@@ -1788,7 +1812,8 @@ pub(in crate::renderer) fn render_thread_main(
                 if first_world_command_drain_started.is_some() && received.is_ok() {
                     first_world_command_count = first_world_command_count.saturating_add(1);
                 }
-                let command_name = if first_world_command_drain_started.is_some() {
+                let trace_slow_command = crate::logging::renderer_verbose_enabled(2);
+                let command_name = if trace_slow_command || first_world_command_drain_started.is_some() {
                     received.as_ref().map(menu_trace_command_name).unwrap_or("queue empty")
                 } else {
                     ""
@@ -1997,9 +2022,10 @@ pub(in crate::renderer) fn render_thread_main(
                     }
                     Ok(RenderCommand::SetWireframeMask(mask)) => renderer.set_wireframe_mask(mask),
                     Ok(RenderCommand::SetShaderComplexity(enabled)) => renderer.shader_complexity_enabled = enabled,
-                    Ok(RenderCommand::SetDebugVolumes { triggers, clips }) => {
+                    Ok(RenderCommand::SetDebugVolumes { triggers, clips, slicks }) => {
                         renderer.debug_volumes.triggers_enabled = triggers;
                         renderer.debug_volumes.clips_enabled = clips;
+                        renderer.debug_volumes.slicks_enabled = slicks;
                     }
                     Ok(RenderCommand::SetEntityMarkers(mesh)) => {
                         renderer.set_entity_markers(mesh);
@@ -2745,6 +2771,7 @@ pub(in crate::renderer) fn render_thread_main(
                         renderer.regrow_map(*map);
                         last_baked_sun_auto_status = None;
                     }
+                    Ok(RenderCommand::PrepareGameplayBlood) => renderer.prepare_ninja_blood_ahead(),
                     Ok(RenderCommand::PollGameplayBlood { cancel, reply }) => {
                         if cancel.load(std::sync::atomic::Ordering::Relaxed) { break; }
                         let _ = reply.send(renderer.poll_ninja_blood_media());
@@ -2853,6 +2880,11 @@ pub(in crate::renderer) fn render_thread_main(
                 }
                 if let Some(batch) = batch_timing.as_mut() {
                     batch.record(command_started.elapsed());
+                }
+                if trace_slow_command {
+                    let total = iteration_commands.entry(command_name).or_default();
+                    total.0 += 1;
+                    total.1 += command_started.elapsed();
                 }
             }
             first_world_command_drain_ms = first_world_command_drain_started
@@ -3021,6 +3053,7 @@ pub(in crate::renderer) fn render_thread_main(
         }
 
         let frame_loop_started = Instant::now();
+        iteration_marks[2..].fill(frame_loop_started);
         let bake_cap=if background_pace && !preparation_only {
             match crate::renderer::unfocused_fps_cap(){0=>fps_cap,cap=>cap}
         }else{fps_cap};
@@ -3136,6 +3169,7 @@ pub(in crate::renderer) fn render_thread_main(
                     return renderer.render_studio_capture(capture);
                 }
                 renderer.dynamic_model_renderer.static_impostor_frame = None;
+                renderer.dynamic_model_renderer.static_prop_frame = None;
                 if let Some(scene) = snapshot.studio_scene.as_ref().filter(|_|
                     renderer.studio_world_viewport.is_some() || renderer.studio_export_size.is_some()) {
                     return renderer.render_studio_scene(scene);
@@ -3155,6 +3189,7 @@ pub(in crate::renderer) fn render_thread_main(
                 renderer.fish_seed = snapshot.fish_seed;
                 renderer.fish_claims = Arc::clone(&snapshot.fish_claims);
                 renderer.dynamic_model_renderer.static_impostor_frame = snapshot.static_impostors.clone();
+                renderer.dynamic_model_renderer.static_prop_frame = snapshot.static_props.clone();
                 renderer.render(
                     &frame_camera,
                     snapshot.player_position,
@@ -3192,6 +3227,7 @@ pub(in crate::renderer) fn render_thread_main(
                 }
             }
         };
+        iteration_marks[3] = Instant::now();
         if render_result.is_ok() && snapshot.fishing_wave.is_some()
             && fishing_wave_sent_at.elapsed().as_secs_f32()>=1.0/30.0 {
             if let Some(sample)=renderer.ocean.as_ref().and_then(|o|o.fishing_wave_sample()) {
@@ -4207,11 +4243,11 @@ pub(in crate::renderer) fn render_thread_main(
             // `promoted` counts what the loaded map CARRIES, which says nothing
             // about whether the ocean is rendering: water is clustered and
             // promoted at upload regardless. The `gates` group is the authority.
-            // `resources` is the renderer's OceanGpu (created by
-            // SetOceanEnabled), `variant` is whether a world is loaded (its
+            // `resources` is the renderer's OceanGpu (created with the first
+            // world that has promoted water), `variant` is whether a world is loaded (its
             // PSOs carry no water code), and `active` is `render_ocean`
-            // (draw.rs). cvar=1 with resources=0 means the setting was changed
-            // on a world prepared without ocean: apply video settings or
+            // (draw.rs). cvar=1 with resources=0 means a map without
+            // ocean water, or a setting changed on a world prepared without ocean: apply video settings or
             // vid_restart.
             let ocean_variant = renderer.world.is_some();
             let ocean_resources = renderer.ocean.is_some();

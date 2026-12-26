@@ -69,6 +69,7 @@ impl App {
             palette: crate::palette::Profile::snapshot(),
             smooth_clients: crate::cgame::remote_smoothing::mode(),
             game_launch_screen: self.game_launch_screen,
+            simple_main_menu: self.simple_main_menu,
             third_person: self.third_person,
             spectator_camera: self.spectator_camera,
             first_person_lightsaber: self.first_person_lightsaber,

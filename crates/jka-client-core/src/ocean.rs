@@ -1931,8 +1931,19 @@ impl OceanGpu {
         device: &wgpu::Device, render_layout: &wgpu::BindGroupLayout,
         requested_settings: OceanSettings, lake_normal: &wgpu::TextureView,
     ) -> Self {
+        Self::with_blue_water(device, render_layout, requested_settings, lake_normal,
+            || blue_water::BlueWaterOcean::new(device))
+    }
+
+    /// `new` with the Blue Water simulation from `blue_water`, called only when the
+    /// settings use it.
+    pub fn with_blue_water(
+        device: &wgpu::Device, render_layout: &wgpu::BindGroupLayout,
+        requested_settings: OceanSettings, lake_normal: &wgpu::TextureView,
+        blue_water: impl FnOnce() -> blue_water::BlueWaterOcean,
+    ) -> Self {
         let settings = requested_settings.sanitize();
-        let blue_water = (settings.backend == 2).then(|| blue_water::BlueWaterOcean::new(device));
+        let blue_water = (settings.backend == 2).then(blue_water);
         let normal_view = blue_water.as_ref()
             .map_or_else(|| Self::flat_normal_view(device), |blue| blue.normal_view.clone());
         let render_sampler = Self::repeat_sampler(device);

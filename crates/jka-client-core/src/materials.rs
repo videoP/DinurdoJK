@@ -667,6 +667,13 @@ enum TexturePreloadOutcome {
     Decoded(Result<(TextureData, f64, f64, u64), String>),
 }
 
+/// One finished `Textures::predecode` read and decode.
+struct PredecodedTexture {
+    source: PathBuf,
+    read_ms: f64,
+    decoded: Result<(TextureData, f64, f64, u64), String>,
+}
+
 struct TexturePreloadResult {
     key: (String, bool, bool),
     read_ms: f64,
@@ -960,6 +967,8 @@ fn shader_library_internal(
 }
 
 pub struct Textures {
+    /// `predecode` results waiting for the load that asks for them.
+    predecoded: BTreeMap<(String, bool, bool), PredecodedTexture>,
     shader_policy_cache: BTreeMap<(usize, bool, bool), usize>,
     pub images: Vec<TextureData>,
     cache: BTreeMap<(String, bool, bool), Option<usize>>,
@@ -1033,6 +1042,47 @@ impl Textures {
         self.seed = Some(seed);
     }
 
+    /// Read and decode uncached `requests` in parallel for the loads that
+    /// follow. Unlike `preload` this installs nothing: `decode` takes each
+    /// result when its own request comes up, so image indices, warnings and
+    /// missing-image handling are those of the serial path. Call
+    /// `finish_predecoded` once the loads are done.
+    pub fn predecode(&mut self, assets: &AssetSearchPath, requests: &[(String, bool, bool)]) {
+        use rayon::prelude::*;
+        let readers = TextureReaders {
+            idle: std::sync::Mutex::new(Vec::new()),
+            template: std::sync::Mutex::new(assets.fork()),
+            overrides_allowed: assets.asset_overrides_allowed(),
+        };
+        let seed = self.seed.as_ref();
+        let cache = &self.cache;
+        let decoded: Vec<_> = requests
+            .par_iter()
+            .filter_map(|(path, clamp, srgb)| {
+                crate::thread_activity::label_rayon_worker();
+                let path = path.replace('\\', "/").to_ascii_lowercase();
+                let key = (path, *clamp, *srgb);
+                if cache.contains_key(&key) {
+                    return None;
+                }
+                let read_started = Instant::now();
+                // Missing or unreadable: the serial load reports it.
+                let (name, source, bytes) =
+                    readers.read_first(&texture_lookup_candidates(&key.0)).ok()??;
+                let read_ms = read_started.elapsed().as_secs_f64() * 1000.0;
+                let decoded = decode_texture_seeded(seed, &name, &bytes, *clamp, *srgb);
+                Some((key, PredecodedTexture { source, read_ms, decoded }))
+            })
+            .collect();
+        self.predecoded.extend(decoded);
+    }
+
+    /// Release the seed and the `predecode` results no load asked for.
+    pub fn finish_predecoded(&mut self) {
+        self.predecoded = BTreeMap::new();
+        self.seed = None;
+    }
+
     /// Per-image content hashes for the next preparation's `TextureSeed`.
     pub fn content_hashes(&self) -> Vec<u64> {
         let mut hashes = self.hashes.clone();
@@ -1051,6 +1101,7 @@ impl Textures {
         Self {
             shader_policy_cache: BTreeMap::new(),
             seed: None,
+            predecoded: BTreeMap::new(),
             hashes: Vec::new(),
             last_hash: 0,
             videos: Vec::new(),
@@ -1638,6 +1689,18 @@ impl Textures {
         clamp: bool,
         srgb: bool,
     ) -> Result<TextureData, String> {
+        if !self.predecoded.is_empty() {
+            if let Some(ready) = self.predecoded.remove(&(path.to_owned(), clamp, srgb)) {
+                self.load_stats.read_ms += ready.read_ms;
+                let (mut image, decode_ms, mip_ms, hash) = ready.decoded?;
+                self.last_hash = hash;
+                image.source = Some(ready.source);
+                self.load_stats.decode_ms += decode_ms;
+                self.load_stats.mip_ms += mip_ms;
+                self.load_stats.decoded_images += 1;
+                return Ok(image);
+            }
+        }
         let candidates = texture_lookup_candidates(path);
 
         let read_started = Instant::now();
@@ -1914,12 +1977,12 @@ pub fn f32_to_f16_bits(value: f32) -> u16 {
 /// beyond the map the app already keeps.
 #[derive(Clone)]
 pub struct TextureSeed {
-    map: std::sync::Arc<crate::scene::PreparedMap>,
+    textures: std::sync::Arc<Vec<TextureData>>,
     by_hash: std::sync::Arc<std::collections::HashMap<u64, usize>>,
 }
 
 impl TextureSeed {
-    pub fn new(map: &std::sync::Arc<crate::scene::PreparedMap>) -> Self {
+    pub fn new(map: &crate::scene::PreparedMap) -> Self {
         let by_hash = map
             .texture_hashes
             .iter()
@@ -1929,7 +1992,7 @@ impl TextureSeed {
                 && map.textures.get(index).is_some_and(|image| !image.rgba.is_empty()))
             .map(|(index, &hash)| (hash, index))
             .collect();
-        Self { map: std::sync::Arc::clone(map), by_hash: std::sync::Arc::new(by_hash) }
+        Self { textures: std::sync::Arc::clone(&map.textures), by_hash: std::sync::Arc::new(by_hash) }
     }
 }
 
@@ -1985,7 +2048,7 @@ fn decode_texture_seeded(
 ) -> Result<(TextureData, f64, f64, u64), String> {
     let hash = texture_content_hash(name, bytes, clamp, srgb);
     if let Some(image) = seed
-        .and_then(|seed| seed.by_hash.get(&hash).and_then(|&index| seed.map.textures.get(index)))
+        .and_then(|seed| seed.by_hash.get(&hash).and_then(|&index| seed.textures.get(index)))
     {
         return Ok((image.clone(), 0.0, 0.0, hash));
     }

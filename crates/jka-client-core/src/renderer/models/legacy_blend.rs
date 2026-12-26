@@ -4,8 +4,9 @@
 //! be wrong when shells overlap or have more than one shader stage.
 use crate::renderer::{
     pipeline_hash, sampler_entry, texture_entry, DynamicModelAlphaMode as Mode,
-    DynamicModelRenderer, DynamicModelSurface, Mat4, PipelineJobKey, PipelineJobManager, depth_format,
+    DynamicModelRenderer, DynamicModelSurface, Mat4, PipelineJobKey, PipelineJobManager, camera_depth_compare, depth_format,
 };
+use crate::renderer::world::transfer_tiles::{TransferArea, TransferTiles, tile_layout};
 
 pub(in crate::renderer) fn eligible(mode: Mode) -> bool {
     matches!(
@@ -251,6 +252,7 @@ pub(in crate::renderer) struct LegacyModelBlend {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     passes: TransferPasses,
+    tiles: TransferTiles,
     /// Cached world transfer sources: encode keyed by its scene view, decode
     /// always this object's own target. Rebuilt when the scene view changes.
     world_encode_source: Option<(wgpu::TextureView, wgpu::BindGroup)>,
@@ -264,8 +266,15 @@ pub(in crate::renderer) struct TransferPasses {
     key: TransferKey,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    encode: wgpu::RenderPipeline,
-    decode: wgpu::RenderPipeline,
+    encode: TransferPipelines,
+    decode: TransferPipelines,
+}
+
+#[derive(Clone)]
+struct TransferPipelines {
+    full: wgpu::RenderPipeline,
+    /// Depth-tested tiles (`world/transfer_tiles.rs`). MSAA scenes only.
+    tiles: Option<wgpu::RenderPipeline>,
 }
 
 /// Samples, scene format and display-space format.
@@ -289,8 +298,7 @@ impl LegacyModelBlend {
 
     pub(in crate::renderer) fn encode_world(
         &self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
-        scene: &wgpu::TextureView, depth: &wgpu::TextureView,
-        rect: Option<LegacyTransferRect>,
+        scene: &wgpu::TextureView, depth: &wgpu::TextureView, area: TransferArea,
     ) {
         let fresh;
         let source = match &self.world_encode_source {
@@ -312,17 +320,12 @@ impl LegacyModelBlend {
             }),
             ..Default::default()
         });
-        if let Some((x, y, w, h)) = rect {
-            pass.set_scissor_rect(x, y, w, h);
-        }
-        pass.set_pipeline(&self.passes.encode);
-        pass.set_bind_group(0, source, &[]);
-        pass.draw(0..3, 0..1);
+        self.draw_transfer(&mut pass, source, &self.passes.encode, area);
     }
 
     pub(in crate::renderer) fn decode_world(
         &self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
-        color: &wgpu::TextureView, rect: Option<LegacyTransferRect>,
+        color: &wgpu::TextureView, depth: &wgpu::TextureView, area: TransferArea,
     ) {
         let fresh;
         let source = match &self.world_decode_source {
@@ -340,14 +343,42 @@ impl LegacyModelBlend {
                 resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
             })],
+            // The full-frame pipeline also serves passes without depth.
+            depth_stencil_attachment: self.tiled(&self.passes.decode, area).then_some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
             ..Default::default()
         });
-        if let Some((x, y, w, h)) = rect {
-            pass.set_scissor_rect(x, y, w, h);
-        }
-        pass.set_pipeline(&self.passes.decode);
+        self.draw_transfer(&mut pass, source, &self.passes.decode, area);
+    }
+
+    fn tiled(&self, pipelines: &TransferPipelines, area: TransferArea) -> bool {
+        pipelines.tiles.is_some() && matches!(area, TransferArea::Tiles { .. })
+    }
+
+    fn draw_transfer(
+        &self, pass: &mut wgpu::RenderPass<'_>, source: &wgpu::BindGroup,
+        pipelines: &TransferPipelines, area: TransferArea,
+    ) {
         pass.set_bind_group(0, source, &[]);
-        pass.draw(0..3, 0..1);
+        match (area, &pipelines.tiles) {
+            (TransferArea::Tiles { first, count }, Some(pipeline)) => {
+                if count == 0 { return; }
+                pass.set_pipeline(pipeline);
+                pass.set_vertex_buffer(0, self.tiles.buffer().slice(..));
+                pass.draw(0..4, first..first + count);
+            }
+            _ => {
+                pass.set_pipeline(&pipelines.full);
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+
+    pub(in crate::renderer) fn tiles_mut(&mut self) -> &mut TransferTiles {
+        &mut self.tiles
     }
 
     // SDR output can still have a 16-bit FLOAT encoded intermediate. Mode 1
@@ -382,11 +413,13 @@ impl LegacyModelBlend {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
+        let tiles = TransferTiles::new(device, size.0, size.1);
         Self {
             size,
             texture,
             view,
             passes,
+            tiles,
             world_encode_source: None,
             world_decode_source: None,
         }
@@ -453,21 +486,25 @@ impl TransferPasses {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = |entry: &'static str, format: wgpu::TextureFormat, depth: bool| {
+        let tile_buffers = [Some(tile_layout())];
+        let pipeline = |entry: &'static str, format: wgpu::TextureFormat, depth: bool, tiles: bool| {
             super::native::render(device, super::native::Recipe { tidewater: false, vertex: if per_sample { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer_msaa.slang")) } else { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer.slang")) }, fragment: if per_sample { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer_msaa.slang")) } else { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer.slang")) }, groups: &[&[0,1]] }, &wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: Some("vertex"),
-                    buffers: &[],
+                    entry_point: Some(if tiles { "tile" } else { "vertex" }),
+                    buffers: if tiles { &tile_buffers } else { &[] },
                     compilation_options: Default::default(),
                 },
-                primitive: Default::default(),
+                primitive: wgpu::PrimitiveState {
+                    topology: if tiles { wgpu::PrimitiveTopology::TriangleStrip } else { wgpu::PrimitiveTopology::TriangleList },
+                    ..Default::default()
+                },
                 depth_stencil: depth.then_some(wgpu::DepthStencilState {
                     format: depth_format(),
                     depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    depth_compare: Some(if tiles { camera_depth_compare() } else { wgpu::CompareFunction::Always }),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -489,8 +526,12 @@ impl TransferPasses {
                 cache: crate::pipeline_cache::get().as_ref(),
             })
         };
-        let encode = pipeline("encode", encoded, true);
-        let decode = pipeline("decode", scene, false);
+        let pair = |entry, format, depth| TransferPipelines {
+            full: pipeline(entry, format, depth, false),
+            tiles: per_sample.then(|| pipeline(entry, format, true, true)),
+        };
+        let encode = pair("encode", encoded, true);
+        let decode = pair("decode", scene, false);
         Self { key, layout, sampler, encode, decode }
     }
 }
@@ -891,7 +932,7 @@ impl DynamicModelRenderer {
             if let Some((x, y, w, h)) = transfer_rect {
                 pass.set_scissor_rect(x, y, w, h);
             }
-            pass.set_pipeline(&blend.passes.encode);
+            pass.set_pipeline(&blend.passes.encode.full);
             pass.set_bind_group(0, &encode_source, &[]);
             pass.draw(0..3, 0..1);
             self.draw_encoded_legacy_models(&mut pass, camera);
@@ -913,7 +954,7 @@ impl DynamicModelRenderer {
         if let Some((x, y, w, h)) = transfer_rect {
             pass.set_scissor_rect(x, y, w, h);
         }
-        pass.set_pipeline(&blend.passes.decode);
+        pass.set_pipeline(&blend.passes.decode.full);
         pass.set_bind_group(0, &decode_source, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);

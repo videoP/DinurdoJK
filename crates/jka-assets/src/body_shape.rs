@@ -118,6 +118,11 @@ impl BodyShapeBinding {
         })
     }
 
+    /// Rest joints of the shaped body.
+    pub fn joints(&self) -> &[[f32; 3]] {
+        &self.shaped
+    }
+
     pub fn retarget(
         &self,
         gla: &GlaAnimation,

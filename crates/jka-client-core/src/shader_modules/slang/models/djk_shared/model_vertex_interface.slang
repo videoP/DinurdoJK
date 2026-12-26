@@ -10,7 +10,7 @@ struct VertexIn {
     [[vk::location(5)]] uint weight_count : TEXCOORD5;
     [[vk::location(6)]] uint jiggle_region : TEXCOORD6;
     [[vk::location(7)]] float jiggle_weight : TEXCOORD7;
-    [[vk::location(8)]] float jiggle_coord : TEXCOORD8;
+    [[vk::location(8)]] uint jiggle_slope : TEXCOORD8;
 };
 
 struct VertexOut {

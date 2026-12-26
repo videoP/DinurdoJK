@@ -91,7 +91,7 @@ impl Model {
                 Ghoul2GpuVertex { position: [f(0), f(4), f(8)], normal: [s(12), s(13), s(14)], uv: [u(16), u(18)],
                     bone_indices: pull.map(|p| u32::from(p.1)), weights: pull.map(|p| f32::from(p.0) / total),
                     weight_count: pull.iter().filter(|p| p.0 > 0).count().max(1) as u32,
-                    jiggle_region: u32::MAX, jiggle_weight: 0.0, jiggle_coord: 4.0 }
+                    jiggle_region: u32::MAX, jiggle_weight: 0.0, jiggle_slope: 0 }
             }).collect();
             if vertices.iter().any(|v| v.bone_indices[..v.weight_count as usize].iter().any(|&j| j as usize >= joints)) {
                 return Err(format!("fish {fish}: joints out of range"));

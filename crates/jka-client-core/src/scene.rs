@@ -1440,7 +1440,44 @@ impl ClassicEntityLightGrid {
     }
 }
 
+/// Identifies what `sample_classic_entity_light` reads, for caches of its results. It holds the
+/// probes, so an in-place edit has to make new ones and the stamp stops matching.
+#[derive(Clone)]
+pub struct EntityLightGridStamp {
+    cells: Arc<Vec<ClassicLightGridCell>>,
+    origin: [f32; 3],
+    size: [f32; 3],
+    bounds: [u32; 3],
+    external_hdr: bool,
+    identity_light: f32,
+    relit: Option<[u32; 9]>,
+}
+
+impl PartialEq for EntityLightGridStamp {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cells, &other.cells)
+            && self.origin == other.origin
+            && self.size == other.size
+            && self.bounds == other.bounds
+            && self.external_hdr == other.external_hdr
+            && self.identity_light == other.identity_light
+            && self.relit == other.relit
+    }
+}
+
 impl ClassicEntityLightGrid {
+    pub fn stamp(&self) -> EntityLightGridStamp {
+        EntityLightGridStamp {
+            cells: Arc::clone(&self.cells),
+            origin: self.origin,
+            size: self.size,
+            bounds: self.bounds,
+            external_hdr: self.external_hdr,
+            identity_light: self.identity_light,
+            relit: self.relit.as_ref().map(|cache| cache.key),
+        }
+    }
+
     pub fn sun_relight_cached(&self) -> bool { self.relit.is_some() }
 
     /// Recompute only when the celestial inputs change. Torch/room terms and
@@ -1975,7 +2012,7 @@ pub struct PreparedMap {
     /// Compact static world surface used only by client-side Rapier visuals.
     /// It stays in JKA coordinates; the Rapier layer owns unit conversion.
     pub physics_collision: crate::cgame_shared::PhysicsMapMesh,
-    pub weather_occlusion: Option<WeatherOcclusionSource>,
+    pub weather_occlusion: Option<crate::weather::WeatherOcclusionJob>,
     pub vertices: Vec<GpuVertex>,
     /// Flare candidates, separate from triangulated world geometry.
     pub world_flares: Vec<WorldFlare>,
@@ -1998,7 +2035,7 @@ pub struct PreparedMap {
     /// generated on the map-load worker. The renderer only materializes their
     /// physical index ranges (lazily) and uploads GPU resources.
     pub portal_draw_plan: PreparedPortalDrawPlan,
-    /// Trigger / clip brush overlay geometry (JKA coordinates), built once at
+    /// Trigger, clip and slick overlay geometry (JKA coordinates), built once at
     /// load and only uploaded when a debug overlay is enabled.
     pub debug_volumes: Arc<jka_assets::bsp::DebugVolumes>,
     /// Inline BSP model (`*N`) render vertices at their compiled positions.

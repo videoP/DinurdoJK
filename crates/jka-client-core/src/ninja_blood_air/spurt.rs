@@ -198,7 +198,7 @@ impl BloodClip {
                 vertices: Arc::new(source.vertices.iter().map(|&(p, n)| Ghoul2GpuVertex {
                     position: (p - source.anchor).to_array(), normal: n.to_array(), uv: [0.0; 2],
                     bone_indices: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], weight_count: 1,
-                    jiggle_region: u32::MAX, jiggle_weight: 0.0, jiggle_coord: 4.0,
+                    jiggle_region: u32::MAX, jiggle_weight: 0.0, jiggle_slope: 0,
                 }).collect()),
                 indices: Arc::clone(&source.indices), bones: Arc::clone(&bones),
             })).collect();

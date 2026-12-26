@@ -1016,6 +1016,8 @@ pub(in crate::scene) fn prepare_internal(
         source.heat = bsp_heat_triangles(&bsp, mesh, &surface_materials);
         source.glow = bsp_glow_points(&bsp, mesh, &surface_materials, &textures.images);
     }
+    // The first frame waits for this solve; the rest of the load overlaps it.
+    let weather_occlusion = weather_occlusion.map(crate::weather::WeatherOcclusionJob::start);
     if let Some(marks) = mark_surfaces.as_mut() {
         marks.set_color_textures(
             surface_materials.iter().map(|material| {
@@ -2479,7 +2481,7 @@ pub(in crate::scene) fn prepare_internal(
         Ok(volumes) => Arc::new(volumes),
         Err(error) => {
             warnings.push(format!(
-                "{name}: trigger/clip debug volumes unavailable: {error}"
+                "{name}: trigger/clip/slick debug volumes unavailable: {error}"
             ));
             Arc::new(jka_assets::bsp::DebugVolumes::default())
         }

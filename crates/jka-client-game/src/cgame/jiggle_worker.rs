@@ -51,9 +51,12 @@ pub struct AsyncJiggleSystem {
     epoch: u64,
     generation: Arc<AtomicU64>,
     pending: HashSet<u16>,
-    last_sent: HashMap<u16, i32>,
     frames: HashMap<u16, FramePair>,
-    profiles: HashMap<String, Arc<JiggleProfile>>,
+    /// By `JiggleProfile::id`: a rebuilt body keeps its model name.
+    profiles: HashMap<u64, Arc<JiggleProfile>>,
+    /// Stage time of the latest frame and the smoothed time between frames.
+    frame_now_ms: i32,
+    frame_ms: f64,
 }
 
 impl Default for AsyncJiggleSystem {
@@ -67,9 +70,10 @@ impl Default for AsyncJiggleSystem {
             epoch: 0,
             generation: Arc::new(AtomicU64::new(0)),
             pending: HashSet::new(),
-            last_sent: HashMap::new(),
             frames: HashMap::new(),
             profiles: HashMap::new(),
+            frame_now_ms: 0,
+            frame_ms: 0.0,
         }
     }
 }
@@ -79,7 +83,6 @@ impl AsyncJiggleSystem {
         self.epoch = self.epoch.wrapping_add(1);
         self.generation.store(self.epoch, Ordering::Release);
         self.pending.clear();
-        self.last_sent.clear();
         self.frames.clear();
     }
 
@@ -184,7 +187,6 @@ impl AsyncJiggleSystem {
 
     pub fn retain_entities(&mut self, live: &HashSet<u16>) {
         self.frames.retain(|entity, _| live.contains(entity));
-        self.last_sent.retain(|entity, _| live.contains(entity));
         // Worker state is also pruned after five seconds without work.
     }
 
@@ -234,23 +236,36 @@ impl AsyncJiggleSystem {
         axis: [[f32; 3]; 3],
         origin: [f32; 3],
         now_ms: i32,
+        // Per body: the viewer's own and other players can differ.
+        tuning: JiggleTuning,
     ) -> Vec<[f32; 3]> {
         if !self.enabled() {
             return vec![[0.0; 3]; profile.region_count()];
         }
         self.poll();
+        if now_ms != self.frame_now_ms {
+            let step = f64::from(now_ms.saturating_sub(self.frame_now_ms));
+            if (0.0..=MAX_RESULT_AGE_MS as f64).contains(&step) {
+                self.frame_ms += (step - self.frame_ms) * 0.1;
+            }
+            self.frame_now_ms = now_ms;
+        }
         let offsets = self.latest_offsets(entity, model, profile.region_count(), now_ms);
-        let interval_ms = (1000 / self.hz.max(1)) as i32;
+        // Ask as soon as the next solver tick is due. A fixed send interval drifts
+        // against the tick and leaves up to a whole tick waiting in the solver.
+        let tick_ms = 1000.0 / f64::from(self.hz.max(1));
         let should_send = !self.pending.contains(&entity)
-            && self
-                .last_sent
-                .get(&entity)
-                .is_none_or(|last| now_ms < *last || now_ms - *last >= interval_ms);
+            && self.frames.get(&entity).is_none_or(|pair| {
+                pair.latest.model != model
+                    || pair.latest.offsets.len() != profile.region_count()
+                    || now_ms < pair.latest.now_ms
+                    || f64::from(now_ms) - pair.latest.solved_time_ms >= tick_ms
+            });
         if should_send {
             self.ensure_worker();
             let profile = Arc::clone(
                 self.profiles
-                    .entry(model.to_owned())
+                    .entry(profile.id())
                     .or_insert_with(|| Arc::new(profile.clone())),
             );
             let job = Request {
@@ -265,11 +280,10 @@ impl AsyncJiggleSystem {
                 enabled: self.enabled(),
                 hz: self.hz,
                 max_substeps: self.max_substeps,
-                tuning: self.tuning(),
+                tuning,
             };
             if let Ok(()) = self.tx.as_ref().expect("worker initialized").try_send(job) {
                 self.pending.insert(entity);
-                self.last_sent.insert(entity, now_ms);
             }
         }
         offsets
@@ -299,7 +313,8 @@ impl AsyncJiggleSystem {
                 && p.solved_time_ms < latest.solved_time_ms
         });
         let alpha = previous.map_or(1.0, |p| {
-            let target = now_ms as f64 - 1000.0 / self.hz.max(1) as f64;
+            // One tick to interpolate across, one frame for the result to arrive.
+            let target = now_ms as f64 - 1000.0 / self.hz.max(1) as f64 - self.frame_ms;
             ((target - p.solved_time_ms) / (latest.solved_time_ms - p.solved_time_ms))
                 .clamp(0.0, 1.0) as f32
         });

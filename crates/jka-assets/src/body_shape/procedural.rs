@@ -56,6 +56,20 @@ fn limb_radial(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
     if dot(first, first) <= dot(second, second) { first } else { second }
 }
 
+/// One uniform correction for the entire bind pose, including every LOD.
+struct StatureFit {
+    origin: [f32; 3],
+    scale: f32,
+    sole_z: f32,
+}
+
+impl StatureFit {
+    fn apply(&self, p: [f32; 3]) -> [f32; 3] {
+        let target = [self.origin[0], self.origin[1], self.sole_z];
+        add(target, mul(sub(p, self.origin), self.scale))
+    }
+}
+
 /// The skeleton supplies landmarks; no model names, precomputed blendshapes or
 /// fixed vertex indices are used. A Source rig converted to Ghoul2 qualifies by
 /// exactly the same test as a retail/custom GLM.
@@ -108,21 +122,71 @@ impl Anatomy {
     fn young_scale(&self, ratio: f32) -> f32 {
         1.0 + (ratio - 1.0) * self.params.young_share()
     }
-    fn scales(&self) -> [f32;4] { // leg, torso, head, arm
+    fn height_scales(&self) -> [f32;4] { // leg, torso, head, arm
         let height=(self.params.height-0.5)*2.0;
+        [1.0+0.28*height, 1.0+0.23*height, 1.0+0.04*height, 1.0+0.20*height]
+    }
+    fn scales(&self) -> [f32;4] {
+        let [leg, torso, head, arm] = self.height_scales();
         [
-            (1.0+0.28*height) * self.young_scale(0.2454),
-            (1.0+0.23*height) * self.young_scale(0.2936),
-            (1.0+0.04*height) * self.young_scale(0.3843),
-            (1.0+0.20*height) * self.young_scale(0.2635),
+            leg * self.young_scale(0.2454),
+            torso * self.young_scale(0.2936),
+            head * self.young_scale(0.3843),
+            arm * self.young_scale(0.2635),
         ]
     }
     fn map_z(&self,z:f32) -> f32 {
-        let [leg,torso,head,_]=self.scales();
+        self.map_z_with(z, self.scales())
+    }
+    fn map_z_with(&self, z: f32, [leg, torso, head, _]: [f32; 4]) -> f32 {
         let hip=self.pelvis[2];let base=self.ground;
         if z<=hip { base+(z-base)*leg }
         else if z<=self.neck[2] { base+(hip-base)*leg+(z-hip)*torso }
         else { base+(hip-base)*leg+(self.neck[2]-hip)*torso+(z-self.neck[2])*head }
+    }
+    /// Keep the sole and crown where Height alone would put them. Measure
+    /// after the baked contour and skin weights, before moving the pivots.
+    fn young_stature(&self, lod: &crate::ghoul2::GlmLod, mesh: &WeldedMesh,
+        field: &[[f32; 3]], visible: &dyn Fn(usize) -> bool) -> StatureFit {
+        let height = self.height_scales();
+        let ankle = self.ankles[0][2].min(self.ankles[1][2]);
+        let mut sole = [f32::INFINITY; 2];
+        let mut crown = [self.map_z(self.head[2]), self.map_z_with(self.head[2], height)];
+        for (surface, ids) in lod.surfaces.iter().zip(&mesh.ids) {
+            if !visible(surface.surface_index) { continue; }
+            for (v, &id) in surface.vertices.iter().zip(ids) {
+                let z = v.position[2];
+                if z > ankle && z < self.head[2] { continue; }
+                // Exclude equipment and dangling clothes bound to the trunk.
+                let kind = v.weights.iter().max_by(|a,b| a.weight.total_cmp(&b.weight))
+                    .and_then(|w| surface.bone_references.get(w.local_bone_index))
+                    .and_then(|&bone| self.kinds.get(bone)).copied();
+                let shaped = z + field[id as usize][2];
+                match kind {
+                    Some(Region::Head) if z >= self.head[2] => {
+                        crown[0] = crown[0].max(shaped);
+                        crown[1] = crown[1].max(self.map_z_with(z, height));
+                    }
+                    Some(side @ (Region::LeftLeg | Region::RightLeg)) if z <= ankle => {
+                        // Height stretches the leg centreline and carries the foot rigidly.
+                        let i = usize::from(side == Region::RightLeg);
+                        let radial = limb_radial(v.position, self.hips[i], self.knees[i], self.ankles[i]);
+                        sole[0] = sole[0].min(shaped);
+                        sole[1] = sole[1].min(z + (z - radial[2] - self.ground) * (height[0] - 1.0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !sole[0].is_finite() || crown[0] <= sole[0] || crown[1] <= sole[1] {
+            // Partial models can lack feet. Use the skeleton's ground plane.
+            sole = [self.ground; 2];
+        }
+        StatureFit {
+            origin: [self.pelvis[0], self.pelvis[1], sole[0]],
+            scale: (crown[1] - sole[1]) / (crown[0] - sole[0]),
+            sole_z: sole[1],
+        }
     }
     fn core(&self,p:[f32;3]) -> [f32;3] {
         let z = self.map_z(p[2]);
@@ -226,6 +290,48 @@ pub fn supports(glm:&GlmModel,gla:&GlaAnimation,native:Option<&[[f32;3]]>)->bool
     Anatomy::build(glm,gla,native,BodyShapeParams::default()).is_some()
 }
 
+/// Part of a body under the pointer, for picking its slider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyArea { Head, Chest, Back, Stomach, Side, Hips, Seat, Arm, Thigh, LowerLeg }
+
+/// Finds the part of a body that bind-pose points belong to.
+pub struct BodyAreas(Anatomy);
+
+impl BodyAreas {
+    /// `joints` are the shaped rest joints, `None` for the skeleton's own.
+    pub fn new(glm:&GlmModel,gla:&GlaAnimation,joints:Option<&[[f32;3]]>)->Option<Self> {
+        Anatomy::build(glm,gla,joints,BodyShapeParams::default()).map(Self)
+    }
+
+    /// `bone` is the point's strongest skin weight.
+    pub fn at(&self,bone:usize,p:[f32;3])->BodyArea {area_at(&self.0,bone,p)}
+}
+
+fn area_at(shape:&Anatomy,bone:usize,p:[f32;3])->BodyArea {
+    let hip=0.5*(shape.hips[0][2]+shape.hips[1][2]);
+    let torso=(shape.neck[2]-hip).max(1e-3);
+    let up=(p[2]-hip)/torso;
+    // Hair and other added bones have no region of their own.
+    let kind=shape.kinds.get(bone).copied()
+        .unwrap_or(if p[2]>shape.neck[2] {Region::Head} else {Region::Torso});
+    let (side,back)=((p[0]-shape.pelvis[0]).abs(),p[1]-shape.pelvis[1]);
+    let sideways=back.abs()<0.5*side;
+    match kind {
+        Region::Head => BodyArea::Head,
+        Region::LeftArm|Region::RightArm => BodyArea::Arm,
+        Region::LeftLeg|Region::RightLeg => {
+            let i=usize::from(kind==Region::RightLeg);
+            if p[2]<shape.knees[i][2] {BodyArea::LowerLeg}
+            else if up>-0.2 && back>0.0 && !sideways {BodyArea::Seat}
+            else if up>-0.08 {BodyArea::Hips}
+            else {BodyArea::Thigh}
+        }
+        Region::Torso if up<0.15 => if back>0.0 && !sideways {BodyArea::Seat} else {BodyArea::Hips},
+        Region::Torso if up<0.52 => if sideways || back>0.0 {BodyArea::Side} else {BodyArea::Stomach},
+        Region::Torso => if back>0.0 && !sideways {BodyArea::Back} else {BodyArea::Chest},
+    }
+}
+
 /// Stock bodies have a handful of triangles between belt and chest, which turns
 /// a round belly into a wedge. Split the long edges there before shaping. An edge
 /// splits by its position alone, so seams and neighbouring surfaces stay closed.
@@ -318,6 +424,7 @@ pub fn apply(glm:&mut GlmModel,gla:&GlaAnimation,female:bool,params:BodyShapePar
         Some(Region::LeftArm) => 1, Some(Region::RightArm) => 2, Some(Region::Head) => 3, _ => 0,
     };
     let mut lods=Vec::with_capacity(glm.lods.len());
+    let mut stature = None;
     for lod in &glm.lods {
         // Seam vertices may have distinct bone weights and must still meet.
         let mesh=WeldedMesh::new(lod,part,|surface| tissue.is_some() && visible(surface))?;
@@ -342,6 +449,12 @@ pub fn apply(glm:&mut GlmModel,gla:&GlaAnimation,female:bool,params:BodyShapePar
                 }
             }
             for (value,(sum,count)) in field.iter_mut().zip(moved) {*value=mul(sum,1.0/count);}
+            if params.is_young() {
+                let fit = stature.get_or_insert_with(|| shape.young_stature(lod, &mesh, &field, visible));
+                for (&p, d) in mesh.positions.iter().zip(&mut field) {
+                    *d = sub(fit.apply(add(p, *d)), p);
+                }
+            }
         }
         let mut shaped=lod.clone();
         displace_lod(&mut shaped,&mesh.ids,&mesh.positions,&field)?;
@@ -353,7 +466,9 @@ pub fn apply(glm:&mut GlmModel,gla:&GlaAnimation,female:bool,params:BodyShapePar
             // Entity origin and its root-space attachment frame must never
             // drift merely because the character became shorter/taller.
             let name=bone_name(&gla.skeleton[i].name);
-            if name=="modelroot" || name=="root" {p} else {shape.map(p,r)}
+            if name=="modelroot" || name=="root" { return p; }
+            let mapped = shape.map(p,r);
+            stature.as_ref().map_or(mapped, |fit| fit.apply(mapped))
         }).collect()))
     }else{Ok(None)}
 }
@@ -405,22 +520,40 @@ mod tests {
         assert!(pivots.iter().flatten().all(|x|x.is_finite()));
     }
     #[test]
-    fn young_age_scales_from_the_ground_and_retargets_the_rig() {
+    fn young_age_changes_proportions_at_the_selected_height() {
         for rig in [HumanoidRig::Jka53, HumanoidRig::Jk2_72] {
             let gla = humanoid_reference(rig);
             let mut glm = model();
             glm.num_bones = gla.skeleton.len();
-            let params = BodyShapeParams { age: 0.0, ..Default::default() };
-            let shape = Anatomy::build(&glm, &gla, None, params).unwrap();
-            assert!(Tissue::needed(params));
-            let pivots = apply(&mut glm, &gla, false, params, None, &|_| true).unwrap().unwrap();
-            assert_eq!(pivots[0], shape.original[0]);
-            let pelvis = landmark(&gla, &["pelvis", "hips"]).unwrap();
-            let head = landmark(&gla, &["cranium", "head"]).unwrap();
-            let ratio = |i: usize| (pivots[i][2] - shape.ground) / (shape.original[i][2] - shape.ground);
-            assert!((ratio(pelvis) - (0.7 + 0.3 * 0.2454)).abs() < 1e-5);
-            assert!(ratio(head) > ratio(pelvis) && ratio(head) < 1.0);
-            assert_eq!(shape.map_z(shape.ground), shape.ground);
+            let shape = Anatomy::build(&glm, &gla, None, BodyShapeParams::default()).unwrap();
+            let sole = landmark(&gla, &["ltalus"]).unwrap();
+            let head = landmark(&gla, &["cranium"]).unwrap();
+            let hip = landmark(&gla, &["lfemuryz"]).unwrap();
+            let knee = landmark(&gla, &["ltibia"]).unwrap();
+            let ends = &mut glm.lods[0].surfaces[2];
+            ends.bone_references = vec![sole, head];
+            ends.vertices[0].position = add(shape.ankles[0], [0., 0., -3.]);
+            let mut crown = ends.vertices[0].clone();
+            crown.position = add(shape.head, [0., 0., 6.]);
+            crown.weights[0].local_bone_index = 1;
+            ends.vertices.push(crown);
+            ends.texcoords.push([0.; 2]);
+            for height in [0.0, 0.5, 1.0] {
+                let params = BodyShapeParams { height, ..Default::default() };
+                let mut adult = glm.clone();
+                let baseline = apply(&mut adult, &gla, false, params, None, &|_| true).unwrap();
+                let baseline = baseline.as_deref().unwrap_or(&shape.original);
+                let mut young = glm.clone();
+                let params = BodyShapeParams { age: 0.0, ..params };
+                let pivots = apply(&mut young, &gla, false, params, None, &|_| true).unwrap().unwrap();
+                assert_eq!(pivots[0], shape.original[0]);
+                for i in 0..2 {
+                    let z = |m: &GlmModel| m.lods[0].surfaces[2].vertices[i].position[2];
+                    assert!((z(&young) - z(&adult)).abs() < 1e-4, "{rig:?} height={height} end={i}");
+                }
+                let ratio = |p: &[[f32; 3]]| dist(p[hip], p[knee]) / dist(p[hip], p[head]);
+                assert!(ratio(&pivots) < ratio(baseline));
+            }
         }
     }
     #[test]
@@ -434,6 +567,25 @@ mod tests {
         assert!(moved(&["cranium"])[1]<-1.0);
         assert_eq!(moved(&["ltalus"]),[0.;3]);
         assert_eq!(moved(&["lradius"]),moved(&["lhand"]));
+    }
+    #[test]
+    fn body_areas_follow_the_skeleton() {
+        let gla=humanoid_reference(HumanoidRig::Jka53);let glm=model();
+        let shape=Anatomy::build(&glm,&gla,None,BodyShapeParams::default()).unwrap();
+        let bone=|name:&str| landmark(&gla,&[name]).unwrap();
+        let hip=0.5*(shape.hips[0][2]+shape.hips[1][2]);
+        let torso=shape.neck[2]-hip;
+        let at=|x:f32,y:f32,up:f32| [shape.pelvis[0]+x,shape.pelvis[1]+y,hip+up*torso];
+        let areas=BodyAreas::new(&glm,&gla,None).unwrap();
+        let area=|name:&str,p| areas.at(bone(name),p);
+        assert_eq!(area("thoracic",at(1.0,-4.0,0.7)),BodyArea::Chest);
+        assert_eq!(area("thoracic",at(1.0,4.0,0.7)),BodyArea::Back);
+        assert_eq!(area("pelvis",at(0.5,-4.0,0.3)),BodyArea::Stomach);
+        assert_eq!(area("pelvis",at(5.0,0.5,0.3)),BodyArea::Side);
+        assert_eq!(area("pelvis",at(1.0,4.0,0.0)),BodyArea::Seat);
+        assert_eq!(area("cranium",shape.head),BodyArea::Head);
+        assert_eq!(area("lradius",shape.elbows[0]),BodyArea::Arm);
+        assert_eq!(area("ltalus",shape.ankles[0]),BodyArea::LowerLeg);
     }
     #[test]
     fn a_belly_gets_triangles_without_opening_seams() {

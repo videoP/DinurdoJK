@@ -86,6 +86,7 @@ impl Renderer {
         camera: &Camera,
         dynamic_models: &[DynamicModelSurface],
     ) -> Result<FrameInfo, RenderError> {
+        self.dynamic_model_renderer.static_prop_frame = None;
         // The preview renderer uses gameplay's format and PSOs. Only the
         // final blit targets the SDR/native-HDR presentation surface.
         let preview_format = self.preview_scene_format();

@@ -552,12 +552,16 @@ pub(in crate::renderer) struct ClothGpuRenderer {
     instances: HashMap<(u16, Arc<str>), InstanceGpu>,
     pending: Vec<PendingDraw>,
     dispatches: Vec<Dispatch>,
+    /// Where the frame's packed vertices start in the bound output buffer
+    /// (after the resident static props; 0 in the RT buffers).
+    pub(super) vertex_base: u32,
 }
 
 impl ClothGpuRenderer {
     pub(in crate::renderer) fn begin_frame(&mut self) {
         self.pending.clear();
         self.dispatches.clear();
+        self.vertex_base = 0;
         self.unified.begin_frame();
         self.frame_serial = self.frame_serial.wrapping_add(1);
     }
@@ -706,7 +710,7 @@ impl ClothGpuRenderer {
             else {
                 continue;
             };
-            let uniform = draw_uniform(draw, first, count);
+            let uniform = draw_uniform(draw, self.vertex_base, first, count);
             let bytes = draw_bytes.entry(key.clone()).or_default();
             bytes.resize((*slot as u64 * draw_stride) as usize, 0);
             bytes.extend_from_slice(bytemuck::bytes_of(&uniform));
@@ -1082,7 +1086,7 @@ fn schedule(
     }
 }
 
-fn draw_uniform(draw: &PendingDraw, first: u32, count: u32) -> DrawUniform {
+fn draw_uniform(draw: &PendingDraw, vertex_base: u32, first: u32, count: u32) -> DrawUniform {
     let sim = &draw.surface.frame;
     let light = draw.classic;
     let v4 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
@@ -1111,7 +1115,7 @@ fn draw_uniform(draw: &PendingDraw, first: u32, count: u32) -> DrawUniform {
         water_bands1: draw.water.map_or([0.0; 4], |p| [p.bands[4], p.bands[5], p.bands[6], p.bands[7]]),
         water_base: draw.water.map_or([0.0; 4], |p| [p.first_z, 0.0, 0.0, 1.0]),
         params: [
-            draw.base_vertex,
+            vertex_base + draw.base_vertex,
             first,
             count,
             super::types::classic_light_bits(light.as_ref()),

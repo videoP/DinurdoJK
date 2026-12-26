@@ -226,10 +226,11 @@ pub struct VideoSettings {
     pub shitter_precompute: bool,
     /// `r_fastsky`: 0 normal textured sky, 1 pale sky blue, 2..9 TaystJK palette, 10 red.
     pub fast_sky: u8,
-    /// Debug overlays for trigger volumes and clip/collision-only brushes.
+    /// Debug overlays for trigger volumes, clip brushes and slick faces.
     /// Session-only: never written to the config.
     pub draw_triggers: bool,
     pub draw_clip_brushes: bool,
+    pub draw_slicks: bool,
     /// `r_drawEntities`: NetRadiant-style colored boxes, classname labels and
     /// target/targetname link lines for every map entity. Session-only.
     pub draw_entities: bool,
@@ -265,6 +266,8 @@ pub struct VideoSettings {
     pub md3_geometry_cache: bool,
     /// A/B GPU-resident instancing for repeated client-only static MD3 props.
     pub static_md3_instances: bool,
+    /// Placed static MD3 props stay lit in a resident GPU buffer.
+    pub static_md3_buffer: bool,
     /// Live, session-only A/B: 0 original static MD3 scan; 1 conservative BVH broad phase.
     pub static_md3_bvh: bool,
     /// Live, session-only toggle for BSP misc_model_static PVS fallback.
@@ -323,8 +326,12 @@ pub struct VideoSettings {
     /// 0 classic hard limits, 1 anatomical soft limits with neutral posture tension.
     pub ragdoll_joint_model: u8,
     /// Profile-driven post-Ghoul2 soft-tissue secondary motion.
-    /// 0 off, 1 female, 2 male, 3 both (reported player sex).
+    /// Bits by reported player sex: 1 female breasts, 2 male breasts,
+    /// 4/8 female/male glutes, 16/32 female/male stomach.
     pub jiggle_physics: u8,
+    /// Other players: 0 no jiggle, 1 the `who` settings only, 2 those with
+    /// strength and firmness.
+    pub jiggle_others: u8,
     /// 0 = off; 1 = authored Source jigglebones only; 2 = authored plus native GLM hair* springs;
     /// 3 = authored springs plus native GLM hair* as CPU cloth (falls back to 2 without it).
     pub hair_physics: u8,
@@ -334,10 +341,13 @@ pub struct VideoSettings {
     pub jiggle_breast_amount: f32,
     pub jiggle_glute_amount: f32,
     pub jiggle_stomach_amount: f32,
-    /// Tight to loose, 0..1; 0.5 is natural.
-    pub jiggle_breast_looseness: f32,
-    pub jiggle_glute_looseness: f32,
-    pub jiggle_stomach_looseness: f32,
+    /// Added to the softness that body fat and muscle give, -1..1.
+    pub jiggle_breast_softness: f32,
+    pub jiggle_glute_softness: f32,
+    pub jiggle_stomach_softness: f32,
+    /// Our additions to KawaiiPhysics; 0 is upstream behaviour.
+    pub jiggle_swirl: f32,
+    pub jiggle_move_kick: f32,
     /// Body sliders, baked into the player model when it loads. Size 0 and
     /// shape 0.5 keep the authored body.
     pub jiggle_breast_size: f32,
@@ -571,6 +581,8 @@ pub struct VideoSettings {
     /// Rain on the camera's own lens: the RainyGlass droplet/rivulet refraction
     /// pass over the finished scene (`weather/rain_glass.rs`).
     pub rain_glass: bool,
+    /// Rain on opaque walls. 0 off, 1 procedural, 2 tiled normal map.
+    pub rain_surface_beads: u8,
     /// Where the ground fog and smoke of snow weather lie (`r_snowDrift`): 0 off, 1 BSP snow
     /// surfaces, 2 ground open to the sky while snowing.
     pub snow_drift: u8,
@@ -745,9 +757,9 @@ pub struct VideoSettings {
     pub vertex_lighting: bool,
     /// Debug view equivalent to vanilla r_lightmap: show baked lighting without diffuse textures.
     pub lightmap_only: bool,
-    /// Optional continuous-ribbon saber presentation. False keeps the OpenJK-style
-    /// RT_SABER_GLOW sprite chain + RT_LINE core.
-    pub modern_sabers: bool,
+    /// Emissive-beam sabers: 1.. picks a look from `fx::system::SABER_STYLES`. 0 keeps the
+    /// OpenJK-style RT_SABER_GLOW sprite chain + RT_LINE core.
+    pub modern_sabers: u8,
     /// Legacy saber core selection (0 original, 1 thin sbak, 2 both, 3 glow only).
     /// Has no effect on the modern saber presentation.
     pub saber_core_mode: u32,
@@ -871,16 +883,9 @@ impl VideoSettings {
         }
     }
 
-    /// r_jigglePhysics: 0 off, 1 female, 2 male, 3 both. Textual on/off
-    /// remain accepted for older config scripts.
-    pub fn parse_jiggle_mode(value: &str) -> Option<u8> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" => Some(0),
-            "1" | "female" | "f" => Some(1),
-            "2" | "male" | "m" => Some(2),
-            "3" | "both" | "on" | "true" => Some(3),
-            _ => None,
-        }
+    /// r_jigglePhysics, the 0..63 bits of `jiggle_physics`.
+    pub fn parse_jiggle_mask(value: &str) -> Option<u8> {
+        value.trim().parse::<u8>().ok().filter(|&mask| mask <= 63)
     }
 
     /// Extra linear multiplier for model lighting. Locked (the default) leaves the
@@ -1098,6 +1103,7 @@ impl Default for VideoSettings {
             fast_sky: 0,
             draw_triggers: false,
             draw_clip_brushes: false,
+            draw_slicks: false,
             draw_entities: false,
             draw_fps: Default::default(),
             perf_thread_page: 0,
@@ -1119,6 +1125,7 @@ impl Default for VideoSettings {
             model_prepare_threads: 0,
             md3_geometry_cache: true,
             static_md3_instances: false,
+            static_md3_buffer: true,
             static_md3_bvh: false,
             static_md3_pvs_fallback: true,
             fx_occlusion: 0,
@@ -1150,14 +1157,17 @@ impl Default for VideoSettings {
             ragdoll_self_collision: false,
             ragdoll_joint_model: 0,
             jiggle_physics: 0,
+            jiggle_others: 1,
             hair_physics: 2,
             hair_self_collision: false,
             jiggle_breast_amount: 1.0,
             jiggle_glute_amount: 1.0,
             jiggle_stomach_amount: 1.0,
-            jiggle_breast_looseness: 0.5,
-            jiggle_glute_looseness: 0.5,
-            jiggle_stomach_looseness: 0.5,
+            jiggle_breast_softness: 0.0,
+            jiggle_glute_softness: 0.0,
+            jiggle_stomach_softness: 0.0,
+            jiggle_swirl: 0.35,
+            jiggle_move_kick: 1.0,
             jiggle_breast_size: 0.0,
             jiggle_glute_size: 0.0,
             jiggle_breast_shape: 0.5,
@@ -1306,6 +1316,7 @@ impl Default for VideoSettings {
             rain: false,
             rain_intensity: RainIntensity::Rain,
             rain_glass: true,
+            rain_surface_beads: 0,
             snow_drift: 2,
             snow_fog: 1.0,
             snow_ground: true,
@@ -1418,7 +1429,7 @@ impl Default for VideoSettings {
             world_lighting: true,
             vertex_lighting: false,
             lightmap_only: false,
-            modern_sabers: false,
+            modern_sabers: 0,
             saber_core_mode: 0,
             flares: 1,
             flare_enhanced_intensity: 0.12,

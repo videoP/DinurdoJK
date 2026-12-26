@@ -5,8 +5,9 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 
 const MARKER: &str = "#include \"djk_surface/bsp_surface_family.slang\"";
 const HOOK: &str = "// @djk-private-before-sun";
-/// The one file the surface module shares with the lighting passes and the models.
+/// Helpers shared with other shader families.
 const WEATHER_LIGHT: &str = "#include \"weather_light.slang\"";
+const WEATHER_GLASS: &str = "#include \"weather_glass.slang\"";
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -37,7 +38,7 @@ impl Route {
     }
 }
 
-fn render(module: &str, route: &Route, private_hook: Option<&Path>, weather_light: &str) -> io::Result<String> {
+fn render(module: &str, route: &Route, private_hook: Option<&Path>, path: &Path) -> io::Result<String> {
     let mut result = String::with_capacity(module.len());
     // (parent active, predicate, saw else)
     let mut stack: Vec<(bool, bool, bool)> = Vec::new();
@@ -67,8 +68,11 @@ fn render(module: &str, route: &Route, private_hook: Option<&Path>, weather_ligh
                 }
                 result.push_str(&body);
             }
-        } else if directive == WEATHER_LIGHT {
-            if active { result.push_str(weather_light); }
+        } else if directive == WEATHER_LIGHT || directive == WEATHER_GLASS {
+            if active {
+                let name = if directive == WEATHER_LIGHT { "weather_light.slang" } else { "weather_glass.slang" };
+                result.push_str(&fs::read_to_string(path.with_file_name(name))?.replace("\r\n", "\n"));
+            }
         } else if directive.trim_start().starts_with("// @djk-") || directive.trim_start().starts_with('#') {
             return Err(invalid(format!("unknown BSP surface directive {directive}")));
         } else if active { result.push_str(line); }
@@ -138,8 +142,7 @@ pub fn expand(source: &str, template: &Path, module: &Path, private_hook: Option
     let route = Route::from_path(template)?;
     let rendered = if source.contains("djk_surface/") {
         let body = fs::read_to_string(module)?.replace("\r\n", "\n");
-        let weather_light = fs::read_to_string(module.with_file_name("weather_light.slang"))?.replace("\r\n", "\n");
-        render(&body, &route, private_hook, &weather_light)?
+        render(&body, &route, private_hook, module)?
     } else { String::new() };
     let relight = if source.contains("djk_relight/") {
         let body = fs::read_to_string(module.with_file_name("bsp_light_surface_family.slang"))?.replace("\r\n", "\n");

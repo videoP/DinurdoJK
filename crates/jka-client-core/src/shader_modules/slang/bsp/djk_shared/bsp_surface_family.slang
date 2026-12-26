@@ -2,6 +2,32 @@
 // not by Slang or GPU execution. Keep the existing arithmetic and ordering.
 // Private-only code is injected from the Ninja repository, never stored here.
 #include "weather_light.slang"
+#include "weather_glass.slang"
+
+static const uint MATERIAL_FLAG_RAIN_GLASS = 0x00004000u;
+[[vk::binding(38, 3)]] Texture2D<float4> wall_rain_tile : register(t38, space3);
+
+// RG stays fixed on the wall. BA slides down the projected gravity axis.
+// Use the existing wet film for shelter, distance fade and intensity.
+float2 tiled_wall_rain(float3 world, float3 normal, float wetness) {
+    let dx = ddx(world);
+    let dy = ddy(world);
+    let footprint = max(dot(dx, dx), dot(dy, dy));
+    if (wetness <= 0.001 || footprint >= 8.0) return float2(0.0);
+    let n = normal / max(length(normal), 0.0001);
+    if (n.y <= -0.45 || n.y >= 0.9 || dot(n.xz, n.xz) < 0.001) return float2(0.0);
+    let across = normalize(float3(n.z, 0.0, -n.x));
+    let down = cross(across, n);
+    let uv = float2(dot(world, across), dot(world, down)) / 32.0;
+    // 256 texels across 32 world units. Explicit LOD keeps the early outs safe.
+    let lod = 0.5 * log2(max(1.0, footprint * 64.0));
+    let scroll = float2(0.0, weather_surface.puddle.y * (10.0 / 32.0));
+    let beads = wall_rain_tile.SampleLevel(detail_sampler, uv, lod).rg;
+    let flow = wall_rain_tile.SampleLevel(detail_sampler, uv - scroll, lod).ba;
+    let flat = float2(128.0 / 255.0);
+    let slopes = (beads - flat) + (flow - flat) * smoothstep(0.0, 0.65, weather_surface.puddle.z);
+    return slopes * (2.0 * wetness * (1.0 - smoothstep(0.55, 0.9, n.y)));
+}
 
 // Weather light on world surfaces: for the light no bake holds yet (weather_light.slang).
 // weather_surface.wind.z: 0 off, else 1 + the sky contribution + 2 * flags (surface_weather_light_flags).
@@ -505,6 +531,17 @@ float4 shade_surface(VertexOut vertex) {
     if ((ENABLE_WEATHER_SURFACE && weather_debug_mode != 0u)) {
         return float4(weather_surface_debug(input, weather, weather_debug_mode), 1.0);
     }
+    // Water, slime and lava carry MATERIAL_FLAG_NO_WEATHER_GROUND in header.w.
+    let rain_glass = (material_flags_w() & MATERIAL_FLAG_RAIN_GLASS) != 0u;
+    let rain_wall = !rain_glass && (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) != 0u
+        && (material.header.w & 0x00000010u) == 0u;
+    if (ENABLE_WEATHER_SURFACE && rain_wall && (weather_surface.occlusion_size.z & 16u) != 0u) {
+        let slope = tiled_wall_rain(vertex.world_position, vertex.world_normal, wetness);
+        weather.runoff_tilt += slope.x * 0.24;
+        weather.runoff = max(weather.runoff, saturate(dot(slope, slope) * 1.6));
+        let glint = max(-slope.y, 0.0);
+        base.rgb += float3(0.74 * glint * glint);
+    }
     if (((ENABLE_WEATHER_SURFACE || ENABLE_SURFACE_DEFORMATION) && wetness > 0.001)) {
         base = float4(weather_wet_albedo(base.rgb, weather) * weather_ripple_relief(weather) * weather_water_depth_tint(weather), base.a);
     }
@@ -774,6 +811,10 @@ float4 shade_surface(VertexOut vertex) {
     }
     if (((ENABLE_WEATHER_SURFACE || ENABLE_SURFACE_DEFORMATION) && (wetness > 0.001 || puddle > 0.001))) {
         base = float4(base.rgb + weather_surface_coat(input, weather) + weather_sun_glint(input, weather), base.a);
+    }
+    if (ENABLE_WEATHER_SURFACE && (rain_glass || (rain_wall && (weather_surface.occlusion_size.z & 8u) != 0u))) {
+        let water = pane_rain(vertex.world_position, vertex.world_normal, rain_glass);
+        base.rgb = pane_highlight(base.rgb, water);
     }
     if ((ENABLE_PBR && !classic_lightmap_only && (material_flags() & MATERIAL_FLAG_EMISSIVE_MAP) != 0u)) {
         base = float4(base.rgb + textureSample(emissive_texture, base_sampler, surface_uv).rgb, base.a);

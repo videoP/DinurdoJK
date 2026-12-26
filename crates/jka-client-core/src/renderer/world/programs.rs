@@ -122,10 +122,10 @@ fn dynamic_lighting_live(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bo
             || m.flags_w & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP != 0)
 }
 
-/// `weather_surface_response` returns a dry surface for every stage without the
-/// receiver flag, and each wetness helper is the identity for a dry surface.
+/// Transparent panes take rain independently of opaque dynamic lighting.
 fn weather_live(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
-    v.weather_surface && (v.weather_debug || m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0)
+    v.weather_surface && (v.weather_debug || m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
+        || m.flags_w & MATERIAL_FLAG_RAIN_GLASS != 0)
 }
 
 fn live_receiver(m: MaterialFragmentKey) -> bool {

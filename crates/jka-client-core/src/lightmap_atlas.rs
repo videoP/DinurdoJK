@@ -1,5 +1,6 @@
 //! Padded lightmap atlas built once on map load.
 use glam::Vec3;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 const PAGE: usize = 128;
 const PAD: usize = 2;
@@ -111,7 +112,6 @@ impl Atlas {
         if size > 4 * 1024 * 1024 {
             return 0;
         }
-        let mut owners = vec![None::<(usize, Vec3, Vec3)>; size];
         let mut bounds = BTreeMap::<(usize, usize), [i32; 4]>::new();
         let width = self.width as i32;
         let height = self.height as i32;
@@ -148,20 +148,17 @@ impl Atlas {
         let mut move_charts = BTreeSet::new();
         let cross = |a: [f32; 2], b: [f32; 2]| a[0] * b[1] - a[1] * b[0];
         let sub = |a: [f32; 2], b: [f32; 2]| [a[0] - b[0], a[1] - b[1]];
-        loop {
-            owners.fill(None);
-            let mut newly_moved = BTreeSet::new();
-            for (index, r) in triangles
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| !move_charts.contains(&r.key))
-            {
+        // Texel ownership only depends on the triangles over that texel, in order,
+        // so bands of rows rasterize in parallel with the same result.
+        let rasters: Vec<_> = triangles
+            .par_iter()
+            .map(|r| {
                 let uv = texel_uv(r);
                 let e1 = sub(uv[1], uv[0]);
                 let e2 = sub(uv[2], uv[0]);
                 let den = cross(e1, e2);
                 if den.abs() < 1e-8 {
-                    continue;
+                    return None;
                 }
                 let lo = [0, 1].map(|a| {
                     uv.iter()
@@ -182,42 +179,74 @@ impl Atlas {
                     (hi[0] + 1).min(width),
                     (hi[1] + 1).min(height),
                 ];
-                for y in b[1]..b[3] {
-                    for x in b[0]..b[2] {
-                        let q = sub([x as f32, y as f32], uv[0]);
-                        let u = cross(q, e2) / den;
-                        let v = cross(e1, q) / den;
-                        if u < -0.001 || v < -0.001 || u + v > 1.001 {
+                (b[0] < b[2] && b[1] < b[3]).then_some((uv[0], e1, e2, den, b))
+            })
+            .collect();
+        let mut bands = vec![Vec::new(); (height as usize).div_ceil(BAND_ROWS)];
+        for (index, raster) in rasters.iter().enumerate() {
+            let Some((.., b)) = raster else { continue };
+            for band in b[1] as usize / BAND_ROWS..=(b[3] - 1) as usize / BAND_ROWS {
+                bands[band].push(index);
+            }
+        }
+        let mut owners = vec![None::<(usize, Vec3, Vec3)>; size];
+        loop {
+            let newly_moved = owners
+                .par_chunks_mut(self.width as usize * BAND_ROWS)
+                .zip(&bands)
+                .enumerate()
+                .map(|(band, (owners, members))| {
+                    owners.fill(None);
+                    let first_row = (band * BAND_ROWS) as i32;
+                    let mut newly_moved = BTreeSet::new();
+                    for &index in members {
+                        let r = &triangles[index];
+                        if move_charts.contains(&r.key) {
                             continue;
                         }
-                        let position = r.positions[0] * (1.0 - u - v)
-                            + r.positions[1] * u
-                            + r.positions[2] * v;
-                        let normal = (r.normals[0] * (1.0 - u - v)
-                            + r.normals[1] * u + r.normals[2] * v).normalize_or_zero();
-                        let owner = &mut owners[y as usize * self.width as usize + x as usize];
-                        if let Some((other, previous, previous_normal)) = *owner {
-                            if triangles[other].key != r.key
-                                && (position.distance_squared(previous) > 1.0
-                                    || normal.dot(previous_normal) < -0.5)
-                            {
-                                let other_key = triangles[other].key;
-                                let area = |key| {
-                                    let b = bounds[&key];
-                                    (b[2] - b[0]) * (b[3] - b[1])
-                                };
-                                newly_moved.insert(if area(r.key) < area(other_key) {
-                                    r.key
+                        let Some((origin, e1, e2, den, b)) = rasters[index] else { continue };
+                        for y in b[1].max(first_row)..b[3].min(first_row + BAND_ROWS as i32) {
+                            for x in b[0]..b[2] {
+                                let q = sub([x as f32, y as f32], origin);
+                                let u = cross(q, e2) / den;
+                                let v = cross(e1, q) / den;
+                                if u < -0.001 || v < -0.001 || u + v > 1.001 {
+                                    continue;
+                                }
+                                let position = r.positions[0] * (1.0 - u - v)
+                                    + r.positions[1] * u
+                                    + r.positions[2] * v;
+                                let normal = (r.normals[0] * (1.0 - u - v)
+                                    + r.normals[1] * u + r.normals[2] * v).normalize_or_zero();
+                                let owner = &mut owners[(y - first_row) as usize * width as usize + x as usize];
+                                if let Some((other, previous, previous_normal)) = *owner {
+                                    if triangles[other].key != r.key
+                                        && (position.distance_squared(previous) > 1.0
+                                            || normal.dot(previous_normal) < -0.5)
+                                    {
+                                        let other_key = triangles[other].key;
+                                        let area = |key| {
+                                            let b = bounds[&key];
+                                            (b[2] - b[0]) * (b[3] - b[1])
+                                        };
+                                        newly_moved.insert(if area(r.key) < area(other_key) {
+                                            r.key
+                                        } else {
+                                            other_key
+                                        });
+                                    }
                                 } else {
-                                    other_key
-                                });
+                                    *owner = Some((index, position, normal));
+                                }
                             }
-                        } else {
-                            *owner = Some((index, position, normal));
                         }
                     }
-                }
-            }
+                    newly_moved
+                })
+                .reduce(BTreeSet::new, |mut all, mut band| {
+                    all.append(&mut band);
+                    all
+                });
             if newly_moved.is_empty() {
                 break;
             }
@@ -297,6 +326,10 @@ impl Atlas {
     }
 }
 
+/// Atlas rows per parallel job of `separate_triangles`.
+const BAND_ROWS: usize = 16;
+
+#[derive(Clone, Copy)]
 struct Receiver {
     key: (usize, usize),
     page: usize,

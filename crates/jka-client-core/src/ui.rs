@@ -226,7 +226,7 @@ pub use settings::rendering::{
     VIDEO_ROW_DEPTH_OF_FIELD, VIDEO_ROW_DETAIL_TEXTURES, VIDEO_ROW_DEVELOPER_TOOLS,
     VIDEO_ROW_DISTANCE_CULL, VIDEO_ROW_DLIGHT_BRIGHTNESS, VIDEO_ROW_DOF_AUTOFOCUS,
     VIDEO_ROW_DOF_QUALITY, VIDEO_ROW_DOF_MODE, VIDEO_ROW_DRAW_CLIP_BRUSHES, VIDEO_ROW_DRAW_ENTITIES,
-    VIDEO_ROW_DRAW_FPS, VIDEO_ROW_DRAW_MAP_MODELS, VIDEO_ROW_DRAW_TRIGGERS,
+    VIDEO_ROW_DRAW_FPS, VIDEO_ROW_DRAW_MAP_MODELS, VIDEO_ROW_DRAW_SLICKS, VIDEO_ROW_DRAW_TRIGGERS,
     VIDEO_ROW_DYNAMIC_LIGHTS, VIDEO_ROW_DYNAMIC_LIGHT_DEBUG, VIDEO_ROW_DYNAMIC_SHADOWS,
     VIDEO_ROW_EMISSIVE_AREA_LIGHTS, VIDEO_ROW_PROMOTE_FX_LIGHTS,
     VIDEO_ROW_PROMOTE_SHADER_ADDITIVE, VIDEO_ROW_PROMOTE_SHADER_EMISSIVE, VIDEO_ROW_GLOW_LIGHT_ESTIMATE,
@@ -1954,6 +1954,8 @@ pub struct UiSnapshot {
     pub studio_race: Option<studio_race::StudioRaceUi>,
     /// The live frontend Main page: render it at its original color and contrast.
     pub frontend_main_scene: bool,
+    /// Front end without a menu world (`ui_simpleMainMenu`): clear to black.
+    pub frontend_blank: bool,
     /// A native loading frame requested by vid_restart, acknowledged after present.
     pub video_restart_loading: bool,
     pub settings_update_present: Option<u64>,
@@ -2150,6 +2152,7 @@ impl Default for UiSnapshot {
             falling_death_fade: 0.0,
             falling_death_active: false,
             frontend_main_scene: false,
+            frontend_blank: false,
             video_restart_loading: false,
             settings_update_present: None,
             settings_update_active: false,

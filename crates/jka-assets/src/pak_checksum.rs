@@ -5,7 +5,7 @@
 //! that exact checksum here lets the Rust client compare `sv_referencedPaks`
 //! rather than guessing from package filenames.
 
-use std::{fs::File, path::Path};
+use std::{fs::File, io::{Read, Seek, SeekFrom}, path::Path};
 
 pub fn pk3_checksum(path: &Path) -> Result<i32, Box<dyn std::error::Error>> {
     Ok(block_checksum(&pk3_crc_bytes(path)?) as i32)
@@ -48,7 +48,10 @@ pub fn pk3_has_entry(path: &Path, names: &[&str]) -> Result<bool, Box<dyn std::e
 }
 
 fn pk3_crc_bytes(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let file = File::open(path)?;
+    let mut file = File::open(path)?;
+    if let Some(crc_bytes) = directory_crc_bytes(&mut file)? {
+        return Ok(crc_bytes);
+    }
     let mut archive = zip::ZipArchive::new(file)?;
     let mut crc_bytes = Vec::with_capacity(archive.len().saturating_mul(4));
     for index in 0..archive.len() {
@@ -58,6 +61,58 @@ fn pk3_crc_bytes(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         }
     }
     Ok(crc_bytes)
+}
+
+/// The CRC array straight from the ZIP directory at the end of the file, which
+/// is all OpenJK reads too. `ZipArchive::by_index` seeks to the local header of
+/// every entry instead. `None` for ZIP64 or a directory that does not add up.
+fn directory_crc_bytes(file: &mut File) -> std::io::Result<Option<Vec<u8>>> {
+    const END_LEN: usize = 22;
+    const ENTRY_LEN: usize = 46;
+    let u16_at = |bytes: &[u8], at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]) as usize;
+    let u32_at = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+
+    let file_len = file.metadata()?.len();
+    let tail_len = file_len.min((END_LEN + usize::from(u16::MAX)) as u64);
+    file.seek(SeekFrom::Start(file_len - tail_len))?;
+    let mut tail = vec![0; tail_len as usize];
+    file.read_exact(&mut tail)?;
+    // The record that reaches exactly to the end of the file with its comment.
+    let Some(end) = (0..=tail.len().saturating_sub(END_LEN)).rev().find(|&at| {
+        tail[at..].starts_with(b"PK\x05\x06")
+            && tail.len() - at >= END_LEN
+            && at + END_LEN + u16_at(&tail, at + 20) == tail.len()
+    }) else {
+        return Ok(None);
+    };
+    let count = u16_at(&tail, end + 10);
+    let directory_len = u64::from(u32_at(&tail, end + 12));
+    let end_offset = file_len - tail_len + end as u64;
+    if count == usize::from(u16::MAX) || directory_len > end_offset {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(end_offset - directory_len))?;
+    let mut directory = vec![0; directory_len as usize];
+    file.read_exact(&mut directory)?;
+
+    let mut rest = directory.as_slice();
+    let mut crc_bytes = Vec::with_capacity(count * 4);
+    for _ in 0..count {
+        if rest.len() < ENTRY_LEN || !rest.starts_with(b"PK\x01\x02") {
+            return Ok(None);
+        }
+        let size = u32_at(rest, 24);
+        if size == u32::MAX {
+            return Ok(None);
+        }
+        if size > 0 {
+            crc_bytes.extend_from_slice(&rest[16..20]);
+        }
+        let entry_len = ENTRY_LEN + u16_at(rest, 28) + u16_at(rest, 30) + u16_at(rest, 32);
+        let Some(next) = rest.get(entry_len..) else { return Ok(None) };
+        rest = next;
+    }
+    Ok(rest.is_empty().then_some(crc_bytes))
 }
 
 fn block_checksum(bytes: &[u8]) -> u32 {

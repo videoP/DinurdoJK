@@ -90,6 +90,9 @@ pub(in crate::app) struct MapLoadingState {
     pub(in crate::app) preparation_finished: bool,
     pub(in crate::app) world_uploaded: bool,
     pub(in crate::app) bars: [MapLoadingBarState; 11],
+    /// Worker progress the UI has not been sent yet, and when it last was.
+    progress_unpublished: bool,
+    progress_published_at: Option<Instant>,
 }
 
 impl MapLoadingState {
@@ -103,6 +106,8 @@ impl MapLoadingState {
             active_game_dir: active_game.map(|path| path.display().to_string()),
             preparation_finished: false,
             world_uploaded: false,
+            progress_unpublished: false,
+            progress_published_at: None,
             bars: [
                 MapLoadingBarState {
                     task: Task::MapBspParse,
@@ -238,6 +243,21 @@ impl MapLoadingState {
             bar.completed = completed.min(total);
             bar.total = total;
         }
+    }
+
+    /// A map reports over a thousand progress steps. Every publish copies the
+    /// whole UI state and rebuilds it on the render thread, ahead of `LoadMap`.
+    pub(in crate::app) fn note_worker_progress(&mut self) { self.progress_unpublished = true; }
+
+    /// Whether the tick should publish the noted progress now.
+    pub(in crate::app) fn take_progress_publish(&mut self, now: Instant) -> bool {
+        let due = self.progress_unpublished && self.progress_published_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= std::time::Duration::from_millis(16));
+        if due {
+            self.progress_unpublished = false;
+            self.progress_published_at = Some(now);
+        }
+        due
     }
 
     pub(in crate::app) fn begin_upload(&mut self) {
@@ -969,6 +989,10 @@ impl App {
         }
         // Only an actual return to the menu resets the gameplay menu-look flag.
         self.menu_look_play = false;
+        if self.simple_main_menu {
+            self.release_frontend_background();
+            return;
+        }
         crate::startup_timeline::mark(crate::startup_timeline::Milestone::MapRequested);
         // Mirror the actual scene preparation dependency, including alternate
         // scene selection. CTF4 never consumes duel9's exported layout.
@@ -986,6 +1010,30 @@ impl App {
             scene::MapSource::Bsp(map.to_owned()),
             MapLoadPurpose::FrontendBackground,
         );
+    }
+
+    /// `ui_simpleMainMenu`: drop the menu world. Without it there is no
+    /// foreground player either, so every menu page sits on black.
+    fn release_frontend_background(&mut self) {
+        // A preparation still in flight must not upload behind the menu.
+        self.latest_request_id = self.latest_request_id.wrapping_add(1);
+        self.map_loader_latest_requested.store(self.latest_request_id, std::sync::atomic::Ordering::Release);
+        self.frontend_background_request_id = None;
+        self.deferred_frontend_map = None;
+        self.frontend_cinematic = None;
+        self.prepared_map_cache = None;
+        self.menu_props = None;
+        self.solo_dynamic_models = Arc::new(Vec::new());
+        // With no path this only drops the cached photograph.
+        self.frontend_scene_cache_path = None;
+        self.load_frontend_scene_cache();
+        self.frontend_stage.cache_pending = false;
+        // The menu chrome still fades in on the stage clock.
+        if self.frontend_stage.presented_at.is_none() {
+            self.frontend_stage.begin_scene(false);
+        }
+        self.render_command(RenderCommand::UnloadMap);
+        self.console_status = "MAIN MENU".into();
     }
 
     pub(in crate::app) fn frontend_background_prepare_options(&self) -> scene::MapPrepareOptions {
@@ -1231,6 +1279,15 @@ impl App {
                 self.frontend_background_request_id = None;
             }
         }
+        if matches!(purpose, MapLoadPurpose::Gameplay | MapLoadPurpose::LivePrefetch) && self.audio.game.blood != 0 {
+            self.render_command(RenderCommand::PrepareGameplayBlood);
+        }
+        self.local_cgame_prep = None;
+        // `MapPrepared` creates a local game when no session or connection owns the map.
+        if purpose == MapLoadPurpose::Gameplay && self.net.is_none()
+            && self.game_session.as_ref().is_none_or(|session| session.local) {
+            self.start_local_cgame_prep(request_id);
+        }
         self.publish_ui();
     }
 
@@ -1376,6 +1433,11 @@ impl App {
 
     pub(in crate::app) fn sync_shader_remap_presenters(&mut self) {
         let remaps = self.shader_remaps.clone();
+        // Media prepared for the old materials could not be installed any more.
+        // While the map still loads, the next tick starts it again.
+        if self.loading.as_ref().is_some_and(|loading| !loading.world_uploaded) {
+            if let Some(session) = self.game_session.as_mut() { session.gameplay_media_load = None; }
+        }
         if let Some(session) = self.game_session.as_mut() {
             session.player_presenter.set_shader_remaps(remaps.clone());
             session.entity_presenter.set_shader_remaps(remaps.clone());

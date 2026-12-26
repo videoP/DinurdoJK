@@ -208,8 +208,32 @@ pub struct Ghoul2GpuVertex {
     /// Strongest post-skin soft-tissue region for this vertex; u32::MAX = none.
     pub jiggle_region: u32,
     pub jiggle_weight: f32,
-    /// 4.0 for chest/non-glute vertices; glutes store normalized bind-pose Z.
-    pub jiggle_coord: f32,
+    /// How fast `jiggle_weight` changes along the bind-pose surface, packed by
+    /// `pack_jiggle_slope`. Skinning tilts the normal with it.
+    pub jiggle_slope: u32,
+}
+
+impl Ghoul2GpuVertex {
+    /// Three signed 10-bit lanes, each -1..1 weight per unit.
+    pub fn pack_jiggle_slope(slope: [f32; 3]) -> u32 {
+        slope.iter().enumerate().fold(0, |packed, (lane, value)| {
+            packed | ((((value.clamp(-1.0, 1.0) * 511.0).round() as i32 as u32) & 0x3ff) << (10 * lane))
+        })
+    }
+
+    pub fn unpacked_jiggle_slope(&self) -> [f32; 3] {
+        std::array::from_fn(|lane| ((self.jiggle_slope << (22 - 10 * lane)) as i32 >> 22) as f32 / 511.0)
+    }
+
+    /// Normal of a surface displaced by `offset` times a weight with this slope;
+    /// `jiggle_tilt` in `skin_jiggle_offset.slang`. All in posed model space.
+    pub fn jiggle_tilt(normal: [f32; 3], offset: [f32; 3], slope: [f32; 3]) -> [f32; 3] {
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let lean = dot(offset, normal) / (1.0 + dot(offset, slope)).max(0.25);
+        let tilted: [f32; 3] = std::array::from_fn(|i| normal[i] - slope[i] * lean);
+        let length = dot(tilted, tilted).sqrt();
+        if length > 0.0001 { tilted.map(|v| v / length) } else { normal }
+    }
 }
 
 /// Storage-buffer-safe repack used only by the RT-on compute skinning path.
@@ -246,7 +270,7 @@ impl From<&Ghoul2GpuVertex> for Ghoul2RtInputVertex {
                 vertex.weight_count,
                 vertex.jiggle_region,
                 vertex.jiggle_weight.to_bits(),
-                vertex.jiggle_coord.to_bits(),
+                vertex.jiggle_slope,
             ],
         }
     }
@@ -622,6 +646,9 @@ pub struct FxGpuSprites {
     /// Joined grappling rope expanded by a separate lazily-created vertex shader.
     /// Deliberately does not use the Force Lightning compute path.
     pub rope: bool,
+    /// Modern saber blades: origin = middle (w = opacity, negative for a black blade),
+    /// left = half axis towards the tip (w = seed), up = corona radius (w = core radius).
+    pub saber: bool,
 }
 
 /// One material-stage draw against stable resident slot IDs. Each surface
@@ -677,6 +704,10 @@ pub enum ModelGeometrySource {
     Other,
     /// Baked FX vertices use render axes relative to `lighting_origin`.
     TranslatedFx,
+    /// Material animation can replace the vertex allocation every snapshot.
+    AnimatedMd3,
+    /// Also present in the prop buffer. Retained for order-sensitive compositing.
+    BufferedMd3Additive,
 }
 
 #[derive(Clone)]
@@ -1037,6 +1068,7 @@ pub struct VisibilityDebugPolicy {
     pub debug_world_vertex_alpha_one: bool,
     pub draw_triggers: bool,
     pub draw_clip_brushes: bool,
+    pub draw_slicks: bool,
     pub cull_debug: CullDebugMode,
 }
 
@@ -1100,6 +1132,9 @@ pub struct RenderSnapshot {
     /// misc_model_static billboards for the instanced impostor pass (cgame/static_impostor.rs,
     /// renderer/models/static_impostors.rs). None outside gameplay and in Render Studio.
     pub static_impostors: Option<Arc<StaticImpostorFrame>>,
+    /// Resident misc_model_static props (`r_staticMd3Buffer`), drawn in addition to `dynamic_models`.
+    /// Present whenever `dynamic_models` is the game session's list.
+    pub static_props: Option<Arc<StaticPropFrame>>,
     /// Per-player immersion history sampled on CGame snapshot transitions.
     pub player_water: Arc<std::collections::HashMap<u16, crate::water_wetness::WaterProfile>>,
     /// Players outlined through walls while spectating or watching demos.
@@ -1177,6 +1212,89 @@ pub struct StaticImpostorFrame {
     /// False while the presenter still drew these props as CPU quads (the pass not ready yet): the renderer then
     /// only prepares (pipelines, atlases) and draws nothing.
     pub draw: bool,
+}
+
+/// One `misc_model_static` surface the renderer keeps resident on the GPU.
+pub struct StaticPropSurface {
+    pub surface: DynamicModelSurface,
+    /// 0 = full detail. Only orders the resident vertices, so one LOD is contiguous.
+    pub lod: u8,
+    /// Render-space bounds of the already placed vertices.
+    pub bounds: ([f32; 3], [f32; 3]),
+}
+
+/// Resident static prop surfaces of a map (all LODs), opaque and masked before additive.
+/// Replaced as a whole when the presenter rebuilds its props.
+pub struct StaticPropSet {
+    pub surfaces: Vec<StaticPropSurface>,
+}
+
+impl StaticPropSet {
+    /// The presenter also checks for deferred material animation before admitting a draw.
+    pub fn eligible(surface: &DynamicModelSurface) -> bool {
+        matches!(surface.alpha_mode, DynamicModelAlphaMode::Opaque | DynamicModelAlphaMode::Mask
+            | DynamicModelAlphaMode::AdditiveOne)
+            && surface.geometry_source == ModelGeometrySource::Md3
+            && surface.ghoul2_gpu.is_none()
+            && surface.cloth_gpu.is_none()
+            && surface.fx_gpu_sprites.is_none()
+            && surface.raster_visible
+            && !surface.portal_only
+            && !surface.vertices.is_empty()
+            && !surface.indices.is_empty()
+            && surface.indices.len() % 3 == 0
+    }
+
+    pub fn new(surfaces: impl IntoIterator<Item = (DynamicModelSurface, u8)>) -> Self {
+        Self {
+            surfaces: surfaces.into_iter().map(|(surface, lod)| {
+                let (min, max) = surface.vertices.iter().fold(
+                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                    |(min, max), vertex| {
+                        let position = Vec3::from_array(vertex.position);
+                        (min.min(position), max.max(position))
+                    },
+                );
+                StaticPropSurface { surface, lod, bounds: (min.to_array(), max.to_array()) }
+            }).collect(),
+        }
+    }
+}
+
+/// The resident props this frame draws (`r_staticMd3Buffer`). The presenter hands out the same
+/// Arc while nothing changed, so the renderer can skip all per-surface work.
+pub struct StaticPropFrame {
+    pub set: Arc<StaticPropSet>,
+    /// Opaque/masked indices followed by fixed additive layers grouped by texture.
+    pub visible: Vec<u32>,
+    /// Additive layers also exist in dynamic_models, so only count the opaque prefix here.
+    pub opaque_count: usize,
+    pub vertices: u64,
+    pub indices: u64,
+}
+
+impl StaticPropFrame {
+    pub fn new(set: Arc<StaticPropSet>, visible: Vec<u32>) -> Self {
+        let (mut vertices, mut indices) = (0, 0);
+        let opaque_count = visible.partition_point(|&index|
+            set.surfaces[index as usize].surface.alpha_mode != DynamicModelAlphaMode::AdditiveOne);
+        for &index in &visible[..opaque_count] {
+            let surface = &set.surfaces[index as usize].surface;
+            vertices += surface.vertices.len() as u64;
+            indices += surface.indices.len() as u64;
+        }
+        Self { set, visible, opaque_count, vertices, indices }
+    }
+
+    /// Supplement dynamic_models without visiting its additive layers twice.
+    pub fn visible_surfaces(&self) -> impl Iterator<Item = &StaticPropSurface> {
+        self.visible[..self.opaque_count].iter().map(|&index| &self.set.surfaces[index as usize])
+    }
+
+    /// The same frame as ordinary surfaces, for paths that need one plain list.
+    pub fn expand(&self, others: &[DynamicModelSurface]) -> Vec<DynamicModelSurface> {
+        self.visible_surfaces().map(|prop| prop.surface.clone()).chain(others.iter().cloned()).collect()
+    }
 }
 
 #[derive(Clone)]
@@ -1387,6 +1505,7 @@ pub struct PostEffects {
     /// `r_acidRainFumes`.
     pub acid_rain_fumes: bool,
     pub rain_glass: bool,
+    pub rain_surface_beads: u8,
     // The `snow_*` values below are the `r_sand*` ones in sand weather (`with_weather_level`).
     /// `r_snowDrift`: Fluid Ninja Snow snowdust placement, 0..2.
     pub snow_drift: u8,
@@ -1588,6 +1707,8 @@ pub enum RenderCommand {
     /// Map-load barrier: populate normal dynamic material and native HUD caches.
     PreloadCombatMedia { textures: Vec<Arc<crate::materials::TextureData>>, screen: Vec<Arc<crate::materials::TextureData>>,
         icons: bool, cancel: Arc<std::sync::atomic::AtomicBool>, reply: std::sync::mpsc::SyncSender<Result<bool, String>> },
+    /// Start blood media for the map being prepared; `LoadMap` takes it over.
+    PrepareGameplayBlood,
     PollGameplayBlood { cancel: Arc<std::sync::atomic::AtomicBool>, reply: std::sync::mpsc::SyncSender<Result<bool, String>> },
     /// `modes` are FX materials (rigid model and sprite pipelines), `models` MD3
     /// surfaces and `skins` Ghoul2 surfaces.
@@ -1649,10 +1770,11 @@ pub enum RenderCommand {
     },
     SetWireframeMask(u32),
     SetShaderComplexity(bool),
-    /// Trigger-volume / clip-brush debug overlays (session-only).
+    /// Trigger, clip and slick debug overlays (session-only).
     SetDebugVolumes {
         triggers: bool,
         clips: bool,
+        slicks: bool,
     },
     /// `r_drawEntities`: boxes + link lines for every map entity, rebuilt on
     /// the app thread every tick (small vertex counts; see `DebugVolumeRenderer::entities`).

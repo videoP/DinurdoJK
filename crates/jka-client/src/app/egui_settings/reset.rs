@@ -115,6 +115,7 @@ impl App {
                 self.video.draw_triggers = defaults.draw_triggers;
                 self.sync_debug_volumes();
             }
+            ui::VIDEO_ROW_DRAW_SLICKS => self.set_draw_slicks(defaults.draw_slicks),
             ui::VIDEO_ROW_DRAW_CLIP_BRUSHES => {
                 self.video.draw_clip_brushes = defaults.draw_clip_brushes;
                 self.sync_debug_volumes();
@@ -330,8 +331,7 @@ impl App {
                 );
             }
             ui::VIDEO_ROW_MODERN_SABERS => {
-                self.video.modern_sabers = defaults.modern_sabers;
-                self.mark_config_dirty();
+                let _ = self.set_console_cvar("r_modernSabers", &defaults.modern_sabers.to_string());
             }
             ui::VIDEO_ROW_SABER_CORE_MODE => {
                 let _ = self.set_console_cvar("r_saberCoreMode", &defaults.saber_core_mode.to_string());
@@ -604,7 +604,6 @@ impl App {
             PHYS_RAGDOLL_SELF_COLLISION => {
                 self.video.ragdoll_self_collision = defaults.ragdoll_self_collision
             }
-            PHYS_JIGGLE => self.video.jiggle_physics = defaults.jiggle_physics,
             PHYS_HAIR => self.video.hair_physics = defaults.hair_physics,
             PHYS_DISMEMBERMENT => self.video.dismemberment = defaults.dismemberment,
             PHYS_DISMEMBER_STYLE => self.video.dismember_style = defaults.dismember_style,

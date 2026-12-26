@@ -191,6 +191,14 @@ impl SliderRange {
         }
     }
 
+    /// The value `notches` further along the track: about fifty notches from end
+    /// to end, and at least one step each.
+    fn wheel(self, notches: f32) -> f32 {
+        let far = self.value_at((self.fraction(self.current) + 0.02 * notches).clamp(0.0, 1.0));
+        let near = (self.current + self.step.abs().max(1e-6) * notches.signum()).clamp(self.min, self.max);
+        if notches > 0.0 { far.max(near) } else { far.min(near) }
+    }
+
     fn value_at(self, fraction: f32) -> f32 {
         // Exact endpoints, even when the step is not an exact divisor.
         if self.logarithmic && fraction <= 0.0 {
@@ -252,6 +260,13 @@ pub(in crate::app) struct Rows {
     /// Sliders with a padlock: what the lock applies, and the cvar it
     /// writes when that is an `Id::Cvar` lock.
     locks: Vec<Option<(Id, String)>>,
+}
+
+impl Rows {
+    /// The slider row with this action and cvar.
+    fn slider_at(&self, (id, cvar): &(Id, String)) -> Option<usize> {
+        (0..self.ids.len()).find(|&i| self.ids[i] == *id && self.cvars[i] == *cvar && self.ranges[i].is_some())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -736,6 +751,17 @@ struct NumberEditing {
     edit: FieldEdit,
 }
 
+/// A slider being turned with the mouse wheel.
+#[derive(Clone, Copy, Debug)]
+struct WheelEdit {
+    /// A deferred slider's value, applied once the wheel rests.
+    staged: Option<f32>,
+    at: Instant,
+}
+
+/// How long the wheel has to rest.
+const WHEEL_REST: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// The row a search match opened at.
 struct SearchFlash {
     label: String,
@@ -799,6 +825,12 @@ pub(in crate::app) struct SettingsPageUi {
     exit_open: bool,
     /// A deferred slider's dragged value, applied on release.
     staged: Option<(usize, f32)>,
+    /// The slider the wheel changes: its action and cvar, as rows move.
+    selected: Option<(Id, String)>,
+    /// The selected slider is being turned with the wheel.
+    wheel: Option<WheelEdit>,
+    /// Part of a notch from a fine-grained wheel.
+    wheel_rest: f32,
     /// The colour picker of the open colour row.
     picker: Option<PickerState>,
     /// A slider value being typed.
@@ -957,6 +989,18 @@ impl App {
                 }
             }
         }
+        let selected = ui.selected.as_ref().and_then(|selected| rows.slider_at(selected));
+        if let (Some(value), Some(i)) = (ui.wheel.and_then(|wheel| wheel.staged), selected) {
+            if let (Some(Item { kind: ItemKind::Row { control: Control::Slider { fraction, text, .. }, .. }, values, .. }),
+                Some(Some(range))) = (rows.items.get_mut(i), rows.ranges.get_mut(i))
+            {
+                range.current = value;
+                *fraction = range.fraction(value);
+                let decimals = step_decimals(range.step);
+                *text = format!("{value:.decimals$}");
+                values.current = text.clone();
+            }
+        }
         let picker = ui.picker.filter(|pick| ui.open == Some(pick.item));
         if let Some(pick) = picker {
             if let Some(Item { kind: ItemKind::Row { control: Control::Color { rgb, hsv, .. }, .. }, values, .. }) =
@@ -1049,6 +1093,7 @@ impl App {
             focus: ui.drag.or(ui.open).or(ui.detail).filter(|&i| i < count),
             open: ui.open,
             drag: ui.drag,
+            selected,
             number_edit: ui.number.as_ref().map(|n| (n.item, n.edit.view(&n.text))),
             picking: picker.and_then(|pick| pick.part),
             flash,
@@ -1125,6 +1170,9 @@ impl App {
     pub(in crate::app) fn tick_settings_page(&mut self) {
         let visible = self.native_settings_visible();
         let now = Instant::now();
+        if self.settings_page.wheel.is_some_and(|wheel| !visible || now.duration_since(wheel.at) >= WHEEL_REST) {
+            self.settings_commit_wheel();
+        }
         if !visible {
             let ui = &mut self.settings_page;
             if ui.active {
@@ -1134,6 +1182,7 @@ impl App {
                 ui.picker = None;
                 ui.number = None;
                 ui.drag = None;
+                ui.selected = None;
                 ui.scroll_drag = None;
                 ui.focus = false;
                 ui.hover = None;
@@ -1236,6 +1285,7 @@ impl App {
             ui.picker = None;
             ui.number = None;
             ui.drag = None;
+            ui.selected = None;
             ui.scroll_drag = None;
             // Leaving the page ends its search highlight.
             if ui.flash.as_ref().is_some_and(|flash| !flash.scroll) {
@@ -1419,6 +1469,7 @@ impl App {
     }
 
     fn settings_click(&mut self) -> bool {
+        self.settings_commit_wheel();
         let previous_label = self.settings_page.label_click.take();
         let Some((view, rows, l)) = self.settings_layout() else { return false };
         let hit = page::hit(&l, &view, self.settings_page.pointer);
@@ -1434,6 +1485,11 @@ impl App {
         } else {
             false
         };
+        // A click anywhere on a slider's row selects it for the wheel.
+        self.settings_page.selected = hit.and_then(Hit::item)
+            .filter(|&i| rows.ranges.get(i).is_some_and(Option::is_some))
+            .map(|i| (rows.ids[i], rows.cvars[i].clone()));
+        self.settings_page.wheel_rest = 0.0;
         // Clicking anywhere but the value box being typed into applies it.
         if self.settings_page.number.as_ref().is_some_and(|n| hit != Some(Hit::Value(n.item))) {
             self.settings_commit_number(&rows);
@@ -1630,6 +1686,7 @@ impl App {
     }
 
     fn settings_middle_click(&mut self) -> bool {
+        self.settings_commit_wheel();
         self.settings_page.label_click = None;
         let Some((view, rows, l)) = self.settings_layout() else { return false };
         let Some(hit) = page::hit(&l, &view, self.settings_page.pointer) else { return false };
@@ -1754,9 +1811,40 @@ impl App {
         self.publish_ui();
     }
 
+    fn settings_wheel_slider(&mut self, rows: &Rows, i: usize, notches: f32) {
+        let ui = &mut self.settings_page;
+        ui.wheel_rest += notches;
+        let whole = ui.wheel_rest.trunc();
+        ui.wheel_rest -= whole;
+        let Some(range) = rows.ranges.get(i).copied().flatten().filter(|_| whole != 0.0) else { return };
+        ui.number = None;
+        let value = range.wheel(whole);
+        let deferred = rows.deferred.get(i).copied().unwrap_or(false);
+        ui.wheel = Some(WheelEdit { staged: deferred.then_some(value), at: Instant::now() });
+        self.settings_sync_relight_defer();
+        if !deferred && value != range.current {
+            self.settings_apply_row(rows, i, Value::Number(value));
+        }
+        self.publish_ui();
+    }
+
+    /// The wheel came to rest: apply a deferred slider and let bakes run.
+    fn settings_commit_wheel(&mut self) {
+        let Some(wheel) = self.settings_page.wheel.take() else { return };
+        if let (Some(value), Some(selected)) = (wheel.staged, self.settings_page.selected.clone()) {
+            if let Some((_, rows)) = self.settings_model() {
+                if let Some(i) = rows.slider_at(&selected) {
+                    self.settings_apply_row(&rows, i, Value::Number(value));
+                }
+            }
+        }
+        self.settings_sync_relight_defer();
+        self.publish_ui();
+    }
+
     fn settings_wheel(&mut self, delta: &MouseScrollDelta) -> bool {
         self.settings_page.label_click = None;
-        let Some((view, _, l)) = self.settings_layout() else { return false };
+        let Some((view, rows, l)) = self.settings_layout() else { return false };
         let p = self.settings_page.pointer;
         if self.settings_page.open.is_some() {
             return true;
@@ -1786,13 +1874,23 @@ impl App {
             self.settings_refresh_hover();
             return true;
         }
-        if !crate::ui::kit::contains(l.list, p) || l.max_scroll <= 0.0 {
-            return true;
-        }
         let notches = match delta {
             MouseScrollDelta::LineDelta(_, y) => *y,
             MouseScrollDelta::PixelDelta(d) => (d.y / 60.0) as f32,
         };
+        // Over the selected slider the wheel changes it; elsewhere it scrolls.
+        let turned = page::hit(&l, &view, p).and_then(Hit::item).filter(|&i| view.selected == Some(i)
+            && matches!(&view.items[i].kind, ItemKind::Row { control: Control::Slider { lock, .. }, enabled: true, .. }
+                if *lock != Some(true)));
+        if let Some(i) = turned {
+            if self.settings_page.drag.is_none() {
+                self.settings_wheel_slider(&rows, i, notches);
+            }
+            return true;
+        }
+        if !crate::ui::kit::contains(l.list, p) || l.max_scroll <= 0.0 {
+            return true;
+        }
         let ui = &mut self.settings_page;
         ui.scroll = (ui.scroll - notches * 64.0 * l.scale).clamp(0.0, l.max_scroll);
         self.settings_refresh_hover();
@@ -1801,6 +1899,7 @@ impl App {
     }
 
     fn settings_key(&mut self, key: &KeyEvent) -> bool {
+        self.settings_commit_wheel();
         let searchable = !self.native_single_page();
         let PhysicalKey::Code(code) = key.physical_key else {
             return (searchable && self.settings_page.focus) || self.settings_page.number.is_some();

@@ -1,6 +1,6 @@
-//! Setup > Video > Physics, natively: Rapier simulation, ragdolls, soft
-//! tissue, detached limbs, cloth, props, debris and diagnostics (egui
-//! `egui_physics`).
+//! Setup > Video > Physics, natively: Rapier simulation, ragdolls,
+//! detached limbs, cloth, props, debris and diagnostics (egui
+//! `egui_physics`). Jiggle is set in Profile, under the body sliders.
 use super::video::{act, act_n, act_text_n, VideoId};
 use super::video_lighting::on_off;
 use super::{Rows, Value};
@@ -57,7 +57,7 @@ impl App {
 
         rows.section("Simulation");
         rows.switch(act_n(physics_bool, u32::from(PHYS_CLIENT_ENABLED)), "Client physics",
-            "Master switch for client-side visual physics. Rapier handles rigid/ragdoll simulation, while cloth and jiggle use dedicated solvers. It never replaces authoritative JKA movement.",
+            "Master switch for client-side visual physics. Rapier handles rigid/ragdoll simulation, while cloth uses a dedicated solver. Jiggle is not part of it; it is set in Profile. It never replaces authoritative JKA movement.",
             "", v.client_physics);
         rows.reset_by(on_off(d.client_physics), preset(PHYS_CLIENT_ENABLED));
         let labels: Vec<String> = RATES.iter().map(|r| format!("{r} Hz")).collect();
@@ -124,7 +124,6 @@ impl App {
             "", v.physics_force_impulses);
         rows.reset_by(on_off(d.physics_force_impulses), preset(PHYS_FORCE_IMPULSES));
 
-        self.soft_tissue_rows(rows);
         self.limb_cloth_rows(rows, &d);
 
         rows.section("Props");
@@ -184,24 +183,6 @@ impl App {
         rows.reset_by(on_off(d.physics_stats), preset(PHYS_STATS));
 
         ("Physics".to_owned(), "Client-side visual simulation for ragdolls, dynamic props and debris.".to_owned())
-    }
-
-    fn soft_tissue_rows(&self, rows: &mut Rows) {
-        let v = &self.video;
-        rows.section("Jiggle (experimental)");
-        rows.cvar_choice("Who jiggles",
-            "By the sex of the loaded model. Needs client physics.",
-            "r_jigglePhysics", &[("0", "Off"), ("1", "Female"), ("2", "Male"), ("3", "Both")], &v.jiggle_physics.to_string());
-        for (part, note, amount, amount_cvar, looseness, looseness_cvar) in [
-            ("Breast", "", v.jiggle_breast_amount, "r_jiggleBreastAmount", v.jiggle_breast_looseness, "r_jiggleBreastLooseness"),
-            ("Glute", "", v.jiggle_glute_amount, "r_jiggleGluteAmount", v.jiggle_glute_looseness, "r_jiggleGluteLooseness"),
-            ("Stomach", " The stomach only moves on a body with some fat.", v.jiggle_stomach_amount, "r_jiggleStomachAmount", v.jiggle_stomach_looseness, "r_jiggleStomachLooseness"),
-        ] {
-            rows.cvar_slider(&format!("{part} amount"), &format!("How far it moves. 0 none, 1 natural.{note}"),
-                amount_cvar, amount, 0.0, 2.0, 0.01);
-            rows.cvar_slider(&format!("{part} tight / loose"), &format!("0 tight, 0.5 natural, 1 loose.{note}"),
-                looseness_cvar, looseness, 0.0, 1.0, 0.01);
-        }
     }
 
     fn limb_cloth_rows(&self, rows: &mut Rows, d: &VideoSettings) {

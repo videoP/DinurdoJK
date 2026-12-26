@@ -152,6 +152,8 @@ pub struct ProfileView {
     pub tips: Vec<(Bounds, Vec<(String, Tone)>)>,
     /// Slider being dragged (its `hit`).
     pub drag: Option<HitId>,
+    /// Slider the mouse wheel changes (its `hit`).
+    pub selected: Option<HitId>,
 }
 
 pub fn build(out: &mut Vec<UiVertex>, ui: &UiSnapshot, w: u32, h: u32) {
@@ -250,6 +252,12 @@ fn draw(p: &mut Painter, v: &ProfileView, widget: &Widget) {
         Widget::Slider { b, track, label, fraction, value, modified, hit, editing } => {
             let active = v.drag == Some(*hit) || p.hovered(*b);
             let lw = track[0] - b[0] - 8.0 * s;
+            let selected = v.selected == Some(*hit);
+            if selected {
+                p.hgradient(*b, alpha(c.cyan, 0.20), alpha(c.cyan, 0.05));
+                p.outline(*b, 1.0, alpha(c.cyan, 0.75));
+            }
+            let active = active || selected;
             if *modified {
                 p.dot([b[0] + 3.0 * s, b[1] + b[3] * 0.5], 2.5 * s, c.amber);
             }

@@ -188,7 +188,7 @@ impl ScreenShader {
             ReefAoMsaa => (slang!("passes/reef_ao_msaa_generated"), &[&[0, 1], &[0, 1]]),
             AoFieldMsaa => (slang!("passes/ao_field_msaa_generated"), &[&[0, 1], &[0, 1]]),
             // The third group is `ocean::optics::layout`.
-            GlassWorld => (slang!("passes/glass_world_generated"), &[CAMERA, SURFACE, &[0, 1, 2, 3, 4, 5, 6, 7]]),
+            GlassWorld => (slang!("passes/glass_world_generated"), &[CAMERA, SURFACE, &[0, 1, 2, 3, 4, 5, 6, 7], RECEIVER]),
             GlassWorldMask => (slang!("passes/glass_world_generated"), &[CAMERA]),
             Reef => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]),
             ReefGlowCopy => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], &[0]]),

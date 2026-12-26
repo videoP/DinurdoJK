@@ -450,15 +450,78 @@ impl<'a> FrameMaterials<'a> {
     }
 }
 
+/// The instance of a modern saber blade; every FX geometry path uses it.
+fn saber_beam_instance(draw: &FxDraw, view: &FxView) -> Option<FxGpuSpriteInstance> {
+    let FxDraw::SaberBeam { base, tip, core_radius, halo_radius, rgb, alpha, black, seed, style } = draw else { return None; };
+    let middle = scene::render_position(scale(add(*base, *tip), 0.5));
+    let half = scene::render_position(scale(sub(*tip, *base), 0.5));
+    let alpha = alpha.clamp(0.0, 1.0);
+    // Softer than sRGB: a pure hue at full brightness has no room to glow.
+    let [r, g, b] = rgb.map(|channel| 0.02 + 0.98 * (f32::from(channel) / 255.0).powf(1.5));
+    Some(FxGpuSpriteInstance {
+        origin: [middle[0], middle[1], middle[2], if *black { -alpha } else { alpha }],
+        // Packed: seed below 64, the look's row in LOOKS, r_saberFlicker in steps of 0.05.
+        left: [half[0], half[1], half[2], seed.rem_euclid(50.0) + 64.0 * f32::from(*style)
+            + 512.0 * (super::system::saber_flicker() * 20.0).round()],
+        up: [*halo_radius, *halo_radius, *halo_radius, *core_radius],
+        color: [r, g, b, view.identity_light],
+    })
+}
+
+/// All modern blades of a frame, one instance each.
+fn saber_beam_surface(beams: Vec<FxGpuSpriteInstance>) -> Option<DynamicModelSurface> {
+    if beams.is_empty() { return None; }
+    Some(DynamicModelSurface {
+        min_light: false,
+        geometry_source: crate::renderer::ModelGeometrySource::Fx,
+        authored_lighting: false,
+        material_trace: None,
+        entity_num: FX_ENTITY_NUM,
+        wireframe_class: DynamicWireframeClass::Effect,
+        raster_visible: true, portal_only: false,
+        vertices: Arc::new(Vec::new()),
+        indices: Arc::new(Vec::new()),
+        lighting_origin: None,
+        rt_rigid: None,
+        ao_glm: None,
+        rt_skinned_key: None,
+        ghoul2_gpu: None,
+        cloth_gpu: None, fx_gpu_sprites: Some(FxGpuSprites {
+            resident: None, instances: Arc::new(beams), blob_shadow: false, ground_marker: false,
+            lightning: false, rope: false, saber: true,
+        }),
+        texture: None,
+        alpha_mode: DynamicModelAlphaMode::AdditiveOne,
+        authored_glow: true,
+    })
+}
+
+/// Special draws that share no authored material.
+#[derive(Default)]
+struct SpecialBlades {
+    shitter: Batch,
+    beams: Vec<FxGpuSpriteInstance>,
+}
+
+impl SpecialBlades {
+    fn surfaces(self) -> impl Iterator<Item = DynamicModelSurface> {
+        shitter_blade_surface(self.shitter).into_iter().chain(saber_beam_surface(self.beams))
+    }
+}
+
 /// Resolve ordinary FX draws, preserving the special blade and lit-mesh paths.
 #[inline]
 fn resolve_draw_material<'a>(draw: &'a FxDraw, view: &FxView,
     material_cache: &mut FrameMaterials<'a>, materials: &mut dyn FnMut(&str) -> Vec<FxMaterial>,
-    shitter_blades: &mut Batch, lit_surfaces: &mut Vec<DynamicModelSurface>,
+    blades: &mut SpecialBlades, lit_surfaces: &mut Vec<DynamicModelSurface>,
 ) -> Option<usize> {
-    if append_shitter_blade(draw, view, shitter_blades) { return None; }
+    if append_shitter_blade(draw, view, &mut blades.shitter) { return None; }
+    if let Some(beam) = saber_beam_instance(draw, view) {
+        blades.beams.push(beam);
+        return None;
+    }
     let shader = match draw {
-        FxDraw::Lightning { contact: super::system::LightningContact::Covered, .. } => return None,
+        FxDraw::Lightning { contact: super::system::LightningContact::Covered, .. } | FxDraw::SaberBeam { .. } => return None,
         FxDraw::Sprite { shader, .. }
         | FxDraw::SaberGlow { shader, .. }
         | FxDraw::OrientedQuad { shader, .. }
@@ -502,11 +565,11 @@ fn tessellate_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
     let mut batches: HashMap<(usize, usize, usize), (FxMaterial, Batch)> = HashMap::new();
     let mut material_cache = FrameMaterials::default();
     let mut lit_surfaces: Vec<DynamicModelSurface> = Vec::new();
-    let mut shitter_blades = Batch::default();
+    let mut blades = SpecialBlades::default();
     for (draw_index, draw) in draws.iter().enumerate() {
         if FILTER && visible.get(draw_index) == Some(&false) { continue; }
         let Some(shader_index) = resolve_draw_material(draw, view, &mut material_cache,
-            materials, &mut shitter_blades, &mut lit_surfaces) else { continue; };
+            materials, &mut blades, &mut lit_surfaces) else { continue; };
         let stages = &material_cache.stages[shader_index];
         for (stage_index, mat) in stages.iter().enumerate() {
             let entry = batches
@@ -539,7 +602,7 @@ fn tessellate_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
             authored_glow: mat.authored_glow,
         })
         .collect();
-    if let Some(blades) = shitter_blade_surface(shitter_blades) { surfaces.push(blades); }
+    surfaces.extend(blades.surfaces());
     surfaces.extend(lit_surfaces);
     // Deterministic submission order across frames.
     surfaces.sort_by_key(|surface| (surface.alpha_mode as u8, surface.vertices.len()));
@@ -583,12 +646,12 @@ fn tessellate_workers_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
     let mut groups: HashMap<(usize, usize, usize), (FxMaterial, Vec<usize>)> = HashMap::new();
     let mut material_cache = FrameMaterials::default();
     let mut lit_surfaces: Vec<DynamicModelSurface> = Vec::new();
-    let mut shitter_blades = Batch::default();
+    let mut blades = SpecialBlades::default();
 
     for (draw_index, draw) in draws.iter().enumerate() {
         if FILTER && visible.get(draw_index) == Some(&false) { continue; }
         let Some(shader_index) = resolve_draw_material(draw, view, &mut material_cache,
-            materials, &mut shitter_blades, &mut lit_surfaces) else { continue; };
+            materials, &mut blades, &mut lit_surfaces) else { continue; };
         let stages = &material_cache.stages[shader_index];
         for (stage_index, mat) in stages.iter().enumerate() {
             groups
@@ -656,7 +719,7 @@ fn tessellate_workers_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
         })
         .collect());
 
-    if let Some(blades) = shitter_blade_surface(shitter_blades) { surfaces.push(blades); }
+    surfaces.extend(blades.surfaces());
     surfaces.extend(lit_surfaces);
     surfaces.sort_by_key(|surface| (surface.alpha_mode as u8, surface.vertices.len()));
     surfaces
@@ -721,12 +784,12 @@ fn tessellate_gpu_particles_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
     // collision compute or forces those shader variants to initialize.
     let mut sprite_batches: HashMap<(usize, usize, usize, bool, bool), (FxMaterial, Vec<FxGpuSpriteInstance>)> = HashMap::new();
     let mut lit_surfaces: Vec<DynamicModelSurface> = Vec::new();
-    let mut shitter_blades = Batch::default();
+    let mut blades = SpecialBlades::default();
 
     for (draw_index, draw) in draws.iter().enumerate() {
         if FILTER && visible.get(draw_index) == Some(&false) { continue; }
         let Some(shader_index) = resolve_draw_material(draw, view, &mut material_cache,
-            materials, &mut shitter_blades, &mut lit_surfaces) else { continue; };
+            materials, &mut blades, &mut lit_surfaces) else { continue; };
         let stages = &material_cache.stages[shader_index];
 
         for (stage_index, mat) in stages.iter().enumerate() {
@@ -929,14 +992,14 @@ fn tessellate_gpu_particles_impl<const FILTER: bool, D: FxDrawSource + ?Sized>(
                 rt_skinned_key: None,
                 ghoul2_gpu: None,
                 cloth_gpu: None, fx_gpu_sprites: Some(FxGpuSprites {
-                resident: None, instances: Arc::new(instances), blob_shadow: false, ground_marker: false, lightning, rope }),
+                resident: None, instances: Arc::new(instances), blob_shadow: false, ground_marker: false, lightning, rope, saber: false }),
                 texture: slot_texture(&mat, slot, view.seconds),
                 alpha_mode: mat.blend.alpha_mode(),
                 authored_glow: mat.authored_glow,
             }),
     );
 
-    if let Some(blades) = shitter_blade_surface(shitter_blades) { surfaces.push(blades); }
+    surfaces.extend(blades.surfaces());
     surfaces.extend(lit_surfaces);
     surfaces.sort_by_key(|surface| (surface.alpha_mode as u8, surface.vertex_count()));
     surfaces
@@ -1027,7 +1090,7 @@ pub fn tessellate_resident_sprites(
                 instances: Arc::new(fallback_instances),
                 blob_shadow: false, ground_marker: false,
                 lightning: false,
-                rope: false,
+                rope: false, saber: false,
             }),
             texture: mat.texture_at_time(view.seconds),
             alpha_mode: mat.blend.alpha_mode(),
@@ -1057,7 +1120,7 @@ pub fn tessellate_resident_sprites(
                 resident: Some(crate::renderer::FxGpuResidentSprites {
                     frame: Arc::clone(&frame), slots: Arc::new(Vec::new()),
                 }),
-                instances: Arc::new(Vec::new()), blob_shadow: false, ground_marker: false, lightning: false, rope: false,
+                instances: Arc::new(Vec::new()), blob_shadow: false, ground_marker: false, lightning: false, rope: false, saber: false,
             }),
             texture: None,
             alpha_mode: DynamicModelAlphaMode::BlendUnlit,
@@ -1384,6 +1447,8 @@ fn append_draw(draw: &FxDraw, view: &FxView, mat: &FxMaterial, batch: &mut Batch
             batch.triangle(v0, v1, v2);
             batch.triangle(v2, v1, v3);
         }
+        // One surface of its own, through `resolve_draw_material`.
+        FxDraw::SaberBeam { .. } => {}
         FxDraw::Rope { start, end, spring, phase, speed, .. } => {
             append_grapple_rope_cpu(batch, view, mat, *start, *end, *spring, *phase, *speed, seconds);
         }

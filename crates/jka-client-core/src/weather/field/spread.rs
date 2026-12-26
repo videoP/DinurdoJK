@@ -3,6 +3,7 @@
 //! between a high opening and the receiver without projecting a hard stencil.
 use super::{smooth_unit, Field, Grid, Layer, LayerStack};
 use crate::weather::cpu_field::exposure_from_cover;
+use rayon::prelude::*;
 
 fn open_fraction(t: [f32; 4], detail: &[[f32; 4]], y: f32) -> f32 {
     if t[2] >= 0.0 {
@@ -64,8 +65,9 @@ pub(super) fn build(
 ) -> Field {
     let (w, h) = (grid.width / 4, grid.height / 4);
     let mut result = vec![[0.0; 4]; w * h];
-    for z in 0..h {
-        for x in 0..w {
+    // Every texel only reads the inputs, so the rows are independent.
+    result.par_chunks_mut(w.max(1)).enumerate().for_each(|(z, row)| {
+        for (x, texel) in row.iter_mut().enumerate() {
             let (cx, cz) = (4 * x + 2, 4 * z + 2);
             let mut floors: Vec<(f32, Layer)> = Vec::new();
             for j in cz.saturating_sub(4)..(cz + 4).min(grid.height) {
@@ -135,8 +137,8 @@ pub(super) fn build(
                     }
                 }
             }
-            result[z * w + x] = [kept[0].1, kept[0].2, kept[1].1, kept[1].2];
+            *texel = [kept[0].1, kept[0].2, kept[1].1, kept[1].2];
         }
-    }
+    });
     result
 }

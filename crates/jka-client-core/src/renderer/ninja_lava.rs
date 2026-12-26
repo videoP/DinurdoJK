@@ -498,10 +498,6 @@ impl NinjaLavaState {
         self.mesh.as_ref().map(|mesh| &mesh.exposure)
     }
 
-    pub(in crate::renderer) fn haze_material(&self) -> Option<(&wgpu::BindGroupLayout, &wgpu::BindGroup)> {
-        self.gpu.as_ref().map(|gpu| (&gpu.group_layout, &gpu.bind_group))
-    }
-
     /// Authored lava height under renderer (x, z) where the exposure mask keeps steam in
     /// every cell around it with at least `clearance` map units of air (the steam's rule);
     /// `None` off the lava, near any cap or solid, or without mask data.

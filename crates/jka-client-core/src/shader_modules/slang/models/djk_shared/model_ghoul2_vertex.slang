@@ -44,15 +44,16 @@ VertexOut vs_main(VertexIn input, uint draw_index : SV_VulkanInstanceID) {
         input.weight_count,
         draw.params.x
     );
-    if (input.jiggle_weight > 0.0 && input.jiggle_region < 5u) {
-        let jiggle_weight = jiggle_effective_weight(draw, input.jiggle_weight, input.jiggle_coord);
-        model_position += jiggle_offset(draw, input.jiggle_region) * jiggle_weight;
-    }
-
     var model_normal = transform_vector(
         bones[draw.params.x + input.bone_indices.x],
         input.normal
     );
+    if (input.jiggle_weight > 0.0 && input.jiggle_region < 5u) {
+        let offset = jiggle_offset(draw, input.jiggle_region);
+        model_position += offset * input.jiggle_weight;
+        model_normal = jiggle_tilt(model_normal, offset,
+            transform_vector(bones[draw.params.x + input.bone_indices.x], jiggle_slope(input.jiggle_slope)));
+    }
     skin_deform(draw_index, input.uv, model_position, model_normal);
 
     let world = model_to_world(draw, model_position);

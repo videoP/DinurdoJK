@@ -28,6 +28,7 @@ use bytemuck::Zeroable;
 use crate::renderer::ninja_snow_berm::draw_ninja_snow_berms;
 use crate::renderer::ninja_lava::{draw_fluid_patches, draw_ninja_lava, fluid_drawn_as_water};
 use crate::renderer::world::inline_models::sky_portal_inline_eligible;
+use crate::renderer::world::transfer_tiles::TransferArea;
 use crate::renderer::lighting::local_shadows::ClipFrustum;
 use crate::renderer::lighting::shadow_resources::{CachedStaticCascade, padded_static_shadow_matrix, static_shadow_covers_camera};
 
@@ -68,40 +69,6 @@ mod world_color_clear_tests {
         assert!(!skip_world_color_clear(1, 0, false, false));
     }
 }
-
-/// Screen bounds shared by all encoded BSP runs in one selected draw queue.
-/// A conservative union keeps the encode/decode rectangle identical across
-/// transitions and does not change draw order or blend equations. Unknown or
-/// deformed geometry, near-plane crossings and large unions use the reference
-/// full-frame transfers. Do not add a per-vertex scan to the frame hot path.
-fn bounded_world_transfer_rect<'a>(
-    batches: impl Iterator<Item = &'a WorldBatch>,
-    pipelines: &crate::renderer::world::types::WorldPipelineVariant,
-    view_proj: Mat4,
-    width: u32,
-    height: u32,
-) -> Option<crate::renderer::models::legacy_blend::LegacyTransferRect> {
-    let mut rect = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    let mut count = 0;
-    for batch in batches {
-        let source = &batch.source;
-        let key = source.pipeline;
-        if source.glass_primary || !pipelines.encodes(batch) { continue; }
-        count += 1;
-        // Bound only ordinary, nonmoving geometry. Unknown cases fail open.
-        if count > 256 || batch.is_inline_entity || batch.hmm_redirected
-            || batch.ocean_pool.is_some() || source.water || source.water_deformed
-            || source.foliage_wind || key.deform_move
-            || key.auto_sprite || key.auto_sprite2 || key.class == DrawClass::Sky
-            || batch.bounds_min.iter().chain(batch.bounds_max.iter()).any(|v| !v.is_finite())
-        { return None; }
-        let (x0, y0, x1, y1) = aabb_screen_rect(
-            batch.bounds_min, batch.bounds_max, view_proj, width, height)?;
-        rect = (rect.0.min(x0), rect.1.min(y0), rect.2.max(x1), rect.3.max(y1));
-    }
-    crate::renderer::models::legacy_blend::padded_transfer_rect(rect, width, height)
-}
-
 
 /// `JKA_FIXED_SHADER_TIME=<seconds>` freezes the renderer clock so captures from
 /// different shader modes or builds compare without animation (benchmarks only).
@@ -435,6 +402,7 @@ impl Renderer {
         // Rendering-only model kill switch. Simulation and network state live
         // upstream and are unaffected by this visual diagnostic.
         let dynamic_models = if frame_probe.skip_dynamic_models {
+            self.dynamic_model_renderer.static_prop_frame = None;
             &[][..]
         } else {
             dynamic_models
@@ -1146,13 +1114,15 @@ impl Renderer {
             self.ninja_fire.hvol_cluster_lights = hvol_cluster_lights;
             self.update_lighting_settings();
         }
-        // The smoke and ground fog read hardware depth directly. Keep a scene
-        // target for the blend.
-        if ninja_snow_active && !plan.use_post {
+        // The smoke, the ground fog and the heat haze read hardware depth
+        // directly. Keep a scene target for the blend.
+        let saber_haze_active = crate::renderer::saber_heat_haze() > 0.0
+            && !self.cloud_foreground.is_empty() && !self.heat_haze.failed();
+        if (ninja_snow_active || ninja_lava_haze_active || saber_haze_active) && !plan.use_post {
             plan.use_post = true;
             plan.gamma_only_post = true;
         }
-        if ninja_fire_volume_active || ninja_lava_steam_active || ninja_lava_haze_active {
+        if ninja_fire_volume_active || ninja_lava_steam_active {
             plan.use_post = true;
             plan.lut_post = false;
             plan.gamma_only_post = false;
@@ -2173,6 +2143,11 @@ impl Renderer {
             .iter()
             .map(|surface| surface.index_count() as u64)
             .sum();
+        if let Some(props) = self.dynamic_model_renderer.static_prop_frame.as_ref() {
+            info.dynamic_model_surfaces += props.opaque_count as u32;
+            info.dynamic_model_vertices += props.vertices;
+            info.dynamic_model_indices += props.indices;
+        }
 
         prepare_laps.lap("model stats");
         info.prepare_laps = std::mem::take(&mut prepare_laps);
@@ -2588,7 +2563,11 @@ impl Renderer {
             dynamic_models.iter().filter(|m| m.raster_visible && !m.portal_only
                 && matches!(m.alpha_mode, crate::renderer::DynamicModelAlphaMode::Opaque | crate::renderer::DynamicModelAlphaMode::Mask)
                 && !capsule_frame.as_ref().is_some_and(|f| f.direct_caster_entities.contains(&m.entity_num)))
-                .map(|m| m.entity_num).collect()
+                .map(|m| m.entity_num)
+                .chain(self.dynamic_model_renderer.static_prop_frame.iter()
+                    .flat_map(|props| props.visible_surfaces()).map(|prop| prop.surface.entity_num)
+                    .filter(|entity| !capsule_frame.as_ref().is_some_and(|f| f.direct_caster_entities.contains(entity))))
+                .collect()
         } else { std::collections::HashSet::new() };
         if competitive_mask & probe::SHADOW_PASSES == 0 {
             self.encode_baked_local_moving_shadows(&mut encoder, dynamic_models, Some(&map_entities));
@@ -2631,7 +2610,7 @@ impl Renderer {
             && self.thermal_vision == 0 && !sky_normals_active
             && !self.video_depth_capture_requested()
             && (!ninja_fire_active || grass_fire_late)
-            && !ninja_lava_steam_active && !ninja_lava_haze_active
+            && !ninja_lava_steam_active
             && !self.motion_vectors_wanted()
             && self.planar_reflection_debug_mode == PlanarReflectionDebugMode::Off
             && !(self.clouds_enabled && self.cloud_shadows_enabled && !self.forward_cloud_shadows_active())
@@ -2678,7 +2657,7 @@ impl Renderer {
         self.prewarm_fire_layer(flame_format);
         if ninja_fire_active {
             self.encode_ninja_fire(&mut encoder, camera, view_proj, unjittered_view_proj, flame_format, frame_delta);
-            self.ninja_fire.plan_heat_haze(plan.use_post);
+            self.ninja_fire.plan_heat_haze(plan.use_post && !self.heat_haze.failed());
         }
         if ninja_blood_active {
             let format = if plan.use_post { self.scene_format() } else { self.config.format };
@@ -3736,9 +3715,17 @@ impl Renderer {
                 && self.msaa_samples > 1 && !world.active_pipeline_variant.surface_deformation
                 && !self.gpu_driven_enabled && self.studio_world_viewport.is_none()
                 && tile_cost::probe_rect(render_width, render_height).is_none();
-            // Inline movers keep full-frame transfers. Once the exact static
-            // transparency queues are selected, bound each queue separately.
-            let mut world_transfer_rect = None;
+            // Set for each blended queue once its exact batches are selected.
+            let mut world_transfer_area = TransferArea::Full;
+            macro_rules! world_transfer_area {
+                ($queue:expr, $batches:expr) => {
+                    match self.world_encoded_blend.as_mut().filter(|_| can_bound_world_transfers) {
+                        Some(blend) => blend.tiles_mut().queue_area(
+                            &self.queue, $queue, $batches, active_pipeline_variant, view_proj),
+                        None => TransferArea::Full,
+                    }
+                };
+            }
             // A hardware query cannot span attachment/pass transitions. Avoid
             // reporting a partial world sample or changing the image to profile it.
             let stats_query = if encoded_world { None } else { self.frame_time_graph.stats_query_set() };
@@ -3924,8 +3911,8 @@ impl Renderer {
                         }
                         if let Some(blend) = &self.world_encoded_blend {
                             if requested { blend.encode_world(&self.device, &mut encoder,
-                                if self.msaa_samples > 1 { color_view } else { scene_output }, &self.targets.depth_view, world_transfer_rect); }
-                            else { blend.decode_world(&self.device, &mut encoder, color_view, world_transfer_rect); }
+                                if self.msaa_samples > 1 { color_view } else { scene_output }, &self.targets.depth_view, world_transfer_area); }
+                            else { blend.decode_world(&self.device, &mut encoder, color_view, &self.targets.depth_view, world_transfer_area); }
                         }
                         pass = crate::renderer::world::legacy_blend::resume(
                             &mut encoder,
@@ -4658,6 +4645,9 @@ impl Renderer {
             if !inline_visible.is_empty() {
                 let inline_encoded = inline_visible.iter().any(|&index|
                     crate::renderer::world::legacy_blend::additive_pipeline(active.batches[index].source.pipeline));
+                if inline_encoded {
+                    world_transfer_area = world_transfer_area!(0, inline_visible.iter().map(|&index| &active.batches[index]));
+                }
                 let packed = pack_inline_draws(
                     &self.queue,
                     active.batches,
@@ -5111,11 +5101,8 @@ impl Renderer {
             // with the surface beneath. Same ordered stream, state and fog
             // replay as the deferred queue.
             if !pre_optics_overlay.is_empty() {
-                world_transfer_rect = if can_bound_world_transfers {
-                    bounded_world_transfer_rect(pre_optics_overlay.iter().map(|&position|
-                        &active.batches[active.indices[position]]), active_pipeline_variant,
-                        view_proj, render_width, render_height)
-                } else { None };
+                world_transfer_area = world_transfer_area!(1, pre_optics_overlay.iter().map(|&position|
+                    &active.batches[active.indices[position]]));
                 current_pipeline = None;
                 if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(5); }
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
@@ -5772,11 +5759,8 @@ impl Renderer {
             }
 
             if !deferred_transparent.is_empty() {
-                world_transfer_rect = if can_bound_world_transfers {
-                    bounded_world_transfer_rect(deferred_transparent.iter().map(|&position|
-                        &active.batches[active.indices[position]]), active_pipeline_variant,
-                        view_proj, render_width, render_height)
-                } else { None };
+                world_transfer_area = world_transfer_area!(2, deferred_transparent.iter().map(|&position|
+                    &active.batches[active.indices[position]]));
                 // Opaque dynamic models have populated depth (and, when enabled,
                 // the ocean has already rendered). Restore BSP state and draw the
                 // transparency queue with its authored stage / fog ordering.
@@ -5905,6 +5889,8 @@ impl Renderer {
                         pass.set_bind_group(0, &self.camera_bind_group, &[]);
                         pass.set_bind_group(1, &batch.bind_group, &[]);
                         pass.set_bind_group(2, &self.ocean_optics.bind_group, &[]);
+                        // Glass always uses the raster layout for the weather field, even in RT scenes.
+                        pass.set_bind_group(3, &self.shadow_resources.receiver_bind_group, &[]);
                         if self.gpu_driven_enabled {
                             let offset = u64::from(batch.cull_index) * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64;
                             pass.draw_indexed_indirect(&world.indirect_buffer, offset);
@@ -5912,6 +5898,7 @@ impl Renderer {
                             draw_world_batch(&mut pass, batch, 0..1);
                         }
                         pass.set_bind_group(2, rc_forward_group.as_ref().unwrap_or(&world.lighting_bind_group), &[]);
+                        pass.set_bind_group(3, world_shadow_receiver_bind_group, &[]);
                         current_pipeline = None;
                         // The captured opaque scene already contains its fog.
                         continue;
@@ -6530,7 +6517,7 @@ impl Renderer {
                         // authored sky or fog yet. Its safe fallback is black,
                         // not the gameplay fog color (nor undefined no-clear
                         // contents). Worldless live/demo modes keep their A/B.
-                        load: if self.ui_state.frontend_main_scene {
+                        load: if self.ui_state.frontend_main_scene || self.ui_state.frontend_blank {
                             wgpu::LoadOp::Clear(wgpu::Color::BLACK)
                         } else if self.color_clear_mode == 2 {
                             wgpu::LoadOp::Load
@@ -6772,7 +6759,8 @@ impl Renderer {
                 self.world.as_ref().and_then(|w|w.reef.as_ref()).map_or(&[][..], |reef|reef.ao_casters())
             } else { &[] };
             self.ao_fields.draw(
-                &self.device, &self.queue, &mut encoder, dynamic_models, &inline_casters, reef_casters,
+                &self.device, &self.queue, &mut encoder, dynamic_models,
+                self.dynamic_model_renderer.static_prop_frame.as_deref(), &inline_casters, reef_casters,
                 &self.targets.depth_view, scene_output, view_proj,
                 camera.position, crate::renderer::ao_fields::model_range_units(self.bsp_model_lod_scale),
                 // Water crossed between the eye and the model counts extra toward its LOD distance.
@@ -6882,15 +6870,6 @@ impl Renderer {
                 self.world.as_ref().and_then(|world| world.froxel_bind_group.as_ref()),
             );
         }
-        if ninja_lava_active && ninja_lava_haze_active && plan.use_post {
-            Self::encode_ninja_lava_haze(
-                &mut self.ninja_fire, &self.ninja_lava, &self.device, &self.queue, &mut encoder,
-                &self.targets.scene_view, &self.targets._scene_texture,
-                &self.targets.linear_depth_view, [render_width, render_height],
-                if dlss_resolved_this_frame { unjittered_view_proj } else { view_proj },
-                camera.position, self.ninja_lava.time(),
-            );
-        }
         if ninja_lava_steam_active && plan.use_post {
             self.ninja_lava_steam.encode(
                 &self.device, &self.queue, &mut encoder,
@@ -6899,12 +6878,19 @@ impl Renderer {
                 unjittered_view_proj, camera.position,
             );
         }
-        if ninja_fire_active {
-            // Heat haze refracts the HDR background (fog and smoke included)
-            // over the drawn flame quads only; the flame composites on top.
-            Self::encode_ninja_fire_heat_haze(
-                &mut self.ninja_fire, &self.device, &self.queue, &mut encoder,
-                &self.targets.scene_view, &self.targets._scene_texture,
+        if plan.use_post {
+            // Moves the HDR background (fog, smoke and steam included) behind hot air,
+            // then lands the flames that waited for it.
+            Self::encode_heat_haze(
+                &mut self.heat_haze, &mut self.ninja_fire,
+                ninja_lava_active && ninja_lava_haze_active,
+                &self.cloud_foreground, &self.device, &self.queue, &mut encoder,
+                &crate::renderer::heat_haze::HeatView {
+                    scene: &self.targets.scene_view, scene_texture: &self.targets._scene_texture,
+                    depth: &self.targets.depth_view, samples: self.msaa_samples,
+                    render_size: [render_width, render_height],
+                    view_proj: unjittered_view_proj, eye: camera.position, time: frame_time,
+                },
             );
         }
 

@@ -866,7 +866,7 @@ impl SizeField {
         glute_size: f32,
     ) -> Result<Option<Self>, String> {
         let breast_shape = (breast_shape - 0.5) * 2.0;
-        let breast_spot = landmarks.breast.filter(|_| female && (breast_size != 0.0 || breast_shape != 0.0));
+        let breast_spot = landmarks.breast.filter(|_| breast_size != 0.0 || breast_shape != 0.0);
         let glute_spot = landmarks.glute.filter(|_| glute_size != 0.0);
         if breast_spot.is_none() && glute_spot.is_none() {
             return Ok(None);
@@ -1071,8 +1071,9 @@ mod tests {
         let droopy = SizeField::new(true, landmarks, 0.0, 0.0, 0.0).unwrap().unwrap();
         let mut rise = |field: &SizeField| field.displacement([3.0, -4.0, 52.0], 1.0, 1.0, &mut near)[2];
         assert!(rise(&lifted) > 0.0 && rise(&droopy) < 0.0);
-        // Male bodies have no breast sliders.
-        assert!(SizeField::new(false, landmarks, 3.0, 1.0, 0.0).unwrap().is_none());
+        // Male bodies take the same breast patch.
+        let male = SizeField::new(false, landmarks, 3.0, 0.5, 0.0).unwrap().unwrap();
+        assert!(male.displacement([3.0, -4.0, 52.0], 1.0, 1.0, &mut near)[1] < -0.5);
         assert!(SizeField::new(false, landmarks, 0.0, 0.5, 2.0).unwrap().is_some());
     }
 }

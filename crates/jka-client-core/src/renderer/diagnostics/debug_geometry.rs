@@ -25,20 +25,22 @@ pub(in crate::renderer) struct DebugVolumeMeshGpu {
     pub(in crate::renderer) line_count: u32,
 }
 
-/// Setup > Video > Debug & tools "Draw triggers" / "Draw clip brushes".
+/// Setup > Video > Debug & tools brush overlays.
 ///
 /// The brush volumes are triangulated once at map load (jka_assets
 /// `Bsp::debug_volumes`) and uploaded only the first time a category is
 /// enabled. Drawing is then at most one fill and one outline draw per enabled
 /// category from static buffers: no per-frame CPU work and no per-entity
-/// refEntity submission. Everything is skipped while both toggles are off.
+/// refEntity submission. Disabled categories issue no draws.
 #[derive(Default)]
 pub(in crate::renderer) struct DebugVolumeRenderer {
     pub(in crate::renderer) cpu: Arc<jka_assets::bsp::DebugVolumes>,
     pub(in crate::renderer) triggers_enabled: bool,
     pub(in crate::renderer) clips_enabled: bool,
+    pub(in crate::renderer) slicks_enabled: bool,
     pub(in crate::renderer) triggers: Option<DebugVolumeMeshGpu>,
     pub(in crate::renderer) clips: Option<DebugVolumeMeshGpu>,
+    pub(in crate::renderer) slicks: Option<DebugVolumeMeshGpu>,
     pub(in crate::renderer) collision: Option<DebugVolumeMeshGpu>,
     pub(in crate::renderer) collision_allowed: bool,
     pub(in crate::renderer) collision_xray: bool,
@@ -142,12 +144,14 @@ pub(in crate::renderer) fn sun_ray_vertices_colored(
 }
 
 impl DebugVolumeRenderer {
+    fn fill_enabled(&self) -> bool {
+        self.triggers_enabled || self.clips_enabled || self.slicks_enabled
+            || self.entities_enabled || self.coastal_enabled
+    }
+
     pub(in crate::renderer) fn any_enabled(&self) -> bool {
-        self.triggers_enabled
-            || self.clips_enabled
+        self.fill_enabled()
             || (self.collision_allowed && self.collision.is_some())
-            || self.entities_enabled
-            || self.coastal_enabled
             || self.sun_ray_enabled
     }
 
@@ -185,6 +189,7 @@ impl DebugVolumeRenderer {
         self.cpu = volumes;
         self.triggers = None;
         self.clips = None;
+        self.slicks = None;
         self.collision = None;
         self.coastal = None;
         self.coastal_enabled = false;
@@ -327,12 +332,9 @@ impl DebugVolumeRenderer {
                 });
             }
         }
-        if !(self.triggers_enabled
-            || self.clips_enabled
-            || self.entities_enabled
-            || self.coastal_enabled
-            || (self.collision_allowed && self.collision.is_some() && !self.collision_xray))
-        {
+        let fill_enabled = self.fill_enabled();
+        let collision_lines = self.collision_allowed && self.collision.is_some() && !self.collision_xray;
+        if !fill_enabled && !collision_lines {
             return;
         }
         if self.triggers_enabled && self.triggers.is_none() {
@@ -341,8 +343,11 @@ impl DebugVolumeRenderer {
         if self.clips_enabled && self.clips.is_none() {
             self.clips = Self::upload(device, &self.cpu.clips, "clips");
         }
+        if self.slicks_enabled && self.slicks.is_none() {
+            self.slicks = Self::upload(device, &self.cpu.slicks, "slicks");
+        }
         for (slot, lines) in [(0_u32, false), (1, true)] {
-            if !lines && !(self.triggers_enabled || self.clips_enabled || self.entities_enabled || self.coastal_enabled) { continue; }
+            if !lines && !fill_enabled { continue; }
             let target = if lines {
                 &mut self.line_pipeline
             } else {
@@ -392,6 +397,7 @@ impl DebugVolumeRenderer {
             let meshes = [
                 self.triggers.as_ref().filter(|_| self.triggers_enabled),
                 self.clips.as_ref().filter(|_| self.clips_enabled),
+                self.slicks.as_ref().filter(|_| self.slicks_enabled),
                 self.entities.as_ref().filter(|_| self.entities_enabled),
                 self.coastal.as_ref().filter(|_| self.coastal_enabled),
             ];

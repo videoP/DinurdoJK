@@ -1064,7 +1064,7 @@ pub(in crate::renderer) const GHOUL2_GPU_VERTEX_ATTRIBUTES: [wgpu::VertexAttribu
     5 => Uint32,
     6 => Uint32,
     7 => Float32,
-    8 => Float32
+    8 => Uint32
 ];
 
 pub(in crate::renderer) fn ghoul2_specular_light(

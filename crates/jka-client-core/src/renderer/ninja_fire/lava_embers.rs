@@ -94,7 +94,7 @@ impl crate::renderer::Renderer {
             return;
         }
         match self.load_ninja_spark_curl() {
-            Ok((curl, _)) => self.ninja_lava_embers.spark_curl = Some(curl),
+            Ok(curl) => self.ninja_lava_embers.spark_curl = Some(curl),
             Err(error) => {
                 log::warn!("[NINJA LAVA] Lava sparks unavailable ({error})");
                 self.ninja_lava_embers.spark_curl_failed = true;

@@ -96,6 +96,25 @@ fn initial_camera_uniform(render_flags: [u32; 4]) -> CameraUniform {
     }
 }
 
+/// Makes the allocator map its first two staging blocks (64 and 128 MiB) now.
+///
+/// Mapping takes about 1 ms on an idle device. Once frames are presented, NVIDIA's
+/// Vulkan driver waited 150-450 ms in the kernel for the block that the menu map's
+/// textures need, with the allocator locked, so buffers and pipelines waited too.
+/// The two small buffers keep the blocks alive until the first map is uploaded.
+fn reserve_startup_staging(device: &wgpu::Device) -> [wgpu::Buffer; 2] {
+    let staging = |size| device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("startup staging reservation"),
+        size,
+        usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let first = staging(1 << 20);
+    // Fills the first block, so that the next buffer opens the second one.
+    let _filler = staging(60 << 20);
+    [first, staging(8 << 20)]
+}
+
 impl Renderer {
     pub(in crate::renderer) async fn new(
         window: Arc<Window>,
@@ -361,6 +380,7 @@ impl Renderer {
             wgpu::MemoryHints::Performance
         };
         println!("GPU memory allocator policy: {memory_hints:?}");
+        let default_memory_policy = matches!(memory_hints, wgpu::MemoryHints::Performance);
         let device_descriptor = wgpu::DeviceDescriptor {
             label: Some("DinurdoJK renderer"),
             required_features,
@@ -389,6 +409,8 @@ impl Renderer {
         };
         let device = image_cache.device.clone();
         let queue = image_cache.queue.clone();
+        let startup_staging = (!offscreen && info.backend == wgpu::Backend::Vulkan && default_memory_policy)
+            .then(|| reserve_startup_staging(&device));
         super::dlss::detect_dx12_support(&adapter, &device);
         rverbose!(
             1,
@@ -897,6 +919,7 @@ impl Renderer {
         shadow_receiver_layout_entries.extend(super::lighting::water_caustics::WaterCausticsBinding::layout_entries(32, wgpu::ShaderStages::FRAGMENT));
         // Weather snow melt mask (weather/melt.rs).
         shadow_receiver_layout_entries.push(texture_entry_stages(37, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT));
+        shadow_receiver_layout_entries.push(texture_entry_stages(38, wgpu::ShaderStages::FRAGMENT));
         let shadow_receiver_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA cascaded-shadow receiver layout"),
             entries: &shadow_receiver_layout_entries,
@@ -2385,6 +2408,7 @@ impl Renderer {
             saber_melt: Default::default(),
             aurora: Default::default(),
             ninja_fire: Default::default(),
+            heat_haze: Default::default(),
             ninja_snow_volume: Default::default(),
             ninja_snow_berms: Default::default(),
             ninja_lava: Default::default(),
@@ -2833,6 +2857,7 @@ impl Renderer {
             ui_transient_tail_uploaded: None,
             sky_box_pipelines: None,
             sky_box_prewarm: None,
+            startup_staging,
             planar_sky_box_pipelines: None,
             sky_cloud_pipelines: HashMap::new(),
             sky_cloud_world: None,

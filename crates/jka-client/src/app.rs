@@ -138,6 +138,7 @@ mod egui_model_placement;
 mod map_mod_ent;
 mod egui_emote_radial;
 mod shader_remap_editor;
+mod slider_wheel;
 mod settings_page;
 mod shader_cache_build;
 mod server_browser_page;
@@ -308,6 +309,7 @@ pub struct App {
     front_end: bool,
     frontend_page: FrontendPage,
     game_launch_screen: config::GameLaunchScreen,
+    simple_main_menu: bool,
     /// Non-main launches reveal navigation independently of background-scene readiness.
     frontend_skip_chrome_fade: bool,
     /// Renderer-drawn frontend Main page: selection and what was last sent.
@@ -614,6 +616,8 @@ pub struct App {
     /// gamestate arrives. Receiver absence means there is no worker in flight.
     live_cgame_prep_rx: Option<Receiver<Result<LiveCgamePrepared, String>>>,
     live_cgame_prepared: Option<LiveCgamePrepared>,
+    /// The same assets for a local map; `MapPrepared` takes them.
+    local_cgame_prep: Option<session::build::LocalCgamePrep>,
     /// Stop flag of the in-flight prep worker; set when it is superseded.
     live_cgame_prep_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Last fs_game each server advertised this run. Applied at connect so the

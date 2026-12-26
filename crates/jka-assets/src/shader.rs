@@ -643,7 +643,6 @@ fn apply_ja_collision_surfaceparm(shader: &mut Shader, parm: &str) {
     const TRANSLUCENT: u32 = 0x8000_0000;
 
     const SURF_SKY: u32 = 0x0000_2000;
-    const SURF_SLICK: u32 = 0x0000_4000;
     const SURF_METALSTEPS: u32 = 0x0000_8000;
     const SURF_FORCEFIELD: u32 = 0x0001_0000;
     const SURF_NODAMAGE: u32 = 0x0004_0000;
@@ -728,7 +727,7 @@ fn apply_ja_collision_surfaceparm(shader: &mut Shader, parm: &str) {
         }
         "inside" => add_contents |= INSIDE,
         "sky" => add_surface |= SURF_SKY,
-        "slick" => add_surface |= SURF_SLICK,
+        "slick" => add_surface |= crate::bsp::SURF_SLICK,
         "metalsteps" => add_surface |= SURF_METALSTEPS,
         "forcefield" => add_surface |= SURF_FORCEFIELD,
         "nodamage" => add_surface |= SURF_NODAMAGE,

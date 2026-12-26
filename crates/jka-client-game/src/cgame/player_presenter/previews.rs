@@ -76,7 +76,83 @@ fn preview_saber_axes(
     })
 }
 
+pub(super) struct BodyPick {
+    model: Arc<super::assets::types::PlayerModelAsset>,
+    pose: Vec<jka_assets::ghoul2::Matrix3x4>,
+    axis: [[f32; 3]; 3],
+    origin: [f32; 3],
+}
+
+impl BodyPick {
+    pub(super) fn shaped(&self) -> bool {
+        self.model.body_shape_available
+    }
+
+    pub(super) fn areas(&self) -> Option<jka_assets::body_shape::procedural::BodyAreas> {
+        let model = &self.model;
+        let joints = model.body_shape_binding.as_deref().map(|binding| binding.joints())
+            .or_else(|| model.source_native_pivots.as_deref().map(Vec::as_slice));
+        jka_assets::body_shape::procedural::BodyAreas::new(&model.glm, &model.gla, joints)
+    }
+}
+
 impl PlayerPresenter {
+    /// The part of the body Profile drew last that a ray meets first. Sabers,
+    /// cosmetics and hidden surfaces do not count. Skins the mesh, so only for clicks.
+    pub fn pick_profile_body(
+        &self,
+        ray_origin: [f32; 3],
+        ray_direction: [f32; 3],
+    ) -> Option<jka_assets::body_shape::procedural::BodyArea> {
+        let pick = self.profile_body_pick.as_ref()?;
+        let model = &pick.model;
+        if !model.body_shape_available {
+            return None;
+        }
+        let local = |v: [f32; 3]| glam::Vec3::from_array(std::array::from_fn(|i|
+            (0..3).map(|k| v[k] * pick.axis[i][k]).sum::<f32>()));
+        let start = local(std::array::from_fn(|k| ray_origin[k] - pick.origin[k]));
+        let direction = local(ray_direction);
+        let mut nearest = f32::INFINITY;
+        let mut found = None;
+        for surface in &model.glm.lods.first()?.surfaces {
+            if !model.surfaces.iter().any(|s| s.surface_index == surface.surface_index && s.default_visible) {
+                continue;
+            }
+            let skinned = jka_assets::ghoul2::skin_glm_surface(surface, &pick.pose).ok()?;
+            for face in &surface.triangles {
+                let ids = face.map(|i| i as usize);
+                let [a, b, c] = ids.map(|i| glam::Vec3::from_array(skinned.vertices[i].position));
+                let (ab, ac) = (b - a, c - a);
+                let h = direction.cross(ac);
+                let det = ab.dot(h);
+                if det.abs() < 1e-7 {
+                    continue;
+                }
+                let s = start - a;
+                let u = s.dot(h) / det;
+                let q = s.cross(ab);
+                let v = direction.dot(q) / det;
+                let distance = ac.dot(q) / det;
+                if u < 0.0 || v < 0.0 || u + v > 1.0 || distance <= 0.0 || distance >= nearest {
+                    continue;
+                }
+                nearest = distance;
+                let shares = [1.0 - u - v, u, v];
+                let point = std::array::from_fn(|k| {
+                    (0..3).map(|j| surface.vertices[ids[j]].position[k] * shares[j]).sum::<f32>()
+                });
+                let corner = (0..3).max_by(|&i, &j| shares[i].total_cmp(&shares[j])).map_or(ids[0], |i| ids[i]);
+                let bone = surface.vertices[corner].weights.iter()
+                    .max_by(|a, b| a.weight.total_cmp(&b.weight))
+                    .and_then(|w| surface.bone_references.get(w.local_bone_index).copied());
+                found = Some((bone.unwrap_or(usize::MAX), point));
+            }
+        }
+        let (bone, point) = found?;
+        Some(pick.areas()?.at(bone, point))
+    }
+
     pub fn profile_body_female(&self, info: &crate::cgame::ClientInfo) -> Option<bool> {
         let mut local_info = info.clone();
         local_info.local_body = true;
@@ -103,7 +179,7 @@ impl PlayerPresenter {
         let pose = model.bind_mesh_pose(plan.retarget(input)?)?;
         self.render_glm_surfaces(
             0, &info.model_qpath(), &model.glm, &model.gla, &model.surfaces,
-            self.jiggle_profile_for_sex(model.jiggle.as_deref(), model.female),
+            self.active_jiggle_profile(model.jiggle.as_deref(), true),
             &pose, 0, axis, origin, [1.0; 4], None, true,
         )
     }
@@ -299,7 +375,7 @@ impl PlayerPresenter {
             &model.glm,
             &model.gla,
             &model.surfaces,
-            self.jiggle_profile_for_sex(model.jiggle.as_deref(), model.female),
+            self.active_jiggle_profile(model.jiggle.as_deref(), true),
             &pose,
             0,
             axis,
@@ -561,6 +637,7 @@ impl PlayerPresenter {
         record_pose_eval(&mut self.perf, pose_started);
         // The studio is CPU-skinned for cinematic lighting. Use the same
         // promoted bind-pose mesh as gameplay when drawing its body shape.
+        self.profile_body_pick = Some(BodyPick { model: Arc::clone(&model), pose: pose.clone(), axis, origin });
         self.preview_cpu_remesh = true;
         let body_result = self.render_glm_surfaces_tinted(
             0,
@@ -568,7 +645,7 @@ impl PlayerPresenter {
             &model.glm,
             &model.gla,
             &model.surfaces,
-            self.jiggle_profile_for_sex(model.jiggle.as_deref(), model.female),
+            self.active_jiggle_profile(model.jiggle.as_deref(), true),
             &pose,
             0,
             axis,

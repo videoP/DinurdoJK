@@ -129,6 +129,8 @@ pub(in crate::renderer) struct ShadowResources {
     /// Weather snow melt mask (group 3 binding 37), or its 1x1 fallback.
     pub(in crate::renderer) snow_melt_view: wgpu::TextureView,
     pub(in crate::renderer) snow_melt_fallback: wgpu::TextureView,
+    /// One immutable 256² tile with mips per device, allocated on first tiled rain.
+    pub(in crate::renderer) rain_beads: Option<wgpu::TextureView>,
     pub(in crate::renderer) receiver_buffer: wgpu::Buffer,
     pub(in crate::renderer) weather_surface_buffer: wgpu::Buffer,
     pub(in crate::renderer) receiver_bind_group: wgpu::BindGroup,
@@ -714,6 +716,7 @@ pub(in crate::renderer) fn create_shadow_resources(
         &tidewater_receiver,
         &water_caustics,
         &snow_melt_fallback,
+        &snow_melt_fallback,
     );
     /*let receiver_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA cascaded sun shadow receiver bind group"),
@@ -787,6 +790,7 @@ pub(in crate::renderer) fn create_shadow_resources(
         weather_sampler,
         snow_melt_view: snow_melt_fallback.clone(),
         snow_melt_fallback,
+        rain_beads: None,
         receiver_buffer,
         weather_surface_buffer,
         receiver_bind_group,

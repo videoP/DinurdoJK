@@ -18,7 +18,7 @@ impl PreparedMap {
             }).sum::<usize>()
         };
         let plan = &self.portal_draw_plan;
-        let weather = self.weather_occlusion.as_ref().map_or(0, |w|
+        let weather = self.weather_occlusion.as_ref().map(|w| w.source()).map_or(0, |w|
             bytes(&w.brushes) + bytes(&w.triangles) + bytes(&w.topography_triangles));
         let grid = self.static_light_grid.as_ref().map_or(0, |g|
             bytes(&g.direction_rgba) + bytes(&g.lighting_rgba) + bytes(&g.irradiance_volume_rgba));

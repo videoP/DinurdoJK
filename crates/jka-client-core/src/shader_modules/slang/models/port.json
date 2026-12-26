@@ -126,7 +126,7 @@
         "weight_count": 64,
         "jiggle_region": 68,
         "jiggle_weight": 72,
-        "jiggle_coord": 76
+        "jiggle_slope": 76
       }
     },
     "ClothDraw": {

@@ -420,6 +420,7 @@ pub mod dive_lamp;
 pub mod ninja_blood;
 mod saber_melt;
 mod aurora;
+mod heat_haze;
 pub mod ninja_fire;
 pub mod ninja_hvol;
 pub mod ninja_snow_volume;
@@ -490,8 +491,9 @@ pub use ninja_lava::trail::set_enhanced as set_lava_enhanced_wake;
 pub use ninja_lava::lights::{mode as lava_lights_mode, set_mode as set_lava_lights_mode,
     scale as lava_light_scale, set_scale as set_lava_light_scale};
 pub use ninja_lava_steam::{enabled as lava_steam_enabled, set_enabled as set_lava_steam_enabled};
-pub use ninja_fire::{lava_haze_enabled, set_lava_haze_enabled,
-    lava_haze_debug_mode, set_lava_haze_debug_mode};
+pub use heat_haze::{saber_strength as saber_heat_haze, set_saber_strength as set_saber_heat_haze,
+    lava::{enabled as lava_haze_enabled, set_enabled as set_lava_haze_enabled,
+        debug_mode as lava_haze_debug_mode, set_debug_mode as set_lava_haze_debug_mode}};
 pub use ninja_hvol::{temporal_enabled as hvol_temporal_enabled, set_temporal_enabled as set_hvol_temporal_enabled};
 pub use world::shader_input::prepare_capsule_stage as prepare_slang_stage;
 pub use world::shader_input::prepare_slotted_stage as prepare_slotted_slang_stage;
@@ -544,7 +546,7 @@ pub use api::{
     FxGpuSpriteInstance, FxGpuSprites, FxGpuResidentSprites, FxGpuResidentFrame, Ghoul2GpuBone, Ghoul2GpuSkinning, Ghoul2GpuVertex, ModelDeform, Ghoul2SkinGore, GlmAoGroup, GlmAoSource,
     InlineModelInstance, InspectorEntityHint, PostEffects, RayTracedRigidInstance, RenderCommand, SunBakeStage,
     BakedSunAutoStatus, BakedSunDirectionStatus,
-    RenderSnapshot, StaticImpostorAtlas, StaticImpostorFrame, StaticImpostorInstance, VisibilityDebugPolicy, FrontendSceneToken, TileCostCommand, ScreenshotFormat, SourceMaterialParams, SpectatorHighlight,
+    RenderSnapshot, StaticImpostorAtlas, StaticImpostorFrame, StaticImpostorInstance, StaticPropFrame, StaticPropSet, StaticPropSurface, VisibilityDebugPolicy, FrontendSceneToken, TileCostCommand, ScreenshotFormat, SourceMaterialParams, SpectatorHighlight,
     StudioSourceFrame, StudioSceneFrame, StudioSceneLighting,
     SpectatorHighlightTeam, TransientLight,
     PBR_PROFILE_COMPANION_SAMPLER_TRILINEAR, PBR_PROFILE_MATERIALS, PBR_PROFILE_PARALLAX_OCCLUSION,
@@ -1243,6 +1245,7 @@ struct Renderer {
     saber_melt: saber_melt::SaberMeltState,
     aurora: aurora::AuroraState,
     ninja_fire: ninja_fire::NinjaFireState,
+    heat_haze: heat_haze::HeatHaze,
     ninja_snow_volume: ninja_snow_volume::NinjaSnowVolumeState,
     ninja_snow_berms: ninja_snow_berm::NinjaSnowBermState,
     ninja_lava: ninja_lava::NinjaLavaState,
@@ -1861,6 +1864,8 @@ struct Renderer {
     /// Background build of `sky_box_pipelines` started with the map upload,
     /// so the first world frame does not compile them (same key).
     sky_box_prewarm: Option<((wgpu::TextureFormat, u32), std::thread::JoinHandle<[wgpu::RenderPipeline; 6]>)>,
+    /// Held until the first map is uploaded (`reserve_startup_staging`).
+    startup_staging: Option<[wgpu::Buffer; 2]>,
     /// The same faces for lake planar captures (planar format, 1 sample),
     /// built on the first lake capture that needs them.
     planar_sky_box_pipelines: Option<[wgpu::RenderPipeline; 6]>,

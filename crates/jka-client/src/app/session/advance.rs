@@ -1559,6 +1559,7 @@ impl GameSession {
         // CG_DrawMiscStaticModels: client-placed map props, culled to the view.
         dynamic_models.extend(self.entity_presenter.present_static_models(ghoul2_view));
         self.static_impostors = self.entity_presenter.take_static_impostors();
+        self.static_props = self.entity_presenter.take_static_props();
         if let Some(blob_shadows) = self.player_presenter.finish_blob_shadow_frame() {
             dynamic_models.push(blob_shadows);
         }
@@ -1852,6 +1853,11 @@ impl GameSession {
             .iter()
             .map(|surface| surface.index_count() as u64)
             .sum();
+        if let Some(props) = self.static_props.as_ref() {
+            self.client_perf.dynamic_surfaces += props.opaque_count as u32;
+            self.client_perf.dynamic_vertices += props.vertices;
+            self.client_perf.dynamic_indices += props.indices;
+        }
 
         let completed = self.eof
             && self.next_snapshot.is_none()

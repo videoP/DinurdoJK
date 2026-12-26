@@ -183,7 +183,7 @@ fn glm_matrix(bone: &Ghoul2GpuBone, axis: [[f32; 3]; 3], origin: [f32; 3]) -> Ma
     entity * skin
 }
 
-fn instances(surfaces: &[DynamicModelSurface], inline: &[InlineAoCaster]) -> Vec<Instance> {
+fn instances<'a>(surfaces: impl Iterator<Item = &'a DynamicModelSurface>, inline: &[InlineAoCaster]) -> Vec<Instance> {
     let mut md3 = Vec::<Md3Instance>::new();
     let mut md3_ids = HashMap::new();
     let mut glm = Vec::<GlmInstance>::new();
@@ -196,7 +196,7 @@ fn instances(surfaces: &[DynamicModelSurface], inline: &[InlineAoCaster]) -> Vec
         {
             continue;
         }
-        if surface.geometry_source == ModelGeometrySource::Md3 {
+        if matches!(surface.geometry_source, ModelGeometrySource::Md3 | ModelGeometrySource::AnimatedMd3) {
             let Some(s) = surface.rt_rigid.as_ref() else {
                 continue;
             };
@@ -665,6 +665,7 @@ impl AoFields {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         surfaces: &[DynamicModelSurface],
+        static_props: Option<&crate::renderer::StaticPropFrame>,
         inline: &[InlineAoCaster],
         reef: &[ReefAoCaster],
         depth: &wgpu::TextureView,
@@ -680,7 +681,8 @@ impl AoFields {
         if size.0 == 0 || size.1 == 0 {
             return;
         }
-        let instances = instances(surfaces, inline);
+        let instances = instances(surfaces.iter().chain(static_props.into_iter()
+            .flat_map(|props| props.visible_surfaces()).map(|prop| &prop.surface)), inline);
         if instances.is_empty() && reef.is_empty() {
             return;
         }

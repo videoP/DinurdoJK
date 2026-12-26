@@ -3,9 +3,14 @@
 //! budget of the previous shelter mip. Identical height tiles share storage.
 use super::{rasterize_brush, Grid, WeatherOcclusionSource, WEATHER_NO_SURFACE_HEIGHT};
 use crate::renderer::static_ao::adaptive_density::{storage_level, EDGE_FINE_GRID};
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::{collections::HashMap, ops::Range};
 
 const N: usize = EDGE_FINE_GRID as usize;
+/// Rows one job refines. Jobs only read the source and the field.
+const BAND_ROWS: usize = 8;
+/// Bands refined before their tiles are stored, which bounds the waiting tiles.
+const BANDS_AT_ONCE: usize = 32;
 
 #[derive(Default)]
 struct Cell {
@@ -15,6 +20,22 @@ struct Cell {
 }
 
 /// Quads of the refined cells. Identical cells share theirs.
+/// A source primitive (brushes first, then triangles) and the texels it may touch.
+struct Footprint {
+    id: usize,
+    xs: Range<usize>,
+    zs: Range<usize>,
+}
+
+/// A texel whose heights differ from its base cover.
+struct MixedTexel {
+    texel: usize,
+    level: usize,
+    edge: bool,
+    /// Bits of the heights, four per quad.
+    key: Vec<u32>,
+}
+
 #[derive(Default)]
 struct Pages {
     quads: Vec<[f32; 4]>,
@@ -74,38 +95,81 @@ pub(in crate::weather) fn build_cover_detail(
     let mut slopes = Pages::default();
     // Texel, level, and the place and length of its quads in `slopes`.
     let mut slope_cells = Vec::<(usize, usize, usize, usize)>::new();
-    // A sweep stores each source primitive once, even if it spans every row.
-    let mut starts = vec![Vec::new(); grid.height];
-    let mut active = Vec::new();
-    let mut bin = |id: usize, x: [f32; 2], z: [f32; 2]| {
+    let footprints = footprints(&grid, source);
+    let bands: Vec<Range<usize>> = (0..grid.height)
+        .step_by(BAND_ROWS)
+        .map(|start| start..(start + BAND_ROWS).min(grid.height))
+        .collect();
+    for bands in bands.chunks(BANDS_AT_ONCE) {
+        let refined: Vec<Vec<MixedTexel>> = bands
+            .par_iter()
+            .map(|rows| refine_rows(&grid, source, &footprints, field, rows.clone()))
+            .collect();
+        // Tiles are stored in texel order, so the pages do not depend on the threads.
+        for MixedTexel { texel, level, edge, key } in refined.into_iter().flatten() {
+            if edge {
+                if let Some(offset) = pages.insert(&key, capacity) {
+                    point_to_page(&mut field[texel], offset, level);
+                }
+            } else if let Some(offset) = slopes.insert(&key, capacity) {
+                slope_cells.push((texel, level, offset, key.len() / 4));
+            }
+        }
+    }
+    let mut key = Vec::with_capacity(N * N);
+    for (texel, level, offset, len) in slope_cells {
+        key.clear();
+        key.extend(slopes.quads[offset..offset + len].iter().flatten().map(|h| h.to_bits()));
+        if let Some(offset) = pages.insert(&key, capacity) {
+            point_to_page(&mut field[texel], offset, level);
+        }
+    }
+    let mut pages = pages.quads;
+    // Only the final row needs padding for a single rectangular GPU upload.
+    if !pages.is_empty() {
+        let stride = grid.width / 2;
+        pages.resize(pages.len().div_ceil(stride) * stride, [0.0; 4]);
+    }
+    pages
+}
+
+fn footprints(grid: &Grid, source: &WeatherOcclusionSource) -> Vec<Footprint> {
+    let footprint = |id: usize, x: [f32; 2], z: [f32; 2]| {
         let xs = grid.span(0, x[0], x[1]);
         let zs = grid.span(1, z[0], z[1]);
-        if !xs.is_empty() && !zs.is_empty() {
-            starts[zs.start].push((id, xs, zs.end));
-        }
+        (!xs.is_empty() && !zs.is_empty()).then_some(Footprint { id, xs, zs })
     };
-    for (i, b) in source.brushes.iter().enumerate() {
-        bin(
-            i,
-            [b.mins_xy[0], b.maxs_xy[0]],
-            [-b.maxs_xy[1], -b.mins_xy[1]],
-        );
-    }
-    for (i, t) in source.triangles.iter().enumerate() {
+    let brushes = source.brushes.iter().enumerate().filter_map(|(i, b)| {
+        footprint(i, [b.mins_xy[0], b.maxs_xy[0]], [-b.maxs_xy[1], -b.mins_xy[1]])
+    });
+    let triangles = source.triangles.iter().enumerate().filter_map(|(i, t)| {
         let bounds = |v: [f32; 3]| [v[0].min(v[1]).min(v[2]), v[0].max(v[1]).max(v[2])];
-        bin(
+        footprint(
             source.brushes.len() + i,
             bounds(t.positions.map(|p| p[0])),
             bounds(t.positions.map(|p| -p[1])),
-        );
-    }
+        )
+    });
+    brushes.chain(triangles).collect()
+}
+
+/// Refines the texels of `rows` that a primitive covers only partly or at a slope.
+fn refine_rows(
+    grid: &Grid,
+    source: &WeatherOcclusionSource,
+    footprints: &[Footprint],
+    field: &[[f32; 4]],
+    rows: Range<usize>,
+) -> Vec<MixedTexel> {
+    let near: Vec<&Footprint> = footprints
+        .iter()
+        .filter(|f| f.zs.start < rows.end && f.zs.end > rows.start)
+        .collect();
     let mut cells: Vec<Cell> = (0..grid.width).map(|_| Cell::default()).collect();
-    let mut key = Vec::with_capacity(N * N);
-    for (z, row) in starts.into_iter().enumerate() {
-        active.extend(row);
-        active.retain(|entry| entry.2 > z);
+    let mut mixed = Vec::new();
+    for z in rows {
         let z0 = grid.min[1] + z as f32 * grid.step[1];
-        for &(id, ref xs, _) in &active {
+        for &Footprint { id, ref xs, .. } in near.iter().copied().filter(|f| f.zs.contains(&z)) {
             for x in xs.clone() {
                 let cell = &mut cells[x];
                 if let Some(b) = source.brushes.get(id) {
@@ -152,9 +216,9 @@ pub(in crate::weather) fn build_cover_detail(
                     heights[j] = heights[j].max(h)
                 });
             }
-            let texel = &mut field[grid.offset(x, z)];
+            let texel = grid.offset(x, z);
             // Small changes are already within the slope/self-cover tolerance.
-            if heights.iter().all(|h| (h - texel[0]).abs() <= 6.0) {
+            if heights.iter().all(|h| (h - field[texel][0]).abs() <= 6.0) {
                 continue;
             }
             let level = storage_level(|level| {
@@ -165,7 +229,7 @@ pub(in crate::weather) fn build_cover_detail(
                 })
             });
             let step = N / (2 << level);
-            key.clear();
+            let mut key = Vec::with_capacity((N / step) * (N / step));
             // One RGBA load covers a spatial 2x2 quad. The surface filter
             // compares all four heights while particles pick a single lane.
             for row in (0..N).step_by(2 * step) {
@@ -176,27 +240,8 @@ pub(in crate::weather) fn build_cover_detail(
                     }
                 }
             }
-            if has_edge(&heights, fine.mean_step()) {
-                if let Some(offset) = pages.insert(&key, capacity) {
-                    point_to_page(texel, offset, level);
-                }
-            } else if let Some(offset) = slopes.insert(&key, capacity) {
-                slope_cells.push((grid.offset(x, z), level, offset, key.len() / 4));
-            }
+            mixed.push(MixedTexel { texel, level, edge: has_edge(&heights, fine.mean_step()), key });
         }
     }
-    for (texel, level, offset, len) in slope_cells {
-        key.clear();
-        key.extend(slopes.quads[offset..offset + len].iter().flatten().map(|h| h.to_bits()));
-        if let Some(offset) = pages.insert(&key, capacity) {
-            point_to_page(&mut field[texel], offset, level);
-        }
-    }
-    let mut pages = pages.quads;
-    // Only the final row needs padding for a single rectangular GPU upload.
-    if !pages.is_empty() {
-        let stride = grid.width / 2;
-        pages.resize(pages.len().div_ceil(stride) * stride, [0.0; 4]);
-    }
-    pages
+    mixed
 }

@@ -25,6 +25,12 @@ impl<T> Drop for BloodJob<T> {
     fn drop(&mut self) { self.cancel.store(true, Ordering::Relaxed); }
 }
 
+struct BloodAhead {
+    targets: Targets,
+    game: Option<std::path::PathBuf>,
+    job: BloodJob<BloodGpu>,
+}
+
 type Target = (wgpu::TextureFormat, u32, wgpu::TextureFormat);
 const SEED_TICKS: u16 = 7;
 #[derive(Default)]
@@ -34,6 +40,8 @@ pub(in crate::renderer) struct NinjaBloodState {
     failed: Option<String>,
     requested: Option<Targets>,
     warm: Option<BloodJob<BloodGpu>>,
+    /// Started for the next world upload, which moves it to `warm`.
+    ahead: Option<BloodAhead>,
     jk2: bool,
     gpu: Option<BloodGpu>,
 }
@@ -161,12 +169,54 @@ impl Renderer {
         self.ninja_blood = Default::default();
     }
 
+    /// `reset_ninja_blood_media` for a world upload: a preparation started for
+    /// it by `prepare_ninja_blood_ahead` continues as this map's own.
+    pub(in crate::renderer) fn reset_ninja_blood_for_upload(&mut self) {
+        let ahead = self.ninja_blood.ahead.take();
+        self.reset_ninja_blood_media();
+        if let Some(ahead) = ahead.filter(|ahead| ahead.game == self.detail_texture_game) {
+            self.ninja_blood.requested = Some(ahead.targets);
+            self.ninja_blood.warm = Some(ahead.job);
+        }
+    }
+
+    /// Start the preparation while the next map still loads. Nothing of it
+    /// belongs to a world; other render targets or another game start it again.
+    pub(in crate::renderer) fn prepare_ninja_blood_ahead(&mut self) {
+        if !crate::ninja_blood::enabled() || jka_assets::pk3::active_jk2().is_some() { return; }
+        let targets = self.ninja_blood_targets();
+        if self.ninja_blood.ahead.as_ref()
+            .is_some_and(|ahead| ahead.targets == targets && ahead.game == self.detail_texture_game) { return; }
+        // On failure the ordinary poll reports the error.
+        self.ninja_blood.ahead = self.spawn_ninja_blood_job(targets).ok()
+            .map(|job| BloodAhead { targets, game: self.detail_texture_game.clone(), job });
+    }
+
+    fn ninja_blood_targets(&self) -> Targets {
+        (self.scene_format(), self.config.format, self.msaa_samples, super::depth_format())
+    }
+
+    fn spawn_ninja_blood_job(&self, targets: Targets) -> Result<BloodJob<BloodGpu>, String> {
+        let base = self.base.clone();
+        let game = self.detail_texture_game.clone();
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new().name("ninja-blood-media".into()).spawn(move || {
+            let result = BloodGpu::new(&device, &queue, &base, game.as_deref(), targets, &worker_cancel);
+            if !worker_cancel.load(Ordering::Relaxed) { let _ = tx.send(result); }
+        }).map_err(|error| error.to_string())?;
+        Ok(BloodJob { cancel, rx })
+    }
+
     /// Same nonblocking path for the loading-screen barrier and first enable
     /// in game. WGPU's owned Device/Queue handles allow the worker to prepare
     /// pipelines, textures and private solver fields without borrowing Renderer.
     pub(in crate::renderer) fn poll_ninja_blood_media(&mut self) -> Result<bool, String> {
         if !crate::ninja_blood::enabled() || self.ninja_blood.jk2 { return Ok(true); }
-        let targets = (self.scene_format(), self.config.format, self.msaa_samples, super::depth_format());
+        let targets = self.ninja_blood_targets();
         let state = &mut self.ninja_blood;
         if state.requested == Some(targets) && state.warm.is_none() && state.failed.is_none() && state.gpu.as_ref().is_some_and(|gpu| gpu.pipelines.iter().any(|(t, _, _)| *t == (targets.0, targets.2, targets.3)) && gpu.pipelines.iter().any(|(t, _, _)| *t == (targets.1, targets.2, targets.3))) {
             return Ok(true);
@@ -221,24 +271,14 @@ impl Renderer {
             state.jk2 = true;
             return Ok(true);
         }
-        let base = self.base.clone();
-        let game = self.detail_texture_game.clone();
-        let device = self.device.clone();
-        let queue = self.queue.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
-        let (tx, rx) = mpsc::sync_channel(1);
-        let spawned = std::thread::Builder::new().name("ninja-blood-media".into()).spawn(move || {
-            let result = BloodGpu::new(&device, &queue, &base, game.as_deref(), targets, &worker_cancel);
-            if !worker_cancel.load(Ordering::Relaxed) { let _ = tx.send(result); }
-        });
-        if let Err(error) = spawned {
-            let error = error.to_string();
-            log::warn!("[NINJA BLOOD] cannot start preparation: {error}");
-            state.failed = Some(error.clone());
-            return Err(error);
+        match self.spawn_ninja_blood_job(targets) {
+            Ok(job) => self.ninja_blood.warm = Some(job),
+            Err(error) => {
+                log::warn!("[NINJA BLOOD] cannot start preparation: {error}");
+                self.ninja_blood.failed = Some(error.clone());
+                return Err(error);
+            }
         }
-        state.warm = Some(BloodJob { cancel, rx });
         log::info!("[NINJA BLOOD] preparing gameplay media");
         Ok(false)
     }

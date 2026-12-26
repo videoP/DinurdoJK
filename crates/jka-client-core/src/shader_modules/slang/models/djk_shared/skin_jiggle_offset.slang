@@ -10,18 +10,15 @@ float3 jiggle_offset(SkinDraw draw, uint region) {
     }
 }
 
-float jiggle_effective_weight(SkinDraw draw, float weight, float coord) {
-    if (abs(coord) < 2.0) {
-        let bottom = draw.jiggle0.w;
-        let top = draw.jiggle1.w;
-        let lower = smoothstep(-0.70 + bottom, -0.15 + bottom, coord);
-        var upper = 1.0;
-        if (top < 0.0) {
-            upper = 1.0 - smoothstep(0.65 + top, 1.0 + top, coord);
-        }
-        return weight * lower * upper;
-    }
-    return weight;
+// Ghoul2GpuVertex::pack_jiggle_slope.
+float3 jiggle_slope(uint packed_slope) {
+    return float3(int3(uint3(packed_slope << 22u, packed_slope << 12u, packed_slope << 2u)) >> 22) / 511.0;
+}
+
+// Normal of a surface displaced by `offset` times a weight with this slope.
+float3 jiggle_tilt(float3 normal, float3 offset, float3 slope) {
+    let lean = dot(offset, normal) / max(1.0 + dot(offset, slope), 0.25);
+    return normalize(normal - slope * lean);
 }
 
 float3 model_to_world(SkinDraw draw, float3 model_position) {

@@ -1901,6 +1901,7 @@ pub(in crate::renderer) fn rt_receiver_layout_entries(_features: ReceiverFeature
     entries.extend(super::shadow_resources::TidewaterReceiverBinding::layout_entries(21));
     // Weather snow melt mask.
     entries.push(texture_entry_stages(37, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT));
+    entries.push(texture_entry_stages(38, wgpu::ShaderStages::FRAGMENT));
     entries
 }
 
@@ -2011,6 +2012,9 @@ pub(in crate::renderer) fn create_rt_receiver_bind_group(
     ];
     entries.extend(shadow.tidewater_receiver.entries(21));
     entries.push(wgpu::BindGroupEntry { binding: 37, resource: wgpu::BindingResource::TextureView(&shadow.snow_melt_view) });
+    entries.push(wgpu::BindGroupEntry { binding: 38, resource: wgpu::BindingResource::TextureView(
+        shadow.rain_beads.as_ref().unwrap_or(&shadow.snow_melt_fallback),
+    ) });
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA hardware ray-traced lighting/weather receiver bind group"),
         layout,
@@ -2081,6 +2085,7 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
     tidewater_receiver: &super::shadow_resources::TidewaterReceiverBinding,
     water_caustics: &super::water_caustics::WaterCausticsBinding,
     snow_melt_view: &wgpu::TextureView,
+    rain_beads: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     let [a, b, c, d, e, f, g, h] = shadow_receiver_entries(
         shadow_array_view, shadow_sampler, sky_array_view, receiver_buffer,
@@ -2096,6 +2101,7 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
     entries.extend(tidewater_receiver.entries(21));
     entries.extend(water_caustics.entries(32));
     entries.push(wgpu::BindGroupEntry { binding: 37, resource: wgpu::BindingResource::TextureView(snow_melt_view) });
+    entries.push(wgpu::BindGroupEntry { binding: 38, resource: wgpu::BindingResource::TextureView(rain_beads) });
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA cascaded sun/weather receiver bind group"), layout, entries: &entries,
     })

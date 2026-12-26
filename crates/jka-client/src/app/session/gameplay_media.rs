@@ -10,7 +10,7 @@ use crate::cgame::{
     entity_presenter::{EntityMediaPrepared, EntityMediaSource},
     media_plan::ServerModel,
     player_presenter::{GameplayModelRequest, PlayerMediaPrepared, PlayerMediaSource},
-    sound_presenter::{VoicePlan, VoiceProfiles},
+    sound_presenter::{VoicePlan, VoiceProfiles, PREDECODE_BATCH},
     weapon_fx::CombatMedia,
     ClientGameState, CS_EFFECTS, CS_MODELS, CS_PLAYERS, CS_SIEGE_STATE, CS_SOUNDS,
 };
@@ -137,6 +137,8 @@ impl MediaWork {
         let Self { mut media, fx, view_models, sabers, voices, blood, entity, player, audio, cancel, progress, label } = self;
         // EFX dependencies are required before the three CPU lanes can
         // resolve the complete plan. Only this background coordinator waits.
+        let started = Instant::now();
+        let ms = |since: Instant| since.elapsed().as_secs_f64() * 1000.0;
         let mut warnings = false;
         while let Some(fx) = &fx {
             if cancel.load(Ordering::Relaxed) { return; }
@@ -153,6 +155,8 @@ impl MediaWork {
             }
         }
         progress[0].store(100, Ordering::Relaxed);
+        let fx_ms = ms(started);
+        let lanes_started = Instant::now();
         let (entity, player, audio, sound_count, voice_count, sound_bytes) = std::thread::scope(|scope| {
             let progress = &progress;
             let cancel = &cancel;
@@ -160,16 +164,23 @@ impl MediaWork {
             let shaders = &media.shaders;
             let sounds = &media.sounds;
             let (sabers, voices) = (&sabers, &voices);
-            let glm = scope.spawn(move || player.prepare(models, sabers, shaders, blood, cancel,
-                |stage, done, total| progress[if stage == 0 { 2 } else { 4 }].store(fraction(done,total), Ordering::Relaxed)));
+            let glm = scope.spawn(move || {
+                let player = player.prepare(models, sabers, shaders, blood, cancel,
+                    |stage, done, total| progress[if stage == 0 { 2 } else { 4 }].store(fraction(done,total), Ordering::Relaxed));
+                (player, ms(lanes_started))
+            });
             let sound = scope.spawn(move || {
                 let mut count = 0;
                 let mut voice_count = 0;
                 let mut bytes = 0;
                 let audio = audio.map(|mut cache| {
                     let share = if voices.is_empty() { 100 } else { 50 };
+                    let lines: Vec<_> = sounds.iter().map(|path| vec![path.clone()]).collect();
                     for (i, path) in sounds.iter().enumerate() {
                         if cancel.load(Ordering::Relaxed) { break; }
+                        if i % PREDECODE_BATCH == 0 {
+                            cache.predecode(&lines[i..lines.len().min(i + PREDECODE_BATCH)], cancel);
+                        }
                         if cache.register(path).is_ok() { count += 1; }
                         progress[5].store(fraction(i+1,sounds.len()) * share / 100, Ordering::Relaxed);
                     }
@@ -180,12 +191,14 @@ impl MediaWork {
                     (cache, profiles)
                 });
                 progress[5].store(100, Ordering::Relaxed);
-                (audio, count, voice_count, bytes)
+                (audio, count, voice_count, bytes, ms(lanes_started))
             });
             let entity = entity.prepare(models, &view_models, shaders, cancel,
                 |stage, done, total| progress[if stage == 0 { 1 } else { 3 }].store(fraction(done,total), Ordering::Relaxed));
-            let player = glm.join().unwrap_or_else(|_| Err("GLM worker panicked".into()));
-            let (audio, sound_count, voice_count, sound_bytes) = sound.join().unwrap_or((None, 0, 0, 0));
+            let entity_ms = ms(lanes_started);
+            let (player, player_ms) = glm.join().unwrap_or_else(|_| (Err("GLM worker panicked".into()), 0.0));
+            let (audio, sound_count, voice_count, sound_bytes, sound_ms) = sound.join().unwrap_or((None, 0, 0, 0, 0.0));
+            rverbose!(2, "[GAMEPLAY MEDIA] CPU: effects {fx_ms:.1} ms | then together: entity models and materials {entity_ms:.1}, player models {player_ms:.1}, sounds {sound_ms:.1}");
             (entity, player, audio, sound_count, voice_count, sound_bytes)
         });
         if cancel.load(Ordering::Relaxed) { return; }
@@ -311,6 +324,10 @@ pub(in crate::app) struct GameplayMediaLoad {
     started: Instant,
     warnings: bool,
     summary: String,
+    /// All done; only the world upload is still missing.
+    done: bool,
+    /// When the CPU work, texture uploads, pipelines and blood media were ready.
+    ready_at: [Option<Instant>; 4],
 }
 impl Drop for GameplayMediaLoad {
     fn drop(&mut self) { self.cancel.store(true, Ordering::Relaxed); }
@@ -451,7 +468,7 @@ impl App {
             pipeline_progress: 0, blood_ready: !blood || !crate::ninja_blood::enabled(),
             blood_reply: None, next_blood_poll: now,
             next_pipeline_poll: now, last_progress: now, last_publish: now,
-            started: now, warnings: false, summary: String::new(),
+            started: now, warnings: false, summary: String::new(), done: false, ready_at: [None; 4],
         };
         // The Force Push/Pull shockwave and the refracting cloak draw in the
         // glass pass. No loaded material names it, so ask for it here.
@@ -477,17 +494,37 @@ impl App {
         false
     }
 
+    /// The session often exists well before its map is up. What the gamestate
+    /// registers is known by then, so prepare it beside the map.
+    fn start_gameplay_media_early(&mut self) {
+        let Some(session) = self.game_session.as_ref() else { return; };
+        if session.gameplay_media_finished || session.phase != crate::app::SessionPhase::WaitingForMap
+            || !self.loading.as_ref().is_some_and(|state| !state.world_uploaded && state.request_id == self.latest_request_id) {
+            return;
+        }
+        let Some(map) = session.map_name.clone().filter(|map| self.loading_map_matches(map)) else { return; };
+        // Materials resolve through the server's remaps, as `MapPrepared` does.
+        self.consume_server_shader_remaps();
+        devprintln!(1, "[GAMEPLAY MEDIA] {map}: preparing beside the map load");
+        self.preload_session_combat();
+    }
+
     /// Poll once per app tick. A single in-flight render command prevents a
     /// backlog of uploads or shader polls, even if render stalls/Alt+Tab.
     pub(in crate::app) fn poll_gameplay_media(&mut self) {
         let Some(session) = self.game_session.as_mut() else { return; };
-        let Some(mut load) = session.gameplay_media_load.take() else { return; };
+        let Some(mut load) = session.gameplay_media_load.take() else { return self.start_gameplay_media_early(); };
         if load.request_id != self.latest_request_id || session.map_name.as_deref() != Some(load.map.as_str())
             || session.phase != crate::app::SessionPhase::WaitingForMap {
             return; // Drop signals cancellation; never install stale results.
         }
         let now = Instant::now();
-        let mut finished = false;
+        let loading = self.loading.as_ref().filter(|state| state.request_id == load.request_id && !state.world_uploaded);
+        let world_pending = loading.is_some();
+        // Pipelines and blood media belong to the scene the map upload sets up:
+        // ask for them only once `LoadMap` is queued ahead of the request.
+        let scene_queued = loading.is_none_or(|state| state.preparation_finished);
+        let mut finished = load.done;
         // The blood worker starts in parallel with CPU media preparation.
         // Its completion is part of the same loading-screen barrier.
         if !load.blood_ready {
@@ -512,7 +549,7 @@ impl App {
                     }
                 }
             }
-            if !load.blood_ready && load.blood_reply.is_none() && now >= load.next_blood_poll {
+            if !load.blood_ready && scene_queued && load.blood_reply.is_none() && now >= load.next_blood_poll {
                 if let Some(render) = self.render.as_ref() {
                     let (reply, rx) = mpsc::sync_channel(1);
                     if render.try_command(RenderCommand::PollGameplayBlood { cancel: load.cancel.clone(), reply }).is_ok() {
@@ -585,31 +622,37 @@ impl App {
                     if render.try_command(RenderCommand::PreloadCombatMedia { textures, screen, icons, cancel: load.cancel.clone(), reply }).is_ok() {
                         load.upload_reply = Some((rx,count,icons));
                     } else { load.warnings = true; finished = true; }
-                } else if load.waiting_for_models() {
-                    // Their alpha modes complete the pipeline list below.
-                    load.model_wait.get_or_insert(now);
-                } else {
-                    if let Some(rx) = load.pipeline_reply.as_ref() {
-                        match rx.try_recv() {
-                            Ok((ready, failed, total)) => {
-                                load.pipeline_reply = None;
-                                let done = ready + failed;
-                                let progress = fraction(done as usize, total as usize);
-                                if progress != load.pipeline_progress { load.last_progress = now; }
-                                load.pipeline_progress = progress;
-                                if done == total { load.warnings |= failed != 0; finished = load.blood_ready; }
-                            }
-                            Err(TryRecvError::Empty) => {}
-                            Err(TryRecvError::Disconnected) => { load.warnings = true; finished = true; }
+                }
+            }
+            let uploads_done = load.uploads.is_empty() && load.upload_reply.is_none();
+            if load.waiting_for_models() {
+                // Their alpha modes complete the pipeline list below.
+                if uploads_done { load.model_wait.get_or_insert(now); }
+            } else if !scene_queued {
+                load.last_progress = now;
+            } else if !finished {
+                // Compiled on workers, so they overlap the remaining uploads.
+                if let Some(rx) = load.pipeline_reply.as_ref() {
+                    match rx.try_recv() {
+                        Ok((ready, failed, total)) => {
+                            load.pipeline_reply = None;
+                            let done = ready + failed;
+                            let progress = fraction(done as usize, total as usize);
+                            if progress != load.pipeline_progress { load.last_progress = now; }
+                            load.pipeline_progress = progress;
+                            if done == total { load.warnings |= failed != 0; }
                         }
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => { load.warnings = true; finished = true; }
                     }
-                    if load.pipeline_progress == 100 && load.blood_ready { finished = true; }
-                    if !finished && load.pipeline_progress != 100 && load.pipeline_reply.is_none() && now >= load.next_pipeline_poll {
-                        if let Some(rx) = load.modes.poll(render, &load.cancel) {
-                            load.pipeline_reply = Some(rx);
-                            load.next_pipeline_poll = now + Duration::from_millis(16);
-                        } else { load.warnings = true; finished = true; }
-                    }
+                }
+                if load.pipeline_progress == 100 {
+                    finished |= load.blood_ready && uploads_done;
+                } else if !finished && load.pipeline_reply.is_none() && now >= load.next_pipeline_poll {
+                    if let Some(rx) = load.modes.poll(render, &load.cancel) {
+                        load.pipeline_reply = Some(rx);
+                        load.next_pipeline_poll = now + Duration::from_millis(16);
+                    } else { load.warnings = true; finished = true; }
                 }
             }
             if !finished && now.duration_since(load.last_progress) >= Duration::from_secs(120) {
@@ -617,7 +660,12 @@ impl App {
                 load.warnings = true; finished = true;
             }
         } else { load.warnings = true; finished = true; }
-        if !finished {
+        let pipelines_ready = load.pipeline_progress == 100;
+        let ready = [load.cpu.is_none(), load.cpu.is_none() && load.uploads.is_empty() && load.upload_reply.is_none(),
+            pipelines_ready, load.blood_ready];
+        for (at, ready) in load.ready_at.iter_mut().zip(ready) { if ready { at.get_or_insert(now); } }
+        load.done = finished;
+        if !finished || world_pending {
             let publish = now.duration_since(load.last_publish) >= Duration::from_millis(50);
             if publish { load.last_publish = now; }
             session.gameplay_media_load = Some(load);
@@ -625,6 +673,9 @@ impl App {
             return;
         }
         session.gameplay_media_finished = true;
+        let ready_ms = load.ready_at.map(|at| at.map_or(f64::NAN, |at| at.duration_since(load.started).as_secs_f64() * 1000.0));
+        rverbose!(2, "[GAMEPLAY MEDIA] ready at: CPU {:.1} ms | textures {:.1} | pipelines {:.1} | blood {:.1} | entering {:.1}",
+            ready_ms[0], ready_ms[1], ready_ms[2], ready_ms[3], load.started.elapsed().as_secs_f64() * 1000.0);
         // Whatever is left loads in the background: models past the wait, their
         // textures and pipelines (one more poll confirms the ready ones).
         let late_models = load.models.len();

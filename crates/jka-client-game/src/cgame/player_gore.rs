@@ -91,32 +91,17 @@ pub fn skin_vertex(vertex: &Ghoul2GpuVertex, snap: &GpuSnap) -> ([f32; 3], [f32;
         3 => lerp3(&[(point(0), w[0]), (point(1), w[1]), (point(2), 1.0 - w[0] - w[1])]),
         _ => lerp3(&[(point(0), w[0]), (point(1), w[1]), (point(2), w[2]), (point(3), 1.0 - w[0] - w[1] - w[2])]),
     };
+    let mut model_normal = bone(0).map_or(vertex.normal, |bone| transform_vector(bone, vertex.normal));
     if vertex.jiggle_weight > 0.0 && (vertex.jiggle_region as usize) < snap.jiggle_offsets.len() {
-        let offset = snap.jiggle_offsets[vertex.jiggle_region as usize];
-        let effective_weight = if vertex.jiggle_coord.abs() < 2.0 {
-            let bottom = snap.jiggle_offsets[0][3];
-            let top = snap.jiggle_offsets[1][3];
-            let t = ((vertex.jiggle_coord - (-0.70 + bottom))
-                / ((-0.15 + bottom) - (-0.70 + bottom)))
-                .clamp(0.0, 1.0);
-            let lower = t * t * (3.0 - 2.0 * t);
-            let upper = if top < 0.0 {
-                let t = ((vertex.jiggle_coord - (0.65 + top))
-                    / ((1.0 + top) - (0.65 + top)))
-                    .clamp(0.0, 1.0);
-                1.0 - t * t * (3.0 - 2.0 * t)
-            } else {
-                1.0
-            };
-            vertex.jiggle_weight * lower * upper
-        } else {
-            vertex.jiggle_weight
-        };
+        let [x, y, z, _] = snap.jiggle_offsets[vertex.jiggle_region as usize];
+        let offset = [x, y, z];
         for axis in 0..3 {
-            model[axis] += offset[axis] * effective_weight;
+            model[axis] += offset[axis] * vertex.jiggle_weight;
         }
+        let slope = vertex.unpacked_jiggle_slope();
+        let slope = bone(0).map_or(slope, |bone| transform_vector(bone, slope));
+        model_normal = Ghoul2GpuVertex::jiggle_tilt(model_normal, offset, slope);
     }
-    let model_normal = bone(0).map_or(vertex.normal, |bone| transform_vector(bone, vertex.normal));
     let to_world = |m: [f32; 3], with_origin: bool| -> [f32; 3] {
         std::array::from_fn(|i| {
             (if with_origin { snap.origin[i] } else { 0.0 })
@@ -299,7 +284,7 @@ mod tests {
             weight_count: 1,
             jiggle_region: u32::MAX,
             jiggle_weight: 0.0,
-            jiggle_coord: 4.0,
+            jiggle_slope: 0,
         }
     }
 

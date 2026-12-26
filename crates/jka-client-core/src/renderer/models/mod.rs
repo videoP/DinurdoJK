@@ -18,3 +18,4 @@ pub mod legacy_blend;
 
 pub mod native;
 pub mod static_impostors;
+pub mod static_props;

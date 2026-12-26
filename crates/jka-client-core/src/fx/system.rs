@@ -197,6 +197,44 @@ pub enum LightningContact {
 #[repr(u8)]
 pub enum StrikeMaterial { Solid = 1, Metal = 2, Water = 3 }
 
+/// Size of one modern blade look; its falloff is in the matching row of `LOOKS`
+/// in fx_saber.slang. Both were fitted to brightness profiles measured across
+/// the blades in film stills.
+pub struct SaberStyle {
+    pub name: &'static str,
+    /// Radius of the glowing cylinder, as a fraction of the saber's authored radius.
+    /// It is white in the middle and the blade's colour at the rim.
+    pub core: f32,
+    /// Where the glow ends, in core radii.
+    pub reach: f32,
+}
+
+/// `r_modernSabers` 1.. in order; 0 is the classic sprite chain.
+pub const SABER_STYLES: [SaberStyle; 8] = [
+    SaberStyle { name: "Luke (ROTJ)", core: 0.235, reach: 5.2 },
+    SaberStyle { name: "Luke (ANH)", core: 0.320, reach: 4.8 },
+    SaberStyle { name: "Yoda / Qui-Gon", core: 0.165, reach: 5.4 },
+    SaberStyle { name: "Mace (ROTS)", core: 0.200, reach: 6.2 },
+    SaberStyle { name: "Maul (TPM)", core: 0.140, reach: 12.0 },
+    SaberStyle { name: "Rey", core: 0.200, reach: 4.8 },
+    SaberStyle { name: "Leia", core: 0.230, reach: 6.0 },
+    SaberStyle { name: "Kylo", core: 0.160, reach: 6.6 },
+];
+
+/// Bits of the f32 strength of `r_saberFlicker`.
+static SABER_FLICKER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+/// Flicker of every blade: 1 is the stock CG_DoSaber width jitter, 0 a steady blade.
+pub fn saber_flicker() -> f32 { f32::from_bits(SABER_FLICKER.load(std::sync::atomic::Ordering::Relaxed)) }
+pub fn set_saber_flicker(value: f32) {
+    let value = if value.is_finite() { value.clamp(0.0, 2.0) } else { 1.0 };
+    SABER_FLICKER.store(value.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Menu and console name of an `r_modernSabers` value.
+pub fn saber_style_name(value: u8) -> &'static str {
+    match value { 0 => "Classic", n => SABER_STYLES.get(usize::from(n) - 1).map_or("Classic", |style| style.name) }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum FxDraw {
     /// RT_SPRITE: view-facing quad of half-extent `radius`.
@@ -231,6 +269,14 @@ pub enum FxDraw {
     Rope {
         start: [f32; 3], end: [f32; 3], spring: [f32; 3],
         phase: f32, speed: f32, shader: std::sync::Arc<str>,
+    },
+    /// Modern saber blade (r_modernSabers): one emissive capsule from the hilt to the
+    /// tip, shaded per pixel by fx_saber.slang. `rgb` is the saturated blade colour,
+    /// `black` the dark blade with a pale rim, `seed` sets blades apart,
+    /// `style` is an index into `SABER_STYLES`.
+    SaberBeam {
+        base: [f32; 3], tip: [f32; 3], core_radius: f32, halo_radius: f32,
+        rgb: [u8; 3], alpha: f32, black: bool, seed: f32, style: u8,
     },
     /// GPU-procedural, view-facing electricity ribbon. Its endpoint and authored
     /// material come from the EFX/trace; only cosmetic intermediate vertices

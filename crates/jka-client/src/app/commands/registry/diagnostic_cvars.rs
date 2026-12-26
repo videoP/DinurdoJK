@@ -6,6 +6,11 @@ use crate::{
     },
 };
 pub(super) const CVARS: &[CvarDef<App>] = &[
+CvarDef::new("r_drawSlicks", "0", "0|1", "Highlight SURF_SLICK brush faces in ice blue. Session only, offline or on cheats-enabled servers.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |app| CvarValue::Bool(app.video.draw_slicks), |app, value| {
+    let CvarValue::Bool(enabled) = value else { unreachable!() };
+    app.set_draw_slicks(enabled);
+    Ok(())
+}),
 CvarDef::new("r_drawCollision", "0", "0..3", "Static BSP collision brush wireframe (not render triangles). 0 off, 1 world solid/clip/terrain brush outlines, 2 snapshot current camera leaf brushes + bounds (x-ray), 3 snapshot leaf bounds only (x-ray). Reissue 2/3 to capture another leaf. Session only, local/cheats only.", CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None, |app| CvarValue::Int(i32::from(app.collision_debug.mode)), |app, value| {
     let CvarValue::Int(mode) = value else { unreachable!() };
     app.set_collision_debug_mode(mode as u8);
@@ -55,7 +60,7 @@ CvarDef::new("r_ninjaFireEmbers", "0", "0|1", "Fire_Smoke_Explosive flamethrower
     }
     Ok(())
 }),
-CvarDef::new("r_ninjaFireHeatHaze", "0", "0|1", "Heat haze: the scene behind Ninja surface flames shimmers through scrolling curl noise, masked by the flame field's own density. Costs only the pixels under the flame quads; nothing while no flame is on screen. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::ninja_fire_debug::heat_haze()), |_app, value| {
+CvarDef::new("r_ninjaFireHeatHaze", "0", "0|1", "Heat haze: hot air above Ninja surface flames bends the scene behind them, as strong as the fire burning below. Nothing runs while no flame is on screen. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::ninja_fire_debug::heat_haze()), |_app, value| {
     let CvarValue::Bool(enabled) = value else { unreachable!() };
     crate::ninja_fire_debug::set_heat_haze(enabled);
     Ok(())
@@ -131,7 +136,7 @@ CvarDef::new("r_hvolTemporal", "1", "0|1", "Temporal accumulation for the Ninja 
     crate::renderer::set_hvol_temporal_enabled(enabled);
     Ok(())
 }),
-CvarDef::new("r_lavaHeatHazeDebug", "0", "0..5", "Lava haze diagnostic: 0 normal, 1 exposed air mask, 2 molten mask (green active, red rejected), 3 exaggerated unmasked refraction, 4 exaggerated molten refraction, 5 projected pass coverage. Requires r_lavaHeatHaze 1. Session only.", CvarType::Int { min: 0, max: 5 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_haze_debug_mode())), |_app, value| {
+CvarDef::new("r_lavaHeatHazeDebug", "0", "0..2", "Heat haze diagnostic, for every source: 0 normal, 1 show how far each pixel is moved (red and green) and by how much hot air (blue), 2 six times the strength. Session only.", CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_haze_debug_mode())), |_app, value| {
     let CvarValue::Int(mode) = value else { unreachable!() };
     crate::renderer::set_lava_haze_debug_mode(mode as u8);
     Ok(())

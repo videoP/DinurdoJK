@@ -7,6 +7,7 @@ use crate::renderer::{
     DYNAMIC_MODEL_ALPHA_ORDER,
 };
 use wgpu::util::DeviceExt;
+use super::types::SaberPipeline;
 use super::submission::{fx_runs, model_runs, model_phase_runs, compositing_requires_order, ModelPhaseCalls};
 use super::prepare::{pack_jobs, translate_vertices, CpuPackJob, PreparePerf};
 use std::time::Instant;
@@ -108,7 +109,7 @@ impl DynamicModelRenderer {
         if sprites.instances.is_empty() {
             return true;
         }
-        self.fx_rope_present |= sprites.rope;
+        self.fx_shapes_mixed |= sprites.rope || sprites.saber;
         let instances = sprites.instances.as_slice();
         let first_instance = u32::try_from(fx_sprite_instances.len()).unwrap_or(u32::MAX);
         fx_sprite_instances.extend_from_slice(instances);
@@ -135,6 +136,7 @@ impl DynamicModelRenderer {
             authored_glow: surface.authored_glow,
             lightning: sprites.lightning,
             rope: sprites.rope,
+            saber: sprites.saber,
             bounds,
             submerged: false,
         });
@@ -159,7 +161,7 @@ impl DynamicModelRenderer {
             // FX are batched by material, not by blade. Assign each actual
             // saber instance to its nearest blade centreline, then split only
             // mixed wet/dry ranges. Do not split lightning, ropes or other FX.
-            let saber_texture = draw.texture_key.as_ref().is_some_and(|key| {
+            let saber_texture = draw.saber || draw.texture_key.as_ref().is_some_and(|key| {
                 // Identity begins with the authored image label.
                 key.contains("gfx/effects/sabers/")
             });
@@ -264,17 +266,24 @@ impl DynamicModelRenderer {
                     .iter()
                     .any(|draw| draw.alpha_mode == alpha_mode)
                 {
-                    if self.fx_sprite_draws.iter().any(|draw| draw.alpha_mode == alpha_mode && !draw.rope) {
+                    if self.fx_sprite_draws.iter().any(|draw| draw.alpha_mode == alpha_mode && draw.shader() == super::pipelines::FxShader::Sprite) {
                         self.ensure_fx_sprite_pipeline(jobs, device, alpha_mode);
                     }
                     if self.fx_sprite_draws.iter().any(|draw| draw.alpha_mode == alpha_mode && draw.rope) {
                         self.ensure_fx_rope_pipeline(jobs, device);
                     }
+                    if self.fx_sprite_draws.iter().any(|draw| draw.alpha_mode == alpha_mode && draw.saber) {
+                        let (format, samples) = (self.fx_sprite_surface_format, self.fx_sprite_samples);
+                        self.ensure_fx_saber_pipeline(jobs, device, SaberPipeline::Scene, format, samples);
+                        if prepare_authored_glow {
+                            self.ensure_fx_saber_pipeline(jobs, device, SaberPipeline::Glow, format, samples);
+                        }
+                    }
                     if prepare_authored_glow
                         && self
                             .fx_sprite_draws
                             .iter()
-                            .any(|draw| draw.alpha_mode == alpha_mode && draw.authored_glow)
+                            .any(|draw| draw.alpha_mode == alpha_mode && draw.authored_glow && !draw.saber)
                     {
                         self.ensure_fx_sprite_glow_pipeline(jobs, device, alpha_mode);
                     }
@@ -331,13 +340,16 @@ impl DynamicModelRenderer {
             // streams. Re-enter raster through a cold, explicitly valid cache.
             self.md3_stream_cache.clear();
         }
+        let static_prop_frame = self.static_prop_frame.clone();
+        // The RT pass builds its own streams from one plain list.
+        let rt_surfaces = static_prop_frame.as_ref().filter(|_| ray_traced_shadows).map(|frame| frame.expand(surfaces));
         if ray_traced_shadows
             && self.prepare_rt_skinned(
                 brightness,
                 jobs,
                 device,
                 queue,
-                surfaces,
+                rt_surfaces.as_deref().unwrap_or(surfaces),
                 camera_position,
                 classic_grid,
                 rt_receivers,
@@ -348,7 +360,7 @@ impl DynamicModelRenderer {
         }
         self.draws.clear();
         self.fx_sprite_draws.clear();
-        self.fx_rope_present = false;
+        self.fx_shapes_mixed = false;
         self.resident_fx_draws.clear();
         self.resident_fx_slots.clear();
         self.resident_fx_frame = None;
@@ -359,10 +371,55 @@ impl DynamicModelRenderer {
         self.frame_texture_keys.clear();
         self.ghoul2_input_instances = 0;
         self.ghoul2_encoded_draws = 0;
-        if surfaces.is_empty() {
+        // Resident props own the front of both shared streams; everything below is packed after them.
+        let resident_before = (self.static_props.vertex_base(), self.static_props.index_base());
+        self.static_props.sync(static_prop_frame.as_ref(), self.dynamic_batch_draws);
+        let (resident_vertices, resident_indices) = (self.static_props.vertex_base(), self.static_props.index_base());
+        let streams_moved = resident_before != (resident_vertices, resident_indices);
+        if streams_moved { self.index_upload_cache.clear(); }
+        self.cloth_gpu.vertex_base = resident_vertices;
+        if surfaces.is_empty() && static_prop_frame.is_none() {
             self.md3_stream_cache.clear();
             return;
         }
+        // Only replace additive surfaces when the entire list is present and can be
+        // reordered. Legacy filters require the original interleaved submission order.
+        let buffered_additive = static_prop_frame.as_ref().is_some_and(|frame| {
+            let count = frame.visible.len() - frame.opaque_count;
+            if count == 0 || !self.dynamic_batch_draws { return false; }
+            let mut matched = 0;
+            for surface in surfaces {
+                if compositing_requires_order(surface.alpha_mode) { return false; }
+                if surface.geometry_source == crate::renderer::ModelGeometrySource::BufferedMd3Additive {
+                    if !surface.raster_visible || surface.portal_only
+                        || surface.alpha_mode != crate::renderer::DynamicModelAlphaMode::AdditiveOne {
+                        return false;
+                    }
+                    matched += 1;
+                }
+            }
+            matched == count
+        });
+        if let Some(frame) = static_prop_frame.as_ref() {
+            for run in self.static_props.runs().to_vec() {
+                let surface = &frame.set.surfaces[run.surface as usize].surface;
+                if !buffered_additive && surface.alpha_mode == crate::renderer::DynamicModelAlphaMode::AdditiveOne {
+                    continue;
+                }
+                let texture_key = self.ensure_texture(brightness, device, queue, surface.texture.as_ref(), None);
+                self.draws.push(DynamicPreparedDraw {
+                    entity_num: surface.entity_num, portal_only: false,
+                    first_index: run.first_index,
+                    index_count: run.index_count,
+                    base_vertex: 0,
+                    texture_key,
+                    alpha_mode: surface.alpha_mode,
+                    wireframe_class: surface.wireframe_class,
+                    authored_glow: surface.authored_glow,
+                });
+            }
+        }
+        let resident_draws = self.draws.len();
         if self.md3_geometry_cache { self.md3_stream_cache.begin_frame(); }
 
         let gather_started = self.capture_prepare.then(Instant::now);
@@ -402,6 +459,9 @@ impl DynamicModelRenderer {
         if self.model_prepare_threads != 0 { cpu_jobs.reserve(surfaces.len()); }
 
         for surface in surfaces {
+            if buffered_additive && surface.geometry_source == crate::renderer::ModelGeometrySource::BufferedMd3Additive {
+                continue;
+            }
             let mut gore_has_probe = false;
             let skin_gore = surface.ghoul2_gpu.as_ref().and_then(|skin| skin.skin_gore.as_ref().map(|gore| (skin, gore)));
             if let Some((skin, gore)) = skin_gore {
@@ -600,7 +660,8 @@ impl DynamicModelRenderer {
             self.record_cpu_geometry(surface.geometry_source, surface.vertices.len(), surface.indices.len());
             let cached_md3 = self.md3_geometry_cache
                 && !super::prepare::is_fishing_tackle(surface)
-                && surface.geometry_source == crate::renderer::ModelGeometrySource::Md3
+                && matches!(surface.geometry_source, crate::renderer::ModelGeometrySource::Md3
+                    | crate::renderer::ModelGeometrySource::BufferedMd3Additive)
                 // A reused dry MD3 vertex stream must not mask live player wetness.
                 && !(surface.wireframe_class == crate::renderer::DynamicWireframeClass::Player
                     && self.entity_water.contains_key(&surface.entity_num))
@@ -657,6 +718,12 @@ impl DynamicModelRenderer {
             });
         }
 
+        if resident_vertices != 0 {
+            for draw in &mut self.draws[resident_draws..] {
+                draw.first_index += resident_indices;
+                draw.base_vertex += resident_vertices as i32;
+            }
+        }
         if let Some(started) = gather_started { self.perf_prepare.gather_ms = started.elapsed().as_secs_f64() * 1000.0; }
         let pack_started = self.capture_prepare.then(Instant::now);
         if !cpu_jobs.is_empty() {
@@ -834,30 +901,43 @@ impl DynamicModelRenderer {
         let cloth_storage = self.cloth_gpu.has_dispatches();
         let vertex_bytes = bytemuck::cast_slice(vertices.as_slice());
         let index_bytes = bytemuck::cast_slice(indices.as_slice());
+        let vertex_offset = u64::from(resident_vertices) * std::mem::size_of::<crate::renderer::DynamicModelVertex>() as u64;
+        let index_offset = u64::from(resident_indices) * 4;
         // A buffer recreated for STORAGE starts empty: re-upload everything.
-        let vertices_grew = vertex_bytes.len() as u64 > self.vertex_capacity
+        let vertices_grew = streams_moved || vertex_offset + vertex_bytes.len() as u64 > self.vertex_capacity
             || (cloth_storage && !self.vertex_buffer.usage().contains(wgpu::BufferUsages::STORAGE));
-        let indices_grew = index_bytes.len() as u64 > self.index_capacity;
-        self.ensure_vertex_capacity(device, vertex_bytes.len() as u64, cloth_storage);
+        let indices_grew = streams_moved || index_offset + index_bytes.len() as u64 > self.index_capacity;
+        self.ensure_vertex_capacity(device, vertex_offset + vertex_bytes.len() as u64, cloth_storage);
         if cloth_storage {
             self.cloth_gpu.bind_output(device, &self.vertex_buffer);
         }
-        self.ensure_index_capacity(device, index_bytes.len() as u64);
+        self.ensure_index_capacity(device, index_offset + index_bytes.len() as u64);
+        let (resident_vertex_bytes, resident_index_bytes) = self.static_props.upload(
+            queue, &self.vertex_buffer, &self.index_buffer,
+            &super::static_props::StaticPropLight {
+                grid: classic_grid,
+                mode: self.entity_ambient_lighting,
+                linear: self.classic_light_linear,
+                relight: self.entity_sun_relight,
+                weather: self.entity_weather_light.as_ref(),
+                dlights: &self.entity_dlights[self.entity_dlights_fold_start.min(self.entity_dlights.len())..],
+            },
+        );
         if self.md3_geometry_cache {
             self.perf_prepare.vertex_upload_bytes = super::md3_cache::upload_stream(
-                queue, &self.vertex_buffer, &vertices,
+                queue, &self.vertex_buffer, vertex_offset, &vertices,
                 &self.md3_stream_cache.vertex_hits, vertices_grew);
             self.perf_prepare.md3_vertex_skipped_bytes = vertex_bytes.len() as u64
                 - self.perf_prepare.vertex_upload_bytes;
         } else if !vertex_bytes.is_empty() {
-            queue.write_buffer(&self.vertex_buffer, 0, vertex_bytes);
+            queue.write_buffer(&self.vertex_buffer, vertex_offset, vertex_bytes);
             self.perf_prepare.vertex_upload_bytes = vertex_bytes.len() as u64;
         }
         if self.model_index_upload_cache {
             let changed = self.index_upload_cache.update(&indices);
             if let Some(span) = changed.as_ref() {
                 let bytes = bytemuck::cast_slice(&indices[span.clone()]);
-                queue.write_buffer(&self.index_buffer, span.start as u64 * 4, bytes);
+                queue.write_buffer(&self.index_buffer, index_offset + span.start as u64 * 4, bytes);
                 self.perf_prepare.index_upload_bytes = bytes.len() as u64;
             }
             self.perf_prepare.index_skipped_bytes = index_bytes.len() as u64 - self.perf_prepare.index_upload_bytes;
@@ -870,15 +950,17 @@ impl DynamicModelRenderer {
             }
         } else if self.md3_geometry_cache {
             self.perf_prepare.index_upload_bytes = super::md3_cache::upload_stream(
-                queue, &self.index_buffer, &indices,
+                queue, &self.index_buffer, index_offset, &indices,
                 &self.md3_stream_cache.index_hits, indices_grew);
             self.perf_prepare.md3_index_skipped_bytes = index_bytes.len() as u64
                 - self.perf_prepare.index_upload_bytes;
             self.perf_prepare.index_skipped_bytes = self.perf_prepare.md3_index_skipped_bytes;
         } else if !index_bytes.is_empty() {
-            queue.write_buffer(&self.index_buffer, 0, index_bytes);
+            queue.write_buffer(&self.index_buffer, index_offset, index_bytes);
             self.perf_prepare.index_upload_bytes = index_bytes.len() as u64;
         }
+        self.perf_prepare.vertex_upload_bytes += resident_vertex_bytes;
+        self.perf_prepare.index_upload_bytes += resident_index_bytes;
 
         self.ensure_model_pipelines(jobs, device, prepare_authored_glow);
         self.upload_prepared_fx_sprites(jobs, device, queue, &fx_sprite_instances, prepare_authored_glow);
@@ -988,18 +1070,18 @@ impl DynamicModelRenderer {
             let mut current_fx_texture = None;
             for draw in &self.fx_sprite_draws {
                 if !authored_portal || draw.alpha_mode != alpha_mode { continue; }
-                let pipeline = if draw.rope {
-                    self.planar_fx_rope_pipeline.as_ref()
-                } else {
-                    self.planar_fx_sprite_pipelines[alpha_mode.index()].as_ref()
+                let pipeline = match draw.shader() {
+                    super::pipelines::FxShader::Rope => self.planar_fx_rope_pipeline.as_ref(),
+                    super::pipelines::FxShader::Saber => self.fx_saber_pipelines[SaberPipeline::Mirror as usize].as_ref(),
+                    _ => self.planar_fx_sprite_pipelines[alpha_mode.index()].as_ref(),
                 };
                 let Some(pipeline) = pipeline else { continue; };
-                if current_fx_pipeline != Some(draw.rope) {
+                if current_fx_pipeline != Some(draw.shader()) {
                     pass.set_pipeline(pipeline);
                     lighting_bound = false;
                     pass.set_bind_group(0, camera, &[]);
                     pass.set_vertex_buffer(0, self.fx_sprite_instance_buffer.slice(..));
-                    current_fx_pipeline = Some(draw.rope);
+                    current_fx_pipeline = Some(draw.shader());
                     current_fx_texture = None;
                 }
                 let texture = draw.texture_key.as_ref()
@@ -1009,7 +1091,7 @@ impl DynamicModelRenderer {
                     pass.set_bind_group(1, texture, &[]);
                     current_fx_texture = Some(texture);
                 }
-                pass.draw(0..if draw.lightning || draw.rope { 144 } else { 6 },
+                pass.draw(0..draw.vertices(),
                     draw.first_instance..draw.first_instance.saturating_add(draw.instance_count));
             }
             let mut current_source = None;
@@ -1260,7 +1342,7 @@ impl DynamicModelRenderer {
                         })
                     })
                 {
-                    if !self.fx_rope_present {
+                    if !self.fx_shapes_mixed {
                         let pipeline = if authored_glow_only {
                             self.fx_sprite_glow_pipelines[alpha_mode.index()].as_ref()
                         } else {
@@ -1292,7 +1374,7 @@ impl DynamicModelRenderer {
                             }
                         }
                     } else {
-                        let mut current_pipeline_rope = None;
+                        let mut current_shader = None;
                         let mut current_texture = None;
                         for (draw, instances) in fx_runs(self.fx_sprite_draws.iter().skip(draw_range.start).take(draw_range.end - draw_range.start).filter(|draw| {
                             draw.alpha_mode == alpha_mode
@@ -1300,21 +1382,24 @@ impl DynamicModelRenderer {
                                 && Some(draw.entity_num) != excluded_entity
                                 && (!authored_glow_only || draw.authored_glow)
                         }), self.dynamic_batch_draws) {
-                            if current_pipeline_rope != Some(draw.rope) {
+                            if current_shader != Some(draw.shader()) {
                                 let pipeline = if draw.rope {
                                     self.fx_rope_pipeline.as_ref()
+                                } else if draw.saber {
+                                    self.fx_saber_pipelines[if authored_glow_only { SaberPipeline::Glow }
+                                        else { SaberPipeline::Scene } as usize].as_ref()
                                 } else if authored_glow_only {
                                     self.fx_sprite_glow_pipelines[alpha_mode.index()].as_ref()
                                 } else {
                                     self.fx_sprite_pipeline(alpha_mode)
                                 };
                                 // Shader/PSO work is queued in the background only
-                                // when there is a live rope to draw.
+                                // when there is a live rope or blade to draw.
                                 let Some(pipeline) = pipeline else { continue; };
                                 if capture_calls { calls.set_pipeline += 1; }
                                 pass.set_pipeline(pipeline);
                                 lighting_bound = false;
-                                current_pipeline_rope = Some(draw.rope);
+                                current_shader = Some(draw.shader());
                                 current_texture = None;
                             }
                             let bind_group = draw
@@ -1330,7 +1415,7 @@ impl DynamicModelRenderer {
                                 current_texture = Some(bind_group);
                             }
                             if capture_calls { calls.fx_draw += 1; }
-                            pass.draw(0..if draw.lightning || draw.rope { 144 } else { 6 }, instances);
+                            pass.draw(0..draw.vertices(), instances);
                         }
                     }
                 }
@@ -1628,7 +1713,7 @@ impl DynamicModelRenderer {
             for draw in self
                 .fx_sprite_draws
                 .iter()
-                .filter(|draw| mask & draw.wireframe_class.mask_bit() != 0 && !draw.rope)
+                .filter(|draw| mask & draw.wireframe_class.mask_bit() != 0 && draw.shader() == super::pipelines::FxShader::Sprite)
             {
                 if !bound {
                     pass.set_pipeline(pipeline);
@@ -1638,16 +1723,20 @@ impl DynamicModelRenderer {
                     bound = true;
                 }
                 pass.draw(
-                    0..if draw.lightning || draw.rope { 144 } else { 6 },
+                    0..draw.vertices(),
                     draw.first_instance..draw.first_instance.saturating_add(draw.instance_count),
                 );
             }
         }
 
-        if let Some(pipeline) = &self.fx_rope_wireframe_pipeline {
+        for (shape, pipeline) in [
+            (super::pipelines::FxShader::Rope, &self.fx_rope_wireframe_pipeline),
+            (super::pipelines::FxShader::Saber, &self.fx_saber_pipelines[SaberPipeline::Wireframe as usize]),
+        ] {
+            let Some(pipeline) = pipeline else { continue; };
             let mut bound = false;
             for draw in self.fx_sprite_draws.iter()
-                .filter(|draw| draw.rope && mask & draw.wireframe_class.mask_bit() != 0)
+                .filter(|draw| draw.shader() == shape && mask & draw.wireframe_class.mask_bit() != 0)
             {
                 if !bound {
                     pass.set_pipeline(pipeline);
@@ -1656,7 +1745,7 @@ impl DynamicModelRenderer {
                     pass.set_bind_group(1, &self.fallback_bind_group, &[]);
                     bound = true;
                 }
-                pass.draw(0..144,
+                pass.draw(0..draw.vertices(),
                     draw.first_instance..draw.first_instance.saturating_add(draw.instance_count));
             }
         }

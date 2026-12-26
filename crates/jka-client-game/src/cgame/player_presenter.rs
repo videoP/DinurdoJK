@@ -29,6 +29,7 @@ pub mod presentation;
 pub use presentation::collision_world_equipment_texture;
 pub mod previews;
 pub mod studio_camera;
+mod profile_highlight;
 pub use studio_camera::ProfileAttachmentFrame;
 pub mod emote_props;
 pub mod emote_effects;
@@ -431,8 +432,6 @@ pub struct PlayerPresenter {
     jiggle: AsyncJiggleSystem,
     /// Source 1 Studio pane has its own physics history, separate from world entities.
     preview_source_jiggles: HashMap<String, jka_assets::source1_jiggle::SourceJiggleAnimator>,
-    /// r_jigglePhysics target selection by the loaded model's authored sex.
-    jiggle_sex_filter: u8,
     /// cg_hairPhysics: 0 off, 1 authored only, 2 authored and promoted native GLM hair,
     /// 3 authored springs + native GLM hair as CPU cloth (else as 2).
     hair_physics_mode: u8,
@@ -494,6 +493,9 @@ pub struct PlayerPresenter {
     skinning_mode: Ghoul2SkinningMode,
     /// Profile-only CPU skinning of the *promoted* mesh; never affects live drawing.
     preview_cpu_remesh: bool,
+    /// The body Profile drew last, for clicks on it.
+    profile_body_pick: Option<previews::BodyPick>,
+    profile_highlight: profile_highlight::ProfileHighlight,
     early_frustum_cull: bool,
     /// When true, camera-culled Ghoul2 models may still be submitted as
     /// shadow-only RT casters. Normal RT-off presentation is unchanged.

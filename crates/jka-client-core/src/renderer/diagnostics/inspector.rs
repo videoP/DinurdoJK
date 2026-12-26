@@ -434,6 +434,9 @@ impl Renderer {
         height: u32,
         entity_hint: Option<InspectorEntityHint>,
     ) -> Option<SurfaceInspectorInfo> {
+        // The resident static props are picked like any other model.
+        let with_props = self.dynamic_model_renderer.static_prop_frame.as_ref().map(|props| props.expand(dynamic_models));
+        let dynamic_models = with_props.as_deref().unwrap_or(dynamic_models);
         let Some(world) = &self.world else {
             self.inspector_vertex_range = None;
             self.inspector_entity_num = None;

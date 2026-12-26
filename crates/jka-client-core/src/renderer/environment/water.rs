@@ -1,6 +1,8 @@
 ﻿//! Environment water.
 use crate::renderer::{PvsMode, Renderer};
 
+type BlueWaterJob = crate::renderer::startup_jobs::StartupJob<crate::ocean::blue_water::BlueWaterOcean>;
+
 impl Renderer {
     pub(in crate::renderer) fn set_grass_enabled(&mut self, enabled: bool) {
         self.grass_enabled = enabled;
@@ -40,6 +42,7 @@ impl Renderer {
     /// Lakes sample the Source normal. Decoded only once lakes are selected;
     /// startup never reads it.
     fn assign_source_water_normal(&mut self) {
+        if self.ocean.is_none() { return; }
         let view = if self.ocean_settings.backend == 3 {
             self.source_water_normal_view()
         } else {
@@ -213,9 +216,7 @@ impl Renderer {
                 || (ocean.backend() == 4) != (settings.backend == 4));
         self.ocean_settings = settings;
         self.ocean_interaction.set_falloff(settings);
-        self.ocean_interaction.configure(&self.device, &self.queue,
-            self.ocean_enabled && settings.interaction, settings.interaction_strength,
-            settings.interaction_debug, settings.interaction_splash_mode);
+        self.configure_ocean_interaction();
         if self.ocean_enabled {
             if recreate {
                 let mut ocean = crate::ocean::OceanGpu::new(
@@ -271,36 +272,66 @@ impl Renderer {
         }
     }
 
+    /// Starts the Blue Water simulation of a map with water, to be built while its
+    /// geometry uploads. `ensure_ocean` takes it.
+    pub(in crate::renderer) fn start_blue_water_for(&self, map: &crate::scene::PreparedMap) -> Option<BlueWaterJob> {
+        let water = || !map.authored_oceans.is_empty()
+            || map.batches.iter().chain(&map.pvs_batches).any(|batch| batch.water);
+        (self.ocean_enabled && self.ocean.is_none() && self.ocean_settings.backend == 2 && water()).then(|| {
+            let device = self.device.clone();
+            crate::renderer::startup_jobs::start("blue-water",
+                move || crate::ocean::blue_water::BlueWaterOcean::new(&device))
+        })
+    }
+
+    /// Creates the ocean for a world with promoted water. Without such water nothing
+    /// draws or simulates it, so a map without an ocean never compiles or allocates one.
+    pub(in crate::renderer) fn ensure_ocean(&mut self, blue_water: Option<BlueWaterJob>) {
+        if !self.ocean_enabled || self.ocean.is_some()
+            || self.world.as_ref().is_none_or(|world| world.ocean_surfaces.is_empty())
+        {
+            return;
+        }
+        let mut ocean = crate::ocean::OceanGpu::with_blue_water(
+            &self.device,
+            &self.ocean_layout,
+            self.ocean_settings,
+            &self.lake_normal,
+            || match blue_water {
+                Some(job) => job.join(&mut Vec::new()),
+                None => crate::ocean::blue_water::BlueWaterOcean::new(&self.device),
+            },
+        );
+        ocean.set_enabled(&self.queue, true);
+        ocean.set_sailing_sea(self.sailing_sea.as_deref());
+        self.ocean = Some(ocean);
+        // Settings arrived while there was no ocean to give them to.
+        self.assign_source_water_normal();
+        self.configure_ocean_interaction();
+    }
+
+    /// The wake simulation exists only beside an ocean.
+    fn configure_ocean_interaction(&mut self) {
+        let settings = &self.ocean_settings;
+        self.ocean_interaction.configure(&self.device, &self.queue,
+            self.ocean.is_some() && settings.interaction, settings.interaction_strength,
+            settings.interaction_debug, settings.interaction_splash_mode);
+    }
+
     pub(in crate::renderer) fn set_ocean_enabled(&mut self, enabled: bool) {
         if self.ocean_enabled == enabled {
             return;
         }
         self.ocean_enabled = enabled;
         self.ocean_interaction.set_falloff(self.ocean_settings);
-        self.ocean_interaction.configure(&self.device, &self.queue,
-            enabled && self.ocean_settings.interaction, self.ocean_settings.interaction_strength,
-            self.ocean_settings.interaction_debug, self.ocean_settings.interaction_splash_mode);
         self.set_authored_oceans(self.authored_ocean_definitions.clone());
         if enabled {
-            if self.ocean.is_none() {
-                let mut ocean = crate::ocean::OceanGpu::new(
-                    &self.device,
-                    &self.ocean_layout,
-                    self.ocean_settings,
-                    &self.lake_normal,
-                );
-                ocean.set_enabled(&self.queue, true);
-                ocean.set_sailing_sea(self.sailing_sea.as_deref());
-                self.ocean = Some(ocean);
-            } else if let Some(ocean) = &mut self.ocean {
-                ocean.set_enabled(&self.queue, true);
-            }
-            // Settings arrive before the switch, while there was no ocean to give it to.
-            self.assign_source_water_normal();
+            self.ensure_ocean(None);
         } else {
             // Release the large FFT textures/buffers when stock JKA water is selected.
             self.pipeline_jobs.cancel_slot("native-ocean-surface", 0);
             self.ocean = None;
+            self.configure_ocean_interaction();
             self.ocean_optics = crate::ocean::optics::Resources::new(
                 &self.device,
                 &self.ocean_optics_layout,

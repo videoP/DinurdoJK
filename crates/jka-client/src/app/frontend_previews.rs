@@ -264,7 +264,7 @@ impl App {
             ));
         }
         if !blade_draws.is_empty() {
-            let view = crate::fx::draw::FxView::from_camera(&self.asset_preview_camera());
+            let view = self.profile_fx_view();
             let presenter = self
                 .asset_preview_entity_presenter
                 .as_mut()
@@ -747,6 +747,7 @@ impl App {
                 // No stale requests from a prior Profile frame should leak into
                 // the current isolated saber preview.
                 let _ = presenter.drain_fx_requests();
+                presenter.set_profile_highlight(&self.profile_page.highlight);
                 presenter.studio_pose_blend = lead_blend.clone();
                 let (draws, anchors) = presenter.present_profile_player_preview(
                     &info,
@@ -794,7 +795,7 @@ impl App {
                 .drain_emote_fx();
             if !emote_fx.is_empty() {
                 self.ensure_asset_preview_entity_presenter()?;
-                let view = crate::fx::draw::FxView::from_camera(&self.profile_local_camera());
+                let view = self.profile_fx_view();
                 let presenter = self
                     .asset_preview_entity_presenter
                     .as_mut()

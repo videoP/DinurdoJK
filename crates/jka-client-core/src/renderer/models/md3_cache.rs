@@ -150,6 +150,8 @@ pub(super) fn dirty_spans<'a>(len: usize, resident: &'a [Range<usize>]) -> impl 
 pub(super) fn upload_stream<T: bytemuck::Pod>(
     queue: &wgpu::Queue,
     buffer: &wgpu::Buffer,
+    // Bytes in front of this stream (the resident static props).
+    base: u64,
     values: &[T],
     resident: &[Range<usize>],
     buffer_grew: bool,
@@ -169,7 +171,7 @@ pub(super) fn upload_stream<T: bytemuck::Pod>(
     }
     let Some(span) = covering else { return 0 };
     let bytes = bytemuck::cast_slice(&values[span.clone()]);
-    queue.write_buffer(buffer, span.start as u64 * stride, bytes);
+    queue.write_buffer(buffer, base + span.start as u64 * stride, bytes);
     bytes.len() as u64
 }
 

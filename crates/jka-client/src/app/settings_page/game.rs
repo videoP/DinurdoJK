@@ -108,6 +108,9 @@ impl App {
         rows.set_default(crate::console::find("ui_gameLaunchScreen")
             .and_then(|entry| GameLaunchScreen::OPTIONS.iter().position(|(_, page, _)| *page == entry.default.trim()))
             .map(Value::Index));
+        rows.cvar_switch("Simple main menu",
+            "Plain black behind the menus instead of the background map and player model. Menus open without loading a world.",
+            "ui_simpleMainMenu", self.simple_main_menu);
 
         #[cfg(windows)]
         self.link_rows(rows);

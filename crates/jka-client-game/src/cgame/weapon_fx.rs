@@ -747,6 +747,31 @@ fn saber_flicker_radii(
     )
 }
 
+/// The blade of the modern saber path. `modern` is the r_modernSabers value (1 or more) and
+/// sets the thickness and reach of the glow. Ignition widens the blade like CG_DoSaber.
+#[allow(clippy::too_many_arguments)]
+fn saber_beam(
+    origin: [f32; 3], direction: [f32; 3], length: f32, length_max: f32,
+    radius: f32, color: i32, entity_alpha: f32, seed: f32, modern: u8,
+) -> FxDraw {
+    let index = usize::from(modern).clamp(1, crate::fx::system::SABER_STYLES.len()) - 1;
+    let style = &crate::fx::system::SABER_STYLES[index];
+    let radius = radius * if length < length_max { 1.0 + 2.0 / length } else { 1.0 };
+    let core_radius = radius * style.core;
+    FxDraw::SaberBeam {
+        // Both rounded ends stay within the blade's length.
+        base: madd3(origin, direction, (core_radius * 0.5).min(length * 0.5)),
+        tip: madd3(origin, direction, (length - core_radius).max(0.1)),
+        core_radius,
+        halo_radius: core_radius * style.reach,
+        rgb: saber_trail_rgb(color),
+        alpha: entity_alpha,
+        black: color == SABER_BLACK,
+        seed,
+        style: index as u8,
+    }
+}
+
 /// Intended TaystJK `sbak` core: a second RT_LINE with independent,
 /// time-based width, not another submission of the ordinary `saber` core.
 /// Equivalent to `fabs(sinf(cg.time / 400.0f)) * 0.1f + 0.8f`.
@@ -794,7 +819,7 @@ pub fn profile_saber_blade_draws(
     radius: f32,
     color: i32,
     entity_alpha: f32,
-    modern_sabers: bool,
+    modern_sabers: u8,
     saber_core_mode: u32,
     time_ms: i32,
     rng: &mut Rng,
@@ -805,7 +830,9 @@ pub fn profile_saber_blade_draws(
     // Same per-frame CG_DoSaber flicker as the in-game blade.
     let glow_rand = rng.flrand(-1.0, 1.0);
     let core_rand = rng.flrand(-1.0, 1.0);
-    let (radius, core_radius) = saber_flicker_radii(radius, length, length_max, glow_rand, core_rand);
+    let steady_radius = radius;
+    let flicker = crate::fx::system::saber_flicker();
+    let (radius, core_radius) = saber_flicker_radii(radius, length, length_max, glow_rand * flicker, core_rand * flicker);
     let direction = normalize3(direction);
     let tip = madd3(origin, direction, length);
     let line_base = madd3(origin, direction, -1.0);
@@ -815,51 +842,22 @@ pub fn profile_saber_blade_draws(
     let glow_full = saber_glow_rgba(color, intensity);
     let mut draws = Vec::new();
 
-    if modern_sabers {
-        let soft = (f32::from(intensity) * 0.55).round() as u8;
-        let glow_soft = saber_glow_rgba(color, soft);
-        draws.push(FxDraw::Line {
-            start: line_base,
-            end: tip,
-            width: radius * 1.8,
-            rgba: glow_soft,
-            shader: glow_shader.into(),
-        });
-        draws.push(FxDraw::Line {
-            start: line_base,
-            end: tip,
-            width: radius * 0.95,
-            rgba: glow_full,
-            shader: glow_shader.into(),
-        });
-        draws.push(FxDraw::Sprite { shader_time: 0.0,
-            origin,
-            radius: (radius * 1.5).max(5.5),
-            rotation: 0.0,
-            rgba: glow_soft,
-            shader: glow_shader.into(),
-        });
-        draws.push(FxDraw::Sprite { shader_time: 0.0,
-            origin: tip,
-            radius: radius * 0.9,
-            rotation: 0.0,
-            rgba: glow_soft,
-            shader: glow_shader.into(),
-        });
-    } else {
-        // UI_DoSaber submits one RT_SABER_GLOW. Its renderer-side hilt pulse
-        // is Q_flrand(0, 1) * 0.25 on top of 5.5 units.
-        draws.push(FxDraw::SaberGlow {
-            origin,
-            direction,
-            length,
-            radius,
-            hilt_radius: 5.5 + rng.flrand(0.0, 1.0) * 0.25,
-            rgba: glow_full,
-            shader: glow_shader.into(),
-        });
+    if modern_sabers > 0 {
+        // The whole blade, core included. It pulses in the shader, not with the frame rate.
+        return vec![saber_beam(origin, direction, length, length_max, steady_radius, color, entity_alpha, 0.0, modern_sabers)];
     }
-    if modern_sabers || matches!(saber_core_mode, 0 | 2) {
+    // UI_DoSaber submits one RT_SABER_GLOW. Its renderer-side hilt pulse
+    // is Q_flrand(0, 1) * 0.25 on top of 5.5 units.
+    draws.push(FxDraw::SaberGlow {
+        origin,
+        direction,
+        length,
+        radius,
+        hilt_radius: 5.5 + rng.flrand(0.0, 1.0) * 0.25,
+        rgba: glow_full,
+        shader: glow_shader.into(),
+    });
+    if matches!(saber_core_mode, 0 | 2) {
         draws.push(FxDraw::Line {
             start: tip,
             end: line_base,
@@ -868,7 +866,7 @@ pub fn profile_saber_blade_draws(
             shader: line_shader.into(),
         });
     }
-    if !modern_sabers && matches!(saber_core_mode, 1 | 2) {
+    if matches!(saber_core_mode, 1 | 2) {
         draws.push(sbak_core_draw(tip, line_base, line_shader, white, time_ms));
     }
     draws
@@ -881,7 +879,7 @@ pub fn profile_saber_blade_draws(
 /// can still illuminate its surroundings in TaystJK.
 pub fn profile_saber_blade_draws_for_request(
     request: &PlayerFxRequest,
-    modern_sabers: bool,
+    modern_sabers: u8,
     saber_core_mode: u32,
     time_ms: i32,
     rng: &mut Rng,
@@ -1703,7 +1701,7 @@ pub struct WeaponFx {
     immediate_blades: Vec<FxBlade>,
     /// OpenJK combines 3+ blade sabers into one dynamic light per saber.
     saber_multi_lights: HashMap<SaberLightKey, SaberLightAggregate>,
-    modern_sabers: bool,
+    modern_sabers: u8,
     /// Live-toggleable legacy core composition (0 normal, 1 sbak, 2 both, 3 none).
     saber_core_mode: u32,
     rt_lighting: bool,
@@ -1838,7 +1836,7 @@ impl WeaponFx {
             fx_light_promotion_level: 0,
             immediate_blades: Vec::new(),
             saber_multi_lights: HashMap::new(),
-            modern_sabers: false,
+            modern_sabers: 0,
             saber_core_mode: 0,
             rt_lighting: false,
             saber_impact_fx: true,
@@ -2069,8 +2067,8 @@ impl WeaponFx {
 
     /// Select the optional continuous-ribbon saber presentation. The legacy
     /// path remains OpenJK-compatible and is the default.
-    pub fn set_modern_sabers(&mut self, enabled: bool) {
-        self.modern_sabers = enabled;
+    pub fn set_modern_sabers(&mut self, style: u8) {
+        self.modern_sabers = style;
     }
 
     pub fn set_saber_core_mode(&mut self, mode: u32) {
@@ -3906,6 +3904,8 @@ impl WeaponFx {
                             *radius,
                             *color,
                             *entity_alpha,
+                            // Sets the plasma of blades apart.
+                            (*entity_num as f32 * 1.7 + *saber_num as f32 * 5.3 + *blade_num as f32 * 2.9) % 40.0,
                         );
                     }
                 }
@@ -4492,6 +4492,7 @@ impl WeaponFx {
         radius: f32,
         color: i32,
         entity_alpha: f32,
+        seed: f32,
     ) {
         if length < 0.5 || radius <= 0.0 {
             return;
@@ -4500,8 +4501,9 @@ impl WeaponFx {
         // lighting-side blade keeps the steady authored radius.
         let glow_rand = self.runner_rng.flrand(-1.0, 1.0);
         let core_rand = self.runner_rng.flrand(-1.0, 1.0);
+        let flicker = crate::fx::system::saber_flicker();
         let (flicker_radius, core_radius) =
-            saber_flicker_radii(radius, length, length_max, glow_rand, core_rand);
+            saber_flicker_radii(radius, length, length_max, glow_rand * flicker, core_rand * flicker);
         let steady_radius = radius;
         let radius = flicker_radius;
         let direction = normalize3(direction);
@@ -4517,60 +4519,31 @@ impl WeaponFx {
             self.immediate_blades.push(FxBlade { start: line_base, end: tip, radius: steady_radius });
         }
 
-        if self.modern_sabers {
-            // Continuous camera-facing capsule: smoother than the legacy bead
-            // chain while still using the stock authored saber materials.
-            let soft = (f32::from(intensity) * 0.55).round() as u8;
-            let glow_soft = saber_glow_rgba(color, soft);
-            self.immediate_draws.push(FxDraw::Line {
-                start: line_base,
-                end: tip,
-                width: radius * 1.8,
-                rgba: glow_soft,
-                shader: glow_shader.into(),
-            });
-            self.immediate_draws.push(FxDraw::Line {
-                start: line_base,
-                end: tip,
-                width: radius * 0.95,
-                rgba: glow_full,
-                shader: glow_shader.into(),
-            });
-            self.immediate_draws.push(FxDraw::Sprite { shader_time: 0.0,
-                origin,
-                radius: (radius * 1.5).max(5.5),
-                rotation: 0.0,
-                rgba: glow_soft,
-                shader: glow_shader.into(),
-            });
-            self.immediate_draws.push(FxDraw::Sprite { shader_time: 0.0,
-                origin: tip,
-                radius: radius * 0.9,
-                rotation: 0.0,
-                rgba: glow_soft,
-                shader: glow_shader.into(),
-            });
-        } else {
-            // CG_DoSaber submits exactly one RT_SABER_GLOW. The renderer owns
-            // the bead-chain expansion and its independent 5.5..5.75 hilt
-            // pulse, matching TaystJK RB_SurfaceSaberGlow instead of flattening
-            // the entity into generic CGame sprites here.
-            let hilt_radius = 5.5 + self.saber_renderer_rng.flrand(0.0, 1.0) * 0.25;
-            self.immediate_draws.push(FxDraw::SaberGlow {
-                origin,
-                direction,
-                length,
-                radius,
-                hilt_radius,
-                rgba: glow_full,
-                shader: glow_shader.into(),
-            });
+        if self.modern_sabers > 0 {
+            // One emissive capsule, core included. It pulses in the shader, not with the frame rate.
+            self.immediate_draws.push(saber_beam(
+                origin, direction, length, length_max, steady_radius, color, entity_alpha, seed, self.modern_sabers));
+            return;
         }
+        // CG_DoSaber submits exactly one RT_SABER_GLOW. The renderer owns
+        // the bead-chain expansion and its independent 5.5..5.75 hilt
+        // pulse, matching TaystJK RB_SurfaceSaberGlow instead of flattening
+        // the entity into generic CGame sprites here.
+        let hilt_radius = 5.5 + self.saber_renderer_rng.flrand(0.0, 1.0) * 0.25;
+        self.immediate_draws.push(FxDraw::SaberGlow {
+            origin,
+            direction,
+            length,
+            radius,
+            hilt_radius,
+            rgba: glow_full,
+            shader: glow_shader.into(),
+        });
 
         // OpenJK CG_DoSaber uses an RT_LINE from blade tip to one unit behind
         // the hilt origin, at radius / 3 (flickered), with the color-specific
         // line shader.
-        if self.modern_sabers || matches!(self.saber_core_mode, 0 | 2) {
+        if matches!(self.saber_core_mode, 0 | 2) {
             self.immediate_draws.push(FxDraw::Line {
                 start: tip,
                 end: line_base,
@@ -4581,7 +4554,7 @@ impl WeaponFx {
         }
         // An independent thin core, not an accidental second submission
         // of the ordinary core. Both core choices leave the legacy glow intact.
-        if !self.modern_sabers && matches!(self.saber_core_mode, 1 | 2) {
+        if matches!(self.saber_core_mode, 1 | 2) {
             self.immediate_draws.push(sbak_core_draw(
                 tip, line_base, line_shader, white, self.time,
             ));
@@ -6852,15 +6825,12 @@ mod tests {
             }
         }
         fx.set_saber_core_mode(2);
-        fx.set_modern_sabers(true);
+        fx.set_modern_sabers(1);
         fx.begin_frame(1001);
         fx.player_fx(&blade);
         let modern = fx.end_frame();
-        assert_eq!(modern.draws.len(), 5, "two glow ribbons, two caps, one hot core");
-        assert_eq!(
-            modern.draws.iter().filter(|draw| matches!(draw, FxDraw::Line { .. })).count(),
-            3
-        );
+        assert!(matches!(modern.draws[..], [FxDraw::SaberBeam { black: false, .. }]), "one beam, core included");
+        assert_eq!(modern.blades.len(), 1, "the blade still heats the air and holds back clouds");
     }
 
     #[test]
@@ -6868,7 +6838,7 @@ mod tests {
         let mut rng = Rng::new(1);
         let legacy = profile_saber_blade_draws(
             [1.0, 2.0, 3.0], [0.0, 1.0, 0.0], 40.0, 40.0, 3.0,
-            2, 1.0, false, 2, 600, &mut rng,
+            2, 1.0, 0, 2, 600, &mut rng,
         );
         assert_eq!(legacy.len(), 3);
         let FxDraw::Line { width, shader, .. } = &legacy[2] else { panic!() };
@@ -6877,16 +6847,16 @@ mod tests {
         for (mode, expected) in [(0, 2), (1, 2), (2, 3), (3, 1)] {
             let draws = profile_saber_blade_draws(
                 [1.0, 2.0, 3.0], [0.0, 1.0, 0.0], 40.0, 40.0, 3.0,
-                2, 1.0, false, mode, 600, &mut rng,
+                2, 1.0, 0, mode, 600, &mut rng,
             );
             assert_eq!(draws.len(), expected, "profile mode {mode}");
             assert!(matches!(draws[0], FxDraw::SaberGlow { .. }));
         }
         let modern = profile_saber_blade_draws(
             [1.0, 2.0, 3.0], [0.0, 1.0, 0.0], 40.0, 40.0, 3.0,
-            2, 1.0, true, 2, 600, &mut rng,
+            2, 1.0, 1, 2, 600, &mut rng,
         );
-        assert_eq!(modern.len(), 5);
+        assert!(matches!(modern[..], [FxDraw::SaberBeam { rgb: [255, 255, 0], .. }]));
     }
 
     #[test]

@@ -95,6 +95,7 @@ pub(in crate::renderer) fn fx_runs<'a>(
                     || next.authored_glow != first.authored_glow
                     || next.lightning != first.lightning
                     || next.rope != first.rope
+                    || next.saber != first.saber
                 {
                     break;
                 }
@@ -227,6 +228,7 @@ mod tests {
             authored_glow: false,
             lightning: false,
             rope: false,
+            saber: false,
             bounds: None,
             submerged: false,
         }
@@ -241,13 +243,15 @@ mod tests {
     }
 
     #[test]
-    fn rope_never_merges_with_sprites_or_lightning() {
+    fn rope_and_saber_never_merge_with_other_shapes() {
         let a = sprite(1, 0);
         let mut rope = sprite(1, 2);
         rope.rope = true;
         let mut bolt = sprite(1, 4);
         bolt.lightning = true;
-        assert_eq!(fx_runs([&a, &rope, &bolt].into_iter(), true).count(), 3);
+        let mut saber = sprite(1, 6);
+        saber.saber = true;
+        assert_eq!(fx_runs([&a, &rope, &bolt, &saber].into_iter(), true).count(), 4);
     }
 
     #[test]

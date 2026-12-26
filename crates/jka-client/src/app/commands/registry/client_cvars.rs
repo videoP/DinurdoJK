@@ -468,6 +468,31 @@ app_cvars! {
         implementations: []
     }
 
+    APP_UI_SIMPLEMAINMENU {
+        runtime: CvarDef::new("ui_simpleMainMenu", "0", "0|1", "Plain black behind the menus: no background map and no player model.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::Bool(app.simple_main_menu),
+            |app, value| {
+                let CvarValue::Bool(enabled) = value else { unreachable!("validated cvar type") };
+                if app.simple_main_menu != enabled {
+                    app.simple_main_menu = enabled;
+                    // Releases the menu world or prepares it again; does
+                    // nothing outside the main menu.
+                    app.request_frontend_background();
+                    app.mark_config_dirty();
+                    app.publish_ui();
+                }
+                Ok(())
+            }),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _name, value| {
+                if let Some(flag) = parse_bool(value) { settings.simple_main_menu = flag; }
+            }),
+            archive: Some((27380, |state| format!("{}", u8::from(state.presentation.simple_main_menu)))),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
     APP_CL_STREAMERMODE {
         runtime: CvarDef::new("cl_streamerMode", "0", "0|1", "Publish a separate Spout2 OBS feed with stream-only privacy filters; local view is unchanged.", CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::Bool(app.streamer.enabled),

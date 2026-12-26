@@ -200,6 +200,7 @@ impl Renderer {
         self.dynamic_model_renderer.lightning_gpu = None;
         self.dynamic_model_renderer.lightning_gpu_attempted = false;
         self.ocean_interaction.clear(&self.queue);
+        let blue_water = self.start_blue_water_for(&map);
         // A new world must not inherit transient RE_AddLightToScene submissions
         // from the previous map. The next CGame snapshot will repopulate them.
         self.transient_lights.clear();
@@ -215,7 +216,7 @@ impl Renderer {
         // Reflected water light reads the water brushes and the same blockers
         // (for open sky over the water) before rain takes them.
         let water_field = crate::renderer::lighting::water_caustics::build_field(
-            &map.water_brush_bounds, map.weather_occlusion.as_ref());
+            &map.water_brush_bounds, map.weather_occlusion.as_ref().map(|job| job.source()));
         if self.shadow_resources.water_caustics.install(&self.device, &self.queue, water_field) {
             self.rebuild_weather_surface_receiver_bind_group();
         }
@@ -438,6 +439,7 @@ impl Renderer {
             reef.load_assets(&self.base, self.detail_texture_game.as_deref());
         }
         self.world = Some(world);
+        self.ensure_ocean(blue_water);
         // Start the promoted water's pipelines now, so the map does not open on its authored water.
         let water = self.world.as_ref().filter(|world| self.ocean_enabled && !world.ocean_surfaces.is_empty());
         if let (Some(ocean), Some(world)) = (self.ocean.as_ref(), water) {
@@ -555,6 +557,7 @@ impl Renderer {
         }
         upload_timings.finalize_ms = finalize_started.elapsed().as_secs_f64() * 1000.0;
         upload_timings.segments.lap("finalize");
+        self.startup_staging = None;
         upload_timings
     }
 

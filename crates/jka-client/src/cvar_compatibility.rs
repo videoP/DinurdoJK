@@ -34,6 +34,7 @@ pub(crate) fn digest(text: &str) -> String {
         // cg_crosshairImage was folded into cg_drawCrosshair; keep the old layout.
         .replace(", scope_mode: ", ", image: 0, scope_mode: ")
         .replace(", cloud_quality: 4", "")
+        .replace(", draw_slicks: false", "")
         .replace(", marine_fish: 0.0", "")
         .replace(", reflected_light: 1.0, reflected_light_reach: 20.0", "")
         // These fields were added after the frozen Debug layout. Project them
@@ -44,6 +45,7 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", md3_geometry_cache: false", "")
         .replace(", md3_geometry_cache: true", "")
         .replace(", static_md3_instances: false", "")
+        .replace(", static_md3_buffer: true", "")
         .replace(", static_md3_pvs_fallback: true", "")
         .replace(", static_md3_bvh: false, fx_occlusion: 0, md3_occlusion: 0, occlusion_stats: false", "")
         .replace(", surface_sprites_gpu: true, surface_sprites: true", "")
@@ -74,8 +76,11 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", console_notify_lines: 3", "")
         .replace(", score_spectator_guess: true", "")
         .replace(", steam_audio_hrtf_interpolation: 0", "")
+        .replace(", jiggle_others: 1", "")
+        .replace(", simple_main_menu: false", "")
         .replace(", jiggle_breast_amount: 1.0, jiggle_glute_amount: 1.0, jiggle_stomach_amount: 1.0", ", jiggle_strength: 1.0")
-        .replace(", jiggle_breast_looseness: 0.5, jiggle_glute_looseness: 0.5, jiggle_stomach_looseness: 0.5", "")
+        .replace(", jiggle_breast_softness: 0.0, jiggle_glute_softness: 0.0, jiggle_stomach_softness: 0.0", "")
+        .replace(", jiggle_swirl: 0.35, jiggle_move_kick: 1.0", "")
         .replace(", jiggle_breast_size: 0.0", "")
         .replace(", jiggle_glute_size: 0.0, jiggle_breast_shape: 0.5", "")
         .replace(", body_muscle: 0.5, body_weight: 0.5, body_height: 0.5, body_belly: 0.0, body_waist: 0.5, body_hips: 0.5, body_thighs: 0.5, body_age: 0.5", "")
@@ -187,13 +192,17 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta s_riverVolume ")
                     && !line.starts_with("seta s_steamAudioHrtfInterpolation ")
                     && !line.starts_with("seta r_jiggleBreastSize ")
+                    && !line.starts_with("seta r_jiggleOtherPlayers ")
+                    && !line.starts_with("seta ui_simpleMainMenu ")
                     && !line.starts_with("seta r_jiggleGluteSize ")
                     && !line.starts_with("seta r_jiggleBreastAmount ")
                     && !line.starts_with("seta r_jiggleGluteAmount ")
                     && !line.starts_with("seta r_jiggleStomachAmount ")
-                    && !line.starts_with("seta r_jiggleBreastLooseness ")
-                    && !line.starts_with("seta r_jiggleGluteLooseness ")
-                    && !line.starts_with("seta r_jiggleStomachLooseness ")
+                    && !line.starts_with("seta r_jiggleBreastSoftness ")
+                    && !line.starts_with("seta r_jiggleGluteSoftness ")
+                    && !line.starts_with("seta r_jiggleStomachSoftness ")
+                    && !line.starts_with("seta r_jiggleSwirl ")
+                    && !line.starts_with("seta r_jiggleMoveKick ")
                     && !line.starts_with("seta r_bodyMuscle ")
                     && !line.starts_with("seta r_bodyWeight ")
                     && !line.starts_with("seta r_bodyHeight ")
@@ -260,7 +269,7 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                 let cvar_name = line.split_whitespace().next().unwrap_or_default();
                 if matches!(cvar_name, "cg_predictbackend" | "cg_snapmode" | "r_detailtexture"
                     | "r_cascadedshadows" | "r_entityshadowlight" | "r_entitysunlighting"
-                    | "r_sunoverride" | "r_voxelprobegi" | "cg_crosshairimage") {
+                    | "r_sunoverride" | "r_voxelprobegi" | "cg_crosshairimage" | "r_jigglephysics") {
                     return false; // No longer registered; previous behavior is intentionally gone.
                 }
                 name != "config-matrix.txt" || (cvar_name != "r_hdr" && crate::app::cvar_registry().find(cvar_name).is_some())
@@ -297,7 +306,7 @@ fn cvar_compatibility_config_input_matrix() {
     let mut actual = String::new();
     for name in NAMES
         .lines()
-        .filter(|name| *name != "r_hdr" && crate::app::cvar_registry().find(name).is_some())
+        .filter(|name| *name != "r_hdr" && *name != "r_jigglephysics" && crate::app::cvar_registry().find(name).is_some())
     {
         actual.push_str(name);
         for value in INPUTS {
@@ -559,18 +568,18 @@ fn jiggle_sliders_load_and_archive_per_part() {
     assert!(crate::app::cvar_registry().find("r_jiggleStiffness").is_none());
     let fixture = Fixture::new();
     let path = fixture.0.join("input.cfg");
-    fs::write(&path, "seta r_jiggleGluteAmount 1.5\nseta r_jiggleStrength 2\nseta r_jiggleBreastLooseness 0.25\nseta r_jiggleStomachLooseness 7\nseta r_jiggleStiffness 2\n").unwrap();
+    fs::write(&path, "seta r_jiggleGluteAmount 1.5\nseta r_jiggleStrength 2\nseta r_jiggleBreastSoftness 0.25\nseta r_jiggleStomachSoftness 7\nseta r_jiggleStiffness 2\n").unwrap();
     let settings = config::load_video_settings(&path);
     assert_eq!(settings.jiggle_breast_amount, 1.0);
     assert_eq!(settings.jiggle_glute_amount, 1.5);
-    assert_eq!(settings.jiggle_breast_looseness, 0.25);
-    assert_eq!(settings.jiggle_glute_looseness, 0.5);
-    assert_eq!(settings.jiggle_stomach_looseness, 1.0);
+    assert_eq!(settings.jiggle_breast_softness, 0.25);
+    assert_eq!(settings.jiggle_glute_softness, 0.0);
+    assert_eq!(settings.jiggle_stomach_softness, 1.0);
     config::save_video_settings(&path, settings, &crate::keybinds::Bindings::default(),
         &config::ClientPresentationSettings::default(), &config::AudioSettings::default()).unwrap();
     let saved = fs::read_to_string(&path).unwrap();
-    for line in ["seta r_jiggleGluteAmount \"1.500\"", "seta r_jiggleBreastLooseness \"0.250\"", "seta r_jiggleGluteLooseness \"0.500\"",
-        "seta r_jiggleStomachLooseness \"1.000\""] {
+    for line in ["seta r_jiggleGluteAmount \"1.500\"", "seta r_jiggleBreastSoftness \"0.250\"", "seta r_jiggleGluteSoftness \"0.000\"",
+        "seta r_jiggleStomachSoftness \"1.000\""] {
         assert!(saved.contains(line), "{line}");
     }
     assert!(!saved.contains("r_jiggleStiffness"));

@@ -288,6 +288,7 @@ impl App {
             frontend_main_scene: self.asset_mapping.is_none() && self.front_end && matches!(self.frontend_page,
                 crate::app::FrontendPage::Main | crate::app::FrontendPage::Play
                 | crate::app::FrontendPage::DeveloperTools),
+            frontend_blank: self.front_end && self.simple_main_menu,
             mode: self.overlay,
             video_restart_loading: self.renderer_restart_loading,
             settings_update_present: self.settings_update.as_ref().filter(|u| u.action.is_some()).map(|u| u.serial),

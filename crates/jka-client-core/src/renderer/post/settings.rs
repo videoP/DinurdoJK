@@ -70,6 +70,7 @@ impl Renderer {
         let snow_density_scale = if sand { effects.sand_layers as f32 } else { effects.snow_density_scale };
         let snow_level = if sand { jka_ninja::SnowLevel::Sand } else { jka_ninja::SnowLevel::Snow };
         let weather_history_changed = self.weather.rain.enabled != effects.rain
+            || self.weather.rain.surface_beads != effects.rain_surface_beads
             || self.weather.rain.intensity != effects.rain_intensity
             || (self.weather.rain.density_scale - effects.rain_density_scale).abs() > 0.0005
             || self.weather.rain.tint != effects.rain_tint
@@ -375,6 +376,7 @@ impl Renderer {
         self.cloud_size = effects.cloud_size;
         self.weather.rain.enabled = effects.rain;
         self.weather.rain.glass_enabled = effects.rain_glass;
+        self.weather.rain.surface_beads = effects.rain_surface_beads;
         self.ninja_snow_volume.level = snow_level;
         self.weather.snow.set_level(snow_level);
         self.ninja_snow_volume.placement = super::super::ninja_snow_volume::SnowDriftPlacement::from_cvar(effects.snow_drift);
