@@ -1,7 +1,5 @@
-//! Everything below cgame/net/config of the DinurdoJK client: renderer, scene, ocean,
-//! UI, fx and the rest. cgame, net, config and console are in `jka-client-game`. `crates/jka-client` is the binary: the `app`
-//! module, startup and the build-time bits that belong to the executable. It
-//! is split out so edits to `app` do not recompile this crate.
+//! Shared client services, scene preparation and render contracts.
+//! The GPU renderer and gameplay are independent consumers of this crate.
 
 macro_rules! println {
     () => { crate::logging::write_line(crate::logging::Level::Info, format_args!("")) };
@@ -53,13 +51,10 @@ pub mod cloud_wind;
 pub mod gamma;
 pub mod cpu_job_handle;
 pub mod download;
-pub mod updater;
 pub mod entity_graph;
-pub mod extensions;
 pub mod foliage;
 pub mod impostor;
 pub mod items;
-pub mod japro_cg;
 pub mod jump_shade;
 pub mod lightmap_atlas;
 pub mod materials;
@@ -82,26 +77,17 @@ pub mod blue_water_environment;
 pub mod presentmon;
 pub mod performance;
 pub mod scene;
-pub mod streamer;
-pub mod speedometer;
-pub mod strafehelper;
 pub mod startup_error;
-pub mod ui;
 pub mod water_wetness;
 pub mod world_effects;
+#[path = "renderer/shared.rs"]
 pub mod renderer;
-pub mod fx;
+pub mod environment_settings;
 pub mod weather;
 pub mod grass;
 pub mod glass;
 pub mod surface_deformation;
-pub mod ninja_blood;
 pub mod saber_melt;
 pub mod aurora;
-pub mod ninja_blood_air;
-pub mod ninja_fire_debug;
-pub mod ninja_fire_reactions;
-pub mod strafe_trail;
-pub mod runtime;
 pub mod cgame_shared;
 pub mod skin_gore_assets;

@@ -6514,7 +6514,7 @@ mod emplaced_seeker_parity_tests {
     }
 }
 
-impl crate::cgame_shared::FxMaterialResolver for EntityPresenter {
+impl crate::fx::FxMaterialResolver for EntityPresenter {
     fn fx_material_stages_if_present(&mut self, shader_name: &str) -> Option<Vec<crate::fx::draw::FxMaterial>> {
         EntityPresenter::fx_material_stages_if_present(self, shader_name)
     }
@@ -6523,6 +6523,6 @@ impl crate::cgame_shared::FxMaterialResolver for EntityPresenter {
 /// Factory the renderer uses (through `cgame_shared`) to resolve HUD and icon shaders.
 pub fn new_fx_material_resolver(
     assets: jka_assets::pk3::AssetSearchPath,
-) -> Result<Box<dyn crate::cgame_shared::FxMaterialResolver>, String> {
+) -> Result<Box<dyn crate::fx::FxMaterialResolver>, String> {
     Ok(Box::new(EntityPresenter::new(assets, false)?))
 }

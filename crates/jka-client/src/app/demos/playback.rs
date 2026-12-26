@@ -817,19 +817,55 @@ impl App {
         start_elapsed_ms: Option<i32>,
     ) -> bool {
         let extension = Path::new(&qpath).extension().and_then(|value| value.to_str()).unwrap_or_default();
-        let jk2 = if extension.eq_ignore_ascii_case("dm_15") || extension.eq_ignore_ascii_case("dm_16") {
-            let conversion = match jka_protocol::jk2::presentation::convert_demo(&asset.bytes) {
-                Ok(result) => result,
-                Err(error) => { self.push_console_line(format!("^1JK2 demo presentation: {error}")); return false; }
-            };
-            let minor = match conversion.version { jka_protocol::jk2::Version::V102 => 2, jka_protocol::jk2::Version::V104 => 4 };
-            if let Some(missing) = jka_assets::pk3::missing_jk2_stock_archive(&self.base, &self.fs_roots, minor) {
-                self.push_console_line(format!("^1JK2 {} requires {missing} in fs_jk2basepath/base or fs_jk2cdpath/base", conversion.version.name())); return false;
+        if !(extension.eq_ignore_ascii_case("dm_15") || extension.eq_ignore_ascii_case("dm_16")) {
+            return self.play_protocol_26_demo(qpath, asset, start_elapsed_ms, None);
+        }
+        // A long recording takes seconds to convert. The render thread draws the
+        // loading screen meanwhile, as it does while the session is built.
+        let started = Instant::now();
+        let previous = self.loading.take();
+        let map_name = jka_protocol::jk2::demo::first_map_name(&asset.bytes).unwrap_or_default();
+        let mut loading = MapLoadingState::new(self.latest_request_id.wrapping_add(1), map_name, self.game.as_deref());
+        loading.apply_prepare_options(&self.current_map_prepare_options());
+        loading.converting_demo = true;
+        self.loading = Some(loading);
+        self.publish_ui();
+        let playing = match self.convert_jk2_demo(&asset.bytes) {
+            Ok((bytes, minor)) => {
+                asset.bytes = bytes;
+                self.play_protocol_26_demo(qpath, asset, start_elapsed_ms, Some((minor, started)))
             }
-            println!("JK2 {} presentation: {} snapshots, {} unmapped events omitted; source demo remains unchanged", conversion.version.name(), conversion.snapshots, conversion.omitted_events);
-            asset.bytes = conversion.bytes;
-            Some(minor)
-        } else { None };
+            Err(error) => { self.push_console_line(error); false }
+        };
+        if self.loading.as_ref().is_some_and(|loading| loading.converting_demo) {
+            // Rejected before playback took over the loading screen.
+            self.loading = previous;
+            self.publish_ui();
+        }
+        playing
+    }
+
+    /// The protocol-26 presentation stream and the JK2 1.0x minor version.
+    fn convert_jk2_demo(&self, bytes: &[u8]) -> Result<(Vec<u8>, u8), String> {
+        let started = Instant::now();
+        let conversion = jka_protocol::jk2::presentation::convert_demo(bytes)
+            .map_err(|error| format!("^1JK2 demo presentation: {error}"))?;
+        let minor = match conversion.version { jka_protocol::jk2::Version::V102 => 2, jka_protocol::jk2::Version::V104 => 4 };
+        if let Some(missing) = jka_assets::pk3::missing_jk2_stock_archive(&self.base, &self.fs_roots, minor) {
+            return Err(format!("^1JK2 {} requires {missing} in fs_jk2basepath/base or fs_jk2cdpath/base", conversion.version.name()));
+        }
+        println!("JK2 {} presentation: {} snapshots, {} unmapped events omitted, {:.0} ms; source demo remains unchanged", conversion.version.name(), conversion.snapshots, conversion.omitted_events, started.elapsed().as_secs_f64() * 1000.0);
+        Ok((conversion.bytes, minor))
+    }
+
+    /// `jk2`: minor version of a converted recording and when its loading began.
+    fn play_protocol_26_demo(
+        &mut self,
+        qpath: String,
+        asset: jka_assets::pk3::Asset,
+        start_elapsed_ms: Option<i32>,
+        jk2: Option<(u8, Instant)>,
+    ) -> bool {
         let source = asset.source.display().to_string();
         crate::logging::write_line_with_path(
             crate::logging::Level::Info,
@@ -857,7 +893,7 @@ impl App {
         if transitioning_from_active_session { self.disconnect_for_demo_transition(); }
         self.clear_session_chatbox();
         self.clear_demo_console_history();
-        self.select_demo_asset_game(jk2);
+        self.select_demo_asset_game(jk2.map(|(minor, _)| minor));
         if let Err(error) =
             self.set_session_fs_game_preserving_rendered_world(&probe.fs_game, "demo gamestate")
         {
@@ -883,11 +919,18 @@ impl App {
         let mut loading = MapLoadingState::new(self.latest_request_id.wrapping_add(1),
             probe.map_name.clone(), self.game.as_deref());
         loading.apply_prepare_options(&self.current_map_prepare_options());
+        if let Some((_, started)) = jk2 { loading.started_at = started; }
         self.loading = Some(loading);
         self.console_status = format!("LOADING DEMO MAP {}...",probe.map_name);
         self.publish_ui();
 
-        let mut playback = match self.build_game_session(qpath.clone(), source, asset.bytes) {
+        // The gamestate names the map, so let it load while the CGame is built.
+        let early_source = scene::MapSource::Bsp(probe.map_name.clone());
+        let early_request = scene::verify_map_source_exists(&self.base, self.game.as_deref(), &early_source)
+            .is_ok()
+            .then(|| self.request_demo_map(early_source, probe.sub_bsp_names));
+
+        let mut playback = match self.build_demo_session(qpath.clone(), source, asset.bytes, early_request) {
             Ok(playback) => playback,
             Err(error) => {
                 self.console_status = error;
@@ -908,6 +951,8 @@ impl App {
                 return false;
             }
         };
+        let map_requested = early_request.is_some()
+            && Self::normalized_bsp_name(&map_name) == Self::normalized_bsp_name(&probe.map_name);
         if Self::normalized_bsp_name(&map_name) != Self::normalized_bsp_name(&probe.map_name) {
             eprintln!(
                 "DEMO GAMESTATE PROBE MAP MISMATCH: probe={} playback={}",
@@ -921,6 +966,10 @@ impl App {
         // open/gamestate work has succeeded, so a failed launch cannot poison the
         // next ordinary /demo command.
         self.demo_launch_seek_ms = start_elapsed_ms.map(|value| value.max(0));
+        if map_requested {
+            self.game_session = Some(playback);
+            return true;
+        }
         let map_source = scene::MapSource::Bsp(map_name.clone());
         match scene::verify_map_source_exists(&self.base, self.game.as_deref(), &map_source) {
             Ok(()) => {
@@ -1019,6 +1068,14 @@ impl App {
         }
 
         if !self.preload_session_combat() { return; }
+        let playback = self.game_session.as_mut().expect("checked above");
+        if let Some(indexing) = playback.pending_demo_index.take() {
+            playback.demo_index = indexing.join().unwrap_or_else(|_| {
+                eprintln!("DEMO INDEX WARNING: the indexer panicked");
+                None
+            });
+        }
+        // Read after the wait: this starts the demo clock.
         let now = Instant::now();
         let launch_seek_ms = self.demo_launch_seek_ms.take();
         let result = {

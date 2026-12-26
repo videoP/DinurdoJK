@@ -241,10 +241,7 @@ impl Renderer {
             || rain_lens_copy
             || self.plan_has_rivers
             // Effects just went off and the scene still has their format.
-            || self.scene_format() != self.config.format
-            // r_ponlaiFrameGrade: the compact pass applies the grade (post_gamma); the full
-            // and rain-only passes apply it themselves when they run for other reasons.
-            || self.ponlai_frame_grade_wanted();
+            || self.scene_format() != self.config.format;
         let use_post = compact_post_reason || full_post_effects;
         // Gamma and color LUTs affect only the final image. Keep the fast BSP
         // shaders/frame recorder and reuse one compact post pass for both.

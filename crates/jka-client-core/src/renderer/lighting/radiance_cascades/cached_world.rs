@@ -18,10 +18,10 @@ pub(super) fn version() -> u64 {
         b"rnm-illumination-v3", include_bytes!("cached_world.rs"), include_bytes!("cached_bake.rs"), include_bytes!("direct_input.rs"),
         include_bytes!("rnm_bake.rs"), include_bytes!("shared_surfels.rs"), include_bytes!("transport.rs"), include_bytes!("trace.rs"),
         include_bytes!("emitters.rs"), include_bytes!("static_scene.rs"), include_bytes!("sky_bake.rs"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/gi_direct_page.slang")),
-        include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rnm_shared_fill.slang")),
-        include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rc_sky_bake_generated.slang")),
-        include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rc_trace_bake_cached_generated.slang")),
+        include_bytes!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/gi_direct_page.slang")),
+        include_bytes!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/rnm_shared_fill.slang")),
+        include_bytes!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/rc_sky_bake_generated.slang")),
+        include_bytes!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/rc_trace_bake_cached_generated.slang")),
         include_bytes!("../../static_ao/atlas.rs"), include_bytes!("../../static_ao/bvh.rs"),
     ]))
 }

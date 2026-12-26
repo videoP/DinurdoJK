@@ -135,6 +135,9 @@ struct MaterialParams1 {
 #include "djk_shared/tw_cloud_shadow.slang"
 #define TW_SKY_LIGHT 1
 #include "djk_shared/tw_client_djk_water.slang"
+[[vk::binding(25, 1)]] ConstantBuffer<DjkWaterGrade> water_grade;
+[[vk::binding(26, 1)]] Texture3D<float4> water_grade_lut;
+#include "djk_shared/tw_water_grade.slang"
 #include "djk_shared/tw_common_a74bdbf8.slang"
 
 #include "djk_shared/tw_depth_ca6467fa.slang"
@@ -1500,6 +1503,9 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 	let sigmaUnres = sqrt( mss * unresolved * roughVar );
 
 	var outCol = (float3)(0.0);
+	// the share of outCol that is not the map seen through the water (djkWaterGrade)
+	var ownLight = 1.0;
+	var mapLight = (float3)(0.0);
 
 	if ( ! viewFromBelow ) {
 
@@ -1712,7 +1718,8 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		let sss = sunLight * sssCol * back * crest * mat.sss * smoothstep( 0.0, 0.25, L.y );
 
 		// the bead of the meniscus shades the sand right under it
-		var transmitted = sceneCol * Tview * ( 1.0 - 0.3 * lipW ) + inSun + inAmb + sss;
+		var bedSeen = sceneCol * Tview * ( 1.0 - 0.3 * lipW );
+		var transmitted = bedSeen + inSun + inAmb + sss;
 		// foam's key: Ponlai's foam takes twice the shadow's light (FOAM_SHADOW_GAIN)
 		var foamKey = sunLight;
 		if ( ponlaiSea ) {
@@ -1738,6 +1745,7 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 			let upwelling = floorSeen + bodySun + bodySky;
 			let rrs = min( ponlaiLum( upwelling ) / max( ponlaiLum( edSun + edSky ), 1e-6 ), PONLAI_RRS_MAX );
 			transmitted = upwelling * ( 1.0 / ( PONLAI_IOR * PONLAI_IOR ) ) / ( 1.0 - rrs * 1.5 );
+			bedSeen = floorSeen * ( 1.0 / ( PONLAI_IOR * PONLAI_IOR ) ) / ( 1.0 - rrs * 1.5 );
 			foamKey = frame.sunColor * min( keyShadow * 2.0, 1.0 );
 		}
 
@@ -1755,10 +1763,15 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		// contact shadow: the sand just ahead of the advancing edge is darkened (the bead's
 		// shadow and the wetting front), fading within ~15 cm
 		outCol = shaded;
+		let bedShare = ( 1.0 - sat( reflWeight ) ) * ( 1.0 - sat( foam ) );
+		ownLight = 1.0 - dot( Tview, (float3)( 1.0 / 3.0 ) ) * bedShare;
+		mapLight = bedSeen * bedShare;
 		if ( edgeAA < 1.0 ) {
 			let contact = smoothstep( -0.16, -0.005, frontD ) * ( 1.0 - edgeAA ) * uprush;
 			let sandC = waterSceneColor.SampleLevel( smpLinearClamp, screenUV, 0.0 ).rgb * ( 1.0 - 0.3 * contact );
 			outCol = lerp( sandC, shaded, edgeAA );
+			ownLight *= edgeAA;
+			mapLight = lerp( sandC, mapLight, edgeAA );
 		}
 		}
 #if TW_SHOREBREAK
@@ -1769,6 +1782,10 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 				shoreFoam,crestGeom,swash,max(0.,vHeight-shore.w),shore.z,clear,shoreZ,
 				float2(1.,1.)*(mss*unresolved*roughVar*shore.y),shore.y,keyShadow,crestFoam,edgeCoverage,bankDir,section,sunPath);
 			outCol=lerp(outCol,sbCol,surfWeight);
+			// (the surf's own optics: about a metre of it hides the sand)
+			float sbOwn=edgeCoverage*max(saturate(shoreFoam.x),1.-exp(-2.*max(0.,vHeight-shore.w)));
+			ownLight=lerp(ownLight,sbOwn,surfWeight);
+			mapLight=lerp(mapLight,sbCol*(1.-sbOwn),surfWeight);
 		}
 #endif
 #if TW_FROZEN
@@ -1779,6 +1796,7 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		if ( ponlaiSea && twPonlaiHazeParams.flags.x > 0.5 ) {
 			outCol = ponlaiSeaHaze( outCol, - V, dist, frame.cameraPos.y );
 		}
+		outCol = djkWaterGrade( outCol, min( mapLight, outCol ), ownLight, smpLinearClamp );
 
 	} else {
 

@@ -1680,7 +1680,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 if request_id & super::render_studio_demo::STUDIO_REQUEST_BIT != 0 {
-                    self.on_studio_source_ready(request_id,Some(error),None,usize::MAX);
+                    self.on_studio_map_failed(request_id,error);
                     return;
                 }
                 if request_id != self.latest_request_id {

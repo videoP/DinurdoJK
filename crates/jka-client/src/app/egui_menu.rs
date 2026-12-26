@@ -7,7 +7,7 @@ mod demos;
 mod dialogs;
 mod editors;
 mod frontend_pages;
-pub(in crate::app) mod holo;
+pub(in crate::app) use jka_menu::holo;
 mod shell_layout;
 mod maps;
 mod neon_main;
@@ -23,13 +23,13 @@ mod render_studio_director;
 mod render_studio_navigation;
 mod render_studio_cinematics;
 mod render_studio_spatial;
-mod render_studio_layout;
+use jka_menu::render_studio_layout;
 mod render_studio_ui;
 mod screenshots;
 pub(in crate::app) mod settings_search;
 mod shell;
 mod hl2_console;
-pub(super) mod emoji;
+pub(super) use jka_menu::emoji;
 mod solo;
 
 // Menu routing and the pages that are still drawn with egui.

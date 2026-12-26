@@ -193,7 +193,7 @@ fn build_pipelines(device: &wgpu::Device) -> Pipelines {
         });
         let mut bindings: Vec<&[u32]> = vec![kernel.bindings(), &[0]];
         if kernel.transfer() { bindings.push(&[0]); }
-        pipelines.push(crate::renderer::models::native::compute(device,include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/cloth_unified.slang")),&bindings,(256,1,1),&wgpu::ComputePipelineDescriptor {
+        pipelines.push(crate::renderer::models::native::compute(device,include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/models/cloth_unified.slang")),&bindings,(256,1,1),&wgpu::ComputePipelineDescriptor {
             label: Some(kernel.entry()), layout: Some(&pipeline_layout), module: &shader,
             entry_point: Some(kernel.entry()), compilation_options: Default::default(),
             cache: crate::pipeline_cache::get().as_ref(),

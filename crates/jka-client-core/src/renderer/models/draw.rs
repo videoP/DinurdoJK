@@ -452,7 +452,7 @@ impl DynamicModelRenderer {
         let mut skin_pending = std::mem::take(&mut self.scratch_skin_pending);
         skin_pending.clear();
         skin_pending.reserve(surfaces.len());
-        let mut light_memo = EntityLightMemo::with_weather_light(self.entity_weather_light.clone());
+        let mut light_memo = EntityLightMemo::new(self.entity_weather_light.clone(), self.entity_map_grade);
         let mut gore_probe_memo: Option<([u32; 3], Option<&wgpu::TextureView>)> = None;
         let mut cpu_jobs = std::mem::take(&mut self.scratch_cpu_pack_jobs);
         cpu_jobs.clear();
@@ -920,6 +920,7 @@ impl DynamicModelRenderer {
                 linear: self.classic_light_linear,
                 relight: self.entity_sun_relight,
                 weather: self.entity_weather_light.as_ref(),
+                map_grade: self.entity_map_grade,
                 dlights: &self.entity_dlights[self.entity_dlights_fold_start.min(self.entity_dlights.len())..],
             },
         );

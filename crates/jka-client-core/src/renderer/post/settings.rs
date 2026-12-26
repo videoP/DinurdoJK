@@ -71,6 +71,8 @@ impl Renderer {
         let snow_level = if sand { jka_ninja::SnowLevel::Sand } else { jka_ninja::SnowLevel::Snow };
         let weather_history_changed = self.weather.rain.enabled != effects.rain
             || self.weather.rain.surface_beads != effects.rain_surface_beads
+            || self.weather.rain.splash_mode != effects.rain_splash
+            || self.weather.rain.water_ripples != effects.rain_water_ripples
             || self.weather.rain.intensity != effects.rain_intensity
             || (self.weather.rain.density_scale - effects.rain_density_scale).abs() > 0.0005
             || self.weather.rain.tint != effects.rain_tint
@@ -185,6 +187,12 @@ impl Renderer {
             // so fog as bright as they are would hide them.
             self.weather.fog.set_snow_fog(effects.snow_ground_color, effects.snow_fog.min(crate::weather::fog::SNOW_FOG_MAX),
                 effects.snow_flake_density.min(crate::weather::SNOW_FLAKE_DENSITY_MAX));
+        } else if effects.rain && effects.legacy_acid_rain <= 0.0 && effects.rain_fog > 0.001 {
+            self.weather.fog.set_snow_fog(
+                [0.39, 0.47, 0.57],
+                effects.rain_fog.min(crate::weather::fog::SNOW_FOG_MAX),
+                1.0,
+            );
         } else if effects.acid_rain_fog > 0.001 && effects.rain && effects.legacy_acid_rain > 0.0 {
             // The same outdoor fog as snow and sand, in the rain's colour.
             let color = crate::renderer::ninja_snow_volume::acid_vapour(effects.rain_tint);
@@ -377,6 +385,8 @@ impl Renderer {
         self.weather.rain.enabled = effects.rain;
         self.weather.rain.glass_enabled = effects.rain_glass;
         self.weather.rain.surface_beads = effects.rain_surface_beads;
+        self.weather.rain.splash_mode = effects.rain_splash;
+        self.weather.rain.water_ripples = effects.rain_water_ripples;
         self.ninja_snow_volume.level = snow_level;
         self.weather.snow.set_level(snow_level);
         self.ninja_snow_volume.placement = super::super::ninja_snow_volume::SnowDriftPlacement::from_cvar(effects.snow_drift);

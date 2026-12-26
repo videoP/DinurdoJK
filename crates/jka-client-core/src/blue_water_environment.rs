@@ -64,12 +64,15 @@ pub struct Settings {
     /// r_ponlaiSunsetHazeAB bits: 1 the experimental low-sun haze/disc balance (sky-dome shader),
     /// 2 the low-sun exposure hold (frozen_request.rs). Approved solar fixes are always enabled.
     pub ponlai_sunset_haze_ab: u8,
-    /// Ponlai's display grade (desaturation, white balance, tone curve, colour LUT) over the whole
-    /// frame on a float scene, as upstream grades its frame; false grades only the sky dome.
-    pub ponlai_frame_grade: bool,
+    /// r_ponlaiMapGrade: the light on the map and models takes Ponlai's display grade, as it shows on
+    /// an average grey surface, by this much (0 off, 1 full; renderer ponlai/map_grade.rs).
+    pub ponlai_map_grade: f32,
     /// Upstream's manual exposure offset (Exposure.ts GUI `offset`), stops, added to the metered EV
     /// and to both bounds of its window. Scales the Ponlai sky (and what reads its EV), not the map.
     pub ponlai_exposure: f32,
+    /// r_ponlaiSunMirage: how strongly the air near the horizon distorts the low sun's disc (0 off).
+    /// Display only (bsp_display.slang `mirage_direction`): never recaptures the sky.
+    pub ponlai_sun_mirage: f32,
     pub moon_size: f32,
     /// Ponlai cached sky (upstream Weather/Settings options): 0 clear, 1 fair, 2 cloudy, 3 overcast.
     pub ponlai_weather: u8,
@@ -197,8 +200,9 @@ impl Default for Settings {
             ponlai_night_tint_strength: 1.0,
             sun_size: 1.0,
             ponlai_sunset_haze_ab: 0,
-            ponlai_frame_grade: true,
+            ponlai_map_grade: 1.0,
             ponlai_exposure: 0.0,
+            ponlai_sun_mirage: 1.0,
             moon_size: 1.0,
             ponlai_weather: 1,
             ponlai_cloud_cover: PONLAI_COVERAGE,
@@ -279,6 +283,8 @@ impl Settings {
         for (v, default) in self.ponlai_night_tint.iter_mut().zip(d.ponlai_night_tint) {
             *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { default };
         }
+        limit!(ponlai_sun_mirage, 0.0, 2.0);
+        limit!(ponlai_map_grade, 0.0, 1.0);
         limit!(sun_size, 0.1, 30.0);
         limit!(moon_size, 0.1, 30.0);
         limit!(world_lighting, 0.0, 1.0);

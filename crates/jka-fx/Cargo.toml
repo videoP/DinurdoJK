@@ -1,0 +1,16 @@
+[package]
+name = "jka-fx"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+jka-client-core = { path = "../jka-client-core", default-features = false }
+bytemuck = { version = "=1.25.2", features = ["derive", "min_const_generics"] }
+glam.workspace = true
+jka-assets = { path = "../jka-assets" }
+jka-ninja = { path = "../jka-ninja" }
+jka-render-core = { path = "../jka-render-core" }
+jka-studio = { path = "../jka-studio" }
+jka-movement = { path = "../jka-movement" }
+rayon = "=1.12.0"

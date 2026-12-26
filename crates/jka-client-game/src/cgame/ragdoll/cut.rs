@@ -325,6 +325,6 @@ impl RagdollWorld {
             body,
             &mut self.bodies,
         );
-        Some(DrivenBone { bone_index: template.bone_index, body, spawn_model_rigid: template.spawn_model_rigid })
+        Some(DrivenBone { body, ..template })
     }
 }

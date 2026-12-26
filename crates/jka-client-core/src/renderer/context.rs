@@ -204,7 +204,6 @@ impl Renderer {
             return;
         }
         self.rebuild_post_bind_group();
-        self.rebuild_rain_haze_mask_bind_group();
         if let Some(target) = &mut self.smaa_target {
             target.resize(&self.device, size.width.max(1), size.height.max(1));
         }
@@ -230,7 +229,6 @@ impl Renderer {
         self.recreate_surface_targets();
         self.rebind_surface_depth_and_reflections();
         self.rebuild_post_bind_group();
-        self.rebuild_rain_haze_mask_bind_group();
         if let Some(target) = &mut self.smaa_target {
             target.resize(
                 &self.device,

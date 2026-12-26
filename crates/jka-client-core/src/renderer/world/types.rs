@@ -584,6 +584,8 @@ pub(in crate::renderer) struct InlineModelGpu {
     pub(in crate::renderer) pvs_area_rejected: bool,
     pub(in crate::renderer) model: u32,
     pub(in crate::renderer) gpu_vertex_start: u32,
+    /// Start in the original inline vertex array, for local batch ranges.
+    pub(in crate::renderer) source_vertex_start: u32,
     /// Compiled render-space vertices, in GPU order.
     pub(in crate::renderer) base: Vec<GpuVertex>,
     /// Local indices for opaque RT casting. Kept CPU-side only until the user

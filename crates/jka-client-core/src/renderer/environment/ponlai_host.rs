@@ -164,25 +164,28 @@ impl crate::renderer::Renderer {
             let at=if p_only {now.checked_sub(QUIET).unwrap_or(now)} else {now};
             self.ponlai_selection.observed=Some((key,at));
         }
+        // The wind carries the shown clouds every frame, also while a changed setting's capture is
+        // pending; only the live sky holds them (its cloud maps are marched once, where they stood).
+        if let Some(host)=self.ponlai_host.as_mut(){
+            // The mean wind, as Blue Water's clouds take it: gusts blow at the ground, and applied
+            // to the clouds they made the whole sky speed up and slow down every few seconds.
+            let [x,y]=crate::ocean::AtmosphericWind{gust:0.,shift:0.,..wind}.at(0.);
+            let scale=f64::from(env.cloud_panorama_wind)/f64::from(crate::ocean::OCEAN_UNITS_PER_METER);
+            let velocity=[f64::from(x)*scale,-f64::from(y)*scale];
+            // Calm air: no drift, so hold the cloud clock instead of regenerating a full
+            // settled capture every few seconds (only clouds.evolve would differ).
+            let calm=!(wind.speed>0.0);
+            let live=self.ponlai_cached_sky.as_ref().is_some_and(|d|d.live());
+            let refresh=!self.sun_bake_deferred && !self.ponlai_selection.live_active
+                && self.ponlai_selection.submitted==Some(key) && self.ponlai_shadow_pending.is_none();
+            if let Err(e)=host.animate(&self.device,&mut self.ponlai_cached_sky,f64::from(shader_time),env.cloud_freeze||calm||live,velocity,env.cloud_panorama_rays,refresh){eprintln!("[PONLAI] cloud motion: {e}");}
+        }
         if self.ponlai_shadow_pending.is_some(){ self.poll_ponlai_bsp_capture(); }
         // While the clock moves the live sky draws it (tick_ponlai_live): no capture and no cloud
         // motion, except a first capture on a map with no cube shown yet (the live sky starts from it).
         let first=self.ponlai_cached_sky.is_none() && self.ponlai_selection.submitted.is_none();
         if self.sun_bake_deferred && !first { return; }
-        if self.ponlai_selection.submitted==Some(key) {
-            if self.ponlai_shadow_pending.is_none() && !self.ponlai_selection.live_active {
-                if let Some(host)=self.ponlai_host.as_mut(){
-                    let [x,y]=wind.at(shader_time);
-                    let scale=f64::from(env.cloud_panorama_wind)/f64::from(crate::ocean::OCEAN_UNITS_PER_METER);
-                    let velocity=[f64::from(x)*scale,-f64::from(y)*scale];
-                    // Calm air: no drift, so hold the cloud clock instead of regenerating a full
-                    // settled capture every few seconds (only clouds.evolve would differ).
-                    let calm=!(wind.speed>0.0);
-                    if let Err(e)=host.animate(&self.device,&mut self.ponlai_cached_sky,f64::from(shader_time),env.cloud_freeze||calm,velocity,env.cloud_panorama_rays){eprintln!("[PONLAI] cloud motion: {e}");}
-                }
-            }
-            return;
-        }
+        if self.ponlai_selection.submitted==Some(key) { return; }
         if !first && now.duration_since(self.ponlai_selection.observed.unwrap().1)<QUIET { return; }
         match self.prepare_ponlai_bsp_shadow() {
             Ok(false)=>return,
@@ -316,7 +319,9 @@ impl crate::renderer::Renderer {
             let (mut input,weather,_)=self.ponlai_inputs(&key)?;
             input.eye=eye;input.cached=false;
             input.cloud_view_size=[width,height].map(|n|((f64::from(n)*0.6).round() as u32).clamp(8,4096));
-            let request=input.assemble(&weather,true)?;
+            let mut request=input.assemble(&weather,true)?;
+            // The clouds go on from where the cube's have drifted to.
+            if let Some(host)=self.ponlai_host.as_ref(){host.place_clouds(&mut request)?;}
             let view=camera.view_at(glam::Vec3::ZERO).inverse();
             let live=LiveCamera::new(eye,-view.z_axis.truncate(),view.y_axis.truncate(),camera.fov_y_for_viewport(width,height),[width,height])?;
             Ok((request,live))

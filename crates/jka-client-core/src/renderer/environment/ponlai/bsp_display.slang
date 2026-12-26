@@ -1,5 +1,9 @@
 // Native engine display bridge, column-major glam ABI.
-struct Camera { float4x4 vp; float4x4 inverse_vp; float4 viewport_read_sdr; float4 balance0; float4 balance1; float4 balance2; float4 desaturate_cool; float4 cloud_blend; float4 current_wind; float4 previous_wind; float4 tone_in0; float4 tone_in1; float4 tone_in2; float4 tone_out0; float4 tone_out1; float4 tone_out2; float4 tone_num; float4 tone_den; float4 shade; float4 highlight_grey; };
+struct Camera { float4x4 vp; float4x4 clip_to_ray; float4 viewport_read_sdr; float4 balance0; float4 balance1; float4 balance2; float4 desaturate_cool; float4 cloud_blend; float4 current_wind; float4 previous_wind; float4 tone_in0; float4 tone_in1; float4 tone_in2; float4 tone_out0; float4 tone_out1; float4 tone_out2; float4 tone_num; float4 tone_den; float4 shade; float4 highlight_grey;
+    // The low sun's mirage (bsp_display.rs `Mirage`): xyz toward the sun, w its disc's radius (radians);
+    // then refraction, mirage line height, edge ripple (all in disc radii) and the clock (wraps at 1024 s).
+    // mirage_floor.x: the lowest direction (y) it bends, 0 or below the horizon.
+    float4 mirage_sun; float4 mirage; float4 mirage_floor; };
 [[vk::binding(0,0)]] ConstantBuffer<Camera> camera;
 [[vk::binding(1,0)]] Texture2DArray<float4> sky;
 [[vk::binding(2,0)]] SamplerState sky_sampler;
@@ -12,6 +16,8 @@ struct Camera { float4x4 vp; float4x4 inverse_vp; float4 viewport_read_sdr; floa
 // The live sky (live.rs): screen-sized dome and cloud layer, mirrored in x like the cube capture.
 [[vk::binding(9,0)]] Texture2D<float4> live_sky;
 [[vk::binding(10,0)]] Texture2D<float4> live_cloud;
+// `sdr_grade` as one lookup (grade_table.rs), read while cloud_blend.w (its size) is not 0.
+[[vk::binding(11,0)]] Texture3D<float4> grade_table;
 // Cube-face projection and horizon rule.
 float4 sample_upper(Texture2DArray<float4> tex,float3 d,bool cloud){
     float3 a=abs(d);float2 uv;uint layer;
@@ -36,6 +42,53 @@ float3 shell_direction(float3 direction,float4 offset_height){
     float disc=b*b-c;if(disc<=0.0)return direction;
     return normalize(e+direction*max(-b+sqrt(disc),0.0));
 }
+// Signed value noise; its third axis is time and repeats after `period` cells (a power of two).
+float mirage_hash(int3 p){
+    uint3 q=uint3(p)*uint3(1597334673u,3812015801u,2798796415u);uint n=(q.x^q.y^q.z)*1597334673u;
+    n^=n>>15;n*=2246822519u;n^=n>>13;return float(n>>8)*(2.0/16777215.0)-1.0;
+}
+float mirage_noise(float x,float y,float rate){
+    float3 p=float3(x,y,camera.mirage.w*rate);int period=int(1024.0*rate);
+    int3 i=int3(floor(p));float3 f=p-floor(p);f=f*f*(3.0-2.0*f);
+    int z0=i.z&(period-1);int z1=(i.z+1)&(period-1);
+    float2 a=float2(mirage_hash(int3(i.x,i.y,z0)),mirage_hash(int3(i.x,i.y,z1)));
+    float2 b=float2(mirage_hash(int3(i.x+1,i.y,z0)),mirage_hash(int3(i.x+1,i.y,z1)));
+    float2 c=float2(mirage_hash(int3(i.x,i.y+1,z0)),mirage_hash(int3(i.x,i.y+1,z1)));
+    float2 d=float2(mirage_hash(int3(i.x+1,i.y+1,z0)),mirage_hash(int3(i.x+1,i.y+1,z1)));
+    float2 s=lerp(lerp(a,b,f.x),lerp(c,d,f.x),f.y);return lerp(s.x,s.y,f.z);
+}
+// Where the sky seen toward `d` really is, round a low sun: air layers of different temperature
+// flatten the disc toward the horizon, cut its edge into shimmering steps, and just over the
+// horizon mirror it (an inferior mirage: the pinched neck and wide foot of an "omega" sun).
+// Over an open sea the mirrored foot runs on under the sky's horizon, since from a height the sea ends
+// lower and covers it there; with no sea it stops at the horizon (`mirage_floor`). Only the lookup of the finished sky bends, so the cube and the live dome share it, nothing is
+// baked, and the map in front never moves. `footprint` is a pixel's angle.
+float3 mirage_direction(float3 d,float footprint){
+    float3 sun=camera.mirage_sun.xyz;float disc=camera.mirage_sun.w;
+    float lowest=camera.mirage_floor.x;
+    if(camera.mirage.z<=0.0||d.y<=lowest)return d;
+    float share=1.0-smoothstep(1.6,3.6,acos(clamp(dot(d,sun),-1.0,1.0))/disc);
+    if(share<=0.0)return d;
+    // Heights over the horizon and offsets beside the sun, in disc radii (an oversized sun keeps
+    // the air's own scale).
+    float unit=min(disc,0.1);float2 h=normalize(d.xz);float2 s=normalize(sun.xz);
+    float x=atan2(s.x*h.y-s.y*h.x,dot(s,h))/unit;float v=asin(clamp(d.y,-1.0,1.0))/unit;
+    float refraction=camera.mirage.x;float foot=camera.mirage.y;float ripple=camera.mirage.z;
+    float mid=saturate(1.5-12.0*footprint/unit);float fine=saturate(1.5-27.0*footprint/unit);
+    float u=v;
+    if(foot>0.0){
+        float q=v-foot*(1.0+0.1*mirage_noise(x*0.7,3.0,0.5));
+        u=lerp(v,foot+sqrt((q<0.0?4.0:1.0)*q*q+0.0144*foot*foot),saturate(foot*8.0));
+    }
+    float up=u+refraction*(1.0-exp(-u))
+        +ripple*(0.08*mirage_noise(x*0.3,v*4.0,0.125)+0.04*mid*mirage_noise(x*0.8+31.0,v*9.0,0.5));
+    float side=ripple*(0.03*mirage_noise(x*0.4+7.0,v*5.0+11.0,0.25)+0.04*mid*mirage_noise(x*0.7+57.0,v*10.0,1.0)
+        +0.03*fine*mirage_noise(x*1.5+91.0,v*20.0,2.0));
+    if(lowest<0.0)share*=smoothstep(lowest,0.5*lowest,d.y);
+    float elevation=lerp(v,up,share)*unit;float turn=side*share*unit;
+    float2 flat=float2(h.x*cos(turn)-h.y*sin(turn),h.x*sin(turn)+h.y*cos(turn))*cos(elevation);
+    return float3(flat.x,sin(elevation),flat.y);
+}
 float3 composite(Texture2DArray<float4> tex,Texture2D<float4> down,float3 d,float4 wind){
     // Above the horizon the sky alone (upstream SkyDome.ts `domeColour` switches at d.y = 0); below
     // it the horizon's sky fades into the background within half a degree, where the sea covers it.
@@ -49,18 +102,20 @@ float3 composite(Texture2DArray<float4> tex,Texture2D<float4> down,float3 d,floa
 }
 // The live dome at this pixel (cloud_blend.z): the sky, sun, moon and stars, no cloud layer (live.rs);
 // below the horizon the same fade into the background (sky_down holds the live background on the screen camera).
-float3 live_composite(float3 d,float2 pixel){
+float3 live_composite(float3 d,float3 bent,float2 pixel){
     float3 bg=sky_down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb;
-    if(d.y<=-0.00872654)return bg;
-    float2 uv=float2(1.0-pixel.x/camera.viewport_read_sdr.x,pixel.y/camera.viewport_read_sdr.y);
+    if(bent.y<=-0.00872654)return bg;
+    float2 uv=pixel/camera.viewport_read_sdr.xy;
+    if(any(bent!=d)){float4 clip=mul(camera.vp,float4(bent,0.0));uv=float2(0.5,-0.5)*clip.xy/clip.w+0.5;}
+    uv.x=1.0-uv.x;
     float3 rgb=live_sky.SampleLevel(sky_sampler,uv,0.0).rgb;
-    if(d.y<0.0)rgb=lerp(rgb,bg,smoothstep(0.0,0.00872654,-d.y));
+    if(bent.y<0.0)rgb=lerp(rgb,bg,smoothstep(0.0,0.00872654,-bent.y));
     return max(rgb,0.0);
 }
 float3 sample_visible(float3 d){
     float3 current=composite(sky,sky_down,d,camera.current_wind);
     if(camera.cloud_blend.x>=1.0)return current;
-    return lerp(composite(previous_sky,previous_down,d,camera.previous_wind),current,camera.cloud_blend.x);
+    return lerp(composite(previous_sky,previous_down,d,camera.previous_wind),current,smoothstep(0.0,1.0,camera.cloud_blend.x));
 }
 float3 desaturate(float3 rgb){
     float3x3 balance=float3x3(camera.balance0.xyz,camera.balance1.xyz,camera.balance2.xyz);
@@ -70,6 +125,8 @@ float3 desaturate(float3 rgb){
 }
 // Original global SDR display grade, after composing the linear layers.
 float3 sdr_grade(float3 input){
+    float size=camera.cloud_blend.w;
+    if(size>0.5){float3 x=max(input,0.0);return grade_table.SampleLevel(sky_sampler,(sqrt(x/(x+1.0))*(size-1.0)+0.5)/size,0.0).rgb;}
     float3 luma=float3(0.2126,0.7152,0.0722);float3 rgb=desaturate(input);
     rgb*=exp2(min(log2(max(dot(rgb,luma),0.000001))-log2(camera.shade.x),0.0)*camera.shade.y);
     float3x3 ti=float3x3(camera.tone_in0.xyz,camera.tone_in1.xyz,camera.tone_in2.xyz);
@@ -81,21 +138,31 @@ float3 sdr_grade(float3 input){
     rgb=saturate(rgb);return lerp(rgb*4.5,pow(max(rgb,0.018),0.45)*1.099-0.099,step(0.018,rgb));
 }
 float3 srgb_decode(float3 c){float3 s=saturate(c);return float3(s.x<=0.04045?s.x/12.92:pow((s.x+0.055)/1.055,2.4),s.y<=0.04045?s.y/12.92:pow((s.y+0.055)/1.055,2.4),s.z<=0.04045?s.z/12.92:pow((s.z+0.055)/1.055,2.4));}
-[shader("vertex")] float4 sky_mask([[vk::location(0)]] float3 position:POSITION):SV_Position {
-    float4 clip=mul(camera.vp,float4(position,1.0));clip.z=0.0;return clip;
+struct SkyMaskOut {
+    float4 clip:SV_Position;
+    [[vk::location(0)]] float3 ray:TEXCOORD0;
+};
+[shader("vertex")]
+SkyMaskOut sky_mask([[vk::location(0)]] float3 position:POSITION,
+                    uint vertex:SV_VulkanVertexID, uint instance:SV_VulkanInstanceID) {
+    float4 clip=mul(camera.vp,float4(position,1.0));
+    clip.z=0.0;
+    // Instance zero masks to BSP polygons. One covers the far plane once.
+    if(instance==1u) clip=float4(vertex==1u?3.0:-1.0,vertex==2u?3.0:-1.0,0.0,1.0);
+    SkyMaskOut result;
+    result.clip=clip;
+    result.ray=mul(camera.clip_to_ray,clip).xyz;
+    return result;
 }
-[shader("fragment")] float4 sky_color(float4 pixel:SV_Position):SV_Target0 {
-    float2 ndc=float2(2.0*pixel.x/camera.viewport_read_sdr.x-1.0,1.0-2.0*pixel.y/camera.viewport_read_sdr.y);
-    float4 a=mul(camera.inverse_vp,float4(ndc,0.75,1.0));float4 b=mul(camera.inverse_vp,float4(ndc,0.25,1.0));
-    float3 direction=normalize(b.xyz/b.w-a.xyz/a.w);
-    float3 rgb=(camera.cloud_blend.z>0.5?live_composite(direction,pixel.xy):sample_visible(direction))*camera.viewport_read_sdr.z;
+[shader("fragment")] float4 sky_color(float4 pixel:SV_Position, [[vk::location(0)]] float3 ray:TEXCOORD0):SV_Target0 {
+    float3 direction=normalize(ray);
+    float3 bent=mirage_direction(direction,length(fwidth(direction)));
+    float3 rgb=(camera.cloud_blend.z>0.5?live_composite(direction,bent,pixel.xy):sample_visible(bent))*camera.viewport_read_sdr.z;
     if(camera.viewport_read_sdr.w>0.5){
         rgb=sdr_grade(rgb*exp2(exposure.Load(int3(0,0,0)).x));
         float n=noise.Load(int3(int2(floor(pixel.xy)) & int2(63,63),0));
         rgb=saturate(rgb+(n-0.5)/255.0);
         if(camera.viewport_read_sdr.w>1.5)rgb=srgb_decode(rgb);
-    }else if(camera.viewport_read_sdr.w<-0.5){
-        // Whole-frame grade (post tone mapping 6): exposed linear, graded once in post.
     }else{
         // HDR: display-grade's desaturation (cool share read through the white balance), then the balance.
         float3x3 balance=float3x3(camera.balance0.xyz,camera.balance1.xyz,camera.balance2.xyz);

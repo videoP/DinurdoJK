@@ -24,6 +24,8 @@ pub(in crate::cgame::player_presenter) struct PendingImpulseRagdoll {
     /// or toward for Force Pull when `toward_origin` is true.
     pub(in crate::cgame::player_presenter) origin: [f32; 3],
     pub(in crate::cgame::player_presenter) toward_origin: bool,
+    /// Only EV_MISSILE_HIT identifies a specific victim and contact point.
+    pub(super) direct_direction: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +35,8 @@ pub(in crate::cgame::player_presenter) struct ActiveImpulseRagdoll {
     /// Pre-impact trajectory velocity. Free limbs inherit this while the
     /// thoracic kinematic anchor follows the new authoritative trajectory.
     pub(in crate::cgame::player_presenter) seed_velocity: [f32; 3],
+    /// Hit position and confirmed change in velocity, consumed once at takeover.
+    pub(super) impact: Option<([f32; 3], [f32; 3])>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,8 +79,9 @@ impl PlayerPresenter {
             } else {
                 crate::cgame::entity_vec3(state, "pos.trDelta").unwrap_or([0.0; 3])
             };
-            self.ragdolls.breakable_impact(
-                event.position, dir, explosive || event.event == EntityEvent::EV_CONC_ALT_IMPACT);
+            let blast = explosive || event.event == EntityEvent::EV_CONC_ALT_IMPACT;
+            self.ragdolls.breakable_impact(event.position, dir, blast);
+            self.ragdolls.corpse_impact(event.position, dir, blast);
         }
 
         match event.event {
@@ -104,6 +109,7 @@ impl PlayerPresenter {
                             source,
                             event.position,
                             false,
+                            Some(crate::cgame::entity_vec3(state, "pos.trDelta").unwrap_or([0.0; 3])),
                             event.server_time,
                         );
                     }
@@ -133,8 +139,16 @@ impl PlayerPresenter {
         source: ImpulseRagdollSource,
         origin: [f32; 3],
         toward_origin: bool,
+        direct_direction: Option<[f32; 3]>,
         current_time: i32,
     ) {
+        // A splash pulse is revisited across frames. Preserve the actual
+        // missile contact when both refer to this victim.
+        if self.ragdolls.config().joint_model == 1 && direct_direction.is_none()
+            && self.pending_impulse_ragdolls.get(&target).is_some_and(|p| p.direct_direction.is_some())
+        {
+            return;
+        }
         self.pending_impulse_ragdolls.insert(
             target,
             PendingImpulseRagdoll {
@@ -142,6 +156,7 @@ impl PlayerPresenter {
                 expires_at: current_time.saturating_add(IMPULSE_CANDIDATE_MS),
                 origin,
                 toward_origin,
+                direct_direction,
             },
         );
     }
@@ -507,6 +522,7 @@ impl PlayerPresenter {
                     ImpulseRagdollSource::Explosion,
                     origin,
                     false,
+                    None,
                     current_time,
                 );
             }
@@ -562,6 +578,7 @@ impl PlayerPresenter {
                     ImpulseRagdollSource::Force,
                     origin,
                     toward_origin,
+                    None,
                     current_time,
                 );
             }
@@ -578,6 +595,9 @@ impl PlayerPresenter {
 
         let mut activations = Vec::new();
         for target in &all {
+            if target.state.field_i32("eFlags").unwrap_or(0) & EF_DEAD != 0 {
+                self.active_impulse_ragdolls.remove(&target.number);
+            }
             let velocity = presented_entity_velocity(target);
             let previous = self.previous_impulse_velocity.get(&target.number).copied();
             let candidate = self.pending_impulse_ragdolls.get(&target.number).copied();
@@ -611,7 +631,7 @@ impl PlayerPresenter {
                         delta_len >= IMPULSE_DELTA_MIN && direction_matches
                     };
                     if has_knockback_evidence {
-                        activations.push((target.number, candidate.source, previous));
+                        activations.push((target.number, candidate, previous, velocity_delta.to_array()));
                     }
                 }
             }
@@ -619,7 +639,8 @@ impl PlayerPresenter {
                 .insert(target.number, velocity);
         }
 
-        for (entity, source, seed_velocity) in activations {
+        for (entity, candidate, seed_velocity, delta) in activations {
+            let source = candidate.source;
             self.pending_impulse_ragdolls.remove(&entity);
             let expires_at = current_time.saturating_add(IMPULSE_RAGDOLL_MS);
             let was_active = self.active_impulse_ragdolls.contains_key(&entity);
@@ -628,11 +649,17 @@ impl PlayerPresenter {
                 .and_modify(|active| {
                     active.expires_at = active.expires_at.max(expires_at);
                     active.source = source;
+                    // Only a new direct event can kick again during an
+                    // existing reaction. Persistent splash hints cannot.
+                    if candidate.direct_direction.is_some() {
+                        active.impact = Some((candidate.origin, delta));
+                    }
                 })
                 .or_insert(ActiveImpulseRagdoll {
                     source,
                     expires_at,
                     seed_velocity,
+                    impact: Some((candidate.origin, delta)),
                 });
             if self.ragdolls.debug_enabled() && !was_active {
                 println!(

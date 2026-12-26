@@ -62,27 +62,44 @@ impl Default for PlayerState {
     }
 }
 
+/// Storage of one named playerState field. Finding it scans the name tables, so
+/// per-snapshot loops resolve their schema once and keep the slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlayerSlot {
+    Field(usize),
+    Vehicle(usize),
+}
+
+impl PlayerSlot {
+    pub(crate) fn find(name: &str) -> Option<Self> {
+        PLAYER_FIELDS.iter().position(|(candidate, _)| *candidate == name).map(Self::Field)
+            .or_else(|| VEHICLE_ONLY_FIELDS.iter().position(|candidate| *candidate == name).map(Self::Vehicle))
+    }
+}
+
 impl PlayerState {
     pub fn field_bits(&self, name: &str) -> Option<u32> {
-        if let Some(index) = PLAYER_FIELDS.iter().position(|(candidate, _)| *candidate == name) {
-            return self.fields.get(index).copied();
+        PlayerSlot::find(name).and_then(|slot| self.slot(slot))
+    }
+
+    pub(crate) fn slot(&self, slot: PlayerSlot) -> Option<u32> {
+        match slot {
+            PlayerSlot::Field(index) => self.fields.get(index).copied(),
+            PlayerSlot::Vehicle(index) => self.vehicle_fields.get(index).copied(),
         }
-        VEHICLE_ONLY_FIELDS
-            .iter()
-            .position(|candidate| *candidate == name)
-            .and_then(|index| self.vehicle_fields.get(index).copied())
+    }
+
+    pub(crate) fn set_slot(&mut self, slot: PlayerSlot, value: u32) {
+        match slot {
+            PlayerSlot::Field(index) => self.fields[index] = value,
+            PlayerSlot::Vehicle(index) => self.vehicle_fields[index] = value,
+        }
     }
 
     pub fn set_field_bits(&mut self, name: &str, value: u32) -> bool {
-        if let Some(index) = PLAYER_FIELDS.iter().position(|(candidate, _)| *candidate == name) {
-            self.fields[index] = value;
-            return true;
-        }
-        if let Some(index) = VEHICLE_ONLY_FIELDS.iter().position(|candidate| *candidate == name) {
-            self.vehicle_fields[index] = value;
-            return true;
-        }
-        false
+        let Some(slot) = PlayerSlot::find(name) else { return false };
+        self.set_slot(slot, value);
+        true
     }
 
     pub fn field_i32(&self, name: &str) -> Option<i32> {

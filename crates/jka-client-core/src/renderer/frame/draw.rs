@@ -224,17 +224,19 @@ impl Renderer {
             self.sync_weather_light_sky();
             self.sync_cached_sun_preview_shadows();
             self.sync_baked_sun_lightmap_cache();
+            self.sync_graded_vertices();
             prepare_laps.lap("baked-sun lightmap cache sync");
             if self.grass_enabled {
-                let use_composed = self.sun_override && !self.fully_realtime_world();
+                let use_composed = (self.sun_override || self.authored_map_grade().is_some()) && !self.fully_realtime_world();
                 if let Some(world) = &mut self.world {
                     let revision = if use_composed {
                         world.baked_sun_cache.as_ref().and_then(|cache| cache.grass_revision())
+                            .or(world.static_sun.weather_light.graded_revision())
                     } else {
                         None
                     };
                     if let Some(grass) = &mut world.grass {
-                        let lightmaps = &world.lightmaps[..world.baked_sun_lightmap_count];
+                        let lightmaps = &world.static_sun.weather_light.lightmaps(&world.lightmaps)[..world.baked_sun_lightmap_count];
                         grass.sync_relight(&self.device, &self.queue, revision, |page| {
                             lightmaps.get(page as usize).map(|image| &image.view)
                         });
@@ -757,7 +759,6 @@ impl Renderer {
             self.tick_ponlai_selection(camera.position, frame_time);
             // Last frame's displayed cube: its environment and key for the relight readers.
             self.tick_ponlai_relight();
-            self.tick_ponlai_bloom();
         }
         let frame_delta = if self.previous_frame_time > 0.0 {
             (frame_time - self.previous_frame_time).clamp(0.0, 0.25)
@@ -1709,8 +1710,6 @@ impl Renderer {
                 dof_frame_active,
             );
             post_feature_mask = self.ensure_post_specialized(mask).then_some(mask);
-        } else if plan.use_post {
-            self.write_gamma_ponlai_grade();
         }
         if self.ssao_enabled {
             self.write_ssao_temporal_uniform(view_proj, inv_view_proj, camera_pos_time);
@@ -1950,6 +1949,7 @@ impl Renderer {
         self.sync_entity_lightgrid_relight();
         self.dynamic_model_renderer.entity_sun_relight = self.entity_sun_relight();
         self.dynamic_model_renderer.classic_light_linear = self.sun_override && !self.jk2_legacy_color;
+        self.sync_entity_map_grade();
         let weather_light = self.entity_weather_light();
         self.dynamic_model_renderer.set_weather_light(&self.queue, weather_light);
         self.sync_entity_cloud_shadow_sun();
@@ -2862,7 +2862,9 @@ impl Renderer {
         // Only a host-supplied frozen request creates this controller.
         let ponlai_target = crate::renderer::environment::ponlai::bsp_display::Target {
             format: flare_scene_format, samples: self.msaa_samples,
-            sdr: !self.hdr_enabled && !self.ponlai_frame_grade_wanted(), frame: self.ponlai_frame_grade_wanted(),
+            // The dome applies Ponlai's grade to its own pixels, on a float scene too unless a tone curve (r_tonemap, HDR output) follows: ungraded radiance would only
+            // clip there, and the setting sun, which has no blue left, came out darker than its sky.
+            sdr: !self.hdr_enabled || (self.hdr_output.is_none() && !self.tone_mapping_enabled),
         };
         if let Some(host) = self.ponlai_host.as_mut().filter(|_| self.sky_backend == 2 && self.fast_sky == 0) {
             host.tick(&self.device, &self.queue, &mut self.pipeline_jobs, ponlai_target, &mut self.ponlai_cached_sky,
@@ -2879,15 +2881,16 @@ impl Renderer {
             && self.ponlai_cached_sky.as_ref().is_some_and(|sky| sky.ready(ponlai_target, self.clouds_enabled));
         if ponlai_sky_visible {
             if let Some(sky) = self.ponlai_cached_sky.as_ref() {
-                sky.update_camera(&self.queue, view_proj, [render_width, render_height], false);
+                let mirage = crate::renderer::environment::ponlai::bsp_display::Mirage {
+                    strength: self.blue_water_environment.ponlai_sun_mirage, time: frame_time,
+                    open_sea: render_ocean && self.ocean_sky_extend && self.ocean_extension_mask != 0,
+                };
+                sky.update_camera(&self.queue, view_proj, [render_width, render_height], false, mirage);
                 if let Some((_, matrix)) = sky_portal_view {
-                    sky.update_camera(&self.queue, matrix, [render_width, render_height], true);
+                    sky.update_camera(&self.queue, matrix, [render_width, render_height], true, mirage);
                 }
             }
         }
-        let precipitation_haze_mask_active = plan.use_post
-            && !plan.gamma_only_post
-            && self.precipitation_haze_mask_needed();
         let native_eye_adaptation = self.native_display_mapping_active();
         let auto_exposure_effective = self.effective_auto_exposure_strength() > 0.0;
         let native_ui_gamma_active = self.ui_gamma_active();
@@ -2924,7 +2927,6 @@ impl Renderer {
         } else { None };
         // Night-toned fastsky clear.
         let fast_sky_color = self.fast_sky_clear();
-        let ponlai_bloom = self.prepare_ponlai_bloom();
         // The SMAA frame borrows its target until the resolve. Holding the target
         // here keeps `self` free, so the scene's stages can be methods. An error
         // exit drops it, and `ensure_smaa_target` creates it again.
@@ -3165,17 +3167,15 @@ impl Renderer {
                 // The sky's selected key light may be the moon instead.
                 let ocean_sky_gains = crate::ocean::night_sky_reflection_gains(
                     ocean_sun.direction[1], self.sky_backend != 2 && (self.sun_override || self.sky_backend == 1));
-                // Ponlai frame grade: the dome is physical x 2^EV, the relight atlas and
-                // key light physical x SUN_REFERENCE_INTENSITY / (11/16).
-                // frame_grade() is Some
-                // only for a frame-target cube, which ponlai_frame_grade_wanted() selected.
-                let ocean_exposure = if self.sky_backend == 2 && self.blue_water_environment.ponlai_frame_grade {
-                    self.ponlai_cached_sky.as_ref().filter(|sky| sky.frame_grade().is_some())
-                        .and_then(|sky| sky.sky_exposure())
-                        .map_or(1.0, |e| e * (11.0 / 16.0) / crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY)
-                } else { 1.0 };
                 if let Some(ocean) = self.ocean.as_mut().filter(|gpu| gpu.backend() != 0) {
-                    ocean.tidewater_exposure = ocean_exposure;
+                    // The sky grades itself: the water grades its own light with it. Tidewater's own light
+                    // is the relight atlas and key, physical x SUN_REFERENCE_INTENSITY / (11/16).
+                    let water_grade = self.ponlai_cached_sky.as_ref().filter(|_| ponlai_sky_visible)
+                        .and_then(|sky| Some((sky.water_grade()?, sky.sky_exposure()?)))
+                        .map(|((columns, mode), e)| (columns, mode, if ocean.backend() == 4 {
+                            e * (11.0 / 16.0) / crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY
+                        } else { 1.0 }));
+                    ocean.set_water_grade(&self.queue, &self.ponlai_grade_lut_view, water_grade);
                     ocean.prepare_shorebreak_source(&mut self.pipeline_jobs, &self.device, self.upstream_shore_source.as_ref());
                     ocean.prepare_tidewater_water_variants(&mut self.pipeline_jobs, &self.device);
                     ocean.tidewater_sky_lift = if self.sky_backend == 2 { self.ponlai_relight.water_sky_lift() } else { 1.0 };
@@ -3230,6 +3230,12 @@ impl Renderer {
                         &mut info.ocean.native_cpu, perf_timing, frame_time,
                         self.planar_reflection.active.then_some((&self.planar_reflection._color_array_view,
                             &self.planar_reflection._sampler, &self.planar_slot_history)),
+                        self.weather.rain.lake_rain_active().then(|| blue_water_gpu::lake_rain::Rain {
+                            particles: &self.weather.rain.gpu.particle_buffer,
+                            count: self.weather.rain.splash_particle_count(),
+                            mode: self.weather.rain.water_ripples,
+                            units_per_meter: crate::ocean::OCEAN_UNITS_PER_METER,
+                        }),
                         self.ocean_settings.interaction.then_some(&self.ocean_interaction.render),
                         self.river_ninja_entities.as_deref().map(Vec::as_slice).unwrap_or(&[]),
                         |coast| super::super::live_river::load_ninja_ocean_assets(&self.device,&self.queue,&self.base,self.detail_texture_game.as_deref(),coast),
@@ -4036,9 +4042,13 @@ impl Renderer {
                 && self.blue_water_sky.is_some())) && !sky_portal_drawn;
             let mut sky_cloud_batches: [Option<&WorldBatch>; 4] = [None; 4];
             let mut sky_box_path = false;
+            let mut physical_background = false;
             // A sky portal view already filled the background (the BSP sky
             // stages are skipped below as well).
-            if sky_box_allowed && !sky_portal_drawn && !ponlai_sky_visible {
+            let physical_candidate = blue_sky_path && sky_box_env && world.sky_covers_background
+                && self.blue_sky_diag & 1 == 0 && !self.dynamic_light_debug
+                && self.planar_reflection_debug_mode == PlanarReflectionDebugMode::Off;
+            if physical_candidate || (sky_box_allowed && !sky_portal_drawn && !ponlai_sky_visible) {
                 let mut eligible = true;
                 let mut clouds = 0usize;
                 let mut any_sky = false;
@@ -4050,7 +4060,17 @@ impl Renderer {
                         continue;
                     }
                     any_sky = true;
+                    // A physical sky replaces the authored layers together. Keep
+                    // polygon coverage for partial masks, movers and hidden stages.
+                    if physical_candidate && (batch.is_inline_entity || batch.indexed_range.is_empty()
+                        || batch.source.force_sight_only && !force_sight_on
+                        || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug))
+                    {
+                        eligible = false;
+                        break;
+                    }
                     if is_sky_cloud_stage(&batch.source) {
+                        if physical_candidate { continue; }
                         if clouds == sky_cloud_batches.len()
                             || !self.sky_cloud_pipelines.contains_key(&batch.source.pipeline.blend)
                         {
@@ -4070,7 +4090,8 @@ impl Renderer {
                     }
                     sky_box_batch.get_or_insert(batch);
                 }
-                sky_box_path = eligible && any_sky;
+                physical_background = physical_candidate && eligible && sky_box_batch.is_some();
+                sky_box_path = !physical_candidate && eligible && any_sky;
                 if !sky_box_path {
                     sky_box_batch = None;
                     sky_cloud_batches = [None; 4];
@@ -4781,30 +4802,35 @@ impl Renderer {
                 && self.blue_sky_diag & 1 == 0 {
                 if ponlai_sky_visible || self.blue_water_sky.is_some() {
                     self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::BlueWaterSkyDraw, false);
-                    let bound = if ponlai_sky_visible {
-                        self.ponlai_cached_sky.as_ref().is_some_and(|sky| sky.bind(&mut pass, false))
-                    } else {
-                        self.blue_water_sky.as_ref().is_some_and(|sky| if self.sky_backend == 2 { sky.bind_clouds_only(&mut pass, false) } else { sky.bind(&mut pass) })
-                    };
-                    if bound {
-                    for &index in active.indices {
-                        let batch = &active.batches[index];
-                        if batch.source.pipeline.class != DrawClass::Sky || batch.is_inline_entity
-                            || !batch_area_visible(batch, effective_area_mask)
-                            || (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)) { continue; }
-                        draw_world_batch(&mut pass, batch, 0..1);
-                        if capture_api_calls {
-                            info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1);
+                    // Ponlai can have a second, premultiplied cloud panorama.
+                    let overlay = ponlai_sky_visible && self.clouds_enabled;
+                    for layer in 0..=usize::from(overlay) {
+                        let bound = if layer == 0 && ponlai_sky_visible {
+                            self.ponlai_cached_sky.as_ref().is_some_and(|sky| sky.bind(&mut pass, false))
+                        } else if self.sky_backend == 2 {
+                            self.blue_water_sky.as_ref().is_some_and(|sky| sky.bind_clouds_only(&mut pass, false))
+                        } else {
+                            self.blue_water_sky.as_ref().is_some_and(|sky| sky.bind(&mut pass))
+                        };
+                        if !bound { continue; }
+                        if physical_background {
+                            // sky_mask instance 1 generates a single far-plane triangle.
+                            // Opaque depth rejects covered samples as for the vanilla box.
+                            pass.draw(0..3, 1..2);
+                            if capture_api_calls {
+                                info.perf_encode_calls.draw = info.perf_encode_calls.draw.saturating_add(1);
+                            }
+                            continue;
                         }
-                    }
-                    }
-                    if ponlai_sky_visible && self.clouds_enabled && self.blue_water_sky.as_ref().is_some_and(|s| s.bind_clouds_only(&mut pass, false)) {
                         for &index in active.indices {
                             let batch = &active.batches[index];
                             if batch.source.pipeline.class != DrawClass::Sky || batch.is_inline_entity
                                 || !batch_area_visible(batch, effective_area_mask)
                                 || (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)) { continue; }
                             draw_world_batch(&mut pass, batch, 0..1);
+                            if capture_api_calls {
+                                info.perf_encode_calls.world_helper_draw_indexed = info.perf_encode_calls.world_helper_draw_indexed.saturating_add(1);
+                            }
                         }
                     }
                     self.gpu_profiler.write_render_pass_timestamp(&mut pass, GpuPass::BlueWaterSkyDraw, true);
@@ -6625,14 +6651,14 @@ impl Renderer {
         } else if scene_alias_msaa {
             // Scene alias: the rect only scissors its MSAA resolve.
             crate::renderer::models::legacy_blend::bounded_legacy_transfer_rect(
-                dynamic_models, view_proj, render_width, render_height)
+                dynamic_models, &mut self.dynamic_model_renderer.legacy_vertex_bounds, view_proj, render_width, render_height)
         } else if !legacy_mode4_fallback {
             Err("not_mode4_fallback")
         } else if self.studio_world_viewport.is_some() {
             Err("studio_viewport")
         } else {
             crate::renderer::models::legacy_blend::bounded_legacy_transfer_rect(
-                dynamic_models, view_proj, render_width, render_height)
+                dynamic_models, &mut self.dynamic_model_renderer.legacy_vertex_bounds, view_proj, render_width, render_height)
         };
         let legacy_transfer_rect = legacy_transfer_bound.ok();
         if self.dynamic_model_renderer.legacy_blend_active() {
@@ -7008,15 +7034,7 @@ impl Renderer {
 
         if self.glow_mode.enabled() || self.halation_enabled {
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::PostBloom, false);
-            // Ponlai's physical bloom over its frame grade, in place of the modern bloom (post
-            // reads its half level whole: `color.z` 2).
-            if ponlai_bloom {
-                let projection = camera.projection_for_viewport(render_width, render_height, 1.0, 1000.0);
-                self.ponlai_bloom.encode(crate::renderer::environment::ponlai_bloom::EncodeInputs {
-                    device: &self.device, queue: &self.queue, targets: &self.targets, glow_mode: self.glow_mode,
-                    sky: self.ponlai_cached_sky.as_ref(), host: self.ponlai_host.as_ref(),
-                }, &mut encoder, unjittered_view_proj, projection, (render_width, render_height));
-            } else if let (Some(bloom), Some(bind_groups)) = (&self.targets.bloom, &self.bloom_bind_groups)
+            if let (Some(bloom), Some(bind_groups)) = (&self.targets.bloom, &self.bloom_bind_groups)
             {
                 late_passes::encode_bloom(
                     &mut encoder,
@@ -7028,19 +7046,6 @@ impl Renderer {
             self.gpu_profiler.write_encoder_timestamp(&mut encoder, GpuPass::PostBloom, true);
         }
 
-        // Rain, snow and acid share the same low-resolution outdoor exposure
-        // mask; a snow-only frame must not depend on rain being enabled.
-        if precipitation_haze_mask_active {
-            self.gpu_profiler
-                .write_encoder_timestamp(&mut encoder, GpuPass::RainHaze, false);
-            self.weather.rain.dispatch_haze(
-                &mut encoder,
-                self.targets.rain_haze_mask_width,
-                self.targets.rain_haze_mask_height,
-            );
-            self.gpu_profiler
-                .write_encoder_timestamp(&mut encoder, GpuPass::RainHaze, true);
-        }
 
         // Tidewater lens uses the finished output-resolution TAA/bloom image,
         // never the swapchain as a sampled texture. UI remains outside both lenses.

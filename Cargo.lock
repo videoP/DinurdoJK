@@ -20,11 +20,14 @@ dependencies = [
  "jka-client-game",
  "jka-client-services",
  "jka-emotes",
+ "jka-environment",
  "jka-llm",
+ "jka-menu",
  "jka-movement",
  "jka-ninja",
  "jka-protocol",
  "jka-render-core",
+ "jka-renderer",
  "jka-river",
  "jka-studio",
  "jka-water",
@@ -34,11 +37,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "smaa",
  "taffy",
  "ttf-parser",
  "wgpu",
- "windows",
  "windows-sys 0.61.2",
  "winit 0.30.13",
  "zip 8.6.0",
@@ -389,9 +390,6 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
-dependencies = [
- "serde_core",
-]
 
 [[package]]
 name = "block-buffer"
@@ -669,7 +667,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
 dependencies = [
- "nom 7.1.3",
+ "nom",
 ]
 
 [[package]]
@@ -1066,17 +1064,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "displaydoc"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.6",
-]
-
-[[package]]
 name = "dlib"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1213,7 +1200,6 @@ dependencies = [
  "raw-window-handle",
  "smithay-clipboard",
  "web-time 1.1.0",
- "webbrowser",
  "winit 0.30.13",
 ]
 
@@ -1500,15 +1486,6 @@ name = "foreign-types-shared"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
-
-[[package]]
-name = "form_urlencoded"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
-dependencies = [
- "percent-encoding",
-]
 
 [[package]]
 name = "futures"
@@ -1868,110 +1845,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "icu_collections"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa68d21081c4a05d5a901a1c62add574c77048b6a1c67be3b50ce0b60d4ca513"
-dependencies = [
- "displaydoc",
- "potential_utf",
- "utf8_iter",
- "yoke",
- "zerofrom",
- "zerovec",
-]
-
-[[package]]
-name = "icu_locale_core"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d56e28588da92eee5c3201a6eff33fabdd49b62269c8938d4ff050ce4d900deb"
-dependencies = [
- "displaydoc",
- "litemap",
- "tinystr",
- "writeable",
- "zerovec",
-]
-
-[[package]]
-name = "icu_normalizer"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12f9cf5f235641ed274641dd81c3f28d870e276763d0797aeeab72317b1c646f"
-dependencies = [
- "icu_collections",
- "icu_normalizer_data",
- "icu_properties",
- "icu_provider",
- "smallvec",
- "zerovec",
-]
-
-[[package]]
-name = "icu_normalizer_data"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1563da1ed3e0b3bf3d74c9b85917ac9c56464d2f57242270c09c9e752f8021a0"
-
-[[package]]
-name = "icu_properties"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e7ca276ad3145661a65914e6daf131ca5120cd3dcee8f8f3214b8875184a148"
-dependencies = [
- "displaydoc",
- "icu_collections",
- "icu_locale_core",
- "icu_properties_data",
- "icu_provider",
- "zerotrie",
- "zerovec",
-]
-
-[[package]]
-name = "icu_properties_data"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e590f038c1464a96894fd6d10127e90a8be4509f56ff7ecef851b15cee0b7caa"
-
-[[package]]
-name = "icu_provider"
-version = "2.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d27bbb9d3abbefac45d55f647c9de1d44aafcd1186eb91879afef17c396c3e73"
-dependencies = [
- "displaydoc",
- "icu_locale_core",
- "writeable",
- "yoke",
- "zerofrom",
- "zerotrie",
- "zerovec",
-]
-
-[[package]]
-name = "idna"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
-dependencies = [
- "idna_adapter",
- "smallvec",
- "utf8_iter",
-]
-
-[[package]]
-name = "idna_adapter"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
-dependencies = [
- "icu_normalizer",
- "icu_properties",
-]
-
-[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2040,8 +1913,6 @@ version = "0.1.0"
 dependencies = [
  "image",
  "log",
- "serde",
- "serde_json",
  "zip 8.6.0",
 ]
 
@@ -2073,7 +1944,6 @@ dependencies = [
  "jka-protocol",
  "libloading",
  "log",
- "oximedia-lut",
  "rayon",
  "serde",
  "serde_json",
@@ -2086,7 +1956,6 @@ dependencies = [
 name = "jka-client-core"
 version = "0.1.0"
 dependencies = [
- "ash",
  "blue-water-clouds",
  "blue-water-core",
  "blue-water-fx",
@@ -2094,13 +1963,6 @@ dependencies = [
  "blue-water-render",
  "blue-water-sky",
  "bytemuck",
- "chrono",
- "dlss_wgpu",
- "ed25519-dalek",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "encoding_rs",
  "fastnoise-lite",
  "flate2",
  "futures-lite",
@@ -2119,35 +1981,20 @@ dependencies = [
  "jka-protocol",
  "jka-render-core",
  "jka-river",
- "jka-studio",
- "jka-ue-assets",
- "jka-ue-runtime",
  "jka-water",
- "jpeg-encoder",
- "libjpeg-turbo-rs",
  "log",
  "meshopt",
  "naga",
- "png",
- "rapier-cloth-core",
  "rapier3d",
  "rayon",
- "rhai",
  "serde",
  "serde_json",
  "sha2",
- "smaa",
  "spade",
  "spirv-tools",
- "spout2-rs",
- "taffy",
- "toml",
- "ttf-parser",
- "uuid",
  "wgpu",
  "windows",
  "windows-sys 0.61.2",
- "winit 0.30.13",
  "zip 8.6.0",
 ]
 
@@ -2155,68 +2002,31 @@ dependencies = [
 name = "jka-client-game"
 version = "0.1.0"
 dependencies = [
- "ash",
- "blue-water-clouds",
- "blue-water-core",
- "blue-water-fx",
- "blue-water-gpu",
- "blue-water-render",
- "blue-water-sky",
  "bytemuck",
- "chrono",
- "ed25519-dalek",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "encoding_rs",
  "fastnoise-lite",
- "flate2",
- "futures-lite",
  "glam 0.33.9",
  "image",
- "image_dds",
  "jka-assets",
  "jka-audio",
- "jka-client-base",
  "jka-client-core",
- "jka-client-services",
  "jka-emotes",
- "jka-llm",
+ "jka-fx",
  "jka-movement",
  "jka-ninja",
- "jka-presentmon",
  "jka-protocol",
  "jka-render-core",
  "jka-river",
  "jka-studio",
  "jka-ue-assets",
  "jka-ue-runtime",
- "jka-water",
- "jpeg-encoder",
- "libjpeg-turbo-rs",
+ "jka-ui",
  "log",
  "meshopt",
- "naga",
- "png",
  "rapier-cloth-core",
  "rapier3d",
  "rayon",
- "rhai",
- "serde",
  "serde_json",
- "sha2",
- "smaa",
- "spade",
- "spirv-tools",
- "spout2-rs",
- "taffy",
- "toml",
- "ttf-parser",
- "wgpu",
- "windows",
- "windows-sys 0.61.2",
  "winit 0.30.13",
- "zip 8.6.0",
 ]
 
 [[package]]
@@ -2264,10 +2074,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "jka-environment"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "futures-lite",
+ "glam 0.33.9",
+ "jka-assets",
+ "jka-client-core",
+ "jka-movement",
+ "jka-ninja",
+ "jka-protocol",
+ "jka-render-core",
+ "jka-river",
+ "log",
+ "wgpu",
+]
+
+[[package]]
+name = "jka-fx"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam 0.33.9",
+ "jka-assets",
+ "jka-client-core",
+ "jka-movement",
+ "jka-ninja",
+ "jka-render-core",
+ "jka-studio",
+ "rayon",
+]
+
+[[package]]
 name = "jka-llm"
 version = "0.1.0"
 dependencies = [
  "llama-cpp-2",
+]
+
+[[package]]
+name = "jka-menu"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "jka-client-base",
+ "jka-client-services",
+ "jka-ui",
+ "taffy",
 ]
 
 [[package]]
@@ -2311,16 +2165,64 @@ version = "0.1.0"
 name = "jka-render-core"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "egui",
  "glam 0.33.9",
  "jka-movement",
 ]
 
 [[package]]
+name = "jka-renderer"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "blue-water-clouds",
+ "blue-water-gpu",
+ "blue-water-render",
+ "blue-water-sky",
+ "bytemuck",
+ "dlss_wgpu",
+ "egui",
+ "egui-wgpu",
+ "flate2",
+ "futures-lite",
+ "glam 0.33.9",
+ "image",
+ "image_dds",
+ "jka-assets",
+ "jka-client-core",
+ "jka-environment",
+ "jka-fx",
+ "jka-movement",
+ "jka-ninja",
+ "jka-render-core",
+ "jka-river",
+ "jka-studio",
+ "jka-ui",
+ "jka-water",
+ "jpeg-encoder",
+ "libjpeg-turbo-rs",
+ "log",
+ "meshopt",
+ "naga",
+ "png",
+ "rayon",
+ "serde_json",
+ "sha2",
+ "smaa",
+ "spirv-tools",
+ "spout2-rs",
+ "uuid",
+ "wgpu",
+ "windows",
+ "windows-sys 0.61.2",
+ "winit 0.30.13",
+]
+
+[[package]]
 name = "jka-river"
 version = "0.1.0"
 dependencies = [
- "blue-water-clouds",
  "blue-water-gpu",
  "blue-water-sky",
  "bytemuck",
@@ -2342,7 +2244,6 @@ version = "0.1.0"
 dependencies = [
  "glam 0.33.9",
  "jka-assets",
- "jka-client-services",
  "jka-emotes",
  "jka-movement",
  "jka-protocol",
@@ -2370,6 +2271,37 @@ dependencies = [
  "half",
  "jka-ue-assets",
  "serde_json",
+]
+
+[[package]]
+name = "jka-ui"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "ed25519-dalek",
+ "egui",
+ "glam 0.33.9",
+ "image",
+ "jka-assets",
+ "jka-client-core",
+ "jka-fx",
+ "jka-movement",
+ "jka-ninja",
+ "jka-protocol",
+ "jka-render-core",
+ "jka-studio",
+ "naga",
+ "rhai",
+ "serde",
+ "serde_json",
+ "sha2",
+ "taffy",
+ "toml",
+ "ttf-parser",
+ "windows",
+ "windows-sys 0.61.2",
+ "winit 0.30.13",
+ "zip 8.6.0",
 ]
 
 [[package]]
@@ -2555,12 +2487,6 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
-
-[[package]]
-name = "litemap"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litrs"
@@ -2883,15 +2809,6 @@ checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
 dependencies = [
  "memchr",
  "minimal-lexical",
-]
-
-[[package]]
-name = "nom"
-version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
-dependencies = [
- "memchr",
 ]
 
 [[package]]
@@ -3418,55 +3335,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oximedia-core"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f2d8bde14f183cb87532586e5302646c0ba4ae9e6cb5cc49cb48a565d18f832"
-dependencies = [
- "bitflags 2.13.2",
- "crossbeam-deque",
- "serde",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "oximedia-lut"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8c8a79490e7a95ad75531fc2921fb6f9d55dc9c477a069400f1a1b2bdc344e"
-dependencies = [
- "nom 8.0.0",
- "oximedia-core",
- "oxixml-quickxml-compat",
- "serde",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "oxixml-quickxml-compat"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e06d32611a6014e2208b64e0054b6c7661a839df15f018d02b720d02ea31806"
-dependencies = [
- "oxixml-xml",
-]
-
-[[package]]
-name = "oxixml-support"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "822ab227407d022b23cba7e0f58d9dcb31851636983f6b9852c69fa2b658bd52"
-
-[[package]]
-name = "oxixml-xml"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0397a4a82dc1e65bc2392afdac9a4a134f2a7d1acedf461ecfeee3464a6ea52c"
-dependencies = [
- "oxixml-support",
-]
-
-[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3650,15 +3518,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
-]
-
-[[package]]
-name = "potential_utf"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
-dependencies = [
- "zerovec",
 ]
 
 [[package]]
@@ -4638,17 +4497,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "synstructure"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.6",
-]
-
-[[package]]
 name = "taffy"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4759,16 +4607,6 @@ dependencies = [
  "arrayref",
  "bytemuck",
  "strict-num",
-]
-
-[[package]]
-name = "tinystr"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1e27c91459209c2986af3dcf603a5a74a4368754ce37414f59acc971167f643"
-dependencies = [
- "displaydoc",
- "zerovec",
 ]
 
 [[package]]
@@ -4926,24 +4764,6 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
-
-[[package]]
-name = "url"
-version = "2.5.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
-dependencies = [
- "form_urlencoded",
- "idna",
- "percent-encoding",
- "serde",
-]
-
-[[package]]
-name = "utf8_iter"
-version = "1.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
 
 [[package]]
 name = "uuid"
@@ -5288,22 +5108,6 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "webbrowser"
-version = "1.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62c35be770821a214dbc362fc26908c853e776c0004294d0b10b8a6bad582f94"
-dependencies = [
- "jni 0.22.4",
- "log",
- "ndk-context",
- "objc2 0.6.4",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "url",
- "web-sys",
 ]
 
 [[package]]
@@ -5940,12 +5744,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
-name = "writeable"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
 name = "x11-dl"
 version = "2.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6003,29 +5801,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
-name = "yoke"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "709fe23a0424b6a435d82152b1bd3fdfb0833487d5fa90d05d42762a9891fef5"
-dependencies = [
- "stable_deref_trait",
- "yoke-derive",
- "zerofrom",
-]
-
-[[package]]
-name = "yoke-derive"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33811428bee40dbceb6d545e95754741d17a6aef9a4849f0fd62e2ba4f412a78"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.6",
- "synstructure",
-]
-
-[[package]]
 name = "zerocopy"
 version = "0.8.57"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6046,64 +5821,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "zerofrom"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272"
-dependencies = [
- "zerofrom-derive",
-]
-
-[[package]]
-name = "zerofrom-derive"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.6",
- "synstructure",
-]
-
-[[package]]
 name = "zeroize"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
-
-[[package]]
-name = "zerotrie"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f"
-dependencies = [
- "displaydoc",
- "yoke",
- "zerofrom",
-]
-
-[[package]]
-name = "zerovec"
-version = "0.11.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb0464e17806c1d976d5cba29399c7f08e516e279e2ba493f63123b5fca67dd8"
-dependencies = [
- "yoke",
- "zerofrom",
- "zerovec-derive",
-]
-
-[[package]]
-name = "zerovec-derive"
-version = "0.11.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34df6fc39dbd26ddc9c10e6a2984476e13acce22e64e4487636ef494369225da"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.6",
-]
 
 [[package]]
 name = "zip"
@@ -6128,7 +5849,6 @@ dependencies = [
  "indexmap",
  "memchr",
  "typed-path",
- "zopfli",
  "zstd",
 ]
 
@@ -6143,18 +5863,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zopfli"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f05cd8797d63865425ff89b5c4a48804f35ba0ce8d125800027ad6017d2b5249"
-dependencies = [
- "bumpalo",
- "crc32fast",
- "log",
- "simd-adler32",
-]
 
 [[package]]
 name = "zstd"

@@ -1204,7 +1204,7 @@ impl BakedSkyCube {
             multisample: wgpu::MultisampleState { count: key.2, ..Default::default() },
             multiview_mask: None, cache: pipeline_cache.as_ref(),
         };
-        let slang = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/sky_weather/blue_water_sky_panorama.slang"));
+        let slang = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/sky_weather/blue_water_sky_panorama.slang"));
         self.panorama_pipeline = Some(crate::renderer::models::native::render(device,
             crate::renderer::models::native::Recipe { tidewater: false, vertex: slang, fragment: slang, groups: &[&[0,1,2,3], &[0,1,2,3]] }, &desc));
     }
@@ -1219,7 +1219,7 @@ impl BakedSkyCube {
                            vp: glam::Mat4, size: [u32; 2]) {
         let mut uniforms = [0.0f32; 36];
         uniforms[..16].copy_from_slice(&vp.to_cols_array());
-        uniforms[16..32].copy_from_slice(&vp.inverse().to_cols_array());
+        uniforms[16..32].copy_from_slice(&super::sky_ray_matrix(vp).to_cols_array());
         uniforms[32] = size[0].max(1) as f32;
         uniforms[33] = size[1].max(1) as f32;
         queue.write_buffer(buffer, 0, bytemuck::cast_slice(&uniforms));

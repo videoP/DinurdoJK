@@ -17,9 +17,18 @@ impl FrozenSun {
     fn borrow(&self)->SunMaps<'_>{SunMaps{depth:&self.depth,coordinate:self.coordinate,to_previous:self.to_previous,weight:self.weight,size:self.size,ready:self.ready}}
 }
 
+/// The motion cadence for a sky installed at `now`: its first refresh is due one interval later.
+fn refresh_from(now:f64)->Refresh{let mut r=Refresh::default();r.start(now);r.publish(now);r}
+
 #[derive(Clone)]
 struct Wanted {request:Request,sun:FrozenSun,animated:bool}
 struct Build {generation:Generation,sun:FrozenSun}
+
+/// Drift aloft (m) up to which a settled capture keeps the clouds' starting place, which its disk
+/// cache entry holds: the display slides it to where the clouds are now. Farther, it is generated there.
+const CACHED_DRIFT:f64=500.;
+/// The display shell's height in the cloud layer, as a share of its thickness.
+const CLOUD_SHELL:f64=0.06;
 
 /// One controller per device. Cache/display ownership deliberately differs:
 /// a new request may invalidate work but never discards the last good sky.
@@ -36,6 +45,8 @@ impl Host {
     pub fn new(root:PathBuf)->Self{Self{owner:Owner::new(root),wanted:None,pending:None,prepared:None,build:None,native_job:None,display_job:None,display_failure:None,cube:None,displayed:None,displayed_look:None,motion:MotionClock::default(),refresh:Refresh::default(),motion_budget:32768}}
     pub fn desire(&mut self,mut request:Request,sun:FrozenSun)->Result<(),String>{
         if !sun.ready || sun.size.contains(&0) || !sun.coordinate.is_finite() || !sun.to_previous.is_finite() || !(0. ..=1.).contains(&sun.weight){return Err("Ponlai requires valid frozen map shadow inputs".into());}
+        let [x,z]=super::sky_track::FrameState::cloud_wind_offset(self.motion.displacement);
+        if request.look.has_clouds&&x.hypot(z)>CACHED_DRIFT{self.place_clouds(&mut request)?;}
         super::request_identity::seal(&mut request,&sun)?;
         // The display-only look can change without changing the raw capture key.
         // This also covers returning to a resident sky while another bake is pending.
@@ -45,32 +56,31 @@ impl Host {
             return Ok(());
         }
         if request.cached{self.owner.desire(Some(request.key.clone()));}else{self.owner.desire_uncached(request.key.clone());}
-        self.motion=MotionClock::default();self.refresh=Refresh::default();
         self.wanted=Some(Wanted{request,sun,animated:false});Ok(())
     }
-    /// The selection owner calls this only for settled settings. Refreshes reuse
-    /// the existing immutable map-shadow snapshot and native atmosphere LUTs.
-    /// The previous display survives any failed/cancelled generation.
-    pub fn animate(&mut self,device:&wgpu::Device,display:&mut Option<Display>,source_time:f64,frozen:bool,velocity:[f64;2],rays:u32)->Result<(),String>{
-        let Some(w)=self.wanted.as_ref()else{return Ok(());};
-        let Some(d)=display.as_mut()else{return Ok(());};
-        let eligible=w.request.look.has_clouds && (w.request.cached||w.animated);
-        let paused=frozen||rays==0||!eligible||(!w.animated && d.key()!=Some(&w.request.key));
-        self.motion.tick(source_time,paused,velocity);
-        if w.animated || d.key()==Some(&w.request.key){
-            d.set_wind(self.motion.displacement);
-            d.set_blend(device,self.refresh.blend(self.motion.seconds));
-        }
-        if paused||!d.can_animate()||self.busy()||d.key()!=Some(&w.request.key)||!self.refresh.due(self.motion.seconds){return Ok(());}
-        let mut request=w.request.clone();
+    /// Put a request's clouds where the wind has carried them by now. Such a capture is not saved:
+    /// its place in the drift does not come back.
+    pub fn place_clouds(&self,request:&mut Request)->Result<(),String>{
         let axis:[f64;2]=request.state.get("clouds.windAxis").ok_or("missing cached cloud wind axis")?.try_into().map_err(|_|"invalid cached cloud wind axis")?;
         request.state.follow_cached_clouds(self.motion.seconds,axis,self.motion.displacement,request.cloud_shadow.origin,6)?;
         request.cloud_shadow.wind_displacement=self.motion.displacement;
         request.cloud_shadow.gust_time=self.motion.seconds.rem_euclid(100.);
-        // The native angular cloud map is the fast refresh source. Do not run
-        // the 960-slot high quality view settle for every motion frame.
-        request.settle_cycles=0;
-        request.cached=false;
+        request.cached=false;Ok(())
+    }
+    /// Every frame a sky is shown: the wind carries its clouds on, also while a changed setting's
+    /// capture is pending. `refresh` admits motion captures; the selection owner sets it only for
+    /// settled settings. They reuse the existing immutable map-shadow snapshot and native atmosphere
+    /// LUTs. The previous display survives any failed/cancelled generation.
+    pub fn animate(&mut self,device:&wgpu::Device,display:&mut Option<Display>,source_time:f64,frozen:bool,velocity:[f64;2],rays:u32,refresh:bool)->Result<(),String>{
+        let Some(d)=display.as_mut()else{return Ok(());};
+        let paused=frozen||rays==0||!d.has_clouds();
+        self.motion.tick(source_time,paused,velocity);
+        d.set_wind(self.motion.displacement);
+        d.set_blend(device,self.refresh.blend(self.motion.seconds));
+        let Some(w)=self.wanted.as_ref()else{return Ok(());};
+        if paused||!refresh||!w.request.look.has_clouds||!d.can_animate()||self.busy()||d.key()!=Some(&w.request.key)||!self.refresh.due(self.motion.seconds){return Ok(());}
+        let mut request=w.request.clone();
+        self.place_clouds(&mut request)?;
         super::request_identity::seal(&mut request,&w.sun)?;
         if request.key==w.request.key{return Ok(());}
         // One Ponlai trace ray costs about a quarter of a Blue Water panorama ray
@@ -97,10 +107,13 @@ impl Host {
     fn receive_cube(&mut self,mut cube:Cube){
         if let Some(w)=self.wanted.as_ref(){if w.request.key==cube.key{
             // These are frozen request fields, also available on disk-cache hits.
-            // Match the Bluewater shell approximation at 25% of the cloud thickness.
+            // The display slides the whole layer on one shell, as Blue Water's does, so the shell must
+            // stand where the seen clouds do or each crossfade pulls them back into place. From below that
+            // is the layer's underside: in Fair captures (4000..9200 m) 80% of the opacity stood within
+            // 50..860 m of the base, half of it under 290 m.
             let scalar=|name:&str|w.request.state.get(name).and_then(|v|v.first()).copied().unwrap_or(0.);
             cube.wind_origin=w.request.cloud_shadow.wind_displacement;
-            cube.cloud_height=(scalar("clouds.shellBottom")+0.25*scalar("clouds.shellThickness")-scalar("clouds.camY")).max(1.) as f32;
+            cube.cloud_height=(scalar("clouds.shellBottom")+CLOUD_SHELL*scalar("clouds.shellThickness")-scalar("clouds.camY")).max(1.) as f32;
             self.cube=Some((cube,w.request.look.clone()));
         }}
     }
@@ -111,8 +124,6 @@ impl Host {
     pub fn settled(&self,display:&Display)->bool{!self.busy()&&self.wanted.as_ref().is_some_and(|w|display.key()==Some(&w.request.key))}
     /// A capture is being prepared or generated (disk lookup included).
     pub fn busy(&self)->bool{self.build.is_some()||self.pending.is_some()||self.owner.lookup_pending()}
-    /// The in-flight capture is a drag preview.
-    pub fn preview_busy(&self)->bool{self.busy()&&self.wanted.as_ref().is_some_and(|w|!w.request.cached&&!w.animated)}
     pub fn progress(&self)->Option<Progress>{self.build.as_ref().map(|b|b.generation.progress())}
     /// Stage-local submitted work, not an invented percentage of elapsed time.
     pub fn hud_progress(&self)->Option<(&'static str,u32,u32)>{
@@ -188,12 +199,12 @@ impl Host {
         if self.displayed.as_ref().is_some_and(|(key,t)|key==&cube.key&&*t==target) && display.is_some() && self.displayed_look.as_ref().is_some_and(|(_,old)|Arc::ptr_eq(old,look)){
             if let Some((_,key))=self.display_job.take(){jobs.cancel_slot(key.family,key.slot);}return;
         }
-        if self.displayed.as_ref().is_some_and(|(_,t)|*t==target){if let Some(d)=display.as_mut(){let animated=w.animated&&w.request.key==cube.key&&d.can_animate();match d.install(device,queue,cube.clone(),look,night_tint,animated){Ok(())=>{if animated{self.refresh.publish(self.motion.seconds);}else{if !w.animated && w.request.key==cube.key{self.motion=MotionClock::default();self.refresh=Refresh::default();}eprintln!("[PONLAI] cached sky installed");}self.displayed=Some((cube.key.clone(),target));self.displayed_look=Some((cube.key.clone(),look.clone()));},Err(e)=>{self.display_failure=Some(target);eprintln!("[PONLAI] SDR grade: {e}");}}return;}}
+        if self.displayed.as_ref().is_some_and(|(_,t)|*t==target){if let Some(d)=display.as_mut(){let animated=w.animated&&w.request.key==cube.key&&d.can_animate();d.set_wind(self.motion.displacement);match d.install(device,queue,cube.clone(),look,night_tint,animated){Ok(())=>{if animated{self.refresh.publish(self.motion.seconds);}else{self.refresh=refresh_from(self.motion.seconds);eprintln!("[PONLAI] cached sky installed");}self.displayed=Some((cube.key.clone(),target));self.displayed_look=Some((cube.key.clone(),look.clone()));},Err(e)=>{self.display_failure=Some(target);eprintln!("[PONLAI] SDR grade: {e}");}}return;}}
         let key=PipelineJobKey::new("ponlai-bsp-display",0,hash_config(&(target.format,target.samples,target.sdr)));
         if self.display_job!=Some((target,key)){
             let device=device.clone();let queue=queue.clone();jobs.request(key,"Ponlai cached sky display",move||Display::new(&device,&queue,target));self.display_job=Some((target,key));
         }
         let result=if jobs.is_failed(key){Some(Err("Ponlai BSP display worker failed".to_owned()))}else{jobs.take_ready::<Result<Display,String>>(key)};
-        if let Some(result)=result{self.display_job=None;match result{Ok(mut d)=>{match d.install(device,queue,cube.clone(),look,night_tint,false){Ok(())=>{if !w.animated&&w.request.key==cube.key{self.motion=MotionClock::default();self.refresh=Refresh::default();}eprintln!("[PONLAI] cached sky installed");*display=Some(d);self.displayed=Some((cube.key.clone(),target));self.displayed_look=Some((cube.key.clone(),look.clone()));self.display_failure=None;},Err(e)=>{self.display_failure=Some(target);eprintln!("[PONLAI] SDR grade: {e}");}}},Err(e)=>{jobs.cancel_slot(key.family,key.slot);self.display_failure=Some(target);eprintln!("[PONLAI] {e}");}}}
+        if let Some(result)=result{self.display_job=None;match result{Ok(mut d)=>{d.set_wind(self.motion.displacement);match d.install(device,queue,cube.clone(),look,night_tint,false){Ok(())=>{self.refresh=refresh_from(self.motion.seconds);eprintln!("[PONLAI] cached sky installed");*display=Some(d);self.displayed=Some((cube.key.clone(),target));self.displayed_look=Some((cube.key.clone(),look.clone()));self.display_failure=None;},Err(e)=>{self.display_failure=Some(target);eprintln!("[PONLAI] SDR grade: {e}");}}},Err(e)=>{jobs.cancel_slot(key.family,key.slot);self.display_failure=Some(target);eprintln!("[PONLAI] {e}");}}}
     }
 }

@@ -26,7 +26,7 @@ mod programs;
 #[path = "slang_spirv_store.rs"]
 pub mod spirv_store;
 
-const COMPAT: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_compat.slang"));
+const COMPAT: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/full_compat.slang"));
 const PROFILE: &str = "spirv_1_3";
 const FLAGS: &[&str] = &[
     "-emit-spirv-directly", "-fvk-use-entrypoint-name", "-fvk-use-gl-layout",
@@ -128,7 +128,7 @@ float4 legacy_fog_output(float4 color, float3 world_position, float2 pixel_posit
     let mut text = if text.contains('\r') { text.replace("\r\n", "\n") } else { text };
     let Some(start) = text.find(&format!("{BOX} {{")) else { return text; };
     let Some(end) = text[start..].find("float4 apply_legacy_fog(") else { return text; };
-    text.replace_range(start..start + end, include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/legacy_local_fog.slang")));
+    text.replace_range(start..start + end, include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/legacy_local_fog.slang")));
     let mut text = text
         .replace(&format!("{BOX};"), "float local_fog_row(float3 world_position);")
         .replace(DISTANCE, "float openjk_local_fog_alpha(float forward_normalized, float row);")
@@ -205,9 +205,9 @@ fn rt_source(glass: bool) -> &'static Source {
     use jka_ninja::SnowWorldSlang as Snow;
     let slot = if glass { &LEAN_GLASS } else { &LEAN_SCALAR };
     slot.get_or_init(|| make_source(if glass {
-        snow_template(Snow::RtLeanGlass, include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/rt_lean_glass_public.slang")))
+        snow_template(Snow::RtLeanGlass, include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/rt_lean_glass_public.slang")))
     } else {
-        snow_template(Snow::RtLeanScalar, include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/rt_lean_scalar_public.slang")))
+        snow_template(Snow::RtLeanScalar, include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/rt_lean_scalar_public.slang")))
     }, true))
 }
 
@@ -215,19 +215,19 @@ fn rt_source(glass: bool) -> &'static Source {
 /// Regenerate with `shader_modules/slang/bsp/generate_sky.py`.
 fn sky_source() -> &'static Source {
     static SOURCE: OnceLock<Source> = OnceLock::new();
-    SOURCE.get_or_init(|| make_source(include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/sky_lean.slang")), false))
+    SOURCE.get_or_init(|| make_source(include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/sky_lean.slang")), false))
 }
 
 fn companion_source() -> &'static Source {
     static SOURCE: OnceLock<Source> = OnceLock::new();
-    SOURCE.get_or_init(|| make_source(include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_fast_public.slang")), false))
+    SOURCE.get_or_init(|| make_source(include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/full_fast_public.slang")), false))
 }
 
 fn diagnostics_source() -> &'static Source {
     static SOURCE: OnceLock<Source> = OnceLock::new();
     SOURCE.get_or_init(|| make_source(concat!(
-        include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_lean_public.slang")),
-        include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/diagnostics.slang"))), false))
+        include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/full_lean_public.slang")),
+        include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/diagnostics.slang"))), false))
 }
 
 fn source(route: FragmentSource, indexed_lights: bool) -> Result<&'static Source, String> {
@@ -262,7 +262,7 @@ fn template_source(route: FragmentSource, indexed_lights: bool) -> &'static Sour
     };
     slot.get_or_init(|| {
         let template = snow_template(jka_ninja::SnowWorldSlang::Lean,
-            include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_lean_public.slang")));
+            include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/full_lean_public.slang")));
         make_source(template, indexed_lights)
     })
 }
@@ -496,40 +496,7 @@ fn definitions(source: &Source, constants: &[(&str, f64)]) -> Result<BTreeMap<St
     Ok(defines)
 }
 
-// Remap the actual active descriptors in the emitted entry. The HAL packs
-// sparse logical bindings into consecutive physical Vulkan descriptor slots.
-pub(super) fn remap_bindings(words: &mut [u32], map: &BindingMap) -> Result<(), String> {
-    let _profile = crate::slang_runtime::ShaderProfile::new("spv.remap");
-    let mut descriptors = BTreeMap::<u32, (Option<usize>, Option<usize>)>::new();
-    let mut offset = 5;
-    while offset < words.len() {
-        let instruction = words[offset];
-        let count = (instruction >> 16) as usize;
-        if count == 0 || offset + count > words.len() {
-            return Err("malformed Slang SPIR-V instruction".into());
-        }
-        if instruction & 0xffff == 71 && count == 4 { // OpDecorate
-            match words[offset + 2] {
-                33 => descriptors.entry(words[offset + 1]).or_default().1 = Some(offset + 3),
-                34 => descriptors.entry(words[offset + 1]).or_default().0 = Some(offset + 3),
-                _ => {}
-            }
-        }
-        offset += count;
-    }
-    for (group, binding) in descriptors.into_values() {
-        let (Some(group), Some(binding)) = (group, binding) else {
-            return Err("incomplete Slang SPIR-V descriptor decoration".into());
-        };
-        let logical = naga::ResourceBinding { group: words[group], binding: words[binding] };
-        let physical = map.get(&logical)
-            .ok_or_else(|| format!("Slang descriptor missing from BSP layout: {logical:?}"))?;
-        words[group] = physical.descriptor_set;
-        words[binding] = physical.binding;
-    }
-    Ok(())
-}
-
+use super::{remap_bindings, remembered_compile_failure, remember_compile_failure};
 fn validate_fragment(words: &[u32], route: FragmentSource) -> Result<(), String> {
     let _profile = crate::slang_runtime::ShaderProfile::new("spv.validate_world");
     if !route.is_rt() {
@@ -587,30 +554,6 @@ struct MapStages {
 }
 
 static MAP_SCOPES: Mutex<Vec<Weak<MapStages>>> = Mutex::new(Vec::new());
-
-/// A source-level Slang failure is deterministic for its compiler identity
-/// (route, entry, source dependencies and defines). Remember a bounded set
-/// for the process so later PSOs sharing that stage fail at once
-/// instead of repeating a multi-second compile and its diagnostics.
-/// Only compiler errors qualify; binding remap/validation depends on the map.
-static FAILED_COMPILES: Mutex<std::collections::VecDeque<([u8; 32], String)>> =
-    Mutex::new(std::collections::VecDeque::new());
-const MAX_FAILED_COMPILES: usize = 64;
-
-pub(super) fn remembered_compile_failure(digest: &[u8; 32]) -> Option<String> {
-    FAILED_COMPILES.lock().unwrap_or_else(|p| p.into_inner()).iter()
-        .find(|(id, _)| id == digest)
-        .map(|(_, error)| format!("previous identical Slang compile failed: {error}"))
-}
-
-pub(super) fn remember_compile_failure(digest: [u8; 32], error: &str) {
-    if !error.starts_with("compile Slang shader") { return; }
-    let mut failed = FAILED_COMPILES.lock().unwrap_or_else(|p| p.into_inner());
-    if failed.iter().any(|(id, _)| *id == digest) { return; }
-    if failed.len() == MAX_FAILED_COMPILES { failed.pop_front(); }
-    // The first line identifies the failure; the full text was already logged.
-    failed.push_back((digest, error.lines().next().unwrap_or_default().to_owned()));
-}
 
 pub(in crate::renderer::world) fn map_stage_scope(device: &wgpu::Device) -> impl Drop {
     struct Scope(Arc<MapStages>);
@@ -1164,7 +1107,7 @@ mod live_gi_tests {
     use crate::renderer::world::programs::{StageProgram, WorldProgramMode};
     #[test]
     fn hybrid_live_gi_splices_only_the_enabled_template() {
-        let template = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_lean_public.slang"));
+        let template = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/full_lean_public.slang"));
         let off = WorldShaderVariantKey { program_mode: WorldProgramMode::Hybrid, ..Default::default() };
         let material = MaterialFragmentKey { program: StageProgram::GeneratedEnhanced, ..Default::default() };
         let before = generated_fragment(template, off, material).unwrap();

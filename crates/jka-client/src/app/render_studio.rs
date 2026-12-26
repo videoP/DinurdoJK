@@ -591,18 +591,7 @@ pub(in crate::app) struct StudioDemoDrag {
     pub out_ms:i32,
 }
 
-/// Editor docking dimensions are runtime preferences, not scene or decoder state.
-/// None means Taffy's responsive default; a collapsed sidebar has a small tab.
-#[derive(Clone, Copy, Debug, Default)]
-pub(in crate::app) struct StudioPanelState {
-    pub library_width: Option<f32>,
-    pub inspector_width: Option<f32>,
-    pub timeline_height: Option<f32>,
-    pub library_collapsed: bool,
-    pub inspector_collapsed: bool,
-    /// (separator identity, pointer coordinate at drag start, initial size).
-    pub resize_drag: Option<(u8,f32,f32)>,
-}
+pub(in crate::app) use jka_menu::render_studio_layout::StudioPanelState;
 
 pub(in crate::app) struct RenderStudio {
     pub env_ui: super::render_studio_environment::EnvironmentUi,

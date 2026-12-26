@@ -636,7 +636,6 @@ impl Renderer {
                 sampler_entry(16),
                 texture_entry(17),
                 unfilterable_texture_entry(18),
-                texture_entry(19),
                 texture_entry(20),
                 texture_entry(21),
                 depth_texture_entry(22),
@@ -646,7 +645,6 @@ impl Renderer {
                 depth_texture_entry(26),
                 texture_entry(27), // JK2MV gamma/overbright LUT (same pass)
                 texture_entry(28), // Tesseract 1x1 in-cloud fog probe, dummy otherwise
-                texture_3d_entry(29), // Ponlai display-grade LUT (tone mapping 6)
             ],
         });
         let post_shader = crate::renderer::slang_source::no_module(&device);
@@ -1500,7 +1498,6 @@ impl Renderer {
                 texture_3d_entry(3),
                 sampler_entry(4),
                 texture_entry(5), // JK2MV gamma/overbright LUT
-                texture_3d_entry(6), // Ponlai frame-grade LUT
             ],
         });
         let gamma_post_shader = crate::renderer::slang_source::no_module(&device);
@@ -1827,7 +1824,11 @@ impl Renderer {
         let gamma = 1.0;
         let (jk2_gamma_lut_texture, jk2_gamma_lut_view) =
             super::brightness_settings::create_jk2_gamma_lut(&device, &queue, gamma);
-        let ponlai_grade_lut_view = super::environment::ponlai::display_gpu::frame_grade_lut(&device, &queue);
+        let ponlai_grade_lut_view = super::environment::ponlai::display_gpu::grade_lut(&device, &queue);
+        let ponlai_grade_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Ponlai grade"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         // Finalized cloud path is lazy: the shared post pipeline is compiled once,
         // while the heavy 96^3 noise/cached-FBM texture is only generated and
         // uploaded if volumetric clouds are actually enabled.
@@ -1963,7 +1964,7 @@ impl Renderer {
                 rain: [
                     0.0,
                     RainIntensity::Rain.shader_value(),
-                    RainIntensity::Rain.haze_strength(),
+                    0.0,
                     0.0,
                 ],
                 weather_occlusion: [0.0; 4],
@@ -1981,7 +1982,6 @@ impl Renderer {
                 cloud_prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 motion_prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                ponlai_grade: [[0.0; 4]; 14],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -2130,13 +2130,11 @@ impl Renderer {
                             &color_lut_view,
                             &color_lut_sampler,
                             &jk2_gamma_lut_view,
-                            &ponlai_grade_lut_view,
                             &cloud_noise_fallback.detail_view,
                             &cloud_noise_fallback.sampler,
                             &targets.cloud_transfer_views[cloud_index],
                             &white.view,
                             &targets.scene_view,
-                            &targets.rain_haze_mask_view,
                             &cloud_noise_fallback.weather_view,
                             &targets.motion_vector_view,
                             &targets.ao_depth_view,
@@ -2151,11 +2149,10 @@ impl Renderer {
         });
         let gamma_post_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("JKA gamma-only post uniform"),
-            // GammaPostUniform, then the per-frame GammaPonlaiGrade (off).
-            contents: &[bytemuck::bytes_of(&GammaPostUniform {
+            contents: bytemuck::bytes_of(&GammaPostUniform {
                 values: [gamma, 0.0, 0.0, 0.0],
                 flags: [0.0; 4],
-            }), bytemuck::bytes_of(&<super::uniforms::GammaPonlaiGrade as bytemuck::Zeroable>::zeroed())].concat(),
+            }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let bloom_bind_groups = create_bloom_bind_groups(
@@ -2197,13 +2194,11 @@ impl Renderer {
             &color_lut_view,
             &color_lut_sampler,
             &jk2_gamma_lut_view,
-            &ponlai_grade_lut_view,
             &cloud_noise_fallback.detail_view,
             &cloud_noise_fallback.sampler,
             &targets.cloud_transfer_views[0],
             &white.view,
             &shadow_resources.weather_height_view,
-            &targets.rain_haze_mask_view,
             &cloud_noise_fallback.weather_view,
             &targets.motion_vector_view,
             &targets.ao_depth_view,
@@ -2221,7 +2216,6 @@ impl Renderer {
             &color_lut_view,
             &color_lut_sampler,
             &jk2_gamma_lut_view,
-            &ponlai_grade_lut_view,
         );
         let gpu_profiler = GpuProfiler::new(
             &device,
@@ -2274,15 +2268,6 @@ impl Renderer {
         let cull_diagnostics_readback = CullDiagnosticsReadback::new(&device);
         let ocean_visibility = OceanVisibility::new(&device);
 
-        // Weather owns persistent precipitation GPU state. The haze binding is
-        // attached here because it depends on post-process targets created later
-        // than the core weather pipelines.
-        weather.rain.rebuild_haze_bind_group(
-            &device,
-            &post_buffer,
-            &targets.linear_depth_view,
-            &targets.rain_haze_mask_view,
-        );
         let (screenshot_worker_tx, screenshot_job_rx) = mpsc::channel::<ScreenshotEncodeJob>();
         let (screenshot_result_tx, screenshot_worker_rx) =
             mpsc::channel::<Result<ScreenshotOutput, String>>();
@@ -2734,7 +2719,6 @@ impl Renderer {
             ponlai_host: None,
             ponlai_relight: Default::default(),
             relight_sky: Default::default(),
-            ponlai_bloom: Default::default(),
             ponlai_shadow_pipelines: None,
             ponlai_shadow_pending: None,
             // Match the startup targets until the video settings are applied.
@@ -2811,6 +2795,9 @@ impl Renderer {
             _jk2_gamma_lut_texture: jk2_gamma_lut_texture,
             jk2_gamma_lut_view,
             ponlai_grade_lut_view,
+            ponlai_grade_sampler,
+            entity_map_grade_at: None,
+            live_map_grade: None,
             jk2_gamma_lut_key: (gamma.to_bits(), 0),
             jk2_gamma_baked: false,
             cloud_noise_fallback,

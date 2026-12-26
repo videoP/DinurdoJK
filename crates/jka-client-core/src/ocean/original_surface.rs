@@ -240,7 +240,7 @@ fn projected_ring_steps(
 }
 
 /// Conservative screen-space error bound for a sinusoidal displaced surface.
-/// For a smooth wave z=A sin(kx), chord error <= A*k²*width²/8. This is an
+/// For a smooth wave z=A sin(kx), chord error <= A*kÃ‚Â²*widthÃ‚Â²/8. This is an
 /// estimate (not a readback of the live FFT), intentionally biased toward
 /// retaining detail on steep/short/choppy waves. Zero amplitude selects the
 /// maximum safe stride, regardless of distance.
@@ -609,7 +609,7 @@ impl SurfaceConfig {
     }
 }
 
-/// Fluid Ninja Coast draws its WPO (512² capture over 100 m, 19.5 cm cells) on
+/// Fluid Ninja Coast draws its WPO (512Ã‚Â² capture over 100 m, 19.5 cm cells) on
 /// the clipmap: the default 64 x 6 shape puts 4 m cells at the eye, which
 /// aliases the surf-zone pressure lift away. 128 x 9 gives 0.25 m within
 /// 16 m, 0.5 m to 32 m and 1 m to 64 m (~150k vertices).
@@ -1114,6 +1114,7 @@ impl OceanGpu {
         profile_cpu: bool,
         seconds: f32,
         lake_planar: Option<(&wgpu::TextureView, &wgpu::Sampler, &[Option<[f32; 4]>; 4])>,
+        lake_rain: Option<blue_water_gpu::lake_rain::Rain<'_>>,
         player_interaction: Option<&super::interaction::RenderResources>,
         ninja_actors: &[jka_river::river_ninja::ActorSample],
         ninja_load: impl FnOnce(bool) -> Result<super::NinjaOceanAssets,String>,
@@ -1129,7 +1130,7 @@ impl OceanGpu {
         if self.settings.backend == 3 {
             self.prepare_lakes(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
                 sky_faces, sky_environment, aerial, cloud, seconds, lake_planar,
-                camera_water_surface, ninja_actors, ninja_load);
+                camera_water_surface, lake_rain, ninja_actors, ninja_load);
             return;
         }
         let Some(blue) = self.blue_water.as_mut() else {
@@ -1145,6 +1146,8 @@ impl OceanGpu {
         } else if show_wireframe && renderer.config.ninja_mode == 0 {
             renderer.pipeline.ensure_wireframe(device, key.3, key.2);
         }
+        let grade_changed = renderer.pipeline.grade != self.water_grade;
+        if grade_changed { renderer.pipeline.grade = self.water_grade.clone(); }
         let (sky_changed, external_sky_changed) =
             renderer.refresh_sky_sources(device, encoder, sky_faces, sky_environment);
         // Only present while Godot caustics can reach a receiver; otherwise the
@@ -1368,7 +1371,7 @@ impl OceanGpu {
                     absorbed: false,
                 }
             });
-            if sky_changed || new_slot || external_sky_changed {
+            if sky_changed || new_slot || external_sky_changed || grade_changed {
                 if let Some(sky) = sky_environment {
                     slot.bindings.set_sky_environment(
                         device,

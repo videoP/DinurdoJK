@@ -823,14 +823,17 @@ fn compose_surface_probed(
         let original = original.replace(column, "let receiver_range = scene_view_z / min(ray_view_z, -1e-4);\n    let column = select(max(receiver_range - distance, 0.0), OPEN_DEEP, depth <= 0.0 || receiver_range + 0.03 < distance);");
         let body = "let body = water_body(textureLoad(scene_color, pixel, 0).rgb, deep, column_transmittance(attenuation, backscatter, column, view));";
         assert_eq!(original.matches(body).count(), 1, "upstream transmission contract changed");
-        let original = original.replace(body, "let bent = jka_refracted_scene(input.world, -view, up, 1.0 / 1.333, column * 2.0, true);\n    let transmitted = select(textureLoad(scene_color, pixel, 0).rgb, bent.rgb, bent.a >= 0.0);\n    let through = select(column, bent.a, bent.a >= 0.0);\n    let body = water_body(transmitted, deep, column_transmittance(attenuation, backscatter, through, view));");
+        let original = original.replace(body, "let bent = jka_refracted_scene(input.world, -view, up, 1.0 / 1.333, column * 2.0, true);\n    let transmitted = select(textureLoad(scene_color, pixel, 0).rgb, bent.rgb, bent.a >= 0.0);\n    let through = select(column, bent.a, bent.a >= 0.0);\n    let jka_clear = column_transmittance(attenuation, backscatter, through, view);\n    jka_own_light = dot(jka_clear, vec3<f32>(1.0 / 3.0));\n    let body = water_body(transmitted, deep, jka_clear);");
         let underside = "color = underside(view, up, pigment, select(absorption, water_beam(optics), surface.water.absorption.w > 0.5), sun_direction, sky_env.light_color);";
         assert_eq!(original.matches(underside).count(), 1, "upstream underside contract changed");
         let original = original.replace(underside, &format!("{underside}\n        let mirror = jka_underwater_reflection(input.world, view, up);\n        color = mix(color, mirror.rgb, mirror.a);\n        let window_ray = refract(-view, -up, 1.333);\n        let window_scene = jka_refracted_scene(input.world, -view, -up, 1.333, 100.0, false);\n        if window_scene.a >= 0.0 {{\n            color += (window_scene.rgb - sky_reflection(window_ray, 0.0)) * WINDOW_GAIN * (1.0 - water_fresnel(max(dot(window_ray, up), 0.0)));\n        }}"));
 
         let fog = "var color = apply_fog(above, input.world);";
         assert_eq!(original.matches(fog).count(), 1, "upstream surface fog contract changed");
-        let original = original.replace(fog, "var color = jka_surface_legacy_fog(apply_fog(above, input.world), input.world);");
+        let original = original.replace(fog, concat!(
+            // Until here the map's share of the water body (the replaced `body` above).
+            "jka_own_light = 1.0 - jka_own_light * (1.0 - reflectance) * (1.0 - clamp(shore, 0.0, 1.0));\n",
+            "    var color = jka_surface_legacy_fog(apply_fog(above, input.world), input.world);"));
         let original = format!("{original}\n{}", include_str!("surface_fog.wgsl"));
         // Cost probes alone (no lossless/lossy variant bits) decide whether reduced modes split the glints.
         let probe_only = cost_probe;

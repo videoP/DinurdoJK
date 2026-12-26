@@ -1,7 +1,7 @@
 //! Targets.
 use crate::renderer::{
     create_bloom_pyramid, create_dof_target, create_temporal_ssao_history,
-    create_temporal_ssr_history, sampler_entry, texture_entry, weather, Arc, AtomicU64,
+    create_temporal_ssr_history, sampler_entry, texture_entry, Arc, AtomicU64,
     CloudRenderResolution, Duration, Instant, depth_format,
 };
 
@@ -80,8 +80,7 @@ impl RenderTargets {
                     .chain(target._depth_textures.iter())
                     .map(bytes)
                     .sum::<u64>()
-            })
-            + bytes(&self._rain_haze_mask_texture);
+            });
         [
             ("scene/depth/MSAA", scene),
             ("glow/bloom/DOF", post),
@@ -162,10 +161,6 @@ pub(in crate::renderer) struct RenderTargets {
     pub(in crate::renderer) hiz_mip_count: u32,
     pub(in crate::renderer) hiz_width: u32,
     pub(in crate::renderer) hiz_height: u32,
-    pub(in crate::renderer) _rain_haze_mask_texture: wgpu::Texture,
-    pub(in crate::renderer) rain_haze_mask_view: wgpu::TextureView,
-    pub(in crate::renderer) rain_haze_mask_width: u32,
-    pub(in crate::renderer) rain_haze_mask_height: u32,
 }
 
 pub(in crate::renderer) const COMPANION_SCENE_RING_SIZE: usize = 3;
@@ -614,24 +609,6 @@ pub(in crate::renderer) fn create_targets(
         usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING),
         ..Default::default()
     });
-    let (rain_haze_mask_width, rain_haze_mask_height) =
-        weather::rain_haze_mask_dimensions(width.max(1), height.max(1));
-    let rain_haze_mask_texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("JKA rain haze exposure mask"),
-        size: wgpu::Extent3d {
-            width: rain_haze_mask_width,
-            height: rain_haze_mask_height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
-        view_formats: &[],
-    });
-    let rain_haze_mask_view =
-        rain_haze_mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
     RenderTargets {
         _depth_texture: depth_texture,
         depth_view,
@@ -670,9 +647,5 @@ pub(in crate::renderer) fn create_targets(
         hiz_mip_count,
         hiz_width,
         hiz_height,
-        _rain_haze_mask_texture: rain_haze_mask_texture,
-        rain_haze_mask_view,
-        rain_haze_mask_width,
-        rain_haze_mask_height,
     }
 }

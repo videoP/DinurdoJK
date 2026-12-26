@@ -106,9 +106,10 @@ struct RainParticle {
 
 struct RainRenderUniform {
     float4 appearance; // streak length world units, feather width world units, opacity, splash size world units
-    float4 splash;     // splash duration, viewport width, viewport height, puddle accumulation
+    float4 splash;     // splash duration, splash cutoff, viewport height, puddle accumulation
     float4 color;
-    float4 look;       // scattered puddle amount, camera underwater, fast vertex A/B, reserved
+    float4 look;       // scattered puddle amount, camera underwater, fast vertex A/B, splash style
+    float4 splash_light; // direction toward sun, strength
 
 };
 
@@ -247,6 +248,10 @@ struct SplashOut {
     [[vk::location(2)]] float2 world_xz : TEXCOORD2;
     // Flat-area score and basin score of the surface the drop landed on.
     [[vk::location(3)]] float2 field : TEXCOORD3;
+    // Layer (surface, crown, jet), per-impact phase, distance fade.
+    [[vk::location(4)]] float3 effect : TEXCOORD4;
+    [[vk::location(5)]] float3 incident : TEXCOORD5;
+    [[vk::location(6)]] float3 normal : TEXCOORD6;
 
 };
 
@@ -254,7 +259,15 @@ struct SplashOut {
 SplashOut vs_splash(uint vertex_index : SV_VulkanVertexID, uint instance_index : SV_VulkanInstanceID) {
     SplashOut result_out;
     let particle = particles[instance_index];
-    if (rain.look.y > 0.5 || particle.position_state.w < 1.5) {
+    let age = clamp(particle.velocity_age.w / max(rain.splash.x, 0.001), 0.0, 1.0);
+    // The outgoing ring lasts longer than the airborne droplets.
+    let burst = rain.look.w > 2.5 ? particle.velocity_age.w / 0.26 : age;
+    let layer = vertex_index / 6u;
+    if (rain.look.y > 0.5 || particle.position_state.w < 1.5 || age >= 1.0 ||
+        (layer == 1u && burst >= 0.30) || (layer == 2u && (burst <= 0.10 || burst >= 0.44))) {
+        result_out.effect = float3(0.0);
+        result_out.incident = float3(0.0);
+        result_out.normal = float3(0.0);
         result_out.position = float4(2.5, 2.5, 0.0, 1.0);
         result_out.local = float2(0.0);
         result_out.age = 1.0;
@@ -270,22 +283,121 @@ SplashOut vs_splash(uint vertex_index : SV_VulkanVertexID, uint instance_index :
         float2(-1.0,  1.0),
         float2( 1.0, -1.0),
         float2( 1.0,  1.0)};
-    let local = corners[vertex_index];
-    let age = clamp(particle.velocity_age.w / max(rain.splash.x, 0.001), 0.0, 1.0);
-    let size = rain.appearance.w * lerp(0.35, 1.0, age);
-    let world = particle.position_state.xyz + float3(local.x * size, 1.8, local.y * size);
+    let local = corners[vertex_index % 6u];
+    let n = particle.velocity_age.xyz;
+    let tangent = normalize(float3(n.y, -n.x, 0.0));
+    let bitangent = cross(tangent, n);
+    let seed = frac(float(instance_index) * 0.618034 + particle.misc.x * 0.37);
+    // Keep the original range at full strength. All layers fade together
+    // from the same world-space impact, even while the camera moves.
+    let range = rain.splash.y;
+    let distance = length(camera.camera_pos_time.xyz - particle.position_state.xyz);
+    let fade = 1.0 - smoothstep(range / 1.5, range, distance);
+    result_out.effect = float3(float(layer), seed, fade);
+    var size = rain.appearance.w * lerp(0.35, 1.0, age);
+    var lift = 0.0;
+    if (rain.look.w > 1.5) {
+        size = rain.appearance.w * lerp(0.65, 1.0, seed);
+        // The crown and jet leave the contact plane in separate ballistic arcs.
+        if (layer == 1u) {
+            let t = burst / 0.30;
+            lift = size * 0.17 * 4.0 * t * (1.0 - t);
+            size *= 0.78;
+        } else if (layer == 2u) {
+            let t = (burst - 0.10) / 0.34;
+            lift = size * 0.26 * 4.0 * t * (1.0 - t);
+            size *= 0.18;
+        }
+    }
+    let world = particle.position_state.xyz + n * (0.65 + lift)
+        + (local.x * tangent + local.y * bitangent) * size;
     result_out.position = mul(camera.view_proj, float4(world, 1.0));
+    result_out.incident = world - camera.camera_pos_time.xyz;
+    result_out.normal = n;
     result_out.local = local;
-    result_out.age = age;
+    result_out.age = layer == 0u ? age : burst;
     result_out.world_xz = particle.position_state.xz;
     result_out.field = particle.misc.zy;
     return result_out;
 }
 
 
+// BlueWater ocean/shaders/rain.wgsl, rain_rings: evaluate the signed slope
+// of a Gaussian wave packet at a real collision instead of a synthetic grid.
+// Distances are in quad radii. Map opposite slopes to shadow and glint.
+float4 capillary_impact(SplashOut input, float radius, float pixel) {
+    let wavelength = input.effect.y < 0.5 ? 0.18 : 0.25;
+    let k = 2.0 * WEATHER_PI / wavelength;
+    let width = wavelength * 0.7;
+    let x = radius - 0.86 * input.age;
+    let fade = 1.0 - input.age;
+    let envelope = exp(-x * x / (width * width)) * fade * sqrt(fade);
+    let slope = envelope * (cos(k * x) - 2.0 * x / (k * width * width) * sin(k * x));
+    let directional = dot(input.local, float2(-0.6, 0.8)) / max(radius, 0.001);
+    let resolved = 1.0 - smoothstep(0.25 * wavelength, 0.75 * wavelength, pixel);
+    let alpha = abs(slope) * (0.26 + 0.66 * abs(directional)) * resolved;
+    let tint = slope * directional > 0.0 ? 1.35 : 0.18;
+    return float4(rain.color.rgb * tint, alpha * rain.appearance.z * rain.color.a * input.effect.z);
+}
+
+// Adapted from the supplied Shadertoy. The simulation supplies impact timing
+// and the vertex stage supplies projection, so no camera-plane grid is needed.
+float4 crown_impact(SplashOut input, float radius, float pixel) {
+    let age = input.age;
+    let p = input.local;
+    let seed = input.effect.y;
+    var light = 0.0;
+    if (input.effect.x < 0.5) {
+        let x = radius / 2.4 - age * 0.36;
+        let env = exp(-abs(x) * 18.0) * smoothstep(0.0, 0.03, age) * pow(1.0 - age, 1.25);
+        let wave = cos(x * 56.0) * env;
+        // The impact plane is the flat reference, including on pitched roofs.
+        // Project the signed radial gradient onto its tangent axes, then compare
+        // the reflected sun and sky with and without the wave.
+        let n = input.normal;
+        let tangent = normalize(float3(n.y, -n.x, 0.0));
+        let grad = p * (wave / (radius + 0.0001));
+        let n_wave = normalize(n + 0.54 * (grad.x * tangent + grad.y * cross(tangent, n)));
+        let ray = input.incident / max(length(input.incident), 0.0001);
+        let flat_ray = reflect(ray, n);
+        let wave_ray = reflect(ray, n_wave);
+        let sun = rain.splash_light.xyz;
+        let flat_spec = pow(saturate(dot(flat_ray, sun)), 24.0);
+        let wave_spec = pow(saturate(dot(wave_ray, sun)), 24.0);
+        let glint = 4.0 * abs(wave_spec - flat_spec) * rain.splash_light.w
+            * smoothstep(0.0, 0.12, dot(n, sun));
+        let sky = abs(wave_ray.y - flat_ray.y);
+        let motion = abs(wave);
+        light = (glint + 0.90 * sky + 0.55 * motion) * smoothstep(0.02, 0.15, motion)
+            * (1.0 - smoothstep(0.09, 0.26, pixel));
+        light += 1.4 * exp(-radius * radius * 360.0 - age * 26.0);
+    } else if (input.effect.x < 1.5) {
+        let t = age / 0.30;
+        let sector = 2.0 * WEATHER_PI / 7.0;
+        let angle = atan2(p.y, p.x) + seed * 2.0 * WEATHER_PI;
+        let index = floor(angle / sector + 0.5);
+        let h = frac(sin(fmod(index + 7.0, 7.0) * 41.3 + seed * 97.1) * 43758.5);
+        let a = index * sector - seed * 2.0 * WEATHER_PI + (h - 0.5) * 0.25;
+        let center = float2(cos(a), sin(a)) * ((0.035 + 0.20 * t) * (0.8 + 0.35 * h) * 3.0);
+        let d = p - center;
+        let width = max(0.060, pixel);
+        light = exp(-dot(d, d) / (width * width)) * sin(t * WEATHER_PI)
+            * 1.9 * (0.060 / width);
+    } else {
+        let t = (age - 0.10) / 0.34;
+        light = exp(-radius * radius * 15.0) * sin(t * WEATHER_PI) * 2.15;
+    }
+    return float4(rain.color.rgb * 1.25, saturate(light * rain.appearance.z * rain.color.a) * input.effect.z);
+}
+
 [shader("fragment")]
 float4 fs_splash(SplashOut input) : SV_Target0 {
     let radius = length(input.local);
+    if (rain.look.w > 1.5) {
+        let pixel = fwidth(radius);
+        if (rain.look.w > 2.5) return crown_impact(input, radius, pixel);
+        return capillary_impact(input, radius, pixel);
+    }
     let ring_radius = lerp(0.16, 0.94, input.age);
     let ring = 1.0 - smoothstep(0.045, 0.12, abs(radius - ring_radius));
 
@@ -314,7 +426,7 @@ float4 fs_splash(SplashOut input) : SV_Target0 {
     let ring_gain = lerp(0.10, 0.16, puddle);
     let crown_gain = lerp(0.20, 0.08, puddle);
     let alpha = (ring * ring_gain + crown * crown_gain) * fade
-        * rain.color.a * rain.appearance.z * lerp(1.05, 1.35, puddle);
+        * rain.color.a * rain.appearance.z * lerp(1.05, 1.35, puddle) * input.effect.z;
     if (alpha < 0.004) {
         discard;
     }

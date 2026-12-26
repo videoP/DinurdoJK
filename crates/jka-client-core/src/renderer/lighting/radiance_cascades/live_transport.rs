@@ -21,11 +21,11 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::{BufferBindingType, util::DeviceExt};
 
 const TRACE_SLANG: &str = concat!(
-    include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rc_trace_bake_cached_generated.slang")),
+    include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/rc_trace_bake_cached_generated.slang")),
     "\n",
-    include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/live_transport_trace.slang")),
+    include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/live_transport_trace.slang")),
 );
-const SUM_SLANG: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/live_transport.slang"));
+const SUM_SLANG: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/live_transport.slang"));
 
 const SKY_BINS: u32 = 32;
 /// Stored factors per item and the rays that find them.

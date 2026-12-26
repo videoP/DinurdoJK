@@ -105,9 +105,10 @@ impl TransferTiles {
     }
 }
 
-/// Boxes of a batch's surfaces. Empty: only the whole batch is known.
+/// Boxes of a batch's surfaces. Empty: use the bounds of the whole batch. A
+/// single surface has the same box, and reading it there skips a cache miss.
 fn surface_boxes(batch: &WorldBatch) -> &[FacePlaneRun] {
-    if batch.is_inline_entity { &[] } else { &batch.face_cull_runs }
+    if batch.is_inline_entity || batch.face_cull_runs.len() == 1 { &[] } else { &batch.face_cull_runs }
 }
 
 /// Biased depth can pass in front of a box, and a stage without a depth test
@@ -142,13 +143,16 @@ struct View {
     /// Double precision: a box corner thousands of units away must not disturb
     /// where its edge crosses the near plane.
     precise: DMat4,
-    view_proj: Mat4,
+    columns: [Vec4; 4],
     /// Half the near plane's view depth. Nothing closer is ever drawn.
     clip_w: f64,
     eye: Vec4,
-    right: Vec4,
-    up: Vec4,
-    forward: Vec4,
+    /// Ray direction at the center of the first tile, its change per tile
+    /// across and down, and how far it strays inside a tile.
+    origin: Vec4,
+    step_x: Vec4,
+    step_y: Vec4,
+    reach: Vec4,
     /// Reversed-Z depth is `depth_far + depth_scale / w`.
     depth_far: f32,
     depth_scale: f32,
@@ -166,24 +170,31 @@ impl View {
         let to_clip = DMat3::from_cols(x.xyz(), y.xyz(), w.xyz()).transpose();
         if to_clip.determinant().abs() < 1.0e-9 { return None; }
         let inverse = to_clip.inverse();
+        let [right, up, forward] = [inverse.x_axis, inverse.y_axis, inverse.z_axis].map(|axis| axis.as_vec3().extend(0.0));
+        let (to_x, to_y) = (2.0 / width as f32, 2.0 / height as f32);
+        let half = TILE as f32 * 0.5;
         Some(Self {
             precise: view_proj.as_dmat4(),
-            view_proj,
+            columns: [view_proj.x_axis, view_proj.y_axis, view_proj.z_axis, view_proj.w_axis],
             clip_w: depth_scale / (1.0 - depth_far) * 0.5,
             eye: (inverse * -DVec3::new(x.w, y.w, w.w)).as_vec3().extend(0.0),
-            right: inverse.x_axis.as_vec3().extend(0.0),
-            up: inverse.y_axis.as_vec3().extend(0.0),
-            forward: inverse.z_axis.as_vec3().extend(0.0),
+            origin: forward + right * (half * to_x - 1.0) + up * (1.0 - half * to_y),
+            step_x: right * (TILE as f32 * to_x),
+            step_y: up * (TILE as f32 * -to_y),
+            reach: (right.abs() * to_x + up.abs() * to_y) * (half + PIXEL_PADDING),
             depth_far: depth_far as f32,
             depth_scale: depth_scale as f32,
         })
     }
 
     /// Pixel bounds of the drawable part of a box, or None if it has none.
-    fn screen_rect(&self, lo: [f32; 3], hi: [f32; 3], width: u32, height: u32) -> Option<[f32; 4]> {
-        let columns = self.view_proj.to_cols_array_2d().map(Vec4::from_array);
-        let half: [Vec4; 3] = std::array::from_fn(|axis| columns[axis] * ((hi[axis] - lo[axis]) * 0.5));
-        let center = (0..3).fold(columns[3], |sum, axis| sum + columns[axis] * ((hi[axis] + lo[axis]) * 0.5));
+    /// No closures or array adapters here and in `Grid::add_box`: the -Fast
+    /// build leaves those as calls, which doubles the cost of a box.
+    fn screen_rect(&self, lo: Vec4, hi: Vec4, width: u32, height: u32) -> Option<[f32; 4]> {
+        let columns = &self.columns;
+        let (size, middle) = ((hi - lo) * 0.5, (hi + lo) * 0.5);
+        let half = [columns[0] * size.x, columns[1] * size.y, columns[2] * size.z];
+        let center = columns[3] + columns[0] * middle.x + columns[1] * middle.y + columns[2] * middle.z;
         let extent = half[0].abs() + half[1].abs() + half[2].abs();
         // Most surfaces of a large map are off screen. The slack is far above
         // rounding, and an ambiguous box only costs the full test below.
@@ -191,18 +202,18 @@ impl View {
         let reach = center.w + extent.w + slack;
         if reach < 0.0 || center.x.abs() - extent.x > reach || center.y.abs() - extent.y > reach { return None; }
         if center.w - extent.w - slack > self.clip_w as f32 {
-            let (mut min, mut max) = (Vec4::INFINITY, Vec4::NEG_INFINITY);
-            for x in [center - half[0], center + half[0]] {
-                for y in [x - half[1], x + half[1]] {
-                    for corner in [y - half[2], y + half[2]] {
-                        let ndc = corner / corner.w;
-                        (min, max) = (min.min(ndc), max.max(ndc));
-                    }
-                }
-            }
+            let (x, y) = (corners(center.x, half[0].x, half[1].x, half[2].x), corners(center.y, half[0].y, half[1].y, half[2].y));
+            let w = corners(center.w, half[0].w, half[1].w, half[2].w);
+            let ((left, right), (bottom, top)) = (ndc_range(x, w), ndc_range(y, w));
             let (width, height) = (width as f32 * 0.5, height as f32 * 0.5);
-            return Some([(min.x + 1.0) * width, (1.0 - max.y) * height, (max.x + 1.0) * width, (1.0 - min.y) * height]);
+            return Some([(left + 1.0) * width, (1.0 - top) * height, (right + 1.0) * width, (1.0 - bottom) * height]);
         }
+        self.clipped_rect(lo.to_array(), hi.to_array(), width, height)
+    }
+
+    /// `screen_rect` of a box that reaches the camera plane.
+    #[cold]
+    fn clipped_rect(&self, lo: [f32; 4], hi: [f32; 4], width: u32, height: u32) -> Option<[f32; 4]> {
         let clip: [DVec4; 8] = std::array::from_fn(|corner| {
             let at = |axis: usize| f64::from(if corner >> axis & 1 == 0 { lo[axis] } else { hi[axis] });
             self.precise * DVec4::new(at(0), at(1), at(2), 1.0)
@@ -228,6 +239,25 @@ impl View {
             ((rect[2] * 0.5 + 0.5) * width) as f32, ((rect[3] * 0.5 + 0.5) * height) as f32,
         ])
     }
+}
+
+/// One clip coordinate of a box's eight corners.
+#[inline(always)]
+fn corners(center: f32, x: f32, y: f32, z: f32) -> [Vec4; 2] {
+    let face = Vec4::splat(center) + Vec4::new(-1.0, -1.0, 1.0, 1.0) * x + Vec4::new(-1.0, 1.0, -1.0, 1.0) * y;
+    [face - z, face + z]
+}
+
+#[inline(always)]
+fn ndc_range(position: [Vec4; 2], w: [Vec4; 2]) -> (f32, f32) {
+    let (a, b) = (position[0] / w[0], position[1] / w[1]);
+    (a.min(b).min_element(), a.max(b).max_element())
+}
+
+/// Zero where the distance is not positive.
+#[inline(always)]
+fn inverse(distance: Vec4) -> Vec4 {
+    Vec4::select(distance.cmpgt(Vec4::ZERO), distance.recip(), Vec4::ZERO)
 }
 
 struct Grid {
@@ -260,38 +290,36 @@ impl Grid {
 
     /// Mark the tiles a box can cover, each with the box's nearest depth there.
     fn add_box(&mut self, view: &View, (lo, hi): ([f32; 3], [f32; 3]), any_depth: bool) -> bool {
-        if !lo.iter().chain(&hi).all(|v| v.is_finite()) { return false; }
-        let lo = lo.map(|v| v - BOX_PADDING);
-        let hi = hi.map(|v| v + BOX_PADDING);
+        // The fourth lane stays neutral.
+        let padding = Vec4::new(BOX_PADDING, BOX_PADDING, BOX_PADDING, 0.0);
+        let (lo, hi) = (Vec4::new(lo[0], lo[1], lo[2], 0.0), Vec4::new(hi[0], hi[1], hi[2], 0.0));
+        if !lo.is_finite() || !hi.is_finite() { return false; }
+        let (lo, hi) = (lo - padding, hi + padding);
         let Some([x0, y0, x1, y1]) = view.screen_rect(lo, hi, self.width, self.height) else { return true; };
         let Some((left, right)) = tile_span(x0, x1, self.width) else { return true; };
         let Some((top, bottom)) = tile_span(y0, y1, self.height) else { return true; };
-        // One lane per axis; the fourth stays neutral. Outside a slab a ray
+        // One lane per axis. Outside a slab a ray
         // enters through its near side; inside, the box may start at the eye.
-        let [lo, hi] = [lo, hi].map(|[x, y, z]| Vec4::new(x, y, z, 0.0) - view.eye);
-        let inverse = |distance: Vec4| Vec4::select(distance.cmpgt(Vec4::ZERO), distance.recip(), Vec4::ZERO);
+        let (lo, hi) = (lo - view.eye, hi - view.eye);
         let (above, below) = (inverse(lo), inverse(-hi));
         let (leave_above, leave_below) = (inverse(hi), inverse(-lo));
         let outside = lo.cmpgt(Vec4::ZERO) | hi.cmplt(Vec4::ZERO);
-        // Ray direction at tile centers, and how far it strays inside a tile.
-        let (to_x, to_y) = (2.0 / self.width as f32, 2.0 / self.height as f32);
-        let half = TILE as f32 * 0.5;
-        let reach = (view.right.abs() * to_x + view.up.abs() * to_y) * (half + PIXEL_PADDING);
-        let origin = view.forward + view.right * (half * to_x - 1.0) + view.up * (1.0 - half * to_y);
-        let (step_x, step_y) = (view.right * (TILE as f32 * to_x), view.up * (TILE as f32 * -to_y));
+        let (origin, reach, step_x, step_y) = (view.origin, view.reach, view.step_x, view.step_y);
         // Every bound is linear in the direction.
         let (near_scale, near_offset) = (above - below, Vec4::select(outside, reach * (above + below), Vec4::INFINITY));
         let (far_above, far_below) = (-reach * leave_above, -reach * leave_below);
         for row in top..=bottom {
             let start = origin + step_y * row as f32;
             let first = (row * self.columns) as usize;
-            for column in left..=right {
+            let tiles = &mut self.nearest[first + left as usize..=first + right as usize];
+            for (column, tile) in (left..=right).zip(tiles) {
                 let direction = start + step_x * column as f32;
                 let near = (direction * near_scale + near_offset).min_element() * (1.0 + DEPTH_SLACK);
                 let far = (direction * leave_above + far_above).max(far_below - direction * leave_below).max_element();
-                if near <= 0.0 || near < far { continue; }
-                let tile = &mut self.nearest[first + column as usize];
-                *tile = tile.max(if any_depth { f32::INFINITY } else { near });
+                // No branches: whether a box reaches a tile is unpredictable.
+                let reached = if any_depth { f32::INFINITY } else { near };
+                let reached = if (near > 0.0) & (near >= far) { reached } else { 0.0 };
+                *tile = if reached > *tile { reached } else { *tile };
             }
         }
         true
@@ -313,6 +341,7 @@ impl Grid {
 }
 
 /// Inclusive tile range of a pixel interval, or None if it is off screen.
+#[inline]
 fn tile_span(from: f32, to: f32, size: u32) -> Option<(u32, u32)> {
     let (from, to) = (from - PIXEL_PADDING, to + PIXEL_PADDING);
     if to < 0.0 || from >= size as f32 { return None; }

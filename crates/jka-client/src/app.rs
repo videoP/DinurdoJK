@@ -153,7 +153,7 @@ mod egui_race_ghosts;
 mod egui_settings;
 mod egui_strafe_trails;
 mod egui_telemarks;
-mod egui_theme;
+use jka_menu::theme as egui_theme;
 mod egui_trace_menu;
 mod frontend;
 mod jk2_demo_browser;

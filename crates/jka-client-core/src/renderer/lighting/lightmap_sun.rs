@@ -445,6 +445,84 @@ fn static_vertex_sky_receiver(
             || additive_sky_stage)
 }
 
+/// GPU vertex, its source vertex, shading normal and "physical" (fully relit) flag of every static
+/// receiver without a lightmap that `key` lights.
+fn vertex_sky_receivers(
+    geometry: &Geometry, key: &Key, lamps_only: bool, excluded: &dyn Fn(&[[f32; 3]]) -> bool,
+) -> Vec<(u32, (usize, Vec3, bool))> {
+    let lightmap_lit_ranges: std::collections::BTreeSet<(u32, u32)> = geometry.batches.iter()
+        .flat_map(|batch| std::iter::once(batch).chain(batch.additive_companions.iter()))
+        .filter(|batch| batch.modulate_lightmap || batch.texture_is_lightmap || batch.lightstyle_slot != 0)
+        .map(|batch| (batch.vertices.start, batch.vertices.end))
+        .collect();
+    let mut positions = std::collections::BTreeMap::<usize, (Vec3, bool)>::new();
+    for (batch_index, batch) in geometry.batches.iter().enumerate() {
+        let range = (batch.vertices.start, batch.vertices.end);
+        let lightmap_lit = batch.lightstyle_slot != 0 || lightmap_lit_ranges.contains(&range);
+        // World stage lists include all siblings, so an unused BSP page
+        // must not veto vertex RGB. Inline models currently retain only
+        // selected bake stages; keep their old conservative eligibility
+        // until their complete sibling stage lists are available here.
+        let world_or_compiled_vertex = batch_index < geometry.world_batch_count
+            || (batch.vertex_lit && batch.lightmap.is_none());
+        if !static_vertex_sky_receiver(
+            geometry.model_materials[batch_index], key.models,
+            batch.rgb_gen, batch.pipeline.class,
+            batch.baked_sky_additive_stage() && batch.additive_companions.iter()
+                .all(crate::scene::DrawBatch::baked_sky_additive_stage),
+            lightmap_lit, world_or_compiled_vertex,
+        ) {
+            continue;
+        }
+        // Physical cached RGB is limited to genuine static vertex-only opaque/masked
+        // receivers. Inline movers and legacy additive sky stages retain their old path.
+        // A sky-only key with no directional bake is Realtime; its
+        // genuine static vertex receivers also need independent diffuse RGB.
+        let physical = (key.cached_texel != 0 || lamps_only || (key.sky == 2 && !key.bake_sun))
+            && batch_index < geometry.world_batch_count
+            && batch.vertex_lit && batch.lightmap.is_none()
+            && matches!(batch.rgb_gen, jka_assets::shader::RgbGen::Vertex | jka_assets::shader::RgbGen::ExactVertex)
+            && batch.pipeline.blend == scene::BlendMode::Opaque
+            && matches!(batch.pipeline.class, DrawClass::Opaque | DrawClass::Mask);
+        if !physical && key.sky != 2 { continue; }
+        for (tri_index, triangle) in geometry.vertices
+            [batch.vertices.start as usize..batch.vertices.end as usize]
+            .chunks_exact(3).enumerate()
+        {
+            let p = [
+                Vec3::from_array(triangle[0].position),
+                Vec3::from_array(triangle[1].position),
+                Vec3::from_array(triangle[2].position),
+            ];
+            if excluded(&[p[0].to_array(), p[1].to_array(), p[2].to_array()]) { continue; }
+            let mut normal = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+            let authored = triangle.iter().fold(Vec3::ZERO, |sum, v| sum + Vec3::from_array(v.normal));
+            if normal.dot(authored) < 0.0 { normal = -normal; }
+            if normal.length_squared() < 0.5 { normal = authored.normalize_or_zero(); }
+            for corner in 0..3 {
+                let index = batch.vertices.start as usize + tri_index * 3 + corner;
+                // Preserve authored smooth patch/model normals. The face
+                // normal is only a fallback for invalid vertex data.
+                let authored = Vec3::from_array(triangle[corner].normal).normalize_or_zero();
+                let shading = if authored.is_finite() && authored.length_squared() > 0.5 {
+                    authored
+                } else { normal };
+                positions.entry(index).and_modify(|entry| entry.1 |= physical).or_insert((shading, physical));
+            }
+        }
+    }
+    // The upload interns identical vertices. Trace each actual GPU receiver once.
+    let mut unique = std::collections::BTreeMap::new();
+    for (source_index, (normal, physical)) in positions {
+        let gpu_index = geometry.vertex_gpu_indices[source_index];
+        if gpu_index == u32::MAX { continue; }
+        unique.entry(gpu_index).and_modify(|entry: &mut (usize, Vec3, bool)| {
+            if physical && !entry.2 { *entry = (source_index, normal, physical); }
+        }).or_insert((source_index, normal, physical));
+    }
+    unique.into_iter().collect()
+}
+
 /// Valid bit 31, octahedral normal (2 x 10 bits), ambient sky visibility
 /// (6 bits), and direct-light visibility (5 bits). Mode 1 stores both at 1;
 /// mode 2 traces the two independent geometric visibility terms per luxel.
@@ -2737,77 +2815,7 @@ fn trace_reusing(geometry: &Geometry, key: &Key, cancel: &AtomicBool, progress: 
     // Live without sky light: vertex-lit props still need the traced lamps.
     let lamps_only = key.sky == 0 && !key.bake_sun && !key.locals.is_empty();
     let vertex_sky: Vec<VertexSkySample> = if key.sky == 2 || key.cached_texel != 0 || lamps_only {
-        let lightmap_lit_ranges: std::collections::BTreeSet<(u32, u32)> = geometry.batches.iter()
-            .flat_map(|batch| std::iter::once(batch).chain(batch.additive_companions.iter()))
-            .filter(|batch| batch.modulate_lightmap || batch.texture_is_lightmap || batch.lightstyle_slot != 0)
-            .map(|batch| (batch.vertices.start, batch.vertices.end))
-            .collect();
-        let mut positions = std::collections::BTreeMap::<usize, (Vec3, bool)>::new();
-        for (batch_index, batch) in geometry.batches.iter().enumerate() {
-            let range = (batch.vertices.start, batch.vertices.end);
-            let lightmap_lit = batch.lightstyle_slot != 0 || lightmap_lit_ranges.contains(&range);
-            // World stage lists include all siblings, so an unused BSP page
-            // must not veto vertex RGB. Inline models currently retain only
-            // selected bake stages; keep their old conservative eligibility
-            // until their complete sibling stage lists are available here.
-            let world_or_compiled_vertex = batch_index < geometry.world_batch_count
-                || (batch.vertex_lit && batch.lightmap.is_none());
-            if !static_vertex_sky_receiver(
-                geometry.model_materials[batch_index], key.models,
-                batch.rgb_gen, batch.pipeline.class,
-                batch.baked_sky_additive_stage() && batch.additive_companions.iter()
-                    .all(crate::scene::DrawBatch::baked_sky_additive_stage),
-                lightmap_lit, world_or_compiled_vertex,
-            ) {
-                continue;
-            }
-            // Physical cached RGB is limited to genuine static vertex-only opaque/masked
-            // receivers. Inline movers and legacy additive sky stages retain their old path.
-            // A sky-only key with no directional bake is Realtime; its
-            // genuine static vertex receivers also need independent diffuse RGB.
-            let physical = (key.cached_texel != 0 || lamps_only || (key.sky == 2 && !key.bake_sun))
-                && batch_index < geometry.world_batch_count
-                && batch.vertex_lit && batch.lightmap.is_none()
-                && matches!(batch.rgb_gen, jka_assets::shader::RgbGen::Vertex | jka_assets::shader::RgbGen::ExactVertex)
-                && batch.pipeline.blend == scene::BlendMode::Opaque
-                && matches!(batch.pipeline.class, DrawClass::Opaque | DrawClass::Mask);
-            if !physical && key.sky != 2 { continue; }
-            for (tri_index, triangle) in geometry.vertices
-                [batch.vertices.start as usize..batch.vertices.end as usize]
-                .chunks_exact(3).enumerate()
-            {
-                let p = [
-                    Vec3::from_array(triangle[0].position),
-                    Vec3::from_array(triangle[1].position),
-                    Vec3::from_array(triangle[2].position),
-                ];
-                if scope.is_some_and(|s|!s.includes(&[p[0].to_array(),p[1].to_array(),p[2].to_array()])) {continue;}
-                let mut normal = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
-                let authored = triangle.iter().fold(Vec3::ZERO, |sum, v| sum + Vec3::from_array(v.normal));
-                if normal.dot(authored) < 0.0 { normal = -normal; }
-                if normal.length_squared() < 0.5 { normal = authored.normalize_or_zero(); }
-                for corner in 0..3 {
-                    let index = batch.vertices.start as usize + tri_index * 3 + corner;
-                    // Preserve authored smooth patch/model normals. The face
-                    // normal is only a fallback for invalid vertex data.
-                    let authored = Vec3::from_array(triangle[corner].normal).normalize_or_zero();
-                    let shading = if authored.is_finite() && authored.length_squared() > 0.5 {
-                        authored
-                    } else { normal };
-                    positions.entry(index).and_modify(|entry| entry.1 |= physical).or_insert((shading, physical));
-                }
-            }
-        }
-        // The upload interns identical vertices. Trace each actual GPU receiver once.
-        let mut unique = std::collections::BTreeMap::new();
-        for (source_index, (normal, physical)) in positions {
-            let gpu_index = geometry.vertex_gpu_indices[source_index];
-            if gpu_index == u32::MAX { continue; }
-            unique.entry(gpu_index).and_modify(|entry: &mut (usize, Vec3, bool)| {
-                if physical && !entry.2 { *entry = (source_index, normal, physical); }
-            }).or_insert((source_index, normal, physical));
-        }
-        let unique: Vec<(u32, (usize, Vec3, bool))> = unique.into_iter().collect();
+        let unique = vertex_sky_receivers(geometry, key, lamps_only, &|p| scope.is_some_and(|s| !s.includes(p)));
         let rays: usize = if key.cached_texel != 0 {128} else {16};
         // Static receiver identity for the vertex disk caches. Lamp scalars and
         // the sky record are cached separately: a light-strength or category

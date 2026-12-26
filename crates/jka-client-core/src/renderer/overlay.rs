@@ -281,7 +281,7 @@ impl UiExtImageLoader {
             // Packing is off-thread and only runs after the image set changes.
             let (atlas, uvs) = assemble_native_icon_atlas(images, max_texture_size);
             let mut shader_stages = Vec::new();
-            let mut stage_resolver: Option<Box<dyn crate::cgame_shared::FxMaterialResolver>> = None;
+            let mut stage_resolver: Option<Box<dyn crate::fx::FxMaterialResolver>> = None;
             for (index, &authored) in shader_flags.iter().enumerate() {
                 if !authored { continue; }
                 let name = &wanted[index];
@@ -289,7 +289,7 @@ impl UiExtImageLoader {
                     if stage_resolver.is_none() {
                         stage_resolver = AssetSearchPath::open_game_as(&base, game.as_deref(), jk2_version)
                             .ok().and_then(|assets|
-                                crate::cgame_shared::new_fx_material_resolver(assets).ok());
+                                crate::fx::new_fx_material_resolver(assets).ok());
                     }
                     let stages = stage_resolver.as_mut()
                         .and_then(|resolver| resolver.fx_material_stages_if_present(name))
@@ -673,7 +673,7 @@ impl Renderer {
             let Ok(assets) = AssetSearchPath::open_game(
                 &self.base, self.detail_texture_game.as_deref(),
             ) else { return; };
-            match crate::cgame_shared::new_fx_material_resolver(assets) {
+            match crate::fx::new_fx_material_resolver(assets) {
                 Ok(resolver) => self.enemy_icon_resolver = Some(resolver),
                 Err(error) => {
                     eprintln!("Enemy icon shader library: {error}");
@@ -1958,7 +1958,7 @@ impl Renderer {
                     let Ok(assets) = AssetSearchPath::open_game(
                         &self.base, self.detail_texture_game.as_deref(),
                     ) else { continue; };
-                    match crate::cgame_shared::new_fx_material_resolver(assets) {
+                    match crate::fx::new_fx_material_resolver(assets) {
                         Ok(resolver) => self.ui_icon_shader_resolver = Some(resolver),
                         Err(error) => { eprintln!("HUD shader resolver: {error}"); continue; }
                     }

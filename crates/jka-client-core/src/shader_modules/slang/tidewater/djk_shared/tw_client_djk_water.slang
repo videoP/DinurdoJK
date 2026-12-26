@@ -107,7 +107,7 @@ float3 twEnvRadianceAtMip(float3 direction, float mipIn) {
 	float mip = clamp(mipIn, TW_CUBEUV_M0, twEnv.maxMip);
 	float mipF = frac(mip);
 	float mipInt = floor(mip);
-	// frame.envIntensity: atlas units to the scene domain (1 unless the Ponlai frame grade).
+	// frame.envIntensity: atlas units to the scene domain (1).
 	float3 color0 = twCubeUvBilinear(direction, mipInt) * frame.envIntensity;
 	if (mipF == 0.0) { return color0; }
 	float3 color1 = twCubeUvBilinear(direction, mipInt + 1.0) * frame.envIntensity;

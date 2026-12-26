@@ -7,12 +7,12 @@ use std::thread::{Builder, JoinHandle};
 use std::time::Instant;
 
 /// A running block.
-pub(super) struct StartupJob<T> {
+pub struct StartupJob<T> {
     name: &'static str,
     thread: JoinHandle<(T, f64)>,
 }
 
-pub(super) fn start<T: Send + 'static>(
+pub fn start<T: Send + 'static>(
     name: &'static str, work: impl FnOnce() -> T + Send + 'static,
 ) -> StartupJob<T> {
     // Renderer parts are built by value; the size is only reserved.
@@ -28,7 +28,7 @@ pub(super) fn start<T: Send + 'static>(
 
 impl<T> StartupJob<T> {
     /// Waits for the block and notes what it took.
-    pub(super) fn join(self, times: &mut Vec<(&'static str, f64)>) -> T {
+    pub fn join(self, times: &mut Vec<(&'static str, f64)>) -> T {
         let (value, ms) = self.thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         times.push((self.name, ms));
         value
@@ -36,7 +36,7 @@ impl<T> StartupJob<T> {
 }
 
 /// Runs both at once and returns their results.
-pub(crate) fn both<A, B: Send>(here: impl FnOnce() -> A, beside: impl FnOnce() -> B + Send) -> (A, B) {
+pub fn both<A, B: Send>(here: impl FnOnce() -> A, beside: impl FnOnce() -> B + Send) -> (A, B) {
     std::thread::scope(|scope| {
         let beside = Builder::new().name("startup-beside".into()).spawn_scoped(scope, beside)
             .expect("spawn startup worker");

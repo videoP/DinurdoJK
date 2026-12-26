@@ -241,11 +241,14 @@ impl App {
         v.wind_visuals = d.wind_visuals;
         v.rain_glass = d.rain_glass;
         v.rain_surface_beads = d.rain_surface_beads;
+        v.rain_splash = d.rain_splash;
+        v.rain_water_ripples = d.rain_water_ripples;
         v.rain_grade = d.rain_grade;
         v.puddle_quality = d.puddle_quality;
         v.puddle_scatter = d.puddle_scatter;
         v.snow_cloud_color = d.snow_cloud_color;
         v.acid_rain_color = d.acid_rain_color;
+        v.rain_fog = d.rain_fog;
         v.acid_rain_fog = d.acid_rain_fog;
         v.acid_rain_fumes = d.acid_rain_fumes;
         v.snow_flake_batch = d.snow_flake_batch;

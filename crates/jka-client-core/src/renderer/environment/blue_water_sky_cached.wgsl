@@ -6,10 +6,10 @@
 
 // Cached Blue Water sky through JKA's BSP sky admission, including portals.
 // Each face is independent (JKA-style mixed resolution). Direction comes
-// from inverse VP, not sky polygon positions, so portal camera turns stay exact.
+// from the camera ray matrix, including for portal views.
 struct CachedSkyCamera {
     view_projection: mat4x4<f32>,
-    inverse_view_projection: mat4x4<f32>,
+    clip_to_ray: mat4x4<f32>,
     viewport: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> host: CachedSkyCamera;
@@ -53,17 +53,25 @@ fn sample_sky_faces(direction: vec3<f32>) -> vec3<f32> {
     }
     return textureSampleLevel(sky_faces, sky_sampler, uv * 0.5 + 0.5, layer, 0.0).rgb;
 }
-@vertex fn sky_mask(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+struct SkyMaskOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) ray: vec3<f32>,
+}
+// Instance zero masks to BSP polygons. One covers the far plane once.
+@vertex fn sky_mask(@location(0) position: vec3<f32>, @builtin(vertex_index) vertex: u32,
+                    @builtin(instance_index) instance: u32) -> SkyMaskOut {
     var clip = host.view_projection * vec4<f32>(position, 1.0);
     clip.z = 0.0;
-    return clip;
+    if instance == 1u {
+        clip = vec4<f32>(select(-1.0, 3.0, vertex == 1u), select(-1.0, 3.0, vertex == 2u), 0.0, 1.0);
+    }
+    var result: SkyMaskOut;
+    result.clip = clip;
+    result.ray = (host.clip_to_ray * clip).xyz;
+    return result;
 }
-@fragment fn sky_color(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
-    let ndc = vec2<f32>(2.0 * pixel.x / host.viewport.x - 1.0,
-                        1.0 - 2.0 * pixel.y / host.viewport.y);
-    let a = host.inverse_view_projection * vec4<f32>(ndc, 0.75, 1.0);
-    let b = host.inverse_view_projection * vec4<f32>(ndc, 0.25, 1.0);
-    let direction = normalize(b.xyz / b.w - a.xyz / a.w);
+@fragment fn sky_color(@builtin(position) pixel: vec4<f32>, @location(0) ray: vec3<f32>) -> @location(0) vec4<f32> {
+    let direction = normalize(ray);
 #ifdef SKY_LIVE
     // Live while the sky time changes (slider held, r_skyTimeScale): the bake's
     // exact per-direction radiance (blue_water_sky_cube.wgsl), from the live sky.

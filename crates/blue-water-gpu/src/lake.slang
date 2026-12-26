@@ -189,6 +189,9 @@ static const float CUBEUV_MIN_TILE_SIZE = 16.0;
 [[vk::binding(0, 2)]] Texture2D<float4> sky_atlas : register(t0, space2);
 [[vk::binding(1, 2)]] SamplerState sky_sampler : register(s1, space2);
 [[vk::binding(2, 2)]] ConstantBuffer<SkyEnvironment> sky_env : register(b2, space2);
+// tw_water_grade.slang
+[[vk::binding(3, 2)]] ConstantBuffer<DjkWaterGrade> water_grade : register(b3, space2);
+[[vk::binding(4, 2)]] Texture3D<float4> water_grade_lut : register(t4, space2);
 static const float PI = 3.141592653589793;
 static const float COARSE_RISE = 10.0;
 static const float COARSE_SHARE = 0.03;
@@ -1236,7 +1239,9 @@ if (!jka_water_contains(input.world.xz)) { discard; }
         water = lerp(water, foam_light, saturate(ninja.z));
     }
     if (lake.offset.z > 0.5) { water = aerial_apply(water, input.world); }
-    return float4(water, 1.0);
+    // The ungraded map shows through what the fog, the mirror and the foam leave of the refraction.
+    let seen = (1.0 - dot(fog_color_mix, float3(1.0 / 3.0))) * (1.0 - fresnel) * (1.0 - saturate(ninja.z)) * (1.0 - shelf);
+    return float4(djkWaterGrade(water, float3(0.0), 1.0 - seen, sky_sampler), 1.0);
 }
 bool jka_water_is_admitted_exterior(float2 grid) {
 let p = grid * jka_boundary.scale.x;

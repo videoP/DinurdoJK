@@ -264,7 +264,6 @@ impl Renderer {
         }
         self.rebuild_weather_surface_receiver_bind_group();
         self.rebuild_post_bind_group();
-        self.rebuild_rain_haze_mask_bind_group();
         self.rebuild_world_froxel_bind_group();
     }
 
@@ -281,7 +280,6 @@ impl Renderer {
             &self.lighting_settings_buffer,
             &world.local_shadows.cube_view,
             &world.local_shadows.sampler,
-            self.weather.rain.collision_view(),
             &self.weather.rain.gpu.wind_noise_view,
             &self.weather.rain.gpu.wind_noise_sampler,
             self.ninja_snow_volume.open_sky_view().unwrap_or(&self.weather.fog.resources.no_open_sky),
@@ -508,17 +506,58 @@ impl Renderer {
             .ensure_render_pipelines(&mut self.pipeline_jobs, &self.device);
         self.ensure_weather_occlusion();
         let sun = self.active_sun();
+        let world = self.world.as_ref();
+        self.weather.rain.lake_active = self.ocean_enabled && self.ocean_settings.backend == 3;
+        self.weather.rain.update_contacts(
+            &self.queue,
+            [camera.position.x, camera.position.z],
+            world.is_some_and(|w| !w.inline_models.is_empty()),
+            |min, cells| {
+                let Some(world) = world else { return; };
+                let span = weather::field::CONTACT_SIDE as f32 * weather::field::CONTACT_STEP;
+                for model in &world.inline_models {
+                    let Some(pose) = model.uploaded.unwrap_or_else(|| {
+                        Some(crate::renderer::InlineModelInstance::compiled(model.model))
+                    }) else { continue; };
+                    if pose.is_portal_entity { continue; }
+                    let mut previous = None;
+                    for &index in &model.coarse_batches {
+                        let batch = &world.coarse_batches[index];
+                        let source = &batch.source;
+                        if !(matches!(source.pipeline.class, scene::DrawClass::Opaque | scene::DrawClass::Mask)
+                            || source.water || source.glass_primary)
+                            || batch.bounds_max[0] < min[0] || batch.bounds_min[0] > min[0] + span
+                            || batch.bounds_max[2] < min[1] || batch.bounds_min[2] > min[1] + span {
+                            continue;
+                        }
+                        // Multiple material stages can share the same triangle list.
+                        if previous.as_ref() == Some(&source.vertices) { continue; }
+                        previous = Some(source.vertices.clone());
+                        let Some(start) = source.vertices.start.checked_sub(model.source_vertex_start) else { continue; };
+                        let start = start as usize;
+                        let Some(vertices) = model.base.get(start..start + source.vertices.len()) else { continue; };
+                        for tri in vertices.chunks_exact(3) {
+                            let points = [0, 1, 2].map(|i| {
+                                let [x, y, z] = pose.transform_point(tri[i].position);
+                                [x, -z, y]
+                            });
+                            weather::field::rasterize_rain_contact(min, cells, points);
+                        }
+                    }
+                }
+            },
+        );
         self.weather.rain.prepare_frame(
             &self.queue,
             camera,
             frame_time,
             self.previous_frame_time,
-            self.targets.render_size.0,
             self.targets.render_size.1,
             self.weather_wind,
+            sun.direction,
             sun.color,
             sun.intensity,
-            // Rain only treats water as a surface when the GPU ocean is drawing it.
+            // Promoted ocean volumes supplement the authored water contact grid.
             if self.ocean_enabled {
                 &self.water_boxes
             } else {

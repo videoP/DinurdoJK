@@ -5,6 +5,8 @@ pub(in crate::app) struct DemoGamestateProbe {
     pub(in crate::app) fs_game: Vec<u8>,
     pub(in crate::app) referenced_paks: Vec<i32>,
     pub(in crate::app) map_name: String,
+    /// Sub-BSPs the gamestate registers, for a map request sent before the CGame exists.
+    pub(in crate::app) sub_bsp_names: Result<Vec<String>, String>,
 }
 
 /// Read only as far as the first gamestate, mirroring CL_PlayDemo_f's
@@ -52,7 +54,8 @@ pub(in crate::app) fn probe_demo_gamestate(bytes: &[u8]) -> Result<DemoGamestate
                             .get(&jka_protocol::session::CS_SYSTEMINFO)
                             .map(Vec::as_slice).unwrap_or_default(),
                     );
-                    return Ok(DemoGamestateProbe { fs_game, referenced_paks, map_name });
+                    let sub_bsp_names = crate::scene::server_bsp_names(&decoder.configstrings);
+                    return Ok(DemoGamestateProbe { fs_game, referenced_paks, map_name, sub_bsp_names });
                 }
                 _ => {}
             }

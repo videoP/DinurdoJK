@@ -8578,7 +8578,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -8824,15 +8823,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -9039,7 +9029,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -9285,15 +9274,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -9502,7 +9482,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -9748,15 +9727,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -9965,7 +9935,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -10211,15 +10180,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -10430,7 +10390,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -10676,15 +10635,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -10903,7 +10853,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -11156,15 +11105,6 @@
         },
         {
           "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
           "binding": 20,
           "name": "cloud_weather_texture",
           "type": "Texture2D<float4>",
@@ -11396,7 +11336,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -11649,15 +11588,6 @@
         },
         {
           "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
           "binding": 20,
           "name": "cloud_weather_texture",
           "type": "Texture2D<float4>",
@@ -11881,7 +11811,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -12127,15 +12056,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -12342,7 +12262,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -12588,15 +12507,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -12807,7 +12717,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -13059,15 +12968,6 @@
         },
         {
           "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
           "binding": 20,
           "name": "cloud_weather_texture",
           "type": "Texture2D<float4>",
@@ -13275,7 +13175,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -13527,15 +13426,6 @@
         },
         {
           "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
           "binding": 20,
           "name": "cloud_weather_texture",
           "type": "Texture2D<float4>",
@@ -13743,7 +13633,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -13991,15 +13880,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -14212,7 +14092,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -14464,15 +14343,6 @@
         },
         {
           "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
           "binding": 20,
           "name": "cloud_weather_texture",
           "type": "Texture2D<float4>",
@@ -14677,7 +14547,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -14923,15 +14792,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -15140,7 +15000,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -15386,15 +15245,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -15603,7 +15453,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -15849,15 +15698,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -16064,7 +15904,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -16310,15 +16149,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -16600,7 +16430,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -16848,15 +16677,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {
@@ -17140,7 +16960,6 @@
         "@group(0) @binding(16) var cloud_noise_sampler: sampler;",
         "@group(0) @binding(17) var cloud_transfer_texture: texture_2d<f32>;",
         "@group(0) @binding(18) var rain_occlusion_height: texture_2d<f32>;",
-        "@group(0) @binding(19) var rain_haze_mask: texture_2d<f32>;",
         "@group(0) @binding(20) var cloud_weather_texture: texture_2d<f32>;",
         "@group(0) @binding(21) var taa_motion_vectors: texture_2d<f32>;",
         "@group(0) @binding(22) var taa_depth: texture_depth_2d;",
@@ -17388,15 +17207,6 @@
           "type": "Texture2D<float4>",
           "wgsl_type": "texture_2d<f32>",
           "dxil_logical_register": "t18",
-          "dxil_logical_space": 0
-        },
-        {
-          "group": 0,
-          "binding": 19,
-          "name": "rain_haze_mask",
-          "type": "Texture2D<float4>",
-          "wgsl_type": "texture_2d<f32>",
-          "dxil_logical_register": "t19",
           "dxil_logical_space": 0
         },
         {

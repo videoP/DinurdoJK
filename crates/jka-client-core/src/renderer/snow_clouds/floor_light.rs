@@ -7,7 +7,7 @@ use crate::renderer::{environment::snow::spawn_snow_shell_job, textures::GpuImag
 use std::{collections::BTreeMap, ops::Range, sync::{mpsc, Arc}};
 use wgpu::util::DeviceExt;
 
-const SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/ground_fog_light.slang"));
+const SOURCE: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/ground_fog_light.slang"));
 const FLOOR_BINDINGS: &[u32] = &[0, 1, 2, 4];
 const SOFT_BINDINGS: &[u32] = &[0, 2, 3, 4, 5];
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;

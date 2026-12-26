@@ -29,8 +29,8 @@ use bytemuck::{Pod, Zeroable};
 use jka_river::river_ninja::{ActorKind, ActorSample, RiverBone, RIVER_BONE_COUNT};
 use std::sync::{mpsc, Arc};
 
-const SIM_SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/ground_fog_sim.slang"));
-const DRAW_SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/ground_fog.slang"));
+const SIM_SOURCE: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/ground_fog_sim.slang"));
+const DRAW_SOURCE: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/ground_fog.slang"));
 const MASK_BINDINGS: &[u32] = &[0, 1];
 const SIM_BINDINGS: &[u32] = &[0, 2, 3, 4, 5, 6];
 const BAKE_BINDINGS: &[u32] = &[2, 3, 4, 5, 6, 7];

@@ -5,7 +5,7 @@
 //! front of the dynamic indices sits one list with only the visible surfaces, in the presenter's draw
 //! order, so props sharing a texture still become one draw. Both live in the shared buffers because
 //! every model pass already draws ranges out of them.
-use super::types::{add_entity_dlights, sample_entity_base_light, EntityDlight, EntitySunRelight, EntityWeatherLight};
+use super::types::{add_entity_dlights, sample_entity_base_light, EntityDlight, EntityMapGrade, EntitySunRelight, EntityWeatherLight};
 use crate::renderer::{
     scene, DynamicModelVertex, EntityAmbientLightingMode, StaticPropFrame, StaticPropSet,
 };
@@ -26,6 +26,7 @@ pub(super) struct StaticPropLight<'a> {
     pub linear: bool,
     pub relight: Option<EntitySunRelight>,
     pub weather: Option<&'a EntityWeatherLight>,
+    pub map_grade: Option<EntityMapGrade>,
     pub dlights: &'a [EntityDlight],
 }
 
@@ -37,6 +38,7 @@ struct LightKey {
     linear: bool,
     relight: Option<EntitySunRelight>,
     weather: Option<EntityWeatherLight>,
+    map_grade: Option<EntityMapGrade>,
 }
 
 /// Surfaces lit alike: one prop's, normally.
@@ -309,6 +311,7 @@ impl StaticPropBuffer {
             // A grid that already carries the relit probes ignores this; its stamp covers them.
             relight: light.relight.filter(|_| light.grid.is_some_and(|grid| !grid.sun_relight_cached())),
             weather: light.weather.cloned(),
+            map_grade: light.map_grade,
         };
         let key_changed = self.key.as_ref() != Some(&key);
         if key_changed {
@@ -334,7 +337,7 @@ impl StaticPropBuffer {
         let source = light.grid.zip(group.origin).filter(|_| lit);
         if group.base_serial != key_serial {
             group.base_serial = key_serial;
-            group.base = source.and_then(|(grid, origin)| sample_entity_base_light(grid, origin, light.relight, light.weather));
+            group.base = source.and_then(|(grid, origin)| sample_entity_base_light(grid, origin, light.relight, light.weather, light.map_grade.as_ref()));
         }
         group.light_serial = light_serial;
         group.light = group.base;

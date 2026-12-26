@@ -114,6 +114,19 @@ fn write_baseline_delta(
 use super::{Decoder, Event, Snapshot, Version};
 use crate::commands::info_value;
 
+/// Map named by the recording's first gamestate, read without the rest of it.
+pub fn first_map_name(bytes: &[u8]) -> Option<String> {
+    let mut records = crate::demo::DemoReader::new(bytes);
+    let mut decoder = Decoder::new();
+    while let Some(record) = records.next_record().ok()? {
+        let packet = decoder.parse_packet(record.sequence, &record.payload).ok()?;
+        if packet.events.iter().any(|event| matches!(event, Event::Gamestate)) {
+            return decoder.map_name();
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct Segment {
     pub version: Version,

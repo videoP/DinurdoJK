@@ -15,9 +15,7 @@ struct FroxelSettings {
     float4 sun_color_intensity;
     float4 fog_params;
     float4 fog_color_anisotropy;
-    float4 rain_params;
-    float4 rain_occlusion;
-    float4 rain_wind;
+    float4 weather_wind;
     float4x4 shadow_view_proj[4];
     float4 split_depths;
     float4 shadow_params;
@@ -73,8 +71,6 @@ static const float LOCAL_SHADOW_NEAR = 4.0;
 
 static const float JKA_TO_GODOT_METERS = 1.0 / 64.0;
 
-static const float PRECIPITATION_HAZE_HEIGHT = 1200.0;
-
 [[vk::binding(0, 0)]] ConstantBuffer<FroxelSettings> settings : register(b0, space0);
 
 [[vk::binding(1, 0)]] RWStructuredBuffer<float4> integrated_fog : register(u1, space0);
@@ -97,7 +93,6 @@ uint djk_length_light_clusters() { uint n, stride; light_clusters.GetDimensions(
 
 [[vk::binding(7, 0)]] SamplerComparisonState local_shadow_sampler : register(s7, space0);
 
-[[vk::binding(8, 0)]] Texture2D<float4> rain_occlusion_height : register(t8, space0);
 
 [[vk::binding(9, 0)]] Texture2D<float4> wind_noise : register(t9, space0);
 
@@ -125,13 +120,7 @@ float local_light_attenuation(PointLight light, float distance_to_light);
 
 float emitter_visibility(PointLight light, float3 direction_to_light);
 
-float precipitation_exposure(float3 world);
-
-float weather_air_exposure(float3 world);
-
 float2 weather_wind_offset_jka(float time);
-
-float rain_gust_strength(float3 world);
 
 float open_air(float3 ray, float near, float far);
 
@@ -140,10 +129,6 @@ float fog_wind_density(float3 world);
 float2 fog_ray_box(float3 origin, float3 ray, float3 mins, float3 maxs);
 
 float4 local_fog_segment(float3 ray, float near, float far);
-
-float rain_segment_extinction(float3 world, float midpoint_depth, float segment_length, float remaining_optical_depth);
-
-float rain_max_optical_depth();
 
 
 
@@ -316,60 +301,8 @@ if ((light.shadow.w >= 0.5 && light.emitter.w > 2.5)) {
 }
 
 
-float precipitation_exposure(float3 world) {
-if ((settings.rain_params.x <= 0.5)) {
-        return 0.0;
-    }
-    return weather_air_exposure(world);
-}
-
-
-float weather_air_exposure(float3 world) {
-if ((settings.rain_occlusion.z <= 0.0 || settings.rain_occlusion.w <= 0.0)) {
-        return 1.0;
-    }
-    let dimensions_u = textureDimensions(rain_occlusion_height, 0);
-    if ((dimensions_u.x == 0u || dimensions_u.y == 0u)) {
-        return 1.0;
-    }
-    let dimensions = float2(float(dimensions_u.x), float(dimensions_u.y));
-    let uv = (world.xz - settings.rain_occlusion.xy) * settings.rain_occlusion.zw;
-    if ((any(uv <= float2(0.0)) || any(uv >= float2(1.0)))) {
-        return 1.0;
-    }
-    let pixel_f = uv * dimensions;
-    let pixel = int2(
-        clamp(int(pixel_f.x), 0, int(dimensions_u.x) - 1),
-        clamp(int(pixel_f.y), 0, int(dimensions_u.y) - 1)
-    );
-    let cover_y = textureLoad(rain_occlusion_height, pixel, 0).x;
-    if ((cover_y <= -1.0e19)) {
-        return 1.0;
-    }
-    
-    
-    let shelter = smoothstep(6.0, 30.0, cover_y - world.y);
-    return 1.0 - shelter;
-}
-
-
 float2 weather_wind_offset_jka(float time) {
-return settings.rain_wind.xy * time;
-}
-
-
-float rain_gust_strength(float3 world) {
-let root_m = world.xz * JKA_TO_GODOT_METERS;
-    let advected_root = root_m
-        - weather_wind_offset_jka(settings.camera_pos_time.w) * JKA_TO_GODOT_METERS;
-    let strength_noise = textureSampleLevel(
-        wind_noise,
-        wind_noise_sampler,
-        advected_root * 0.025,
-        0.0
-    ).x;
-    var strength = lerp(0.25, 1.0, strength_noise);
-    return strength * strength;
+return settings.weather_wind.xy * time;
 }
 
 
@@ -397,7 +330,7 @@ let cell = settings.sky_min.w;
 
 
 float fog_wind_density(float3 world) {
-let wind_speed = length(settings.rain_wind.xy);
+let wind_speed = length(settings.weather_wind.xy);
     if ((wind_speed <= 0.001)) {
         return 1.0;
     }
@@ -460,58 +393,6 @@ if ((settings.local_fog_count.x == 0u)) { return float4(0.0); }
         result += float4(fog.color_depth.rgb * tau, tau);
     }
     return result;
-}
-
-
-float rain_segment_extinction(float3 world, float midpoint_depth, float segment_length, float remaining_optical_depth) {
-if ((settings.rain_params.x <= 0.5 || remaining_optical_depth <= 0.0)) {
-        return 0.0;
-    }
-    let intensity = clamp(settings.rain_params.y, 0.0, 1.0);
-    let haze_strength = clamp(settings.rain_params.z, 0.0, 1.0);
-    if ((haze_strength <= 0.001)) {
-        return 0.0;
-    }
-    let heavy = smoothstep(0.72, 1.0, intensity);
-    let haze_start = lerp(768.0, 620.0, heavy);
-    
-    
-    let distance_ramp = smoothstep(haze_start - 160.0, haze_start + 220.0, midpoint_depth);
-    if ((distance_ramp <= 0.001)) {
-        return 0.0;
-    }
-    let exposure = precipitation_exposure(world);
-    if ((exposure <= 0.001)) {
-        return 0.0;
-    }
-    let base_density = lerp(0.000110, 0.000335, intensity)
-        * lerp(1.0, 1.34, heavy)
-        * haze_strength;
-    let gust = rain_gust_strength(world);
-    
-    
-    
-    let gust_density = lerp(0.82, 1.18, gust);
-    let raw = base_density * distance_ramp * exposure * gust_density * segment_length;
-    return min(raw, remaining_optical_depth);
-}
-
-
-float rain_max_optical_depth() {
-if ((settings.rain_params.x <= 0.5)) {
-        return 0.0;
-    }
-    let intensity = clamp(settings.rain_params.y, 0.0, 1.0);
-    let haze_strength = clamp(settings.rain_params.z, 0.0, 1.0);
-    let heavy = smoothstep(0.72, 1.0, intensity);
-    
-    
-    let maximum = clamp(
-        lerp(0.31, 0.74, intensity) * lerp(1.0, 1.10, heavy) * haze_strength,
-        0.0,
-        0.94
-    );
-    return -log(max(1.0 - maximum, 1.0e-4));
 }
 
 
@@ -593,7 +474,6 @@ if ((gid.x >= FROXEL_X || gid.y >= FROXEL_Y)) {
     let camera_forward = world_ray(float2(0.5, 0.5));
     let ray_forward_scale = max(dot(ray, camera_forward), 0.0);
     
-    let air_light = settings.rain_wind.z;
 
     var transmittance = 1.0;
     var scattering = float3(0.0);
@@ -601,10 +481,7 @@ if ((gid.x >= FROXEL_X || gid.y >= FROXEL_Y)) {
     
     var sky_transmittance = 1.0;
     var sky_scattering = float3(0.0);
-    var sky_rain_optical_depth = 0.0;
     var previous_depth = FROXEL_NEAR;
-    var rain_optical_depth = 0.0;
-    let rain_optical_depth_limit = rain_max_optical_depth();
 
     for (var slice = 0u; slice < FROXEL_Z; slice = slice + 1u) {
         let current_depth = slice_edge(slice + 1u);
@@ -648,52 +525,27 @@ if ((gid.x >= FROXEL_X || gid.y >= FROXEL_Y)) {
 
         
         
-        let sky_height = exp(-max(ray.y, 0.0) * midpoint_depth / PRECIPITATION_HAZE_HEIGHT);
-        let rain_segment = rain_segment_extinction(
-            world,
-            midpoint_depth,
-            segment_length,
-            max(rain_optical_depth_limit - sky_rain_optical_depth, 0.0)
-        );
-        let rain_extinction = min(rain_segment, max(rain_optical_depth_limit - rain_optical_depth, 0.0));
-        rain_optical_depth += rain_extinction;
-        let sky_rain_extinction = rain_segment * sky_height;
-        sky_rain_optical_depth += sky_rain_extinction;
-        let extinction = fog_extinction + rain_extinction;
+        let extinction = fog_extinction;
         let step_transmittance = exp(-extinction);
 
         var direct_visibility = 1.0;
         if ((settings.sun_direction_enabled.w > 0.5)) {
             direct_visibility = shadow_visibility(world, midpoint_depth);
         }
-        let rain_color = lerp(
-            float3(0.39, 0.47, 0.57),
-            max(sun_color, float3(0.04)),
-            0.30
-        );
-        
-        
-        
-        
         var medium_color = fog_color;
-        var lit_color = fog_color;
         if ((extinction > 1.0e-7)) {
             medium_color = (
                 fog_color * max(fog_extinction - local_fog.w, 0.0)
                 + local_fog.rgb
-                + rain_color * rain_extinction
             ) / extinction;
-            lit_color = medium_color
-                - rain_color * rain_extinction
-                    * ((1.0 - air_light) / extinction);
         }
         
         
         
         
-        let ambient_scale = djk_select(0.28, 1.0, authored_depth > 0.001 || settings.rain_wind.w > 0.5);
-        let ambient_scatter = lit_color * ambient_scale;
-        let sun_scatter = lit_color * sun_color * phase * direct_visibility * (0.42 * sun_intensity);
+        let ambient_scale = djk_select(0.28, 1.0, authored_depth > 0.001 || settings.weather_wind.w > 0.5);
+        let ambient_scatter = medium_color * ambient_scale;
+        let sun_scatter = medium_color * sun_color * phase * direct_visibility * (0.42 * sun_intensity);
         let local_light = local_light_scattering(gid, world, midpoint_depth, ray, float3(1.0), g);
         let local_scatter = medium_color * local_light;
         let source = ambient_scatter + sun_scatter + local_scatter;
@@ -701,14 +553,12 @@ if ((gid.x >= FROXEL_X || gid.y >= FROXEL_Y)) {
         scattering += transmittance * integrated_step;
         transmittance *= step_transmittance;
 
-        let sky_extinction = sky_fog_extinction + sky_rain_extinction;
+        let sky_extinction = sky_fog_extinction;
         if ((sky_extinction > 1.0e-7)) {
             let sky_step = exp(-sky_extinction);
             let sky_fog = fog_color * sky_fog_extinction;
-            let sky_precipitation = rain_color * sky_rain_extinction;
             let sky_light = ambient_scale + sun_color * phase * direct_visibility * (0.42 * sun_intensity);
-            let sky_source = (sky_fog + sky_precipitation * air_light) * sky_light
-                + (sky_fog + sky_precipitation) * local_light;
+            let sky_source = sky_fog * (sky_light + local_light);
             sky_scattering += sky_transmittance * (sky_source / sky_extinction) * (1.0 - sky_step);
             sky_transmittance *= sky_step;
         }

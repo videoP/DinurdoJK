@@ -194,28 +194,6 @@ impl PhysicsMapMesh {
     }
 }
 
-/// The renderer resolves HUD and enemy-icon shader stages through the cgame
-/// entity presenter. The game layer installs its constructor once at startup.
-pub trait FxMaterialResolver: Send {
-    fn fx_material_stages_if_present(&mut self, shader_name: &str) -> Option<Vec<crate::fx::draw::FxMaterial>>;
-}
-
-pub type FxMaterialResolverFactory =
-    fn(jka_assets::pk3::AssetSearchPath) -> Result<Box<dyn FxMaterialResolver>, String>;
-
-static FX_MATERIAL_RESOLVER: std::sync::OnceLock<FxMaterialResolverFactory> = std::sync::OnceLock::new();
-
-pub fn install_fx_material_resolver(factory: FxMaterialResolverFactory) {
-    let _ = FX_MATERIAL_RESOLVER.set(factory);
-}
-
-pub fn new_fx_material_resolver(assets: jka_assets::pk3::AssetSearchPath) -> Result<Box<dyn FxMaterialResolver>, String> {
-    match FX_MATERIAL_RESOLVER.get() {
-        Some(factory) => factory(assets),
-        None => Err("no FX material resolver installed".to_owned()),
-    }
-}
-
 /// CG_WeaponSelectable against the predicted state.
 pub fn weapon_selectable(ps: &PlayerState, weapon: i32) -> bool {
     if weapon <= 0 {

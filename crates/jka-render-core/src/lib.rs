@@ -3,6 +3,8 @@
 //! entity light, color helpers and a log sink the client installs.
 
 pub mod camera;
+pub mod draw;
+pub mod effects;
 pub mod color;
 pub mod coordinates;
 pub mod light;

@@ -83,7 +83,9 @@ pub(in crate::app) struct PerfSample {
 
 pub(in crate::app) struct MapLoadingState {
     pub(in crate::app) request_id: u64,
-    started_at: Instant,
+    pub(in crate::app) started_at: Instant,
+    /// A JK2 recording is being converted; map work has not started.
+    pub(in crate::app) converting_demo: bool,
     pub(in crate::app) name: String,
     pub(in crate::app) sub_bsp_names: Vec<String>,
     pub(in crate::app) active_game_dir: Option<String>,
@@ -101,6 +103,7 @@ impl MapLoadingState {
         Self {
             request_id,
             started_at: Instant::now(),
+            converting_demo: false,
             name,
             sub_bsp_names: Vec::new(),
             active_game_dir: active_game.map(|path| path.display().to_string()),
@@ -349,6 +352,7 @@ impl MapLoadingState {
     }
 
     fn operation(&self) -> String {
+        if self.converting_demo { return "Converting JK2 demo...".to_owned(); }
         if self.preparation_finished {
             return "Uploading world resources + preparing shader pipelines...".to_owned();
         }
@@ -753,6 +757,16 @@ impl App {
         self.request_map_internal(source, MapLoadPurpose::Gameplay);
     }
 
+    /// Start a demo's map from its probed gamestate, beside the CGame build.
+    /// Returns the request id that also owns the CGame assets being prepared.
+    pub(in crate::app) fn request_demo_map(
+        &mut self, source: scene::MapSource, sub_bsp_names: Result<Vec<String>, String>,
+    ) -> u64 {
+        self.leave_render_studio_for_launch();
+        self.request_map_with_sub_bsps(source, MapLoadPurpose::Gameplay, sub_bsp_names);
+        self.latest_request_id
+    }
+
     pub(in crate::app) fn request_studio_demo_map(&mut self, source: scene::MapSource) {
         self.request_map_internal(source, MapLoadPurpose::StudioDemo);
     }
@@ -1118,6 +1132,22 @@ impl App {
         source: scene::MapSource,
         purpose: MapLoadPurpose,
     ) {
+        let sub_bsp_names = if purpose == MapLoadPurpose::FrontendBackground {
+            Ok(Vec::new())
+        } else {
+            self.server_sub_bsp_names_for(&source)
+        };
+        self.request_map_with_sub_bsps(source, purpose, sub_bsp_names);
+    }
+
+    /// `sub_bsp_names` come from the gamestate: a demo sends its map request
+    /// before the session that normally provides them exists.
+    fn request_map_with_sub_bsps(
+        &mut self,
+        source: scene::MapSource,
+        purpose: MapLoadPurpose,
+        sub_bsp_names: Result<Vec<String>, String>,
+    ) {
         if purpose != MapLoadPurpose::FrontendBackground {
             self.stop_menu_ambience();
             // Flow test emitters belong to one map session; a (re)load starts clean.
@@ -1133,15 +1163,11 @@ impl App {
         self.reset_shader_remap_ui();
         self.shader_remap_upload = false;
         self.shader_remap_dirty = false;
-        let sub_bsp_names = if purpose == MapLoadPurpose::FrontendBackground {
-            Vec::new()
-        } else {
-            match self.server_sub_bsp_names_for(&source) {
-                Ok(names) => names,
-                Err(error) => {
-                    self.push_console_line(format!("^1BSP instances: {error}"));
-                    return;
-                }
+        let sub_bsp_names = match sub_bsp_names {
+            Ok(names) => names,
+            Err(error) => {
+                self.push_console_line(format!("^1BSP instances: {error}"));
+                return;
             }
         };
         self.map_edit_preview_request_id = None;
@@ -1283,7 +1309,8 @@ impl App {
             self.render_command(RenderCommand::PrepareGameplayBlood);
         }
         self.local_cgame_prep = None;
-        // `MapPrepared` creates a local game when no session or connection owns the map.
+        // `MapPrepared` creates a local game when no session or connection owns the
+        // map; a demo requests its map just before building the session that will.
         if purpose == MapLoadPurpose::Gameplay && self.net.is_none()
             && self.game_session.as_ref().is_none_or(|session| session.local) {
             self.start_local_cgame_prep(request_id);

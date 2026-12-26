@@ -136,7 +136,9 @@ impl Inputs {
 /// after sunset, into the night offset by -6 degrees. Exposing for the
 /// sky's geometric mean instead (upstream's sky share at 1) was measured brighter, not darker: a
 /// sunset sky's mean is dim and the band about the sun lies many stops over it.
-const LOW_SUN_HOLD:f64=-3.0;
+/// -4.5 (2026-12-25, whole-frame grade; the user found -3 a bit too white): at -3 the sun and the sky about it were both
+/// near white; -4 is still pale, -5 and -6 show more of the disc's colour but blacken the wide sky.
+const LOW_SUN_HOLD:f64=-4.5;
 fn low_sun_exposure_hold(elevation:f64)->f64{
     let s=|a:f64,b:f64,x:f64|{let t=((x-a)/(b-a)).clamp(0.,1.);t*t*(3.-2.*t)};
     LOW_SUN_HOLD*(1.-s(2.,8.,elevation))*s(-6.,-1.,elevation)

@@ -273,7 +273,7 @@ impl Resources {
         let blur_shader = SlangSource::new(slang_file!("passes/glass_blur"));
         let (edges, [capture, capture_receiver, water_distance_capture, background_capture, blur_first, blur_next]) = crate::renderer::both(
             || crate::glass::edges::Resources::new(device, width, height, samples, &depth),
-            || crate::renderer::world::pipelines::build_pipelines("init-ocean-optics", [
+            || crate::renderer::pipeline_compile::build_pipelines("init-ocean-optics", [
                 &|| pipeline(device, &shader, &[&capture_layout, ocean_layout], "fs_capture", &[optical_format, wgpu::TextureFormat::R32Float], 1),
                 &|| pipeline(device, &shader, &[&capture_layout, ocean_layout], "fs_capture_receiver", &[optical_format, wgpu::TextureFormat::R32Float, optical_format], 1),
                 &|| pipeline(device, &distance_shader, &[&capture_layout, ocean_layout, &distance_layout],

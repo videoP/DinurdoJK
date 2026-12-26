@@ -10,9 +10,6 @@ const CLUSTER_NEAR: f32 = 1.0;
 const CLUSTER_FAR: f32 = 65536.0;
 const LOCAL_SHADOW_NEAR: f32 = 4.0;
 const JKA_TO_GODOT_METERS: f32 = 1.0 / 64.0;
-// Height above the eye over which precipitation haze thins by 1/e on rays that
-// reach the sky. About the top of the simulated rain volume. Same as post.wgsl.
-const PRECIPITATION_HAZE_HEIGHT: f32 = 1200.0;
 
 struct LocalFogVolume {
     mins: vec4<f32>,
@@ -27,9 +24,7 @@ struct FroxelSettings {
     sun_color_intensity: vec4<f32>,
     fog_params: vec4<f32>,
     fog_color_anisotropy: vec4<f32>,
-    rain_params: vec4<f32>, // x rain enabled, y intensity, z rain haze, w unused (0)
-    rain_occlusion: vec4<f32>,
-    rain_wind: vec4<f32>, // base weather wind X/Z JKA/s, z precipitation air light (1 = daylight), w reserved
+    weather_wind: vec4<f32>, // base weather wind X/Z JKA/s, z reserved, w outdoor weather fog
     shadow_view_proj: array<mat4x4<f32>, 4>,
     split_depths: vec4<f32>,
     shadow_params: vec4<f32>,
@@ -60,7 +55,6 @@ struct LightingSettings {
 @group(0) @binding(5) var<uniform> lighting_settings: LightingSettings;
 @group(0) @binding(6) var local_shadow_texture: texture_depth_cube_array;
 @group(0) @binding(7) var local_shadow_sampler: sampler_comparison;
-@group(0) @binding(8) var rain_occlusion_height: texture_2d<f32>;
 @group(0) @binding(9) var wind_noise: texture_2d<f32>;
 @group(0) @binding(10) var wind_noise_sampler: sampler;
 @group(0) @binding(11) var sky_admission_texture: texture_depth_2d_array;
@@ -202,63 +196,11 @@ fn local_light_attenuation(light: PointLight, distance_to_light: f32) -> f32 {
 
 // @djk-include lighting/light_interface.wgsl#emitter_visibility
 
-fn precipitation_exposure(world: vec3<f32>) -> f32 {
-    if (settings.rain_params.x <= 0.5) {
-        return 0.0;
-    }
-    return weather_air_exposure(world);
-}
-
-// Ninja snow shares the roof texture even when legacy precipitation is disabled.
-fn weather_air_exposure(world: vec3<f32>) -> f32 {
-    if (settings.rain_occlusion.z <= 0.0 || settings.rain_occlusion.w <= 0.0) {
-        return 1.0;
-    }
-    let dimensions_u = textureDimensions(rain_occlusion_height, 0);
-    if (dimensions_u.x == 0u || dimensions_u.y == 0u) {
-        return 1.0;
-    }
-    let dimensions = vec2<f32>(f32(dimensions_u.x), f32(dimensions_u.y));
-    let uv = (world.xz - settings.rain_occlusion.xy) * settings.rain_occlusion.zw;
-    if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {
-        return 1.0;
-    }
-    let pixel_f = uv * dimensions;
-    let pixel = vec2<i32>(
-        clamp(i32(pixel_f.x), 0, i32(dimensions_u.x) - 1),
-        clamp(i32(pixel_f.y), 0, i32(dimensions_u.y) - 1)
-    );
-    let cover_y = textureLoad(rain_occlusion_height, pixel, 0).x;
-    if (cover_y <= -1.0e19) {
-        return 1.0;
-    }
-    // Match the rain/wetness shelter boundary, but classify the froxel's AIR
-    // rather than the surface eventually hit by the view ray.
-    let shelter = smoothstep(6.0, 30.0, cover_y - world.y);
-    return 1.0 - shelter;
-}
-
 fn weather_wind_offset_jka(time: f32) -> vec2<f32> {
-    return settings.rain_wind.xy * time;
+    return settings.weather_wind.xy * time;
 }
 
-fn rain_gust_strength(world: vec3<f32>) -> f32 {
-    // The canonical GodotGrass noise field follows the stable base Weather
-    // transport path; gust/veer affect rain motion without making noise jump.
-    let root_m = world.xz * JKA_TO_GODOT_METERS;
-    let advected_root = root_m
-        - weather_wind_offset_jka(settings.camera_pos_time.w) * JKA_TO_GODOT_METERS;
-    let strength_noise = textureSampleLevel(
-        wind_noise,
-        wind_noise_sampler,
-        advected_root * 0.025,
-        0.0
-    ).x;
-    var strength = mix(0.25, 1.0, strength_noise);
-    return strength * strength;
-}
-
-// Share of a stretch of the ray that is open to the sky: snow and sand fog stay
+// Share of a stretch of the ray that is open to the sky: weather fog stays
 // outdoors. Each step reads a mip as coarse as the air it stands for, so roof
 // edges and doorways fade instead of drawing an outline.
 fn open_air(ray: vec3<f32>, near: f32, far: f32) -> f32 {
@@ -288,7 +230,7 @@ fn fog_wind_density(world: vec3<f32>) -> f32 {
     // only advects a broad internal density field through it. This preserves
     // fog brush/global-fog placement while making volumetric fog share the same
     // atmospheric motion as precipitation and grass.
-    let wind_speed = length(settings.rain_wind.xy);
+    let wind_speed = length(settings.weather_wind.xy);
     if (wind_speed <= 0.001) {
         return 1.0;
     }
@@ -355,61 +297,6 @@ fn local_fog_segment(ray: vec3<f32>, near: f32, far: f32) -> vec4<f32> {
         result += vec4<f32>(fog.color_depth.rgb * tau, tau);
     }
     return result;
-}
-
-fn rain_segment_extinction(
-    world: vec3<f32>,
-    midpoint_depth: f32,
-    segment_length: f32,
-    remaining_optical_depth: f32,
-) -> f32 {
-    if (settings.rain_params.x <= 0.5 || remaining_optical_depth <= 0.0) {
-        return 0.0;
-    }
-    let intensity = clamp(settings.rain_params.y, 0.0, 1.0);
-    let haze_strength = clamp(settings.rain_params.z, 0.0, 1.0);
-    if (haze_strength <= 0.001) {
-        return 0.0;
-    }
-    let heavy = smoothstep(0.72, 1.0, intensity);
-    let haze_start = mix(768.0, 620.0, heavy);
-    // Preserve the old distant-rain onset, but soften it across froxel slices so
-    // the volume never reads as a hard shell around the camera.
-    let distance_ramp = smoothstep(haze_start - 160.0, haze_start + 220.0, midpoint_depth);
-    if (distance_ramp <= 0.001) {
-        return 0.0;
-    }
-    let exposure = precipitation_exposure(world);
-    if (exposure <= 0.001) {
-        return 0.0;
-    }
-    let base_density = mix(0.000110, 0.000335, intensity)
-        * mix(1.0, 1.34, heavy)
-        * haze_strength;
-    let gust = rain_gust_strength(world);
-    // Deliberately subtle. The field moves at global wind speed and changes the
-    // local optical density by roughly +/-18%, giving visible gusts without
-    // turning the rain atmosphere into rolling smoke.
-    let gust_density = mix(0.82, 1.18, gust);
-    let raw = base_density * distance_ramp * exposure * gust_density * segment_length;
-    return min(raw, remaining_optical_depth);
-}
-
-fn rain_max_optical_depth() -> f32 {
-    if (settings.rain_params.x <= 0.5) {
-        return 0.0;
-    }
-    let intensity = clamp(settings.rain_params.y, 0.0, 1.0);
-    let haze_strength = clamp(settings.rain_params.z, 0.0, 1.0);
-    let heavy = smoothstep(0.72, 1.0, intensity);
-    // Preserve the previous haze's distance-independent maximum rather than
-    // allowing a long outdoor sightline to become fully opaque.
-    let maximum = clamp(
-        mix(0.31, 0.74, intensity) * mix(1.0, 1.10, heavy) * haze_strength,
-        0.0,
-        0.94
-    );
-    return -log(max(1.0 - maximum, 1.0e-4));
 }
 
 fn local_light_scattering(
@@ -494,18 +381,14 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let authored_depth = max(settings.fog_params.w, 0.0);
     let camera_forward = world_ray(vec2<f32>(0.5, 0.5));
     let ray_forward_scale = max(dot(ray, camera_forward), 0.0);
-    let air_light = settings.rain_wind.z;
 
     var transmittance = 1.0;
     var scattering = vec3<f32>(0.0);
-    // The same ray seen by a pixel with no surface: rain and manual fog
+    // The same ray seen by a pixel with no surface: manual and weather fog
     // only. Authored BSP fog leaves the sky alone, as OpenJK does.
     var sky_transmittance = 1.0;
     var sky_scattering = vec3<f32>(0.0);
-    var sky_rain_optical_depth = 0.0;
     var previous_depth = FROXEL_NEAR;
-    var rain_optical_depth = 0.0;
-    let rain_optical_depth_limit = rain_max_optical_depth();
 
     for (var slice = 0u; slice < FROXEL_Z; slice = slice + 1u) {
         let current_depth = slice_edge(slice + 1u);
@@ -547,52 +430,27 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let local_fog = local_fog_segment(ray, previous_depth, current_depth);
         fog_extinction += local_fog.w;
 
-        // The sky's share thins with height, so it never runs out of optical
-        // depth before the surface's does. Its remainder gates the lookups.
-        let sky_height = exp(-max(ray.y, 0.0) * midpoint_depth / PRECIPITATION_HAZE_HEIGHT);
-        let rain_segment = rain_segment_extinction(
-            world,
-            midpoint_depth,
-            segment_length,
-            max(rain_optical_depth_limit - sky_rain_optical_depth, 0.0)
-        );
-        let rain_extinction = min(rain_segment, max(rain_optical_depth_limit - rain_optical_depth, 0.0));
-        rain_optical_depth += rain_extinction;
-        let sky_rain_extinction = rain_segment * sky_height;
-        sky_rain_optical_depth += sky_rain_extinction;
-        let extinction = fog_extinction + rain_extinction;
+        let extinction = fog_extinction;
         let step_transmittance = exp(-extinction);
 
         var direct_visibility = 1.0;
         if (settings.sun_direction_enabled.w > 0.5) {
             direct_visibility = shadow_visibility(world, midpoint_depth);
         }
-        let rain_color = mix(
-            vec3<f32>(0.39, 0.47, 0.57),
-            max(sun_color, vec3<f32>(0.04)),
-            0.30
-        );
-        // `medium_color` is what lamps light; `lit_color` is lit by the sky and
-        // sun, so its rain follows the brightness of the sky.
         var medium_color = fog_color;
-        var lit_color = fog_color;
         if (extinction > 1.0e-7) {
             medium_color = (
                 fog_color * max(fog_extinction - local_fog.w, 0.0)
                 + local_fog.rgb
-                + rain_color * rain_extinction
             ) / extinction;
-            lit_color = medium_color
-                - rain_color * rain_extinction
-                    * ((1.0 - air_light) / extinction);
         }
         // Manual volumetric fog keeps the stylized low ambient term. Authored
         // MAP fog, however, should converge toward the mapper's fog color just
         // like legacy JKA fog does. Treat the decoded MAP color as the baseline
         // in-scattering target, then layer directional/local illumination on top.
-        let ambient_scale = select(0.28, 1.0, authored_depth > 0.001 || settings.rain_wind.w > 0.5);
-        let ambient_scatter = lit_color * ambient_scale;
-        let sun_scatter = lit_color * sun_color * phase * direct_visibility * (0.42 * sun_intensity);
+        let ambient_scale = select(0.28, 1.0, authored_depth > 0.001 || settings.weather_wind.w > 0.5);
+        let ambient_scatter = medium_color * ambient_scale;
+        let sun_scatter = medium_color * sun_color * phase * direct_visibility * (0.42 * sun_intensity);
         let local_light = local_light_scattering(gid, world, midpoint_depth, ray, vec3<f32>(1.0), g);
         let local_scatter = medium_color * local_light;
         let source = ambient_scatter + sun_scatter + local_scatter;
@@ -600,14 +458,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         scattering += transmittance * integrated_step;
         transmittance *= step_transmittance;
 
-        let sky_extinction = sky_fog_extinction + sky_rain_extinction;
+        let sky_extinction = sky_fog_extinction;
         if (sky_extinction > 1.0e-7) {
             let sky_step = exp(-sky_extinction);
             let sky_fog = fog_color * sky_fog_extinction;
-            let sky_precipitation = rain_color * sky_rain_extinction;
             let sky_light = ambient_scale + sun_color * phase * direct_visibility * (0.42 * sun_intensity);
-            let sky_source = (sky_fog + sky_precipitation * air_light) * sky_light
-                + (sky_fog + sky_precipitation) * local_light;
+            let sky_source = sky_fog * (sky_light + local_light);
             sky_scattering += sky_transmittance * (sky_source / sky_extinction) * (1.0 - sky_step);
             sky_transmittance *= sky_step;
         }

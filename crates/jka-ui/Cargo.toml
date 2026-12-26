@@ -1,0 +1,34 @@
+[package]
+name = "jka-ui"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+jka-client-core = { path = "../jka-client-core", default-features = false }
+jka-fx = { path = "../jka-fx" }
+bytemuck = { version = "=1.25.2", features = ["derive", "min_const_generics"] }
+egui = "=0.36.2"
+taffy = { version = "=0.15.0", default-features = false, features = ["std", "flexbox", "taffy_tree"] }
+ttf-parser = { version = "=0.25.1", default-features = false, features = ["std"] }
+glam.workspace = true
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "tga", "hdr"] }
+jka-assets = { path = "../jka-assets" }
+jka-ninja = { path = "../jka-ninja" }
+jka-render-core = { path = "../jka-render-core" }
+jka-studio = { path = "../jka-studio" }
+jka-movement = { path = "../jka-movement" }
+jka-protocol = { path = "../jka-protocol" }
+serde_json = "=1.0.151"
+sha2 = "=0.10.9"
+ed25519-dalek = "=2.2.0"
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+rhai = { version = "=1.26.1", features = ["no_module"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+toml = "=0.9.8"
+naga = { version = "=30.0.0", features = ["wgsl-in", "spv-out", "spv-in"] }
+winit = "=0.30.13"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Media_MediaFoundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Devices_Display", "Win32_UI_ColorSystem", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Console", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_WindowsProgramming", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_Security"] }

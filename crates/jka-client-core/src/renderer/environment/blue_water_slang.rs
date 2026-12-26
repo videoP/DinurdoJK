@@ -11,7 +11,7 @@ use crate::renderer::models::native;
 
 macro_rules! bw {
     ($name:literal) => {
-        include_str!(concat!(env!("OUT_DIR"), "/djk_slang/sky_weather/", $name, ".slang"))
+        include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/sky_weather/", $name, ".slang"))
     };
 }
 

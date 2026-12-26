@@ -1145,8 +1145,8 @@ fn additive_encoded_stage_wave_is_evaluated_before_srgb_decode() {
 
 #[test]
 fn additive_parity_has_no_runtime_debug_mode() {
-    assert!(!include_str!("../../ui/settings/video.rs").contains("additive_blend_debug"));
+    assert!(!include_str!("../../../../jka-ui/src/ui/settings/video.rs").contains("additive_blend_debug"));
     assert!(!include_str!("../api.rs").contains("SetAdditiveBlendDebug"));
-    assert!(!include_str!("../../app/commands/registry/renderer_cvars.rs").contains("r_additiveBlendDebug"));
+    assert!(!include_str!("../../../../jka-client/src/app/commands/registry/renderer_cvars.rs").contains("r_additiveBlendDebug"));
 }
 

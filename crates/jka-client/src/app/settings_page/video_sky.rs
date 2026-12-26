@@ -11,6 +11,10 @@ use crate::ui::color_picker;
 use crate::ui::kit::Tone;
 use crate::ui::VideoSettings;
 
+/// Times offered in the sun and moon Source row, on the 3..27 hour arc.
+const TIME_PRESETS: [(&str, f32); 5] =
+    [("Dawn", 5.75), ("Midday", 12.0), ("Sunset", 17.75), ("Dusk", 18.5), ("Midnight", 24.0)];
+
 fn clock(time: f32) -> String {
     let minutes = ((time.rem_euclid(24.0) * 60.0).round() as u32) % (24 * 60);
     let hours = minutes / 60;
@@ -200,18 +204,38 @@ impl App {
         let v = &self.video;
         rows.section("Sun and moon source");
         let source = v.relight_time_source();
-        rows.choice(act(|app, value| if let Value::Index(k) = value { app.set_relighting_time_source(k) }),
+        // While r_skyTimeScale plays, show the moving hour; dragging resumes from the new one.
+        let hour = if self.sky_time_scale > 0.0 && v.environment_mode == 1 {
+            self.relight_clock_effective.unwrap_or(v.relight_time)
+        } else {
+            v.relight_time
+        };
+        // Authored, the presets, then the other sources. A preset is Custom time at its hour.
+        let options: Vec<&str> = ["Authored"].into_iter()
+            .chain(TIME_PRESETS.iter().map(|&(name, _)| name))
+            .chain(["Current time", "Custom time", "Fully custom"])
+            .collect();
+        let selected = match source {
+            0 => 0,
+            2 => TIME_PRESETS.iter().position(|&(_, preset)| (hour - preset).abs() < 1.0 / 120.0)
+                .map_or(TIME_PRESETS.len() + 2, |k| k + 1),
+            other => TIME_PRESETS.len() + other,
+        };
+        rows.dropdown(act(|app, value| if let Value::Index(k) = value {
+                match k.checked_sub(1).and_then(|k| TIME_PRESETS.get(k)) {
+                    Some(&(_, hour)) => {
+                        // Custom time first: it puts a hand-placed sun back on the arc.
+                        app.set_relighting_time_source(2);
+                        app.set_relighting_time(hour);
+                    }
+                    None => app.set_relighting_time_source(if k == 0 { 0 } else { k - TIME_PRESETS.len() }),
+                }
+            }),
             "Source",
-            "Authored: the map's own sun. Current time: the PC's local clock; Live follows it, Baked captures it. Custom time: pick the hour. Fully custom: place the sun and moon yourself.",
-            "", &["Authored", "Current time", "Custom time", "Fully custom"], source);
+            "Authored: the map's own sun. Dawn 5:45 AM, Midday 12 PM, Sunset 5:45 PM, Dusk 6:30 PM, Midnight 12 AM. Current time: the PC's local clock; Live follows it, Baked captures it. Custom time: pick the hour. Fully custom: place the sun and moon yourself.",
+            "", &options, selected);
         rows.set_default(Some(Value::Index(0)));
         if source == 2 {
-            // While r_skyTimeScale plays, show the moving hour; dragging resumes from the new one.
-            let hour = if self.sky_time_scale > 0.0 && v.environment_mode == 1 {
-                self.relight_clock_effective.unwrap_or(v.relight_time)
-            } else {
-                v.relight_time
-            };
             rows.slider(act(|app, value| if let Value::Number(n) = value {
                     app.set_relighting_time((n * 60.0).round() / 60.0);
                 }),
@@ -366,10 +390,14 @@ impl App {
         rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_sky_environment(|s| s.ponlai_sea_fog = on) }),
             "Sea fog", "Ponlai's deep sea fog, whatever the sky (upstream 'sea fog'). Recaptures the sky.", "r_ponlaiSeaFog", s.ponlai_sea_fog);
         rows.set_default(Some(Value::Bool(e.ponlai_sea_fog)));
-        rows.cvar_switch("Grade whole frame",
-            "On: Ponlai's upstream display grade colors the map, water and sky together (needs a float scene). Off: only the sky dome is graded; slightly faster.",
-            "r_ponlaiFrameGrade", s.ponlai_frame_grade);
-        rows.set_default(Some(Value::Bool(e.ponlai_frame_grade)));
+        rows.cvar_slider("Map grade", "Ponlai's display grade in the light on the map, models and players, so they match the sky and the ocean. Fades out indoors. 0% is off, 100% matches the sky.",
+            "r_ponlaiMapGrade", s.ponlai_map_grade, 0.0, 1.0, 0.01);
+        rows.set_default(Some(Value::Number(e.ponlai_map_grade)));
+        rows.display_last(&format!("{:.0}%", s.ponlai_map_grade * 100.0));
+        rows.cvar_slider("Sunset distortion", "How strongly the air near the horizon distorts a low sun: flattened, with shimmering stepped edges and a mirrored foot. Grows as the sun sets.",
+            "r_ponlaiSunMirage", s.ponlai_sun_mirage, 0.0, 2.0, 0.05);
+        rows.set_default(Some(Value::Number(e.ponlai_sun_mirage)));
+        rows.display_last(&format!("{:.0}%", s.ponlai_sun_mirage * 100.0));
         let w = usize::from(s.ponlai_weather.min(3));
         let tune = &s.ponlai_tune;
         let base = crate::blue_water_environment::PonlaiTune::default();

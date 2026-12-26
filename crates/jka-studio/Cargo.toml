@@ -7,8 +7,7 @@ publish.workspace = true
 [dependencies]
 glam.workspace = true
 jka-assets = { path = "../jka-assets" }
-jka-client-services = { path = "../jka-client-services" }
-jka-emotes = { path = "../jka-emotes" }
+jka-emotes = { path = "../jka-emotes", default-features = false }
 jka-movement = { path = "../jka-movement" }
 jka-protocol = { path = "../jka-protocol" }
 jka-render-core = { path = "../jka-render-core" }

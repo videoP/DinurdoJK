@@ -6,7 +6,7 @@
 //! snow use dedicated GPU weather paths, spacedust uses a lightweight analytic
 //! GPU atmosphere path, and the remaining retail effects stay typed for later.
 
-use crate::{ocean::AtmosphericWind, ui::RainIntensity};
+use crate::{ocean::AtmosphericWind, environment_settings::RainIntensity};
 
 pub const MAX_WIND_ZONES: usize = 10;
 pub const MAX_WEATHER_ZONES: usize = 10;

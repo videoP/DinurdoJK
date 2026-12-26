@@ -6,7 +6,7 @@ use super::models::native;
 
 macro_rules! post_ui {
     ($name:literal) => {
-        include_str!(concat!(env!("OUT_DIR"), "/djk_slang/post_ui/", $name, ".slang"))
+        include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/post_ui/", $name, ".slang"))
     };
 }
 

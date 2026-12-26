@@ -31,7 +31,7 @@ fn enabled(device: &wgpu::Device) -> bool {
 
 /// `identity` names the compile request (source, entry, stage, defines, flags).
 /// `slots` renumbers source bindings for layouts that number them by position.
-pub(super) fn module(
+pub fn module(
     device: &wgpu::Device, source: &str, entry: &str, stage: Stage,
     defines: &BTreeMap<String, String>, flags: &[&str], identity: &[u8; 32],
     slots: Option<&naga::back::spv::BindingMap>, workgroup: (u32, u32, u32),

@@ -1072,29 +1072,9 @@ impl Renderer {
         }
     }
 
-    /// Rain haze: Fog Off/Legacy keep it via the cheap depth-aware post, while
-    /// Volumetric puts it into the shared froxel volume. Fog Off must not
-    /// suppress precipitation, only its expensive fog implementation.
-    pub(in crate::renderer) fn weather_uses_2d_haze(&self) -> bool {
-        self.weather.fog.mode != ui::FogMode::Volumetric
-    }
-
     /// One authority for froxel uniforms, dispatch and final compositing.
     pub(in crate::renderer) fn weather_froxels_needed(&self) -> bool {
         self.weather.fog.volumetric_effective()
-            || (!self.weather_uses_2d_haze() && self.weather.rain.enabled)
-    }
-
-    /// Only run the per-pixel precipitation haze when a 2D weather effect
-    /// actually contributes; keep the flag off on clear-weather frames.
-    pub(in crate::renderer) fn precipitation_2d_haze_active(&self) -> bool {
-        self.weather_uses_2d_haze()
-            && self.weather.rain.enabled && !self.weather.rain.fast_post
-    }
-
-    /// Outdoor/shelter exposure for the 2D rain haze.
-    pub(in crate::renderer) fn precipitation_haze_mask_needed(&self) -> bool {
-        self.precipitation_2d_haze_active()
     }
 
     pub(in crate::renderer) fn set_puddle_debug(&mut self, mode: u32) {

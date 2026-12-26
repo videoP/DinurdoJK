@@ -506,6 +506,7 @@ impl DynamicModelRenderer {
             entity_sun_relight: None,
             classic_light_linear: false,
             entity_weather_light: None,
+            entity_map_grade: None,
             entity_dlights: Vec::new(),
             studio_lights: Vec::new(),
             studio_environment:None,
@@ -542,6 +543,7 @@ impl DynamicModelRenderer {
             planar_fx_rope_pipeline: None,
             planar_model_format: None,
             legacy_blend_mode: 0,
+            legacy_vertex_bounds: Default::default(),
             legacy_scene_alias: false,
             legacy_scene_resolve: None,
             legacy_blend: None,
@@ -1171,6 +1173,12 @@ impl DynamicModelRenderer {
         self.irradiance_volume_info_buffer = info;
         self.indirect_probe_view = self.irradiance_fallback_view.clone();
         self.indirect_probe_info = self.irradiance_fallback_info_buffer.clone();
+        self.rebind_model_lighting(device);
+    }
+
+    /// The map's light volume, or its graded copy (ponlai_map_grade.rs).
+    pub(in crate::renderer) fn set_irradiance_view(&mut self, device: &wgpu::Device, view: wgpu::TextureView) {
+        self.irradiance_volume_view = view;
         self.rebind_model_lighting(device);
     }
 

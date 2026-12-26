@@ -1,5 +1,5 @@
-//! Top layer of the DinurdoJK client: cgame, net, config and console. Re-exports
-//! `jka-client-core`.
+//! Gameplay, networking, config and console share scene, FX and UI types.
+//! The executable connects this crate to the GPU renderer.
 
 macro_rules! println {
     () => { crate::logging::write_line(crate::logging::Level::Info, format_args!("")) };
@@ -32,6 +32,8 @@ macro_rules! rverbose {
 }
 
 pub use jka_client_core::*;
+pub use jka_fx::*;
+pub use jka_ui::*;
 
 pub mod cgame;
 pub mod net;

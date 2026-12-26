@@ -1,0 +1,12 @@
+[package]
+name = "jka-menu"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+jka-client-base = { path = "../jka-client-base" }
+jka-client-services = { path = "../jka-client-services" }
+jka-ui = { path = "../jka-ui" }
+egui = "=0.36.2"
+taffy = { version = "=0.15.0", default-features = false, features = ["std", "flexbox", "taffy_tree"] }

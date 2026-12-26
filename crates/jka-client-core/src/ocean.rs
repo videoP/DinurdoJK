@@ -1790,13 +1790,12 @@ pub struct OceanGpu {
     tidewater: Option<tidewater::TidewaterRenderer>,
     /// Target (samples, format) whose Tidewater compile failed: authored water stays.
     tidewater_failed: Option<(u32, wgpu::TextureFormat)>,
-    /// Scale from the sky atlas / key light (Blue Water units) into the scene's radiance
-    /// domain. 1 except under the Ponlai frame grade, where the dome is physical x 2^EV.
-    pub tidewater_exposure: f32,
     /// Ponlai's low-sun sky lift for the Ponlai sea's reflection band (1 for none).
     pub tidewater_sky_lift: f32,
     /// The Ponlai sea's haze volumes and composite parameters (renderer ponlai_relight SEA_HAZE_PARAMS).
     pub tidewater_haze: Option<(wgpu::TextureView, [f32; 108])>,
+    /// Ponlai's grade on the water's own light, off unless `set_water_grade` turns it on.
+    water_grade: blue_water_gpu::water_grade::WaterGrade,
     lake_normal: wgpu::TextureView,
     /// Static HL2 open-water normal, loaded on first use.
     source_water_normal: Option<wgpu::TextureView>,
@@ -1952,7 +1951,8 @@ impl OceanGpu {
             device, render_layout, &normal_view, &render_sampler, &render_buffer);
         Self {
             blue_water, lakes: None, tidewater: None, tidewater_failed: None,
-            tidewater_exposure: 1.0, tidewater_sky_lift: 1.0, tidewater_haze: None,
+            tidewater_sky_lift: 1.0, tidewater_haze: None,
+            water_grade: blue_water_gpu::water_grade::WaterGrade::new(device),
             lake_normal: lake_normal.clone(), source_water_normal: None,
             lake_actors: std::sync::Arc::new(Vec::new()),
             eye_wave: None, fishing_wave: None, fishing_ninja_params: None, fishing_wave_request: None,
@@ -1968,6 +1968,18 @@ impl OceanGpu {
     }
 
     pub fn backend(&self) -> u8 { self.settings.backend }
+    /// Each frame before the water is prepared: Ponlai's grade columns with the output mode and
+    /// the exposure into the sky's domain (None: the water stays as shaded), and its LUT.
+    pub fn set_water_grade(&mut self, queue: &wgpu::Queue, lut: &wgpu::TextureView,
+        grade: Option<([[f32; 4]; 14], f32, f32)>) {
+        if self.water_grade.lut != *lut { self.water_grade.lut = lut.clone(); }
+        let mut values = [[0.0f32; 4]; 15];
+        if let Some((columns, mode, exposure)) = grade {
+            values[0] = [mode, exposure, 0.0, 0.0];
+            values[1..].copy_from_slice(&columns);
+        }
+        self.water_grade.write(queue, &values);
+    }
     /// The map ocean's physics waves for the shared Blue Water/Hybrid FFT.
     pub fn set_sailing_sea(&mut self, sea: Option<&jka_movement::SailingSea>) {
         if let Some(blue) = self.blue_water.as_mut() { blue.set_sailing_sea(sea); }

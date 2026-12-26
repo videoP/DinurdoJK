@@ -26,6 +26,7 @@ pub mod original_surface;
 pub mod submerged_mesh;
 pub mod scene_copy;
 pub mod lake_ripples;
+pub mod lake_rain;
 pub mod reflection_tiles;
 pub mod map_environment;
 pub mod underwater;
@@ -40,6 +41,7 @@ pub mod shore;
 #[path = "../../../vendor/blue-water-sea-and-sky/ocean/src/hull_sea.rs"]
 pub mod hull_sea;
 pub mod lakes;
+pub mod water_grade;
 use blue_water_core::{sea_state, spectrum, whitecaps, CascadeInfo, QualityTier, WaveParameters};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;

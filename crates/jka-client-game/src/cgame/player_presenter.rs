@@ -21,6 +21,7 @@ pub mod diagnostics;
 pub mod effects;
 pub mod events;
 pub mod physics;
+mod ragdoll_tools;
 pub mod physics_reference;
 pub use physics_reference::{physics_reference_enabled, set_physics_reference_enabled};
 pub mod pose;
@@ -450,6 +451,7 @@ pub struct PlayerPresenter {
     cloth_gpu_garments: HashMap<Arc<str>, cloth::ClothGpuGarmentSlot>,
     /// Broadsword-compatible presentation seam backed by Rapier.
     ragdolls: RagdollWorld,
+    test_body_model: Option<Arc<PlayerModelAsset>>,
     physics_reference: Option<Box<physics_reference::PhysicsReference>>,
     physics_reference_map: crate::cgame::ragdoll::PhysicsMapMesh,
     /// Vanilla entityState does not transmit forceGripEntityNum. Preserve the

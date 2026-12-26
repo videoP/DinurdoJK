@@ -31,6 +31,8 @@ struct Composition {
     authored_minlight: [f32; 4],
     /// Snow and sand Weather light, applied under the replacement sun and the lamps.
     weather_light: Option<WeatherLightInputs>,
+    /// r_ponlaiMapGrade: the grade of the finished light and its factor on the live sun.
+    map_grade: Option<(blue_water_gpu::water_grade::Values, [f32; 3])>,
 }
 
 /// Shared BSP sky-bake inputs. Runtime relighting always uses the physical
@@ -74,6 +76,8 @@ pub(in crate::renderer) struct LightmapCache {
     /// Time-of-day drift recomposes in place at most once per second.
     sky_composed_at: Option<std::time::Instant>,
     vertex_sky: Option<VertexSkyGpu>,
+    /// All zero (off) unless the composition holds a map grade.
+    map_grade: blue_water_gpu::water_grade::WaterGrade,
 }
 
 #[repr(C)]
@@ -105,6 +109,7 @@ struct VertexSkyInput {
     gpu_index: u32,
     packed: u32,
     reserved: [u32; 2],
+    /// W: the daylight share of `weather_light_sky`, -1 while it is not traced.
     authored_color: [f32; 4],
     lamp_flux: [f32; 4],
 }
@@ -177,6 +182,12 @@ impl VertexSkyGpu {
                 },
                 wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 uniform,
+                uniform,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
             ],
         );
         let pipeline = screen_slang::compute(device, ComputeShader::VertexSky, &wgpu::ComputePipelineDescriptor {
@@ -227,7 +238,7 @@ impl VertexSkyGpu {
     fn dispatch(
         &self, device: &wgpu::Device, queue: &wgpu::Queue, vertices: &wgpu::Buffer,
         environment: Option<&::blue_water_sky::environment::EnvironmentMap>,
-        fallback: (&GpuImage, &wgpu::Sampler, &wgpu::Buffer),
+        fallback: (&GpuImage, &wgpu::Sampler, &wgpu::Buffer), map_grade: &blue_water_gpu::water_grade::WaterGrade,
         moon: Option<([f32; 3], f32)>, vanilla_toward_sun: Option<[f32; 3]>,
         active: bool, strength: f32, isolate_sky: bool, receiver_offset: u32, gain: [f32; 4], relight: VertexRelight,
     ) {
@@ -260,6 +271,8 @@ impl VertexSkyGpu {
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(self.indirect.as_ref().map_or(&self.no_indirect.0, |i| &i.view)) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.indirect_sampler) },
                 wgpu::BindGroupEntry { binding: 8, resource: self.indirect.as_ref().map_or(&self.no_indirect.1, |i| &i.info).as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: map_grade.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&map_grade.lut) },
             ],
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -546,6 +559,26 @@ impl LightmapCache {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -646,6 +679,7 @@ impl LightmapCache {
             dummy_environment,
             sky_composed_at: None,
             vertex_sky: None,
+            map_grade: blue_water_gpu::water_grade::WaterGrade::new(device),
         }
     }
 
@@ -655,7 +689,7 @@ impl LightmapCache {
     fn compose_vertex_sky(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         vertex_buffer: &wgpu::Buffer, original: &[crate::renderer::GpuVertex],
-        samples: &[super::lightmap_sun::VertexSkySample], generation: u64,
+        samples: &[super::lightmap_sun::VertexSkySample], shares: &[(u32, u8)], generation: u64,
         sky: Option<(Option<&::blue_water_sky::environment::EnvironmentMap>, Option<([f32; 3], f32)>, Option<[f32; 3]>, f32, bool, [f32; 4])>,
         environment: Option<&::blue_water_sky::environment::EnvironmentMap>,
         _debug_alpha_one: bool,
@@ -669,13 +703,15 @@ impl LightmapCache {
                 // batches. Writing one RGB slot from multiple workgroups would
                 // be an unordered storage race, so each GPU index is unique.
                 let mut unique = std::collections::BTreeMap::new();
+                let shares: std::collections::HashMap<u32, u8> = shares.iter().copied().collect();
                 for sample in samples {
                     let gpu_index = sample.gpu_index;
                     // Static world vertices use the AO-adjusted immutable RGB.
                     // Inline models are outside that prefix and retain their
                     // original compiled vertex color in the bake receiver.
-                    let authored_color = original.get(gpu_index as usize)
+                    let [r, g, b, _] = original.get(gpu_index as usize)
                         .map_or(sample.authored_color, |vertex| vertex.color);
+                    let authored_color = [r, g, b, shares.get(&gpu_index).map_or(-1.0, |&share| f32::from(share) / 255.0)];
                     unique.entry(gpu_index).or_insert(VertexSkyInput {
                         gpu_index, packed: sample.packed, reserved: sample.transport.map(f32::to_bits),
                         authored_color, lamp_flux: sample.lamp_flux,
@@ -686,7 +722,7 @@ impl LightmapCache {
                     if let Some(state) = self.vertex_sky.as_mut() {
                         if state.active && state.generation != u64::MAX {
                             state.dispatch(device, queue, vertex_buffer, environment,
-                                (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2),
+                                (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2), &self.map_grade,
                                 None, None, false, 0.0, false, 0, [0.0; 4], VertexRelight::default());
                         }
                         state.replace_samples(device, generation, &gpu_samples, original.len());
@@ -698,7 +734,7 @@ impl LightmapCache {
             }
             if let Some(state) = self.vertex_sky.as_mut() {
                 state.dispatch(device, queue, vertex_buffer, environment,
-                    (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2),
+                    (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2), &self.map_grade,
                     moon, vanilla_toward_sun, true, strength, isolate_sky, 0, gain, relight);
                 state.active = true;
                 state.gain = gain;
@@ -712,7 +748,7 @@ impl LightmapCache {
             // Restore the original (AO-adjusted) vertex RGB, even with no Blue
             // Water atlas. The dummy bindings make the zero-gain kernel safe.
             state.dispatch(device, queue, vertex_buffer, environment,
-                (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2),
+                (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2), &self.map_grade,
                 None, None, false, 0.0, false, 0, [0.0; 4], VertexRelight::default());
             state.active = false;
         }
@@ -735,7 +771,7 @@ impl LightmapCache {
     ) {
         if let Some(state) = &self.vertex_sky {
             state.dispatch(device, queue, vertices, environment,
-                (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2),
+                (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2), &self.map_grade,
                 state.moon, state.vanilla_toward_sun, state.active, state.strength, state.isolate_sky, 0, state.gain, state.relight);
         }
     }
@@ -749,7 +785,7 @@ impl LightmapCache {
     ) {
         if let Some(state) = self.vertex_sky.as_ref().filter(|state| state.active) {
             state.dispatch(device, queue, vertices, environment,
-                (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2),
+                (&self.dummy_environment.0, &self.dummy_environment.1, &self.dummy_environment.2), &self.map_grade,
                 state.moon, state.vanilla_toward_sun, true, state.strength,
                 state.isolate_sky, state.inline_start, state.gain, state.relight);
         }
@@ -889,6 +925,7 @@ impl LightmapCache {
             eprintln!("[WorldLighting] adaptive direct detail resident: {:.2} MiB (hardware-filtered virtual tiles)",bytes as f64/1048576.0);
         }
         let sky = sky.filter(|_| sky_strength > 0.0);
+        self.map_grade.write(queue, &composition.and_then(|c| c.map_grade).map_or([[0.0; 4]; 15], |(grade, _)| grade));
         let colors_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("baked local colors"),
             contents: bytemuck::cast_slice(if colors.is_empty() {
@@ -1051,6 +1088,8 @@ impl LightmapCache {
                             &self.weather_light_share.get(index).unwrap_or(&self.dummy_environment.0).view,
                         ),
                     },
+                    wgpu::BindGroupEntry { binding: 14, resource: self.map_grade.uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(&self.map_grade.lut) },
                 ],
             });
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1076,6 +1115,47 @@ impl LightmapCache {
 }
 
 impl Renderer {
+    /// r_ponlaiMapGrade with the grade of the shown sky, while that sky grades itself, and its
+    /// factor on the live sun (at a texel the sun meets at 45 degrees).
+    fn ponlai_map_grade(&self, sun: &crate::scene::DirectionalSun, ambient: [f32; 3])
+        -> Option<(blue_water_gpu::water_grade::Values, [f32; 3])> {
+        use crate::renderer::environment::ponlai::map_grade;
+        let grade = self.ponlai_map_grade_values()?;
+        let light = std::array::from_fn(|i| sun.color[i] * sun.intensity.max(0.0) / 255.0 * 0.7 + ambient[i]);
+        Some((grade, map_grade::factor(&grade, light)))
+    }
+    /// Its mode.w: the daylight share is traced, so the grade fades out indoors; full until then.
+    pub(in crate::renderer) fn ponlai_map_grade_values(&self) -> Option<blue_water_gpu::water_grade::Values> {
+        let strength = self.blue_water_environment.ponlai_map_grade;
+        if strength <= 0.0 || self.sky_backend != 2 || self.fast_sky != 0 { return None; }
+        let (columns, _) = self.ponlai_cached_sky.as_ref()?.water_grade()?;
+        let daylight = &self.world.as_ref()?.static_sun.weather_light;
+        if daylight.skyless { return None; }
+        let mut grade = crate::renderer::environment::ponlai::map_grade::values(columns, strength);
+        grade[0][3] = f32::from(u8::from(!daylight.pages.is_empty()));
+        Some(grade)
+    }
+    /// Live relighting's share of the map grade (`map_grade::Live`); the settings upload reads it.
+    fn sync_live_map_grade(&mut self) {
+        let grade = self.ponlai_map_grade_values().filter(|_| self.fully_realtime_world()).map(|grade| {
+            let light = self.relit_celestial();
+            let sun: [f32; 3] = std::array::from_fn(|i| light.color[i] * light.intensity.max(0.0) / 255.0);
+            // No sky brightness is known here; a clear day's is about this much of its sun.
+            let fill = (sun[0] * 0.2126 + sun[1] * 0.7152 + sun[2] * 0.0722) * 0.2 * self.sky_world_lighting_strength;
+            let minlight = self.world.as_ref().map_or([0.0; 3], |w| w.source_map_lighting.minlight.map(|v| v.max(0.0)));
+            crate::renderer::environment::ponlai::map_grade::Live::new(grade, sun, [fill; 3], self.relight_ambient_target(), minlight)
+        });
+        if self.live_map_grade != grade {
+            self.live_map_grade = grade;
+            self.update_lighting_settings();
+        }
+    }
+    /// The map grade's factor on the live sun, which the graded pages are lit with too.
+    pub(in crate::renderer) fn map_grade_sun(&self) -> [f32; 3] {
+        if let Some(live) = self.live_map_grade { return live.sun; }
+        self.world.as_ref().and_then(|w| w.baked_sun_cache.as_ref()).filter(|c| c.active)
+            .and_then(|c| c.composition.as_ref()).and_then(|c| c.map_grade).map_or([1.0; 3], |(_, sun)| sun)
+    }
     pub(in crate::renderer) fn baked_sun_cache_active(&self) -> bool {
         self.world
             .as_ref()
@@ -1101,6 +1181,7 @@ impl Renderer {
     /// already-traced sky colour without retracing, changing cvars or rebuilding
     /// any world pipeline. This is called only after an explicit reupload.
     pub(in crate::renderer) fn reapply_baked_vertex_sky(&self) {
+        self.reapply_graded_vertices();
         let Some(world) = self.world.as_ref() else { return; };
         let Some(cache) = world.baked_sun_cache.as_ref() else { return; };
         let environment = self.relight_environment();
@@ -1117,6 +1198,7 @@ impl Renderer {
     /// CPU-posed BMODEL RGB is reuploaded from authored data. Reapply only
     /// inline receivers; static-world sky RGB is unchanged.
     pub(in crate::renderer) fn reapply_baked_inline_vertex_sky(&self) {
+        self.reapply_graded_inline_vertices();
         let Some(world) = self.world.as_ref() else { return; };
         let Some(cache) = world.baked_sun_cache.as_ref() else { return; };
         let environment = self.relight_environment();
@@ -1125,6 +1207,7 @@ impl Renderer {
     /// All callers meet here: sun changes, removal controls, AO uploads and
     /// worker completion only invalidate inputs; warm frames allocate nothing.
     pub(in crate::renderer) fn sync_baked_sun_lightmap_cache(&mut self) {
+        self.sync_live_map_grade();
         // Cached mode can preview an explicit celestial light with its existing
         // full-world CSM. Do not use the old bake's flux with the new direction:
         // remove the baked directional term and let the live BSP path add it.
@@ -1176,6 +1259,8 @@ impl Renderer {
             && world.static_sun.local_ready();
         let explicit_sun = self.sun_lighting || (self.sun_override && self.blue_water_night());
         // All sky displays share the relighting environment and celestial key.
+        let map_grade = self.ponlai_map_grade(&sun, ambient);
+        let live_grade = self.live_map_grade;
         let environment_key = self.cached_relight_environment_key();
         if environment_key.is_some_and(|key| !self.relight_environment_current(key)) {
             return;
@@ -1248,13 +1333,16 @@ impl Renderer {
                 isolate_sky: self.sky_world_light_isolation,
                 gain: self.sky_gain_calibration(),
                 authored_ambient: if cached_relight { [ambient[0], ambient[1], ambient[2], 1.0] }
-                    else if realtime_sky { [0.0, 0.0, 0.0, -1.0] } else { [0.0; 4] },
+                    // The map grade needs the ambient the live shader adds.
+                    else if realtime_sky { let a = if live_grade.is_some() { target } else { [0.0; 3] }; [a[0], a[1], a[2], -1.0] } else { [0.0; 4] },
                 authored_minlight: if cached_relight { [minlight[0], minlight[1], minlight[2], 0.0] } else { [0.0; 4] },
                 static_csm: compose_sun && explicit_sun
                     && self.cascaded_shadow_mode.has_static_cascades(),
                 sky: sky_light,
                 sky_environment_key: environment_key,
                 weather_light,
+                map_grade: if cached_relight { map_grade } else if realtime_sky { live_grade.map(|g| (g.grade, g.sun)) }
+                    else { map_grade.filter(|(grade, _)| !self.sun_override && grade[0][3] > 0.5) },
             });
         // Transport diagnostics require the isolated relighting path.
         let signal = if self.lightmap_signal == 15 { 0 } else if (9..=11).contains(&self.lightmap_signal)
@@ -1275,10 +1363,10 @@ impl Renderer {
             Some(c) if c.active && desired && same_inputs(c) => {
                 if let (Some(old), Some(new)) = (c.composition.as_ref(), composition.as_ref()) {
                     sky_only = Composition { sky: new.sky, sky_environment_key: new.sky_environment_key,
-                        weather_light: new.weather_light, ..old.clone() } == *new
+                        weather_light: new.weather_light, map_grade: new.map_grade, ..old.clone() } == *new
                         && old.sky.is_some() == new.sky.is_some() && old.weather_light.is_some() == new.weather_light.is_some()
                         && (new.sky.is_some() || new.weather_light.is_some());
-                    let drift = sky_only && old.weather_light == new.weather_light && old.sky.map(|s| s.0) == new.sky.map(|s| s.0);
+                    let drift = sky_only && old.weather_light == new.weather_light && old.map_grade.map(|g| g.0[0]) == new.map_grade.map(|g| g.0[0]) && old.sky.map(|s| s.0) == new.sky.map(|s| s.0);
                     if drift && c.sky_composed_at.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0) {
                         return;
                     }
@@ -1288,6 +1376,7 @@ impl Renderer {
             _ => {}
         }
         let mut world = self.world.take().unwrap();
+        let previous_map_grade = world.baked_sun_cache.as_ref().and_then(|c| c.composition.as_ref()).and_then(|c| c.map_grade);
         let mut rebound = false;
         // Map-load cost breakdown (first world frame or r_verbose 2 only).
         let mut laps = crate::runtime::LapRecorder::started_if(
@@ -1308,7 +1397,8 @@ impl Renderer {
                 world.static_sun.adaptive_sun.clone()
             } else {Vec::new()};
             c.adaptive_local=if local_ready && cached_relight {world.static_sun.adaptive_local.clone()} else {Vec::new()};
-            c.weather_light_share = if composition.as_ref().is_some_and(|c| c.weather_light.is_some()) {
+            if composition.as_ref().is_some_and(|c| c.map_grade.is_some()) { c.map_grade.lut = self.ponlai_grade_lut_view.clone(); }
+            c.weather_light_share = if composition.as_ref().is_some_and(|c| c.weather_light.is_some() || c.map_grade.is_some()) {
                 world.static_sun.weather_light.pages.clone()
             } else { Vec::new() };
             c.compose(
@@ -1353,7 +1443,7 @@ impl Renderer {
             c.compose_vertex_sky(
                 &self.device, &self.queue, &world.vertex_buffer,
                 &world.static_ao_gpu_vertices,
-                &world.static_sun.vertex_sky, world.static_sun.generation,
+                &world.static_sun.vertex_sky, &world.static_sun.weather_light.vertices, world.static_sun.generation,
                 sky_light.map(|_| (
                     environment,
                     moon_light,
@@ -1373,7 +1463,9 @@ impl Renderer {
             if sky_light.is_some() { rverbose!(1, "[CACHED SKY] composed environment={:?} night_brightness={:.3} sky_only={} receiver_pages={} vertex_receivers={} sun={} local={} gain_mode={} original_contribution={:.3}", environment_key, self.blue_water_environment.night_sky, sky_only, world.static_sun.sky_normals.len(), world.static_sun.vertex_sky.len(), compose_sun, local_ready, self.sky_world_gain_mode, self.baked_indirect_scale); }
             laps.lap("vertex sky");
             if sky_only {
+                let regraded = previous_map_grade != composition.as_ref().and_then(|c| c.map_grade);
                 self.world = Some(world);
+                if regraded { self.update_lighting_settings(); }
                 return;
             }
             world.lightmaps = c.corrected.clone();
@@ -1393,7 +1485,7 @@ impl Renderer {
             c.compose_vertex_sky(
                 &self.device, &self.queue, &world.vertex_buffer,
                 &world.static_ao_gpu_vertices,
-                &[], world.static_sun.generation, None, environment,
+                &[], &[], world.static_sun.generation, None, environment,
                 self.debug_world_vertex_alpha_one, VertexRelight::default(),
             );
             rebound = true;
@@ -1481,7 +1573,7 @@ mod tests {
                         generation: 1, radiance: [0.0; 3], direction: [0.0, -1.0, 0.0],
                         strength: 0.0, moving_strength: 0.0, mode: 0.0,
                         adjust: [1.0, 1.0, 0.0, 0.0], curve: [1.0, 1.0, 0.0, 0.0],
-                        static_csm: false, isolate_sky: isolated, sky: Some((strength, [0; 6])), sky_environment_key: None, gain: [0.0; 4], authored_ambient: [0.0; 4], authored_minlight: [0.0; 4], weather_light: None,
+                        static_csm: false, isolate_sky: isolated, sky: Some((strength, [0; 6])), sky_environment_key: None, gain: [0.0; 4], authored_ambient: [0.0; 4], authored_minlight: [0.0; 4], weather_light: None, map_grade: None,
                     };
                     let encoding = old_removal.then_some(crate::scene::BakedSunEncoding {
                         exposure: 0.0, gamma: 1.0, compensate: 1.0, brightness: 1.0,
@@ -1584,7 +1676,7 @@ mod tests {
                             generation: 0, radiance: [0.0; 3], direction: [0.0; 3],
                             strength: 0.0, moving_strength: 0.0, mode: 0.0,
                             adjust: [1.0, 1.0, 0.0, 0.0], curve: [1.0, 1.0, 0.0, 0.0],
-                            static_csm: false, isolate_sky: false, sky, sky_environment_key: None, gain: [0.0; 4], authored_ambient: [0.0; 4], authored_minlight: [0.0; 4], weather_light: None,
+                            static_csm: false, isolate_sky: false, sky, sky_environment_key: None, gain: [0.0; 4], authored_ambient: [0.0; 4], authored_minlight: [0.0; 4], weather_light: None, map_grade: None,
                         };
                         pending.compose(&device, &queue, None, [0.0; 3], 0.0,
                             Some(&composition), 0, &[], &[], &[], None);

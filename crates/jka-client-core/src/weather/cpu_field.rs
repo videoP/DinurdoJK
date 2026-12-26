@@ -22,7 +22,7 @@ pub struct CpuField {
     glow: Vec<glam::Vec3>,
 }
 
-pub(super) fn scores(t: [f32; 4]) -> [f32; 2] {
+pub fn scores(t: [f32; 4]) -> [f32; 2] {
     if t[2] >= 0.0 { return [t[2], t[3]]; }
     let packed = t[3] as u32;
     [(packed & 4095) as f32 / 4095., (packed >> 12) as f32 / 4095.]
@@ -131,12 +131,12 @@ impl CpuField {
         Self::with_detail(info, texels, Vec::new(), Vec::new(), Vec::new())
     }
 
-    pub(super) fn with_detail(info: WeatherOcclusionInfo, texels: Vec<[f32; 4]>, detail: Vec<[f32; 4]>, spread: Vec<[f32; 4]>, heat: Vec<[f32; 4]>) -> Self {
+    pub fn with_detail(info: WeatherOcclusionInfo, texels: Vec<[f32; 4]>, detail: Vec<[f32; 4]>, spread: Vec<[f32; 4]>, heat: Vec<[f32; 4]>) -> Self {
         debug_assert_eq!(texels.len(), info.width as usize * info.height as usize);
         Self { info, texels, detail, spread, heat, snow_ground: Vec::new(), glow: Vec::new() }
     }
 
-    pub(super) fn with_snow_ground(mut self, snow_ground: Vec<[f32; 3]>, glow: Vec<glam::Vec3>) -> Self {
+    pub fn with_snow_ground(mut self, snow_ground: Vec<[f32; 3]>, glow: Vec<glam::Vec3>) -> Self {
         debug_assert_eq!(snow_ground.len(), self.texels.len());
         self.snow_ground = snow_ground;
         self.glow = glow;
@@ -145,10 +145,10 @@ impl CpuField {
 
     pub(super) fn glow(&self) -> &[glam::Vec3] { &self.glow }
 
-    pub(super) fn info(&self) -> WeatherOcclusionInfo { self.info }
+    pub fn info(&self) -> WeatherOcclusionInfo { self.info }
 
     /// Highest rain cover per texel, row by row (`WEATHER_NO_SURFACE_HEIGHT`: none).
-    pub(super) fn cover_heights(&self) -> impl Iterator<Item = f32> + '_ { self.texels.iter().map(|t| t[0]) }
+    pub fn cover_heights(&self) -> impl Iterator<Item = f32> + '_ { self.texels.iter().map(|t| t[0]) }
 
     /// Heights of the storeys that can hold snow in one texel, highest first
     /// (`WEATHER_NO_SURFACE_HEIGHT`: none).
@@ -279,7 +279,7 @@ impl CpuField {
     }
 
     /// Sky exposure of weather snow, less what hot surfaces melt.
-    pub(crate) fn snow_exposure(&self, position: [f32; 3], melt: bool) -> f32 {
+    pub fn snow_exposure(&self, position: [f32; 3], melt: bool) -> f32 {
         let exposure = self.surface_exposure(position);
         if !melt || exposure <= 0.0 { return exposure; }
         exposure * (1.0 - super::melt::bare(self.source_melt(position))).max(0.0)
@@ -320,7 +320,7 @@ impl CpuField {
 
     /// Surface-only feather, matching weather_surface_exposure on flat ground.
     /// Each tap covers two by two fine columns, even across page boundaries.
-    pub(crate) fn surface_exposure(&self, position: [f32; 3]) -> f32 {
+    pub fn surface_exposure(&self, position: [f32; 3]) -> f32 {
         let Some((u, v)) = self.uv(position) else { return 1.0 };
         let px = u * self.info.width as f32;
         let pz = v * self.info.height as f32;
@@ -464,7 +464,7 @@ impl CpuField {
     }
 }
 
-pub(super) fn exposure_from_cover(cover_y: f32, surface_y: f32) -> f32 {
+pub fn exposure_from_cover(cover_y: f32, surface_y: f32) -> f32 {
     if cover_y <= WEATHER_NO_SURFACE_HEIGHT + 1.0 {
         return 1.0;
     }

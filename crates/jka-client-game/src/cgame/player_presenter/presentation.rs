@@ -2166,7 +2166,16 @@ impl PlayerPresenter {
             self.emote_fx.lights.append(&mut idle.lights);
         }
         if ragdoll_requested {
-            self.ragdolls.apply_to_pose(
+            // Missile FX are dispatched before presentation. Existing corpses
+            // already received the event there. Only a new death can miss it.
+            let death_hit = if corpse_ragdoll_requested && e_flags & EF_DEAD != 0
+                && entity.entity_type != ET_BODY
+            {
+                self.pending_impulse_ragdolls.remove(&entity.number).filter(|candidate| {
+                    current_time <= candidate.expires_at && !self.ragdolls.has_corpse(entity.number)
+                })
+            } else { None };
+            let solved = self.ragdolls.apply_to_pose(
                 entity,
                 &model.key,
                 &model.gla,
@@ -2184,6 +2193,19 @@ impl PlayerPresenter {
                 impulse_ragdoll.map(|impulse| impulse.seed_velocity),
                 current_time,
             )?;
+            if let Some(hit) = death_hit.filter(|_| solved) {
+                if let Some(direction) = hit.direct_direction {
+                    let explosive = hit.source == super::physics::ImpulseRagdollSource::Explosion;
+                    self.ragdolls.death_impact(entity.number, hit.origin, direction, explosive);
+                }
+            }
+            if solved && impulse_ragdoll_requested {
+                if let Some((origin, delta)) = self.active_impulse_ragdolls.get_mut(&entity.number)
+                    .and_then(|active| active.impact.take())
+                {
+                    self.ragdolls.living_impact(entity.number, origin, delta);
+                }
+            }
             if crate::ninja_blood::enabled() && !jk2_body && self.wounded.contains(&entity.number) {
                 // NinjaLive_BloodOrb2 selects calf_l/calf_r from the skeletal mesh.
                 let calves = [("calf_l", "ltibia"), ("calf_r", "rtibia")].map(|(name, jka)| {

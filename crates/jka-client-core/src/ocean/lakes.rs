@@ -485,6 +485,7 @@ impl OceanGpu {
         seconds: f32,
         planar: Option<(&wgpu::TextureView, &wgpu::Sampler, &[Option<[f32; 4]>; 4])>,
         camera_water_surface: f32,
+        lake_rain: Option<blue_water_gpu::lake_rain::Rain<'_>>,
         ninja_actors: &[jka_river::river_ninja::ActorSample],
         ninja_load: impl FnOnce(bool) -> Result<super::NinjaOceanAssets, String>,
     ) {
@@ -541,16 +542,31 @@ impl OceanGpu {
                 }
             })
             .collect();
-        if r.ripples.is_none() && ripple_stamps.iter().any(|s| !s.is_empty()) {
-            r.ripples = Some(blue_water_gpu::lake_ripples::RippleAtlas::new(device));
-        }
-        if let Some(ripples) = &r.ripples {
-            for (i, stamps) in ripple_stamps
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !s.is_empty())
-            {
-                ripples.encode(queue, encoder, i, stamps);
+        // Atlas layers are a smaller budget than BSP surface slots. Reserve
+        // player wakes first, then stamp nearby rain on the remaining planes.
+        let mut layers = [None; OCEAN_MAX_SURFACES];
+        let mut next = 0;
+        for wakes in [true, false] {
+            for promoted in &self.promoted_surfaces {
+                let i = promoted.descriptor.index;
+                if i >= OCEAN_MAX_SURFACES || !wake_visible[i] || layers[i].is_some()
+                    || ripple_stamps[i].is_empty() == wakes
+                    || next >= blue_water_gpu::lake_ripples::LAYERS as usize { continue; }
+                let surface = promoted.descriptor.surface;
+                let drops = lake_rain.filter(|_| {
+                    let x = camera.position.x;
+                    let z = camera.position.z;
+                    let half = blue_water_gpu::lake_ripples::SPAN * OCEAN_UNITS_PER_METER * 0.5;
+                    surface.minimum[0] <= x + half && surface.maximum[0] >= x - half
+                        && surface.minimum[1] <= z + half && surface.maximum[1] >= z - half
+                });
+                if !wakes && drops.is_none() { continue; }
+                let atlas = r.ripples.get_or_insert_with(|| blue_water_gpu::lake_ripples::RippleAtlas::new(device));
+                if drops.is_some() { atlas.enable_rain(device); }
+                atlas.encode_layer(queue, encoder, next, &ripple_stamps[i],
+                    drops.map(|d| (ripple_origin, surface.plane_height, d)));
+                layers[i] = Some(next);
+                next += 1;
             }
         }
         // Fluid Ninja lake wake (r_lakeNinjaWake, gated by cg_waterwake).
@@ -616,7 +632,8 @@ impl OceanGpu {
             (&fallback.view, &fallback.sampler, &fallback.uniforms),
             |s| (&s.view, &s.sampler, &s.uniforms),
         );
-        if r.environment_view.as_ref() != Some(view) {
+        if r.environment_view.as_ref() != Some(view) || r.pipeline.grade != self.water_grade {
+            r.pipeline.grade = self.water_grade.clone();
             r.environment = Some(r.pipeline.environment(device, view, sampler, uniforms));
             r.environment_view = Some(view.clone());
         }
@@ -822,12 +839,12 @@ impl OceanGpu {
                 settings.speed,
             ];
             uniforms.offset[3] = f32::from(horizon);
-            if !ripple_stamps[index].is_empty() {
+            if let Some(layer) = layers[index] {
                 uniforms.ripples = [
                     ripple_origin[0],
                     ripple_origin[1],
                     1.0 / blue_water_gpu::lake_ripples::SPAN,
-                    index as f32,
+                    layer as f32,
                 ];
             }
             uniforms.deep_color = [

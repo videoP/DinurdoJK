@@ -1528,8 +1528,8 @@ impl TileList {
 use crate::slang_runtime::Stage;
 use crate::renderer::world::shader_input::{prepare_capsule_stage, record_compiler};
 
-const RECEIVER_SLANG: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/capsule_receiver.slang"));
-const CAPSULE_SLANG: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/capsule_shadows.slang"));
+const RECEIVER_SLANG: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/capsule_receiver.slang"));
+const CAPSULE_SLANG: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/capsule_shadows.slang"));
 
 // Native module validation and driver PSO validation are separate. A rejected
 // PSO must not be installed in the live pass. No mixed stages on fallback.

@@ -1,0 +1,42 @@
+﻿<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DinurdoJK · Rain comparisons</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:3vw;max-width:1800px;background:#101519;color:#ebf0f4;font:16px/1.5 system-ui}h1,h2{letter-spacing:-.035em;margin:.35em 0}h2{font-size:24px}p{margin:.5em 0;color:#becbd4}section{margin-top:32px;border-top:1px solid #34424b;padding-top:15px}code,a{color:#91dddc}button{background:#1f2b35;color:white;border:1px solid #425766;border-radius:5px;padding:9px 14px;font:inherit;margin:0 6px 6px 0;cursor:pointer}button[aria-pressed=true]{color:#0c2128;background:#91dddc}figure{margin:0;min-width:0}img{display:block;width:100%;border-radius:5px}figcaption{padding:8px 0;color:#dce7ef}.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}.one figure:first-child{display:none}.one{grid-template-columns:1fr;max-width:1280px}small{color:#91dddc;letter-spacing:.1em} @media(max-width:740px){.pair{grid-template-columns:1fr}}
+</style>
+<small>DINURDOJK &nbsp; / &nbsp; 26 DEC 2026</small>
+<h1>Rain on map surfaces</h1>
+<p>Each comparison uses a fixed camera with <code>r_we heavyrain</code> and lens droplets disabled via <code>r_rainGlass 0</code>. Falling rain and reflections move between shots. Click any image for its original PNG.</p>
+<button id="layout" aria-pressed="false">Single image at full width</button>
+<main></main>
+<script>
+const scenes=[
+ ['Costadelsol · Metal wall at 2560 × 1440','r_rainSurfaceBeads','1376 -6952 187 0 0','PBR and dynamic lights off, shader mode 5. <a href="base/screenshots/shot2026-12-26_09-15-03.png">See mode 1 before the fix</a>. The images below use the fixed build.',[['Off','09-18-02'],['Procedural','09-17-59'],['Tiled','09-18-05']]],
+ ['Costadelsol · Metal wall','r_rainSurfaceBeads','1376 -6952 187 0 0','Look along the dark panels for bright rounded beads and long tracks. Tiled droplets are much subtler. The wall retains its wet sheen even with beads off.',[['Off','08-58-24'],['Procedural','08-58-33'],['Tiled','08-58-43']]],
+ ['TrickArena · Security glass','r_glassPromotion','-4764 2422 4327 90 0','Look to the right of the tower for droplets against the clouds and at the lower edge for bending of the walkway. Each setting was applied before loading the map.',[['Authored','01-36-36'],['Promoted','01-35-56']]]
+];
+for(const [title,cmd,pos,note,shots] of scenes){
+ const s=document.createElement('section');
+ s.innerHTML='<h2>'+title+'</h2><code>'+cmd+'</code><p>'+note+'</p><nav></nav><div class="pair"></div><p>Camera &nbsp; <code>setviewpos_exact '+pos+'</code></p>';
+ document.querySelector('main').append(s);
+ const nav=s.querySelector('nav'), pair=s.querySelector('.pair');
+ function figure(i){
+  const [label,time]=shots[i], path='base/screenshots/shot2026-12-26_'+time+'.png';
+  return '<figure><figcaption>'+cmd+' '+i+' · '+label+'</figcaption><a href="'+path+'"><img alt="'+title+' '+label+'" src="'+path+'"></a></figure>'
+ }
+ shots.forEach(([label,time],i)=>{
+  const b=document.createElement('button');b.textContent=i+' · '+label;
+  b.onclick=()=>{for(const x of nav.children)x.setAttribute('aria-pressed',x===b);pair.innerHTML=figure(i===0?1:0)+figure(i)};
+  nav.append(b)
+ });
+ nav.children[1].click()
+}
+document.querySelector('#layout').onclick=function(){
+ const on=this.getAttribute('aria-pressed')==='false';
+ this.setAttribute('aria-pressed',on);this.textContent=on?'Show side by side':'Single image at full width';
+ for(const el of document.querySelectorAll('.pair'))el.classList.toggle('one',on)
+}
+</script>
+</html>

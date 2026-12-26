@@ -1,7 +1,7 @@
 //! Environment fog.
 use crate::renderer::{
     bevy_cascade_bounds, weather, DynamicShadowsMode, FroxelUniform, Mat4, Renderer, Vec3,
-    WeatherOcclusionCache, SHADOW_CASCADES,
+    SHADOW_CASCADES,
 };
 
 impl Renderer {
@@ -25,17 +25,6 @@ impl Renderer {
         let fog_density = if open_air.is_some() { fog_density } else { 0.0 };
         let (sky_min, sky_inv_size) = open_air.unwrap_or_default();
         let fog_color = if snow_fog { fog_color.map(|c| c * self.precipitation_air_light()) } else { fog_color };
-        let rain_occlusion = match &self.weather.rain.occlusion {
-            WeatherOcclusionCache::Ready(info) => [
-                info.min_xz[0],
-                info.min_xz[1],
-                info.inv_extent_xz[0],
-                info.inv_extent_xz[1],
-            ],
-            WeatherOcclusionCache::Pending(_)
-            | WeatherOcclusionCache::Building(_)
-            | WeatherOcclusionCache::Unavailable => [0.0; 4],
-        };
         let weather_wind = self.weather_wind.sanitize();
         let weather_wind_angle = weather_wind.direction.to_radians();
         let uniform = FroxelUniform {
@@ -49,21 +38,10 @@ impl Renderer {
             // x remains the Beer-Lambert base density.
             fog_params: [fog_density, fog_height_falloff, 768.0, map_fog_depth],
             fog_color_anisotropy: [fog_color[0], fog_color[1], fog_color[2], 0.35],
-            rain_params: [
-                if self.weather.rain.enabled && !self.weather_uses_2d_haze() {
-                    1.0
-                } else {
-                    0.0
-                },
-                self.weather.rain.intensity.shader_value(),
-                self.weather.rain.haze_strength(),
-                0.0,
-            ],
-            rain_occlusion,
-            rain_wind: [
+            weather_wind: [
                 weather_wind_angle.cos() * weather_wind.speed,
                 weather_wind_angle.sin() * weather_wind.speed,
-                self.precipitation_air_light(),
+                0.0,
                 if snow_fog { 1.0 } else { 0.0 },
             ],
             shadow_view_proj: std::array::from_fn(|index| matrices[index].to_cols_array_2d()),
@@ -119,7 +97,6 @@ pub(in crate::renderer) fn create_world_froxel_bind_group(
     lighting_settings_buffer: &wgpu::Buffer,
     local_shadow_cube: &wgpu::TextureView,
     local_shadow_sampler: &wgpu::Sampler,
-    rain_occlusion_height: &wgpu::TextureView,
     wind_noise: &wgpu::TextureView,
     wind_noise_sampler: &wgpu::Sampler,
     open_sky: &wgpu::TextureView,
@@ -160,10 +137,6 @@ pub(in crate::renderer) fn create_world_froxel_bind_group(
             wgpu::BindGroupEntry {
                 binding: 7,
                 resource: wgpu::BindingResource::Sampler(local_shadow_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: wgpu::BindingResource::TextureView(rain_occlusion_height),
             },
             wgpu::BindGroupEntry {
                 binding: 9,

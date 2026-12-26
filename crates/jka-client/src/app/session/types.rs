@@ -81,6 +81,8 @@ pub(in crate::app) struct GameSession {
     pub(in crate::app) reader: DemoReader<Cursor<Arc<[u8]>>>,
     pub(in crate::app) demo_bytes: Arc<[u8]>,
     pub(in crate::app) demo_index: Option<Arc<DemoIndex>>,
+    /// `demo_index` still being built beside the map load; playback waits for it.
+    pub(in crate::app) pending_demo_index: Option<std::thread::JoinHandle<Option<Arc<DemoIndex>>>>,
     pub(in crate::app) decoder: ServerMessageDecoder,
     pub(in crate::app) messages: usize,
     pub(in crate::app) snapshots: usize,

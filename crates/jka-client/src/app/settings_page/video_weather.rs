@@ -67,7 +67,7 @@ impl App {
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_fog_strength(n) }),
             "Fog strength", "Multiplies the map's authored density. Leave at the map default unless a map is unplayably thick.",
             "", v.fog_strength, 0.0, u::MAX_FOG_STRENGTH, 0.05);
-        let fog_text = |strength: f32| if strength <= 0.001 { "Map default".to_owned() } else { format!("{strength:.2}×") };
+        let fog_text = |strength: f32| if strength <= 0.001 { "Map default".to_owned() } else { format!("{strength:.2}Ãƒâ€”") };
         rows.display_last(&fog_text(v.fog_strength));
         rows.reset_by(&fog_text(d.fog_strength), reset_env(u::ENV_ROW_FOG_STRENGTH));
         rows.choice(act(|app, value| if let Value::Index(k) = value { app.set_fog_color(k == 1, app.video.fog_color) }),
@@ -122,7 +122,15 @@ impl App {
             rows.display_last(&percent(v.wind_visuals));
             rows.reset_by(&percent(d.wind_visuals), reset_env(u::ENV_ROW_WIND_VISUALS));
         }
-        if current == WeatherType::AcidRain {
+        if matches!(current, WeatherType::LightRain | WeatherType::Rain | WeatherType::HeavyRain) {
+            rows.slider(act(|app, value| if let Value::Number(n) = value {
+                    app.set_baked_field(|v| v.rain_fog = n.clamp(0.0, crate::weather::fog::SNOW_FOG_MAX));
+                }), "Override map fog with rain fog",
+                "Light, regular and heavy rain share this setting. Outdoor volumetric fog replaces all of the map's fog. 0% keeps the map's fog. Fog mode, strength and color do not apply.",
+                "r_rainFog", v.rain_fog, 0.0, crate::weather::fog::SNOW_FOG_MAX, 0.05);
+            rows.display_last(&fog_amount(v.rain_fog));
+            rows.reset_by(&fog_amount(d.rain_fog), act(|app, _| app.set_baked_field(|v| v.rain_fog = VideoSettings::default().rain_fog)));
+        } else if current == WeatherType::AcidRain {
             rows.color(act(|app, value| if let Value::Color(rgb) = value {
                     app.set_baked_field(|v| v.acid_rain_color = rgb);
                     app.publish_ui();
@@ -147,7 +155,7 @@ impl App {
         if current.is_rain() {
             rows.switch(env(u::ENV_ROW_RAIN_GLASS, usize::from(v.rain_glass)), "Rain on lens",
                 "Water on the camera itself. Droplets and rivulets refract the finished scene and fade out under shelter; HUD and menus stay undistorted.",
-                "", v.rain_glass);
+                "r_rainGlass", v.rain_glass);
             rows.reset_by(on_off(d.rain_glass), reset_env(u::ENV_ROW_RAIN_GLASS));
             const BEADS: [(&str, &str); 3] = [("0", "Off"), ("1", "Procedural"), ("2", "Tiled")];
             rows.cvar_choice("Rain beads on walls",
@@ -155,6 +163,23 @@ impl App {
                 "r_rainSurfaceBeads", &BEADS, &v.rain_surface_beads.to_string());
             rows.reset_by(BEADS[d.rain_surface_beads as usize].1,
                 act(|app, _| app.set_rain_surface_beads(VideoSettings::default().rain_surface_beads)));
+            const SPLASHES: [(&str, &str); 4] = [
+                ("0", "Off"), ("1", "Classic"), ("2", "BlueWater"), ("3", "Crown"),
+            ];
+            rows.cvar_choice("Rain splashes",
+                "Choose how drops hit surfaces. Classic draws a ring, BlueWater adds ripples, and Crown throws droplets and a rebound jet into the air.",
+                "r_rainSplash", &SPLASHES, &v.rain_splash.to_string());
+            rows.reset_by(SPLASHES[d.rain_splash as usize].1,
+                act(|app, _| app.set_rain_splash(VideoSettings::default().rain_splash)));
+            const RIPPLES: [(&str, &str); 4] = [
+                ("0", "Off"), ("1", "Capillary"), ("2", "Damped"), ("3", "Spring"),
+            ];
+            rows.cvar_choice("Lake rain ripples",
+                "Bend Lake reflections and refraction at rain impacts. Choose tight capillary rings, spreading damped waves or spring oscillations. Independent of Rain splashes.",
+                "r_rainWaterRipples", &RIPPLES, &v.rain_water_ripples.to_string());
+            rows.reset_by(RIPPLES[d.rain_water_ripples as usize].1,
+                act(|app, _| app.set_rain_water_ripples(VideoSettings::default().rain_water_ripples)));
+            self.glass_promotion_row(rows);
             let current = PUDDLES.iter().position(|p| *p == v.puddle_quality).unwrap_or(1);
             rows.choice(env(u::ENV_ROW_PUDDLE_WATER, current), "Puddle water",
                 "How puddles and wet ground are shaded. High uses the ocean's water response (Fresnel, sun and light glints) and streaked reflections of neon and lit surfaces; the cost is only on wet pixels.",
@@ -195,16 +220,16 @@ impl App {
         let direction = wind.direction.rem_euclid(360.0);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_direction(n) }),
             "Wind direction", "Compass heading the wind blows toward. In degrees.", "", direction, 0.0, 360.0, 1.0);
-        rows.display_last(&format!("{direction:.0}°"));
-        rows.reset_by(&format!("{:.0}°", d.weather_wind.direction.rem_euclid(360.0)), reset_env(u::ENV_ROW_WEATHER_WIND_DIRECTION));
+        rows.display_last(&format!("{direction:.0}Ã‚Â°"));
+        rows.reset_by(&format!("{:.0}Ã‚Â°", d.weather_wind.direction.rem_euclid(360.0)), reset_env(u::ENV_ROW_WEATHER_WIND_DIRECTION));
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_gust_strength(n) }),
             "Gust strength", "Continuous speed variation of the wind.", "", wind.gust, 0.0, 1.0, 0.01);
         rows.display_last(&percent(wind.gust));
         rows.reset_by(&percent(d.weather_wind.gust), reset_env(u::ENV_ROW_WEATHER_GUST_STRENGTH));
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_direction_variation(n) }),
             "Direction variation", "Maximum angular wandering of the wind.", "", wind.shift, 0.0, 180.0, 1.0);
-        rows.display_last(&format!("{:.0}°", wind.shift));
-        rows.reset_by(&format!("{:.0}°", d.weather_wind.shift), reset_env(u::ENV_ROW_WEATHER_DIRECTION_VARIATION));
+        rows.display_last(&format!("{:.0}Ã‚Â°", wind.shift));
+        rows.reset_by(&format!("{:.0}Ã‚Â°", d.weather_wind.shift), reset_env(u::ENV_ROW_WEATHER_DIRECTION_VARIATION));
     }
 
     /// Fluid Ninja snow: cloud color, weather light, ground coverage, light and color.

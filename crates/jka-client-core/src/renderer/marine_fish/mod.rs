@@ -39,9 +39,7 @@ pub struct FishClaim {
     pub reach: f32,
     pub length: f32,
 }
-/// The fish picked for a claim: render units, and its length in metres.
-#[derive(Clone, Copy, Debug)]
-pub struct FishPick { pub id: u64, pub point: [f32; 3], pub velocity: [f32; 3], pub length: f32 }
+pub use jka_render_core::draw::FishPick;
 /// What the schools react to this frame.
 pub(super) struct Life<'a> {
     /// The server's `sv_serverid`; None while unknown.

@@ -189,7 +189,7 @@ pub fn install(catalog: Catalog) {
     let _ = crate::ui::settings::video::VIDEO_DEFAULTS_HOOK.set(|settings| {
         self::catalog().video.apply_defaults(settings).expect("registered video defaults must apply");
     });
-    crate::cgame_shared::install_fx_material_resolver(crate::cgame::entity_presenter::new_fx_material_resolver);
+    crate::fx::install_fx_material_resolver(crate::cgame::entity_presenter::new_fx_material_resolver);
 }
 
 pub fn catalog() -> &'static Catalog {
@@ -197,7 +197,7 @@ pub fn catalog() -> &'static Catalog {
 }
 
 /// Registry-backed helpers for `JaproCgame`. They live here because the cvar
-/// registry is built in this layer; the struct itself is in `jka-client-core`.
+/// registry is built in this layer; the struct itself is in `jka-ui`.
 pub trait JaproCgameCvars {
     fn set_cvar(&mut self, name: &str, value: &str) -> Option<Result<(), String>>;
     #[cfg(test)]

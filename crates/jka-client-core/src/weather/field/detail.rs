@@ -2,7 +2,7 @@
 //! by particles, grass and fog. Only mixed cells consume mip 1, with a hard
 //! budget of the previous shelter mip. Identical height tiles share storage.
 use super::{rasterize_brush, Grid, WeatherOcclusionSource, WEATHER_NO_SURFACE_HEIGHT};
-use crate::renderer::static_ao::adaptive_density::{storage_level, EDGE_FINE_GRID};
+use crate::renderer::adaptive_density::{storage_level, EDGE_FINE_GRID};
 use rayon::prelude::*;
 use std::{collections::HashMap, ops::Range};
 

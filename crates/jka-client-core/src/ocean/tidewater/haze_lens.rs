@@ -192,7 +192,7 @@ pub(super) struct Lens {
     enabled: bool, free_spectator: bool, immersed: bool,
     /// Seconds since the eye left the water; infinite when there is no drain to show.
     age:f32, depth:f32, seed:f32, pool:Option<(usize,f32)>,
-    rng: Option<crate::fx::template::Rng>, targets:Option<LensTargets>,
+    rng: Option<jka_render_core::effects::Rng>, targets:Option<LensTargets>,
 }
 impl Lens {
     fn new()->Self { Self{enabled:false,free_spectator:false,immersed:false,age:f32::INFINITY,depth:0.0,seed:0.0,pool:None,rng:None,targets:None} }
@@ -214,7 +214,7 @@ impl Lens {
         if depth>LENS_IMMERSED { self.immersed=true; self.age=f32::INFINITY; }
         else if self.immersed && depth<LENS_EXIT {
             self.immersed=false; self.age=0.0;
-            let rng=self.rng.get_or_insert_with(||crate::fx::template::Rng::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64));
+            let rng=self.rng.get_or_insert_with(||jka_render_core::effects::Rng::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64));
             self.seed=rng.flrand(0.0,1.0).min(1.0-f32::EPSILON)*73.0;
         }
         if !self.draining() { self.targets=None; }

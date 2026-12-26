@@ -10,6 +10,8 @@ const BOUNCES: usize = 2;
 const REFLECTANCE: f32 = 0.6;
 const MAX_DISTANCE: f32 = 131072.0;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// For the daylight share (`smooth`), whose responses are dropped after the trace.
+const MAX_SHARE_BYTES: u64 = 128 * 1024 * 1024;
 /// Disk-cache identity of the transport math. Bump when `sample`,
 /// `filter_page` or the gutter band change.
 pub(super) const DISK_VERSION: &str = "sky-transport-v1 paths 64 bounces 2 reflectance 0.6 filter 5x5";
@@ -161,8 +163,9 @@ pub(super) fn bake(
     }
     let bytes = key.sky_sizes.iter().map(|&[w, h]| u64::from(w) * u64::from(h) * 8).sum::<u64>()
         + vertex_sky.len() as u64 * std::mem::size_of::<(u32, [f32; 2])>() as u64;
-    if bytes > MAX_BYTES {
-        eprintln!("[SKY TRANSPORT] skipped: {bytes} bytes exceeds the 32 MiB transport budget");
+    let budget = if smooth { MAX_SHARE_BYTES } else { MAX_BYTES };
+    if bytes > budget {
+        eprintln!("[SKY TRANSPORT] skipped: {bytes} bytes exceeds the {} MiB transport budget", budget >> 20);
         return None;
     }
     let started = std::time::Instant::now();

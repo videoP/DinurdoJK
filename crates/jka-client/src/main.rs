@@ -35,8 +35,9 @@ mod audiobench_replay;
 #[cfg(test)]
 mod cvar_compatibility;
 
-// Every other module of the client lives in `jka-client-core`. The glob keeps
-// `crate::renderer`, `crate::logging` and the other paths used by `app` unchanged.
+// The executable joins gameplay and the GPU backend at the application boundary.
+use jka_renderer::renderer;
+use jka_environment::{grass, weather};
 use jka_client_game::*;
 
 use runtime::UserEvent;

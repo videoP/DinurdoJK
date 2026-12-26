@@ -227,7 +227,7 @@ impl LightningGpu {
         });
         let pipeline = super::native::compute(
             device,
-            include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/lightning_compute.slang")),
+            include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/lightning_compute.slang")),
             &[&[0, 1, 2, 3, 4], &[0, 1, 2, 3, 4]],
             (1, 1, 1),
             &wgpu::ComputePipelineDescriptor {

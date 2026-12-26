@@ -8,7 +8,7 @@ struct SkyVertex {
     uint gpu_index;
     uint packed;
     uint2 reserved;
-    float4 authored_color;
+    float4 authored_color; // w: daylight share, negative while it is not traced
     float4 lamp_flux;
 };
 
@@ -79,6 +79,12 @@ struct ProbeInfo {
 [[vk::binding(6, 0)]] Texture3D<float4> indirect_probes : register(t6, space0);
 [[vk::binding(7, 0)]] SamplerState indirect_sampler : register(s7, space0);
 [[vk::binding(8, 0)]] ConstantBuffer<ProbeInfo> indirect_info : register(b8, space0);
+
+// r_ponlaiMapGrade (map_grade.rs): Ponlai's display grade, as the water takes it.
+#include "djk_shared/tw_water_grade.slang"
+[[vk::binding(9, 0)]] ConstantBuffer<DjkWaterGrade> water_grade : register(b9, space0);
+[[vk::binding(10, 0)]] Texture3D<float4> water_grade_lut : register(t10, space0);
+#include "djk_shared/map_grade.slang"
 
 float cube_uv_face(float3 direction);
 
@@ -317,10 +323,13 @@ let index = id.x + (settings.flags.w >> 2u);
     if ((index >= djk_length_receivers())) { return; }
     let receiver = receivers[index];
     var rgb = receiver.authored_color.rgb;
+    let share = djk_select(1.0, receiver.authored_color.w, receiver.authored_color.w >= 0.0);
     if (settings.flags.x != 0u && settings.relight.ambient.w < -0.5) {
         if (receiver.lamp_flux.w >= 0.0) {
             rgb = vertex_weather_light(receiver, vertex_cached_sky(receiver.packed), false);
             if (settings.relight.minlight.w > 0.5) { rgb += receiver.lamp_flux.rgb; }
+            // The live shader adds the graded ambient.
+            if (water_grade.mode.x > 0.5) { rgb = max(map_graded_daylight(settings.relight.ambient.rgb + rgb, share, indirect_sampler) - map_graded_light(settings.relight.ambient.rgb, indirect_sampler), float3(0.0)); }
         }
     } else if (settings.flags.x != 0u && settings.relight.ambient.w > 0.5 && receiver.lamp_flux.w >= 0.0) {
         rgb = vertex_indirect_tone(rgb) * vertex_sky_gain(receiver.packed, asfloat(receiver.reserved)) + vertex_cached_sky(receiver.packed) + settings.relight.ambient.rgb;
@@ -333,6 +342,7 @@ let index = id.x + (settings.flags.w >> 2u);
         rgb *= vertex_sky_gain(receiver.packed, asfloat(receiver.reserved));
         if (settings.flags.x != 0u) { rgb = vertex_weather_light(receiver, rgb, true); }
     }
+    if (settings.flags.x != 0u && settings.relight.ambient.w > 0.5) { rgb = map_graded_daylight(rgb, share, indirect_sampler); }
     let offset = receiver.gpu_index * 15u + 10u;
     world_vertex_words[offset] = asuint(rgb.x);
     world_vertex_words[offset + 1u] = asuint(rgb.y);

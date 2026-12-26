@@ -1,5 +1,5 @@
 use jka_assets::pk3::AssetSearchPath;
-use oximedia_lut::creative_grade::FilmPreset;
+use crate::film_stock;
 use std::path::Path;
 use std::sync::RwLock;
 
@@ -347,16 +347,16 @@ fn bake_color_grading_rgba8(
     data
 }
 
-/// Bake the selected OxiMedia film transform into a compact 33^3 RGBA8 3D LUT.
+/// Bake the selected film stock transform into a compact 33^3 RGBA8 3D LUT.
 /// This runs only when the user changes presets; per-frame cost is one filtered
 /// 3D texture lookup in the existing post pass.
 fn bake_rgba8(preset: ColorLutPreset) -> Vec<u8> {
     let film = match preset {
         ColorLutPreset::Off | ColorLutPreset::External(_) => return identity_rgba8(2),
-        ColorLutPreset::KodakVision3_250d => FilmPreset::kodak_vision3_250d(),
-        ColorLutPreset::KodakPortra400 => FilmPreset::kodak_portra_400(),
-        ColorLutPreset::FujiEterna500 => FilmPreset::fuji_eterna_500(),
-        ColorLutPreset::FujiVelvia50 => FilmPreset::fuji_velvia_50(),
+        ColorLutPreset::KodakVision3_250d => &film_stock::KODAK_VISION3_250D,
+        ColorLutPreset::KodakPortra400 => &film_stock::KODAK_PORTRA_400,
+        ColorLutPreset::FujiEterna500 => &film_stock::FUJI_ETERNA_500,
+        ColorLutPreset::FujiVelvia50 => &film_stock::FUJI_VELVIA_50,
     };
 
     let size = LUT_SIZE as usize;

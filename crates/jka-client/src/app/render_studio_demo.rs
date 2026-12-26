@@ -22,10 +22,30 @@ pub(in crate::app) const STUDIO_REQUEST_BIT: u64 = 1 << 63;
 /// opacity times this, so the default reads as a faint companion.
 const COMPARISON_GHOST_ALPHA: f32 = 0.6;
 
+/// What a recording's gamestate says about its map.
+pub(in crate::app) struct StudioMapRequest {
+    map_name: String,
+    sub_bsp_names: Vec<String>,
+    game_dir: Option<PathBuf>,
+}
+
+pub(in crate::app) enum StudioEarlyMap {
+    /// The job already owns its map (seeks and scene preparation).
+    Owned,
+    /// The job has not reached the gamestate yet.
+    Waiting(std::sync::mpsc::Receiver<StudioMapRequest>),
+    /// The loader has the request; the job may finish before or after it.
+    Requested(String),
+    Prepared(String, Box<scene::PreparedMap>, Arc<crate::fx::light_promotion::FxLightPromotionCatalog>),
+    Failed(String),
+}
+
 /// Only one CPU load runs at a time, including cancelled loads. Do not detach
 /// work on every scrub/project edit and accumulate unbounded asset builders.
 pub(in crate::app) struct StudioSourceJob {
     pub id: u64,
+    /// The map this recording needs, prepared while the job still reads it.
+    pub early_map: StudioEarlyMap,
     pub cancelled: bool,
     pub index: usize,
     pub name: String,
@@ -955,11 +975,24 @@ impl App {
         demo_roots.active_jk2 = match demo_protocol { 15 => Some(2), 16 => Some(4), _ => None };
         let progress = Arc::new(crate::runtime::LoadProgress::default());
         let worker_progress = Arc::clone(&progress);
+        let (map_tx, map_rx) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("studio-demo-load".into()).spawn(move || {
         let progress = worker_progress;
         let qpath = format!("demos/{}", clip.recording_file_name());
-        let (bytes, demo_index, source, game_dir, race_start_server_ms) = if let Some(shared) = shared_recording {
-            shared
+        let request_map = |probe: super::demos::probe::DemoGamestateProbe, game_dir: &Option<PathBuf>| {
+            let _ = map_tx.send(StudioMapRequest {
+                map_name: probe.map_name, sub_bsp_names: probe.sub_bsp_names?, game_dir: game_dir.clone(),
+            });
+            Ok::<(), String>(())
+        };
+        let load_assets = |game_dir: &Option<PathBuf>| App::build_cgame_cpu_assets(
+            &base, game_dir.as_deref(), video.pbr, video.allow_asset_overrides);
+        let (bytes, demo_index, source, game_dir, race_start_server_ms, assets) = if let Some(shared) = shared_recording {
+            let (bytes, demo_index, source, game_dir, race_start_server_ms) = shared;
+            request_map(super::probe_demo_gamestate(&bytes)?, &game_dir)?;
+            progress.set("Loading demo assets", 0, 0);
+            let assets = load_assets(&game_dir)?;
+            (bytes, demo_index, source, game_dir, race_start_server_ms, assets)
         } else {
         progress.set("Reading recording", 0, 0);
         let reference=clip.source_path.as_deref().ok_or("Demo is not imported into the project")?;
@@ -976,25 +1009,31 @@ impl App {
             }
             converted.bytes
         };
-        // Match `/rGhost` race selection *once* per loaded authoritative
-        // recording. It selects the final non-empty duelTime segment, not an
-        // arbitrary current HUD timer or a continuously changing offset.
-        let race_start_server_ms = if race_enabled {
-            race_ghost::parse_track(clip.name.clone(), data.clone())
-                .ok().map(|track| track.race_start_server_ms)
-        } else { None };
         let probe = super::probe_demo_gamestate(&data)?;
         let game_dir = jka_assets::pk3::resolve_fs_game_directory_for_roots(&base, &probe.fs_game, &demo_roots)?;
+        request_map(probe, &game_dir)?;
         progress.set("Indexing recording", 0, 0);
         let bytes: Arc<[u8]> = Arc::from(data);
-        let demo_index = super::build_demo_index(&bytes).map(Arc::new).map_err(|error| {
-            format!("Could not index recording: {error}")
-        })?;
-        (bytes, Some(demo_index), path.display().to_string(), game_dir, race_start_server_ms)
+        // Independent passes over the recording and the packages.
+        let (demo_index, race_start_server_ms, assets) = std::thread::scope(|scope| {
+            let index = scope.spawn(|| super::build_demo_index(&bytes));
+            // Match `/rGhost` race selection *once* per loaded authoritative
+            // recording. It selects the final non-empty duelTime segment, not an
+            // arbitrary current HUD timer or a continuously changing offset.
+            let race = race_enabled.then(|| scope.spawn(|| {
+                race_ghost::parse_track(clip.name.clone(), bytes.to_vec())
+                    .ok().map(|track| track.race_start_server_ms)
+            }));
+            let assets = load_assets(&game_dir);
+            (index.join(), race.map(|race| race.join()), assets)
+        });
+        let demo_index = demo_index.map_err(|_| "Recording index panicked".to_owned())?
+            .map(Arc::new).map_err(|error| format!("Could not index recording: {error}"))?;
+        let race_start_server_ms = race_start_server_ms.transpose()
+            .map_err(|_| "Race track reader panicked".to_owned())?.flatten();
+        (bytes, Some(demo_index), path.display().to_string(), game_dir, race_start_server_ms, assets?)
         };
-        progress.set("Loading demo assets", 0, 0);
-        let (catalog, classes, player, entities, fx_assets) = App::build_cgame_cpu_assets(
-            &base, game_dir.as_deref(), video.pbr, video.allow_asset_overrides)?;
+        let (catalog, classes, player, entities, fx_assets) = assets;
         let mut playback = GameSession::new_with_recording(
             qpath,
             source,
@@ -1035,38 +1074,82 @@ impl App {
         })
         }).map_err(|e| format!("Could not start Studio demo loader: {e}"))?;
         self.render_studio.source_job = Some(StudioSourceJob {
-            id, cancelled: false, index, name, game, demo_protocol, worker, progress, upload: true,
+            id, early_map: StudioEarlyMap::Waiting(map_rx),
+            cancelled: false, index, name, game, demo_protocol, worker, progress, upload: true,
         });
         Ok(())
     }
 
+    /// The recording named its map: prepare it, and the scene that will show
+    /// it, while the job indexes the recording and builds its CGame.
+    fn start_studio_early_map(&mut self) {
+        let Some(job) = self.render_studio.source_job.as_ref().filter(|job| !job.cancelled) else { return; };
+        let StudioEarlyMap::Waiting(request) = &job.early_map else { return; };
+        let Ok(request) = request.try_recv() else { return; };
+        let (id, progress) = (job.id, Arc::clone(&job.progress));
+        // Reuse immutable preparation stages; the loader validates the BSP
+        // hash and each stage's settings before accepting this seed.
+        let seed = self.render_studio.sources.iter().find(|s|
+            s.game_dir == request.game_dir && s.playback.map_name.as_deref() == Some(request.map_name.as_str()))
+            .and_then(|s| s.prepared.as_ref()).map(|p| Arc::clone(&p.map));
+        let sent = self.loader_tx.send(super::map_loading::MapLoadRequest {
+            request_id: id, started: Instant::now(), game: request.game_dir.clone(),
+            source: scene::MapSource::Bsp(request.map_name.clone()), sub_bsp_names: request.sub_bsp_names,
+            prepare_options: self.current_map_prepare_options(),
+            analyze_fx_light_profiles: true, supersedable: false, seed,
+            vote_fast_adopt: false,
+        }).is_ok();
+        if sent {
+            self.render_command(RenderCommand::PrepareStudioSource {
+                id, game: request.game_dir, video: self.video, progress,
+            });
+        }
+        if let Some(job) = self.render_studio.source_job.as_mut() {
+            job.early_map = if sent { StudioEarlyMap::Requested(request.map_name) }
+                else { StudioEarlyMap::Failed("Studio map loader is unavailable".into()) };
+        }
+    }
+
+    pub(in crate::app) fn on_studio_map_failed(&mut self, id: u64, error: String) {
+        if let Some(job) = self.render_studio.source_job.as_mut().filter(|job| job.id == id) {
+            job.early_map = StudioEarlyMap::Failed(error);
+            return;
+        }
+        // Its scene still waits for this map.
+        self.render_command(RenderCommand::RemoveStudioSource(id));
+        self.on_studio_source_ready(id, Some(error), None, usize::MAX);
+    }
+
     fn poll_studio_source_job(&mut self) {
-        if !self.render_studio.source_job.as_ref().is_some_and(|j| j.worker.is_finished()) { return; }
+        // Read before the request: a job always sends it before finishing.
+        let finished = self.render_studio.source_job.as_ref().is_some_and(|j| j.worker.is_finished());
+        self.start_studio_early_map();
+        if !finished { return; }
         let job = self.render_studio.source_job.take().unwrap();
         let result = job.worker.join().unwrap_or_else(|_| Err("Studio demo loader panicked".into()));
-        let Some(index) = self.studio_source_clip(job.index, &job.name, &job.game, job.demo_protocol).filter(|_| !job.cancelled) else { return; };
+        let Some(index) = self.studio_source_clip(job.index, &job.name, &job.game, job.demo_protocol).filter(|_| !job.cancelled) else {
+            self.render_command(RenderCommand::RemoveStudioSource(job.id));
+            return;
+        };
         let result = result.and_then(|mut source| {
             source.clip_index = index;
             self.configure_game_session(&mut source.playback, source.game_dir.as_deref(), false);
             let map = source.playback.map_name.clone().ok_or("Studio demo has no map")?;
-            let sub_bsp_names = scene::server_bsp_names(&source.playback.decoder.configstrings)?;
-            let options = self.current_map_prepare_options();
+            let (requested, prepared) = match job.early_map {
+                StudioEarlyMap::Requested(name) => (name, None),
+                StudioEarlyMap::Prepared(name, map, fx) => (name, Some((map, fx))),
+                StudioEarlyMap::Failed(error) => return Err(error),
+                StudioEarlyMap::Owned | StudioEarlyMap::Waiting(_) => return Err("Studio demo requested no map".into()),
+            };
+            if requested != map { return Err(format!("Studio demo map changed from {requested} to {map}")); }
             source.progress.set("Preparing map", 0, 0);
-            // Reuse immutable preparation stages; the loader validates the BSP
-            // hash and each stage's settings before accepting this seed.
-            let seed = self.render_studio.sources.iter().find(|s|
-                s.game_dir == source.game_dir && s.playback.map_name == source.playback.map_name)
-                .and_then(|s| s.prepared.as_ref()).map(|p| Arc::clone(&p.map));
-            self.loader_tx.send(super::map_loading::MapLoadRequest {
-                request_id: source.id, started: Instant::now(), game: source.game_dir.clone(),
-                source: scene::MapSource::Bsp(map), sub_bsp_names, prepare_options: options,
-                analyze_fx_light_profiles: true, supersedable: false, seed,
-                vote_fast_adopt: false,
-            }).map_err(|_| "Studio map loader is unavailable")?;
+            let id = source.id;
             self.render_studio.sources.push(source);
+            if let Some((map, fx)) = prepared { self.on_studio_source_prepared(id, map, fx); }
             Ok(())
         });
         if let Err(error) = result {
+            self.render_command(RenderCommand::RemoveStudioSource(job.id));
             self.render_studio.status = format!("Demo preview failed: {error}");
             self.render_studio.failed_sources.insert((job.name, job.game), error);
         }
@@ -1078,6 +1161,15 @@ impl App {
         mut map: Box<scene::PreparedMap>,
         fx: Arc<crate::fx::light_promotion::FxLightPromotionCatalog>,
     ) {
+        if let Some(job) = self.render_studio.source_job.as_mut().filter(|job| job.id == id) {
+            // The recording is still being read; its job takes the map over.
+            if !job.cancelled {
+                if let StudioEarlyMap::Requested(name) = &job.early_map {
+                    job.early_map = StudioEarlyMap::Prepared(name.clone(), map, fx);
+                }
+            }
+            return;
+        }
         let options = self.current_map_prepare_options();
         let Some(index) = self.render_studio.sources.iter().position(|s| s.id == id) else {
             return;
@@ -1180,10 +1272,12 @@ impl App {
         });
         match worker {
             Ok(worker) => self.render_studio.source_prepares.push(StudioSourceJob {
-                id, cancelled: false, index, name, game, demo_protocol, worker, upload: true,
+                id, early_map: StudioEarlyMap::Owned,
+                cancelled: false, index, name, game, demo_protocol, worker, upload: true,
                 progress: job_progress,
             }),
             Err(error) => {
+                self.render_command(RenderCommand::RemoveStudioSource(id));
                 self.render_studio.status = format!("Studio preparation worker failed: {error}");
                 self.render_studio.failed_sources.insert((name, game), error.to_string());
             }
@@ -1197,8 +1291,9 @@ impl App {
             let job = self.render_studio.source_prepares.remove(i);
             let result = job.worker.join().unwrap_or_else(|_| Err("Studio preparation worker panicked".into()));
             let index = self.studio_source_clip(job.index, &job.name, &job.game, job.demo_protocol).filter(|_| !job.cancelled);
+            // Also releases a scene that was prepared ahead of its map.
             if index.is_none() {
-                if !job.upload { self.render_command(RenderCommand::RemoveStudioSource(job.id)); }
+                self.render_command(RenderCommand::RemoveStudioSource(job.id));
                 continue;
             }
             match result {
@@ -1214,7 +1309,7 @@ impl App {
                     self.render_studio.sources.push(source);
                 }
                 Err(error) => {
-                    if !job.upload { self.render_command(RenderCommand::RemoveStudioSource(job.id)); }
+                    self.render_command(RenderCommand::RemoveStudioSource(job.id));
                     self.render_studio.status = format!("Studio source failed: {error}");
                     self.render_studio.failed_sources.insert((job.name, job.game), error);
                 }
@@ -1241,7 +1336,8 @@ impl App {
         });
         match worker {
             Ok(worker) => self.render_studio.source_prepares.push(StudioSourceJob {
-                id, cancelled: false, index, name, game, demo_protocol, progress, upload: false, worker,
+                id, early_map: StudioEarlyMap::Owned,
+                cancelled: false, index, name, game, demo_protocol, progress, upload: false, worker,
             }),
             Err(error) => {
                 self.render_command(RenderCommand::RemoveStudioSource(id));

@@ -124,8 +124,36 @@ impl App {
         self.build_game_session_with_game(qpath, source, demo_bytes, self.game.as_deref(), None)
     }
 
+    /// CGame of a demo whose map request `request_id` is already running. That
+    /// request also started the asset side. The index reads the whole recording
+    /// and nothing needs it before playback, so it stays off this thread.
+    pub(in crate::app) fn build_demo_session(
+        &mut self, qpath: String, source: String, demo_bytes: Vec<u8>, request_id: Option<u64>,
+    ) -> Result<GameSession, String> {
+        let demo_bytes: Arc<[u8]> = Arc::from(demo_bytes);
+        let recording = Arc::clone(&demo_bytes);
+        let indexing = std::thread::Builder::new().name("jka-demo-index".into())
+            .spawn(move || GameSession::index_recording(&recording)).ok();
+        let demo_index = if indexing.is_some() { None } else { GameSession::index_recording(&demo_bytes) };
+        let prepared = request_id.and_then(|id| self.take_local_cgame_prep(id));
+        let game = self.game.clone();
+        let mut session = self.build_recorded_session(
+            qpath, source, demo_bytes, demo_index, game.as_deref(), prepared)?;
+        session.pending_demo_index = indexing;
+        Ok(session)
+    }
+
     pub(in crate::app) fn build_game_session_with_game(
         &self, qpath: String, source: String, demo_bytes: Vec<u8>, game: Option<&Path>,
+        prepared: Option<CgameCpuAssets>,
+    ) -> Result<GameSession, String> {
+        let demo_index = GameSession::index_recording(&demo_bytes);
+        self.build_recorded_session(qpath, source, Arc::from(demo_bytes), demo_index, game, prepared)
+    }
+
+    fn build_recorded_session(
+        &self, qpath: String, source: String, demo_bytes: Arc<[u8]>,
+        demo_index: Option<Arc<crate::app::DemoIndex>>, game: Option<&Path>,
         prepared: Option<CgameCpuAssets>,
     ) -> Result<GameSession, String> {
         let (siege_catalog, siege_classes, player_presenter, entity_presenter, fx_assets) = match prepared {
@@ -137,10 +165,11 @@ impl App {
                 self.video.allow_asset_overrides,
             )?,
         };
-        let mut session = GameSession::new(
+        let mut session = GameSession::new_with_recording(
             qpath,
             source,
             demo_bytes,
+            demo_index,
             siege_catalog,
             siege_classes,
             player_presenter,

@@ -1,7 +1,7 @@
 //! Native Slang recipes for the screen-space, post, GPU-culling, world depth
 //! prepass, shadow caster, weather and light clustering passes. Each keeps its existing descriptor and falls back to it (models/native.rs).
 //! `groups` mirrors the sorted bindings of the pipeline layout.
-use super::models::native;
+use super::native;
 
 macro_rules! slang {
     ($path:expr) => {
@@ -10,7 +10,7 @@ macro_rules! slang {
 }
 
 /// The in-process compiler takes one source with no include path.
-pub(in crate::renderer) fn compose(source: &str) -> String {
+pub fn compose(source: &str) -> String {
     source
         .replace("#include \"full_compat.slang\"", slang!("bsp/full_compat"))
         // Private in a private build, an identity stub otherwise.
@@ -34,9 +34,9 @@ const SURFACE: &[u32] = &[
     26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
 ];
 
-/// The post layout, bindings 0 through 28 without gaps.
+/// The post layout, bindings 0 through 29 except 19.
 const POST: &[u32] = &[
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24, 25,
     26, 27, 28, 29,
 ];
 
@@ -234,7 +234,6 @@ pub enum ComputeShader {
     GpuCull,
     RainSim,
     SnowSim,
-    RainHazeMask,
     ClusterLights,
     GrassPrepare,
     GrassRelight,
@@ -246,6 +245,8 @@ pub enum ComputeShader {
     GlassBoundsFinalize,
     LightmapCompose,
     VertexSky,
+    /// Ponlai's display grade as one table for its cached sky.
+    PonlaiGradeTable,
     /// Streamed HMM vertex distance fade.
     HmmFade,
     /// Same-surface filter of the live surfel lightmap atlas.
@@ -264,23 +265,23 @@ impl ComputeShader {
                 &[CAMERA, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]],
                 (64, 1, 1),
             ),
-            RainSim => (slang!("sky_weather/rain_sim"), &[&[0, 1, 2, 3, 4, 5, 6]], (128, 1, 1)),
+            RainSim => (slang!("sky_weather/rain_sim"), &[&[0, 1, 2, 3, 4, 5, 6, 7]], (128, 1, 1)),
             SnowSim => (slang!("sky_weather/snow_sim"), &[&[0, 1, 2, 3, 4]], (128, 1, 1)),
-            RainHazeMask => (slang!("sky_weather/rain_haze_mask"), &[&[0, 1, 2, 3, 4, 5]], (8, 8, 1)),
             ClusterLights => (slang!("lighting/cluster_lights"), &[CAMERA, &[0, 1, 2]], (64, 1, 1)),
             GrassPrepare => (slang!("effects/grass_prepare_generated"), &[GRASS, &[0, 1, 2, 3], RECEIVER], (64, 1, 1)),
             GrassRelight => (slang!("effects/grass_relight_generated"), &[&[0, 1, 2, 3]], (64, 1, 1)),
             InlineTransform => (slang!("passes/inline_transform_generated"), &[&[0, 1, 2]], (64, 1, 1)),
-            FroxelFog => (slang!("passes/froxel_fog_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]], (8, 8, 1)),
+            FroxelFog => (slang!("passes/froxel_fog_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13]], (8, 8, 1)),
             GlassEdges => (slang!("passes/glass_edges_generated"), &[&[0, 1, 2, 3, 4, 5]], (8, 8, 1)),
             GlassBoundsReduce => (slang!("passes/glass_bounds_generated"), &[&[0, 1, 2, 3, 4]], (16, 16, 1)),
             GlassBoundsFinalize => (slang!("passes/glass_bounds_generated"), &[&[0, 1, 2, 3, 4]], (1, 1, 1)),
             LightmapCompose => (
                 slang!("passes/lightmap_compose_generated"),
-                &[&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]],
+                &[&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]],
                 (8, 8, 1),
             ),
-            VertexSky => (slang!("passes/vertex_sky_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7, 8]], (64, 1, 1)),
+            VertexSky => (slang!("passes/vertex_sky_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]], (64, 1, 1)),
+            PonlaiGradeTable => (slang!("passes/ponlai_grade_table"), &[&[0, 1, 2, 3]], (4, 4, 4)),
             SurfelAtlasFilter => (slang!("lighting/surfel_atlas_filter"), &[&[0, 1, 2, 3, 4]], (64, 1, 1)),
             HmmFade => (slang!("passes/hmm_fade_generated"), &[&[0, 1, 2, 3]], (64, 1, 1)),
         }

@@ -17,7 +17,7 @@ fn version()->u64 {
     static V:std::sync::OnceLock<u64>=std::sync::OnceLock::new();
     *V.get_or_init(||cache_compat::fingerprint(&[
         b"triangle-patch-transfer-v3",include_bytes!("transport.rs"),include_bytes!("static_scene.rs"),
-        include_bytes!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/rc_trace_bake_cached_generated.slang")),
+        include_bytes!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/rc_trace_bake_cached_generated.slang")),
     ]))
 }
 fn invalid(s:&str)->io::Error{io::Error::new(io::ErrorKind::InvalidData,s)}

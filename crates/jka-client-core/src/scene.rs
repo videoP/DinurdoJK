@@ -83,7 +83,7 @@ use lightmaps::{
 };
 pub use material_batches::append_sky_batches;
 pub use material_batches::additive_fusion_rejection_reason;
-pub(crate) use material_batches::expand_opaque_stacks;
+pub use material_batches::expand_opaque_stacks;
 use material_batches::{
     append_material_batches, append_static_lightstyle_batch, static_extra_lightstyle_eligible,
     class_for, material_debug_info,
@@ -495,7 +495,7 @@ pub struct DrawBatch {
     pub specular_reflectance: Option<[f32; 3]>,
     pub parallax_depth: f32,
     /// BSP lightmap page/atlas index for either an explicit `$lightmap` pass or
-    /// the compact implicit base-texture × lightmap path.
+    /// the compact implicit base-texture Ã— lightmap path.
     pub lightmap: Option<usize>,
     /// 0: original BSP lightmap; 1..3: additive extra normal-style lightmap.
     /// Additional pages are prepared only for eligible multi-lightmap surfaces.
@@ -1399,6 +1399,8 @@ pub struct ClassicEntityLightGrid {
     map_toward_sun: Option<[f32; 3]>,
     /// One change-triggered model-lighting cache. Original cells remain intact.
     relit: Option<RelitEntityLightGrid>,
+    /// How much of each cell's light is daylight, once traced (weather_light_sky.rs).
+    daylight: Option<Arc<Vec<u8>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1438,6 +1440,43 @@ impl ClassicEntityLightGrid {
     pub fn layout(&self) -> ([f32; 3], [f32; 3], [u32; 3]) {
         (self.origin, self.size, self.bounds)
     }
+
+    /// Each cell's probe position (JKA); None where the probe is unusable.
+    pub fn probe_positions(&self) -> Vec<Option<[f32; 3]>> {
+        let [bx, by, _] = self.bounds.map(|v| v.max(1) as usize);
+        self.cells.iter().enumerate().map(|(i, cell)| {
+            let at = [i % bx, i / bx % by, i / (bx * by)];
+            cell.valid.then(|| std::array::from_fn(|axis| self.origin[axis] + self.size[axis] * at[axis] as f32))
+        }).collect()
+    }
+
+    /// One share (0..255) per cell.
+    pub fn set_daylight(&mut self, shares: Vec<u8>) {
+        self.daylight = (shares.len() == self.cells.len()).then(|| Arc::new(shares));
+    }
+
+    /// How much of the light at `origin` (JKA) is daylight, from the probes that light it; 1 untraced.
+    pub fn daylight(&self, origin: [f32; 3]) -> f32 {
+        let Some(shares) = self.daylight.as_ref() else { return 1.0; };
+        let bounds = self.bounds.map(|v| v.max(1) as i32);
+        let at: [f32; 3] = std::array::from_fn(|axis| (origin[axis] - self.origin[axis]) / self.size[axis]);
+        let (mut sum, mut total) = (0.0, 0.0);
+        for corner in 0..8 {
+            let mut weight = 1.0;
+            let cell: [i32; 3] = std::array::from_fn(|axis| {
+                let (low, step) = (at[axis].floor(), corner >> axis & 1);
+                let part = at[axis] - low;
+                weight *= if step == 1 { part } else { 1.0 - part };
+                (low as i32).saturating_add(step).clamp(0, bounds[axis] - 1)
+            });
+            let index = (cell[0] + bounds[0] * (cell[1] + bounds[1] * cell[2])) as usize;
+            if self.cells.get(index).is_some_and(|cell| cell.valid) {
+                sum += weight * f32::from(shares[index]) / 255.0;
+                total += weight;
+            }
+        }
+        if total > 1e-4 { sum / total } else { 1.0 }
+    }
 }
 
 /// Identifies what `sample_classic_entity_light` reads, for caches of its results. It holds the
@@ -1451,6 +1490,7 @@ pub struct EntityLightGridStamp {
     external_hdr: bool,
     identity_light: f32,
     relit: Option<[u32; 9]>,
+    daylight: Option<Arc<Vec<u8>>>,
 }
 
 impl PartialEq for EntityLightGridStamp {
@@ -1462,6 +1502,11 @@ impl PartialEq for EntityLightGridStamp {
             && self.external_hdr == other.external_hdr
             && self.identity_light == other.identity_light
             && self.relit == other.relit
+            && match (&self.daylight, &other.daylight) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -1475,6 +1520,7 @@ impl ClassicEntityLightGrid {
             external_hdr: self.external_hdr,
             identity_light: self.identity_light,
             relit: self.relit.as_ref().map(|cache| cache.key),
+            daylight: self.daylight.clone(),
         }
     }
 
@@ -1746,6 +1792,8 @@ pub struct WeatherOcclusionSource {
     /// intentionally broader than collision/weather blockers so planar shader faces
     /// such as taspir/landing_pad still contribute their true height/plane.
     pub topography_triangles: Vec<WeatherOcclusionTriangle>,
+    /// Drawn water faces in JKA space. Rain contacts only, never roof cover.
+    pub rain_water: std::sync::Arc<[[[f32; 3]; 3]]>,
     /// Hot surfaces, see `bsp_heat_triangles`.
     pub heat: Vec<WeatherHeatTriangle>,
     /// Bright spots of glow textures (JKA space), see `bsp_glow_points`.

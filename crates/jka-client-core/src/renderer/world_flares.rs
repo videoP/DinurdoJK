@@ -206,9 +206,9 @@ impl FlarePipelines {
         // The in-process compiler takes one source: the sample count is
         // prepended, which also keys the SPIR-V cache.
         let slang = if samples > 1 {
-            format!("#define DJK_MSAA_SAMPLES {samples}\n{}", include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/world_flare_occlusion_msaa.slang")))
+            format!("#define DJK_MSAA_SAMPLES {samples}\n{}", include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/world_flare_occlusion_msaa.slang")))
         } else {
-            include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/world_flare_occlusion_single.slang")).to_owned()
+            include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/world_flare_occlusion_single.slang")).to_owned()
         };
         let probe = native::compute(device, &slang, &[&[0, 1, 2, 3]], (64, 1, 1),
             &wgpu::ComputePipelineDescriptor {
@@ -361,7 +361,7 @@ impl Default for WorldFlareRenderer {
 // as soon as r_worldFlares is activated.
 /// Legacy and enhanced draws share one Slang module and bind group layouts.
 const FLARE_RECIPE: native::Recipe<'static> = {
-    const SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/world_flares.slang"));
+    const SOURCE: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/world_flares.slang"));
     native::Recipe { tidewater: false, vertex: SOURCE, fragment: SOURCE, groups: &[&[0, 1, 2], &[0, 1, 2]] }
 };
 

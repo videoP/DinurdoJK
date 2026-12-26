@@ -16,6 +16,6 @@ pub mod lightning_gpu;
 
 pub mod legacy_blend;
 
-pub mod native;
+pub use jka_client_core::renderer::native;
 pub mod static_impostors;
 pub mod static_props;

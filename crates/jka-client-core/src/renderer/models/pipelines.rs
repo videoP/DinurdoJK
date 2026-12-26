@@ -1436,10 +1436,10 @@ pub(in crate::renderer) enum FxShader {
 
 impl FxShader {
     fn recipe(self) -> Recipe<'static> {
-        const SPRITE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/fx_sprite.slang"));
-        const ROPE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/fx_rope.slang"));
-        const SABER: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/fx_saber.slang"));
-        const RESIDENT: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/fx_resident_sprite.slang"));
+        const SPRITE: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/fx_sprite.slang"));
+        const ROPE: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/fx_rope.slang"));
+        const SABER: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/fx_saber.slang"));
+        const RESIDENT: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/fx_resident_sprite.slang"));
         const CAMERA: &[u32] = &[0, 1, 2, 3, 4];
         const MATERIAL: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
         let (source, groups): (&'static str, &'static [&'static [u32]]) = match self {

@@ -38,6 +38,7 @@ pub mod asset_jobs;
 pub mod clipboard;
 pub mod color_grading;
 pub mod color_lut;
+mod film_stock;
 pub mod command_history;
 pub mod crash;
 pub mod dependency_dll;

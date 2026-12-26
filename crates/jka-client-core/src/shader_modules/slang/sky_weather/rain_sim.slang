@@ -2,7 +2,7 @@
 // Reference: crates/jka-client-core/src/rain_sim.wgsl
 struct RainParticle {
     float4 position_state; // xyz world position, w: 0 uninitialized, 1 falling, 2 splash
-    float4 velocity_age;   // xyz velocity, w: splash age seconds
+    float4 velocity_age;   // xyz velocity while falling, then impact normal; w: splash age seconds
     float4 misc;           // x: respawn generation, y: basin score, z: flat-area score of the impact surface
 
 };
@@ -13,8 +13,10 @@ struct RainSimUniform {
     float4 wind_time;      // instantaneous weather wind X/Z JKA/s, absolute time, splash duration
     float4 weather;        // base weather wind X/Z JKA/s, horizontal camera delta X/Z
     float4 collision_uv;   // min render X/Z, inverse map width/depth
+    float4 contact_grid;  // local water and inline model grid: origin XZ, step, side
+    float4 impact;        // Lake ripple lifetime, visible splash toggle
     uint4 counts;         // active particles, heightfield width/height, splash subset
-    float4 water_info;     // x: water volume count, y: use water field, z: fast bounds
+    float4 water_info;     // x: water volume count, y: use water field, z: fast bounds, w: squared splash cutoff
     float4 water_min[32]; // water volume minimum corners (render space)
     float4 water_max[32]; // water volume maximum corners; y is the surface
 
@@ -39,6 +41,19 @@ struct WaterMasks {
 };
 [[vk::binding(5, 0)]] ConstantBuffer<WaterMasks> water_masks;
 [[vk::binding(6, 0)]] Texture2D<float4> water_height_field;
+[[vk::binding(7, 0)]] Texture2D<float4> rain_contacts;
+
+float4 local_contact(float2 xz) {
+    let none = float4(-1.0e20, 0.0, 1.0, 0.0);
+    if (sim.contact_grid.w <= 0.0) return none;
+    let p = (xz - sim.contact_grid.xy) / sim.contact_grid.z;
+    if (any(p < 0.0) || any(p >= sim.contact_grid.w)) return none;
+    var hit = rain_contacts.Load(int3(int2(p), 0));
+    if (hit.x < -1.0e19) return none;
+    let offset = (frac(p) - 0.5) * sim.contact_grid.z;
+    hit.x -= dot(hit.yw, offset) / max(abs(hit.z), 0.001);
+    return hit;
+}
 
 // One broad GodotGrass wind sample is shared by an entire 128-drop workgroup.
 // This deliberately keeps rain wind low-frequency and extremely cheap instead
@@ -194,7 +209,8 @@ RainParticle respawn(uint index, float generation, float2 wind_velocity) {
 // The weather field texel under a position: x rain-blocking height, y top surface
 // height, z flat-area score, w basin score. x is -1e20 where nothing is mapped.
 #include "djk_shared/weather_column.slang"
-float4 collision_field(float3 position) {
+float4 collision_field(float3 position, out float scale) {
+    scale = 1.0;
     let width = sim.counts.y;
     let height = sim.counts.z;
     let unmapped = float4(-1.0e20, -1.0e20, 0.0, 0.0);
@@ -212,8 +228,38 @@ float4 collision_field(float3 position) {
         uint2(width - 1u, height - 1u)
     );
     let t = collision_height.Load(int3(int2(pixel_u), 0));
-    let top = weather_column(collision_height, t, uv * float2(width, height), width).x;
-    return float4(top, t.y, weather_scores(t));
+    let column = weather_column(collision_height, t, uv * float2(width, height), width);
+    scale = column.y;
+    return float4(column.x, t.y, weather_scores(t));
+}
+
+// Fit the contact plane once at impact. Use one-sided slopes at roof edges
+// rather than fitting a plane through a wall and the ground below it.
+float impact_slope(float3 center, float3 offset, float scale) {
+    float left_scale, right_scale;
+    let left = collision_field(center - offset, left_scale).x;
+    let right = collision_field(center + offset, right_scale).x;
+    let span = length(offset);
+    let a = (center.y - left) / span;
+    let b = (right - center.y) / span;
+    let use_a = left_scale == scale && abs(a) <= 4.0;
+    let use_b = right_scale == scale && abs(b) <= 4.0;
+    if (use_a && use_b) {
+        if (abs(a - b) < 0.35) return (a + b) * 0.5;
+        return abs(a) < abs(b) ? a : b;
+    }
+    return use_a ? a : (use_b ? b : 0.0);
+}
+
+float3 impact_normal(inout float3 hit, float scale) {
+    let step_xz = scale / (float2(sim.counts.yz) * sim.collision_uv.zw);
+    let local = (hit.xz - sim.collision_uv.xy) / step_xz;
+    let delta = (frac(local) - 0.5) * step_xz;
+    let center = hit - float3(delta.x, 0.0, delta.y);
+    let sx = impact_slope(center, float3(step_xz.x, 0.0, 0.0), scale);
+    let sz = impact_slope(center, float3(0.0, 0.0, step_xz.y), scale);
+    hit.y += dot(delta, float2(sx, sz));
+    return normalize(float3(-sx, 1.0, -sz));
 }
 
 // Whether the xz point lies on the slot's outline; same test and 0.75 unit
@@ -358,38 +404,34 @@ void cs_main(uint3 global_id : SV_DispatchThreadID, uint local_index : SV_GroupI
             horizontal_outside = length(relative.xz) > sim.spawn.x;
         }
         let outside = horizontal_outside
-            || relative.y < -sim.spawn.y
+            || relative.y < -max(sim.spawn.y, sqrt(sim.water_info.w))
             || relative.y > sim.spawn.z * 1.35;
         if (outside) {
             particles[index] = respawn(index, particle.misc.x, shared_wind_velocity);
             return;
         }
 
-        // Water is a floor for rain. A drop that reaches the surface splashes on
-        // it; one that is already inside the volume (spawned there, or carried in
-        // by the camera moving) is recycled instead of raining underwater.
-        var water_top = -1.0e20;
-        if (sim.water_info.y > 0.5) {
-            water_top = water_surface_from_field(particle.position_state.xyz);
-        } else {
-            water_top = water_surface_containing(particle.position_state.xyz);
-        }
-        if (water_top > -1.0e19) {
-            if (old_y > water_top && index < sim.counts.w) {
-                particle.position_state.y = water_top + 1.5;
-                particle.position_state.w = 2.0;
-                particle.misc.y = 0.0;
-                particle.misc.z = 0.0;
-                particle.velocity_age = float4(0.0);
-                particles[index] = particle;
-            } else {
-                particles[index] = respawn(index, particle.misc.x, shared_wind_velocity);
-            }
+        // Choose the highest receiver before resolving a crossing. A single
+        // simulation step can pass a patch, a water volume and the shore below.
+        float cell_scale;
+        let field = collision_field(particle.position_state.xyz, cell_scale);
+        let water_top = sim.water_info.y > 0.5
+            ? water_surface_from_field(particle.position_state.xyz)
+            : water_surface_containing(particle.position_state.xyz);
+        let in_range = dot(relative.xz, relative.xz) < sim.water_info.w;
+        var contact = float4(-1.0e20, 0.0, 1.0, 0.0);
+        if (in_range) contact = local_contact(particle.position_state.xz);
+        let surface_y = max(field.x, max(contact.x, water_top));
+        let on_contact = contact.x == surface_y;
+        let on_water = water_top == surface_y && !on_contact;
+        let height_delta = surface_y - sim.camera_dt.y;
+        let lake_hit = on_water || (on_contact && contact.z < 0.0);
+        let can_splash = (sim.impact.y > 0.5 || (lake_hit && sim.impact.x > 0.0)) && index < sim.counts.w &&
+            dot(relative.xz, relative.xz) + height_delta * height_delta < sim.water_info.w;
+        if (on_water && old_y <= water_top) {
+            particles[index] = respawn(index, particle.misc.x, shared_wind_velocity);
             return;
         }
-
-        let field = collision_field(particle.position_state.xyz);
-        let surface_y = field.x;
         if (surface_y > -1.0e19) {
             // If the camera moves under a roof while a drop is already below
             // that roof, do not let the stale drop rain inside. Put it above
@@ -405,30 +447,45 @@ void cs_main(uint3 global_id : SV_DispatchThreadID, uint local_index : SV_GroupI
                 }
                 particle.position_state.y = parked;
             } else if (particle.position_state.y <= surface_y + 2.0) {
-                if (index < sim.counts.w) {
+                if (can_splash) {
                     // Only a representative subset needs visible splash state.
                     // The rest recycle immediately, keeping splash vertex cost
                     // small while impacts still read as dense in heavy rain.
-                    particle.position_state.y = surface_y + 1.5;
+                    var hit = particle.position_state.xyz;
+                    hit.y = surface_y;
+                    var normal = float3(0.0, 1.0, 0.0);
+                    if (on_contact) normal = float3(contact.y, abs(contact.z), contact.w);
+                    else if (!on_water) normal = impact_normal(hit, cell_scale);
+                    // 0 static, 1 inline, 2 authored water, 3 promoted volume.
+                    particle.misc.w = on_water ? 3.0 : (lake_hit ? 2.0 : (on_contact ? 1.0 : 0.0));
+                    particle.position_state.xyz = hit;
                     particle.position_state.w = 2.0;
                     // Puddle scores only describe the surface the drop landed on
                     // when that surface is the rain-blocking top (not a roof brush
                     // over a lower floor).
-                    let on_top_surface = abs(field.y - field.x) < 8.0;
+                    let on_top_surface = !on_contact && !on_water && abs(field.y - field.x) < 8.0;
                     particle.misc.y = select(on_top_surface, field.w, 0.0);
                     particle.misc.z = select(on_top_surface, field.z, 0.0);
-                    particle.velocity_age.x = 0.0;
-                    particle.velocity_age.y = 0.0;
-                    particle.velocity_age.z = 0.0;
-                    particle.velocity_age.w = 0.0;
+                    particle.velocity_age = float4(normal, 0.0);
                 } else {
                     particle = respawn(index, particle.misc.x, shared_wind_velocity);
                 }
             }
         }
     } else {
+        // Do not leave suspended splashes when a platform moves away.
+        if (particle.misc.w > 0.5 && particle.misc.w < 2.5) {
+            let contact = local_contact(particle.position_state.xz);
+            if ((contact.z < 0.0) != (particle.misc.w == 2.0) || abs(contact.x - particle.position_state.y) > 4.0) {
+                particles[index] = respawn(index, particle.misc.x, shared_wind_velocity);
+                return;
+            }
+            particle.position_state.y = contact.x;
+            particle.velocity_age.xyz = float3(contact.y, abs(contact.z), contact.w);
+        }
         particle.velocity_age.w += dt;
-        if (particle.velocity_age.w >= sim.wind_time.w) {
+        let lifetime = particle.misc.w >= 2.0 ? max(sim.wind_time.w, sim.impact.x) : sim.wind_time.w;
+        if (particle.velocity_age.w >= lifetime) {
             particles[index] = respawn(index, particle.misc.x, shared_wind_velocity);
             return;
         }

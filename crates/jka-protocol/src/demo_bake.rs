@@ -2,13 +2,13 @@
 //!
 //! The bitstream mirrors OpenJK MSG_WriteDeltaPlayerstate, MSG_WriteDeltaEntity
 //! and SV_EmitPacketEntities. No rendering state or engine structs are serialized.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 use crate::{
     demo::MAX_MESSAGE_BYTES,
     gamestate::{EntityState, ENTITY_FIELDS},
     message::{Error, ErrorKind, MessageWriter},
     player_fields::{PLAYER_FIELDS, PILOT_PLAYER_FIELDS, VEHICLE_PLAYER_FIELDS},
-    server::{PlayerState, Snapshot, MAX_STATS, MAX_PERSISTANT, MAX_AMMO_TRANSMIT,
+    server::{PlayerSlot, PlayerState, Snapshot, MAX_STATS, MAX_PERSISTANT, MAX_AMMO_TRANSMIT,
         MAX_POWERUPS, MAX_WEAPONS, STAT_WEAPONS, SVC_SNAPSHOT, SVC_SERVER_COMMAND, SVC_EOF},
 };
 
@@ -26,14 +26,38 @@ fn float_field(writer: &mut MessageWriter, value: u32) -> Result<(), Error> {
 
 const EF_NODRAW: i32 = 1 << 8;
 
+/// The three playerState schemas with their storage resolved, in wire order.
+struct PlayerSchemas {
+    ordinary: Vec<(PlayerSlot, i8)>,
+    pilot: Vec<(PlayerSlot, i8)>,
+    vehicle: Vec<(PlayerSlot, i8)>,
+    vehicle_num: PlayerSlot,
+    entity_flags: PlayerSlot,
+}
+
+static PLAYER_SCHEMAS: LazyLock<PlayerSchemas> = LazyLock::new(|| {
+    let slot = |name| PlayerSlot::find(name).expect("every schema field has storage");
+    let schema = |fields: &[(&'static str, i8)]| fields.iter().map(|&(name, bits)| (slot(name), bits)).collect();
+    PlayerSchemas {
+        ordinary: schema(PLAYER_FIELDS),
+        pilot: schema(PILOT_PLAYER_FIELDS),
+        vehicle: schema(VEHICLE_PLAYER_FIELDS),
+        vehicle_num: slot("m_iVehicleNum"),
+        entity_flags: slot("eFlags"),
+    }
+});
+
+fn vehicle_num(ps: &PlayerState) -> u32 { ps.slot(PLAYER_SCHEMAS.vehicle_num).unwrap_or(0) }
+
 /// OpenJK `_OPTIMIZED_VEHICLE_NETWORKING`: only a pilot riding *inside* a
 /// vehicle (m_iVehicleNum && EF_NODRAW) uses the pilot schema.
 fn is_pilot(ps: &PlayerState) -> bool {
-    ps.field_i32("m_iVehicleNum").unwrap_or(0) != 0 && ps.field_i32("eFlags").unwrap_or(0) & EF_NODRAW != 0
+    vehicle_num(ps) != 0 && ps.slot(PLAYER_SCHEMAS.entity_flags).unwrap_or(0) as i32 & EF_NODRAW != 0
 }
 
-fn player_schema(ps: &PlayerState, vehicle: bool) -> &'static [(&'static str, i8)] {
-    if vehicle { VEHICLE_PLAYER_FIELDS } else if is_pilot(ps) { PILOT_PLAYER_FIELDS } else { PLAYER_FIELDS }
+fn player_schema(ps: &PlayerState, vehicle: bool) -> &'static [(PlayerSlot, i8)] {
+    let schemas = &*PLAYER_SCHEMAS;
+    if vehicle { &schemas.vehicle } else if is_pilot(ps) { &schemas.pilot } else { &schemas.ordinary }
 }
 
 /// The value a stock reader reconstructs from one written netfield: integers
@@ -55,8 +79,8 @@ fn wire_value(value: u32, bits: i8) -> u32 {
 }
 
 fn canonicalize_player_state(ps: &mut PlayerState, vehicle: bool) {
-    for &(name, bits) in player_schema(ps, vehicle) {
-        if let Some(value) = ps.field_bits(name) { ps.set_field_bits(name, wire_value(value, bits)); }
+    for &(slot, bits) in player_schema(ps, vehicle) {
+        if let Some(value) = ps.slot(slot) { ps.set_slot(slot, wire_value(value, bits)); }
     }
     for (i, value) in ps.stats.iter_mut().enumerate() {
         *value = if i == STAT_WEAPONS { *value & ((1 << MAX_WEAPONS) - 1) } else { i32::from(*value as i16) };
@@ -69,14 +93,15 @@ fn canonicalize_player_state(ps: &mut PlayerState, vehicle: bool) {
 /// playerState only exists while `m_iVehicleNum` is set (CL_ParseSnapshot).
 pub fn canonicalize_snapshot(snap: &mut Snapshot) {
     canonicalize_player_state(&mut snap.player_state, false);
-    if snap.player_state.field_i32("m_iVehicleNum").unwrap_or(0) == 0 {
+    if vehicle_num(&snap.player_state) == 0 {
         snap.vehicle_player_state = None;
     } else if let Some(vehicle) = snap.vehicle_player_state.as_mut() {
         canonicalize_player_state(vehicle, true);
     }
     for entity in &mut snap.entities {
         for (value, &(_, bits)) in entity.fields.iter_mut().zip(ENTITY_FIELDS) {
-            *value = wire_value(*value, bits);
+            // Most fields are zero, which every width keeps.
+            if *value != 0 { *value = wire_value(*value, bits); }
         }
     }
 }
@@ -86,13 +111,13 @@ fn write_delta_playerstate(
 ) -> Result<(), Error> {
     if !vehicle { writer.write_bits(i32::from(is_pilot(to)), 1)?; }
     let schema = player_schema(to, vehicle);
-    let last = schema.iter().rposition(|(name, _)|
-        from.and_then(|p|p.field_bits(name)).unwrap_or(0) != to.field_bits(name).unwrap_or(0)
+    let last = schema.iter().rposition(|&(slot, _)|
+        from.and_then(|p|p.slot(slot)).unwrap_or(0) != to.slot(slot).unwrap_or(0)
     ).map_or(0, |index|index+1);
     writer.write_bits(last as i32, 8)?;
-    for &(name, bits) in schema.iter().take(last) {
-        let value = to.field_bits(name).unwrap_or(0);
-        let changed = value != from.and_then(|p|p.field_bits(name)).unwrap_or(0);
+    for &(slot, bits) in schema.iter().take(last) {
+        let value = to.slot(slot).unwrap_or(0);
+        let changed = value != from.and_then(|p|p.slot(slot)).unwrap_or(0);
         writer.write_bits(i32::from(changed), 1)?;
         if changed {
             if bits == 0 { float_field(writer, value)?; }
@@ -151,8 +176,10 @@ fn mask<const N: usize>(a: &[i32;N], b: &[i32;N]) -> u32 {
 fn write_delta_entity(writer: &mut MessageWriter, from: Option<&EntityState>, to: Option<&EntityState>, force: bool)
     -> Result<(), Error> {
     let number = to.or(from).ok_or(Error{bit:writer.bit_position(),kind:ErrorKind::InvalidValue("entity delta endpoints")})?.number;
-    let changed = to.is_some_and(|entity| ENTITY_FIELDS.iter().enumerate().any(|(i,_)|
-        from.map_or(0,|old|old.fields[i]) != entity.fields[i]));
+    let changed = to.is_some_and(|entity| match from {
+        Some(old) => old.fields != entity.fields,
+        None => entity.fields.iter().any(|&value| value != 0),
+    });
     if !changed && !force {return Ok(());}
     writer.write_bits(i32::from(number),10)?;
     let Some(to) = to else {return writer.write_bits(1,1);};
@@ -233,7 +260,7 @@ pub fn synthesize_snapshot_payload(
     writer.write_bits(mask_len as i32,8)?;
     for &byte in current.area_mask.iter().take(mask_len) {writer.write_bits(i32::from(byte),8)?;}
     write_delta_playerstate(&mut writer,old.map(|s|&s.player_state),&current.player_state,false)?;
-    if current.player_state.field_i32("m_iVehicleNum").unwrap_or(0)!=0 {
+    if vehicle_num(&current.player_state)!=0 {
         let vehicle=current.vehicle_player_state.as_ref().ok_or(Error{
             bit:writer.bit_position(),kind:ErrorKind::InvalidValue("missing vehicle playerstate")})?;
         write_delta_playerstate(&mut writer,old.and_then(|s|s.vehicle_player_state.as_ref()),vehicle,true)?;

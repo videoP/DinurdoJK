@@ -4,7 +4,7 @@ use crate::renderer::{MaterialFragmentKey, WorldShaderVariantKey};
 use naga::{ResourceBinding, back::spv::BindingMap};
 use std::sync::OnceLock;
 
-include!(concat!(env!("OUT_DIR"), "/slang_bsp_minimal.rs"));
+include!(concat!(env!("DJK_SHADER_DIR"), "/slang_bsp_minimal.rs"));
 
 // The Slang declarations consume prefixes of these renderer uniforms.
 const _: () = {

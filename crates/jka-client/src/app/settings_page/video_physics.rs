@@ -105,7 +105,7 @@ impl App {
             "", &refs(&seconds(&RAGDOLL_LIFE)), index(&RAGDOLL_LIFE, life, 2));
         rows.reset_by(&format!("{} s", d.ragdoll_lifetime.round() as u32), preset(PHYS_RAGDOLL_LIFETIME));
         rows.cvar_choice("Ragdoll joints",
-            "Joint limit model. Classic uses Rapier hard angular limits. Soft limits adds bounded spring resistance near the limits and weak tension toward the bind pose. Changing it resets current ragdolls; server movement is unaffected.",
+            "Classic uses hard joint limits. Soft limits adds neutral tension, staggered arm and leg release, and focused impacts. Switching resets ragdolls. Use ragdoll check in the console to compare.",
             "r_ragdollJointModel", &[("0", "Classic"), ("1", "Soft limits + tension")], &v.ragdoll_joint_model.to_string());
         rows.switch(act_n(physics_bool, u32::from(PHYS_RAGDOLL_SELF_COLLISION)), "Ragdoll self-collision",
             "Limbs of one ragdoll collide. Can look more physical but increases solver work and can make constrained skeletons less stable.",

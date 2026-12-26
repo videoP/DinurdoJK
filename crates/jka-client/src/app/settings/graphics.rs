@@ -157,6 +157,20 @@ impl App {
         self.publish_ui();
     }
 
+    pub(in crate::app) fn set_rain_splash(&mut self, mode: u8) {
+        self.video.rain_splash = mode.min(3);
+        self.sync_post_effects();
+        self.mark_config_dirty();
+        self.publish_ui();
+    }
+
+    pub(in crate::app) fn set_rain_water_ripples(&mut self, mode: u8) {
+        self.video.rain_water_ripples = mode.min(3);
+        self.sync_post_effects();
+        self.mark_config_dirty();
+        self.publish_ui();
+    }
+
     pub(in crate::app) fn set_rain_grade(&mut self, strength: f32) {
         self.video.rain_grade = strength.clamp(0.0, 1.0);
         self.sync_post_effects();
@@ -1059,10 +1073,13 @@ impl App {
             legacy_space_dust_count: legacy_atmosphere.space_dust_count,
             legacy_weather_frozen: legacy_atmosphere.frozen,
             legacy_acid_rain: self.world_effects.acid_rain_strength(),
+            rain_fog: self.video.rain_fog,
             acid_rain_fog: self.video.acid_rain_fog,
             acid_rain_fumes: self.video.acid_rain_fumes,
             rain_glass: self.video.rain_glass,
             rain_surface_beads: self.video.rain_surface_beads,
+            rain_splash: self.video.rain_splash,
+            rain_water_ripples: self.video.rain_water_ripples,
             snow_drift: self.video.snow_drift,
             snow_fog: self.video.snow_fog,
             snow_ground: self.video.snow_ground,

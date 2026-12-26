@@ -121,7 +121,6 @@ pub(in crate::renderer) fn create_gamma_post_bind_group(
     color_lut_view: &wgpu::TextureView,
     color_lut_sampler: &wgpu::Sampler,
     jk2_gamma_lut_view: &wgpu::TextureView,
-    ponlai_grade_lut_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA gamma-only post bind group"),
@@ -150,10 +149,6 @@ pub(in crate::renderer) fn create_gamma_post_bind_group(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(jk2_gamma_lut_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::TextureView(ponlai_grade_lut_view),
             },
         ],
     })
@@ -203,13 +198,11 @@ pub(in crate::renderer) fn create_post_bind_group(
     color_lut_view: &wgpu::TextureView,
     color_lut_sampler: &wgpu::Sampler,
     jk2_gamma_lut_view: &wgpu::TextureView,
-    ponlai_grade_lut_view: &wgpu::TextureView,
     cloud_detail_view: &wgpu::TextureView,
     cloud_noise_sampler: &wgpu::Sampler,
     cloud_transfer_view: &wgpu::TextureView,
     tess_inside_probe_view: &wgpu::TextureView,
     weather_occlusion_view: &wgpu::TextureView,
-    rain_haze_mask_view: &wgpu::TextureView,
     cloud_weather_view: &wgpu::TextureView,
     motion_vector_view: &wgpu::TextureView,
     scene_depth_view: &wgpu::TextureView,
@@ -275,10 +268,6 @@ pub(in crate::renderer) fn create_post_bind_group(
                 resource: wgpu::BindingResource::TextureView(jk2_gamma_lut_view),
             },
             wgpu::BindGroupEntry {
-                binding: 29,
-                resource: wgpu::BindingResource::TextureView(ponlai_grade_lut_view),
-            },
-            wgpu::BindGroupEntry {
                 binding: 11,
                 resource: wgpu::BindingResource::TextureView(ssao_view),
             },
@@ -313,10 +302,6 @@ pub(in crate::renderer) fn create_post_bind_group(
             wgpu::BindGroupEntry {
                 binding: 18,
                 resource: wgpu::BindingResource::TextureView(weather_occlusion_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 19,
-                resource: wgpu::BindingResource::TextureView(rain_haze_mask_view),
             },
             wgpu::BindGroupEntry {
                 binding: 20,

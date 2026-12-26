@@ -3,7 +3,7 @@
 //! every layer, then decode once. Sampling an old destination per fragment would
 //! be wrong when shells overlap or have more than one shader stage.
 use crate::renderer::{
-    pipeline_hash, sampler_entry, texture_entry, DynamicModelAlphaMode as Mode,
+    Arc, DynamicModelVertex, HashMap, ModelGeometrySource, pipeline_hash, sampler_entry, texture_entry, DynamicModelAlphaMode as Mode,
     DynamicModelRenderer, DynamicModelSurface, Mat4, PipelineJobKey, PipelineJobManager, camera_depth_compare, depth_format,
 };
 use crate::renderer::world::transfer_tiles::{TransferArea, TransferTiles, tile_layout};
@@ -20,6 +20,55 @@ pub(in crate::renderer) fn eligible(mode: Mode) -> bool {
 /// ordinary scissor preserves their original samples and blend equations.
 pub(in crate::renderer) type LegacyTransferRect = (u32, u32, u32, u32);
 
+type VertexBounds = Result<([f32; 3], [f32; 3]), &'static str>;
+
+/// Bounds of CPU vertex streams that stay the same between frames, so standing
+/// props are not rescanned. A stream is never edited while a `Weak` to it
+/// exists, and its address is not reused either, so the address identifies it.
+#[derive(Default)]
+pub(in crate::renderer) struct VertexBoundsCache {
+    entries: HashMap<usize, (std::sync::Weak<Vec<DynamicModelVertex>>, VertexBounds, u64)>,
+    frame: u64,
+}
+
+impl VertexBoundsCache {
+    fn get(&mut self, surface: &DynamicModelSurface) -> VertexBounds {
+        // Other sources replace their vertices all the time.
+        if !matches!(surface.geometry_source, ModelGeometrySource::Md3 | ModelGeometrySource::BufferedMd3Additive) {
+            return vertex_bounds(&surface.vertices);
+        }
+        let frame = self.frame;
+        let entry = self.entries.entry(Arc::as_ptr(&surface.vertices) as usize).or_insert_with(||
+            (Arc::downgrade(&surface.vertices), vertex_bounds(&surface.vertices), frame));
+        entry.2 = frame;
+        entry.1
+    }
+
+    /// Keeps only what the last frame used.
+    fn next_frame(&mut self) {
+        let frame = self.frame;
+        self.entries.retain(|_, entry| entry.2 == frame);
+        self.frame = frame.wrapping_add(1);
+    }
+}
+
+fn vertex_bounds(vertices: &[DynamicModelVertex]) -> VertexBounds {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for vertex in vertices {
+        // WGSL foliage_model_position changes vertex positions in the VS.
+        // We cannot bound it from the undeformed source without its wind.
+        if vertex.foliage_wind != 0.0 { return Err("foliage_wind"); }
+        for axis in 0..3 {
+            let v = vertex.position[axis];
+            if !v.is_finite() { return Err("non_finite"); }
+            lo[axis] = lo[axis].min(v);
+            hi[axis] = hi[axis].max(v);
+        }
+    }
+    Ok((lo, hi))
+}
+
 /// Conservative CPU-world-geometry bounds for legacy HDR/offscreen blending.
 ///
 /// Used by the mode-4 fallback transfer and the scene alias's MSAA resolve.
@@ -27,8 +76,9 @@ pub(in crate::renderer) type LegacyTransferRect = (u32, u32, u32, u32);
 /// rectangle.
 /// This never changes the format or dimensions of the FP16 scene/encoded target.
 pub(in crate::renderer) fn bounded_legacy_transfer_rect(
-    surfaces: &[DynamicModelSurface], view_proj: Mat4, width: u32, height: u32,
+    surfaces: &[DynamicModelSurface], cache: &mut VertexBoundsCache, view_proj: Mat4, width: u32, height: u32,
 ) -> Result<LegacyTransferRect, &'static str> {
+    cache.next_frame();
     if width == 0 || height == 0 { return Err("zero_extent"); }
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
@@ -64,19 +114,7 @@ pub(in crate::renderer) fn bounded_legacy_transfer_rect(
         // Avoid spending a large CPU budget scanning a crowded character scene
         // just to save a pair of GPU fullscreen transfer draws.
         if total_vertices > 24_000 { return Err("vertex_budget"); }
-        let mut lo = [f32::INFINITY; 3];
-        let mut hi = [f32::NEG_INFINITY; 3];
-        for vertex in surface.vertices.iter() {
-            // WGSL foliage_model_position changes vertex positions in the VS.
-            // We cannot bound it from the undeformed source without its wind.
-            if vertex.foliage_wind != 0.0 { return Err("foliage_wind"); }
-            for axis in 0..3 {
-                let v = vertex.position[axis];
-                if !v.is_finite() { return Err("non_finite"); }
-                lo[axis] = lo[axis].min(v);
-                hi[axis] = hi[axis].max(v);
-            }
-        }
+        let (lo, hi) = cache.get(surface)?;
         let Some((x0, y0, x1, y1)) = surface_screen_rect(lo, hi, view_proj, width, height)?
         else { continue; };
         min_x = min_x.min(x0);
@@ -488,7 +526,7 @@ impl TransferPasses {
         });
         let tile_buffers = [Some(tile_layout())];
         let pipeline = |entry: &'static str, format: wgpu::TextureFormat, depth: bool, tiles: bool| {
-            super::native::render(device, super::native::Recipe { tidewater: false, vertex: if per_sample { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer_msaa.slang")) } else { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer.slang")) }, fragment: if per_sample { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer_msaa.slang")) } else { include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/transfer.slang")) }, groups: &[&[0,1]] }, &wgpu::RenderPipelineDescriptor {
+            super::native::render(device, super::native::Recipe { tidewater: false, vertex: if per_sample { include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/models/transfer_msaa.slang")) } else { include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/models/transfer.slang")) }, fragment: if per_sample { include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/models/transfer_msaa.slang")) } else { include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/models/transfer.slang")) }, groups: &[&[0,1]] }, &wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -723,7 +761,7 @@ impl DynamicModelRenderer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let source = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/scene_resolve.slang"));
+        let source = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/models/scene_resolve.slang"));
         let pipeline = super::native::render(device,super::native::Recipe { tidewater: false, vertex:source,fragment:source,groups:&[&[0]]},&wgpu::RenderPipelineDescriptor {
             label: Some("legacy model bounded scene resolve"),
             layout: Some(&pipeline_layout),

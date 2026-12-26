@@ -178,11 +178,15 @@ pub(in crate::renderer) fn sample_entity_base_light(
     origin: [f32; 3],
     relight: Option<EntitySunRelight>,
     weather_light: Option<&EntityWeatherLight>,
+    map_grade: Option<&EntityMapGrade>,
 ) -> Option<scene::ClassicEntityLight> {
     let mut light = sample_entity_classic_light(grid, origin, relight)?;
     // Baked light only, like the BSP lightmap; dynamic lights keep their color.
     if let Some(weather_light) = weather_light {
         light.apply_weather_light(weather_light.hue, weather_light.share(scene::render_position(origin)), weather_light.map_sun_cut);
+    }
+    if let Some(map_grade) = map_grade {
+        map_grade.apply(&mut light, grid.daylight(origin));
     }
     Some(light)
 }
@@ -196,6 +200,21 @@ pub(in crate::renderer) struct EntityLightMemo {
     last: Option<([u32; 3], Option<scene::ClassicEntityLight>)>,
     /// `r_snowWeatherLight`; fixed for one prepare pass.
     weather_light: Option<EntityWeatherLight>,
+    map_grade: Option<EntityMapGrade>,
+}
+
+/// `r_ponlaiMapGrade` for classic entity light (map_grade.rs).
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::renderer) struct EntityMapGrade {
+    pub(in crate::renderer) grade: blue_water_gpu::water_grade::Values,
+    /// `classic_light_linear`: the light is linear, not display bytes.
+    pub(in crate::renderer) linear: bool,
+}
+
+impl EntityMapGrade {
+    fn apply(&self, light: &mut scene::ClassicEntityLight, daylight: f32) {
+        crate::renderer::environment::ponlai::map_grade::entity(&self.grade, self.linear, daylight, light);
+    }
 }
 
 /// `r_snowWeatherLight` for classic (lightgrid) entity light.
@@ -231,8 +250,8 @@ impl PartialEq for EntityWeatherLight {
 }
 
 impl EntityLightMemo {
-    pub(in crate::renderer) fn with_weather_light(weather_light: Option<EntityWeatherLight>) -> Self {
-        Self { last: None, weather_light }
+    pub(in crate::renderer) fn new(weather_light: Option<EntityWeatherLight>, map_grade: Option<EntityMapGrade>) -> Self {
+        Self { last: None, weather_light, map_grade }
     }
 
     /// `origin` is the JKA-space lighting origin, as `sample_entity_classic_light` takes it.
@@ -249,7 +268,7 @@ impl EntityLightMemo {
                 return light;
             }
         }
-        let mut light = sample_entity_base_light(grid, origin, relight, self.weather_light.as_ref());
+        let mut light = sample_entity_base_light(grid, origin, relight, self.weather_light.as_ref(), self.map_grade.as_ref());
         if let Some(light) = light.as_mut() {
             add_entity_dlights(
                 light,
@@ -610,6 +629,7 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// Frame-latched: 4 display-space alias (swapchain or scene target), or 0
     /// when neither alias fits and the bounded FP16 encode/decode transfer runs.
     pub(in crate::renderer) legacy_blend_mode: u8,
+    pub(in crate::renderer) legacy_vertex_bounds: super::legacy_blend::VertexBoundsCache,
     /// Frame-latched with `legacy_blend_mode == 4`: the encoded draws target a
     /// UNORM view of the offscreen sRGB scene (or its MSAA) target instead of
     /// the swapchain image.
@@ -663,6 +683,8 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// `r_snowWeatherLight` while the snow ground is active, set with
     /// `entity_sun_relight`; None leaves classic entity light untouched.
     pub(in crate::renderer) entity_weather_light: Option<EntityWeatherLight>,
+    /// `r_ponlaiMapGrade`, set by `sync_entity_map_grade`.
+    pub(in crate::renderer) entity_map_grade: Option<EntityMapGrade>,
     /// Runtime dynamic lights folded into classic entity lighting, set by the
     /// renderer each frame before `prepare`. Empty while dynamic lights are off.
     pub(in crate::renderer) entity_dlights: Vec<EntityDlight>,

@@ -6,7 +6,7 @@
 //! Wire fields remain raw bits in their own schema; no native struct casts or
 //! JKA vehicle selectors occur here. Discard a decoder after a parsing error.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
     commands::{info_value, tokenize, BigConfigOutcome, BigConfigString},
@@ -110,6 +110,11 @@ impl Fields {
             .map(|i| self.values[i])
     }
 
+    /// Raw values in schema order.
+    pub(crate) fn values(&self) -> &[u32] {
+        &self.values
+    }
+
     pub fn set_field_bits(&mut self, name: &str, value: u32) -> bool {
         let Some(index) = self.schema.iter().position(|&(key, _)| key == name) else {
             return false;
@@ -178,7 +183,8 @@ pub enum Event {
     Nop,
     Gamestate,
     ServerCommand(ServerCommand),
-    Snapshot(Box<Snapshot>),
+    /// Shared with the decoder's delta history.
+    Snapshot(Arc<Snapshot>),
     /// A live server may send inactive snapshots before the first gamestate.
     /// Consume them for packet acknowledgement without exposing CGame state.
     UnprimedSnapshot { message_num: i32, server_time: i32 },
@@ -207,7 +213,7 @@ pub struct Decoder {
     pub baselines: BTreeMap<u16, EntityState>,
     pub client_number: i32,
     pub checksum_feed: u32,
-    snapshots: [Option<Snapshot>; PACKET_BACKUP],
+    snapshots: [Option<Arc<Snapshot>>; PACKET_BACKUP],
     big_config: BigConfigString,
     have_gamestate: bool,
     live_version: Option<Version>,
@@ -233,7 +239,7 @@ impl Decoder {
     /// Check the sequence as ring slots can already belong to newer packets.
     pub fn snapshot(&self, message_num: i32) -> Option<&Snapshot> {
         self.snapshots[(message_num as usize) & (PACKET_BACKUP - 1)]
-            .as_ref().filter(|snapshot| snapshot.message_num == message_num)
+            .as_deref().filter(|snapshot| snapshot.message_num == message_num)
     }
 
     pub fn map_name(&self) -> Option<String> {
@@ -445,10 +451,9 @@ impl Decoder {
         let old = delta_num
             .and_then(|n| {
                 self.snapshots[(n as usize) & (PACKET_BACKUP - 1)]
-                    .as_ref()
+                    .as_deref()
                     .filter(|s| s.message_num == n)
-            })
-            .cloned();
+            });
         let area_len = usize::from(reader.read_byte()?);
         if area_len > 32 {
             return Err(reader.error(ErrorKind::InvalidValue("JK2 areamask length")));
@@ -457,8 +462,8 @@ impl Decoder {
         for byte in &mut area_mask[..area_len] {
             *byte = reader.read_byte()?;
         }
-        let player_state = read_player(reader, version, old.as_ref().map(|s| &s.player_state))?;
-        let entities = self.read_entities(reader, version, old.as_ref())?;
+        let player_state = read_player(reader, version, old.map(|s| &s.player_state))?;
+        let entities = self.read_entities(reader, version, old)?;
         if !self.have_gamestate {
             // Never seed delta history, identify the server version, or start
             // CGame from a snapshot received before its gamestate. The outer
@@ -472,7 +477,7 @@ impl Decoder {
                 delta_num: delta_num.unwrap(),
             });
         }
-        let snapshot = Snapshot {
+        let snapshot = Arc::new(Snapshot {
             message_num: sequence,
             server_time,
             delta_num,
@@ -481,9 +486,9 @@ impl Decoder {
             area_mask,
             player_state,
             entities,
-        };
-        self.snapshots[(sequence as usize) & (PACKET_BACKUP - 1)] = Some(snapshot.clone());
-        Ok(Event::Snapshot(Box::new(snapshot)))
+        });
+        self.snapshots[(sequence as usize) & (PACKET_BACKUP - 1)] = Some(Arc::clone(&snapshot));
+        Ok(Event::Snapshot(snapshot))
     }
 
     fn read_entities(

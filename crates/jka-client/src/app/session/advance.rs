@@ -1086,6 +1086,7 @@ impl GameSession {
             sample.policy.pm_type < 2,
             target_server_time,
         );
+        self.player_presenter.update_ragdoll_grab(ghoul2_view);
         self.player_presenter
             .begin_physics_frame(target_server_time);
         // Rapier and legacy fallback gibs feed the same cg_blood 1 fluid
@@ -1219,6 +1220,7 @@ impl GameSession {
                 self.forced_player_models.as_ref(),
             ),
         );
+        dynamic_models.extend(self.player_presenter.present_test_body());
         // Share CG_Player's actual snapshot-view visibility with every MD3
         // owned by that player; these used to bypass JA+ duelalpha culling.
         let viewer_style = self.player_presenter.style_viewer();

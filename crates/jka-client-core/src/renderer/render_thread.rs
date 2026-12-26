@@ -200,10 +200,33 @@ struct StudioSceneLoad {
     id: u64,
     cancelled: bool,
     game: Option<PathBuf>,
-    map: Option<Box<PreparedMap>>,
+    /// Set until the map is handed over. Dropping it ends a waiting worker.
+    map_tx: Option<Sender<StudioSceneMap>>,
+    map_rx: Option<mpsc::Receiver<StudioSceneMap>>,
     video: crate::ui::VideoSettings,
     progress: Arc<crate::runtime::LoadProgress>,
     worker: Option<JoinHandle<Result<Renderer, String>>>,
+}
+
+type StudioSceneMap = (Box<PreparedMap>, crate::ui::VideoSettings);
+
+impl StudioSceneLoad {
+    fn new(id: u64, game: Option<PathBuf>, video: crate::ui::VideoSettings,
+        progress: Arc<crate::runtime::LoadProgress>) -> Self {
+        let (map_tx, map_rx) = mpsc::channel();
+        Self { id, cancelled: false, game, map_tx: Some(map_tx), map_rx: Some(map_rx), video, progress, worker: None }
+    }
+    /// Returns the map when this load cannot take it any more.
+    fn give_map(&mut self, map: StudioSceneMap) -> Result<(), StudioSceneMap> {
+        match self.map_tx.take() {
+            Some(tx) => tx.send(map).map_err(|error| error.0),
+            None => Err(map),
+        }
+    }
+    fn cancel(&mut self) {
+        self.cancelled = true;
+        self.map_tx = None;
+    }
 }
 
 /// Panic payloads are `&str` or `String` in practice; anything else is reported
@@ -615,6 +638,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetStudioWorldViewport(..) => "SetStudioWorldViewport",
         RenderCommand::SetStudioExportSize(..) => "SetStudioExportSize",
         RenderCommand::CaptureStudioFrame { .. } => "CaptureStudioFrame",
+        RenderCommand::PrepareStudioSource { .. } => "PrepareStudioSource",
         RenderCommand::LoadStudioSource { .. } => "LoadStudioSource",
         RenderCommand::ReleaseStudioSources => "ReleaseStudioSources",
         RenderCommand::RemoveStudioSource(..) => "RemoveStudioSource",
@@ -1139,10 +1163,13 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         legacy_space_dust_count: 0,
         legacy_weather_frozen: false,
         legacy_acid_rain: 0.0,
+        rain_fog: video.rain_fog,
         acid_rain_fog: video.acid_rain_fog,
         acid_rain_fumes: video.acid_rain_fumes,
         rain_glass: video.rain_glass,
         rain_surface_beads: video.rain_surface_beads,
+        rain_splash: video.rain_splash,
+        rain_water_ripples: video.rain_water_ripples,
         snow_drift: video.snow_drift,
         snow_fog: video.snow_fog,
         snow_ground: video.snow_ground,
@@ -1614,10 +1641,11 @@ pub(in crate::renderer) fn render_thread_main(
                     // Retain prepared scenes, but allocate full-size targets
                     // only when a scene is actually drawn.
                     let size = winit::dpi::PhysicalSize::new(1, 1);
-                    load.progress.set("Preparing preview", 0, 0);
+                    // Until the map is here the recording reports its own steps.
+                    if load.map_tx.is_none() { load.progress.set("Preparing preview", 0, 0); }
                     let init = Renderer::new_scene(&renderer, load.game.as_deref(), size);
                     let video = load.video;
-                    let map = load.map.take().unwrap();
+                    let map = load.map_rx.take().unwrap();
                     let progress = Arc::clone(&load.progress);
                     let device = renderer.device.clone();
                     // Renderer initialization needs the same stack budget as
@@ -1628,10 +1656,17 @@ pub(in crate::renderer) fn render_thread_main(
                         // this scene happens here: running out of VRAM fails
                         // this scene instead of hitting wgpu's fatal handler.
                         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                        let result = block_on(init).map(|mut source| {
-                            apply_scene_settings(&mut source, &video, true);
-                            source.studio_settings_signature = format!("{video:?}");
-                            source.apply_pending_scene_rebuild();
+                        let result = block_on(init).and_then(|mut source| {
+                            let configure = |source: &mut Renderer, video: &crate::ui::VideoSettings| {
+                                apply_scene_settings(source, video, true);
+                                source.studio_settings_signature = format!("{video:?}");
+                                source.apply_pending_scene_rebuild();
+                            };
+                            configure(&mut source, &video);
+                            let (map, video) = map.recv().map_err(|_| "Studio scene was released".to_owned())?;
+                            if source.studio_settings_signature != format!("{video:?}") {
+                                configure(&mut source, &video);
+                            }
                             let mut ui = UiSnapshot::default();
                             ui.video = video;
                             ui.video.skip_ui = true;
@@ -1642,7 +1677,7 @@ pub(in crate::renderer) fn render_thread_main(
                             source.set_shadow_arrays_parked(true);
                             source.set_local_shadow_cache_parked(true);
                             progress.set("Ready", 1, 1);
-                            source
+                            Ok(source)
                         });
                         match block_on(oom.pop()) {
                             Some(error) => Err(format!("{STUDIO_SCENE_OUT_OF_GPU_MEMORY} ({error})")),
@@ -1662,7 +1697,9 @@ pub(in crate::renderer) fn render_thread_main(
             if !studio_scene_loads[i].worker.as_ref().is_some_and(|w| w.is_finished()) { i += 1; continue; }
             let load = studio_scene_loads.remove(i);
             let result = load.worker.unwrap().join().unwrap_or_else(|_| Err("Studio scene initialization panicked".into()));
-            if load.cancelled { continue; }
+            // A scene that failed before its map arrived is built again, and
+            // reported, when `LoadStudioSource` asks for it.
+            if load.cancelled || load.map_tx.is_some() { continue; }
             let result = result.map(|source| {
                 #[cfg(test)]
                 if std::env::var_os("DJK_STUDIO_TEST_FOUR_DEMOS").is_some() {
@@ -2724,24 +2761,34 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::CaptureStudioFrame { frame_index, depth, scene }) => {
                         renderer.queue_studio_capture(frame_index, depth, scene);
                     }
+                    Ok(RenderCommand::PrepareStudioSource {id,game,video,progress}) => {
+                        studio_scene_loads.push(StudioSceneLoad::new(id, game, video, progress));
+                    }
                     Ok(RenderCommand::LoadStudioSource {id,game,map,video,progress}) => {
                         // Release an old instance before allocating its replacement.
                         renderer.studio_scenes.remove(&id);
                         renderer.studio_last_scene = None;
-                        for load in &mut studio_scene_loads {
-                            if load.id == id { load.cancelled = true; }
+                        let mut map = Some((map, video));
+                        for load in studio_scene_loads.iter_mut().filter(|load| load.id == id && !load.cancelled) {
+                            if let Some(ready) = map.take() { map = load.give_map(ready).err(); }
+                            if map.is_some() { load.cancel(); }
                         }
-                        studio_scene_loads.push(StudioSceneLoad { id, game, map: Some(map), video, progress, worker: None, cancelled: false });
+                        if let Some(map) = map {
+                            let mut load = StudioSceneLoad::new(id, game, video, progress);
+                            // Cannot fail: the load holds its own receiver.
+                            let _ = load.give_map(map);
+                            studio_scene_loads.push(load);
+                        }
                     }
                     Ok(RenderCommand::ReleaseStudioSources) => {
                         renderer.studio_scenes.clear();
                         renderer.studio_last_scene = None;
-                        for load in &mut studio_scene_loads { load.cancelled = true; }
+                        for load in &mut studio_scene_loads { load.cancel(); }
                     }
                     Ok(RenderCommand::RemoveStudioSource(id)) => {
                         renderer.studio_scenes.remove(&id);
                         renderer.studio_last_scene = None;
-                        for load in &mut studio_scene_loads { if load.id == id { load.cancelled = true; } }
+                        for load in &mut studio_scene_loads { if load.id == id { load.cancel(); } }
                     }
                     Ok(RenderCommand::SetAssetPreviewCheckerboard)=>{
                         renderer.asset_preview_background=super::frame::preview_background::PreviewBackground::checkerboard(
@@ -4150,7 +4197,7 @@ pub(in crate::renderer) fn render_thread_main(
                 );
             }
             println!(
-"[JKA PERF GPU] frame={}ms rt_build={}ms world={}ms dlights={}ms dyn_models={}ms fx_sprites={}ms ocean_sim={}ms coastal_sim={}ms ocean_surface={}ms ocean_optics={}ms grass={}ms grass_prepare={}ms grass_draw={}ms rain_sim={}ms rain_draw={}ms rain_haze={}ms rain_froxel={}ms rain_lens={}ms snow_sim={}ms snow_draw={}ms post={}ms depth={}ms hiz={}ms cull={}ms cluster={}ms ui={}ms clouds={}ms ssr_visibility={}ms ssr_trace={}ms river_sim={}ms river_solve={}ms river_draw={}ms rc_trace={}ms rc_split_cache={}ms rc_split_rays={}ms rc_split_resolve={}ms rc_split_secondary={}ms",
+"[JKA PERF GPU] frame={}ms rt_build={}ms world={}ms dlights={}ms dyn_models={}ms fx_sprites={}ms ocean_sim={}ms coastal_sim={}ms ocean_surface={}ms ocean_optics={}ms grass={}ms grass_prepare={}ms grass_draw={}ms rain_sim={}ms rain_draw={}ms rain_froxel={}ms rain_lens={}ms snow_sim={}ms snow_draw={}ms post={}ms depth={}ms hiz={}ms cull={}ms cluster={}ms ui={}ms clouds={}ms ssr_visibility={}ms ssr_trace={}ms river_sim={}ms river_solve={}ms river_draw={}ms rc_trace={}ms rc_split_cache={}ms rc_split_rays={}ms rc_split_resolve={}ms rc_split_secondary={}ms",
                 gpu_ms(GpuPass::Frame),
                 gpu_ms(GpuPass::RtBuild),
                 gpu_ms(GpuPass::World),
@@ -4166,7 +4213,6 @@ pub(in crate::renderer) fn render_thread_main(
                 gpu_ms(GpuPass::Grass),
                 gpu_ms(GpuPass::RainSim),
                 gpu_ms(GpuPass::RainDraw),
-                gpu_ms(GpuPass::RainHaze),
                 gpu_ms(GpuPass::WeatherFog),
                 gpu_ms(GpuPass::RainLens),
                 gpu_ms(GpuPass::SnowSim),
@@ -4190,7 +4236,7 @@ pub(in crate::renderer) fn render_thread_main(
                 gpu_ms(GpuPass::RcSplitSecondary),
             );
             println!(
-                "[JKA WEATHER PERF] ab[fast_post={} water_field={} fast_vertex={} lean_depth={} static_depth={} opaque_depth={} lean_models={} lean_post={} haze_2d={}] rain_only_depth={} rain_only_post={} rain[sim={}ms draw={}ms haze={}ms froxel={}ms lens={}ms] frame={}ms depth={}ms post={}ms",
+                "[JKA WEATHER PERF] ab[fast_post={} water_field={} fast_vertex={} lean_depth={} static_depth={} opaque_depth={} lean_models={} lean_post={}] rain_only_depth={} rain_only_post={} rain[sim={}ms draw={}ms froxel={}ms lens={}ms] frame={}ms depth={}ms post={}ms",
                 u8::from(renderer.weather.rain.fast_post),
                 u8::from(renderer.weather.rain.water_field_enabled),
                 u8::from(renderer.weather.rain.fast_vertex),
@@ -4199,12 +4245,10 @@ pub(in crate::renderer) fn render_thread_main(
                 u8::from(renderer.weather.rain.opaque_depth),
                 u8::from(renderer.weather.rain.lean_models),
                 u8::from(renderer.weather.rain.lean_post),
-                u8::from(renderer.weather_uses_2d_haze()),
                 u8::from(renderer.frame_plan.rain_only_linear_depth),
                 u8::from(renderer.frame_plan.rain_only_post),
                 gpu_ms(GpuPass::RainSim),
                 gpu_ms(GpuPass::RainDraw),
-                gpu_ms(GpuPass::RainHaze),
                 gpu_ms(GpuPass::WeatherFog),
                 gpu_ms(GpuPass::RainLens),
                 gpu_ms(GpuPass::Frame),

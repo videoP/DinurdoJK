@@ -41,7 +41,7 @@ fn sky_air_light(sky_peak: Option<f32>, night: f32) -> f32 {
 }
 
 impl Renderer {
-    /// Brightness of the rain and snow haze, following the displayed sky.
+    /// Brightness of outdoor weather fog, following the displayed sky.
     pub(in crate::renderer) fn precipitation_air_light(&self) -> f32 {
         let night = if self.sun_override || self.sky_backend != 0 {
             vanilla_sky_night_fraction(self.active_sun().direction[1])

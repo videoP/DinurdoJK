@@ -88,7 +88,36 @@ fn raw_bit(data: &[u8], cursor: &mut usize) -> Result<u32, Error> {
     Ok(value)
 }
 
+/// Longest stock code.
+const MAX_CODE_BITS: usize = 11;
+
+/// Symbol and code width for the next `MAX_CODE_BITS` wire bits; width 0 is no code.
+static SYMBOLS: [(u8, u8); 1 << MAX_CODE_BITS] = {
+    let mut table = [(0, 0); 1 << MAX_CODE_BITS];
+    let mut symbol = 0;
+    while symbol < CODES.len() {
+        let (code, width) = CODES[symbol];
+        let mut entry = code as usize;
+        while entry < table.len() {
+            table[entry] = (symbol as u8, width);
+            entry += 1 << width;
+        }
+        symbol += 1;
+    }
+    table
+};
+
 fn symbol(data: &[u8], cursor: &mut usize) -> Result<u32, Error> {
+    let byte = *cursor / 8;
+    if let Some(&[a, b, c]) = data.get(byte..byte + 3) {
+        let bits = u32::from_le_bytes([a, b, c, 0]) >> (*cursor % 8);
+        let (value, width) = SYMBOLS[bits as usize & (SYMBOLS.len() - 1)];
+        if width != 0 {
+            *cursor += usize::from(width);
+            return Ok(u32::from(value));
+        }
+    }
+    // The last bytes of a message, and the exact position of a bad code.
     let nodes = tree();
     let mut index = 0;
     loop {
@@ -235,10 +264,15 @@ impl MessageWriter {
     }
 
     fn push_bits(&mut self, value: u32, count: u8) {
-        for shift in 0..count {
-            self.data[self.bit / 8] |= (((value >> shift) & 1) as u8) << (self.bit % 8);
-            self.bit += 1;
+        // `count` is at most one code (11 bits), so the shift cannot overflow.
+        let mut bits = (value & ((1 << count) - 1)) << (self.bit % 8);
+        let mut byte = self.bit / 8;
+        while bits != 0 {
+            self.data[byte] |= bits as u8;
+            bits >>= 8;
+            byte += 1;
         }
+        self.bit += usize::from(count);
     }
 
     /// Like the reference writer, values are masked to the requested width.

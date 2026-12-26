@@ -103,7 +103,8 @@ impl LakeShaders {
     }
 
     fn compile(device: &wgpu::Device, wake: &str) -> Result<Self, String> {
-        let source = format!("{}\n{wake}", include_str!("lake.slang"));
+        let source = format!("{}\n{}\n{wake}", include_str!("lake.slang"),
+            include_str!("../../jka-client-core/src/shader_modules/slang/tidewater/djk_shared/tw_water_grade.slang"));
         Ok(Self {
             vertex: try_module(device, &source, "vertex", Stage::Vertex)?,
             fragment: try_module(device, &source, "jka_source_water_fragment", Stage::Fragment)?,
@@ -171,6 +172,8 @@ pub struct LakePipeline {
     camera_layout: wgpu::BindGroupLayout,
     material_layout: wgpu::BindGroupLayout,
     environment_layout: wgpu::BindGroupLayout,
+    /// Bound by `environment`: set the host's before calling it.
+    pub grade: crate::water_grade::WaterGrade,
     shadows: wgpu::Buffer,
     motion: wgpu::Buffer,
     occluders: wgpu::Buffer,
@@ -252,6 +255,8 @@ impl LakePipeline {
                     sampled(0, both, t2, false),
                     sampler(1, both, false),
                     uniform(2, both),
+                    uniform(3, frag),
+                    sampled(4, frag, wgpu::TextureViewDimension::D3, false),
                 ],
             });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -276,6 +281,7 @@ impl LakePipeline {
             camera_layout,
             material_layout,
             environment_layout,
+            grade: crate::water_grade::WaterGrade::new(device),
             shadows: buffer(
                 device,
                 "lake disabled object shadows",
@@ -452,6 +458,8 @@ impl LakePipeline {
                 entry_texture(0, view),
                 entry_sampler(1, sampler),
                 entry_buffer(2, uniforms),
+                entry_buffer(3, &self.grade.uniform),
+                entry_texture(4, &self.grade.lut),
             ],
         })
     }

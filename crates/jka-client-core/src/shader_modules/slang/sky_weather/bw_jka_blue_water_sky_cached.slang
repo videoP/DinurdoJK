@@ -4,8 +4,13 @@
 
 struct CachedSkyCamera {
     float4x4 view_projection;
-    float4x4 inverse_view_projection;
+    float4x4 clip_to_ray;
     float4 viewport;
+};
+
+struct SkyMaskOut {
+    float4 clip : SV_Position;
+    [[vk::location(0)]] float3 ray : TEXCOORD0;
 };
 
 static const float AERIAL_SLICES = 32.0;
@@ -112,20 +117,22 @@ let abs_dir = abs(direction);
 
 
 [shader("vertex")]
-float4 sky_mask([[vk::location(0)]] float3 position : TEXCOORD0) : SV_Position {
+SkyMaskOut sky_mask([[vk::location(0)]] float3 position : TEXCOORD0, uint vertex : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID) {
 var clip = mul(float4(position, 1.0), host.view_projection);
     clip.z = 0.0;
-    return clip;
+    if (instance == 1u) {
+        clip = float4(djk_select(-1.0, 3.0, vertex == 1u), djk_select(-1.0, 3.0, vertex == 2u), 0.0, 1.0);
+    }
+    SkyMaskOut result = (SkyMaskOut)0;
+    result.clip = clip;
+    result.ray = (mul(clip, host.clip_to_ray)).xyz;
+    return result;
 }
 
 
 [shader("fragment")]
-float4 sky_color(float4 pixel : SV_Position) : SV_Target0 {
-let ndc = float2(2.0 * pixel.x / host.viewport.x - 1.0,
-                        1.0 - 2.0 * pixel.y / host.viewport.y);
-    let a = mul(float4(ndc, 0.75, 1.0), host.inverse_view_projection);
-    let b = mul(float4(ndc, 0.25, 1.0), host.inverse_view_projection);
-    let direction = normalize(b.xyz / b.w - a.xyz / a.w);
+float4 sky_color(float4 pixel : SV_Position, [[vk::location(0)]] float3 ray : TEXCOORD0) : SV_Target0 {
+let direction = normalize(ray);
     let sky_radiance = sample_sky_faces(direction);
     var radiance = aerial_over_sky(sky_radiance, pixel.xy / host.viewport.xy);
     return float4(radiance, 1.0);

@@ -235,6 +235,9 @@ impl MaterialFragmentKey {
         let mut keep_w = MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA;
         let mut fix_tc_gen = false;
         if variant.weather_surface {
+            // Generated programs re-evaluate weather_live on the reduced key.
+            // Walls still receive rain when PBR and dynamic lights are off.
+            keep |= MATERIAL_FLAG_DYNAMIC_RECEIVER;
             keep_w |= MATERIAL_FLAG_RAIN_GLASS;
         }
         if alpha_test {

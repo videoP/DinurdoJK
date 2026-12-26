@@ -695,6 +695,29 @@ commands! {
         }
     }
 
+    cmd_ragdoll ["ragdoll"] ("ragdoll spawn [height] | hit [speed] | grab | drop | clear | check [hz]", "Local corpse tools. Aim to hit or grab. Check compares both joint models on JKA and JK2.", CommandScope::Always) |self, command| {
+        let words: Vec<_> = command.split_whitespace().skip(1).collect();
+        if words.first() == Some(&"check") {
+            let hz = match words.as_slice() {
+                [_] => 60,
+                [_, hz] => hz.parse().unwrap_or(0),
+                _ => 0,
+            };
+            for line in crate::cgame::ragdoll::ragdoll_checks(hz) {
+                self.push_console_line(line);
+            }
+        } else if let Some(session) = self.game_session.as_mut() {
+            let eye = crate::scene::jka_position(self.camera.position.to_array());
+            let forward = crate::scene::jka_position(self.camera.forward().to_array());
+            let line = session.player_presenter.ragdoll_command(&words, eye, forward)
+                .unwrap_or_else(|error| format!("^1{error}"));
+            self.push_console_line(line);
+        } else {
+            self.push_console_line("Load a map to interact with ragdolls, or use ragdoll check");
+        }
+        CommandResult::Handled
+    }
+
     cmd_testburn ["testburn"] ("testburn <x> <y> <z>", "Visual only: a rocket-sized explosion for the grass at a map position (r_grassBurning).", CommandScope::Always) |self, command| {
         let at: Vec<f32> = command.split_whitespace().skip(1).filter_map(|word| word.parse().ok()).collect();
         let (Ok(position), Some(session)) = (<[f32; 3]>::try_from(at), self.game_session.as_mut()) else {

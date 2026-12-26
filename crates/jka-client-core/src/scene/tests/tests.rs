@@ -356,6 +356,7 @@ fn sun_test_grid(cells: Vec<ClassicLightGridCell>) -> ClassicEntityLightGrid {
         identity_light: 1.0,
         cells: cells.into(),
         map_toward_sun: None,
+        daylight: None,
         relit: None,
     }
 }

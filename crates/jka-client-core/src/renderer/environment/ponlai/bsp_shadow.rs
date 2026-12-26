@@ -52,7 +52,7 @@ impl Pipelines {
         // Preserve actual JKA alpha tests, tcGen/tcMod, alpha multiplier and shader clock.
         // Uses the engine's existing native shadow caster sources.
         let module=|entry,stage|{
-                let source=include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/shadow.slang")).replace("#include \"abi.slang\"",include_str!(concat!(env!("OUT_DIR"), "/djk_slang/lighting/abi.slang")));
+                let source=include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/shadow.slang")).replace("#include \"abi.slang\"",include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/lighting/abi.slang")));
                 let bindings:Vec<u32>=(0..37).collect();
                 let groups:&[&[u32]]=if entry=="vs_main"{&[&[0]]}else{&[&[0],&bindings]};
                 crate::renderer::world::shader_input::prepare_capsule_stage(device,&source,entry,stage,&Default::default(),groups,(1,1,1))

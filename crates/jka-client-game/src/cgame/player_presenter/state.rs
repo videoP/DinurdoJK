@@ -394,6 +394,7 @@ impl PlayerPresenter {
             cloth_remeshes: HashMap::new(),
             cloth_gpu_garments: HashMap::new(),
             ragdolls: RagdollWorld::new(),
+            test_body_model: None,
             physics_reference: None,
             physics_reference_map: Default::default(),
             force_grip_targets: HashMap::new(),

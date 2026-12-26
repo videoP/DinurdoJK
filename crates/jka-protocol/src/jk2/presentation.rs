@@ -12,7 +12,7 @@ use crate::{
     message::MessageWriter,
     server,
 };
-use std::{collections::BTreeMap, io::Cursor};
+use std::{collections::BTreeMap, io::Cursor, sync::LazyLock};
 
 pub struct ConvertedDemo {
     pub bytes: Vec<u8>,
@@ -107,7 +107,13 @@ pub fn wire_generic_command(command: u8) -> Option<u8> {
     }
 }
 
+/// Negative saber moves have no table entry and pass through.
+fn saber_move(value: i32) -> i32 {
+    if value < 0 { value } else { mapped(ids::SABER_MOVES, value).unwrap_or(0) }
+}
+
 fn bitmask(table: &[i32], value: i32) -> i32 {
+    if value == 0 { return 0; }
     table
         .iter()
         .take(32)
@@ -122,6 +128,7 @@ fn bitmask(table: &[i32], value: i32) -> i32 {
 }
 
 fn flags(value: i32) -> i32 {
+    if value == 0 { return 0; }
     ids::ENTITY_FLAGS
         .iter()
         .fold(0u32, |bits, &(source, dest)| {
@@ -190,6 +197,146 @@ pub(crate) fn configstring(index: u16, value: &[u8]) -> Result<Vec<u8>, String> 
     Ok(value.to_vec())
 }
 
+/// How one presentation entity field follows from its JK2 wire field.
+#[derive(Clone, Copy)]
+enum EntityOp {
+    Copy,
+    /// Bit 2048 of the wire animation.
+    AnimationFlip,
+    /// The wire field is `shouldtarget`.
+    SaberHolstered,
+    Type,
+    Flags,
+    Trajectory,
+    Animation,
+    Weapon,
+    SaberMove,
+    Event,
+    EventParm,
+    Powerups,
+    ModelIndex,
+}
+
+/// Field indices for `Adapter::entity`, so converting does not search names.
+/// Presentation fields without a JK2 source are absent and stay zero.
+struct EntityPlan {
+    ty: usize,
+    event: usize,
+    /// Presentation index, wire index, conversion; in presentation order.
+    fields: Vec<(usize, usize, EntityOp)>,
+}
+
+impl EntityPlan {
+    fn new(version: Version) -> Self {
+        let wire = |name: &str| version.entity_fields().iter().position(|&(key, _)| key == name);
+        let fields = ENTITY_FIELDS.iter().enumerate().filter_map(|(index, &(name, _))| {
+            let (source, op) = match name {
+                "legsFlip" => ("legsAnim", EntityOp::AnimationFlip),
+                "torsoFlip" => ("torsoAnim", EntityOp::AnimationFlip),
+                "saberHolstered" => ("shouldtarget", EntityOp::SaberHolstered),
+                "eType" => (name, EntityOp::Type),
+                "eFlags" => (name, EntityOp::Flags),
+                "pos.trType" | "apos.trType" => (name, EntityOp::Trajectory),
+                "legsAnim" | "torsoAnim" => (name, EntityOp::Animation),
+                "weapon" => (name, EntityOp::Weapon),
+                "saberMove" => (name, EntityOp::SaberMove),
+                "event" => (name, EntityOp::Event),
+                "eventParm" => (name, EntityOp::EventParm),
+                "powerups" => (name, EntityOp::Powerups),
+                "modelindex" => (name, EntityOp::ModelIndex),
+                _ => (name, EntityOp::Copy),
+            };
+            Some((index, wire(source)?, op))
+        }).collect();
+        Self {
+            ty: wire("eType").expect("JK2 entity field"),
+            event: wire("event").expect("JK2 entity field"),
+            fields,
+        }
+    }
+
+    fn get(version: Version) -> &'static Self {
+        static PLANS: LazyLock<[EntityPlan; 2]> =
+            LazyLock::new(|| [Version::V102, Version::V104].map(EntityPlan::new));
+        match version {
+            Version::V102 => &PLANS[0],
+            Version::V104 => &PLANS[1],
+        }
+    }
+}
+
+/// How one presentation playerState field follows from its JK2 wire field.
+#[derive(Clone, Copy)]
+enum PlayerOp {
+    Copy,
+    Animation,
+    Flags,
+    MoveType,
+    Weapon,
+    SaberMove,
+    HandExtend,
+    Event,
+    /// Wire index of the event this parameter belongs to.
+    EventParm(usize),
+    /// JK2 sends an integer, protocol 26 a float.
+    Speed,
+}
+
+/// Field indices for `Adapter::player_state`; see `EntityPlan`.
+struct PlayerPlan {
+    fields: Vec<(usize, usize, PlayerOp)>,
+    /// Presentation flip field, wire animation.
+    flips: [(usize, usize); 2],
+    saber_holstered: (usize, usize),
+    stand_height: usize,
+    crouch_height: usize,
+}
+
+impl PlayerPlan {
+    fn new(version: Version) -> Self {
+        let wire = |name: &str| version.player_fields().iter().position(|&(key, _)| key == name);
+        let source = |name| wire(name).expect("JK2 playerstate field");
+        let target = |name: &str| crate::PLAYER_FIELDS.iter().position(|&(key, _)| key == name)
+            .expect("presentation playerstate field");
+        let fields = crate::PLAYER_FIELDS.iter().enumerate().filter_map(|(index, &(name, bits))| {
+            let op = match name {
+                "legsAnim" | "torsoAnim" => PlayerOp::Animation,
+                "eFlags" => PlayerOp::Flags,
+                "pm_type" => PlayerOp::MoveType,
+                "weapon" => PlayerOp::Weapon,
+                "saberMove" => PlayerOp::SaberMove,
+                "forceHandExtend" => PlayerOp::HandExtend,
+                "events[0]" | "events[1]" | "externalEvent" => PlayerOp::Event,
+                "eventParms[0]" => PlayerOp::EventParm(source("events[0]")),
+                "eventParms[1]" => PlayerOp::EventParm(source("events[1]")),
+                "externalEventParm" => PlayerOp::EventParm(source("externalEvent")),
+                "speed" if bits == 0 => PlayerOp::Speed,
+                _ => PlayerOp::Copy,
+            };
+            Some((index, wire(name)?, op))
+        }).collect();
+        Self {
+            fields,
+            flips: [
+                (target("legsFlip"), source("legsAnim")),
+                (target("torsoFlip"), source("torsoAnim")),
+            ],
+            saber_holstered: (target("saberHolstered"), source("saberHolstered")),
+            stand_height: target("standheight"),
+            crouch_height: target("crouchheight"),
+        }
+    }
+
+    fn get(version: Version) -> &'static Self {
+        static PLANS: LazyLock<[PlayerPlan; 2]> =
+            LazyLock::new(|| [Version::V102, Version::V104].map(PlayerPlan::new));
+        match version {
+            Version::V102 => &PLANS[0],
+            Version::V104 => &PLANS[1],
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Adapter {
     pub(crate) omitted_events: usize,
@@ -228,58 +375,41 @@ impl Adapter {
             number: raw.number,
             fields: [0; ENTITY_FIELDS.len()],
         };
-        let ty = raw.fields.field_i32("eType").unwrap_or(0);
+        let plan = EntityPlan::get(version);
+        let wire = raw.fields.values();
+        debug_assert_eq!(wire.len(), version.entity_fields().len());
+        let ty = wire[plan.ty] as i32;
         let events_base = (ids::ENTITY_TYPES.len() - 1) as i32;
         let raw_event = if ty > events_base {
             ty - events_base
         } else {
-            raw.fields.field_i32("event").unwrap_or(0)
+            wire[plan.event] as i32
         };
-        for (i, &(name, _)) in ENTITY_FIELDS.iter().enumerate() {
-            if name == "legsFlip" || name == "torsoFlip" {
-                let source = if name == "legsFlip" {
-                    "legsAnim"
-                } else {
-                    "torsoAnim"
-                };
-                result.fields[i] = u32::from(raw.fields.field_i32(source).unwrap_or(0) & 2048 != 0);
-                continue;
-            }
-            if name == "saberHolstered" && (ty == 1 || mapped(ids::ENTITY_TYPES, ty) == Some(15)) {
-                result.fields[i] = if raw.fields.field_i32("shouldtarget").unwrap_or(0) != 0 {
-                    2
-                } else {
-                    0
-                };
-                continue;
-            }
-            let Some(value) = raw.fields.field_bits(name) else {
-                continue;
-            };
-            let value = value as i32;
-            let value = match name {
-                "eType" if ty > events_base => 18 + self.event(raw_event),
-                "eType" => mapped(ids::ENTITY_TYPES, ty)
-                    .ok_or_else(|| format!("Unknown JK2 entity type {ty}"))?,
-                "eFlags" => flags(value),
-                "pos.trType" | "apos.trType" => trajectory_type(value),
-                "legsAnim" | "torsoAnim" => animation(version, value)?,
-                "weapon" => mapped(ids::WEAPONS, value).unwrap_or(0),
-                "saberMove" => {
-                    if value < 0 {
-                        value
-                    } else {
-                        mapped(ids::SABER_MOVES, value).unwrap_or(0)
-                    }
+        for &(target, source, op) in &plan.fields {
+            let value = wire[source] as i32;
+            let value = match op {
+                EntityOp::Copy => value,
+                EntityOp::AnimationFlip => i32::from(value & 2048 != 0),
+                EntityOp::SaberHolstered => {
+                    let body = ty == 1 || mapped(ids::ENTITY_TYPES, ty) == Some(15);
+                    if body && value != 0 { 2 } else { 0 }
                 }
-                "event" => self.event(value),
-                "eventParm" => self.event_parm(raw_event, value),
-                "powerups" => bitmask(ids::POWERUPS, value),
-                "modelindex" if ty == 2 => mapped(ids::ITEMS, value)
+                EntityOp::Type if ty > events_base => 18 + self.event(raw_event),
+                EntityOp::Type => mapped(ids::ENTITY_TYPES, ty)
+                    .ok_or_else(|| format!("Unknown JK2 entity type {ty}"))?,
+                EntityOp::Flags => flags(value),
+                EntityOp::Trajectory => trajectory_type(value),
+                EntityOp::Animation => animation(version, value)?,
+                EntityOp::Weapon => mapped(ids::WEAPONS, value).unwrap_or(0),
+                EntityOp::SaberMove => saber_move(value),
+                EntityOp::Event => self.event(value),
+                EntityOp::EventParm => self.event_parm(raw_event, value),
+                EntityOp::Powerups => bitmask(ids::POWERUPS, value),
+                EntityOp::ModelIndex if ty == 2 => mapped(ids::ITEMS, value)
                     .ok_or_else(|| format!("Unsupported JK2 item index {value}"))?,
-                _ => value,
+                EntityOp::ModelIndex => value,
             };
-            result.fields[i] = value as u32;
+            result.fields[target] = value as u32;
         }
         Ok(result)
     }
@@ -311,63 +441,34 @@ impl Adapter {
         -> Result<server::PlayerState, String>
     {
         let mut ps = server::PlayerState::default();
-        for (target, source) in [("legsFlip", "legsAnim"), ("torsoFlip", "torsoAnim")] {
-            ps.set_field_bits(
-                target,
-                u32::from(raw.fields.field_i32(source).unwrap_or(0) & 2048 != 0),
-            );
+        let plan = PlayerPlan::get(version);
+        let wire = raw.fields.values();
+        debug_assert_eq!(wire.len(), version.player_fields().len());
+        for (target, source) in plan.flips {
+            ps.fields[target] = u32::from(wire[source] & 2048 != 0);
         }
-        for &(name, bits) in crate::PLAYER_FIELDS {
-            let Some(value) = raw.fields.field_bits(name) else {
-                continue;
+        for &(target, source, op) in &plan.fields {
+            let value = wire[source] as i32;
+            let value = match op {
+                PlayerOp::Copy => value,
+                PlayerOp::Animation => animation(version, value)?,
+                PlayerOp::Flags => flags(value),
+                PlayerOp::MoveType => mapped(ids::MOVEMENT_TYPES, value).unwrap_or(0),
+                PlayerOp::Weapon => mapped(ids::WEAPONS, value).unwrap_or(0),
+                PlayerOp::SaberMove => saber_move(value),
+                PlayerOp::HandExtend => mapped(ids::HAND_ANIMS, value).unwrap_or(0),
+                PlayerOp::Event => self.event(value),
+                PlayerOp::EventParm(event) => self.event_parm(wire[event] as i32, value),
+                PlayerOp::Speed => (value as f32).to_bits() as i32,
             };
-            let value = value as i32;
-            let value = match name {
-                "legsAnim" | "torsoAnim" => animation(version, value)?,
-                "eFlags" => flags(value),
-                "pm_type" => mapped(ids::MOVEMENT_TYPES, value).unwrap_or(0),
-                "weapon" => mapped(ids::WEAPONS, value).unwrap_or(0),
-                "saberMove" => {
-                    if value < 0 {
-                        value
-                    } else {
-                        mapped(ids::SABER_MOVES, value).unwrap_or(0)
-                    }
-                }
-                "forceHandExtend" => mapped(ids::HAND_ANIMS, value).unwrap_or(0),
-                "events[0]" | "events[1]" | "externalEvent" => self.event(value),
-                "eventParms[0]" => self.event_parm(
-                    raw.fields.field_i32("events[0]").unwrap_or(0),
-                    value,
-                ),
-                "eventParms[1]" => self.event_parm(
-                    raw.fields.field_i32("events[1]").unwrap_or(0),
-                    value,
-                ),
-                "externalEventParm" => self.event_parm(
-                    raw
-                        .fields
-                        .field_i32("externalEvent")
-                        .unwrap_or(0),
-                    value,
-                ),
-                "speed" if bits == 0 => (value as f32).to_bits() as i32,
-                _ => value,
-            };
-            ps.set_field_bits(name, value as u32);
+            ps.fields[target] = value as u32;
         }
         // JK2's on/off state is the qboolean `saberHolstered` (mirrored to the
         // entity's `shouldtarget`); `saberActive` only latches on first swing.
-        ps.set_field_bits(
-            "saberHolstered",
-            if raw.fields.field_i32("saberHolstered").unwrap_or(0) != 0 {
-                2
-            } else {
-                0
-            },
-        );
-        ps.set_field_bits("standheight", 32);
-        ps.set_field_bits("crouchheight", 16);
+        let (target, source) = plan.saber_holstered;
+        ps.fields[target] = if wire[source] != 0 { 2 } else { 0 };
+        ps.fields[plan.stand_height] = 32;
+        ps.fields[plan.crouch_height] = 16;
         for (i, &value) in raw.stats.iter().enumerate() {
             if let Some(dest) = mapped(ids::STATS, i as i32).filter(|&n| n < 16) {
                 ps.stats[dest as usize] = value;
@@ -676,7 +777,8 @@ pub fn validate_conversion(source: &[u8], converted: &ConvertedDemo) -> Result<u
                     "pos.trDelta[1]",
                     "pos.trDelta[2]",
                 ] {
-                    let expected = a.fields.field_bits(field).unwrap();
+                    let mut expected = a.fields.field_bits(field).unwrap();
+                    if field == "pos.trType" { expected = trajectory_type(expected as i32) as u32; }
                     let actual = b.field_bits(field).unwrap();
                     let both_zero = field.contains('[')
                         && f32::from_bits(expected) == 0.0

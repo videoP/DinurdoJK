@@ -22,6 +22,7 @@ pub struct RippleAtlas {
     layers: Vec<wgpu::TextureView>,
     instances: wgpu::Buffer,
     pipeline: wgpu::RenderPipeline,
+    rain: Option<crate::lake_rain::RainPipeline>,
 }
 
 impl RippleAtlas {
@@ -112,6 +113,7 @@ impl RippleAtlas {
             layers,
             instances,
             pipeline,
+            rain: None,
         }
     }
 
@@ -121,6 +123,21 @@ impl RippleAtlas {
         encoder: &mut wgpu::CommandEncoder,
         layer: usize,
         stamps: &[Stamp],
+    ) {
+        self.encode_layer(queue, encoder, layer, stamps, None);
+    }
+
+    pub fn enable_rain(&mut self, device: &wgpu::Device) {
+        self.rain.get_or_insert_with(|| crate::lake_rain::RainPipeline::new(device));
+    }
+
+    pub fn encode_layer(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: usize,
+        stamps: &[Stamp],
+        rain: Option<([f32; 2], f32, crate::lake_rain::Rain<'_>)>,
     ) {
         let stamps = &stamps[..stamps.len().min(MAX_STAMPS)];
         let Some(view) = self.layers.get(layer) else {
@@ -153,6 +170,9 @@ impl RippleAtlas {
                     .slice(start..start + (MAX_STAMPS * std::mem::size_of::<Stamp>()) as u64),
             );
             pass.draw(0..6, 0..stamps.len() as u32);
+        }
+        if let (Some(pipeline), Some((origin, plane, drops))) = (&self.rain, rain) {
+            pipeline.draw(&mut pass, queue, layer, origin, plane, drops);
         }
     }
 }

@@ -7,7 +7,7 @@
 //! RGBA16F field.
 
 use crate::scene::render_position;
-use crate::ui::FootprintMode;
+use crate::environment_settings::FootprintMode;
 use crate::weather::slope::SlopeField;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;

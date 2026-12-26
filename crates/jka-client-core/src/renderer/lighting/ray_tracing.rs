@@ -13,13 +13,7 @@ use wgpu::util::DeviceExt;
 use super::rt_diagnostics::{self, ReceiverFeatures};
 
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(in crate::renderer) struct RayTracedRigidMeshKey {
-    pub(in crate::renderer) asset_key: Arc<str>,
-    pub(in crate::renderer) surface_index: u32,
-    pub(in crate::renderer) frame: u32,
-    pub(in crate::renderer) non_opaque: bool,
-}
+pub use jka_client_core::renderer::RayTracedRigidMeshKey;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]

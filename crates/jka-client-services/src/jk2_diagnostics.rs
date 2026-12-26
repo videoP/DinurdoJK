@@ -157,9 +157,15 @@ pub fn cli_entry() -> Option<std::process::ExitCode> {
             if bytes.len() > 512 * 1024 * 1024 {
                 return Err("JK2 demo exceeds 512 MiB".into());
             }
+            let started = std::time::Instant::now();
             let converted = jka_protocol::jk2::presentation::convert_demo(&bytes)?;
+            let elapsed = started.elapsed();
+            // FNV-1a 64, to compare the converted stream between builds.
+            let hash = converted.bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
             let count = jka_protocol::jk2::presentation::validate_conversion(&bytes, &converted)?;
-            Ok(format!("JK2 {} presentation verified: {count} snapshots, {} bytes, {} unsupported event occurrences omitted. Camera/player poses and entity trajectories match the source.", converted.version.name(), converted.bytes.len(), converted.omitted_events))
+            Ok(format!("JK2 {} presentation verified: {count} snapshots, {} bytes, {} unsupported event occurrences omitted. Camera/player poses and entity trajectories match the source.\nConverted in {:.3} s, FNV-1a {hash:016x}.", converted.version.name(), converted.bytes.len(), converted.omitted_events, elapsed.as_secs_f64()))
         } else {
             inspect(&path)
         }

@@ -630,9 +630,6 @@ pub(in crate::scene) fn prepare_internal(
     } else {
         crate::cgame_shared::PhysicsMapMesh::default()
     };
-    let mut weather_occlusion = collision
-        .as_ref()
-        .and_then(|_| bsp_weather_occlusion_source(&bsp, stable_mesh.as_ref().expect("weather mesh built")));
     // R_MarkFragments reads the runtime shader's flags, so the scripts win over
     // the flags compiled into the BSP shader lump.
     let mark_shader_flags: Vec<(u32, u32)> = bsp
@@ -1012,6 +1009,9 @@ pub(in crate::scene) fn prepare_internal(
             material
         })
         .collect();
+    let mut weather_occlusion = collision.as_ref().and_then(|_| {
+        bsp_weather_occlusion_source(&bsp, stable_mesh.as_ref().expect("weather mesh built"), &surface_materials)
+    });
     if let (Some(source), Some(mesh)) = (weather_occlusion.as_mut(), stable_mesh.as_ref()) {
         source.heat = bsp_heat_triangles(&bsp, mesh, &surface_materials);
         source.glow = bsp_glow_points(&bsp, mesh, &surface_materials, &textures.images);

@@ -5,12 +5,10 @@ use super::capture::Cube;
 use wgpu::util::DeviceExt;
 const SLANG:&str=include_str!("bsp_display.slang");
 #[derive(Clone,Copy,PartialEq,Eq)]
-/// `frame`: the engine grades the whole frame with Ponlai's grade (post tone mapping 6), so the
-/// dome writes its exposed linear radiance with no grade of its own (implies !sdr, float target).
-pub struct Target { pub format:wgpu::TextureFormat,pub samples:u32,pub sdr:bool,pub frame:bool }
+pub struct Target { pub format:wgpu::TextureFormat,pub samples:u32,pub sdr:bool }
 impl Target {
-    pub fn supported(self)->bool{use wgpu::TextureFormat as F; if self.frame {return !self.sdr&&self.format==F::Rgba16Float;} if self.sdr {matches!(self.format,F::Rgba8Unorm|F::Bgra8Unorm|F::Rgba8UnormSrgb|F::Bgra8UnormSrgb|F::Rgba16Float)}else{self.format==F::Rgba16Float}}
-    fn output_mode(self)->f32{if self.frame{-1.}else if !self.sdr{0.}else if self.format.is_srgb()||self.format==wgpu::TextureFormat::Rgba16Float{2.}else{1.}}
+    pub fn supported(self)->bool{use wgpu::TextureFormat as F; if self.sdr {matches!(self.format,F::Rgba8Unorm|F::Bgra8Unorm|F::Rgba8UnormSrgb|F::Bgra8UnormSrgb|F::Rgba16Float)}else{self.format==F::Rgba16Float}}
+    fn output_mode(self)->f32{if !self.sdr{0.}else if self.format.is_srgb()||self.format==wgpu::TextureFormat::Rgba16Float{2.}else{1.}}
 }
 pub struct Display {target:Target,pipeline:wgpu::RenderPipeline,layout:wgpu::BindGroupLayout,sampler:wgpu::Sampler,screen:wgpu::Buffer,portal:wgpu::Buffer,groups:Option<[wgpu::BindGroup;2]>,cube:Option<Cube>,grade:Option<super::display_gpu::DisplayGpu>,noise:wgpu::TextureView,has_clouds:bool,
     /// One readback of the installed cube's frozen meter: buffer, map state, the cube's P.
@@ -32,8 +30,37 @@ pub struct Display {target:Target,pipeline:wgpu::RenderPipeline,layout:wgpu::Bin
     previous_views:Option<(wgpu::TextureView,wgpu::TextureView)>,
     lighting_key:Option<super::capture::CaptureKey>,
     blend:f32,
+    /// The SDR grade as one lookup, for a cube's grade (a live sky's changes each frame).
+    table:Option<super::grade_table::GradeTable>,
+    /// The sun in the installed cube and in the live sky, for the mirage.
+    sun:([f64;3],f64),live_sun:([f64;3],f64),
     /// The live sky the screen camera reads while the clock moves, with its inverse pre-exposure.
     live:Option<(LiveViews,f32)>}
+/// The low sun's mirage (bsp_display.slang `mirage_direction`): r_ponlaiSunMirage, the frame's clock
+/// and whether a sea continues under the sky (it then covers what is drawn below the horizon).
+#[derive(Clone,Copy)]
+pub struct Mirage{pub strength:f32,pub time:f32,pub open_sea:bool}
+impl Mirage{
+    /// The shader's `mirage_sun` and `mirage` for a sun toward `direction` drawn `size` times upstream's
+    /// 1.1 degrees; zeros (no effect, no cost) for a high sun, one well under the horizon, or strength 0.
+    fn uniform(self,(direction,size):([f64;3],f64))->[f32;8]{
+        let smooth=|a:f32,b:f32,x:f32|{let t=((x-a)/(b-a)).clamp(0.,1.);t*t*(3.-2.*t)};
+        let disc=(1.1*size as f32).max(0.05);
+        let elevation=(direction[1] as f32).clamp(-1.,1.).asin().to_degrees();
+        let strength=self.strength.clamp(0.,2.)*smooth(-3.,-1.5,elevation/disc);
+        // Begins at 10 degrees (a large sun: three radii) and is whole once the disc touches the horizon.
+        let low=1.-smooth(disc.min(10.),(3.*disc).clamp(10.,30.),elevation);
+        let ripple=strength*low;
+        if !ripple.is_finite()||ripple<=0.{return [0.;8];}
+        // The mirror line rises as the disc comes down to it. Past strength 1 mostly the edge grows:
+        // a higher line or stronger bend would hide the sun long before it sets.
+        let bounded=strength.min(1.3);
+        [direction[0] as f32,direction[1] as f32,direction[2] as f32,disc.to_radians(),
+            0.55*bounded*low,0.3*bounded*(1.-smooth(1.,3.5,elevation/disc)),ripple,self.time.rem_euclid(1024.)]
+    }
+}
+/// The sun a displayed sky holds: its direction and disc size (r_blueSkySunSize).
+fn drawn_sun(look:&super::display_state::FrozenLook)->([f64;3],f64){(look.sun_dir,look.engine.map_or(1.,|e|e.sun_size.clamp(0.1,30.)))}
 /// The live sky's screen-sized dome, cloud layer and lower background (live.rs `Output`).
 pub struct LiveViews{pub sky:wgpu::TextureView,pub cloud:wgpu::TextureView,pub down:wgpu::TextureView}
 use std::sync::{Arc,atomic::{AtomicU8,Ordering}};
@@ -57,20 +84,22 @@ impl Display {
             // The live sky (live.rs): its dome and cloud layer, screen-sized and mirrored in x.
             wgpu::BindGroupLayoutEntry{binding:9,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
             wgpu::BindGroupLayoutEntry{binding:10,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:11,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D3,multisampled:false},count:None},
         ]});
         let pl=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Ponlai cached sky"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
-        let module=|stage,entry|crate::renderer::world::shader_input::prepare_capsule_stage(device,SLANG,entry,stage,&Default::default(),&[&[0,1,2,3,4,5,6,7,8,9,10]],(1,1,1));
+        let module=|stage,entry|crate::renderer::world::shader_input::prepare_capsule_stage(device,SLANG,entry,stage,&Default::default(),&[&[0,1,2,3,4,5,6,7,8,9,10,11]],(1,1,1));
         let vs=module(crate::slang_runtime::Stage::Vertex,"sky_mask")?;
         let fs=module(crate::slang_runtime::Stage::Fragment,"sky_color")?;
         let scope=device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("Ponlai cached BSP sky"),layout:Some(&pl),vertex:wgpu::VertexState{module:&vs,entry_point:Some("sky_mask"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<crate::scene::GpuVertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&wgpu::vertex_attr_array![0=>Float32x3]})]},fragment:Some(wgpu::FragmentState{module:&fs,entry_point:Some("sky_color"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:target.format,blend:None,write_mask:wgpu::ColorWrites::ALL})]}),primitive:wgpu::PrimitiveState{cull_mode:None,..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:crate::renderer::depth_format(),depth_write_enabled:Some(false),depth_compare:Some(wgpu::CompareFunction::GreaterEqual),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:target.samples,..Default::default()},multiview_mask:None,cache:crate::pipeline_cache::get().as_ref()});
         if let Some(e)=futures_lite::future::block_on(scope.pop()){return Err(format!("Ponlai cached BSP pipeline: {e}"));}
-        let camera=|label|device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some(label),contents:&[0;416],usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST});
+        let camera=|label|device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some(label),contents:&[0;464],usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST});
         let sampler=device.create_sampler(&wgpu::SamplerDescriptor{label:Some("Ponlai cube sampler"),min_filter:wgpu::FilterMode::Linear,mag_filter:wgpu::FilterMode::Linear,..Default::default()});
         let size=wgpu::Extent3d{width:64,height:64,depth_or_array_layers:1};
         let noise=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai cached sky original blue noise"),size,mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::R32Float,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
         queue.write_texture(noise.as_image_copy(),include_bytes!("../../../../../../vendor/ponlai/blue-noise.r32f"),wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(256),rows_per_image:Some(64)},size);
-        Ok(Self{target,pipeline,layout,sampler,screen:camera("Ponlai screen camera"),portal:camera("Ponlai portal camera"),groups:None,cube:None,grade,noise:noise.create_view(&Default::default()),has_clouds:false,readback:None,measured:None,hdr_exposure:None,hdr_grade:[0.;16],night_tint:[0.;4],sdr_grade:[0.;40],wind:[0.;2],current_wind:([0.;2],1.),previous_wind:([0.;2],1.),display_views:None,previous_views:None,lighting_key:None,blend:1.,live:None})
+        let table=target.sdr.then(||super::grade_table::GradeTable::new(device,grade.as_ref().unwrap().grade_lut()));
+        Ok(Self{target,pipeline,layout,sampler,screen:camera("Ponlai screen camera"),portal:camera("Ponlai portal camera"),groups:None,cube:None,grade,noise:noise.create_view(&Default::default()),has_clouds:false,readback:None,measured:None,hdr_exposure:None,hdr_grade:[0.;16],night_tint:[0.;4],sdr_grade:[0.;40],wind:[0.;2],current_wind:([0.;2],1.),previous_wind:([0.;2],1.),sun:([0.,1.,0.],1.),live_sun:([0.,1.,0.],1.),display_views:None,previous_views:None,lighting_key:None,blend:1.,table,live:None})
     }
     /// Called only for a GPU-completed capture or a validated cache upload.
     pub fn install(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,cube:Cube,look:&super::display_state::FrozenLook,tint:[f32;4],animated:bool)->Result<(),String>{
@@ -98,12 +127,11 @@ impl Display {
         self.previous_views=if animated{self.display_views.take()}else{None};
         self.previous_wind=self.current_wind;
         self.current_wind=(cube.wind_origin,cube.cloud_height);
-        if !animated{self.wind=cube.wind_origin;}
         self.display_views=Some((view,down));
         self.blend=if self.previous_views.is_some(){0.}else{1.};
         if !animated{self.lighting_key=Some(cube.key.clone());}
         self.rebind(device);
-        self.cube=Some(cube);self.has_clouds=look.has_clouds;self.hdr_grade=display_state.hdr_grade();self.sdr_grade=display_state.sdr_grade();self.night_tint=tint;Ok(())
+        self.cube=Some(cube);self.sun=drawn_sun(look);self.has_clouds=look.has_clouds;self.hdr_grade=display_state.hdr_grade();self.sdr_grade=display_state.sdr_grade();self.night_tint=tint;self.bake_table(device,queue);Ok(())
     }
     fn rebind(&mut self,device:&wgpu::Device){
         let Some((view,down))=self.display_views.as_ref()else{return;};
@@ -113,7 +141,7 @@ impl Display {
         // The portal camera keeps the cube; the live layers there are unread placeholders.
         let make=|camera:&wgpu::Buffer,live:Option<&LiveViews>|{
             let (down,sky,cloud)=live.map_or((down,down,down),|l|(&l.down,&l.sky,&l.cloud));
-            device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Ponlai cached cube camera"),layout:&self.layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:camera.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(view)},wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::Sampler(&self.sampler)},wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(&self.noise)},wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(down)},wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(old_view)},wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(old_down)},wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(grade.grade_lut())},wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(exposure)},wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(sky)},wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(cloud)}]})
+            device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Ponlai cached cube camera"),layout:&self.layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:camera.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(view)},wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::Sampler(&self.sampler)},wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::TextureView(&self.noise)},wgpu::BindGroupEntry{binding:4,resource:wgpu::BindingResource::TextureView(down)},wgpu::BindGroupEntry{binding:5,resource:wgpu::BindingResource::TextureView(old_view)},wgpu::BindGroupEntry{binding:6,resource:wgpu::BindingResource::TextureView(old_down)},wgpu::BindGroupEntry{binding:7,resource:wgpu::BindingResource::TextureView(grade.grade_lut())},wgpu::BindGroupEntry{binding:8,resource:wgpu::BindingResource::TextureView(exposure)},wgpu::BindGroupEntry{binding:9,resource:wgpu::BindingResource::TextureView(sky)},wgpu::BindGroupEntry{binding:10,resource:wgpu::BindingResource::TextureView(cloud)},wgpu::BindGroupEntry{binding:11,resource:wgpu::BindingResource::TextureView(self.table.as_ref().map_or(grade.grade_lut(),|t|t.view()))}]})
         };
         self.groups=Some([make(&self.screen,live),make(&self.portal,None)]);
     }
@@ -125,7 +153,7 @@ impl Display {
     pub fn set_live(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,live:Option<(LiveViews,f32)>,look:Option<&super::display_state::FrozenLook>,irradiance:Option<&wgpu::TextureView>,meter:Option<f64>,tint:[f32;4],stops:i32)->Result<(),String>{
         let Some(live)=live else{if self.live.take().is_some(){self.rebind(device);}return Ok(());};
         if let Some(look)=look{
-            let state=look.grade.with_night_tint(tint);self.hdr_grade=state.hdr_grade();self.sdr_grade=state.sdr_grade();self.night_tint=tint;self.has_clouds=look.has_clouds;
+            let state=look.grade.with_night_tint(tint);self.hdr_grade=state.hdr_grade();self.sdr_grade=state.sdr_grade();self.night_tint=tint;self.has_clouds=look.has_clouds;self.live_sun=drawn_sun(look);
             if let (Some(dt),Some(irradiance))=(meter,irradiance){
                 let grade=self.grade.as_mut().ok_or("Ponlai display meter missing")?;
                 let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Ponlai live incident meter")});
@@ -155,7 +183,8 @@ impl Display {
         self.blend=blend.clamp(0.,1.);
         if self.blend>=1.{self.previous_views=None;self.rebind(device);}
     }
-    /// Wind is updated each frame even while a new motion capture is in flight.
+    pub fn has_clouds(&self)->bool{self.has_clouds}
+    /// Wind is updated each frame even while a new capture is in flight, and before an install.
     pub fn set_wind(&mut self,wind:[f64;2]){self.wind=wind;}
     fn wind_uniform(&self,anchor:([f64;2],f32))->[f32;4]{
         let delta=std::array::from_fn(|i|self.wind[i]-anchor.0[i]);
@@ -164,30 +193,32 @@ impl Display {
     }
     /// Both targets grade the composed raw layers; picker edits only uniforms
     /// and never interrupt the motion crossfade or allocate another cube.
-    pub fn regrade(&mut self,_device:&wgpu::Device,_queue:&wgpu::Queue,look:&super::display_state::FrozenLook,tint:[f32;4])->Result<(),String>{
+    pub fn regrade(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,look:&super::display_state::FrozenLook,tint:[f32;4])->Result<(),String>{
         if self.night_tint==tint{return Ok(());}
         let state=look.grade.with_night_tint(tint);
-        self.hdr_grade=state.hdr_grade();self.sdr_grade=state.sdr_grade();self.night_tint=tint;Ok(())
+        self.hdr_grade=state.hdr_grade();self.sdr_grade=state.sdr_grade();self.night_tint=tint;if self.live.is_none(){self.bake_table(device,queue);}Ok(())
     }
-    /// Post tone mapping 6 parameters, in post.wgsl `ponlai_grade` order: balance columns,
-    /// desaturate/cool, tone in, tone out, curve, shade, highlight grey (bsp_display's Camera
-    /// fields from `balance0`, cloud/wind fields skipped). None until a frame-target cube is
-    /// installed and metered.
-    pub fn frame_grade(&self)->Option<[[f32;4];14]>{
-        if !self.target.frame||self.groups.is_none()||self.hdr_exposure.is_none(){return None;}
+    fn bake_table(&mut self,device:&wgpu::Device,queue:&wgpu::Queue){
+        let columns=self.columns();if let Some(table)=self.table.as_mut(){table.update(device,queue,columns);}
+    }
+    /// The grade's columns while the dome grades itself, with its output mode (1 display values, 2
+    /// linear ones): the water, map and models grade their own light with them (tw_water_grade.slang).
+    /// Balance columns, desaturate/cool, tone in, tone out, curve, shade, highlight grey.
+    pub fn water_grade(&self)->Option<([[f32;4];14],f32)>{
+        if !self.target.sdr{return None;}Some((self.grade_columns()?,self.target.output_mode()))
+    }
+    fn grade_columns(&self)->Option<[[f32;4];14]>{
+        if self.groups.is_none()||self.hdr_exposure.is_none(){return None;}
+        Some(self.columns())
+    }
+    fn columns(&self)->[[f32;4];14]{
         let mut a=[[0f32;4];14];
         for i in 0..4{a[i].copy_from_slice(&self.hdr_grade[i*4..i*4+4]);}
         for i in 0..10{a[4+i].copy_from_slice(&self.sdr_grade[i*4..i*4+4]);}
-        Some(a)
+        a
     }
     /// 2^EV of the displayed cube's meter: physical sky radiance to the dome's exposed linear.
     pub fn sky_exposure(&self)->Option<f32>{self.hdr_exposure}
-    /// The screen camera uniform (its cloud blend and winds) and the current and previous layered
-    /// cubes (their cloud layers), for the bloom's flare visibility (bloom.rs).
-    pub fn screen_camera(&self)->&wgpu::Buffer{&self.screen}
-    pub fn cloud_layers(&self)->Option<(&wgpu::TextureView,&wgpu::TextureView)>{
-        let (view,_)=self.display_views.as_ref()?;Some((view,self.previous_views.as_ref().map_or(view,|(old,_)|old)))
-    }
     pub fn key(&self)->Option<&super::capture::CaptureKey>{self.cube.as_ref().map(|c|&c.key)}
     /// Meter and sky always come from the same displayed cube, even during replacement.
     pub fn irradiance(&self)->Option<&wgpu::TextureView>{self.cube.as_ref().map(|c|&c.irradiance)}
@@ -210,13 +241,13 @@ impl Display {
         }
         self.measured.take()
     }
-    pub fn update_camera(&self,queue:&wgpu::Queue,vp:glam::Mat4,size:[u32;2],portal:bool){
-        let Some(cube)=self.cube.as_ref()else{return;};let mut a=[0f32;104];a[..16].copy_from_slice(&vp.to_cols_array());a[16..32].copy_from_slice(&vp.inverse().to_cols_array());a[32]=size[0].max(1) as f32;a[33]=size[1].max(1) as f32;// HDR: the exposed image the upstream display chain starts from, raw x 2^EV / 2^P (display-grade).
-        let live=self.live.as_ref().filter(|_|!portal);let inverse_pre=live.map_or(cube.inverse_pre_exposure(),|(_,i)|*i);a[34]=if self.target.sdr{inverse_pre}else{self.hdr_exposure.unwrap_or(0.)*inverse_pre};a[54]=if live.is_some(){1.}else{0.};a[35]=self.target.output_mode();a[36..52].copy_from_slice(&self.hdr_grade);a[52]=self.blend;a[53]=if self.has_clouds{1.}else{0.};a[56..60].copy_from_slice(&self.wind_uniform(self.current_wind));a[60..64].copy_from_slice(&self.wind_uniform(self.previous_wind));a[64..104].copy_from_slice(&self.sdr_grade);queue.write_buffer(if portal{&self.portal}else{&self.screen},0,bytemuck::cast_slice(&a));
+    pub fn update_camera(&self,queue:&wgpu::Queue,vp:glam::Mat4,size:[u32;2],portal:bool,mirage:Mirage){
+        let Some(cube)=self.cube.as_ref()else{return;};let mut a=[0f32;116];a[..16].copy_from_slice(&vp.to_cols_array());a[16..32].copy_from_slice(&super::super::sky_ray_matrix(vp).to_cols_array());a[32]=size[0].max(1) as f32;a[33]=size[1].max(1) as f32;// HDR: the exposed image the upstream display chain starts from, raw x 2^EV / 2^P (display-grade).
+        let live=self.live.as_ref().filter(|_|!portal);let inverse_pre=live.map_or(cube.inverse_pre_exposure(),|(_,i)|*i);a[34]=if self.target.sdr{inverse_pre}else{self.hdr_exposure.unwrap_or(0.)*inverse_pre};a[54]=if live.is_some(){1.}else{0.};a[35]=self.target.output_mode();if self.table.as_ref().is_some_and(|t|t.holds(&self.columns())){a[55]=super::grade_table::GradeTable::SIZE as f32;}a[36..52].copy_from_slice(&self.hdr_grade);a[52]=self.blend;a[53]=if self.has_clouds{1.}else{0.};a[56..60].copy_from_slice(&self.wind_uniform(self.current_wind));a[60..64].copy_from_slice(&self.wind_uniform(self.previous_wind));a[64..104].copy_from_slice(&self.sdr_grade);a[104..112].copy_from_slice(&mirage.uniform(if live.is_some(){self.live_sun}else{self.sun}));a[112]=if mirage.open_sea{-1f32.to_radians().sin()}else{0.};queue.write_buffer(if portal{&self.portal}else{&self.screen},0,bytemuck::cast_slice(&a));
     }
     pub fn bind<'a>(&'a self,pass:&mut wgpu::RenderPass<'a>,portal:bool)->bool{
         let Some(groups)=self.groups.as_ref()else{return false;};pass.set_pipeline(&self.pipeline);pass.set_bind_group(0,&groups[usize::from(portal)],&[]);true
     }
 }
 
-#[cfg(test)] mod target_tests {use super::*;#[test]fn sdr_and_hdr_target_admission(){use wgpu::TextureFormat as F; for f in [F::Bgra8Unorm,F::Bgra8UnormSrgb,F::Rgba16Float]{let t=Target{format:f,samples:4,sdr:true,frame:false};assert!(t.supported());assert_eq!(t.output_mode(),if f==F::Bgra8Unorm{1.}else{2.});}assert!(!Target{format:F::Bgra8Unorm,samples:1,sdr:false,frame:false}.supported());assert_eq!(Target{format:F::Rgba16Float,samples:1,sdr:false,frame:false}.output_mode(),0.);assert_eq!(Target{format:F::Rgba16Float,samples:1,sdr:false,frame:true}.output_mode(),-1.);}}
+#[cfg(test)] mod target_tests {use super::*;#[test]fn sdr_and_hdr_target_admission(){use wgpu::TextureFormat as F; for f in [F::Bgra8Unorm,F::Bgra8UnormSrgb,F::Rgba16Float]{let t=Target{format:f,samples:4,sdr:true};assert!(t.supported());assert_eq!(t.output_mode(),if f==F::Bgra8Unorm{1.}else{2.});}assert!(!Target{format:F::Bgra8Unorm,samples:1,sdr:false}.supported());assert_eq!(Target{format:F::Rgba16Float,samples:1,sdr:false}.output_mode(),0.);}}

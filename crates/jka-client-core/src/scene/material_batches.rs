@@ -1638,7 +1638,7 @@ fn fuse_opaque_stacks(out: &mut Vec<DrawBatch>, start: usize) {
 
 /// Undo only the opaque stacks, giving exactly the draws additive fusion alone
 /// produces. The static light bakes key their caches on that stage list.
-pub(crate) fn expand_opaque_stacks(source: &[DrawBatch]) -> Vec<DrawBatch> {
+pub fn expand_opaque_stacks(source: &[DrawBatch]) -> Vec<DrawBatch> {
     let mut out = Vec::with_capacity(source.len());
     let mut index = 0;
     while index < source.len() {

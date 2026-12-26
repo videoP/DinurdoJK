@@ -85,7 +85,7 @@ pub(super) fn insert(key: Key, words: &[u32]) {
 pub(super) fn record_disk_hit() { cache().disk_hits += 1; }
 pub(super) fn record_compile() { cache().compile_attempts += 1; }
 
-pub(super) fn report() -> String {
+pub fn report() -> String {
     let c = cache();
     format!("enabled={} hits={} misses={} disk_hits={} compile_attempts={} evictions={} entries={} payload_bytes={}",
         enabled(), c.hits, c.misses, c.disk_hits, c.compile_attempts, c.evictions, c.entries.len(), c.bytes)

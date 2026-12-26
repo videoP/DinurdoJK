@@ -647,13 +647,15 @@ const SKY_LIGHT: &[(u32, Kind)] = &[(0, Texture), (1, Uniform), (2, Storage)];
 /// 2 whale marks compiled out, 15 the pool clip, 16-17 the Ponlai sea's haze
 /// volumes and their composite's parameters (r_tidewaterPonlaiSea), 18-19 the
 /// Blue Water cloud shadow map and its uniforms (tw_cloud_shadow), 20-24 the shared
-/// Fluid Ninja wake (tw_ninja_wake: velocity, pressure, flow map, window, host foam).
+/// Fluid Ninja wake (tw_ninja_wake: velocity, pressure, flow map, window, host foam),
+/// 25-26 the Ponlai grade (tw_water_grade).
 const WATER: &[(u32, Kind)] = &[
     (0, Texture), (1, Uniform), (3, TextureArray), (4, TextureArray), (5, Uniform), (6, Uniform),
     (7, Texture), (8, Uniform), (9, Texture), (10, Uniform), (11, ReadStorage), (12, Uniform),
     (13, Texture), (14, Unfilterable), (15, Uniform), (16, Texture3D), (17, Uniform),
     (18, Texture), (19, Uniform),
     (20, Texture), (21, Texture), (22, Texture), (23, Uniform), (24, Texture),
+    (25, Uniform), (26, Texture3D),
 ];
 /// `TwCloudShadow` (blue_water_clouds::CloudShadowUniforms).
 const CLOUD_SHADOW_BYTES: u64 = 64;
@@ -1654,6 +1656,8 @@ pub(super) struct TidewaterRenderer {
     sea_haze_view: Option<wgpu::TextureView>,
     sea_haze_dummy: wgpu::TextureView,
     sea_haze_params: wgpu::Buffer,
+    /// The Ponlai grade bound in the materials (`OceanGpu::water_grade`).
+    grade: blue_water_gpu::water_grade::WaterGrade,
     /// The cloud shadow map and uniforms bound in the materials and the haze
     /// (the stand-in, all zero = no shade, while there are no cloud shadows), and the stand-in.
     cloud: (wgpu::TextureView, wgpu::Buffer),
@@ -1793,6 +1797,7 @@ impl TidewaterRenderer {
             sea_haze_view: None,
             sea_haze_dummy,
             sea_haze_params,
+            grade: blue_water_gpu::water_grade::WaterGrade::new(device),
             cloud: neutral_cloud.clone(),
             neutral_cloud,
             haze_lens: haze_lens::Effects::new(),
@@ -1985,6 +1990,7 @@ impl TidewaterRenderer {
             V(haze), self.sea_haze_params.as_entire_binding(),
             V(&self.cloud.0), self.cloud.1.as_entire_binding(),
             wake(0), wake(1), wake(2), ninja.map_or(&self.ninja_off, |n| &n.1).as_entire_binding(), wake(3),
+            self.grade.uniform.as_entire_binding(), V(&self.grade.lut),
         ])
     }
 
@@ -2311,7 +2317,6 @@ impl OceanGpu {
     ) {
         let elapsed = self.elapsed;
         let fishing_request=self.fishing_wave_request;
-        let exposure = self.tidewater_exposure;
         let ponlai_sea = [f32::from(self.settings.tidewater.ponlai_sea), self.tidewater_sky_lift];
         let sea_haze = self.tidewater_haze.clone();
         let ab = self.settings.tidewater.ab;
@@ -2395,6 +2400,12 @@ impl OceanGpu {
                 slot.material = None;
             }
             r.sea_haze_view = Some(haze_view.clone());
+        }
+        if r.grade != self.water_grade {
+            for slot in r.slots.iter_mut().flatten() {
+                slot.material = None;
+            }
+            r.grade = self.water_grade.clone();
         }
         // Cloud shadows on the sea and in its haze: the map the world and the other waters read.
         let cloud = cloud.map_or_else(|| r.neutral_cloud.clone(), |c| (c.view.clone(), c.uniforms.clone()));
@@ -2518,11 +2529,11 @@ impl OceanGpu {
             f.dt = dt.max(0.0);
             f.sun_dir = sun_dir;
             f.night = f32::from(night);
-            f.sun_color = sun_tint.map(|c| c * intensity * exposure);
-            f.env_intensity = exposure;
+            f.sun_color = sun_tint.map(|c| c * intensity);
+            f.env_intensity = 1.0;
             let sky_atlas_valid = f32::from(sky.is_some() || sky_faces.is_some());
             let ambient = self.environment.sky_ambient;
-            f.sky_irradiance = [ambient[0] * exposure, ambient[1] * exposure, ambient[2] * exposure];
+            f.sky_irradiance = [ambient[0], ambient[1], ambient[2]];
             // (w: the pool's plane in metres, which the sea's haze takes to Ponlai's heights)
             // w: sky atlas valid (host flag read by tw_post_sky; no dedicated Frame slot remains).
             f.ponlai_sea = [ponlai_sea[0], ponlai_sea[1], if night { 0.0 } else { 1.0 }, sky_atlas_valid];

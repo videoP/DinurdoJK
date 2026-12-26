@@ -593,13 +593,17 @@ impl Renderer {
             });
         // Reuse existing RGB uniform slots; .w remains the RT sample count.
         // Non-realtime paths retain the original source-map preview semantics.
-        let map_ambient = if self.fully_realtime_world() {
+        let map_ambient = if let Some(live) = self.live_map_grade {
+            live.ambient
+        } else if self.fully_realtime_world() {
             self.relight_ambient_target()
         } else {
             source_map_lighting.ambient
         };
         // Live floors a compiled map's light at its _minlight, as Baked does.
-        let map_minlight = if self.fully_realtime_world() {
+        let map_minlight = if let Some(live) = self.live_map_grade {
+            live.minlight
+        } else if self.fully_realtime_world() {
             self.world.as_ref().map_or([0.0; 3], |world| world.source_map_lighting.minlight.map(|v| v.max(0.0)))
         } else {
             source_map_lighting.minlight
@@ -734,7 +738,8 @@ impl Renderer {
             },
             runtime_sun_radiance: {
                 let rgb = radiance(runtime_light);
-                [rgb[0], rgb[1], rgb[2], if runtime_celestial_enabled && self.world.as_ref().is_some_and(|w| !w.source_map) { 1.0 } else { 0.0 }]
+                let grade = self.map_grade_sun();
+                [rgb[0] * grade[0], rgb[1] * grade[1], rgb[2] * grade[2], if runtime_celestial_enabled && self.world.as_ref().is_some_and(|w| !w.source_map) { 1.0 } else { 0.0 }]
             },
             map_minlight: [
                 map_minlight[0],

@@ -279,7 +279,9 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     let bent = jka_refracted_scene(input.world, -view, up, 1.0 / 1.333, column * 2.0, true);
     let transmitted = select(textureLoad(scene_color, pixel, 0).rgb, bent.rgb, bent.a >= 0.0);
     let through = select(column, bent.a, bent.a >= 0.0);
-    let body = water_body(transmitted, deep, column_transmittance(attenuation, backscatter, through, view));
+    let clear = column_transmittance(attenuation, backscatter, through, view);
+    let body = water_body(transmitted, deep, clear);
+    let map_seen = dot(clear, vec3<f32>(1.0 / 3.0)) * (1.0 - reflectance);
     let water = mix(body, reflected, reflectance);
     let stretch = surface.foam.x * 2.0 + 1.0;
     var patterns = jka_fast_patterns(xz, stretch, sun_direction);
@@ -354,6 +356,7 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     above = mix(above, foam_light * vec3<f32>(jka_admission), ninja_wake_foam);
     foam = max(foam, ninja_wake_foam); // reduced/adaptive salience
 #endif
+    jka_own_light = 1.0 - map_seen * (1.0 - clamp(foam, 0.0, 1.0));
     var color = jka_surface_legacy_fog(apply_fog(above, input.world), input.world);
     let submerged = select(surface.pigment.w > 0.5 && textureLoad(underwater_probe, vec2<i32>(0, 0), 0).g > 0.0,
         surface.pigment.w > 1.5, jka_hybrid.breaker.x > 0.5);

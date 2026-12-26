@@ -1,12 +1,12 @@
 //! Native Slang pipeline loader, plus the model and effect shader recipes. Keep the existing PSO descriptors, layouts,
 //! scheduling and WGSL compatibility route; only substitute compiled stages.
-use crate::renderer::world::shader_input::{prepare_capsule_stage, slang_bridge_enabled, record_compiler, log_slang_failure};
+use crate::renderer::shader_input::{prepare_capsule_stage, slang_bridge_enabled, record_compiler, log_slang_failure};
 use crate::slang_runtime::Stage;
 use std::collections::BTreeMap;
 use wgpu::hal::djk_shader_progress::{self as progress, Origin};
 
-pub(in crate::renderer) const MD3: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3.slang"));
-pub(in crate::renderer) const SKIN: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin.slang"));
+pub const MD3: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/md3.slang"));
+pub const SKIN: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin.slang"));
 const CAMERA: &[u32] = &[0,1,2,3,4];
 /// Group 1: the per-texture material. Shared model lighting is group 4.
 const MATERIAL: &[u32] = &[0,1,2,3];
@@ -20,21 +20,21 @@ const GORE: &[u32] = &[0,1,2,3,10,11];
 const MOTION: &[u32] = &[16,17];
 
 #[derive(Clone, Copy)]
-pub(in crate::renderer) enum Variant { Ordinary, Encoded, Glass, Gore, Motion, OrdinaryTidewater, EncodedTidewater, GlassTidewater }
+pub enum Variant { Ordinary, Encoded, Glass, Gore, Motion, OrdinaryTidewater, EncodedTidewater, GlassTidewater }
 impl Variant {
     pub fn tidewater(self) -> bool { matches!(self, Self::OrdinaryTidewater | Self::EncodedTidewater | Self::GlassTidewater) }
     pub fn with_tidewater(self, enabled: bool) -> Self { if !enabled { return self; } match self { Self::Ordinary => Self::OrdinaryTidewater, Self::Encoded => Self::EncodedTidewater, Self::Glass => Self::GlassTidewater, _ => self } }
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::renderer) struct Recipe<'a> {
+pub struct Recipe<'a> {
     pub vertex: &'a str,
     pub fragment: &'a str,
     pub groups: &'a [&'a [u32]],
     pub tidewater: bool,
 }
 
-pub(in crate::renderer) fn model(skin: bool, variant: Variant) -> Recipe<'static> {
+pub fn model(skin: bool, variant: Variant) -> Recipe<'static> {
     use Variant::*;
     let tidewater = variant.tidewater();
     let variant = match variant { OrdinaryTidewater => Ordinary, EncodedTidewater => Encoded, GlassTidewater => Glass, v => v };
@@ -54,13 +54,13 @@ pub(in crate::renderer) fn model(skin: bool, variant: Variant) -> Recipe<'static
     recipe
 }
 
-pub(in crate::renderer) const FLAT_ENTRY: &str = "fs_flat";
+pub const FLAT_ENTRY: &str = "fs_flat";
 /// Writes 1.0. A draw picks its colour with the blend constant, so flat colours
 /// share one fragment shader, and it does not parse the whole model source.
 const FLAT: &str = "[shader(\"fragment\")]\nfloat4 fs_flat() : SV_Target0 { return float4(1.0); }\n";
 
 /// The ordinary model vertex shader with `FLAT_ENTRY`.
-pub(in crate::renderer) fn flat_model(skin: bool) -> Recipe<'static> {
+pub fn flat_model(skin: bool) -> Recipe<'static> {
     Recipe { fragment: FLAT, ..model(skin, Variant::Ordinary) }
 }
 
@@ -88,25 +88,25 @@ fn defines(constants: &[(&str, f64)]) -> Result<BTreeMap<String,String>, String>
 // states, leaving every fixed-function and pipeline-cache setting identical.
 // This is invoked from existing lazy jobs, not from the per-draw hot path.
 #[derive(Clone, PartialEq, Eq)]
-pub(in crate::renderer) struct VertexStage {
+pub struct VertexStage {
     pub module: wgpu::ShaderModule,
     pub slang: bool,
     pub source_material: bool,
 }
-pub(in crate::renderer) struct TrackedPipeline {
+pub struct TrackedPipeline {
     pub pipeline: wgpu::RenderPipeline,
     pub vertex: VertexStage,
 }
-pub(in crate::renderer) fn as_given_tracked(device:&wgpu::Device,desc:&wgpu::RenderPipelineDescriptor<'_>)->TrackedPipeline {
+pub fn as_given_tracked(device:&wgpu::Device,desc:&wgpu::RenderPipelineDescriptor<'_>)->TrackedPipeline {
     TrackedPipeline { pipeline:device.create_render_pipeline(desc), vertex:VertexStage {module:(*desc.vertex.module).clone(),slang:false,source_material:source_material(desc)} }
 }
 fn source_material(desc:&wgpu::RenderPipelineDescriptor<'_>)->bool {
     desc.vertex.compilation_options.constants.iter().any(|(key,value)| *key=="ENABLE_SOURCE_MATERIAL" && *value!=0.0)
 }
-pub(in crate::renderer) fn render(device:&wgpu::Device,recipe:Recipe<'_>,desc:&wgpu::RenderPipelineDescriptor<'_>)->wgpu::RenderPipeline {
+pub fn render(device:&wgpu::Device,recipe:Recipe<'_>,desc:&wgpu::RenderPipelineDescriptor<'_>)->wgpu::RenderPipeline {
     render_tracked(device,recipe,desc).pipeline
 }
-pub(in crate::renderer) fn render_tracked(device:&wgpu::Device, recipe:Recipe<'_>, desc:&wgpu::RenderPipelineDescriptor<'_>) -> TrackedPipeline {
+pub fn render_tracked(device:&wgpu::Device, recipe:Recipe<'_>, desc:&wgpu::RenderPipelineDescriptor<'_>) -> TrackedPipeline {
     let vs_entry=desc.vertex.entry_point.unwrap_or("vs_main");
     let fs_entry=desc.fragment.as_ref().and_then(|fs|fs.entry_point).unwrap_or("");
     let native=(|| -> Result<_,String> {
@@ -133,7 +133,7 @@ pub(in crate::renderer) fn render_tracked(device:&wgpu::Device, recipe:Recipe<'_
     }
 }
 
-pub(in crate::renderer) fn compute(device:&wgpu::Device,source:&str,groups:&[&[u32]],workgroup:(u32,u32,u32),desc:&wgpu::ComputePipelineDescriptor<'_>)->wgpu::ComputePipeline {
+pub fn compute(device:&wgpu::Device,source:&str,groups:&[&[u32]],workgroup:(u32,u32,u32),desc:&wgpu::ComputePipelineDescriptor<'_>)->wgpu::ComputePipeline {
     let entry=desc.entry_point.expect("explicit compute entry");
     let native=(|| -> Result<_,String> {
         let module=prepare_capsule_stage(device,source,entry,Stage::Compute,&defines(desc.compilation_options.constants)?,groups,workgroup)?;

@@ -75,10 +75,10 @@ impl ColorGradeSettings {
             return rgb;
         }
 
-        // Use OxiMedia's white-balance matrix rather than inventing a bespoke
+        // Use the white-balance matrix ported from OxiMedia rather than inventing a bespoke
         // temperature curve. 6500 K is the neutral source white.
         if (s.temperature - 6500.0).abs() > 0.5 {
-            if let Ok(shifted) = oximedia_lut::temperature::apply_temperature_shift(
+            if let Some(shifted) = crate::film_stock::apply_temperature_shift(
                 &rgb,
                 6500.0,
                 s.temperature as f64,

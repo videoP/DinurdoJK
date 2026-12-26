@@ -169,6 +169,8 @@ pub struct OriginalSurfacePipeline {
     pub camera_layout: wgpu::BindGroupLayout,
     pub surface_layout: wgpu::BindGroupLayout,
     pub environment_layout: wgpu::BindGroupLayout,
+    /// Bound with the sky atlas: set the host's before the environment groups are built.
+    pub grade: crate::water_grade::WaterGrade,
     pub pipeline: wgpu::RenderPipeline,
     pub reduced_pipeline: Option<wgpu::RenderPipeline>,
     pub near_pipeline: Option<wgpu::RenderPipeline>,
@@ -1347,6 +1349,8 @@ impl OriginalSurfaceBindings {
                 entry_texture(0, &atlas_view),
                 entry_sampler(1, &atlas_sampler),
                 entry_buffer(2, &environment),
+                entry_buffer(3, &pipeline.grade.uniform),
+                entry_texture(4, &pipeline.grade.lut),
             ],
         });
         // SkyEnvironment: atlas texels, max mip, generation, light, sun and moon.
@@ -1642,6 +1646,8 @@ impl OriginalSurfaceBindings {
                 entry_texture(0, atlas),
                 entry_sampler(1, sampler),
                 entry_buffer(2, &self.environment),
+                entry_buffer(3, &pipeline.grade.uniform),
+                entry_texture(4, &pipeline.grade.lut),
             ],
         });
     }
@@ -1672,6 +1678,8 @@ impl OriginalSurfaceBindings {
                 entry_texture(0, atlas),
                 entry_sampler(1, sampler),
                 entry_buffer(2, uniforms),
+                entry_buffer(3, &pipeline.grade.uniform),
+                entry_texture(4, &pipeline.grade.lut),
             ],
         });
     }
@@ -1862,6 +1870,8 @@ impl OriginalSurfacePipeline {
                     sampled(0, both, t2, false),
                     sampler(1, both, false),
                     uniform(2, both),
+                    uniform(3, fragment),
+                    sampled(4, fragment, wgpu::TextureViewDimension::D3, false),
                 ],
             });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2090,6 +2100,7 @@ impl OriginalSurfacePipeline {
             camera_layout,
             surface_layout,
             environment_layout,
+            grade: crate::water_grade::WaterGrade::new(device),
             pipeline,
             reduced_pipeline,
             near_pipeline,

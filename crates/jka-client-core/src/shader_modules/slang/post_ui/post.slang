@@ -69,7 +69,6 @@ struct PostSettings {
 [[vk::binding(16, 0)]] SamplerState cloud_noise_sampler : register(s16, space0);
 [[vk::binding(17, 0)]] Texture2D<float4> cloud_transfer_texture : register(t17, space0);
 [[vk::binding(18, 0)]] Texture2D<float4> rain_occlusion_height : register(t18, space0);
-[[vk::binding(19, 0)]] Texture2D<float4> rain_haze_mask : register(t19, space0);
 [[vk::binding(20, 0)]] Texture2D<float4> cloud_weather_texture : register(t20, space0);
 [[vk::binding(21, 0)]] Texture2D<float4> taa_motion_vectors : register(t21, space0);
 [[vk::binding(22, 0)]] Texture2D<float> taa_depth : register(t22, space0);
@@ -2438,74 +2437,9 @@ float3 apply_ocean_void_fog(float3 color, float2 uv) {
     return apply_volumetric_fog(color, uv, min(distance_to_plane, 999990.0));
 }
 
-float2 precipitation_haze_field(float2 uv) {
-    let mask_dims = djk_dimensions(rain_haze_mask, 0);
-    if (mask_dims.x == 0u || mask_dims.y == 0u) {
-        return float2(1.0, 0.5);
-    }
-    let field = rain_haze_mask.SampleLevel(scene_sampler, clamp(uv, float2(0.0), float2(1.0)), 0.0).rg;
-    return clamp(field, float2(0.0), float2(1.0));
-}
-
-float3 apply_precipitation_haze(float3 color, float2 uv, float3 world, float depth) {
-    let rain_enabled = settings.rain.x > 0.5;
-    let snow_clouds = clamp(settings.snow_haze.x, 0.0, 5.0);
-    if (!valid_depth(depth) || (!rain_enabled && snow_clouds <= 0.001)) {
-        return color;
-    }
-
-    let haze_field = precipitation_haze_field(uv);
-    let exposure = haze_field.x;
-    if (exposure <= 0.001) {
-        return color;
-    }
-    var result = color;
-    if (rain_enabled) {
-
-        let intensity = clamp(settings.rain.y, 0.0, 1.0);
-
-        let haze_strength = clamp(settings.rain.z, 0.0, 1.0);
-        let gust = haze_field.y;
-
-        let heavy = smoothstep(0.72, 1.0, intensity);
-        let haze_start = lerp(768.0, 620.0, heavy);
-        let distance = max(depth - haze_start, 0.0);
-        let density = lerp(0.000110, 0.000335, intensity) * lerp(1.0, 1.34, heavy) * haze_strength;
-
-        let curtain = lerp(0.78, 1.0, gust);
-        let extinction = 1.0 - exp(-distance * density * curtain);
-        let maximum = lerp(0.31, 0.74, intensity) * lerp(1.0, 1.10, heavy) * haze_strength;
-        let amount = clamp(extinction, 0.0, maximum) * exposure;
-
-        let sun_tint = max(settings.cloud_sun_color.rgb, float3(0.04));
-        let sun_brightness = clamp(luminance(sun_tint), 0.0, 1.0);
-        let rain_air = float3(0.39, 0.47, 0.57) * lerp(0.94, 1.0, sun_brightness);
-        let scene_luma = luminance(color);
-        let haze_color = rain_air * lerp(0.62, 1.08, clamp(scene_luma, 0.0, 1.0));
-        result = lerp(result, haze_color, amount);
-    }
-
-    if (snow_clouds > 0.001) {
-
-        let travel = max(depth - 490.0, 0.0);
-        let density = 0.000145 * sqrt(snow_clouds);
-        let curtain = lerp(0.90, 1.0, haze_field.y);
-        let extinction = 1.0 - exp(-travel * density * curtain);
-        let maximum = clamp(0.40 + 0.105 * (snow_clouds - 1.0), 0.0, 0.78);
-        let amount = min(extinction, maximum) * exposure;
-
-        let sun_brightness = clamp(luminance(max(settings.cloud_sun_color.rgb,
-            float3(0.04))), 0.0, 1.0);
-        let snow_air = float3(0.78, 0.84, 0.91) * lerp(0.77, 0.93, sun_brightness);
-        result = lerp(result, snow_air, amount);
-    }
-    return result;
-}
-
 float3 apply_legacy_weather_air(float3 color_in, float2 uv, float depth) {
     var color = color_in;
     let space = clamp(settings.legacy_weather.y, 0.0, 1.25);
-    let acid = clamp(settings.legacy_weather.z, 0.0, 1.0);
     let has_surface = valid_depth(depth);
 
     if (space > 0.001 && has_surface) {
@@ -2517,20 +2451,6 @@ float3 apply_legacy_weather_air(float3 color_in, float2 uv, float depth) {
         color = lerp(color, cold_dust, amount);
     }
 
-    if (acid > 0.001) {
-
-        let field = precipitation_haze_field(uv);
-        let exposure = field.x;
-        if (exposure > 0.001) {
-            let travel = select(has_surface, max(depth - 310.0, 0.0), 1050.0);
-            let extinction = 1.0 - exp(-travel * 0.00036 * acid);
-            let ceiling = select(has_surface, 0.42, 0.24);
-            let amount = min(extinction, ceiling) * exposure;
-            let luma = clamp(luminance(color), 0.0, 1.0);
-            let toxic_air = float3(0.18, 0.35, 0.145) * lerp(0.72, 1.04, luma);
-            color = lerp(color, toxic_air, amount);
-        }
-    }
 
     return color;
 }
@@ -2620,9 +2540,6 @@ float4 full_post_common(VertexOut input) {
                 color *= ssao_factor(pixel, centre_depth);
             }
             color = apply_volumetric_fog(color, input.uv, centre_depth);
-            if (settings.legacy_weather.w > 0.5) {
-                color = apply_precipitation_haze(color, input.uv, world, centre_depth);
-            }
         } else {
             color = apply_ocean_void_fog(color, input.uv);
         }
@@ -2711,9 +2628,6 @@ float4 fs_rain_only(VertexOut input) : SV_Target0 {
         let puddle = post_puddle_amount(world, normal.y);
         color = finalize_puddle_film(color, world, puddle);
         color = apply_volumetric_fog(color, input.uv, centre_depth);
-        if (settings.legacy_weather.w > 0.5) {
-            color = apply_precipitation_haze(color, input.uv, world, centre_depth);
-        }
     } else {
         color = apply_ocean_void_fog(color, input.uv);
     }
@@ -2791,9 +2705,6 @@ TaaFragmentOut taa_post_common(VertexOut input) {
             color *= ssao_factor(pixel, centre_depth);
         }
         color = apply_volumetric_fog(color, input.uv, centre_depth);
-        if (settings.legacy_weather.w > 0.5) {
-            color = apply_precipitation_haze(color, input.uv, world, centre_depth);
-        }
     } else {
         color = apply_ocean_void_fog(color, input.uv);
     }

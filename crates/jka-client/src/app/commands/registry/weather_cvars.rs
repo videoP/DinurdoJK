@@ -406,7 +406,7 @@ app_cvars! {
                 "r_rainFastPost",
                 "",
                 "0..1",
-                "A/B rain post optimization: omit rain's linear-depth/full spatial post requirement and depth-aware haze (runtime diagnostic; not persisted).",
+                "A/B rain post optimization: omit rain's linear-depth/full spatial post requirement (runtime diagnostic; not persisted).",
                 CvarType::String,
                 CvarFlags::NONE,
                 LatchScope::None,
@@ -761,6 +761,60 @@ app_cvars! {
         ]
     }
 
+    APP_R_RAINSPLASH {
+        runtime: CvarDef::new(
+            "r_rainSplash", "1", "0..3",
+            "Rain impacts. 0 off, 1 classic, 2 BlueWater ripples, 3 crown droplets and rebound jet.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.rain_splash.to_string()),
+            |app, value| App::cvar_set_r_rainsplash(app, APP_R_RAINSPLASH.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_r_rainsplash, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                settings.rain_splash = value.trim().parse::<u8>().ok().filter(|v| *v <= 3).unwrap_or(settings.rain_splash)
+            }),
+            archive: Some((849, |state| state.video.rain_splash.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_r_rainsplash(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let mode = value.trim().parse::<u8>().ok().filter(|v| *v <= 3)
+                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
+                    self.set_rain_splash(mode);
+                    Ok(())
+                }
+            }
+        ]
+    }
+
+    APP_R_RAINWATERRIPPLES {
+        runtime: CvarDef::new(
+            "r_rainWaterRipples", "1", "0..3",
+            "Lake rain normals. 0 off, 1 capillary rings, 2 damped waves, 3 spring waves. Independent of rain splashes.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.rain_water_ripples.to_string()),
+            |app, value| App::cvar_set_r_rainwaterripples(app, APP_R_RAINWATERRIPPLES.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_r_rainwaterripples, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                settings.rain_water_ripples = value.trim().parse::<u8>().ok().filter(|v| *v <= 3).unwrap_or(settings.rain_water_ripples)
+            }),
+            archive: Some((850, |state| state.video.rain_water_ripples.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_r_rainwaterripples(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    let mode = value.trim().parse::<u8>().ok().filter(|v| *v <= 3)
+                        .ok_or_else(|| format!("{name}: expected 0, 1, 2 or 3"))?;
+                    self.set_rain_water_ripples(mode);
+                    Ok(())
+                }
+            }
+        ]
+    }
+
     APP_R_SNOWDRIFT {
         runtime: CvarDef::new(
                 "r_snowDrift",
@@ -1029,6 +1083,21 @@ app_cvars! {
         implementations: []
     }
 
+    APP_R_RAINFOG {
+        runtime: CvarDef::new("r_rainFog", "1", "0..4", "In light, regular or heavy rain, replace map fog with outdoor volumetric fog. 0 keeps the map's fog, higher is thicker. r_drawfog and r_fogStrength are not used.",
+            CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.rain_fog),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.rain_fog = value.clamp(0.0, 4.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.rain_fog = v.clamp(0.0, 4.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.rain_fog))), ..CvarBinding::NONE },
+        implementations: []
+    }
     APP_R_ACIDRAINFOG {
         runtime: CvarDef::new("r_acidRainFog", "0", "0..4", "In acid rain, replace map fog with volumetric fog in the acid color. 0 keeps the map's fog, higher is thicker. r_drawfog and r_fogStrength are not used.",
             CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,

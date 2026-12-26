@@ -16,6 +16,12 @@ use rapier3d::{
 };
 use std::collections::{HashMap, HashSet};
 
+mod diagnostics;
+pub use diagnostics::ragdoll_checks;
+mod rig;
+mod sandbox;
+use sandbox::{Grab, TEST_BODY};
+use rig::*;
 pub mod cut;
 pub use cut::{RagdollCut, RagdollCutGroup, CUT_PIECE_KEY_BASE};
 
@@ -42,17 +48,6 @@ fn is_breakable_fragment(_handle: ColliderHandle, collider: &Collider) -> bool {
     collider.user_data == BREAKABLE_FRAGMENT_TAG
 }
 
-// Volko61/better-ragdoll (solver.py Params, GPL-3.0-or-later): exact
-// angular spring / damping coefficients, in seconds and SI units.
-// Rapier's position solver remains responsible for anchors and collision;
-// spring angular XPBD corrections are mapped to equal/opposite impulses.
-const JOINT_TENSION: f32 = 10.0;
-const JOINT_TENSION_DAMPING: f32 = 0.35;
-const JOINT_SOFT_ZONE: f32 = 0.25;
-const JOINT_SOFT_STRENGTH: f32 = 400.0;
-const JOINT_SOFT_DAMPING: f32 = 30.0;
-const JOINT_BASE_DAMPING: f32 = 0.5;
-
 #[derive(Debug, Clone, Copy)]
 pub struct RagdollConfig {
     /// Master client visual-physics switch (`r_physics`).
@@ -78,7 +73,7 @@ pub struct RagdollConfig {
     pub detached_limb_lifetime_seconds: f32,
     pub self_collision: bool,
     /// 0 = historical death-pose hard limits; 1 = same stable joint geometry
-    /// with bounded progressive soft-limit resistance and bind-informed tension.
+    /// with soft limits, neutral tension, staggered release and focused impacts.
     pub joint_model: u8,
     pub weapon_impulses: bool,
     pub explosion_impulses: bool,
@@ -118,46 +113,10 @@ impl Default for RagdollConfig {
 }
 
 pub use crate::cgame_shared::PhysicsMapMesh;
-#[derive(Debug, Clone, Copy)]
-struct BoneSpec {
-    name: &'static str,
-    end: Option<&'static str>,
-    radius: f32,
-    /// Approximate segment mass for a 1.0-scale humanoid. Rapier uses this
-    /// to give the articulation human-like inertia instead of the default
-    /// 1 kg/m^3 collider density (which makes these small meter-scaled
-    /// capsules effectively weightless).
-    mass_kg: f32,
-}
-
-// Use the stock JKA humanoid bones exposed by Broadsword's shared rag-effector
-// enum, but only create rigid bodies for the major visible segments. Undriven
-// Ghoul2 descendants inherit the solved transform of their nearest driven
-// ancestor below.
-const BODY_SPECS: &[BoneSpec] = &[
-    BoneSpec { name: "pelvis", end: Some("lower_lumbar"), radius: 7.0, mass_kg: 10.0 },
-    BoneSpec { name: "lower_lumbar", end: Some("upper_lumbar"), radius: 7.0, mass_kg: 6.0 },
-    BoneSpec { name: "upper_lumbar", end: Some("thoracic"), radius: 6.5, mass_kg: 6.0 },
-    BoneSpec { name: "thoracic", end: Some("cranium"), radius: 6.5, mass_kg: 14.0 },
-    BoneSpec { name: "cranium", end: None, radius: 5.5, mass_kg: 5.0 },
-    BoneSpec { name: "rhumerus", end: Some("rradius"), radius: 3.2, mass_kg: 2.2 },
-    BoneSpec { name: "rradius", end: Some("rhand"), radius: 2.8, mass_kg: 1.5 },
-    BoneSpec { name: "rhand", end: None, radius: 2.8, mass_kg: 0.6 },
-    BoneSpec { name: "lhumerus", end: Some("lradius"), radius: 3.2, mass_kg: 2.2 },
-    BoneSpec { name: "lradius", end: Some("lhand"), radius: 2.8, mass_kg: 1.5 },
-    BoneSpec { name: "lhand", end: None, radius: 2.8, mass_kg: 0.6 },
-    BoneSpec { name: "rfemurYZ", end: Some("rtibia"), radius: 4.2, mass_kg: 7.0 },
-    BoneSpec { name: "rtibia", end: Some("rtalus"), radius: 3.4, mass_kg: 4.0 },
-    BoneSpec { name: "rtalus", end: Some("rtarsal"), radius: 3.0, mass_kg: 1.0 },
-    BoneSpec { name: "rtarsal", end: None, radius: 2.6, mass_kg: 1.0 },
-    BoneSpec { name: "lfemurYZ", end: Some("ltibia"), radius: 4.2, mass_kg: 7.0 },
-    BoneSpec { name: "ltibia", end: Some("ltalus"), radius: 3.4, mass_kg: 4.0 },
-    BoneSpec { name: "ltalus", end: Some("ltarsal"), radius: 3.0, mass_kg: 1.0 },
-    BoneSpec { name: "ltarsal", end: None, radius: 2.6, mass_kg: 1.0 },
-];
 
 #[derive(Debug, Clone, Copy)]
 struct DrivenBone {
+    spec: &'static BoneSpec,
     bone_index: usize,
     body: RigidBodyHandle,
     /// Rigid (orthonormal) model-space bone transform at the exact handoff.
@@ -225,6 +184,10 @@ struct LivingRagdollRecovery {
 /// angular corrections and velocity damping, NOT motor targets.
 #[derive(Debug, Clone, Copy)]
 struct SoftJoint {
+    parent_index: usize,
+    child_index: usize,
+    role: Role,
+    animation: Rotation,
     parent: RigidBodyHandle,
     child: RigidBodyHandle,
     frame_p: Rotation,
@@ -378,6 +341,7 @@ struct PlayerCollider {
 pub struct RagdollWorld {
     config: RagdollConfig,
     fixed_reference: bool,
+    grab: Option<Grab>,
     pipeline: PhysicsPipeline,
     integration: IntegrationParameters,
     islands: IslandManager,
@@ -417,6 +381,7 @@ impl RagdollWorld {
         Self {
             config: RagdollConfig::default(),
             fixed_reference: false,
+            grab: None,
             pipeline: PhysicsPipeline::new(),
             integration: IntegrationParameters::default(),
             islands: IslandManager::new(),
@@ -875,9 +840,12 @@ impl RagdollWorld {
                     body.set_next_kinematic_translation(start + (target - start) * fraction);
                 }
             }
+            self.step_grab(step_dt);
             self.capture_previous_poses();
             // Classic stays byte-for-byte on its old solver path.
-            if self.config.joint_model == 1 { self.update_soft_joint_springs(step_dt); }
+            if self.config.joint_model == 1 {
+                self.update_soft_joint_springs(step_dt, current_time, (self.accumulator - step_dt).max(0.0));
+            }
             self.pipeline.step(
                 Vector::new(0.0, 0.0, -JKA_GRAVITY * JKA_TO_RAPIER),
                 &self.integration,
@@ -928,7 +896,7 @@ impl RagdollWorld {
     /// then separate progressive boundary correction. Blender's XPBD solves
     /// these on positions; in Rapier the corresponding compliant angular
     /// correction is applied as paired velocity impulses ahead of integration.
-    fn update_soft_joint_springs(&mut self, h: f32) {
+    fn update_soft_joint_springs(&mut self, h: f32, now: i32, remaining: f32) {
         let mut ordered = Vec::new();
         if self.fixed_reference {
             ordered.extend(self.instances.iter());
@@ -937,13 +905,20 @@ impl RagdollWorld {
         let ordered_instances = ordered.into_iter().map(|(_, instance)| instance);
         let live_instances = self.instances.values().filter(|_| !self.fixed_reference);
         for instance in ordered_instances.chain(live_instances) {
+            let age = now.saturating_sub(instance.spawned_at) as f32 - remaining * 1000.0;
             for joint in &instance.soft_joints {
-                let Some((qp, qc, angles)) = soft_joint_angles(&self.bodies, joint) else { continue; };
                 if joint_both_sleeping(&self.bodies, joint) { continue; }
+                let Some((qp, qc, angles)) = soft_joint_angles(&self.bodies, joint) else { continue; };
+                let weight = if instance.piece.is_none() && age < RELEASE_MS + LEG_DELAY_MS {
+                    animation_weight(joint.role, age)
+                } else { 0.0 };
+                if weight > 0.0 {
+                    joint.drive(&mut self.bodies, qp, qc, weight, h);
+                }
                 // _rotate_joint_to(neutral) in source solver, separate spring.
                 apply_soft_joint_spring(&mut self.bodies, joint, qp, qc,
                     [joint.ranges[0][2], joint.ranges[1][2], joint.ranges[2][2]],
-                    JOINT_TENSION * joint.effective_inertia, h);
+                    JOINT_TENSION * joint.effective_inertia * (1.0 - weight), h);
                 // Recompute angles after the neutral impulse only for damping:
                 // unlike the original XPBD position solver, an impulse doesn't
                 // rotate until Rapier integrates the next substep.
@@ -1204,21 +1179,26 @@ impl RagdollWorld {
         // segment and pre-multiply that delta onto the exact frozen skinning
         // matrix. At the handoff the delta is identity, so ragdoll takeover is
         // guaranteed not to change model size or the frozen death pose.
-        let (spawn_pose, driven_bones) = self
-            .instances
-            .get_mut(&entity.number)
-            .map(|instance| {
-                // Dynamic cuts split a corpse at the frame it was last solved in.
-                instance.last_frame = entity_matrix;
-                (instance.spawn_pose.clone(), instance.driven.clone())
-            })
-            .unwrap_or_default();
-        if spawn_pose.len() != pose.len() {
-            return Ok(false);
+        let Some(instance) = self.instances.get_mut(&entity.number) else { return Ok(false); };
+        instance.last_frame = entity_matrix;
+        if (current_time.saturating_sub(instance.spawned_at) as f32) < RELEASE_MS + LEG_DELAY_MS {
+            for joint in &mut instance.soft_joints {
+                joint.sample_animation(gla, pose);
+            }
         }
+        if !self.solve_pose(entity.number, gla, &entity_inverse, pose) { return Ok(false); }
+        if let Some(instance) = self.instances.get_mut(&entity.number) {
+            instance.last_applied_pose.clear();
+            instance.last_applied_pose.extend_from_slice(pose);
+        }
+        Ok(true)
+    }
 
-        let driven_deltas = self.driven_deltas(&driven_bones, &entity_inverse, model_scale);
-
+    fn solve_pose(&self, key: u16, gla: &GlaAnimation, entity_inverse: &Matrix3x4, pose: &mut [Matrix3x4]) -> bool {
+        let Some(instance) = self.instances.get(&key) else { return false; };
+        let spawn_pose = &instance.spawn_pose;
+        if spawn_pose.len() != pose.len() { return false; }
+        let driven_deltas = self.driven_deltas(&instance.driven, entity_inverse, instance.model_scale);
         // Broadsword treats several helper bones as explicit rag effectors even
         // though they are not useful independent rigid bodies. Bind those skin
         // helpers to the corresponding physical segment (not merely whatever
@@ -1232,11 +1212,7 @@ impl RagdollWorld {
                 pose[index] = spawn_pose[index];
             }
         }
-        if let Some(instance) = self.instances.get_mut(&entity.number) {
-            instance.last_applied_pose.clear();
-            instance.last_applied_pose.extend_from_slice(pose);
-        }
-        Ok(true)
+        true
     }
 
     /// One rigid model-space delta per simulated segment, interpolated to the
@@ -1360,7 +1336,7 @@ impl RagdollWorld {
             .instances
             .keys()
             .copied()
-            .filter(|entity| !is_cut_piece_key(*entity) && !visible_bodies.contains(entity))
+            .filter(|entity| *entity != TEST_BODY && !is_cut_piece_key(*entity) && !visible_bodies.contains(entity))
             .collect::<Vec<_>>();
         if self.fixed_reference { stale.sort_unstable(); }
         for entity in stale {
@@ -1445,7 +1421,13 @@ impl RagdollWorld {
                 let point = bone_index(gla, end_name)
                     .and_then(|end_index| posed_bone_matrix(gla, pose, end_index))
                     .and_then(|end_pose| local_bone_endpoint(&bone_pose, &end_pose))
-                    .unwrap_or([0.0, 0.0, spec.radius * 2.0]);
+                    .unwrap_or_else(|| {
+                        if self.config.joint_model == 1 && spec.role == Role::Foot {
+                            local_foot_endpoint(gla, spec_bone_index)
+                        } else {
+                            [0.0, 0.0, spec.radius * 2.0]
+                        }
+                    });
                 Vector::new(point[0], point[1], point[2]) * (JKA_TO_RAPIER * model_scale)
             });
             let collider = if let Some(endpoint) = endpoint {
@@ -1477,6 +1459,7 @@ impl RagdollWorld {
                 });
             }
             driven.push(DrivenBone {
+                spec,
                 bone_index: spec_bone_index,
                 body,
                 // Use the same rigidization Rapier saw at spawn, but keep it
@@ -1594,21 +1577,6 @@ impl RagdollWorld {
                 .get(child.bone_index)
                 .map(|bone| bone.name.as_str())
                 .unwrap_or("");
-            if self.config.joint_model == 0 {
-                // Exact legacy path: hard limits centered on the handoff pose.
-                let frame = parent_body.position().rotation.inverse() * child_body.position().rotation;
-                let limits = joint_limits_for_bone(bone_name);
-                let joint = SphericalJointBuilder::new()
-                    .local_frame1(Pose::from_parts(parent_anchor, frame))
-                    .local_frame2(Pose::from_parts(child_anchor, Rotation::IDENTITY))
-                    .limits(JointAxis::AngX, limits[0])
-                    .limits(JointAxis::AngY, limits[1])
-                    .limits(JointAxis::AngZ, limits[2])
-                    .contacts_enabled(false);
-                self.impulse_joints.insert(parent_handle, child.body, joint, true);
-                continue;
-            }
-
             // Never change the stable Rapier anchors / hard stops from Classic.
             // The Blender solver also uses a separate anatomical joint frame;
             // it must not be silently substituted for the Rapier joint frame.
@@ -1623,6 +1591,8 @@ impl RagdollWorld {
                 .contacts_enabled(false);
             self.impulse_joints.insert(parent_handle, child.body, joint, true);
 
+            if self.config.joint_model == 0 { continue; }
+
             // Mirror model.py's anatomical frames and per-role preset angles.
             // A rig lacking reliable bone directions gets Classic constraints
             // on that joint; never invent an axis from the death animation.
@@ -1633,6 +1603,8 @@ impl RagdollWorld {
                     gla, child.bone_index, model_scale, &driven, &self.bodies,
                 );
                 soft_joints.push(SoftJoint {
+                    parent_index, child_index: child.bone_index, role: child.spec.role,
+                    animation: frame_p.inverse() * frame * frame_c,
                     parent: parent_handle, child: child.body,
                     frame_p, frame_c, ranges, effective_inertia,
                 });
@@ -2014,7 +1986,7 @@ impl RagdollWorld {
         self.instances
             .iter()
             .filter(|(&entity, _)| !is_cut_piece_key(entity))
-            .min_by_key(|(entity, instance)| (instance.spawned_at, if self.fixed_reference { **entity } else { 0 }))
+            .min_by_key(|(entity, instance)| (**entity != TEST_BODY, instance.spawned_at, if self.fixed_reference { **entity } else { 0 }))
             .map(|(&entity, _)| entity)
     }
 
@@ -2095,6 +2067,10 @@ impl RagdollWorld {
     }
 
     fn retire_instance(&mut self, entity: u16) {
+        if entity == TEST_BODY {
+            self.remove_instance(entity);
+            return;
+        }
         let Some(instance) = self.instances.get(&entity) else {
             return;
         };
@@ -2116,6 +2092,7 @@ impl RagdollWorld {
     }
 
     fn remove_body(&mut self, handle: RigidBodyHandle) {
+        if self.grab.is_some_and(|grab| grab.body == handle) { self.grab = None; }
         self.previous_body_poses.remove(&handle);
         let _ = self.bodies.remove(
             handle,
@@ -2655,6 +2632,7 @@ impl RagdollWorld {
         self.static_world_ready = false;
         self.previous_body_poses.clear();
         self.instances.clear();
+        self.grab = None;
         self.player_colliders.clear();
         self.missile_samples.clear();
         self.detached_limbs.clear();
@@ -2686,163 +2664,6 @@ fn corpse_generation(entity: &PresentedEntity) -> CorpseGeneration {
             0
         },
     }
-}
-
-fn joint_limits_for_bone(name: &str) -> [[f32; 2]; 3] {
-    fn range(degrees: f32) -> [f32; 2] {
-        let radians = degrees.to_radians();
-        [-radians, radians]
-    }
-
-    // These are intentionally broad Broadsword-style safety limits rather
-    // than a pose driver. Their job is to stop 360-degree elbows/spines and
-    // other solver-only contortions while preserving the exact death pose as
-    // the center of each joint's range.
-    let degrees = match name.to_ascii_lowercase().as_str() {
-        "lower_lumbar" | "upper_lumbar" | "thoracic" => [25.0, 20.0, 25.0],
-        "cranium" => [50.0, 40.0, 55.0],
-        "rhumerus" | "lhumerus" => [90.0, 90.0, 90.0],
-        "rradius" | "lradius" => [75.0, 75.0, 75.0],
-        "rhand" | "lhand" => [45.0, 45.0, 45.0],
-        "rfemuryz" | "lfemuryz" => [70.0, 65.0, 70.0],
-        "rtibia" | "ltibia" => [70.0, 70.0, 70.0],
-        "rtalus" | "ltalus" | "rtarsal" | "ltarsal" => [40.0, 35.0, 40.0],
-        _ => [60.0, 60.0, 60.0],
-    };
-    [range(degrees[0]), range(degrees[1]), range(degrees[2])]
-}
-
-/// Presets from better_ragdoll/presets.py. Bone names are the JKA/JK2
-/// Ghoul2 names. Each triple is (low, high, neutral) in degrees.
-fn soft_joint_preset(name: &str) -> Option<([[f32; 3]; 3], bool, bool)> {
-    let name = name.to_ascii_lowercase();
-    let (angles, down, parent_direction) = match name.as_str() {
-        "lower_lumbar" | "upper_lumbar" | "thoracic" =>
-            ([[-20.,35.,4.],[-20.,20.,0.],[-20.,20.,0.]],false,false),
-        "cranium" => ([[-30.,35.,10.],[-20.,20.,0.],[-35.,35.,0.]],false,false),
-        "rhumerus" | "lhumerus" =>
-            ([[-50.,170.,38.],[-30.,165.,42.],[-70.,70.,10.]],true,false),
-        "rradius" | "lradius" =>
-            ([[0.,145.,65.],[-4.,4.,0.],[-80.,80.,0.]],false,true),
-        "rhand" | "lhand" =>
-            ([[-70.,70.,0.],[-20.,30.,5.],[-8.,8.,0.]],false,false),
-        "rfemuryz" | "lfemuryz" =>
-            ([[-20.,125.,48.],[-20.,45.,10.],[-35.,35.,5.]],true,false),
-        "rtibia" | "ltibia" =>
-            ([[0.,145.,50.],[-4.,4.,0.],[-8.,8.,0.]],false,true),
-        "rtalus" | "ltalus" =>
-            ([[-50.,20.,-20.],[-15.,15.,0.],[-20.,20.,0.]],false,false),
-        // The Blender model merges toes with feet; they keep Classic joints.
-        _ => return None,
-    };
-    let mut ranges: [[f32; 3]; 3] = angles;
-    for channel in 0..3 {
-        for term in 0..3 { ranges[channel][term] = ranges[channel][term].to_radians(); }
-    }
-    // Source model._limits mirrors abduction and axial twist, NOT flexion.
-    if name.starts_with('r') {
-        for range in &mut ranges[1..3] {
-            let [lo, hi, mid] = *range;
-            *range = [-hi, -lo, -mid];
-        }
-    }
-    Some((ranges, down, parent_direction))
-}
-
-fn bind_bone_point(gla: &GlaAnimation, bone: usize) -> Option<Vector> {
-    let m = &gla.skeleton.get(bone)?.base_pose;
-    Some(Vector::new(m[0][3], m[1][3], m[2][3]))
-}
-
-/// Port of model.py's zero-direction, flex-direction, and frame construction.
-/// JKA bones don't consistently point their local +Y toward the tail, so the
-/// already-used Ghoul2 segment endpoints provide the equivalent rest vectors.
-fn anatomical_soft_joint(
-    gla: &GlaAnimation, parent: usize, child: usize, name: &str,
-) -> Option<(Rotation, Rotation, [[f32; 3]; 3])> {
-    let (ranges, down, continue_parent) = soft_joint_preset(name)?;
-    let child_head = bind_bone_point(gla, child)?;
-    let end_name = BODY_SPECS.iter().find(|spec| spec.name.eq_ignore_ascii_case(name))?.end;
-    let child_bind = matrix_to_pose(&gla.skeleton[child].base_pose).rotation;
-    let parent_bind = matrix_to_pose(&gla.skeleton[parent].base_pose).rotation;
-    let rest_direction = end_name
-        .and_then(|end| bone_index(gla, end))
-        .and_then(|end| bind_bone_point(gla, end))
-        .map(|tail| (tail - child_head).normalize_or_zero())
-        .filter(|d| d.length_squared() > 0.25)
-        .unwrap_or(child_bind * Vector::Y);
-    if rest_direction.length_squared() < 0.25 { return None; }
-    let y = if down { -Vector::Z }
-        else if continue_parent {
-            (child_head - bind_bone_point(gla, parent)?).normalize_or_zero()
-        } else { rest_direction };
-    if y.length_squared() < 0.25 { return None; }
-    let right_hip = bone_index(gla, "rfemurYZ").and_then(|i| bind_bone_point(gla, i));
-    let left_hip = bone_index(gla, "lfemurYZ").and_then(|i| bind_bone_point(gla, i));
-    let root = bone_index(gla, "pelvis").and_then(|i| bind_bone_point(gla, i));
-    let head = bone_index(gla, "cranium").and_then(|i| bind_bone_point(gla, i));
-    let forward = match (right_hip, left_hip, root, head) {
-        (Some(r), Some(l), Some(p), Some(h)) => {
-            let direction = (r - l).cross(h - p).normalize_or_zero();
-            if direction.length_squared() > 0.25 { direction } else { Vector::X }
-        }
-        _ => Vector::X,
-    };
-    let role = name.to_ascii_lowercase();
-    let flex_dir = if role == "rtibia" || role == "ltibia" { -forward }
-        else if role == "rtalus" || role == "ltalus" { Vector::Z }
-        else { forward };
-    let mut x = y.cross(flex_dir);
-    if x.length_squared() < 0.0625 {
-        let alt = if role == "rtalus" || role == "ltalus" { forward } else { Vector::Z };
-        x = y.cross(alt);
-    }
-    x = x.normalize_or_zero();
-    if x.length_squared() < 0.25 { return None; }
-    let z = x.cross(y).normalize_or_zero();
-    let frame_world = Rotation::from_mat3(&Mat3::from_cols(x, y, z));
-    let child_world = Rotation::from_rotation_arc(y, rest_direction) * frame_world;
-    Some((parent_bind.inverse() * frame_world,
-          child_bind.inverse() * child_world, ranges))
-}
-
-/// Equivalent of model.py joint i_eff: all distal body masses and their
-/// rotational inertia around the joint anchor (Rapier bodies are SI-scaled).
-fn subtree_joint_inertia(
-    gla: &GlaAnimation, child: usize, model_scale: f32,
-    driven: &[DrivenBone], bodies: &RigidBodySet,
-) -> f32 {
-    // Blender model.py measures all subtree offsets in the REST pose,
-    // never from the animation pose sampled at death.
-    let Some(anchor) = bind_bone_point(gla, child) else { return 1.0e-6; };
-    let to_meters = model_scale * JKA_TO_RAPIER;
-    let mut moment = 0.0;
-    for bone in driven {
-        let mut current = Some(bone.bone_index);
-        let mut distal = false;
-        while let Some(index) = current {
-            if index == child { distal = true; break; }
-            current = jka_assets::skeleton::mesh_pose_parent(&gla.skeleton, index);
-        }
-        if !distal { continue; }
-        let Some(body) = bodies.get(bone.body) else { continue; };
-        let mass = body.mass();
-        let Some(head) = bind_bone_point(gla, bone.bone_index) else { continue; };
-        let end = BODY_SPECS.iter().find(|spec| {
-            gla.skeleton[bone.bone_index].name.eq_ignore_ascii_case(spec.name)
-        }).and_then(|spec| spec.end)
-            .and_then(|name| bone_index(gla, name))
-            .and_then(|index| bind_bone_point(gla, index))
-            .unwrap_or(head);
-        let rest_com = (head + end) * 0.5;
-        let offset = (rest_com - anchor) * to_meters;
-        let principal_inv = body.mass_properties().local_mprops.inv_principal_inertia;
-        let inv_to_moment = |inv: f32| if inv > 1.0e-8 { 1.0 / inv } else { 0.0 };
-        let local_inertia = (inv_to_moment(principal_inv.x)
-            + inv_to_moment(principal_inv.y) + inv_to_moment(principal_inv.z)) / 3.0;
-        moment += mass * offset.length_squared() + local_inertia;
-    }
-    moment.max(1.0e-6)
 }
 
 fn joint_both_sleeping(bodies: &RigidBodySet, joint: &SoftJoint) -> bool {
@@ -2889,8 +2710,13 @@ fn joint_inverse_inertia(bodies: &RigidBodySet, joint: &SoftJoint, axis: Vector)
 /// Equal and opposite torques: no artificial world-space force or root pin.
 fn apply_joint_torque_impulse(bodies: &mut RigidBodySet, joint: &SoftJoint, impulse: Vector) {
     if impulse.length_squared() < 1.0e-16 || !impulse.is_finite() { return; }
-    if let Some(child) = bodies.get_mut(joint.child) { child.apply_torque_impulse(impulse, true); }
-    if let Some(parent) = bodies.get_mut(joint.parent) { parent.apply_torque_impulse(-impulse, true); }
+    // Strong wakes reset Rapier's sleep timer. Internal joint corrections
+    // run every tick, so only wake a sleeping partner of an active link.
+    for (handle, torque) in [(joint.child, impulse), (joint.parent, -impulse)] {
+        if let Some(body) = bodies.get_mut(handle) {
+            body.apply_torque_impulse(torque, body.is_sleeping());
+        }
+    }
 }
 
 /// Source _ang_correction: C / (w + compliance / dt²), with compliance
@@ -2911,7 +2737,11 @@ fn apply_soft_joint_spring(
     let inv = joint_inverse_inertia(bodies, joint, axis);
     let denom = inv + 1.0 / (stiffness * h * h);
     if denom <= 1.0e-12 { return; }
-    apply_joint_torque_impulse(bodies, joint, axis * (length / (h * denom)));
+    // Cap large errors (e.g. an extreme pose at handoff) in angular
+    // acceleration, independent of model scale and substep frequency.
+    if inv <= 1.0e-12 { return; }
+    let impulse = (length / (h * denom)).min(720.0 * h / inv);
+    apply_joint_torque_impulse(bodies, joint, axis * impulse);
 }
 
 /// Simulated-segment geometry for a driven bone: (name, end bone, radius)
@@ -3535,6 +3365,7 @@ mod tests {
             colliders.insert_with_parent(ColliderBuilder::ball(0.2).mass(2.0), handle, &mut bodies);
         }
         let joint = SoftJoint {
+            parent_index: 0, child_index: 1, role: Role::Spine, animation: Rotation::IDENTITY,
             parent, child, frame_p: Rotation::IDENTITY, frame_c: Rotation::IDENTITY,
             ranges: [[-1.0, 1.0, 0.5], [-1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]],
             effective_inertia: 1.0,

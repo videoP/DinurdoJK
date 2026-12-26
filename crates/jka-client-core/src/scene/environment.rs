@@ -58,6 +58,7 @@ fn skyless_shell_floor(bsp: &Bsp, world: &jka_assets::bsp::Model) -> f32 {
 pub(in crate::scene) fn bsp_weather_occlusion_source(
     bsp: &Bsp,
     mesh: &jka_assets::bsp::Mesh,
+    materials: &[crate::materials::SurfaceMaterial],
 ) -> Option<WeatherOcclusionSource> {
     const CONTENTS_SOLID: u32 = 0x0000_0001;
     const CONTENTS_TERRAIN: u32 = 0x0000_1000;
@@ -152,6 +153,7 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
 
     let mut triangles = Vec::new();
     let mut topography_triangles = Vec::new();
+    let mut rain_water = Vec::new();
     for batch in &mesh.batches {
         let Some(surface) = bsp.surfaces.get(batch.surface) else {
             continue;
@@ -165,6 +167,11 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
         if shader.surface_flags & (SURF_SKY | SURF_NODRAW) != 0 {
             continue;
         }
+        let water = materials.get(batch.shader).is_some_and(|material| {
+            !material.hidden && !material.sky && (material.water
+                || shader.contents & jka_assets::bsp::bathymetry::CONTENTS_WATER != 0
+                || shader.surface_flags & jka_assets::bsp::MATERIAL_MASK == 13)
+        });
         let blocks_rain = shader.contents & (CONTENTS_SOLID | CONTENTS_TERRAIN) != 0;
         let holds_puddles = surface_holds_puddles(shader.contents, shader.surface_flags);
         for indices in mesh.indices[batch.indices.clone()].chunks_exact(3) {
@@ -192,6 +199,9 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
                 positions: [a, b, c],
                 holds_puddles,
             };
+            if water {
+                rain_water.push(triangle.positions);
+            }
             topography_triangles.push(triangle);
             if blocks_rain
                 && matches!(surface.kind, SurfaceKind::Patch | SurfaceKind::Triangles)
@@ -214,6 +224,7 @@ pub(in crate::scene) fn bsp_weather_occlusion_source(
         brushes,
         triangles,
         topography_triangles,
+        rain_water: rain_water.into(),
         heat: Vec::new(),
         glow: Vec::new(),
     })

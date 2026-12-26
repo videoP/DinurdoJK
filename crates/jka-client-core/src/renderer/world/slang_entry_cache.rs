@@ -365,15 +365,15 @@ mod tests {
     }
     #[test]
     fn ordinary_world_template_is_indexable() {
-        let compat = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_compat.slang"));
-        let template = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_lean_public.slang"));
+        let compat = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/full_compat.slang"));
+        let template = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/full_lean_public.slang"));
         assert!(Index::new(&template.replace("#include \"full_compat.slang\"", compat)).is_some());
     }
     #[test]
     fn bsp_sunlight_edit_does_not_invalidate_unrelated_stages() {
-        let template = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_lean_public.slang"));
+        let template = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/full_lean_public.slang"));
         let source = template.replace("#include \"full_compat.slang\"",
-            include_str!(concat!(env!("OUT_DIR"), "/djk_slang/bsp/full_compat.slang")));
+            include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/full_compat.slang")));
         // Edit inside a real sunlight helper, not its signature or shared ABI.
         let anchor = "float3 shade_composed_sun(float3 lightmap, float flux, VertexOut input) {";
         assert!(source.contains(anchor));

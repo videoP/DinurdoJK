@@ -377,10 +377,10 @@ pub(in crate::renderer) struct PostUniform {
     pub(in crate::renderer) cloud_variation: PostCloudVariationSettings,
     pub(in crate::renderer) cloud_temporal: PostCloudTemporalSettings,
     pub(in crate::renderer) cloud_wind: PostCloudWindSettings,
-    pub(in crate::renderer) rain: [f32; 4], // enabled, intensity, distant haze strength, puddle accumulation
+    pub(in crate::renderer) rain: [f32; 4], // enabled, intensity, reserved, puddle accumulation
     pub(in crate::renderer) weather_occlusion: [f32; 4], // min render X/Z, inverse heightfield extent X/Z
     pub(in crate::renderer) weather_look: [f32; 4], // scattered puddle amount, wet grade amount, high-quality water, rain reaching camera
-    pub(in crate::renderer) legacy_weather: [f32; 4], // precipitation air light (1 = daylight), spacedust haze, unused (0), 2D-precipitation-haze flag
+    pub(in crate::renderer) legacy_weather: [f32; 4], // y: space dust strength, other lanes reserved
     pub(in crate::renderer) snow_haze: [f32; 4], // x unused (0); the rest carries output-mode values
     pub(in crate::renderer) underwater: [f32; 4], // surface Y over a submerged camera (NO_WATER_SURFACE if dry), absorption distance, promoted ocean plane Y for no-receiver fog, its square half-extent (0 = off)
     pub(in crate::renderer) cloud_foreground: [f32; 4], // blade count, promoted ocean fog centre X/Z, 1 / sky-portal scale (0 = no portal depth bound)
@@ -394,8 +394,6 @@ pub(in crate::renderer) struct PostUniform {
     pub(in crate::renderer) cloud_prev_view_proj: [[f32; 4]; 4],
     pub(in crate::renderer) prev_view_proj: [[f32; 4]; 4],
     pub(in crate::renderer) motion_prev_view_proj: [[f32; 4]; 4],
-    // Ponlai frame grade (tone mode 6): bsp_display hdr_grade[16] + sdr_grade[40].
-    pub(in crate::renderer) ponlai_grade: [[f32; 4]; 14],
 }
 
 #[repr(C)]
@@ -431,19 +429,6 @@ pub(in crate::renderer) struct GammaPostUniform {
     // headroom, z: overbright bits, w: JK2 SDR LUT mode.
     pub(in crate::renderer) flags: [f32; 4],
 }
-
-/// Ponlai's frame grade for the compact output pass (post_gamma `ponlai`, `ponlai_grade`),
-/// written per frame at `GAMMA_PONLAI_OFFSET` of the gamma buffer, after `GammaPostUniform`.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(in crate::renderer) struct GammaPonlaiGrade {
-    /// x: 1 applies the grade (post.wgsl tone mapping 6 order: after exposure, before gamma).
-    pub(in crate::renderer) enabled: [f32; 4],
-    /// Same layout as `PostUniform::ponlai_grade` (bsp_display `frame_grade`).
-    pub(in crate::renderer) grade: [[f32; 4]; 14],
-}
-
-pub(in crate::renderer) const GAMMA_PONLAI_OFFSET: u64 = std::mem::size_of::<GammaPostUniform>() as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

@@ -28,7 +28,7 @@ struct FroxelSettings {
     float4 sun_color_intensity;
     float4 fog_params;
     float4 fog_color_anisotropy;
-    float4 rain_params; // x rain enabled, y intensity, z rain haze, w snow cloud density
+    float4 rain_params; // w snow cloud density
     float4 rain_occlusion;
     float4 rain_wind; // base weather wind X/Z JKA/s, remaining lanes reserved
     column_major float4x4 shadow_view_proj[4];
@@ -235,7 +235,7 @@ float emitter_visibility(PointLight light, float3 direction_to_light) {
 
 
 float precipitation_exposure(float3 world) {
-    if (settings.rain_params.x <= 0.5 && settings.rain_params.w <= 0.001) {
+    if (settings.rain_params.w <= 0.001) {
         return 0.0;
     }
     if (settings.rain_occlusion.z <= 0.0 || settings.rain_occlusion.w <= 0.0) {
@@ -267,17 +267,6 @@ float precipitation_exposure(float3 world) {
 
 float2 weather_wind_offset_jka(float time) {
     return settings.rain_wind.xy * time;
-}
-
-float rain_gust_strength(float3 world) {
-    // The canonical GodotGrass noise field follows the stable base Weather
-    // transport path; gust/veer affect rain motion without making noise jump.
-    let root_m = world.xz * JKA_TO_GODOT_METERS;
-    let advected_root = root_m
-        - weather_wind_offset_jka(settings.camera_pos_time.w) * JKA_TO_GODOT_METERS;
-    let strength_noise = wind_noise.SampleLevel(wind_noise_sampler, advected_root * 0.025, 0.0).x;
-    var strength = lerp(0.25, 1.0, strength_noise);
-    return strength * strength;
 }
 
 float fog_wind_density(float3 world) {
@@ -347,56 +336,6 @@ float4 local_fog_segment(float3 ray, float near, float far) {
         result += float4(fog.color_depth.rgb * tau, tau);
     }
     return result;
-}
-
-float rain_segment_extinction(float3 world, float midpoint_depth, float segment_length, float remaining_optical_depth) {
-    if (settings.rain_params.x <= 0.5 || remaining_optical_depth <= 0.0) {
-        return 0.0;
-    }
-    let intensity = clamp(settings.rain_params.y, 0.0, 1.0);
-    let haze_strength = clamp(settings.rain_params.z, 0.0, 1.0);
-    if (haze_strength <= 0.001) {
-        return 0.0;
-    }
-    let heavy = smoothstep(0.72, 1.0, intensity);
-    let haze_start = lerp(768.0, 620.0, heavy);
-    // Preserve the old distant-rain onset, but soften it across froxel slices so
-    // the volume never reads as a hard shell around the camera.
-    let distance_ramp = smoothstep(haze_start - 160.0, haze_start + 220.0, midpoint_depth);
-    if (distance_ramp <= 0.001) {
-        return 0.0;
-    }
-    let exposure = precipitation_exposure(world);
-    if (exposure <= 0.001) {
-        return 0.0;
-    }
-    let base_density = lerp(0.000110, 0.000335, intensity)
-        * lerp(1.0, 1.34, heavy)
-        * haze_strength;
-    let gust = rain_gust_strength(world);
-    // Deliberately subtle. The field moves at global wind speed and changes the
-    // local optical density by roughly +/-18%, giving visible gusts without
-    // turning the rain atmosphere into rolling smoke.
-    let gust_density = lerp(0.82, 1.18, gust);
-    let raw = base_density * distance_ramp * exposure * gust_density * segment_length;
-    return min(raw, remaining_optical_depth);
-}
-
-float rain_max_optical_depth() {
-    if (settings.rain_params.x <= 0.5) {
-        return 0.0;
-    }
-    let intensity = clamp(settings.rain_params.y, 0.0, 1.0);
-    let haze_strength = clamp(settings.rain_params.z, 0.0, 1.0);
-    let heavy = smoothstep(0.72, 1.0, intensity);
-    // Preserve the previous haze's distance-independent maximum rather than
-    // allowing a long outdoor sightline to become fully opaque.
-    let maximum = clamp(
-        lerp(0.31, 0.74, intensity) * lerp(1.0, 1.10, heavy) * haze_strength,
-        0.0,
-        0.94
-    );
-    return -log(max(1.0 - maximum, 1.0e-4));
 }
 
 float snow_segment_extinction(float3 world, float midpoint_depth, float segment_length, float remaining_optical_depth) {
@@ -515,8 +454,6 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
     var transmittance = 1.0;
     var scattering = float3(0.0);
     var previous_depth = FROXEL_NEAR;
-    var rain_optical_depth = 0.0;
-    let rain_optical_depth_limit = rain_max_optical_depth();
     var snow_optical_depth = 0.0;
     let snow_optical_depth_limit = snow_max_optical_depth();
 
@@ -554,13 +491,6 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
         let local_fog = local_fog_segment(ray, previous_depth, current_depth);
         fog_extinction += local_fog.w;
 
-        let rain_extinction = rain_segment_extinction(
-            world,
-            midpoint_depth,
-            segment_length,
-            max(rain_optical_depth_limit - rain_optical_depth, 0.0)
-        );
-        rain_optical_depth += rain_extinction;
         let snow_extinction = snow_segment_extinction(
             world,
             midpoint_depth,
@@ -570,20 +500,13 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
         snow_optical_depth += snow_extinction;
         // NINJA_FOG_SEGMENT
         // NINJA_SNOW_DUST_SEGMENT
-        let extinction = fog_extinction + rain_extinction + snow_extinction /* NINJA_FOG_EXTINCTION */ /* NINJA_SNOW_DUST_EXTINCTION */;
+        let extinction = fog_extinction + snow_extinction /* NINJA_FOG_EXTINCTION */ /* NINJA_SNOW_DUST_EXTINCTION */;
         let step_transmittance = exp(-extinction);
 
         var direct_visibility = 1.0;
         if (settings.sun_direction_enabled.w > 0.5) {
             direct_visibility = shadow_visibility(world, midpoint_depth);
         }
-        let rain_color = lerp(
-            float3(0.39, 0.47, 0.57),
-            max(sun_color, float3(0.04)),
-            0.30
-        );
-        // High-albedo ice crystals make snow haze conspicuously brighter and
-        // milkier than rain while retaining a hint of the map's sunlight.
         let snow_color = lerp(
             float3(0.78, 0.84, 0.91),
             max(sun_color, float3(0.16)),
@@ -594,7 +517,6 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
             medium_color = (
                 fog_color * max(fog_extinction - local_fog.w, 0.0)
                 + local_fog.rgb
-                + rain_color * rain_extinction
                 + snow_color * snow_extinction
                 // NINJA_FOG_COLOR
                 // NINJA_SNOW_DUST_COLOR

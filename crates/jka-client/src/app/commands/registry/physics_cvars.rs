@@ -1893,7 +1893,7 @@ app_cvars! {
     APP_R_RAGDOLLJOINTMODEL {
         runtime: CvarDef::new(
             "r_ragdollJointModel", "0", "0..1",
-            "Ragdoll joints: 0 classic hard limits; 1 experimental bounded soft limits + bind-informed neutral tension. Switching modes re-seeds simulated ragdolls.",
+            "0 selects Classic. 1 adds soft limits, neutral tension, staged release and focused hits. Switching resets ragdolls. Use ragdoll check to compare.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(App::cvar_get_r_ragdolljointmodel(app)),
             |app, value| App::cvar_set_r_ragdolljointmodel(

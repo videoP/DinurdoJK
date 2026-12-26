@@ -88,7 +88,8 @@ impl Renderer {
         // colors. Reapply the cached sky gain only when those writes happen.
         // GPU posing changes positions/normals in place and preserves RGB.
         let vertex_sky_active = world.baked_sun_cache.as_ref()
-            .is_some_and(|cache| cache.vertex_sky_active());
+            .is_some_and(|cache| cache.vertex_sky_active())
+            || world.static_sun.weather_light.map_grade.vertices_active();
         let mut cpu_vertices_rewritten = false;
         let WorldGpu {
             inline_models,
@@ -139,6 +140,12 @@ impl Renderer {
             // Portal membership can change without a pose change. Retain its
             // current per-instance flag, but avoid a needless vertex upload or
             // shadow invalidation when only isPortalEnt changed.
+            if model.uploaded != Some(target) {
+                // Invalidate the old footprint too when a mover leaves the tile or disappears.
+                if let Some(batch) = model.coarse_batches.first().and_then(|&i| coarse_batches.get(i)) {
+                    self.weather.rain.invalidate_contacts(batch.bounds_min, batch.bounds_max);
+                }
+            }
             if same_inline_geometry(model.uploaded, target) {
                 if model.uploaded != Some(target) { model.pvs_bounds_dirty = true; }
                 model.uploaded = Some(target);
@@ -220,6 +227,7 @@ impl Renderer {
                 cpu_vertices_rewritten = true;
                 (minimum, maximum)
             };
+            self.weather.rain.invalidate_contacts(minimum, maximum);
             // Lamp visibility tests use these bounds even within the same camera cluster.
             local_shadows.batch_bounds_revision = local_shadows.batch_bounds_revision.wrapping_add(1);
             for (set, indices) in [

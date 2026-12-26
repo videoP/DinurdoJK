@@ -2147,6 +2147,7 @@ pub(in crate::renderer) fn build_world(
                 pvs_area_rejected: false,
                 model: model.model,
                 gpu_vertex_start,
+                source_vertex_start: model.vertices.start,
                 base: inline_vertices[model.vertices.start as usize..model.vertices.end as usize]
                     .to_vec(),
                 ao_field_triangles: inline_ao_field_triangles(

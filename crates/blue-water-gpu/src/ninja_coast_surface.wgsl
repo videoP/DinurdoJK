@@ -594,8 +594,13 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     let coeff = RiverSlwCoefficients(c.scattering * ninja_host.look.rgb / clarity, c.absorption / clarity, c.phase, c.color_scale);
     var vol_luminance = vec3<f32>(0.0);
     if (probe & 64u) == 0u {
-        vol_luminance = river_slw_volume(coeff, pixel_depth, behind_depth, behind, 1.0, p.z, behind_z,
-            v, n, river_slw_ior(attrs.specular), l, sun * scene_light, ambient * scene_light, brdf, shadow, vec3<f32>(1.0), 1.0-coverage).luminance;
+        let vol = river_slw_volume(coeff, pixel_depth, behind_depth, behind, 1.0, p.z, behind_z,
+            v, n, river_slw_ior(attrs.specular), l, sun * scene_light, ambient * scene_light, brdf, shadow, vec3<f32>(1.0), 1.0-coverage);
+        vol_luminance = vol.luminance;
+        // No scene behind the water: nothing of the map shows through it.
+        if dot(weights, vec4<f32>(1.0)) > 0.0 {
+            jka_own_light = 1.0 - dot(vol.water_to_scene, vec3<f32>(1.0 / 3.0)) * (1.0 - coverage);
+        }
     }
     let ray = reflect(-v,n);
     var sky = vec3<f32>(0.1) * admission;

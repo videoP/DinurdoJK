@@ -28,7 +28,10 @@ pub use source::{BundleSource, FileSource};
 pub const NATIVE_NAMESPACE: &str = "models/fnemote";
 
 use serde_json::Value;
+#[cfg(feature = "audio-encoders")]
 use std::num::{NonZeroU32, NonZeroU8};
+
+#[cfg(feature = "audio-encoders")]
 pub fn compress_pcm16_vorbis(wav: &[u8]) -> Result<Vec<u8>, String> {
     validate_wav(wav)?;
     if wav.len() < 44 || wav[20..24] != [1, 0, 1, 0] || &wav[36..40] != b"data" {
@@ -56,6 +59,10 @@ pub fn compress_pcm16_vorbis(wav: &[u8]) -> Result<Vec<u8>, String> {
     }
     encoder.finish().map_err(|e| e.to_string())
 }
+#[cfg(not(feature = "audio-encoders"))]
+pub fn compress_pcm16_vorbis(_wav: &[u8]) -> Result<Vec<u8>, String> {
+    Err("this build has no audio encoders (feature audio-encoders)".into())
+}
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -70,6 +77,7 @@ pub const MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 pub const MAX_WAV_BYTES: usize = 64 * 1024 * 1024;
 /// Encode the compiler's canonical mono PCM16 mix without external tools.
+#[cfg(feature = "audio-encoders")]
 pub fn compress_pcm16_mix(bytes: &[u8]) -> Result<Vec<u8>, String> {
     use flacenc::{component::BitRepr, error::Verify};
     validate_wav(bytes)?;
@@ -102,6 +110,10 @@ pub fn compress_pcm16_mix(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let block = [bytes[10], bytes[11]];
     bytes[8..10].copy_from_slice(&block);
     Ok(bytes)
+}
+#[cfg(not(feature = "audio-encoders"))]
+pub fn compress_pcm16_mix(_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    Err("this build has no audio encoders (feature audio-encoders)".into())
 }
 
 #[derive(Clone, Debug)]

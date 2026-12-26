@@ -2,6 +2,8 @@ mod shader_source_codegen;
 use std::{env, fs, path::{Path, PathBuf}};
 
 fn main() {
+    println!("cargo:rustc-env=DJK_SHADER_DIR={}", env::var("OUT_DIR").expect("OUT_DIR"));
+    println!("cargo:shader_dir={}", env::var("OUT_DIR").expect("OUT_DIR"));
     // Only shader inputs rerun this script: the shader library, the templates
     // the manifest names, and the optional private NWH module. Ordinary Rust
     // edits under src skip it. The build timestamp lives in the binary crate.
@@ -17,7 +19,6 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=shader_source_codegen.rs");
     println!("cargo:rerun-if-changed=bsp_surface_codegen.rs");
-    println!("cargo:rerun-if-env-changed=DINURDOJK_UPDATE_PUBLIC_KEY_HEX");
     shader_source_codegen::generate(
         Path::new(env!("CARGO_MANIFEST_DIR")),
         &PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("djk_shaders"),

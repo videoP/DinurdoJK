@@ -20,7 +20,7 @@ use crate::renderer::{AssetSearchPath, Mat4, Vec3};
 use crate::weather::CpuField;
 use bytemuck::{Pod, Zeroable};
 
-const SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/effects/snow_smoke.slang"));
+const SOURCE: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/effects/snow_smoke.slang"));
 const TEXTURE: &str = "gfx/effects/alpha_smoke2b.tga";
 const BINDINGS: &[u32] = &[0, 1, 2, 3, 4];
 

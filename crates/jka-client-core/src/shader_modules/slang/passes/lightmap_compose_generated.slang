@@ -106,6 +106,12 @@ uint djk_length_local_colors() { uint n, stride; local_colors.GetDimensions(n,st
 // Weather light's sky share (r) and receiver normal (gba), at the authored page size.
 [[vk::binding(13, 0)]] Texture2D<float4> weather_light_share : register(t13, space0);
 
+// r_ponlaiMapGrade (map_grade.rs): Ponlai's display grade, as the water takes it.
+#include "djk_shared/tw_water_grade.slang"
+[[vk::binding(14, 0)]] ConstantBuffer<DjkWaterGrade> water_grade : register(b14, space0);
+[[vk::binding(15, 0)]] Texture3D<float4> water_grade_lut : register(t15, space0);
+#include "djk_shared/map_grade.slang"
+
 float cube_uv_face(float3 direction);
 
 float2 cube_uv_face_uv(float3 direction, float face);
@@ -614,6 +620,10 @@ float4 weather_light_page(uint2 at, uint2 dims) {
     return textureSampleLevel(weather_light_share, sky_atlas_sampler, (float2(at)+0.5)/float2(dims), 0.0);
 }
 
+// mode.w: the daylight share is traced.
+float map_grade_share(uint2 at, uint2 dims) {
+    return water_grade.mode.w > 0.5 ? weather_light_page(at, dims).r : 1.0;
+}
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -630,6 +640,20 @@ let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
     if (parameters.authored_ambient.w < -0.5 && parameters.smoothing.y == 0.0) {
         var diffuse=cached_sky_diffuse(int2(id.xy));
         if (weather_light_active(parameters.weather_light)) { diffuse=weather_light_baked(parameters.weather_light,diffuse,weather_light_page(id.xy,dims).r,float3(0.0)); }
+        // The map grade: the live shader adds the graded ambient, this page and the lamps, so each
+        // holds what it adds to the graded sum. It reads this page only with sky light on; without,
+        // the lamps hold all of it.
+        let graded=water_grade.mode.x>0.5;
+        let ambient=parameters.authored_ambient.rgb;
+        let shade=ambient+diffuse;
+        var shown=float3(0.0);
+        var share=1.0;
+        if (graded) {
+            share=map_grade_share(id.xy,dims);
+            shown=map_graded_light(ambient,sky_atlas_sampler);
+            diffuse=max(map_graded_daylight(shade,share,sky_atlas_sampler)-shown,float3(0.0));
+            if (parameters.sky.x>0.0) { shown+=diffuse; }
+        }
         let packed=diffuse/(float3(1.0)+diffuse);
         textureStore(sun_aux,int2(id.xy),float4(0.5,packed));
         // Live reads this page for the traced map lamps only.
@@ -638,6 +662,7 @@ let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
             lamps=float4(0.0);
             let lamp_uv=(float2(id.xy)+0.5)/float2(dims);
             for (var i=0u;i<uint(parameters.curve.z);i+=1u) { lamps+=float4(local_colors[i].rgb*sample_local_chart(lamp_uv,int(i)),0.0); }
+            if (graded) { lamps=float4(max(map_graded_daylight(shade+lamps.rgb,share,sky_atlas_sampler)-shown,float3(0.0)),0.0); }
         }
         textureStore(corrected,int2(id.xy),lamps);
         return;
@@ -697,6 +722,7 @@ let dims=textureDimensions(corrected);if (any(id.xy>=dims)) {return;}
     result=float4(result.rgb+relit_sun,result.a);
     if (keep_local) { result = float4(result.rgb + local, result.a); }
     if (cached) { result=float4(max(result.rgb,parameters.authored_minlight.rgb),result.a); }
+    if (water_grade.mode.x>0.5) { result=float4(map_graded_daylight(result.rgb,map_grade_share(id.xy,dims),sky_atlas_sampler),result.a); }
     if (parameters.sky.z>0.5 || parameters.sky.x>0.0) {
         
         

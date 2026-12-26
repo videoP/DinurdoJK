@@ -6,15 +6,15 @@
 //! from the dense resolve, so a future tile atlas can retain the fine leaves.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::renderer) struct AdaptiveCell {
-    pub(in crate::renderer) x0: u32,
-    pub(in crate::renderer) y0: u32,
-    pub(in crate::renderer) x1: u32,
-    pub(in crate::renderer) y1: u32,
+pub struct AdaptiveCell {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
 }
 
 
-pub(in crate::renderer) fn cell_points(
+pub fn cell_points(
     width: u32,
     cell: AdaptiveCell,
 ) -> [usize; 9] {
@@ -39,7 +39,7 @@ pub(in crate::renderer) fn cell_points(
 }
 
 
-pub(in crate::renderer) fn subdivide_cell(
+pub fn subdivide_cell(
     cell: AdaptiveCell,
     output: &mut Vec<AdaptiveCell>,
 ) {
@@ -85,16 +85,16 @@ pub(in crate::renderer) fn subdivide_cell(
 /// Values are stored by leaf, not by a dense 8x8 geometry array. The caller
 /// may keep the leaf stream for tile storage or resolve it to a single value.
 /// This is a bounded coverage estimator; it is not a GPU atlas indirection.
-pub(crate) const EDGE_FINE_GRID: u32 = 8;
+pub const EDGE_FINE_GRID: u32 = 8;
 
 /// Shared 2x, 4x, 8x storage levels. Lighting tests bilinear reconstruction,
 /// while weather must preserve height discontinuities under point sampling.
-pub(crate) fn storage_level(mut fits: impl FnMut(usize) -> bool) -> usize {
+pub fn storage_level(mut fits: impl FnMut(usize) -> bool) -> usize {
     if fits(0) { 0 } else if fits(1) { 1 } else { 2 }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::renderer) struct RefinementStats {
+pub struct RefinementStats {
     pub samples: u32,
     pub leaves: u32,
     pub refined: u32,
@@ -110,7 +110,7 @@ fn center(cell: AdaptiveCell) -> [f32; 2] {
 /// threshold. Visibility callers use absolute error only. Each leaf has an
 /// area weight, so a refined cell never counts four times as much as a coarse
 /// one. Caller supplies chart ownership/coverage checks and cancellation.
-pub(in crate::renderer) fn refine_edge<const C: usize>(
+pub fn refine_edge<const C: usize>(
     absolute_error: f32,
     relative_error: f32,
     mut sample: impl FnMut([f32; 2]) -> [f32; C],

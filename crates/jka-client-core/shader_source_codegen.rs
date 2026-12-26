@@ -189,6 +189,11 @@ fn expand_slang(
                     directory.parent().and_then(Path::parent)
                         .ok_or_else(|| bad("missing Slang family root"))?
                         .join("bsp/djk_shared").join(name)
+                } else if matches!(name, "tw_water_grade.slang" | "map_grade.slang") {
+                    // The water, the map's light and the models take the same Ponlai grade.
+                    directory.parent().and_then(Path::parent)
+                        .ok_or_else(|| bad("missing Slang family root"))?
+                        .join("tidewater/djk_shared").join(name)
                 } else {
                     directory.join(name)
                 };

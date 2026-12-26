@@ -26,7 +26,7 @@ float2 tiled_wall_rain(float3 world, float3 normal, float wetness) {
     let flow = wall_rain_tile.SampleLevel(detail_sampler, uv - scroll, lod).ba;
     let flat = float2(128.0 / 255.0);
     let slopes = (beads - flat) + (flow - flat) * smoothstep(0.0, 0.65, weather_surface.puddle.z);
-    return slopes * (2.0 * wetness * (1.0 - smoothstep(0.55, 0.9, n.y)));
+    return slopes * (2.5 * wetness * (1.0 - smoothstep(0.55, 0.9, n.y)));
 }
 
 // Weather light on world surfaces: for the light no bake holds yet (weather_light.slang).

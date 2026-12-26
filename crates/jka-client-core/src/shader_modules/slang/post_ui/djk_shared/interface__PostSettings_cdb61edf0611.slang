@@ -40,7 +40,6 @@ struct PostSettings {
     float4x4 cloud_prev_view_proj;
     float4x4 prev_view_proj;
     float4x4 motion_prev_view_proj;
-    float4 ponlai_grade[14];
 };
 
 struct AutoExposureState {

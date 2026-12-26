@@ -107,7 +107,7 @@ impl DynamicModelRenderer {
             // DYNAMIC_MODEL_VERTEX_WORDS; this pins the shader to the same
             // number, because a silent desync writes every skinned vertex at the
             // wrong offset instead of failing.
-            let source = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_skin_compute.slang"));
+            let source = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/models/ghoul2_skin_compute.slang"));
             assert!(
                 source.contains(&format!("output_vertex * {DYNAMIC_MODEL_VERTEX_WORDS}u")),
                 "ghoul2_skin_compute.slang write_vertex stride must be {DYNAMIC_MODEL_VERTEX_WORDS} words"
@@ -338,7 +338,7 @@ impl DynamicModelRenderer {
         let mut mesh_draw_indices = HashMap::<Arc<str>, Vec<u32>>::new();
         let mut rt_casters = Vec::<RayTracedSkinnedPrepared>::new();
         let mut visible_gpu_draws = 0u32;
-        let mut light_memo = EntityLightMemo::with_weather_light(self.entity_weather_light.clone());
+        let mut light_memo = EntityLightMemo::new(self.entity_weather_light.clone(), self.entity_map_grade);
 
         for surface in surfaces {
             // The RT compute-skinning path has no SkinGore material inputs.

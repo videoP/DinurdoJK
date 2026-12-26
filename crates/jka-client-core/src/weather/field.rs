@@ -172,6 +172,24 @@ struct Grid {
     height: usize,
 }
 
+/// Camera-local rain contacts supplement the static roof field. Each cell
+/// stores the top plane so even a sloped mover has a continuous hit height.
+pub const CONTACT_SIDE: usize = 192;
+pub const CONTACT_STEP: f32 = 8.0;
+
+pub fn rasterize_rain_contact(min: [f32; 2], cells: &mut [[f32; 4]], points: [[f32; 3]; 3]) {
+    let [a, b, c] = points.map(Vec3::from_array);
+    let n = (b - a).cross(c - a);
+    if n.z.abs() < 1.0e-5 { return; }
+    let grid = Grid { min, step: [CONTACT_STEP; 2], width: CONTACT_SIDE, height: CONTACT_SIDE };
+    let normal = n.normalize() * n.z.signum();
+    grid.rasterize_triangle(&points, |i, height| {
+        if height > cells[i][0] {
+            cells[i] = [height, normal.x, normal.z, -normal.y];
+        }
+    });
+}
+
 impl Grid {
     fn for_source(source: &WeatherOcclusionSource) -> Option<Self> {
         let extent_x = source.max_xz[0] - source.min_xz[0];
@@ -742,6 +760,7 @@ mod tests {
             brushes: Vec::new(),
             triangles: Vec::new(),
             topography_triangles: triangles,
+            rain_water: Default::default(),
             heat: Vec::new(),
             glow: Vec::new(),
         }

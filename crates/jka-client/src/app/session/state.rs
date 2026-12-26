@@ -103,19 +103,21 @@ impl GameSession {
         forced_player_models: Option<ForcedPlayerModels>,
     ) -> Self {
         let demo_bytes: Arc<[u8]> = Arc::from(bytes);
-        let demo_index = if demo_bytes.is_empty() {
-            None
-        } else {
-            match build_demo_index(&demo_bytes) {
-                Ok(index) => Some(Arc::new(index)),
-                Err(error) => {
-                    eprintln!("DEMO INDEX WARNING: {error}");
-                    None
-                }
-            }
-        };
+        let demo_index = Self::index_recording(&demo_bytes);
         Self::new_with_recording(qpath, source, demo_bytes, demo_index, siege_catalog,
             siege_classes, player_presenter, entity_presenter, weapon_fx, forced_player_models)
+    }
+
+    /// Seek index of a recording; playback works without one.
+    pub(in crate::app) fn index_recording(demo_bytes: &[u8]) -> Option<Arc<crate::app::DemoIndex>> {
+        if demo_bytes.is_empty() { return None; }
+        match build_demo_index(demo_bytes) {
+            Ok(index) => Some(Arc::new(index)),
+            Err(error) => {
+                eprintln!("DEMO INDEX WARNING: {error}");
+                None
+            }
+        }
     }
 
     /// A second Studio view borrows the same immutable recording and index.
@@ -143,6 +145,7 @@ impl GameSession {
             reader: DemoReader::new(Cursor::new(demo_bytes.clone())),
             demo_bytes,
             demo_index,
+            pending_demo_index: None,
             decoder: ServerMessageDecoder::new(),
             messages: 0,
             snapshots: 0,

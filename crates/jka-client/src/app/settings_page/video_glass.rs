@@ -53,21 +53,28 @@ impl App {
         }
     }
 
-    pub(super) fn glass_rows(&self, rows: &mut Rows) -> (String, String) {
-        let g = crate::glass::settings();
-        let preset = Settings::preset();
+    pub(super) fn glass_promotion_row(&self, rows: &mut Rows) {
         let promotion = self.latched_console_cvars.get("r_glasspromotion")
             .and_then(|value| Self::parse_cvar_bool("r_glassPromotion", value).ok())
             .unwrap_or_else(crate::materials::glass_promotion_enabled);
-        rows.section("Glass");
         rows.switch(act(|app, value| if let Value::Bool(on) = value {
                 app.set_glass_menu_cvar("r_glassPromotion", if on { "1" } else { "0" });
             }),
             "Glass promotion",
-            "Promote surfaces the map marks as glass to Liquid glass. Off restores their original shaders. the pending renderer update or reload the map after changing it.",
+            "Promote surfaces the map marks as glass to Liquid glass. Off restores their original shaders. Apply the pending renderer update or reload the map after changing it.",
             "r_glassPromotion", promotion);
         rows.reset_by("Off", VideoId::Reset(R::Glass("r_glassPromotion")));
         rows.pending_key("glass_promotion");
+        if self.latched_console_cvars.contains_key("r_glasspromotion") {
+            rows.note("Glass promotion needs the pending renderer update or a map reload.", Tone::Warning);
+        }
+    }
+
+    pub(super) fn glass_rows(&self, rows: &mut Rows) -> (String, String) {
+        let g = crate::glass::settings();
+        let preset = Settings::preset();
+        rows.section("Glass");
+        self.glass_promotion_row(rows);
         rows.action(act(|app, _| {
                 crate::glass::reset_settings();
                 app.mark_config_dirty();
@@ -120,9 +127,6 @@ impl App {
             "Fewer contours around foreground players. Saves the world before opaque models draw: one fullscreen capture and an 8-byte-per-pixel texture when needed. Off by default; off removes the capture and frees its texture.",
             "r_glassBackgroundRecovery", g.background_recovery > 0.5);
         rows.reset_by(if preset.background_recovery > 0.5 { "On" } else { "Off" }, VideoId::Reset(R::Glass("r_glassBackgroundRecovery")));
-        if self.latched_console_cvars.contains_key("r_glasspromotion") {
-            rows.note("Glass promotion needs the pending renderer update or a map reload.", Tone::Warning);
-        }
         ("Glass".to_owned(), "Liquid glass promotion, transmission and refractive edges.".to_owned())
     }
 }
