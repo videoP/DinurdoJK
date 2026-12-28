@@ -40,10 +40,15 @@ impl Settings {
     /// McCowan breaker index: a wave breaks where the water is about height / 0.78 deep.
     pub const BREAKER_INDEX: f32 = 0.78;
     pub fn enabled(self) -> bool { self.density > 0.0 }
-    /// Shallowest coral for the sea state: r_reefMinDepth below the depth where a wave of the shared significant
-    /// height (r_blueWaterHeight, metres) breaks, so corals stay out of the surf zone. Calm water keeps r_reefMinDepth.
+    /// Depth (metres) where a wave of significant height `wave_height` (metres) breaks: the sea state's margin
+    /// below the still water, shared by the corals and the reef fish.
+    pub fn surf_depth(wave_height: f32) -> f32 {
+        if wave_height.is_finite() { wave_height.max(0.0) / Self::BREAKER_INDEX } else { 0.0 }
+    }
+    /// Shallowest coral for the sea state: r_reefMinDepth below the surf depth of r_blueWaterHeight, so corals stay
+    /// out of the surf zone. Calm water keeps r_reefMinDepth.
     pub fn surf_min_depth(self, wave_height: f32) -> f32 {
-        self.min_depth + if wave_height.is_finite() { wave_height.max(0.0) / Self::BREAKER_INDEX } else { 0.0 }
+        self.min_depth + Self::surf_depth(wave_height)
     }
     /// Placement rate relative to that original rate (1 = as dense as it used to be).
     pub fn rate(self) -> f32 { self.density / Self::DENSITY_REFERENCE }

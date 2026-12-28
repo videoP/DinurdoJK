@@ -571,7 +571,8 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
     source.ocean_interaction.set_sources(&snap.ocean_actors);
     if let Some(ocean) = source.ocean.as_mut() { ocean.set_lake_actors(&snap.ocean_actors); }
     let models = snap.dynamic_models.iter().filter(|model| {
-        if (options.panorama || options.hide_weapon) && model.vertices.first().is_some_and(|v| v.depth_hack > 0.0) { return false; }
+        if (options.panorama || options.hide_weapon) && (model.vertices.first().is_some_and(|v| v.depth_hack > 0.0)
+            || model.ghoul2_gpu.as_ref().is_some_and(|skin| skin.view_model)) { return false; }
         if options.hide_player && request.viewed_client == Some(model.entity_num) { return false; }
         true
     }).cloned().map(|mut model| { if options.panorama { model.raster_visible = true; } model }).collect::<Vec<_>>();

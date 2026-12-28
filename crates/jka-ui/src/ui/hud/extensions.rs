@@ -255,7 +255,7 @@ mod tests {
     #[test]
     fn extension_wgsl_tags_are_stable_and_distinct_from_static_images() {
         let shaded = HudCommand::ShaderImage {
-            name: "gfx/noise".into(), shader: "test/liquid".into(),
+            name: "gfx/noise".into(),
             x: 1.0, y: 2.0, w: 20.0, h: 20.0, color: [1.0; 4],
             params: [0.75, 0.0, 0.0, 0.0],
         };

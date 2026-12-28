@@ -145,7 +145,7 @@ pub(in crate::renderer) struct MaterialFragmentKey {
     /// Effective (not removed) feature bits for a specialized base-pass program.
     /// None is the unclassified/default key. This is part of the PSO identity,
     /// not a WGSL material override or a runtime uniform.
-    pub(in crate::renderer) specialized_features: Option<u8>,
+    pub(in crate::renderer) specialized_features: Option<u16>,
 }
 
 impl MaterialFragmentKey {

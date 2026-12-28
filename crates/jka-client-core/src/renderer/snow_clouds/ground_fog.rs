@@ -38,7 +38,7 @@ const DRAW_BINDINGS: &[u32] = &[0, 1, 2, 3, 5, 6, 7, 8, 9];
 const STATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
-const UNITS: f32 = 1.0 / 0.0254; // map units per metre
+pub(super) const UNITS: f32 = 1.0 / 0.0254; // map units per metre
 /// radius 24, resolution 256.
 const SIZE: f32 = 48.0 * UNITS;
 const CELLS: usize = 256;
@@ -49,7 +49,7 @@ const FOG_HEIGHT: f32 = 0.64;
 /// Share of the ground it covers, 0 separate banks, 1 everywhere.
 const COVERAGE: f32 = 0.6;
 /// Share of the weather wind's speed it moves at.
-const DRIFT: f32 = 0.5;
+pub(super) const DRIFT: f32 = 0.5;
 /// Per metre at `r_groundFogDensity 1`.
 const FOG_DENSITY: f32 = 4.0;
 /// Light cells per side of the window; a light grid cell is 64 map units, one of these 30.
@@ -89,7 +89,7 @@ const BURST_SPREAD: f32 = 0.12;
 /// Noise layers: repeats per metre (hill_scale .03 and that times 1.7, coverage_scale,
 /// the two wisp layers, as in the shader) and their share of the wind's speed. Unequal
 /// shares keep the shape changing on its way. The authored drifts are a fixed breeze.
-const LAYERS: [(f32, f32); 5] = [(0.03, 1.0), (0.051, 0.75), (0.03, 0.9), (0.2, 1.0), (0.13, 0.8)];
+pub(super) const LAYERS: [(f32, f32); 5] = [(0.03, 1.0), (0.051, 0.75), (0.03, 0.9), (0.2, 1.0), (0.13, 0.8)];
 /// morph_speed: how much of its drift the second hill layer has sideways.
 const MORPH: f32 = 0.5;
 /// Fade-in once the ground is known, per second.
@@ -552,18 +552,8 @@ impl GroundFog {
         true
     }
 
-    /// The noise moves against its offset, so the offsets run upwind.
     fn pan(&mut self, dt: f32, wind: Vec2) {
-        let metres = wind / UNITS * dt;
-        for (i, (pan, (scale, share))) in self.pans.iter_mut().zip(LAYERS).enumerate() {
-            let along = match i {
-                1 => metres + metres.perp() * MORPH,
-                // `turned` in the shader.
-                4 => Vec2::new(0.8, 0.6).rotate(metres),
-                _ => metres,
-            };
-            *pan = (*pan - along * (scale * share)).rem_euclid(Vec2::ONE);
-        }
+        pan_layers(&mut self.pans, dt, wind);
         // Ten whole detail cycles.
         self.detail = (self.detail + dt).rem_euclid(12.0);
     }
@@ -750,6 +740,20 @@ impl GroundFog {
     }
 }
 
+/// The noise moves against its offset, so the offsets run upwind. `wind` in map units/s.
+pub(super) fn pan_layers(pans: &mut [Vec2; LAYERS.len()], dt: f32, wind: Vec2) {
+    let metres = wind / UNITS * dt;
+    for (i, (pan, (scale, share))) in pans.iter_mut().zip(LAYERS).enumerate() {
+        let along = match i {
+            1 => metres + metres.perp() * MORPH,
+            // `turned` in the shader.
+            4 => Vec2::new(0.8, 0.6).rotate(metres),
+            _ => metres,
+        };
+        *pan = (*pan - along * (scale * share)).rem_euclid(Vec2::ONE);
+    }
+}
+
 fn upload_light(queue: &wgpu::Queue, texture: &wgpu::Texture, light: &MapLight) {
     queue.write_texture(
         texture.as_image_copy(), bytemuck::cast_slice(&light.texels),
@@ -793,7 +797,7 @@ fn add_limbs(limbs: &mut Vec<Limb>, actor: &ActorSample, low: Vec3, high: Vec3, 
 /// Stand-in for the scene's NoiseTexture2D (FastNoiseLite simplex, frequency .02, two
 /// octaves, 256 texels, seamless): `r` has its feature size, `g` is smoke for the wisps,
 /// many octaves pushed around by the first noise.
-fn noise_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+pub(super) fn noise_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     let mut size = NOISE_SIDE;
     let hills = hill_noise(size);
     let smoke = wave_noise(size, 40, 2, |k| if k < 3.0 { 0.0 } else { k.powf(-1.9) });

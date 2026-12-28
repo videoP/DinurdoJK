@@ -2778,6 +2778,13 @@ mod cloud_composite_order_tests {
             None, &[], [0; 4], [0.0; 4], false);
         let last = out.len() - 1;
         assert!(out[last].lit_overlay && !out[last].opaque_composite_before_clouds);
+        // Only a picture stretched over the depth is a fade, not one repeated along a wall.
+        assert!(!out[last].height_fade());
+        let mut fade = out[last].clone();
+        fade.tc_gen = TcGen::Vector([0.000_244_140_63, 0.0, 0.0], [0.0, 0.0, -0.000_488_281_25]);
+        assert!(fade.height_fade());
+        fade.tc_gen = TcGen::Vector([0.007_812_5, 0.0, 0.0], [0.0, 0.0, -0.007_812_5]);
+        assert!(!fade.height_fade());
         assert!(out[..last].iter().all(|b| !b.lit_overlay && b.opaque_composite_before_clouds));
         // The pre-lightmap wet-sand splat is albedo and must stay in front.
         let splat_only = SurfaceMaterial {

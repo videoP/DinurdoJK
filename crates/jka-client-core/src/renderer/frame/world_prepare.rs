@@ -130,9 +130,18 @@ impl Renderer {
                 let precomputed = world.shitter_precomputed_active;
                 let mut inline_draws = std::mem::take(&mut self.shitter_inline_draw_scratch);
                 inline_draws.iter_mut().for_each(Vec::clear);
+                let mut order = std::mem::take(&mut self.shitter_order_scratch);
                 {
                     let active = active_batch_selection(world, self.pvs_mode);
                     let mask = effective_area_mask;
+                    // AUTO merges the visible pieces of a grid into one range, in
+                    // map order. This pass is limited by shaded pixels and has only
+                    // a few thousand vertices, so draw a merged range as its pieces
+                    // (the ones AUTO draws until the range is built), nearest first.
+                    // It stays one multi-draw per grid.
+                    let sort = crate::renderer::shitter_sort_enabled();
+                    let merged = sort && std::ptr::eq(active.batches.as_ptr(), world.auto4_batches.as_ptr());
+                    let eye = camera.position.to_array();
                     for &batch_index in active.indices {
                         let batch = &active.batches[batch_index];
                         if !batch.source.competitive_primary_stage
@@ -152,6 +161,24 @@ impl Renderer {
                             info.world_frustum_rejected += 1;
                             continue;
                         }
+                        let pieces = batch_index.checked_sub(world.auto4_variant_base)
+                            .filter(|_| merged && world.shitter_prepared)
+                            .and_then(|variant| world.auto4_variant_members.get(variant));
+                        if let Some(pieces) = pieces {
+                            let order = &mut order[usize::from(batch.source.shitter_grid == 2)];
+                            for &piece in pieces {
+                                let piece = &active.batches[piece];
+                                let range = &piece.indexed_range;
+                                if range.is_empty() || piece.patch_suppressed || piece.river_replaced
+                                    || !batch_area_visible(piece, mask)
+                                    || ocean_suppresses_batch(ocean_owners, piece)
+                                    || !main_view_aabb_visible(piece.bounds_min, piece.bounds_max) { continue; }
+                                info.world_triangles += u64::from((range.end - range.start) / 3);
+                                order.push((crate::renderer::collision_world::box_distance_squared(
+                                    eye, piece.bounds_min, piece.bounds_max), range.start, range.end - range.start));
+                            }
+                            continue;
+                        }
                         info.world_triangles += u64::from((batch.indexed_range.end - batch.indexed_range.start) / 3);
                         if world.shitter_prepared {
                             // Map prep already grouped every face under the gray
@@ -159,10 +186,15 @@ impl Renderer {
                             let first = batch.indexed_range.start;
                             let count = batch.indexed_range.end - first;
                             let gray = batch.source.shitter_grid == 2;
-                            let target = if precomputed && batch.is_inline_entity {
-                                &mut inline_draws[gray as usize]
-                            } else if gray { &mut gray_draws } else { &mut draws };
-                            crate::renderer::collision_world::push_shitter_draw(target, first, count);
+                            if precomputed && batch.is_inline_entity {
+                                crate::renderer::collision_world::push_shitter_draw(
+                                    &mut inline_draws[gray as usize], first, count);
+                            } else {
+                                // Unsorted: the index alone keeps map order.
+                                let distance = if sort { crate::renderer::collision_world::box_distance_squared(
+                                    eye, batch.bounds_min, batch.bounds_max) } else { 0.0 };
+                                order[gray as usize].push((distance, first, count));
+                            }
                         } else {
                             world.shitter_slope_cache.as_ref().expect("ShitteR classification built")
                                 .append_draws(batch.indexed_range.start,
@@ -171,6 +203,9 @@ impl Renderer {
                         }
                     }
                 }
+                crate::renderer::collision_world::push_nearest_first(&mut order[0], &mut draws);
+                crate::renderer::collision_world::push_nearest_first(&mut order[1], &mut gray_draws);
+                self.shitter_order_scratch = order;
                 crate::renderer::collision_world::update_native_grid_draw(
                     &self.device, &self.queue, &mut world.native_grid_draw, &draws,
                 );

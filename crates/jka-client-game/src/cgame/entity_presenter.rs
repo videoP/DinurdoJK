@@ -65,6 +65,8 @@ const SEEKER_MODEL: &str = "models/items/remote.md3";
 const G2_MODEL_PART: i32 = 50;
 const INVULNERABILITY_MODEL: &str = "models/weaphits/testboom.md3";
 const INVULNERABILITY_SHADER: &str = "powerups/invulnerabilityshell";
+/// The screen copy that JKA's CG_DrawPlayerSphere bends inside each shell.
+const SPHERE_REFRACTION_SHADER: &str = "effects/refract_2";
 // bg_public.h powerup_t (the entityState powerups bit field, not the
 // playerState expiration-time array). These are the actual CGame shell bits.
 const PW_REDFLAG: i32 = 4;
@@ -82,7 +84,7 @@ const SHIELD_MAX_TIME_MS: i32 = 2000;
 /// powerup spheres) on the same visibility early returns as the player body.
 /// These MD3s live in EntityPresenter, so apply that decision before drawing.
 /// This is presentation only: never remove players from snapshot/trace data.
-fn auxiliary_player_visible(
+pub(in crate::cgame) fn auxiliary_player_visible(
     entity: &PresentedEntity,
     viewer: &crate::japro_cg::StyleViewer,
 ) -> bool {
@@ -311,18 +313,26 @@ fn force_shockwave_surface(
             foliage_wind: 0.0,
         });
     }
+    // The basis is (forward, left, up). With the positions above, the
+    // triangle normal points back to the eye and survives backface culling.
+    glass_fx_surface(cosmetic.entity_num, "INTERNAL: depth-aware Force Push/Pull screen-space shockwave",
+        vertices, Arc::new(vec![0,1,2,0,2,3]))
+}
+
+/// An effect of the glass pass that model_glass.slang picks by its negative vertex alpha.
+pub(in crate::cgame) fn glass_fx_surface(
+    entity_num: u16, trace: &'static str, vertices: Vec<DynamicModelVertex>, indices: Arc<Vec<u32>>,
+) -> DynamicModelSurface {
     DynamicModelSurface {
         min_light: false,
         geometry_source: crate::renderer::ModelGeometrySource::Fx,
         authored_lighting: false,
-        material_trace: Some(Arc::from("INTERNAL: depth-aware Force Push/Pull screen-space shockwave")),
-        entity_num: cosmetic.entity_num,
+        material_trace: Some(Arc::from(trace)),
+        entity_num,
         wireframe_class: DynamicWireframeClass::Effect,
         raster_visible: true, portal_only: false,
         vertices: Arc::new(vertices),
-        // The basis is (forward, left, up). With the positions above, the
-        // triangle normal points back to the eye and survives backface culling.
-        indices: Arc::new(vec![0,1,2,0,2,3]),
+        indices,
         lighting_origin: None,
         rt_rigid: None,
         ao_glm: None,
@@ -1694,7 +1704,7 @@ impl EntityPresenter {
                     gpu_draw.vertices = Arc::new(Vec::new());
                     gpu_draw.indices = Arc::new(Vec::new());
                     if !self.ao_fields_enabled { gpu_draw.rt_rigid = None; }
-                    gpu_draw.ghoul2_gpu = Some(Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, foliage_wind: surface_asset.foliage_wind,
+                    gpu_draw.ghoul2_gpu = Some(Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: surface_asset.foliage_wind,
                         mesh_key: Arc::from(key),
                         vertices: Arc::clone(vertices),
                         indices: Arc::clone(indices),
@@ -2030,7 +2040,10 @@ impl EntityPresenter {
         game: &ClientGameState,
         view_origin: [f32; 3],
         viewer_style: &crate::japro_cg::StyleViewer,
+        options: PlayerSphereOptions,
     ) -> Vec<DynamicModelSurface> {
+        // JK2's CG_DrawPlayerSphere stops after the shell.
+        let refraction = options.refraction && jka_assets::pk3::active_jk2().is_none();
         let intermission = game.rendering_intermission();
         let mut seen = HashSet::new();
         let mut draws = Vec::new();
@@ -2045,7 +2058,9 @@ impl EntityPresenter {
             let mut flags = entity.state.field_i32("eFlags").unwrap_or(0);
             if flags & (EF_NODRAW | EF_DEAD) != 0 { continue; }
             if self.hide_invulnerability_shell { flags &= !EF_INVULNERABLE; }
-            let powerups = entity.state.field_i32("powerups").unwrap_or(0);
+            let mut powerups = entity.state.field_i32("powerups").unwrap_or(0);
+            // PlayerPresenter::present_force_boons draws these instead.
+            if options.modern_boon { powerups &= !BOON_BITS; }
             const SHELL_BITS: i32 = (1 << PW_YSALAMIRI)
                 | (1 << PW_FORCE_BOON)
                 | (1 << PW_FORCE_ENLIGHTENED_DARK)
@@ -2075,9 +2090,56 @@ impl EntityPresenter {
                         }
                     }
                 }
+                if refraction && options.first_person != Some(entity.number) {
+                    draws.extend(self.sphere_refraction(entity.number, origin, view_origin, scale, shader));
+                }
             }
         }
         draws
+    }
+
+    /// The second refEntity of TaystJK CG_DrawPlayerSphere (cg_players.c): a half
+    /// shield at half the size and 40 units nearer the viewer, RF_DISTORTION |
+    /// RF_FORCE_ENT_ALPHA with effects/refract_2. sphere_refraction_shade in
+    /// model_force_boon.slang takes the screen copy.
+    fn sphere_refraction(
+        &mut self, entity_num: u16, origin: [f32; 3], view_origin: [f32; 3], scale: f32, shell: &str,
+    ) -> Vec<DynamicModelSurface> {
+        let away: [f32; 3] = std::array::from_fn(|i| origin[i] - view_origin[i]);
+        let distance = away.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let behind = self.md3_lod_view.is_some_and(|view| {
+            let forward = scene::jka_position(view.camera_forward());
+            (0..3).map(|i| away[i] * forward[i]).sum::<f32>() <= 0.0
+        });
+        if distance <= 0.1 || behind { return Vec::new(); }
+        let Ok(asset) = self.load_md3(INVULNERABILITY_MODEL) else { return Vec::new() };
+        let mut angles = openjk_vectoangles(away);
+        angles[2] += 180.0;
+        let axis = angles_to_axis(angles).map(|row| row.map(|v| v * scale * 0.5));
+        let origin: [f32; 3] = std::array::from_fn(|i| origin[i] - away[i] * (40.0 / distance));
+        let (tint, alpha) = sphere_refraction_tint(shell);
+        let seconds = self.md3_shader_seconds
+            .unwrap_or_else(|| self.material_clock.elapsed().as_secs_f32());
+        let uv = self.fx_material_stages(SPHERE_REFRACTION_SHADER).first().map_or(IDENTITY_UV, |stage| {
+            super::player_presenter::assets::loading::stage_uv_affine(&stage.tc_mods, jka_assets::shader::shader_time(
+                seconds, stage.shader_time_offset, stage.shader_clamp_time))
+        });
+        let centre = scene::render_position(origin);
+        asset.surfaces.iter().filter_map(|surface| {
+            let source = asset.model.surfaces.get(surface.surface_index)?.frame_vertices(0)?;
+            let vertices = source.iter().map(|vertex| DynamicModelVertex {
+                position: transform_model_point(vertex.position, axis, origin, 1.0),
+                normal: transform_model_normal(vertex.normal, axis),
+                uv: [vertex.uv[0] * uv[0] + vertex.uv[1] * uv[2] + uv[4],
+                    vertex.uv[0] * uv[1] + vertex.uv[1] * uv[3] + uv[5]],
+                color: [centre[0], centre[1], centre[2], -8.0 - alpha],
+                depth_hack: tint[0],
+                water_wetness: tint[1],
+                foliage_wind: tint[2],
+            }).collect();
+            Some(glass_fx_surface(entity_num, "INTERNAL: effects/refract_2 screen copy of a player sphere",
+                vertices, md3_two_sided_indices(&surface.cached_indices, true)))
+        }).collect()
     }
 
     /// A `customShader` can be multi-stage. The ordinary entity override path
@@ -2118,20 +2180,17 @@ impl EntityPresenter {
                 continue;
             }
             for (stage, material) in materials.iter().enumerate() {
-                let color = [
-                    if material.rgb_vertex { rgba[0] } else { material.rgb_const[0] },
-                    if material.rgb_vertex { rgba[1] } else { material.rgb_const[1] },
-                    if material.rgb_vertex { rgba[2] } else { material.rgb_const[2] },
-                    if material.alpha_vertex { rgba[3] } else { material.alpha_const },
-                ];
+                let stage_time = jka_assets::shader::shader_time(
+                    seconds, material.shader_time_offset, material.shader_clamp_time,
+                );
+                // rgbGen/alphaGen, waveforms included: the second pass of the
+                // powerup shells is `rgbGen wave`, not full white.
+                let color = material.float_vertex_color_at_time(rgba, seconds);
                 let (vertices, indices) = if let Some(forward) = volumetric_forward {
                     // RF_VOLUMETRIC consumes *unscaled model-space normals*.
                     // In particular the flattened Z axis must not change the
                     // dot product. Its legacy implementation is for unrotated
                     // models, matching LE_FADE_SCALE_MODEL's identity axes.
-                    let stage_time = jka_assets::shader::shader_time(
-                        seconds, material.shader_time_offset, material.shader_clamp_time,
-                    );
                     let vertices = source_vertices.iter().map(|source| {
                         let position = transform_model_point(source.position, axis, origin, 1.0);
                         let mut uv = source.uv;
@@ -2152,15 +2211,26 @@ impl EntityPresenter {
                     // pose cache; the geometry is small and only exists briefly.
                     (Arc::new(vertices), Arc::clone(&surface_asset.cached_indices))
                 } else {
-                    self.md3_geometry(
+                    let (mut vertices, indices) = self.md3_geometry(
                         &asset, surface_asset, entity_num, stage, 0, axis, origin,
-                        1.0, color, 0.0)
+                        1.0, color, 0.0);
+                    if !material.tc_mods.is_empty() {
+                        for vertex in Arc::make_mut(&mut vertices) {
+                            for modifier in &material.tc_mods {
+                                vertex.uv = crate::fx::draw::modified_uv(
+                                    vertex.uv, vertex.position, *modifier, stage_time);
+                            }
+                        }
+                    }
+                    (vertices, indices)
                 };
                 let indices = md3_two_sided_indices(&indices, two_sided);
                 // RF_VOLUMETRIC colours each vertex on the CPU and stays there.
                 let ghoul2_gpu = if volumetric_forward.is_some() { None } else {
                     self.md3_deform_skinning(&asset, surface_asset, 0, two_sided, deforms,
-                        axis, origin, 1.0, color, IDENTITY_UV, false)
+                        axis, origin, 1.0, color,
+                        super::player_presenter::assets::loading::stage_uv_affine(&material.tc_mods, stage_time),
+                        false)
                 };
                 draws.push(DynamicModelSurface {
                     min_light: false,
@@ -2658,7 +2728,7 @@ impl EntityPresenter {
             }
             let gpu=if stage==0&&material.tc_mods.is_empty()&&program.is_none(){normal.as_ref().map(|normal|{
                 let vertices=self.prop_gpu_vertices.entry(path.into()).or_insert_with(||Arc::new(mesh.vertices.iter().map(|v|crate::renderer::Ghoul2GpuVertex{position:v.position,normal:v.normal,uv:v.uv,bone_indices:v.bones.map(|n|n as u32),weights:v.weights,weight_count:4,jiggle_region:u32::MAX,jiggle_weight:0.,jiggle_slope:0}).collect())).clone();
-                crate::renderer::Ghoul2GpuSkinning{ capsule_proxy: None, skin_gore: None, foliage_wind: false,mesh_key:Arc::from(format!("{path}#native{}",section.first)),vertices,indices:indices.clone(),bones:bones.clone(),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,deform:Default::default(),env_map:false,jiggle_offsets:Default::default(),source_material:Some(crate::renderer::SourceMaterialParams{normal_map:Some(normal.clone()),phong_boost:0.15,phong_exponent:32.,phong_fresnel:[0.,0.5,1.],rimlight_boost:0.,rimlight_exponent:1.,half_lambert:false,volume_bump:false})}
+                crate::renderer::Ghoul2GpuSkinning{ capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: false,mesh_key:Arc::from(format!("{path}#native{}",section.first)),vertices,indices:indices.clone(),bones:bones.clone(),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,deform:Default::default(),env_map:false,jiggle_offsets:Default::default(),source_material:Some(crate::renderer::SourceMaterialParams{normal_map:Some(normal.clone()),phong_boost:0.15,phong_exponent:32.,phong_fresnel:[0.,0.5,1.],rimlight_boost:0.,rimlight_exponent:1.,half_lambert:false,volume_bump:false, metal_rough: false})}
             })}else{None};
             let masked=definition.as_ref().and_then(|s|s.stages.get(stage)).is_some_and(|s|!s.alpha_test.is_empty());
             draws.push(DynamicModelSurface{ min_light: false, geometry_source:crate::renderer::ModelGeometrySource::Md3,authored_lighting:false,material_trace:None,entity_num,wireframe_class:DynamicWireframeClass::Entity,raster_visible:true, portal_only: false,vertices:Arc::new(tinted),indices:Arc::clone(&indices),lighting_origin:if program.as_ref().is_some_and(|p|p.unlit){None}else{Some(origin)},rt_rigid:None,ao_glm: None, rt_skinned_key:None,ghoul2_gpu:gpu,cloth_gpu: None, fx_gpu_sprites:None,texture:material.texture,alpha_mode:if masked{DynamicModelAlphaMode::Mask}else{material.blend.custom_shader_alpha_mode()},authored_glow:material.authored_glow||program.as_ref().is_some_and(|p|p.unlit)});
@@ -2695,7 +2765,7 @@ impl EntityPresenter {
             (Arc::new(vertices), md3_two_sided_indices(&surface_asset.cached_indices, two_sided))
         });
         Some(Ghoul2GpuSkinning {
-            capsule_proxy: None, skin_gore: None, foliage_wind: surface_asset.foliage_wind,
+            capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: surface_asset.foliage_wind,
             mesh_key: Arc::from(key),
             vertices: Arc::clone(vertices), indices: Arc::clone(indices),
             bones: Arc::clone(&self.static_md3_identity_bone), heat_bone: 0,
@@ -3497,7 +3567,7 @@ impl EntityPresenter {
                 if !material.tc_mods.is_empty(){for vertex in Arc::make_mut(&mut vertices){for modifier in &material.tc_mods{vertex.uv=crate::fx::draw::modified_uv(vertex.uv,vertex.position,*modifier,seconds-material.shader_time_offset);}}}
                 if definition.as_ref().is_some_and(|s|s.cull.eq_ignore_ascii_case("none")||s.cull.eq_ignore_ascii_case("twosided")){let original=indices.clone();for tri in original.chunks_exact(3){Arc::make_mut(&mut indices).extend([tri[2],tri[1],tri[0]]);}}
                 let masked=definition.as_ref().and_then(|s|s.stages.get(stage)).is_some_and(|s|!s.alpha_test.is_empty());
-                let gpu=if stage==0&&frame==0&&material.tc_mods.is_empty(){surface.gpu_vertices.as_ref().map(|gpu|crate::renderer::Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, foliage_wind: surface.foliage_wind,
+                let gpu=if stage==0&&frame==0&&material.tc_mods.is_empty(){surface.gpu_vertices.as_ref().map(|gpu|crate::renderer::Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: surface.foliage_wind,
                     mesh_key:Arc::from(format!("{}#surface{}",asset.key,surface.surface_index)),vertices:gpu.clone(),indices:indices.clone(),
                     bones:Arc::new(vec![crate::renderer::Ghoul2GpuBone{row0:[1.,0.,0.,0.],row1:[0.,1.,0.,0.],row2:[0.,0.,1.,0.]}]),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,deform:Default::default(),env_map:false,jiggle_offsets:Default::default(),source_material:surface.source_material.clone()
                 })}else{None};
@@ -3662,7 +3732,7 @@ impl EntityPresenter {
             normal.and_then(|name| self.load_texture_arc(&name, false)).map(|texture| {
                 let mut linear = (*texture).clone();
                 linear.srgb = false;
-                crate::renderer::SourceMaterialParams { normal_map: Some(Arc::new(linear)), phong_boost: 0.15, phong_exponent: 32., phong_fresnel: [0., 0.5, 1.], rimlight_boost: 0., rimlight_exponent: 1., half_lambert: false, volume_bump: false }
+                crate::renderer::SourceMaterialParams { normal_map: Some(Arc::new(linear)), phong_boost: 0.15, phong_exponent: 32., phong_fresnel: [0., 0.5, 1.], rimlight_boost: 0., rimlight_exponent: 1., half_lambert: false, volume_bump: false, metal_rough: false }
             })
         } else { None };
         let gpu_vertices = source_material.as_ref().map(|_| Arc::new(surface.vertices.iter().map(|v| crate::renderer::Ghoul2GpuVertex { position: v.position, normal: v.normal, uv: v.uv, bone_indices: [0; 4], weights: [1., 0., 0., 0.], weight_count: 1, jiggle_region: u32::MAX, jiggle_weight: 0., jiggle_slope: 0 }).collect()));
@@ -4776,6 +4846,30 @@ fn seeker_pose(
 
 fn angles_to_axis(angles: [f32; 3]) -> [[f32; 3]; 3] {
     super::jka_angles_to_axis(angles)
+}
+
+pub(in crate::cgame) const BOON_BITS: i32 = (1 << PW_FORCE_BOON)
+    | (1 << PW_FORCE_ENLIGHTENED_DARK) | (1 << PW_FORCE_ENLIGHTENED_LIGHT);
+
+/// What decides, besides the snapshot, how CG_Player's spheres are drawn.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlayerSphereOptions {
+    /// cg_renderToTextureFX.
+    pub refraction: bool,
+    /// cg_forceBoonStyle replaces the boon and enlightenment shells.
+    pub modern_boon: bool,
+    /// The player whose eyes are the camera gets the shell but no refraction.
+    pub first_person: Option<u16>,
+}
+
+/// CG_DrawPlayerSphere's shaderRGBA for the refracted copy, by shell shader.
+fn sphere_refraction_tint(shell: &str) -> ([f32; 3], f32) {
+    match shell {
+        INVULNERABILITY_SHADER => ([0.0, 1.0, 0.0], 100.0 / 255.0),
+        "powerups/ysalimarishell" => ([1.0, 1.0, 0.0], 100.0 / 255.0),
+        "powerups/endarkenmentshell" => ([100.0 / 255.0, 0.0, 0.0], 20.0 / 255.0),
+        _ => ([1.0; 3], 20.0 / 255.0),
+    }
 }
 
 /// Authored CG_Player sphere shaders and scales, keyed to snapshot powerup bits.

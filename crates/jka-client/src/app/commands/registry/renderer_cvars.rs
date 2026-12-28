@@ -1389,6 +1389,39 @@ app_cvars! {
         }]
     }
 
+    APP_R_SHITTER_SORT {
+        runtime: CvarDef::new("r_shitterSort", "", "0..1", "Shitter world draw order: 0 one merged draw per grid in map order, 1 map pieces nearest first so hidden pixels are not shaded. 1 saves GPU time but costs CPU time: it helps a slow GPU and loses FPS when the CPU is the limit. Where two surfaces meet, the seam can shift by a few pixels (16-bit depth). Live; archived; default 0.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |_app: &App| CvarValue::String(u8::from(crate::renderer::shitter_sort_enabled()).to_string()),
+            |app, value| App::cvar_set_shitter_sort(app, APP_R_SHITTER_SORT.entry.name, &value.to_string()),
+        ).with_text_setter(App::cvar_set_shitter_sort, Some(|name, value| {
+            value.trim().parse::<u8>().ok().filter(|v| *v <= 1)
+                .map(|v| v.to_string())
+                .ok_or_else(|| format!("{name}: expected 0 or 1"))
+        })),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                settings.shitter_sort = parse_bool(value).unwrap_or(settings.shitter_sort);
+            }),
+            archive: Some((37126, |state| u8::from(state.video.shitter_sort).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: [impl App {
+            fn cvar_set_shitter_sort(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let enabled = match value.trim() {
+                    "0" => false, "1" => true,
+                    _ => return Err(format!("{name}: expected 0 or 1")),
+                };
+                crate::renderer::set_shitter_sort_enabled(enabled);
+                if self.video.shitter_sort != enabled {
+                    self.video.shitter_sort = enabled;
+                    self.mark_config_dirty();
+                }
+                self.push_console_line(format!("r_shitterSort {}", u8::from(enabled)));
+                Ok(())
+            }
+        }]
+    }
+
     APP_R_COMPETITIVE_AB {
         runtime: CvarDef::new("r_competitiveAB", "", "0..2147483663", "Experimental stripped competitive renderer: 0 original; 1 no main BSP world; 2 no dynamic models; 3 no client FX; 4 hide native HUD (console retained); 5 one stage + cheap baked lightmaps + fast sky; 6 additionally omit BSP model-path props; 7 additionally stop client FX; 8 additionally omit non-water transparent world surfaces; 9 omit HUD; 10 no world preparation/drawing; 11 one-texture world (no lightmaps or fused stages); 12 flat-color world; 13 flat world without extra transparent BSP; 14 flat world without models/FX/HUD; 15 acquire/submit-only render ceiling (normal client continues). 16+ = independent skip-bitmask: mask=value-16, bits documented in competitive_ab_probes.md; e.g. 17 PVS, 24 patch LOD, 4112 no world draw, 8208 no world prep and draw. Archived; 0 and 16 are baselines.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.competitive_ab.to_string()),
@@ -4191,7 +4224,7 @@ app_cvars! {
     }
 
     APP_R_ENCODERFINISHTHREADS {
-        runtime: CvarDef::new("r_encoderFinishThreads", "", "0|1|2", "A/B finalization: 0 original encoder; 1 split world/model-post encoders finished serially; 2 finish world on a persistent worker concurrently with remaining recording/finish (default). Same-frame ordered submit. Unified MSAA1 CPU raster, no ocean/optics/RT/planar views. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+        runtime: CvarDef::new("r_encoderFinishThreads", "", "0|1|2", "A/B finalization: 0 original encoder; 1 split world/model-post encoders finished serially; 2 finish world on a persistent worker concurrently with remaining recording/finish (default). Same-frame ordered submit. CPU raster at any MSAA level, no promoted map water/optics/RT/planar views. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.encoder_finish_threads.to_string()),
             |app, value| App::cvar_set_r_encoderfinishthreads(app, APP_R_ENCODERFINISHTHREADS.entry.name, &value.to_string())
         ).with_text_setter(App::cvar_set_r_encoderfinishthreads, None),

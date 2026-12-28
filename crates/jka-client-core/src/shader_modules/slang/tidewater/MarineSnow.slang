@@ -20,7 +20,7 @@ struct WaterSurfaceParams { float amplitude; float slopeScale; float foamCoverag
 // MarineSnow.js:35-41,72-77. Compact adapter layout, not the engine's MaterialParams.
 struct SnowFlash { float3 pos; float on; float3 dir; float pad0; float3 col; float pad1; float2 cone; float2 pad2; };
 // DinurdoJK: tint.rgb from r_tidewaterSnowColor (w unused).
-struct SnowParams { float3 camPos; float snowOpacity; float box; float pad0; float pad1; float pad2; float4 tint; };
+struct SnowParams { float3 camPos; float snowOpacity; float box; float pad0; float pad1; float pad2; float4 tint; }; // tint.w: r_tidewaterDepthDarkening
 [[vk::binding(5,1)]] ConstantBuffer<SnowFlash> snowFlash;
 [[vk::binding(6,1)]] ConstantBuffer<SnowParams> snowParams;
 #include "djk_shared/tw_sky_irradiance.slang"
@@ -85,7 +85,7 @@ struct SnowOut { float4 pos:SV_Position; [[vk::location(0)]] float2 uv:TEXCOORD0
 	if ( r > 1.0 || vIn.vFade < 0.02 ) { discard; }
 	// lit by the light that reaches this depth, slightly greenish-white (organic matter)
 	let sigT = frame.waterAbsorption + frame.waterScattering;
-	let light = ( frame.sunColor * 0.1 + twPostSkyIrradiance() * 1.2 ) * exp( - sigT * vIn.vDepth );
+	let light = ( frame.sunColor * 0.1 + twPostSkyIrradiance() * 1.2 ) * exp( - sigT * vIn.vDepth * snowParams.tint.w );
 	let albedo = ( light + vIn.vTorch ) * snowParams.tint.rgb * lerp( 1.3, 0.8, r ) * snowParams.snowOpacity;
 
 

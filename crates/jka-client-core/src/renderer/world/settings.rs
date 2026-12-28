@@ -175,6 +175,7 @@ impl Renderer {
         // for the previous mod. Drop it before requesting new mod artwork.
         self.ui_ext_image_loader = None;
         self.ui_ext_image_key.clear();
+        self.ui_ext_image_overrides.clear();
         self.ui_state.extension_images.clear();
         self.ui_state.extension_shader_flags.clear();
         self.ui_state.extension_image_dimensions.clear();

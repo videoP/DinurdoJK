@@ -214,6 +214,12 @@ fn ninja_coast_host_foam(world: vec3<f32>, front: bool) -> f32 {
     let bubbles = jka_foam_noise(cm * 0.45 + vec2<f32>(t * 0.5, -t * 0.4), 74u);
     return cover * mix(0.72, 0.96, bubbles) * mix(0.8, 1.0, saturate(amount));
 }
+// Host: wake foam keeps only a quarter of the sun/sky tint. A low sun otherwise paints it
+// solid orange over sand that the map's baked light keeps neutral. White light is unchanged.
+fn ninja_wake_foam_white(lit: vec3<f32>) -> vec3<f32> {
+    let grey = 0.5 * (dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722)) + max(lit.r, max(lit.g, lit.b)));
+    return mix(lit, vec3<f32>(grey), 0.75);
+}
 fn ninja_coast_wake_coverage(world: vec3<f32>, front: bool) -> f32 {
     let options = u32(ninja_host.mesh.w + 0.5);
     if !front || (options & 4u) == 0u { return 0.0; }
@@ -620,7 +626,8 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     }
 #endif
     let layer = diffuse * ambient / 3.141592653589793 + direct.diffuse * sun * shadow + attrs.emissive;
-    let color = layer + direct.specular * sun * shadow + vol_luminance + reflected * brdf;
+    let lit_color = layer + direct.specular * sun * shadow + vol_luminance + reflected * brdf;
+    let color = mix(lit_color, ninja_wake_foam_white(lit_color), wake_foam);
     // r_ninjaCoastDebug 6..8: lit components, same fog path as the surface.
     if debug == 6u { return vec4<f32>(jka_surface_legacy_fog(apply_fog(vol_luminance,input.world),input.world),1.0); }
     if debug == 7u { return vec4<f32>(jka_surface_legacy_fog(apply_fog(layer,input.world),input.world),1.0); }

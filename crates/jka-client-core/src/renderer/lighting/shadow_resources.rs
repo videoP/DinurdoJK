@@ -176,6 +176,8 @@ pub(in crate::renderer) struct TidewaterReceiverBinding {
     fallback_view: wgpu::TextureView,
     fallback_params: wgpu::Buffer,
     views: [wgpu::TextureView; 7],
+    fish_shadow: wgpu::TextureView,
+    coral_shadow: wgpu::TextureView,
     params: wgpu::Buffer,
     samplers: [wgpu::Sampler; 3],
     generation: Option<u64>,
@@ -201,7 +203,7 @@ impl TidewaterReceiverBinding {
             mipmap_filter: wgpu::MipmapFilterMode::Linear, anisotropy_clamp: aniso,
             ..Default::default()
         });
-        Self { views: std::array::from_fn(|_| fallback_view.clone()), params: fallback_params.clone(),
+        Self { views: std::array::from_fn(|_| fallback_view.clone()), fish_shadow: fallback_view.clone(), coral_shadow: fallback_view.clone(), params: fallback_params.clone(),
             fallback_view, fallback_params, generation: None, samplers: [
                 sampler(wgpu::AddressMode::Repeat, 1), sampler(wgpu::AddressMode::ClampToEdge, 1),
                 sampler(wgpu::AddressMode::Repeat, 8),
@@ -213,26 +215,33 @@ impl TidewaterReceiverBinding {
         self.generation = generation;
         if let Some(s) = source {
             self.views = [s.waves0, s.level0, s.waves1, s.level1, s.sea_detail_noise, s.caustics_fine, s.caustics_broad].map(|v| (*v).clone());
+            self.fish_shadow = s.fish_shadow.clone();
+            self.coral_shadow = s.coral_shadow.unwrap_or(&self.fallback_view).clone();
             self.params = s.hook_params.clone();
         } else {
             self.views = std::array::from_fn(|_| self.fallback_view.clone());
+            self.fish_shadow = self.fallback_view.clone();
+            self.coral_shadow = self.fallback_view.clone();
             self.params = self.fallback_params.clone();
         }
         true
     }
     pub(in crate::renderer) fn generation(&self) -> Option<u64> { self.generation }
-    pub(in crate::renderer) fn layout_entries(base: u32) -> Vec<wgpu::BindGroupLayoutEntry> {
+    /// Eleven slots from `base`, and the fish and coral shadow maps' own.
+    pub(in crate::renderer) fn layout_entries(base: u32, shadow_maps: [u32; 2]) -> Vec<wgpu::BindGroupLayoutEntry> {
         use crate::renderer::{texture_entry, uniform_entry, sampler_entry};
         (base..base+7).map(texture_entry)
             .chain([uniform_entry(base+7, wgpu::ShaderStages::FRAGMENT)])
-            .chain((base+8..base+11).map(sampler_entry)).collect()
+            .chain((base+8..base+11).map(sampler_entry)).chain(shadow_maps.map(texture_entry)).collect()
     }
-    pub(in crate::renderer) fn entries(&self, base: u32) -> Vec<wgpu::BindGroupEntry<'_>> {
+    pub(in crate::renderer) fn entries(&self, base: u32, shadow_maps: [u32; 2]) -> Vec<wgpu::BindGroupEntry<'_>> {
         self.views.iter().enumerate().map(|(i, v)| wgpu::BindGroupEntry {
             binding: base + i as u32, resource: wgpu::BindingResource::TextureView(v),
         }).chain([wgpu::BindGroupEntry { binding: base+7, resource: self.params.as_entire_binding() }])
         .chain(self.samplers.iter().enumerate().map(|(i, s)| wgpu::BindGroupEntry {
             binding: base+8+i as u32, resource: wgpu::BindingResource::Sampler(s),
+        })).chain(shadow_maps.into_iter().zip([&self.fish_shadow, &self.coral_shadow]).map(|(binding, view)| wgpu::BindGroupEntry {
+            binding, resource: wgpu::BindingResource::TextureView(view),
         })).collect()
     }
 }

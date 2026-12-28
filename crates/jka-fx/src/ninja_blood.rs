@@ -613,6 +613,13 @@ impl BloodEvents {
         }
     }
 
+    /// A wound without a player or pain event behind it. `scale` is that of [`pain_hit_scale`].
+    pub fn note_wound(&mut self, time: i32, origin: [f32; 3], direction: [f32; 3], count: i32, scale: f32) {
+        if self.hits.len() < MAX_DROPLETS {
+            self.hits.push(BloodHit { victim: None, time, origin, direction, count, scale });
+        }
+    }
+
     pub fn note_pain(&mut self, victim: u16, time: i32, origin: [f32; 3], health: i32) {
         if self.pains.len() < MAX_DROPLETS
             && !self.pains.iter().any(|&(number, stamp, _, _)| number == victim && stamp == time)

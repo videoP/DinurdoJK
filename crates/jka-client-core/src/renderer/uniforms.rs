@@ -380,7 +380,7 @@ pub(in crate::renderer) struct PostUniform {
     pub(in crate::renderer) rain: [f32; 4], // enabled, intensity, reserved, puddle accumulation
     pub(in crate::renderer) weather_occlusion: [f32; 4], // min render X/Z, inverse heightfield extent X/Z
     pub(in crate::renderer) weather_look: [f32; 4], // scattered puddle amount, wet grade amount, high-quality water, rain reaching camera
-    pub(in crate::renderer) legacy_weather: [f32; 4], // y: space dust strength, other lanes reserved
+    pub(in crate::renderer) legacy_weather: [f32; 4], // y: space dust strength, z: model motion blur scale, w: longest motion blur in pixels, x: reserved
     pub(in crate::renderer) snow_haze: [f32; 4], // x unused (0); the rest carries output-mode values
     pub(in crate::renderer) underwater: [f32; 4], // surface Y over a submerged camera (NO_WATER_SURFACE if dry), absorption distance, promoted ocean plane Y for no-receiver fog, its square half-extent (0 = off)
     pub(in crate::renderer) cloud_foreground: [f32; 4], // blade count, promoted ocean fog centre X/Z, 1 / sky-portal scale (0 = no portal depth bound)

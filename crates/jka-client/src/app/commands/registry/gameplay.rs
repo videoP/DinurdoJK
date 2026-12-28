@@ -75,7 +75,17 @@ impl App {
 }
 
 commands! {
-    cmd_fishing ["fishing"] ("fishing [0|1|spin|tenkara|fly|release|sling|clear|test <1-24>]", "Toggle fishing, stow/equip, pick a rod, release or sling a catch, clear carried trophies, or put a chosen fish on the hook to look at it. Offline or on any server.", CommandScope::Always) |self, command| {
+    cmd_spearfishing ["spearfishing"] ("spearfishing [0|1|test <1-60>]", "Take out or stow the spear gun. Attack shoots a spear that only you see; hold it to reel the spear in. Test puts a chosen fish on the spear. Offline or on any server.", CommandScope::Always) |self, command| {
+        match command.split_whitespace().nth(1) {
+            None => self.toggle_spearfishing(),
+            Some("0") => self.stop_spearfishing(),
+            Some("1") => { if !self.spearfishing.active() { self.toggle_spearfishing(); } },
+            Some("test") => self.test_speared_fish(command.split_whitespace().nth(2).and_then(|n| n.parse().ok()).unwrap_or(1)),
+            Some(_) => self.push_console_line("Usage: spearfishing [0|1|test <1-60>]"),
+        }
+        CommandResult::Handled
+    }
+    cmd_fishing ["fishing"] ("fishing [0|1|spin|tenkara|fly|release|sling|clear|test <1-60>]", "Toggle fishing, stow/equip, pick a rod, release or sling a catch, clear carried trophies, or put a chosen fish on the hook to look at it. Offline or on any server.", CommandScope::Always) |self, command| {
         match command.split_whitespace().nth(1) {
             None => self.toggle_fishing(),
             Some("0") => { self.stop_fishing(); self.publish_transient_ui(); },
@@ -87,7 +97,7 @@ commands! {
             Some("sling") => self.fishing_catch_command(true),
             Some("clear") => self.clear_fishing_trophies(),
             Some("test") => self.test_catch(command.split_whitespace().nth(2).and_then(|n| n.parse().ok()).unwrap_or(1)),
-            _ => self.push_console_line("Usage: fishing [0|1|spin|tenkara|fly|release|sling|clear|test <1-24>]"),
+            _ => self.push_console_line("Usage: fishing [0|1|spin|tenkara|fly|release|sling|clear|test <1-60>]"),
         }
         CommandResult::Handled
     }
@@ -505,6 +515,16 @@ commands! {
             CommandResult::Handled
         } else {
             CommandResult::Unhandled
+        }
+    }
+
+    cmd_forcewheel ["forcewheel", ] ("forcewheel", "Hold bound key/button for the Force power wheel. Releasing the bind selects the highlighted power; right click or Escape cancels.", CommandScope::Always) |self, command| {
+        match command.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [_verb] => {
+                self.toggle_force_radial();
+                CommandResult::Handled
+            }
+            _ => CommandResult::Unhandled,
         }
     }
 

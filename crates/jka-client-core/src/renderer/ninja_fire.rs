@@ -134,7 +134,7 @@ fn authored_fire_plane(
 /// Lava bubble fire pops use the Burning Man 3 surface flame, fed at one joint.
 const LAVA_BURST_PRESET: FlamePreset = FlamePreset::BurningMan3;
 
-/// A Ninja fire pop at a lava bubble rupture (r_lavaBubbles, `ninja_lava`): a
+/// A Ninja fire pop at a lava bubble rupture (`ninja_lava`): a
 /// body-driven flame field emitting from one joint on the lava surface, fuel 1 for
 /// the burst and 0 while it drains; dropped once the lava side releases it.
 #[derive(Clone, Copy)]
@@ -214,7 +214,7 @@ pub(in crate::renderer) struct NinjaFireState {
     capture_failed: bool,
     /// Current lava fire pops, set by the lava encode each frame.
     lava_bursts: Vec<LavaBurst>,
-    /// r_lavaBubbles is on: keep the pop preset's GPU slot between pops.
+    /// Lava bubbles are running: keep the pop preset's GPU slot between pops.
     lava_bursts_armed: bool,
     /// Lava promotion is on and the map has lava: the pop preset's GPU and
     /// local post are prewarmed at map load and stay resident between pops.
@@ -467,7 +467,7 @@ fn player_light(effect: PlayerEffect) -> Option<PlayerLight> {
             offset_cm: [57.165394, 154.868304, 0.589683], color: [1.0, 0.0368005, 0.0],
             intensity: 25.0, radius_cm: 2000.0, exponent: 200.0,
         },
-        PlayerEffect::SmokingMan | PlayerEffect::SmokingManConstant => return None,
+        PlayerEffect::SmokingMan | PlayerEffect::SmokingManConstant | PlayerEffect::Bloodlust => return None,
     })
 }
 
@@ -542,7 +542,7 @@ impl NinjaFireState {
         self.sync_slots();
     }
 
-    /// Lava bubble fire pops for this frame (`armed`: r_lavaBubbles is on).
+    /// Lava bubble fire pops for this frame (`armed`: lava bubbles are running).
     pub(in crate::renderer) fn set_lava_bursts(&mut self, bursts: &[Option<LavaBurst>], armed: bool) {
         let same = self.lava_bursts_armed == armed
             && self.lava_bursts.len() == bursts.iter().flatten().count()
@@ -1104,8 +1104,9 @@ impl Renderer {
                 let [width_cm, height_cm, _] = gpu.desc.extent_cm;
                 for (emitter, layer) in sources(Some(&scene), &lava_bursts, preset) {
                     let pose = layer.map(|layer| &layer.pose);
+                    let bloodlust = layer.filter(|layer| layer.effect == PlayerEffect::Bloodlust);
                     let body_fuel = self.ninja_fire.players.iter().find(|fire| layer.is_some() && fire.id == emitter.id)
-                        .map_or(0.0, PlayerFire::fuel);
+                        .map_or(0.0, PlayerFire::fuel) * layer.map_or(1.0, |layer| layer.strength);
                     let lava = (emitter.source == EmitterSource::LavaBurst)
                         .then(|| lava_bursts.iter().find(|burst| burst.id == emitter.id).copied())
                         .flatten();
@@ -1212,7 +1213,7 @@ impl Renderer {
                     };
                     let plane_up = if gpu.desc.billboard_world_up { Vec3::Y } else { up };
                     let plane = authored_fire_plane(emitter.fit, preset, width_cm, height_cm);
-                    match ember_scale.zip(ember_compute).zip(ember_compute.and_then(|compute| compute.curl32.as_ref())) {
+                    match ember_scale.filter(|_| bloodlust.is_none()).zip(ember_compute).zip(ember_compute.and_then(|compute| compute.curl32.as_ref())) {
                         Some(((scale, compute), curl)) => {
                             // A promoted torch is drawn magnified; its embers follow.
                             let scale = scale * plane.width_cm / (plane.crop[0] * width_cm).max(1e-3);
@@ -1316,7 +1317,10 @@ impl Renderer {
                             draw.previous_blades_time = None;
                         }
                     }
-                    let airflow = if airflow_response && !suppress_wind {
+                    let airflow = if let Some(rage) = bloodlust {
+                        // The flame material uses z for the crimson heartbeat.
+                        [0.0, 0.0, rage.strength, 0.0]
+                    } else if airflow_response && !suppress_wind {
                         let source_velocity = pose.filter(|pose| pose.velocity.is_finite())
                             .map_or(Vec3::ZERO, |pose| pose.velocity);
                         let mut response = draw.airflow.advance((wind - source_velocity).length(), delta as f32);

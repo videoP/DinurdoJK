@@ -115,7 +115,9 @@ impl SceneDepthFog {
         let key = (attachment_format(texture.format()), texture.sample_count());
         let Some(pipeline) = self.pipeline.as_ref().filter(|ready| ready.key == key) else { return false };
         let Some((_, group)) = self.group.as_ref() else { return false };
-        let alias = (texture.format() != key.0).then(|| texture.create_view(&wgpu::TextureViewDescriptor {
+        // The texture's format does not tell the view's: the swapchain image is
+        // stored as UNORM and rendered through an sRGB view.
+        let alias = (!is_float(key.0)).then(|| texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("JKA global fog display-space alias"), format: Some(key.0), ..Default::default()
         }));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

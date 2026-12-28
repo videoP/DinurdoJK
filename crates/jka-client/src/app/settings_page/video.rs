@@ -16,7 +16,7 @@ const NATIVE_SECTIONS: &[VideoSection] = &[
     VideoSection::Effects, VideoSection::PostProcessing, VideoSection::Color, VideoSection::DebugTools,
     VideoSection::Physics, VideoSection::Sun, VideoSection::EnvironmentLooks,
     VideoSection::Clouds, VideoSection::Weather, VideoSection::Surface,
-    VideoSection::Water, VideoSection::BlueWater, VideoSection::River, VideoSection::Lava,
+    VideoSection::Water, VideoSection::BlueWater, VideoSection::River,
     VideoSection::Glass, VideoSection::Optimizations,
 ];
 
@@ -169,7 +169,6 @@ impl App {
             VideoSection::Surface => self.surface_rows(rows),
             VideoSection::Water | VideoSection::BlueWater => self.ocean_rows(rows),
             VideoSection::River => self.river_rows(rows),
-            VideoSection::Lava => self.lava_rows(rows),
             VideoSection::Glass => self.glass_rows(rows),
             VideoSection::Optimizations => self.optimization_rows(rows),
         }

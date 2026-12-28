@@ -66,14 +66,15 @@ pub(in crate::renderer) fn source_phong(material: Option<&SourceMaterialParams>)
 }
 
 /// `SkinDraw::source_fresnel`: packed `$phongfresnelranges` plus the
-/// `$halflambert` (1) and `volume_bump` (2) flags in w.
+/// `$halflambert` (1), `volume_bump` (2) and `metal_rough` (4) flags in w.
 pub(in crate::renderer) fn source_fresnel(material: Option<&SourceMaterialParams>) -> [f32; 4] {
     material.map_or([0.0; 4], |material| {
         [
             material.phong_fresnel[0],
             material.phong_fresnel[1],
             material.phong_fresnel[2],
-            f32::from(u8::from(material.half_lambert) | u8::from(material.volume_bump) << 1),
+            f32::from(u8::from(material.half_lambert) | u8::from(material.volume_bump) << 1
+                | u8::from(material.metal_rough) << 2),
         ]
     })
 }
@@ -871,6 +872,12 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) skin_instance_entities: Vec<u16>,
     /// DLSS active: entity prepass writes motion vectors (see motion.rs).
     pub(in crate::renderer) object_motion: bool,
+    /// r_motionBlur active: skinned models write motion vectors the blur can
+    /// tell from the world's (motion.rs).
+    pub(in crate::renderer) object_blur: bool,
+    /// This frame starts a new motion sample; other frames repeat the last.
+    pub(in crate::renderer) object_motion_advance: bool,
+    pub(in crate::renderer) speed_smear: super::speed_smear::SpeedSmear,
     /// This frame's misc_model_static billboards (RenderSnapshot::static_impostors) and their instanced pass.
     pub(in crate::renderer) static_impostor_frame: Option<Arc<crate::renderer::StaticImpostorFrame>>,
     pub(in crate::renderer) static_impostors: Option<super::static_impostors::StaticImpostorPass>,
@@ -934,4 +941,6 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     // hundreds of times in crowd scenes. Cleared every frame so allocator
     // pointer reuse can never alias an older TextureData.
     pub(in crate::renderer) frame_texture_keys: HashMap<(usize, usize), Arc<str>>,
+    /// Latched `r_picmip` for the authored fishing fish maps.
+    pub(in crate::renderer) fish_picmip: u32,
 }

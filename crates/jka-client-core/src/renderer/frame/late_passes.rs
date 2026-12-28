@@ -251,6 +251,7 @@ impl Renderer {
             self.cull_diagnostics_readback.submit();
         }
         self.ocean_visibility.submit();
+        self.sky_visibility.submit();
     }
 
     /// Print the validation result of the first diagnostic frame.

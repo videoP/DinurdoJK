@@ -7,15 +7,8 @@ impl App {
         self.publish_ui();
     }
     pub(in crate::app) fn commit_river_defaults(&mut self, s: crate::river_settings::Settings) {
-        if s.underwater_optics != self.video.river_settings.underwater_optics {
-            let _ = self.set_console_cvar("r_riverUnderwaterOptics", &s.underwater_optics.to_string());
-        }
         if s.foam_minimum_depth != self.video.river_settings.foam_minimum_depth {
             let _ = self.set_console_cvar("r_riverFoamMinimumDepth", &s.foam_minimum_depth.to_string());
-        }
-        if s.underwater_color != self.video.river_settings.underwater_color {
-            let c = s.underwater_color;
-            let _ = self.set_console_cvar("r_riverUnderwaterColor", &format!("{} {} {}", c[0], c[1], c[2]));
         }
         if s.underwater_visibility != self.video.river_settings.underwater_visibility {
             let _ = self.set_console_cvar("r_riverUnderwaterVisibility", &s.underwater_visibility.to_string());

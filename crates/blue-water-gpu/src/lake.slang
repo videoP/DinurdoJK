@@ -270,7 +270,7 @@ float jka_host_foam_coverageAt(float2 cm, float t);
 float jka_host_foam_coverage(float4 at, float second, float2 cm, float amount, float t);
 float jka_lake_broken_foam(float2 cm, float2 uv, float foam, float t);
 float4 jka_lake_ninja_wake(float2 world);
-float2 lake_wake(float2 world);
+float4 lake_wake(float2 world);
 float2 source_water_amounts();
 float3 source_water_coast_sample(float2 uv, float2 gx, float2 gy, bool loaded);
 float3 source_water_normal(float2 world, bool beneath, float2 ninja);
@@ -926,12 +926,12 @@ if (jka_ninja_lake.window.w < 0.5) { return float4(0.0); }
     let fade = smoothstep(0.0, 0.1, edge);
     return float4(w.x, -w.y, jka_lake_broken_foam(cm, uv, w.z, camera.time), 0.0) * fade;
 }
-float2 lake_wake(float2 world) {
-if (lake.ripples.w < 0.0) { return float2(0.0); }
+float4 lake_wake(float2 world) {
+if (lake.ripples.w < 0.0) { return float4(0.0); }
     let ripple_uv = (world-lake.ripples.xy)*lake.ripples.z;
-    if (any(ripple_uv <= float2(0.0)) || any(ripple_uv >= float2(1.0))) { return float2(0.0); }
+    if (any(ripple_uv <= float2(0.0)) || any(ripple_uv >= float2(1.0))) { return float4(0.0); }
     let edge = min(min(ripple_uv.x,1.0-ripple_uv.x),min(ripple_uv.y,1.0-ripple_uv.y));
-    return textureSampleLevel(lake_wake_atlas,mask_sampler,ripple_uv,int(lake.ripples.w),0.0).rg
+    return textureSampleLevel(lake_wake_atlas,mask_sampler,ripple_uv,int(lake.ripples.w),0.0)
         * smoothstep(0.0,0.08,edge);
 }
 float2 source_water_amounts() {
@@ -971,8 +971,7 @@ let oriented = lake.wind.w > 0.5;
     }
     
     let relief = jka_lake_surface(world).yz;
-    let wake = lake_wake(world) + ninja;
-    return float3(n.xy - relief + wake, n.z);
+    return float3(n.xy - relief + ninja, n.z);
 }
 float source_water_fog(float below, float3 ray) {
 let path = below * length(ray) / max(abs(ray.y), 1e-3);
@@ -1000,94 +999,27 @@ if (lake.reflection.y > 1.5 && lake.reflection.x >= 0.0) {
     return jka_lake_reflection(world, up, fallback);
 }
 // r_underwaterReflections (lake.underwater.y). HL2's $bottommaterial only refracts; still water seen
-// from below also mirrors what is under it, fully past Snell's window (48.6 degrees). The marched
-// ray heads down through the opaque depth copy; what it misses is the water's own color.
-static const float SOURCE_MIRROR_RANGE = 60.0;
-float2 source_mirror_uv(float3 p, out float ray_depth) {
-    let clip = mul(float4(p, 1.0), camera.view_projection);
-    ray_depth = -(mul(float4(p, 1.0), camera.view)).z;
-    return clip.xy / max(clip.w, 1e-4) * float2(0.5, -0.5) + float2(0.5);
-}
-float source_mirror_depth(float2 uv) {
-    let pixel = clamp(int2(uv * camera.viewport.xy), int2(0), int2(camera.viewport.xy) - 1);
-    let depth = textureLoad(scene_depth, pixel, 0);
-    return djk_select(1e9, view_depth(depth), depth > 0.0);
-}
-// What a ray that leaves the screen meets: unseen, so the average of the submerged scene around the
-// edge it left by, through that much water. Where nothing submerged is seen there, a dim bed at the
-// pool's own depth: endless water would glow brighter than anything in it.
-float3 source_mirror_offscreen(float3 world, float3 ray, float2 uv) {
+// from below also mirrors what is under it, fully past Snell's window (48.6 degrees). Traced off the flat
+// plane at half resolution (under_mirror.rs).
+[[vk::binding(29, 1)]] Texture2D<float4> under_mirror : register(t29, space1);          // color * weight, weight
+[[vk::binding(30, 1)]] Texture2D<float4> under_mirror_distance : register(t30, space1); // metres
+// `ray`: the wave's reflected ray. It ends as far off as the flat water's does, and what is seen there is what
+// the flat water shows where that point's mirror image lies.
+float3 source_water_mirror(float3 world, float3 ray, float2 screen) {
     let water = lake.deep_color.rgb;
+    // Where nothing submerged is seen, a dim bed at the pool's own depth: endless water would glow brighter
+    // than anything in it.
     let bed_distance = lake.underwater.z / max(-ray.y, 1e-3);
     let unseen = djk_select(water, lerp(water * 0.25, water,
         source_water_fog_mix(bed_distance / max(lake.transmission.w, 0.001))), lake.underwater.z > 0.0);
-    let center = clamp(uv, float2(0.07), float2(0.93));
-    var sum = float3(0.0);
-    for (var i = 0; i < 9; i += 1) {
-        let at = center + float2(float(i % 3) - 1.0, float(i / 3) - 1.0) * float2(0.05);
-        let pixel = clamp(int2(at * camera.viewport.xy), int2(0), int2(camera.viewport.xy) - 1);
-        let depth = textureLoad(scene_depth, pixel, 0);
-        var color = unseen;
-        if (depth > 0.0) {
-            let seen_h = mul(float4(at * float2(2.0, -2.0) + float2(-1.0, 1.0), depth, 1.0), camera.inverse_view_projection);
-            let seen = seen_h.xyz / seen_h.w;
-            if (seen.y < world.y) {
-                let fog = source_water_fog_mix(length(seen - world) / max(lake.transmission.w, 0.001));
-                color = lerp(textureLoad(scene_color, pixel, 0).rgb, water, fog);
-            }
-        }
-        sum += color;
-    }
-    return sum / 9.0;
-}
-// `ripple`: HL2's screen shift, so the mirror wobbles as the rest of its surface does.
-float3 source_water_mirror(float3 world, float3 ray, float2 screen, float2 ripple) {
-    let toward = (mul(float4(ray, 0.0), camera.view)).z;
-    var a = 0.0;
-    var b = 0.0;
-    var hit = false;
-    var z = 0.0;
+    let flat_distance = under_mirror_distance.SampleLevel(mask_sampler, screen, 0.0).x;
+    let image = mul(float4(world + float3(ray.x, -ray.y, ray.z) * flat_distance, 1.0), camera.view_projection);
     var uv = screen;
-    for (var i = 1; i <= 20; i += 1) {
-        a = b;
-        let f = float(i) / 20.0;
-        b = f * f * SOURCE_MIRROR_RANGE;
-        let next = source_mirror_uv(world + ray * b, z);
-        if (z < 0.05) { break; }
-        uv = next;
-        if (any(uv < float2(0.0)) || any(uv > float2(1.0))) { break; }
-        let behind = z - source_mirror_depth(uv);
-        // Behind what is visible there, but not far behind it (the ray passes behind a player).
-        // Rays back toward the camera could only meet the unseen backs of things.
-        if (toward < 0.5 && behind > 0.0 && behind < max((b - a) * 1.3, 0.3)) { hit = true; break; }
-    }
-    var weight = 0.0;
-    var color = float3(0.0);
-    if (hit) {
-        for (var k = 0; k < 5; k += 1) {
-            let m = (a + b) * 0.5;
-            let at = source_mirror_uv(world + ray * m, z);
-            if (z > source_mirror_depth(at)) { b = m; } else { a = m; }
-        }
-        uv = source_mirror_uv(world + ray * b, z);
-        let gap = abs(z - source_mirror_depth(uv));
-        let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-        weight = (1.0 - smoothstep(max(b * 0.02, 0.15), max(b * 0.04, 0.3), gap))
-            * smoothstep(0.0, 0.12, edge) * (1.0 - smoothstep(0.1, 0.5, toward));
-        let size = int2(camera.viewport.xy);
-        var pixel = clamp(int2(uv * camera.viewport.xy), int2(0), size - 1);
-        let shifted_uv = clamp(uv + ripple, float2(0.0), float2(1.0));
-        let shifted = clamp(int2(shifted_uv * camera.viewport.xy), int2(0), size - 1);
-        let depth = textureLoad(scene_depth, shifted, 0);
-        if (depth > 0.0) {
-            let seen_h = mul(float4(shifted_uv * float2(2.0, -2.0) + float2(-1.0, 1.0), depth, 1.0), camera.inverse_view_projection);
-            if (seen_h.y / seen_h.w < world.y) { pixel = shifted; }
-        }
-        color = lerp(textureLoad(scene_color, pixel, 0).rgb, lake.deep_color.rgb,
-            source_water_fog_mix(b / max(lake.transmission.w, 0.001)));
-        if (weight > 0.99) { return color; }
-    }
-    return lerp(source_mirror_offscreen(world, ray, uv), color, weight);
+    if (image.w > 1e-3) { uv = clamp(image.xy / image.w * float2(0.5, -0.5) + 0.5, float2(0.001), float2(0.999)); }
+    let seen = under_mirror.SampleLevel(mask_sampler, uv, 0.0);
+    let away = under_mirror_distance.SampleLevel(mask_sampler, uv, 0.0).x;
+    let color = lerp(seen.rgb / max(seen.a, 1e-3), water, source_water_fog_mix(away / max(lake.transmission.w, 0.001)));
+    return lerp(unseen, color, seen.a);
 }
 // Unpolarized Fresnel from water into air; 1 past the critical angle.
 float source_water_beneath_fresnel(float cosine) {
@@ -1132,7 +1064,7 @@ let size = int2(textureDimensions(scene_depth));
         if (fresnel > 0.02) {
             var mirrored = reflect(ray, up);
             mirrored.y = min(mirrored.y, -0.005);
-            color = lerp(color, source_water_mirror(input.world, normalize(mirrored), uv, n.xy * amount * 0.5), fresnel);
+            color = lerp(color, source_water_mirror(input.world, normalize(mirrored), uv), fresnel);
         }
     }
     return float4(color, 1.0);
@@ -1145,7 +1077,10 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     
     var ninja = jka_lake_ninja_wake(input.world.xz);
     ninja.z = max(ninja.z, jka_lake_host_foam(input.world.xz));
-    let n = source_water_normal(input.world.xz, source_beneath, ninja.xy);
+    // RG holds actor wakes. BA holds rain, including when actor wakes are off.
+    let wake = lake_wake(input.world.xz);
+    let rain_slope = wake.ba;
+    let n = source_water_normal(input.world.xz, source_beneath, ninja.xy + wake.rg + rain_slope);
     if (source_beneath) {
         return source_water_beneath(input, n);
     }
@@ -1220,8 +1155,14 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     
     let n_dot_v = saturate(dot(view, float3(n.x, n.z, n.y)));
     let grazing = pow(1.0 - n_dot_v, 5.0);
-    let fresnel = grazing * saturate((fog - 0.05) * 20.0);
+    // A deep pool seen from above has nearly constant transmission and almost
+    // zero grazing reflection. Let the ripple crests catch a little sky there.
+    let crest = smoothstep(0.012, 0.28, length(rain_slope));
+    let fresnel = lerp(grazing * saturate((fog - 0.05) * 20.0), 1.0, 0.14 * crest);
     var water = lerp(refraction, reflection, fresnel);
+    let towards_light = sky_env.light_direction.xz;
+    let relief = dot(rain_slope, towards_light) / max(0.3, length(towards_light));
+    water *= 1.0 + clamp(1.4 * relief, -0.32, 0.32);
     
     
     
@@ -1236,7 +1177,10 @@ if (!jka_water_contains(input.world.xz)) { discard; }
         let admission = jka_water_sky_admission(input.world.xz);
         let daylight = env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0)) * admission;
         let foam_light = (daylight + sun_radiance * max(dot(up, sun_direction), 0.0) * lit) * (1.0 / PI);
-        water = lerp(water, foam_light, saturate(ninja.z));
+        // Wake foam keeps only a quarter of the sun/sky tint (ninja_wake_foam_white in Coast).
+        let foam_grey = 0.5 * (dot(foam_light, float3(0.2126, 0.7152, 0.0722))
+            + max(foam_light.r, max(foam_light.g, foam_light.b)));
+        water = lerp(water, lerp(foam_light, float3(foam_grey), 0.75), saturate(ninja.z));
     }
     if (lake.offset.z > 0.5) { water = aerial_apply(water, input.world); }
     // The ungraded map shows through what the fog, the mirror and the foam leave of the refraction.

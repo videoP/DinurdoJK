@@ -47,6 +47,16 @@ uint indices[36] = {
     let world = blood.cloud_centre.xyz + corners[indices[vertex]] * blood.cloud_shape.xyx;
     return djk_make_BloodVertex(mul(float4(world, 1.0), blood.view_proj), float2(0.0), world);
 }
+#ifdef DJK_MARINE_INK
+// FX_Smoke_D is an 8x8 sequence. Clamp inside the tile for bilinear filtering.
+float ink_density(float2 uv, float frame) {
+    let row = floor(frame / 8.0);
+    let tile = float2(frame - row * 8.0, row);
+    let inset = 0.5 / 256.0;
+    let st = (tile + clamp(uv, float2(inset), float2(1.0 - inset))) / 8.0;
+    return textureSampleLevel(blood_velocity_density, blood_clamp, st, 0.0).r;
+}
+#endif
 [shader("fragment")]
 BloodCloudFragment blood_cloud_fragment(BloodVertex input) {
 let eye = blood.eye.xyz;
@@ -89,7 +99,13 @@ let eye = blood.eye.xyz;
         let curl = float2(sin(3.5 * unit.y + age * 2.0), sin(5.0 * unit.y - age * 3.0))
             * unit.y * lerp(0.018, 0.042, age);
         let uv = float2(0.5) + section * blood.cloud_shape.zw / expansion + curl;
+#ifdef DJK_MARINE_INK
+        let frame = floor(blood.liquid.z);
+        let density = lerp(ink_density(uv, frame), ink_density(uv, min(frame + 1.0, 63.0)),
+                           blood.liquid.z - frame) * blood.liquid.w;
+#else
         let density = max(textureSampleLevel(blood_velocity_density, blood_clamp, uv, 0.0).b, 0.0);
+#endif
         let fade_at_surface = smoothstep(0.0, 2.0, waterline - world.y);
         let amount = density * edge * edge * fade_at_surface * step;
         if (amount > 0.001) { first = min(first, t); }
@@ -101,6 +117,7 @@ let eye = blood.eye.xyz;
     let clip = mul(float4(eye + first * ray, 1.0), blood.view_proj);
     return djk_make_BloodCloudFragment(float4(blood.pigment.rgb * light, opacity), clamp(clip.z / clip.w, 0.0, 1.0));
 }
+#ifndef DJK_MARINE_INK
 [shader("fragment")]
 float4 blood_fragment(BloodVertex input, bool front : SV_IsFrontFace) : SV_Target0 {
 if (blood.liquid.y > 0.0) {
@@ -167,3 +184,4 @@ if (blood.liquid.y > 0.0) {
     }
     return float4(color, opacity);
 }
+#endif

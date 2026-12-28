@@ -9,6 +9,7 @@ pub mod jk2_retail;
 pub mod layout;
 pub mod movement;
 pub mod notices;
+pub mod powerups;
 pub mod scores;
 pub mod team;
 pub mod siege;

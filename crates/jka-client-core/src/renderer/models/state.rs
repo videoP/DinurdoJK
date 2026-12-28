@@ -36,6 +36,9 @@ struct LightingInputs<'a> {
     water_caustics: &'a crate::renderer::lighting::water_caustics::WaterCausticsBinding,
 }
 
+/// Label prefix of the authored fish maps, the only model images `r_picmip` applies to.
+const FISH_TEXTURES: &str = "textures/fish/";
+
 impl LightingInputs<'_> {
     fn bind_group(
         &self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout,
@@ -65,7 +68,7 @@ impl LightingInputs<'_> {
                 wgpu::BindGroupEntry { binding: 13,
                     resource: wgpu::BindingResource::Sampler(self.cloud_sampler) },
                 wgpu::BindGroupEntry { binding: 14, resource: self.cloud_uniform.as_entire_binding() },
-            ].into_iter().chain(self.tidewater_receiver.entries(15)).chain(self.water_caustics.entries(26)).collect::<Vec<_>>(),
+            ].into_iter().chain(self.tidewater_receiver.entries(15, [31, 32])).chain(self.water_caustics.entries(26)).collect::<Vec<_>>(),
         })
     }
 }
@@ -113,7 +116,7 @@ impl DynamicModelRenderer {
                 texture_entry(12),
                 sampler_entry(13),
                 uniform_entry(14, wgpu::ShaderStages::FRAGMENT),
-            ].into_iter().chain(crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding::layout_entries(15))
+            ].into_iter().chain(crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding::layout_entries(15, [31, 32]))
                 // Reflected water light (model_lighting_resources.slang).
                 .chain(crate::renderer::lighting::water_caustics::WaterCausticsBinding::layout_entries(26, wgpu::ShaderStages::FRAGMENT)).collect::<Vec<_>>(),
         });
@@ -416,7 +419,7 @@ impl DynamicModelRenderer {
                     &shader,
                     md3_vertex_layout.clone(),
                     false,
-                    None,
+                    crate::renderer::world::pipelines::PrepassMotion::None,
                     "JKA dynamic model depth prepass pipeline",
                 ),
                 &|| create_entity_prepass_pipeline(
@@ -425,7 +428,7 @@ impl DynamicModelRenderer {
                     &shader,
                     md3_vertex_layout.clone(),
                     true,
-                    None,
+                    crate::renderer::world::pipelines::PrepassMotion::None,
                     "JKA dynamic model alpha-test depth prepass pipeline",
                 ),
                 &|| create_entity_prepass_pipeline(
@@ -434,7 +437,7 @@ impl DynamicModelRenderer {
                     &skin_shader,
                     skin_vertex_layout.clone(),
                     false,
-                    None,
+                    crate::renderer::world::pipelines::PrepassMotion::None,
                     "JKA Ghoul2 GPU skin depth prepass pipeline",
                 ),
                 &|| create_entity_prepass_pipeline(
@@ -443,7 +446,7 @@ impl DynamicModelRenderer {
                     &skin_shader,
                     skin_vertex_layout.clone(),
                     true,
-                    None,
+                    crate::renderer::world::pipelines::PrepassMotion::None,
                     "JKA Ghoul2 GPU skin alpha-test depth prepass pipeline",
                 ),
                 &|| create_entity_rain_prepass_pipeline(
@@ -632,6 +635,9 @@ impl DynamicModelRenderer {
             skin_gore_gpu: None,
             skin_instance_entities: Vec::new(),
             object_motion: false,
+            object_blur: false,
+            object_motion_advance: true,
+            speed_smear: Default::default(),
             static_impostor_frame: None,
             static_impostors: None,
             static_prop_frame: None,
@@ -682,6 +688,7 @@ impl DynamicModelRenderer {
             cloth_gpu: Default::default(),
             rt_prepared: false,
             frame_texture_keys: HashMap::new(),
+            fish_picmip: 0,
             image_cache,
         }
     }
@@ -1108,12 +1115,14 @@ impl DynamicModelRenderer {
         if let Entry::Vacant(entry) = self.textures.entry(Arc::clone(&key)) {
             let binding_id = self.next_texture_binding_id;
             self.next_texture_binding_id += 1;
-            let image = if brightness.overrides_output() { upload_texture(device, queue, texture) }
-                else { crate::renderer::textures::upload_cached_texture(&self.image_cache, texture) };
+            // The fishing fish share the reef fish's `textures/` maps, so they follow `r_picmip` too.
+            let picmip = if texture.label.starts_with(FISH_TEXTURES) { self.fish_picmip } else { 0 };
+            let image = if brightness.overrides_output() { crate::renderer::textures::upload_texture_picmip(device, queue, texture, picmip) }
+                else { crate::renderer::textures::upload_cached_texture_picmip(&self.image_cache, texture, picmip) };
             brightness.register(&image._texture);
             // Deliberately not registered with baked brightness: a normal map is
             // data, not colour, and `register` already skips non-sRGB textures.
-            let normal_image = normal_map.map(|normal| crate::renderer::textures::upload_cached_texture(&self.image_cache, normal));
+            let normal_image = normal_map.map(|normal| crate::renderer::textures::upload_cached_texture_picmip(&self.image_cache, normal, picmip));
             let sampler = if texture.clamp {
                 &self.clamp_sampler
             } else {
@@ -1155,6 +1164,14 @@ impl DynamicModelRenderer {
         self.frame_texture_keys
             .insert(pointer_key, Arc::clone(&key));
         Some(key)
+    }
+
+    /// At map install: drop the fish images made with another `r_picmip`.
+    pub(in crate::renderer) fn set_fish_picmip(&mut self, picmip: u32) {
+        if self.fish_picmip == picmip { return; }
+        self.fish_picmip = picmip;
+        self.textures.retain(|key, _| !key.starts_with(FISH_TEXTURES));
+        self.frame_texture_keys.clear();
     }
 
     /// Rebind only on map installation/removal. Reuse model albedo/normal GPU

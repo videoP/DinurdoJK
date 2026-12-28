@@ -670,8 +670,9 @@ impl super::Renderer {
             }
             self.river_ninja_textures = Some(loaded.ok());
         }
-        // The Source underwater view's overlay warp uses the lakes' coast normal, loaded once on first use.
-        if has_rivers && copyable && self.live_rivers.iter().any(LiveRiver::uses_source_underwater)
+        // The underwater shimmer scrolls the lakes' water normal, loaded once on first use.
+        let shimmer = if self.tidewater_underwater_effects() { self.ocean_settings.tidewater.shimmer } else { 0.0 };
+        if has_rivers && copyable && shimmer > 0.0 && self.live_rivers.iter().any(LiveRiver::is_water)
             && !self.river_surface.as_ref().is_some_and(RiverSurface::overlay_ready) {
             if let (Some(normals), Some(surface)) = (self.source_water_normal_view(), self.river_surface.as_mut()) {
                 surface.set_overlay_normals(&self.device, &normals);
@@ -751,10 +752,14 @@ impl super::Renderer {
             if ninja_requested {
                 view.right[3] = ninja_game_seconds.unwrap_or(clock) as f32;
             }
-            view.up[3] = f32::from(self.river_surface.as_ref().is_some_and(RiverSurface::overlay_ready));
+            view.up[3] = f32::from(self.tidewater_underwater_effects());
             let (absorption, scattering) = crate::ocean::tidewater::medium(&self.ocean_settings);
             view.tidewater_absorption[..3].copy_from_slice(&absorption);
             view.tidewater_scattering[..3].copy_from_slice(&scattering);
+            if self.river_surface.as_ref().is_some_and(RiverSurface::overlay_ready) {
+                view.tidewater_absorption[3] = shimmer * crate::ocean::water_medium::SHIMMER_UNIT;
+            }
+            view.tidewater_scattering[3] = self.ocean_settings.tidewater.shimmer_distance * 30.48;
             // Bed clamp, vertex half (not Unreal; River menu A/B).
             view.time[3] = if crate::river_runtime::bed_clamp() { 1.0 } else { 0.0 };
             // Render-only material LOD. Shared by the base, composite, and far draws.

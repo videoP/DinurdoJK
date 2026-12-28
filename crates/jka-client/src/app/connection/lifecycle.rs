@@ -185,6 +185,7 @@ impl App {
     fn reset_disconnected_session_state(&mut self) {
         self.fishing.reset_trophies();
         self.fishing.stop();
+        self.spearfishing.reset();
         self.remote_fishing=Default::default();
         self.fishing_context_keys.clear();
         if let Some(mut net) = self.net.take() {

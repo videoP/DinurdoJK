@@ -31,25 +31,30 @@ use wgpu::util::DeviceExt;
 pub const CREST_METRES: f32 = 4.0;
 // Frame.js:50-52, AppUI.js:83-84. UI colors are normalized linear RGB,
 // not baked radiance or gamma-encoded coefficients.
-const BASE_ABSORPTION: [f64; 3] = [0.42, 0.075, 0.035];
 const BASE_SCATTERING: [f64; 3] = [0.012, 0.018, 0.024];
-// exp(-5 * BASE_ABSORPTION): transmission through five metres at clarity 1.
-const DEFAULT_WATER_COLOR: [f32; 3] = [0.12245643, 0.6872893, 0.83945704];
+// Upstream's transmission through five metres at clarity 1: exp(-5 * [0.42, 0.075, 0.035]).
+const UPSTREAM_WATER_COLOR: [f32; 3] = [0.12245643, 0.6872893, 0.83945704];
+/// Share of the upstream or source-shader saturation that the water and crest colors keep.
+const COLOR_SATURATION: f32 = 0.4;
+const DEFAULT_WATER_COLOR: [f32; 3] = soften(UPSTREAM_WATER_COLOR);
 const DEFAULT_SCATTERING_COLOR: [f32; 3] = [0.12, 0.18, 0.24];
 // WaterMaterial.js:523 (the 0.06 multiplier remains in the shader).
-const DEFAULT_CREST_COLOR: [f32; 3] = [0.12, 0.55, 0.45];
+const DEFAULT_CREST_COLOR: [f32; 3] = soften([0.12, 0.55, 0.45]);
+
+/// Pull the lower channels toward the peak: same hue and brightness, less saturated.
+const fn soften(color: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = color;
+    let peak = if r > g { r } else { g };
+    let peak = if peak > b { peak } else { b };
+    [peak - (peak - r) * COLOR_SATURATION, peak - (peak - g) * COLOR_SATURATION, peak - (peak - b) * COLOR_SATURATION]
+}
 
 /// The same optical coefficients feed every Frame and the CPU depth cutoff.
 fn optical_coefficients(clarity: f32, water_color: [f32; 3], scattering_color: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let k = 1.0 / f64::from(clarity).max(0.2);
     let absorption = std::array::from_fn(|i| {
-        // Keep the exact upstream default, avoiding a roundtrip through f32 RGB.
-        let base = if water_color[i] == DEFAULT_WATER_COLOR[i] {
-            BASE_ABSORPTION[i]
-        } else {
-            // Black maps to 1/m absorption rather than log(0).
-            -f64::from(water_color[i]).max((-5.0f64).exp()).ln() / 5.0
-        };
+        // Black maps to 1/m absorption rather than log(0).
+        let base = -f64::from(water_color[i]).max((-5.0f64).exp()).ln() / 5.0;
         (base * (0.6 + 0.4 * k)) as f32
     });
     let scattering = std::array::from_fn(|i| {
@@ -128,6 +133,18 @@ pub struct TidewaterSettings {
     pub crest_color: [f32; 3],
     /// Strength of underwater sun shafts (0 disables their pass, 1 = upstream).
     pub shafts_strength: f32,
+    /// r_tidewaterMurk: drifting haze under water, 0 even.
+    pub murk: f32,
+    /// r_tidewaterDepthDarkening: how fast sunlight fades with depth on what is under water,
+    /// over the water colour's own rate. 0 off: the map's own depth fades draw again.
+    pub depth_darkening: f32,
+    /// r_tidewaterShimmer: the wobble and blur under water, in units of `water_medium::SHIMMER_UNIT`.
+    /// Shared by every water with Tidewater's underwater view.
+    pub shimmer: f32,
+    /// Feet from the eye where the shimmer is full; clear in the nearer half. 0 = everywhere.
+    pub shimmer_distance: f32,
+    /// r_tidewaterDistortion: how far the waves bend what is above them, seen from below; 0 off.
+    pub distortion: f32,
     /// r_tidewaterPonlaiSea: shade the Tidewater surface with Ponlai's Water.ts lighting
     /// (reflection lobe, horizon band, Beckmann glint, Lee et al. water body).
     pub ponlai_sea: bool,
@@ -138,11 +155,19 @@ pub struct TidewaterSettings {
     /// r_tidewaterDiveLamp: camera dive lamp strength while submerged (0 off,
     /// 1 = GLSL Studies ribbed-wreck torch). `renderer/dive_lamp.rs`.
     pub dive_lamp: f32,
+    /// r_tidewaterDiveLampColor: the lamp's light (linear RGB); the default is the study's warm torch.
+    pub dive_lamp_color: [f32; 3],
     /// r_tidewaterDiveLampRange: dive lamp reach in metres.
     pub dive_lamp_range: f32,
     /// r_tidewaterDiveLampCone: beam edge, degrees from the view axis (full strength
     /// inside 40% of it).
     pub dive_lamp_cone: f32,
+    /// r_tidewaterSaberLightRange: reach of a saber's dynamic light while the blade is under
+    /// Tidewater water, times the stock radius.
+    pub saber_light_range: f32,
+    /// r_tidewaterUnderwaterTonemap: r_tonemap's curve on the view under water, 0 off to 1 full.
+    /// Needs neither r_hdr nor r_tonemap.
+    pub underwater_tonemap: f32,
     /// r_tidewaterBreakDetail: CDLOD levels added below LOD 0 over ShoreBreak's
     /// break zone (0 none, 1 = 2x the regular ocean's density at any distance).
     pub break_detail: u8,
@@ -178,12 +203,14 @@ pub fn ice_light(frozen: f32) -> f32 {
     if frozen > 0.0 { ICE_LIGHT } else { 1.0 }
 }
 
-pub const DEFAULT_SNOW_COLOR: [f32; 3] = [0.9, 1.0, 0.95];
+pub const DEFAULT_SNOW_COLOR: [f32; 3] = [0.21, 0.21, 0.21];
 
 pub const AB_NO_LIGHTING: u16 = 1;
 pub const AB_NO_HORIZON: u16 = 2;
 pub const AB_NO_SEABED: u16 = 4;
 pub const AB_NO_WATERLINE: u16 = 8;
+pub const AB_NO_SNOW: u16 = 64;
+pub const AB_NO_LENS: u16 = 256;
 /// The 4 m caustics as upstream draws them, without the sort (`LightingResources::encode`).
 pub const AB_PLAIN_CAUSTICS: u16 = 16;
 // ShoreBreak cost attribution (diagnostic; each bit changes the look).
@@ -203,8 +230,8 @@ impl Default for TidewaterSettings {
     fn default() -> Self {
         Self { shore_break: true, shore_strength: 1.0, shore_full_sea: false, fetch: 120.0, whitecaps: 0.5, slicks: 0.3, map_authoring: true, source_hints: true, ab: 0, lod_range_factor: 2.5, lod_wave_height: true,
             water_color: DEFAULT_WATER_COLOR, scattering_color: DEFAULT_SCATTERING_COLOR,
-            crest_color: DEFAULT_CREST_COLOR, shafts_strength: 1.0, ponlai_sea: false, snow_density: 1.0, snow_color: DEFAULT_SNOW_COLOR,
-            dive_lamp: 1.0, dive_lamp_range: 8.0, dive_lamp_cone: 32.5, break_detail: 1, fft_rate: 48.0, frozen: 0.0, floe_scale: 3.0, ninja_wake: true, ninja_wake_height: 4.0 }
+            crest_color: DEFAULT_CREST_COLOR, shafts_strength: 0.5, murk: 1.0, depth_darkening: 1.0, shimmer: 1.0, shimmer_distance: 30.0, distortion: 1.0, ponlai_sea: false, snow_density: 1.0, snow_color: DEFAULT_SNOW_COLOR,
+            dive_lamp: 1.0, dive_lamp_color: [1.0, 0.77, 0.58], dive_lamp_range: 8.0, dive_lamp_cone: 32.5, saber_light_range: 1.0, underwater_tonemap: 1.0, break_detail: 1, fft_rate: 48.0, frozen: 0.0, floe_scale: 3.0, ninja_wake: true, ninja_wake_height: 4.0 }
     }
 }
 
@@ -244,9 +271,9 @@ fn pool_colors(shared: &super::OceanSettings, source: &super::appearance::Promot
     };
     // Explicit picker overrides win independently. Resetting a picker to
     // its default re-enables its per-source cue, as for Lake's fog color.
-    if colors.water == DEFAULT_WATER_COLOR { colors.water = recolor(DEFAULT_WATER_COLOR); }
+    if colors.water == DEFAULT_WATER_COLOR { colors.water = soften(recolor(DEFAULT_WATER_COLOR)); }
     if colors.scattering == DEFAULT_SCATTERING_COLOR { colors.scattering = recolor(DEFAULT_SCATTERING_COLOR); }
-    if colors.crest == DEFAULT_CREST_COLOR { colors.crest = recolor(DEFAULT_CREST_COLOR); }
+    if colors.crest == DEFAULT_CREST_COLOR { colors.crest = soften(recolor(DEFAULT_CREST_COLOR)); }
     colors
 }
 
@@ -303,12 +330,20 @@ impl TidewaterSettings {
         self.water_color = std::array::from_fn(|i| finite(self.water_color[i], d.water_color[i], 0.0, 1.0));
         self.scattering_color = std::array::from_fn(|i| finite(self.scattering_color[i], d.scattering_color[i], 0.0, 1.0));
         self.crest_color = std::array::from_fn(|i| finite(self.crest_color[i], d.crest_color[i], 0.0, 1.0));
-        self.shafts_strength = finite(self.shafts_strength, d.shafts_strength, 0.0, 10.0);
+        self.shafts_strength = finite(self.shafts_strength, d.shafts_strength, 0.0, 3.0);
+        self.murk = finite(self.murk, d.murk, 0.0, 2.0);
+        self.depth_darkening = finite(self.depth_darkening, d.depth_darkening, 0.0, 2.0);
+        self.shimmer = finite(self.shimmer, d.shimmer, 0.0, 2.5);
+        self.distortion = finite(self.distortion, d.distortion, 0.0, 3.0);
+        self.shimmer_distance = finite(self.shimmer_distance, d.shimmer_distance, 0.0, 300.0);
         self.snow_density = finite(self.snow_density, d.snow_density, 0.0, 4.0);
         self.snow_color = std::array::from_fn(|i| finite(self.snow_color[i], d.snow_color[i], 0.0, 1.0));
         self.dive_lamp = finite(self.dive_lamp, d.dive_lamp, 0.0, 10.0);
+        self.dive_lamp_color = std::array::from_fn(|i| finite(self.dive_lamp_color[i], d.dive_lamp_color[i], 0.0, 1.0));
         self.dive_lamp_range = finite(self.dive_lamp_range, d.dive_lamp_range, 1.0, 50.0);
         self.dive_lamp_cone = finite(self.dive_lamp_cone, d.dive_lamp_cone, 5.0, 85.0);
+        self.saber_light_range = finite(self.saber_light_range, d.saber_light_range, 1.0, 5.0);
+        self.underwater_tonemap = finite(self.underwater_tonemap, d.underwater_tonemap, 0.0, 1.0);
         self.break_detail = self.break_detail.min(3);
         self.fft_rate = finite(self.fft_rate, d.fft_rate, 0.0, 240.0);
         self.frozen = finite(self.frozen, d.frozen, 0.0, 1.0);
@@ -561,12 +596,13 @@ fn draw_record() -> [f32; 40] {
 }
 
 pub mod lighting;
+pub mod fish_shadow;
 pub mod post_effects;
 pub mod haze_lens;
 pub mod shoreline;
 pub mod shorebreak;
 pub use haze_lens::HazeInput;
-pub use lighting::{TidewaterLighting, TidewaterHookParams};
+pub use lighting::{DiveLampParams, ReefLightParams, TidewaterLighting, TidewaterHookParams};
 use lighting::{LightingPipelines, LightingResources};
 
 // ------------------------------------------------------------------ layouts
@@ -648,14 +684,15 @@ const SKY_LIGHT: &[(u32, Kind)] = &[(0, Texture), (1, Uniform), (2, Storage)];
 /// volumes and their composite's parameters (r_tidewaterPonlaiSea), 18-19 the
 /// Blue Water cloud shadow map and its uniforms (tw_cloud_shadow), 20-24 the shared
 /// Fluid Ninja wake (tw_ninja_wake: velocity, pressure, flow map, window, host foam),
-/// 25-26 the Ponlai grade (tw_water_grade).
+/// 25-26 the Ponlai grade (tw_water_grade), 27 the rain impact normal atlas, 28-29 what the
+/// underside mirrors (blue_water_gpu::under_mirror).
 const WATER: &[(u32, Kind)] = &[
     (0, Texture), (1, Uniform), (3, TextureArray), (4, TextureArray), (5, Uniform), (6, Uniform),
     (7, Texture), (8, Uniform), (9, Texture), (10, Uniform), (11, ReadStorage), (12, Uniform),
     (13, Texture), (14, Unfilterable), (15, Uniform), (16, Texture3D), (17, Uniform),
     (18, Texture), (19, Uniform),
     (20, Texture), (21, Texture), (22, Texture), (23, Uniform), (24, Texture),
-    (25, Uniform), (26, Texture3D),
+    (25, Uniform), (26, Texture3D), (27, TextureArray), (28, Texture), (29, Texture),
 ];
 /// `TwCloudShadow` (blue_water_clouds::CloudShadowUniforms).
 const CLOUD_SHADOW_BYTES: u64 = 64;
@@ -759,6 +796,52 @@ fn stage_with(
         .map_err(|error| format!("{entry}: {error}"))
 }
 
+/// Halves a texture: one full-screen triangle per level (Mipmaps.js).
+fn mip_pipeline(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat) -> Result<wgpu::RenderPipeline, String> {
+    let mip_source = source!("FoamTexture__mipmap_rgba16float");
+    let mip_groups: &[&[u32]] = &[&[0, 1]];
+    let mip_vs = stage(device, mip_source, "vs", crate::slang_runtime::Stage::Vertex, mip_groups, (1, 1, 1))?;
+    let mip_fs = stage(device, mip_source, "fs", crate::slang_runtime::Stage::Fragment, mip_groups, (1, 1, 1))?;
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[
+            layout_entry(0, Texture, wgpu::ShaderStages::FRAGMENT),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let mip_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    Ok(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&mip_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &mip_vs,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &mip_fs,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(format.into())],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: crate::pipeline_cache::get().as_ref(),
+    }))
+}
+
 fn group1_layout(
     device: &wgpu::Device,
     label: &str,
@@ -858,48 +941,8 @@ impl Pipelines {
         let sky_light = k("Tidewater sky light", source!("WaterSkyLight"), SKY_LIGHT, (1, 1, 1))?;
 
         // Foam mip chain: Mipmaps.js, its own group 0 (source mip + linear clamp).
-        let mip_source = source!("FoamTexture__mipmap_rgba16float");
-        let mip_groups: &[&[u32]] = &[&[0, 1]];
-        let mip_vs = stage(device, mip_source, "vs", Stage::Vertex, mip_groups, (1, 1, 1))?;
-        let mip_fs = stage(device, mip_source, "fs", Stage::Fragment, mip_groups, (1, 1, 1))?;
-        let foam_mip_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Tidewater foam mip"),
-            entries: &[
-                layout_entry(0, Texture, wgpu::ShaderStages::FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let mip_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Tidewater foam mip"),
-            bind_group_layouts: &[Some(&foam_mip_layout)],
-            immediate_size: 0,
-        });
-        let foam_mip = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Tidewater foam mip"),
-            layout: Some(&mip_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &mip_vs,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &mip_fs,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::TextureFormat::Rgba16Float.into())],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get().as_ref(),
-        });
+        let foam_mip = mip_pipeline(device, "Tidewater foam mip", wgpu::TextureFormat::Rgba16Float)?;
+        let foam_mip_layout = foam_mip.get_bind_group_layout(0);
 
         // Water: opaque, depth-writing, double-sided (SPEC §9).
         let water_source = source!("WaterMaterial__depthFull");
@@ -974,7 +1017,7 @@ impl Pipelines {
         Ok(Self {
             format, samples, group0, init, conjugate, copy_h0, rows, columns, mips_a, mips_b, foam, query, sky_light,
             foam_mip, foam_mip_layout, water, water_vs, water_pipeline_layout, water_layout, draw_layout, underwater, lighting, effects, wireframe, environment,
-            scene_copy: SceneCopyPipelines::new(device, samples),
+            scene_copy: SceneCopyPipelines::with_mirror(device, samples),
             wake_foam: super::wake_foam::WakeFoamPipeline::new(device),
         })
     }
@@ -1124,7 +1167,7 @@ fn medium_table(samples: u32) -> [(u32, Kind); 8] {
     [(0, ReadStorage), (1, TextureArray), (2, TextureArray), (3, Uniform), (4, Uniform), (11, depth), (12, Texture), (13, Uniform)]
 }
 
-/// `UnderwaterParams`, 128 bytes (Underwater.js:66-90).
+/// `UnderwaterParams`, 384 bytes (Underwater.js:66-90, then DinurdoJK's).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct UnderwaterParams {
@@ -1140,9 +1183,26 @@ struct UnderwaterParams {
     has_shafts: f32,
     /// r_tidewaterFrozen: `ice_light`, applied by the underwater composite.
     ice_light: f32,
-    _pad: [f32; 2],
+    /// r_tidewaterUnderwaterTonemap, 0 when the final post tonemaps; set in `tidewater_underwater`.
+    tonemap: f32,
+    /// Weight of this frame's shaft march (`post_effects`), 1 without usable history.
+    history: f32,
+    /// The dive lamps the composite overlays (`OceanGpu::tidewater_lamp_overlay`), in metres; set in
+    /// `tidewater_underwater`, zero when the surfaces shade them.
+    lamps: DiveLampParams,
+    /// r_tidewaterMurk.
+    murk: f32,
+    /// Counts the march's frames: `Frame::frame_index` stands still without TAA or DLSS.
+    noise_frame: f32,
+    /// 1 for an 8-bit scene target.
+    dither: f32,
+    _pad: f32,
+    fish: fish_shadow::FishShadowWindow,
+    coral: fish_shadow::FishShadowWindow,
+    /// Underwater__shimmer: strength (1 = HL2), metres to full strength, unused.
+    shimmer: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<UnderwaterParams>() == 128);
+const _: () = assert!(std::mem::size_of::<UnderwaterParams>() == 416);
 
 /// Tidewater's lens: the water mask redraw, the medium per pixel and the
 /// scene copy the composite (`post_effects`) reads (Underwater.js, PostFX.js:177-229).
@@ -1654,6 +1714,7 @@ pub(super) struct TidewaterRenderer {
     /// The Ponlai sea's haze volumes bound in the materials (the stand-in when there are none),
     /// the stand-in, and the composite's parameters.
     sea_haze_view: Option<wgpu::TextureView>,
+    rain_atlas: Option<blue_water_gpu::lake_ripples::RippleAtlas>,
     sea_haze_dummy: wgpu::TextureView,
     sea_haze_params: wgpu::Buffer,
     /// The Ponlai grade bound in the materials (`OceanGpu::water_grade`).
@@ -1795,6 +1856,7 @@ impl TidewaterRenderer {
             environment_uniforms: None,
             sky_light: None,
             sea_haze_view: None,
+            rain_atlas: None,
             sea_haze_dummy,
             sea_haze_params,
             grade: blue_water_gpu::water_grade::WaterGrade::new(device),
@@ -1991,6 +2053,9 @@ impl TidewaterRenderer {
             V(&self.cloud.0), self.cloud.1.as_entire_binding(),
             wake(0), wake(1), wake(2), ninja.map_or(&self.ninja_off, |n| &n.1).as_entire_binding(), wake(3),
             self.grade.uniform.as_entire_binding(), V(&self.grade.lut),
+            // Until the first wet frame the layer is disabled. Reuse a bound array view.
+            V(self.rain_atlas.as_ref().map_or(&r.displacement.sampled, |atlas| &atlas.view)),
+            V(self.scene.mirror.as_ref().map_or(off, |m| &m.seen)), V(self.scene.mirror.as_ref().map_or(off, |m| &m.distance)),
         ])
     }
 
@@ -2311,6 +2376,7 @@ impl OceanGpu {
         cloud: Option<&::blue_water_clouds::CloudShadow>,
         seconds: f32,
         camera_water_surface: f32,
+        rain: Option<blue_water_gpu::lake_rain::Rain<'_>>,
         ninja_actors: &[jka_river::river_ninja::ActorSample],
         ninja_load: impl FnOnce(bool) -> Result<super::NinjaOceanAssets, String>,
         shore_timer: &mut dyn super::ShoreTimer,
@@ -2319,6 +2385,11 @@ impl OceanGpu {
         let fishing_request=self.fishing_wave_request;
         let ponlai_sea = [f32::from(self.settings.tidewater.ponlai_sea), self.tidewater_sky_lift];
         let sea_haze = self.tidewater_haze.clone();
+        use blue_water_gpu::lake_ripples::{LAYERS, RippleAtlas, SPAN};
+        let rain = rain.filter(|_| self.settings.tidewater.frozen <= 0.0);
+        let rain_origin = super::lake_wakes::LakeWakes::origin(camera.position.to_array());
+        let mut rain_planes = [0.0f32; LAYERS as usize];
+        let mut rain_layers = 0;
         let ab = self.settings.tidewater.ab;
         // r_tidewaterShoreFullSea: the surf shading over the whole pool (frame.shoreFullSea).
         let full_sea = self.settings.tidewater.shore_break_on() && self.settings.tidewater.shore_strength > 0.0
@@ -2435,6 +2506,31 @@ impl OceanGpu {
                 continue;
             }
             let surface = promoted.descriptor.surface;
+            // As in Lakes, only nearby, visible water needs the 32 m impact field.
+            // Coplanar pools can sample the same layer in world space.
+            let mut rain_uv = [0.0, 0.0, 0.0, -1.0];
+            if let Some(drops) = rain.filter(|_| (0..2).all(|axis| {
+                surface.minimum[axis] <= (rain_origin[axis] + SPAN) * OCEAN_UNITS_PER_METER
+                    && surface.maximum[axis] >= rain_origin[axis] * OCEAN_UNITS_PER_METER
+            })) {
+                let layer = rain_planes[..rain_layers].iter()
+                    .position(|&y| y == surface.plane_height).unwrap_or(rain_layers);
+                if layer < rain_planes.len() {
+                    if layer == rain_layers {
+                        if r.rain_atlas.is_none() {
+                            let mut atlas = RippleAtlas::new(device);
+                            atlas.enable_rain(device);
+                            r.rain_atlas = Some(atlas);
+                            for slot in r.slots.iter_mut().flatten() { slot.material = None; }
+                        }
+                        r.rain_atlas.as_ref().unwrap().encode_layer(queue, encoder, layer, &[],
+                            Some((rain_origin, surface.plane_height, drops)));
+                        rain_planes[layer] = surface.plane_height;
+                        rain_layers += 1;
+                    }
+                    rain_uv = [rain_origin[0], rain_origin[1], SPAN.recip(), layer as f32];
+                }
+            }
             if r.slots[index].is_none() {
                 use wgpu::BufferUsages as U;
                 let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2454,7 +2550,7 @@ impl OceanGpu {
                     frame: frame_buffer,
                     clip: device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("Tidewater pool clip"),
-                        size: 48,
+                        size: 64,
                         usage: U::UNIFORM | U::COPY_DST,
                         mapped_at_creation: false,
                     }),
@@ -2573,21 +2669,26 @@ impl OceanGpu {
                 let half = f64::from(super::ninja_lake::EXTENT_M) * 0.5;
                 ([x - half, z - half, x + half, z + half], wake_levels)
             });
-            let mut clip: [f32; 12] = if extension.is_some() {
-                [0.0, 0.0, 0.0, 0.0, 0.0, no_seabed, f32::from(horizon), 0.0, 0.0, 0.0, 0.0, 0.0]
+            let mut clip = [0.0f32; 16]; // TwDjkClip
+            clip[5] = no_seabed;
+            if extension.is_some() {
+                clip[6] = f32::from(horizon);
             } else {
-                [
+                clip[..4].copy_from_slice(&[
                     surface.minimum[0] / OCEAN_UNITS_PER_METER,
                     surface.minimum[1] / OCEAN_UNITS_PER_METER,
                     surface.maximum[0] / OCEAN_UNITS_PER_METER,
                     surface.maximum[1] / OCEAN_UNITS_PER_METER,
-                    1.0, no_seabed, 0.0, 0.0,
-                    0.0, 0.0, 0.0, 0.0,
-                ]
-            };
+                ]);
+                clip[4] = 1.0;
+            }
+            clip[12..16].copy_from_slice(&rain_uv);
             clip[8] = r.cdlod.wake.map_or(0.0, |(_, levels)| levels as f32);
             clip[9] = wake_height;
-            clip[10] = f32::from(super::underwater_reflections());
+            // The mirror is traced for the plane of the camera's pool only.
+            clip[10] = f32::from(super::underwater_reflections()
+                && r.post.as_ref().is_none_or(|post| post.plane == surface.plane_height));
+            clip[11] = self.settings.tidewater.distortion;
             clip[7] = if r.cdlod.zone.is_some() { zone_levels as f32 } else { 0.0 };
             queue.write_buffer(&slot.clip, 0, bytemuck::cast_slice(&clip));
             if r.res.lighting.is_some() {
@@ -2814,7 +2915,8 @@ impl OceanGpu {
             let spread = tw.fft_rate > 0.0 && dt * tw.fft_rate * 3.0 < 1.0;
             // Under this wave height (m) the sort costs more than the overlap it saves.
             let sort = ab & AB_PLAIN_CAUSTICS == 0 && tw.frozen_wave_height(&self.settings) >= 0.6;
-            lighting.encode(queue, encoder, p, &r.slots[index].as_ref().unwrap().group0, r.fft_published, spread, &f, plane, bounds, bounded, sea_detail_params(r.sea_offset, self.settings.tidewater.slicks), caustic_scale, sort);
+            lighting.encode(queue, encoder, p, &r.slots[index].as_ref().unwrap().group0, r.fft_published, spread, &f, plane, bounds, bounded, sea_detail_params(r.sea_offset, self.settings.tidewater.slicks), caustic_scale, tw.depth_darkening, sort,
+                if self.tidewater_lamp_overlay { DiveLampParams::zeroed() } else { self.tidewater_lamps }, self.tidewater_lights);
         }
         if let Some(ticket)=readback {
             let (buffer,state)=&mut r.staging[ticket.slot];
@@ -2831,6 +2933,10 @@ impl OceanGpu {
         // Underwater.update: the lens of the camera's pool.
         let still = super::original_surface::surface_camera(camera, plane, key.0, key.1, [0.0; 2], seconds, dt, frame);
         let position = [still.position_time[0], still.position_time[1], still.position_time[2]];
+        // Waves can show their underside to an eye a little above the plane.
+        let mirror = (super::underwater_reflections() && position[1] < POST_REACH_M).then(|| super::original_surface::surface_camera(
+            camera, plane, key.0, key.1, jitter, seconds, dt, frame));
+        if let Some(target) = r.scene.mirror.as_mut() { target.prepare(queue, mirror.as_ref()); }
         let p = still.projection;
         let cam_h = r.eye_sample.map(|(height, ..)| position[1] - height);
         let camera_underwater = r.query.cpu_camera_state(f64::from(position[1]), None)
@@ -2852,14 +2958,23 @@ impl OceanGpu {
                 torch_beam: 3.0,
                 has_shafts: 0.0,
                 ice_light: ice_light(self.settings.tidewater.frozen),
-                _pad: [0.0; 2],
+                tonemap: 0.0,
+                history: 1.0,
+                lamps: DiveLampParams::zeroed(),
+                murk: 0.0,
+                noise_frame: 0.0,
+                dither: 0.0,
+                _pad: 0.0,
+                fish: Zeroable::zeroed(),
+                coral: Zeroable::zeroed(),
+                shimmer: [0.0; 4],
             },
             cam_h,
             submerged,
             sun_dir,
             camera_underwater,
         });
-        r.prepare_snow(device, queue, ab, self.settings.tidewater.snow_color, self.settings.tidewater.snow_density);
+        r.prepare_snow(device, queue, ab, self.settings.tidewater.snow_color, self.settings.tidewater.snow_density, self.settings.tidewater.depth_darkening);
     }
 }
 
@@ -3011,8 +3126,11 @@ impl OceanGpu {
         depth: &wgpu::TextureView,
         size: (u32, u32),
         haze: Option<HazeInput<'_>>,
+        // Share of the final post's own tonemap (1 = full): the lens tonemap makes up the rest.
+        post_tonemap: f32,
     ) -> bool {
         let ab = self.settings.tidewater.ab;
+        let tonemap = self.settings.tidewater.underwater_tonemap * (1.0 - post_tonemap.clamp(0.0, 1.0));
         // r_tidewaterFrozen: the cover diffuses the sun, no beams (the pass is skipped at full cover).
         let shafts_strength = self.settings.tidewater.shafts_strength * (1.0 - self.settings.tidewater.ice_cover());
         let Some(r) = self.tidewater.as_mut() else { return false };
@@ -3033,8 +3151,12 @@ impl OceanGpu {
             r.targets = Some(UnderwaterTargets::new(device, key));
         }
         let near_surface = post.cam_h.map_or(true, |h| h.abs() < POST_REACH_M);
-        post_effects::prepare_post(r, device, size, ab, shafts_strength);
-        let post = r.post.as_ref().unwrap();
+        post_effects::prepare_post(r, device, size, ab, shafts_strength, self.settings.tidewater.murk);
+        let shimmer = post_effects::prepare_shimmer(r, device, size, &self.settings.tidewater, self.source_water_normal.is_some());
+        let post = r.post.as_mut().unwrap();
+        post.params.tonemap = tonemap;
+        post.params.shimmer = shimmer;
+        post.params.lamps = if self.tidewater_lamp_overlay { self.tidewater_lamps.in_metres(post.plane) } else { DiveLampParams::zeroed() };
         queue.write_buffer(&r.underwater_params, 0, bytemuck::bytes_of(&post.params));
         fn color<'v>(
             view: &'v wgpu::TextureView,
@@ -3122,15 +3244,20 @@ impl OceanGpu {
             return false;
         };
         let slot = r.slots[post.slot].as_ref().unwrap();
-        let copy_group = (!hazed).then(|| group(device, "Tidewater waterline scene copy", &u.copy_layout, &[V(scene)]));
+        let shimmer = self.source_water_normal.as_ref().filter(|_| post_effects::shimmer_active(r));
+        let copy_group = (!hazed || shimmer.is_some()).then(|| group(device, "Tidewater waterline scene copy", &u.copy_layout, &[V(scene)]));
         let mut fullscreen = |label: &'static str, target: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>,
                               pipeline: &wgpu::RenderPipeline, bind: &wgpu::BindGroup| {
             fullscreen_pass(encoder, &slot.group0, label, target, load, pipeline, bind);
         };
-        if let Some(copy_group) = &copy_group {
+        if let Some(copy_group) = copy_group.as_ref().filter(|_| !hazed) {
             fullscreen("Tidewater waterline scene copy", &targets.copy, clear, &u.copy, copy_group);
         }
         post_effects::encode_composite(device, r, depth, targets, scene, &mut fullscreen);
+        if let (Some(normals), Some(copy_group)) = (shimmer, &copy_group) {
+            fullscreen("Tidewater underwater shimmer scene copy", &targets.copy, clear, &u.copy, copy_group);
+            post_effects::encode_shimmer(device, r, depth, targets, scene, normals, &mut fullscreen);
+        }
         true
     }
 }

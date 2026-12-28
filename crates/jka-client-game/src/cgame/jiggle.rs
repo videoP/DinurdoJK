@@ -111,10 +111,9 @@ impl JiggleRemeshTuning {
             let shape = tuning.body_shape;
             let bytes = [
                 shape.muscle, shape.weight, shape.height, shape.belly, shape.waist, shape.hips, shape.thighs, shape.age,
+                shape.shoulders, shape.torso, shape.arms, shape.hands, shape.calves, shape.feet,
                 tuning.breast_size, tuning.glute_size, tuning.breast_shape,
-            ]
-                .map(f32::to_le_bytes)
-                .concat();
+            ].into_iter().chain(shape.face).flat_map(f32::to_le_bytes).collect::<Vec<_>>();
             jka_assets::body_shape::model_fingerprint(&bytes)
         })
     }
@@ -216,7 +215,33 @@ struct RegionSpec {
     side: RegionSide,
     semantic: SemanticMask,
     /// Motion-only partition; keep authored breast size geometry unchanged.
-    motion_bottom_z: Option<f32>,
+    motion_split_z: Option<f32>,
+    /// Stomach only: the part of a belly that hangs in front of the hips.
+    hang: Option<BellyHang>,
+}
+
+/// Which skin below the pelvis joint is belly rather than hip or thigh. That
+/// skin is told by how far forward it is, whichever way it faces: the underside
+/// of a belly points down, or back where it is tucked under.
+#[derive(Debug, Clone)]
+struct BellyHang {
+    pelvis_z: f32,
+    /// Height above the pelvis joint over which these rules fade out.
+    fade: f32,
+    /// Forward depth where belly motion starts, and where it is full.
+    depth: [f32; 2],
+    thigh_bones: Vec<usize>,
+}
+
+impl BellyHang {
+    /// 1 below the pelvis joint, 0 where the ordinary stomach rules apply.
+    fn share(&self, z: f32) -> f32 {
+        1.0 - smoothstep(self.pelvis_z, self.pelvis_z + self.fade, z)
+    }
+
+    fn forward(&self, depth: f32) -> f32 {
+        smoothstep(self.depth[0], self.depth[1], depth)
+    }
 }
 
 /// The body part whose sliders a region follows.
@@ -462,7 +487,8 @@ impl JiggleProfile {
                 center: [1.0, 0.0, 0.0], radius: [1.0; 3],
                 response: [1.0; 3], stiffness: 0.2, damping: 0.1, max_offset: 4.0,
                 strength: 1.0, side: RegionSide::PositiveX,
-                motion_bottom_z: None,
+                motion_split_z: None,
+                hang: None,
                 semantic: SemanticMask { allowed_bones: vec![0], facing_y: -1.0 },
             }],
             lod_masks: vec![], gpu_compatible: true,
@@ -477,7 +503,20 @@ impl JiggleProfile {
         native_pivots: Option<&[[f32; 3]]>,
         body_fat: f32,
     ) -> Result<Option<Self>, String> {
-        Self::auto_anatomical(glm, gla, AnatomyReference::Raven { native_pivots }, body_fat)
+        Self::auto_refined_humanoid(glm, gla, native_pivots, body_fat, &[])
+    }
+
+    /// Counts are in LOD0 surface order before abdominal subdivision. The
+    /// additional vertices participate in sizing and motion, but must not
+    /// pull the fitted chest centre down towards the belt.
+    pub(crate) fn auto_refined_humanoid(
+        glm: &GlmModel,
+        gla: &GlaAnimation,
+        native_pivots: Option<&[[f32; 3]]>,
+        body_fat: f32,
+        authored_counts: &[usize],
+    ) -> Result<Option<Self>, String> {
+        Self::auto_anatomical(glm, gla, AnatomyReference::Raven { native_pivots }, body_fat, authored_counts)
     }
 
     /// Source meshes have the same rebound `_humanoid` skin weights but no
@@ -490,7 +529,7 @@ impl JiggleProfile {
         native_pivots: Option<&[[f32; 3]]>,
         body_fat: f32,
     ) -> Result<Option<Self>, String> {
-        Self::auto_anatomical(glm, gla, AnatomyReference::Source { native_pivots }, body_fat)
+        Self::auto_anatomical(glm, gla, AnatomyReference::Source { native_pivots }, body_fat, &[])
     }
 
     /// Common anatomical fitting for stock JKA and Source-rebound GLMs.
@@ -501,6 +540,7 @@ impl JiggleProfile {
         gla: &GlaAnimation,
         reference: AnatomyReference<'_>,
         body_fat: f32,
+        authored_counts: &[usize],
     ) -> Result<Option<Self>, String> {
         if !glm.anim_name.to_ascii_lowercase().contains("_humanoid") {
             return Ok(None);
@@ -558,6 +598,7 @@ impl JiggleProfile {
         };
 
         let mut regions = Vec::with_capacity(MAX_GPU_JIGGLE_REGIONS);
+        let mut lower_chest = f32::INFINITY;
         if let (Some(lower_lumbar), Some(upper_lumbar), Some(thoracic)) =
             (lower_lumbar, upper_lumbar, thoracic)
         {
@@ -573,6 +614,7 @@ impl JiggleProfile {
                         let (Some(lower), Some(upper)) =
                             (marker_centroid(glm, lower_marker), marker_centroid(glm, upper_marker))
                         else { continue };
+                        lower_chest = lower_chest.min(lower[2].min(upper[2]));
                         let x = (lower[0] + upper[0]) * 0.5;
                         (lower[2].min(upper[2]) - 1.5,
                          lower[2].max(upper[2]) + 2.5,
@@ -596,7 +638,7 @@ impl JiggleProfile {
                     facing_y: -1.0,
                 };
                 if let Some((mut center, mut radius, _)) = fit_semantic_region(
-                    glm, &chest_surfaces, side, &semantic, z_min, z_max,
+                    glm, authored_counts, &chest_surfaces, side, &semantic, z_min, z_max,
                     [2.8, 3.8], max_radius,
                 ) {
                     if let Some((x, rx)) = lateral {
@@ -611,7 +653,8 @@ impl JiggleProfile {
                         response: [0.45, 0.80, 1.00],
                         stiffness: 0.10, damping: 0.18, max_offset: 1.15,
                         strength: 1.0, side, semantic,
-                        motion_bottom_z: None,
+                        motion_split_z: None,
+                        hang: None,
                     });
                 }
             }
@@ -647,7 +690,7 @@ impl JiggleProfile {
                 }
                 let semantic = SemanticMask { allowed_bones, facing_y: 1.0 };
                 if let Some((mut center, mut radius, apex_z)) = fit_semantic_region(
-                    glm, &hip_surfaces, side, &semantic, z_min, z_max,
+                    glm, authored_counts, &hip_surfaces, side, &semantic, z_min, z_max,
                     [3.4, 5.0], [6.0, 7.5],
                 ) {
                     if let Some((x, rx)) = lateral {
@@ -667,7 +710,8 @@ impl JiggleProfile {
                         response: [0.30, 0.80, 1.00],
                         stiffness: 0.12, damping: 0.20, max_offset: 0.95,
                         strength: 1.0, side, semantic,
-                        motion_bottom_z: None,
+                        motion_split_z: None,
+                        hang: None,
                     });
                 }
             }
@@ -696,14 +740,23 @@ impl JiggleProfile {
             surfaces.retain(|name| !name.contains("_cap_") && !name.ends_with("_off"));
             let mut allowed_bones = vec![pelvis, lower, upper];
             if let Some(thoracic) = thoracic { allowed_bones.push(thoracic); }
-            if let Some(region) = fit_stomach_region(
+            let thigh_bones = [lfemur_yz, lfemur_x, rfemur_yz, rfemur_x].into_iter().flatten().collect();
+            if let Some(mut region) = fit_stomach_region(
                 glm,
                 surfaces,
                 allowed_bones,
+                thigh_bones,
                 bottom,
                 top,
                 body_fat,
             ) {
+                // On Kyle the thoracic pivot is above the breast apex. Split
+                // motion at the lower chest helpers instead. Keep the full
+                // abdominal search window and the Source pivot fallback.
+                let split = top.min(lower_chest);
+                if split < top {
+                    region.motion_split_z = Some(split);
+                }
                 let boundaries = stomach_boundaries(glm, 0, &region.surfaces);
                 let has_interior = glm.lods[0].surfaces.iter().any(|surface| {
                     let name = &glm.hierarchy[surface.surface_index].name;
@@ -724,7 +777,7 @@ impl JiggleProfile {
                     // Source meshes. Reserve the abdomen for its own particle,
                     // keeping disjoint GPU masks and the chest's upper extent.
                     for chest in regions.iter_mut().filter(|r| r.name.contains("breast")) {
-                        chest.motion_bottom_z = Some(top);
+                        chest.motion_split_z = Some(split);
                     }
                     regions.push(region);
                 }
@@ -801,6 +854,20 @@ impl JiggleProfile {
                         region_selected[region_index] = true;
                     }
                     region_weights.push(weights);
+                }
+                // The tucked underside of a belly faces back like a glute does.
+                // It is belly, and one region per vertex keeps the GPU path.
+                if let Some(belly) = regions.iter().position(|region| region.hang.is_some()) {
+                    let belly = region_weights[belly].clone();
+                    for (region, weights) in regions.iter().zip(&mut region_weights) {
+                        if region.name.contains("glute") {
+                            for (weight, &belly) in weights.iter_mut().zip(&belly) {
+                                if belly > 0.0001 {
+                                    *weight = 0.0;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if any_surface_weight {
@@ -1532,12 +1599,17 @@ fn region_vertex_weight(region: &RegionSpec, surface: &GlmSurface, vertex: &GlmV
     if q >= 1.0 {
         return 0.0;
     }
-    let facing = (vertex.normal[1] * semantic.facing_y).clamp(0.0, 1.0);
-    if facing <= 0.03 {
-        return 0.0;
+    let mut facing = (vertex.normal[1] * semantic.facing_y).clamp(0.0, 1.0);
+    let mut bone_weight = semantic_bone_weight(surface, vertex, &semantic.allowed_bones);
+    let mut hanging = 1.0;
+    if let Some(hang) = &region.hang {
+        let share = hang.share(position[2]);
+        let forward = hang.forward(position[1] * semantic.facing_y);
+        facing = facing.max(share * forward);
+        bone_weight += share * semantic_bone_weight(surface, vertex, &hang.thigh_bones);
+        hanging = 1.0 + (forward - 1.0) * share;
     }
-    let bone_weight = semantic_bone_weight(surface, vertex, &semantic.allowed_bones);
-    if bone_weight <= 0.10 {
+    if facing <= 0.03 || bone_weight <= 0.10 {
         return 0.0;
     }
     // Keep rounded side vertices participating while strongly rejecting the
@@ -1551,11 +1623,14 @@ fn region_vertex_weight(region: &RegionSpec, surface: &GlmSurface, vertex: &GlmV
     } else {
         (1.0 - q).powi(2)
     };
-    let partition = region
-        .motion_bottom_z
-        .map_or(1.0, |bottom| smoothstep(bottom, bottom + 1.0, position[2]));
+    let partition = match region.motion_split_z {
+        Some(z) if region.name == "stomach" => 1.0 - smoothstep(z - 1.0, z, position[2]),
+        Some(z) => smoothstep(z, z + 1.0, position[2]),
+        None => 1.0,
+    };
     (footprint
         * partition
+        * hanging
         * (0.30 + 0.70 * facing_weight)
         * bone_weight.clamp(0.0, 1.0)
         * region.strength)
@@ -1740,6 +1815,7 @@ fn semantic_bone_weight(surface: &GlmSurface, vertex: &GlmVertex, allowed: &[usi
 /// most-protruding one.
 fn fit_semantic_region(
     glm: &GlmModel,
+    authored_counts: &[usize],
     surfaces: &[String],
     side: RegionSide,
     semantic: &SemanticMask,
@@ -1753,12 +1829,13 @@ fn fit_semantic_region(
     let mut mean = [0.0f32; 3];
     let mut samples = Vec::<([f32; 3], f32)>::new();
 
-    for surface in &lod.surfaces {
+    for (index, surface) in lod.surfaces.iter().enumerate() {
         let name = glm.hierarchy.get(surface.surface_index)?.name.to_ascii_lowercase();
         if !surfaces.iter().any(|candidate| candidate == &name) {
             continue;
         }
-        for vertex in &surface.vertices {
+        let count = authored_counts.get(index).copied().unwrap_or(surface.vertices.len());
+        for vertex in surface.vertices.iter().take(count) {
             if !region_side_matches(side, vertex.position[0])
                 || vertex.position[2] < z_min
                 || vertex.position[2] > z_max
@@ -1824,6 +1901,7 @@ fn fit_stomach_region(
     glm: &GlmModel,
     surfaces: Vec<String>,
     allowed_bones: Vec<usize>,
+    thigh_bones: Vec<usize>,
     bottom: f32,
     top: f32,
     body_fat: f32,
@@ -1932,12 +2010,15 @@ fn fit_stomach_region(
     } else {
         ((lower_depth + upper_depth) * 0.5, 0.0)
     };
+    let apex = samples.iter().map(|s| s.1).fold(f32::NEG_INFINITY, f32::max);
+    let (low, hang) = fit_belly_hang(glm, &surfaces, &semantic, thigh_bones, bottom, height, apex)
+        .map_or((bottom, None), |(low, hang)| (low, Some(hang)));
     Some(RegionSpec {
         name: "stomach".into(),
         surfaces,
         anchor_terms: Vec::new(),
-        center: [0.0, -depth, (bottom + top) * 0.5],
-        radius: [width, 1.0, height * 0.5],
+        center: [0.0, -depth, (low + top) * 0.5],
+        radius: [width, 1.0, (top - low) * 0.5],
         response: [0.25, 0.85, 1.0],
         stiffness: 0.12,
         damping: 0.22,
@@ -1945,8 +2026,71 @@ fn fit_stomach_region(
         strength: (authored * lean).max(softness),
         side: RegionSide::Center,
         semantic,
-        motion_bottom_z: None,
+        motion_split_z: None,
+        hang,
     })
+}
+
+/// Follow a protruding belly below the pelvis joint. Returns the height where
+/// its motion ends, or nothing when the abdomen is level with the thighs.
+fn fit_belly_hang(
+    glm: &GlmModel,
+    surfaces: &[String],
+    semantic: &SemanticMask,
+    thigh_bones: Vec<usize>,
+    pelvis_z: f32,
+    height: f32,
+    apex: f32,
+) -> Option<(f32, BellyHang)> {
+    let bones = semantic.allowed_bones.iter().chain(&thigh_bones).copied().collect::<Vec<_>>();
+    // Height and forward depth of the front skin below the pelvis joint, top first.
+    let mut below = Vec::new();
+    for surface in &glm.lods.first()?.surfaces {
+        let name = &glm.hierarchy.get(surface.surface_index)?.name;
+        if !surfaces.iter().any(|candidate| candidate.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        for vertex in &surface.vertices {
+            let [x, y, z] = vertex.position;
+            if z < pelvis_z
+                && z >= pelvis_z - 0.75 * height
+                && x.abs() <= height * 0.39
+                && vertex.normal[1] <= -0.25
+                && semantic_bone_weight(surface, vertex, &bones) >= 0.6
+            {
+                below.push((z, -y));
+            }
+        }
+    }
+    below.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let lowest = below.last()?.0;
+    if lowest > pelvis_z - 0.15 * height {
+        return None;
+    }
+    // The lowest rows are thigh. The belly is what stands out in front of them.
+    let mut thigh = below
+        .iter()
+        .filter(|row| row.0 <= lowest + 0.25 * (pelvis_z - lowest))
+        .map(|row| row.1)
+        .collect::<Vec<_>>();
+    thigh.sort_by(f32::total_cmp);
+    let thigh = thigh[thigh.len() / 2];
+    let rise = apex - thigh;
+    let reach = smoothstep(0.15 * height, 0.30 * height, rise);
+    if reach <= 0.0 {
+        return None;
+    }
+    let depth = [thigh + 0.25 * rise, thigh + 0.60 * rise];
+    // A gap ends the belly, so a knee or boot further down cannot extend it.
+    let mut low = pelvis_z;
+    for &(z, _) in below.iter().filter(|row| row.1 > depth[1]) {
+        if low - z > 0.25 * height {
+            break;
+        }
+        low = z;
+    }
+    let low = pelvis_z - (pelvis_z - low + 0.10 * height) * reach;
+    Some((low, BellyHang { pelvis_z, fade: 0.15 * height, depth, thigh_bones }))
 }
 
 fn region_side_matches(side: RegionSide, x: f32) -> bool {
@@ -2338,6 +2482,38 @@ mod tests {
             weight > 0.3,
             "upper belly should have visible motion: {weight}"
         );
+    }
+
+    #[test]
+    fn refined_belly_preserves_chest_below_thoracic_pivot() {
+        let gla = synthetic_source_gla();
+        let mut glm = synthetic_raven_glm();
+        // Kyle's chest rows lie below the thoracic joint. The lower edge
+        // of the chest search window also contains the upper abdomen.
+        for surface in &mut glm.lods[0].surfaces {
+            let name = &glm.hierarchy[surface.surface_index].name;
+            for vertex in &mut surface.vertices {
+                if name.starts_with("*lchest") {
+                    vertex.position[2] = 47.35;
+                } else if name.starts_with("*uchest") {
+                    vertex.position[2] = 51.5;
+                } else if vertex.normal[1] < 0.0 {
+                    vertex.position[2] -= 2.5;
+                }
+            }
+        }
+        let original = JiggleProfile::auto_humanoid(&glm, &gla, None, 0.5).unwrap().unwrap();
+        let chest = original.size_landmarks(&glm, &gla, None, |_| true).breast.unwrap();
+        let counts: Vec<_> = glm.lods[0].surfaces.iter().map(|s| s.vertices.len()).collect();
+        let start = add_test_abdomen(&mut glm, 3.0, 0.0);
+        let profile = JiggleProfile::auto_refined_humanoid(&glm, &gla, None, 0.7, &counts).unwrap().unwrap();
+        assert_eq!(profile.size_landmarks(&glm, &gla, None, |_| true).breast, Some(chest));
+        assert!(profile.gpu_supported());
+        for (vertex, expected) in [(5, "breast_left"), (21, "breast_right"), (start + 40, "stomach")] {
+            let (region, weight) = profile.gpu_vertex_binding(0, 0, vertex);
+            assert!(weight > 0.0);
+            assert_eq!(profile.regions[region as usize].name, expected);
+        }
     }
 
     #[test]

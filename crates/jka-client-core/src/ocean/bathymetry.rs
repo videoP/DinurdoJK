@@ -37,6 +37,59 @@ pub struct Job {
     footprints: Vec<(u32, f32, Vec<bathymetry::FootprintTriangle>)>,
 }
 
+fn water_surfaces<'a>(
+    vertices: &[GpuVertex],
+    coarse: &'a [DrawBatch],
+    full: &'a [DrawBatch],
+) -> (Vec<&'a DrawBatch>, Vec<super::WaterFootprint>) {
+    let entries = super::surfaces::collect(vertices, coarse, full);
+    let faces: Vec<_> = entries.iter().map(|e| e.face).collect();
+    let (sources, triangles): (Vec<_>, Vec<_>) =
+        entries.into_iter().map(|e| (e.source, e.triangles)).unzip();
+    let mut footprints =
+        super::build_water_footprints(&faces, &triangles, super::WATER_FOOTPRINT_TILE_SIZE);
+    footprints.truncate(super::surfaces::promoted_count(&footprints, &faces));
+    (sources, footprints)
+}
+
+fn bsp_triangles(footprint: &super::WaterFootprint) -> Vec<bathymetry::FootprintTriangle> {
+    footprint.triangles.iter().map(|t| t.map(|[x, z]| [x, -z])).collect()
+}
+
+/// Stock maps have no ocean slots or coast job. Keep their exact BSP outlines
+/// separately so enabling fish live never promotes a surface or starts the ocean.
+pub struct StockFishWater {
+    pub source: Arc<super::upstream_coast::Source>,
+    pub surfaces: Vec<super::OceanSurface>,
+}
+
+pub fn stock_fish_water(
+    bsp: &Arc<Bsp>,
+    vertices: &[GpuVertex],
+    coarse: &[DrawBatch],
+    full: &[DrawBatch],
+) -> Option<Arc<StockFishWater>> {
+    let (sources, footprints) = water_surfaces(vertices, coarse, full);
+    let mut surfaces = Vec::new();
+    let mut outlines = Vec::new();
+    for footprint in &footprints {
+        if sources[footprint.members[0]].authored_ocean.is_some() {
+            continue;
+        }
+        outlines.push((surfaces.len() as u32, footprint.plane, bsp_triangles(footprint)));
+        surfaces.push(super::OceanSurface {
+            plane_height: footprint.plane,
+            minimum: footprint.minimum,
+            maximum: footprint.maximum,
+        });
+    }
+    if surfaces.is_empty() { return None; }
+    Some(Arc::new(StockFishWater {
+        source: super::upstream_coast::Source::new(Arc::clone(bsp), outlines, None),
+        surfaces,
+    }))
+}
+
 /// This runs on the map loader, uses the exact uploader's faces/clustering/cap,
 /// then hands all geometry work and cache IO to a dedicated background thread.
 pub fn start(
@@ -49,31 +102,19 @@ pub fn start(
     _game: Option<&Path>,
 ) -> Option<Arc<Job>> {
     let selection_started = Instant::now();
-    let entries = super::surfaces::collect(vertices, coarse, full);
-    let faces: Vec<_> = entries.iter().map(|e| e.face).collect();
-    let triangle_sets: Vec<_> = entries.iter().map(|e| e.triangles.clone()).collect();
-    let footprints =
-        super::build_water_footprints(&faces, &triangle_sets, super::WATER_FOOTPRINT_TILE_SIZE);
+    let (sources, footprints) = water_surfaces(vertices, coarse, full);
     let options = Options::default();
     let mut regions = Vec::new();
     let mut debug_footprints = Vec::new();
     let mut warnings = Vec::new();
-    for (slot, footprint) in footprints
-        .iter()
-        .take(super::surfaces::promoted_count(&footprints, &faces))
-        .enumerate()
-    {
-        if faces[footprint.members[0]].authored_ocean.is_some() {
+    for (slot, footprint) in footprints.iter().enumerate() {
+        if sources[footprint.members[0]].authored_ocean.is_some() {
             continue;
         }
-        let exact: Vec<bathymetry::FootprintTriangle> = footprint
-            .triangles
-            .iter()
-            .map(|t| t.map(|[x, z]| [x, -z]))
-            .collect();
+        let exact = bsp_triangles(footprint);
         debug_footprints.push((slot as u32, footprint.plane, exact.clone()));
         let planar = footprint.members.iter().all(|&i| {
-            let s = entries[i].source;
+            let s = sources[i];
             vertices[s.vertices.start as usize..s.vertices.end as usize]
                 .iter()
                 .all(|v| (v.position[1] - footprint.plane).abs() < 0.01)

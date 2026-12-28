@@ -89,9 +89,12 @@ pub(super) struct LightingPipelines {
     mips_a: [Kernel; 2],
     mips_b: [Kernel; 2],
     maps: [Kernel; 2],
+    /// Halves the fish shadow map (`fish_shadow.rs`).
+    fish_mip: wgpu::RenderPipeline,
 }
 
 impl LightingPipelines {
+    pub(super) fn fish_mip(&self) -> &wgpu::RenderPipeline { &self.fish_mip }
     pub(super) fn build(device: &wgpu::Device, group0: &wgpu::BindGroupLayout) -> Result<Self, String> {
         // Isolate optional pipeline validation from the parent's mandatory scope.
         // Always pop this scope, even if the Slang compiler returns Err.
@@ -132,6 +135,7 @@ impl LightingPipelines {
                 k("Tidewater underwater light map 0", source!("UnderwaterLighting__Underwater_Light_Map_0"), LIGHT_MAP, (8, 8, 1))?,
                 k("Tidewater underwater light map 1", source!("UnderwaterLighting__Underwater_Light_Map_1"), LIGHT_MAP, (8, 8, 1))?,
             ],
+            fish_mip: mip_pipeline(device, "Tidewater fish shadow mip", fish_shadow::FORMAT)?,
         })
     }
 }
@@ -181,6 +185,50 @@ fn caustic_indices(grid: u32) -> Vec<u32> {
     indices
 }
 
+/// r_tidewaterDiveLamp (`renderer/dive_lamp.rs`), the lamps in use first. The renderer sets positions and
+/// ranges in map units; the receivers get metres from the water plane.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct DiveLampParams {
+    /// Position, range (0 = off).
+    pub position: [[f32; 4]; 4],
+    /// Beam direction, outer cone cosine.
+    pub direction: [[f32; 4]; 4],
+    /// Linear RGB, inner cone cosine.
+    pub color: [[f32; 4]; 4],
+}
+impl DiveLampParams {
+    /// Positions from the water plane, and ranges, in metres.
+    pub(super) fn in_metres(mut self, plane: f32) -> Self {
+        for lamp in &mut self.position {
+            lamp[1] -= plane;
+            *lamp = lamp.map(|v| v / OCEAN_UNITS_PER_METER);
+        }
+        self
+    }
+}
+
+/// Runtime dynamic lights (sabers, shots, effects) for the corals and the fish, the lights in use first. The BSP
+/// and the models have their own light lists. Map units from the renderer, metres in the receivers.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct ReefLightParams {
+    /// Position, radius (0 = off).
+    pub position: [[f32; 4]; ReefLightParams::MAX],
+    /// Linear RGB with the intensity applied, radial exponent (0 = the world's default falloff).
+    pub color: [[f32; 4]; ReefLightParams::MAX],
+}
+impl ReefLightParams {
+    pub const MAX: usize = 8;
+    fn in_metres(mut self, plane: f32) -> Self {
+        for light in &mut self.position {
+            light[1] -= plane;
+            *light = light.map(|v| v / OCEAN_UNITS_PER_METER);
+        }
+        self
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct TidewaterHookParams {
@@ -189,14 +237,19 @@ pub struct TidewaterHookParams {
     pub absorption: [f32; 4],
     pub scattering: [f32; 4],
     pub bounds: [f32; 4],
-    pub flags: [f32; 4],
+    pub flags: [f32; 4], // bounded, r_tidewaterDepthDarkening
     pub map_origins: [f32; 4],
     pub map_reach: [f32; 4],
     pub sea_detail: [f32; 8],
     pub caustics: [f32; 4],
     pub wind_time: [f32; 4], // direction.xy, speed, time
+    pub lamps: DiveLampParams,
+    pub fish: fish_shadow::FishShadowWindow,
+    pub coral: fish_shadow::FishShadowWindow,
+    /// Last: only the reef receiver declares it (TW_HOST_LIGHTS).
+    pub lights: ReefLightParams,
 }
-const _: () = assert!(std::mem::size_of::<TidewaterHookParams>() == 192);
+const _: () = assert!(std::mem::size_of::<TidewaterHookParams>() == 704);
 
 /// Borrowed receiver resources; generation changes only on resource replacement.
 pub struct TidewaterLighting<'a> {
@@ -207,11 +260,19 @@ pub struct TidewaterLighting<'a> {
     pub sea_detail_noise: &'a wgpu::TextureView,
     pub caustics_fine: &'a wgpu::TextureView,
     pub caustics_broad: &'a wgpu::TextureView,
+    pub fish_shadow: &'a wgpu::TextureView,
+    /// None until corals first cast shadows.
+    pub coral_shadow: Option<&'a wgpu::TextureView>,
     pub hook_params: &'a wgpu::Buffer,
     generation: u64,
 }
 impl TidewaterLighting<'_> {
     pub fn generation(&self) -> u64 { self.generation }
+}
+
+fn next_generation() -> u64 {
+    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 pub(super) struct LightingResources {
@@ -230,6 +291,9 @@ pub(super) struct LightingResources {
     // [near/far][waves/level]
     maps: [[MipTexture; 2]; 2],
     map_groups: [wgpu::BindGroup; 2],
+    fish_shadow: fish_shadow::ShadowMap,
+    /// Made when corals first cast shadows, with the picture it holds.
+    coral_shadow: Option<(fish_shadow::ShadowMap, u64)>,
     caustics_params: wgpu::Buffer,
     map_params: wgpu::Buffer,
     // Kept alive for the bake's declared dependency (not the post block).
@@ -304,9 +368,9 @@ impl LightingResources {
         ]));
         // Renderer recreation (including shared sea detail) gets a fresh ID,
         // even across map loads / OceanGpu instances. Not the TAA frame index.
-        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        Self { caustics, indices, splat_groups, sorted, sorted_draws, sort_reset, sort_group, wide, wide_group, mips_a, mips_b, maps, map_groups, caustics_params,
+        let generation = next_generation();
+        let fish_shadow = fish_shadow::ShadowMap::fish(device, &p.fish_mip);
+        Self { fish_shadow, coral_shadow: None, caustics, indices, splat_groups, sorted, sorted_draws, sort_reset, sort_group, wide, wide_group, mips_a, mips_b, maps, map_groups, caustics_params,
             map_params, _underwater_params: underwater_params, receiver, generation, ready: false, fresh: false,
             caustic_key: None, map_key: None, map_centre: [0.0; 2], map_origin: [[0.0; 2]; 2] }
     }
@@ -321,7 +385,7 @@ impl LightingResources {
     }
 
     pub(super) fn encode(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, p: &LightingPipelines,
-        group0: &wgpu::BindGroup, (field, new_field): (u64, bool), spread: bool, frame: &Frame, plane: f32, bounds: [f32; 4], bounded: f32, sea_detail: [f32; 8], caustic_scale: f32, sort: bool) {
+        group0: &wgpu::BindGroup, (field, new_field): (u64, bool), spread: bool, frame: &Frame, plane: f32, bounds: [f32; 4], bounded: f32, sea_detail: [f32; 8], caustic_scale: f32, depth_darkening: f32, sort: bool, lamps: DiveLampParams, lights: ReefLightParams) {
         // DinurdoJK: the caustics are a function of the wave field and the sun, and the maps of
         // those, the water's colour and their window. Upstream redraws both every frame; here
         // they follow the wave field (r_tidewaterFftRate). With `spread`, in the two frames after it.
@@ -433,14 +497,45 @@ impl LightingResources {
         queue.write_buffer(&self.receiver, 0, bytemuck::bytes_of(&TidewaterHookParams {
             plane: [plane, OCEAN_UNITS_PER_METER, 1.0, frame.frame_index as f32],
             sun_dir: vec4(frame.sun_dir), absorption: vec4(frame.water_absorption), scattering: vec4(frame.water_scattering),
-            bounds, flags: [bounded, 0.0, 0.0, 0.0],
+            bounds, flags: [bounded, depth_darkening, 0.0, 0.0],
             map_origins: [origin[0][0], origin[0][1], origin[1][0], origin[1][1]],
             map_reach: [REACH, 0.0, 0.0, 0.0],
             sea_detail, caustics: [CAUSTIC_STRENGTH * caustic_scale, 0.0, 0.0, 0.0],
             wind_time: [frame.wind_dir[0], frame.wind_dir[1], frame.wind_speed, frame.time],
+            lamps: lamps.in_metres(plane),
+            // `show_fish_shadows` fills it in once the map is drawn.
+            fish: Zeroable::zeroed(),
+            // `show_coral_shadows` likewise.
+            coral: Zeroable::zeroed(),
+            lights: lights.in_metres(plane),
         }));
         self.ready = true;
         self.fresh = true;
+    }
+
+    /// `encode` ran for the current prepared view.
+    pub(super) fn is_fresh(&self) -> bool { self.fresh }
+    pub(super) fn fish_shadow(&self) -> &fish_shadow::ShadowMap { &self.fish_shadow }
+    /// The corals' map for the light shafts; the fish's stands in until there is one (its window is then zero).
+    pub(super) fn coral_shadow(&self) -> &wgpu::TextureView {
+        self.coral_shadow.as_ref().map_or(&self.fish_shadow.sampled, |(map, _)| &map.sampled)
+    }
+    pub(super) fn draw_coral_shadows(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, mip: &wgpu::RenderPipeline,
+        id: u64, draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) {
+        if self.coral_shadow.as_ref().is_some_and(|(_, held)| *held == id) { return; }
+        if self.coral_shadow.is_none() {
+            // The receivers bind the new map from the next frame.
+            self.generation = next_generation();
+        }
+        let (map, held) = self.coral_shadow.get_or_insert_with(|| (fish_shadow::ShadowMap::corals(device, mip), 0));
+        map.encode(encoder, mip, draw);
+        *held = id;
+    }
+    pub(super) fn show_coral_shadows(&self, queue: &wgpu::Queue, window: &fish_shadow::FishShadowWindow) {
+        queue.write_buffer(&self.receiver, std::mem::offset_of!(TidewaterHookParams, coral) as u64, bytemuck::bytes_of(window));
+    }
+    pub(super) fn show_fish_shadows(&self, queue: &wgpu::Queue, window: &fish_shadow::FishShadowWindow) {
+        queue.write_buffer(&self.receiver, std::mem::offset_of!(TidewaterHookParams, fish) as u64, bytemuck::bytes_of(window));
     }
 
     // WP13 consumes the original producer buffers, not the packed receiver ABI.
@@ -454,6 +549,8 @@ impl LightingResources {
             waves1: &self.maps[1][0].sampled, level1: &self.maps[1][1].sampled,
             sea_detail_noise,
             caustics_fine: &self.caustics[0].sampled, caustics_broad: &self.caustics[1].sampled,
+            fish_shadow: &self.fish_shadow.sampled,
+            coral_shadow: self.coral_shadow.as_ref().map(|(map, _)| &map.sampled),
             hook_params: &self.receiver, generation: self.generation,
         })
     }

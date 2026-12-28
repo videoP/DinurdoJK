@@ -121,7 +121,7 @@ pub(in crate::app) struct GameSession {
     /// Dedupes snapshot/prediction damage transitions.
     pub(in crate::app) extension_last_damage: Option<(i32, i32, i32)>,
     pub(in crate::app) player_position: Option<glam::Vec3>,
-    /// Presented player's eye (renderer space) and JKA view angles (degrees): the local
+    /// Presented player's eyes as drawn (renderer space) and JKA view angles (degrees): the local
     /// player, or the followed one when spectating. Feeds the Tidewater dive lamp.
     pub(in crate::app) player_view: Option<([f32; 3], [f32; 3])>,
     /// The other living players' eyes and aims (renderer space, renderer yaw/pitch radians):
@@ -150,6 +150,9 @@ pub(in crate::app) struct GameSession {
     /// Live per-frame client-only viewmodel controls; independent of server snapshots.
     pub(in crate::app) view_weapon: crate::camera::ViewWeaponSettings,
     pub(in crate::app) fishing_active: bool,
+    /// 0..1 while the camera follows a player under Force Speed (cg_speedTrail 2),
+    /// and the server time it was last advanced.
+    pub(in crate::app) speed_blur: (f32, i32),
     pub(in crate::app) fishing_wake: Option<crate::ocean::interaction::ActorSample>,
     /// Render-space player eye, JKA view angles, and full animated saber grip.
     pub(in crate::app) fishing_attachment: Option<([f32; 3], [f32; 3], crate::cgame::player_presenter::SaberGrip)>,

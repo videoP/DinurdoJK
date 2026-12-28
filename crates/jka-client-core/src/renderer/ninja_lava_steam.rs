@@ -1,4 +1,6 @@
-//! r_lavaPromotion LavaSteam: Fluid Ninja `MI_FVOL_PASSIVE_BOX_LavaSteam` over each promoted
+//! r_lavaSteam 1 draws low smoke sprites, 3 plays JKA steam vents, and 4
+//! draws wind-driven ground fog without actor simulation. Mode 2 uses Fluid Ninja
+//! `MI_FVOL_PASSIVE_BOX_LavaSteam` over each promoted
 //! lava sheet, ray marched by the shared `ninja_hvol` stage (lighting cache from the map's
 //! sun shadows, half-resolution jittered march, UE composite) instead of UE's volumetric fog
 //! grid: the steam's noise billows are far finer than froxel cells, and the march costs only
@@ -16,8 +18,10 @@ use crate::renderer::ninja_hvol as hvol;
 use crate::renderer::ninja_lava::exposure::LavaExposure;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+mod sprites;
+mod efx;
 
 /// Boxes marched per frame (nearest visible bodies); the body list itself is unbounded.
 pub(in crate::renderer) const MAX_BOXES: usize = 16;
@@ -30,9 +34,9 @@ const VOXEL_UNITS: f32 = 40.0;
 const MAX_RESOLUTION: f32 = 512.0;
 const MAX_CACHE: u32 = 64;
 
-static ENABLED: AtomicBool = AtomicBool::new(true);
-pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) }
-pub fn set_enabled(value: bool) { ENABLED.store(value, Ordering::Relaxed) }
+static MODE: AtomicU8 = AtomicU8::new(1);
+pub fn mode() -> u8 { MODE.load(Ordering::Relaxed) }
+pub fn set_mode(value: u8) { MODE.store(value.min(4), Ordering::Relaxed); }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -76,6 +80,8 @@ struct Gpu {
 
 #[derive(Default)]
 pub(in crate::renderer) struct NinjaLavaSteamState {
+    pub(in crate::renderer) sprites: sprites::SteamSprites,
+    pub(in crate::renderer) fog: super::snow_clouds::LavaFog,
     gpu: Option<Box<Gpu>>,
     failed: bool,
     active: bool,
@@ -90,11 +96,20 @@ impl Renderer {
     /// lighting uniform. `view_proj` and `area_mask` describe the main view.
     pub(in crate::renderer) fn prepare_ninja_lava_steam(&mut self, lava_wanted: bool, camera: Vec3,
         view_proj: Mat4, area_mask: Option<&[u8; 32]>) -> bool {
-        self.ninja_lava_steam.active = false;
-        let wanted = lava_wanted && enabled() && !self.ninja_lava_steam.failed
-            && self.world.as_ref().is_some_and(|world| world.froxel_bind_group.is_some());
-        if !wanted {
-            if !enabled() { self.ninja_lava_steam.gpu = None; }
+        let mode = mode();
+        let state = &mut self.ninja_lava_steam;
+        state.active = false;
+        state.sprites.count = 0;
+        let sprite_mode = matches!(mode, 1 | 3);
+        if !sprite_mode || !lava_wanted || state.sprites.jka != (mode == 3) {
+            state.sprites = Default::default();
+            state.sprites.jka = mode == 3;
+        }
+        state.fog.active = false;
+        if mode != 4 || !lava_wanted { state.fog = Default::default(); }
+        if mode != 2 { state.gpu = None; }
+        if !lava_wanted || mode == 0 { return false; }
+        if mode == 2 && (state.failed || !self.world.as_ref().is_some_and(|w| w.froxel_bind_group.is_some())) {
             return false;
         }
         let Some(exposure) = self.ninja_lava.exposure().cloned() else { return false; };
@@ -107,10 +122,17 @@ impl Renderer {
             let state = &mut self.ninja_lava_steam;
             state.selected.clear();
             for (index, b) in self.ninja_lava.steam_boxes().iter().enumerate() {
-                let Some((min, max)) = exposure.steam_bounds(b.body) else { continue; };
+                let Some((min, mut max)) = exposure.steam_bounds(b.body) else { continue; };
+                if mode != 2 {
+                    let top = match mode { 3 => efx::TOP, 4 => super::snow_clouds::LavaFog::TOP, _ => sprites::TOP };
+                    max[1] = max[1].min(exposure.bodies[b.body].plane + top);
+                }
                 let (lo, hi) = (Vec3::from_array(min), Vec3::from_array(max));
+                let distance_sq = camera.clamp(lo, hi).distance_squared(camera);
+                let range = if mode == 4 { super::snow_clouds::LavaFog::RANGE } else { sprites::RANGE };
+                if mode != 2 && distance_sq > range * range { continue; }
                 // Every point of the bounds inside the near fade: no density reaches the view.
-                if (camera - lo).abs().max((camera - hi).abs()).length() <= near_fade {
+                if mode == 2 && (camera - lo).abs().max((camera - hi).abs()).length() <= near_fade {
                     continue;
                 }
                 let inside = camera.cmpge(lo).all() && camera.cmple(hi).all();
@@ -125,7 +147,7 @@ impl Renderer {
                         }
                     }
                 }
-                state.selected.push((camera.clamp(lo, hi).distance_squared(camera), index));
+                state.selected.push((distance_sq, index));
             }
             if state.selected.is_empty() {
                 return false;
@@ -133,11 +155,19 @@ impl Renderer {
             if state.selected.len() > MAX_BOXES {
                 state.selected.sort_by(|a, b| a.0.total_cmp(&b.0));
                 if !state.overflow_reported {
-                    log::warn!("[NINJA LAVA] {} steam bodies in view, marching the nearest {MAX_BOXES}", state.selected.len());
+                    log::warn!("[NINJA LAVA] {} steam bodies in view, using the nearest {MAX_BOXES}", state.selected.len());
                     state.overflow_reported = true;
                 }
                 state.selected.truncate(MAX_BOXES);
             }
+        }
+        if mode == 4 {
+            self.prepare_lava_fog(&exposure, camera);
+            return false; // Drawn like the weather's ground fog, see `fog.active`.
+        }
+        if sprite_mode {
+            self.prepare_steam_sprites(&exposure, camera, view_proj);
+            return false; // No volume or linear-depth prepass.
         }
         let key = (Arc::as_ptr(&exposure) as usize, self.scene_format());
         if self.ninja_lava_steam.gpu.as_ref().is_none_or(|gpu| (gpu.exposure, gpu.format) != key) {
@@ -194,6 +224,21 @@ impl Renderer {
         true
     }
 
+    /// Mode 4 over the selected bodies. The caller gives it a scene target if it is active.
+    fn prepare_lava_fog(&mut self, exposure: &Arc<LavaExposure>, eye: Vec3) {
+        let key = (self.scene_format(), self.msaa_samples);
+        let seconds = self.snow_wind_seconds();
+        let wind = self.weather_wind.sanitize().at(seconds);
+        let Some(world) = self.world.as_ref() else { return };
+        let boxes = self.ninja_lava.steam_boxes();
+        let NinjaLavaSteamState { fog, selected, .. } = &mut self.ninja_lava_steam;
+        let bodies = selected.iter().map(|&(_, index)| {
+            let b = &boxes[index];
+            (b.body, Vec3::from_array(b.light))
+        });
+        fog.prepare(&self.device, &self.queue, &mut self.pipeline_jobs, key, exposure, &world.lava_faces, bodies,
+            eye, wind, seconds, crate::renderer::ninja_lava::lights::tile_mapping(self.ninja_lava.time()));
+    }
 }
 
 impl NinjaLavaSteamState {

@@ -470,7 +470,7 @@ app_cvars! {
                 "r_rainFastVertex",
                 "",
                 "0..1",
-                "A/B rain vertex optimization: squared compute bounds and early center clip rejection before streak math (runtime diagnostic; not persisted).",
+                "Reject off-screen rain before computing the streak geometry.",
                 CvarType::String,
                 CvarFlags::NONE,
                 LatchScope::None,
@@ -763,15 +763,15 @@ app_cvars! {
 
     APP_R_RAINSPLASH {
         runtime: CvarDef::new(
-            "r_rainSplash", "1", "0..3",
-            "Rain impacts. 0 off, 1 classic, 2 BlueWater ripples, 3 crown droplets and rebound jet.",
+            "r_rainSplash", "1", "0|1",
+            "Rain splash crowns and spray. Legacy splash styles 2 and 3 also enable them.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.rain_splash.to_string()),
             |app, value| App::cvar_set_r_rainsplash(app, APP_R_RAINSPLASH.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_r_rainsplash, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                settings.rain_splash = value.trim().parse::<u8>().ok().filter(|v| *v <= 3).unwrap_or(settings.rain_splash)
+                settings.rain_splash = value.trim().parse::<u8>().ok().filter(|v| *v <= 3).map(|v| v.min(1)).unwrap_or(settings.rain_splash)
             }),
             archive: Some((849, |state| state.video.rain_splash.to_string())),
             ..CvarBinding::NONE
@@ -791,7 +791,7 @@ app_cvars! {
     APP_R_RAINWATERRIPPLES {
         runtime: CvarDef::new(
             "r_rainWaterRipples", "1", "0..3",
-            "Lake rain normals. 0 off, 1 capillary rings, 2 damped waves, 3 spring waves. Independent of rain splashes.",
+            "Rain normals on map water, Lakes and Tidewater. 0 off, 1 capillary, 2 damped, 3 spring. Independent of spray and player wakes.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.rain_water_ripples.to_string()),
             |app, value| App::cvar_set_r_rainwaterripples(app, APP_R_RAINWATERRIPPLES.entry.name, &value.to_string()),

@@ -38,15 +38,24 @@ pub fn take_prepared(manager:&mut crate::pipeline_jobs::PipelineJobManager,key:c
 /// grading, asset and shader identities). Do not hash just the hour.
 #[derive(Clone)]
 pub struct Request {pub key:CaptureKey,pub state:FrameState,pub look:std::sync::Arc<super::display_state::FrozenLook>,pub medium:Medium,pub view:FrozenView,pub view_size:[u32;2],pub band_push:f64,pub haze:HazeState,pub cloud_shadow:CloudShadowState,pub haze_subsamples:u32,
-    /// 16-slot settle cycles; production requests must use SETTLE_CYCLES.
+    /// 16-slot settle cycles: SETTLE_CYCLES, or fewer for a motion capture (never cached).
     pub settle_cycles:u32,
     /// False for transient motion: no disk lookup or save; same visual quality.
     pub cached:bool}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Advance{Waiting,Submitted,Complete}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Progress{Atmosphere,Maps(u32,u32),SkyBake,Settle(u32,u32,u32),HazeAndDome(u32,u32,u32,u32),GpuCompletion,Complete}
 pub struct Generation {p:Prepared,request:Request,maps:MapUpdate,settle:Option<Settle>,haze_rest:Option<FaceRest>,atmo_ready:bool,bake_ready:bool,complete:bool,started:std::time::Instant,submissions:u32,
-    /// Motion captures: trace instances (cloud rays) per submission; None = full speed.
-    ray_budget:Option<u32>}
+    /// Motion captures only; None = full speed.
+    pace:Option<Pace>}
+/// A motion capture's share of the GPU, in trace instances (cloud rays). It is spent by time, not
+/// by frame: a fixed slice per frame took a larger share the faster the game ran.
+struct Pace{
+    /// Most of one submission.
+    cap:u32,
+    /// Trace instances per second that finish the capture in its time.
+    rate:f64,credit:f64,last:std::time::Instant}
+/// Smallest submission worth its fixed CPU cost, about 0.28 ms on an RTX-class GPU.
+const MIN_SLICE:u32=super::cloud_schedule::SETTLE_REST_COST;
 /// Ordered steps recorded into one submission. Queue order is unchanged; this only
 /// removes a completion round trip (2-3 frames) between consecutive dispatches.
 const STEPS_PER_SUBMIT:u32=16;
@@ -55,17 +64,23 @@ const STEPS_PER_SUBMIT:u32=16;
 pub struct FaceHaze<'a>{pub light:&'a wgpu::TextureView,pub sampler:&'a wgpu::Sampler,pub fields:&'a [(&'a str,&'a [f64])]}
 impl Generation {
     pub fn new(device:&wgpu::Device,mut p:Prepared,request:Request)->Result<Self,String>{
-        if request.settle_cycles!=super::cloud_schedule::SETTLE_CYCLES{return Err("Ponlai refuses incomplete-quality panorama generation".into());}
+        if request.settle_cycles==0||request.settle_cycles>super::cloud_schedule::SETTLE_CYCLES||(request.cached&&request.settle_cycles!=super::cloud_schedule::SETTLE_CYCLES){return Err("Ponlai refuses incomplete-quality panorama generation".into());}
         if f64::from(f32::from_bits(request.key.pre_exposure_bits))!=request.view.pre_exposure||!request.band_push.is_finite(){return Err("frozen exposure/key mismatch".into());}
         let h=request.haze.cloud_medium;let v=request.view.haze;if h.layer!=v.layer||h.ground!=v.ground||h.sigma!=v.sigma{return Err("cloud/haze medium mismatch".into());}
         let eye=glam::Vec3::from_array(request.key.eye_bits.map(f32::from_bits));
         p.cloud.resize(device,request.view_size[0],request.view_size[1])?;p.capture.request(device,request.key.clone(),eye)?;
-        let maps=MapUpdate::new(&request.state)?;Ok(Self{p,request,maps,settle:None,haze_rest:None,atmo_ready:false,bake_ready:false,complete:false,started:std::time::Instant::now(),submissions:0,ray_budget:None})
+        let maps=MapUpdate::new(&request.state)?;Ok(Self{p,request,maps,settle:None,haze_rest:None,atmo_ready:false,bake_ready:false,complete:false,started:std::time::Instant::now(),submissions:0,pace:None})
     }
-    /// Pace a motion capture: each submission records about `rays` cloud-view-trace
-    /// instances (one view ray each), splitting a slot's trace into bands when needed.
-    /// Other steps count as `SETTLE_REST_COST`. Lower values take longer, never less work.
-    pub fn set_ray_budget(&mut self,rays:u32){self.ray_budget=Some(rays.max(64));}
+    /// Pace a motion capture over `seconds`, with at most about `cap` cloud-view-trace instances
+    /// (one view ray each) per submission, splitting a slot's trace into bands when needed. Other
+    /// steps count as `SETTLE_REST_COST`. A low cap or frame rate takes longer, never less work.
+    pub fn set_pace(&mut self,cap:u32,seconds:f64)->Result<(),String>{
+        let rest=f64::from(super::cloud_schedule::SETTLE_REST_COST);
+        let slot=f64::from(self.p.cloud.dispatch_count("cloud-view-trace")?)+rest;
+        // Five faces of settle slots, 17 haze steps and a dome; the maps, the LUTs and the bake.
+        let work=5.*(f64::from(16*self.request.settle_cycles)*slot+18.*rest)+f64::from(self.maps.total()+2)*rest;
+        self.pace=Some(Pace{cap:cap.max(64),rate:work/seconds.max(1.),credit:0.,last:std::time::Instant::now()});Ok(())
+    }
     pub fn key(&self)->&CaptureKey{&self.request.key}
     pub fn progress(&self)->Progress{
         if self.complete{return Progress::Complete;}
@@ -78,8 +93,16 @@ impl Generation {
     /// completion. No CPU wait. A single dispatch or LUT batch still costs GPU time.
     pub fn advance(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,sun:&SunMaps<'_>)->Result<Advance,String>{
         if self.complete{return Ok(Advance::Complete);}
+        if let Some(p)=self.pace.as_mut(){
+            // A held or stalled capture does not catch up.
+            let now=std::time::Instant::now();let dt=now.duration_since(p.last).as_secs_f64().min(0.1);p.last=now;
+            p.credit=(p.credit+p.rate*dt).min(f64::from(p.cap));
+        }
         if self.p.flight.as_ref().is_some_and(|f|!f.load(Ordering::Acquire)){return Ok(Advance::Waiting);}self.p.flight=None;
-        if self.p.capture.publish_ready(){self.complete=true;if self.ray_budget.is_some(){rverbose!(1,"[PONLAI] cloud motion capture generated in {:.2} s, {} submissions",self.started.elapsed().as_secs_f64(),self.submissions);}else{eprintln!("[PONLAI] {} capture generated in {:.2} s, {} submissions",if self.request.cached{"full"}else{"uncached full"},self.started.elapsed().as_secs_f64(),self.submissions);}return Ok(Advance::Complete);}
+        if self.p.capture.publish_ready(){self.complete=true;if self.pace.is_some(){rverbose!(1,"[PONLAI] cloud motion capture generated in {:.2} s, {} submissions",self.started.elapsed().as_secs_f64(),self.submissions);}else{eprintln!("[PONLAI] {} capture generated in {:.2} s, {} submissions",if self.request.cached{"full"}else{"uncached full"},self.started.elapsed().as_secs_f64(),self.submissions);}return Ok(Advance::Complete);}
+        let budget=match self.pace.as_ref(){
+            Some(p) if p.credit<f64::from(MIN_SLICE.min(p.cap))=>return Ok(Advance::Waiting),
+            Some(p)=>Some(p.credit as u32),None=>None};
         let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Ponlai generation step")});
         let mut steps=0u32;let mut spent=0u32;
         loop{
@@ -98,17 +121,18 @@ impl Generation {
                     let (light,sampler)=self.p.haze.output();let light:wgpu::TextureView=light.clone();let sampler:wgpu::Sampler=sampler.clone();
                     // The dome submits this encoder, including the steps recorded before it.
                     self.submit_haze_and_dome(device,queue,encoder,face,FaceHaze{light:&light,sampler:&sampler,fields:&fields})?;
-                    self.haze_rest=None;self.submissions+=1;return Ok(Advance::Submitted);
+                    self.haze_rest=None;self.submissions+=1;self.charge(spent.saturating_add(super::cloud_schedule::SETTLE_REST_COST));return Ok(Advance::Submitted);
                 }
                 let products=self.p.bake.products(&self.request.state)?;
                 rest.encode_next(&self.p.haze,device,&mut encoder,&self.request.state,&self.request.haze,&self.p.atmo,&self.p.cloud,&products,sun,&self.request.cloud_shadow,self.request.view.pre_exposure,self.request.band_push,self.request.haze_subsamples)?;
                 spent=spent.saturating_add(super::cloud_schedule::SETTLE_REST_COST);
-            }else{let band=self.ray_budget.map_or(u32::MAX,|b|b.saturating_sub(spent).max(1));spent=spent.saturating_add(s.encode_next(device,&mut encoder,&self.p.atmo,&self.p.cloud,&self.request.state,band)?);}
+            }else{let band=budget.map_or(u32::MAX,|b|b.saturating_sub(spent).max(1));spent=spent.saturating_add(s.encode_next(device,&mut encoder,&self.p.atmo,&self.p.cloud,&self.request.state,band)?);}
         }else if steps==0{return Ok(Advance::Waiting);}else{break;}
-        steps+=1;if steps>=STEPS_PER_SUBMIT||self.ray_budget.is_some_and(|b|spent>=b){break;}
+        steps+=1;if steps>=STEPS_PER_SUBMIT||budget.is_some_and(|b|spent>=b){break;}
         }
-        queue.submit([encoder.finish()]);self.p.flight=Some(completion(queue));self.submissions+=1;Ok(Advance::Submitted)
+        queue.submit([encoder.finish()]);self.p.flight=Some(completion(queue));self.submissions+=1;self.charge(spent);Ok(Advance::Submitted)
     }
+    fn charge(&mut self,spent:u32){if let Some(p)=self.pace.as_mut(){p.credit-=f64::from(spent);}}
     pub fn haze_context(&self)->Result<(u32,FaceCamera,&FrameState,&Atmosphere,&CloudGpu,Products<'_>),String>{
         if self.p.flight.is_some()||!self.bake_ready||!self.settle.as_ref().is_some_and(Settle::done){return Err("face not ready for haze".into());}
         let(face,camera)=self.p.capture.next_camera().ok_or("missing capture face")?;

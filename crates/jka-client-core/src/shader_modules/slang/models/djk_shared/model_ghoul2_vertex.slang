@@ -79,6 +79,10 @@ VertexOut vs_main(VertexIn input, uint draw_index : SV_VulkanInstanceID) {
         output.clip_position.z = nearer_clip.z * (output.clip_position.w / nearer_clip.w);
     }
 
+    if (draw.axis1.w > 0.5) { // first-person weapon, as depth_hack in model_md3_vertex.slang
+        output.clip_position.z = output.clip_position.z * 0.3 + output.clip_position.w * 0.7;
+    }
+
     var base_uv = input.uv;
     if (draw.params.w != 0u) {
         let viewer = normalize(camera.camera_pos_time.xyz - render_position);

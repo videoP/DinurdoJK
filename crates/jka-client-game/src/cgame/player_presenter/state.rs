@@ -134,6 +134,13 @@ impl PlayerPresenter {
         self.cloak_states.clear();
         self.force_refractions.clear();
         self.speed_trail_history.clear();
+        self.speed_smear_history.clear();
+        self.protect_shells.clear();
+        self.force_vitals.clear();
+        self.absorbed_force.clear();
+        self.rage_pulses.clear();
+        self.rage_flames.clear();
+        self.boon_fields.clear();
         self.gore.clear();
         self.skin_gore.clear();
         self.wounded.clear();
@@ -144,7 +151,7 @@ impl PlayerPresenter {
         self.last_gpu.clear();
         self.fishing_owner = None;
         self.fishing_hand = None;
-        self.fishing_portrait=false;self.fishing_portrait_hand=None;
+        self.fishing_torso=None;self.fishing_portrait=false;self.fishing_portrait_hand=None;
         self.remote_fishing_owners=0;
         self.remote_fishing_hands.clear();
         self.fish_sling_local=None;self.fish_sling_remote=false;self.fish_sling_anchors.clear();
@@ -306,7 +313,7 @@ impl PlayerPresenter {
             grapple_hands: HashMap::new(),
             fishing_owner: None,
             fishing_hand: None,
-            fishing_portrait:false,fishing_portrait_hand:None,
+            fishing_torso:None,fishing_portrait:false,fishing_portrait_hand:None,
             remote_fishing_owners:0,
             remote_fishing_hands:HashMap::new(),
             fish_sling_local:None,fish_sling_remote:false,fish_sling_anchors:HashMap::new(),
@@ -351,8 +358,22 @@ impl PlayerPresenter {
             jk2_lean_fix: false,
             saber_team_colors: true,
             saber_staff_multi_color: false,
-            speed_trail: true,
+            speed_trail: 1,
             speed_trail_history: HashMap::new(),
+            speed_smear_history: HashMap::new(),
+            force_protect_style: 0,
+            force_vitals: HashMap::new(),
+            force_absorb_style: 0,
+            absorbed_force: HashMap::new(),
+            always_show_absorb: false,
+            show_held_absorb: false,
+            force_rage_style: 0,
+            force_grip_style: 0,
+            rage_pulses: HashMap::new(),
+            force_boon_style: 0,
+            boon_fields: HashMap::new(),
+            rage_flames: Vec::new(),
+            protect_shells: HashMap::new(),
             duel_shell_gray: None,
             cosmetic_draws: Vec::new(),
             emote_fx: Default::default(),
@@ -388,6 +409,7 @@ impl PlayerPresenter {
             preview_source_jiggles: HashMap::new(),
             hair_physics_mode: 2,
             jiggle_remesh: JiggleRemeshTuning::default(),
+            remote_body_customization: Default::default(),
             cloth: super::AsyncClothSystem::default(),
             cloth_weather_wind: None,
             cloth_body_templates: HashMap::new(),
@@ -454,10 +476,57 @@ impl PlayerPresenter {
         Ok(presenter)
     }
 
-    /// TaystJK cg_speedTrail: immediately disable/enable Force Speed afterimages.
-    pub fn set_speed_trail(&mut self, enabled: bool) {
-        self.speed_trail = enabled;
-        if !enabled { self.speed_trail_history.clear(); }
+    /// cg_speedTrail: 0 off, 1 TaystJK afterimages, 2 smear.
+    pub fn set_speed_trail(&mut self, mode: i32) {
+        self.speed_trail = mode.clamp(0, 2);
+        if self.speed_trail != 1 { self.speed_trail_history.clear(); }
+        if self.speed_trail != 2 { self.speed_smear_history.clear(); }
+    }
+
+    /// cg_forceProtectStyle: 0 stock shader, 1 web, 2 plasma, 3 Dune.
+    pub fn set_force_protect_style(&mut self, style: i32) {
+        let style = style.clamp(0, 3);
+        if style != self.force_protect_style { self.protect_shells.clear(); }
+        self.force_protect_style = style;
+    }
+
+    pub fn set_force_absorb_style(&mut self, style: i32) {
+        self.force_absorb_style = style.clamp(0, 3);
+        if self.force_absorb_style == 0 { self.absorbed_force.clear(); }
+    }
+
+    pub fn set_always_show_absorb(&mut self, enabled: bool) {
+        self.always_show_absorb = enabled;
+    }
+
+    pub fn set_force_grip_style(&mut self, style: i32) {
+        self.force_grip_style = style.clamp(0, 3);
+    }
+
+    pub fn set_force_rage_style(&mut self, style: i32) {
+        self.force_rage_style = style.clamp(0, 1);
+        if self.force_rage_style == 0 {
+            self.rage_pulses.clear();
+            self.rage_flames.clear();
+        }
+    }
+
+    /// cg_forceBoonStyle: 0 the stock shells, 1 Living Force.
+    pub fn set_force_boon_style(&mut self, style: i32) {
+        self.force_boon_style = style.clamp(0, 1);
+        if self.force_boon_style == 0 { self.boon_fields.clear(); }
+    }
+
+    pub fn force_boon_style(&self) -> i32 { self.force_boon_style }
+
+    /// cg_renderToTextureFX: effects may bend a copy of the screen.
+    pub fn renders_to_texture(&self) -> bool { self.japro.render_to_texture_fx != 0 }
+
+    /// How strongly `cg_speedTrail 2` shows on `entity`: 0 without Force Speed, 1
+    /// with it, less as it runs out.
+    pub fn speed_smears(&self, entity: &crate::cgame::PresentedEntity) -> f32 {
+        if self.speed_trail != 2 || !super::speed_trail::under_force_speed(entity) { return 0.0; }
+        1.0 - 0.6 * self.force_vitals.get(&entity.number).map_or(0.0, |vitals| vitals.wear(super::FP_SPEED))
     }
 
     /// Applies to player models in live games, demo playback and solo sessions.

@@ -38,6 +38,7 @@ fn set_moon_axis(app: &mut App, elevation: Option<f32>, azimuth: Option<f32>) {
         if let Some(n) = elevation { s.moon_elevation = n; }
         if let Some(n) = azimuth { s.moon_azimuth = n; }
     });
+    app.enable_sky_relighting();
 }
 
 /// Back to riding its arc from the sun angle and phase.
@@ -55,6 +56,13 @@ impl App {
         self.sync_post_effects();
         self.mark_config_dirty();
         self.publish_ui();
+    }
+
+    /// Only explicit illumination edits on Sky opt into the saved lighting method.
+    pub(super) fn enable_sky_relighting(&mut self) {
+        if !self.video.sun_override {
+            self.set_relighting_mode(self.video.enabled_relighting_mode());
+        }
     }
 
     /// The automatic moon position for the active sun and phase.
@@ -92,7 +100,7 @@ impl App {
         self.set_lighting_developer_visible(true);
         if visible(self) { return label; }
         self.set_lighting_developer_visible(was_visible);
-        "World lighting mode"
+        "Sky mode"
     }
 
     fn sky_mode_row(&self, rows: &mut Rows) {
@@ -172,7 +180,10 @@ impl App {
             (act(|app, _| app.video_section = VideoSection::Lighting).into(), "Open lighting", false),
         ]);
 
-        self.world_lighting_rows(rows, developer);
+        self.lighting_developer_switch(rows);
+        if !v.sun_override {
+            rows.note("Vanilla keeps the original map lighting. Choose another source or edit the lighting here to use the Baked or Live method selected in Lighting.", Tone::Faint);
+        }
 
         self.sky_mode_row(rows);
         self.aurora_rows(rows);
@@ -210,31 +221,44 @@ impl App {
         } else {
             v.relight_time
         };
-        // Authored, the presets, then the other sources. A preset is Custom time at its hour.
-        let options: Vec<&str> = ["Authored"].into_iter()
+        // Vanilla disables relighting. Authored relights with the map's sun.
+        const AFTER_PRESETS: usize = 2 + TIME_PRESETS.len();
+        let options: Vec<&str> = ["Vanilla", "Authored"].into_iter()
             .chain(TIME_PRESETS.iter().map(|&(name, _)| name))
             .chain(["Current time", "Custom time", "Fully custom"])
             .collect();
         let selected = match source {
-            0 => 0,
+            _ if !v.sun_override => 0,
+            0 => 1,
             2 => TIME_PRESETS.iter().position(|&(_, preset)| (hour - preset).abs() < 1.0 / 120.0)
-                .map_or(TIME_PRESETS.len() + 2, |k| k + 1),
-            other => TIME_PRESETS.len() + other,
+                .map_or(AFTER_PRESETS + 1, |k| k + 2),
+            other => AFTER_PRESETS + other - 1,
         };
         rows.dropdown(act(|app, value| if let Value::Index(k) = value {
-                match k.checked_sub(1).and_then(|k| TIME_PRESETS.get(k)) {
-                    Some(&(_, hour)) => {
-                        // Custom time first: it puts a hand-placed sun back on the arc.
-                        app.set_relighting_time_source(2);
-                        app.set_relighting_time(hour);
+                if k <= 1 {
+                    app.sky_time_scale = 0.0;
+                    app.sky_time_play_pending = 0.0;
+                    app.relight_clock_effective = None;
+                    app.set_relighting_time_source(0);
+                    if k == 0 {
+                        app.video.sky_sun_custom = false;
+                        app.set_relighting_mode(0);
+                        return;
                     }
-                    None => app.set_relighting_time_source(if k == 0 { 0 } else { k - TIME_PRESETS.len() }),
+                } else if k < AFTER_PRESETS {
+                    // Put a hand-placed sun back on the arc before setting the hour.
+                    app.set_relighting_time_source(2);
+                    app.set_relighting_time(TIME_PRESETS[k - 2].1);
+                } else {
+                    app.set_relighting_time_source(k - AFTER_PRESETS + 1);
                 }
+                app.enable_sky_relighting();
             }),
             "Source",
-            "Authored: the map's own sun. Dawn 5:45 AM, Midday 12 PM, Sunset 5:45 PM, Dusk 6:30 PM, Midnight 12 AM. Current time: the PC's local clock; Live follows it, Baked captures it. Custom time: pick the hour. Fully custom: place the sun and moon yourself.",
+            "Vanilla keeps original map lighting. Authored relights using the map's sun. All non-Vanilla sources use Baked or Live from Lighting. Current time follows the local clock in Live and captures it once in Baked. Custom time sets the hour. Fully custom lets you position the sun and moon.",
             "", &options, selected);
         rows.set_default(Some(Value::Index(0)));
+        if !v.sun_override { return; }
         if source == 2 {
             rows.slider(act(|app, value| if let Value::Number(n) = value {
                     app.set_relighting_time((n * 60.0).round() / 60.0);
@@ -295,6 +319,7 @@ impl App {
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.environment_selected = u::ENV_ROW_SUN_INTENSITY;
                 app.set_sun_light_scale(n);
+                app.enable_sky_relighting();
             }),
             "Intensity", "Scales the relit direct sunlight. The sun's own intensity still follows the source above; 0 turns sunlight off, 1 leaves it unscaled.",
             "r_sunLighting", v.sun_lighting, 0.0, 4.0, 0.01);
@@ -315,6 +340,7 @@ impl App {
                 // A custom color leaves Authored for Fully custom.
                 if app.video.relight_time_source() == 0 { app.set_relighting_time_source(3); }
                 app.set_sun_color(color);
+                app.enable_sky_relighting();
             }),
             "Sun color", "Sun chromaticity, normalized like q3map_sun. Follows the source above until edited; reset to follow it again.",
             "", shown, &[]);
@@ -329,15 +355,15 @@ impl App {
         let s = &self.video.blue_water_environment;
         let e = Sky::default();
         rows.section("Moon");
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.moon_phase = n) }),
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.moon_phase = n); app.enable_sky_relighting(); }),
             "Moon phase", "0 and 1 are new moon; 0.5 is full. The automatic moon light follows phase.",
             "", s.moon_phase, 0.0, 1.0, 0.01);
         rows.set_default(Some(Value::Number(e.moon_phase)));
         let locked = !s.moon_intensity_custom;
         let shown = if locked { s.phase_moon_intensity() } else { s.moon_intensity };
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.moon_intensity = n) }),
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.moon_intensity = n); app.enable_sky_relighting(); }),
             "Moon intensity",
-            "Moonlight for direct and atmospheric illumination. Locked, it follows the lunar phase (0 new, 0.8 full); unlock to author 0 to 16 independently. The world needs Relight map; water also follows it. Separate from moon disc brightness.",
+            "Moonlight for direct and atmospheric illumination. Locked, it follows the lunar phase (0 new, 0.8 full); unlock to author 0 to 16 independently. Editing enables world lighting. Water also follows it. Separate from moon disc brightness.",
             "", shown, 0.0, 16.0, 0.01);
         rows.lock_last(act(|app, value| if let Value::Bool(on) = value {
                 app.edit_sky_environment(|s| {
@@ -346,6 +372,7 @@ impl App {
                     }
                     s.moon_intensity_custom = !on;
                 });
+                if !on { app.enable_sky_relighting(); }
             }),
             locked);
         if atmosphere {
@@ -371,9 +398,9 @@ impl App {
         let s = &self.video.blue_water_environment;
         let e = Sky::default();
         rows.section("Atmosphere");
-        rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_sky_environment(|s| s.ponlai_weather = k.min(3) as u8) }),
-            "Weather", "Upstream weather preset: cloud cover, density, light and haze. Fair is the upstream default.",
-            "r_ponlaiWeather", &["Clear", "Fair", "Cloudy", "Overcast"], usize::from(s.ponlai_weather.min(3)));
+        rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_sky_environment(|s| s.ponlai_weather = k.min(6) as u8) }),
+            "Weather", "Sets the sky, light and haze. Choose falling rain separately on the Weather page.",
+            "r_ponlaiWeather", &crate::blue_water_environment::PONLAI_WEATHERS, usize::from(s.ponlai_weather.min(6)));
         rows.set_default(Some(Value::Index(usize::from(e.ponlai_weather))));
         rows.color(act(|app, value| if let Value::Color(rgb) = value {
                 app.edit_sky_environment(|s| s.ponlai_night_tint = rgb);
@@ -413,6 +440,9 @@ impl App {
             };
         }
         if crate::blue_water_environment::PONLAI_DECKED.contains(&w) {
+            if s.ponlai_weather >= 3 {
+                rows.note("Overcast, Rain, Storm and Fog share these haze settings.", Tone::Faint);
+            }
             tune!("Haze amount", "The weather's haze (sky.weather.haze).", "r_ponlaiHaze", haze, 0.0002, 0.02, 0.0001, true);
             tune!("Haze red scale", "Red extinction of the haze (sky.weather.sigmaRed).", "r_ponlaiHazeSigmaRed", sigma_red, 0.2, 5.0, 0.01, true);
             tune!("Haze blue scale", "Blue extinction of the haze (sky.weather.sigmaBlue).", "r_ponlaiHazeSigmaBlue", sigma_blue, 0.2, 5.0, 0.01, true);

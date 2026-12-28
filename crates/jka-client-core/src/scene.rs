@@ -377,6 +377,23 @@ impl DrawBatch {
         self.pipeline.legacy_srgb_three_stage && !self.additive_companions.is_empty()
     }
 
+    /// The map's own imitation of water fog: a plain picture blended over the lit surface by
+    /// height, stretched over far more units than any surface detail (costadelsol's
+    /// `depthfade.tga`). It is unlit, so it glows where the light under water has faded.
+    pub fn height_fade(&self) -> bool {
+        /// Units one repeat of the picture covers, at least.
+        const STRETCH: f32 = 512.0;
+        let TcGen::Vector(s, t) = self.tc_gen else { return false; };
+        let level = |v: [f32; 3]| v[2] == 0.0;
+        let upright = |v: [f32; 3]| v[2] != 0.0 && v[0] == 0.0 && v[1] == 0.0;
+        self.lit_overlay
+            && self.pipeline.blend == BlendMode::Custom(BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha)
+            && (level(s) && upright(t) || upright(s) && level(t))
+            && s.iter().chain(&t).all(|v| v.abs() <= 1.0 / STRETCH)
+            && matches!(self.rgb_gen, RgbGen::Identity | RgbGen::IdentityLighting | RgbGen::Const)
+            && !self.texture_is_lightmap && !self.authored_glow && self.animation.is_none()
+    }
+
     /// Authored stages this one draw represents.
     pub fn represented_stages(&self) -> usize {
         if self.legacy_srgb_overlay.is_some() { 3 } else { 1 + self.additive_companions.len() }
@@ -1524,6 +1541,11 @@ impl ClassicEntityLightGrid {
         }
     }
 
+    /// `stamp` for caches of the ambient light alone, which a moving sun leaves as it is.
+    pub fn ambient_stamp(&self) -> EntityLightGridStamp {
+        EntityLightGridStamp { relit: None, ..self.stamp() }
+    }
+
     pub fn sun_relight_cached(&self) -> bool { self.relit.is_some() }
 
     /// Recompute only when the celestial inputs change. Torch/room terms and
@@ -2028,6 +2050,7 @@ pub struct PreparedMap {
     pub inline_patch_draws: Vec<PreparedPatchDraw>,
     /// Background static coastal geometry; never waited on by map loading or rendering.
     pub coastal_bathymetry: Option<Arc<crate::ocean::bathymetry::Job>>,
+    pub stock_fish_water: Option<Arc<crate::ocean::bathymetry::StockFishWater>>,
     /// Parsed renderer shader table retained on the CPU so runtime
     /// R_RemapShader-style redirects can resolve a replacement material
     /// without reparsing every .shader/.mtr file or taxing the render loop.

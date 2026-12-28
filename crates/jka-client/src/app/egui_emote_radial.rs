@@ -297,7 +297,7 @@ fn range_entry(ordered: &[&crate::emotes::Emote], range: std::ops::Range<usize>,
 
 /// Top sector is index 0; the virtual stick has no center or rim dead zone,
 /// matching `/dev`'s angle-only selection.
-fn selected_sector(offset: [f32; 2], count: usize) -> usize {
+pub(super) fn selected_sector(offset: [f32; 2], count: usize) -> usize {
     if offset == [0.0, 0.0] || count == 0 {
         return 0;
     }

@@ -126,6 +126,9 @@ pub(in crate::cgame::player_presenter) struct EntityPlayerState {
     pub(in crate::cgame::player_presenter) swim_bank_angle: f32,
     pub(in crate::cgame::player_presenter) swim_angle_time: i32,
     pub(in crate::cgame::player_presenter) swim_turn_motion: super::super::swim_tilt::SwimTurnMotion,
+    /// Where the eyes were last drawn, from the entity origin (JKA coordinates). Kept while the
+    /// player is not posed (off screen), so what rides on the head does not jump.
+    pub(in crate::cgame::player_presenter) head_offset: Option<[f32; 3]>,
     /// Per-entity filtered ground movement visual pitch.
     pub(in crate::cgame::player_presenter) move_lean: MoveLeanState,
     pub(in crate::cgame::player_presenter) last_e_flags: i32,

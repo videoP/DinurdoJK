@@ -5,7 +5,7 @@ use super::{cvar_prelude::*, CvarDefinition};
 // into App.  The cvar metadata/range/parser therefore has one source of truth.
 macro_rules! jiggle_float_cvars {
     ($($settings_id:ident, $app_id:ident =>
-        ($name:literal, $field:ident, $default:literal, $range:literal, $min:expr, $max:expr,
+        ($name:literal, $field:ident $([$index:literal])?, $default:literal, $range:literal, $min:expr, $max:expr,
          $description:literal, $archive:expr);)*) => {
         $(
             pub(crate) static $settings_id: CvarDef<VideoSettings> = CvarDef::new(
@@ -16,12 +16,12 @@ macro_rules! jiggle_float_cvars {
                 CvarType::Float { min: $min, max: $max },
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
-                |settings| CvarValue::Float(settings.$field),
+                |settings| CvarValue::Float(settings.$field $([$index])?),
                 |settings, value| {
                     let CvarValue::Float(value) = value else {
                         unreachable!("validated float cvar")
                     };
-                    settings.$field = value;
+                    settings.$field $([$index])? = value;
                     Ok(())
                 },
             );
@@ -53,7 +53,7 @@ macro_rules! jiggle_float_cvars {
                             );
                         }
                     }),
-                    archive: Some(($archive, |state| format!("{:.3}", state.video.$field))),
+                    archive: Some(($archive, |state| format!("{:.3}", state.video.$field $([$index])?))),
                     ..CvarBinding::NONE
                 },
             }),*
@@ -62,6 +62,76 @@ macro_rules! jiggle_float_cvars {
 }
 
 jiggle_float_cvars! {
+    SETTINGS_R_BODYSHOULDERS, APP_R_BODYSHOULDERS => (
+        "r_bodyShoulders", body_shoulders, "0.5", "0..1", 0.0, 1.0,
+        "Shoulder span. The arm joints follow the shoulders.",
+        10460
+    );
+    SETTINGS_R_BODYTORSO, APP_R_BODYTORSO => (
+        "r_bodyTorso", body_torso, "0.5", "0..1", 0.0, 1.0,
+        "Ribcage width, independent of waist and shoulder span.",
+        10461
+    );
+    SETTINGS_R_BODYARMS, APP_R_BODYARMS => (
+        "r_bodyArms", body_arms, "0.5", "0..1", 0.0, 1.0,
+        "Upper arm and forearm thickness.",
+        10462
+    );
+    SETTINGS_R_BODYHANDS, APP_R_BODYHANDS => (
+        "r_bodyHands", body_hands, "0.5", "0..1", 0.0, 1.0,
+        "Hand size around the wrists.",
+        10463
+    );
+    SETTINGS_R_BODYCALVES, APP_R_BODYCALVES => (
+        "r_bodyCalves", body_calves, "0.5", "0..1", 0.0, 1.0,
+        "Calf thickness down to the ankle.",
+        10464
+    );
+    SETTINGS_R_BODYFEET, APP_R_BODYFEET => (
+        "r_bodyFeet", body_feet, "0.5", "0..1", 0.0, 1.0,
+        "Foot size with the soles kept on the ground.",
+        10465
+    );
+    SETTINGS_R_FACENOSESIZE, APP_R_FACENOSESIZE => (
+        "r_faceNoseSize", face_shape[0], "0.5", "0..1", 0.0, 1.0,
+        "Nose size relative to the original face.",
+        10466
+    );
+    SETTINGS_R_FACENOSEWIDTH, APP_R_FACENOSEWIDTH => (
+        "r_faceNoseWidth", face_shape[1], "0.5", "0..1", 0.0, 1.0,
+        "Nose width relative to the original face.",
+        10467
+    );
+    SETTINGS_R_FACEMOUTHSIZE, APP_R_FACEMOUTHSIZE => (
+        "r_faceMouthSize", face_shape[2], "0.5", "0..1", 0.0, 1.0,
+        "Mouth size relative to the original face.",
+        10468
+    );
+    SETTINGS_R_FACELIPS, APP_R_FACELIPS => (
+        "r_faceLips", face_shape[3], "0.5", "0..1", 0.0, 1.0,
+        "Lip fullness relative to the original face.",
+        10469
+    );
+    SETTINGS_R_FACEEYESIZE, APP_R_FACEEYESIZE => (
+        "r_faceEyeSize", face_shape[4], "0.5", "0..1", 0.0, 1.0,
+        "Eye size relative to the original face.",
+        10470
+    );
+    SETTINGS_R_FACEEYESPACING, APP_R_FACEEYESPACING => (
+        "r_faceEyeSpacing", face_shape[5], "0.5", "0..1", 0.0, 1.0,
+        "Eye spacing relative to the original face.",
+        10471
+    );
+    SETTINGS_R_FACECHINWIDTH, APP_R_FACECHINWIDTH => (
+        "r_faceChinWidth", face_shape[6], "0.5", "0..1", 0.0, 1.0,
+        "Chin width relative to the original face.",
+        10472
+    );
+    SETTINGS_R_FACECHEEKBONES, APP_R_FACECHEEKBONES => (
+        "r_faceCheekbones", face_shape[7], "0.5", "0..1", 0.0, 1.0,
+        "Cheekbones relative to the original face.",
+        10473
+    );
     SETTINGS_R_BODYMUSCLE, APP_R_BODYMUSCLE => (
         "r_bodyMuscle", body_muscle, "0.5", "0..1", 0.0, 1.0,
         "Muscle; 0.5 is the model's own body.",

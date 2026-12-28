@@ -1892,7 +1892,7 @@ pub(in crate::renderer) fn rt_receiver_layout_entries(_features: ReceiverFeature
             cache_entries[0], cache_entries[1],
     ];
     let mut entries = entries.to_vec();
-    entries.extend(super::shadow_resources::TidewaterReceiverBinding::layout_entries(21));
+    entries.extend(super::shadow_resources::TidewaterReceiverBinding::layout_entries(21, [39, 40]));
     // Weather snow melt mask.
     entries.push(texture_entry_stages(37, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT));
     entries.push(texture_entry_stages(38, wgpu::ShaderStages::FRAGMENT));
@@ -2004,7 +2004,7 @@ pub(in crate::renderer) fn create_rt_receiver_bind_group(
             resource: wgpu::BindingResource::TextureView(&receiver.visibility_placeholder),
         },
     ];
-    entries.extend(shadow.tidewater_receiver.entries(21));
+    entries.extend(shadow.tidewater_receiver.entries(21, [39, 40]));
     entries.push(wgpu::BindGroupEntry { binding: 37, resource: wgpu::BindingResource::TextureView(&shadow.snow_melt_view) });
     entries.push(wgpu::BindGroupEntry { binding: 38, resource: wgpu::BindingResource::TextureView(
         shadow.rain_beads.as_ref().unwrap_or(&shadow.snow_melt_fallback),
@@ -2092,7 +2092,7 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
                 resource: wgpu::BindingResource::Sampler(&forward_cloud.sampler) },
             wgpu::BindGroupEntry { binding: 20, resource: forward_cloud.uniform.as_entire_binding() },
     ];
-    entries.extend(tidewater_receiver.entries(21));
+    entries.extend(tidewater_receiver.entries(21, [39, 40]));
     entries.extend(water_caustics.entries(32));
     entries.push(wgpu::BindGroupEntry { binding: 37, resource: wgpu::BindingResource::TextureView(snow_melt_view) });
     entries.push(wgpu::BindGroupEntry { binding: 38, resource: wgpu::BindingResource::TextureView(rain_beads) });

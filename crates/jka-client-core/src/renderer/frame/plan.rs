@@ -197,7 +197,7 @@ impl Renderer {
             && ((self.cloud_shadows_enabled && !self.forward_cloud_shadows_active())
                 || self.blue_water_environment.world_lighting > 0.0);
         let other_full_post_effects = self.thermal_vision != 0
-            || self.ocean_enabled
+            || self.ocean_in_world()
             || (self.native_sky_surface_visible() && self.blue_water_environment.filmic)
             || self.tone_mapping_enabled
             || self.glow_mode.enabled()

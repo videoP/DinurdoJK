@@ -23,7 +23,8 @@ static const uint TW_SKY_LIGHT_SLOT = 64u;
 struct TwDjkClip {
 	float4 bounds;
 	float4 params; // x: 1 clip to bounds, 0 unbounded (open sea to the horizon)
-	float4 wake; // x: extra CDLOD levels in the Fluid Ninja wake window (twNinjaMeshLevels), y: r_tidewaterNinjaWakeHeight, z: r_underwaterReflections
+	float4 wake; // x: extra CDLOD levels in the Fluid Ninja wake window (twNinjaMeshLevels), y: r_tidewaterNinjaWakeHeight, z: r_underwaterReflections, w: r_tidewaterDistortion
+	float4 rain; // origin in metres, inverse span, impact atlas layer (-1 off)
 };
 [[vk::binding(15, 1)]] ConstantBuffer<TwDjkClip> twDjkClip;
 #endif

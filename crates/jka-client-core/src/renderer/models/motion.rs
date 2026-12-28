@@ -1,14 +1,15 @@
-//! DLSS-only object motion for entity prepass motion vectors.
+//! DLSS and motion-blur object motion for entity prepass motion vectors.
 //!
 //! GPU-skinned Ghoul2 keeps last frame's transform and bone palette per
 //! instance, so its prepass writes true object + skeletal motion. MD3 and
 //! CPU-skinned geometry arrive pre-transformed and get camera-only motion.
-//! None of this exists unless `object_motion` is set (DLSS active): ordinary
-//! frames keep the original pipelines, layouts and uploads.
+//! None of this exists unless `object_motion` (DLSS active) or `object_blur`
+//! (r_motionBlur on) is set: ordinary frames keep the original pipelines,
+//! layouts and uploads.
 use super::types::{DynamicModelRenderer, Ghoul2GpuDrawUniform};
 use crate::pipeline_jobs::{PipelineJobKey, PipelineJobManager};
 use crate::renderer::{
-    create_entity_prepass_pipeline, DynamicModelVertex, Ghoul2GpuBone, Ghoul2GpuVertex, HashMap, Pod,
+    create_entity_prepass_pipeline, world::pipelines::PrepassMotion, DynamicModelVertex, Ghoul2GpuBone, Ghoul2GpuVertex, HashMap, Pod,
     Zeroable, DYNAMIC_MODEL_VERTEX_ATTRIBUTES, GHOUL2_GPU_VERTEX_ATTRIBUTES,
 };
 
@@ -51,10 +52,16 @@ struct MotionBuffers {
 
 #[derive(Default)]
 pub(in crate::renderer) struct ObjectMotion {
+    /// Poses of the previous motion sample, which this frame is compared with.
     history: HashMap<(u16, u32), PreviousPose>,
     previous_bones: Vec<Ghoul2GpuBone>,
+    /// Poses of the last frame. They become `history` when the next sample starts.
+    latest: HashMap<(u16, u32), PreviousPose>,
+    latest_bones: Vec<Ghoul2GpuBone>,
     motion: Vec<SkinMotionUniform>,
     pub(in crate::renderer) pipelines: Option<MotionPrepassPipelines>,
+    /// Skinned opaque and alpha-tested prepass for r_motionBlur.
+    pub(in crate::renderer) blur_pipelines: Option<[wgpu::RenderPipeline; 2]>,
     buffers: Option<MotionBuffers>,
 }
 
@@ -63,6 +70,8 @@ impl ObjectMotion {
     pub(in crate::renderer) fn reset(&mut self) {
         self.history.clear();
         self.previous_bones.clear();
+        self.latest.clear();
+        self.latest_bones.clear();
     }
 
     pub(in crate::renderer) fn skin_bind_group(&self) -> Option<&wgpu::BindGroup> {
@@ -82,7 +91,7 @@ impl DynamicModelRenderer {
         draws: &[Ghoul2GpuDrawUniform],
         bones: &[Ghoul2GpuBone],
     ) {
-        if !self.object_motion {
+        if !self.object_motion && !self.object_blur {
             self.motion.reset();
             return;
         }
@@ -107,7 +116,11 @@ impl DynamicModelRenderer {
         };
         let motion = &mut self.motion;
         motion.motion.clear();
-        let mut history = HashMap::with_capacity(motion.history.len());
+        if self.object_motion_advance {
+            std::mem::swap(&mut motion.history, &mut motion.latest);
+            std::mem::swap(&mut motion.previous_bones, &mut motion.latest_bones);
+        }
+        motion.latest.clear();
         for (index, draw) in draws.iter().enumerate() {
             let entity = entity(index);
             let base = draw.params[0];
@@ -133,13 +146,12 @@ impl DynamicModelRenderer {
                     params: [base, 0, 0, 0],
                 },
             });
-            history.insert(key, PreviousPose {
+            motion.latest.insert(key, PreviousPose {
                 transform: [draw.axis0, draw.axis1, draw.axis2, draw.origin],
                 bone_base: base,
                 bone_count: count,
             });
         }
-        motion.history = history;
 
         let previous_bytes: &[u8] = bytemuck::cast_slice(&motion.previous_bones);
         let motion_bytes: &[u8] = bytemuck::cast_slice(&motion.motion);
@@ -180,8 +192,8 @@ impl DynamicModelRenderer {
         if !motion_bytes.is_empty() {
             queue.write_buffer(&buffers.motion, 0, motion_bytes);
         }
-        motion.previous_bones.clear();
-        motion.previous_bones.extend_from_slice(bones);
+        motion.latest_bones.clear();
+        motion.latest_bones.extend_from_slice(bones);
     }
 
     /// Compiles the motion prepass pipelines on a pipeline worker, on the first
@@ -192,6 +204,7 @@ impl DynamicModelRenderer {
         device: &wgpu::Device,
         jobs: &mut PipelineJobManager,
     ) {
+        self.poll_blur_pipelines(device, jobs);
         if !self.object_motion || self.motion.pipelines.is_some() {
             return;
         }
@@ -217,13 +230,13 @@ impl DynamicModelRenderer {
             let md3 = |alpha_test, label| {
                 create_entity_prepass_pipeline(
                     &device, &layout, &shader, md3_vertices.clone(), alpha_test,
-                    Some("vs_prepass"), label,
+                    PrepassMotion::Camera, label,
                 )
             };
             let skin = |alpha_test, label| {
                 create_entity_prepass_pipeline(
                     &device, &skin_layout, &skin_shader, skin_vertices.clone(),
-                    alpha_test, Some("vs_prepass_motion"), label,
+                    alpha_test, PrepassMotion::Object, label,
                 )
             };
             MotionPrepassPipelines {
@@ -232,6 +245,32 @@ impl DynamicModelRenderer {
                 skin: skin(false, "JKA Ghoul2 DLSS motion prepass"),
                 skin_mask: skin(true, "JKA Ghoul2 alpha-test DLSS motion prepass"),
             }
+        });
+    }
+
+    fn poll_blur_pipelines(&mut self, device: &wgpu::Device, jobs: &mut PipelineJobManager) {
+        if !self.object_blur || self.motion.blur_pipelines.is_some() {
+            return;
+        }
+        let key = PipelineJobKey::new("motion-blur-object-motion", 0, 0);
+        if let Some(pipelines) = jobs.take_ready(key) {
+            self.motion.blur_pipelines = Some(pipelines);
+            return;
+        }
+        let (device, layout, shader) =
+            (device.clone(), self.skin_motion_pipeline_layout.clone(), self.skin_shader.clone());
+        jobs.request(key, "motion blur object motion", move || {
+            [(false, "JKA Ghoul2 motion-blur prepass"), (true, "JKA Ghoul2 alpha-test motion-blur prepass")].map(
+                |(alpha_test, label)| create_entity_prepass_pipeline(
+                    &device, &layout, &shader,
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Ghoul2GpuVertex>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &GHOUL2_GPU_VERTEX_ATTRIBUTES,
+                    },
+                    alpha_test, PrepassMotion::ObjectBlur, label,
+                ),
+            )
         });
     }
 }

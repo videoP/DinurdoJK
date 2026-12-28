@@ -173,5 +173,5 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
     write_vertex(draw.params.z + vertex_index, render_position, render_normal, uv,
         draw_color, select(disintegrating, draw.uv_cross.y, wetness),
         select(disintegrating, draw.uv_cross.z, draw.axis0.w),
-        select(disintegrating, draw.uv_cross.x, thermal));
+        select(disintegrating, draw.uv_cross.x, select(draw.axis1.w > 0.5, 1.0, thermal)));
 }

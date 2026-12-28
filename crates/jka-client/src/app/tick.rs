@@ -283,7 +283,7 @@ impl App {
         let mut deformation_stamps = Vec::new();
         let mut local_movement_error = None;
         if local_is_playing
-            && matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial)
+            && matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial)
             // Scripted headless captures have no cursor to grab. Their local
             // game clock still needs to advance for time-dependent effects.
             && (self.captured || super::lifecycle::headless())
@@ -502,6 +502,7 @@ impl App {
         // entities and latest angles. Mouse events only reproject the reticle.
         if timed { self.hitch.pending.camera = lap(); }
         self.tick_fishing(now);
+        self.tick_spearfishing(now);
         self.tick_remote_fishing();
         self.tick_fishing_trophies(now);
         self.update_crosshair_target(now);
@@ -627,6 +628,7 @@ impl App {
         // JK2 state instead of republishing the whole HUD every frame.
         let jk2_flags = self.jk2_flags_ui();
         let jk2_inventory = self.jk2_persistent_inventory_ui();
+        let powerups = self.powerups_ui();
         self.update_speedometer(now);
         self.update_variometer();
         self.update_lagometer();
@@ -641,6 +643,7 @@ impl App {
             || team_overlay != self.team_overlay_shown
             || jk2_flags != self.jk2_flags_shown
             || jk2_inventory != self.jk2_inventory_shown
+            || powerups != self.powerups_shown
             || self.speedometer_ui != self.speedometer_shown
             || self.lagometer_ui != self.lagometer_shown
         {
@@ -655,6 +658,7 @@ impl App {
             self.team_overlay_shown = team_overlay;
             self.jk2_flags_shown = jk2_flags;
             self.jk2_inventory_shown = jk2_inventory;
+            self.powerups_shown = powerups;
             self.speedometer_shown = self.speedometer_ui.clone();
             self.lagometer_shown = self.lagometer_ui.clone();
             self.publish_transient_ui();

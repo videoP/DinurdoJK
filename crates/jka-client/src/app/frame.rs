@@ -209,6 +209,9 @@ impl App {
         if !studio_demo && !profile_scene && self.fishing.active() && !self.fishing.draws().is_empty() {
             Arc::make_mut(&mut dynamic_models).extend(self.fishing.draws().iter().cloned());
         }
+        if !studio_demo && !profile_scene && !self.spearfishing.draws().is_empty() {
+            Arc::make_mut(&mut dynamic_models).extend(self.spearfishing.draws().iter().cloned());
+        }
         if !studio_demo && !profile_scene && !self.fishing.trophy_draws().is_empty(){
             Arc::make_mut(&mut dynamic_models).extend(self.fishing.trophy_draws().iter().cloned());
         }
@@ -290,6 +293,9 @@ impl App {
             scene_at: Instant::now(),
             fishing_wave: if !studio_demo&&!profile_scene&&!isolated_preview&&!self.front_end {self.fishing.wave_request()}else{None},
             fish_seed: self.fish_seed(),
+            speed_blur: if !isolated_preview && !profile_scene && !self.front_end {
+                self.game_session.as_ref().map_or(0.0, |session| session.speed_blur.0)
+            } else { 0.0 },
             fish_claims: if !studio_demo&&!profile_scene&&!isolated_preview&&!self.front_end {self.fish_claims()}else{Default::default()},
             hitch_record: self.network.hitch_record,
             visibility_debug: crate::renderer::VisibilityDebugPolicy {
@@ -425,9 +431,14 @@ impl App {
                     .or_else(|| self.local_server.as_ref().and_then(|server| {
                         let view = server.view();
                         let policy = PlayerViewPolicyState::from_entity_view(server.entity_view(), view.legs_timer);
-                        rendering_third_person(self.third_person, self.first_person_lightsaber, policy).then(|| {
+                        rendering_third_person(self.third_person, self.first_person_lightsaber || self.spearfishing.active(), policy).then(|| {
                             let [x, y, z] = view.origin;
-                            (crate::scene::render_position([x, y, z + view.view_height as f32]), view.view_angles)
+                            let eye = self.local_player_presenter.as_ref()
+                                .filter(|_| server.mode == jka_movement::JoinMode::Player)
+                                .zip(u16::try_from(server.entity_view().number).ok())
+                                .and_then(|(presenter, number)| presenter.drawn_head(number, server.presentation_origin()))
+                                .unwrap_or([x, y, z + view.view_height as f32]);
+                            (crate::scene::render_position(eye), view.view_angles)
                         })
                     }))
                     .map(|(eye, angles)| (eye, input_view_rotation
@@ -530,7 +541,7 @@ impl App {
             ninja_fire: if isolated_preview || self.front_end {
                 None
             } else {
-                crate::ninja_fire_debug::scene(
+                let mut scene = crate::ninja_fire_debug::scene(
                     self.game_session.as_ref().and_then(|session| session.map_name.as_deref()),
                     self.game_session.as_ref().and_then(|session| {
                         session.player_presenter.ninja_fire_pose
@@ -540,7 +551,13 @@ impl App {
                     self.camera.position,
                     self.video.fx_lod,
                     self.video.fx_lod_scale,
-                )
+                );
+                if let Some(session) = &self.game_session {
+                    for layer in session.player_presenter.rage_fire_layers(session.cgame_time) {
+                        scene.get_or_insert_with(Default::default).players.push(layer);
+                    }
+                }
+                scene
             },
         }
     }
@@ -666,7 +683,7 @@ impl App {
         }
         let entity_view = server.entity_view();
         let policy = PlayerViewPolicyState::from_entity_view(entity_view, player_view.legs_timer);
-        if rendering_third_person(self.third_person, self.first_person_lightsaber, policy)
+        if rendering_third_person(self.third_person, self.first_person_lightsaber || self.spearfishing.active(), policy)
             && !matches!(self.render_view_latch, ViewLatchMode::ThirdPerson(_))
         {
             // Around a wall, during camera damping, or on the first camera frame,
@@ -915,6 +932,7 @@ impl App {
             inventory_select,
             jk2_flags: self.jk2_flags_ui(),
             jk2_inventory: self.jk2_persistent_inventory_ui(),
+            powerups: self.powerups_ui(),
             follow_name,
             game_timer: self.game_timer_text(),
             mini_scores: self.mini_scores_ui(),

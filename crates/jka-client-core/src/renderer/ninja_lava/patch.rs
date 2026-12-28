@@ -47,12 +47,7 @@ impl Renderer {
             Ok(()) => {
                 let Some(resources) = state.gpu.as_ref().and_then(|gpu| gpu.patch_resources.as_ref()) else { return; };
                 // Authored update_activity strengths: slime upwelling is .35 of its bubbles.
-                let (bubble, upwell) = if acid {
-                    let s = super::slime_bubbles();
-                    (s, s * 0.35)
-                } else {
-                    (super::bubbles(), super::upwelling())
-                };
+                let (bubble, upwell) = (1.0f32, if acid { 0.35f32 } else { 1.0 });
                 self.queue.write_buffer(&resources.params, 0, bytemuck::cast_slice(&[bubble, upwell, 0.0f32, 0.0]));
             }
             Err(error) => {

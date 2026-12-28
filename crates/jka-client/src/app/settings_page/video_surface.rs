@@ -1,5 +1,5 @@
 //! Setup > Video > Surface interaction, natively: footprints, foliage wind
-//! grass and slime.
+//! grass, slime and (from `video_lava.rs`) lava.
 use super::video::{act, VideoId};
 use super::{Rows, Value};
 use crate::app::egui_theme::Reset as R;
@@ -73,9 +73,10 @@ impl App {
         rows.set_default(Some(Value::Color(DEFAULT)));
         rows.disable_last(hints);
 
-        rows.cvar_slider("Acid bubbles", "Local bubble and upwell amplitude. 0 leaves only the autonomous circulation.", "r_slimeBubbles", r::slime_bubbles(), 0.0, 1.0, 0.01);
         rows.cvar_slider("Acid emission", "Green surface glow gain. Not a scene light; 0 is lit only.", "r_slimeEmission", r::slime_emission(), 0.0, 1.0, 0.01);
 
-        ("Surface interaction".to_owned(), "Footprints, procedural ground detail and slime.".to_owned())
+        self.lava_rows(rows);
+
+        ("Surface interaction".to_owned(), "Footprints, procedural ground detail, slime and lava.".to_owned())
     }
 }

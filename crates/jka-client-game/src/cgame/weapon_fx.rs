@@ -2778,6 +2778,21 @@ impl WeaponFx {
         }
     }
 
+    /// A speared fish, `length` metres long: the spray of the hit. In water it becomes a cloud like any other blood.
+    pub fn wound_fish(&mut self, origin: [f32; 3], direction: [f32; 3], length: f32) {
+        if !self.blood_mode_enabled() { return; }
+        let scale = (0.25 + length * 0.4).min(1.0);
+        self.ninja_blood.note_wound(self.time, origin, direction, if length > 0.6 { 2 } else { 1 }, scale);
+    }
+
+    /// What a speared fish loses while it is on the line.
+    pub fn bleed_fish(&mut self, origin: [f32; 3], velocity: [f32; 3]) {
+        // While a solo game is paused the drops would pile up where they are.
+        if self.repeated_time { return; }
+        if !self.blood_mode_enabled() { return; }
+        self.ninja_blood.bleed(origin, velocity, [0.0; 3], crate::ninja_blood::BleedStyle::Leak);
+    }
+
     fn add_chunks(&mut self, specs: &[ChunkSpec]) {
         self.add_chunks_with_kind(specs, None);
     }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const HAZE_JOB: &str = "tidewater-air-haze";
 const LENS_JOB: &str = "tidewater-lens-droplets";
 const HAZE_OFF: u16 = 128;
-const LENS_OFF: u16 = 256;
+const LENS_OFF: u16 = AB_NO_LENS;
 /// ShoreBreak wet-glass film constants (`KT`, `YT.update`, `$T.render` in main-CIxRMmyv.js), metres / seconds.
 const LENS_DRAIN: f32 = 0.94;
 const LENS_IMMERSED: f32 = 0.022;

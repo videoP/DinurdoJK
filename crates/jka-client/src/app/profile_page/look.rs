@@ -11,6 +11,7 @@ use crate::ui::color_picker;
 use crate::ui::flex::Bounds;
 use crate::ui::kit::{Thumb, Tone};
 use crate::ui::profile_page::{Align, Widget};
+use crate::ui::settings::video::RemoteBodyCustomization;
 use jka_assets::body_shape::procedural::BodyArea;
 use std::collections::BTreeMap;
 
@@ -31,9 +32,27 @@ const MODEL_COLORS: [[u8; 3]; 10] = [
     [255, 255, 255], [255, 96, 96], [255, 170, 80], [255, 236, 110], [120, 230, 120],
     [90, 210, 230], [100, 140, 255], [190, 120, 255], [255, 120, 200], [110, 110, 120],
 ];
-/// The body sliders: cvar, label and the authored value.
-const BODY_SLIDERS: [(SliderId, &str, &str, f32); 11] = [
+/// Profile controls in the same order as the Antonia face grid.
+const FACE_SLIDERS: [(SliderId, &str, &str, f32); 8] = [
+    (SliderId::Face(0), "r_faceNoseSize", "Nose size", 0.5),
+    (SliderId::Face(1), "r_faceNoseWidth", "Nose width", 0.5),
+    (SliderId::Face(2), "r_faceMouthSize", "Mouth size", 0.5),
+    (SliderId::Face(3), "r_faceLips", "Lip fullness", 0.5),
+    (SliderId::Face(4), "r_faceEyeSize", "Eye size", 0.5),
+    (SliderId::Face(5), "r_faceEyeSpacing", "Eye spacing", 0.5),
+    (SliderId::Face(6), "r_faceChinWidth", "Chin width", 0.5),
+    (SliderId::Face(7), "r_faceCheekbones", "Cheekbones", 0.5),
+];
+
+const BODY_SLIDERS: [(SliderId, &str, &str, f32); 17] = [
     (SliderId::Age, "r_bodyAge", "Age", 0.5),
+    (SliderId::Height, "r_bodyHeight", "Height", 0.5),
+    (SliderId::Shoulders, "r_bodyShoulders", "Shoulder width", 0.5),
+    (SliderId::Torso, "r_bodyTorso", "Ribcage width", 0.5),
+    (SliderId::Arms, "r_bodyArms", "Arm thickness", 0.5),
+    (SliderId::Hands, "r_bodyHands", "Hand size", 0.5),
+    (SliderId::Calves, "r_bodyCalves", "Calf size", 0.5),
+    (SliderId::Feet, "r_bodyFeet", "Foot size", 0.5),
     (SliderId::Fat, "r_bodyWeight", "Body fat", 0.5),
     (SliderId::Muscle, "r_bodyMuscle", "Muscle", 0.5),
     (SliderId::Belly, "r_bodyBelly", "Belly", 0.0),
@@ -43,7 +62,6 @@ const BODY_SLIDERS: [(SliderId, &str, &str, f32); 11] = [
     (SliderId::Glute, "r_jiggleGluteSize", "Glute size", 0.0),
     (SliderId::Breast, "r_jiggleBreastSize", "Breast size", 0.0),
     (SliderId::BreastShape, "r_jiggleBreastShape", "Breast shape", 0.5),
-    (SliderId::Height, "r_bodyHeight", "Height", 0.5),
 ];
 
 /// A part's two bits of `r_jigglePhysics`, in menu order.
@@ -62,7 +80,7 @@ fn slider_label(id: SliderId) -> Option<&'static str> {
     match id {
         SliderId::JiggleStrength(_) => Some("jiggle strength"),
         SliderId::JiggleFirmness(_) => Some("jiggle firmness"),
-        _ => BODY_SLIDERS.iter().find(|(slider, ..)| *slider == id).map(|(_, _, label, _)| *label),
+        _ => BODY_SLIDERS.iter().chain(&FACE_SLIDERS).find(|(slider, ..)| *slider == id).map(|(_, _, label, _)| *label),
     }
 }
 
@@ -85,17 +103,21 @@ impl App {
     pub(super) fn profile_area_sliders(&self, area: BodyArea) -> Vec<SliderId> {
         let female = self.profile_page.body_model.as_ref().is_some_and(|(_, female)| *female);
         let sliders: &[SliderId] = match area {
-            BodyArea::Head => &[SliderId::Age],
+            BodyArea::Head => return FACE_SLIDERS.iter().map(|&(id, ..)| id).collect(),
+            BodyArea::Shoulder => &[SliderId::Shoulders, SliderId::Torso],
+            BodyArea::Hand => &[SliderId::Hands],
+            BodyArea::Foot => &[SliderId::Feet],
             // A male chest picks Muscle first.
-            BodyArea::Chest if female => &[SliderId::Breast, SliderId::BreastShape, SliderId::Muscle],
-            BodyArea::Chest => &[SliderId::Muscle, SliderId::Breast, SliderId::BreastShape],
-            BodyArea::Back | BodyArea::Arm => &[SliderId::Muscle, SliderId::Fat],
+            BodyArea::Chest if female => &[SliderId::Breast, SliderId::BreastShape, SliderId::Torso, SliderId::Muscle],
+            BodyArea::Chest => &[SliderId::Muscle, SliderId::Torso, SliderId::Breast, SliderId::BreastShape],
+            BodyArea::Back => &[SliderId::Torso, SliderId::Shoulders, SliderId::Muscle, SliderId::Fat],
+            BodyArea::Arm => &[SliderId::Arms, SliderId::Muscle, SliderId::Fat],
             BodyArea::Stomach => &[SliderId::Belly, SliderId::Fat],
             BodyArea::Side => &[SliderId::Waist, SliderId::Fat],
             BodyArea::Hips => &[SliderId::Hips, SliderId::Waist],
             BodyArea::Seat => &[SliderId::Glute, SliderId::Hips],
             BodyArea::Thigh => &[SliderId::Thighs],
-            BodyArea::LowerLeg => &[SliderId::Height],
+            BodyArea::LowerLeg => &[SliderId::Calves, SliderId::Height],
         };
         let young = self.video.body_age < 0.5;
         if young && matches!(area, BodyArea::Chest | BodyArea::Hips | BodyArea::Seat) {
@@ -111,6 +133,9 @@ impl App {
         let Some(id) = self.profile_page.selected.filter(|_| self.profile_selected_shown()) else {
             return Vec::new();
         };
+        // Tinting the face would obscure the features being edited.
+        if matches!(id, SliderId::Face(_)) { return Vec::new(); }
+        if id == SliderId::Age { return vec![Head]; }
         if let SliderId::JiggleStrength(part) | SliderId::JiggleFirmness(part) = id {
             return vec![match part {
                 JigglePart::Breast => Chest,
@@ -126,7 +151,8 @@ impl App {
         if id == SliderId::Waist {
             return vec![Stomach, Side];
         }
-        let all = [Head, Chest, Back, Stomach, Side, Hips, Seat, Arm, Thigh, LowerLeg];
+        if id == SliderId::Torso { return vec![Chest, Back]; }
+        let all = [Head, Shoulder, Chest, Back, Stomach, Side, Hips, Seat, Arm, Hand, Thigh, LowerLeg, Foot];
         let direct: Vec<_> = all.into_iter().filter(|area| offered(*area).first() == Some(&id)).collect();
         if direct.is_empty() {
             all.into_iter().filter(|area| offered(*area).contains(&id)).collect()
@@ -347,8 +373,6 @@ impl App {
         b.scrollbar(ListId::Library, grid, first, total_rows, rows_visible);
     }
 
-    /// `cg_forceModel` (off / all / ally,enemy) and the cg_stylePlayer
-    /// cosmetic visibility bits.
     fn profile_others(&mut self, b: &mut Build, f: &Frame, mut y: f32) {
         let s = f.s;
         let a = f.content;
@@ -373,6 +397,17 @@ impl App {
             }
         }
         y += 12.0 * s;
+        b.heading([a[0], y, a[2], 22.0 * s], "Player Body Customization", "");
+        y += 28.0 * s;
+        for (k, (mode, label)) in [
+            (RemoteBodyCustomization::Off, "Off"),
+            (RemoteBodyCustomization::AllExceptHeight, "All except Height"),
+            (RemoteBodyCustomization::All, "All"),
+        ].into_iter().enumerate() {
+            let chip = [a[0] + k as f32 * (cw + 6.0 * s), y, cw, 30.0 * s];
+            b.chip(chip, label, self.video.remote_body_customization == mode, Action::RemoteBodyCustomization(mode));
+        }
+        y += 48.0 * s;
         b.heading([a[0], y, a[2], 22.0 * s], "COSMETICS", "cg_stylePlayer");
         y += 30.0 * s;
         const HIDE: u32 = 65536;
@@ -454,7 +489,7 @@ impl App {
         b.heading([x + 10.0 * s, by + 4.0 * s, bw - 20.0 * s, 18.0 * s], "COSMETICS", "");
         for (k, ((group, label, _), joint)) in COSMETIC_GROUPS.into_iter().zip([0usize, 1, 2]).enumerate() {
             let ry = by + 28.0 * s + k as f32 * row;
-            if let Some(anchor) = self.profile_anchor(st, joint) {
+            if let Some(anchor) = self.profile_anchor(st, joint).filter(|_| !self.profile_page.editing_face) {
                 b.add(Widget::Callout { from: [x + bw, ry + 14.0 * s], to: anchor });
             }
             b.text([x + 10.0 * s, ry, 74.0 * s, 28.0 * s], label, 11.5, Tone::Dim);
@@ -469,7 +504,7 @@ impl App {
         // Body shape owns the right column.
         let rw = 330.0 * s;
         let rx = st[0] + st[2] - 16.0 * s - rw;
-        self.profile_body_panel(b, s, [rx, st[1] + 16.0 * s, rw]);
+        self.profile_body_panel(b, s, [rx, st[1] + 16.0 * s, rw, st[3] - 32.0 * s]);
 
         // Both saber hands in one box at the bottom of the left column; the
         // left hand (dual sabers only) under the right.
@@ -520,8 +555,7 @@ impl App {
         b.text([tx, st[1] + st[3] - 72.0 * s, tw, 20.0 * s], hint, 11.0, Tone::Accent);
     }
 
-    /// `at` is the panel's left, top and width; its rows set the height.
-    fn profile_body_panel(&mut self, b: &mut Build, s: f32, at: [f32; 3]) {
+    fn profile_body_panel(&mut self, b: &mut Build, s: f32, at: [f32; 4]) {
         let model = self.profile_current_model();
         let info = crate::cgame::ClientInfo::solo_model(&model);
         let female = self.asset_preview_player_presenter.as_ref()
@@ -536,9 +570,9 @@ impl App {
             self.profile_body_heading(b, s, [panel[0] + 12.0 * s, panel[1] + 8.0 * s, panel[2] - 24.0 * s]);
             return;
         }
-        let row = 28.0 * s;
         let young = self.video.body_age < 0.5;
         let rows = self.profile_body_rows(young);
+        let row = (28.0 * s).min((at[3] - 84.0 * s) / rows.len() as f32);
         let panel = [at[0], at[1], at[2], 84.0 * s + rows.len() as f32 * row];
         let (x, w) = (panel[0] + 12.0 * s, panel[2] - 24.0 * s);
         let indent = 18.0 * s;
@@ -551,7 +585,7 @@ impl App {
             match body_row {
                 BodyRow::Slider(id, label) => {
                     let spec = self.profile_slider_shown(id);
-                    let text = if id == SliderId::Age {
+                    let text = if spec.step == crate::profile_wire::SHAPE_STEP {
                         format!("{:.3}", spec.value)
                     } else if spec.min < 0.0 {
                         format!("{:+.1}", spec.value)
@@ -585,6 +619,10 @@ impl App {
             }
             y += row;
         }
+        if self.profile_page.editing_face {
+            b.button([x, y + 8.0 * s, w, 30.0 * s], "Reset face", false, true, Action::ResetBody);
+            return;
+        }
         let bw = (w - 8.0 * s) * 0.5;
         b.button([x, y + 8.0 * s, bw, 30.0 * s], "Reset body", false, true, Action::ResetBody);
         let off = [x + bw + 8.0 * s, y + 8.0 * s, bw, 30.0 * s];
@@ -595,7 +633,10 @@ impl App {
     /// The body box title with the model's RGB colour (`char_color_*`).
     fn profile_body_heading(&self, b: &mut Build, s: f32, [x, y, w]: [f32; 3]) {
         let sw = 100.0 * s;
-        b.heading([x, y, w - sw - 8.0 * s, 20.0 * s], "BODY", "");
+        let tab = (w - sw - 12.0 * s) * 0.5;
+        let face = self.profile_page.editing_face;
+        b.chip([x, y - 2.0 * s, tab, 24.0 * s], "Body", !face, Action::EditFace(false));
+        b.chip([x + tab + 4.0 * s, y - 2.0 * s, tab, 24.0 * s], "Face", face, Action::EditFace(true));
         let rgb = self.network.char_color;
         let hit = b.act(Action::Open(PopupKind::ModelColor));
         let sb = [x + w - sw, y - 2.0 * s, sw, 24.0 * s];
@@ -617,6 +658,9 @@ impl App {
 
     /// The body sliders, each jiggling part followed by its jiggle settings.
     fn profile_body_rows(&self, young: bool) -> Vec<BodyRow> {
+        if self.profile_page.editing_face {
+            return FACE_SLIDERS.iter().map(|&(id, _, label, _)| BodyRow::Slider(id, label)).collect();
+        }
         let mut rows = Vec::new();
         let jiggle = |rows: &mut Vec<BodyRow>, part| {
             rows.push(BodyRow::Jiggle(part));
@@ -788,18 +832,26 @@ impl App {
 
     pub(super) fn profile_slider_spec(&self, id: SliderId) -> SliderSpec {
         let video = &self.video;
+        let shape_step = crate::profile_wire::SHAPE_STEP;
         let (min, max, step, default, value) = match id {
-            SliderId::Fat => (0.0, 1.0, 0.05, 0.5, video.body_weight),
-            SliderId::Muscle => (0.0, 1.0, 0.05, 0.5, video.body_muscle),
-            SliderId::Belly => (0.0, 1.0, 0.05, 0.0, video.body_belly),
-            SliderId::Waist => (0.0, 1.0, 0.05, 0.5, video.body_waist),
-            SliderId::Hips => (0.0, 1.0, 0.05, 0.5, video.body_hips),
-            SliderId::Thighs => (0.0, 1.0, 0.05, 0.5, video.body_thighs),
-            SliderId::BreastShape => (0.0, 1.0, 0.05, 0.5, video.jiggle_breast_shape),
-            SliderId::Height => (0.0, 1.0, 0.05, 0.5, video.body_height),
+            SliderId::Face(index) => (0.0, 1.0, shape_step, 0.5, video.face_shape[index]),
+            SliderId::Fat => (0.0, 1.0, shape_step, 0.5, video.body_weight),
+            SliderId::Muscle => (0.0, 1.0, shape_step, 0.5, video.body_muscle),
+            SliderId::Belly => (0.0, 1.0, shape_step, 0.0, video.body_belly),
+            SliderId::Waist => (0.0, 1.0, shape_step, 0.5, video.body_waist),
+            SliderId::Hips => (0.0, 1.0, shape_step, 0.5, video.body_hips),
+            SliderId::Thighs => (0.0, 1.0, shape_step, 0.5, video.body_thighs),
+            SliderId::Shoulders => (0.0, 1.0, shape_step, 0.5, video.body_shoulders),
+            SliderId::Torso => (0.0, 1.0, shape_step, 0.5, video.body_torso),
+            SliderId::Arms => (0.0, 1.0, shape_step, 0.5, video.body_arms),
+            SliderId::Hands => (0.0, 1.0, shape_step, 0.5, video.body_hands),
+            SliderId::Calves => (0.0, 1.0, shape_step, 0.5, video.body_calves),
+            SliderId::Feet => (0.0, 1.0, shape_step, 0.5, video.body_feet),
+            SliderId::BreastShape => (0.0, 1.0, crate::profile_wire::BREAST_SHAPE_STEP, 0.5, video.jiggle_breast_shape),
+            SliderId::Height => (0.0, 1.0, shape_step, 0.5, video.body_height),
             SliderId::Age => (0.0, 1.0, crate::profile_wire::AGE_STEP, 0.5, video.body_age),
-            SliderId::Breast => (-2.0, 3.0, 0.1, 0.0, video.jiggle_breast_size),
-            SliderId::Glute => (-2.0, 4.0, 0.1, 0.0, video.jiggle_glute_size),
+            SliderId::Breast => (-2.0, 3.0, crate::profile_wire::SIZE_STEP, 0.0, video.jiggle_breast_size),
+            SliderId::Glute => (-2.0, 4.0, crate::profile_wire::SIZE_STEP, 0.0, video.jiggle_glute_size),
             SliderId::JiggleStrength(part) => (0.0, 2.0, 0.05, 1.0, match part {
                 JigglePart::Breast => video.jiggle_breast_amount,
                 JigglePart::Glute => video.jiggle_glute_amount,
@@ -823,13 +875,15 @@ impl App {
             SliderId::JiggleStrength(part) => (jiggle_cvars(part)[0], value),
             SliderId::JiggleFirmness(part) => (jiggle_cvars(part)[1], 0.0 - value),
             _ => {
-                let Some((_, cvar, ..)) = BODY_SLIDERS.iter().find(|(slider, ..)| *slider == id) else { return };
+                let Some((_, cvar, ..)) = BODY_SLIDERS.iter().chain(&FACE_SLIDERS).find(|(slider, ..)| *slider == id) else { return };
                 (*cvar, value)
             }
         };
         let result = self.set_console_cvar(cvar, &value.to_string());
         if let Err(error) = result {
             self.console_status = error;
+        } else if !matches!(id, SliderId::Face(_)) {
+            self.profile_page.body_edit_at = Some(std::time::Instant::now());
         }
         self.profile_preview_key = None;
     }
@@ -978,7 +1032,8 @@ impl App {
     }
 
     fn profile_reset_body(&mut self) {
-        for (_, cvar, _, authored) in BODY_SLIDERS {
+        let sliders = if self.profile_page.editing_face { &FACE_SLIDERS[..] } else { &BODY_SLIDERS[..] };
+        for &(_, cvar, _, authored) in sliders {
             if let Err(error) = self.set_console_cvar(cvar, &authored.to_string()) {
                 self.console_status = error;
             }
@@ -1045,6 +1100,10 @@ impl App {
                 }
             }
             Action::CosmeticSet(group, bit) => self.profile_action_cosmetic(group, bit),
+            Action::EditFace(face) => {
+                self.profile_select_slider(None);
+                self.focus_profile_studio_camera(if face { "face" } else { "" });
+            }
             Action::ResetBody => self.profile_reset_body(),
             Action::JiggleWho(part, who) => {
                 let shift = 2 * part as u8;
@@ -1054,6 +1113,11 @@ impl App {
             Action::JiggleAllOff => self.profile_set_jiggle_mask(0),
             Action::JiggleOthers(mode) => {
                 if let Err(error) = self.set_console_cvar("r_jiggleOtherPlayers", &mode.to_string()) {
+                    self.console_status = error;
+                }
+            }
+            Action::RemoteBodyCustomization(mode) => {
+                if let Err(error) = self.set_console_cvar("r_bodyOtherPlayers", &(mode as i32).to_string()) {
                     self.console_status = error;
                 }
             }

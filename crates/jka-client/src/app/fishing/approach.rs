@@ -12,7 +12,7 @@ const PICK_SECONDS:f32=0.25;
 /// Another player's client does not say how the bite ended, so the fish gives up after this long.
 const REMOTE_SECONDS:f32=APPROACH_SECONDS+12.0;
 /// How long a caught fish stays missing from its school, and any other one.
-pub(super) const CAUGHT_GONE:Duration=Duration::from_secs(240);
+pub(in crate::app) const CAUGHT_GONE:Duration=Duration::from_secs(240);
 pub(super) const AWAY_GONE:Duration=Duration::from_secs(3);
 
 /// The visible schools (`renderer/marine_fish/species.rs`) of each catchable fish, in the order of `SPECIES`.
@@ -40,11 +40,49 @@ const VISIBLE:[&[&str];SPECIES.len()]=[
     &["boxfish"],
     &["mandarinfish"],
     &["napoleonWrasse"],
-    &["sunfish"],
+    &["OceanSunfish"],
+    &["BlackSpotCleanerWrasse"],
+    &["BogaFish"],
+    &["BrownMarbledGrouper"],
+    &["ClownFish"],
+    &["OcellatedEagleRay"],
+    &["RibbontailStingray"],
+    &["ZebraShark"],
+    &["AtlanticFootballfish"],
+    &["BarreleyeFish"],
+    &["Black-axilChromis"],
+    &["BlackwedgedButterflyfish"],
+    &["ChileanDevilRay"],
+    &["ClownTriggerfish"],
+    &["GreatBarracuda"],
+    &["Hagfish"],
+    &["JohnDory"],
+    &["Lanternfish"],
+    &["MailedButterflyfish"],
+    &["OrangeRoughy"],
+    &["Pilotfish"],
+    &["QuoysParrotfish"],
+    &["Remora"],
+    &["RoyalAngelfish"],
+    &["ScallopedHammerheadShark"],
+    &["SilverChimaera"],
+    &["SleeperShark"],
+    &["Soldierfish"],
+    &["SplendidAlfonsino"],
+    &["SplitfinFlashlightfish"],
+    &["SpottedSardinella"],
+    &["SwellShark"],
+    &["TitanTriggerfish"],
+    &["TricolorParrotfish"],
+    &["WhaleShark"],
+    &["WhiteSpottedPufferfish"],
+    &["WhitetipReefShark"],
 ];
+/// The entry of `SPECIES` that a visible school belongs to.
+pub(in crate::app) fn species_of(school:&str)->Option<usize>{VISIBLE.iter().position(|names|names.contains(&school))}
 /// Fish that are away from their schools, with the time at which they are back.
 #[derive(Default)]
-pub(super) struct Claims(Vec<(FishClaim,Option<Instant>)>);
+pub(in crate::app) struct Claims(Vec<(FishClaim,Option<Instant>)>);
 impl Claims{
     fn open(&mut self,species:usize,kg:f32,lure:Vec3)->u64{
         static NEXT:AtomicU64=AtomicU64::new(1);
@@ -54,17 +92,28 @@ impl Claims{
         let length=fish_length_cm(species,kg)*0.01;
         // No further than the fish can swim in time.
         let reach=((length*3.5).max(1.2)*APPROACH_SECONDS).min(14.0);
-        self.0.push((FishClaim{id,names:VISIBLE[species],point:(lure*U).to_array(),reach,length},None));
+        self.0.push((FishClaim{id,names:VISIBLE[species],point:(lure*U).to_array(),reach,length,strike:None},None));
         id
     }
-    pub(super) fn release(&mut self,id:u64,after:Duration){
+    /// For a spear: takes whichever catchable fish it meets. Give it the way of the spear with `strike`.
+    pub(in crate::app) fn open_strike(&mut self)->u64{
+        static CATCHABLE:std::sync::LazyLock<Vec<&'static str>>=std::sync::LazyLock::new(||VISIBLE.concat());
+        let id=self.open(0,0.0,Vec3::ZERO);
+        if let Some(c)=self.0.last_mut(){c.0.names=CATCHABLE.as_slice();c.0.strike=Some([[0.0;3];2]);}
+        id
+    }
+    /// The last stretch the spear went, in render units.
+    pub(in crate::app) fn strike(&mut self,id:u64,from:Vec3,to:Vec3){
+        if let Some(c)=self.0.iter_mut().find(|c|c.0.id==id){c.0.strike=Some([from.to_array(),to.to_array()]);}
+    }
+    pub(in crate::app) fn release(&mut self,id:u64,after:Duration){
         if let Some(c)=self.0.iter_mut().find(|c|c.0.id==id){c.1=Some(Instant::now()+after);}
     }
     pub(super) fn release_all(&mut self){
         let until=Instant::now()+AWAY_GONE;
         for c in &mut self.0{c.1.get_or_insert(until);}
     }
-    fn live(&self)->impl Iterator<Item=&FishClaim>+'_{
+    pub(in crate::app) fn live(&self)->impl Iterator<Item=&FishClaim>+'_{
         let now=Instant::now();
         self.0.iter().filter(move |c|c.1.is_none_or(|until|until>now)).map(|c|&c.0)
     }
@@ -207,11 +256,11 @@ impl Fishing{
 }
 impl App{
     pub(in crate::app) fn accept_fish(&mut self,pick:FishPick){
-        self.fishing.accept_fish(&pick);self.remote_fishing.accept_fish(&pick);
+        self.fishing.accept_fish(&pick);self.spearfishing.accept_fish(&pick);self.remote_fishing.accept_fish(&pick);
     }
     /// Visible fish that our own or another player's line has drawn away.
     pub(in crate::app) fn fish_claims(&self)->Arc<Vec<FishClaim>>{
-        Arc::new(self.fishing.claims.live().chain(self.remote_fishing.claims.live()).cloned().collect())
+        Arc::new(self.fishing.claims.live().chain(self.remote_fishing.claims.live()).chain(self.spearfishing.claims().live()).cloned().collect())
     }
     /// The number every client of this server and map shares.
     pub(in crate::app) fn fish_seed(&self)->Option<u32>{
@@ -236,7 +285,7 @@ mod tests{
         let mut claims=Claims::default();let mut v=waiting(&mut claims);
         assert!(claims.live().any(|c|c.id==v.claim&&c.names==["napoleonWrasse"]));
         let from=Vec3::new(10.0,-3.0,2.0);
-        let pick=FishPick{id:v.claim,point:(from*U).to_array(),velocity:[0.0,0.0,U*0.5],length:0.5};
+        let pick=FishPick{id:v.claim,species:"napoleonWrasse",point:(from*U).to_array(),velocity:[0.0,0.0,U*0.5],length:0.5};
         v.accept(&FishPick{id:v.claim+1000,..pick});
         assert!(!v.visible());
         v.accept(&pick);
@@ -251,6 +300,13 @@ mod tests{
         }
         assert!(v.position.distance(lure)<1.0&&fastest<6.0);
         assert_eq!(v.shown_kg(),4.0);
+    }
+    #[test]
+    fn a_strike_takes_every_catchable_school(){
+        let mut claims=Claims::default();let id=claims.open_strike();
+        claims.strike(id,Vec3::ZERO,Vec3::X);
+        let c=claims.live().next().unwrap();
+        assert!(c.strike==Some([[0.0;3],[1.0,0.0,0.0]])&&c.names.iter().all(|n|species_of(n).is_some())&&c.names.contains(&"idolShoal"));
     }
     #[test]
     fn a_released_fish_goes_back_and_a_caught_one_stays_away(){

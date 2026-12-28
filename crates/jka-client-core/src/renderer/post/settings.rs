@@ -306,9 +306,6 @@ impl Renderer {
         }
         self.cloud_portal_depth = cloud_portal_depth;
         self.clouds_enabled = effects.clouds;
-        if effects.ponlai_clouds && self.sky_backend != 2 && (!self.ponlai_clouds_enabled || previous_sky_backend != self.sky_backend) {
-            eprintln!("[PONLAI] mixed clouds-only capture is not implemented; Ponlai clouds require Ponlai sky.");
-        }
         self.ponlai_clouds_enabled = effects.ponlai_clouds;
         let auto_exposure_effective =
             self.effective_auto_exposure_strength() > 0.0;

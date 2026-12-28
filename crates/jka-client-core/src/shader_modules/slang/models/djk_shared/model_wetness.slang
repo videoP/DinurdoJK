@@ -47,7 +47,7 @@ float4 model_wet_color_with_water(float4 dry, float3 world_normal, float3 world_
         return dry;
     }
 
-    let wet = max(model_wetness(world_normal), clamp(water_wet, 0.0, 1.0));
+    let wet = max(model_wetness(world_normal), clamp(water_wet, 0.0, 1.0)) * twModelAboveWater(world_position);
     if (wet <= 0.001) {
         return dry;
     }

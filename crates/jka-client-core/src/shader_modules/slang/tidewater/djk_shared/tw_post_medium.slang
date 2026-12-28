@@ -54,6 +54,27 @@ struct UnderwaterParams {
 	float hasShafts;
 	// r_tidewaterFrozen: share of the light reaching the water under the slush (1 open sea)
 	float iceLight;
+	// r_tidewaterUnderwaterTonemap: 0 off, or when the final post tonemaps the frame itself
+	float tonemap;
+	// weight of this frame's march in Underwater__shaftsResolve (1 = no usable history)
+	float history;
+	// r_tidewaterDiveLamp with dynamic lights off, the lamps in use first (tw_dive_lamp.slang); all zero otherwise
+	float4 lampPos[4];
+	float4 lampDir[4];
+	float4 lampColor[4];
+	// r_tidewaterMurk: drifting haze and distance softness
+	float murk;
+	// counts the frames of this effect; frame.frameIndex stands still without TAA or DLSS
+	float noiseFrame;
+	// 1 for an 8-bit scene target
+	float dither;
+	float pad0;
+	float4 fishAt;
+	float4 fishSlope;
+	float4 coralAt;
+	float4 coralSlope;
+	// Underwater__shimmer: strength (1 = HL2), metres from the eye where it is full
+	float4 shimmer;
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<Frame> frame;
@@ -142,6 +163,7 @@ float2 uwFlashCone(  ) { return localLights.flashCone; }
 static const float UW_STRADDLE = 0.35;
 static const int UW_BAND = 16;
 static const float UW_IOR = 1.333;
+static const float UW_MARCH_M = 36.0; // how far Underwater__shafts marches
 
 // reversed-Z depth -> view Z (negative)
 float underwaterViewZ( float d ) {
@@ -207,6 +229,12 @@ float underwaterMedium( float2 uv ) {
 }
 
 
+
+// The water is one long gradient, which an 8-bit target cuts into bands.
+float3 underwaterDither(float3 color, float2 pixel) {
+	let n = frac( 52.9829189 * frac( dot( pixel + underwaterParams.noiseFrame * 5.588238, float2(0.06711056, 0.00583715) ) ) ) - 0.5;
+	return max( color + n * ( 2.2 / 255.0 ) * pow( max( color, (float3)(1e-5) ), (float3)(0.545) ), (float3)(0.0) );
+}
 
 struct FSIn { float4 pos : SV_Position; [[vk::location(0)]] float2 uv : TEXCOORD0; };
 [shader("vertex")] FSIn vs(uint i : SV_VulkanVertexID) {

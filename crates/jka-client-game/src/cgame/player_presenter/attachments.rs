@@ -141,9 +141,11 @@ pub(in crate::cgame::player_presenter) const DEFAULT_PLAYER_MINS: [f32; 3] = [-1
 
 pub(in crate::cgame::player_presenter) const DEFAULT_PLAYER_MAXS: [f32; 3] = [15.0, 15.0, 40.0];
 
+pub(in crate::cgame::player_presenter) const FP_SPEED: i32 = 2;
 pub(in crate::cgame::player_presenter) const FP_RAGE: i32 = 8;
 
 pub(in crate::cgame::player_presenter) const FP_PROTECT: i32 = 9;
+pub(in crate::cgame::player_presenter) const FP_ABSORB: i32 = 10;
 
 pub(in crate::cgame::player_presenter) const FORCE_LEVEL_2: i32 = 2;
 

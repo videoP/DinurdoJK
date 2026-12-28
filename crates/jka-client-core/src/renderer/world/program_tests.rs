@@ -460,6 +460,22 @@ fn specialized_reduction_reuses_native_identity_across_irrelevant_settings() {
 }
 
 #[test]
+fn tidewater_hooks_reach_only_stages_with_their_light() {
+    let p = reduction_test_pipeline();
+    let off = WorldShaderVariantKey { cascaded_shadows: false, ..reduction_test_variant() };
+    let on = WorldShaderVariantKey { tidewater_lighting: true, ..off };
+    let stage = |flags| MaterialFragmentKey::from_material([0, 0, flags, 0], 0.0);
+    let glow = stage(MATERIAL_FLAG_OPAQUE_STAGE);
+    assert_eq!(program_key(on, p, glow), program_key(off, p, glow));
+    assert!(!program_variant(on, program_key(on, p, glow)).tidewater_lighting);
+    for flags in [MATERIAL_FLAG_IMPLICIT_LIGHTMAP, MATERIAL_FLAG_EXPLICIT_LIGHTMAP, MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX] {
+        let key = program_key(on, p, stage(flags));
+        assert_eq!(key.program, StageProgram::Specialized);
+        assert!(program_variant(on, key).tidewater_lighting);
+    }
+}
+
+#[test]
 fn specialized_reduction_preserves_material_effects_and_gi_receivers() {
     let p = reduction_test_pipeline();
     let v = reduction_test_variant();

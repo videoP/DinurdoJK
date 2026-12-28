@@ -12,7 +12,7 @@
 //! - Each sprite takes the light of the place it is in.
 //! - Sprites behind the camera stay: upstream fades them in again on every turn.
 use super::{
-    bind, color_pass, depth, linear_sampler, pipeline, sampler, texture, uniform, uniform_buffer,
+    bind, color_pass, depth, linear_sampler, pipeline_with_depth, sampler, texture, uniform, uniform_buffer,
     map_light_at, CloudLight, CloudView, MapLightSource, PassDesc, Slot, TargetKey, OVER,
 };
 use crate::pipeline_jobs::{hash_config, PipelineJobKey, PipelineJobManager};
@@ -46,12 +46,15 @@ const TURN_FRAMES: [f32; 2] = [500.0, 2000.0];
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Params {
-    right: [f32; 4],
-    up: [f32; 4],
-    sprites: [[f32; 4]; COUNT],
-    lights: [[f32; 4]; COUNT],
+pub(in crate::renderer) struct SmokeSprite {
+    /// Render position, alpha.
+    pub at: [f32; 4],
+    /// Lit colour, size multiplier.
+    pub light: [f32; 4],
 }
+
+/// The two axes, then the sprites: `SmokeParams` in the shader.
+const HEADER_SIZE: usize = 2 * size_of::<[f32; 4]>();
 
 #[derive(Clone, Copy)]
 struct Particle {
@@ -145,7 +148,9 @@ impl Cloud {
     }
 }
 
-pub(in crate::renderer) struct Smoke {
+/// Shared sprite draw. Each emitter owns its uniforms so weather and
+/// steam can draw in the same frame without overwriting each other's data.
+pub(in crate::renderer) struct SmokeSprites {
     key: TargetKey,
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
@@ -154,38 +159,108 @@ pub(in crate::renderer) struct Smoke {
     params: wgpu::Buffer,
     image: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    // Lava tests the scene attachment directly. Its bindings never change.
+    inline: Option<(wgpu::TextureFormat, wgpu::BindGroup)>,
+    jka_steam: bool,
+}
+
+pub(in crate::renderer) struct Smoke {
+    sprites: SmokeSprites,
     cloud: Cloud,
     color: Vec3,
     density: f32,
     clock: Option<f32>,
 }
 
-impl Smoke {
+impl SmokeSprites {
+    /// Sprites of one draw.
+    pub const CAPACITY: usize = 1000;
+
     pub fn new(
         device: &wgpu::Device, queue: &wgpu::Queue, assets: &mut AssetSearchPath, key: TargetKey,
+        depth_format: Option<wgpu::TextureFormat>, jka_steam: bool,
     ) -> Result<Self, String> {
-        let asset = assets.read(TEXTURE, 16 * 1024 * 1024).map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("missing texture {TEXTURE}"))?;
+        let path = if jka_steam { "gfx/misc/steam.jpg" } else { TEXTURE };
+        let asset = assets.read(path, 16 * 1024 * 1024).map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("missing texture {path}"))?;
         // The grey level is the sprite's opacity, not a colour.
-        let data = crate::materials::decode_texture_data_with_color_space(TEXTURE, &asset.bytes, true, true, false)?;
+        let data = crate::materials::decode_texture_data_with_color_space(path, &asset.bytes, true, true, false)?;
         let image = crate::renderer::textures::upload_texture(device, queue, &data).view.clone();
+        let mut entries = vec![uniform(0), uniform(2), texture(3), sampler(4)];
+        if depth_format.is_none() { entries.insert(1, depth(1, key.1 > 1)); }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("JKA snow smoke"),
-            entries: &[uniform(0), depth(1, key.1 > 1), uniform(2), texture(3), sampler(4)],
+            label: Some("JKA smoke sprites"), entries: &entries,
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("JKA snow smoke"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
         });
+        let view = uniform_buffer(device, "JKA smoke view", size_of::<CloudView>());
+        let params = uniform_buffer(device, "JKA smoke sprites", HEADER_SIZE + SmokeSprites::CAPACITY * size_of::<SmokeSprite>());
+        let sampler = linear_sampler(device, wgpu::AddressMode::ClampToEdge);
+        let inline = depth_format.map(|format| (format, device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Lava steam sprites"), layout: &layout, entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: view.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                bind(3, &image),
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        })));
+        Ok(Self { key, layout, pipeline_layout, pipeline: Slot::Pending, view, params, image, sampler, inline, jka_steam })
+    }
+
+    pub fn key(&self) -> TargetKey { self.key }
+
+    pub fn depth_format(&self) -> Option<wgpu::TextureFormat> { self.inline.as_ref().map(|v| v.0) }
+
+    pub fn ready(&mut self, device: &wgpu::Device, jobs: &mut PipelineJobManager, family: &'static str) -> bool {
+        if matches!(self.pipeline, Slot::Pending) {
+            let depth = self.depth_format();
+            let job = PipelineJobKey::new(family, 0, hash_config(&(self.key, depth, self.jka_steam)));
+            match jobs.take_ready::<Result<wgpu::RenderPipeline, String>>(job) {
+                Some(Ok(ready)) => self.pipeline = Slot::Ready(ready),
+                Some(Err(error)) => {
+                    log::warn!("[{family}] smoke sprites unavailable ({error})");
+                    self.pipeline = Slot::Failed;
+                }
+                None => {
+                    let (device, layout, (format, samples)) = (device.clone(), self.pipeline_layout.clone(), self.key);
+                    let (fragment, bindings) = if depth.is_some() {
+                        (if self.jka_steam { "jka_steam_fs" } else { "steam_fs" }, &[0, 2, 3, 4][..])
+                    } else { ("smoke_fs", BINDINGS) };
+                    jobs.request(job, family, move || pipeline_with_depth(&device, PassDesc {
+                        source: SOURCE, entries: ["smoke_vs", fragment], bindings, layout: &layout, vertices: &[],
+                        format, blend: Some(OVER), cull: None, samples,
+                    }, depth));
+                }
+            }
+        }
+        matches!(self.pipeline, Slot::Ready(_))
+    }
+
+    /// `axes`: half widths along the camera, `right` and `up` in the shader.
+    pub fn upload(&self, queue: &wgpu::Queue, view_proj: Mat4, camera: Vec3, axes: [[f32; 4]; 2], sprites: &[SmokeSprite]) {
+        queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&CloudView::new(view_proj, camera)));
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&axes));
+        queue.write_buffer(&self.params, HEADER_SIZE as u64, bytemuck::cast_slice(&sprites[..sprites.len().min(Self::CAPACITY)]));
+    }
+
+    pub fn draw_inline(&self, pass: &mut wgpu::RenderPass<'_>, count: u32) {
+        let (Slot::Ready(pipeline), Some((_, group))) = (&self.pipeline, &self.inline) else { return; };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.draw(0..6, 0..count);
+    }
+}
+
+impl Smoke {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, assets: &mut AssetSearchPath, key: TargetKey) -> Result<Self, String> {
         Ok(Self {
-            key, layout, pipeline_layout, pipeline: Slot::Pending,
-            view: uniform_buffer(device, "JKA snow smoke view", size_of::<CloudView>()),
-            params: uniform_buffer(device, "JKA snow smoke", size_of::<Params>()),
-            image, sampler: linear_sampler(device, wgpu::AddressMode::ClampToEdge),
+            sprites: SmokeSprites::new(device, queue, assets, key, None, false)?,
             cloud: Cloud::new(), color: Vec3::ZERO, density: 1.0, clock: None,
         })
     }
 
-    pub fn key(&self) -> TargetKey { self.key }
+    pub fn key(&self) -> TargetKey { self.sprites.key() }
 
     /// Moves the sprites. True when they can be drawn this frame. `density` 1 is TaystJK's
     /// opacity; `map_light` if they take it.
@@ -194,23 +269,7 @@ impl Smoke {
         &mut self, device: &wgpu::Device, jobs: &mut PipelineJobManager, field: Option<&CpuField>, camera: Vec3,
         wind: [f32; 2], density: f32, light: CloudLight, map_light: Option<MapLightSource>, seconds: f32,
     ) -> bool {
-        if matches!(self.pipeline, Slot::Pending) {
-            let job = PipelineJobKey::new("snow smoke", 0, hash_config(&self.key));
-            match jobs.take_ready::<Result<wgpu::RenderPipeline, String>>(job) {
-                Some(Ok(ready)) => self.pipeline = Slot::Ready(ready),
-                Some(Err(error)) => {
-                    log::warn!("[SNOW] smoke sprites unavailable ({error})");
-                    self.pipeline = Slot::Failed;
-                }
-                None => {
-                    let (device, layout, (format, samples)) = (device.clone(), self.pipeline_layout.clone(), self.key);
-                    jobs.request(job, "snow smoke sprites", move || pipeline(&device, PassDesc {
-                        source: SOURCE, entries: ["smoke_vs", "smoke_fs"], bindings: BINDINGS, layout: &layout, vertices: &[],
-                        format, blend: Some(OVER), cull: None, samples,
-                    }));
-                }
-            }
-        }
+        let ready = self.sprites.ready(device, jobs, "snow smoke");
         let Some(field) = field else { return false };
         let dt = self.clock.replace(seconds).map_or(0.0, |last| (seconds - last).clamp(0.0, 1.0));
         // COutside::PointOutside over the sprite's width.
@@ -227,26 +286,30 @@ impl Smoke {
             None => Some(weather),
         });
         (self.color, self.density) = (light.color, density);
-        matches!(self.pipeline, Slot::Ready(_))
+        ready
     }
 
     pub fn set_view(&self, queue: &wgpu::Queue, view_proj: Mat4, camera: Vec3) {
-        queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&CloudView::new(view_proj, camera)));
         let inverse = view_proj.inverse();
         let at = |x: f32, y: f32| inverse.project_point3(Vec3::new(x, y, 0.5));
         let left = (at(-1.0, 0.0) - at(1.0, 0.0)).normalize_or_zero();
         let down = (at(0.0, -1.0) - at(0.0, 1.0)).normalize_or_zero();
         let (s, c) = self.cloud.turn.sin_cos();
-        let params = Params {
-            right: ((left * c - down * s) * -HALF_SIZE).extend(0.0).to_array(),
-            up: ((down * c + left * s) * -HALF_SIZE).extend(0.0).to_array(),
-            sprites: self.cloud.particles.map(|p| p.position.extend(1.0 - (1.0 - p.alpha).powf(self.density)).to_array()),
-            lights: self.cloud.particles.map(|p| (self.color * p.light.unwrap_or(Vec3::ZERO)).extend(0.0).to_array()),
-        };
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        let axes = [left * c - down * s, down * c + left * s].map(|axis| (axis * -HALF_SIZE).extend(0.0).to_array());
+        let sprites = self.cloud.particles.map(|p| SmokeSprite {
+            at: p.position.extend(1.0 - (1.0 - p.alpha).powf(self.density)).to_array(),
+            light: (self.color * p.light.unwrap_or(Vec3::ZERO)).extend(1.0).to_array(),
+        });
+        self.sprites.upload(queue, view_proj, camera, axes, &sprites);
     }
 
     pub fn draw(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView, depth: &wgpu::TextureView) {
+        self.sprites.draw(device, encoder, scene, depth, COUNT as u32);
+    }
+}
+
+impl SmokeSprites {
+    pub fn draw(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView, depth: &wgpu::TextureView, count: u32) {
         let Slot::Ready(pipeline) = &self.pipeline else { return };
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("JKA snow smoke"), layout: &self.layout, entries: &[
@@ -260,7 +323,7 @@ impl Smoke {
         let mut pass = color_pass(encoder, "JKA snow smoke", scene, wgpu::LoadOp::Load);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..6, 0..COUNT as u32);
+        pass.draw(0..6, 0..count);
     }
 }
 

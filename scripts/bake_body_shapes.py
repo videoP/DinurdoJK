@@ -1,18 +1,18 @@
-"""Bake customization/body/shapes.bin, the data behind the body sliders.
+"""Bake customization/body/shapes.bin and its sibling face.bin.
 
 usage: python scripts/bake_body_shapes.py <CharMorph-Vitruvian folder> <CharMorph-Antonia folder> <out.bin> [Age_Baby.npy]
 The final argument is only needed for a partial Vitruvian checkout missing the dense age morph.
 
 Sources (credit both, see customization/body/LICENSE.txt):
   Antonia Polygon, Olaf Delgado-Friedrichs and contributors, CC-BY 3.0
-    https://github.com/Upliner/CharMorph-Antonia      breast, female glutes, thighs, old age
+    https://github.com/Upliner/CharMorph-Antonia      breast, female glutes, thighs, old age, face
   Vitruvian, Sean Buckley and Olaf Delgado-Friedrichs, CC0
-    https://github.com/Upliner/CharMorph-Vitruvian    fat, muscle, waist, hips, male glutes, young age
+    https://github.com/Upliner/CharMorph-Vitruvian    fat, muscle, waist, hips, male glutes, young age, frame and limbs
 The round belly is shaped here (`round_belly`).
 
 Layout, little endian, metres, +x left, -y front, +z up. Read by
 crates/jka-assets/src/body_shape/shapes.rs.
-  "JKSHAPE3"
+  "JKSHAPE4"
   two bodies (female, male):
     14 segments (SEGMENTS order) of start xyz, end xyz
     u32 count, then per point: xyz, 3 weights, COLUMNS displacements as i16 xyz
@@ -20,6 +20,7 @@ crates/jka-assets/src/body_shape/shapes.rs.
   four patches (female breast size, female breast shape, female glute, male glute):
     landmark xyz, half width, 4 slider values
     u32 count, then per point: xyz, 4 displacements
+face.bin: "JKFACE01" then 89 rows x 41 columns of 8 i16 xyz offsets in body units.
 """
 import struct, sys
 from pathlib import Path
@@ -29,7 +30,8 @@ VIT, ANT, OUT = map(Path, sys.argv[1:4])
 SEGMENTS = ["torso", "head"] + [f"{p}_{s}" for s in "lr" for p in ("arm", "fore", "hand", "thigh", "calf", "foot")]
 
 COLUMNS = ["fat", "thin", "muscle", "belly 1/3", "belly 2/3", "belly", "waist narrow", "waist wide",
-           "hips narrow", "hips wide", "thighs thin", "thighs thick", "old", "young"]
+           "hips narrow", "hips wide", "thighs thin", "thighs thick", "old", "young",
+           "shoulders", "ribcage", "arms", "hands", "calves", "feet"]
 STEP = 1e-5
 
 smooth = lambda a, b, x: (lambda t: t * t * (3 - 2 * t))(np.clip((x - a) / (b - a), 0, 1))
@@ -186,6 +188,33 @@ def young_residual(v, seg):
     return out
 
 
+def extremity(v, part, name, scale):
+    """Keep the authored surface change after removing translation and scale.
+
+    The mannequin joint is a weighted point on the donor. Fit a uniform scale
+    about it on both sides. procedural.rs applies the same scale to the game
+    mesh and pivots, with the wrist or sole fixed instead of the donor offset.
+    """
+    delta = slider(name)
+    residual = np.zeros_like(v)
+    for side in "lr":
+        key = f"{part}_{side}"
+        i, w = joints[f"joint_{key}_head"]
+        x = v - np.average(v[i], axis=0, weights=w)
+        y = delta - np.average(delta[i], axis=0, weights=w)
+        weight = skin[:, SEGMENTS.index(key)]
+        m = weight > .5
+        fit = (x[m] * y[m]).sum() / (x[m] * x[m]).sum()
+        if abs(fit - scale) > .002:
+            raise ValueError(f"{name} joint scale changed to {fit}, update procedural.rs")
+        local = y - scale * x
+        if part == "foot":
+            # Keep the shoe sole at its authored height.
+            local[:, 2] *= smooth(.01, .06, v[:, 2])
+        residual += local * weight[:, None]
+    return residual
+
+
 def body(gender):
     v = ref + slider(gender)
     seg = segments(v)
@@ -220,7 +249,11 @@ def body(gender):
                -1.7 * waist + antonia(Waist_wasp=.5), 2.3 * waist, -1.4 * hip, 1.9 * hip,
                antonia(Thigh_full=-1., Thigh_wide=-.5, Thigh_inner_contour=.6),
                antonia(Thigh_full=1.5, Thigh_wide=.6, Thigh_inner_contour=-.6, Calf_full=.5),
-               antonia(Old_body_only=.5, Old_head_only=.6) + .3 * thin, youth]
+               antonia(Old_body_only=.5, Old_head_only=.6) + .3 * thin, youth,
+               slider("Shoulders_ShoulderWidth"), slider("Torso_RibWidth"),
+               slider("Arms_BicepSize") + slider("Arms_TricepSize") + slider("Arms_Forearm_Girth"),
+               extremity(v, "hand", "Hands_Size", .168), slider("Legs_Calves_Size"),
+               extremity(v, "foot", "Legs_FeetSize", .283)]
     pts, (w, *moves) = thin_out(v, [skin, *columns], .010)
     top = np.argsort(-w, axis=1)[:, :3]; tw = np.take_along_axis(w, top, 1); tw /= tw.sum(1, keepdims=True)
     raw = b"".join(struct.pack("<6f", *a, *b) for a, b in (seg[k] for k in SEGMENTS)) + struct.pack("<I", len(pts))
@@ -247,7 +280,48 @@ def apex(v, z0, z1, sign):
 def hip_width(v, z): return np.abs(v[(np.abs(v[:, 2] - z) < .03) & (np.abs(v[:, 0]) < .24), 0]).max()
 
 
-blob = b"JKSHAPE3"; shapes = {}
+def face_grid():
+    """Antonia's front surface in 2 mm increments, mirrored at the midline.
+
+    Project along depth so eyelids and eyeballs, or teeth and lips, sample
+    the same movement. Keep the outer contour ahead of the mouth interior.
+    The lip seam is at z=1564 mm and eye centres at (+/-33, 1634) mm.
+    """
+    moves = np.stack([
+        mix(Nose_even_bigger=.65, Nose_small=-.45),
+        mix(Nose_wide=.8),
+        mix(Mouth_big=.9),
+        mix(Lips_full_top=1.6, Lips_full_bottom=1.2),
+        mix(Eyes_big=1.3),
+        mix(Eyes_move_outside=1.1),
+        mix(Chin_wide=.9),
+        mix(Cheek_bones_1=.55, Cheek_bones_2=.55, Cheek_bones_gone=-.35),
+    ], axis=1)
+    x, y, z = ant.T * 1000
+    z = z - 1564
+    keep = (np.abs(x) < 85) & (z > -65) & (z < 121) & (y < -10)
+    xy = np.column_stack((np.abs(x[keep]), z[keep]))
+    delta = moves[keep]
+    delta[:, :, 0] *= np.sign(x[keep, None])
+    # Cull buried points in each small neighbourhood before interpolation.
+    depth = y[keep]
+    near = cKDTree(xy).query_ball_point(xy, 2.5)
+    front = depth <= np.array([depth[i].min() for i in near]) + 3
+    u, v = np.meshgrid(np.arange(0, 81, 2), np.arange(-60, 117, 2))
+    dist, ids = cKDTree(xy[front]).query(np.stack([u, v], axis=-1), k=6)
+    weights = 1 / (dist ** 2 + 1.5)
+    weights /= weights.sum(axis=2, keepdims=True)
+    field = (delta[front][ids] * weights[..., None, None]).sum(axis=2)
+    field *= (smooth(12, 4, dist[:, :, 0]) * smooth(80, 68, u)
+              * smooth(-60, -43, v) * smooth(116, 95, v))[..., None, None]
+    field[:, 0, :, 0] = 0
+    raw = np.rint(field / STEP)
+    assert raw.shape == (89, 41, 8, 3) and np.abs(raw).max() < 32767
+    assert np.all(np.abs(raw).max(axis=(0, 1, 3)) > 0)
+    return raw.astype("<i2").tobytes()
+
+
+blob = b"JKSHAPE4"; shapes = {}
 for g in ("Gender_Female", "Gender_Male"): raw, shapes[g] = body(g); blob += raw
 size = mix(Breast_big=1.); z = ant[size[:, 1].argmin(), 2]
 blob += patch(ant, [mix(Breast_big=-.35, Breast_flat=.6), mix(Breast_big=.2, Breast_implant=.3), mix(Breast_big=.4, Breast_implant=.6, Breast_diameter=.2),
@@ -259,4 +333,8 @@ blob += patch(ant, [mix(Glute_scale_Z=-.6), mix(Glute_scale_Z=.5, Glute_shape_1=
                     mix(Glute_scale_Z=1.4, Glute_shape_1=.5)], (-2, 1.25, 2.5, 4), s, hip_width(ant, s[2]))
 male = shapes["Gender_Male"]; s = apex(male, .8, 1.02, 1); g = slider("Waist_GluteSize")
 blob += patch(male, [g * k for k in (-.7, .65, 1.25, 2.)], (-2, 1.25, 2.5, 4), s, hip_width(male, s[2]))
-OUT.parent.mkdir(parents=True, exist_ok=True); OUT.write_bytes(blob); print("wrote", OUT, len(blob), "bytes")
+face = b"JKFACE01" + face_grid()
+OUT.parent.mkdir(parents=True, exist_ok=True)
+for path, payload in [(OUT, blob), (OUT.with_name("face.bin"), face)]:
+    path.write_bytes(payload)
+    print("wrote", path, len(payload), "bytes")

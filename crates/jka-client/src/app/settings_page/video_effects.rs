@@ -86,6 +86,31 @@ impl App {
         rows.cvar_slider("Wall mark count",
             "Retained authored EFX wall marks. Default 100; zero disables them. BSP marks appear only on markable surfaces.",
             "r_markcount", v.mark_count as f32, 0.0, 4096.0, 1.0);
+        rows.cvar_choice("Force Speed trail",
+            "Classic leaves two afterimages behind a player using Force Speed. Modern smears the model along its own movement and, while Motion blur is on, blurs the world more as you run.",
+            "cg_speedTrail", &[("0", "Off"), ("1", "Classic"), ("2", "Modern")], &self.speed_trail.to_string());
+        rows.cvar_choice("Force Protect",
+            "Legacy is the original green shader. Web is a net of light, Plasma is frayed strands and haze, and Dune blurs and tints the player's own image where a hit lands, like the shields in the Dune films.",
+            "cg_forceProtectStyle", &[("0", "Legacy"), ("1", "Web"), ("2", "Plasma"), ("3", "Dune")], &self.force_protect_style.to_string());
+
+        rows.cvar_choice("Force Absorb",
+            "When a player absorbs a Force attack, Legacy flashes the original blue shield. Undertow draws ripples inward, Vortex spirals into a bright core, and Mirror sweeps reflections across the body.",
+            "cg_forceAbsorbStyle", &[("0", "Legacy"), ("1", "Undertow"), ("2", "Vortex"), ("3", "Mirror")], &self.force_absorb_style.to_string());
+        rows.cvar_choice("Always show Absorb",
+            "Keep the Force Absorb shield, in the style chosen above, on a player for as long as the power is active, instead of only when it absorbs a Force attack. Base Enhanced servers ignore this.",
+            "cg_alwaysShowAbsorb", &[("0", "Off"), ("1", "On")], if self.always_show_absorb { "1" } else { "0" });
+
+        rows.cvar_choice("Force Rage",
+            "Legacy uses the original red electricity. Bloodlust sends a double heartbeat through crimson veins. With Fluid Ninja, nearby players also flicker with dark red flames.",
+            "cg_forceRageStyle", &[("0", "Legacy"), ("1", "Bloodlust")], &self.force_rage_style.to_string());
+
+        rows.cvar_choice("Force Grip",
+            "JKA shows red puffs. JK2 adds a glowing copy of the outstretched arm. Spectral projects a larger crimson hand. Crush draws wisps into the palm and pulses around the victim's throat.",
+            "cg_forceGripStyle", &[("0", "JKA"), ("1", "JK2"), ("2", "Spectral"), ("3", "Crush")], &self.force_grip_style.to_string());
+
+        rows.cvar_choice("Force Boon",
+            "The glow around a player with the Force Boon or a Light or Dark Enlightenment. Legacy is the original shell. Living Force puts the same starburst inside the player and lets Force stream in over the floor and up the body, most while the Force Boon refills it. Light radiates outwards, Dark swallows light.",
+            "cg_forceBoonStyle", &[("0", "Legacy"), ("1", "Living Force")], &self.force_boon_style.to_string());
 
         rows.section("Sabers & flares");
         rows.cvar_dropdown("Saber blades",

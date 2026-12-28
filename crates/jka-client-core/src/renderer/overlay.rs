@@ -208,6 +208,8 @@ struct UiExtImageResult {
     source_dimensions: Vec<Option<[u32; 2]>>,
     shader_flags: Vec<bool>,
     shader_stages: Vec<(usize, Vec<crate::fx::draw::FxMaterial>)>,
+    /// Names decoded for a `{name}.slang` override; see `UiSnapshot`.
+    overrides: Vec<String>,
 }
 
 impl UiExtImageLoader {
@@ -222,7 +224,7 @@ impl UiExtImageLoader {
 
     /// Submit CPU-only work without waiting. If the queue is full, leave the
     /// request unmarked so the renderer can retry on its next UI update.
-    fn enqueue(&mut self, wanted: Vec<String>, max_texture_size: u32) -> bool {
+    fn enqueue(&mut self, wanted: Vec<String>, overrides: Vec<String>, max_texture_size: u32) -> bool {
         let Some(pool) = crate::asset_jobs::pool() else { return false; };
         let cache = Arc::downgrade(&self.cache);
         let base = self.base.clone();
@@ -248,6 +250,7 @@ impl UiExtImageLoader {
                         source_dimensions: vec![None; count],
                         shader_flags: vec![false; count],
                         shader_stages: Vec::new(),
+                        overrides,
                     });
                     return;
                 }
@@ -274,7 +277,7 @@ impl UiExtImageLoader {
                 shaders
             };
             let (images, shader_flags, source_dimensions) = decode_ui_extension_images(
-                &mut assets, shaders.as_deref(), &wanted,
+                &mut assets, shaders.as_deref(), &wanted, &overrides,
             );
             // Reuse the *same* native-res shelf packer/gutters/size budget as
             // ordinary JKA HUD icons. Nothing gets resampled to 256x256.
@@ -303,7 +306,7 @@ impl UiExtImageLoader {
             }
             drop(cache);
             let _ = complete.send(UiExtImageResult {
-                wanted, atlas, uvs, source_dimensions, shader_flags, shader_stages,
+                wanted, atlas, uvs, source_dimensions, shader_flags, shader_stages, overrides,
             });
         });
         if queued { self.pending = true; }
@@ -399,7 +402,8 @@ impl Renderer {
         images: Vec<String>,
         shaders: Vec<(String, String)>,
     ) {
-        if self.hud_shader_sources != shaders {
+        let shaders_changed = self.hud_shader_sources != shaders;
+        if shaders_changed {
             self.hud_shader_sources = shaders;
             if self.hud_shader_sources.is_empty() {
                 // Disabling extensions releases their shader GPU state.
@@ -413,7 +417,8 @@ impl Renderer {
                 gpu.requested.clear();
             }
         }
-        if self.ui_state.extension_hud == widgets
+        if !shaders_changed
+            && self.ui_state.extension_hud == widgets
             && self.ui_state.native_hidden == hidden
             && self.ui_ext_requested_images == images
         {
@@ -881,6 +886,7 @@ impl Renderer {
         {
             self.ui_ext_image_loader = None;
             self.ui_ext_image_key.clear();
+            self.ui_ext_image_overrides.clear();
             self.ui_state.extension_images.clear();
             self.ui_state.extension_shader_flags.clear();
             self.ui_state.extension_image_dimensions.clear();
@@ -900,6 +906,7 @@ impl Renderer {
                     &self.device, &self.queue, &blank_ui_extension_atlas(),
                 );
                 self.ui_ext_image_key.clear();
+                self.ui_ext_image_overrides.clear();
                 self.ui_state.extension_images.clear();
                 self.ui_state.extension_shader_flags.clear();
                 self.ui_state.extension_image_dimensions.clear();
@@ -912,7 +919,11 @@ impl Renderer {
             return;
         }
 
-        if wanted == self.ui_ext_image_key { return; }
+        // Overridden images are decoded differently, so a changed override
+        // set rebuilds the atlas even when the image names did not change.
+        let overrides: Vec<String> = self.hud_shader_sources.iter()
+            .map(|(name, _)| name.clone()).collect();
+        if wanted == self.ui_ext_image_key && overrides == self.ui_ext_image_overrides { return; }
         if self.ui_ext_image_loader.is_none() {
             self.ui_ext_image_loader = Some(UiExtImageLoader::start(
                 self.base.clone(), self.detail_texture_game.clone(), jk2_version,
@@ -934,7 +945,7 @@ impl Renderer {
         if let Some(batch) = completed {
             // A reload may change the wanted image set while a job is running.
             // Discard stale results without disturbing the live GPU atlas.
-            if batch.wanted == wanted {
+            if batch.wanted == wanted && batch.overrides == overrides {
                 let started = Instant::now();
                 self._ui_ext_images = upload_texture(
                     &self.device, &self.queue, &batch.atlas,
@@ -947,6 +958,7 @@ impl Renderer {
                     self.ui_icon_shader_materials.insert(index, stages);
                 }
                 self.ui_ext_image_key = batch.wanted;
+                self.ui_ext_image_overrides = batch.overrides;
                 // Publish names only after the atlas, UVs and shader flags have
                 // all been installed; the next HUD rebuild sees one generation.
                 self.ui_state.extension_images.clone_from(&self.ui_ext_image_key);
@@ -960,7 +972,7 @@ impl Renderer {
             }
         }
         let Some(loader) = self.ui_ext_image_loader.as_mut() else { return; };
-        if !loader.pending && !loader.enqueue(wanted, self.device.limits().max_texture_dimension_2d) {
+        if !loader.pending && !loader.enqueue(wanted, overrides, self.device.limits().max_texture_dimension_2d) {
             rverbose!(2, "Extension HUD asset pool unavailable; retrying");
         }
     }
@@ -1274,53 +1286,7 @@ impl Renderer {
         self.rebuild_screen_fx();
     }
 
-    /// TaystJK CG_Draw2DScreenTints: sample contents at refdef.vieworg, not
-    /// at the player origin or waterlevel. Promoted renderers own their optics.
-    pub(in crate::renderer) fn refresh_vanilla_water_tint(&mut self, eye: [f32; 3], ocean_owners: crate::ocean::OceanSlotMask) {
-        use jka_movement::TraceWorld;
-        let tint = self.vanilla_water_tint_time_ms.filter(|_| {
-            self.ui_state.video.draw_2d && self.ui_state.video.draw_screen_tints
-                && !self.ui_state.video.skip_ui
-        }).and_then(|time| {
-            let map_eye = crate::scene::jka_position(eye);
-            let world = self.world.as_mut()?;
-            if world.source_map { return None; }
-            let contents = world.view_contents_collision.as_mut()?.point_contents(map_eye, jka_movement::ENTITY_NONE);
-            // TaystJK CG_Draw2DScreenTints: lava then slime then water.
-            // CONTENTS_SLIME is 0x20000; CONTENTS_FOG (0x8) is not slime.
-            let phase = time as f32 * 0.001 * 0.4 * std::f32::consts::TAU;
-            if contents & 0x2 != 0 {
-                return Some([0.7, 0.0, 0.0, 0.5 + 0.15 * phase.sin()]);
-            }
-            if contents & 0x0002_0000 != 0 {
-                let color = crate::renderer::slime_color();
-                return Some([color[0], color[1], color[2], 0.4 + 0.1 * phase.sin()]);
-            }
-            if contents & 0x4 == 0 || contents & 0x8 != 0 { return None; }
-            let promoted = world.ocean_surfaces.iter().enumerate().any(|(slot, surface)| {
-                slot < crate::ocean::OCEAN_MAX_SURFACES && ocean_owners & (1 << slot) != 0
-                    && eye[1] <= surface.plane_height
-                    && world.ocean_bottoms.get(slot).is_some_and(|bottom| eye[1] >= *bottom)
-                    && eye[0] >= surface.minimum[0] && eye[0] <= surface.maximum[0]
-                    && eye[2] >= surface.minimum[1] && eye[2] <= surface.maximum[1]
-                    && world.ocean_masks.contains(slot, [eye[0], eye[2]])
-            });
-            if promoted { return None; }
-            let promoted_river = world.river_tint_plans.iter().any(|plan| {
-                if !plan.replace || !self.live_rivers.iter().any(|r| r.id == plan.id && r.promotion_active)
-                    || plan.dx <= 0.0 { return false; }
-                let x = ((map_eye[0] - plan.corner[0]) / plan.dx).floor();
-                let y = ((map_eye[1] - plan.corner[1]) / plan.dx).floor();
-                if x < 0.0 || y < 0.0 || x >= plan.dims[0] as f32 || y >= plan.dims[1] as f32 {
-                    return false;
-                }
-                plan.cells.get(y as usize * plan.dims[0] as usize + x as usize)
-                    .is_some_and(|cell| cell.wet && map_eye[2] >= cell.bed && map_eye[2] <= cell.level)
-            });
-            if promoted_river { return None; }
-            // WAVE_FREQUENCY = 0.4 Hz, water alpha = .1 + .025 * sin(...).
-            Some([0.0, 0.2, 0.4, 0.1 + 0.025 * phase.sin()])
-        });
+    pub(in crate::renderer) fn set_vanilla_water_tint(&mut self, tint: Option<[f32; 4]>) {
         if tint != self.vanilla_water_tint {
             self.vanilla_water_tint = tint;
             self.rebuild_screen_fx();
@@ -1483,6 +1449,7 @@ impl Renderer {
         inventory_select: Option<ui::UiInventorySelect>,
         jk2_flags: Vec<ui::Jk2FlagUi>,
         jk2_inventory: Option<ui::Jk2InventoryUi>,
+        powerups: Vec<ui::UiPowerup>,
         follow_name: Option<String>,
         game_timer: Option<String>,
         mini_scores: Option<ui::UiMiniScores>,
@@ -1514,6 +1481,7 @@ impl Renderer {
         self.ui_state.inventory_select = inventory_select;
         self.ui_state.jk2_flags = jk2_flags;
         self.ui_state.jk2_inventory = jk2_inventory;
+        self.ui_state.powerups = powerups;
         self.ui_state.follow_name = follow_name;
         self.ui_state.game_timer = game_timer;
         self.ui_state.mini_scores = mini_scores;
@@ -1904,9 +1872,9 @@ impl Renderer {
                 let command = ui_state.extension_hud.get(widget_index)
                     .and_then(|w| w.widget.commands.get(command_index));
                 if let Some(crate::extensions::HudCommand::ShaderImage {
-                    name, shader, params, ..
+                    name, params, ..
                 }) = command {
-                    let found = self.hud_shader_sources.iter().any(|(key, _)| key == shader);
+                    let found = self.hud_shader_sources.iter().any(|(key, _)| key == name);
                     let source_index = ui_state.extension_images.iter().position(|v| v == name);
                     if found {
                         if let (Some(source_index), Some(gpu)) = (source_index, self.hud_shader_gpu.as_mut()) {
@@ -1932,7 +1900,7 @@ impl Renderer {
                                             range: start..shader_vertices.len() as u32,
                                             blend: FxBlend::Alpha, texture_key: None,
                                         },
-                                        user: Some((shader.clone(), offset)),
+                                        user: Some((name.clone(), offset)),
                                     });
                                     continue;
                                 }
@@ -3036,14 +3004,21 @@ fn decode_ui_extension_images(
     assets: &mut AssetSearchPath,
     library: Option<&std::collections::BTreeMap<String, jka_assets::shader::Shader>>,
     names: &[String],
+    overrides: &[String],
 ) -> (Vec<Option<image::RgbaImage>>, Vec<bool>, Vec<Option<[u32; 2]>>) {
-    let flags: Vec<bool> = names.iter().map(|name| library.is_some_and(|library|
-        ui_icon_has_authored_shader(library, name))).collect();
+    // A `{name}.slang` override replaces any authored stages and samples the
+    // image of the same name from the atlas.
+    let flags: Vec<bool> = names.iter().map(|name| !overrides.contains(name)
+        && library.is_some_and(|library| ui_icon_has_authored_shader(library, name))).collect();
     let decoded: Vec<_> = names.iter().zip(flags.iter()).map(|(name, &authored)| {
         if authored { return (None, None); } // Authored FX stages use their own textures.
         let Some(image) = try_load_texture_asset_from_search_path(
             assets, name, true, false, true, "extension HUD image",
         ) else {
+            if overrides.contains(name) {
+                // A procedural override needs a cell for its 0..1 UVs.
+                return (Some(image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]))), Some([1, 1]));
+            }
             eprintln!("Extension HUD image {name}: not found");
             return (None, None);
         };

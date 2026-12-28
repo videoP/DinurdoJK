@@ -1,6 +1,8 @@
 //! Hybrid Overgrowth surface presentation on Ninja fluid fields.
 #[path = "ninja_blood_ink.rs"]
 pub mod ink;
+#[path = "submerged_ink.rs"]
+pub(super) mod submerged_ink;
 use crate::renderer::slang_source::{slang_file, SlangSource};
 use super::{Camera, Renderer, textures::GpuImage};
 use crate::ninja_blood::{
@@ -392,24 +394,7 @@ impl Renderer {
                 if slot.group.is_none() {
                     let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
                     let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                    let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("Ninja blood output bindings"),
-                        layout: &gpu.layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: slot.uniform.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(vd),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(&gpu.sampler),
-                            },
-                        ],
-                    });
+                    let group = liquid_group(&self.device, &gpu.layout, &slot.uniform, vd, &gpu.sampler);
                     resolve_scopes(memory, validation)?;
                     slot.group = Some(group);
                 }
@@ -505,50 +490,7 @@ impl BloodGpu {
         let images = std::array::from_fn(|i| {
             super::textures::upload_texture(device, queue, &decoded[i])
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Ninja blood render target clamp"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty,
-            count: None,
-        };
-        let sample = || wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Ninja Blood1"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<BloodUniform>() as u64,
-                        ),
-                    },
-                    count: None,
-                },
-                entry(1, sample()),
-                entry(
-                    2,
-                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                ),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Ninja Blood1"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
+        let (sampler, layout, pipeline_layout) = liquid_layout(device);
         let shader = SlangSource::new(&format!("{}\n{material}", slang_file!("effects/blood_surface")));
         let mut pipelines = Vec::with_capacity(2);
         for format in [targets.0, targets.1] {
@@ -643,6 +585,76 @@ impl BloodGpu {
 
 }
 
+fn liquid_layout(device: &wgpu::Device) -> (wgpu::Sampler, wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("Submerged cloud clamp"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty,
+        count: None,
+    };
+    let sample = || wgpu::BindingType::Texture {
+        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        view_dimension: wgpu::TextureViewDimension::D2,
+        multisampled: false,
+    };
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Blood and underwater clouds"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<BloodUniform>() as u64,
+                    ),
+                },
+                count: None,
+            },
+            entry(1, sample()),
+            entry(
+                2,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            ),
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Blood and underwater clouds"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    (sampler, layout, pipeline_layout)
+}
+
+fn liquid_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer,
+    density: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Liquid density"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(density),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
 fn blood_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
     shader: &SlangSource, target: Target, cloud: bool) -> wgpu::RenderPipeline {
     let surface_layout = [Some(wgpu::VertexBufferLayout {
@@ -652,7 +664,7 @@ fn blood_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout,
     })];
     let (vertex, fragment) = if cloud { ("blood_cloud_vertex", "blood_cloud_fragment") } else { ("blood_vertex", "blood_fragment") };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(if cloud { "Ninja submerged blood cloud" } else { "Ninja Blood1 translucent surface" }),
+        label: Some(if cloud { "Submerged cloud" } else { "Ninja Blood1 translucent surface" }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: &shader.vertex(device, vertex),

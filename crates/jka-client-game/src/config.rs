@@ -78,8 +78,20 @@ pub struct ClientPresentationSettings {
     /// OpenJK cg_saberTrail: 0 disables saber swing trails, 1 is normal,
     /// 2 requests the legacy special/high-frequency mode.
     pub saber_trail: i32,
-    /// TaystJK cg_speedTrail: player-model afterimages while Force Speed is active.
-    pub speed_trail: bool,
+    /// cg_speedTrail under Force Speed: 0 off, 1 TaystJK afterimages, 2 smear.
+    pub speed_trail: i32,
+    /// cg_forceProtectStyle: 0 the stock shader, 1 web, 2 plasma, 3 Dune.
+    pub force_protect_style: i32,
+    /// cg_forceAbsorbStyle selects Legacy, Undertow, Vortex or Mirror.
+    pub force_absorb_style: i32,
+    /// cg_alwaysShowAbsorb keeps the blue shell up while Absorb is active.
+    pub always_show_absorb: bool,
+    /// cg_forceRageStyle selects Legacy or Bloodlust.
+    pub force_rage_style: i32,
+    /// cg_forceGripStyle selects JKA, JK2, Spectral or Crush.
+    pub force_grip_style: i32,
+    /// cg_forceBoonStyle selects Legacy or Living Force.
+    pub force_boon_style: i32,
     /// TaystJK cg_saberTeamColors: force red/blue saber colors in ordinary team games.
     pub saber_team_colors: bool,
     /// TaystJK cg_saberStaffMultiColor: primary staff blades after blade 0 use c2.
@@ -99,6 +111,8 @@ pub struct ClientPresentationSettings {
     pub draw_score_y: f32,
     /// TaystJK cg_drawEnemyInfo: top-right opponent / leader panel.
     pub draw_enemy_info: bool,
+    /// TaystJK cg_drawPowerUpIcons: top-right icons of held powerups, with their seconds.
+    pub draw_powerup_icons: bool,
     pub mouse: MouseInputSettings,
     /// TaystJK in_mouserepeat: 0 off, 1 mouse4+mouse5, 2 mouse4 only.
     pub mouse_repeat_mode: u8,
@@ -465,7 +479,13 @@ impl Default for ClientPresentationSettings {
             spectator_camera: SpectatorCameraSettings::default(),
             first_person_lightsaber: true,
             saber_trail: 1,
-            speed_trail: true,
+            speed_trail: 1,
+            force_protect_style: 0,
+            force_absorb_style: 0,
+            always_show_absorb: false,
+            force_rage_style: 0,
+            force_grip_style: 0,
+            force_boon_style: 0,
             saber_team_colors: true,
             saber_staff_multi_color: false,
             team_overlay: crate::ui::TeamOverlaySettings::default(),
@@ -476,6 +496,7 @@ impl Default for ClientPresentationSettings {
             draw_score_x: 0.0,
             draw_score_y: 0.0,
             draw_enemy_info: true,
+            draw_powerup_icons: true,
             mouse: MouseInputSettings::default(),
             mouse_repeat_mode: 0,
             mouse_repeat_delay: 0,
@@ -558,7 +579,8 @@ pub fn load_client_presentation_settings(
         if assignment.name.eq_ignore_ascii_case("cg_ghoul2MarkMode")
             || assignment.name.eq_ignore_ascii_case("r_detailtexture")
             || assignment.name.eq_ignore_ascii_case("r_shitterTexture")
-            || ["r_lakeSourceStyle", "r_lakeSourceCubemapFade",
+            || ["r_lakeSourceStyle", "r_lakeSourceCubemapFade", "r_lakeShimmer", "r_lakeShimmerDistance",
+                "r_lakeUnderwaterMode", "r_lakeUnderwaterCaustics", "r_riverUnderwaterOptics", "r_riverUnderwaterColor",
                 "r_blueWaterCausticsMode", "r_blueWaterUnderwaterMode", "r_blueWaterSSR", "r_blueWaterRefractionMode",
                 "r_blueWaterTransparency", "r_blueWaterWaterColor", "r_blueWaterFogColor", "r_blueWaterPrepareGodotMesh", "r_oceanBackend",
                 "cg_emoteCubic", "r_jiggleSolver", "r_jiggleJPStiffness", "r_jiggleJPDrag", "r_jiggleJPAirDrag",
@@ -708,7 +730,7 @@ fn config_section(name: &str) -> usize {
     let matches = |needles: &[&str]| needles.iter().any(|needle| n.contains(*needle));
     if matches(&["sensitivity", "m_yaw", "m_pitch", "mouseaccel", "m_filter", "cl_input", "cl_timerresolution", "in_mouse", "in_confinecursor"]) {
         1
-    } else if matches(&["r_rgb565", "r_igpumemoryab", "r_igpuab", "r_collisionworld", "r_shitterprecompute", "r_competitiveab", "r_legacyblendtransfer", "r_mode", "r_custom", "r_window", "r_fullscreen", "r_backend", "r_swapinterval", "r_maxframelatency", "r_earlysubmit", "r_presentcopy", "r_ext_multisample", "com_maxfps", "r_hdrpaperwhite", "r_hdrpeak", "r_hdrstyle"]) {
+    } else if matches(&["r_rgb565", "r_igpumemoryab", "r_igpuab", "r_collisionworld", "r_shitterprecompute", "r_shittersort", "r_competitiveab", "r_legacyblendtransfer", "r_mode", "r_custom", "r_window", "r_fullscreen", "r_backend", "r_swapinterval", "r_maxframelatency", "r_earlysubmit", "r_presentcopy", "r_ext_multisample", "com_maxfps", "r_hdrpaperwhite", "r_hdrpeak", "r_hdrstyle"]) {
         2
     } else if matches(&["texture", "material", "anisotrop", "r_picmip", "r_pom", "r_parallax", "r_glass", "r_detail", "r_bump", "r_normalmap"]) {
         3
@@ -2323,7 +2345,6 @@ mod tests {
         settings.river_settings.wave_amount=2.5;
         settings.river_settings.foam.gain=0.5;
         settings.river_settings.foam_minimum_depth=1.25;
-        settings.river_settings.underwater_color=[0.1,0.3,0.5];
         settings.river_settings.underwater_visibility=120.0;
         settings.river_settings.underwater_darkening=640.0;
         save_video_settings(&path,settings,&crate::keybinds::Bindings::default(),&ClientPresentationSettings::default(),&AudioSettings::default()).unwrap();

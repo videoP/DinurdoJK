@@ -25,6 +25,7 @@ pub mod shader_host;
 pub mod original_surface;
 pub mod submerged_mesh;
 pub mod scene_copy;
+pub mod under_mirror;
 pub mod lake_ripples;
 pub mod lake_rain;
 pub mod reflection_tiles;

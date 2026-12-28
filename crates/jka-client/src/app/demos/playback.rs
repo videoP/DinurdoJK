@@ -1260,7 +1260,7 @@ impl App {
             ),
             None => rendering_third_person(
                 self.third_person,
-                self.first_person_lightsaber,
+                self.first_person_lightsaber || self.spearfishing.active(),
                 sample.policy,
             ),
         };
@@ -2101,11 +2101,12 @@ impl App {
             // Capture the same runtime cg_fov used to present the current scene;
             // cg_fovViewmodel is a separate authored horizontal 4:3 FOV.
             playback.view_weapon = self.view_weapon;
-            playback.fishing_active = (playback.local || playback.live) && self.fishing.active();
+            playback.fishing_active = (playback.local || playback.live) && (self.fishing.active() || self.spearfishing.active());
             playback.fishing_wake=if playback.fishing_active && self.video.water_wake!=0 {
                 self.fishing.surface_actor()
             }else{None};
             playback.player_presenter.set_fishing_portrait(playback.fishing_active && self.fishing.portrait_requested());
+            playback.player_presenter.set_fishing_torso(self.spearfishing.torso());
             playback.player_presenter.set_remote_fishing_owners(if playback.live {self.remote_fishing.mask()}else{0});
             let sling_owner=if playback.local {Some(0)} else if playback.live {connection_client_num.map(|n|n as u16)} else {None};
             playback.player_presenter.set_fish_sling(sling_owner.map(|n|(n,self.fishing.sling())),
@@ -2140,7 +2141,7 @@ impl App {
                     angles,
                     self.third_person,
                     self.spectator_camera,
-                    self.first_person_lightsaber,
+                    self.first_person_lightsaber || self.spearfishing.active(),
                     self.cg_debug_events,
                     self.cg_event_workers,
                     ghoul2_view,
@@ -2259,7 +2260,7 @@ impl App {
                     f64::from(server_time),
                     self.third_person,
                     self.spectator_camera,
-                    self.first_person_lightsaber,
+                    self.first_person_lightsaber || self.spearfishing.active(),
                     self.cg_debug_events,
                     self.cg_event_workers,
                     ghoul2_view,
@@ -2277,7 +2278,7 @@ impl App {
                     now,
                     self.third_person,
                     self.spectator_camera,
-                    self.first_person_lightsaber,
+                    self.first_person_lightsaber || self.spearfishing.active(),
                     self.cg_debug_events,
                     self.cg_event_workers,
                     ghoul2_view,

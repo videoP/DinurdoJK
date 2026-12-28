@@ -776,28 +776,6 @@ impl GameSession {
         // Third person only (cg_thirdPerson / spectator mode): the dive lamp then sits at
         // the eye; first person and free-fly use the camera itself.
         self.player_view = sample_third_person.then_some((sample.eye_position, sample.view_angles));
-        {
-            const EF_DEAD: i32 = 1 << 1;
-            const EF_NODRAW: i32 = 1 << 8;
-            const PW_CLOAKED: i32 = 11;
-            const DEFAULT_VIEWHEIGHT: f32 = 36.0;
-            let views = Arc::make_mut(&mut self.other_player_views);
-            views.clear();
-            // Dead, hidden and cloaked players and spectators show no lamp.
-            views.extend(self.presented_entities.iter().filter(|entity| {
-                entity.entity_type == crate::cgame::ET_PLAYER
-                    && i32::from(entity.number) != sample.client_num as i32
-                    && entity.state.field_i32("eFlags").unwrap_or(0) & (EF_DEAD | EF_NODRAW) == 0
-                    && entity.state.field_i32("powerups").unwrap_or(0) & (1 << PW_CLOAKED) == 0
-                    && !self.client_game.duel_hides_actor(i32::from(entity.number))
-                    && self.client_game.client_info(usize::from(entity.number), &self.siege_classes)
-                        .is_none_or(|info| info.team != 3)
-            }).map(|entity| {
-                let [x, y, z] = entity.origin;
-                (scene::render_position([x, y, z + DEFAULT_VIEWHEIGHT]),
-                    [entity.angles[1].to_radians(), -entity.angles[0].to_radians()])
-            }));
-        }
         // Presentation records, once per entity rather than once per model
         // surface. Explicit identity also covers first/third-person prediction.
         let actors = Arc::make_mut(&mut self.grass_actors);
@@ -1015,6 +993,14 @@ impl GameSession {
             local_force_gripped,
             target_server_time,
         );
+        let reserve = self.presented_player_state().and_then(|ps| Some(crate::cgame::player_presenter::ForceReserve {
+            client: u16::try_from(ps.field_i32("clientNum")?).ok()?,
+            force: ps.field_i32("fd.forcePower")?,
+            health: ps.stats[0],
+        }));
+        self.player_presenter.prepare_force_vitals(
+            &self.presented_entities, followed_entity.as_ref(), reserve, target_server_time,
+        );
         // PMF_TIME_KNOCKBACK is available only for our local/followed
         // playerState (not for remote entityState). Read the received snapshot,
         // rather than the predicted/display state, for server-owned evidence.
@@ -1187,7 +1173,7 @@ impl GameSession {
         if !self.studio_camera_active {
             // Normal demo fake-follow can use the same Ghoul2 surface-only FPLS
             // path as a locally followed saber. Studio has its own shot setting.
-            self.player_presenter.studio_fpls = first_person_lightsaber;
+            self.player_presenter.studio_fpls = first_person_lightsaber && !self.fishing_active;
         }
         // A fake-follow demo POV uses remote entityState, not the recorder's
         // playerState. If that target draws a saber, suppressing its body for
@@ -1205,6 +1191,12 @@ impl GameSession {
                 )
             }
         });
+        let (blur, last) = self.speed_blur;
+        let step = target_server_time.saturating_sub(last).clamp(0, 150) as f32 / 150.0;
+        let speeding = followed_entity.as_ref().filter(|_| sample_owns_camera)
+            .map_or(0.0, |entity| self.player_presenter.speed_smears(entity));
+        self.speed_blur = (if blur < speeding { (blur + step).min(speeding) } else { (blur - step).max(speeding) },
+            target_server_time);
         self.fishing_attachment = None;
         self.player_presenter.set_fishing_owner(
             if self.fishing_active && sample_owns_camera && sample_third_person { followed_entity_num } else { None });
@@ -1221,6 +1213,30 @@ impl GameSession {
             ),
         );
         dynamic_models.extend(self.player_presenter.present_test_body());
+        {
+            const EF_DEAD: i32 = 1 << 1;
+            const EF_NODRAW: i32 = 1 << 8;
+            const PW_CLOAKED: i32 = 11;
+            const DEFAULT_VIEWHEIGHT: f32 = 36.0;
+            let views = Arc::make_mut(&mut self.other_player_views);
+            views.clear();
+            // Dead, hidden and cloaked players and spectators show no lamp.
+            views.extend(self.presented_entities.iter().filter(|entity| {
+                entity.entity_type == crate::cgame::ET_PLAYER
+                    && i32::from(entity.number) != sample.client_num as i32
+                    && entity.state.field_i32("eFlags").unwrap_or(0) & (EF_DEAD | EF_NODRAW) == 0
+                    && entity.state.field_i32("powerups").unwrap_or(0) & (1 << PW_CLOAKED) == 0
+                    && !self.client_game.duel_hides_actor(i32::from(entity.number))
+                    && self.client_game.client_info(usize::from(entity.number), &self.siege_classes)
+                        .is_none_or(|info| info.team != 3)
+            }).map(|entity| {
+                let [x, y, z] = entity.origin;
+                let eyes = self.player_presenter.drawn_head(entity.number, entity.origin)
+                    .unwrap_or([x, y, z + DEFAULT_VIEWHEIGHT]);
+                (scene::render_position(eyes),
+                    [entity.angles[1].to_radians(), -entity.angles[0].to_radians()])
+            }));
+        }
         // Share CG_Player's actual snapshot-view visibility with every MD3
         // owned by that player; these used to bypass JA+ duelalpha culling.
         let viewer_style = self.player_presenter.style_viewer();
@@ -1237,12 +1253,27 @@ impl GameSession {
         let sphere_view_origin = ghoul2_view
             .map(crate::cgame::player_presenter::Ghoul2PresentationView::jka_position)
             .unwrap_or_else(|| scene::jka_position(sample.eye_position));
+        let first_person = followed_entity_num.filter(|_| sample_owns_camera && !sample_third_person);
         dynamic_models.extend(self.entity_presenter.present_player_spheres(
             &self.presented_entities,
             followed_entity.as_ref(),
             &self.client_game,
             sphere_view_origin,
             &viewer_style,
+            crate::cgame::entity_presenter::PlayerSphereOptions {
+                refraction: self.player_presenter.renders_to_texture(),
+                modern_boon: self.player_presenter.force_boon_style() != 0,
+                first_person,
+            },
+        ));
+        let boon_ends = self.presented_player_state().and_then(|ps| Some((
+            u16::try_from(ps.field_i32("clientNum")?).ok()?,
+            crate::cgame::player_presenter::BOON_POWERUPS.map(|powerup| ps.powerups[powerup]),
+        )));
+        dynamic_models.extend(self.player_presenter.present_force_boons(
+            &self.presented_entities, followed_entity.as_ref(), &self.client_game,
+            ghoul2_view, first_person, boon_ends, target_server_time,
+            &mut |shell| self.entity_presenter.fx_material_stages(shell).into_iter().next()?.texture,
         ));
         // CG_PlayerHitFX: armor-absorbed hits flash a half-shield on the victim
         // (never on your own first-person body).
@@ -1250,11 +1281,7 @@ impl GameSession {
             &self.presented_entities,
             followed_entity.as_ref(),
             target_server_time,
-            if sample_owns_camera && !sample_third_person {
-                followed_entity_num
-            } else {
-                None
-            },
+            first_person,
             self.client_game.rendering_intermission(),
             &viewer_style,
         ));
@@ -1334,6 +1361,12 @@ impl GameSession {
                         ghoul2_view,
                         sample.policy.pm_type == 0, // PM_NORMAL, never PM_NOCLIP (3).
                     )?;
+                    // The dive lamp rides on the head as drawn here, not on the upright game eye.
+                    if let (Some(view), Some(head)) =
+                        (&mut self.player_view, self.player_presenter.drawn_head(entity.number, entity.origin))
+                    {
+                        view.0 = scene::render_position(head);
+                    }
                     if portal_only_body {
                         for surface in &mut body_draws { surface.portal_only = true; }
                     }

@@ -189,6 +189,7 @@ impl GameSession {
             presented_player_state: None,
             view_weapon: crate::camera::ViewWeaponSettings::default(),
             fishing_active: false,
+            speed_blur: (0.0, 0),
             fishing_wake: None,
             fishing_attachment: None,
             view_weapon_world_fov: crate::camera::DEFAULT_CG_FOV,

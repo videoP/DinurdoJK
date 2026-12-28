@@ -43,7 +43,7 @@ app_cvars! {
     }
     APP_R_BLUECLOUDPANORAMARAYS {
         runtime: CvarDef::new("r_blueCloudPanoramaRays", "8192", "0..32768",
-            "Blue Water: hard ray cap per frame (GPU profiler may reduce it). Ponlai: motion capture budget, 4x this many cloud trace rays per submission (the view trace is split into bands); lower = smoother frames, slower cloud refresh. 0 stops periodic refreshes after the initial cache. Lower values extend capture time, not resolution.",
+            "Blue Water: hard ray cap per frame (GPU profiler may reduce it). Ponlai: a motion capture is spread over 4 to 24 seconds (stronger wind = sooner); this caps one submission at 4x this many cloud trace rays (lower = smoother frames, slower cloud refresh at low FPS). 0 stops periodic refreshes after the initial cache. Lower values extend capture time, not resolution.",
             CvarType::Int { min: 0, max: 32768 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(app.video.blue_water_environment.cloud_panorama_rays as i32),
             |app, value| {
@@ -328,16 +328,16 @@ app_cvars! {
         }]
     }
     APP_R_PONLAIWEATHER {
-        runtime:CvarDef::new("r_ponlaiWeather","","0|1|2|3","Ponlai cached sky weather: 0 clear, 1 fair, 2 cloudy, 3 overcast (upstream player presets).",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+        runtime:CvarDef::new("r_ponlaiWeather","","0..6","Ponlai cached sky weather: 0 clear, 1 fair, 2 cloudy, 3 overcast, 4 rain, 5 storm, 6 fog. Local precipitation is set on Weather.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(app.video.blue_water_environment.ponlai_weather.to_string()),|app,value|App::cvar_set_ponlai_weather(app,APP_R_PONLAIWEATHER.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_weather,None),
-        config:CvarBinding {load_video:Some(|settings,name,value,_context| {let s=&mut settings.blue_water_environment;if let Ok(v)=value.trim().parse::<u8>().ok().filter(|v|*v<=3).ok_or_else(||format!("{name} expects 0..3")) {s.ponlai_weather=v;}}),archive:Some((27334,|state|{let s=state.video.blue_water_environment;s.ponlai_weather.to_string()})),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_ponlai_weather(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;s.ponlai_weather=value.trim().parse::<u8>().ok().filter(|v|*v<=3).ok_or_else(||format!("{name} expects 0..3"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+        config:CvarBinding {load_video:Some(|settings,name,value,_context| {let s=&mut settings.blue_water_environment;if let Ok(v)=value.trim().parse::<u8>().ok().filter(|v|*v<=6).ok_or_else(||format!("{name} expects 0..6")) {s.ponlai_weather=v;}}),archive:Some((27334,|state|{let s=state.video.blue_water_environment;s.ponlai_weather.to_string()})),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_weather(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;s.ponlai_weather=value.trim().parse::<u8>().ok().filter(|v|*v<=6).ok_or_else(||format!("{name} expects 0..6"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAICLOUDCOVER {
-        runtime:CvarDef::new("r_ponlaiCloudCover","","4 numbers or 1","Ponlai coverage per weather (clear fair cloudy overcast); one number edits the selected weather. -1 resets to native coverage.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+        runtime:CvarDef::new("r_ponlaiCloudCover","","1, 4 or 7 numbers","Ponlai coverage per weather (clear fair cloudy overcast rain storm fog); one number edits the selected weather. -1 resets to native coverage.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(ponlai_tune_text(&app.video.blue_water_environment.ponlai_cloud_cover)),|app,value|App::cvar_set_ponlai_cloud_cover(app,APP_R_PONLAICLOUDCOVER.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_cloud_cover,None),
         config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;if let Some(v)=parse_ponlai_cover(value,s.ponlai_cloud_cover,None) {s.ponlai_cloud_cover=v;}}),archive:Some((27337,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_cloud_cover))),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_ponlai_cloud_cover(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));s.ponlai_cloud_cover=parse_ponlai_cover(value,s.ponlai_cloud_cover,Some(w)).ok_or_else(||format!("{name} expects 4 numbers or 1"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+        implementations:[impl App {fn cvar_set_ponlai_cloud_cover(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));s.ponlai_cloud_cover=parse_ponlai_cover(value,s.ponlai_cloud_cover,Some(w)).ok_or_else(||format!("{name} expects 1, 4 or 7 numbers"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAIDAYFOG {
         runtime:CvarDef::new("r_ponlaiDayFog","","0|1","Ponlai day fog layer under a clear or fair sky (upstream dayFog).",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
@@ -351,53 +351,65 @@ app_cvars! {
         config:CvarBinding {load_video:Some(|settings,name,value,_context| {let s=&mut settings.blue_water_environment;if let Ok(v)=parse_bool(value).ok_or_else(||format!("{name} expects 0/1")) {s.ponlai_sea_fog=v;}}),archive:Some((27339,|state|{let s=state.video.blue_water_environment;u8::from(s.ponlai_sea_fog).to_string()})),..CvarBinding::NONE},
         implementations:[impl App {fn cvar_set_ponlai_sea_fog(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;s.ponlai_sea_fog=parse_bool(value).ok_or_else(||format!("{name} expects 0/1"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
+    APP_R_PONLAICLOUDDENSITY {
+        runtime:CvarDef::new("r_ponlaiCloudDensity","","0.05..4.0","Cloud extinction multiplier per weather. One value edits the selected preset, seven edit all.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+            |app:&App|CvarValue::String(ponlai_tune_text(&app.video.blue_water_environment.ponlai_tune.density)),|app,value|App::cvar_set_ponlai_density(app,APP_R_PONLAICLOUDDENSITY.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_density,None),
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.density,w) {s.ponlai_tune.density=v.map(|x|x.clamp(0.05,4.0));}}),archive:Some((37411,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.density))),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_density(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));s.ponlai_tune.density=parse_ponlai_tune(value,s.ponlai_tune.density,w).ok_or_else(||format!("{name} expects 1, 4 or 7 numbers"))?.map(|x|x.clamp(0.05,4.0));app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+    }
+    APP_R_PONLAICIRRUS {
+        runtime:CvarDef::new("r_ponlaiCirrus","","0.0..1.0","High cirrus amount per weather. One value edits the selected preset, seven edit all.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+            |app:&App|CvarValue::String(ponlai_tune_text(&app.video.blue_water_environment.ponlai_tune.cirrus)),|app,value|App::cvar_set_ponlai_cirrus(app,APP_R_PONLAICIRRUS.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_cirrus,None),
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.cirrus,w) {s.ponlai_tune.cirrus=v.map(|x|x.clamp(0.0,1.0));}}),archive:Some((37412,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.cirrus))),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_cirrus(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));s.ponlai_tune.cirrus=parse_ponlai_tune(value,s.ponlai_tune.cirrus,w).ok_or_else(||format!("{name} expects 1, 4 or 7 numbers"))?.map(|x|x.clamp(0.0,1.0));app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+    }
     APP_R_PONLAICLOUDBASE {
-        runtime:CvarDef::new("r_ponlaiCloudBase","","4 numbers","Upstream sky tunable per weather (clear fair cloudy overcast), or one value for the selected weather. Cloud base (m).",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+        runtime:CvarDef::new("r_ponlaiCloudBase","","1, 4 or 7 numbers","Upstream sky tunable per weather (clear fair cloudy overcast rain storm fog), or one value for the selected weather. Cloud base (m).",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(ponlai_tune_text(&app.video.blue_water_environment.ponlai_tune.base)),|app,value|App::cvar_set_ponlai_base(app,APP_R_PONLAICLOUDBASE.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_base,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.base,w) {s.ponlai_tune.base=v;}}),archive:Some((27335,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.base))),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_ponlai_base(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));s.ponlai_tune.base=parse_ponlai_tune(value,s.ponlai_tune.base,w).ok_or_else(||format!("{name} expects 4 numbers or 1"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.base,w) {s.ponlai_tune.base=v;}}),archive:Some((27335,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.base))),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_base(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));s.ponlai_tune.base=parse_ponlai_tune(value,s.ponlai_tune.base,w).ok_or_else(||format!("{name} expects 1, 4 or 7 numbers"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAICLOUDTOP {
-        runtime:CvarDef::new("r_ponlaiCloudTop","","4 numbers","Upstream sky tunable per weather (clear fair cloudy overcast), or one value for the selected weather. Cloud top (m).",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+        runtime:CvarDef::new("r_ponlaiCloudTop","","1, 4 or 7 numbers","Upstream sky tunable per weather (clear fair cloudy overcast rain storm fog), or one value for the selected weather. Cloud top (m).",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(ponlai_tune_text(&app.video.blue_water_environment.ponlai_tune.top)),|app,value|App::cvar_set_ponlai_top(app,APP_R_PONLAICLOUDTOP.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_top,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.top,w) {s.ponlai_tune.top=v;}}),archive:Some((27336,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.top))),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_ponlai_top(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));s.ponlai_tune.top=parse_ponlai_tune(value,s.ponlai_tune.top,w).ok_or_else(||format!("{name} expects 4 numbers or 1"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.top,w) {s.ponlai_tune.top=v;}}),archive:Some((27336,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.top))),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_top(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));s.ponlai_tune.top=parse_ponlai_tune(value,s.ponlai_tune.top,w).ok_or_else(||format!("{name} expects 1, 4 or 7 numbers"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAICLOUDTYPE {
-        runtime:CvarDef::new("r_ponlaiCloudType","","4 numbers","Upstream sky tunable per weather (clear fair cloudy overcast), or one value for the selected weather. Cloud type 0..1.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+        runtime:CvarDef::new("r_ponlaiCloudType","","1, 4 or 7 numbers","Upstream sky tunable per weather (clear fair cloudy overcast rain storm fog), or one value for the selected weather. Cloud type 0..1.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(ponlai_tune_text(&app.video.blue_water_environment.ponlai_tune.kind)),|app,value|App::cvar_set_ponlai_kind(app,APP_R_PONLAICLOUDTYPE.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_kind,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.kind,w) {s.ponlai_tune.kind=v;}}),archive:Some((27340,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.kind))),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_ponlai_kind(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));s.ponlai_tune.kind=parse_ponlai_tune(value,s.ponlai_tune.kind,w).ok_or_else(||format!("{name} expects 4 numbers or 1"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.kind,w) {s.ponlai_tune.kind=v;}}),archive:Some((27340,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.kind))),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_kind(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));s.ponlai_tune.kind=parse_ponlai_tune(value,s.ponlai_tune.kind,w).ok_or_else(||format!("{name} expects 1, 4 or 7 numbers"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAICLOUDSPREAD {
-        runtime:CvarDef::new("r_ponlaiCloudSpread","","4 numbers","Upstream sky tunable per weather (clear fair cloudy overcast), or one value for the selected weather. Cloud type spread 0..1.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+        runtime:CvarDef::new("r_ponlaiCloudSpread","","1, 4 or 7 numbers","Upstream sky tunable per weather (clear fair cloudy overcast rain storm fog), or one value for the selected weather. Cloud type spread 0..1.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(ponlai_tune_text(&app.video.blue_water_environment.ponlai_tune.spread)),|app,value|App::cvar_set_ponlai_spread(app,APP_R_PONLAICLOUDSPREAD.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_spread,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.spread,w) {s.ponlai_tune.spread=v;}}),archive:Some((27341,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.spread))),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_ponlai_spread(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));s.ponlai_tune.spread=parse_ponlai_tune(value,s.ponlai_tune.spread,w).ok_or_else(||format!("{name} expects 4 numbers or 1"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.spread,w) {s.ponlai_tune.spread=v;}}),archive:Some((27341,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.spread))),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_spread(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));s.ponlai_tune.spread=parse_ponlai_tune(value,s.ponlai_tune.spread,w).ok_or_else(||format!("{name} expects 1, 4 or 7 numbers"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAICLOUDFARFADE {
-        runtime:CvarDef::new("r_ponlaiCloudFarFade","","4 numbers","Upstream sky tunable per weather (clear fair cloudy overcast), or one value for the selected weather. Legacy normalized cloud draw distance: 1 = 45 km, 0 = 200 km (capped legacy mapping). Prefer r_ponlaiCloudDrawDistance.",CvarType::String,CvarFlags::NONE,LatchScope::None,
+        runtime:CvarDef::new("r_ponlaiCloudFarFade","","1, 4 or 7 numbers","Upstream sky tunable per weather (clear fair cloudy overcast rain storm fog), or one value for the selected weather. Legacy normalized cloud draw distance: 1 = 45 km, 0 = 200 km (capped legacy mapping). Prefer r_ponlaiCloudDrawDistance.",CvarType::String,CvarFlags::NONE,LatchScope::None,
             |app:&App|CvarValue::String(ponlai_tune_text(&app.video.blue_water_environment.ponlai_tune.far_fade)),|app,value|App::cvar_set_ponlai_far_fade(app,APP_R_PONLAICLOUDFARFADE.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_far_fade,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.far_fade,w) {s.ponlai_tune.far_fade=v;}}),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_ponlai_far_fade(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));s.ponlai_tune.far_fade=parse_ponlai_tune(value,s.ponlai_tune.far_fade,w).ok_or_else(||format!("{name} expects 4 numbers or 1"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.far_fade,w) {s.ponlai_tune.far_fade=v;}}),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_far_fade(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));s.ponlai_tune.far_fade=parse_ponlai_tune(value,s.ponlai_tune.far_fade,w).ok_or_else(||format!("{name} expects 1, 4 or 7 numbers"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAICLOUDDRAWDISTANCE {
-        runtime:CvarDef::new("r_ponlaiCloudDrawDistance","","45..200 km","Ponlai cloud raymarch distance in kilometres. One value edits selected weather, four values edit all presets.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+        runtime:CvarDef::new("r_ponlaiCloudDrawDistance","","45..200 km","Ponlai cloud raymarch distance in kilometres. One value edits selected weather, seven values edit all presets.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(ponlai_tune_text(&app.video.blue_water_environment.ponlai_tune.draw_distance_km())),|app,value|App::cvar_set_ponlai_draw_distance(app,APP_R_PONLAICLOUDDRAWDISTANCE.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_draw_distance,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.draw_distance_km(),w) {s.ponlai_tune.set_draw_distance_km(v);}}),archive:Some((27342,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.draw_distance_km()))),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_ponlai_draw_distance(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));let v=parse_ponlai_tune(value,s.ponlai_tune.draw_distance_km(),w).ok_or_else(||format!("{name} expects 4 numbers or 1"))?;s.ponlai_tune.set_draw_distance_km(v);app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.draw_distance_km(),w) {s.ponlai_tune.set_draw_distance_km(v);}}),archive:Some((27342,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.draw_distance_km()))),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_draw_distance(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));let v=parse_ponlai_tune(value,s.ponlai_tune.draw_distance_km(),w).ok_or_else(||format!("{name} expects 1, 4 or 7 numbers"))?;s.ponlai_tune.set_draw_distance_km(v);app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAIHORIZONCLOUD {
         runtime:CvarDef::new("r_ponlaiHorizonCloud","","0..1","Additive distant cloud coloration per weather; does not attenuate celestial glow. 0 disables it.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(ponlai_tune_text(&app.video.blue_water_environment.ponlai_tune.horizon_cloud)),|app,value|App::cvar_set_ponlai_horizon_cloud(app,APP_R_PONLAIHORIZONCLOUD.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_horizon_cloud,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.horizon_cloud,w) {s.ponlai_tune.horizon_cloud=v.map(|x|x.clamp(0.0,1.0));}}),archive:Some((36499,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.horizon_cloud))),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_ponlai_horizon_cloud(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));s.ponlai_tune.horizon_cloud=parse_ponlai_tune(value,s.ponlai_tune.horizon_cloud,w).ok_or_else(||format!("{name} expects 4 numbers or 1"))?.map(|x|x.clamp(0.0,1.0));app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.horizon_cloud,w) {s.ponlai_tune.horizon_cloud=v.map(|x|x.clamp(0.0,1.0));}}),archive:Some((36499,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.horizon_cloud))),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_horizon_cloud(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));s.ponlai_tune.horizon_cloud=parse_ponlai_tune(value,s.ponlai_tune.horizon_cloud,w).ok_or_else(||format!("{name} expects 1, 4 or 7 numbers"))?.map(|x|x.clamp(0.0,1.0));app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAISHADOWDENSITY {
-        runtime:CvarDef::new("r_ponlaiShadowDensity","","4 numbers","Upstream sky tunable per weather (clear fair cloudy overcast), or one value for the selected weather. Cloud shadow density (cloudy/overcast).",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
+        runtime:CvarDef::new("r_ponlaiShadowDensity","","1, 4 or 7 numbers","Upstream sky tunable per weather (clear fair cloudy overcast rain storm fog), or one value for the selected weather. Cloud shadow density (cloudy through fog).",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
             |app:&App|CvarValue::String(ponlai_tune_text(&app.video.blue_water_environment.ponlai_tune.shadow_density)),|app,value|App::cvar_set_ponlai_shadow_density(app,APP_R_PONLAISHADOWDENSITY.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_shadow_density,None),
-        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.shadow_density,w) {s.ponlai_tune.shadow_density=v;}}),archive:Some((27343,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.shadow_density))),..CvarBinding::NONE},
-        implementations:[impl App {fn cvar_set_ponlai_shadow_density(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(3));s.ponlai_tune.shadow_density=parse_ponlai_tune(value,s.ponlai_tune.shadow_density,w).ok_or_else(||format!("{name} expects 4 numbers or 1"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+        config:CvarBinding {load_video:Some(|settings,_name,value,_context| {let s=&mut settings.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));if let Some(v)=parse_ponlai_tune(value,s.ponlai_tune.shadow_density,w) {s.ponlai_tune.shadow_density=v;}}),archive:Some((27343,|state|ponlai_tune_text(&state.video.blue_water_environment.ponlai_tune.shadow_density))),..CvarBinding::NONE},
+        implementations:[impl App {fn cvar_set_ponlai_shadow_density(app:&mut Self,name:&str,value:&str)->Result<(),String>{let s=&mut app.video.blue_water_environment;let w=usize::from(s.ponlai_weather.min(6));s.ponlai_tune.shadow_density=parse_ponlai_tune(value,s.ponlai_tune.shadow_density,w).ok_or_else(||format!("{name} expects 1, 4 or 7 numbers"))?;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
     }
     APP_R_PONLAIHAZE {
         runtime:CvarDef::new("r_ponlaiHaze","","4 numbers","Upstream sky tunable per weather (clear fair cloudy overcast), or one value for the selected weather. Weather haze amount (cloudy/overcast).",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
@@ -589,6 +601,25 @@ app_cvars! {
             |app:&App|CvarValue::String(app.video.blue_water_environment.ponlai_exposure.to_string()),|app,value|App::cvar_set_ponlai_exposure(app,APP_R_PONLAIEXPOSURE.entry.name,&value.to_string())).with_text_setter(App::cvar_set_ponlai_exposure,None),
         config:CvarBinding {load_video:Some(|settings,_name,value,_context| {if let Ok(v)=value.trim().parse::<f32>() {if v.is_finite() {settings.blue_water_environment.ponlai_exposure=v.clamp(-8.0,8.0);}}}),archive:Some((27378,|state|state.video.blue_water_environment.ponlai_exposure.to_string())),..CvarBinding::NONE},
         implementations:[impl App {fn cvar_set_ponlai_exposure(app:&mut Self,name:&str,value:&str)->Result<(),String>{app.video.blue_water_environment.ponlai_exposure=App::parse_cvar_finite(name,value)?.clamp(-8.0,8.0) as f32;app.sync_post_effects();app.mark_config_dirty();app.publish_ui();Ok(())}}]
+    }
+    APP_R_PONLAICLOUDREFRESHPASSES {
+        runtime: CvarDef::new("r_ponlaiCloudRefreshPasses", "4", "1..12",
+            "Ponlai: samples per pixel when drifting clouds are captured again in the background. GPU cost is proportional; fewer = more grain. 12 matches a still sky. Captures for changed settings always use 12.",
+            CvarType::Int { min: 1, max: 12 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.blue_water_environment.ponlai_motion_cycles)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.blue_water_environment.ponlai_motion_cycles = value.clamp(1, 12) as u8;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.trim().parse::<u8>() { settings.blue_water_environment.ponlai_motion_cycles = v.clamp(1, 12); }
+            }),
+            archive: Some((27383, |state| state.video.blue_water_environment.ponlai_motion_cycles.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
     }
     APP_R_PONLAISUNMIRAGE {
         runtime:CvarDef::new("r_ponlaiSunMirage","1","0..2","Ponlai: how strongly the air near the horizon distorts a low sun (flattened disc, shimmering stepped edges, mirrored foot at the horizon). Starts at 10 degrees and grows as the sun sets; 0 off. Display only: no sky recapture.",CvarType::String,CvarFlags::ARCHIVE,LatchScope::None,
@@ -865,7 +896,7 @@ app_cvars! {
 
     APP_R_CLOUDS {
         runtime: CvarDef::new("r_clouds", "1", "0|1|2",
-            "0 Off; 1 Blue Water; 2 Ponlai (cached; currently requires Ponlai sky).",
+            "0 Off, 1 Blue Water, 2 Ponlai (cached). Choose the sky separately. Fastsky hides clouds.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.cloud_model().to_string()),
             |app, value| App::cvar_set_r_clouds(app, "r_clouds", &value.to_string()))
@@ -883,9 +914,6 @@ app_cvars! {
                 fn cvar_set_r_clouds(&mut self, name: &str, value: &str) -> Result<(), String> {
                     let model = if value.trim() == "2" { 2 } else { u8::from(Self::parse_cvar_bool(name, value)?) };
                     self.video.set_cloud_model(model);
-                    if model == 2 && self.video.sky_backend != 2 {
-                        eprintln!("[PONLAI] clouds-only composition with a different sky is not available; select r_skyBackend 2 to display Ponlai clouds.");
-                    }
                     self.sync_post_effects(); self.mark_config_dirty(); self.publish_ui(); Ok(())
                 }
             }
@@ -1178,27 +1206,35 @@ app_cvars! {
     }
 }
 
-/// "clear fair cloudy overcast" values of a Ponlai per-weather tunable.
 fn ponlai_night_tint_text([r,g,b]: [f32;3]) -> String { format!("{r} {g} {b}") }
 
-fn ponlai_tune_text(v:&[f32;4])->String{v.map(|x|x.to_string()).join(" ")}
-/// Four values, or one for the selected weather.
-fn parse_ponlai_tune(value:&str,mut current:[f32;4],weather:usize)->Option<[f32;4]>{
-    let parts:Vec<f32>=value.split_whitespace().map(|p|p.parse::<f32>().ok().filter(|v|v.is_finite())).collect::<Option<_>>()?;
-    match parts.len(){1=>{current[weather]=parts[0];Some(current)},4=>Some([parts[0],parts[1],parts[2],parts[3]]),_=>None}
+fn ponlai_tune_text<const N: usize>(v: &[f32; N]) -> String {
+    v.map(|x| x.to_string()).join(" ")
 }
 
-/// Migrate an old scalar archive as the former global override. A scalar console edit
-/// affects only the selected preset, matching the other Ponlai tuning cvars.
-fn parse_ponlai_cover(value:&str,mut current:[f32;4],weather:Option<usize>)->Option<[f32;4]> {
-    let parts:Vec<f32>=value.split_whitespace().map(|p|p.parse::<f32>().ok().filter(|v|v.is_finite())).collect::<Option<_>>()?;
-    match parts.as_slice() {
-        [v] => if let Some(w)=weather { current[w]=*v; } else { current=[*v;4]; },
-        [a,b,c,d] => current=[*a,*b,*c,*d],
+/// Cloud controls use seven weather profiles. Haze uses the four blended sky rows.
+/// Loading an older four-value cloud archive leaves the three new profiles intact.
+fn parse_ponlai_tune<const N: usize>(value: &str, mut current: [f32; N], weather: usize) -> Option<[f32; N]> {
+    let parts = value.split_whitespace()
+        .map(|p| p.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .collect::<Option<Vec<_>>>()?;
+    match parts.len() {
+        1 => *current.get_mut(weather)? = parts[0],
+        n if n == N || (n == 4 && N == 7) => current[..n].copy_from_slice(&parts),
         _ => return None,
     }
-    for (i,v) in current.iter_mut().enumerate() {
-        *v=if *v<0.0 {crate::blue_water_environment::PONLAI_COVERAGE[i]} else {v.min(1.0)};
-    }
     Some(current)
+}
+
+fn parse_ponlai_cover(value: &str, current: [f32; 7], weather: Option<usize>) -> Option<[f32; 7]> {
+    let mut values = parse_ponlai_tune(value, current, weather.unwrap_or(0))?;
+    // A legacy scalar archive overrode all four original skies.
+    if weather.is_none() && value.split_whitespace().count() == 1 {
+        let cover = values[0];
+        values[..4].fill(cover);
+    }
+    for (i, v) in values.iter_mut().enumerate() {
+        *v = if *v < 0.0 { crate::blue_water_environment::PONLAI_COVERAGE[i] } else { v.min(1.0) };
+    }
+    Some(values)
 }

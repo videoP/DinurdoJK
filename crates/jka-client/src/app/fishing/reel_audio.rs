@@ -13,7 +13,7 @@ const PAYOUT: [[&str; 3]; 3] = [
     ["sound/japro/fishing/reel_audio/payout_fast_0.wav", "sound/japro/fishing/reel_audio/payout_fast_1.wav", "sound/japro/fishing/reel_audio/payout_fast_2.wav"],
  ];
 
-pub(super) fn clip_path(inward: bool, metres_per_second: f32, time: f32) -> &'static str {
+pub(in crate::app) fn clip_path(inward: bool, metres_per_second: f32, time: f32) -> &'static str {
     let tier = if metres_per_second < 0.4 { 0 } else if metres_per_second < 1.0 { 1 } else { 2 };
     let variation = (((time.max(0.0) + 0.000_01) / PERIOD).floor() as usize) % 3;
     (if inward { &WIND } else { &PAYOUT })[tier][variation]

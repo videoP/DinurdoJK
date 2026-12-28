@@ -45,6 +45,8 @@ fn main() {
         // Track the entire shared directory, including nested helpers and the relight family.
         let public_helpers = public_module.parent().expect("public BSP shared directory");
         println!("cargo:rerun-if-changed={}", public_helpers.display());
+        // The BSP helpers include the Tidewater receiver from this family (`tidewater_shared/`).
+        println!("cargo:rerun-if-changed={}", public_helpers.join("../../tidewater/djk_shared").display());
         let out = Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("djk_ninja_bsp");
         // Old Ninja checkouts can predate these templates; only create output
         // for files actually present. Their old include_str paths still work.

@@ -1,4 +1,4 @@
-//! Setup > Video > Clouds: Blue Water cloud methods and tuning.
+//! Setup > Video > Clouds. Blue Water and Ponlai cloud controls.
 use super::video::{act, env, VideoId};
 use super::video_lighting::on_off;
 use super::{Rows, Value};
@@ -11,6 +11,12 @@ use crate::ui::{CloudRenderResolution, VideoSettings};
 
 fn percent(value: f32) -> String {
     format!("{:.0}%", value * 100.0)
+}
+
+fn shape_label(shape: f32) -> String {
+    if shape <= 0.0 { "Stratus".to_owned() }
+    else if shape >= 1.0 { "Cumulus".to_owned() }
+    else { format!("{:.0}% cumulus", 100.0 * shape) }
 }
 
 fn reset_env(row: usize) -> VideoId {
@@ -37,9 +43,13 @@ impl App {
         }), "Cloud model", "Off, Blue Water, or native Ponlai cached clouds.", "r_clouds", & ["Off", "Blue Water", "Ponlai (cached)"], usize::from(v.cloud_model()));
         rows.set_default(Some(Value::Index(usize::from(d.cloud_model()))));
         if v.cloud_model() == 2 {
-            rows.note(if v.sky_backend == 2 && v.fast_sky == 0 && !v.sky_fractal_override {
-                "Ponlai: upstream clouds and cirrus, cached with the sky. Haze controls are on the Sky page."
-            } else { "Ponlai clouds with Vanilla/Blue Water sky are not implemented yet; no substitute clouds are drawn." }, Tone::Dim);
+            rows.note(if v.fast_sky != 0 {
+                "Fastsky hides clouds. Choose a sky on the Sky page to see them."
+            } else if v.sky_backend == 2 && !v.sky_fractal_override {
+                "Ponlai clouds and cirrus are cached with the sky. Haze controls are on the Sky page."
+            } else {
+                "Ponlai clouds overlay the selected sky. Lighting, fog and reflections follow the sky. Painted clouds in map textures remain visible."
+            }, Tone::Dim);
         }
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 app.video.cloud_portal_depth = k.min(2) as u8;
@@ -86,29 +96,32 @@ impl App {
     /// Upstream Ponlai GUI 'Sky & clouds' and 'Weather' controls; each change recaptures the cached sky.
     fn ponlai_cloud_rows(&self, rows: &mut Rows) {
         let s = &self.video.blue_water_environment;
-        rows.note("Wind follows the Weather page wind (speed and direction); each capture freezes it.", Tone::Faint);
-        let w = usize::from(s.ponlai_weather.min(3));
+        rows.note("Clouds drift with Weather wind. Choose falling rain separately on the Weather page.", Tone::Faint);
+        let w = usize::from(s.ponlai_weather.min(6));
         let tune = &s.ponlai_tune;
         let base = crate::blue_water_environment::PonlaiTune::default();
-        let name = ["Clear", "Fair", "Cloudy", "Overcast"][w];
+        let name = crate::blue_water_environment::PONLAI_WEATHERS[w];
         let coverage_default = crate::blue_water_environment::PONLAI_COVERAGE[w];
         rows.section("Ponlai clouds");
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                app.edit_sky_environment(|s| s.ponlai_weather = k.min(3) as u8)
+        rows.dropdown(act(|app, value| if let Value::Index(k) = value {
+                app.edit_sky_environment(|s| s.ponlai_weather = k.min(6) as u8)
             }), "Weather preset", "Native weather preset; each remembers its own coverage and cloud tuning.",
-            "r_ponlaiWeather", &["Clear", "Fair", "Cloudy", "Overcast"], w);
+            "r_ponlaiWeather", &crate::blue_water_environment::PONLAI_WEATHERS, w);
         rows.set_default(Some(Value::Index(usize::from(Sky::default().ponlai_weather))));
         rows.slider(act(|app, value| if let Value::Number(n) = value {
-                app.edit_sky_environment(|s| s.ponlai_cloud_cover[usize::from(s.ponlai_weather.min(3))] = n)
+                app.edit_sky_environment(|s| s.ponlai_cloud_cover[usize::from(s.ponlai_weather.min(6))] = n)
             }), "Cloud coverage", "Native coverage for this weather preset. Reset restores its original coverage. Changes recapture the sky.",
             "r_ponlaiCloudCover", s.ponlai_cloud_cover[w], 0.0, 1.0, 0.01);
         rows.display_last(&percent(s.ponlai_cloud_cover[w]));
-        rows.set_default(Some(Value::Number(coverage_default)));
+        rows.reset_by(&percent(coverage_default), act(|app, _| app.edit_sky_environment(|s| {
+            let w = usize::from(s.ponlai_weather.min(6));
+            s.ponlai_cloud_cover[w] = crate::blue_water_environment::PONLAI_COVERAGE[w];
+        })));
         rows.section(&format!("Ponlai {} tuning", name.to_lowercase()));
         macro_rules! tune {
             ($label:expr, $help:literal, $cvar:literal, $field:ident, $lo:expr, $hi:expr, $step:expr, $log:expr) => {
                 rows.slider(act(|app, value| if let Value::Number(n) = value {
-                        let w = usize::from(app.video.blue_water_environment.ponlai_weather.min(3));
+                        let w = usize::from(app.video.blue_water_environment.ponlai_weather.min(6));
                         app.edit_sky_environment(|s| s.ponlai_tune.$field[w] = n)
                     }),
                     $label, $help, $cvar, tune.$field[w], $lo, $hi, $step);
@@ -116,29 +129,48 @@ impl App {
                 if $log { rows.logarithmic_last(); }
             };
         }
-        tune!("Cloud base (m)", "Height of the cloud shell's base (sky.clouds.base).", "r_ponlaiCloudBase", base, 300.0, 6000.0, 10.0, false);
-        tune!("Cloud top (m)", "Height of the cloud shell's top (sky.clouds.top).", "r_ponlaiCloudTop", top, 1500.0, 10000.0, 10.0, false);
-        // Preserve native per-weather values and console-authored intermediate values.
-        let kind = tune.kind[w];
-        let kind_choice = if kind == base.kind[w] { 0 } else if kind == 0.0 { 1 }
-            else if kind == 0.5 { 2 } else if kind == 1.0 { 3 } else { 4 };
-        let mut kind_labels = vec!["Weather default", "Stratus", "Mixed", "Cumulus"];
-        if kind_choice == 4 { kind_labels.push("Custom"); }
-        rows.dropdown(act(|app, value| if let Value::Index(k) = value {
-                if k < 4 {
-                    app.edit_sky_environment(|s| {
-                        let w = usize::from(s.ponlai_weather.min(3));
-                        s.ponlai_tune.kind[w] = match k { 1 => 0.0, 2 => 0.5, 3 => 1.0,
-                            _ => crate::blue_water_environment::PonlaiTune::default().kind[w] };
-                    });
-                }
-            }), "Cloud type", "Native layered stratus to heaped cumulus profile. Weather default preserves the upstream shape.",
-            "r_ponlaiCloudType", &kind_labels, kind_choice);
-        rows.set_default(Some(Value::Index(0)));
+        if s.ponlai_cloud_cover[w] == 0.0 {
+            rows.note("Raise coverage to see the main clouds. Cirrus has its own amount.", Tone::Faint);
+        }
+        tune!("Cloud density", "How much light the clouds block. Higher values make the clouds more opaque and deepen their shadows.", "r_ponlaiCloudDensity", density, 0.05, 4.0, 0.01, false);
+        tune!("Cirrus amount", "Thin, high wisps above the main clouds. Visible even with zero cloud coverage.", "r_ponlaiCirrus", cirrus, 0.0, 1.0, 0.01, false);
+        rows.display_last(&percent(tune.cirrus[w]));
+        rows.reset_by(&percent(base.cirrus[w]), act(|app, _| app.edit_sky_environment(|s| {
+            let w = usize::from(s.ponlai_weather.min(6));
+            s.ponlai_tune.cirrus[w] = crate::blue_water_environment::PonlaiTune::default().cirrus[w];
+        })));
+        tune!("Cloud base (m)", "Bottom of the layer. Changing the base keeps the top fixed where possible.", "r_ponlaiCloudBase", base, 300.0, 6000.0, 10.0, false);
+        // Keep the archived top as the source of truth, including old console values.
+        let bottom = tune.base[w].clamp(300.0, 6000.0);
+        let min_depth = (1500.0 - bottom).max(100.0);
+        let max_depth = 10000.0 - bottom;
+        let depth = (tune.top[w] - bottom).clamp(min_depth, max_depth);
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+            app.edit_sky_environment(|s| {
+                let w = usize::from(s.ponlai_weather.min(6));
+                s.ponlai_tune.top[w] = (s.ponlai_tune.base[w] + n).clamp(1500.0, 10000.0);
+            });
+        }), "Cloud thickness (m)", "Vertical space available for clouds. Changes Cloud top while keeping the base fixed.",
+            "", depth, min_depth, max_depth, 10.0);
+        rows.set_default(Some(Value::Number((base.top[w] - base.base[w]).clamp(min_depth, max_depth))));
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+            app.edit_sky_environment(|s| {
+                let w = usize::from(s.ponlai_weather.min(6));
+                s.ponlai_tune.top[w] = n;
+            });
+        }), "Cloud top (m)", "Top of the cloud layer. Adjusting this also changes thickness.",
+            "r_ponlaiCloudTop", bottom + depth, bottom + min_depth, 10000.0, 10.0);
+        rows.set_default(Some(Value::Number(base.top[w].max(bottom + min_depth))));
+        tune!("Cloud shape", "Continuous blend from flat Stratus to heaped Cumulus. Reset restores this weather's shape. Type spread adds local variation.", "r_ponlaiCloudType", kind, 0.0, 1.0, 0.01, false);
+        rows.display_last(&shape_label(tune.kind[w]));
+        rows.reset_by(&shape_label(base.kind[w]), act(|app, _| app.edit_sky_environment(|s| {
+            let w = usize::from(s.ponlai_weather.min(6));
+            s.ponlai_tune.kind[w] = crate::blue_water_environment::PonlaiTune::default().kind[w];
+        })));
         tune!("Type spread", "How much the cloud type varies across the sky (sky.clouds.spread).", "r_ponlaiCloudSpread", spread, 0.0, 1.0, 0.01, false);
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.edit_sky_environment(|s| {
-                    let w = usize::from(s.ponlai_weather.min(3));
+                    let w = usize::from(s.ponlai_weather.min(6));
                     let mut km = s.ponlai_tune.draw_distance_km(); km[w] = n;
                     s.ponlai_tune.set_draw_distance_km(km);
                 });
@@ -146,7 +178,12 @@ impl App {
             "r_ponlaiCloudDrawDistance", tune.draw_distance_km()[w], 45.0, 200.0, 1.0);
         rows.set_default(Some(Value::Number(base.draw_distance_km()[w])));
         tune!("Horizon cloud coloring", "Strength of additive distant cloud coloration. Preserves the underlying sun/moon glow; 0 disables it.", "r_ponlaiHorizonCloud", horizon_cloud, 0.0, 1.0, 0.01, false);
-        if crate::blue_water_environment::PONLAI_DECKED.contains(&w) {
+        rows.slider(act(|app, value| if let Value::Number(n) = value {
+                app.edit_sky_environment(|s| s.ponlai_motion_cycles = n.round().clamp(1.0, 12.0) as u8);
+            }), "Drift refresh passes", "Samples per pixel when drifting clouds are captured again in the background. GPU cost is proportional; fewer passes give more grain. 12 matches a still sky.",
+            "r_ponlaiCloudRefreshPasses", f32::from(s.ponlai_motion_cycles), 1.0, 12.0, 1.0);
+        rows.set_default(Some(Value::Number(f32::from(Sky::default().ponlai_motion_cycles))));
+        if w >= 2 {
             tune!("Shadow density", "Density of the clouds' shadow (sky.weather.shadowDensity).", "r_ponlaiShadowDensity", shadow_density, 0.02, 1.0, 0.01, true);
         }
     }
@@ -175,7 +212,7 @@ impl App {
             "", &QUALITY, usize::from(s.cloud_quality.min(4)));
         rows.set_default(Some(Value::Index(usize::from(e.cloud_quality.min(4)))));
         rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_sky_environment(|s| s.genus = k.min(GENUS.len() - 1) as u8) }),
-            "Native cloud type", "Cloud genus of the main deck. Automatic weather picks it from the weather state.",
+            "Native cloud type", "Cloud genus of the main deck. Automatic uses Cumulus in fair weather and starts blending toward a deck above 66% cover.",
             "", &GENUS, usize::from(s.genus).min(GENUS.len() - 1));
         rows.set_default(Some(Value::Index(usize::from(e.genus))));
         macro_rules! cloud {

@@ -1,5 +1,6 @@
 //! Jiggle cvars: declarative runtime and config bindings.
 use super::cvar_prelude::*;
+use crate::ui::settings::video::RemoteBodyCustomization;
 
 app_cvars! {
     APP_R_JIGGLEPHYSICS {
@@ -35,6 +36,33 @@ app_cvars! {
                 }
             }),
             archive: Some((10454, |state| state.video.jiggle_others.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_BODYOTHERPLAYERS {
+        runtime: CvarDef::new(
+            "r_bodyOtherPlayers", "1", "0|1|2",
+            "Body customization of other players: 0 Off, 1 All except Height, 2 All.",
+            CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(app.video.remote_body_customization as i32),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!("validated cvar type") };
+                app.video.remote_body_customization = RemoteBodyCustomization::from_cvar(value)
+                    .expect("validated body customization mode");
+                app.mark_config_dirty();
+                app.publish_ui();
+                Ok(())
+            },
+        ),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Some(mode) = value.trim().parse().ok().and_then(RemoteBodyCustomization::from_cvar) {
+                    settings.remote_body_customization = mode;
+                }
+            }),
+            archive: Some((10455, |state| (state.video.remote_body_customization as i32).to_string())),
             ..CvarBinding::NONE
         },
         implementations: []

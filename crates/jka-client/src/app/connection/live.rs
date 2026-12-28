@@ -398,7 +398,7 @@ impl App {
         if state >= ConnectionState::Primed {
             // Subframe CL_MouseMove already advanced cl.viewangles on each raw
             // mouse event. Client-frame work only packages the current angles.
-            let playing = matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial)
+            let playing = matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial)
                 && self.captured;
             if let Some(ps) = self
                 .game_session
@@ -419,7 +419,7 @@ impl App {
             let any_key = playing && (!self.keys.is_empty() || !self.mouse_buttons_down.is_empty());
             // jaPRO CL_CmdButtons: `Key_GetCatcher() || (unfocused &&
             // cl_chatBubbleUnfocused)`, then `cl_chatBubbleSelf`.
-            let talking = (!matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial)
+            let talking = (!matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial)
                 || (!self.window_focused && self.network.chat_bubble_unfocused))
                 && self.network.chat_bubble_self;
             // CL_CreateNewCommands runs once per client frame; our tick rate

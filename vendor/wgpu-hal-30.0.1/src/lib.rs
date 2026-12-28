@@ -1469,6 +1469,22 @@ pub trait CommandEncoder: WasmNotSendSync + fmt::Debug {
 
     unsafe fn clear_buffer(&mut self, buffer: &<Self::A as Api>::Buffer, range: MemoryRange);
 
+    /// DinurdoJK patch: records `data` in the command buffer itself and writes
+    /// it to `dst`. Only backends where [`wgt::Backend::Vulkan`] applies have it.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be in the `COPY_DST` state, `offset` and the length of `data`
+    /// must be multiples of 4, and `data` must hold 4 to 65536 bytes that fit.
+    unsafe fn update_buffer_inline(
+        &mut self,
+        _dst: &<Self::A as Api>::Buffer,
+        _offset: wgt::BufferAddress,
+        _data: &[u8],
+    ) {
+        unimplemented!("inline buffer updates are Vulkan only")
+    }
+
     unsafe fn copy_buffer_to_buffer<T>(
         &mut self,
         src: &<Self::A as Api>::Buffer,

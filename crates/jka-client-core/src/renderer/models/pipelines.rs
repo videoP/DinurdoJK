@@ -23,7 +23,7 @@ fn studio_capture_blend(mode:DynamicModelAlphaMode, mut blend:Option<wgpu::Blend
     if capture && matches!(mode, DynamicModelAlphaMode::AdditiveOne|DynamicModelAlphaMode::Additive
         |DynamicModelAlphaMode::Modulate|DynamicModelAlphaMode::DstColorAdd
         |DynamicModelAlphaMode::Modulate2x|DynamicModelAlphaMode::Darken
-        |DynamicModelAlphaMode::Screen) {
+        |DynamicModelAlphaMode::Screen|DynamicModelAlphaMode::ForceProtect) {
         if let Some(blend)=&mut blend {
             // Retain the exact authored RGB equation, including SrcAlpha FX.
             // Light and color modifiers do not create geometric coverage.
@@ -63,6 +63,7 @@ impl DynamicModelRenderer {
         self.fx_sprite_samples = samples;
         self.skin_wireframe_pipeline = None;
         if let Some(gore) = self.skin_gore_gpu.as_mut() { gore.pipeline = None; }
+        self.speed_smear.drop_pipeline();
         // MD3 / Ghoul2 alpha-mode pipelines are lazy: recompiled by
         // ensure_model_pipelines for only the modes that have draws.
         self.model_bundles.clear();
@@ -121,6 +122,7 @@ impl DynamicModelRenderer {
         self.wireframe_pipeline = None;
         self.skin_wireframe_pipeline = None;
         if let Some(gore) = self.skin_gore_gpu.as_mut() { gore.pipeline = None; }
+        self.speed_smear.drop_pipeline();
         // Mirror and portal views request theirs again on their next draw.
         self.planar_model_format = None;
         self.studio_capture_pipelines = Default::default();
@@ -369,7 +371,8 @@ impl DynamicModelRenderer {
             // These authored model-only blend/depth modes have no sprite PSO.
             if !sprite || matches!(mode, DynamicModelAlphaMode::BlendDepthWrite
                 | DynamicModelAlphaMode::BlendUnlitDepthWrite | DynamicModelAlphaMode::Glass
-                | DynamicModelAlphaMode::SightShellNoDepth | DynamicModelAlphaMode::StageMaskBlend) {
+                | DynamicModelAlphaMode::SightShellNoDepth | DynamicModelAlphaMode::StageMaskBlend
+                | DynamicModelAlphaMode::ForceProtect) {
                 continue;
             }
             total += 1;
@@ -392,6 +395,7 @@ impl DynamicModelRenderer {
         device: &wgpu::Device,
         prepare_authored_glow: bool,
     ) {
+        self.ensure_speed_smear_pipeline(jobs, device);
         let mut model_mask = 0u32;
         for draw in &self.draws {
             model_mask |= 1 << draw.alpha_mode.index();
@@ -651,7 +655,7 @@ impl DynamicModelRenderer {
             DynamicModelAlphaMode::Opaque => self.fx_sprite_opaque_pipeline.is_some(),
             DynamicModelAlphaMode::Mask => self.fx_sprite_mask_pipeline.is_some(),
             DynamicModelAlphaMode::Blend => self.fx_sprite_blend_pipeline.is_some(),
-            DynamicModelAlphaMode::BlendDepthWrite | DynamicModelAlphaMode::BlendUnlitDepthWrite | DynamicModelAlphaMode::Glass | DynamicModelAlphaMode::SightShellNoDepth | DynamicModelAlphaMode::StageMaskBlend => false,
+            DynamicModelAlphaMode::BlendDepthWrite | DynamicModelAlphaMode::BlendUnlitDepthWrite | DynamicModelAlphaMode::Glass | DynamicModelAlphaMode::SightShellNoDepth | DynamicModelAlphaMode::StageMaskBlend | DynamicModelAlphaMode::ForceProtect => false,
             DynamicModelAlphaMode::MaskBlend => self.fx_sprite_mask_blend_pipeline.is_some(),
             DynamicModelAlphaMode::AdditiveOne => self.fx_sprite_additive_one_pipeline.is_some(),
             DynamicModelAlphaMode::Additive => self.fx_sprite_additive_pipeline.is_some(),
@@ -672,7 +676,7 @@ impl DynamicModelRenderer {
             DynamicModelAlphaMode::Opaque => self.fx_sprite_opaque_pipeline.as_ref(),
             DynamicModelAlphaMode::Mask => self.fx_sprite_mask_pipeline.as_ref(),
             DynamicModelAlphaMode::Blend => self.fx_sprite_blend_pipeline.as_ref(),
-            DynamicModelAlphaMode::BlendDepthWrite | DynamicModelAlphaMode::BlendUnlitDepthWrite | DynamicModelAlphaMode::Glass | DynamicModelAlphaMode::SightShellNoDepth | DynamicModelAlphaMode::StageMaskBlend => None,
+            DynamicModelAlphaMode::BlendDepthWrite | DynamicModelAlphaMode::BlendUnlitDepthWrite | DynamicModelAlphaMode::Glass | DynamicModelAlphaMode::SightShellNoDepth | DynamicModelAlphaMode::StageMaskBlend | DynamicModelAlphaMode::ForceProtect => None,
             DynamicModelAlphaMode::MaskBlend => self.fx_sprite_mask_blend_pipeline.as_ref(),
             DynamicModelAlphaMode::AdditiveOne => self.fx_sprite_additive_one_pipeline.as_ref(),
             DynamicModelAlphaMode::Additive => self.fx_sprite_additive_pipeline.as_ref(),
@@ -694,7 +698,7 @@ impl DynamicModelRenderer {
             DynamicModelAlphaMode::Opaque => self.fx_sprite_opaque_pipeline = Some(pipeline),
             DynamicModelAlphaMode::Mask => self.fx_sprite_mask_pipeline = Some(pipeline),
             DynamicModelAlphaMode::Blend => self.fx_sprite_blend_pipeline = Some(pipeline),
-            DynamicModelAlphaMode::BlendDepthWrite | DynamicModelAlphaMode::BlendUnlitDepthWrite | DynamicModelAlphaMode::Glass | DynamicModelAlphaMode::SightShellNoDepth | DynamicModelAlphaMode::StageMaskBlend => {},
+            DynamicModelAlphaMode::BlendDepthWrite | DynamicModelAlphaMode::BlendUnlitDepthWrite | DynamicModelAlphaMode::Glass | DynamicModelAlphaMode::SightShellNoDepth | DynamicModelAlphaMode::StageMaskBlend | DynamicModelAlphaMode::ForceProtect => {},
             DynamicModelAlphaMode::MaskBlend => self.fx_sprite_mask_blend_pipeline = Some(pipeline),
             DynamicModelAlphaMode::AdditiveOne => {
                 self.fx_sprite_additive_one_pipeline = Some(pipeline)
@@ -1251,6 +1255,8 @@ fn model_blend(alpha_mode: DynamicModelAlphaMode) -> Option<wgpu::BlendState> {
         | DynamicModelAlphaMode::MaskBlend
         | DynamicModelAlphaMode::StageMaskBlend
         | DynamicModelAlphaMode::BlendUnlit => Some(wgpu::BlendState::ALPHA_BLENDING),
+        // Glass is opaque (alpha 1), except the Dune Force Protect shield.
+        DynamicModelAlphaMode::ForceProtect | DynamicModelAlphaMode::Glass => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         DynamicModelAlphaMode::Modulate => Some(wgpu::BlendState {
             color: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::Dst,
@@ -1311,12 +1317,17 @@ fn model_blend(alpha_mode: DynamicModelAlphaMode) -> Option<wgpu::BlendState> {
     }
 }
 
+fn model_vertex_entry(alpha_mode: DynamicModelAlphaMode) -> &'static str {
+    if alpha_mode == DynamicModelAlphaMode::ForceProtect { "vs_force_protect" } else { "vs_main" }
+}
+
 /// Shared model material entry points; SkinGore overrides this at its call site.
 fn model_fragment_entry(alpha_mode: DynamicModelAlphaMode) -> &'static str {
     match alpha_mode {
         DynamicModelAlphaMode::Mask | DynamicModelAlphaMode::MaskBlend => "fs_mask",
         DynamicModelAlphaMode::StageMaskBlend => "fs_stage_mask_blend",
         DynamicModelAlphaMode::Glass => "fs_glass",
+        DynamicModelAlphaMode::ForceProtect => "fs_force_protect",
         // OpenJK GLFOGOVERRIDE_BLACK for GL_ONE GL_ONE and
         // GL_DST_COLOR GL_ZERO stages under r_drawfog 2.
         DynamicModelAlphaMode::AdditiveOne | DynamicModelAlphaMode::Modulate => {
@@ -1488,6 +1499,7 @@ pub(in crate::renderer) fn create_fx_sprite_pipeline(
             DynamicModelAlphaMode::Darken => "JKA GPU FX sprite darken pipeline",
             DynamicModelAlphaMode::Screen => "JKA GPU FX sprite GL_ONE GL_ONE_MINUS_SRC_COLOR pipeline",
             DynamicModelAlphaMode::Glass => "JKA GPU FX sprite glass fallback pipeline",
+            DynamicModelAlphaMode::ForceProtect => "JKA GPU FX sprite without a shell pipeline",
         }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -1745,11 +1757,12 @@ fn create_dynamic_model_pipeline_inner_winding(
             DynamicModelAlphaMode::Darken => "JKA dynamic model darken unlit pipeline",
             DynamicModelAlphaMode::Screen => "JKA dynamic model GL_ONE GL_ONE_MINUS_SRC_COLOR pipeline",
             DynamicModelAlphaMode::Glass => "JKA dynamic model glass transmission pipeline",
+            DynamicModelAlphaMode::ForceProtect => "JKA dynamic model Force Protect pipeline",
         }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(model_vertex_entry(alpha_mode)),
             compilation_options: Default::default(),
             buffers: &vertex_layouts[..if rt_receiver { 2 } else { 1 }],
         },
@@ -1793,6 +1806,8 @@ fn create_dynamic_model_pipeline_inner_winding(
         multiview_mask: None,
         cache: pipeline_cache.as_ref(),
     };
+    // Every view asks for its ordinary recipe; the shell has its own in all of them.
+    let recipe = if alpha_mode == DynamicModelAlphaMode::ForceProtect { recipe.map(|_| native::force_protect(false)) } else { recipe };
     if let Some(recipe) = recipe { native::render_tracked(device, recipe, &desc) } else { native::as_given_tracked(device,&desc) }
 }
 
@@ -1876,11 +1891,12 @@ fn create_ghoul2_skin_pipeline_winding(
             DynamicModelAlphaMode::Darken => "JKA Ghoul2 GPU skin darken unlit pipeline",
             DynamicModelAlphaMode::Screen => "JKA Ghoul2 GPU skin GL_ONE GL_ONE_MINUS_SRC_COLOR pipeline",
             DynamicModelAlphaMode::Glass => "JKA Ghoul2 GPU skin glass transmission pipeline",
+            DynamicModelAlphaMode::ForceProtect => "JKA Ghoul2 GPU skin Force Protect pipeline",
         }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(model_vertex_entry(alpha_mode)),
             // vs_main reads this one too: a Source material's lighting is
             // evaluated per pixel, so the vertex stage must not also fold the
             // light grid into the draw colour.
@@ -1945,6 +1961,9 @@ fn create_ghoul2_skin_pipeline_winding(
         multiview_mask: None,
         cache: pipeline_cache.as_ref(),
     };
+    if alpha_mode == DynamicModelAlphaMode::ForceProtect {
+        return native::render_tracked(device, native::force_protect(true), &desc);
+    }
     native::render_tracked(device,native::model(true, if alpha_mode == DynamicModelAlphaMode::Glass { Variant::Glass.with_tidewater(variant.tidewater()) } else { variant }),&desc)
 }
 

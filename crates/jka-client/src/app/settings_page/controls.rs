@@ -119,7 +119,7 @@ impl App {
                 rows.section("Fishing");
                 for (index,action) in keybinds::CONTROL_ACTIONS.iter().enumerate().filter(|(_,a)|a.group=="Fishing"){
                     let binding=self.bindings.display_for_command(action.command);
-                    self.controls_bind_row(rows,index,&title(action.label),if action.command=="fish_inventory"{"Manage carried fish and the current catch, even with rod stowed."}else{"Toggle fishing mode; normal binding."},&binding,binding=="UNBOUND","Clear");
+                    self.controls_bind_row(rows,index,&title(action.label),match action.command{"fish_inventory"=>"Manage carried fish and the current catch, even with rod stowed.","spearfishing"=>"Take out or stow the spear gun. Attack shoots a spear that only you see; hold attack to reel it in.",_=>"Toggle fishing mode; normal binding."},&binding,binding=="UNBOUND","Clear");
                 }
                 for (index,action) in keybinds::FISHING_CONTROL_ACTIONS.iter().enumerate(){
                     let binding=self.bindings.display_for_fishing(action.command);

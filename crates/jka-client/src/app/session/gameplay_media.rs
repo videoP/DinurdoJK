@@ -472,10 +472,25 @@ impl App {
         };
         // The Force Push/Pull shockwave and the refracting cloak draw in the
         // glass pass. No loaded material names it, so ask for it here.
-        const PUSH_PULL: u32 = 1 << 3 | 1 << 4;
-        if self.japro_cg.render_to_texture_fx != 0 && force_mask & PUSH_PULL != PUSH_PULL {
+        // So do the player spheres: powerups, spawn protection and cg_forceBoonStyle.
+        if self.japro_cg.render_to_texture_fx != 0 || self.force_boon_style != 0 {
             load.modes.add(PipelineModes { models: vec![DynamicModelAlphaMode::Glass],
                 skins: vec![DynamicModelAlphaMode::Glass], ..Default::default() });
+        }
+        const GRIP: u32 = 1 << 6;
+        const RAGE: u32 = 1 << 8;
+        const PROTECT: u32 = 1 << 9;
+        const ABSORB: u32 = 1 << 10;
+        // Dune reads the finished picture. Other modern shells share a pipeline.
+        for (enabled, mode) in [
+            (self.force_protect_style == 3 && force_mask & PROTECT == 0, DynamicModelAlphaMode::Glass),
+            ((matches!(self.force_protect_style, 1 | 2) && force_mask & PROTECT == 0)
+                || (self.force_absorb_style != 0 && force_mask & ABSORB == 0)
+                || (self.force_grip_style == 2 && force_mask & GRIP == 0)
+                || (self.force_rage_style != 0 && force_mask & RAGE == 0), DynamicModelAlphaMode::ForceProtect),
+        ] {
+            if !enabled { continue; }
+            load.modes.add(PipelineModes { models: vec![mode], skins: vec![mode], ..Default::default() });
         }
         // Atlas is shared by the HUD; queue it behind the CPU preparation.
         if icons { load.uploads.push_back((Vec::new(), Vec::new(), true)); load.gpu_total = 1; }

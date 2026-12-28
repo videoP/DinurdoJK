@@ -32,6 +32,7 @@ const TABS: [(usize, &str); 3] = [(SECTION_LOOK, "LOOK"), (SECTION_FORCE, "FORCE
 const STATUS_SECS: f32 = 4.0;
 /// A slider turned with the wheel applies after this pause.
 const WHEEL_REST: std::time::Duration = std::time::Duration::from_millis(250);
+const BODY_EDIT_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum FieldId {
@@ -73,6 +74,13 @@ pub(in crate::app) enum SliderId {
     Waist,
     Hips,
     Thighs,
+    Shoulders,
+    Torso,
+    Arms,
+    Hands,
+    Calves,
+    Face(usize),
+    Feet,
     Glute,
     Breast,
     BreastShape,
@@ -117,12 +125,14 @@ pub(in crate::app) enum Action {
     SaberStock(usize, i32),
     CosmeticStep(u8, i32),
     CosmeticSet(u8, Option<u32>),
+    EditFace(bool),
     ResetBody,
     /// A part's two bits of `r_jigglePhysics`.
     JiggleWho(JigglePart, u8),
     JiggleAllOff,
     /// `r_jiggleOtherPlayers`.
     JiggleOthers(u8),
+    RemoteBodyCustomization(crate::ui::settings::video::RemoteBodyCustomization),
     ForceModelMode(u8),
     ForceModelStep(u8, i32),
     ForceModelSet(u8, String),
@@ -244,6 +254,9 @@ pub(in crate::app) struct ProfilePageUi {
     popup_first: usize,
     // Look
     look_others: bool,
+    pub(in crate::app) editing_face: bool,
+    body_edit_at: Option<Instant>,
+    pub(in crate::app) preview_motion: super::frontend_previews::ProfilePreviewMotion,
     /// Model and sex the body panel last showed; keeps it up while a slider
     /// change reloads that model.
     body_model: Option<(String, bool)>,
@@ -265,6 +278,20 @@ pub(in crate::app) struct ProfilePageUi {
 impl ProfilePageUi {
     pub(in crate::app) fn stage_bounds(&self) -> Bounds {
         self.stage
+    }
+
+    pub(in crate::app) fn preview_should_idle(&mut self, now: Instant) -> bool {
+        if self.editing_face {
+            return true;
+        }
+        if self.drag.is_some() || self.number.is_some() || self.wheel.is_some() {
+            self.body_edit_at = Some(now);
+        }
+        self.body_edit_at.is_some_and(|at| now.saturating_duration_since(at) < BODY_EDIT_PAUSE)
+    }
+
+    pub(in crate::app) fn clear_body_edit_pause(&mut self) {
+        self.body_edit_at = None;
     }
 
     /// The filesystem changed: every resident portrait may be stale.
@@ -659,6 +686,9 @@ impl App {
             let ui = &mut self.profile_page;
             if ui.active {
                 ui.active = false;
+                ui.editing_face = false;
+                ui.clear_body_edit_pause();
+                ui.preview_motion = Default::default();
                 ui.selected = None;
                 ui.selected_area = None;
                 ui.highlight.clear();
@@ -785,7 +815,7 @@ impl App {
         let p = self.profile_page.pointer;
         let over_stage = self.profile_page.stage_drag.is_none()
             && self.profile_page.hover.and_then(|hit| self.profile_page.actions.get(hit as usize)) == Some(&Action::Stage);
-        let target = if over_stage && stage[2] > 1.0 {
+        let target = if over_stage && !self.profile_page.editing_face && stage[2] > 1.0 {
             [((p[0] - stage[0] - stage[2] * 0.5) / (stage[2] * 0.5)).clamp(-1.0, 1.0),
              ((p[1] - stage[1] - stage[3] * 0.5) / (stage[3] * 0.5)).clamp(-1.0, 1.0)]
         } else {
@@ -967,7 +997,7 @@ impl App {
                 if contains(crate::ui::profile_page::slider_value_box(bounds, track, s), p) {
                     if self.profile_page.number.as_ref().is_none_or(|(at, ..)| *at != id) {
                         let spec = self.profile_slider_spec(id);
-                        let decimals = if spec.step >= 1.0 { 0 } else if spec.step >= 0.1 { 1 } else { 2 };
+                        let decimals = if spec.step == crate::profile_wire::SHAPE_STEP { 3 } else if spec.step >= 1.0 { 0 } else { 2 };
                         let text = format!("{:.decimals$}", spec.value);
                         let edit = FieldEdit { caret: text.len(), all_selected: true };
                         self.profile_page.number = Some((id, text, edit));
@@ -1271,6 +1301,12 @@ impl App {
     }
 
     pub(super) fn profile_select_slider(&mut self, id: Option<SliderId>) {
+        if let Some(slider) = id {
+            let face = matches!(slider, SliderId::Face(_));
+            if face != self.profile_page.editing_face {
+                self.focus_profile_studio_camera(if face { "face" } else { "" });
+            }
+        }
         self.profile_page.selected = id;
         self.profile_page.selected_area = None;
         self.profile_page.wheel_rest = 0.0;
@@ -1369,6 +1405,7 @@ impl App {
         }
         self.profile_selected_section = section;
         self.profile_page.popup = None;
+        self.profile_page.clear_body_edit_pause();
         self.focus_profile_studio_camera("");
         self.profile_preview_key = None;
         if section != SECTION_EMOTES {

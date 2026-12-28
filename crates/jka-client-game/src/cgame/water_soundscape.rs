@@ -1,4 +1,4 @@
-//! Tidewater water recordings and soundscape envelopes. The audio backend owns
+//! Water and marine wildlife recordings and soundscape envelopes. The audio backend owns
 //! playback; this module only selects clips and submits bounded control updates.
 //! Adapted from Tidewater SoundScape.js / soundBank.js (MIT; see
 //! tidewater-water-soundscape.LICENSE).
@@ -19,7 +19,7 @@ impl Default for WaterSoundSettings {
 }
 struct ClipDef { kind: &'static str, path: &'static str, lufs: f32 }
 const BANK: &[ClipDef] = &[
-    ClipDef { kind: "under_reef", path: "sound/japro/water/underwater/under_reef.ogg", lufs: -23.0 },
+    BUBBLES,
     ClipDef { kind: "surf_far", path: "sound/japro/water/ambience/surf_far.ogg", lufs: -23.0 },
     ClipDef { kind: "pier_lap", path: "sound/japro/water/ambience/pier_lap.ogg", lufs: -30.7 },
     ClipDef { kind: "step_water", path: "sound/japro/water/wading/step_water_01.ogg", lufs: -17.5 },
@@ -43,7 +43,9 @@ const BANK: &[ClipDef] = &[
     ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_03.ogg", lufs: -14.1 },
     ClipDef { kind: "splash", path: "sound/japro/water/splash/splash_04.ogg", lufs: -15.5 },
 ];
-const REEF: &str = "sound/japro/water/underwater/under_reef.ogg";
+const BUBBLES: ClipDef = ClipDef {
+    kind: "bubbles", path: crate::audio::UNDERWATER_LOOP, lufs: -35.0,
+};
 const FAR: &str = "sound/japro/water/ambience/surf_far.ogg";
 const LAP: &str = "sound/japro/water/ambience/pier_lap.ogg";
 fn db(v: f32) -> f32 { 10.0_f32.powf(v / 20.0) }
@@ -52,6 +54,8 @@ fn distance(a: [f32;3], b: [f32;3]) -> f32 { a.iter().zip(b).map(|(a,b)| (a-b).p
 
 pub(super) struct WaterSoundscape {
     pub settings: WaterSoundSettings,
+    pub marine: super::marine_audio::MarineAudio,
+    bed_origin: Option<(u16, [f32; 3])>,
     clips: Vec<Option<Arc<RegisteredSound>>>,
     next: usize,
     pending: Option<(usize, mpsc::Receiver<SoundDecodeResult>)>,
@@ -64,10 +68,10 @@ pub(super) struct WaterSoundscape {
     shore: Option<([f32;3], f32, f32)>,
 }
 impl Default for WaterSoundscape {
-    fn default() -> Self { Self { settings: Default::default(), clips: vec![None; BANK.len()], next: 0, pending: None, serial: 0, previous: None, last_shore: None, last_bed: None, levels: [0.0;3], transitions: HashMap::new(), shore: None } }
+    fn default() -> Self { Self { settings: Default::default(), marine: Default::default(), bed_origin: None, clips: vec![None; BANK.len()], next: 0, pending: None, serial: 0, previous: None, last_shore: None, last_bed: None, levels: [0.0;3], transitions: HashMap::new(), shore: None } }
 }
 impl WaterSoundscape {
-    pub fn reset(&mut self) { self.previous = None; self.last_shore = None; self.last_bed = None; self.levels = [0.0;3]; self.transitions.clear(); self.shore = None; }
+    pub fn reset(&mut self) { self.marine = Default::default(); self.bed_origin = None; self.previous = None; self.last_shore = None; self.last_bed = None; self.levels = [0.0;3]; self.transitions.clear(); self.shore = None; }
     pub fn retry(&mut self) { self.next = 0; self.pending = None; self.clips.fill(None); self.reset(); }
     pub fn ready(&self, kind: &str) -> bool {
         BANK.iter().zip(&self.clips).any(|(def, clip)| def.kind == kind && clip.is_some())
@@ -139,6 +143,10 @@ impl WaterSoundscape {
         self.poll(assets);
         if backend.rate() == 0.0 { return; }
         let wet = depth.is_some();
+        if !wet && self.previous.is_some_and(|(_, _, was_wet)| was_wet) {
+            backend.stop_marine_shots();
+        }
+        self.marine.poll(assets, backend, self.settings, wet);
         let deep = (depth.unwrap_or(0.0) / 12.0).clamp(0.0, 1.0);
         let unit = crate::ocean::OCEAN_UNITS_PER_METER;
         if let Some((entity, origin, was_wet)) = self.previous {
@@ -151,11 +159,20 @@ impl WaterSoundscape {
         let dt = self.last_bed.map_or(0.05, |t| now.saturating_duration_since(t).as_secs_f32());
         if dt < 0.05 { return; }
         self.last_bed = Some(now);
-        let target = if wet { gain(-43.0, -23.0) * (0.8 + 0.3 * deep) * self.settings.underwater } else { 0.0 };
+        // Measure movement at the bed update cadence. Ignore view changes,
+        // teleports and the first sample after entering water.
+        let swim = self.bed_origin.filter(|(id, _)| *id == listener.entity)
+            .map(|(_, p)| distance(p, listener.origin) / (dt * unit))
+            .filter(|speed| *speed < 18.0).unwrap_or(0.0);
+        self.bed_origin = wet.then_some((listener.entity, listener.origin));
+        let moving = ((swim - 0.3) / 3.0).clamp(0.0, 1.0) * self.settings.movement;
+        let target = if wet {
+            gain(-46.0 + deep * 2.0 + moving * 6.0, BUBBLES.lufs) * self.settings.underwater
+        } else { 0.0 };
         // Upstream beds use a half-second envelope; avoid restarting at each
         // tiny wave crossing and do not ramp the recorded loop itself twice.
         self.levels[0] += (target - self.levels[0]) * (1.0 - (-dt / 0.5).exp());
-        self.bed(backend, REEF, SoundOrigin::Local, self.levels[0]);
+        self.bed(backend, BUBBLES.path, SoundOrigin::Local, self.levels[0]);
         // The original island has an authored shore distance and a pier.
         // For arbitrary maps, sample the existing ocean footprint + BSP at
         // 2 Hz rather than inventing a fixed beach or GPU readback.

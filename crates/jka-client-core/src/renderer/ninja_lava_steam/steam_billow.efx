@@ -1,0 +1,31 @@
+Particle
+{
+	count				3
+
+	life				1000 1500
+
+	delay				0 150
+
+	origin				0 -40 -40 6 40 40
+
+	velocity			6 -18 -18 16 18 18
+
+	alpha
+	{
+		start			0.35 0.55
+		end				0
+		flags			linear
+	}
+
+	size
+	{
+		start			18 28
+		end				44 62
+		flags			linear
+	}
+
+	shaders
+	[
+		gfx/misc/steam
+	]
+}

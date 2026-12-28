@@ -71,24 +71,6 @@ fn unfilterable_texture_entry_compute(binding: u32) -> wgpu::BindGroupLayoutEntr
     }
 }
 
-fn filterable_texture_entry_compute(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding, visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
-        }, count: None,
-    }
-}
-
-fn filtering_sampler_entry_compute(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding, visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-        count: None,
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct WeatherSurfaceUniform {
@@ -144,20 +126,19 @@ struct RainParticle { position_state: [f32; 4], velocity_age: [f32; 4], misc: [f
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RainSimUniform {
-    camera_dt: [f32; 4],
-    spawn: [f32; 4],
-    wind_time: [f32; 4],
-    /// stable/base weather wind X/Z; horizontal camera delta X/Z.
-    weather: [f32; 4],
+    eye: [f32; 4],
+    wind: [f32; 4],
     collision_uv: [f32; 4],
     contact_grid: [f32; 4],
     impact: [f32; 4],
     counts: [u32; 4],
-    /// x: legacy water-volume count; y: prebaked water-field A/B;
-    /// z: fast bounds/vertex A/B; w: squared splash cutoff distance.
+    /// Volume count and whether the prebaked water field is ready.
     water_info: [f32; 4],
     water_min: [[f32; 4]; RAIN_MAX_WATER_VOLUMES],
     water_max: [[f32; 4]; RAIN_MAX_WATER_VOLUMES],
+    // Ponlai camera windows in world units, then wrapped wind and fall phases.
+    centres: [[f32; 4]; 4],
+    phases: [[f32; 4]; 4],
 }
 /// Outlines of the world's promoted water surfaces (`OceanMasks`), so a water
 /// volume's box can have holes. Uploaded only when the world's masks change.
@@ -172,14 +153,14 @@ struct RainWaterMasks {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RainRenderUniform {
-    appearance: [f32; 4],
-    splash: [f32; 4],
     color: [f32; 4],
-    /// Scattered puddle amount for splash rings, 1 while the camera is under
-    /// water (all rain is then above the surface and must not be drawn), fast vertex path, impact style.
+    /// Acid tint, camera underwater, fast vertex mode, splash opacity multiplier.
     look: [f32; 4],
     /// Unit direction toward the sun and direct highlight strength.
     splash_light: [f32; 4],
+    // Rain amount, pixel angle and game units per metre.
+    ponlai: [f32; 4],
+    veil: [f32; 4],
 }
 
 const RAIN_MAX_WATER_VOLUMES: usize = crate::ocean::optics::MAX_VOLUMES;
@@ -231,6 +212,8 @@ pub struct RainGpuResources {
     pub wind_noise_view: wgpu::TextureView,
     pub wind_noise_sampler: wgpu::Sampler,
     pub particle_buffer: wgpu::Buffer,
+    visible: wgpu::Buffer,
+    draws: wgpu::Buffer,
     pub sim_uniform_buffer: wgpu::Buffer,
     pub water_mask_buffer: wgpu::Buffer,
     pub sim_layout: wgpu::BindGroupLayout,
@@ -296,7 +279,7 @@ pub struct RainSystem {
     pub fast_post: bool,
     /// A/B: one texture load per drop instead of per-drop water triangle scans.
     pub water_field_enabled: bool,
-    /// A/B: squared compute bounds + early drop center clip rejection.
+    /// Early drop centre clip rejection.
     pub fast_vertex: bool,
     /// A/B: when rain is the only depth consumer, write only linear depth + hardware depth.
     pub lean_depth: bool,
@@ -310,11 +293,6 @@ pub struct RainSystem {
     pub lean_post: bool,
     /// Smoothed 0..1 exposure of the camera to the rain (0 indoors).
     camera_exposure: f32,
-    /// Previous precipitation anchor. Falling drops follow normal horizontal
-    /// camera translation, while impact splashes remain fixed to world surfaces.
-    /// This is the usual camera-relative precipitation-volume trick and prevents
-    /// a sparse leading edge when the player walks through the emitter.
-    camera_anchor_xz: Option<[f32; 2]>,
     pub wake: WakeTracker,
     pub surface_wetness_last_time: f32,
     /// Lazily allocated on first exposed-rain frame. This is the native WGPU
@@ -327,8 +305,9 @@ pub struct RainSystem {
     /// Extend the glass bead pattern to steep opaque BSP surfaces.
     pub surface_beads: u8,
     pub splash_mode: u8,
+    ponlai_drift: [f32; 2],
     pub water_ripples: u8,
-    pub lake_active: bool,
+    pub ripple_surface: bool,
 }
 
 impl RainSystem {
@@ -410,7 +389,6 @@ impl RainSystem {
             lean_models: false,
             lean_post: false,
             camera_exposure: 1.0,
-            camera_anchor_xz: None,
             wake: WakeTracker::default(),
             surface_wetness_last_time: 0.0,
             glass: None,
@@ -418,8 +396,9 @@ impl RainSystem {
             glass_enabled: true,
             surface_beads: 0,
             splash_mode: 1,
+            ponlai_drift: [0.0; 2],
             water_ripples: 1,
-            lake_active: false,
+            ripple_surface: false,
         }
     }
 
@@ -656,8 +635,9 @@ impl RainSystem {
         }
     }
 
+    /// The same drop population feeds the atmosphere and the lake ripple pass.
     fn particle_count(&self) -> u32 {
-        let base = self.intensity.particle_count() as f32;
+        let base = RAIN_MAX_PARTICLES as f32;
         let scale = if self.density_scale.is_finite() {
             self.density_scale.clamp(0.0, MAX_PARTICLE_CLOUDS_COMPAT as f32)
         } else {
@@ -666,32 +646,36 @@ impl RainSystem {
         (base * scale).round().clamp(0.0, RAIN_MAX_PARTICLES as f32) as u32
     }
 
-    // rain_cell_point raises the normalized disc radius to RAIN_RADIAL_BIAS.
-    // Convert the old particle budget to a radius before extending it by 50%.
-    fn splash_radius_fraction(&self) -> f32 {
-        let share = self.intensity.splash_particle_count() as f32 / self.intensity.particle_count() as f32;
-        (1.5 * share.powf(1.25 / 2.0)).min(1.0)
+    fn water_ripples_active(&self) -> bool {
+        self.enabled && self.ripple_surface && self.water_ripples != 0
     }
 
-    pub fn lake_rain_active(&self) -> bool {
-        self.enabled && self.lake_active && self.water_ripples != 0
+    /// The simulation buffer tail holds one fixed-density water lane per
+    /// eight drops (WATER_HIT_LANE = 5 in ponlai_drops.slang).
+    pub fn water_impacts(&self) -> Option<(wgpu::BufferSlice<'_>, u32)> {
+        if !self.water_ripples_active() { return None; }
+        let n = self.particle_count();
+        let hits = n / 8 + u32::from(n % 8 > 5);
+        if hits == 0 { return None; }
+        let start = u64::from(RAIN_MAX_PARTICLES) * std::mem::size_of::<RainParticle>() as u64;
+        Some((self.gpu.particle_buffer.slice(start..), hits))
     }
 
-    pub fn splash_particle_count(&self) -> u32 {
-        if self.splash_mode == 0 && !self.lake_rain_active() { return 0; }
-        let count = self.particle_count();
-        let groups = count.div_ceil(RAIN_COMPUTE_GROUP_SIZE);
-        // Match rain_ring_count and rain_ring_first_cell in rain_sim.slang.
-        // A partial outer ring would cut splashes off earlier in some directions.
-        let rings = ((groups as f32 / std::f32::consts::PI).sqrt() as u32).max(1);
-        let target = self.splash_radius_fraction().powf(2.0 / 1.25) * groups as f32;
-        for ring in 1..rings {
-            let end = (2 * groups * ring * ring + rings * rings) / (2 * rings * rings);
-            if end as f32 >= target {
-                return (end * RAIN_COMPUTE_GROUP_SIZE).min(count);
-            }
-        }
-        count
+    fn splash_particle_count(&self) -> u32 {
+        if self.splash_mode == 0 && !self.water_ripples_active() { return 0; }
+        self.particle_count()
+    }
+
+    /// Report the same sub-cell height as rain_sim.slang for a surface trace.
+    pub fn contact_at(&self, x: f32, z: f32) -> Option<(&'static str, f32)> {
+        let [left, top, step, side] = self.contact_grid;
+        if !self.enabled || side <= 0.0 { return None; }
+        let (u, v) = ((x - left) / step, (z - top) / step);
+        if !(0.0..side).contains(&u) || !(0.0..side).contains(&v) { return None; }
+        let [height, nx, ny, nz] = self.contact_cells[v as usize * side as usize + u as usize];
+        if height <= -1.0e19 { return None; }
+        let delta = ((u.fract() - 0.5) * nx + (v.fract() - 0.5) * nz) * step;
+        Some((if ny < 0.0 { "water" } else { "inline" }, height - delta / ny.abs().max(0.001)))
     }
 
     pub fn invalidate_contacts(&mut self, lo: [f32; 3], hi: [f32; 3]) {
@@ -708,7 +692,7 @@ impl RainSystem {
         draw_models: impl FnOnce([f32; 2], &mut [[f32; 4]]),
     ) {
         use super::field::{CONTACT_SIDE as N, CONTACT_STEP as STEP, rasterize_rain_contact};
-        if !self.enabled || (self.splash_mode == 0 && !self.lake_rain_active()) || (!has_models && self.water_faces.is_empty()) {
+        if !self.enabled || (self.splash_mode == 0 && !self.water_ripples_active()) || (!has_models && self.water_faces.is_empty()) {
             self.contact_grid = [0.0; 4];
             return;
         }
@@ -755,7 +739,10 @@ impl RainSystem {
         if count == 0 {
             return;
         }
-        let groups = (count + RAIN_COMPUTE_GROUP_SIZE - 1) / RAIN_COMPUTE_GROUP_SIZE;
+        // Reset just the two instance counts. A frozen simulation retains its lists.
+        encoder.clear_buffer(&self.gpu.draws, 4, Some(4));
+        encoder.clear_buffer(&self.gpu.draws, 20, Some(4));
+        let groups = count.div_ceil(RAIN_COMPUTE_GROUP_SIZE);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("JKA GPU rain simulation"),
             timestamp_writes: None,
@@ -782,14 +769,14 @@ impl RainSystem {
         pass.set_pipeline(drop_pipeline);
         pass.set_bind_group(0, camera_bind_group, &[]);
         pass.set_bind_group(1, &self.gpu.render_bind_group, &[]);
-        pass.draw(0..4, 0..count);
-
-        if self.splash_mode == 0 { return; }
-        pass.set_pipeline(splash_pipeline);
-        let splash_count = self.splash_particle_count().min(count);
-        // Crown and rebound jet each have their own height above the impact.
-        let vertices = if self.splash_mode == 3 { 18 } else { 6 };
-        pass.draw(0..vertices, 0..splash_count);
+        if count == 0 { return; }
+        // Vertices 4..8 generate the veil tiles without a particle read.
+        pass.draw(4..8, 0..3 * 6 * 8 * 8);
+        pass.draw_indirect(&self.gpu.draws, 0);
+        if self.splash_mode != 0 {
+            pass.set_pipeline(splash_pipeline);
+            pass.draw_indirect(&self.gpu.draws, 16);
+        }
     }
 
     /// Advances the footstep/wake tracker. `people` are render-space sole positions
@@ -1026,8 +1013,8 @@ impl RainSystem {
             &view,
             &water_height_view,
             &self.gpu.contact_view,
-            &self.gpu.wind_noise_view,
-            &self.gpu.wind_noise_sampler,
+            &self.gpu.visible,
+            &self.gpu.draws,
         );
         self.gpu._collision_texture = texture;
         self.gpu.collision_view = view;
@@ -1059,7 +1046,7 @@ impl RainSystem {
         camera: &Camera,
         frame_time: f32,
         previous_frame_time: f32,
-        viewport_height: u32,
+        viewport: (u32, u32),
         weather_wind: crate::ocean::AtmosphericWind,
         sun_direction: [f32; 3],
         sun_color: [f32; 3],
@@ -1118,18 +1105,11 @@ impl RainSystem {
                 );
             }
         }
-        let (streak_length, streak_width, fall_speed, spawn_radius, below, above, opacity, splash_size, splash_time) = match self.intensity {
-            RainIntensity::Light => (30.0, 0.68, 1_400.0, 1_000.0, 300.0, 1_050.0, 0.17, 9.0, 0.22),
-            RainIntensity::Rain => (38.0, 0.82, 1_650.0, 1_075.0, 350.0, 1_175.0, 0.21, 11.5, 0.26),
-            RainIntensity::Heavy => (48.0, 0.98, 1_900.0, 1_150.0, 420.0, 1_300.0, 0.24, 14.0, 0.30),
-        };
-        let splash_time = if self.splash_mode == 3 { 0.56 } else { splash_time };
         let dt = if previous_frame_time > 0.0 {
             (frame_time - previous_frame_time).clamp(0.0, 0.05)
         } else {
             1.0 / 120.0
         };
-        let splash_radius = spawn_radius * self.splash_radius_fraction();
         let (collision_uv, collision_width, collision_height) = match &self.occlusion {
             WeatherOcclusionCache::Ready(info) => (
                 [info.min_xz[0], info.min_xz[1], info.inv_extent_xz[0], info.inv_extent_xz[1]],
@@ -1137,42 +1117,48 @@ impl RainSystem {
             ),
             WeatherOcclusionCache::Pending(_) | WeatherOcclusionCache::Building(_) | WeatherOcclusionCache::Unavailable => ([0.0; 4], 0, 0),
         };
-        let camera_xz = [camera.position.x, camera.position.z];
-        let mut camera_delta = self.camera_anchor_xz.map_or([0.0, 0.0], |previous| {
-            [camera_xz[0] - previous[0], camera_xz[1] - previous[1]]
-        });
-        self.camera_anchor_xz = Some(camera_xz);
-        // Teleports should let the normal volume-bounds path reseed at the new
-        // location instead of translating a whole old rain field across the map.
-        if camera_delta[0] * camera_delta[0] + camera_delta[1] * camera_delta[1]
-            > (spawn_radius * 0.5) * (spawn_radius * 0.5)
-        {
-            camera_delta = [0.0, 0.0];
+        let (viewport_width, viewport_height) = viewport;
+        let wind = weather_wind.at(frame_time);
+        let units = crate::ocean::OCEAN_UNITS_PER_METER;
+        let mut centres = [[0.0; 4]; 4];
+        let mut phases = [[0.0; 4]; 4];
+        let pixel = 2.0 * (camera.fov_y_for_viewport(viewport_width, viewport_height) * 0.5).tan()
+            / viewport_height.max(1) as f32;
+        let ponlai = [self.intensity.shader_value(), pixel, units, 0.0];
+        // RainDrops.ts update. All four widths divide 1260 m, so the
+        // accumulated wind can wrap there without shifting any window.
+        if !self.frozen {
+            for (d, v) in self.ponlai_drift.iter_mut().zip(wind) {
+                *d = (*d + 0.8 * v * dt / units).rem_euclid(1260.0);
+            }
+        }
+        let eye = camera.position;
+        let forward = camera.forward();
+        let flat = Vec3::new(forward.x, 0.0, forward.z);
+        // JK maps have no universal sea plane. Anchor the wide windows near local ground.
+        let ground = self.cpu_field().and_then(|f| f.ground_at(eye.x, eye.z))
+            .map_or(eye.y - units, |(y, _)| y.clamp(eye.y - 36.0 * units, eye.y));
+        let reach = if forward.y < -0.02 {
+            ((eye.y - ground) * flat.length() / -forward.y).min(36.0 * units)
+        } else { 36.0 * units };
+        let ahead = eye + flat.normalize_or_zero() * reach;
+        for (i, (width, height, lead)) in [(10., 10., 4.), (30., 30., 12.), (84., 48., 36.), (36., 15., 36.)].into_iter().enumerate() {
+            let centre = if i < 2 { eye + forward * (lead * units) }
+                else { Vec3::new(ahead.x, ground + (height * 0.5 - 8.0) * units, ahead.z) };
+            centres[i] = centre.extend(width * units).to_array();
+            phases[i] = [(self.ponlai_drift[0] / width).fract(), (self.ponlai_drift[1] / width).fract(),
+                frame_time.rem_euclid(10.0 * height) / (10.0 * height), height * units];
         }
         let sim = RainSimUniform {
-            camera_dt: [camera.position.x, camera.position.y, camera.position.z, dt],
-            spawn: [spawn_radius, below, above, fall_speed],
-            // Resolve the same authored weather gust/veer function used by ocean.
-            // rain_sim.wgsl still adds only local spatial turbulence on top.
-            wind_time: {
-                let wind = weather_wind.at(frame_time);
-                [wind[0], wind[1], frame_time, splash_time]
-            },
-            weather: {
-                let weather = weather_wind.sanitize();
-                let angle = weather.direction.to_radians();
-                [
-                    angle.cos() * weather.speed,
-                    angle.sin() * weather.speed,
-                    camera_delta[0],
-                    camera_delta[1],
-                ]
-            },
+            centres,
+            phases,
+            eye: camera.position.extend(frame_time).to_array(),
+            wind: [wind[0], wind[1], dt, 0.0],
             collision_uv,
             contact_grid: self.contact_grid,
             impact: [
-                if self.lake_rain_active() { 1.2 } else { 0.0 },
-                f32::from(self.splash_mode != 0), 0.0, 0.0,
+                if self.water_ripples_active() { 1.2 } else { 0.0 },
+                f32::from(self.splash_mode != 0), ponlai[0], units,
             ],
             counts: [
                 self.particle_count(),
@@ -1183,8 +1169,7 @@ impl RainSystem {
             water_info: [
                 water_boxes.len().min(RAIN_MAX_WATER_VOLUMES) as f32,
                 if self.water_field_enabled && !self.water_field_dirty { 1.0 } else { 0.0 },
-                if self.fast_vertex { 1.0 } else { 0.0 },
-                splash_radius * splash_radius,
+                0.0, 0.0,
             ],
             // The min lanes' spare w carries each volume's outline slot + 1.
             water_min: water_volume_lanes(water_boxes, |v| {
@@ -1213,16 +1198,11 @@ impl RainSystem {
         };
         let to_sun = -Vec3::from_array(sun_direction).normalize_or_zero();
         let render = RainRenderUniform {
+            ponlai,
+            veil: Vec3::new(-0.8 * wind[0], 8.7 * units, -0.8 * wind[1]).normalize().extend(frame_time).to_array(),
             splash_light: to_sun.extend((sun_intensity / 250.0).clamp(0.0, 1.0)).to_array(),
-            appearance: [streak_length, streak_width, opacity, splash_size],
-            splash: [splash_time, splash_radius, viewport_height.max(1) as f32, self.puddle_amount],
             color: [lit.x, lit.y, lit.z, 1.0],
-            look: [
-                self.puddle_scatter,
-                if camera_underwater { 1.0 } else { 0.0 },
-                if self.fast_vertex { 1.0 } else { 0.0 },
-                self.splash_mode as f32,
-            ],
+            look: [f32::from(self.acid()), f32::from(camera_underwater), f32::from(self.fast_vertex), 0.85],
         };
         queue.write_buffer(&self.gpu.render_uniform_buffer, 0, bytemuck::bytes_of(&render));
     }
@@ -1451,8 +1431,8 @@ pub fn create_rain_sim_bind_group(
     collision_view: &wgpu::TextureView,
     water_height_view: &wgpu::TextureView,
     contact_view: &wgpu::TextureView,
-    wind_noise_view: &wgpu::TextureView,
-    wind_noise_sampler: &wgpu::Sampler,
+    visible: &wgpu::Buffer,
+    draws: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA GPU rain simulation bind group"),
@@ -1472,11 +1452,11 @@ pub fn create_rain_sim_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: wgpu::BindingResource::TextureView(wind_noise_view),
+                resource: visible.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: wgpu::BindingResource::Sampler(wind_noise_sampler),
+                resource: draws.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 5,
@@ -1549,7 +1529,7 @@ fn create_rain_gpu_resources(
             velocity_age: [0.0; 4],
             misc: [0.0; 4],
         };
-        RAIN_MAX_PARTICLES as usize
+        (RAIN_MAX_PARTICLES + RAIN_MAX_PARTICLES / 8) as usize
     ];
     let particle_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("JKA GPU rain particle state"),
@@ -1557,21 +1537,21 @@ fn create_rain_gpu_resources(
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::VERTEX,
     });
 
+    // One list for streaks and one for spray. Ripples use the particle buffer tail.
+    let visible = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Rain streak and impact indices"),
+        size: u64::from(RAIN_MAX_PARTICLES) * 2 * 4,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let draws = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Rain streak and impact draw commands"),
+        contents: bytemuck::cast_slice(&[4u32, 0, 0, 0, 6, 0, 0, 0]),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+    });
     let sim_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("JKA GPU rain simulation uniform"),
-        contents: bytemuck::bytes_of(&RainSimUniform {
-            camera_dt: [0.0, 0.0, 0.0, 1.0 / 120.0],
-            spawn: [1_075.0, 350.0, 1_175.0, 1_650.0],
-            wind_time: [0.0, 0.0, 0.0, 0.26],
-            weather: [0.0, 0.0, 0.0, 0.0],
-            collision_uv: [0.0; 4],
-            contact_grid: [0.0; 4],
-            impact: [0.0; 4],
-            counts: [14_000, 0, 0, 3_500],
-            water_info: [0.0; 4],
-            water_min: [[0.0; 4]; RAIN_MAX_WATER_VOLUMES],
-            water_max: [[0.0; 4]; RAIN_MAX_WATER_VOLUMES],
-        }),
+        contents: bytemuck::bytes_of(&RainSimUniform::zeroed()),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
     let water_mask_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1594,8 +1574,8 @@ fn create_rain_gpu_resources(
                 },
                 count: None,
             },
-            filterable_texture_entry_compute(3),
-            filtering_sampler_entry_compute(4),
+            storage_buffer_entry(3, false, wgpu::ShaderStages::COMPUTE),
+            storage_buffer_entry(4, false, wgpu::ShaderStages::COMPUTE),
             uniform_entry(5, wgpu::ShaderStages::COMPUTE),
             unfilterable_texture_entry_compute(6),
             unfilterable_texture_entry_compute(7),
@@ -1622,8 +1602,8 @@ fn create_rain_gpu_resources(
         &collision_view,
         &water_height_view,
         &contact_view,
-        &wind_noise_view,
-        &wind_noise_sampler,
+        &visible,
+        &draws,
     );
     let sim_shader = crate::renderer::slang_source::no_module(device);
     let sim_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1642,13 +1622,7 @@ fn create_rain_gpu_resources(
 
     let render_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("JKA GPU rain render uniform"),
-        contents: bytemuck::bytes_of(&RainRenderUniform {
-            appearance: [18.0, 1.40, 0.21, 11.5],
-            splash: [0.26, 1.0, 1.0, 0.0],
-            color: [0.82, 0.88, 0.94, 1.0],
-            look: [0.0; 4],
-            splash_light: [0.0; 4],
-        }),
+        contents: bytemuck::bytes_of(&RainRenderUniform::zeroed()),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
     let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1656,6 +1630,7 @@ fn create_rain_gpu_resources(
         entries: &[
             storage_buffer_entry(0, true, wgpu::ShaderStages::VERTEX),
             uniform_entry(1, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
+            storage_buffer_entry(2, true, wgpu::ShaderStages::VERTEX),
         ],
     });
     let render_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1670,6 +1645,7 @@ fn create_rain_gpu_resources(
                 binding: 1,
                 resource: render_uniform_buffer.as_entire_binding(),
             },
+            wgpu::BindGroupEntry { binding: 2, resource: visible.as_entire_binding() },
         ],
     });
     let render_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1692,6 +1668,8 @@ fn create_rain_gpu_resources(
         wind_noise_view,
         wind_noise_sampler,
         particle_buffer,
+        visible,
+        draws,
         sim_uniform_buffer,
         water_mask_buffer,
         sim_layout,

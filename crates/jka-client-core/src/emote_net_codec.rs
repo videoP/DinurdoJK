@@ -17,13 +17,11 @@ pub const FISH_ROD_COUNT: u16 = 4;
 pub const FISH_LURE_COUNT: u16 = 4;
 pub const FISH_POWER_LEVELS: u16 = 128;
 pub const FISH_CAST_BASE: u16 = MATCH_BASE_ID - FISH_ROD_COUNT * FISH_LURE_COUNT * FISH_POWER_LEVELS;
-// 5568..6079: a fish on its way to a landed cast, 32 species x 16 sizes. Sent in
-// the aim alone, without a taunt. Not catalog IDs.
-pub const FISH_SPECIES_COUNT: u16 = 32;
+// 5120..6079: 60 species x 16 sizes, sent in the aim alone.
+pub const FISH_SPECIES_COUNT: u16 = 60;
 pub const FISH_SIZE_LEVELS: u16 = 16;
 pub const FISH_APPROACH_BASE: u16 = FISH_CAST_BASE - FISH_SPECIES_COUNT * FISH_SIZE_LEVELS;
-// 5536..5567: this player's line caught the line of client 0..31. Sent in the aim
-// alone, shortly before STOP. Not catalog IDs.
+// 5088..5119: this player's line caught the line of client 0..31.
 pub const FISH_TANGLE_BASE: u16 = FISH_APPROACH_BASE - MATCH_CLIENT_COUNT;
 // 8160..8163: the first fishing build's bobber casts, four strengths. Read only.
 const FISH_CAST_V1_BASE: u16 = 8160;
@@ -56,7 +54,8 @@ pub fn fish_approach_id(species: usize, size: f32) -> Option<u16> {
 
 /// Species and 0..1 size of an approaching fish.
 pub fn fish_approach(id: u16) -> Option<(usize, f32)> {
-    let value = (FISH_APPROACH_BASE..FISH_CAST_BASE).contains(&id).then(|| id - FISH_APPROACH_BASE)?;
+    if !(FISH_APPROACH_BASE..FISH_CAST_BASE).contains(&id) { return None; }
+    let value = id - FISH_APPROACH_BASE;
     Some((usize::from(value / FISH_SIZE_LEVELS), f32::from(value % FISH_SIZE_LEVELS) / f32::from(FISH_SIZE_LEVELS - 1)))
 }
 

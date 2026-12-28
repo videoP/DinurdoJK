@@ -96,10 +96,10 @@ float4 river_hybrid_underside(RiverOut input, float3 graph_normal, RiverFoam foa
         reflected = river_ssr(input.world, reflect(-v, n), dot(input.world - river_view.eye.xyz, river_view.forward.xyz), roughness, input.clip.xy);
     }
     var fill = authored.underwater.rgb;
-    if (authored.underwater_depth.y > 0.5) {
+    if (river_view.up.w > 0.5) {
         // Tidewater: past the traced scene the mirrored ray sees open water.
         let eye_depth = max(input.eye_water.x - river_view.eye.z, 0.0) * 0.01;
-        fill = river_tidewater_inscatter(reflect(-v, n), eye_depth, RIVER_TIDEWATER_FAR);
+        fill = river_tidewater_inscatter(river_tidewater_ambient(), reflect(-v, n), eye_depth, RIVER_TIDEWATER_FAR);
     }
     let environment = reflected.rgb + fill * (1.0 - reflected.a);
     let foam_amount = saturate(foam.opacity);
@@ -167,8 +167,8 @@ float3 river_underwater_ray(float2 uv) {
     + river_view.up.xyz * ndc.y / (river_view.distortion.x * river_view.distortion.y);
 }
 
-// The coast normal of HL2's "effects/water_warp01" overlay (last array layer), as the lakes load it.
-[[vk::binding(8, 5)]] Texture2DArray<float4> source_overlay_normals : register(t8, space5);
+// The normal the underwater shimmer scrolls (last array layer), as the lakes load it.
+[[vk::binding(8, 5)]] Texture2DArray<float4> shimmer_normals : register(t8, space5);
 
 static const float RIVER_TIDEWATER_FAR = 600.0; // metres, Tidewater's own path limit
 static const float RIVER_TIDEWATER_IOR = 1.333;
@@ -189,37 +189,6 @@ float river_submerged_path(float2 uv, float2 size) {
     return end * length(ray);
 }
 
-// Source underwater range fog, as the lakes (source_underwater.slang): 95% at the fog distance, each channel's
-// rate from the fog color.
-float3 river_source_fogged(float2 uv, float2 size) {
-    let scene = textureSampleLevel(scene_color, normal_sampler, uv, 0.0).rgb;
-    let color = authored.underwater.rgb;
-    let t = river_submerged_path(uv, size) / max(authored.underwater.w, 1.0);
-    let peak = max(max(color.r, color.g), max(color.b, 1e-4));
-    let rate = float3(1.0) + 4.0 * (float3(1.0) - saturate(color / peak));
-    return lerp(scene, color, float3(1.0) - exp2(-4.321928 * t * rate));
-}
-
-// HL2 $underwateroverlay Refract: $refractamount .04, $bluramount 1 (four bilinear taps), TextureScroll .1 at 45
-// degrees. The taps fog the scene copy directly instead of reading a power-of-two copy of the fogged frame.
-float3 river_source_view(float2 uv, float2 size) {
-    if (river_view.up.w < 0.5) { return river_source_fogged(uv, size); }
-    uint width, height, layers;
-    source_overlay_normals.GetDimensions(width, height, layers);
-    let bump = uv + float2(0.70710678) * (0.1 * river_view.time.x);
-    let normal = source_overlay_normals.Sample(ninja_wrap, float3(bump, float(layers - 1u)));
-    let coord = uv + (normal.xy * 2.0 - 1.0) * (normal.a * 0.04);
-    let lo = 0.5 / size;
-    let hi = 1.0 - lo;
-    static const float BLUR = 1.0 / 512.0;
-    static const float HALF_BLUR = 0.5 / 512.0;
-    var result = river_source_fogged(clamp(coord - float2(HALF_BLUR), lo, hi), size) * 0.4444444;
-    result += river_source_fogged(clamp(coord + float2(BLUR, -HALF_BLUR), lo, hi), size) * 0.2222222;
-    result += river_source_fogged(clamp(coord + float2(-HALF_BLUR, BLUR), lo, hi), size) * 0.2222222;
-    result += river_source_fogged(clamp(coord + float2(BLUR), lo, hi), size) * 0.1111111;
-    return result;
-}
-
 float3 river_tidewater_lit(float m, float3 sig_t, float eye_depth, float dir_up, float dist) {
     let a = sig_t * eye_depth / m;
     let k = sig_t * (1.0 - dir_up / m);
@@ -229,18 +198,8 @@ float3 river_tidewater_lit(float m, float3 sig_t, float eye_depth, float dir_up,
     return djk_select((e0 - e1) / djk_select(k, float3(1.0), level), e0 * dist, level);
 }
 
-// Tidewater's underwaterComposite medium (Underwater__tidewater_composite.slang): sun and sky light scattered
-// toward the eye along `dist` metres of water, `eye_depth` metres below the surface. The light shafts, torch and
-// drifting snow need the ocean's own resources and are not part of the river.
-float3 river_tidewater_inscatter(float3 dir, float eye_depth, float dist) {
-    let sig_a = river_view.tidewater_absorption.rgb;
-    let sig_s = river_view.tidewater_scattering.rgb;
-    let sig_t = sig_a + sig_s;
-    let toward_sun = -refract(-river_view.sun_direction.xyz, float3(0.0, 0.0, 1.0), 1.0 / RIVER_TIDEWATER_IOR);
-    let mu = max(toward_sun.z, 0.15);
-    let g = 0.85;
-    let phase = (1.0 - g * g) / (4.0 * RIVER_PI) / pow(max(1.0 + g * g - dot(dir, toward_sun) * 2.0 * g, 1e-4), 1.5) * 0.75
-        + 0.25 / (4.0 * RIVER_PI);
+// Sky light on the water over the eye.
+float3 river_tidewater_ambient() {
     float3 sky = float3(0.0);
     if (river_view.sun_illuminance.w > 0.5) {
         sky = river_slw_sky_indirect(env_irradiance(env_map, env_sampler, env, river_slw_render_vector(float3(0.0, 0.0, 1.0))));
@@ -249,13 +208,39 @@ float3 river_tidewater_inscatter(float3 dir, float eye_depth, float dist) {
         sky = river_slw_classic_indirect(textureSampleLevel(ambient_texture, ambient_sampler, at, 0.0),
             textureSampleLevel(directed_texture, ambient_sampler, at, 0.0), float3(0.0, 0.0, 1.0));
     }
+    return sky * RIVER_PI * 0.9;
+}
+
+// Tidewater's underwaterComposite medium (Underwater__tidewater_composite.slang): sun and sky light scattered
+// toward the eye along `dist` metres of water, `eye_depth` metres below the surface. The light shafts, torch and
+// drifting snow need the ocean's own resources and are not part of the river.
+float3 river_tidewater_inscatter(float3 ambient, float3 dir, float eye_depth, float dist) {
+    let sig_a = river_view.tidewater_absorption.rgb;
+    let sig_s = river_view.tidewater_scattering.rgb;
+    let sig_t = sig_a + sig_s;
+    let toward_sun = -refract(-river_view.sun_direction.xyz, float3(0.0, 0.0, 1.0), 1.0 / RIVER_TIDEWATER_IOR);
+    let mu = max(toward_sun.z, 0.15);
+    let g = 0.85;
+    let phase = (1.0 - g * g) / (4.0 * RIVER_PI) / pow(max(1.0 + g * g - dot(dir, toward_sun) * 2.0 * g, 1e-4), 1.5) * 0.75
+        + 0.25 / (4.0 * RIVER_PI);
     let sun = river_view.sun_illuminance.rgb * 0.96;
-    let ambient = sky * RIVER_PI * 0.9;
     let back = sig_s * 0.035;
     let multiple = back * 1.3 / (sig_a + back);
     return sun * (sig_s * phase + multiple * sig_t * (1.0 / RIVER_PI)) * river_tidewater_lit(mu, sig_t, eye_depth, dir.z, dist)
         + ambient * (sig_s * (1.0 / (4.0 * RIVER_PI)) + multiple * sig_t * (1.0 / RIVER_PI))
             * river_tidewater_lit(0.8, sig_t, eye_depth, dir.z, dist);
+}
+
+// The scene at `uv` through the water; w = the shimmer's share there (none in the nearer half of its distance).
+float4 river_tidewater_view(float3 ambient, float2 uv, float2 size, float eye_depth) {
+    let scene = textureSampleLevel(scene_color, normal_sampler, uv, 0.0).rgb;
+    let path = river_submerged_path(uv, size);
+    let dist = min(path * 0.01, RIVER_TIDEWATER_FAR);
+    let sig_t = river_view.tidewater_absorption.rgb + river_view.tidewater_scattering.rgb;
+    let light = river_tidewater_inscatter(ambient, normalize(river_underwater_ray(uv)), eye_depth, dist);
+    let full = river_view.tidewater_scattering.w;
+    let ramp = djk_select(1.0, smoothstep(0.5 * full, max(full, 1e-3), path), full > 0.0);
+    return float4(scene * exp(-sig_t * dist) + light, ramp);
 }
 
 [shader("fragment")]
@@ -272,13 +257,29 @@ float4 fs_submerged(RiverSubmergedOut input) : SV_Target0 {
         let near_surface = 1.0 - smoothstep(0.0, 24.0, eye_depth);
         return float4(lerp(medium, medium * 0.88 + authored.underwater.rgb * 0.12, near_surface), scene.a);
     }
-    if (authored.underwater_depth.y > 0.5) {
-        let dist = min(river_submerged_path(uv, size) * 0.01, RIVER_TIDEWATER_FAR);
-        let sig_t = river_view.tidewater_absorption.rgb + river_view.tidewater_scattering.rgb;
-        let light = river_tidewater_inscatter(normalize(river_underwater_ray(uv)), eye_depth * 0.01, dist);
-        return float4(scene.rgb * exp(-sig_t * dist) + light, scene.a);
-    }
-    return float4(river_source_view(uv, size), scene.a);
+    let ambient = river_tidewater_ambient();
+    let here = river_tidewater_view(ambient, uv, size, eye_depth * 0.01);
+    let strength = river_view.tidewater_absorption.w * here.w;
+    if (strength <= 0.0) { return float4(here.rgb, scene.a); }
+    // The shimmer (ocean/water_medium.slang). The taps look through the water directly instead of reading a small
+    // copy of the finished picture.
+    uint width, height, layers;
+    shimmer_normals.GetDimensions(width, height, layers);
+    let bump = uv + float2(0.70710678) * (0.1 * river_view.time.x);
+    let normal = shimmer_normals.SampleLevel(ninja_wrap, float3(bump, float(layers - 1u)), 0.0);
+    let lo = 0.5 / size;
+    let hi = 1.0 - lo;
+    let coord = clamp(uv + (normal.xy * 2.0 - 1.0) * (normal.a * 0.04 * strength), lo, hi);
+    static const float BLUR = 1.0 / 512.0;
+    static const float HALF_BLUR = 0.5 / 512.0;
+    // Nothing nearer than the shimmer starts is pulled over what is behind it.
+    let sharp = river_tidewater_view(ambient, coord, size, eye_depth * 0.01);
+    if (sharp.w <= 0.0) { return float4(here.rgb, scene.a); }
+    var soft = river_tidewater_view(ambient, clamp(coord - float2(HALF_BLUR), lo, hi), size, eye_depth * 0.01).rgb * 0.4444444;
+    soft += river_tidewater_view(ambient, clamp(coord + float2(BLUR, -HALF_BLUR), lo, hi), size, eye_depth * 0.01).rgb * 0.2222222;
+    soft += river_tidewater_view(ambient, clamp(coord + float2(-HALF_BLUR, BLUR), lo, hi), size, eye_depth * 0.01).rgb * 0.2222222;
+    soft += river_tidewater_view(ambient, clamp(coord + float2(BLUR), lo, hi), size, eye_depth * 0.01).rgb * 0.1111111;
+    return float4(lerp(sharp.rgb, soft, min(strength, 1.0)), scene.a);
 }
 
 // r_riverWire 1: unmasked x-ray overlay of the whole displaced grid,

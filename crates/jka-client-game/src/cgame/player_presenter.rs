@@ -2,7 +2,7 @@
 pub mod source_player;
 pub mod swim_tilt;
 pub mod swing_transition;
-pub use swing_transition::{arm_blend_mode, set_arm_blend_mode, animation_blend_enabled, set_animation_blend, saber_swing_fix, set_saber_swing_fix, jk2_angle_debug, set_jk2_angle_debug};
+pub use swing_transition::{arm_blend_mode, set_arm_blend_mode, jump_blend_fix, set_jump_blend_fix, animation_blend_enabled, set_animation_blend, saber_swing_fix, set_saber_swing_fix, jk2_angle_debug, set_jk2_angle_debug};
 pub mod move_lean;
 pub mod source_vtf;
 pub mod assets;
@@ -36,6 +36,16 @@ pub mod emote_props;
 pub mod emote_effects;
 pub mod emote_taunt;
 pub mod sabers;
+mod force_absorb;
+mod force_boon;
+pub use force_boon::BOON_POWERUPS;
+mod force_protect;
+mod force_rage;
+mod force_grip;
+mod force_vitals;
+pub use force_vitals::ForceReserve;
+mod speed_smear;
+mod speed_trail;
 pub mod state;
 pub mod submission;
 pub mod surface_materials;
@@ -56,7 +66,7 @@ use attachments::WP_MELEE;
 use attachments::{
     body_queue_model1_weapon, reset_remote_player_saber_attachment, update_weapon_attachment,
     DEFAULT_PLAYER_MAXS, DEFAULT_PLAYER_MINS, DEFAULT_SABER_BLADE_LENGTH_MAX, DEFAULT_VIEWHEIGHT,
-    EF_BODYPUSH, EF_JETPACK, FORCE_LEVEL_2, FORCE_LEVEL_3, FP_GRIP, FP_PROTECT, FP_RAGE, FP_SEE,
+    EF_BODYPUSH, EF_JETPACK, FORCE_LEVEL_2, FORCE_LEVEL_3, FP_ABSORB, FP_GRIP, FP_PROTECT, FP_RAGE, FP_SEE, FP_SPEED,
     MAX_CLIENTS, MAX_GRIP_DISTANCE, MAX_SABER_BLADES, PUSH_BONE_NAMES, PW_DISINT_4, TEAM_SPECTATOR,
 };
 pub use attachments::{CosmeticDraw, PlayerFxRequest};
@@ -90,7 +100,7 @@ use pose::{foot_bolts_timed, model_bolt_origin_timed, skin_surface_timed};
 use sabers::state::{EntityPlayerState, SaberBladeLengthKey, SaberBladeLengthState};
 use state::resolve_vehicle_model_request;
 use submission::mesh::{
-    build_lod_gpu_meshes, BodyBake, gpu_bones_with_heat_sources, is_asset_pending, player_model_key,
+    build_lod_gpu_meshes, BodyBake, gpu_bones_with_heat_sources, is_asset_pending,
     sibling_default_skin_qpath, static_model_key, ASSET_PENDING,
 };
 use view::{
@@ -239,6 +249,8 @@ pub struct PlayerPresenter {
     fishing_owner: Option<u16>,
     fishing_hand: Option<SaberGrip>,
     fishing_portrait: bool,
+    /// Replaces the torso pose of `fishing_owner`.
+    fishing_torso: Option<&'static str>,
     fishing_portrait_hand: Option<[f32;3]>,
     remote_fishing_owners:u32,
     remote_fishing_hands: HashMap<u16,(SaberGrip,[f32;3],i32)>,
@@ -338,10 +350,28 @@ pub struct PlayerPresenter {
     saber_team_colors: bool,
     /// TaystJK cg_saberStaffMultiColor (archive, default 0).
     saber_staff_multi_color: bool,
-    /// TaystJK cg_speedTrail default 1; cosmetic only, never affects networking.
-    speed_trail: bool,
-    /// Per-player frame-minus-one/two entity origins; none until consecutive frames.
-    speed_trail_history: HashMap<u16, ([f32; 3], Option<[f32; 3]>, i32)>,
+    /// cg_speedTrail: 0 off, 1 TaystJK afterimages (default), 2 smear. Cosmetic only.
+    speed_trail: i32,
+    /// Per-player frame-minus-one/two origins while Force Speed is active.
+    speed_trail_history: HashMap<u16, speed_trail::SpeedTrail>,
+    speed_smear_history: HashMap<u16, speed_smear::SpeedSmear>,
+    /// cg_forceProtectStyle: 0 stock shader, 1 web, 2 plasma, 3 Dune. Cosmetic only.
+    force_protect_style: i32,
+    protect_shells: HashMap<u16, force_protect::ProtectShell>,
+    /// Shared by the modern Force styles: what is about to end, and who was just hurt.
+    force_vitals: HashMap<u16, force_vitals::ForceVitals>,
+    force_absorb_style: i32,
+    absorbed_force: HashMap<u16, force_absorb::AbsorbedForce>,
+    /// `cg_alwaysShowAbsorb`, and whether this server lets it apply (per frame).
+    always_show_absorb: bool,
+    show_held_absorb: bool,
+    force_rage_style: i32,
+    force_grip_style: i32,
+    rage_pulses: HashMap<u16, force_rage::RagePulse>,
+    rage_flames: Vec<(f32, crate::ninja_fire_debug::PlayerLayer)>,
+    /// cg_forceBoonStyle: 0 the stock shells, 1 Living Force.
+    force_boon_style: i32,
+    boon_fields: HashMap<u16, [force_boon::BoonField; 3]>,
     /// Glow brightness (0..1) of the private-duel shell while the viewer duels.
     duel_shell_gray: Option<f32>,
     /// Cosmetic MD3s bolted to players this frame (drained by the caller).
@@ -438,6 +468,7 @@ pub struct PlayerPresenter {
     hair_physics_mode: u8,
     /// The local player's body. A change rebuilds the cached player models.
     jiggle_remesh: JiggleRemeshTuning,
+    remote_body_customization: crate::ui::settings::video::RemoteBodyCustomization,
     /// Experimental presentation-only cloth on authored cape/cloak/robe surfaces.
     cloth: AsyncClothSystem,
     cloth_weather_wind: Option<crate::ocean::AtmosphericWind>,

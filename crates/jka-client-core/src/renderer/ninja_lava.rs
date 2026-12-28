@@ -29,12 +29,9 @@ use wgpu::util::DeviceExt;
 // Session-only A/B controls (0..1, f32 bits). Zero leaves the upstream material/solver untouched.
 static SLIME_ENABLED: AtomicBool = AtomicBool::new(false);
 static SLIME_ACTIVE: AtomicBool = AtomicBool::new(false);
-static SLIME_BUBBLES: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
 static SLIME_EMISSION: AtomicU32 = AtomicU32::new(0x3eb3_3333); // 0.35
 pub fn slime_enabled() -> bool { SLIME_ENABLED.load(Ordering::Relaxed) }
 pub fn set_slime_enabled(v: bool) { SLIME_ENABLED.store(v, Ordering::Relaxed); }
-pub fn slime_bubbles() -> f32 { load_unit(&SLIME_BUBBLES) }
-pub fn set_slime_bubbles(v: f32) { store_unit(&SLIME_BUBBLES, v); }
 pub fn slime_emission() -> f32 { load_unit(&SLIME_EMISSION) }
 pub fn set_slime_emission(v: f32) { store_unit(&SLIME_EMISSION, v); }
 static SLIME_SOURCE_HINTS: AtomicBool = AtomicBool::new(true);
@@ -48,18 +45,12 @@ pub fn set_slime_color(v: [f32; 3]) { for (slot, value) in SLIME_COLOR.iter().zi
 pub(in crate::renderer) fn replaces_slime() -> bool { SLIME_ACTIVE.load(Ordering::Relaxed) }
 fn active_slot(acid: bool) -> &'static AtomicBool { if acid { &SLIME_ACTIVE } else { &ACTIVE } }
 
-static UPWELLING: AtomicU32 = AtomicU32::new(0);
-static BUBBLES: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
 static CRUST_FLOW: AtomicU32 = AtomicU32::new(0);
 static CRUST_VISCOSITY: AtomicU32 = AtomicU32::new(0);
 fn load_unit(slot: &AtomicU32) -> f32 { f32::from_bits(slot.load(Ordering::Relaxed)) }
 fn store_unit(slot: &AtomicU32, value: f32) {
     slot.store(if value.is_finite() { value.clamp(0.0, 1.0).to_bits() } else { 0 }, Ordering::Relaxed);
 }
-pub fn upwelling() -> f32 { load_unit(&UPWELLING) }
-pub fn set_upwelling(value: f32) { store_unit(&UPWELLING, value) }
-pub fn bubbles() -> f32 { load_unit(&BUBBLES) }
-pub fn set_bubbles(value: f32) { store_unit(&BUBBLES, value) }
 pub use spurt::{enabled as spurt_enabled, set_enabled as set_spurt_enabled,
     debug_mode as spurt_debug_mode, set_debug_mode as set_spurt_debug_mode};
 pub fn crust_flow() -> f32 { load_unit(&CRUST_FLOW) }
@@ -126,7 +117,7 @@ struct ActivityGpu {
     phase_strength: [f32; 4],
 }
 
-fn activity_random(rng: &mut u32) -> f32 {
+pub(super) fn activity_random(rng: &mut u32) -> f32 {
     if *rng == 0 { *rng = 0x7f4a_7c15; }
     *rng ^= *rng << 13;
     *rng ^= *rng >> 17;
@@ -385,7 +376,7 @@ impl NinjaLavaState {
         let t = ((phase - BUBBLE_RUPTURE) / (BUBBLE_COLLAPSED - BUBBLE_RUPTURE)).clamp(0.0, 1.0);
         let collapse = 1.0 - t * t * (3.0 - 2.0 * t);
         let dome = if phase >= BUBBLE_RUPTURE {
-            BUBBLE_DOME_CM * event.scale * bubbles() * collapse / crate::ninja_fire_debug::CM_PER_MAP_UNIT
+            BUBBLE_DOME_CM * event.scale * collapse / crate::ninja_fire_debug::CM_PER_MAP_UNIT
         } else { 0.0 };
         let lift = super::ninja_fire::lava_embers::LIFT_UNITS + dome;
         Some((event.anchor + glam::Vec3::Y * lift,
@@ -414,33 +405,28 @@ impl NinjaLavaState {
         use bytemuck::Zeroable;
         let mut output = [ActivityGpu::zeroed(); ACTIVITY_SLOTS];
         let acid = self.acid;
-        let bubble_strength = if acid { slime_bubbles() } else { bubbles() };
-        let upwell_strength = if acid { bubble_strength * 0.35 } else { upwelling() };
+        // Bubbles run at full strength; the acid upwell is quieter than lava's.
+        let upwell_strength = if acid { 0.35 } else { 1.0 };
         let count = if acid { ACTIVITY_SLOTS } else { LAVA_ACTIVITY_SLOTS };
         let bubble_count = count - 1;
-        if !self.bubble_mode && bubble_strength > 0.0 {
+        if !self.bubble_mode {
             // Stagger the first bubbles.
             for (index, event) in self.activity[..bubble_count].iter_mut().enumerate() {
                 event.next = self.time + index as f64 * if acid { 0.13 } else { 1.4 };
             }
+            self.bubble_mode = true;
         }
-        self.bubble_mode = bubble_strength > 0.0;
         for burst in &mut self.bursts {
-            if burst.is_some_and(|b| self.time - b.start >= BURST_TOTAL_SECONDS || bubble_strength == 0.0) {
+            if burst.is_some_and(|b| self.time - b.start >= BURST_TOTAL_SECONDS) {
                 *burst = None;
             }
-        }
-        if bubble_strength == 0.0 && upwell_strength == 0.0 {
-            self.activity = Default::default();
-            return output;
         }
         // Copies: `pick_vent` borrows the whole state.
         let mut activity = self.activity;
         let mut rng = self.activity_rng;
         for (index, event) in activity[..count].iter_mut().enumerate() {
             let is_upwell = index == bubble_count;
-            let strength = if is_upwell { upwell_strength } else { bubble_strength };
-            if strength <= 0.0 { *event = ActivityEvent::default(); continue; }
+            let strength = if is_upwell { upwell_strength } else { 1.0 };
             if !acid && event.live && !is_upwell && self.bursts[index].is_none() {
                 // The rupture lights a fire pop that outlives the bubble while it drains.
                 let rupture = event.start + event.duration * f64::from(BUBBLE_RUPTURE);
@@ -815,9 +801,8 @@ impl Renderer {
         };
         self.queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&params));
         if !acid && authored {
-            state.spurts.prepare(&self.device, &self.queue, &self.base,
-                self.detail_texture_game.as_deref(), &gpu.layout, target,
-                state.time, &state.bursts, bubbles(), view_proj);
+            state.spurts.prepare(&self.device, &self.queue, &gpu.layout, target,
+                state.time, &state.bursts, view_proj);
         }
         // r_lavaLights 2: area placement and the tile level readback (after this frame's tile).
         if !acid && authored { state.update_lights(&self.device, encoder, camera_position); }

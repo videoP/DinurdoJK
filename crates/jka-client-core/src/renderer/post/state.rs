@@ -249,7 +249,7 @@ impl Renderer {
     pub(in crate::renderer) fn legacy_fog_needs_prepass(&self) -> bool {
         self.weather.fog.legacy_global_fog_active()
             && (self.scene_depth_fog.failed()
-                || self.ocean_enabled
+                || self.ocean_in_world()
                 || !self.live_rivers.is_empty()
                 || crate::renderer::depth_format() != wgpu::TextureFormat::Depth32Float
                 || self.world.as_ref().is_some_and(|world| !world.global_fog_covers_depth))
@@ -375,6 +375,7 @@ impl Renderer {
             Mat4::IDENTITY,
             Mat4::IDENTITY,
             0.0,
+            [0.0; 2],
             [0.0; 4],
             false,
             false,
@@ -390,6 +391,8 @@ impl Renderer {
         prev_view_proj: Mat4,
         motion_prev_view_proj: Mat4,
         motion_blur_scale: f32,
+        // Shutter scale of the model motion vectors, and the longest blur in pixels.
+        object_blur: [f32; 2],
         camera_pos_time: [f32; 4],
         history_valid: bool,
         dof_frame_active: bool,
@@ -560,8 +563,8 @@ impl Renderer {
             legacy_weather: [
                 0.0,
                 self.weather.atmosphere.space_strength(),
-                0.0,
-                0.0,
+                object_blur[0],
+                object_blur[1],
             ],
             snow_haze: [
                 0.0,

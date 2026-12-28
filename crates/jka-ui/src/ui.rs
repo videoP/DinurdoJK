@@ -55,6 +55,8 @@ pub fn append_flag_status_images(images: &mut Vec<String>) {
     hud::jk2_retail::append_flag_status_images(images);
 }
 
+pub use hud::powerups::append_powerup_images;
+
 /// Shared Raven flag media, used by the native JK2 HUD, Siege scoreboard and
 /// broadcast spectator player cards. These are real game shaders, not drawn art.
 pub use hud::jk2_retail::{flag_carrier_icon, flag_status_icon};
@@ -294,6 +296,8 @@ pub enum OverlayMode {
     MapMods,
     /// `/emote`: two-tier relative-mouse wheel for taunts and mod emotes.
     EmoteRadial,
+    /// `/forcewheel`: release-to-pick Force power wheel.
+    ForceRadial,
     /// Searchable map-material remap editor, also linked from Trace.
     ShaderRemap,
     /// Loaded/live jaPRO strafe trails and asynchronous trail-file browser.
@@ -1851,6 +1855,14 @@ pub struct UiHudScore {
     pub offset: [f32; 2],
 }
 
+/// One powerup that the viewed player holds (`cg_drawPowerUpIcons`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiPowerup {
+    pub icon: String,
+    /// None for a carried flag and for anything without an end.
+    pub seconds: Option<i32>,
+}
+
 /// TaystJK `CG_DrawEnemyInfo` upper-right player icon/text and duel health.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiEnemyInfo {
@@ -2043,6 +2055,7 @@ pub struct UiSnapshot {
     pub vehicle_hud: Option<VehicleHudState>,
     pub jk2_flags: Vec<Jk2FlagUi>,
     pub jk2_inventory: Option<Jk2InventoryUi>,
+    pub powerups: Vec<UiPowerup>,
     pub team_overlay: Option<TeamOverlayUi>,
     pub spectator_broadcast: Option<SpectatorBroadcastUi>,
     pub hud_layout: HudLayout,
@@ -2210,6 +2223,7 @@ impl Default for UiSnapshot {
             vehicle_hud: None,
             jk2_flags: Vec::new(),
             jk2_inventory: None,
+            powerups: Vec::new(),
             team_overlay: None,
             spectator_broadcast: None,
             hud_layout: HudLayout::default(),

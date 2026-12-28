@@ -1124,7 +1124,7 @@ impl OceanGpu {
     ) {
         if self.settings.backend == 4 {
             self.prepare_tidewater(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
-                sky_faces, sky_environment, sky_light, cloud, seconds, camera_water_surface, ninja_actors, ninja_load, shore_timer);
+                sky_faces, sky_environment, sky_light, cloud, seconds, camera_water_surface, lake_rain, ninja_actors, ninja_load, shore_timer);
             return;
         }
         if self.settings.backend == 3 {
@@ -2285,11 +2285,13 @@ impl OceanGpu {
         if let Some(lakes) = &self.lakes {
             // Source lake water always refracts the scene color.
             lakes.scene.capture(device, encoder, color, depth);
+            if let Some(mirror) = &lakes.scene.mirror { mirror.encode(encoder); }
             return;
         }
         if let Some(tidewater) = &self.tidewater {
             // Tidewater's opaque copy (SceneRenderer: color and depth before water).
             tidewater.scene.capture(device, encoder, color, depth);
+            if let Some(mirror) = &tidewater.scene.mirror { mirror.encode(encoder); }
             return;
         }
         if let Some(renderer) = self

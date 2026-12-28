@@ -9,6 +9,8 @@ pub struct Settings {
     pub cloud_impostors: bool,
     pub cloud_panorama_size: u32,
     pub cloud_panorama_rays: u32,
+    /// r_ponlaiCloudRefreshPasses: samples per pixel of a wind-driven Ponlai recapture (12 = a still sky's).
+    pub ponlai_motion_cycles: u8,
     /// Wind advection multiplier for cached panoramas.
     pub cloud_panorama_wind: f32,
     /// Parallax layer height, fraction of the cloud deck (0 base, 1 top).
@@ -74,27 +76,29 @@ pub struct Settings {
     /// Display only (bsp_display.slang `mirage_direction`): never recaptures the sky.
     pub ponlai_sun_mirage: f32,
     pub moon_size: f32,
-    /// Ponlai cached sky (upstream Weather/Settings options): 0 clear, 1 fair, 2 cloudy, 3 overcast.
+    /// Ponlai cached sky (upstream Weather/Settings options): 0 clear, 1 fair, 2 cloudy, 3 overcast, 4 rain, 5 storm, 6 fog.
     pub ponlai_weather: u8,
-    /// Native coverage for each weather, clear/fair/cloudy/overcast.
-    pub ponlai_cloud_cover: [f32; 4],
+    /// Indexed by PONLAI_WEATHERS.
+    pub ponlai_cloud_cover: [f32; 7],
     pub ponlai_day_fog: bool,
     pub ponlai_sea_fog: bool,
     pub ponlai_tune: PonlaiTune,
 }
-/// Upstream Ponlai debug tunables per weather (clear, fair, cloudy, overcast). Defaults are
+/// Seven independent cloud profiles. Haze follows the four upstream sky blend rows. Defaults are
 /// the exported look tables (sky-look.json cloudSkies/shadowDensity, haze-look.json skyScale);
 /// the renderer clamps to upstream's tune ranges.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PonlaiTune {
-    pub base: [f32; 4],
-    pub top: [f32; 4],
-    pub kind: [f32; 4],
-    pub spread: [f32; 4],
+    pub density: [f32; 7],
+    pub cirrus: [f32; 7],
+    pub base: [f32; 7],
+    pub top: [f32; 7],
+    pub kind: [f32; 7],
+    pub spread: [f32; 7],
     /// Legacy 45–250 km encoding, with an effective 200 km cap. Preserve existing values below the cap.
-    pub far_fade: [f32; 4],
-    pub horizon_cloud: [f32; 4],
-    pub shadow_density: [f32; 4],
+    pub far_fade: [f32; 7],
+    pub horizon_cloud: [f32; 7],
+    pub shadow_density: [f32; 7],
     pub haze: [f32; 4],
     pub sigma_red: [f32; 4],
     pub sigma_blue: [f32; 4],
@@ -106,13 +110,15 @@ pub struct PonlaiTune {
 impl Default for PonlaiTune {
     fn default() -> Self {
         Self {
-            base: [4000.0, 4000.0, 1500.0, 600.0],
-            top: [9200.0, 9200.0, 4500.0, 3000.0],
-            kind: [1.0, 1.0, 0.9, 0.05],
-            spread: [0.0, 0.0, 0.3, 0.1],
-            far_fade: [1.0, 1.0, 0.0, 0.0],
-            horizon_cloud: [0.25; 4],
-            shadow_density: [1.0; 4],
+            density: [0.8, 0.9, 1.05, 1.6, 2.6, 3.4, 0.85],
+            cirrus: [0.3, 0.3, 0.0, 0.0, 0.0, 0.0, 0.4],
+            base: [4000.0, 4000.0, 1500.0, 600.0, 600.0, 600.0, 600.0],
+            top: [9200.0, 9200.0, 4500.0, 3000.0, 3000.0, 3000.0, 3000.0],
+            kind: [1.0, 1.0, 0.9, 0.05, 0.05, 0.05, 0.05],
+            spread: [0.0, 0.0, 0.3, 0.1, 0.1, 0.1, 0.1],
+            far_fade: [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            horizon_cloud: [0.25; 7],
+            shadow_density: [1.0; 7],
             haze: [0.003, 0.003, 0.0021, 0.00974],
             sigma_red: [1.0, 1.0, 1.42, 1.42],
             sigma_blue: [1.0, 1.0, 0.555, 0.555],
@@ -126,23 +132,27 @@ impl Default for PonlaiTune {
 /// Weathers whose shadow density and haze upstream tunes (cloudy, overcast).
 pub const PONLAI_DECKED: [usize; 2] = [2, 3];
 /// Upstream Weather.ts endpoint coverage, matching the native weather port.
-pub const PONLAI_COVERAGE: [f32; 4] = [0.0, 0.32, 0.67, 0.94];
+pub const PONLAI_COVERAGE: [f32; 7] = [0.0, 0.32, 0.67, 0.94, 1.0, 1.0, 0.75];
+pub const PONLAI_WEATHERS: [&str; 7] = ["Clear", "Fair", "Cloudy", "Overcast", "Rain", "Storm", "Fog"];
 impl PonlaiTune {
-    pub fn draw_distance_km(&self) -> [f32; 4] { self.far_fade.map(|f| (250.0 - 205.0 * f.clamp(0.0, 1.0)).min(200.0)) }
-    pub fn set_draw_distance_km(&mut self, values: [f32; 4]) {
+    pub fn draw_distance_km(&self) -> [f32; 7] { self.far_fade.map(|f| (250.0 - 205.0 * f.clamp(0.0, 1.0)).min(200.0)) }
+    pub fn set_draw_distance_km(&mut self, values: [f32; 7]) {
         self.far_fade = values.map(|km| (250.0 - km.clamp(45.0, 200.0)) / 205.0);
     }
     pub fn sanitize(mut self) -> Self {
         let d = Self::default();
-        for i in 0..4 { if !self.base[i].is_finite() { self.base[i] = d.base[i]; } }
-        for i in 0..4 { if !self.top[i].is_finite() { self.top[i] = d.top[i]; } }
-        for i in 0..4 { if !self.kind[i].is_finite() { self.kind[i] = d.kind[i]; } }
-        for i in 0..4 { if !self.spread[i].is_finite() { self.spread[i] = d.spread[i]; } }
-        for i in 0..4 {
-            self.far_fade[i] = if self.far_fade[i].is_finite() { self.far_fade[i].clamp(0.0, 1.0) } else { d.far_fade[i] };
-            self.horizon_cloud[i] = if self.horizon_cloud[i].is_finite() { self.horizon_cloud[i].clamp(0.0, 1.0) } else { d.horizon_cloud[i] };
+        for i in 0..PONLAI_WEATHERS.len() {
+            let limit = |v: f32, default: f32, lo, hi| if v.is_finite() { v.clamp(lo, hi) } else { default };
+            self.base[i] = limit(self.base[i], d.base[i], 300.0, 6000.0);
+            self.top[i] = limit(self.top[i], d.top[i], 1500.0, 10000.0);
+            self.kind[i] = limit(self.kind[i], d.kind[i], 0.0, 1.0);
+            self.spread[i] = limit(self.spread[i], d.spread[i], 0.0, 1.0);
+            self.density[i] = limit(self.density[i], d.density[i], 0.05, 4.0);
+            self.cirrus[i] = limit(self.cirrus[i], d.cirrus[i], 0.0, 1.0);
+            self.far_fade[i] = limit(self.far_fade[i], d.far_fade[i], 0.0, 1.0);
+            self.horizon_cloud[i] = limit(self.horizon_cloud[i], d.horizon_cloud[i], 0.0, 1.0);
+            self.shadow_density[i] = limit(self.shadow_density[i], d.shadow_density[i], 0.02, 1.0);
         }
-        for i in 0..4 { if !self.shadow_density[i].is_finite() { self.shadow_density[i] = d.shadow_density[i]; } }
         for i in 0..4 { if !self.haze[i].is_finite() { self.haze[i] = d.haze[i]; } }
         for i in 0..4 { if !self.sigma_red[i].is_finite() { self.sigma_red[i] = d.sigma_red[i]; } }
         for i in 0..4 { if !self.sigma_blue[i].is_finite() { self.sigma_blue[i] = d.sigma_blue[i]; } }
@@ -161,6 +171,7 @@ impl Default for Settings {
             cloud_impostors: true,
             cloud_panorama_size: 2048,
             cloud_panorama_rays: 8192,
+            ponlai_motion_cycles: 4,
             cloud_panorama_wind: 1.0,
             cloud_panorama_height: 0.25,
             cloud_debug: 0,
@@ -252,6 +263,7 @@ impl Settings {
         self.cloud_quality = self.cloud_quality.min(4);
         self.cloud_panorama_size = match self.cloud_panorama_size { 1024 | 2048 | 4096 => self.cloud_panorama_size, _ => 2048 };
         self.cloud_panorama_rays = self.cloud_panorama_rays.min(32768) / 64 * 64;
+        self.ponlai_motion_cycles = self.ponlai_motion_cycles.clamp(1, 12);
         self.cloud_debug = self.cloud_debug.min(5);
         limit!(cloud_panorama_wind, 0.0, 4.0);
         limit!(cloud_panorama_height, 0.0, 1.0);
@@ -288,7 +300,7 @@ impl Settings {
         limit!(sun_size, 0.1, 30.0);
         limit!(moon_size, 0.1, 30.0);
         limit!(world_lighting, 0.0, 1.0);
-        self.ponlai_weather = self.ponlai_weather.min(3);
+        self.ponlai_weather = self.ponlai_weather.min(6);
         for (i, cover) in self.ponlai_cloud_cover.iter_mut().enumerate() {
             *cover = if cover.is_finite() && *cover >= 0.0 { cover.min(1.0) } else { PONLAI_COVERAGE[i] };
         }

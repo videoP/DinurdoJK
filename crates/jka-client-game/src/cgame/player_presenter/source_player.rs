@@ -160,7 +160,7 @@ fn ue_surface_lighting(normal_map: Arc<TextureData>) -> SourceMaterialParams {
         rimlight_boost: 0.6,
         rimlight_exponent: 6.0,
         half_lambert: false,
-        volume_bump: false,
+        volume_bump: false, metal_rough: false,
     }
 }
 
@@ -408,7 +408,7 @@ fn resolve_source_material(
                 },
                 rimlight_exponent: phong.rimlight_exponent,
                 half_lambert: parameters.half_lambert,
-                volume_bump: false,
+                volume_bump: false, metal_rough: false,
             });
         }
         return Ok(material);
@@ -555,9 +555,15 @@ fn finish_source_player_model(
     let worn = |surface: usize| worn.get(surface).copied().unwrap_or(false);
     let mut body_shape_binding = None;
     if body_shape_available {
+        use jka_assets::body_shape::procedural::FaceSource;
         let original = rig.native_pivots.clone();
+        let face = match &rig.face {
+            Some(face) => FaceSource::Model(face),
+            None if descriptor.ue_parts.is_empty() => FaceSource::Skeleton,
+            None => FaceSource::Absent,
+        };
         if let Some(pivots) = super::assets::loading::shape_body(
-            &mut rig.glm, &gla, descriptor.female, jiggle_remesh, original.as_deref(), &worn, model_name,
+            &mut rig.glm, &gla, descriptor.female, jiggle_remesh, original.as_deref(), face, &worn, model_name,
         ) {
             body_shape_binding = Some(Arc::new(jka_assets::body_shape::BodyShapeBinding::new(
                 &gla, original.as_deref(), &pivots,

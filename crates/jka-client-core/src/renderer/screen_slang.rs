@@ -13,6 +13,7 @@ macro_rules! slang {
 pub fn compose(source: &str) -> String {
     source
         .replace("#include \"full_compat.slang\"", slang!("bsp/full_compat"))
+        .replace("#include \"tidewater_reef_receiver.slang\"", slang!("effects/tidewater_reef_receiver"))
         // Private in a private build, an identity stub otherwise.
         .replace("// DJK_NINJA_DEMO_FILM", jka_ninja::flame_demo_film_slang())
         .replace("#include \"fullscreen.slang\"", slang!("post_ui/fullscreen"))
@@ -130,6 +131,8 @@ pub enum ScreenShader {
     Reef,
     /// The reef's glow replay tested against the ocean's pre-surface depth copy (group 2).
     ReefGlowCopy,
+    /// The corals' shadow map: the receiver, which reads the map, is not bound.
+    ReefShadow,
     GrassPrepared,
     GrassShadow,
     /// The alpha-tested tuft caster.
@@ -190,8 +193,9 @@ impl ScreenShader {
             // The third group is `ocean::optics::layout`.
             GlassWorld => (slang!("passes/glass_world_generated"), &[CAMERA, SURFACE, &[0, 1, 2, 3, 4, 5, 6, 7], RECEIVER]),
             GlassWorldMask => (slang!("passes/glass_world_generated"), &[CAMERA]),
-            Reef => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]),
-            ReefGlowCopy => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], &[0]]),
+            Reef => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]]),
+            ReefShadow => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7]]),
+            ReefGlowCopy => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &[0]]),
             Grass => (slang!("effects/grass_generated"), &[CAMERA, GRASS, RECEIVER, &[0]]),
             GrassPrepared => (slang!("effects/grass_prepared_generated"), &[CAMERA, GRASS, RECEIVER, &[0]]),
             GrassShadow => (slang!("effects/grass_shadow_generated"), &[&[0], &[0]]),
@@ -212,7 +216,7 @@ impl ScreenShader {
             GroundOccluder => (slang!("passes/ground_occluder"), &[CAMERA]),
             DepthPrepass => (slang!("lighting/depth_prepass"), &[CAMERA, SURFACE, &[0, 1, 2]]),
             ShadowCaster => (slang!("lighting/shadow"), &[&[0], SURFACE]),
-            Rain => (slang!("sky_weather/rain"), &[CAMERA, &[0, 1]]),
+            Rain => (slang!("sky_weather/rain"), &[CAMERA, &[0, 1, 2]]),
             Snow => (slang!("sky_weather/snow"), &[CAMERA, &[0, 1]]),
             WindVisuals => (slang!("sky_weather/wind_visuals"), &[CAMERA, &[0, 1, 2, 3]]),
             Atmosphere => (slang!("sky_weather/atmosphere"), &[CAMERA, &[0]]),

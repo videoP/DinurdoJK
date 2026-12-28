@@ -20,6 +20,12 @@ impl Renderer {
         self.grass_front_to_back_enabled = enabled;
     }
 
+    /// r_ocean is on and this map has water it promotes. A dry map must not
+    /// pay for the setting: nothing there draws or simulates an ocean.
+    pub(in crate::renderer) fn ocean_in_world(&self) -> bool {
+        self.ocean_enabled && self.world.as_ref().is_some_and(|world| !world.ocean_surfaces.is_empty())
+    }
+
     /// Desired promotion becomes effective only with a loaded world and
     /// compatible surface resources. Presentation uniforms use the same decision.
     pub(in crate::renderer) fn ocean_render_ready(&self) -> bool {
@@ -39,11 +45,12 @@ impl Renderer {
         if self.ocean_render_ready() { Status::Ready } else { Status::Compiling }
     }
 
-    /// Lakes sample the Source normal. Decoded only once lakes are selected;
-    /// startup never reads it.
+    /// Lakes and the Tidewater ocean's shimmer sample the Source normal. Decoded only once one is
+    /// selected; startup never reads it.
     fn assign_source_water_normal(&mut self) {
         if self.ocean.is_none() { return; }
-        let view = if self.ocean_settings.backend == 3 {
+        let view = if self.ocean_settings.backend == 3
+            || (self.ocean_settings.backend == 4 && self.ocean_settings.tidewater.shimmer > 0.0) {
             self.source_water_normal_view()
         } else {
             self.source_water_normal.clone().flatten()
@@ -385,12 +392,12 @@ impl OceanVisibility {
     pub(in crate::renderer) fn new(device: &wgpu::Device) -> Self {
         Self {
             query_set: device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("JKA ocean occlusion"),
+                label: Some("JKA occlusion"),
                 ty: wgpu::QueryType::Occlusion,
                 count: OCEAN_VISIBILITY_SLOTS as u32,
             }),
             resolve_buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("JKA ocean occlusion resolve"),
+                label: Some("JKA occlusion resolve"),
                 // wgpu requires a 256-byte aligned destination offset for
                 // resolve_query_set, so each slot gets its own aligned stride
                 // even though a single occlusion result is 8 bytes.
@@ -401,7 +408,7 @@ impl OceanVisibility {
             slots: (0..OCEAN_VISIBILITY_SLOTS)
                 .map(|_| OceanVisibilitySlot {
                     readback_buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("JKA ocean occlusion readback"),
+                        label: Some("JKA occlusion readback"),
                         size: 8,
                         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                         mapped_at_creation: false,
@@ -415,6 +422,9 @@ impl OceanVisibility {
             primed: false,
         }
     }
+
+    /// The last answer was that no sample passed depth. False until an answer exists.
+    pub(in crate::renderer) fn hidden(&self) -> bool { self.primed && self.latest_samples == 0 }
 
     pub(in crate::renderer) fn begin_frame(&mut self, device: &wgpu::Device) {
         if self.slots.iter().any(|slot| slot.pending.is_some()) {

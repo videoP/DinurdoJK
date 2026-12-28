@@ -473,6 +473,9 @@ pub(crate) struct PendingWrites {
     instance_flags: wgt::InstanceFlags,
 }
 
+/// DinurdoJK patch: largest `write_buffer` recorded inline (Vulkan allows 64 KiB).
+const INLINE_WRITE_MAX: u64 = 4096;
+
 impl PendingWrites {
     pub fn new(
         command_encoder: Box<dyn hal::DynCommandEncoder>,
@@ -732,6 +735,22 @@ impl Queue {
             return Ok(());
         };
 
+        // DinurdoJK patch: small Vulkan writes travel in the command buffer.
+        // Upstream creates, maps and destroys a staging buffer for each one.
+        if data_size.get() <= INLINE_WRITE_MAX
+            && self.device.backend() == wgt::Backend::Vulkan
+        {
+            let snatch_guard = self.device.snatchable_lock.read();
+            let mut pending_writes = self.pending_writes.lock();
+            return self.write_buffer_inline(
+                &snatch_guard,
+                &mut pending_writes,
+                buffer,
+                buffer_offset,
+                data,
+            );
+        }
+
         // Platform validation requires that the staging buffer always be
         // freed, even if an error occurs. All paths from here must call
         // `device.pending_writes.consume`.
@@ -865,6 +884,44 @@ impl Queue {
                 side: CopySide::Destination,
             });
         }
+
+        Ok(())
+    }
+
+    /// DinurdoJK patch: [`Self::write_staging_buffer_impl`] without the staging
+    /// buffer, for up to [`INLINE_WRITE_MAX`] bytes on Vulkan.
+    fn write_buffer_inline(
+        &self,
+        snatch_guard: &SnatchGuard,
+        pending_writes: &mut PendingWrites,
+        buffer: Arc<Buffer>,
+        buffer_offset: u64,
+        data: &[u8],
+    ) -> Result<(), QueueWriteError> {
+        let data_size = data.len() as u64;
+        // Checks the 4-byte alignment and the range the hal call relies on.
+        self.validate_write_buffer_impl(&buffer, buffer_offset, data_size)?;
+        let dst_raw = buffer.try_raw(snatch_guard)?;
+
+        let transition = {
+            let mut trackers = self.device.trackers.lock();
+            trackers
+                .buffers
+                .set_single(&buffer, wgt::BufferUses::COPY_DST)
+        };
+        let barrier = transition.map(|pending| pending.into_hal(&buffer, snatch_guard));
+
+        let encoder = pending_writes.activate();
+        unsafe {
+            encoder.transition_buffers(barrier.as_slice());
+            encoder.update_buffer_inline(dst_raw, buffer_offset, data);
+        }
+
+        pending_writes.insert_buffer(&buffer);
+        buffer
+            .initialization_status
+            .write()
+            .drain(buffer_offset..(buffer_offset + data_size));
 
         Ok(())
     }

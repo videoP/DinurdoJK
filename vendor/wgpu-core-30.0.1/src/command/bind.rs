@@ -192,26 +192,29 @@ mod compat {
     #[derive(Debug)]
     pub(super) struct BoundBindGroupLayouts {
         entries: [Entry; hal::MAX_BIND_GROUPS],
-        rebind_start: usize,
+        /// DinurdoJK patch: one bit per group that needs a new bind call.
+        /// Upstream kept only the lowest index and bound every group from
+        /// there on, so changing a texture group also bound the lighting and
+        /// shadow groups after it again. With the pipeline layout unchanged,
+        /// binding one group leaves the others bound on every backend.
+        rebind: u32,
     }
 
     impl BoundBindGroupLayouts {
         pub fn new() -> Self {
             Self {
                 entries: [const { Entry::empty() }; hal::MAX_BIND_GROUPS],
-                rebind_start: 0,
+                rebind: !0,
             }
         }
 
-        /// Takes the start index of the bind group range to be rebound, and clears it.
-        pub fn take_rebind_start_index(&mut self) -> usize {
-            let start = self.rebind_start;
-            self.rebind_start = self.entries.len();
-            start
+        /// Takes the set of bind groups to be rebound (one bit each), and clears it.
+        pub fn take_rebind_mask(&mut self) -> u32 {
+            core::mem::take(&mut self.rebind)
         }
 
         pub fn update_rebind_start_index(&mut self, start_index: usize) {
-            self.rebind_start = self.rebind_start.min(start_index);
+            self.rebind |= !0 << start_index;
         }
 
         pub fn update_expectations(&mut self, expectations: &[Option<Arc<BindGroupLayout>>]) {
@@ -247,7 +250,7 @@ mod compat {
 
         pub fn assign(&mut self, index: usize, value: Arc<BindGroupLayout>) {
             self.entries[index].assigned = Some(value);
-            self.update_rebind_start_index(index);
+            self.rebind |= 1 << index;
         }
 
         pub fn clear(&mut self, index: usize) {
@@ -426,19 +429,19 @@ impl Binder {
         self.manager.clear(index);
     }
 
-    /// Takes the start index of the bind group range to be rebound, and clears it.
-    pub(super) fn take_rebind_start_index(&mut self) -> usize {
-        self.manager.take_rebind_start_index()
+    /// Takes the set of bind groups to be rebound (one bit each), and clears it.
+    pub(super) fn take_rebind_mask(&mut self) -> u32 {
+        self.manager.take_rebind_mask()
     }
 
-    pub(super) fn list_valid_with_start(
+    pub(super) fn list_valid_in_mask(
         &self,
-        start: usize,
+        mask: u32,
     ) -> impl Iterator<Item = (usize, &Arc<BindGroup>, &[wgt::DynamicOffset])> + '_ {
         let payloads = &self.payloads;
         self.manager
             .list_valid()
-            .filter(move |i| *i >= start)
+            .filter(move |i| mask & (1 << *i) != 0)
             .map(move |index| {
                 (
                     index,
@@ -462,7 +465,7 @@ impl Binder {
     pub(super) fn list_valid(
         &self,
     ) -> impl Iterator<Item = (usize, &Arc<BindGroup>, &[wgt::DynamicOffset])> + '_ {
-        self.list_valid_with_start(0)
+        self.list_valid_in_mask(!0)
     }
 
     pub(super) fn check_compatibility<T: Labeled>(

@@ -115,7 +115,7 @@ impl App {
         parent
     }
 
-    /// Shared by the Lighting page and the Sky page's World lighting section.
+    /// Shared by Lighting and Sky.
     pub(super) fn lighting_developer_switch(&self, rows: &mut Rows) {
         rows.switch(act(|app, value| if let Value::Bool(on) = value {
                 app.set_lighting_developer_visible(on);
@@ -136,9 +136,10 @@ impl App {
                 (act(|app, _| app.video_section = VideoSection::Sun).into(), "Sky / time & sun", false),
             ]);
             self.lighting_developer_switch(rows);
+            self.world_lighting_rows(rows, developer);
         }
         if !relit && !self.studio_graphics_native() {
-            rows.note("World lighting is Off (Sky page): relit lamps and GI are unavailable.", Tone::Faint);
+            rows.note("Sky is set to Vanilla. Choose Authored or another source in Sky to enable relit lamps and world GI.", Tone::Faint);
         }
 
         let gi_sources = crate::renderer::effective_gi_sources(mode);

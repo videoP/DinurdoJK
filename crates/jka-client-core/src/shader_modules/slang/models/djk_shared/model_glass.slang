@@ -1,6 +1,8 @@
 // Shared model family: model glass.
 #if DJK_MODEL_SKINNED
 
+// The shield shades per pixel from its per-draw data (model_dune_shield.slang).
+[[vk::binding(1, 2)]] StructuredBuffer<SkinDraw> skin_draws : register(t1, space2);
 [[vk::binding(0, 3)]] Texture2D<float4> glass_scene : register(t0, space3);
 [[vk::binding(1, 3)]] SamplerState glass_sampler : register(s1, space3);
 [[vk::binding(2, 3)]] Texture2D<float4> glass_depth : register(t2, space3);
@@ -66,8 +68,16 @@ uint2 djk_dims_glass_mask() { uint w, h; glass_mask.GetDimensions(w, h); return 
 uint2 djk_dims_glass_scene() { uint w, h; glass_scene.GetDimensions(w, h); return uint2(w, h); }
 uint djk_levels_glass_scene() { uint w, h, mipCount; glass_scene.GetDimensions(0, w, h, mipCount); return mipCount; }
 
+#include "model_dune_shield.slang"
+#include "model_force_boon.slang"
+
 [shader("fragment")]
 float4 fs_glass(VertexOut input) : SV_Target0 {
+    if (input.color.a <= -12.0) { return dune_shade(input); }
+    if (input.color.a <= -10.0) { return boon_shade(input); }
+    if (input.color.a <= -8.0) {
+        return sphere_refraction_shade(input.uv, input.color.rgb, input.predator_local, -input.color.a - 8.0);
+    }
     if (input.color.a <= -6.0) {
         return force_shockwave_shade(input.clip_position, input.uv, input.color.rgb,
             camera.view_proj, camera.camera_pos_time.xyz,

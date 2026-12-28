@@ -128,7 +128,15 @@ impl RippleAtlas {
     }
 
     pub fn enable_rain(&mut self, device: &wgpu::Device) {
-        self.rain.get_or_insert_with(|| crate::lake_rain::RainPipeline::new(device));
+        self.rain.get_or_insert_with(|| crate::lake_rain::RainPipeline::new(device,
+            wgpu::ColorWrites::BLUE | wgpu::ColorWrites::ALPHA));
+    }
+
+    /// BSP materials already read RG as a combined normal offset. Its atlas
+    /// never needs the separate rain channels used by the native water shaders.
+    pub fn enable_vanilla_rain(&mut self, device: &wgpu::Device) {
+        self.rain.get_or_insert_with(|| crate::lake_rain::RainPipeline::new(device,
+            wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN));
     }
 
     pub fn encode_layer(

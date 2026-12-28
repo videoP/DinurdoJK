@@ -5,7 +5,7 @@ use super::capture::Cube;
 use wgpu::util::DeviceExt;
 const SLANG:&str=include_str!("bsp_display.slang");
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub struct Target { pub format:wgpu::TextureFormat,pub samples:u32,pub sdr:bool }
+pub struct Target { pub format:wgpu::TextureFormat,pub samples:u32,pub sdr:bool,pub clouds_only:bool }
 impl Target {
     pub fn supported(self)->bool{use wgpu::TextureFormat as F; if self.sdr {matches!(self.format,F::Rgba8Unorm|F::Bgra8Unorm|F::Rgba8UnormSrgb|F::Bgra8UnormSrgb|F::Rgba16Float)}else{self.format==F::Rgba16Float}}
     fn output_mode(self)->f32{if !self.sdr{0.}else if self.format.is_srgb()||self.format==wgpu::TextureFormat::Rgba16Float{2.}else{1.}}
@@ -89,9 +89,12 @@ impl Display {
         let pl=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Ponlai cached sky"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
         let module=|stage,entry|crate::renderer::world::shader_input::prepare_capsule_stage(device,SLANG,entry,stage,&Default::default(),&[&[0,1,2,3,4,5,6,7,8,9,10,11]],(1,1,1));
         let vs=module(crate::slang_runtime::Stage::Vertex,"sky_mask")?;
-        let fs=module(crate::slang_runtime::Stage::Fragment,"sky_color")?;
+        // Choose the display pipeline independently of the expensive capture.
+        let entry = if target.clouds_only { "cloud_overlay" } else { "sky_color" };
+        let blend = target.clouds_only.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let fs=module(crate::slang_runtime::Stage::Fragment,entry)?;
         let scope=device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("Ponlai cached BSP sky"),layout:Some(&pl),vertex:wgpu::VertexState{module:&vs,entry_point:Some("sky_mask"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<crate::scene::GpuVertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&wgpu::vertex_attr_array![0=>Float32x3]})]},fragment:Some(wgpu::FragmentState{module:&fs,entry_point:Some("sky_color"),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:target.format,blend:None,write_mask:wgpu::ColorWrites::ALL})]}),primitive:wgpu::PrimitiveState{cull_mode:None,..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:crate::renderer::depth_format(),depth_write_enabled:Some(false),depth_compare:Some(wgpu::CompareFunction::GreaterEqual),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:target.samples,..Default::default()},multiview_mask:None,cache:crate::pipeline_cache::get().as_ref()});
+        let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("Ponlai cached BSP sky"),layout:Some(&pl),vertex:wgpu::VertexState{module:&vs,entry_point:Some("sky_mask"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<crate::scene::GpuVertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&wgpu::vertex_attr_array![0=>Float32x3]})]},fragment:Some(wgpu::FragmentState{module:&fs,entry_point:Some(entry),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:target.format,blend,write_mask:if target.clouds_only { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL }})]}),primitive:wgpu::PrimitiveState{cull_mode:None,..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:crate::renderer::depth_format(),depth_write_enabled:Some(false),depth_compare:Some(wgpu::CompareFunction::GreaterEqual),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:target.samples,..Default::default()},multiview_mask:None,cache:crate::pipeline_cache::get().as_ref()});
         if let Some(e)=futures_lite::future::block_on(scope.pop()){return Err(format!("Ponlai cached BSP pipeline: {e}"));}
         let camera=|label|device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some(label),contents:&[0;464],usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST});
         let sampler=device.create_sampler(&wgpu::SamplerDescriptor{label:Some("Ponlai cube sampler"),min_filter:wgpu::FilterMode::Linear,mag_filter:wgpu::FilterMode::Linear,..Default::default()});
@@ -218,13 +221,14 @@ impl Display {
         a
     }
     /// 2^EV of the displayed cube's meter: physical sky radiance to the dome's exposed linear.
-    pub fn sky_exposure(&self)->Option<f32>{self.hdr_exposure}
+    /// None while a new cube's own reading is pending: the last one is the old sky's, up to 2^16 off.
+    pub fn sky_exposure(&self)->Option<f32>{self.hdr_exposure.filter(|_|self.live.is_some()||self.readback.is_none())}
     pub fn key(&self)->Option<&super::capture::CaptureKey>{self.cube.as_ref().map(|c|&c.key)}
     /// Meter and sky always come from the same displayed cube, even during replacement.
     pub fn irradiance(&self)->Option<&wgpu::TextureView>{self.cube.as_ref().map(|c|&c.irradiance)}
     /// The installed cube (its environment source feeds map relighting).
     pub fn cube(&self)->Option<&Cube>{self.cube.as_ref()}
-    pub fn ready(&self,target:Target,blue_water_clouds:bool)->bool{self.groups.is_some()&&self.target==target&&!(blue_water_clouds&&self.has_clouds)&&(self.target.sdr||self.hdr_exposure.is_some())}
+    pub fn ready(&self,target:Target,blue_water_clouds:bool)->bool{self.groups.is_some()&&self.target==target&&(!target.clouds_only||self.has_clouds)&&!(blue_water_clouds&&self.has_clouds)&&(self.target.sdr||self.hdr_exposure.is_some())}
     /// Drive the EV readback. Returns a new reading once: (EV, P the cube was stored at).
     pub fn poll_exposure(&mut self,device:&wgpu::Device)->Option<(f64,i32)>{
         if let Some((buffer,state,stops))=self.readback.as_ref(){
@@ -250,4 +254,4 @@ impl Display {
     }
 }
 
-#[cfg(test)] mod target_tests {use super::*;#[test]fn sdr_and_hdr_target_admission(){use wgpu::TextureFormat as F; for f in [F::Bgra8Unorm,F::Bgra8UnormSrgb,F::Rgba16Float]{let t=Target{format:f,samples:4,sdr:true};assert!(t.supported());assert_eq!(t.output_mode(),if f==F::Bgra8Unorm{1.}else{2.});}assert!(!Target{format:F::Bgra8Unorm,samples:1,sdr:false}.supported());assert_eq!(Target{format:F::Rgba16Float,samples:1,sdr:false}.output_mode(),0.);}}
+#[cfg(test)] mod target_tests {use super::*;#[test]fn sdr_and_hdr_target_admission(){use wgpu::TextureFormat as F; for f in [F::Bgra8Unorm,F::Bgra8UnormSrgb,F::Rgba16Float]{let t=Target{format:f,samples:4,sdr:true,clouds_only:false};assert!(t.supported());assert_eq!(t.output_mode(),if f==F::Bgra8Unorm{1.}else{2.});}assert!(!Target{format:F::Bgra8Unorm,samples:1,sdr:false,clouds_only:true}.supported());assert_eq!(Target{format:F::Rgba16Float,samples:1,sdr:false,clouds_only:true}.output_mode(),0.);}}

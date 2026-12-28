@@ -130,6 +130,14 @@ pub const fn mix_rate_for_khz(khz: u8, _jk2: bool) -> u32 {
     }
 }
 
+pub const UNDERWATER_LOOP: &str = "sound/marine/bubbly_movement_loop__s4-878.ogg";
+
+fn is_local_water_recording(path: &str) -> bool {
+    path.starts_with("sound/japro/water/underwater/")
+        || path.starts_with("sound/japro/water/transitions/")
+        || path == UNDERWATER_LOOP
+}
+
 const MAX_SOUND_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MUSIC_BYTES: usize = 64 * 1024 * 1024;
 /// Seconds for music to fade in/out or change level.
@@ -364,6 +372,39 @@ pub struct SoundDecodeResult {
 impl SoundDecodeJob {
     pub fn from_emote(key: String, bytes: Vec<u8>) -> Self { Self { key: key.to_ascii_lowercase(), bytes } }
     pub fn byte_len(&self) -> usize { self.bytes.len() }
+
+    /// Long mono wildlife recordings are much larger than ordinary one-shots.
+    /// Decode one window on the worker and release it with the voice. A window
+    /// is never registered under the original path in the shared SFX cache.
+    pub fn marine_excerpt(self, variant: u32) -> Result<Arc<RegisteredSound>, String> {
+        if !self.key.starts_with("sound/marine/") || !self.bytes.starts_with(b"OggS") {
+            return Err("expected a marine Ogg recording".into());
+        }
+        let frames = jka_emotes::audio_frame_count(&self.bytes)?;
+        let mut pcm = PcmDecoder::open(Cursor::new(self.bytes), Some("ogg"), true)?;
+        let rate = pcm.sample_rate().get();
+        if pcm.channels().get() != 1 || !(8000..=48000).contains(&rate) {
+            return Err("unsupported marine recording format".into());
+        }
+        let count = frames.min(15 * u64::from(rate));
+        let start = ((frames - count) * u64::from(variant)) >> 32;
+        if start > 0 { pcm.seek_near(start)?; }
+        let mut samples = Vec::with_capacity(count as usize);
+        while samples.len() < count as usize {
+            let Some(sample) = pcm.next_sample()? else { break };
+            if !sample.is_finite() { return Err("non-finite marine recording".into()); }
+            samples.push(sample);
+        }
+        let len = samples.len();
+        let fade = (rate as usize).min(len / 2);
+        for i in 0..fade {
+            let t = i as f32 / fade as f32;
+            let envelope = t * t * (3.0 - 2.0 * t);
+            samples[i] *= envelope;
+            samples[len - 1 - i] *= envelope;
+        }
+        RegisteredSound::from_mono(samples, rate).map(Arc::new).ok_or_else(|| "empty marine recording".into())
+    }
     pub fn decode(self) -> SoundDecodeResult {
         let decoded = decode_asset(&self.key, self.bytes);
         SoundDecodeResult { key: self.key, decoded }
@@ -630,6 +671,12 @@ impl SoundAssets {
             .join(", ")
     }
 
+    /// A window of a long recording is independent of registrations of the full sound.
+    pub fn stage_marine_excerpt(&mut self, path: &str) -> Option<SoundDecodeJob> {
+        if !path.starts_with("sound/marine/") { return None; }
+        Some(SoundDecodeJob { key: path.into(), bytes: self.load_bytes(path).ok()? })
+    }
+
     /// Stage an uncached direct sound for worker decoding. This performs the
     /// VFS/ZIP read on the owning game thread but deliberately leaves WAV/MP3
     /// codec work for a worker. Cached/previously-failed assets return None.
@@ -854,7 +901,7 @@ impl SoundAssets {
     }
 }
 
-/// Apply the existing menu ambience seam treatment to real river recordings
+/// Apply the menu ambience seam treatment to water recordings
 /// once, before they enter the shared PCM cache. This is identical for the
 /// software, Steam Audio and native acoustic playback routes.
 fn prepare_ambient_loop(mut sound: RegisteredSound) -> RegisteredSound {
@@ -876,7 +923,7 @@ fn prepare_ambient_loop(mut sound: RegisteredSound) -> RegisteredSound {
 fn decode_asset(qpath: &str, bytes: Vec<u8>) -> Result<RegisteredSound, String> {
     let mut sound = decode_sound(bytes)?;
     if qpath.starts_with("emotes/") { sound.legacy_asset = false; }
-    Ok(if is_river_loop_qpath(qpath) { prepare_ambient_loop(sound) } else { sound })
+    Ok(if is_river_loop_qpath(qpath) || qpath == UNDERWATER_LOOP { prepare_ambient_loop(sound) } else { sound })
 }
 
 pub(crate) fn decode_sound(bytes: Vec<u8>) -> Result<RegisteredSound, String> {
@@ -3926,7 +3973,7 @@ impl AudioBackend {
             let voice = &self.voices[i];
             if voice.wet_player.is_some() || matches!(voice.request.channel, 8 | 11 | 14) || is_drowning_sound(&voice.request.qpath) ||
                 ((matches!(voice.request.origin, SoundOrigin::Local) || voice.request.entity == self.listener.entity)
-                    && (voice.request.qpath.starts_with("sound/japro/water/underwater/") || voice.request.qpath.starts_with("sound/japro/water/transitions/"))) ||
+                    && is_local_water_recording(&voice.request.qpath)) ||
                 !(matches!(voice.request.origin, SoundOrigin::Entity(_) | SoundOrigin::Fixed(_)) ||
                     ((self.vercidium || self.sauerract) && voice.gains.eal_local_wet.load(Ordering::Relaxed))) { continue; }
             if !self.eal_oneshot_budget_left() { break; }
@@ -4808,8 +4855,7 @@ impl AudioBackend {
         // Preserve Steam Audio's spatial treatment of positional emote music;
         // only its final routing bypasses the underwater gameplay bus.
         let water_recording_local = (matches!(request.origin, SoundOrigin::Local) || request.entity == self.listener.entity)
-            && (request.qpath.starts_with("sound/japro/water/underwater/")
-                || request.qpath.starts_with("sound/japro/water/transitions/"));
+            && is_local_water_recording(&request.qpath);
         let is_dry_voice = matches!(request.channel, 8 | 11 | 14) || water_recording_local
             || is_drowning_sound(&request.qpath);
         let voice_mixer = if is_dry_voice { &self.music_mixer } else { &self.mixer };
@@ -4918,12 +4964,24 @@ impl AudioBackend {
             self.retire(v.player, v.wet_player, &v.gains);
         }
     }
+    pub fn stop_marine_shots(&mut self) {
+        self.stop_water_voices(true);
+    }
     pub fn clear_water_sounds(&mut self) {
+        self.stop_water_voices(false);
+    }
+    fn stop_water_voices(&mut self, marine_shots_only: bool) {
         let mut i = 0;
         while i < self.voices.len() {
             let qpath = self.voices[i].request.qpath.as_str();
             // River loops and drips share the folder but belong to the river mixer.
-            if qpath.starts_with("sound/japro/water/") && !is_river_loop_qpath(qpath) && !RIVER_DRIP_PATHS.contains(&qpath) {
+            let stop = if marine_shots_only {
+                qpath.starts_with("sound/marine/") && self.voices[i].loop_start.is_none()
+            } else {
+                qpath.starts_with("sound/marine/") || (qpath.starts_with("sound/japro/water/")
+                    && !is_river_loop_qpath(qpath) && !RIVER_DRIP_PATHS.contains(&qpath))
+            };
+            if stop {
                 let v = self.voices.remove(i);
                 self.retire(v.player, v.wet_player, &v.gains);
             } else { i += 1; }

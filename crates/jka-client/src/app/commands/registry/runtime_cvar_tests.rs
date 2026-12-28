@@ -305,10 +305,8 @@ fn lake_promotion_switches_live_and_round_trips_without_overwriting_ocean() {
     assert_eq!(app.video.reflection_quality,crate::ui::ReflectionQuality::Off);
     app.set_console_cvar("r_lakeRefraction","0.02").unwrap();
     app.set_console_cvar("r_lakeOpaqueDepth","12.5").unwrap();
-    app.set_console_cvar("r_lakeShimmer","0.5").unwrap();
-    app.set_console_cvar("r_lakeShimmerDistance","45").unwrap();
-    assert_eq!(app.video.ocean_settings.lake.shimmer,0.5);
-    assert_eq!(app.video.ocean_settings.lake.shimmer_distance,45.0);
+    app.set_console_cvar("r_underwaterEffects","0").unwrap();
+    assert_eq!(app.video.ocean_settings.underwater_effects,crate::ocean::water_medium::VANILLA);
     app.set_console_cvar("r_lakeWake","0.6").unwrap();
     assert_eq!(app.video.ocean_settings.lake.wake_strength,0.6);
     assert_eq!(app.video.ocean_settings.lake.opaque_depth,12.5);
@@ -336,6 +334,7 @@ fn lake_promotion_switches_live_and_round_trips_without_overwriting_ocean() {
     assert!(saved.ocean);
     assert_eq!(saved.ocean_settings.backend,3);
     assert_eq!(saved.ocean_settings.lake,app.video.ocean_settings.lake);
+    assert_eq!(saved.ocean_settings.underwater_effects,crate::ocean::water_medium::VANILLA);
     app.set_console_cvar("r_oceanType","3").unwrap();
     assert_eq!(app.video.ocean_settings.blue_water_waves,ocean.blue_water_waves);
     assert_eq!(app.video.ocean_settings.hybrid_transparency,ocean.hybrid_transparency);

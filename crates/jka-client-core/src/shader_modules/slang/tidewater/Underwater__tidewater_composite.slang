@@ -6,6 +6,8 @@
 [[vk::binding(17,1)]] Texture2D<float4> twPostSkyAtlas;
 [[vk::binding(18,1)]] ConstantBuffer<TwSkyEnvironment> twPostSkyEnv;
 #include "djk_shared/tw_post_sky.slang"
+#include "djk_shared/tw_underwater_tonemap.slang"
+#include "djk_shared/tw_dive_lamp.slang"
 [[vk::binding(14,1)]] Texture2D<float4> underwaterMediumTex;
 [[vk::binding(15,1)]] Texture2D<float4> underwaterShaftTex;
 // Exact integration: define TW_POST_SCENE_CALLBACK and supply PostFX-equivalent function.
@@ -75,7 +77,7 @@ float4 underwaterComposite(float2 uv, float2 pixel, float3 skyIrradiance) {
 	let tBand = clamp( lineDist / bandW, 0.0, 1.0 );
 	let bendPx = tBand * sqrt( max( 1.0 - tBand * tBand, 0.0 ) ) * bandW * 0.8;
 	let uvB = uv - float2(0.0, lineDir * bendPx / float( mSize.y ));
-	let base = postSceneSample( uvB );
+	var base = postSceneSample( uvB );
 
 	var result = base;
 
@@ -85,7 +87,7 @@ float4 underwaterComposite(float2 uv, float2 pixel, float3 skyIrradiance) {
 		let vz = underwaterViewZ( d );
 		let ray = underwaterViewRay( uv );
 		// the water between the eye and the lens is clipped away: the medium starts at the lens
-		let dist = max( min( length( ray * ( - vz ) ), 600.0 ) - underwaterParams.lensDistance * length( ray ), 0.0 );
+		let clearDist = max( min( length( ray * ( - vz ) ), 600.0 ) - underwaterParams.lensDistance * length( ray ), 0.0 );
 		let dir = underwaterWorldDir( uv );
 
 		let st = waterQueryCameraState();
@@ -93,6 +95,27 @@ float4 underwaterComposite(float2 uv, float2 pixel, float3 skyIrradiance) {
 		let sigA = frame.waterAbsorption;
 		let sigS = frame.waterScattering;
 		let sigT = sigA + sigS;
+
+		// DinurdoJK: the quarter resolution march (Underwater__shafts), resolved over time: x = light shafts,
+		// y = drifting haze, both relative to the even water below. Four bilinear taps smooth what noise is
+		// left, weighted by how close their view distance is.
+		var march = (float2)(0.0);
+		if ( underwaterParams.hasShafts > 0.5 ) {
+			let texel = 1.0 / (float2)(twDimensions(underwaterShaftTex));
+			var acc = (float2)(0.0);
+			var wSum = 1e-6;
+			for ( var k = 0; k < 4; k++ ) {
+				let o = float2( float( k % 2 ) * 2.0 - 1.0, float( k / 2 ) * 2.0 - 1.0 );
+				let sm = underwaterShaftTex.SampleLevel( smpLinearClamp, uv + o * texel, 0.0 );
+				let rel = abs( sm.w - clearDist ) / max( clearDist, 0.5 );
+				let wt = 1.0 / pow2( rel * 10.0 + 1.0 ) + 1e-5;
+				acc += sm.xy * wt;
+				wSum += wt;
+			}
+			march = acc / wSum;
+		}
+		let cloudy = march.y * underwaterParams.murk;
+		let dist = clearDist * clamp( 1.0 + cloudy * 0.8, 0.4, 1.8 );
 
 		let Ls = - refract( - frame.sunDir, float3(0.0, 1.0, 0.0), 1.0 / UW_IOR ); // toward the sun, underwater
 		let mu = max( Ls.y, 0.15 );
@@ -110,40 +133,41 @@ float4 underwaterComposite(float2 uv, float2 pixel, float3 skyIrradiance) {
 
 		let bb = sigS * 0.035;
 		let msAlb = bb * 1.3 / ( sigA + bb );
-		let inSun = sunE * ( sigS * phase + msAlb * sigT * ( 1.0 / PI ) ) * _uwLit( mu, sigT, zc, dir.y, dist );
-		let inAmb = ambE * ( sigS * ( 1.0 / ( 4.0 * PI ) ) + msAlb * sigT * ( 1.0 / PI ) ) * _uwLit( 0.8, sigT, zc, dir.y, dist );
+		var inSun = sunE * ( sigS * phase + msAlb * sigT * ( 1.0 / PI ) ) * _uwLit( mu, sigT, zc, dir.y, dist );
+		var inAmb = ambE * ( sigS * ( 1.0 / ( 4.0 * PI ) ) + msAlb * sigT * ( 1.0 / PI ) ) * _uwLit( 0.8, sigT, zc, dir.y, dist );
 
-		// caustic light shafts and the torch beam: the half resolution march (underwaterShafts), depth-aware
-		// upsampled (bilinear weights times the view distance similarity)
-		var extra = (float3)(0.0);
-		if ( underwaterParams.hasShafts > 0.5 ) {
-			let ls = (int2)(twDimensions(underwaterShaftTex));
-			let pa = uv * (float2)(ls) - 0.5;
-			let q0 = floor( pa );
-			let fr = pa - q0;
-			var acc = (float3)(0.0);
-			var wSum = 1e-6;
-			for ( var k = 0; k < 4; k++ ) {
-				let o = int2(k & 1, k >> 1u);
-				let sm = underwaterShaftTex.Load(int3(clamp( (int2)(q0) + o, (int2)(0), ls - 1 ), 0));
-				let wb = twSelect( 1.0 - fr.x, fr.x, o.x == 1 ) * twSelect( 1.0 - fr.y, fr.y, o.y == 1 );
-				let rel = abs( sm.w - dist ) / max( dist, 0.5 );
-				let wt = wb / pow2( rel * 10.0 + 1.0 ) + 1e-5;
-				acc += sm.rgb * wt;
-				wSum += wt;
+		// haze is brighter as well as thicker, also where the water already hides everything
+		let glow = clamp( 1.0 + cloudy * 0.7, 0.3, 2.0 );
+		inSun *= glow;
+		inAmb *= glow;
+		// The shafts, by upstream's scale (Underwater.js:255). The march gives their contrast against evenly lit
+		// water, so the dark gaps between beams count as well, down to half of the even light. The added 0.03 keeps
+		// beams visible from the side; upstream's lobe shows them only towards the sun.
+		let beams = max( march.x * underwaterParams.shafts * 2.5, -0.5 );
+		let extra = sunE * sigS * ( phase + 0.03 ) * _uwLit( mu, sigT, zc, dir.y, min( clearDist, UW_MARCH_M ) ) * beams;
+
+		// DinurdoJK: the dive lamp with dynamic lights off brightens the picture, before the water's fog
+		if ( underwaterParams.lampPos[0].w > 0.0 ) {
+			let lampAt = underwaterParams.camPos + dir * min( length( ray * ( - vz ) ), 600.0 );
+			var gain = (float3)(1.0);
+			for ( var i = 0; i < 4; i++ ) {
+				if ( underwaterParams.lampPos[i].w <= 0.0 ) { break; }
+				gain += twDiveLampOverlay( underwaterParams.lampPos[i], underwaterParams.lampDir[i], underwaterParams.lampColor[i], lampAt, sigT );
 			}
-			extra = acc / wSum;
+			base *= gain;
 		}
 
 		let T = exp( - sigT * dist );
 		// r_tidewaterFrozen: everything below lit through the slush (the water's own shader undoes it for the cover)
-		result = ( base * T + inSun + inAmb + extra ) * underwaterParams.iceLight;
+		result = max( base * T + inSun + inAmb + extra, (float3)(0.0) ) * underwaterParams.iceLight;
+		if ( underwaterParams.tonemap > 0.0 ) { result = lerp( result, twUnderwaterTonemap( result ), underwaterParams.tonemap ); }
 	}
 
 	// meniscus contact line and bright rim
 	let line = smoothstep( 2.0, 0.0, lineDist );
 	let rim = smoothstep( bandW, bandW * 0.4, lineDist ) * smoothstep( 0.5, 2.5, lineDist );
 	let withLine = result * ( 1.0 - line * 0.55 ) + rim * 0.15 * ( skyIrradiance * 2.5 + frame.sunColor * 0.02 );
+	if ( under && underwaterParams.dither > 0.5 ) { return float4(underwaterDither( withLine, pixel ), 1.0); }
 	return float4(withLine, 1.0);
 }
 

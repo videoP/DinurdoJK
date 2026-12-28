@@ -2537,10 +2537,12 @@ pub(in crate::scene) fn prepare_internal(
             &mut river_plans, &batches, &pvs_batches, &legacy_dlight_triangle_surfaces,
         );
     }
-    let coastal_bathymetry = if options.ocean {
-        crate::ocean::bathymetry::start(Arc::clone(&bsp), &vertices, &batches, &pvs_batches,
-            map_hash, root, game)
-    } else { None };
+    let (coastal_bathymetry, stock_fish_water) = if options.ocean {
+        (crate::ocean::bathymetry::start(Arc::clone(&bsp), &vertices, &batches, &pvs_batches,
+            map_hash, root, game), None)
+    } else {
+        (None, crate::ocean::bathymetry::stock_fish_water(&bsp, &vertices, &batches, &pvs_batches))
+    };
 
     let baked_sun_encoding = crate::scene::source::baked_sun_encoding(&bsp, &used_shader_names, &library);
     let static_glow_grid_gains = crate::scene::glow_estimate::lightgrid_gains(bsp.light_grid.as_ref(),
@@ -2551,6 +2553,7 @@ pub(in crate::scene) fn prepare_internal(
         patch_draws,
         inline_patch_draws,
         coastal_bathymetry,
+        stock_fish_water,
         world_flares,
         shader_library: library,
         shader_vfs: Some((assets.index_token(), assets.jk2_version())),

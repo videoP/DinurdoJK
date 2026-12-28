@@ -654,6 +654,7 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
         patch_draws: Vec::new(),
         inline_patch_draws: Vec::new(),
         coastal_bathymetry: None,
+        stock_fish_water: None,
         world_flares: Vec::new(),
         shader_library: library,
         shader_vfs: None,

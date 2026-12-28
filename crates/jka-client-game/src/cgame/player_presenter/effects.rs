@@ -7,13 +7,13 @@ use crate::cgame::player_presenter::{
     BLOB_SHADOW_DROID_RADIUS, BLOB_SHADOW_MAXS, BLOB_SHADOW_MINS, BLOB_SHADOW_RADIUS, CLASS_REMOTE,
     CLASS_SEEKER, DEFAULT_PLAYER_MAXS, DEFAULT_PLAYER_MINS, DEFAULT_VIEWHEIGHT, EF2_SHIP_DEATH,
     EF_BODYPUSH, EF_DEAD, EF_DISINTEGRATION, EF_NODRAW, EF_TELEPORT_BIT, ET_NPC, ET_PLAYER, FORCE_LEVEL_2,
-    FORCE_LEVEL_3, FP_GRIP, FP_PROTECT, FP_RAGE, MASK_PLAYERSOLID, MAX_GRIP_DISTANCE,
+    FORCE_LEVEL_3, FP_ABSORB, FP_GRIP, FP_PROTECT, FP_RAGE, MASK_PLAYERSOLID, MAX_GRIP_DISTANCE,
     PUSH_BONE_NAMES, PW_CLOAKED, PW_DISINT_4, TEAM_SPECTATOR,
 };
 use jka_movement::TraceWorld;
 
 // Keep the cinematic visual's decay independent of the short network marker.
-const FORCE_SHOCKWAVE_LIFETIME_MS: i32 = 720;
+pub(super) const FORCE_SHOCKWAVE_LIFETIME_MS: i32 = 720;
 
 // This distinguishes the acting caster's hand from a player's hit reaction.
 fn force_shockwave_eligible(modern: bool, casting: bool, trailing: bool, body_pushed: bool) -> bool {
@@ -22,7 +22,7 @@ fn force_shockwave_eligible(modern: bool, casting: bool, trailing: bool, body_pu
 
 // Audio-shaped cinematic envelope; all geometry/time control lives on the
 // caster so a 3D wave remains coherent as its hand follows the animation.
-fn force_shockwave_motion(elapsed: i32, pull: bool) -> [f32; 4] {
+pub(super) fn force_shockwave_motion(elapsed: i32, pull: bool) -> [f32; 4] {
     let t = (elapsed as f32 / FORCE_SHOCKWAVE_LIFETIME_MS as f32).clamp(0.0, 1.0);
     let burst = 1.0 - (1.0 - t).powf(3.4);
     let wave = if pull { 1.0 - burst } else { burst };
@@ -81,7 +81,7 @@ impl PlayerPresenter {
         torso_angles: [f32; 3],
         third_person: bool,
         current_time: i32,
-    ) -> Result<(), String> {
+    ) -> Result<Option<super::force_grip::GripHand>, String> {
         let state = &entity.state;
         let pass = state.field_i32("activeForcePass").unwrap_or(0);
         let vehicle = state.field_i32("NPC_class").unwrap_or(0) == crate::cgame::CLASS_VEHICLE;
@@ -153,19 +153,21 @@ impl PlayerPresenter {
                 && current_time.saturating_sub(fx.start) < FORCE_SHOCKWAVE_LIFETIME_MS
         });
         if force_shockwave_eligible(modern, casting, trailing, body_pushed) {
-            if let Some(origin) = model_bolt_origin_timed(
-                &mut self.perf,
-                model,
-                pose,
-                axis,
-                render_origin,
-                "*l_hand",
+            if let Some(hand) = super::model_bolt_matrix_timed(
+                &mut self.perf, &model.glm, &model.gla, pose, "*l_hand",
             )? {
+                let origin = transform_jka_model_point(
+                    [hand[0][3], hand[1][3], hand[2][3]], axis, render_origin,
+                );
                 let gripping =
                     state.field_i32("forcePowersActive").unwrap_or(0) & (1 << FP_GRIP) != 0;
                 if gripping && third_person && casting {
-                    self.fx_requests.push(PlayerFxRequest::GripPuffs { origin });
-                    self.fx_requests.push(PlayerFxRequest::GripPuffs { origin });
+                    if self.force_grip_style <= 1 {
+                        self.queue_grip_puffs(origin);
+                    }
+                    if self.force_grip_style != 0 {
+                        return Ok(Some(super::force_grip::GripHand { origin, hand }));
+                    }
                 } else if !gripping {
                     if self.japro.render_to_texture_fx != 0 {
                         self.queue_force_refraction(entity, origin, current_time, casting);
@@ -177,7 +179,12 @@ impl PlayerPresenter {
         } else {
             self.force_refractions.remove(&entity.number);
         }
-        Ok(())
+        Ok(None)
+    }
+
+    pub(super) fn queue_grip_puffs(&mut self, origin: [f32; 3]) {
+        self.fx_requests.push(PlayerFxRequest::GripPuffs { origin });
+        self.fx_requests.push(PlayerFxRequest::GripPuffs { origin });
     }
 
     fn queue_force_refraction(&mut self, entity: &PresentedEntity, origin: [f32; 3], now: i32, casting: bool) {
@@ -243,7 +250,7 @@ impl PlayerPresenter {
         let state = &entity.state;
         let active = state.field_i32("forcePowersActive").unwrap_or(0);
         let mut shells = Vec::new();
-        if active & (1 << FP_RAGE) != 0 {
+        if active & (1 << FP_RAGE) != 0 && self.force_rage_style == 0 {
             // rand() & 1 every rendered frame (not a quantized tick) between the
             // two electric shaders; folding in the entity number decorrelates
             // simultaneous ragers the way independent rand() calls would.
@@ -277,7 +284,7 @@ impl PlayerPresenter {
                 shells.push(("powerups/forceshell", [gray, gray, gray, 1.0], false, false));
             }
         }
-        if active & (1 << FP_PROTECT) != 0 {
+        if active & (1 << FP_PROTECT) != 0 && self.force_protect_style == 0 {
             shells.push((
                 "gfx/misc/forceprotect",
                 [0.0, 128.0 / 255.0, 0.0, 254.0 / 255.0],
@@ -285,18 +292,24 @@ impl PlayerPresenter {
                 false,
             ));
         }
+        let absorbing = matches!(
+            self.team_power.get(&entity.number), Some(&(until, 3)) if until > current_time);
+        // TaystJK cg_alwaysShowAbsorb: the shell stays for as long as the power is on.
+        let held = self.show_held_absorb && active & (1 << FP_ABSORB) != 0;
+        // The modern styles draw both cases in append_absorb_shell.
+        if self.force_absorb_style == 0 && (absorbing || held) {
+            // Legacy Absorb uses the blue playerShieldDamage shell.
+            shells.push((
+                "gfx/misc/personalshield",
+                [0.0, 0.0, 1.0, 254.0 / 255.0],
+                false,
+                false,
+            ));
+        }
         if let Some(&(until, kind)) = self.team_power.get(&entity.number) {
             let remaining = until - current_time;
             if remaining > 0 {
-                if kind == 3 {
-                    // Absorb: blue playerShieldDamage shell.
-                    shells.push((
-                        "gfx/misc/personalshield",
-                        [0.0, 0.0, 1.0, 254.0 / 255.0],
-                        false,
-                        false,
-                    ));
-                } else {
+                if kind != 3 {
                     let rgb = match kind {
                         1 => [0.0, 1.0, 0.0], // heal
                         0 => [0.0, 0.0, 1.0], // regen

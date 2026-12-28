@@ -1,27 +1,27 @@
-//! Authored reef fish and Tidewater's generated open-water life, with persistent BSP water habitats.
+//! Authored reef fish and marine wildlife, with persistent BSP water habitats.
 use glam::{Mat4, Quat, Vec3};
 use std::sync::{Arc, mpsc};
-use wgpu::util::DeviceExt;
-use crate::slang_runtime::Stage;
 use crate::ocean::{OCEAN_UNITS_PER_METER as U, OceanSurface, upstream_coast::Source};
+use super::ninja_blood::submerged_ink::InkClouds;
 use population::{DRIFT, Habitat, HabitatKey, MAX_FISH, Population};
 
-// Models below this index are Tidewater's procedural ones (meshes.bin); the rest are the authored reef fish.
-const AUTHORED: usize = 21;
-const PROCEDURAL_KINDS: usize = AUTHORED * 4;
-const KINDS: usize = PROCEDURAL_KINDS + authored::FISH * authored::LODS;
+const INK_SPEED: f32 = 0.45; // body lengths per second of flight from a player
+/// Casters this near the eye reach the shadow map's window; the shadow is followed this far below them (metres).
+const SHADOW_REACH: f32 = 34.0;
+const SHADOW_DROP: f32 = 25.0;
+const KINDS: usize = authored::TOTAL * authored::LODS;
 const TAU: f32 = std::f32::consts::TAU;
-// The steering weights and max_speed are upstream's; schools now follow set paths and do not use them.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct Species {
     name: &'static str, model: usize, mode: &'static str,
     length: [f32;2], band: [f32;2], depth: [f32;2], freq: [f32;2],
-    cruise: f32, max_speed: f32, burst: f32, accel: f32, sep: f32, nbr: f32,
-    w_sep: f32, w_ali: f32, w_coh: f32, w_goal: f32, flee: f32, home_radius: f32,
-    amp: f32, ceiling: f32, min_depth: f32,
+    cruise: f32, burst: f32, accel: f32, sep: f32,
+    flee: f32, home_radius: f32,
+    ceiling: f32, min_depth: f32,
 }
+mod acoustics;
 mod authored;
+mod decal;
 pub mod models;
 mod population;
 pub mod species;
@@ -38,76 +38,68 @@ pub struct FishClaim {
     /// Furthest a fish may come from and the length wanted, in metres.
     pub reach: f32,
     pub length: f32,
+    /// Where a spear has just passed, in render units: takes the first fish in its way instead of calling one.
+    /// `names` still applies; `point`, `reach` and `length` do not.
+    pub strike: Option<[[f32; 3]; 2]>,
 }
 pub use jka_render_core::draw::FishPick;
+/// The closest approach of segment `a`-`b` to segment `c`-`d`: how far along the first (0..1), and the distance.
+fn segment_gap(a:Vec3,b:Vec3,c:Vec3,d:Vec3)->(f32,f32) {
+    let (u,v,w)=(b-a,d-c,a-c);
+    let (uu,uv,vv,uw,vw)=(u.dot(u).max(1e-6),u.dot(v),v.dot(v).max(1e-6),u.dot(w),v.dot(w));
+    let det=uu*vv-uv*uv;
+    let s=if det>1e-4*uu*vv {((uv*vw-vv*uw)/det).clamp(0.0,1.0)} else {0.0};
+    let t=((uv*s+vw)/vv).clamp(0.0,1.0);
+    let s=((uv*t-uw)/uu).clamp(0.0,1.0);
+    (s,(a+u*s).distance(c+v*t))
+}
 /// What the schools react to this frame.
 pub(super) struct Life<'a> {
     /// The server's `sv_serverid`; None while unknown.
     pub seed: Option<u32>,
     /// Presented server time in seconds.
     pub time: f64,
+    /// Significant wave height of the drawn water (m); 0 for flat water.
+    pub wave_height: f32,
+    /// `r_picmip` of the loaded world; the packs outlive maps, so a change reads them again.
+    pub picmip: u32,
     /// Players the fish flee from.
     pub scare: &'a [Vec3],
     pub claims: &'a [FishClaim],
+    /// The way the sun shines under water; None without fish shadows.
+    pub sunlight: Option<Vec3>,
+    /// The sun's part of the light at a point, for shadows laid over the scene (`decal.rs`); None in Tidewater,
+    /// whose receivers know it.
+    pub sun_share: Option<&'a dyn Fn(Vec3) -> f32>,
 }
 #[repr(C)]
 #[derive(Clone,Copy,bytemuck::Pod,bytemuck::Zeroable)]
-struct Instance { pos:[f32;4], q:[f32;4], swim:[f32;4], fade:[f32;4] }
+struct Instance { pos:[f32;4], q:[f32;4], swim:[f32;4], fade:[f32;4], motion:[f32;4] }
 #[repr(C)]
 #[derive(Clone,Copy,bytemuck::Pod,bytemuck::Zeroable)]
 struct Frame { vp:[[f32;4];4], eye:[f32;4], sun:[f32;4], light:[f32;4] }
-struct Mesh { vertex:wgpu::Buffer,index:wgpu::Buffer,count:u32 }
-struct Gpu { meshes:Vec<Mesh>, instances:wgpu::Buffer, frame:wgpu::Buffer, bind:wgpu::BindGroup,
-    pipeline:wgpu::RenderPipeline, wire:Option<wgpu::RenderPipeline>, layout:wgpu::PipelineLayout, vertex:wgpu::ShaderModule, capacity:usize, key:(wgpu::TextureFormat,u32) }
+struct Gpu { instances:wgpu::Buffer, capacity:usize }
 impl Gpu {
-    fn new(device:&wgpu::Device, format:wgpu::TextureFormat, samples:u32, capacity:usize)->Self {
-        let bytes=include_bytes!("meshes.bin");
-        assert_eq!(&bytes[..4],b"TWF1");
-        let mut at=4;
-        let read=|at:&mut usize|{let n=u32::from_le_bytes(bytes[*at..*at+4].try_into().unwrap());*at+=4;n};
-        assert_eq!(read(&mut at) as usize,PROCEDURAL_KINDS);
-        let mut meshes=Vec::with_capacity(PROCEDURAL_KINDS);
-        for _ in 0..PROCEDURAL_KINDS {
-            let nv=read(&mut at) as usize; let ni=read(&mut at);
-            let end=at+nv*40;
-            let vertex=device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("Tidewater fish mesh"),contents:&bytes[at..end],usage:wgpu::BufferUsages::VERTEX});
-            at=end; let end=at+ni as usize*4;
-            let index=device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some("Tidewater fish indices"),contents:&bytes[at..end],usage:wgpu::BufferUsages::INDEX});
-            at=end;meshes.push(Mesh{vertex,index,count:ni});
-        }
-        let buffer=|label,size,usage|device.create_buffer(&wgpu::BufferDescriptor{label:Some(label),size,usage,mapped_at_creation:false});
-        let instances=buffer("Marine fish instances",(capacity*std::mem::size_of::<Instance>()) as u64,wgpu::BufferUsages::VERTEX|wgpu::BufferUsages::COPY_DST);
-        let frame=buffer("Marine fish frame",std::mem::size_of::<Frame>() as u64,wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST);
-        let layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("Marine fish frame"),entries:&[wgpu::BindGroupLayoutEntry{binding:0,visibility:wgpu::ShaderStages::VERTEX_FRAGMENT,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:None},count:None}]});
-        let bind=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Marine fish frame"),layout:&layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:frame.as_entire_binding()}]});
-        let pl=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Marine fish"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
-        let vertex=Self::shader(device,"vs",Stage::Vertex);
-        let pipeline=Self::pipeline(device,&pl,&vertex,format,samples,false);
-        Self{meshes,instances,frame,bind,pipeline,wire:None,layout:pl,vertex,capacity,key:(format,samples)}
-    }
-    fn shader(device:&wgpu::Device,entry:&str,stage:Stage)->wgpu::ShaderModule {
-        super::compile_host_slang(device,include_str!("fish.slang"),entry,stage)
-            .unwrap_or_else(|error| panic!("fish shader {entry}: {error}"))
-    }
-    fn pipeline(device:&wgpu::Device,layout:&wgpu::PipelineLayout,vertex:&wgpu::ShaderModule,format:wgpu::TextureFormat,samples:u32,wire:bool)->wgpu::RenderPipeline {
-        const V:[wgpu::VertexAttribute;3]=wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x4];
-        const I:[wgpu::VertexAttribute;4]=wgpu::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4,6=>Float32x4];
-        let entry=if wire {"fs_wire"} else {"fs"};
-        let fragment=Self::shader(device,entry,Stage::Fragment);
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("Tidewater procedural fish"),layout:Some(layout),vertex:wgpu::VertexState{module:vertex,entry_point:Some("vs"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:40,step_mode:wgpu::VertexStepMode::Vertex,attributes:&V}),Some(wgpu::VertexBufferLayout{array_stride:64,step_mode:wgpu::VertexStepMode::Instance,attributes:&I})]},fragment:Some(wgpu::FragmentState{module:&fragment,entry_point:Some(entry),compilation_options:Default::default(),targets:&[Some(format.into())]}),primitive:wgpu::PrimitiveState{cull_mode:None,polygon_mode:if wire {wgpu::PolygonMode::Line}else{wgpu::PolygonMode::Fill},..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:super::depth_format(),depth_write_enabled:Some(!wire),depth_compare:Some(if wire {wgpu::CompareFunction::Always} else {super::camera_depth_compare()}),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:samples,..Default::default()},multiview_mask:None,cache:crate::pipeline_cache::get().as_ref()})
-    }
-    fn ensure_wire(&mut self, device:&wgpu::Device) {
-        if self.wire.is_none() && device.features().contains(wgpu::Features::POLYGON_MODE_LINE) {
-            self.wire=Some(Self::pipeline(device,&self.layout,&self.vertex,self.key.0,self.key.1,true));
-        }
+    fn new(device:&wgpu::Device,capacity:usize)->Self {
+        let instances=device.create_buffer(&wgpu::BufferDescriptor{label:Some("Marine fish instances"),
+            size:(capacity*std::mem::size_of::<Instance>()) as u64,
+            usage:wgpu::BufferUsages::VERTEX|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+        Self{instances,capacity}
     }
 }
 #[derive(Default)]
 pub(super) struct MarineFish {
     source:Option<Arc<Source>>, pending:Option<(Arc<Source>,usize,mpsc::Receiver<Result<Vec<Population>,String>>)>,
     populations:Vec<Population>, failed:Vec<usize>,
-    gpu:Option<Gpu>, draws:Vec<(usize,u32,u32)>, upload:Vec<Instance>,
-    wire_enabled:bool, authored:Reef, seed:u32, frame:u32,
+    gpu:Option<Gpu>, draws:Vec<(usize,u32,u32)>, casters:Vec<(usize,Instance)>, shadow_draws:Vec<(usize,u32,u32)>, upload:Vec<Instance>,
+    wire_enabled:bool, packs:[Reef;3], picmip:u32, seed:u32, frame:u32,
+    /// Surf depth (m) the populations were seeded for.
+    swell:f32,
+    sounds: acoustics::Sounds,
+    ink: Option<Box<InkClouds>>,
+    decal: decal::ShadowDecal,
+    /// Water plane of the nearest caster, and its distance.
+    caster_plane: Option<(f32,f32)>,
     /// Fish out of their schools: claim, population, fish.
     taken:Vec<(u64,usize,usize)>, answered:Vec<u64>, picks:Vec<FishPick>,
 }
@@ -116,9 +108,17 @@ pub(super) struct MarineFish {
 enum Reef { #[default] Idle, Loading(mpsc::Receiver<Result<authored::Files,String>>), Ready(Box<authored::Authored>), Missing }
 impl MarineFish {
     pub(super) fn clear(&mut self) {
+        self.sounds=Default::default();
         self.source=None; self.pending=None; self.populations.clear(); self.failed.clear(); self.taken.clear(); self.pause();
     }
-    pub(super) fn pause(&mut self) { self.draws.clear(); }
+    pub(super) fn pause(&mut self) {
+        self.draws.clear();
+        self.shadow_draws.clear();
+        self.decal=Default::default();
+        self.sounds.pending=None;
+        if let Some(ink) = &mut self.ink { ink.clear(); }
+    }
+    pub(super) fn take_call(&mut self) -> Option<jka_render_core::draw::MarineSound> { self.sounds.pending.take() }
     pub(super) fn take_picks(&mut self)->Vec<FishPick> { std::mem::take(&mut self.picks) }
     /// Sends the nearest suitable fish to each new lure and returns those whose claim has ended.
     fn answer(&mut self,claims:&[FishClaim],density:f32,time:f64) {
@@ -126,11 +126,50 @@ impl MarineFish {
         self.taken.retain(|t|claims.iter().any(|c|c.id==t.0));
         for claim in claims {
             if self.answered.contains(&claim.id) {continue;}
+            if let Some([from,to])=claim.strike {
+                // Asked again every frame until something is hit.
+                if let Some((population,fish,pick))=self.strike(claim,Vec3::from_array(from),Vec3::from_array(to),density,time) {
+                    self.answered.push(claim.id);
+                    self.taken.push((claim.id,population,fish));self.picks.push(pick);
+                }
+                continue;
+            }
             self.answered.push(claim.id);
             if let Some((population,fish,pick))=self.pick(claim,density,time) {
                 self.taken.push((claim.id,population,fish));self.picks.push(pick);
             }
         }
+    }
+    /// The first fish between two points, each a capsule along the way it swims.
+    fn strike(&self,claim:&FishClaim,from:Vec3,to:Vec3,density:f32,time:f64)->Option<(usize,usize,FishPick)> {
+        let mut best:Option<(f32,(usize,usize,FishPick))>=None;
+        let (middle,reach)=((from+to)*0.5,from.distance(to)*0.5);
+        for (pi,p) in self.populations.iter().enumerate() {
+            if !p.near(middle) {continue;}
+            for (gi,g) in p.groups[..p.enabled_groups(density)].iter().enumerate() {
+                let sp=SPECIES[g.sp];
+                if !claim.names.contains(&sp.name)||!matches!(self.packs[authored::pack_index(sp.model)],Reef::Ready(_)) {continue;}
+                let s=p.clock(gi,time);
+                let away=g.home+p.centre(g,s)-middle;
+                if away.x.hypot(away.z)>reach+(DRIFT+sp.length[1])*U+g.spread*1.5 {continue;}
+                for i in g.first..g.end {
+                    if self.taken.iter().any(|t|(t.1,t.2)==(pi,i)) {continue;}
+                    let mut f=p.fish[i];
+                    if g.seen!=self.frame {f.drift=Vec3::ZERO;f.rush=Vec3::ZERO;}
+                    let base=p.at(g,&f,s);let point=p.displaced(gi,&f,base);
+                    let size=f.length*U;
+                    if point.distance_squared(middle)>(reach+size).powi(2) {continue;}
+                    let velocity=(p.at(g,&f,s+0.1)-base)*10.0+f.rush;
+                    let ahead=velocity.try_normalize().or(f.heading.try_normalize()).unwrap_or(Vec3::Z);
+                    let (along,gap)=segment_gap(from,to,point-ahead*size*0.38,point+ahead*size*0.38);
+                    // A little wider than the body, or the smallest fish could not be hit at all.
+                    if gap>size*0.16+0.09*U||best.as_ref().is_some_and(|b|b.0<=along) {continue;}
+                    best=Some((along,(pi,i,FishPick{id:claim.id,species:sp.name,point:point.to_array(),
+                        velocity:(ahead*velocity.length().max(0.01*U)).to_array(),length:f.length})));
+                }
+            }
+        }
+        best.map(|b|b.1)
     }
     fn pick(&self,claim:&FishClaim,density:f32,time:f64)->Option<(usize,usize,FishPick)> {
         let lure=Vec3::from_array(claim.point);
@@ -140,7 +179,7 @@ impl MarineFish {
             if !p.near(lure)||lure.y>plane+U||lure.y<plane-80.0*U {continue;}
             for (gi,g) in p.groups[..p.enabled_groups(density)].iter().enumerate() {
                 let sp=SPECIES[g.sp];
-                if !claim.names.contains(&sp.name)||(sp.model>=AUTHORED&&!matches!(self.authored,Reef::Ready(_))) {continue;}
+                if !claim.names.contains(&sp.name)||!matches!(self.packs[authored::pack_index(sp.model)],Reef::Ready(_)) {continue;}
                 let s=p.clock(gi,time);
                 let away=g.home+p.centre(g,s)-lure;
                 if away.x.hypot(away.z)>(claim.reach+DRIFT)*U+g.spread*1.5 {continue;}
@@ -152,36 +191,54 @@ impl MarineFish {
                     let base=p.at(g,&f,s);let point=p.displaced(gi,&f,base);
                     let distance=point.distance(lure);
                     if distance>claim.reach*U {continue;}
+                    // A juvenile catch must not make an adult disappear and shrink at the lure.
+                    if sp.model>=authored::ORIGINAL && f.length>claim.length*1.5 {continue;}
                     let score=distance*(1.0+0.5*(f.length/claim.length.max(0.01)).ln().abs());
                     if best.as_ref().is_some_and(|b|b.0<=score)||!p.open_to(point,lure,sp,f.length) {continue;}
                     let velocity=(p.at(g,&f,s+0.1)-base)*10.0+f.rush;
-                    best=Some((score,(pi,i,FishPick{id:claim.id,point:point.to_array(),velocity:velocity.to_array(),length:f.length})));
+                    best=Some((score,(pi,i,FishPick{id:claim.id,species:sp.name,point:point.to_array(),velocity:velocity.to_array(),length:f.length})));
                 }
             }
         }
         best.map(|b|b.1)
     }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prepare(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, source:Option<&Arc<Source>>, surfaces:&[OceanSurface], eye:Vec3, vp:Mat4, height:u32, dt:f32, sun:crate::scene::DirectionalSun, format:wgpu::TextureFormat,samples:u32,wire:bool,density:f32,life:Life<'_>,assets:(&std::path::Path,Option<&std::path::Path>)) {
-        self.draws.clear();self.wire_enabled=wire;
+    pub(super) fn prepare(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, source:Option<&Arc<Source>>, surfaces:&[OceanSurface], eye:Vec3, vp:Mat4, height:u32, dt:f32, sun:crate::scene::DirectionalSun, format:wgpu::TextureFormat,samples:u32,wire:bool,density:f32,life:Life<'_>,assets:(&std::path::Path,Option<&std::path::Path>),receiver:&crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding) {
+        self.draws.clear();self.shadow_draws.clear();self.casters.clear();self.caster_plane=None;self.wire_enabled=wire;
         let Some(source)=source else{self.clear();return};
         if life.seed.is_some_and(|seed|seed!=self.seed) {self.clear();self.seed=life.seed.unwrap_or(0);}
         let same=self.source.as_ref().is_some_and(|s|Arc::ptr_eq(s,source));
         if !same {self.clear();self.source=Some(Arc::clone(source));}
-        match &self.authored {
-            Reef::Idle=>self.authored=Reef::Loading(authored::load(assets.0.to_path_buf(),assets.1.map(|p|p.to_path_buf()))),
+        // Where fish may spawn depends on the sea state: seed again when it changes. Quarter-metre steps.
+        let swell=(crate::ocean::reef::Settings::surf_depth(life.wave_height)*4.0).ceil()/4.0;
+        if swell!=self.swell {self.swell=swell;self.populations.clear();self.failed.clear();self.taken.clear();}
+        if life.picmip!=self.picmip {self.picmip=life.picmip;self.packs=Default::default();}
+        // Stagger uploads to bound staging memory. Existing schools become
+        // available independently even if one of the new packs is missing.
+        if let Some(index)=self.packs.iter().position(|r|matches!(r,Reef::Idle|Reef::Loading(_))) {
+        let pack=authored::PACKS[index];
+        match &self.packs[index] {
+            Reef::Idle=>self.packs[index]=Reef::Loading(authored::load(pack,assets.0.to_path_buf(),assets.1.map(|p|p.to_path_buf()))),
             Reef::Loading(rx)=>match rx.try_recv() {
-                Ok(Ok(files))=>self.authored=Reef::Ready(Box::new(authored::Authored::new(device,queue,files))),
-                Ok(Err(error))=>{eprintln!("Reef fish: {error}; not drawn");self.authored=Reef::Missing;}
-                Err(mpsc::TryRecvError::Disconnected)=>{eprintln!("Reef fish: loader stopped; not drawn");self.authored=Reef::Missing;}
+                Ok(Ok(mut files)) => {
+                    if let Some(alpha) = files.ink.take() {
+                        self.ink = Some(Box::new(InkClouds::new(device, queue, &alpha)));
+                    }
+                    self.packs[index] = Reef::Ready(Box::new(authored::Authored::new(device,queue,files,self.picmip)));
+                }
+                Ok(Err(error))=>{eprintln!("Reef fish: {error}; not drawn");self.packs[index]=Reef::Missing;}
+                Err(mpsc::TryRecvError::Disconnected)=>{eprintln!("Reef fish: loader stopped; not drawn");self.packs[index]=Reef::Missing;}
                 Err(mpsc::TryRecvError::Empty)=>{}
             },
             Reef::Ready(_)|Reef::Missing=>{}
         }
+        }
         let completed=self.pending.as_ref().and_then(|(_,_,rx)|match rx.try_recv(){Ok(v)=>Some(v),Err(mpsc::TryRecvError::Disconnected)=>Some(Err("worker disconnected".into())),Err(mpsc::TryRecvError::Empty)=>None});
         if let Some(result)=completed {
             let (src,slot,_)=self.pending.take().unwrap();
-            if Arc::ptr_eq(&src,source) {
+            // A habitat seeded for an earlier sea state is dropped and requested again.
+            let stale=result.as_ref().is_ok_and(|tiles|tiles.first().is_some_and(|p|p.habitat.swell!=self.swell));
+            if Arc::ptr_eq(&src,source) && !stale {
                 match result {Ok(tiles)=>{eprintln!("Marine fish habitat {slot}: {} fish at 1x, {} at 4x, {} tiles",tiles.iter().map(|p|p.enabled_count(1.0)).sum::<usize>(),tiles.iter().map(|p|p.enabled_count(4.0)).sum::<usize>(),tiles.len());self.populations.extend(tiles);},Err(e)=>{self.failed.push(slot);eprintln!("Marine fish habitat unavailable: {e}");}}
             }
         }
@@ -196,9 +253,9 @@ impl MarineFish {
             }).min_by(|a,b|a.2.total_cmp(&b.2));
             if let Some((slot,s,_))=nearest {
                 if let Some(key)=HabitatKey::new(slot,s) {
-                    let src=Arc::clone(source);let (tx,rx)=mpsc::channel();let seed=self.seed;
+                    let src=Arc::clone(source);let (tx,rx)=mpsc::channel();let seed=self.seed;let swell=self.swell;
                     match std::thread::Builder::new().name("marine-fish-habitat".into()).spawn(move||{
-                        let result=src.marine_fish_bed(slot,key.plane,key.origin,key.size,key.cell).map(|bed|Population::tiles(Habitat{key,bed},seed));let _=tx.send(result);
+                        let result=src.marine_fish_bed(slot,key.plane,key.origin,key.size,key.cell).map(|bed|Population::tiles(Habitat{key,bed,swell},seed));let _=tx.send(result);
                     }) {Ok(_)=>self.pending=Some((Arc::clone(source),slot,rx)),Err(e)=>{self.failed.push(slot);eprintln!("Marine fish habitat worker: {e}");}}
                 }else{self.failed.push(slot);}
             }
@@ -209,28 +266,54 @@ impl MarineFish {
         let mut batches:[Vec<Instance>;KINDS]=std::array::from_fn(|_|Vec::new());
         let rows=vp.transpose();
         let planes=[rows.w_axis+rows.x_axis,rows.w_axis-rows.x_axis,rows.w_axis+rows.y_axis,rows.w_axis-rows.y_axis,rows.z_axis,rows.w_axis-rows.z_axis];
+        let mut nearby = self.sounds.scan(life.time);
         let px_scale=rows.y_axis.truncate().length()*height as f32*0.5;
         for (pi,p) in self.populations.iter_mut().enumerate().filter(|(_,p)|p.near(eye)) {for gi in 0..p.enabled_groups(density) {
             let g=&p.groups[gi];let sp=SPECIES[g.sp];
-            let rig=match (&self.authored,sp.model.checked_sub(AUTHORED)) {(_,None)=>None,(Reef::Ready(a),Some(i))=>Some((i,a.fish[i])),_=>continue};
+            let pack=authored::pack_index(sp.model);
+            let Reef::Ready(a)=&self.packs[pack] else {continue};
+            let layer=sp.model-authored::PACKS[pack].first;
+            let rig=&a.fish[layer];
             let s=p.clock(gi,life.time);
             let away=g.home+p.centre(g,s)-eye;
             if away.x.hypot(away.z)>(45.0+sp.length[1]+DRIFT)*U+g.spread*1.5 {continue;}
             let fresh=g.seen.wrapping_add(1)!=self.frame;
+            let mut sun_share=None;
             p.groups[gi].seen=self.frame;
             for i in p.groups[gi].first..p.groups[gi].end {
-            let (base,at)=p.advance(gi,i,s,dt,life.scare,fresh);
+            let (base,at,escape)=p.advance(gi,i,s,dt,life.scare,fresh);
             if self.taken.iter().any(|t|(t.1,t.2)==(pi,i)) {p.fish[i].shown=0.0;continue;}
             p.fish[i].shown=(p.fish[i].shown+dt*0.5).min(1.0);
             let length=p.fish[i].length;
             let dist=at.distance(eye);if dist>(45.0+length)*U{continue;}
+            if escape && acoustics::ink_cue(sp.name).is_some() {
+                if let Some(ink) = &mut self.ink {
+                    ink.emit((pi, i), life.time, at, p.fish[i].rush, length, p.habitat.key.plane);
+                }
+            }
+            // Hear animals behind the listener too. Only sample velocity for close movement.
+            if let Some(scan) = &mut nearby {
+                let plane = p.habitat.key.plane;
+                if dist < 32.0*U && eye.y < plane + 3.0*U {
+                    scan.consider(sp, &p.fish[i], at, dist/U, (plane-at.y)/U, eye.y < plane,
+                        || p.velocity(gi,i,s,base)/U);
+                }
+            }
             let r=0.7*length*U;
-            if planes.iter().any(|plane|plane.dot(at.extend(1.0)) < -r*plane.truncate().length()){continue;}
+            let outside=|plane:&glam::Vec4,at:Vec3|plane.dot(at.extend(1.0)) < -r*plane.truncate().length();
+            let seen=!planes.iter().any(|plane|outside(plane,at));
+            // A fish out of view still matters when its shadow falls into it.
+            let casts=dist<SHADOW_REACH*U && life.sunlight.is_some_and(|sun| {
+                let end=at+sun*SHADOW_DROP*U;
+                seen || !planes.iter().any(|plane|outside(plane,at)&&outside(plane,end))
+            });
+            if !seen && !casts {continue;}
             let pixels=length*U*px_scale/dist.max(0.1*U);
             if pixels<1.2{continue;}
             let lod=if pixels>=320.0{0}else if pixels>=80.0{1}else if pixels>=22.0{2}else{3};
             let velocity=p.velocity(gi,i,s,base);
             let beats=p.beats(gi,i,life.time,s);
+            let resting=sp.mode=="glide" && p.clock(gi,life.time+0.1)==s && p.fish[i].rush.length_squared()<0.01;
             let f=&mut p.fish[i];
             let ahead=velocity.normalize_or_zero();
             let dir=if ahead!=Vec3::ZERO{ahead}else if f.heading!=Vec3::ZERO{f.heading}else{Vec3::Z};
@@ -240,17 +323,26 @@ impl MarineFish {
                 f.bend=(f.bend+(turn-f.bend)*(1.0-(-dt*6.7).exp())).clamp(-0.3,0.3);
             }
             f.heading=dir;
+            let (main,other,blend)=rig.motion(f,dir.y,resting,dt);
             let f=*f;
             let yaw=dir.x.atan2(dir.z);let pitch=-dir.y.clamp(-1.0,1.0).asin();
             let q=Quat::from_rotation_y(yaw)*Quat::from_rotation_x(pitch);
-            let phase=beats.rem_euclid(1.0) as f32*TAU;
-            let mut instance=Instance{pos:[at.x,at.y,at.z,length],q:q.to_array(),swim:[phase,sp.amp,f.bend,sp.model as f32+f.seed],fade:[1.0,0.0,0.0,0.0]};
-            if let Some((layer,rig))=rig {
-                let clip=(beats/f64::from(authored::LOOP_SECONDS)).rem_euclid(1.0) as f32;
-                instance.swim=[clip,rig.first_matrix as f32,f.bend,layer as f32];instance.fade[2]=rig.joints as f32;
-            }
+            let phase=|clip:authored::Clip|(beats/f64::from(clip.seconds)).rem_euclid(1.0) as f32;
+            let mut instance=Instance{pos:[at.x,at.y,at.z,length],q:q.to_array(),
+                swim:[phase(main),main.first_matrix as f32,f.bend,layer as f32],
+                fade:[1.0,0.0,rig.joints as f32,main.frames as f32],
+                motion:[phase(other),other.first_matrix as f32,other.frames as f32,blend]};
             let smooth=|v:f32|{let t=v.clamp(0.0,1.0);t*t*(3.0-2.0*t)};
             let kind=sp.model*4+lod;
+            // One light sample does for a school. Without sun there is no shadow.
+            let strength=if !casts {0.0} else {life.sun_share.map_or(1.0,|share|*sun_share.get_or_insert_with(||share(at)))};
+            if strength>0.02 {
+                let mut caster=instance;caster.fade[0]=smooth(f.shown)*strength;
+                if life.sun_share.is_some() {caster.fade[1]=p.habitat.bed_below(at);}
+                if self.caster_plane.is_none_or(|(_,nearest)|dist<nearest) {self.caster_plane=Some((p.habitat.key.plane,dist));}
+                self.casters.push((sp.model*4+(lod+1).min(3),caster));
+            }
+            if !seen {continue;}
             if dist>40.5*U || f.shown<1.0 {
                 instance.fade[0]=(1.0-smooth((dist/U-40.5)/(45.0+length-40.5)))*smooth(f.shown);
                 batches[kind].push(instance);
@@ -262,35 +354,83 @@ impl MarineFish {
             } else {batches[kind].push(instance);}
             }
         }}
-        self.upload.clear();for (kind,b) in batches.iter().enumerate(){if !b.is_empty(){let start=self.upload.len() as u32;self.upload.extend_from_slice(b);self.draws.push((kind,start,self.upload.len() as u32));}}
-        if self.upload.is_empty(){return;}
-        if self.gpu.as_ref().is_none_or(|g|g.key!=(format,samples)){self.gpu=Some(Gpu::new(device,format,samples,MAX_FISH*2));}
-        let g=self.gpu.as_mut().unwrap();
-        if self.upload.len()>g.capacity {
-            g.capacity=self.upload.len().next_power_of_two();
-            g.instances=device.create_buffer(&wgpu::BufferDescriptor{label:Some("Marine fish instances"),size:(g.capacity*std::mem::size_of::<Instance>()) as u64,usage:wgpu::BufferUsages::VERTEX|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+        if let Some(scan) = nearby { self.sounds.finish(scan, life.time); }
+        if let Some(ink) = &mut self.ink {
+            ink.prepare(device, queue, (format, samples, super::depth_format()), vp, eye, life.time);
         }
-        if wire {g.ensure_wire(device);}
+        self.upload.clear();for (kind,b) in batches.iter().enumerate(){if !b.is_empty(){let start=self.upload.len() as u32;self.upload.extend_from_slice(b);self.draws.push((kind,start,self.upload.len() as u32));}}
+        self.casters.sort_unstable_by_key(|c|c.0);
+        for (kind,caster) in &self.casters {
+            let at=self.upload.len() as u32;self.upload.push(*caster);
+            match self.shadow_draws.last_mut() {
+                Some(last) if last.0==*kind=>last.2=at+1,
+                _=>self.shadow_draws.push((*kind,at,at+1)),
+            }
+        }
+        if self.upload.is_empty(){return;}
+        if self.gpu.as_ref().is_none_or(|g|g.capacity<self.upload.len()){
+            self.gpu=Some(Gpu::new(device,(MAX_FISH*3).max(self.upload.len().next_power_of_two())));
+        }
+        let g=self.gpu.as_ref().unwrap();
         let dir=(-Vec3::from_array(sun.direction)).normalize_or_zero();let dir=if dir.length_squared()<0.1{Vec3::Y}else{dir};
         let light=Vec3::from_array(sun.color)*(sun.intensity/255.0).clamp(0.0,2.0)+Vec3::splat(0.06);
         queue.write_buffer(&g.instances,0,bytemuck::cast_slice(&self.upload));
-        let frame=Frame{vp:vp.to_cols_array_2d(),eye:eye.extend(authored::FRAMES as f32).to_array(),sun:dir.extend(0.0).to_array(),light:light.extend(0.0).to_array()};
-        queue.write_buffer(&g.frame,0,bytemuck::bytes_of(&frame));
-        if let Reef::Ready(a)=&mut self.authored {
-            if self.draws.iter().any(|d|d.0>=PROCEDURAL_KINDS) {a.prepare(device,queue,&frame,format,samples,wire);}
+        let frame=Frame{vp:vp.to_cols_array_2d(),eye:eye.extend(life.time.rem_euclid(60.0) as f32).to_array(),sun:dir.extend(f32::from(u8::from(format!=wgpu::TextureFormat::Rgba16Float))).to_array(),light:light.extend(0.0).to_array()};
+        for (i,state) in self.packs.iter_mut().enumerate() {
+            if !self.draws.iter().any(|d|authored::pack_index(d.0/4)==i) {continue;}
+            if let Reef::Ready(a)=state {
+                a.prepare(device,queue,&frame,format,samples,wire,receiver);
+            }
+        }
+    }
+    pub(super) fn casts_shadows(&self)->bool {!self.shadow_draws.is_empty()}
+    /// `plane`: the water's height in map units.
+    pub(super) fn prepare_shadows(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,window:&crate::ocean::FishShadowWindow,plane:f32,format:wgpu::TextureFormat) {
+        let frame=Frame{vp:[[0.0;4];4],eye:window.at,sun:[window.slope[0],window.slope[1],plane,0.0],light:[0.0;4]};
+        for (i,state) in self.packs.iter_mut().enumerate() {
+            if !self.shadow_draws.iter().any(|d|authored::pack_index(d.0/4)==i) {continue;}
+            if let Reef::Ready(a)=state {a.prepare_shadow(device,queue,&frame,format);}
+        }
+    }
+    pub(super) fn draw_shadows(&self,pass:&mut wgpu::RenderPass<'_>) {
+        let Some(g)=&self.gpu else{return};
+        pass.set_vertex_buffer(1,g.instances.slice(..));
+        for (i,state) in self.packs.iter().enumerate() {
+            let Reef::Ready(a)=state else {continue};
+            let first=authored::PACKS[i].first*4;
+            let mut draws=self.shadow_draws.iter().filter(|d|authored::pack_index(d.0/4)==i)
+                .map(|&(k,s,e)|(k-first,s,e)).peekable();
+            if draws.peek().is_some() {a.draw_shadow(pass,draws);}
         }
     }
     pub(super) fn draw(&self,pass:&mut wgpu::RenderPass<'_>){
-        let Some(g)=&self.gpu else{return};if self.draws.is_empty(){return;}
-        for pipeline in std::iter::once(&g.pipeline).chain(g.wire.iter().filter(|_|self.wire_enabled)) {
-            pass.set_pipeline(pipeline);pass.set_bind_group(0,&g.bind,&[]);pass.set_vertex_buffer(1,g.instances.slice(..));
-            for &(kind,start,end) in self.draws.iter().filter(|d|d.0<PROCEDURAL_KINDS){let m=&g.meshes[kind];pass.set_vertex_buffer(0,m.vertex.slice(..));pass.set_index_buffer(m.index.slice(..),wgpu::IndexFormat::Uint32);pass.draw_indexed(0..m.count,0,start..end);}
+        self.draw_animals(pass);
+        if let Some(ink) = &self.ink { ink.draw(pass); }
+    }
+    fn draw_animals(&self,pass:&mut wgpu::RenderPass<'_>){
+        let Some(g)=&self.gpu else{return};
+        if self.draws.is_empty(){return;}
+        pass.set_vertex_buffer(1,g.instances.slice(..));
+        for (i,state) in self.packs.iter().enumerate() {
+            let Reef::Ready(a)=state else {continue};
+            let pack=authored::PACKS[i];
+            let draws=self.draws.iter().filter(|d|authored::pack_index(d.0/4)==i)
+                .map(|&(k,s,e)|(k-pack.first*4,s,e));
+            if draws.clone().next().is_some(){a.draw(pass,self.wire_enabled,draws);}
         }
-        if let Reef::Ready(a)=&self.authored {
-            if self.draws.iter().any(|d|d.0>=PROCEDURAL_KINDS) {
-                pass.set_vertex_buffer(1,g.instances.slice(..));
-                a.draw(pass,self.wire_enabled,self.draws.iter().filter(|d|d.0>=PROCEDURAL_KINDS).map(|&(k,s,e)|(k-PROCEDURAL_KINDS,s,e)));
-            }
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn segment_gap_finds_the_closest_approach() {
+        let (along,gap)=segment_gap(Vec3::ZERO,Vec3::X*10.0,Vec3::new(4.0,3.0,-5.0),Vec3::new(4.0,3.0,5.0));
+        assert!((along-0.4).abs()<1e-5&&(gap-3.0).abs()<1e-5);
+        // Side by side, and past the end.
+        assert!((segment_gap(Vec3::ZERO,Vec3::X*10.0,Vec3::Y*2.0,Vec3::new(5.0,2.0,0.0)).1-2.0).abs()<1e-5);
+        let (along,gap)=segment_gap(Vec3::ZERO,Vec3::X,Vec3::new(4.0,-1.0,0.0),Vec3::new(4.0,1.0,0.0));
+        assert!(along==1.0&&(gap-3.0).abs()<1e-5);
     }
 }

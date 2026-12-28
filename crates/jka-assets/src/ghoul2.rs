@@ -826,6 +826,8 @@ struct Ghoul2BoneCalc {
     blend_old_frame: i32,
     blend_mode: bool,
     blend_lerp: f32,
+    /// Bone whose `blend_from` pose this blend starts from.
+    blend_from: Option<usize>,
     /// The incoming animation when the blend began (see `rotation_blend`).
     blend_incoming: Ghoul2BoneFrame,
     arm_chain: Option<rotation_blend::ArmChain>,
@@ -839,6 +841,7 @@ impl Default for Ghoul2BoneCalc {
             blend_old_frame: 0,
             blend_mode: false,
             blend_lerp: 0.0,
+            blend_from: None,
             blend_incoming: Ghoul2BoneFrame::default(),
             arm_chain: None,
         }
@@ -1028,6 +1031,8 @@ fn surface_bone_matrix<'a>(
 }
 
 
+const IDENTITY_3X4: Matrix3x4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+
 /// Ghoul2 animation + POSTMULT player-angle override state matching the active
 /// OpenJK `boneInfo_v` paths used by `G2_Set_Bone_Anim*`, `G2_TimingModel`, and
 /// `BG_G2PlayerAngles`. Ragdoll/IK remain separate presentation layers.
@@ -1039,6 +1044,12 @@ pub struct Ghoul2Animator {
     /// Bones from either upper arm down, where `arm_blend` applies.
     arm_bones: Vec<bool>,
     arm_blend: ArmBlend,
+    /// Start every blend from the pose on screen, even one that is itself mid-blend.
+    keep_unfinished_blend: bool,
+    /// Every bone's own transform, before parenting, as last evaluated.
+    local_pose: Vec<Matrix3x4>,
+    /// Per animated bone: `local_pose` when its current blend began.
+    blend_from: Vec<Option<std::sync::Arc<[Matrix3x4]>>>,
 }
 
 impl Ghoul2Animator {
@@ -1049,7 +1060,20 @@ impl Ghoul2Animator {
             bone_angle_replace: vec![None; gla.num_bones()],
             arm_bones: (0..gla.num_bones()).map(|bone| is_arm_bone(gla, bone)).collect(),
             arm_blend: ArmBlend::default(),
+            keep_unfinished_blend: true,
+            local_pose: vec![[[0.0; 4]; 3]; gla.num_bones()],
+            blend_from: vec![None; gla.num_bones()],
         }
+    }
+
+    /// `false` is OpenJK, which rebuilds the outgoing pose from one animation
+    /// frame. That loses the older pose of an unfinished blend: landing with
+    /// jump held plays one command of BOTH_RUN before the jump, so the body
+    /// snapped to a run pose that had only just started to blend in. It also
+    /// has its two frame weights swapped, which starts a blend out of a flip up
+    /// to a whole animation frame (30 units at the saber tip) off.
+    pub fn set_keep_unfinished_blend(&mut self, keep: bool) {
+        self.keep_unfinished_blend = keep;
     }
 
     pub fn set_arm_blend(&mut self, mode: ArmBlend) {
@@ -1230,6 +1254,17 @@ impl Ghoul2Animator {
         let mut mod_flags = flags;
         if mod_flags & BONE_ANIM_BLEND != 0 {
             let previous = self.bone_frame(gla, bone_index, current_time)?;
+            // A blend set twice in one millisecond keeps its first pose.
+            if previous.is_none() {
+                self.blend_from[bone_index] = None;
+            } else if self.bone_anims[bone_index].blend_start != current_time {
+                self.blend_from[bone_index] = if self.keep_unfinished_blend {
+                    self.evaluate_pose(gla, current_time, IDENTITY_3X4)?;
+                    Some(self.local_pose.as_slice().into())
+                } else {
+                    None
+                };
+            }
             let bone = &mut self.bone_anims[bone_index];
             if let Some(current_frame) = previous {
                 if bone.blend_start == current_time {
@@ -1280,6 +1315,7 @@ impl Ghoul2Animator {
             bone.blend_lerp_frame = 0;
             bone.blend_time = 0;
             bone.blend_start = 0;
+            self.blend_from[bone_index] = None;
             mod_flags &= !BONE_ANIM_BLEND;
         }
 
@@ -1465,6 +1501,7 @@ impl Ghoul2Animator {
             if elapsed >= 0 && elapsed < bone_anim.blend_time {
                 calc.blend_frame = bone_anim.blend_frame;
                 calc.blend_old_frame = bone_anim.blend_lerp_frame;
+                calc.blend_from = self.blend_from[bone_index].is_some().then_some(bone_index);
                 calc.blend_lerp = elapsed as f32 / bone_anim.blend_time as f32;
                 calc.blend_mode = true;
                 calc.blend_incoming = calc.frame;
@@ -1494,11 +1531,16 @@ impl Ghoul2Animator {
 
         let mut old_blend_matrix = [[0.0; 4]; 3];
         if calc.blend_mode {
-            let old_backlerp = calc.blend_frame - calc.blend_frame.trunc();
-            let old_frontlerp = 1.0 - old_backlerp;
-            let blend_a = gla.decompress_bone(calc.blend_frame as usize, bone_index)?;
-            let blend_b = gla.decompress_bone(calc.blend_old_frame as usize, bone_index)?;
-            old_blend_matrix = lerp_matrix(blend_a, blend_b, old_backlerp, old_frontlerp);
+            let from = calc.blend_from.and_then(|source| self.blend_from[source].as_ref());
+            old_blend_matrix = if let Some(from) = from {
+                from[bone_index]
+            } else {
+                let old_backlerp = calc.blend_frame - calc.blend_frame.trunc();
+                let old_frontlerp = 1.0 - old_backlerp;
+                let blend_a = gla.decompress_bone(calc.blend_frame as usize, bone_index)?;
+                let blend_b = gla.decompress_bone(calc.blend_old_frame as usize, bone_index)?;
+                lerp_matrix(blend_a, blend_b, old_backlerp, old_frontlerp)
+            };
         }
 
         let mut local = sample_bone_frame(gla, &calc.frame, bone_index)?;
@@ -1522,6 +1564,8 @@ impl Ghoul2Animator {
                 local = lerp_matrix(local, old_blend_matrix, calc.blend_lerp, 1.0 - calc.blend_lerp);
             }
         }
+
+        self.local_pose[bone_index] = local;
 
         // OpenJK tr_ghoul2.cpp G2_TransformBone: BONE_ANGLES_REPLACE does NOT
         // replace the local bone transform. It takes the *animated, parented*

@@ -195,12 +195,13 @@ pub(in crate::renderer) struct WorldBatchAnimation {
 }
 
 impl WorldBatch {
-    /// Authored stage replaced by a promotion this frame: a ready live river or
-    /// r_lavaPromotion. Colour passes skip it; depth prepasses keep the sheet.
+    /// Authored stage replaced by a promotion this frame: a ready live river,
+    /// r_lavaPromotion or a depth fade under Tidewater (r_tidewaterDepthDarkening). Colour passes skip it; depth prepasses keep the sheet.
     #[inline]
     pub(in crate::renderer) fn promotion_replaced(&self) -> bool {
         self.river_replaced || (self.lava_owned && crate::renderer::ninja_lava::replaces_authored())
             || (self.slime_owned && crate::renderer::ninja_lava::replaces_slime())
+            || (self.under_sea && crate::renderer::world::draw::sea_fades_replaced() && self.source.height_fade())
     }
 }
 
@@ -244,6 +245,8 @@ pub(in crate::renderer) struct WorldBatch {
     /// (`WorldBatch::promotion_replaced`).
     pub(in crate::renderer) lava_owned: bool,
     pub(in crate::renderer) slime_owned: bool,
+    /// Reaches below a promoted water surface, inside its footprint. Fixed at upload.
+    pub(in crate::renderer) under_sea: bool,
     pub(in crate::renderer) bind_group: wgpu::BindGroup,
     /// Fixed at upload from the material uniform (r_fragmentShaderMode 1).
     pub(in crate::renderer) fragment_key: MaterialFragmentKey,
@@ -584,8 +587,8 @@ pub(in crate::renderer) struct InlineModelGpu {
     pub(in crate::renderer) pvs_area_rejected: bool,
     pub(in crate::renderer) model: u32,
     pub(in crate::renderer) gpu_vertex_start: u32,
-    /// Start in the original inline vertex array, for local batch ranges.
-    pub(in crate::renderer) source_vertex_start: u32,
+    /// Local receiver geometry before stage remaps and GPU index packing.
+    pub(in crate::renderer) rain_ranges: Vec<std::ops::Range<usize>>,
     /// Compiled render-space vertices, in GPU order.
     pub(in crate::renderer) base: Vec<GpuVertex>,
     /// Local indices for opaque RT casting. Kept CPU-side only until the user
@@ -729,6 +732,8 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) bsp_model_lod: super::bsp_model_lod::BspModelLod,
     pub(in crate::renderer) patch_lod: super::patch_lod::WorldPatchLod,
     pub(in crate::renderer) vanilla_wakes: crate::ocean::lake_wakes::LakeWakes,
+    /// Upward BSP water, grouped by height and the ocean slots that replace it.
+    pub(in crate::renderer) vanilla_rain_planes: Vec<(crate::ocean::OceanSurface, crate::ocean::OceanSlotMask)>,
     /// Any batch carries a promoted glass primary stage. Fixed at upload so the
     /// frame path does not scan every batch to decide whether post is needed.
     pub(in crate::renderer) has_glass_primary: bool,
@@ -759,6 +764,7 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) primary_skybox: Option<[usize; 6]>,
     /// Every sky shader draws an outer box (see `sky_outer_box_covers_background`).
     pub(in crate::renderer) sky_covers_background: bool,
+    pub(in crate::renderer) stock_fish_water: Option<std::sync::Arc<crate::ocean::bathymetry::StockFishWater>>,
     /// Distinct promoted water planes/footprints; also drives Godot-style spray placement.
     pub(in crate::renderer) ocean_surfaces: Vec<crate::ocean::OceanSurface>,
     /// Conservative authored floor for each promoted surface, in slot order.

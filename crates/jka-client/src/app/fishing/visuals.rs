@@ -82,7 +82,7 @@ pub(super) fn tackle_vertex(p:Vec3,n:Vec3,v:&Vertex,depth:bool)->DynamicModelVer
     let coat=if v.pattern==8.0{2.0}else if v.pattern==9.0{4.0}else{0.0};
     out.uv=[v.rough,v.metal+coat];out
 }
-pub(super) fn surface(vertices:Vec<DynamicModelVertex>,indices:Arc<Vec<u32>>,label:&'static str,unlit:bool,origin:Vec3)->DynamicModelSurface{
+pub(in crate::app) fn surface(vertices:Vec<DynamicModelVertex>,indices:Arc<Vec<u32>>,label:&'static str,unlit:bool,origin:Vec3)->DynamicModelSurface{
     DynamicModelSurface{ min_light: false, geometry_source:ModelGeometrySource::Other,authored_lighting:!unlit,material_trace:Some(Arc::from(label)),entity_num:u16::MAX,wireframe_class:DynamicWireframeClass::Effect,raster_visible:true,portal_only:false,vertices:Arc::new(vertices),indices,lighting_origin:(!unlit).then(||crate::scene::jka_position((origin*U).to_array())),rt_rigid:None,ao_glm:None,rt_skinned_key:None,ghoul2_gpu:None,cloth_gpu:None,fx_gpu_sprites:None,authored_glow:false,texture:None,alpha_mode:if unlit{DynamicModelAlphaMode::BlendUnlitDepthWrite}else{DynamicModelAlphaMode::Opaque}}
 }
 /// How a fish is drawn: held or hooked by the mouth, or placed by its middle.
@@ -250,6 +250,20 @@ impl Meshes {
         let jig=self.lure.verts.iter().map(|v|tackle_vertex(at+q*v.p,q*v.n,v,false)).collect();
         draws.push(surface(jig,Arc::clone(&self.lure.indices),"Tidewater lure",false,at));
     }
+    /// The cord between a spear gun and its spear, thicker than fishing line. `sag` hangs its middle, `strain` 0..1.
+    pub(super) fn draw_tether(&self,eye:Vec3,from:Vec3,to:Vec3,sag:f32,strain:f32,draws:&mut Vec<DynamicModelSurface>){
+        let c=(from+to)*0.5-Vec3::Y*sag*2.0;
+        let mut line=Vec::with_capacity(98);
+        for i in 0..=48{
+            let t=i as f32/48.0;let s=1.0-t;
+            let p=from*s*s+c*2.0*s*t+to*t*t;let to_eye=eye-p;
+            let tangent=(c-from)*2.0*s+(to-c)*2.0*t+Vec3::X*1e-6;
+            let w=(tangent.normalize_or_zero().cross(to_eye)+Vec3::Y*1e-6).normalize_or_zero()*0.0013_f32.max(to_eye.length()*0.0009);
+            line.push(vertex(p-w,to_eye,[0.42,0.13,0.02],false));
+            line.push(vertex(p+w,to_eye,[1.0,0.48+strain*0.2,0.12+strain*0.2],false));
+        }
+        draws.push(surface(line,Arc::clone(&self.line),"Spear line",true,from));
+    }
     pub(super) fn draw_remote_line(&self,eye:Vec3,tip:Vec3,bobber:Vec3,tackle:Tackle,t:f32,draws:&mut Vec<DynamicModelSurface>){
         let sag=tip.distance(bobber)*0.04+0.02;
         let c=(tip+bobber)*0.5-Vec3::Y*sag;
@@ -274,7 +288,7 @@ impl Meshes {
         let mesh=model.mesh(lod);
         let origin=body.at-if body.by_mouth{body.basis*mouth*body.length}else{Vec3::ZERO};
         let mut draw=surface(Vec::new(),Arc::clone(&mesh.indices),label,false,body.at);
-        draw.ghoul2_gpu=Some(Ghoul2GpuSkinning{capsule_proxy:None,skin_gore:None,foliage_wind:false,mesh_key:Arc::clone(&mesh.key),
+        draw.ghoul2_gpu=Some(Ghoul2GpuSkinning{capsule_proxy:None,skin_gore:None,speed_smear:None, view_model: false,foliage_wind:false,mesh_key:Arc::clone(&mesh.key),
             vertices:Arc::clone(&mesh.vertices),indices:Arc::clone(&mesh.indices),bones:Arc::new(bones),heat_bone:0,
             axis:[body.basis.x_axis,body.basis.y_axis,body.basis.z_axis].map(|a|crate::scene::jka_position((a*body.length*U).to_array())),
             origin:crate::scene::jka_position((origin*U).to_array()),color:[1.0,1.0,1.0,body.alpha],
@@ -283,6 +297,14 @@ impl Meshes {
         draw.texture=Some(Arc::clone(&model.texture));
         draw.alpha_mode=if body.alpha<0.999{DynamicModelAlphaMode::MaskBlend}else{DynamicModelAlphaMode::Mask};
         draws.push(draw);
+        if let Some(glow)=&model.glow {
+            let mut light=draws.last().unwrap().clone();
+            light.texture=Some(Arc::clone(glow));
+            light.alpha_mode=DynamicModelAlphaMode::Additive;
+            light.authored_lighting=false;
+            if let Some(skin)=&mut light.ghoul2_gpu {skin.source_material=None;}
+            draws.push(light);
+        }
     }
     fn draw_landed(&self,species:usize,kg:f32,t:f32,eye:Vec3,hook:Vec3,draws:&mut Vec<DynamicModelSurface>){
         let Some(f)=SPECIES.get(species)else{return};

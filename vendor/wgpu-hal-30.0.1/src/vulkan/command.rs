@@ -280,6 +280,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
     }
 
+    unsafe fn update_buffer_inline(
+        &mut self,
+        dst: &super::Buffer,
+        offset: wgt::BufferAddress,
+        data: &[u8],
+    ) {
+        unsafe {
+            self.device
+                .raw
+                .cmd_update_buffer(self.active, dst.raw, offset, data)
+        };
+    }
+
     unsafe fn clear_buffer(&mut self, buffer: &super::Buffer, range: crate::MemoryRange) {
         let range_size = range.end - range.start;
         if self.device.workarounds.contains(

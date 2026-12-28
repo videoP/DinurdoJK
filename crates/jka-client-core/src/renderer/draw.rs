@@ -33,6 +33,9 @@ pub struct SourceMaterialParams {
     /// Also use the normal map, with a soft reflection, when the irradiance volume lights models. The older
     /// materials keep their geometric normal there.
     pub volume_bump: bool,
+    /// `r_pbr` model material: the texture in `normal_map` holds the normal's x and y, then roughness and
+    /// metalness, and replaces the phong terms above. Build it with `pack_metal_rough`.
+    pub metal_rough: bool,
 }
 
 /// SkinGore UV damage map, kept per (entity, GLM mesh). The renderer
@@ -68,8 +71,13 @@ pub struct ModelDeform {
 pub struct Ghoul2GpuSkinning {
     pub capsule_proxy: Option<Arc<CapsuleProxySource>>,
     pub skin_gore: Option<Ghoul2SkinGore>,
+    /// `cg_speedTrail 2`: bones of a moment ago, in this pose's model space. Such a
+    /// surface is only the smear behind the body (models/speed_smear.rs).
+    pub speed_smear: Option<Arc<Vec<Ghoul2GpuBone>>>,
     /// Also used by rigid MD3 instances routed through the GPU model path.
     pub foliage_wind: bool,
+    /// First-person weapon: drawn in front of the world, like `depth_hack` of a CPU model.
+    pub view_model: bool,
     /// Stable geometry cache key, e.g. `models/players/kyle/model.glm#lod0#surface3`.
     pub mesh_key: Arc<str>,
     pub vertices: Arc<Vec<Ghoul2GpuVertex>>,

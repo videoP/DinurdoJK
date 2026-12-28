@@ -12,9 +12,8 @@ impl Identity{
     fn fields<'a>(&mut self,fields:impl Iterator<Item=(&'a str,&'a [f64])>)->Result<(),String>{for (name,values) in fields{self.bytes(name.as_bytes());self.values(values)?;}self.bytes(b"");Ok(())}
 }
 pub(super) fn seal(r:&mut Request,sun:&FrozenSun)->Result<(),String>{
-    // All production admissions, including motion, must have the full settled view.
-    // `cached` controls persistence only; it does not select a preview quality.
-    r.settle_cycles=super::cloud_schedule::SETTLE_CYCLES;
+    // Saved captures always have the full settled view (Generation::new refuses others); motion
+    // captures may settle for less, which is part of their identity.
     let mut h=Identity(Sha256::new());h.bytes(b"Ponlai cached native radiance v6: stationary sky and premultiplied cloud layers; approved solar fixes and optional low-sun radiance balance");h.bytes(include_bytes!("capture_revision.txt"));
     // Existing key fields are redundant in the on-disk header but included in
     // this digest as well. Never include the previous digest (idempotence).

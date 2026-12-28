@@ -60,10 +60,64 @@ SourceLighting source_add_light(SourceLighting sum, float3 n, float3 v, float3 d
     return result_;
 }
 
+// Direct light on a metal/rough surface, GGX with Smith visibility. The classic light scale has no 1/pi, so the
+// specular lobe carries the pi instead.
+float3 metal_rough_light(float3 n, float3 v, float3 direction, float3 radiance, float3 diffuse, float3 f0, float rough) {
+    let length_sq = dot(direction, direction);
+    if (length_sq <= 1.0e-8) { return float3(0.0); }
+    let l = direction * rsqrt(length_sq);
+    let nl = clamp(dot(n, l), 0.0, 1.0);
+    if (nl <= 0.0) { return float3(0.0); }
+    let nv = clamp(dot(n, v), 0.001, 1.0);
+    let h = normalize(l + v);
+    let nh = clamp(dot(n, h), 0.0, 1.0);
+    let a2 = rough * rough * rough * rough;
+    let d = nh * nh * (a2 - 1.0) + 1.0;
+    let visibility = 0.5 / max(nl * sqrt(a2 + (1.0 - a2) * nv * nv) + nv * sqrt(a2 + (1.0 - a2) * nl * nl), 1.0e-5);
+    let fresnel = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0);
+    return radiance / 255.0 * nl * (diffuse + fresnel * visibility * a2 / max(d * d, 1.0e-7));
+}
+
+// SourceMaterialParams::metal_rough: `surface` is normal x, normal y, roughness, metalness. Models have no reflection
+// probe, so the light around the surface stands in for its reflection. That light is too even for a gloss: on a
+// non-metal it would only be a grey veil, so there it counts by how much of it comes from the mirrored side.
+float4 metal_rough_color(VertexOut input, float4 tex, float4 surface) {
+    let draw = skin_draws[input.draw_index];
+    let xy = surface.rg * 2.0 - 1.0;
+    let z = sqrt(max(1.0 - dot(xy, xy), 0.0));
+    let n = source_tangent_normal(normalize(input.normal), input.world_position, input.uv, float3(surface.rg, z * 0.5 + 0.5));
+    let v = normalize(camera.camera_pos_time.xyz - input.world_position);
+    let rough = clamp(surface.b, 0.08, 1.0);
+    let albedo = tex.rgb * input.color.rgb;
+    let diffuse = albedo * (1.0 - surface.a);
+    let f0 = lerp(float3(0.04), albedo, surface.a);
+    // Environment BRDF fit by Karis.
+    let r = rough * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
+    let a004 = min(r.x * r.x, exp2(-9.28 * clamp(dot(n, v), 0.0, 1.0))) * r.x + r.y;
+    let mirror = f0 * (r.z - 1.04 * a004) + (r.w + 1.04 * a004);
+    let alpha = tex.a * input.color.a;
+    if (draw.params.y == 0u) {
+        // Rough surfaces gather light from around their normal.
+        let toward = normalize(lerp(reflect(-v, n), n, rough * rough));
+        let seen = lit_color(toward, input.world_position, float4(1.0)).rgb;
+        let behind = lit_color(-toward, input.world_position, float4(1.0)).rgb;
+        let side = seen / max(seen + behind, float3(1.0e-4));
+        return float4(lit_color(n, input.world_position, float4(diffuse, 1.0)).rgb
+            + seen * mirror * lerp(side * side, float3(1.0), surface.a), alpha);
+    }
+    var color = draw.classic_ambient.xyz / 255.0 * twModelAmbient(input.world_position, n) * (diffuse + mirror * lerp(0.25, 1.0, surface.a));
+    let direct = twModelDirect(input.world_position, n);
+    color += metal_rough_light(n, v, draw.classic_direction.xyz, draw.classic_directed.xyz * direct, diffuse, f0, rough);
+    color += metal_rough_light(n, v, draw.classic_sun_direction.xyz, draw.classic_sun_directed.xyz * direct, diffuse, f0, rough);
+    return float4(color * model_brightness() * sky_world_model_gain(n, input.world_position)
+        + diffuse * model_brightness() * model_indirect_probe_light(input.world_position, n), alpha);
+}
+
 float4 source_material_color(VertexOut input, float4 tex) {
     let draw = skin_draws[input.draw_index];
 
     let normal_texel = normal_texture.Sample(base_sampler, input.uv);
+    if ((uint(draw.source_fresnel.w) & 4u) != 0u) { return metal_rough_color(input, tex, normal_texel); }
     if (draw.params.y == 0u) {
         if ((uint(draw.source_fresnel.w) & 2u) != 0u) {
             // Rough reflection of the volume's light: phong.z is the reflectance at grazing angles.

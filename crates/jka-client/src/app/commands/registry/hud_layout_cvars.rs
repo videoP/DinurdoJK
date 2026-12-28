@@ -1436,6 +1436,29 @@ app_cvars! {
         implementations: []
     }
 
+    APP_CG_HUDPOWERUPS {
+        runtime: CvarDef::new("cg_hudPowerups", "tl 0 0 1", "anchor x y scale",
+            "HUD editor position and scale for cg_drawPowerUpIcons.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.hud_layout.element(HudElementId::Powerups).to_config()),
+            |app, value| {
+                let layout = HudElementLayout::from_config(&value.to_string())
+                    .ok_or_else(|| "expected anchor x y scale".to_owned())?;
+                *app.hud_layout.element_mut(HudElementId::Powerups) = layout;
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _, value| {
+                if let Some(layout) = HudElementLayout::from_config(value) {
+                    *settings.hud_layout.element_mut(HudElementId::Powerups) = layout;
+                }
+            }),
+            archive: Some((811, |state| state.presentation.hud_layout.element(HudElementId::Powerups).to_config())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
     APP_CG_HUDFLAGSTATUS {
         runtime: CvarDef::new("cg_hudFlagStatus", "tl 0 0 1", "anchor x y scale",
             "JK2/JKA CTF flag-status overlay layout (HUD Edit Mode).",

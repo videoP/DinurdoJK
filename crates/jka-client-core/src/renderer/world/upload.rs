@@ -277,6 +277,7 @@ pub(in crate::renderer) fn build_world(
         inline_models: inline_model_sources,
         mark_surfaces,
         water_brush_bounds,
+        stock_fish_water,
         collision: mut collision,
         thermal_liquids,
         ..
@@ -292,7 +293,7 @@ pub(in crate::renderer) fn build_world(
         eprintln!("[REEF] skipped: disabled at world upload");
     }
     let reef = if build_reef && !source_map {
-        super::reef::ReefMap::prepare(&vertices, &coarse_sources, &water_brush_bounds, collision.as_mut(), visibility.as_ref())
+        super::reef::ReefMap::prepare(&vertices, &coarse_sources, &water_brush_bounds, collision.as_mut(), visibility.as_ref(), picmip)
     } else { None };
     let texture_classify_started = Instant::now();
     // Companion maps are only safe to BC-compress when that image is not also
@@ -1416,6 +1417,9 @@ pub(in crate::renderer) fn build_world(
     let river_owners: std::collections::BTreeMap<_, _> = river_plans.iter()
         .filter(|p| river_promotion_mode == 3 && p.replace)
         .flat_map(|p| p.world_ranges.iter().map(move |&range| (range, p.id))).collect();
+    // Both world variants may describe the same plane. Keep one footprint per
+    // height and owner set for this map, independent of ocean mesh creation.
+    let mut vanilla_rain_planes = BTreeMap::new();
     let mut upload_batches = |sources: Vec<DrawBatch>,
                               index_ranges: Vec<std::ops::Range<u32>>,
                               source_vertices: &[GpuVertex],
@@ -1462,6 +1466,22 @@ pub(in crate::renderer) fn build_world(
             });
             if let Some((plane, _, _)) = water_plane {
                 source.planar_plane = [0.0, 1.0, 0.0, -plane];
+            }
+            // A flat sheet without a water brush is still a rain receiver.
+            // This does not promote it or change its authored planar reflection.
+            if !inline_sources && (source.water_primary || source.water_overlay) {
+                let rain_plane = water_plane.or_else(|| {
+                    is_upward_water_face(&source, source_vertices)
+                        .then(|| water_surface_extent(&source, source_vertices))
+                });
+                if let Some((plane, minimum, maximum)) = rain_plane {
+                    let surface = vanilla_rain_planes.entry((plane.round() as i32, ocean_owners))
+                        .or_insert(crate::ocean::OceanSurface { plane_height: plane, minimum, maximum });
+                    for axis in 0..2 {
+                        surface.minimum[axis] = surface.minimum[axis].min(minimum[axis]);
+                        surface.maximum[axis] = surface.maximum[axis].max(maximum[axis]);
+                    }
+                }
             }
             let detail_auto_word = source
                 .texture
@@ -1815,6 +1835,9 @@ pub(in crate::renderer) fn build_world(
                 river_replaced: false,
                 lava_owned: crate::renderer::ninja_lava::owns_batch(&source, source_vertices, inline_sources, false),
                 slime_owned: crate::renderer::ninja_lava::owns_batch(&source, source_vertices, inline_sources, true),
+                under_sea: ocean_surfaces.iter().any(|sea| bounds_min[1] < sea.plane_height
+                    && bounds_max[0] >= sea.minimum[0] && bounds_min[0] <= sea.maximum[0]
+                    && bounds_max[2] >= sea.minimum[1] && bounds_min[2] <= sea.maximum[1]),
                 source,
                 bind_group,
                 fragment_key,
@@ -1964,6 +1987,20 @@ pub(in crate::renderer) fn build_world(
     // moves it with a TLAS transform, matching the Vulkan transform-only dynamic
     // object model.
     segments.lap("RT shadow sources");
+    // Keep rain tied to the immutable local mesh, independent of which
+    // draw stages survive batching, visibility and runtime shader remaps.
+    let inline_rain_ranges = inline_model_sources.iter().map(|model| {
+        let mut ranges = Vec::new();
+        for batch in &inline_batch_sources[model.batches.clone()] {
+            if !matches!(batch.pipeline.class, DrawClass::Opaque | DrawClass::Mask)
+                && !batch.water && !batch.glass_primary { continue; }
+            let start = (batch.vertices.start - model.vertices.start) as usize;
+            ranges.push(start..start + batch.vertices.len());
+        }
+        ranges.sort_unstable_by_key(|r| (r.start, r.end));
+        ranges.dedup();
+        ranges
+    }).collect::<Vec<_>>();
     let inline_rt_indices = inline_model_sources
         .iter()
         .map(|model| {
@@ -2140,14 +2177,15 @@ pub(in crate::renderer) fn build_world(
         .zip(inline_gpu_starts)
         .zip(inline_rt_indices)
         .zip(inline_rt_masks)
+        .zip(inline_rain_ranges)
         .map(
-            |(((model, gpu_vertex_start), rt_indices), rt_mask_sources)| InlineModelGpu {
+            |((((model, gpu_vertex_start), rt_indices), rt_mask_sources), rain_ranges)| InlineModelGpu {
                 pvs_visible: None,
                 pvs_bounds_dirty: true,
                 pvs_area_rejected: false,
                 model: model.model,
                 gpu_vertex_start,
-                source_vertex_start: model.vertices.start,
+                rain_ranges,
                 base: inline_vertices[model.vertices.start as usize..model.vertices.end as usize]
                     .to_vec(),
                 ao_field_triangles: inline_ao_field_triangles(
@@ -2915,6 +2953,8 @@ pub(in crate::renderer) fn build_world(
             animated_batches: None,
             patch_lod,
             vanilla_wakes: Default::default(),
+            vanilla_rain_planes: vanilla_rain_planes.into_iter()
+                .map(|((_, owners), surface)| (surface, owners)).collect(),
             bsp_model_lod,
             mark_surfaces,
             view_contents_collision: collision,
@@ -2925,6 +2965,7 @@ pub(in crate::renderer) fn build_world(
             sky_portal,
             primary_skybox,
             sky_covers_background,
+            stock_fish_water,
             ocean_surfaces,
             ocean_bottoms,
             thermal_liquids,

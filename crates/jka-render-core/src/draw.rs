@@ -88,10 +88,13 @@ pub enum DynamicModelAlphaMode {
     /// TaystJK RF_NODEPTH for Force Seeing level 2+. An additive overlay
     /// that passes regardless of world/player depth, without writing depth.
     SightShellNoDepth,
+    /// Modern Force Protect (Web and Plasma) and Absorb shells share a premultiplied shader
+    /// (models/djk_shared/force_protect.slang), with its state in the draw colour.
+    ForceProtect,
 }
 
 impl DynamicModelAlphaMode {
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 18;
 
     /// Dense index for per-alpha-mode pipeline tables and draw bitmasks.
     pub const fn index(self) -> usize {
@@ -113,6 +116,7 @@ impl DynamicModelAlphaMode {
             Self::SightShellNoDepth => 14,
             Self::Screen => 15,
             Self::StageMaskBlend => 16,
+            Self::ForceProtect => 17,
         }
     }
 }
@@ -128,6 +132,7 @@ pub const DYNAMIC_MODEL_ALPHA_ORDER: [DynamicModelAlphaMode; DynamicModelAlphaMo
     DynamicModelAlphaMode::Modulate2x,
     DynamicModelAlphaMode::Darken,
     DynamicModelAlphaMode::Screen,
+    DynamicModelAlphaMode::ForceProtect,
     DynamicModelAlphaMode::Blend,
     DynamicModelAlphaMode::Glass,
     DynamicModelAlphaMode::BlendUnlit,
@@ -421,9 +426,23 @@ impl ClothGpuSurface {
 /// this many models per frame (the rest keep CPU quads), so a frame's atlases always fit and never force a rebuild
 /// every frame.
 pub const STATIC_IMPOSTOR_MAX_LAYERS: usize = 64;
-/// The fish picked for a claim: render units, and its length in metres.
+/// The fish picked for a claim: its school's name, render units, and its length in metres.
 #[derive(Clone, Copy, Debug)]
-pub struct FishPick { pub id: u64, pub point: [f32; 3], pub velocity: [f32; 3], pub length: f32 }
+pub struct FishPick { pub id: u64, pub species: &'static str, pub point: [f32; 3], pub velocity: [f32; 3], pub length: f32 }
+
+/// A nearby animal action. The sound presenter owns recording selection and gain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarineCue {
+    Dolphin, Humpback, Orca, SpermWhale, CalfDive,
+    Wake, Dash, Splash, Turtle, Octopus, SquidSpray, GiantSquid, WhaleSquid,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MarineSound {
+    pub cue: MarineCue,
+    pub origin: [f32; 3], // JKA coordinates
+    pub strength: f32,
+}
 
 /// Bitmask selecting which renderer submission families participate in r_showtris.
 /// A zero mask disables wireframe rendering.

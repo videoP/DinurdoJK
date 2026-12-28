@@ -62,6 +62,19 @@ impl PcmDecoder {
     pub fn sample_rate(&self) -> NonZeroU32 { self.rate }
     pub fn channels(&self) -> NonZeroU16 { self.channels }
 
+    /// Start near the requested frame for a faded excerpt. Packet accuracy is
+    /// sufficient here and avoids decoding minutes of earlier Vorbis packets.
+    pub(super) fn seek_near(&mut self, frame: u64) -> Result<(), String> {
+        use symphonia::core::formats::{SeekMode, SeekTo};
+        self.format.seek(SeekMode::Coarse, SeekTo::TimeStamp { ts: frame, track_id: self.track })
+            .map_err(|e| e.to_string())?;
+        self.decoder.reset();
+        self.buffer = None;
+        self.cursor = 0;
+        self.eof = false;
+        Ok(())
+    }
+
     fn fill(&mut self) -> Result<bool, String> {
         if self.eof { return Ok(false); }
         loop {

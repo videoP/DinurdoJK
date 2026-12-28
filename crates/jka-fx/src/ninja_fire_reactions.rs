@@ -302,7 +302,7 @@ impl State {
             if let Some(pose) = pose.filter(|_| layer.active) {
                 let pose = PlayerPose { id: layer.id, ..*pose };
                 layer.pose = Some(pose);
-                drawn.push(PlayerLayer { effect: layer.effect, pose, ignite_seconds });
+                drawn.push(PlayerLayer { effect: layer.effect, pose, ignite_seconds, strength: 1.0 });
                 return true;
             }
             let Some(last) = layer.pose.filter(|last| (0..PLAYER_FIRE_DRAIN_MS).contains(&now.wrapping_sub(last.time_ms))) else {
@@ -310,7 +310,7 @@ impl State {
                 return layer.active;
             };
             drawn.push(PlayerLayer {
-                effect: layer.effect, ignite_seconds,
+                effect: layer.effect, ignite_seconds, strength: 1.0,
                 pose: PlayerPose { time_ms: now, emitting: false, velocity: Vec3::ZERO, ..last },
             });
             true

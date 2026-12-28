@@ -90,9 +90,10 @@ impl Drop for EncoderFinisher {
     }
 }
 
+/// `ocean`: the map has promoted water, not just r_ocean 1. With MSAA the
+/// caller must defer the scene resolve, or the prefix and tail both resolve.
 pub(super) fn eligible(
     mode: u32,
-    samples: u32,
     ocean: bool,
     optical: bool,
     rt: bool,
@@ -101,7 +102,6 @@ pub(super) fn eligible(
     gpu_driven: bool,
 ) -> bool {
     mode != 0
-        && samples == 1
         && !ocean
         && !optical
         && !rt
@@ -147,20 +147,18 @@ impl Renderer {
 mod tests {
     use super::*;
     #[test]
-    fn split_finish_requires_the_conservative_single_sample_raster_path() {
+    fn split_finish_requires_the_conservative_raster_path() {
         let off = PlanarReflectionMode::Off;
         let debug = PlanarReflectionDebugMode::Off;
-        assert!(!eligible(0, 1, false, false, false, off, debug, false));
-        assert!(eligible(1, 1, false, false, false, off, debug, false));
-        assert!(eligible(2, 1, false, false, false, off, debug, false));
-        assert!(!eligible(2, 4, false, false, false, off, debug, false));
-        assert!(!eligible(2, 1, true, false, false, off, debug, false));
-        assert!(!eligible(2, 1, false, true, false, off, debug, false));
-        assert!(!eligible(2, 1, false, false, true, off, debug, false));
-        assert!(!eligible(2, 1, false, false, false, off, debug, true));
+        assert!(!eligible(0, false, false, false, off, debug, false));
+        assert!(eligible(1, false, false, false, off, debug, false));
+        assert!(eligible(2, false, false, false, off, debug, false));
+        assert!(!eligible(2, true, false, false, off, debug, false));
+        assert!(!eligible(2, false, true, false, off, debug, false));
+        assert!(!eligible(2, false, false, true, off, debug, false));
+        assert!(!eligible(2, false, false, false, off, debug, true));
         assert!(!eligible(
             2,
-            1,
             false,
             false,
             false,
@@ -170,7 +168,6 @@ mod tests {
         ));
         assert!(!eligible(
             2,
-            1,
             false,
             false,
             false,

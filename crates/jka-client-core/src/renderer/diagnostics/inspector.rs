@@ -576,14 +576,14 @@ impl Renderer {
                 summary: vec![
                     (
                         "ENTITY".into(),
-                        format!("#{} Â· {}", surface.entity_num, entity_kind),
+                        format!("#{} Ã‚Â· {}", surface.entity_num, entity_kind),
                     ),
                     ("DISTANCE".into(), format!("{distance:.2} u")),
                     ("MATERIAL".into(), texture_name.to_owned()),
                     (
                         "GEOMETRY".into(),
                         format!(
-                            "{} tris Â· {} verts",
+                            "{} tris Ã‚Â· {} verts",
                             surface.index_count() / 3,
                             surface.vertex_count()
                         ),
@@ -829,6 +829,13 @@ impl Renderer {
                 source.modulate_lightmap, source.texture_is_lightmap, source.texture_is_white
             ),
         ];
+        if self.weather.rain.enabled {
+            match self.weather.rain.contact_at(hit.x, hit.z) {
+                Some((kind, y)) => lines.push(format!(
+                    "RAIN CONTACT: {kind} at {y:.2} u, {:+.2} u above trace", y - hit.y)),
+                None => lines.push("RAIN CONTACT: no local water or inline receiver".to_owned()),
+            }
+        }
         // Count uploaded draw batches for *this exact traced BSP face*, not
         // parsed shader stages. The prepared world can have fewer batches than
         // the authored stage list because additive stages are already fused.
@@ -1362,7 +1369,7 @@ impl Renderer {
             (
                 "DRAW".into(),
                 format!(
-                    "{:?} Â· {:?} Â· {:?}",
+                    "{:?} Ã‚Â· {:?} Ã‚Â· {:?}",
                     source.pipeline.class, source.pipeline.blend, source.pipeline.cull
                 ),
             ),
@@ -1378,7 +1385,7 @@ impl Renderer {
                 title: "SURFACE".into(),
                 lines: vec![
                     format!(
-                        "Batch {batch_index} Â· {} triangles Â· {vertex_count} vertices",
+                        "Batch {batch_index} Ã‚Â· {} triangles Ã‚Â· {vertex_count} vertices",
                         vertex_count / 3
                     ),
                     format!("Hit {:.1}, {:.1}, {:.1}", hit.x, hit.y, hit.z),
@@ -1397,11 +1404,11 @@ impl Renderer {
                     format!("Lighting: {lighting_summary}"),
                     format!("Foliage wind: {}", if source.foliage_wind { if self.foliage_wind_enabled { "AUTO (shared atmospheric wind)" } else { "AUTO (disabled by r_foliageWind)" } } else { "OFF" }),
                     format!(
-                        "Fog: {fog_assignment} Â· PVS visible: {}",
+                        "Fog: {fog_assignment} Ã‚Â· PVS visible: {}",
                         if pvs_visible { "YES" } else { "NO" }
                     ),
                     format!(
-                        "Planar: {} Â· env candidate: {} Â· probe: {:?}",
+                        "Planar: {} Ã‚Â· env candidate: {} Ã‚Â· probe: {:?}",
                         source.planar_reflection,
                         source.planar_environment_candidate,
                         source.reflection_probe

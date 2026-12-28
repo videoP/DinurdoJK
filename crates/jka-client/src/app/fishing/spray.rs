@@ -14,6 +14,7 @@ struct Impact {
 pub(super) struct Spray {
     impacts: Vec<Impact>,
     pub cooldown: f32,
+    pub sound_cooldown: f32,
     pending: Option<crate::weather::wake::WaterSplash>,
     last_fx: Option<Instant>,
 }
@@ -21,6 +22,43 @@ pub(super) struct Spray {
 impl Spray {
     pub fn active(&self) -> bool {
         !self.impacts.is_empty()
+    }
+
+    pub fn fight_contact(
+        &mut self,
+        fish: &Fight,
+        previous: Move,
+        point: Vec3,
+        normal: Vec3,
+    ) -> Option<Sound> {
+        let breach = previous == Move::Air || fish.action == Move::Air;
+        let sprint = fish.action.surface_run();
+        let kick = sprint != previous.surface_run();
+        if !breach && !kick && self.cooldown > 0.0 {
+            return None;
+        }
+        let thrash = sprint || kick
+            || matches!(fish.action, Move::Shake | Move::Circle | Move::Rise)
+            || fish.effort > 0.50;
+        let splash = |scale| fish_splash(fish.species, fish.kg, scale);
+        let strength = if breach {
+            splash(if previous == Move::Air { 1.45 } else { 1.03 })
+        } else if sprint || kick {
+            // Even small fish throw droplets at speed. Keep the trail below
+            // the river impulse threshold between the first kick and dive.
+            let speed = (horizontal(fish.velocity).length() / 5.0).min(1.0);
+            let wash = 0.25 + 0.10 * speed + splash(0.54 * speed);
+            if kick { wash * 1.30 } else { wash.min(0.70) }
+        } else {
+            splash(if thrash { 0.80 } else { 0.26 })
+        };
+        self.emit(point, strength, fish.velocity, normal);
+        self.cooldown = if sprint { 0.09 } else if thrash { 0.16 } else { 0.25 };
+        if breach || (thrash && self.sound_cooldown <= 0.0) {
+            self.sound_cooldown = if sprint { 0.48 } else { 0.72 };
+            return Some(splash_sound(strength));
+        }
+        None
     }
 
     pub fn emit(&mut self, point: Vec3, strength: f32, drift: Vec3, normal: Vec3) {

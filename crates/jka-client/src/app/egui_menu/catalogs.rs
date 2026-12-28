@@ -411,6 +411,20 @@ impl App {
                 CatalogPayload::ShaderThumbnail { map_label, source, image } => {
                     self.install_remap_thumb(map_label, source, image);
                 }
+                CatalogPayload::ForceIcon { jk2, power, image } => {
+                    let key = Self::force_icon_key(jk2, power);
+                    self.ui_catalog.icons_inflight.remove(&key);
+                    if let Some(image) = image {
+                        let texture = ctx.load_texture(
+                            key,
+                            egui::ColorImage::from_rgba_unmultiplied(image.size, &image.rgba),
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.force_icon_textures.insert((jk2, power), texture);
+                    } else {
+                        self.ui_catalog.icons_missing.insert(key);
+                    }
+                }
                 CatalogPayload::CrosshairImage { index, image } => {
                     let key = Self::crosshair_image_key(index);
                     self.ui_catalog.icons_inflight.remove(&key);

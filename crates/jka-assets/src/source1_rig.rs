@@ -207,7 +207,22 @@ pub struct RigGeometry {
     pub lods: Vec<(Vec<RigVertex>, Vec<RigDraw>)>,
 }
 
+/// Eyes and mouth of an imported head in the baked model space. `_humanoid`
+/// gets no separate face bones from an import, so they are kept here for the
+/// face sliders.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceLandmarks {
+    /// Left, right.
+    pub eyes: [[f32; 3]; 2],
+    /// Midway between the upper and lower lip.
+    pub mouth: [f32; 3],
+    /// By GLM surface index: skinned to face bones in the imported model.
+    pub surfaces: Vec<bool>,
+}
+
 pub struct SourceRig {
+    /// `None` when the model has no skinned eyes and lips, such as a helmet.
+    pub face: Option<FaceLandmarks>,
     pub source_jiggles: Vec<SourceJiggleBinding>,
     pub glm: GlmModel,
     /// Per-model, anatomical GLA joint anchors in the newly posed Source mesh.
@@ -862,6 +877,54 @@ fn twist_blend_fraction(t: f32) -> f32 {
     0.85 * s
 }
 
+/// Side (`l`, `r` or `c`) and part of an Unreal face bone. Fortnite uses both
+/// `FACIAL_C_LipUpper` and `C_lip_upper_mid`; both give `('c', "lipupper...")`.
+fn face_bone(name: &str) -> Option<(char, String)> {
+    let lower = name.to_ascii_lowercase();
+    let (side, part) = lower.strip_prefix("facial_").unwrap_or(&lower).split_once('_')?;
+    let side = match side { "l" => 'l', "r" => 'r', "c" => 'c', _ => return None };
+    let part = part.replace('_', "");
+    ["eye", "lip", "jaw", "cheek", "nose", "brow"].iter().any(|p| part.starts_with(p)).then_some((side, part))
+}
+
+fn find_face(
+    skeleton: &SourceSkeleton,
+    geometry: &RigGeometry,
+    rest_world: &[Matrix3x4],
+    bake: &[Matrix3x4],
+) -> Option<FaceLandmarks> {
+    /// Total skin weight below this is a stray vertex, not a modelled part.
+    const MIN_WEIGHT: f32 = 5.0;
+    let names: Vec<_> = skeleton.bones.iter().map(|bone| face_bone(&bone.name)).collect();
+    let joint = |side: char, parts: &[&str]| {
+        names.iter().position(|name| name.as_ref().is_some_and(|(s, part)| *s == side && parts.contains(&part.as_str())))
+            .map(|bone| transform(&bake[bone], origin(&rest_world[bone])))
+    };
+    let eyes = [joint('l', &["eye"])?, joint('r', &["eye"])?];
+    let upper = joint('c', &["lipupper", "lipuppermid"])?;
+    let lower = joint('c', &["liplower", "liplowermid"])?;
+    let (pool, draws) = geometry.lods.first()?;
+    let (mut eye_weight, mut lip_weight) = (0.0f32, 0.0f32);
+    let mut surfaces = vec![false; geometry.surfaces.len()];
+    for draw in draws {
+        let Some(surface) = geometry.surfaces.iter().position(|spec| spec.key == draw.key) else { continue };
+        let vertices: std::collections::BTreeSet<_> = draw.indices.iter().copied().collect();
+        let mut face_weight = 0.0;
+        for &(bone, weight) in vertices.iter().filter_map(|&i| pool.get(i as usize)).flat_map(|v| &v.influences) {
+            let Some((_, part)) = names.get(bone).and_then(Option::as_ref) else { continue };
+            face_weight += weight;
+            if part == "eye" { eye_weight += weight; }
+            if part.starts_with("lip") { lip_weight += weight; }
+        }
+        surfaces[surface] = face_weight >= MIN_WEIGHT;
+    }
+    (eye_weight >= MIN_WEIGHT && lip_weight >= MIN_WEIGHT).then(|| FaceLandmarks {
+        eyes,
+        mouth: std::array::from_fn(|k| 0.5 * (upper[k] + lower[k])),
+        surfaces,
+    })
+}
+
 /// The Source bone each `_humanoid` joint takes its rebind matrix from.
 ///
 /// Several Source bones routinely map to one joint - ValveBiped's toe onto the
@@ -1513,6 +1576,7 @@ fn build_rig_impl(
     let native_pivots = source_bake.as_ref().map(|matrices| {
         source_native_pivots(gla, &owner_of_gla, &rest_world, matrices)
     });
+    let face = source_bake.as_ref().and_then(|matrices| find_face(skeleton, geometry, &rest_world, matrices));
     let mut matrix_of_gla = BTreeMap::<usize, Matrix3x4>::new();
     if source_bake.is_none() {
         for (&gla_bone, &owner) in &owner_of_gla {
@@ -1863,6 +1927,7 @@ fn build_rig_impl(
         lods: lod_stats,
     };
     Ok(SourceRig {
+        face,
         native_pivots,
         glm: GlmModel {
             name: model_qpath.to_owned(),
@@ -1953,6 +2018,12 @@ pub fn attach_humanoid_bolts(
                     for pivot in pivots {
                         for k in 0..3 { pivot[k] *= ratio; }
                         pivot[2] += floor_offset;
+                    }
+                }
+                if let Some(face) = &mut rig.face {
+                    for point in face.eyes.iter_mut().chain([&mut face.mouth]) {
+                        for k in 0..3 { point[k] *= ratio; }
+                        point[2] += floor_offset;
                     }
                 }
                 for k in 0..3 {
@@ -2119,6 +2190,18 @@ mod tests {
             }
             assert_eq!(humanoid_target_for(&native, &format!("{side}toe0")), Some(format!("{side}tarsal")));
             assert_eq!(humanoid_target_for(&legacy, &format!("{side}toe0")), Some(format!("{side}talus")));
+        }
+    }
+
+    #[test]
+    fn both_unreal_face_bone_styles_are_recognized() {
+        for name in ["FACIAL_C_LipUpper", "C_lip_upper_mid"] {
+            let (side, part) = face_bone(name).unwrap();
+            assert!(side == 'c' && ["lipupper", "lipuppermid"].contains(&part.as_str()));
+        }
+        assert_eq!(face_bone("FACIAL_L_Eye"), face_bone("L_eye"));
+        for name in ["head", "clip_l", "dyn_strap_clip_fr_l", "hand_l", "L_Hand"] {
+            assert_eq!(face_bone(name), None, "{name}");
         }
     }
 
@@ -2509,6 +2592,7 @@ mod tests {
 
     fn empty_rig() -> SourceRig {
         SourceRig {
+            face: None,
             source_jiggles: Vec::new(),
             native_pivots: None,
             glm: GlmModel {

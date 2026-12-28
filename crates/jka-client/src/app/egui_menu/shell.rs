@@ -72,6 +72,7 @@ impl App {
                     | OverlayMode::BmodelPicker
                     | OverlayMode::MapMods
                     | OverlayMode::EmoteRadial
+                    | OverlayMode::ForceRadial
                     | OverlayMode::StrafeTrails
                     | OverlayMode::RaceGhosts
                     | OverlayMode::Telemarks
@@ -271,7 +272,7 @@ impl App {
         // In the Dev wheel, physical gameplay keys must reach the raw
         // dispatcher so held WASD/+movement keys remain live and can be
         // released while the wheel is showing. Egui must not swallow them.
-        if (self.overlay == OverlayMode::DevRadial
+        if (matches!(self.overlay, OverlayMode::DevRadial | OverlayMode::ForceRadial)
             || (self.overlay == OverlayMode::EmoteRadial && !self.emote_radial_search.pinned))
             && matches!(event, WindowEvent::KeyboardInput { .. })
         {
@@ -327,7 +328,7 @@ impl App {
 
         // Safety net: the wheel intercepts button events before this routing
         // path, so no mouse button may leak into an attack or another bind.
-        if matches!(self.overlay, OverlayMode::DevRadial | OverlayMode::EmoteRadial)
+        if matches!(self.overlay, OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial)
             && matches!(event, WindowEvent::MouseInput { .. })
         {
             return true;
@@ -648,6 +649,10 @@ impl App {
         }
         if painted_overlay == OverlayMode::EmoteRadial {
             self.egui_emote_radial(ui);
+            return;
+        }
+        if painted_overlay == OverlayMode::ForceRadial {
+            self.egui_force_radial(ui);
             return;
         }
         if painted_overlay == OverlayMode::EntityGraph {

@@ -260,19 +260,17 @@ impl Renderer {
     /// model prepare. `rt_per_pixel` is true when the RT model receivers will
     /// light this frame's models per pixel, which already includes these lights.
     /// Forward+ only: this frame's runtime lights for the models' per-pixel loop
-    /// (`studio_light_color`, up to 32), `lead` first so the dive lamp is never cut. Their
-    /// intensity carries the world's Forward+ scale (mode gain 2.43 and surface scale 0.35,
+    /// (`studio_light_color`, up to 32). Their intensity carries the world's Forward+ scale (mode gain 2.43 and surface scale 0.35,
     /// 1/pi for exponent lights) so a model and the ground beside it take the same light.
     /// The models' falloff is (1 - d/r)^2, the world's default. Empty in every other mode,
     /// where `sync_entity_dlights` folds the lights instead.
-    pub(in crate::renderer) fn model_forward_lights(&self, lead: Option<&TransientLight>) -> Vec<TransientLight> {
+    pub(in crate::renderer) fn model_forward_lights(&self) -> Vec<TransientLight> {
         if !self.runtime_transient_lights_enabled()
             || self.dynamic_lights_mode != DynamicLightsMode::PerPixelForwardPlus {
             return Vec::new();
         }
         let brightness = self.dynamic_light_brightness;
-        lead.into_iter()
-            .chain(self.transient_lights.iter().filter(|light| Some(*light) != lead))
+        self.transient_lights.iter()
             .take(32)
             .map(|light| TransientLight {
                 intensity: light.intensity.max(0.0) * brightness
@@ -283,17 +281,66 @@ impl Renderer {
             .collect()
     }
 
+    /// r_tidewaterSaberLightRange for this light: 1 unless it is a saber's with the blade under Tidewater
+    /// water. Call after this frame's `refresh_water_boxes`.
+    fn underwater_saber_range(&self, light: &TransientLight) -> f32 {
+        let range = self.ocean_settings.tidewater.saber_light_range;
+        if range <= 1.0 || light.kind != crate::fx::system::FxLightKind::Saber
+            || !self.ocean_enabled || self.ocean_settings.backend != 4 { return 1.0; }
+        let Some(world) = self.world.as_ref() else { return 1.0; };
+        if self.water_boxes.iter().any(|volume| volume.contains(light.position, &world.ocean_masks)) { range } else { 1.0 }
+    }
+
+    /// The frame's lights with the submerged sabers' reach extended; None when nothing changes.
+    pub(in crate::renderer) fn underwater_saber_lights(&self, lights: &[TransientLight]) -> Option<Vec<TransientLight>> {
+        if !lights.iter().any(|light| self.underwater_saber_range(light) > 1.0) { return None; }
+        Some(lights.iter().map(|light| TransientLight {
+            radius: light.radius * self.underwater_saber_range(light), ..light.clone()
+        }).collect())
+    }
+
+    /// The runtime lights nearest the camera for the corals and the fish, on the same intensity scale as
+    /// `model_forward_lights` in every mode (Legacy is calibrated to match it). Projected lights have
+    /// no cone there and are left out. Call after `set_transient_lights`.
+    pub(in crate::renderer) fn reef_lights(&self, camera: Vec3) -> crate::ocean::ReefLightParams {
+        /// The receivers end this far above the water, map units (REACH, ocean/tidewater/lighting.rs).
+        const ABOVE: f32 = 3.0 * crate::ocean::OCEAN_UNITS_PER_METER;
+        let mut out: crate::ocean::ReefLightParams = bytemuck::Zeroable::zeroed();
+        if !self.runtime_transient_lights_enabled() || !self.ocean_enabled || self.ocean_settings.backend != 4
+            || self.transient_lights.is_empty() { return out; }
+        let Some(world) = self.world.as_ref() else { return out; };
+        let top = world.ocean_surfaces.iter().map(|s| s.plane_height).fold(f32::NEG_INFINITY, f32::max) + ABOVE;
+        let mut near: Vec<_> = self.transient_lights.iter()
+            .filter(|light| light.spot.is_none() && light.radius > 0.0 && light.intensity > 0.0
+                && light.position[1] - light.radius < top)
+            .map(|light| (Vec3::from_array(light.position).distance(camera) - light.radius, light))
+            .collect();
+        near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        for (i, (_, light)) in near.into_iter().take(crate::ocean::ReefLightParams::MAX).enumerate() {
+            let scale = light.intensity * self.dynamic_light_brightness
+                * if light.radial_exponent.is_some() { 0.318_309_9 } else { 2.43 * 0.35 };
+            let ([x, y, z], [r, g, b]) = (light.position, light.color.map(|c| c * scale));
+            out.position[i] = [x, y, z, light.radius];
+            out.color[i] = [r, g, b, light.radial_exponent.unwrap_or(0.0)];
+        }
+        out
+    }
+
     pub(in crate::renderer) fn sync_entity_dlights(&mut self, rt_per_pixel: bool) {
         let enabled=self.runtime_transient_lights_enabled();
         // Forward+: models take the runtime lights per pixel (`model_forward_lights`).
         let per_pixel=enabled && !rt_per_pixel && self.dynamic_lights_mode==DynamicLightsMode::PerPixelForwardPlus;
         let baked=self.baked_local_lightmap_active();
         let brightness=self.dynamic_light_brightness;
+        // This fold has no cutoff and grows with the radius squared: r_tidewaterSaberLightRange would
+        // wash out the player holding the saber, so it keeps the stock radius.
+        let radii:Vec<f32>=self.transient_lights.iter().take(MAX_ENTITY_DLIGHTS)
+            .map(|light| light.radius.max(0.0)/self.underwater_saber_range(light)).collect();
         let models=&mut self.dynamic_model_renderer;
         models.entity_dlights_rt_per_pixel=rt_per_pixel;models.entity_dlights.clear();
         if enabled {
-            models.entity_dlights.extend(self.transient_lights.iter().take(MAX_ENTITY_DLIGHTS).map(|light| EntityDlight {
-                position:Vec3::from_array(light.position),color:Vec3::from_array(light.color)*(light.intensity.max(0.0)*brightness),radius:light.radius.max(0.0),
+            models.entity_dlights.extend(self.transient_lights.iter().take(MAX_ENTITY_DLIGHTS).zip(radii).map(|(light,radius)| EntityDlight {
+                position:Vec3::from_array(light.position),color:Vec3::from_array(light.color)*(light.intensity.max(0.0)*brightness),radius,
                 radial_exponent: light.radial_exponent, spot: light.spot,
             }));
         }

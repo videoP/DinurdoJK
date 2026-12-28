@@ -453,6 +453,9 @@ impl Renderer {
         // volume. Rebind model materials only at map install (not each frame).
         self.dynamic_model_renderer.install_irradiance_volume(
             &self.device, self.world.as_ref().map(|world| &world._static_light_grid));
+        if let Some(picmip) = self.world.as_ref().map(|world| world.remap_picmip) {
+            self.dynamic_model_renderer.set_fish_picmip(picmip);
+        }
         upload_timings.segments.lap("install world + irradiance volume");
         // A map replaced while the A/B diagnostic was enabled must receive
         // the same forced-alpha upload as a live toggle.
@@ -738,6 +741,7 @@ impl Renderer {
         self.shadow_resources.last_csm_mode = None;
         self.shadow_resources.sky_snapshot = None;
         self.world = None;
+        self.marine_fish.clear();
         self.release_world_bindings();
         self.capsule_shadows.unload();
         self.dynamic_model_renderer.lightning_gpu = None;

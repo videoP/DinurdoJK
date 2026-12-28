@@ -912,7 +912,7 @@ impl Renderer {
                     sampler_entry(19),
                     uniform_entry(20, wgpu::ShaderStages::FRAGMENT),
                 ];
-        shadow_receiver_layout_entries.extend(super::lighting::shadow_resources::TidewaterReceiverBinding::layout_entries(21));
+        shadow_receiver_layout_entries.extend(super::lighting::shadow_resources::TidewaterReceiverBinding::layout_entries(21, [39, 40]));
         // Reflected water light (water_caustics.slang).
         shadow_receiver_layout_entries.extend(super::lighting::water_caustics::WaterCausticsBinding::layout_entries(32, wgpu::ShaderStages::FRAGMENT));
         // Weather snow melt mask (weather/melt.rs).
@@ -2267,6 +2267,7 @@ impl Renderer {
         init_mark!("other joins");
         let cull_diagnostics_readback = CullDiagnosticsReadback::new(&device);
         let ocean_visibility = OceanVisibility::new(&device);
+        let sky_visibility = OceanVisibility::new(&device);
 
         let (screenshot_worker_tx, screenshot_job_rx) = mpsc::channel::<ScreenshotEncodeJob>();
         let (screenshot_result_tx, screenshot_worker_rx) =
@@ -2381,6 +2382,9 @@ impl Renderer {
             ocean_inert_bind_group,
             lake_normal,
             source_water_normal: None,
+            water_medium: None,
+            water_medium_failed: None,
+            camera_medium: None,
             detail_texture,
             detail_texture_auto,
             detail_texture_game: game.map(Path::to_path_buf),
@@ -2417,6 +2421,9 @@ impl Renderer {
             dive_lamp_view: None,
             other_player_views: Default::default(),
             free_spectator: false,
+            speed_blur: 0.0,
+            object_blur_sample: None,
+            object_blur_serial: 0,
             fish_seed: None,
             fish_claims: Default::default(),
             camera_water: Default::default(),
@@ -2431,6 +2438,7 @@ impl Renderer {
             ocean_extension_mask: 0,
             upstream_shore_source: None,
             ocean_visibility,
+            sky_visibility,
             ocean_hidden_time: 0.0,
             ocean_settings: crate::ocean::OceanSettings::default(),
             sailing_sea: None,
@@ -2526,6 +2534,7 @@ impl Renderer {
             ui_team_icon_key: Vec::new(),
             _ui_ext_images: ui_ext_images,
             ui_ext_image_key: Vec::new(),
+            ui_ext_image_overrides: Vec::new(),
             ui_ext_requested_images: Vec::new(),
             ui_ext_requested_hud_style: 0,
             ui_ext_image_loader: None,
@@ -2810,6 +2819,7 @@ impl Renderer {
             face_plane_cull_scratch: Vec::new(),
             cpu_compact_indirect_scratch: Vec::new(),
             shitter_gray_draw_scratch: Vec::new(),
+            shitter_order_scratch: Default::default(),
             shitter_inline_draw_scratch: Default::default(),
             cpu_compact_count_scratch: Vec::new(),
             cpu_compact_uploaded: None,

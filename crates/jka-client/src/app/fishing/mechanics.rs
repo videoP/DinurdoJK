@@ -86,7 +86,7 @@ pub(super) fn pick(h:[f32;5],hour:f32,deep:f32,light:f32,rng:&mut Rng)->Option<u
 // Tidewater keeps its arcade 5 second scale; this is deliberately slower.
 // Average seconds to a bite on still tackle in ordinary daytime water, before
 // the short settling time below. Richness and light keep the source's scaling.
-const QUIET_BITE_SECONDS:f32=62.0;
+const QUIET_BITE_SECONDS:f32=46.5;
 const SETTLE_SECONDS:f32=3.0;
 /// Bites per second on still tackle. Zero where nothing lives.
 fn bite_rate(h:[f32;5],hour:f32)->f32{
@@ -146,15 +146,20 @@ pub(super) fn roll(i:usize,deep:f32,rng:&mut Rng)->f32 {
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(super) enum Outcome{Fighting,Caught,Snapped,Escaped}
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Move { Rest, Run, Cut, Circle, Dive, Rush, Shake, Rise, Air }
+pub(super) enum Move { Rest, Run, Cut, Circle, Dive, Ascend, Rush, Skim, Shake, Rise, Air }
+impl Move {
+    pub fn surface_run(self) -> bool { matches!(self, Self::Rush | Self::Skim) }
+}
 #[derive(Clone, Copy, PartialEq)]
 enum Style { Dart, Sprint, Dive, Jump, Heavy }
 fn style(species: usize) -> Style {
     match SPECIES[species].name {
         "Ocean sunfish" => Style::Jump,
-        "Black durgon" | "Scrawled filefish" => Style::Sprint,
+        "Great barracuda" | "Pilotfish" | "Black durgon" | "Scrawled filefish" => Style::Sprint,
         "Napoleon wrasse" | "Queen parrotfish" => Style::Heavy,
         "Redcoat" | "Hawaiian bigeye" | "Queen angelfish" => Style::Dive,
+        _ if SPECIES[species].kg[1]>10.0 => Style::Heavy,
+        _ if SPECIES[species].habitat[4]>=0.9 => Style::Dive,
         _ => Style::Dart,
     }
 }
@@ -230,7 +235,7 @@ impl Fight {
         let side=super::horizontal(radial).normalize_or_zero().cross(Vec3::Y);
         let angle=super::horizontal(aim).normalize_or_zero().dot(side);
         let technique=match self.action {
-            Move::Cut | Move::Circle => smooth(0.04,0.42,-self.side*angle),
+            Move::Cut | Move::Circle | Move::Skim => smooth(0.04,0.42,-self.side*angle),
             // With no drag to give, a run has to be turned from the side.
             Move::Run if self.gear.fixed.is_some() => smooth(0.04,0.42,-self.side*angle),
             Move::Dive => smooth(0.05,0.58,pitch),
@@ -244,7 +249,7 @@ impl Fight {
         self.recovery=if winding {(-change).clamp(0.0,self.pump)}else{0.0};
         self.pump=(self.pump-self.recovery-dt*0.08).max(0.0);
     }
-    fn choose_move(&mut self, depth:f32, rng:&mut Rng) {
+    fn choose_move(&mut self, fish_depth:f32, depth:f32, rng:&mut Rng) {
         let kind=style(self.species);
         let roll=rng.next();
         let close=self.reach<8.0;
@@ -269,7 +274,22 @@ impl Fight {
             self.run_delay=self.turn_time+4.0+rng.next()*3.0;
             return;
         }
-        if self.action!=Move::Rest && rng.next()<0.45+0.42*(1.0-self.stamina) {
+        // A deep fish can make a surface pass once worked up into range.
+        // Avoid climbing nearly vertical lines and shedding too much tension.
+        let can_surface=self.finish==Finish::Fresh && self.stamina>0.42
+            && self.jump_delay<=0.0 && self.slack<0.20 && depth>0.35
+            && fish_depth<2.4_f32.min(self.reach*0.4);
+        let chance=match kind {
+            Style::Sprint=>0.75, Style::Dart=>0.62, Style::Jump=>0.32, _=>0.45,
+        };
+        if can_surface && rng.next()<chance {
+            self.action=Move::Ascend;
+            self.turn_time=1.65;
+            self.jump_delay=3.0;
+            if rng.next()<0.5 {self.side= -self.side;}
+            return;
+        }
+        if self.action!=Move::Rest && rng.next()<0.26+0.60*(1.0-self.stamina) {
             self.action=Move::Rest;
             self.turn_time=0.36+rng.next()*0.48+0.88*(1.0-self.stamina);
             return;
@@ -279,12 +299,11 @@ impl Fight {
             else if can_jump && roll < if kind==Style::Jump{0.62}else if close{0.36}else{0.19} {Move::Rise}
             else if close && roll<0.66 {Move::Circle}
             else if depth>0.85 && roll<0.64 && matches!(kind,Style::Dive|Style::Heavy) {Move::Dive}
-            else if roll>0.9 && self.distance>4.0 {Move::Rush}
             else if roll>0.76 || (kind==Style::Dart && roll<0.30) {Move::Shake}
             else if roll>0.50 || kind==Style::Sprint {Move::Run}
             else {Move::Cut};
         self.turn_time=match self.action {
-            Move::Shake=>0.95, Move::Rush=>0.82, Move::Rise=>1.6,
+            Move::Shake=>0.95, Move::Rise=>1.6,
             Move::Circle=>1.55+rng.next()*1.1,
             _=>1.35+rng.next()*0.9+if kind==Style::Heavy{0.45}else{0.0},
         };
@@ -299,7 +318,24 @@ impl Fight {
             self.finish=Finish::Surfacing;
             self.action=if depth>0.45 && self.jump_delay<=0.0 {Move::Rise}else{Move::Shake};
             self.turn_time=1.55;
-        }else if self.turn_time<=0.0 {self.choose_move(depth,rng);}
+        }else if self.action==Move::Ascend && fish_depth<=0.10 {
+            // A short charge buys slack. Bank across the angler before the
+            // fish can outrun the reel, then take the line back underwater.
+            if self.reach>4.0 && self.slack<0.15 && rng.next()<0.48 {
+                self.action=Move::Rush;
+                self.turn_time=0.32+0.10*rng.next();
+            }else{
+                self.action=Move::Skim;
+                self.turn_time=0.85+0.65*rng.next();
+            }
+        }else if self.action==Move::Rush && (self.turn_time<=0.0 || self.slack>0.30) {
+            self.action=Move::Skim;
+            self.turn_time=0.60+0.40*rng.next();
+        }else if self.action==Move::Skim && self.turn_time<=0.0 {
+            self.action=Move::Dive;
+            self.turn_time=1.05+0.40*rng.next();
+            self.jump_delay=3.5+2.0*rng.next();
+        }else if self.turn_time<=0.0 {self.choose_move(fish_depth,depth,rng);}
         if self.action==Move::Rise && fish_depth<=self.surface_clearance(depth)+0.07 {
             self.action=Move::Air;
             self.jump_delay=4.8;
@@ -329,9 +365,10 @@ impl Fight {
         self.advance_move(dt,surface-fish.y,depth,rng);
         let final_turn=matches!(self.finish,Finish::Surfacing|Finish::Turning);
         let energy=if final_turn{self.stamina.max(0.64)}else{self.stamina};
-        let active=!matches!(self.action,Move::Rest|Move::Rush);
+        let active=self.action!=Move::Rest;
         self.surge+=((if active{1.0}else{0.0})-self.surge)*super::easing(5.0,dt);
-        self.beat+=dt*(6.0+13.0*energy+12.0*self.surge);
+        let sprint=self.action.surface_run();
+        self.beat+=dt*(6.0+13.0*energy+12.0*self.surge+if sprint{10.0*energy}else{0.0});
         let away=super::horizontal(fish-tip).normalize_or_zero();
         let across=away.cross(Vec3::Y)*self.side;
         let toward=(tip-fish).normalize_or_zero();
@@ -341,13 +378,28 @@ impl Fight {
             Move::Cut=>across*1.35+away*0.42,
             Move::Circle=>across*1.48+away*0.25,
             Move::Shake=>across*shake*1.45+away*(0.28+0.44*shake.abs()),
-            Move::Rush=>-away*0.92+across*0.4,
+            Move::Ascend=>across*1.25+away*0.45,
+            Move::Rush=>-away*0.74+across*0.67,
+            Move::Skim=>across+away*0.12,
             Move::Run=>away*1.12+across*0.44,
             Move::Rest=>away*0.09+across*0.23,
             Move::Dive=>away*0.55+across*0.55,
             Move::Rise|Move::Air=>away*0.21+across*0.98,
         };
-        let mut swim=(drive*power).clamp_length_max(3.75);
+        // Speed across the line can be high even for a small fish. Keep
+        // outward force tied to its power so the brake can still give line.
+        let burst=energy*(1.0-0.40*self.counter);
+        let mut swim=if sprint {
+            let speed=1.65+burst*(2.45+0.65*self.power);
+            drive*speed
+        }else{
+            let kick=match self.action {
+                Move::Cut|Move::Circle|Move::Ascend=>1.45,
+                Move::Run|Move::Dive=>0.90,
+                _=>0.0,
+            };
+            (drive*power+across*(kick*burst)).clamp_length_max(5.25)
+        };
         // A strong run can peel line even with a closed brake. With light
         // drag there must still be enough spool travel to ride out the run.
         swim-=away*(swim.dot(away)-2.55).max(0.0);
@@ -394,7 +446,8 @@ impl Fight {
             /(0.93+self.power*0.19);
         let dive=match self.action {
             Move::Dive=>self.preferred_depth+1.35,
-            Move::Rise=>-0.35,
+            Move::Rise|Move::Ascend=>-0.35,
+            Move::Rush|Move::Skim=>0.015,
             Move::Circle|Move::Shake if self.preferred_depth<1.1=>0.015,
             Move::Cut if self.preferred_depth<0.65=>clearance*0.48,
             _=>self.preferred_depth,
@@ -404,7 +457,7 @@ impl Fight {
         if self.action==Move::Air {
             self.velocity+=traction*dt-Vec3::Y*(9.81*dt);
         } else {
-            self.velocity=self.velocity.lerp(v,super::easing(6.0,dt));
+            self.velocity=self.velocity.lerp(v,super::easing(if sprint{10.0}else{6.0},dt));
         }
         // Cap yaw rate so a reversal curves the body through the turn
         // instead of flipping the mesh as its velocity crosses zero.
@@ -424,7 +477,7 @@ impl Fight {
         }
         if self.action!=Move::Air {
             // Submerge gradually after a leap or a surface strike.
-            let cover=if matches!(self.action,Move::Cut|Move::Circle|Move::Shake|Move::Rise){
+            let cover=if sprint || matches!(self.action,Move::Cut|Move::Circle|Move::Shake|Move::Rise|Move::Ascend){
                 (clearance*0.14).min(0.035)
             }else{clearance};
             let limit=(surface-cover).max((fish.y-dt*1.35).min(surface));
@@ -686,9 +739,9 @@ mod line_tests {
         f.advance_move(0.016,0.1,3.0,&mut r);
         assert!(f.action==Move::Air && f.finish==Finish::Surfacing);
         f.action=Move::Rest;
-        f.choose_move(3.0,&mut r);
+        f.choose_move(0.1,3.0,&mut r);
         assert!(f.action==Move::Circle && f.finish==Finish::Turning);
-        f.choose_move(3.0,&mut r);
+        f.choose_move(0.1,3.0,&mut r);
         assert!(f.finish==Finish::Spent);
     }
     #[test]

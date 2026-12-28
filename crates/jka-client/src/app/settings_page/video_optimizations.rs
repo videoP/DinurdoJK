@@ -66,7 +66,7 @@ impl App {
             "1 baseline, 2 draws singleton visible groups directly. Keeps map-load packing and GPU-driven behaviour. Session only.",
             "r_worldCompactMinDraws", &[("1", "Baseline"), ("2", "Singletons direct")], &self.cv("r_worldCompactMinDraws"));
         rows.cvar_choice("Encoder finish threads",
-            "0 original encoder; 1 split world/model-post encoders finished serially; 2 finish world on a persistent worker concurrently with remaining recording (default). Same-frame ordered submit. Unified MSAA1 CPU raster only; not used with ocean/optics/RT/planar views. Session only.",
+            "0 original encoder; 1 split world/model-post encoders finished serially; 2 finish world on a persistent worker concurrently with remaining recording (default). Same-frame ordered submit. CPU raster at any MSAA level; not used with map water, optics, RT or planar views. Session only.",
             "r_encoderFinishThreads", &[("0", "Original"), ("1", "Split"), ("2", "Concurrent")], &self.cv("r_encoderFinishThreads"));
         rows.cvar_switch("Reverse lightmap fold (experimental)",
             "Experimental OpenJK reverse lightmap modulation fold. Rebuilds GPU world batches from the cached source when toggled (no BSP/asset reparse); may briefly stall during upload.",
@@ -177,7 +177,7 @@ impl App {
             "Omits rain's linear-depth/full spatial post requirement and depth-aware haze.",
             "r_rainFastPost", self.cv_on("r_rainFastPost"));
         rows.cvar_switch("Rain fast vertex",
-            "Squared compute bounds and early centre clip rejection before streak math.",
+            "Reject off-screen drops before computing streak geometry.",
             "r_rainFastVertex", self.cv_on("r_rainFastVertex"));
         rows.cvar_switch("Rain lean depth",
             "When rain is the only linear-depth consumer, writes only linear depth plus hardware depth instead of motion/reflection targets. Dynamic models stay omitted unless Rain lean models is on.",

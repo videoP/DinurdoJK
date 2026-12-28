@@ -63,6 +63,13 @@ impl Weather {
     pub fn new(sky:Sky,wind:Option<Wind>,heading:Option<f64>)->Result<Self,&'static str>{let wind=wind.or(preset_wind(sky)).unwrap_or(Wind::Gentle);let heading=heading.unwrap_or(40.);if !heading.is_finite(){return Err("invalid wind heading");}let heading=wrap(heading);let s=State::endpoint(sky,wind,heading);let m=sky_mix(sky);Ok(Self{current:s,from:s,to:s,target:sky,origin:sky,wind,heading,mix:m,mix_from:m,mix_to:m,elapsed:0.,duration:0.,auto:false,dwell:0.,seed:0x5eed,wind_seed:0x3b1d})}
     pub fn establish(&mut self,sky:Sky,wind:Option<Wind>,heading:Option<f64>)->Result<(),&'static str>{let auto=self.auto;*self=Self::new(sky,wind,heading)?;self.auto=auto;Ok(())}
     pub fn state(&self)->State{self.current}
+    /// The host builds a fresh, stationary endpoint for each capture.
+    pub fn set_cloud_appearance(&mut self, density: f64, cirrus: f64) {
+        for state in [&mut self.current, &mut self.from, &mut self.to] {
+            state.density = density;
+            state.streaks = cirrus;
+        }
+    }
     /// Host Off switch: use original Clear tuning, but disable the cirrus still present in Clear.
     /// Zero density is not used (the original cloud shader divides by density-related quantities).
     pub fn cloudless()->Self{let mut w=Self::new(Sky::Clear,None,None).unwrap();w.current.streaks=0.;w.from.streaks=0.;w.to.streaks=0.;w}

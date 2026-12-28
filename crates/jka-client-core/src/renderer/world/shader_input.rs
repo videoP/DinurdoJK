@@ -196,8 +196,8 @@ mod tests {
         for glass in [false, true] {
             let entries = rt_receiver_layout_entries(ReceiverFeatures { glass });
             let map = native_binding_map(&[&[], &[], &[], &entries]).unwrap();
-            // Base + sparse cache, Tidewater (21..31), snow melt and wall rain.
-            assert_eq!(map.len(), 17 + 11 + 2);
+            // Base + sparse cache, Tidewater (21..31, 39 and 40), snow melt and wall rain.
+            assert_eq!(map.len(), 17 + 13 + 2);
             assert_eq!(map[&naga::ResourceBinding { group: 3, binding: 38 }].binding, 29);
             for binding in 0..16 {
                 assert_eq!(map[&naga::ResourceBinding { group: 3, binding }].binding, binding);

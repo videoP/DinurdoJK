@@ -22,14 +22,19 @@ float causticsDetailK( float2 xz ) {
 	return lerp( 0.55, 1.25, det.gust ) * ( 1.0 - det.slick * 0.6 );
 }
 
-// mono: one fine lookup instead of three (no chromatic dispersion); detailK < 0: evaluated here
-float3 _causticsSample( float3 P, float depth, float level, float2 slope, float foam, bool hasFoam, float2 gdx, float2 gdy, bool useGrad, bool mono, float detailK ) {
+// mono: one fine lookup instead of three (no chromatic dispersion); ownK: detailK is evaluated here
+float3 _causticsSample( float3 P, float depth, float level, float2 slope, float foam, bool hasFoam, float2 gdx, float2 gdy, bool useGrad, bool mono, bool ownK, float detailK ) {
 	// the light reaching this point entered the water up-sun along the refracted sun ray
 	let n = normalize( float3( - slope.x, 1.0, - slope.y ) );
 	let Ls = refract( - frame.sunDir, n, 1.0 / 1.333 );
 	let tDown = max( - Ls.y, 0.15 );
 	let entry = P.xz - Ls.xz * ( depth / tDown );
+	return _causticsAt( entry, Ls.xz, depth, level, foam, hasFoam, gdx, gdy, useGrad, mono, ownK, detailK );
+}
 
+// DinurdoJK: split from _causticsSample for receivers that find the entry point themselves (the corals'
+// vertex stage). side: the horizontal direction of the light under water, any length.
+float3 _causticsAt( float2 entry, float2 side, float depth, float level, float foam, bool hasFoam, float2 gdx, float2 gdy, bool useGrad, bool mono, bool ownK, float detailK ) {
 	// deeper -> softer (finite sun disk + forward scattering)
 	let blur = twSelect( clamp( depth * 0.4 - 0.2, 0.0, 3.0 ), level, level >= 0.0 );
 	let wD = sat( ( depth - 1.2 ) / 2.8 ); // blend between the two focal planes
@@ -41,7 +46,7 @@ float3 _causticsSample( float3 P, float depth, float level, float2 slope, float 
 	var b = g;
 	if ( ! mono ) {
 		// slight chromatic dispersion: each color lands a little apart along the sun direction
-		let disp = normalize( Ls.xz + float2( 1e-4, 0.0 ) ) * ( depth * 0.0035 );
+		let disp = normalize( side + float2( 1e-4, 0.0 ) ) * ( depth * 0.0035 );
 		let tr = _causticsFetchFine( uvF + disp / 7.1, blur, gdx, gdy, useGrad );
 		let tb = _causticsFetchFine( uvF - disp / 7.1, blur, gdx, gdy, useGrad );
 		r = lerp( tr.x, tr.y, wD );
@@ -53,7 +58,9 @@ float3 _causticsSample( float3 P, float depth, float level, float2 slope, float 
 
 	// no caustics right at the surface, strongest in the first metres, fading with depth
 	var k = smoothstep( 0.03, 0.5, depth ) * exp( depth * -0.06 ) * caustics.strength;
-	k *= twSelect( causticsDetailK( entry ), detailK, detailK >= 0.0 );
+	// DinurdoJK: the caller says which, at compile time. Upstream's select() on the sign of detailK read the
+	// noise five times and dropped it whenever the baked factor was passed in.
+	if ( ownK ) { k *= causticsDetailK( entry ); } else { k *= detailK; }
 	if ( hasFoam ) { k *= 1.0 - sat( foam ); }
 	let result = lerp( (float3)(1.0), c, k );
 	// foam and bubble clouds scatter the light back up: the floor under them is shaded
@@ -61,23 +68,27 @@ float3 _causticsSample( float3 P, float depth, float level, float2 slope, float 
 }
 
 float3 causticsSample( float3 P, float depth, float2 slope, float foam, float2 gdx, float2 gdy ) {
-	return _causticsSample( P, depth, -1.0, slope, foam, true, gdx, gdy, true, false, -1.0 );
+	return _causticsSample( P, depth, -1.0, slope, foam, true, gdx, gdy, true, false, true, 0.0 );
 }
 
+// DinurdoJK: the colour fringe is depth * 0.0035 m wide. Inside one pixel, one fine lookup gives the same
+// picture as three.
+bool causticsFringeHidden( float depth, float2 gdx, float2 gdy ) { return depth * 0.0035 < min( length( gdx ), length( gdy ) ); }
+
 float3 causticsSampleBaked( float3 P, float depth, float2 slope, float foam, float2 gdx, float2 gdy, float detailK ) {
-	return _causticsSample( P, depth, -1.0, slope, foam, true, gdx, gdy, true, false, detailK );
+	return _causticsSample( P, depth, -1.0, slope, foam, true, gdx, gdy, true, causticsFringeHidden( depth, gdx, gdy ), false, detailK );
 }
 
 // without the chromatic dispersion (one fine lookup): the water's refraction source, seen blurred
 float3 causticsSampleBakedMono( float3 P, float depth, float2 slope, float foam, float2 gdx, float2 gdy, float detailK ) {
-	return _causticsSample( P, depth, -1.0, slope, foam, true, gdx, gdy, true, true, detailK );
+	return _causticsSample( P, depth, -1.0, slope, foam, true, gdx, gdy, true, true, false, detailK );
 }
 
 float3 causticsSampleLevel( float3 P, float depth, float level ) {
-	return _causticsSample( P, depth, level, (float2)(0.0), 0.0, false, (float2)(0.0), (float2)(0.0), false, false, -1.0 );
+	return _causticsSample( P, depth, level, (float2)(0.0), 0.0, false, (float2)(0.0), (float2)(0.0), false, false, true, 0.0 );
 }
 
 float3 causticsSampleShaft( float3 P, float depth, float level, float detailK ) {
-	return _causticsSample( P, depth, level, (float2)(0.0), 0.0, false, (float2)(0.0), (float2)(0.0), false, true, detailK );
+	return _causticsSample( P, depth, level, (float2)(0.0), 0.0, false, (float2)(0.0), (float2)(0.0), false, true, false, detailK );
 }
 #endif

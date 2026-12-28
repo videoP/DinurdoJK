@@ -6,6 +6,8 @@ use crate::audio::{
 use crate::steam_audio::SteamAudioBakeData;
 #[path = "river_ambience.rs"]
 pub mod river_ambience;
+#[path = "marine_audio.rs"]
+mod marine_audio;
 #[path = "water_soundscape.rs"]
 pub mod water_soundscape;
 pub use water_soundscape::WaterSoundSettings;
@@ -1183,6 +1185,20 @@ impl SoundPresenter {
         self.water_sounds.settings = settings;
         if !settings.enabled {
             if let Some(backend) = &mut self.backend { backend.clear_water_sounds(); }
+        }
+    }
+
+    pub fn stop_marine_sounds(&mut self) {
+        self.water_sounds.marine = Default::default();
+        if let Some(backend) = &mut self.backend { backend.stop_marine_shots(); }
+    }
+
+    pub fn marine_sound(&mut self, event: crate::renderer::MarineSound) {
+        let settings = self.water_sounds.settings;
+        if !settings.enabled || (self.listener_depth_metres.is_none()
+            && event.cue != crate::renderer::MarineCue::Splash) { return; }
+        if let Some(backend) = &mut self.backend {
+            self.water_sounds.marine.request(&mut self.assets, backend, settings, event);
         }
     }
 

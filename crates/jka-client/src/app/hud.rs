@@ -46,6 +46,8 @@ impl App {
                 && self.game_session.as_ref().is_some_and(|session|
                     matches!(session.client_game.gametype(), 8 | 9)),
             EnemyInfo => self.draw_enemy_info,
+            // Stays listed while off, as the score line does.
+            Powerups => true,
             MovementKeys => self.movement_keys_hud.mode != 0,
             Fps => crate::performance::overlay::corner(self.video.draw_fps) != 0,
             CrosshairName => self.crosshair.names != 0.0,
@@ -85,6 +87,9 @@ impl App {
         }
         if self.japro_cg.spec_hud >= 2 {
             ui::append_broadcast_flag_images(&mut images);
+        }
+        if self.draw_powerup_icons {
+            ui::append_powerup_images(&mut images, crate::items::powerup_icons().iter().flatten().map(String::as_str));
         }
         ui::append_mp_timer_image(&mut images, self.siege_timer_menu.as_ref());
         ui::append_vehicle_hud_images(&mut images, self.vehicle_hud.as_ref());
@@ -364,6 +369,7 @@ impl App {
             vehicle_hud: self.vehicle_hud.clone(),
             jk2_flags: self.jk2_flags_ui(),
             jk2_inventory: self.jk2_persistent_inventory_ui(),
+            powerups: self.powerups_ui(),
             team_overlay: self.team_overlay_ui(),
             spectator_broadcast: self.spectator_broadcast_ui(),
             hud_layout: self.hud_layout,
@@ -1536,6 +1542,40 @@ impl App {
         })
     }
 
+
+    /// TaystJK CG_DrawPowerupIcons, the same loop in JK2 (mvsdk cg_draw.c).
+    pub(in crate::app) fn powerups_ui(&self) -> Vec<ui::UiPowerup> {
+        const PW_REDFLAG: usize = 4;
+        const PW_BLUEFLAG: usize = 5;
+        const PW_FORCE_BOON: usize = 14;
+        const GT_CTY: i32 = 9;
+        if !self.draw_powerup_icons { return Vec::new(); }
+        let icons = crate::items::powerup_icons();
+        if self.overlay == OverlayMode::HudEdit {
+            return icons[PW_FORCE_BOON].iter().map(|icon| ui::UiPowerup { icon: icon.clone(), seconds: Some(25) }).collect();
+        }
+        let Some(session) = self.game_session.as_ref() else { return Vec::new() };
+        let Some(ps) = session.current_snapshot.as_ref().map(|snap| &snap.player_state) else { return Vec::new() };
+        // Only the recorded player's powerups come with an end time.
+        let elsewhere = !session.live && match self.demo_view_mode {
+            DemoViewMode::Authoritative => false,
+            DemoViewMode::Follow(client) => ps.field_i32("clientNum") != Some(client),
+            DemoViewMode::Free => true,
+        };
+        if elsewhere { return Vec::new(); }
+        let cty = session.client_game.gametype() == GT_CTY;
+        ps.powerups.iter().zip(icons).enumerate().filter(|(_, (ends, _))| **ends > session.cgame_time)
+            .filter_map(|(powerup, (ends, icon))| {
+                let flag = matches!(powerup, PW_REDFLAG | PW_BLUEFLAG);
+                let icon = match powerup {
+                    PW_REDFLAG if cty => "gfx/hud/mpi_rflag_ys".to_owned(),
+                    PW_BLUEFLAG if cty => "gfx/hud/mpi_bflag_ys".to_owned(),
+                    _ => icon.clone()?,
+                };
+                let seconds = ends.saturating_sub(session.cgame_time) / 1000;
+                Some(ui::UiPowerup { icon, seconds: (!flag && seconds < 999).then_some(seconds) })
+            }).collect()
+    }
 
     /// MVSDK CG_DrawInventory: stable inventory source separate from the transient
     /// invnext/invprev carousel. Adapter playerstate tags are JKA-numbered, so

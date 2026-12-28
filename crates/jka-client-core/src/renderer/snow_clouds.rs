@@ -10,9 +10,11 @@ use bytemuck::{Pod, Zeroable};
 
 mod floor_light;
 mod ground_fog;
+mod lava_fog;
 mod smoke;
 pub(in crate::renderer) use ground_fog::GroundFog;
-pub(in crate::renderer) use smoke::Smoke;
+pub(in crate::renderer) use lava_fog::LavaFog;
+pub(in crate::renderer) use smoke::{Smoke, SmokeSprite, SmokeSprites};
 
 /// Colour target of the scene and the samples of its colour and depth.
 pub(in crate::renderer) type TargetKey = (wgpu::TextureFormat, u32);
@@ -119,7 +121,7 @@ fn linear_sampler(device: &wgpu::Device, mode: wgpu::AddressMode) -> wgpu::Sampl
     })
 }
 
-/// A vertex and fragment pair without depth.
+/// A vertex and fragment pair for a cloud pass.
 struct PassDesc<'a> {
     source: &'a str,
     entries: [&'a str; 2],
@@ -134,6 +136,10 @@ struct PassDesc<'a> {
 }
 
 fn pipeline(device: &wgpu::Device, desc: PassDesc) -> Result<wgpu::RenderPipeline, String> {
+    pipeline_with_depth(device, desc, None)
+}
+
+fn pipeline_with_depth(device: &wgpu::Device, desc: PassDesc, depth: Option<wgpu::TextureFormat>) -> Result<wgpu::RenderPipeline, String> {
     use crate::slang_runtime::Stage;
     let mut defines = std::collections::BTreeMap::new();
     if desc.samples > 1 { defines.insert("DJK_MSAA".to_owned(), "1".to_owned()); }
@@ -147,7 +153,11 @@ fn pipeline(device: &wgpu::Device, desc: PassDesc) -> Result<wgpu::RenderPipelin
         layout: Some(desc.layout),
         vertex: wgpu::VertexState { module: &vs, entry_point: Some(desc.entries[0]), compilation_options: Default::default(), buffers: desc.vertices },
         primitive: wgpu::PrimitiveState { cull_mode: desc.cull, ..Default::default() },
-        depth_stencil: None,
+        depth_stencil: depth.map(|format| wgpu::DepthStencilState {
+            format, depth_write_enabled: Some(false),
+            depth_compare: Some(crate::renderer::camera_depth_compare()),
+            stencil: Default::default(), bias: Default::default(),
+        }),
         multisample: wgpu::MultisampleState { count: desc.samples, ..Default::default() },
         fragment: Some(wgpu::FragmentState {
             module: &fs, entry_point: Some(desc.entries[1]), compilation_options: Default::default(),

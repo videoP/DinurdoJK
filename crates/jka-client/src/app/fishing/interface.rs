@@ -174,12 +174,14 @@ impl Fishing {
 impl App {
     fn fish_panel(&self) -> Inventory {
         let f = &self.fishing;
-        let catch = f.catch.filter(|_| f.state == State::Landing && f.t >= 0.8);
+        let speared = self.spearfishing.catch();
+        let catch = f.catch.filter(|_| f.state == State::Landing && f.t >= 0.8)
+            .or(speared.map(|c| (c.fish.species, c.fish.kg)));
         Inventory {
             pointer: [self.cursor_position.0 as f32, self.cursor_position.1 as f32],
             catch: catch.map(|(i, kg)| fish(i, kg)),
-            forced: f.forced_catch,
-            best: f.new_best,
+            forced: speared.map_or(f.forced_catch, |c| c.forced),
+            best: speared.map_or(f.new_best, |c| c.best),
             rod: f.rod.wire() as usize,
             lure: usize::from(f.tackle == Tackle::SinkingLure),
             record: catch.map_or(0.0, |(i, _)| f.best[i]),
@@ -197,6 +199,9 @@ impl App {
             OverlayMode::None => self
                 .fishing
                 .hud(|cmd| self.bindings.display_for_fishing(cmd))
+                .or_else(|| {
+                    self.spearfishing.hud(self.fishing.hints(), |cmd| self.bindings.display_for_command(cmd))
+                })
                 .map(View::Hud),
             _ => None,
         }
@@ -236,7 +241,7 @@ impl App {
                     Some(Action::Drop(i)) => self.drop_carried_fish(i, self.fishing.sling()[i]),
                     Some(action @ (Action::Keep | Action::Release)) => {
                         self.fishing_catch_command(matches!(action, Action::Keep));
-                        if self.fishing.catch.is_none() {
+                        if self.fishing.catch.is_none() && self.spearfishing.catch().is_none() {
                             self.set_overlay(OverlayMode::None);
                         }
                     }

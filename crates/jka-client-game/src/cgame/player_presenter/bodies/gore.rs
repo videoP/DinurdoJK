@@ -618,7 +618,7 @@ impl PlayerPresenter {
                     rt_rigid: None,
                     ao_glm: None,
                     rt_skinned_key: None,
-                    ghoul2_gpu: Some(Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, foliage_wind: false,
+                    ghoul2_gpu: Some(Ghoul2GpuSkinning { capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: false,
                         mesh_key: Arc::clone(&surface.key),
                         vertices: Arc::clone(&surface.vertices),
                         indices: Arc::clone(&surface.indices),

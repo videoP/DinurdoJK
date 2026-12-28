@@ -84,7 +84,7 @@ impl App {
             && self.video_confirmation.is_none()
             && self.pending_video_confirmation.is_none()
             && !super::lifecycle::headless()
-            && matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial)
+            && matches!(self.overlay, OverlayMode::None | OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial)
             && self.window_focused
             && !self.connection_modal_active()
             && !self.scoreboard_cursor_active();
@@ -134,7 +134,7 @@ impl App {
                 window.set_cursor_visible(false);
                 self.captured = true;
                 self.mouse_grab_mode = grab_mode;
-            } else if matches!(self.overlay, OverlayMode::DevRadial | OverlayMode::EmoteRadial) {
+            } else if matches!(self.overlay, OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial) {
                 // No cursor even if the platform cannot lock/confine it; raw
                 // motion still drives the wheel while the window has focus.
                 window.set_cursor_visible(false);
@@ -354,8 +354,8 @@ impl App {
         // solo command clock, or interrupt a locally held movement key.
         let wheel_gameplay_transition = matches!(
             (previous_overlay, overlay),
-            (OverlayMode::None, OverlayMode::DevRadial | OverlayMode::EmoteRadial)
-                | (OverlayMode::DevRadial | OverlayMode::EmoteRadial, OverlayMode::None)
+            (OverlayMode::None, OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial)
+                | (OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial, OverlayMode::None)
         );
         if !wheel_gameplay_transition {
             if let Some(player) = &mut self.local_server {
@@ -363,7 +363,7 @@ impl App {
             }
         }
         if wheel_gameplay_transition {
-            if matches!(overlay, OverlayMode::DevRadial | OverlayMode::EmoteRadial) {
+            if matches!(overlay, OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial) {
                 self.set_capture(true);
             } else if self.demo_playback_active() {
                 self.sync_demo_camera_capture();
@@ -375,6 +375,7 @@ impl App {
             // leave a gameplay kbutton latched if its physical release is
             // consumed by UI input routing.
             self.release_all_pressed_bindings();
+            self.spearfishing.drop_held_input();
             // The rod stays out under chat, console and VGS, so clear its holds too.
             if matches!(overlay, OverlayMode::Chat | OverlayMode::Console | OverlayMode::Vgs) {
                 self.fishing_context_keys.clear();
@@ -605,6 +606,7 @@ impl App {
             .map(str::to_owned);
 
         if self.fishing_button(&plus_verb, is_down, source.clone()) { return true; }
+        if self.spearfishing_button(&plus_verb, is_down, source.clone()) { return true; }
 
         // TaystJK CG_ZoomDown/Up: while Disruptor alternate singlefire
         // is selected, +zoom is a held altattack, not an FOV change.

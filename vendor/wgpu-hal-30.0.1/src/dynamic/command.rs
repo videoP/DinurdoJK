@@ -29,6 +29,13 @@ pub trait DynCommandEncoder: DynResource + core::fmt::Debug {
 
     unsafe fn clear_buffer(&mut self, buffer: &dyn DynBuffer, range: MemoryRange);
 
+    unsafe fn update_buffer_inline(
+        &mut self,
+        dst: &dyn DynBuffer,
+        offset: wgt::BufferAddress,
+        data: &[u8],
+    );
+
     unsafe fn copy_buffer_to_buffer(
         &mut self,
         src: &dyn DynBuffer,
@@ -275,6 +282,16 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
     unsafe fn clear_buffer(&mut self, buffer: &dyn DynBuffer, range: MemoryRange) {
         let buffer = buffer.expect_downcast_ref();
         unsafe { C::clear_buffer(self, buffer, range) };
+    }
+
+    unsafe fn update_buffer_inline(
+        &mut self,
+        dst: &dyn DynBuffer,
+        offset: wgt::BufferAddress,
+        data: &[u8],
+    ) {
+        let dst = dst.expect_downcast_ref();
+        unsafe { C::update_buffer_inline(self, dst, offset, data) };
     }
 
     unsafe fn copy_buffer_to_buffer(

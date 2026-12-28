@@ -8,6 +8,25 @@ use crate::ui::{
     SunVisibilityMode, TextureFilter, VsyncMode,
 };
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteBodyCustomization {
+    Off = 0,
+    #[default]
+    AllExceptHeight = 1,
+    All = 2,
+}
+
+impl RemoteBodyCustomization {
+    pub fn from_cvar(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Off),
+            1 => Some(Self::AllExceptHeight),
+            2 => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerBlobShadowSettings {
     pub enemy_ground_markers: bool,
@@ -224,6 +243,8 @@ pub struct VideoSettings {
     pub rgb565: u8,
     pub collision_world: bool,
     pub shitter_precompute: bool,
+    /// `r_shitterSort`: Shitter draws map pieces nearest first.
+    pub shitter_sort: bool,
     /// `r_fastsky`: 0 normal textured sky, 1 pale sky blue, 2..9 TaystJK palette, 10 red.
     pub fast_sky: u8,
     /// Debug overlays for trigger volumes, clip brushes and slick faces.
@@ -332,6 +353,7 @@ pub struct VideoSettings {
     /// Other players: 0 no jiggle, 1 the `who` settings only, 2 those with
     /// strength and firmness.
     pub jiggle_others: u8,
+    pub remote_body_customization: RemoteBodyCustomization,
     /// 0 = off; 1 = authored Source jigglebones only; 2 = authored plus native GLM hair* springs;
     /// 3 = authored springs plus native GLM hair* as CPU cloth (falls back to 2 without it).
     pub hair_physics: u8,
@@ -361,6 +383,13 @@ pub struct VideoSettings {
     pub body_waist: f32,
     pub body_hips: f32,
     pub body_thighs: f32,
+    pub body_shoulders: f32,
+    pub body_torso: f32,
+    pub body_arms: f32,
+    pub body_hands: f32,
+    pub body_calves: f32,
+    pub body_feet: f32,
+    pub face_shape: [f32; 8],
     pub body_age: f32,
     /// OpenJK cg_dismember: 0 off, 1 limbs only, 2 full.
     pub dismemberment: u8,
@@ -583,9 +612,9 @@ pub struct VideoSettings {
     pub rain_glass: bool,
     /// Rain on opaque walls. 0 off, 1 procedural, 2 tiled normal map.
     pub rain_surface_beads: u8,
-    /// Rain impacts: off, classic, BlueWater, or crown and jet.
+    /// Rain impacts, off or on.
     pub rain_splash: u8,
-    /// Lake rain normals: off, capillary, damped waves, spring.
+    /// Map water, Lakes and Tidewater rain normals: off, capillary, damped waves, spring.
     pub rain_water_ripples: u8,
     /// Where the ground fog and smoke of snow weather lie (`r_snowDrift`): 0 off, 1 BSP snow
     /// surfaces, 2 ground open to the sky while snowing.
@@ -873,6 +902,13 @@ impl VideoSettings {
         self.body_waist = body.waist;
         self.body_hips = body.hips;
         self.body_thighs = body.thighs;
+        self.body_shoulders = body.shoulders;
+        self.body_torso = body.torso;
+        self.body_arms = body.arms;
+        self.body_hands = body.hands;
+        self.body_calves = body.calves;
+        self.body_feet = body.feet;
+        self.face_shape = body.face;
         self.body_age = body.age;
     }
 
@@ -885,6 +921,13 @@ impl VideoSettings {
             waist: self.body_waist,
             hips: self.body_hips,
             thighs: self.body_thighs,
+            shoulders: self.body_shoulders,
+            torso: self.body_torso,
+            arms: self.body_arms,
+            hands: self.body_hands,
+            calves: self.body_calves,
+            feet: self.body_feet,
+            face: self.face_shape,
             age: self.body_age,
         }
     }
@@ -1106,6 +1149,7 @@ impl Default for VideoSettings {
             rgb565: 0,
             collision_world: false,
             shitter_precompute: false,
+            shitter_sort: false,
             fast_sky: 0,
             draw_triggers: false,
             draw_clip_brushes: false,
@@ -1164,6 +1208,7 @@ impl Default for VideoSettings {
             ragdoll_joint_model: 0,
             jiggle_physics: 0,
             jiggle_others: 1,
+            remote_body_customization: RemoteBodyCustomization::default(),
             hair_physics: 2,
             hair_self_collision: false,
             jiggle_breast_amount: 1.0,
@@ -1184,6 +1229,13 @@ impl Default for VideoSettings {
             body_waist: 0.5,
             body_hips: 0.5,
             body_thighs: 0.5,
+            body_shoulders: 0.5,
+            body_torso: 0.5,
+            body_arms: 0.5,
+            body_hands: 0.5,
+            body_calves: 0.5,
+            body_feet: 0.5,
+            face_shape: [0.5; 8],
             body_age: 0.5,
             dismemberment: 0,
             dismember_style: 0,

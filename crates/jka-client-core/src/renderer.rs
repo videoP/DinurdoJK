@@ -236,6 +236,15 @@ pub fn surfel_ray_queries_requested(relighting_mode: u8) -> bool {
     }
 }
 
+// Shitter pieces nearest first (`r_shitterSort`).
+static SHITTER_SORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn shitter_sort_enabled() -> bool {
+    SHITTER_SORT.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn set_shitter_sort_enabled(enabled: bool) {
+    SHITTER_SORT.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 // Opt-in static Shitter vertex stream; ordinary rendering is unchanged.
 static SHITTER_PRECOMPUTE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -392,17 +401,15 @@ pub mod image_cache;
 pub mod studio_lens;
 pub use studio_lens::StudioLens;
 pub use ninja_lava::{slime_source_hints, set_slime_source_hints, slime_color, set_slime_color};
-pub use ninja_lava::{slime_enabled, set_slime_enabled, slime_bubbles, set_slime_bubbles, slime_emission, set_slime_emission};
-pub use ninja_lava::{upwelling as lava_upwelling, set_upwelling as set_lava_upwelling,
-    bubbles as lava_bubbles, set_bubbles as set_lava_bubbles,
-    spurt_enabled as lava_spurt_enabled, set_spurt_enabled as set_lava_spurt_enabled,
+pub use ninja_lava::{slime_enabled, set_slime_enabled, slime_emission, set_slime_emission};
+pub use ninja_lava::{spurt_enabled as lava_spurt_enabled, set_spurt_enabled as set_lava_spurt_enabled,
     spurt_debug_mode as lava_spurt_debug_mode, set_spurt_debug_mode as set_lava_spurt_debug_mode,
     crust_flow as lava_crust_flow, set_crust_flow as set_lava_crust_flow,
     crust_viscosity as lava_crust_viscosity, set_crust_viscosity as set_lava_crust_viscosity};
 pub use ninja_lava::trail::set_enhanced as set_lava_enhanced_wake;
 pub use ninja_lava::lights::{mode as lava_lights_mode, set_mode as set_lava_lights_mode,
     scale as lava_light_scale, set_scale as set_lava_light_scale};
-pub use ninja_lava_steam::{enabled as lava_steam_enabled, set_enabled as set_lava_steam_enabled};
+pub use ninja_lava_steam::{mode as lava_steam_mode, set_mode as set_lava_steam_mode};
 pub use heat_haze::{saber_strength as saber_heat_haze, set_saber_strength as set_saber_heat_haze,
     lava::{enabled as lava_haze_enabled, set_enabled as set_lava_haze_enabled,
         debug_mode as lava_haze_debug_mode, set_debug_mode as set_lava_haze_debug_mode}};
@@ -439,7 +446,6 @@ pub fn compile_host_slang(device: &wgpu::Device, source: &str, entry: &str,
     let source = screen_slang::compose(source);
     world::shader_input::prepare_source_numbered_stage(device, &source, entry, stage)
 }
-pub use ninja_fire::lava_embers::{mode as lava_embers_mode, set_mode as set_lava_embers_mode};
 pub mod brightness;
 pub mod brightness_settings;
 pub mod uniforms;
@@ -1038,6 +1044,15 @@ fn device_lost_reason() -> String {
 
 pub mod hdr_output;
 
+/// Where the camera was one app snapshot ago, and how long that snapshot took.
+#[derive(Clone, Copy)]
+struct ObjectBlurSample {
+    serial: u64,
+    camera: Camera,
+    dt: f32,
+    at: std::time::Instant,
+}
+
 struct Renderer {
     /// Pipeline is compiled only when collision-only world mode is first used.
     collision_world_pipeline: Option<collision_world::CollisionWorldPipeline>,
@@ -1141,6 +1156,11 @@ struct Renderer {
     lake_normal: wgpu::TextureView,
     /// Static HL2 open-water normal (one array layer), lazily loaded.
     source_water_normal: Option<Option<wgpu::TextureView>>,
+    /// Tidewater's view under lakes and stock water (`environment/underwater.rs`).
+    water_medium: Option<crate::ocean::water_medium::WaterMedium>,
+    water_medium_failed: Option<(u32, wgpu::TextureFormat)>,
+    /// What `water_medium` draws this frame.
+    camera_medium: Option<crate::ocean::water_medium::CameraMedium>,
     detail_texture: GpuImage,
     detail_texture_auto: bool,
     detail_texture_game: Option<PathBuf>,
@@ -1194,6 +1214,12 @@ struct Renderer {
     /// RenderSnapshot::free_spectator: the camera is a detached free-fly spectator. Fish keep their
     /// routine instead of fleeing it, and the Tidewater lens stays dry.
     free_spectator: bool,
+    /// RenderSnapshot::speed_blur for this frame.
+    speed_blur: f32,
+    /// r_motionBlur: the snapshot this frame's models are compared with. Taken by
+    /// `render`, so a render without one leaves models sharp.
+    object_blur_sample: Option<ObjectBlurSample>,
+    object_blur_serial: u64,
     /// RenderSnapshot::fish_seed and fish_claims for this frame.
     fish_seed: Option<u32>,
     fish_claims: Arc<Vec<marine_fish::FishClaim>>,
@@ -1217,6 +1243,8 @@ struct Renderer {
     upstream_shore_source: Option<Arc<crate::ocean::upstream_coast::Source>>,
     /// GPU occlusion query: how many ocean samples actually survived depth.
     ocean_visibility: OceanVisibility,
+    /// The same query around the Ponlai sky: with no sky pixel on screen its cloud motion holds.
+    sky_visibility: OceanVisibility,
     /// Seconds since an ocean surface was last drawn (or the camera was last
     /// submerged). The FFT is encoded before this frame's culling runs, so the
     /// simulation gate necessarily uses the previous frame's answer; the grace
@@ -1346,6 +1374,7 @@ struct Renderer {
     ui_team_icon_key: Vec<String>,
     _ui_ext_images: GpuImage,
     ui_ext_image_key: Vec<String>,
+    ui_ext_image_overrides: Vec<String>,
     /// Latest requested image names from the app. Unlike the committed key,
     /// these may be waiting for an asynchronous atlas rebuild.
     ui_ext_requested_images: Vec<String>,
@@ -1717,6 +1746,8 @@ struct Renderer {
     // existing indirect buffer without per-frame allocation churn.
     cpu_compact_indirect_scratch: Vec<DrawIndexedIndirectArgs>,
     shitter_gray_draw_scratch: Vec<DrawIndexedIndirectArgs>,
+    /// This frame's Shitter pieces before the nearest-first sort: orange, gray.
+    shitter_order_scratch: [Vec<collision_world::ShitterPiece>; 2],
     shitter_inline_draw_scratch: [Vec<DrawIndexedIndirectArgs>; 2],
     cpu_compact_count_scratch: Vec<u32>,
     /// Bytes last uploaded by CPU compaction (indirect args, then counts) and

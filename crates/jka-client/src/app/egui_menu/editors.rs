@@ -189,6 +189,7 @@ impl App {
             self.draw_scores,
         );
         rect_ctx.set_corner_content(self.mini_scores_ui().as_ref(), self.enemy_info_ui().as_ref());
+        rect_ctx.powerups = self.powerups_ui().len() as u8;
         rect_ctx.jk2_mode = self.fs_roots.active_jk2.is_some() || self.live_input.is_jk2();
         rect_ctx.flag_status_rows = if rect_ctx.jk2_mode
             && self.game_session.as_ref().is_some_and(|session| session.client_game.jk2_ctf3_active())
@@ -547,6 +548,7 @@ impl App {
                 HudElementId::KillFeed => !self.killfeed_settings.enabled,
                 HudElementId::DepthMeter => !self.hud_layout.depth_meter_enabled,
                 HudElementId::MiniScores => self.draw_scores == 0,
+                HudElementId::Powerups => !self.draw_powerup_icons,
                 _ => false,
             };
             let label = if disabled {
@@ -1321,6 +1323,9 @@ impl App {
                 }
                 if self.japro_cg.spec_hud >= 2 {
                     ui::append_broadcast_flag_images(&mut images);
+                }
+                if self.draw_powerup_icons {
+                    ui::append_powerup_images(&mut images, crate::items::powerup_icons().iter().flatten().map(String::as_str));
                 }
                 ui::append_mp_timer_image(&mut images, self.siege_timer_menu.as_ref());
                 images

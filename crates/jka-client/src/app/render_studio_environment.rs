@@ -398,7 +398,7 @@ impl App {
                         v.clouds = true;
                         v.cloud_coverage = x;
                         let sky = &mut v.blue_water_environment;
-                        sky.ponlai_cloud_cover[sky.ponlai_weather.min(3) as usize] = x;
+                        sky.ponlai_cloud_cover[sky.ponlai_weather.min(6) as usize] = x;
                     }
                     P::Moon => v.blue_water_environment.moon_phase = x,
                     P::SunYaw => sun_angles[0] = Some(x.rem_euclid(360.)),

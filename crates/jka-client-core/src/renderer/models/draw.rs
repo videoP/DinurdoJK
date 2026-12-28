@@ -12,6 +12,35 @@ use super::submission::{fx_runs, model_runs, model_phase_runs, compositing_requi
 use super::prepare::{pack_jobs, translate_vertices, CpuPackJob, PreparePerf};
 use std::time::Instant;
 
+/// The resident bind-pose buffers of a Ghoul2 surface, uploaded on first use.
+pub(super) fn ghoul2_mesh<'a>(
+    meshes: &'a mut crate::renderer::HashMap<Arc<str>, Ghoul2GpuMesh>,
+    device: &wgpu::Device,
+    skin: &crate::renderer::Ghoul2GpuSkinning,
+) -> &'a mut Ghoul2GpuMesh {
+    meshes.entry(Arc::clone(&skin.mesh_key)).or_insert_with(|| {
+        let mesh_key = &skin.mesh_key;
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("JKA Ghoul2 bind-pose vertices {mesh_key}")),
+            contents: bytemuck::cast_slice(skin.vertices.as_slice()),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("JKA Ghoul2 bind-pose indices {mesh_key}")),
+            contents: bytemuck::cast_slice(skin.indices.as_slice()),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        Ghoul2GpuMesh {
+            bind_radius: skin.vertices.iter().map(|v| Vec3::from_array(v.position).length()).fold(0.0, f32::max),
+            vertex_buffer,
+            index_buffer,
+            index_count: u32::try_from(skin.indices.len()).unwrap_or(u32::MAX),
+            batch_keys: Default::default(),
+            last_used: 0,
+        }
+    })
+}
+
 impl DynamicModelRenderer {
     pub(in crate::renderer) fn init_lightning_gpu(
         &mut self, device: &wgpu::Device, source: &crate::renderer::StaticAoWorldSource,
@@ -323,6 +352,7 @@ impl DynamicModelRenderer {
         self.rt_prepared = false;
         self.fx_water_split.set(super::types::FxWaterSplit::Off);
         self.cloth_gpu.begin_frame();
+        self.speed_smear.begin_frame();
         self.perf_phase_calls.set(ModelPhaseCalls::default());
         self.perf_phase_cpu_ms.set(0.0);
         self.capture_prepare = crate::renderer::diagnostics::perf_capture::enabled();
@@ -568,33 +598,19 @@ impl DynamicModelRenderer {
                 });
                 continue;
             }
+            if self.record_speed_smear(device, surface, texture_key.as_ref(), classic_light,
+                &mut bones, &mut bone_offsets, &mut gpu_draw_data)
+            {
+                // Not an instance of the body, whose motion vectors go by entity.
+                self.skin_instance_entities.resize(gpu_draw_data.len(), u16::MAX);
+                continue;
+            }
             if let Some(skin) = surface.ghoul2_gpu.as_ref() {
                 if skin.vertices.is_empty() || skin.indices.is_empty() || skin.bones.is_empty() {
                     continue;
                 }
                 let mesh_key = Arc::clone(&skin.mesh_key);
-                let mesh = self.ghoul2_meshes.entry(Arc::clone(&mesh_key)).or_insert_with(|| {
-                    let vertex_buffer =
-                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some(&format!("JKA Ghoul2 bind-pose vertices {mesh_key}")),
-                            contents: bytemuck::cast_slice(skin.vertices.as_slice()),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        });
-                    let index_buffer =
-                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some(&format!("JKA Ghoul2 bind-pose indices {mesh_key}")),
-                            contents: bytemuck::cast_slice(skin.indices.as_slice()),
-                            usage: wgpu::BufferUsages::INDEX,
-                        });
-                    Ghoul2GpuMesh {
-                        bind_radius: skin.vertices.iter().map(|v|Vec3::from_array(v.position).length()).fold(0.0,f32::max),
-                        vertex_buffer,
-                        index_buffer,
-                        index_count: u32::try_from(skin.indices.len()).unwrap_or(u32::MAX),
-                        batch_keys: Default::default(),
-                        last_used: 0,
-                    }
-                });
+                let mesh = ghoul2_mesh(&mut self.ghoul2_meshes, device, skin);
                 mesh.last_used = self.ghoul2_prepare_serial;
 
                 let pose_key = Arc::as_ptr(&skin.bones) as usize;
@@ -1607,6 +1623,11 @@ impl DynamicModelRenderer {
                 }
             }
         }
+        if !depth_writing_phase && !authored_glow_only && !studio_capture && !sprites_only
+            && legacy_effects != Some(true)
+        {
+            self.draw_speed_smear(pass, camera, excluded_entity);
+        }
         if capture_calls { self.perf_phase_calls.set(calls); }
         if let Some(started) = phase_started {
             self.perf_phase_cpu_ms.set(self.perf_phase_cpu_ms.get()
@@ -1790,19 +1811,18 @@ impl DynamicModelRenderer {
     ) {
         self.draw_static_impostors_prepass(pass, camera);
         // DLSS: entities write their own motion vectors instead of keeping
-        // the world's (models/motion.rs).
-        let motion = self.object_motion.then(|| {
-            self.motion.pipelines.as_ref().zip(self.motion.skin_bind_group())
-        }).flatten();
-        if let Some((pipelines, skin_motion)) = motion {
-            self.draw_depth_only_impl(
-                pass,
-                camera,
-                [(&pipelines.md3, &pipelines.skin), (&pipelines.md3_mask, &pipelines.skin_mask)],
-                None,
-                Some(skin_motion),
-            );
-            return;
+        // the world's. r_motionBlur needs them for skinned models (models/motion.rs).
+        if let Some(skin_motion) = self.motion.skin_bind_group().filter(|_| self.object_motion || self.object_blur) {
+            let dlss = self.motion.pipelines.as_ref().filter(|_| self.object_motion);
+            let blur = self.motion.blur_pipelines.as_ref().filter(|_| self.object_blur);
+            let skin = blur.map(|[opaque, mask]| (opaque, mask))
+                .or_else(|| dlss.map(|dlss| (&dlss.skin, &dlss.skin_mask)));
+            if let Some((skin, skin_mask)) = skin {
+                let (md3, md3_mask) = dlss.map_or((&self.prepass_pipeline, &self.prepass_mask_pipeline),
+                    |dlss| (&dlss.md3, &dlss.md3_mask));
+                self.draw_depth_only_impl(pass, camera, [(md3, skin), (md3_mask, skin_mask)], None, Some(skin_motion));
+                return;
+            }
         }
         self.draw_depth_only(
             pass,

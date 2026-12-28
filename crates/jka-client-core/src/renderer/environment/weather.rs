@@ -507,7 +507,8 @@ impl Renderer {
         self.ensure_weather_occlusion();
         let sun = self.active_sun();
         let world = self.world.as_ref();
-        self.weather.rain.lake_active = self.ocean_enabled && self.ocean_settings.backend == 3;
+        self.weather.rain.ripple_surface = world.is_some_and(|w| !w.vanilla_rain_planes.is_empty())
+            || (self.ocean_enabled && matches!(self.ocean_settings.backend, 3 | 4));
         self.weather.rain.update_contacts(
             &self.queue,
             [camera.position.x, camera.position.z],
@@ -520,23 +521,13 @@ impl Renderer {
                         Some(crate::renderer::InlineModelInstance::compiled(model.model))
                     }) else { continue; };
                     if pose.is_portal_entity { continue; }
-                    let mut previous = None;
-                    for &index in &model.coarse_batches {
-                        let batch = &world.coarse_batches[index];
-                        let source = &batch.source;
-                        if !(matches!(source.pipeline.class, scene::DrawClass::Opaque | scene::DrawClass::Mask)
-                            || source.water || source.glass_primary)
-                            || batch.bounds_max[0] < min[0] || batch.bounds_min[0] > min[0] + span
-                            || batch.bounds_max[2] < min[1] || batch.bounds_min[2] > min[1] + span {
-                            continue;
-                        }
-                        // Multiple material stages can share the same triangle list.
-                        if previous.as_ref() == Some(&source.vertices) { continue; }
-                        previous = Some(source.vertices.clone());
-                        let Some(start) = source.vertices.start.checked_sub(model.source_vertex_start) else { continue; };
-                        let start = start as usize;
-                        let Some(vertices) = model.base.get(start..start + source.vertices.len()) else { continue; };
-                        for tri in vertices.chunks_exact(3) {
+                    if model.coarse_batches.first().and_then(|&i| world.coarse_batches.get(i))
+                        .is_some_and(|batch| batch.bounds_max[0] < min[0] || batch.bounds_min[0] > min[0] + span
+                            || batch.bounds_max[2] < min[1] || batch.bounds_min[2] > min[1] + span) {
+                        continue;
+                    }
+                    for range in &model.rain_ranges {
+                        for tri in model.base[range.clone()].chunks_exact(3) {
                             let points = [0, 1, 2].map(|i| {
                                 let [x, y, z] = pose.transform_point(tri[i].position);
                                 [x, -z, y]
@@ -552,7 +543,7 @@ impl Renderer {
             camera,
             frame_time,
             self.previous_frame_time,
-            self.targets.render_size.1,
+            self.targets.render_size,
             self.weather_wind,
             sun.direction,
             sun.color,

@@ -17,6 +17,7 @@ pub(super) fn classic_light_alpha_allowed(alpha_mode: crate::renderer::DynamicMo
             | DynamicModelAlphaMode::Modulate2x
             | DynamicModelAlphaMode::Darken
             | DynamicModelAlphaMode::Screen
+            | DynamicModelAlphaMode::ForceProtect
     )
 }
 
@@ -125,7 +126,8 @@ pub(super) fn pack_ghoul2_uniform(
     use crate::renderer::{ghoul2_specular_light, ghoul2_specular_viewer, source_fresnel, source_phong, Ghoul2GpuDrawUniform};
     Ghoul2GpuDrawUniform {
         axis0: [skin.axis[0][0], skin.axis[0][1], skin.axis[0][2], if skin.foliage_wind { crate::foliage::model_tag(skin.origin) } else { 0.0 }],
-        axis1: [skin.axis[1][0], skin.axis[1][1], skin.axis[1][2], 0.0],
+        // w: first-person weapon, pulled in front of the world.
+        axis1: [skin.axis[1][0], skin.axis[1][1], skin.axis[1][2], f32::from(u8::from(skin.view_model))],
         axis2: [skin.axis[2][0], skin.axis[2][1], skin.axis[2][2], f32::from(u8::from(gore_has_probe))],
         // w: thermal heat-source matrix index (ghoul2_skin.wgsl thermal_body_heat).
         origin: [skin.origin[0], skin.origin[1], skin.origin[2], skin.heat_bone as f32],

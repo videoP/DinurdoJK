@@ -318,6 +318,23 @@ app_cvars! {
         config: CvarBinding::NONE,
         implementations: []
     }
+    APP_CG_JUMPBLENDFIX {
+        runtime: CvarDef::new(
+            "cg_jumpBlendFix", "1", "0|1",
+            "Instant re-jump pose A/B test, live: 1 starts every animation blend from the pose on screen, 0 OpenJK (cutting a flip or another blend short makes the body and saber jump to another pose, mostly when landing with jump held). Session-only.",
+            CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |_app| CvarValue::String(u8::from(crate::cgame::player_presenter::jump_blend_fix()).to_string()),
+            |_app, value| {
+                let enabled = value.to_string().trim().parse::<u8>()
+                    .map_err(|_| "cg_jumpBlendFix expects 0 or 1".to_owned())?;
+                if enabled > 1 { return Err("cg_jumpBlendFix expects 0 or 1".to_owned()); }
+                crate::cgame::player_presenter::set_jump_blend_fix(enabled != 0);
+                Ok(())
+            },
+        ),
+        config: CvarBinding::NONE,
+        implementations: []
+    }
     APP_CG_SABERSWINGFIX {
         runtime: CvarDef::new(
             "cg_saberSwingFix", "2", "0|1|2",
@@ -1138,12 +1155,14 @@ app_cvars! {
 
     APP_CG_SPEEDTRAIL {
         runtime: CvarDef::new(
-            "cg_speedTrail", "1", "0|1",
-            "Force Speed player-model afterimages: 0 off, 1 on.",
+            "cg_speedTrail", "1", "0|1|2",
+            "Force Speed trail: 0 off, 1 TaystJK afterimages, 2 smear on the model plus stronger r_motionBlur along the run.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
-            |app| CvarValue::String(i32::from(app.speed_trail).to_string()),
+            |app| CvarValue::String(app.speed_trail.to_string()),
             |app, value| {
-                app.speed_trail = App::parse_cvar_bool("cg_speedTrail", &value.to_string())?;
+                app.speed_trail = value.to_string().trim().parse::<i32>()
+                    .map_err(|_| "cg_speedTrail expects 0, 1, or 2".to_owned())?
+                    .clamp(0, 2);
                 if let Some(session) = app.game_session.as_mut() {
                     session.player_presenter.set_speed_trail(app.speed_trail);
                 }
@@ -1153,9 +1172,171 @@ app_cvars! {
         ),
         config: CvarBinding {
             load_presentation: Some(|settings, _name, value| {
-                settings.speed_trail = value.trim() != "0";
+                settings.speed_trail = value.trim().parse::<i32>()
+                    .map_or(settings.speed_trail, |mode| mode.clamp(0, 2));
             }),
-            archive: Some((28005, |state| i32::from(state.presentation.speed_trail).to_string())),
+            archive: Some((28005, |state| state.presentation.speed_trail.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+    APP_CG_FORCEPROTECTSTYLE {
+        runtime: CvarDef::new(
+            "cg_forceProtectStyle", "0", "0|1|2|3",
+            "Force Protect look: 0 the stock gfx/misc/forceprotect shader, 1 a web of light, 2 plasma, 3 a shield like in the Dune films.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.force_protect_style.to_string()),
+            |app, value| {
+                app.force_protect_style = value.to_string().trim().parse::<i32>()
+                    .map_err(|_| "cg_forceProtectStyle expects 0, 1, 2 or 3".to_owned())?
+                    .clamp(0, 3);
+                if let Some(session) = app.game_session.as_mut() {
+                    session.player_presenter.set_force_protect_style(app.force_protect_style);
+                }
+                app.mark_config_dirty();
+                Ok(())
+            },
+        ),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _name, value| {
+                settings.force_protect_style = value.trim().parse::<i32>()
+                    .map_or(settings.force_protect_style, |style| style.clamp(0, 3));
+            }),
+            archive: Some((28006, |state| state.presentation.force_protect_style.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+    APP_CG_FORCEABSORBSTYLE {
+        runtime: CvarDef::new(
+            "cg_forceAbsorbStyle", "0", "0|1|2|3",
+            "Force Absorb hit effect. Choose 0 for the original blue shield, 1 for Undertow, 2 for Vortex or 3 for Mirror.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.force_absorb_style.to_string()),
+            |app, value| {
+                app.force_absorb_style = value.to_string().trim().parse::<i32>()
+                    .map_err(|_| "cg_forceAbsorbStyle expects 0, 1, 2 or 3".to_owned())?
+                    .clamp(0, 3);
+                if let Some(session) = app.game_session.as_mut() {
+                    session.player_presenter.set_force_absorb_style(app.force_absorb_style);
+                }
+                app.mark_config_dirty();
+                Ok(())
+            },
+        ),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _name, value| {
+                settings.force_absorb_style = value.trim().parse::<i32>()
+                    .map_or(settings.force_absorb_style, |style| style.clamp(0, 3));
+            }),
+            archive: Some((28007, |state| state.presentation.force_absorb_style.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+    APP_CG_ALWAYSSHOWABSORB {
+        runtime: CvarDef::new(
+            "cg_alwaysShowAbsorb", "0", "0|1",
+            "Keep the cg_forceAbsorbStyle shield on a player while Force Absorb is active.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(i32::from(app.always_show_absorb).to_string()),
+            |app, value| {
+                app.always_show_absorb = value.to_string().trim().parse::<i32>()
+                    .map_err(|_| "cg_alwaysShowAbsorb expects 0 or 1".to_owned())? != 0;
+                if let Some(session) = app.game_session.as_mut() {
+                    session.player_presenter.set_always_show_absorb(app.always_show_absorb);
+                }
+                app.mark_config_dirty();
+                Ok(())
+            },
+        ),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _name, value| {
+                settings.always_show_absorb = value.trim().parse::<i32>()
+                    .map_or(settings.always_show_absorb, |on| on != 0);
+            }),
+            archive: Some((28010, |state| i32::from(state.presentation.always_show_absorb).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+    APP_CG_FORCERAGESTYLE {
+        runtime: CvarDef::new(
+            "cg_forceRageStyle", "0", "0|1",
+            "Force Rage effect. Choose 0 for the original red electricity or 1 for Bloodlust.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.force_rage_style.to_string()),
+            |app, value| {
+                app.force_rage_style = value.to_string().trim().parse::<i32>()
+                    .map_err(|_| "cg_forceRageStyle expects 0 or 1".to_owned())?
+                    .clamp(0, 1);
+                if let Some(session) = app.game_session.as_mut() {
+                    session.player_presenter.set_force_rage_style(app.force_rage_style);
+                }
+                app.mark_config_dirty();
+                Ok(())
+            },
+        ),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _name, value| {
+                settings.force_rage_style = value.trim().parse::<i32>()
+                    .map_or(settings.force_rage_style, |style| style.clamp(0, 1));
+            }),
+            archive: Some((28008, |state| state.presentation.force_rage_style.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+    APP_CG_FORCEGRIPSTYLE {
+        runtime: CvarDef::new(
+            "cg_forceGripStyle", "0", "0|1|2|3",
+            "Force Grip effect. 0 JKA red puffs, 1 JK2 projected arm, 2 Spectral hand, 3 Crush wisps and throat pulse.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.force_grip_style.to_string()),
+            |app, value| {
+                app.force_grip_style = value.to_string().trim().parse::<i32>()
+                    .map_err(|_| "cg_forceGripStyle expects 0, 1, 2 or 3".to_owned())?
+                    .clamp(0, 3);
+                if let Some(session) = app.game_session.as_mut() {
+                    session.player_presenter.set_force_grip_style(app.force_grip_style);
+                }
+                app.mark_config_dirty();
+                Ok(())
+            },
+        ),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _name, value| {
+                settings.force_grip_style = value.trim().parse::<i32>()
+                    .map_or(settings.force_grip_style, |style| style.clamp(0, 3));
+            }),
+            archive: Some((28009, |state| state.presentation.force_grip_style.to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+    APP_CG_FORCEBOONSTYLE {
+        runtime: CvarDef::new(
+            "cg_forceBoonStyle", "0", "0|1",
+            "Force Boon and Enlightenment effect. 0 the original shells, 1 Living Force.",
+            CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+            |app| CvarValue::String(app.force_boon_style.to_string()),
+            |app, value| {
+                app.force_boon_style = value.to_string().trim().parse::<i32>()
+                    .map_err(|_| "cg_forceBoonStyle expects 0 or 1".to_owned())?
+                    .clamp(0, 1);
+                if let Some(session) = app.game_session.as_mut() {
+                    session.player_presenter.set_force_boon_style(app.force_boon_style);
+                }
+                app.mark_config_dirty();
+                Ok(())
+            },
+        ),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _name, value| {
+                settings.force_boon_style = value.trim().parse::<i32>()
+                    .map_or(settings.force_boon_style, |style| style.clamp(0, 1));
+            }),
+            archive: Some((28011, |state| state.presentation.force_boon_style.to_string())),
             ..CvarBinding::NONE
         },
         implementations: []

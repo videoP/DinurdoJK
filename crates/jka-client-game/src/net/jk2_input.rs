@@ -202,6 +202,21 @@ impl LiveInput {
         }, |s| &mut s.force_time)
     }
 
+    /// Select one power directly (Force wheel), with the follow check and
+    /// known-power test of CG_NextForcePower_f.
+    pub fn jk2_select_force(&mut self, frame: &Jk2Frame, power: u8) -> Result<Outcome, String> {
+        self.jk2_command(frame, |s| {
+            if power >= 18
+                || field(&frame.snap, "pm_flags") & 4096 != 0
+                || field(&frame.snap, "fd.forcePowersKnown") & (1 << power) == 0
+            {
+                return Ok(Outcome::Ignored);
+            }
+            s.force = i32::from(power);
+            Ok(Outcome::Selected)
+        }, |s| &mut s.force_time)
+    }
+
     /// CG_NextInventory_f / CG_PrevInventory_f.
     pub fn jk2_cycle_inventory(&mut self, frame: &Jk2Frame, forward: bool) -> Result<Outcome, String> {
         self.jk2_command(frame, |s| {

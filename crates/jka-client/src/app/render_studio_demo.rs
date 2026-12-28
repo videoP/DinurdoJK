@@ -700,6 +700,7 @@ impl StudioDemoSource {
             .player_presenter
             .set_skinning_mode(video.ghoul2_skinning);
         session.player_presenter.set_lod_bias(video.ghoul2_lod_bias);
+        session.player_presenter.set_remote_body_customization(video.remote_body_customization);
         session
             .entity_presenter
             .set_draw_map_models(video.draw_map_models);

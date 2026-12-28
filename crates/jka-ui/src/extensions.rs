@@ -19,6 +19,7 @@ use jka_protocol::{server::PlayerState, PLAYER_FIELDS, VEHICLE_ONLY_FIELDS};
 use crate::cgame_shared::PresentationEvent;
 use jka_protocol::entity_event::EntityEvent;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 
 const MAX_EXTENSIONS: usize = 64;
@@ -26,13 +27,16 @@ const MAX_EXTENSIONS: usize = 64;
 const MAX_WEAPON_CYCLE: usize = 16;
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024;
-const MAX_HUD_USER_SHADERS: usize = 16;
 const MAX_HUD_SHADER_BYTES: usize = 32 * 1024;
 const SCAN_INTERVAL: Duration = Duration::from_millis(500);
 const API_VERSION: u32 = 1;
 const UPDATE_INTERVAL: Duration = Duration::from_millis(16); // <= ~62 Hz script tick
 const MAX_EVENT_QUEUE: usize = 1024;
 const WORKER_POLL: Duration = Duration::from_millis(10);
+
+/// Bound on remembered image names, hits and misses alike.
+const MAX_IMAGE_SHADER_NAMES: usize = 256;
+const MAX_CACHED_HUD_SPIRV: usize = 256;
 
 /// Executable extension assets must never be resolved through the game VFS:
 /// it includes mod/override roots and server-referenced download archives.
@@ -421,7 +425,7 @@ pub enum HudCommand {
     NativeIcon { category: String, id: u8, x: f32, y: f32, w: f32, h: f32, color: [f32; 4] },
     /// The shader source lives inside this extension's shaders/ directory.
     /// The renderer runs the shader every present; Rhai provides only parameters.
-    ShaderImage { name: String, shader: String, x: f32, y: f32, w: f32, h: f32,
+    ShaderImage { name: String, x: f32, y: f32, w: f32, h: f32,
         color: [f32; 4], params: [f32; 4] },
 }
 
@@ -624,8 +628,6 @@ struct HudScriptState {
     preload: BTreeSet<String>,
     /// Validated fixed order for weapnext/weapprev, authored by this extension.
     weapon_cycle: Vec<u8>,
-    shader_paths: BTreeMap<String, String>,
-    shader_sources: BTreeMap<String, String>,
 }
 
 /// Reject invalid, duplicated or out-of-range weapon IDs at the script boundary.
@@ -667,12 +669,6 @@ fn shader_params(values: rhai::Array) -> Option<[f32; 4]> {
         out[i] = f as f32;
     }
     Some(out)
-}
-
-fn valid_shader_asset(path: &str) -> bool {
-    path.len() <= 80 && path.starts_with("shaders/") && path.ends_with(".slang")
-        && !path.contains("..") && !path.contains("//")
-        && path.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-' | b'.'))
 }
 
 fn hud_number(value: rhai::FLOAT) -> Option<f32> {
@@ -750,7 +746,7 @@ pub struct Manager {
     pub hud_widgets: Vec<HudWidget>,
     /// Cached on the main thread. Wheel input never runs Rhai or locks a worker.
     pub weapon_cycle: Vec<u8>,
-    /// Fully qualified shader ID -> validated Slang body. Loaded only on activation.
+    /// HUD image name -> validated `{name}.slang` body that draws it.
     pub hud_shaders: Vec<(String, String)>,
     /// Union of every running extension's `hides_native_hud`.
     pub native_hidden: NativeHudMask,
@@ -1058,6 +1054,9 @@ struct Worker {
     last_preload: Vec<String>,
     last_cycle: Vec<u8>,
     last_shaders: Vec<(String, String)>,
+    /// HUD image name -> `{name}.slang` override source, `None` when absent.
+    /// Cleared whenever the loaded extensions change.
+    image_shaders: BTreeMap<String, Option<String>>,
 }
 
 impl Worker {
@@ -1069,6 +1068,7 @@ impl Worker {
             preferences_error: false, asset_dir, game, response,
             slots: BTreeMap::new(), revision: 0, force_reload: BTreeSet::new(),
             last_hud: Vec::new(), last_hidden: NativeHudMask::default(), last_preload: Vec::new(), last_cycle: Vec::new(), last_shaders: Vec::new(),
+            image_shaders: BTreeMap::new(),
         };
         worker.load_extension_preferences();
         worker
@@ -1155,6 +1155,7 @@ impl Worker {
                 self.game = game;
                 self.slots.clear();
                 self.force_reload.clear();
+                self.image_shaders.clear();
                 self.send_snapshot();
                 self.send_hud();
             }
@@ -1325,6 +1326,7 @@ impl Worker {
         let old_len = self.slots.len();
         self.slots.retain(|id, _| seen.contains(id));
         if changed || self.slots.len() != old_len || force {
+            self.image_shaders.clear();
             self.send_snapshot();
             self.send_hud();
         }
@@ -1363,19 +1365,78 @@ impl Worker {
             || self.active_weapon_cycle() != self.last_cycle { self.send_hud(); }
     }
 
+    /// Read and validate the `{name}.slang` overrides of images not seen yet.
+    /// Extension shader code is executable, so only the extension asset
+    /// directory is searched, never the game VFS.
+    fn resolve_image_shaders(&mut self, names: &BTreeSet<String>) {
+        let new: Vec<&String> = names.iter()
+            .filter(|name| !self.image_shaders.contains_key(*name)).collect();
+        if new.is_empty() { return; }
+        if self.image_shaders.len() + new.len() > MAX_IMAGE_SHADER_NAMES { self.image_shaders.clear(); }
+        let mut assets = match AssetSearchPath::open_search_dirs([&self.asset_dir]) {
+            Ok(assets) => assets,
+            Err(err) => { self.log(format!("HUD image shader search: {err}")); return; }
+        };
+        for name in names {
+            if self.image_shaders.contains_key(name) { continue; }
+            let path = format!("{name}.slang");
+            let source = match assets.read(&path, MAX_HUD_SHADER_BYTES) {
+                Ok(None) => None,
+                Err(err) => { self.log(format!("{path}: {err}; drawing the image")); None }
+                Ok(Some(asset)) => String::from_utf8(asset.bytes).map_err(|err| err.to_string())
+                    .and_then(|source| {
+                        if source.is_empty() || source.len() >= MAX_HUD_SHADER_BYTES {
+                            return Err(format!("shader must be 1..{} bytes", MAX_HUD_SHADER_BYTES - 1));
+                        }
+                        compile_hud_shader(&path, &source).map(|_| source)
+                    })
+                    .map_err(|err| self.log(format!("{path}: {err}; drawing the image")))
+                    .ok(),
+            };
+            self.image_shaders.insert(name.clone(), source);
+        }
+    }
+
+    /// Draw `hud_image` commands through their `{name}.slang` where one exists.
+    /// Returns the sources of the images in use.
+    fn apply_image_shaders(&mut self, widgets: &mut [HudWidget], preload: &[String]) -> Vec<(String, String)> {
+        let mut names: BTreeSet<String> = preload.iter().cloned().collect();
+        for command in widgets.iter().flat_map(|widget| &widget.commands) {
+            if let HudCommand::Image { name, .. } | HudCommand::ShaderImage { name, .. } = command {
+                if !names.contains(name) { names.insert(name.clone()); }
+            }
+        }
+        self.resolve_image_shaders(&names);
+        for command in widgets.iter_mut().flat_map(|widget| &mut widget.commands) {
+            let shaded = |name: &str| matches!(self.image_shaders.get(name), Some(Some(_)));
+            match command {
+                HudCommand::Image { name, x, y, w, h, color } if shaded(name) => {
+                    *command = HudCommand::ShaderImage {
+                        name: std::mem::take(name), x: *x, y: *y, w: *w, h: *h,
+                        color: *color, params: [0.0; 4],
+                    };
+                }
+                // Values given, but no shader file: draw the plain image.
+                HudCommand::ShaderImage { name, x, y, w, h, color, .. } if !shaded(name) => {
+                    *command = HudCommand::Image {
+                        name: std::mem::take(name), x: *x, y: *y, w: *w, h: *h, color: *color,
+                    };
+                }
+                _ => {}
+            }
+        }
+        names.into_iter().filter_map(|name| {
+            let source = self.image_shaders.get(&name)?.clone()?;
+            Some((name, source))
+        }).collect()
+    }
+
     fn send_hud(&mut self) {
-        let widgets: Vec<HudWidget> = self.slots.iter().flat_map(|(id, slot)| {
+        let mut widgets: Vec<HudWidget> = self.slots.iter().flat_map(|(id, slot)| {
             slot.active.as_ref().into_iter().flat_map(move |active| {
                 let hud = active.hud.lock().unwrap_or_else(|e| e.into_inner());
                 hud.widgets.values().cloned().map(|mut widget| {
                     widget.key = format!("{id}/{}", widget.key);
-                    // Shader IDs are scoped to the extension; one package cannot
-                    // accidentally use another package's shader or parameters.
-                    for command in &mut widget.commands {
-                        if let HudCommand::ShaderImage { shader, .. } = command {
-                            *shader = format!("{id}/{shader}");
-                        }
-                    }
                     widget
                 }).collect::<Vec<_>>()
             })
@@ -1385,13 +1446,7 @@ impl Worker {
             .flat_map(|active| active.hud.lock().unwrap_or_else(|e| e.into_inner()).preload.iter().cloned().collect::<Vec<_>>())
             .collect::<BTreeSet<_>>().into_iter().take(MAX_EXTENSION_HUD_IMAGES).collect();
         let cycle = self.active_weapon_cycle();
-        let shaders: Vec<(String, String)> = self.slots.iter()
-            .filter_map(|(id, slot)| slot.active.as_ref().map(|active| (id, active)))
-            .flat_map(|(id, active)| {
-                let state = active.hud.lock().unwrap_or_else(|e| e.into_inner());
-                state.shader_sources.iter().map(|(name, source)|
-                    (format!("{id}/{name}"), source.clone())).collect::<Vec<_>>()
-            }).take(MAX_HUD_USER_SHADERS).collect();
+        let shaders = self.apply_image_shaders(&mut widgets, &preload);
         if widgets != self.last_hud || hidden != self.last_hidden
             || preload != self.last_preload || cycle != self.last_cycle || shaders != self.last_shaders {
             self.last_hud = widgets.clone();
@@ -1508,15 +1563,6 @@ impl Worker {
         // not the first time they appear on screen.
         // Declare packaged Slang modules at top level. There is no runtime
         // source string evaluation, arbitrary path access or per-frame compile.
-        let shader_hud = Arc::clone(&hud);
-        engine.register_fn("hud_shader", move |name: rhai::ImmutableString, path: rhai::ImmutableString| -> bool {
-            if !valid_id(&name) || !valid_shader_asset(&path) { return false; }
-            let mut state = shader_hud.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.shader_paths.contains_key(name.as_str())
-                && state.shader_paths.len() >= MAX_HUD_USER_SHADERS { return false; }
-            state.shader_paths.insert(name.to_string(), path.to_string());
-            true
-        });
         let preload_hud = Arc::clone(&hud);
         engine.register_fn("hud_preload", move |name: rhai::ImmutableString| {
             if !valid_hud_image(&name) { return; }
@@ -1563,23 +1609,18 @@ impl Worker {
                 });
             }
         });
-        let shaded_hud = Arc::clone(&hud);
-        engine.register_fn("hud_image_shader", move |id: rhai::ImmutableString,
-            image: rhai::ImmutableString, shader: rhai::ImmutableString,
+        // Values for the image's `{name}.slang`, read there as `hud.values`.
+        let values_hud = Arc::clone(&hud);
+        engine.register_fn("hud_image", move |id: rhai::ImmutableString, name: rhai::ImmutableString,
             x: rhai::FLOAT, y: rhai::FLOAT, w: rhai::FLOAT, h: rhai::FLOAT,
             color: rhai::Array, values: rhai::Array| {
-            if !valid_hud_image(&image) || !valid_id(&shader) { return; }
+            if !valid_hud_image(&name) { return; }
             if let (Some(x), Some(y), Some(w), Some(h), Some(color), Some(params)) =
                 (hud_number(x), hud_number(y), hud_number(w), hud_number(h),
                  bounded_color(color), shader_params(values)) {
-                if w == 0.0 || h == 0.0 { return; }
-                // Only registered, validated shaders can be drawn.
-                let valid = shaded_hud.lock().unwrap_or_else(|e| e.into_inner())
-                    .shader_sources.contains_key(shader.as_str());
-                if valid {
-                    append_hud(&shaded_hud, &id, HudCommand::ShaderImage {
-                        name: image.to_string(), shader: shader.to_string(),
-                        x, y, w, h, color, params,
+                if w != 0.0 && h != 0.0 {
+                    append_hud(&values_hud, &id, HudCommand::ShaderImage {
+                        name: name.to_string(), x, y, w, h, color, params,
                     });
                 }
             }
@@ -1630,27 +1671,6 @@ impl Worker {
         let mut scope = Scope::new();
         engine.run_ast_with_scope(&mut scope, &ast)
             .map_err(|e| format!("Runtime error: {e}"))?;
-        // Source loading, compilation and validation are off the input and render
-        // threads. The only valid source root is this extension package.
-        let declared = hud.lock().unwrap_or_else(|e| e.into_inner()).shader_paths.clone();
-        if !declared.is_empty() {
-            // Shader code is executable too. Do not allow a server package to
-            // supply or shadow an enabled extension's shader source.
-            let mut assets = AssetSearchPath::open_search_dirs([&self.asset_dir])
-                .map_err(|e| format!("HUD shader asset search: {e}"))?;
-            let mut resolved = BTreeMap::new();
-            for (name, path) in declared {
-                let full = format!("extensions/{id}/{path}");
-                let source = read_asset_text(&mut assets, &full, MAX_HUD_SHADER_BYTES)
-                    .map_err(|e| format!("{full}: {e}"))?;
-                if source.is_empty() || source.len() >= MAX_HUD_SHADER_BYTES {
-                    return Err(format!("{full}: shader must be 1..{} bytes", MAX_HUD_SHADER_BYTES-1));
-                }
-                compile_hud_shader(&full, &source)?;
-                resolved.insert(name, source);
-            }
-            hud.lock().unwrap_or_else(|e| e.into_inner()).shader_sources = resolved;
-        }
         Ok(Active { engine, ast, scope, state, failed_hooks: BTreeSet::new(), hud, hides: NativeHudMask::default() })
     }
 
@@ -1686,22 +1706,62 @@ pub fn compile_hud_shader(asset: &str, body: &str) -> Result<HudShaderSpirv, Str
     }
     let source = format!("{}{}\n{}", include_str!("hud_extension_shader_header.slang"), body,
         include_str!("hud_extension_shader_footer.slang"));
+    const FLAGS: [&str; 4] = ["-emit-spirv-directly", "-fvk-use-entrypoint-name", "-fvk-use-gl-layout", "-O2"];
+    const PROFILE: &str = "spirv_1_3";
+    const VERSION: &str = "2026.8";
+    let cache = jka_assets::pk3::installed_dinurdojk_directory()
+        .map(|dir| dir.join("cache").join("hud_spirv"));
     let stage = |entry: &str, stage: crate::slang_runtime::Stage| -> Result<Vec<u32>, String> {
+        // Keyed by everything the compiler sees, so edits and engine header
+        // changes miss instead of needing invalidation.
+        let slot = cache.as_ref().map(|dir| {
+            let mut hash = Sha256::new();
+            for part in [source.as_str(), entry, PROFILE, VERSION].into_iter().chain(FLAGS) {
+                hash.update((part.len() as u64).to_le_bytes());
+                hash.update(part.as_bytes());
+            }
+            dir.join(format!("{:x}.spv", hash.finalize()))
+        });
+        if let Some(bytes) = slot.as_ref().and_then(|path| fs::read(path).ok()) {
+            if let Ok(words) = validated_hud_spirv(&bytes) { return Ok(words); }
+        }
         let bytes = crate::slang_runtime::compile_stage(&source, entry, stage, &Default::default(),
-            &["-emit-spirv-directly", "-fvk-use-entrypoint-name", "-fvk-use-gl-layout", "-O2"],
-            "spirv_1_3", "2026.8").map_err(|e| format!("{asset}: {e}"))?;
-        // The same import options wgpu applies to ShaderSource::SpirV.
-        let imported = naga::front::spv::parse_u8_slice(&bytes, &naga::front::spv::Options {
-            adjust_coordinate_space: false, strict_capabilities: true, block_ctx_dump_prefix: None,
-        }).map_err(|e| format!("{asset}: SPIR-V import: {e}"))?;
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&imported).map_err(|e| format!("{asset}: shader validation: {e}"))?;
-        Ok(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect())
+            &FLAGS, PROFILE, VERSION).map_err(|e| format!("{asset}: {e}"))?;
+        let words = validated_hud_spirv(&bytes).map_err(|e| format!("{asset}: {e}"))?;
+        if let (Some(dir), Some(path)) = (cache.as_ref(), slot.as_ref()) {
+            // A failed write only costs a recompile next launch.
+            let _ = store_hud_spirv(dir, path, &bytes);
+        }
+        Ok(words)
     };
     Ok(HudShaderSpirv {
         vertex: stage("vs_main", crate::slang_runtime::Stage::Vertex)?,
         fragment: stage("fs_main", crate::slang_runtime::Stage::Fragment)?,
     })
+}
+
+/// The checks an extension shader must pass, whether just compiled or cached.
+fn validated_hud_spirv(bytes: &[u8]) -> Result<Vec<u32>, String> {
+    // The same import options wgpu applies to ShaderSource::SpirV.
+    let imported = naga::front::spv::parse_u8_slice(bytes, &naga::front::spv::Options {
+        adjust_coordinate_space: false, strict_capabilities: true, block_ctx_dump_prefix: None,
+    }).map_err(|e| format!("SPIR-V import: {e}"))?;
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        .validate(&imported).map_err(|e| format!("shader validation: {e}"))?;
+    Ok(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect())
+}
+
+/// Bounded: a full directory of this cache's own `.spv` files is emptied.
+fn store_hud_spirv(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let entries: Vec<PathBuf> = fs::read_dir(dir).map_err(|e| e.to_string())?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "spv"))
+        .collect();
+    if entries.len() >= MAX_CACHED_HUD_SPIRV {
+        for old in entries { let _ = fs::remove_file(old); }
+    }
+    jka_assets::persistence::replace_bytes(path, bytes, true).map_err(|e| e.to_string())
 }
 
 fn read_asset_text(assets: &mut AssetSearchPath, name: &str, limit: usize) -> Result<String, String> {
@@ -1881,21 +1941,18 @@ mod tests {
     }
 
     #[test]
-    fn game_shader_source_cannot_satisfy_local_extension() {
+    fn game_files_cannot_supply_an_image_shader() {
         let fixture = ExtensionFixture::new();
         let base = fixture.0.join("base");
         let game = fixture.0.join("mod");
-        let shader = game.join("extensions/test/shaders/example.slang");
+        let shader = game.join("gfx/test/example.slang");
         fs::create_dir_all(shader.parent().unwrap()).unwrap();
         fs::write(&shader, "float4 hud_pixel(float2 uv) { return hud_sample(uv); }").unwrap();
-        ExtensionFixture::loose(&extension_asset_directory(&base), "Local", "hud_shader(\"example\", \"shaders/example.slang\");");
+        fs::create_dir_all(extension_asset_directory(&base)).unwrap();
         let (tx, _rx) = mpsc::channel();
         let mut worker = Worker::new(base, Some(game), tx);
-        worker.scan(false);
-        worker.handle(Command::SetEnabled("test".into(), true));
-        worker.scan(false);
-        assert!(!worker.slots["test"].info.running);
-        assert!(worker.slots["test"].info.error.as_deref().is_some_and(|e| e.contains("Asset not found")));
+        worker.resolve_image_shaders(&BTreeSet::from(["gfx/test/example".to_owned()]));
+        assert_eq!(worker.image_shaders.get("gfx/test/example"), Some(&None));
     }
 
     #[test]
@@ -2233,13 +2290,7 @@ hides_native_hud = ['health', 'speedometer']
     }
 
     #[test]
-    fn shader_paths_are_extension_local_and_strictly_bounded() {
-        assert!(valid_shader_asset("shaders/liquid.slang"));
-        assert!(!valid_shader_asset("shaders/liquid.wgsl"));
-        assert!(!valid_shader_asset("../shader.slang"));
-        assert!(!valid_shader_asset("shaders/../../bad.slang"));
-        assert!(!valid_shader_asset("gfx/material.slang"));
-        assert!(!valid_shader_asset("shaders/other.slang?foo"));
+    fn shader_values_are_strictly_bounded() {
         assert!(shader_params(vec![0.5_f64.into(), 1_i64.into(), 0_i64.into(), 0_i64.into()]).is_some());
         assert!(shader_params(vec![f64::NAN.into(), 0_i64.into(), 0_i64.into(), 0_i64.into()]).is_none());
     }

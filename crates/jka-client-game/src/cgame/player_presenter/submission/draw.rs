@@ -538,7 +538,7 @@ impl PlayerPresenter {
                     rt_skinned_key: self.rt_shadow_casters_enabled.then(|| Arc::clone(draw_key)),
                     ghoul2_gpu: Some(Ghoul2GpuSkinning {
                         capsule_proxy: capsule_proxy.clone(),
-                        skin_gore: None, foliage_wind: false,
+                        skin_gore: None, speed_smear: None, view_model: false, foliage_wind: false,
                         mesh_key: Arc::clone(draw_key),
                         vertices: Arc::clone(draw_vertices),
                         indices: Arc::clone(draw_indices),
@@ -961,7 +961,7 @@ impl PlayerPresenter {
         deform: Option<crate::renderer::ModelDeform>,
         env_map: Option<bool>,
     ) -> DynamicModelSurface {
-        let ghoul2_gpu = surface.ghoul2_gpu.as_ref().map(|skin| Ghoul2GpuSkinning { capsule_proxy: skin.capsule_proxy.clone(), skin_gore: None, foliage_wind: skin.foliage_wind,
+        let ghoul2_gpu = surface.ghoul2_gpu.as_ref().map(|skin| Ghoul2GpuSkinning { capsule_proxy: skin.capsule_proxy.clone(), skin_gore: None, speed_smear: None, view_model: skin.view_model, foliage_wind: skin.foliage_wind,
             mesh_key: Arc::clone(&skin.mesh_key),
             vertices: Arc::clone(&skin.vertices),
             indices: Arc::clone(&skin.indices),

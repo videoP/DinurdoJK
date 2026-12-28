@@ -8,6 +8,8 @@ const DROP_LIFE:f32=8.0;
 struct DropFish {
     species:usize, kg:f32, position:Vec3, velocity:Vec3, yaw:f32,
     age:f32, grounded:bool, wet:bool, next_hop:f32,
+    /// Dead: neither swims nor hops.
+    limp:bool,
 }
 #[derive(Default)]
 pub(super) struct Trophies {
@@ -38,12 +40,18 @@ impl Fishing {
         let direction=(away+horizontal(velocity)*0.4).normalize_or_zero();
         if self.trophies.drops.len()>=MAX_DROPS{self.trophies.drops.remove(0);}
         self.trophies.drops.push(DropFish{species,kg,position,velocity:direction*1.65-Vec3::Y*0.55,
-            yaw:direction.x.atan2(direction.z),age:DROP_LIFE-0.8,grounded:false,wet:true,next_hop:0.0});
+            yaw:direction.x.atan2(direction.z),age:DROP_LIFE-0.8,grounded:false,wet:true,next_hop:0.0,limp:false});
     }
     fn spawn_drop(&mut self,species:usize,kg:f32,position:Vec3){
         if self.trophies.drops.len()>=MAX_DROPS{self.trophies.drops.remove(0);}
         let yaw=self.rng.next()*std::f32::consts::TAU;
-        self.trophies.drops.push(DropFish{species,kg,position,velocity:Vec3::new(yaw.cos()*0.35,0.1,yaw.sin()*0.35),yaw,age:0.0,grounded:false,wet:false,next_hop:0.0});
+        self.trophies.drops.push(DropFish{species,kg,position,velocity:Vec3::new(yaw.cos()*0.35,0.1,yaw.sin()*0.35),yaw,age:0.0,grounded:false,wet:false,next_hop:0.0,limp:false});
+    }
+    pub(super) fn drop_limp(&mut self,species:usize,kg:f32,position:Vec3,velocity:Vec3,wet:bool){
+        if self.trophies.drops.len()>=MAX_DROPS{self.trophies.drops.remove(0);}
+        let yaw=self.rng.next()*std::f32::consts::TAU;
+        let velocity=if wet{velocity*0.2-Vec3::Y*0.3}else{velocity};
+        self.trophies.drops.push(DropFish{species,kg,position,velocity,yaw,age:if wet{DROP_LIFE-4.0}else{0.0},grounded:false,wet,next_hop:0.0,limp:true});
     }
     fn drop_sling_slot(&mut self,index:usize,expected:u16,position:Vec3)->bool{
         let Some(&word)=self.trophies.sling.get(index)else{return false};
@@ -55,11 +63,16 @@ impl Fishing {
         self.spawn_drop(species,kg,position);
         true
     }
-    pub(super) fn sling_catch(&mut self){
-        let Some((species,kg))=self.catch else{return};
-        let Some(slot)=self.trophies.sling.iter_mut().find(|w|**w==0)else{self.say("Fish sling full - open Fish Inventory");return};
+    /// False when every place on the back is taken.
+    pub(super) fn sling_fish(&mut self,species:usize,kg:f32)->bool{
+        let Some(slot)=self.trophies.sling.iter_mut().find(|w|**w==0)else{return false};
         let range=SPECIES[species].kg;
         *slot=profile_wire::pack_fish(species,(kg-range[0])/(range[1]-range[0]));
+        true
+    }
+    pub(super) fn sling_catch(&mut self){
+        let Some((species,kg))=self.catch else{return};
+        if !self.sling_fish(species,kg){self.say("Fish sling full - open Fish Inventory");return}
         self.catch=None;self.set(State::Idle);self.say("Fish slung on back");
         self.sounds.push(Sound::Bail);
     }
@@ -71,12 +84,12 @@ impl DropFish {
         if self.wet {
             let next=self.position+self.velocity*dt;
             let hit=trace(world,self.position,next,SOLID|BAD_LIQUID);
-            if hit.fraction<1.0 || hit.start_solid!=0 {return false}
+            if hit.fraction<1.0 || hit.start_solid!=0 {self.velocity=Vec3::ZERO;return self.limp}
             self.position=next;return true
         }
         let length=fish_length_cm(self.species,self.kg)*0.01;
         let radius=(length*0.12).clamp(0.025,0.16);
-        if self.grounded && self.age>=self.next_hop && self.age<4.5 {
+        if self.grounded && !self.limp && self.age>=self.next_hop && self.age<4.5 {
             let strength=(1.0-self.age/5.0).max(0.0);
             self.yaw+=0.8*(self.age*7.1).sin();
             self.velocity=Vec3::new(self.yaw.cos()*0.7,1.25,self.yaw.sin()*0.7)*strength;
@@ -98,22 +111,24 @@ impl DropFish {
             water::ReleaseContact::Water(p)=>{
                 // Local release only: swim a short distance and fade rather
                 // than injecting into the independent fish schools.
+                self.wet=true;self.position=p;
+                if self.limp{self.velocity=-Vec3::Y*0.3;self.age=self.age.max(DROP_LIFE-4.0);return true}
                 self.yaw=self.velocity.x.atan2(self.velocity.z);
-                self.position=p;self.velocity=Vec3::new(self.yaw.sin()*1.15,-0.5,self.yaw.cos()*1.15);
-                self.age=self.age.max(DROP_LIFE-0.8);self.wet=true;
+                self.velocity=Vec3::new(self.yaw.sin()*1.15,-0.5,self.yaw.cos()*1.15);
+                self.age=self.age.max(DROP_LIFE-0.8);
             },
         }
         true
     }
     fn draw(&self,mesh:&visuals::Meshes,eye:Vec3,draws:&mut Vec<DynamicModelSurface>){
-        let roll=if self.wet{0.0}else{std::f32::consts::FRAC_PI_2+0.6*(self.age*15.0).sin()*(1.0-self.age/5.0).clamp(0.0,1.0)};
+        let roll=if self.limp{2.4}else if self.wet{0.0}else{std::f32::consts::FRAC_PI_2+0.6*(self.age*15.0).sin()*(1.0-self.age/5.0).clamp(0.0,1.0)};
         let q=Quat::from_rotation_y(self.yaw)*Quat::from_rotation_z(roll);
         // The mesh leaves the hook head-up, then tumbles onto its side.
         let fall=(self.age/0.4).clamp(0.0,1.0);
         let basis=Mat3::from_quat((Quat::from_rotation_y(self.yaw)*Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)).slerp(q,fall));
-        let flap=if self.wet{(self.age*18.0).sin()*0.09}else{(self.age*15.0).sin()*0.13*(1.0-self.age/5.0).clamp(0.0,1.0)};
+        let flap=if self.limp{0.0}else if self.wet{(self.age*18.0).sin()*0.09}else{(self.age*15.0).sin()*0.13*(1.0-self.age/5.0).clamp(0.0,1.0)};
         let alpha=((DROP_LIFE-self.age)/0.8).clamp(0.0,1.0);
-        mesh.draw_trophy(self.species,self.kg,self.position,basis,false,flap,if self.wet{self.age*2.5}else{0.0},alpha,eye,draws);
+        mesh.draw_trophy(self.species,self.kg,self.position,basis,false,flap,if self.wet&&!self.limp{self.age*2.5}else{0.0},alpha,eye,draws);
     }
 }
 impl App {
@@ -129,6 +144,7 @@ impl App {
         if self.overlay==OverlayMode::FishInventory{self.set_overlay(OverlayMode::None);return;}
         if !matches!(self.overlay,OverlayMode::None|OverlayMode::Console)||!self.fish_inventory_valid()||self.video.skip_ui||self.video_confirmation.is_some(){return;}
         // Do not offer a pause exploit during a fight, bite, or cast.
+        if self.spearfishing.line_out(){self.push_console_line("Reel the spear in before opening Fish Inventory");return}
         if !matches!(self.fishing.state,State::Stowed|State::Idle|State::Landing){
             self.fishing.say("Finish retrieving the line before opening Fish Inventory");
             self.publish_transient_ui();return;
@@ -162,6 +178,7 @@ impl App {
         self.publish_transient_ui();
     }
     pub(in crate::app) fn fishing_catch_command(&mut self,sling:bool){
+        if self.spearfishing.catch().is_some(){self.settle_speared_fish(sling);return}
         if self.fishing.state!=State::Landing || self.fishing.t<0.8{return}
         let old=self.fishing.sling();
         if sling{self.fishing.sling_catch();}else{self.fishing.release_catch();}

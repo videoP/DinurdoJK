@@ -79,7 +79,7 @@ app_cvars! {
         }]
     }
     APP_S_UNDERWATERAMBIENCEVOLUME {
-        runtime: CvarDef::new("s_underwaterAmbienceVolume", "1", "0..1", "Underwater hydrophone ambience volume.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("s_underwaterAmbienceVolume", "1", "0..1", "Underwater bubbles and wildlife call volume.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Float(app.audio.water_sounds.underwater),
             |app, value| App::cvar_set_underwaterambiencevolume(app, APP_S_UNDERWATERAMBIENCEVOLUME.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_underwaterambiencevolume, None),
@@ -101,7 +101,7 @@ app_cvars! {
         }]
     }
     APP_S_WATERMOVEMENTVOLUME {
-        runtime: CvarDef::new("s_waterMovementVolume", "1", "0..1", "Enhanced water interactions volume.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("s_waterMovementVolume", "1", "0..1", "Swimming, splashes and animal movement volume.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Float(app.audio.water_sounds.movement),
             |app, value| App::cvar_set_watermovementvolume(app, APP_S_WATERMOVEMENTVOLUME.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_watermovementvolume, None),

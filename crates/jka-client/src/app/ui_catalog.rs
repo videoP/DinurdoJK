@@ -53,6 +53,8 @@ pub(super) enum CatalogRequest {
     ProfileIcon { key: String, model: String, skin: String },
     /// `gfx/2d/crosshair*` thumbnail for the settings picker, by letter (1 = `a`).
     CrosshairImage { index: u8 },
+    /// `gfx/mp/f_icon_*` for the Force wheel; sent with `request_as(jk2)`.
+    ForceIcon { jk2: Option<u8>, power: u8 },
     ShaderNames,
     /// `source` is the cache key echoed back; `max_px` bounds the decode.
     ShaderThumbnail { map_label: String, source: String, image_path: String, max_px: u32 },
@@ -84,6 +86,7 @@ pub(super) enum CatalogPayload {
     StudioCinematics {token:u64,catalog:Result<super::render_studio_cinematics::StudioCinematicCatalog,String>},
     ProfileIcon { key: String, image: Option<DecodedImage> },
     CrosshairImage { index: u8, image: Option<DecodedImage> },
+    ForceIcon { jk2: Option<u8>, power: u8, image: Option<DecodedImage> },
     ShaderNames(Vec<String>),
     ShaderThumbnail { map_label: String, source: String, image: Option<DecodedImage> },
     ScreenshotCatalog(Result<Vec<crate::screenshot::ScreenshotEntry>, String>),
@@ -356,6 +359,9 @@ fn worker_main(jobs: Receiver<Job>, results: Sender<CatalogResult>) {
                         CatalogRequest::CrosshairImage { index } => {
                             Some(CatalogPayload::CrosshairImage { index, image: None })
                         }
+                        CatalogRequest::ForceIcon { jk2, power } => {
+                            Some(CatalogPayload::ForceIcon { jk2, power, image: None })
+                        }
                         CatalogRequest::ShaderNames => Some(CatalogPayload::ShaderNames(Vec::new())),
                         CatalogRequest::ShaderThumbnail { map_label, source, .. } => {
                             Some(CatalogPayload::ShaderThumbnail { map_label, source, image: None })
@@ -480,6 +486,11 @@ fn worker_main(jobs: Receiver<Job>, results: Sender<CatalogResult>) {
                     .and_then(|asset| decode(asset, &format!("Crosshair image {index}")));
                 ("crosshair image", CatalogPayload::CrosshairImage { index, image })
             }
+            CatalogRequest::ForceIcon { jk2, power } => {
+                let image = frontend::read_force_icon(assets, power)
+                    .and_then(|asset| decode(asset, &format!("Force icon {power}")));
+                ("force icon", CatalogPayload::ForceIcon { jk2, power, image })
+            }
             CatalogRequest::ShaderNames => {
                 let mut names: Vec<String> = assets.names().filter_map(|name| {
                     let lower = name.to_ascii_lowercase();
@@ -525,6 +536,7 @@ fn worker_main(jobs: Receiver<Job>, results: Sender<CatalogResult>) {
                 | CatalogPayload::ProfileBackground { .. }
                 | CatalogPayload::ProfileIcon { .. }
                 | CatalogPayload::CrosshairImage { .. }
+                | CatalogPayload::ForceIcon { .. }
                 | CatalogPayload::ShaderThumbnail { .. }
         ) {
             devprintln!(

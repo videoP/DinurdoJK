@@ -443,45 +443,7 @@ let dims = textureDimensions(reflection_policy_texture);
 }
 
 
-float3 camera_motion_blur(float2 uv, float3 color, float depth) {
-let shutter_scale = max(settings.camera_fx.x, 0.0);
-    if ((shutter_scale <= 0.001 || !valid_depth(depth))) {
-        return color;
-    }
-
-    
-    
-    
-    
-    let world = world_position(uv, depth);
-    let prev_clip = mul(float4(world, 1.0), settings.motion_prev_view_proj);
-    if ((prev_clip.w <= 1e-5)) {
-        return color;
-    }
-    let prev_ndc = prev_clip.xy / prev_clip.w;
-    let prev_uv = float2(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-    if ((any(prev_uv < float2(-0.10)) || any(prev_uv > float2(1.10)))) {
-        return color;
-    }
-
-    let viewport = max(settings.aa.yz, float2(1.0));
-    var motion_px = (prev_uv - uv) * viewport * shutter_scale;
-    let length_px = length(motion_px);
-    if ((length_px < 0.35)) {
-        return color;
-    }
-    motion_px *= min(1.0, 40.0 / max(length_px, 0.0001));
-    let motion_uv = motion_px / viewport;
-
-    
-    
-    
-    let a = scene(uv - motion_uv * 0.50);
-    let b = scene(uv - motion_uv * 0.25);
-    let c = scene(uv + motion_uv * 0.25);
-    let d = scene(uv + motion_uv * 0.50);
-    return (a + d) * 0.12 + (b + c) * 0.23 + color * 0.30;
-}
+#include "djk_shared/motion_blur.slang"
 
 
 float dof_radius_px(float depth) {

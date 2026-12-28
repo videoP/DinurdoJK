@@ -6,7 +6,6 @@ use crate::cgame::player_presenter::{
     ghoul2_render_origin, ghoul2_render_transform, model_bolt_matrix_timed,
     model_bolt_origin_timed, multiply_3x4, openjk_look_target_origin,
     openjk_player_entity_needs_reset, openjk_vectoangles, player_angle_entity, player_entity_rgb,
-    player_model_key,
     record_motion_pose_eval, record_pose_eval, presented_entity_velocity, reset_remote_player_saber_attachment,
     smooth_ghoul2_pose, smooth_head_look_yaw, source_dismember_surface_set, suppressed_during_intermission,
     transform_jka_model_point, transform_jka_model_vector, saber_hand_bolt_matrix_timed, SaberGrip, FishAnchor, update_weapon_attachment, viewer_style_from, weapon_world_model,
@@ -19,6 +18,19 @@ use crate::cgame::player_presenter::{
     entity_is_mind_tricked,
     MAX_CLIENTS, MAX_SABER_BLADES, TEAM_SPECTATOR, WP_SABER, FP_SEE, PW_CLOAKED,
 };
+
+/// A swim-tilted head reaches past the player's hull and can be drawn inside a wall: stop short of it.
+fn head_clear_of_walls(world: &mut jka_movement::CollisionWorld, entity: &PresentedEntity, head: [f32; 3]) -> [f32; 3] {
+    use jka_movement::{TraceQuery, TraceWorld};
+    /// Half-size of the box kept out of walls: small, so the point stays close to the drawn head.
+    const CLEARANCE: f32 = 4.0;
+    const MASK_SOLID: i32 = 0x0000_0001 | 0x0000_1000; // CONTENTS_SOLID | CONTENTS_TERRAIN
+    let trace = world.trace(TraceQuery {
+        start: entity.origin, mins: [-CLEARANCE; 3], maxs: [CLEARANCE; 3], end: head,
+        pass_entity: i32::from(entity.number), mask: MASK_SOLID,
+    });
+    if trace.start_solid != 0 { head } else { trace.end }
+}
 
 /// River tracker filter. Exact named source joints where present, otherwise
 /// the corresponding native Ghoul2 joint. Reuse the already evaluated pose;
@@ -51,6 +63,21 @@ fn river_ninja_pose(gla: &jka_assets::ghoul2::GlaAnimation, pose: &[Matrix3x4],
     })
 }
 
+/// Follow a joint in the current rendered pose, in render coordinates.
+pub(super) fn posed_joint(
+    gla: &jka_assets::ghoul2::GlaAnimation, pose: &[Matrix3x4], axis: [[f32; 3]; 3],
+    origin: [f32; 3], original: &str, fallback: Option<&str>,
+) -> Option<glam::Vec3> {
+    let index = Ghoul2Animator::bone_index(gla, original)
+        .or_else(|| fallback.and_then(|name| Ghoul2Animator::bone_index(gla, name)))?;
+    let base = &gla.skeleton[index].base_pose;
+    let pivot = [base[0][3], base[1][3], base[2][3]];
+    let point = jka_assets::ghoul2::transform_point(pose.get(index)?, pivot);
+    Some(glam::Vec3::from_array(crate::scene::render_position(
+        transform_jka_model_point(point, axis, origin),
+    )))
+}
+
 /// Stage 13's named skeletal filter, with native Ghoul2 equivalents for the
 /// shared humanoid joints. Missing joints are skipped with their slot intact.
 fn burning_man_pose(
@@ -80,14 +107,7 @@ fn burning_man_pose(
         ("ball_r", Some("rtalus")),
     ];
     let joints = JOINTS.map(|(original, fallback)| {
-        let index = Ghoul2Animator::bone_index(gla, original)
-            .or_else(|| fallback.and_then(|name| Ghoul2Animator::bone_index(gla, name)))?;
-        let base = &gla.skeleton[index].base_pose;
-        let pivot = [base[0][3], base[1][3], base[2][3]];
-        let point = jka_assets::ghoul2::transform_point(pose.get(index)?, pivot);
-        Some(glam::Vec3::from_array(crate::scene::render_position(
-            transform_jka_model_point(point, axis, origin),
-        )))
+        posed_joint(gla, pose, axis, origin, original, fallback)
     });
     let mut base = origin;
     base[2] += super::DEFAULT_PLAYER_MINS[2] * scale;
@@ -307,6 +327,7 @@ impl PlayerPresenter {
         self.fishing_hand = None;
     }
 
+    pub fn set_fishing_torso(&mut self,animation:Option<&'static str>){self.fishing_torso=animation;}
     pub fn set_fishing_portrait(&mut self,enabled:bool){self.fishing_portrait=enabled;self.fishing_portrait_hand=None;}
     pub fn fishing_portrait_hand(&self)->Option<[f32;3]>{self.fishing_portrait_hand}
 
@@ -334,6 +355,7 @@ impl PlayerPresenter {
         self.stage_time_ms = current_time;
         self.retain_dynamic_gib_sources(current_time);
         self.ninja_fire_pose = None;
+        self.rage_flames.clear();
         if jka_river::river_ninja::wake_joints_requested() {
             self.river_ninja_bones.get_or_insert_with(HashMap::new).clear();
         } else {
@@ -453,6 +475,8 @@ impl PlayerPresenter {
             .map(|entity| (entity.number, entity.origin))
             .collect::<HashMap<_, _>>();
         self.duel_shell_gray = self.duel_shell_brightness(game, &entity_origins, preserve_entity);
+        // TaystJK: base_enhanced servers do not get the held Absorb shell.
+        self.show_held_absorb = self.always_show_absorb && !game.is_base_enhanced();
 
         // Authoritative dismemberment is transmitted as ET_GENERAL/G2_MODEL_PART.
         // Apply the source surface mutation before CG_Player draws the corpse,
@@ -850,6 +874,12 @@ impl PlayerPresenter {
             .retain(|entity_num, _| live_entities.contains(entity_num));
         self.speed_trail_history
             .retain(|entity_num, _| live_entities.contains(entity_num));
+        self.speed_smear_history
+            .retain(|entity_num, _| live_entities.contains(entity_num));
+        self.protect_shells
+            .retain(|entity_num, _| live_entities.contains(entity_num));
+        self.rage_pulses
+            .retain(|entity_num, _| live_entities.contains(entity_num));
         if !self.logged_first_draw && !draws.is_empty() {
             devprintln!(
                 1,
@@ -873,6 +903,14 @@ impl PlayerPresenter {
     /// Present one local/followed player through the same Ghoul2/model/animation
     /// path used for snapshot players. This is deliberately not a second
     /// third-person renderer.
+    /// The eyes of player `entity` at `origin`, as posed on screen (animation and client-only swim
+    /// tilt included), stopped short of walls. None when it has not been posed alive or its model
+    /// has no eye bolt.
+    pub fn drawn_head(&self, entity: u16, origin: [f32; 3]) -> Option<[f32; 3]> {
+        let offset = self.entities.get(&entity)?.head_offset?;
+        Some(std::array::from_fn(|i| origin[i] + offset[i]))
+    }
+
     pub fn present_player_entity(
         &mut self,
         entity: &PresentedEntity,
@@ -1109,7 +1147,7 @@ impl PlayerPresenter {
             .get(&entity.number)
             .filter(|runtime| {
                 runtime.model_settled
-                    && (npc_model_request.is_some() || runtime.model_key == player_model_key(info))
+                    && (npc_model_request.is_some() || runtime.model_key == self.player_model_key(info))
                     && runtime
                         .requested_model_name
                         .eq_ignore_ascii_case(requested_model_name)
@@ -1242,6 +1280,7 @@ impl PlayerPresenter {
                     swim_bank_angle: 0.0,
                     swim_angle_time: current_time,
                     swim_turn_motion: swim_tilt::SwimTurnMotion::default(),
+                    head_offset: None,
                     move_lean: MoveLeanState::default(),
                     last_e_flags: entity.state.field_i32("eFlags").unwrap_or(0),
                     last_client_num: entity
@@ -1317,6 +1356,7 @@ impl PlayerPresenter {
                 time_rewound,
             ));
         if reset_player_entity {
+            self.rage_pulses.remove(&entity.number);
             if jk2_version.is_some() && entity.entity_type != ET_BODY {
                 self.jk2_footstep_diag.line(current_time, || format!(
                     "ent={} RESET recreate={} force_reset={} rewind={} prev_client={} client={} old_flags={:#x} flags={:#x}",
@@ -1539,6 +1579,7 @@ impl PlayerPresenter {
         let rapier_corpse = corpse_ragdoll_requested && self.ragdolls.active();
         let anim_blend = super::animation_blend_enabled();
         runtime.animation.animator.set_arm_blend(super::swing_transition::arm_blend());
+        runtime.animation.animator.set_keep_unfinished_blend(super::jump_blend_fix());
         let swing_fix = if anim_blend { super::saber_swing_fix() } else { 0 };
         let swing_eligible = jk2_version.is_none() && model.humanoid && entity.entity_type == ET_PLAYER
             && entity.state.field_i32("weapon") == Some(WP_SABER)
@@ -1551,9 +1592,12 @@ impl PlayerPresenter {
             entity.state.field_i32("torsoAnim").unwrap_or(0));
         let spine_switched = runtime.spine_transition.correction_switched(
             super::swing_transition::spine_corrected(previous_anims, next_anims));
-        let swing_boundary = swing_eligible && spine_switched
-            && (jka_assets::animation::is_saber_animation(previous_anims.1)
-                || jka_assets::animation::is_saber_animation(next_anims.1));
+        let saber_swing = jka_assets::animation::is_saber_animation(previous_anims.1)
+            || jka_assets::animation::is_saber_animation(next_anims.1);
+        let swing_boundary = swing_eligible && spine_switched && saber_swing;
+        // The same spine jump without a swing, e.g. BOTH_LAND1 ending in mid-air.
+        let jump_boundary = runtime.spine_transition.anims_changed(previous_anims, next_anims)
+            && swing_eligible && !saber_swing && super::jump_blend_fix();
         let swing_blend_ms = if jka_assets::animation::is_flipping_animation(previous_anims.1)
             || jka_assets::animation::is_flipping_animation(next_anims.1) { 200 } else { 100 };
         if !swing_eligible { runtime.spine_transition = Default::default(); }
@@ -1712,7 +1756,7 @@ impl PlayerPresenter {
                 )?
             };
             runtime.spine_transition.apply(&mut angle_result, current_time, swing_fix,
-                swing_eligible, swing_boundary, swing_blend_ms);
+                swing_eligible, swing_boundary || jump_boundary, swing_blend_ms);
             runtime.last_angle_time = current_time;
             let torso_angles = [
                 runtime.player_angles.torso_pitch_angle,
@@ -1840,7 +1884,7 @@ impl PlayerPresenter {
         // stay untouched, including on clients watching a remote cast.
         let fishing_anim=if fishing_owner && model.humanoid && jk2_version.is_none()
             && local_emote.is_none() && e_flags&EF_DEAD==0 {
-            jka_assets::animation::animation_index(if portrait{"BOTH_FORCEGRIP_HOLD"}else{"BOTH_STAND2"})
+            jka_assets::animation::animation_index(if portrait{"BOTH_FORCEGRIP_HOLD"}else{self.fishing_torso.filter(|_|local_fishing).unwrap_or("BOTH_STAND2")})
                 .map(|i|i as i32).filter(|&i|animations.get(i).is_some_and(|a|a.num_frames>0))
         }else{None};
         if let Some(anim)=fishing_anim {
@@ -2327,6 +2371,20 @@ impl PlayerPresenter {
                 self.studio_bones.insert(entity.number,points);
             }
         }
+        // A corpse keeps the last living pose, so a respawn off screen does not start from it.
+        if entity.entity_type == ET_PLAYER && e_flags & EF_DEAD == 0 {
+            let scale = ghoul2_model_scale(entity);
+            let collision = self.collision_world.as_mut();
+            runtime.head_offset = model_bolt_matrix_timed(&mut self.perf, &model.glm, &model.gla, &pose, "*head_eyes")
+                .ok()
+                .flatten()
+                .map(|m| {
+                    let head = transform_jka_model_point(
+                        [m[0][3] * scale, m[1][3] * scale, m[2][3] * scale], render_axis, render_origin);
+                    let head = collision.map_or(head, |world| head_clear_of_walls(world, entity, head));
+                    std::array::from_fn(|i| head[i] - entity.origin[i])
+                });
+        }
         if entity.entity_type == ET_PLAYER && i32::from(entity.number) == self.viewer_client {
             if let Some(id) = crate::ninja_fire_debug::pose_id() {
                 self.ninja_fire_pose = Some(burning_man_pose(
@@ -2450,7 +2508,7 @@ impl PlayerPresenter {
             current_time,
             submit_geometry,
         )?;
-        self.queue_force_fx(
+        let grip_hand = self.queue_force_fx(
             entity,
             &model,
             &pose,
@@ -2708,79 +2766,6 @@ impl PlayerPresenter {
             }
         }
 
-        // TaystJK CG_Player force-speed trail: translucent duplicates of the
-        // CURRENT animated Ghoul2 body, displaced to the previous two origins.
-        // Only body surfaces are duplicated, not held sabers/jetpacks or Force
-        // shells. CPU positions use scene::jka_position, GPU skinned instances
-        // retain their shared mesh/bones and only change instance origin.
-        const PW_SPEED: i32 = 10; // bg_public.h powerup_t
-        let speed_enabled = self.speed_trail && entity.entity_type == ET_PLAYER
-            && entity_alpha >= 0.999 && e_flags & EF_DEAD == 0
-            && entity.state.field_i32("powerups").unwrap_or(0) & (1 << PW_SPEED) != 0;
-        if speed_enabled && submit_geometry && !draws.is_empty() {
-            let velocity = presented_entity_velocity(entity);
-            let speed = velocity.iter().map(|value| value * value).sum::<f32>().sqrt();
-            let separation = (6.0 * speed * 0.004).max(0.0);
-            let previous = self.speed_trail_history.get(&entity.number).copied();
-            if let Some((first, second, _)) = previous {
-                // Position each echo from the *current* player's pose, not
-                // from a previous pose. TaystJK reuses the same legs refEntity
-                // and changes only origin and forced alpha.
-                let step = |from: [f32; 3], toward: [f32; 3]| -> Option<[f32; 3]> {
-                    let diff = [0, 1, 2].map(|axis| toward[axis] - from[axis]);
-                    let length = diff.iter().map(|v| v * v).sum::<f32>().sqrt();
-                    if length <= 0.001 || separation <= 0.001 { return None; }
-                    let bounded = length.min(separation);
-                    Some(diff.map(|value| value * (bounded / length)))
-                };
-                let mut ghosts = Vec::new();
-                let mut emit = |offset: [f32; 3], alpha: f32| {
-                    let position_offset = crate::scene::render_position(offset);
-                    for surface in &draws {
-                        if !surface.raster_visible { continue; }
-                        let mut ghost = surface.clone();
-                        ghost.alpha_mode = DynamicModelAlphaMode::Blend;
-                        ghost.rt_rigid = None;
-                        ghost.ao_glm = None;
-                        ghost.rt_skinned_key = None;
-                        ghost.lighting_origin = None;
-                        ghost.authored_glow = false;
-                        if let Some(ref mut gpu) = ghost.ghoul2_gpu {
-                            for axis in 0..3 { gpu.origin[axis] += offset[axis]; }
-                            gpu.color[3] *= alpha;
-                        } else {
-                            ghost.vertices = Arc::new(ghost.vertices.iter().map(|v| {
-                                let mut v = *v;
-                                for axis in 0..3 { v.position[axis] += position_offset[axis]; }
-                                v.color[3] *= alpha;
-                                v
-                            }).collect());
-                        }
-                        ghosts.push(ghost);
-                    }
-                };
-                if let Some(first_step) = step(render_origin, first) {
-                    emit(first_step, 100.0 / 255.0);
-                    if let Some(second) = second {
-                        if let Some(second_step) = step(first, second) {
-                            let total = [0, 1, 2].map(|axis| first_step[axis] + second_step[axis]);
-                            emit(total, 50.0 / 255.0);
-                        }
-                    }
-                }
-                draws.extend(ghosts);
-            }
-            let history = self.speed_trail_history.entry(entity.number)
-                .or_insert((render_origin, None, current_time));
-            if history.2 != current_time {
-                history.1 = Some(history.0);
-                history.0 = render_origin;
-                history.2 = current_time;
-            }
-        } else {
-            self.speed_trail_history.remove(&entity.number);
-        }
-
         // TaystJK CG_Player model index 3: when EF_JETPACK is present, bolt
         // models/weapons2/jetpack/model.glm to the player's *chestg bolt. The
         // same child pose owns torso_ljet/torso_rjet, which are also the
@@ -2836,6 +2821,37 @@ impl PlayerPresenter {
                     &format!("held weapon {weapon}: {error}"),
                 );
             }
+        }
+
+        // TaystJK force-speed trail. After the hilts, held weapon and jetpack:
+        // upstream copies the whole refEntity, which owns those models too.
+        let speeding = super::speed_trail::under_force_speed(entity);
+        let can_trail = entity.entity_type == ET_PLAYER && submit_geometry
+            && entity_alpha >= 0.999 && e_flags & EF_DEAD == 0;
+        if self.speed_trail == 1 && can_trail && speeding {
+            let offsets = self.speed_trail_history.entry(entity.number)
+                .or_insert_with(|| super::speed_trail::SpeedTrail::new(render_origin))
+                .advance(render_origin, presented_entity_velocity(entity));
+            let echoes = super::speed_trail::echo_surfaces(&draws, offsets);
+            draws.extend(echoes);
+        } else {
+            self.speed_trail_history.remove(&entity.number);
+        }
+        // cg_speedTrail 2 keeps running after Force Speed ends, to fade out.
+        if self.speed_trail == 2 && can_trail && matches!(cloak, CloakVisual::Normal)
+            && (speeding || self.speed_smear_history.contains_key(&entity.number))
+        {
+            let smear = self.speed_smear_history.entry(entity.number).or_default();
+            let power = self.force_vitals.get(&entity.number).map_or(1.0, |vitals| {
+                let failing = vitals.unstable(super::FP_SPEED);
+                1.0 - failing * (0.25 + 0.6 * super::force_vitals::stutter(current_time, entity.number))
+            });
+            let surge = self.force_vitals.get(&entity.number).map_or(0.0, |vitals| vitals.flare());
+            let smears = smear.advance(current_time, render_origin, speeding, power, surge, &draws);
+            if !speeding && smear.finished() { self.speed_smear_history.remove(&entity.number); }
+            draws.extend(smears);
+        } else {
+            self.speed_smear_history.remove(&entity.number);
         }
 
         // The cloak replaces CG_Player's normal body refEntity submission. It
@@ -3003,7 +3019,36 @@ impl PlayerPresenter {
             self.last_gpu.insert(entity.number, snaps);
             self.append_gore(entity.number, current_time, body_surfaces, body_lod, &mut draws);
         }
-        self.append_force_shell_surfaces(entity, info.team, current_time, &mut draws);
+        if let Some(age) = self.rage_time(entity, current_time) {
+            let scale = ghoul2_model_scale(entity);
+            let origin = glam::Vec3::from_array(crate::scene::render_position(render_origin));
+            let mut chest = None;
+            if can_trail && raster_visible && show_body_attachments && !draws.is_empty()
+                && cloak == CloakVisual::Normal && look.visible && !look.dim && !look.duel_bubble
+                && look.ghost == crate::japro_cg::Ghost::None && !disintegrating
+            {
+                if let Some(view) = view {
+                    chest = self.rage_flame(entity.number, view.position.distance_squared(origin), age, |id| {
+                        burning_man_pose(id, current_time, &model.gla, &pose, render_axis, render_origin,
+                            presented_entity_velocity(entity), scale)
+                    });
+                }
+            }
+            let chest = chest.or_else(|| posed_joint(&model.gla, &pose, render_axis, render_origin,
+                "spine_05", Some("thoracic"))).unwrap_or(origin + glam::Vec3::Y * (10.0 * scale));
+            self.append_rage_shell(entity, chest, age, &mut draws);
+        }
+        let on_screen = raster_visible && show_body_attachments && cloak == CloakVisual::Normal
+            && look.visible && look.ghost == crate::japro_cg::Ghost::None;
+        self.append_force_shell_surfaces(entity, info.team, render_origin, current_time, on_screen, &mut draws);
+        // Keep projected hands out of the body, gore, trails and other Force shells.
+        if self.force_grip_style != 0 && raster_visible && show_body_attachments
+            && cloak == CloakVisual::Normal && look.visible && look.ghost == crate::japro_cg::Ghost::None
+            && e_flags & EF_DEAD == 0
+        {
+            self.append_force_grip(entity, &model, &pose, render_axis, render_origin, body_lod,
+                grip_hand, current_time, &mut draws)?;
+        }
         if show_body_attachments {
             self.queue_cosmetics(
                 entity,
@@ -3027,9 +3072,11 @@ impl PlayerPresenter {
     /// Submit force shells after gore and before cosmetic requests, using the
     /// same body snapshot and per-shell mesh de-duplication as the main path.
     fn append_force_shell_surfaces(
-        &mut self, entity: &PresentedEntity, team: i32, current_time: i32,
-        draws: &mut Vec<DynamicModelSurface>,
+        &mut self, entity: &PresentedEntity, team: i32, render_origin: [f32; 3], current_time: i32,
+        on_screen: bool, draws: &mut Vec<DynamicModelSurface>,
     ) {
+        self.append_protect_shell(entity, current_time, draws);
+        self.append_absorb_shell(entity, render_origin, current_time, on_screen, draws);
         let shells = self.force_shells(entity, team, current_time);
         if !shells.is_empty() {
             let body = draws.clone();

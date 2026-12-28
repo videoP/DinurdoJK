@@ -71,21 +71,21 @@ pub fn encode_cosmetics(color: u8, value: PackedCosmetics) -> String {
     format!("{color}z1{}", encode64(&bytes))
 }
 
-/// Session-only fishing trophies. Zero is empty; low five bits are the stable
-/// species table index plus one, next eight bits quantize its weight.
-/// Keep the old 72 cosmetic bits intact (all 32 jaPRO bits are occupied).
+/// Session-only trophies use a six-bit one-based species ID and eight bits
+/// of weight. Zero means an empty slot.
 pub const FISH_SLING_SLOTS: usize = 4;
 pub type FishSling = [u16; FISH_SLING_SLOTS];
-pub const FISH_WIRE_SPECIES: u16 = 24;
+pub const FISH_WIRE_SPECIES: u16 = crate::emote_net_codec::FISH_SPECIES_COUNT;
 
 pub fn pack_fish(species: usize, weight_fraction: f32) -> u16 {
     if species >= FISH_WIRE_SPECIES as usize || !weight_fraction.is_finite() { return 0; }
-    (species as u16 + 1) | (((weight_fraction.clamp(0.0, 1.0)*255.0).round() as u16) << 5)
+    let code = species as u16 + 1;
+    code | (((weight_fraction.clamp(0.0, 1.0)*255.0).round() as u16) << 6)
 }
 pub fn unpack_fish(word: u16) -> Option<(usize, f32)> {
-    let species = word & 31;
-    if species == 0 || species > FISH_WIRE_SPECIES || word >> 13 != 0 { return None; }
-    Some((usize::from(species-1), f32::from(word >> 5)/255.0))
+    let species = word & 63;
+    if species == 0 || species > FISH_WIRE_SPECIES || word >> 14 != 0 { return None; }
+    Some((usize::from(species-1), f32::from(word >> 6)/255.0))
 }
 fn decode_fish_tail(tail: &[u8]) -> Option<FishSling> {
     let body = tail.strip_prefix(b"f1")?;
@@ -145,33 +145,58 @@ fn split_color(value: &[u8]) -> Option<(i32, &[u8])> {
     Some((color, &value[digits..]))
 }
 
-const CHANNELS: usize = 11;
-const BODY_TAG: &str = "z6";
+const CHANNELS: usize = 25;
+// OpenJK and jaPRO store color2 in char[16]. Allow two decimal digits
+// (black is 11), a marker, and twelve base64url digits.
+// An exclamation mark cannot start a TaystJK cape name, even if a server truncates the body.
+const BODY_TAG: &str = "!";
+const BODY_BYTES: usize = 9;
 const AGE_CHANNEL: usize = 9;
 // Preserve every Profile slider stop, including the authored midpoint.
-const AGE_STEPS: u8 = 40;
+const AGE_STEPS: u8 = 10;
 pub const AGE_STEP: f32 = 1.0 / AGE_STEPS as f32;
-/// (min, max, authored) of muscle, body fat, height, breast size, glute size,
-/// belly, waist, hips, thighs, age, breast shape.
-const RANGES: [(f32, f32, f32); CHANNELS] = [
-    (0., 1., 0.5), (0., 1., 0.5), (0., 1., 0.5), (-2., 3., 0.), (-2., 4., 0.),
-    (0., 1., 0.), (0., 1., 0.5), (0., 1., 0.5), (0., 1., 0.5), (0., 1., 0.5), (0., 1., 0.5),
-];
-fn steps(i: usize) -> u8 {
-    if i == AGE_CHANNEL { AGE_STEPS } else { 63 }
-}
+// Body channels in from_tuning order, then eight face channels. Seven
+// positions each, with separate ranges for size, belly, age and breast shape.
+const RANGES: [(f32, f32, f32); CHANNELS] = {
+    let mut ranges = [(0., 1., 0.5); CHANNELS];
+    ranges[3] = (-2., 3., 0.);
+    ranges[4] = (-2., 4., 0.);
+    ranges[5] = (0., 1., 0.);
+    ranges
+};
+const STEPS: [u8; CHANNELS] = {
+    let mut steps = [6; CHANNELS];
+    steps[3] = 10;
+    steps[4] = 12;
+    steps[AGE_CHANNEL] = AGE_STEPS;
+    steps[10] = 4;
+    steps
+};
+const _: () = {
+    let mut states = 1u128;
+    let mut i = 0;
+    while i < CHANNELS {
+        states *= STEPS[i] as u128 + 1;
+        i += 1;
+    }
+    assert!(states <= 1u128 << (8 * BODY_BYTES));
+};
+pub const SHAPE_STEP: f32 = 1.0 / STEPS[0] as f32;
+pub const SIZE_STEP: f32 = 5.0 / STEPS[3] as f32;
+pub const BREAST_SHAPE_STEP: f32 = 1.0 / STEPS[10] as f32;
+
 fn quant(i: usize, value: f32) -> u8 {
     let (lo, hi, neutral) = RANGES[i];
-    let q = ((value.clamp(lo, hi) - lo) / (hi - lo) * f32::from(steps(i))).round() as u8;
+    let q = ((value.clamp(lo, hi) - lo) / (hi - lo) * f32::from(STEPS[i])).round() as u8;
     // Typed values below neutral must retain the young profile restrictions.
     if i == AGE_CHANNEL && value < neutral { q.min(AGE_STEPS / 2 - 1) } else { q }
 }
 fn dequant(i: usize, q: u8) -> f32 {
     let (lo, hi, neutral) = RANGES[i];
-    if q == quant(i, neutral) { neutral } else { lo + f32::from(q) * (hi - lo) / f32::from(steps(i)) }
+    if q == quant(i, neutral) { neutral } else { lo + f32::from(q) * (hi - lo) / f32::from(STEPS[i]) }
 }
 
-/// The body sliders at six bits each: one base64url character per slider.
+/// The body sliders packed as one mixed-radix integer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BodyWire {
     pub channels: [u8; CHANNELS],
@@ -185,35 +210,49 @@ impl BodyWire {
     pub fn from_tuning(tuning: JiggleRemeshTuning) -> Self {
         let tuning = tuning.clamped();
         let p = tuning.body_shape;
-        let values = [
+        let body = [
             p.muscle, p.weight, p.height, tuning.breast_size, tuning.glute_size,
             p.belly, p.waist, p.hips, p.thighs, p.age, tuning.breast_shape,
+            p.shoulders, p.torso, p.arms, p.hands, p.calves, p.feet,
         ];
-        Self { channels: std::array::from_fn(|i| quant(i, values[i])) }
+        Self { channels: std::array::from_fn(|i| {
+            quant(i, if i < body.len() { body[i] } else { p.face[i - body.len()] })
+        }) }
     }
     pub fn to_tuning(&self) -> JiggleRemeshTuning {
-        let [muscle, weight, height, breast_size, glute_size, belly, waist, hips, thighs, age, breast_shape] =
+        let [muscle, weight, height, breast_size, glute_size, belly, waist, hips, thighs, age, breast_shape,
+            shoulders, torso, arms, hands, calves, feet] =
             std::array::from_fn(|i| dequant(i, self.channels[i]));
         JiggleRemeshTuning {
-            body_shape: BodyShapeParams { muscle, weight, height, belly, waist, hips, thighs, age },
+            body_shape: BodyShapeParams { muscle, weight, height, belly, waist, hips, thighs, age,
+                shoulders, torso, arms, hands, calves, feet,
+                face: std::array::from_fn(|i| dequant(17 + i, self.channels[17 + i])) },
             breast_size,
             glute_size,
             breast_shape,
         }.clamped()
     }
     pub fn encode(&self, color: u8) -> String {
-        let body: String = self.channels.iter().map(|&q| ALPHABET[usize::from(q & 63)] as char).collect();
+        let mut packed = 0u128;
+        for (value, steps) in self.channels.into_iter().zip(STEPS) {
+            packed = packed * (u128::from(steps) + 1) + u128::from(value);
+        }
+        let body = encode64(&packed.to_le_bytes()[..BODY_BYTES]);
         format!("{color}{BODY_TAG}{body}")
     }
-    /// Older body formats used different age semantics.
     pub fn decode(value: &[u8]) -> Option<(i32, Self)> {
         let (color, suffix) = split_color(value)?;
-        let body: &[u8; CHANNELS] = suffix.strip_prefix(BODY_TAG.as_bytes())?.try_into().ok()?;
+        let body: &[u8; 12] = suffix.strip_prefix(BODY_TAG.as_bytes())?.try_into().ok()?;
+        let mut bytes = [0u8; 16];
+        bytes[..BODY_BYTES].copy_from_slice(&decode64(body)?);
+        let mut packed = u128::from_le_bytes(bytes);
         let mut channels = [0; CHANNELS];
-        for (channel, &byte) in channels.iter_mut().zip(body) {
-            *channel = ALPHABET.iter().position(|&b| b == byte)? as u8;
+        for (channel, steps) in channels.iter_mut().zip(STEPS).rev() {
+            let radix = u128::from(steps) + 1;
+            *channel = (packed % radix) as u8;
+            packed /= radix;
         }
-        if channels[AGE_CHANNEL] > AGE_STEPS { return None; }
+        if packed != 0 { return None; }
         Some((color, Self { channels }))
     }
 }
@@ -243,7 +282,11 @@ mod tests {
             assert_eq!(decode_fish_sling(&text.as_bytes()[..n]),[0;4]);
         }
         assert_eq!(encode_fish_sling(4,cosmetics,[0;4]),encode_cosmetics(4,cosmetics));
-        assert_eq!(unpack_fish(FISH_WIRE_SPECIES+1),None);assert_eq!(unpack_fish(0x8001),None);
+        for i in 0..usize::from(FISH_WIRE_SPECIES) {
+            assert_eq!(unpack_fish(pack_fish(i,1.0)),Some((i,1.0)));
+            assert_eq!(pack_fish(i,1.0),(i as u16+1)|(255<<6));
+        }
+        assert_eq!(unpack_fish(FISH_WIRE_SPECIES + 1),None);assert_eq!(unpack_fish(0x8001),None);
     }
     #[test]
     fn body_roundtrip() {
@@ -252,24 +295,18 @@ mod tests {
         assert_eq!(wire.len(), 14);
         assert_eq!(BodyWire::decode(wire.as_bytes()), Some((2, neutral)));
         assert_eq!(neutral.to_tuning(), JiggleRemeshTuning::default());
-        let tuning = JiggleRemeshTuning {
-            body_shape: BodyShapeParams { muscle: 0.1, weight: 0.9, height: 0.7, belly: 0.4, waist: 0.2, hips: 0.8, thighs: 0.3, age: 0.6 },
-            breast_size: 1.2,
-            glute_size: -1.0,
-            breast_shape: 0.75,
-        };
-        let encoded = BodyWire::from_tuning(tuning).encode(4);
-        let decoded = BodyWire::decode(encoded.as_bytes()).unwrap().1.to_tuning();
-        assert!((decoded.body_shape.muscle - 0.1).abs() < 0.01);
-        assert!((decoded.body_shape.weight - 0.9).abs() < 0.01);
-        assert!((decoded.body_shape.height - 0.7).abs() < 0.01);
-        let (sent, got) = (tuning.body_shape, decoded.body_shape);
-        for (a, b) in [(sent.belly, got.belly), (sent.waist, got.waist), (sent.hips, got.hips),
-            (sent.thighs, got.thighs), (sent.age, got.age), (tuning.breast_shape, decoded.breast_shape)] {
-            assert!((a - b).abs() < 0.01);
+        // Every selectable value survives both the wire and the remesh conversion.
+        for (i, &steps) in STEPS.iter().enumerate() {
+            for value in 0..=steps {
+                let mut sent = neutral;
+                sent.channels[i] = value;
+                let encoded = sent.encode(11);
+                assert_eq!(encoded.len(), 15);
+                let (_, received) = BodyWire::decode(encoded.as_bytes()).unwrap();
+                assert_eq!(received, sent);
+                assert_eq!(BodyWire::from_tuning(received.to_tuning()), sent);
+            }
         }
-        assert!((decoded.breast_size - 1.2).abs() < 0.05);
-        assert!((decoded.glute_size + 1.0).abs() < 0.05);
     }
     #[test]
     fn centered_age_preserves_slider_steps_and_filters_young_profiles() {
@@ -280,13 +317,13 @@ mod tests {
                 ..Default::default()
             };
             let encoded = BodyWire::from_tuning(tuning).encode(4);
-            assert!(encoded.starts_with("4z6"));
+            assert!(encoded.starts_with("4!"));
             let mut wire = BodyWire::decode(encoded.as_bytes()).unwrap().1;
             let received = wire.to_tuning().body_shape;
             assert_eq!(received.is_young(), age < 0.5);
             assert_eq!(received.age, age);
             if received.is_young() {
-                for index in [3, 4, 5, 10] { wire.channels[index] = 63; }
+                for index in [3, 4, 5, 10] { wire.channels[index] = STEPS[index]; }
                 assert_eq!(wire.to_tuning(), JiggleRemeshTuning { body_shape: received, ..Default::default() });
             }
         }
@@ -299,12 +336,15 @@ mod tests {
         let encoded = BodyWire::neutral().encode(4);
         assert!(BodyWire::decode(&encoded.as_bytes()[..encoded.len() - 1]).is_none());
         assert!(BodyWire::decode(format!("{encoded}A").as_bytes()).is_none());
-        for tag in ["z2", "z3", "z4", "z5"] {
-            assert!(BodyWire::decode(encoded.replace(BODY_TAG, tag).as_bytes()).is_none());
+        for tag in ["z2", "z3", "z4", "z5", "z6", "~"] {
+            assert!(BodyWire::decode(format!("4{tag}AAAAAAAAAAA").as_bytes()).is_none());
         }
-        assert!(BodyWire::decode(b"4z6ab*deAAAAAAA").is_none());
-        let mut invalid = BodyWire::neutral();
-        invalid.channels[AGE_CHANNEL] = AGE_STEPS + 1;
-        assert!(BodyWire::decode(invalid.encode(4).as_bytes()).is_none());
+        assert!(BodyWire::decode(b"4~AAAAAAAAAAAA").is_none());
+        assert!(BodyWire::decode(b"4!ab*deAAAAAAAA").is_none());
+        assert!(BodyWire::decode(b"4!____________").is_none());
+        let max = BodyWire { channels: STEPS };
+        let packed = max.encode(11);
+        assert_eq!(packed.len(), 15);
+        assert_eq!(BodyWire::decode(packed.as_bytes()), Some((11, max)));
     }
 }

@@ -33,6 +33,7 @@ mod gamma;
 mod filesystem;
 mod frame;
 mod fishing;
+mod spearfishing;
 mod frontend_previews;
 mod falling_death;
 mod frontend_scene_cache;
@@ -137,6 +138,7 @@ mod emote_gallery;
 mod egui_model_placement;
 mod map_mod_ent;
 mod egui_emote_radial;
+mod egui_force_radial;
 mod shader_remap_editor;
 mod slider_wheel;
 mod settings_page;
@@ -292,6 +294,7 @@ struct AccountEditor {
 
 pub struct App {
     fishing: fishing::Fishing,
+    spearfishing: spearfishing::Spearfishing,
     fishing_context_keys: std::collections::HashMap<keybinds::BindKey,String>,
     remote_fishing: fishing::RemoteFishing,
     extensions: crate::extensions::Manager,
@@ -450,6 +453,8 @@ pub struct App {
     /// Settings-page thumbnails of the `gfx/2d/crosshair{a..j}` image crosshairs,
     /// keyed by letter (1 = `a` .. 10 = `j`).
     crosshair_image_textures: HashMap<u8, egui::TextureHandle>,
+    /// Force wheel icons, keyed by asset game (`None` = JKA) and power.
+    force_icon_textures: HashMap<(Option<u8>, u8), egui::TextureHandle>,
     profile_name_input: String,
     /// Debounced force-power preview request: (power index, last click time).
     profile_force_preview_pending: Option<(usize, Instant)>,
@@ -776,7 +781,13 @@ pub struct App {
     wallrun_camera_mode: u8,
     first_person_lightsaber: bool,
     saber_trail: i32,
-    speed_trail: bool,
+    speed_trail: i32,
+    force_protect_style: i32,
+    force_absorb_style: i32,
+    always_show_absorb: bool,
+    force_rage_style: i32,
+    force_grip_style: i32,
+    force_boon_style: i32,
     saber_team_colors: bool,
     saber_staff_multi_color: bool,
     team_overlay: ui::TeamOverlaySettings,
@@ -792,8 +803,10 @@ pub struct App {
     draw_score_x: f32,
     draw_score_y: f32,
     draw_enemy_info: bool,
+    draw_powerup_icons: bool,
     hud_score_shown: Option<ui::UiHudScore>,
     enemy_info_shown: Option<ui::UiEnemyInfo>,
+    powerups_shown: Vec<ui::UiPowerup>,
     mini_scores_shown: Option<ui::UiMiniScores>,
     team_overlay_shown: Option<ui::TeamOverlayUi>,
     /// Latest displayed MVSDK JK2 CTF/inventory state (detect changes at app tick).

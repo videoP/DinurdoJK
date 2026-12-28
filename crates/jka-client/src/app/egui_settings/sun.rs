@@ -16,8 +16,8 @@ impl App {
         let s = &v.blue_water_environment;
         let e = crate::blue_water_environment::Settings::default();
         let mut flags = vec![
+            v.sun_override,
             v.sky_backend != d.sky_backend,
-            !v.sun_override && v.environment_mode != d.environment_mode,
             v.sky_sun_custom != d.sky_sun_custom,
             v.sun_time_locks != d.sun_time_locks,
             differs(v.relight_time, d.relight_time),
@@ -74,26 +74,18 @@ impl App {
         let authored = self.map_sun_editor_values();
         let v = &mut self.video;
         v.sky_backend = d.sky_backend;
-        if !v.sun_override {
-            v.environment_mode = d.environment_mode;
-            v.relighting_mode = 0;
-        }
         // r_fastsky also needs its dedicated render-thread command.
         let reset_fastsky = v.fast_sky != d.fast_sky;
         v.sky_fractal_override = d.sky_fractal_override;
         v.aurora = d.aurora;
         reset_sky_look(v, authored);
 
-        // Reset appearance without changing the Relight map master switch.
         if reset_fastsky { let _ = self.set_console_cvar("r_fastsky", "0"); }
+        self.sky_time_scale = 0.0;
+        self.sky_time_play_pending = 0.0;
         self.relight_clock_effective = None;
-        self.sun_custom_initialized = self.video.sun_override;
-        self.baked_sun_debug_view = 0;
-        self.sun_ray_until = None;
-        self.sync_sun_ray();
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
+        self.sun_custom_initialized = false;
+        self.set_relighting_mode(0);
     }
 }
 

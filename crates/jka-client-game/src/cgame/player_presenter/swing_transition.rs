@@ -18,6 +18,11 @@ pub(super) fn arm_blend() -> jka_assets::ghoul2::ArmBlend {
     use jka_assets::ghoul2::ArmBlend;
     match arm_blend_mode() { 0 => ArmBlend::OpenJk, 1 => ArmBlend::Smooth, _ => ArmBlend::Snap }
 }
+// Off = OpenJK: an animation that replaces a running blend drops the old pose,
+// and the spine jumps when its Motion correction switches without a swing.
+static JUMP_BLEND: AtomicBool = AtomicBool::new(true);
+pub fn jump_blend_fix() -> bool { JUMP_BLEND.load(Ordering::Relaxed) }
+pub fn set_jump_blend_fix(enabled: bool) { JUMP_BLEND.store(enabled, Ordering::Relaxed); }
 // Diagnostic: log JK2 CG_G2PlayerAngles inputs/outputs every frame.
 static JK2_ANGLE_DEBUG: AtomicBool = AtomicBool::new(false);
 pub fn jk2_angle_debug() -> bool { JK2_ANGLE_DEBUG.load(Ordering::Relaxed) }
@@ -45,6 +50,7 @@ pub(super) struct SpineTransition {
     last_time: Option<i32>,
     mode: u8,
     corrected: bool,
+    anims: [(i32, i32); 2],
 }
 
 impl SpineTransition {
@@ -54,6 +60,14 @@ impl SpineTransition {
         std::mem::replace(&mut self.corrected, corrected) != corrected
     }
 
+    /// Whether the installed or the entity's (legs, torso) animations differ
+    /// from last frame. BG_G2ClientSpineAngles decides from these two pairs
+    /// (flips, special jumps, split legs/torso, ...) whether to correct the
+    /// spine, so it can only switch on such a frame.
+    pub(super) fn anims_changed(&mut self, installed: (i32, i32), entity: (i32, i32)) -> bool {
+        std::mem::replace(&mut self.anims, [installed, entity]) != [installed, entity]
+    }
+
     /// Candidate B carries only the procedural spine-angle discontinuity into
     /// the new animation's blend window. Aim and native angle state still
     /// advance normally; the residual reaches exactly zero at the blend end.
@@ -61,7 +75,7 @@ impl SpineTransition {
         mode: u8, eligible: bool, boundary: bool, duration: i32) {
         if !eligible || self.mode != mode || self.last_time.is_some_and(|last|
             time < last || time.saturating_sub(last) > 250) {
-            *self = Self { mode, corrected: self.corrected, ..Self::default() };
+            *self = Self { mode, corrected: self.corrected, anims: self.anims, ..Self::default() };
         }
         if !eligible { return; }
         let count = result.commands().len();

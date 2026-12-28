@@ -455,6 +455,17 @@ float4 shade_surface(VertexOut vertex) {
             }
         }
     }
+    // The dive lamps add to the same light, whatever r_dynamicLights is.
+    if (ENABLE_TIDEWATER_LIGHTING && relight_flags == 0u) {
+        if (explicit_lightmap_stage && input.lightmap_uv.x >= 0.0) {
+            source_sample.rgb += twLamp(input.world_position, input.world_normal);
+        } else if (!explicit_lightmap_stage && !vertex_baked_pbr && (material_flags_w() & MATERIAL_FLAG_BAKED_ADDITIVE) == 0u
+            && (material_flags() & (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX)) == (MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX)) {
+            let lamp = twLamp(input.world_position, input.world_normal);
+            stage_color.rgb += lamp;
+            vertex_lighting_view += lamp;
+        }
+    }
     // Sunlight reflected by the water below (water_caustics.slang) adds to the
     // same light: the explicit $lightmap stage or the vertex lighting.
     if (ENABLE_WATER_CAUSTICS && relight_flags == 0u) {
@@ -633,6 +644,9 @@ float4 shade_surface(VertexOut vertex) {
         if (ENABLE_FORWARD_CLOUD_SHADOWS && relight_flags == 0u) {
             lightmap_color *= forward_cloud_gain(input.world_position, input.world_normal);
         }
+        if (ENABLE_TIDEWATER_LIGHTING && relight_flags == 0u) {
+            lightmap_color += twLamp(input.world_position, input.world_normal);
+        }
         if (ENABLE_WATER_CAUSTICS && relight_flags == 0u) {
             lightmap_color += water_caustic_light(input.world_position, input.world_normal);
         }
@@ -677,7 +691,8 @@ float4 shade_surface(VertexOut vertex) {
         // The weather light of stage_color above, which this branch replaces.
         var vertex_light = input.color.rgb;
         if (vertex_weather_light) { vertex_light = surface_weather_light(input, input.world_normal, vertex_light); }
-        let vertex_lighting = djk_select(vertex_light, legacy_rgb_decode(vertex_light), pbr_settings.values.w != 0u) * twDirect(input.world_position, input.world_normal);
+        let vertex_lighting = djk_select(vertex_light, legacy_rgb_decode(vertex_light), pbr_settings.values.w != 0u) * twDirect(input.world_position, input.world_normal)
+            + twLamp(input.world_position, input.world_normal);
         let baked = static_baked_pbr(input, albedo, surface_uv, vertex_lighting, weather, shared_frame, shared_pbr);
         base = float4(rend2_baked_color(albedo, vertex_lighting, baked.diffuse_factor, baked.specular, pbr_settings.values.w != 0u), base.a);
         reflection_lighting = baked.ibl_radiance;

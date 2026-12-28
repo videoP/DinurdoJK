@@ -265,67 +265,21 @@ float4 _waterSSR( float3 posV, float3 Rv, float y0, float ry ) {
 }
 
 // DinurdoJK: r_underwaterReflections. Upstream's underside mirrors open water only (one colour); in
-// a pool the walls, pillars and bed below belong there. Marches the ray reflected down off the
-// // surface through the opaque depth copy. Returns ( color, weight ), `dist` = metres to the hit,
-// `lastUV` = where the ray was last seen.
+// a pool the walls, pillars and bed below belong there. Traced off the flat plane at half resolution
+// (blue-water-gpu/src/under_mirror.rs).
+[[vk::binding(28, 1)]] Texture2D<float4> twUnderMirror;         // color * weight, weight
+[[vk::binding(29, 1)]] Texture2D<float4> twUnderMirrorDistance; // metres
 
-static const float DJK_MIRROR_RANGE = 60.0;
-float4 _djkUnderwaterMirror( float3 posV, float3 R, out float dist, inout float2 lastUV ) {
-	dist = DJK_MIRROR_RANGE;
-	let Rv = ( mul( float4( R, 0.0 ), frame.view ) ).xyz;
-	if ( R.y > -1e-3 ) { return (float4)(0.0); }
-	var a = 0.0; var b = 0.0; var hit = false;
-	for ( var i = 1; i <= 20; i++ ) {
-		a = b;
-		let f = float( i ) / 20.0;
-		b = f * f * DJK_MIRROR_RANGE;
-		let p = posV + Rv * b;
-		if ( p.z > -0.05 ) { break; }
-		let uv = _waterProject( p );
-		lastUV = uv;
-		if ( any( uv < (float2)(0.0) ) || any( uv > (float2)(1.0) ) ) { break; }
-		let sz = _waterSceneZAt( uv );
-		// behind what is visible there, but not far behind it (the ray passes behind a player);
-		// rays toward the camera could only meet the unseen backs of things
-		if ( Rv.z < 0.5 && p.z < sz && sz - p.z < max( ( b - a ) * 1.3, 0.3 ) ) { hit = true; break; }
-	}
-	if ( ! hit ) { return (float4)(0.0); }
-	for ( var k = 0; k < 5; k++ ) {
-		let m = ( a + b ) * 0.5;
-		let p = posV + Rv * m;
-		if ( p.z < _waterSceneZAt( _waterProject( p ) ) ) { b = m; } else { a = m; }
-	}
-	dist = b;
-	let hitV = posV + Rv * b;
-	let uv = _waterProject( hitV );
-	lastUV = uv;
-	let gap = abs( _waterSceneZAt( uv ) - hitV.z );
-	let touch = smoothstep( max( b * 0.04, 0.3 ), max( b * 0.02, 0.15 ), gap );
-	let edge = smoothstep( 0.0, 0.12, uv.x ) * smoothstep( 1.0, 0.88, uv.x ) * smoothstep( 0.0, 0.12, uv.y ) * smoothstep( 1.0, 0.88, uv.y );
-	return float4( waterSceneColor.SampleLevel( smpLinearClamp, uv, 0.0 ).rgb,
-		touch * edge * smoothstep( 0.5, 0.1, Rv.z ) );
-}
-
-// What a ray that leaves the screen meets: unseen, so the average of the submerged scene around the
-// edge it left by. Weight 0 where nothing submerged is seen there (open sea keeps its one colour).
-float4 _djkMirrorOffscreen( float3 posV, float2 uv, out float dist ) {
-	let surfaceY = ( mul( float4( posV, 1.0 ), frame.invView ) ).y;
-	let center = clamp( uv, (float2)(0.07), (float2)(0.93) );
-	var sum = (float4)(0.0);
-	dist = 0.0;
-	for ( var i = 0; i < 9; i++ ) {
-		let at = center + float2( float( i % 3 ) - 1.0, float( i / 3 ) - 1.0 ) * 0.05;
-		let d = _waterSceneDepthAt( at );
-		if ( d <= 0.0 ) { continue; }
-		let z = viewDepth( d );
-		let p = float3( ( at.x * 2.0 - 1.0 ) * z / frame.proj[0][0], ( 1.0 - at.y * 2.0 ) * z / frame.proj[1][1], - z );
-		if ( ( mul( float4( p, 1.0 ), frame.invView ) ).y >= surfaceY ) { continue; }
-		sum += float4( waterSceneColor.SampleLevel( smpLinearClamp, at, 0.0 ).rgb, 1.0 );
-		dist += distance( p, posV );
-	}
-	let n = max( sum.a, 1.0 );
-	dist /= n;
-	return float4( sum.rgb / n, sum.a / 9.0 );
+// `R`: the wave's reflected ray. It ends as far off as the flat water's does, and what is seen there is what
+// the flat water shows where that point's mirror image lies.
+float4 _djkUnderMirror( float3 pos, float3 R, float2 screenUV, out float dist ) {
+	let flatDist = twUnderMirrorDistance.SampleLevel( smpLinearClamp, screenUV, 0.0 ).x;
+	let image = mul( float4( pos + float3( R.x, max( - R.y, 0.005 ), R.z ) * flatDist, 1.0 ), frame.viewProj );
+	var uv = screenUV;
+	if ( image.w > 1e-3 ) { uv = clamp( image.xy / image.w * float2( 0.5, -0.5 ) + 0.5, (float2)(0.001), (float2)(0.999) ); }
+	dist = twUnderMirrorDistance.SampleLevel( smpLinearClamp, uv, 0.0 ).x;
+	let seen = twUnderMirror.SampleLevel( smpLinearClamp, uv, 0.0 );
+	return float4( seen.rgb / max( seen.a, 1e-3 ), seen.a );
 }
 
 #if TW_WHALE_WATER
@@ -462,6 +416,7 @@ CdlodVertex cdlodMorph( float4 node, float2 grid, float3 viewPos, float y0 ) {
 }
 
 #include "djk_shared/tw_seaDetail_9ab15d07.slang"
+#include "djk_shared/tw_ponlai_rain.slang"
 
 // ---- waterSurface
 
@@ -638,6 +593,10 @@ WaterSurfaceFrag waterSurfaceFragment( float2 lagXZ, float footprint, float dept
 	var baseNormal = float3( 0.0, 1.0, 0.0 );
 
 	slopes *= 1.0-0.90*surfMask.x;
+#if TW_FROZEN != 2
+	// The atlas stores normal XZ, the opposite sign of a height derivative.
+	slopes -= twRainNormal( P.xz );
+#endif
 	normal = normalize( shoreN + float3( -slopes.x, 0.0, -slopes.y ) );
 
 	// whitecaps: persistent (per vertex) + fresh where the surface is compressed right now;
@@ -1752,7 +1711,9 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		// ---- foam
 		// foam: bright diffuse scatterer (albedo ~0.85), wrapped sun + sky irradiance (skyIrradiance = E/PI)
 		let foamLit = ( foamKey * ( max( dot( N, L ), 0.0 ) * 0.75 + 0.25 ) * INV_PI + twSkyIrradiance() * 0.95 ) * 0.85;
-		let foamCol = foamLit * mat.foamIntensity;
+		// DinurdoJK: actor wake foam keeps only a quarter of the sun/sky tint, as the lake and Coast
+		let foamGrey = 0.5 * ( dot( foamLit, float3( 0.2126, 0.7152, 0.0722 ) ) + max( foamLit.r, max( foamLit.g, foamLit.b ) ) );
+		let foamCol = lerp( foamLit, (float3)( foamGrey ), 0.75 * sat( ninjaWake.z ) ) * mat.foamIntensity;
 
 		// a thin bright rim just behind the edge: the rounded bead catches the sky
 		let rim = smoothstep( 0.0, 0.025, frontD ) * smoothstep( 0.1, 0.035, frontD ) * uprush;
@@ -1839,26 +1800,32 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		var deepCol = deepSun + deepAmb;
 		if ( twDjkClip.wake.z > 0.5 && F > 0.02 ) {
 			var mirrorD = 0.0;
-			var lastUV = screenUV;
-			let mirror = _djkUnderwaterMirror( posV, Rr, mirrorD, lastUV );
-			// the same light as above, only as far as the hit, and the hit through that much water
-			if ( mirror.a < 0.99 ) {
-				var offD = 0.0;
-				let off = _djkMirrorOffscreen( posV, lastUV, offD );
-				let toOff = off.rgb * exp( - sigT * offD )
-					+ deepSun * ( 1.0 - exp( - kS * offD ) ) + deepAmb * ( 1.0 - exp( - kA * offD ) );
-				deepCol = lerp( deepCol, toOff, off.a );
-			}
+			let mirror = _djkUnderMirror( pos, Rr, screenUV, mirrorD );
+			// the same light as above, only as far as what is mirrored, and that through as much water
 			let toHit = mirror.rgb * exp( - sigT * mirrorD )
 				+ deepSun * ( 1.0 - exp( - kS * mirrorD ) ) + deepAmb * ( 1.0 - exp( - kA * mirrorD ) );
 			deepCol = lerp( deepCol, toHit, mirror.a );
 		}
 
 		// objects above the water seen through Snell's window (from the viewport)
-		let sceneDepthC = _waterSceneDepthAt( screenUV );
+		var objUV = screenUV;
+		var sceneDepthC = _waterSceneDepthAt( screenUV );
+		// DinurdoJK: r_tidewaterDistortion. The waves bend them as the lakes' do (lake.slang
+		// source_water_beneath): shifted by the slope, unless something under water is seen there.
+		// 0.3 is about the real bend of water into air; the lakes use the whole slope of much calmer water.
+		if ( twDjkClip.wake.w > 0.0 ) {
+			let tilt = ( mul( float4( Nup - float3( 0.0, 1.0, 0.0 ), 0.0 ), frame.view ) ).xy * ( twDjkClip.wake.w * 0.3 );
+			let shift = float2( tilt.x, - tilt.y ) / ( 1.0 + length( tilt ) * 5.0 );
+			let at = clamp( screenUV + shift, (float2)(0.0005), (float2)(0.9995) );
+			let d = _waterSceneDepthAt( at );
+			if ( isSky( d ) || ( posV.z + viewDepth( d ) > 0.0 && worldFromDepth( at, d ).y > pos.y ) ) {
+				objUV = at;
+				sceneDepthC = d;
+			}
+		}
 		let sceneZ = - viewDepth( sceneDepthC );
 		let hasObj = posV.z - sceneZ > 0.0 && sceneZ > - frame.twFar * 0.9;
-		let objCol = waterSceneColor.SampleLevel( smpLinearClamp, screenUV, 0.0 ).rgb;
+		let objCol = waterSceneColor.SampleLevel( smpLinearClamp, objUV, 0.0 ).rgb;
 		let transmittedU = twSelect( skyT, objCol, hasObj );
 
 		let foamUnder = ( twSkyIrradiance() + sunLight * 0.5 ) * 0.25;

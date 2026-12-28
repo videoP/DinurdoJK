@@ -650,7 +650,6 @@ pub struct LiveRiver {
     render_controls: [f32; 8],
     pub authored: wgpu::Buffer,
     foam_minimum_depth: std::cell::Cell<f32>,
-    underwater_optics: std::cell::Cell<u8>,
     thick_tint: std::cell::Cell<Option<[f32; 3]>>,
     pub source: LocalSource,
     /// Native actor origin (XY centre, minimum Z), centimetres.
@@ -1250,7 +1249,6 @@ impl LiveRiver {
             render_controls: [f32::NAN; 8],
             authored,
             foam_minimum_depth: std::cell::Cell::new(60.0),
-            underwater_optics: std::cell::Cell::new(crate::river_settings::Settings::default().underwater_optics),
             thick_tint: std::cell::Cell::new(None),
             source,
             origin_cm: domain.origin,
@@ -1479,7 +1477,6 @@ impl LiveRiver {
             render_controls: [f32::NAN; 8],
             authored,
             foam_minimum_depth: std::cell::Cell::new(4.0),
-            underwater_optics: std::cell::Cell::new(crate::river_settings::Settings::default().underwater_optics),
             thick_tint: std::cell::Cell::new(None),
             source,
             origin_cm: center.map(|v| f64::from(v) * f64::from(cm)),
@@ -1708,7 +1705,6 @@ impl LiveRiver {
             render_controls: [f32::NAN; 8],
             authored,
             foam_minimum_depth: std::cell::Cell::new(60.0),
-            underwater_optics: std::cell::Cell::new(crate::river_settings::Settings::default().underwater_optics),
             thick_tint: std::cell::Cell::new(None),
             source,
             origin_cm,
@@ -2317,7 +2313,6 @@ impl LiveRiver {
 
     pub fn set_settings(&self, queue: &wgpu::Queue, settings: crate::river_settings::Settings) {
         self.foam_minimum_depth.set(settings.foam_minimum_depth);
-        self.underwater_optics.set(settings.underwater_optics);
         queue.write_buffer(&self.authored, 0, bytemuck::cast_slice(
             &settings.fluid_uniform(self.kind(), self.thick_tint.get())));
     }
@@ -2329,10 +2324,6 @@ impl LiveRiver {
         self.thick_tint.set(Some(color));
         // RiverAuthored.underwater is vec4 #16 (16-byte aligned).
         queue.write_buffer(&self.authored, 16 * 16, bytemuck::cast_slice(&color));
-    }
-
-    pub fn uses_source_underwater(&self) -> bool {
-        self.is_water() && self.underwater_optics.get() == crate::river_settings::SOURCE_UNDERWATER
     }
 
     /// This frame's camera for the whitewater ViewRecycler (None: not run).

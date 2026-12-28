@@ -298,6 +298,7 @@ pub enum UserEvent {
     FishingWave(crate::ocean::FishingWaveSample),
     /// The visible fish that answers a `RenderSnapshot::fish_claims` entry.
     FishPicked(crate::renderer::FishPick),
+    MarineCall(crate::renderer::MarineSound),
     Update(crate::updater::Event),
     /// Credential Manager enumeration completes on a separate thread; the main
     /// window must not wait for it to show its first interactive frame.

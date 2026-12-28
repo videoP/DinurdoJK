@@ -353,7 +353,7 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
 #ifdef JKA_NINJA_OPEN_SEA
     // Already textured FNL coverage: do not send it through the native crest
     // pattern/threshold or breaker controls a second time. Light before fog.
-    above = mix(above, foam_light * vec3<f32>(jka_admission), ninja_wake_foam);
+    above = mix(above, ninja_wake_foam_white(foam_light * vec3<f32>(jka_admission)), ninja_wake_foam);
     foam = max(foam, ninja_wake_foam); // reduced/adaptive salience
 #endif
     jka_own_light = 1.0 - map_seen * (1.0 - clamp(foam, 0.0, 1.0));

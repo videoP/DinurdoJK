@@ -1,22 +1,15 @@
 //! Authored material parameters. Defaults remain the selected Unreal instance.
 use jka_water::river::{foam, slw};
 
-/// `underwater_optics` values (r_riverUnderwaterOptics).
-pub const SOURCE_UNDERWATER: u8 = 0;
-pub const TIDEWATER_UNDERWATER: u8 = 1;
-
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub water: slw::Parameters,
     pub foam: foam::Settings,
     pub wave_amount: f32,
     pub wave_height: f32,
-    /// Source underwater fog; distances in JKA map units.
-    pub underwater_color: [f32; 3],
+    /// The medium inside lava and slime; distances in JKA map units. Water uses Tidewater's.
     pub underwater_visibility: f32,
     pub underwater_darkening: f32,
-    /// `SOURCE_UNDERWATER` or `TIDEWATER_UNDERWATER` (colours from the Tidewater ocean settings).
-    pub underwater_optics: u8,
     /// Start of foam generation's depth gate, in map units. Full strength is
     /// derived using the native 150:500 ratio (60:200 map units).
     pub foam_minimum_depth: f32,
@@ -28,10 +21,8 @@ impl Default for Settings {
             foam: foam::Settings::default(),
             wave_amount: 1.0,
             wave_height: 5.0,
-            underwater_color: jka_render_core::color::UNDERWATER_FOG_COLOR,
             underwater_visibility: 2304.0,
             underwater_darkening: 2304.0,
-            underwater_optics: SOURCE_UNDERWATER,
             foam_minimum_depth: 60.0,
         }
     }
@@ -46,8 +37,7 @@ impl Settings {
             values[16][..3].copy_from_slice(&tint.unwrap_or(color));
             values[16][3] *= 0.125;
             values[17][0] *= 0.125;
-            values[17][1] = 0.0; // the kind below selects the shared spectral medium
-            values[17][2] = kind.index() as f32;
+            values[17][2] = kind.index() as f32; // selects the shared spectral medium
         }
         values
     }
@@ -131,10 +121,11 @@ impl Settings {
             ],
             [self.wave_amount, self.wave_height, 0.0, 0.0],
             {
-                let c = jka_render_core::color::linear_color(self.underwater_color);
+                // Water: only the foam seen from below and the vanilla underside use the color.
+                let c = jka_render_core::color::linear_color(jka_render_core::color::UNDERWATER_FOG_COLOR);
                 [c[0], c[1], c[2], self.underwater_visibility * 2.5]
             },
-            [self.underwater_darkening * 2.5, f32::from(self.underwater_optics.min(TIDEWATER_UNDERWATER)), 0.0, 0.0],
+            [self.underwater_darkening * 2.5, 0.0, 0.0, 0.0],
             [scatter[0], scatter[1], scatter[2], p.anisotropy - water_defaults.anisotropy],
             [absorb[0], absorb[1], absorb[2], 0.0],
             [
@@ -150,22 +141,6 @@ impl Settings {
             ],
             [f.roughness - foam_defaults.roughness, f.specular / foam_defaults.specular, f.opacity, 0.0],
         ]
-    }
-}
-
-#[cfg(test)]
-mod underwater_optics_tests {
-    use super::*;
-    #[test]
-    fn source_is_the_default_and_only_the_mode_slot_changes() {
-        let source = Settings::default();
-        assert_eq!(source.underwater_optics, SOURCE_UNDERWATER);
-        let mut tidewater = source;
-        tidewater.underwater_optics = TIDEWATER_UNDERWATER;
-        let (mut a, b) = (source.uniform(), tidewater.uniform());
-        assert_eq!((a[17][1], b[17][1]), (0.0, 1.0));
-        a[17][1] = 1.0;
-        assert_eq!(a, b);
     }
 }
 

@@ -35,7 +35,7 @@ pub struct FlameFit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmitterSource {
     Manual, Promoted, PromotedSmoke { emitting: bool },
-    /// Renderer-side fire pop at a lava bubble rupture (r_lavaBubbles).
+    /// Renderer-side fire pop at a lava bubble rupture.
     LavaBurst,
 }
 
@@ -59,6 +59,8 @@ pub enum PlayerEffect {
     BothFists,
     /// Flaming Fist setup B on the whole body.
     BlueMan,
+    /// Force Rage uses the Burning Man 3 surface without smoke or a point light.
+    Bloodlust,
 }
 
 impl PlayerEffect {
@@ -67,6 +69,7 @@ impl PlayerEffect {
             Self::BurningMan => &[FlamePreset::BurningMan],
             Self::SmokingFist | Self::BothFists => &[FlamePreset::SmokingFist],
             Self::BlueMan => &[FlamePreset::BlueMan],
+            Self::Bloodlust => &[FlamePreset::BurningMan3],
             Self::BurningMan3 | Self::BurningMan3Constant => &[FlamePreset::BurningMan3, FlamePreset::BurningMan3Smoke],
             Self::SmokingMan | Self::SmokingManConstant => &[FlamePreset::SmokingMan],
         }
@@ -82,6 +85,7 @@ impl PlayerEffect {
             Self::BurningMan3Constant => "Burning + Smoking Man (smokes at rest)",
             Self::BothFists => "Flaming Fists B (blue smoke)",
             Self::BlueMan => "Blue Man",
+            Self::Bloodlust => "Bloodlust",
         }
     }
 
@@ -139,6 +143,8 @@ pub struct PlayerLayer {
     pub pose: PlayerPose,
     /// Growth from the first spark to the full fire; 0 = at once.
     pub ignite_seconds: f32,
+    /// Fuel multiplier. Bloodlust follows the player's heartbeat.
+    pub strength: f32,
 }
 
 /// Stage 13's Burning Man grows for this long.
@@ -147,7 +153,7 @@ const PLAYER_FIRE_IGNITE_SECONDS: f32 = 3.0;
 #[derive(Clone, Default)]
 pub struct FireScene {
     pub placed: Option<Arc<Vec<Emitter>>>,
-    /// `ninjafireon`'s effect and those of `ninja_fire_reactions`.
+    /// Manual fire, gameplay reactions and nearby Bloodlust flames.
     pub players: Vec<PlayerLayer>,
     pub jets: Vec<FlameJet>,
     /// The map's brushes while there are jets.
@@ -742,7 +748,7 @@ pub fn scene(
     if let Some(pose) = player.filter(|pose| Some(pose.id) == active_player).or(draining_player) {
         let effect = player_effect();
         let ignite_seconds = if effect == PlayerEffect::BurningMan { PLAYER_FIRE_IGNITE_SECONDS } else { 0.0 };
-        players.push(PlayerLayer { effect, pose, ignite_seconds });
+        players.push(PlayerLayer { effect, pose, ignite_seconds, strength: 1.0 });
     }
     let jets = time_ms.map_or_else(Vec::new, |now| reactions::jets(now, camera));
     let map_brushes = state.world_brushes.as_ref()

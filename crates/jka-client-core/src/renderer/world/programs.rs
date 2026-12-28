@@ -158,6 +158,24 @@ fn cached_receiver(m: MaterialFragmentKey) -> bool {
         && m.flags_w & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION == 0
 }
 
+/// Whether a stage can reach a `tw*` call of the BSP shader (tidewater_receiver.slang): it carries baked or
+/// vertex light, or a live light that only dynamic receivers take. The other stages (glows, details,
+/// environment maps, the plain texture under a `$lightmap` stage) draw as they do without Tidewater.
+fn tidewater_receiver(v: WorldShaderVariantKey, m: MaterialFragmentKey) -> bool {
+    m.flags & (MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_EXPLICIT_LIGHTMAP | MATERIAL_FLAG_VERTEX_LIT) != 0
+        || m.tc_gen == 1
+        || m.flags_w & (MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY
+            | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY) != 0
+        || (m.flags & MATERIAL_FLAG_DYNAMIC_RECEIVER != 0
+            && (v.map_light_simulation || v.source_map_world || v.irradiance_volume || v.cascaded_shadows
+                || v.ray_traced_shadows))
+}
+
+fn without_idle_tidewater(mut v: WorldShaderVariantKey, m: MaterialFragmentKey) -> WorldShaderVariantKey {
+    v.tidewater_lighting &= tidewater_receiver(v, m);
+    v
+}
+
 fn disable_pom_features(v: &mut WorldShaderVariantKey) {
     v.pom = false;
     v.pom_mip_aware = false;
@@ -235,27 +253,29 @@ fn compact_variant(mut v: WorldShaderVariantKey) -> WorldShaderVariantKey {
 // shared and minimal entry selection unchanged. Store the *live* bits (rather
 // than a mask of removed global flags) so an irrelevant settings toggle yields
 // the same material and native pipeline identity.
-const SPECIALIZED_PBR: u8 = 1 << 0;
-const SPECIALIZED_POM: u8 = 1 << 1;
-const SPECIALIZED_DETAIL: u8 = 1 << 2;
-const SPECIALIZED_PLANAR: u8 = 1 << 3;
-const SPECIALIZED_DEFORMATION: u8 = 1 << 4;
-const SPECIALIZED_RELIGHT: u8 = 1 << 5;
-const SPECIALIZED_CACHED_GI: u8 = 1 << 6;
-const SPECIALIZED_WEATHER: u8 = 1 << 7;
+const SPECIALIZED_PBR: u16 = 1 << 0;
+const SPECIALIZED_POM: u16 = 1 << 1;
+const SPECIALIZED_DETAIL: u16 = 1 << 2;
+const SPECIALIZED_PLANAR: u16 = 1 << 3;
+const SPECIALIZED_DEFORMATION: u16 = 1 << 4;
+const SPECIALIZED_RELIGHT: u16 = 1 << 5;
+const SPECIALIZED_CACHED_GI: u16 = 1 << 6;
+const SPECIALIZED_WEATHER: u16 = 1 << 7;
+const SPECIALIZED_TIDEWATER: u16 = 1 << 8;
 
-fn specialized_feature_bits(v: WorldShaderVariantKey) -> u8 {
-    (u8::from(v.pbr) * SPECIALIZED_PBR)
-        | (u8::from(v.pom) * SPECIALIZED_POM)
-        | (u8::from(v.detail_textures_enabled) * SPECIALIZED_DETAIL)
-        | (u8::from(v.planar_reflections) * SPECIALIZED_PLANAR)
-        | (u8::from(v.surface_deformation) * SPECIALIZED_DEFORMATION)
-        | (u8::from(v.baked_sun_relight) * SPECIALIZED_RELIGHT)
-        | (u8::from(v.cached_world_gi) * SPECIALIZED_CACHED_GI)
-        | (u8::from(v.weather_surface) * SPECIALIZED_WEATHER)
+fn specialized_feature_bits(v: WorldShaderVariantKey) -> u16 {
+    (u16::from(v.pbr) * SPECIALIZED_PBR)
+        | (u16::from(v.pom) * SPECIALIZED_POM)
+        | (u16::from(v.detail_textures_enabled) * SPECIALIZED_DETAIL)
+        | (u16::from(v.planar_reflections) * SPECIALIZED_PLANAR)
+        | (u16::from(v.surface_deformation) * SPECIALIZED_DEFORMATION)
+        | (u16::from(v.baked_sun_relight) * SPECIALIZED_RELIGHT)
+        | (u16::from(v.cached_world_gi) * SPECIALIZED_CACHED_GI)
+        | (u16::from(v.weather_surface) * SPECIALIZED_WEATHER)
+        | (u16::from(v.tidewater_lighting) * SPECIALIZED_TIDEWATER)
 }
 
-fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u8) -> WorldShaderVariantKey {
+fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u16) -> WorldShaderVariantKey {
     // These are only eliminations; a narrowed key must never turn on a
     // feature not requested by the enclosing world variant.
     if v.pbr && features & SPECIALIZED_PBR == 0 {
@@ -272,6 +292,7 @@ fn apply_specialized_features(mut v: WorldShaderVariantKey, features: u8) -> Wor
     v.baked_sun_relight &= features & SPECIALIZED_RELIGHT != 0;
     v.cached_world_gi &= features & SPECIALIZED_CACHED_GI != 0;
     v.weather_surface &= features & SPECIALIZED_WEATHER != 0;
+    v.tidewater_lighting &= features & SPECIALIZED_TIDEWATER != 0;
     v
 }
 
@@ -283,7 +304,7 @@ fn ordinary_specialized_features(
     v: WorldShaderVariantKey,
     p: PipelineKey,
     m: MaterialFragmentKey,
-) -> Option<u8> {
+) -> Option<u16> {
     if !super::pipelines::material_specialization_eligible(&p)
         || p.auto_sprite || p.auto_sprite2 || p.deform_move
         || m.tc_gen > 3
@@ -460,6 +481,7 @@ fn program_key_with_reduction(
     m: MaterialFragmentKey,
     reduce: bool,
 ) -> MaterialFragmentKey {
+    let v = without_idle_tidewater(v, m);
     if v.program_mode == WorldProgramMode::Shared && shared_pbr_stage(v, p, m) {
         let mut key = m.for_variant(v, false);
         // The full BSP shader reads unmasked options from the material
@@ -625,6 +647,9 @@ pub(in crate::renderer) fn stage_rejection_reasons(
         exclude!(dynamic_light_debug, "dynamic-light debug enabled");
         exclude!(sky_debug, "sky debug shader enabled");
     }
+    if v.tidewater_lighting && tidewater_receiver(v, m) {
+        reasons.push("lit under Tidewater water: needs the full program");
+    }
     if p.auto_sprite || p.auto_sprite2 {
         reasons.push("billboard vertex deformation uses its own entry point");
     }
@@ -666,7 +691,7 @@ pub(in crate::renderer) fn map_eligibility_counts(
             counts[1] += 1;
             continue;
         }
-        let judged = variant;
+        let judged = without_idle_tidewater(variant, m);
         let category = if p.class == crate::renderer::DrawClass::Sky { 3 }
             else if p.additive_fusion_count >= 2 { 4 }
             else if p == crate::renderer::ocean_pipeline_key() { 5 }
@@ -728,21 +753,23 @@ pub(in crate::renderer) fn program_variant(
     v: WorldShaderVariantKey,
     m: MaterialFragmentKey,
 ) -> WorldShaderVariantKey {
+    // `program_key` gives these programs only to stages the Tidewater hooks do not light.
+    let unhooked = WorldShaderVariantKey { tidewater_lighting: false, ..v };
     match m.program {
         StageProgram::SharedBasic => {
             let empty = MaterialFragmentKey {
                 tc_gen: 0,
                 ..MaterialFragmentKey::default()
             };
-            effective_stage_variant(v, empty)
+            effective_stage_variant(unhooked, empty)
         }
         StageProgram::GeneratedBasic | StageProgram::GeneratedEnhanced => {
-            effective_stage_variant(v, m)
+            effective_stage_variant(unhooked, m)
         }
         StageProgram::Specialized => {
             m.specialized_features.map_or(v, |bits| apply_specialized_features(v, bits)).base_pass_key()
         }
-        StageProgram::Minimal => compact_variant(v).base_pass_key(),
+        StageProgram::Minimal => compact_variant(unhooked).base_pass_key(),
         _ => v.base_pass_key(),
     }
 }

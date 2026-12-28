@@ -2311,14 +2311,25 @@ pub(in crate::renderer) fn create_depth_prepass_mask_pipeline_with_entry(
     create_world_mrt_prepass_pipeline(device, layout, shader, fragment_entry, true)
 }
 
+/// Motion vectors an entity prepass writes (models/motion.rs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::renderer) enum PrepassMotion {
+    None,
+    /// Pre-transformed geometry: the camera's motion only.
+    Camera,
+    /// Skinned geometry: object and skeletal motion.
+    Object,
+    /// `Object`, marked in the policy target for r_motionBlur.
+    ObjectBlur,
+}
+
 pub(in crate::renderer) fn create_entity_prepass_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     vertex_layout: wgpu::VertexBufferLayout<'_>,
     alpha_test: bool,
-    // Some(vertex entry): DLSS variant that writes object motion vectors.
-    motion: Option<&'static str>,
+    motion: PrepassMotion,
     label: &'static str,
 ) -> wgpu::RenderPipeline {
     let skin = vertex_layout.array_stride == std::mem::size_of::<crate::renderer::Ghoul2GpuVertex>() as u64;
@@ -2328,7 +2339,10 @@ pub(in crate::renderer) fn create_entity_prepass_pipeline(
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some(motion.unwrap_or("vs_prepass")),
+            entry_point: Some(match motion {
+                PrepassMotion::None | PrepassMotion::Camera => "vs_prepass",
+                PrepassMotion::Object | PrepassMotion::ObjectBlur => "vs_prepass_motion",
+            }),
             compilation_options: Default::default(),
             buffers: &[Some(vertex_layout)],
         },
@@ -2343,11 +2357,13 @@ pub(in crate::renderer) fn create_entity_prepass_pipeline(
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some(match (alpha_test, motion.is_some()) {
-                (false, false) => "fs_prepass",
-                (true, false) => "fs_prepass_mask",
-                (false, true) => "fs_prepass_motion",
-                (true, true) => "fs_prepass_mask_motion",
+            entry_point: Some(match (alpha_test, motion) {
+                (false, PrepassMotion::None) => "fs_prepass",
+                (true, PrepassMotion::None) => "fs_prepass_mask",
+                (false, PrepassMotion::ObjectBlur) => "fs_prepass_object_blur",
+                (true, PrepassMotion::ObjectBlur) => "fs_prepass_object_blur_mask",
+                (false, _) => "fs_prepass_motion",
+                (true, _) => "fs_prepass_mask_motion",
             }),
             compilation_options: Default::default(),
             targets: &[
@@ -2362,7 +2378,7 @@ pub(in crate::renderer) fn create_entity_prepass_pipeline(
                 Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rg16Float,
                     blend: None,
-                    write_mask: if motion.is_some() {
+                    write_mask: if motion != PrepassMotion::None {
                         wgpu::ColorWrites::ALL
                     } else {
                         wgpu::ColorWrites::empty()
@@ -2379,7 +2395,11 @@ pub(in crate::renderer) fn create_entity_prepass_pipeline(
         cache: pipeline_cache.as_ref(),
     };
     use crate::renderer::models::native::{self, Variant};
-    native::render(device,native::model(skin,if motion.is_some() { Variant::Motion } else { Variant::Ordinary }),&desc)
+    native::render(device,match motion {
+        PrepassMotion::None => native::model(skin,Variant::Ordinary),
+        PrepassMotion::ObjectBlur => native::speed(true),
+        PrepassMotion::Camera | PrepassMotion::Object => native::model(skin,Variant::Motion),
+    },&desc)
 }
 
 pub(in crate::renderer) fn create_entity_rain_prepass_pipeline(

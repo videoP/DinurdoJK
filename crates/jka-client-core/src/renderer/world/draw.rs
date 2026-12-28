@@ -6,6 +6,16 @@ pub(in crate::renderer) fn ocean_suppresses_batch(owned_pools: crate::ocean::Oce
     owned_pools & batch.ocean_owners != 0
 }
 
+/// Tidewater darkens the sea bed by depth this frame, so the map's own depth fades
+/// (`DrawBatch::height_fade`) under the sea are not drawn.
+static SEA_FADES_REPLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(in crate::renderer) fn replace_sea_fades(replaced: bool) {
+    SEA_FADES_REPLACED.store(replaced, std::sync::atomic::Ordering::Relaxed);
+}
+pub(in crate::renderer) fn sea_fades_replaced() -> bool {
+    SEA_FADES_REPLACED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Render-only cvar filter for static BSP surfaces whose *original* shader qpath
 /// starts with models/.  Keep this single predicate shared by the normal world
 /// pass, its indirect/replay paths, wireframe, depth, raster shadows and

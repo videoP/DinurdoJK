@@ -427,6 +427,11 @@ impl DynamicModelRenderer {
                 continue;
             }
 
+            // Rasterized from the bind pose, not from the compute-skinned stream.
+            if self.record_speed_smear(device, surface, texture_key.as_ref(), classic_light,
+                &mut bones, &mut bone_offsets, &mut gpu_draw_data) {
+                continue;
+            }
             if let Some(skin) = surface.ghoul2_gpu.as_ref() {
                 if skin.vertices.is_empty() || skin.indices.is_empty() || skin.bones.is_empty() {
                     continue;

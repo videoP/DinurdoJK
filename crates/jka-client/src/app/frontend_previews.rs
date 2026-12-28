@@ -8,6 +8,77 @@ use crate::app::{
     FRONTEND_FOREGROUND_MODEL, FRONTEND_FOREGROUND_MODEL_DISTANCE,
     FRONTEND_FOREGROUND_MODEL_HEAD_HEIGHT, FRONTEND_FOREGROUND_MODEL_SIDE_OFFSET,
 };
+use crate::cgame::player_presenter::StudioPoseBlend;
+
+const PROFILE_IDLE_ANIMATION: &str = "BOTH_STAND1";
+
+#[derive(Default)]
+pub(in crate::app) struct ProfilePreviewMotion {
+    idle: bool,
+    transition: Option<ProfileMotionTransition>,
+}
+
+struct ProfileMotionTransition {
+    started: Instant,
+    duration_ms: f32,
+    clip: Option<&'static str>,
+}
+
+impl ProfilePreviewMotion {
+    fn sample(
+        &mut self,
+        now: Instant,
+        time_ms: i32,
+        want_idle: bool,
+        usual_animation: &'static str,
+        walking: bool,
+        presenter: &PlayerPresenter,
+    ) -> (&'static str, Option<StudioPoseBlend>) {
+        let elapsed_ms = |start| now.saturating_duration_since(start).as_secs_f32() * 1000.0;
+        if self.transition.as_ref().is_some_and(|t| elapsed_ms(t.started) >= t.duration_ms) {
+            self.transition = None;
+        }
+        // Finish the current clip before reacting to a quick change of direction.
+        if self.transition.is_none() && self.idle != want_idle {
+            self.idle = want_idle;
+            let clip = if want_idle { "BOTH_RUN1STOP" } else { "BOTH_RUN1START" };
+            let span = walking.then(|| presenter.profile_preview_animation_span(clip)).flatten();
+            let (clip, duration_ms) = match span {
+                Some((first, last, fps)) if last - first > 1 => {
+                    (Some(clip), (last - first - 1) as f32 * 1000.0 / fps)
+                }
+                _ => (None, 180.0),
+            };
+            self.transition = Some(ProfileMotionTransition { started: now, duration_ms, clip });
+        }
+
+        let (from, to) = if self.idle {
+            (usual_animation, PROFILE_IDLE_ANIMATION)
+        } else {
+            (PROFILE_IDLE_ANIMATION, usual_animation)
+        };
+        let Some(transition) = &self.transition else { return (to, None) };
+        let elapsed = elapsed_ms(transition.started);
+        let duration = transition.duration_ms;
+        let (animation, other, other_time, weight) = if let Some(clip) = transition.clip {
+            // Ramp into the authored clip, then ramp from it into the destination
+            // loop. Switch the underlying loop while the clip has full weight.
+            let fade = (duration * 0.5).min(120.0);
+            let base = if elapsed < duration * 0.5 { from } else { to };
+            (base, clip, elapsed as i32, elapsed.min(duration - elapsed) / fade)
+        } else {
+            (to, from, time_ms, 1.0 - elapsed / duration)
+        };
+        let blend = StudioPoseBlend {
+            animation_name: other.to_owned(),
+            time_ms: other_time,
+            emote: None,
+            frame_range: None,
+            weight: super::frontend_scene_cache::smoothstep01(weight),
+        };
+        (animation, Some(blend))
+    }
+}
 
 /// Camera focus targets are expressed in the real isolated Studio viewport.
 /// Moving the eye instead of moving the player keeps Ghoul2 body picking,
@@ -17,19 +88,24 @@ pub(in crate::app) struct ProfileStudioCamera {
     pub height: f32,
     pub lateral: f32,
     pub pitch: f32,
+    fov: f32,
+    target_fov: f32,
     target_height: f32,
     target_lateral: f32,
     target_pitch: f32,
     pub target_yaw: f32,
     pub target_zoom: f32,
+    center_idle_face: bool,
 }
 
 impl Default for ProfileStudioCamera {
     fn default() -> Self {
         Self {
             height: -11.0, lateral: 0.0, pitch: 5.0,
+            fov: 58.0, target_fov: 58.0,
             target_height: -11.0, target_lateral: 0.0, target_pitch: 5.0,
             target_yaw: 180.0, target_zoom: 1.0,
+            center_idle_face: false,
         }
     }
 }
@@ -41,6 +117,7 @@ impl ProfileStudioCamera {
         let gain = 1.0 - (-6.5 * dt).exp();
         let mut changed = false;
         for (current, goal) in [
+            (&mut self.fov, self.target_fov),
             (&mut self.height, self.target_height),
             (&mut self.lateral, self.target_lateral),
             (&mut self.pitch, self.target_pitch),
@@ -75,6 +152,8 @@ impl ProfileStudioCamera {
 /// anchors override these height fallbacks; capes are seen from behind.
 fn studio_focus_preset(region: &str) -> (f32, f32, f32, Option<usize>, f32) {
     match region {
+        // Stock head tops are about 4.8 units above the centre of the face.
+        "face" => (180.0, 0.45, 14.0, Some(0), -4.8),
         "cosmetic:head" => (165.0, 0.60, 37.0, Some(0), 0.0),
         "cosmetic:face" => (180.0, 0.52, 35.0, Some(1), 0.0),
         "saber:right" => (163.0, 0.68, 5.0, Some(3), 0.0),
@@ -94,6 +173,9 @@ mod profile_studio_camera_tests {
         assert_eq!(studio_focus_preset("cosmetic:back").0, 0.0);
         assert!(studio_focus_preset("cosmetic:face").1 < studio_focus_preset("").1);
         assert_eq!(studio_focus_preset("").3, None);
+        let face = studio_focus_preset("face");
+        assert_eq!((face.0, face.3), (180.0, Some(0)));
+        assert!(face.1 < studio_focus_preset("cosmetic:face").1);
     }
 
     #[test]
@@ -340,7 +422,7 @@ impl App {
         if self.profile_preview_active {
             let studio = &self.profile_studio_camera;
             let mut camera = Camera::new_with_fov(
-                [0.0, studio.height, studio.lateral], 0.0, 58.0);
+                [0.0, studio.height, studio.lateral], 0.0, studio.fov);
             camera.pitch = studio.pitch.to_radians();
             camera
         } else {
@@ -358,11 +440,20 @@ impl App {
     /// scrolling and mouse orbit never reissue these targets, so a user can
     /// explore manually without automatic framing fighting their input.
     pub(in crate::app) fn focus_profile_studio_camera(&mut self, region: &str) {
+        let face = region == "face";
+        if face && !self.profile_page.editing_face {
+            self.profile_page.clear_body_edit_pause();
+        }
+        self.profile_page.editing_face = face;
         let (yaw, zoom, fallback_y, anchor_index, vertical_adjust) = studio_focus_preset(region);
         let anchor = anchor_index.and_then(|idx|
             self.profile_studio_world_anchors.get(idx).copied().flatten());
         let (height, lateral) = if region.is_empty() {
             (-11.0, 0.0)
+        } else if face {
+            // A head selected in profile rotates to the front. Discard the
+            // old lateral offset and keep the centre clear of both panels.
+            (anchor.map_or(fallback_y, |p| p[2] + vertical_adjust), 0.0)
         } else {
             // Anchors are JKA-space world points, already placed and skinned.
             // Camera space uses (x,z,-y). We follow the part but do not chase
@@ -375,6 +466,8 @@ impl App {
             (y, z + side)
         };
         let camera = &mut self.profile_studio_camera;
+        camera.center_idle_face = face;
+        camera.target_fov = if face { 30.0 } else { 58.0 };
         camera.target_height = height;
         camera.target_lateral = lateral;
         camera.target_pitch = if region.is_empty() { 5.0 } else { 0.0 };
@@ -593,11 +686,6 @@ impl App {
                     .and_then(|entry| jka_assets::animation::AnimationSet::name(entry.ready_anim))
             })
         } else { None };
-        let animation_name = if let Some((name, _, _, _)) = studio_eval.as_ref() {
-            name.as_str()
-        } else {
-            force_animation.or(profile_ready_name).unwrap_or(walk_animation)
-        };
         let preview_emote = if let Some((_, emote, _, _)) = studio_eval.as_ref() {
             emote.clone()
         } else {
@@ -629,6 +717,20 @@ impl App {
             studio_eval.as_ref().map_or(0, |eval| eval.3)
         } else {
             profile_preview_time_ms(animation_elapsed)
+        };
+        let usual_animation = profile_ready_name.unwrap_or(walk_animation);
+        let (animation_name, lead_blend) = if let Some((name, _, _, _)) = studio_eval.as_ref() {
+            (name.as_str(), self.render_studio.pose_blend_request(0))
+        } else if force_animation.is_some() || preview_emote.is_some() {
+            self.profile_page.preview_motion = ProfilePreviewMotion::default();
+            (force_animation.unwrap_or(usual_animation), None)
+        } else {
+            let now = Instant::now();
+            let idle = self.profile_page.preview_should_idle(now);
+            let presenter = self.asset_preview_player_presenter.as_ref().expect("profile presenter initialized");
+            self.profile_page.preview_motion.sample(
+                now, current_time, idle, usual_animation, profile_ready_name.is_none(), presenter,
+            )
         };
         let emote_tag = preview_emote.as_ref().map(|preview| {
             if studio_eval.is_some() { preview.emote.id.as_str() } else { "profile emote" }
@@ -680,8 +782,6 @@ impl App {
         let studio_motion = (self.frontend_page == FrontendPage::RenderStudio && self.render_studio.cinematic_preview.is_none())
             .then(|| self.render_studio.lane_motion(0,self.render_studio.timeline_time()))
             .flatten().unwrap_or_default();
-        let lead_blend = (self.frontend_page == FrontendPage::RenderStudio)
-            .then(|| self.render_studio.pose_blend_request(0)).flatten();
         let yaw = (self.profile_preview_yaw + studio_motion.yaw).to_radians();
         let (s, c) = yaw.sin_cos();
         let axis = [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]];
@@ -765,6 +865,14 @@ impl App {
                 )?;
                 let requests = presenter.drain_fx_requests();
                 self.profile_studio_world_anchors = anchors;
+                if self.profile_studio_camera.center_idle_face && self.profile_page.editing_face
+                    && animation_name == PROFILE_IDLE_ANIMATION && lead_blend.is_none()
+                {
+                    if let Some(head) = anchors[0] {
+                        self.profile_studio_camera.target_height = head[2] + studio_focus_preset("face").4;
+                        self.profile_studio_camera.center_idle_face = false;
+                    }
+                }
                 (draws, requests)
             };
 
@@ -1725,7 +1833,7 @@ impl App {
         };
         let policy = PlayerViewPolicyState::from_entity_view(entity_view, player_view.legs_timer);
         let render_third_person = mode == JoinMode::Player
-            && rendering_third_person(self.third_person, self.first_person_lightsaber, policy);
+            && rendering_third_person(self.third_person, self.first_person_lightsaber || self.spearfishing.active(), policy);
         let first_person_saber = mode == JoinMode::Player
             && !render_third_person
             && self.first_person_lightsaber

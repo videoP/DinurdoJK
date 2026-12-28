@@ -246,6 +246,9 @@ impl LakePipeline {
                 uniform(26, frag),
                 // Host wake foam (R), same window as 23/24 (jka-client ocean/wake_foam.rs).
                 sampled(28, frag, t2, false),
+                // What the underside mirrors (under_mirror.rs): color and weight, distance.
+                sampled(29, frag, t2, false),
+                sampled(30, frag, t2, false),
             ],
         });
         let environment_layout =
@@ -358,6 +361,7 @@ impl LakePipeline {
         device: &wgpu::Device,
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
+        mirror: Option<&crate::under_mirror::UnderMirror>,
         air: Option<(&wgpu::TextureView, &wgpu::Sampler)>,
         cloud: Option<(&wgpu::TextureView, &wgpu::Sampler, &wgpu::Buffer)>,
         shore: Option<&wgpu::TextureView>,
@@ -434,6 +438,8 @@ impl LakePipeline {
                 entry_texture(25, ninja.map_or(&self.cloud, |n| n.2)),
                 entry_buffer(26, ninja.map_or(&self.ninja_off, |n| n.3)),
                 entry_texture(28, ninja.map_or(&self.cloud, |n| n.4)),
+                entry_texture(29, mirror.map_or(&self.cloud, |m| &m.seen)),
+                entry_texture(30, mirror.map_or(&self.cloud, |m| &m.distance)),
             ],
         });
         LakeBindings {
@@ -722,6 +728,7 @@ mod tests {
                     &device,
                     &scene_color,
                     &scene_depth,
+                    None,
                     None,
                     None,
                     Some(&shore),

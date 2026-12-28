@@ -9,11 +9,15 @@ struct CloudView {
     float4 camera; // xyz render position
 };
 
+struct Sprite {
+    float4 at;    // xyz render position, w alpha
+    float4 light; // lit colour, size multiplier
+};
+
 struct SmokeParams {
-    float4 right;  // half width along the turned camera axes, map units
+    float4 right;  // xyz half width along the camera axis, w steam curl phase
     float4 up;
-    float4 sprites[60]; // xyz render position, w alpha
-    float4 lights[60];  // lit colour
+    Sprite sprites[1000]; // as many as the draw has instances
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<CloudView> view;
@@ -37,6 +41,7 @@ struct SmokeOut {
     [[vk::location(1)]] float3 world : TEXCOORD1;
     [[vk::location(2)]] float alpha : TEXCOORD2;
     [[vk::location(3)]] nointerpolation float3 color : TEXCOORD3;
+    [[vk::location(4)]] float height_offset : TEXCOORD4;
 };
 
 [shader("vertex")]
@@ -45,14 +50,44 @@ SmokeOut smoke_vs(uint vertex_index : SV_VulkanVertexID, uint instance_index : S
         float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0),
         float2(1.0, 0.0), float2(1.0, 1.0), float2(0.0, 1.0)};
     float2 corner = corners[vertex_index];
-    float4 sprite = smoke.sprites[instance_index];
+    float4 sprite = smoke.sprites[instance_index].at;
     SmokeOut o;
-    o.world = sprite.xyz + smoke.right.xyz * (corner.x * 2.0 - 1.0) + smoke.up.xyz * (corner.y * 2.0 - 1.0);
+    float2 offset = (corner * 2.0 - 1.0) * smoke.sprites[instance_index].light.w;
+    o.world = sprite.xyz + smoke.right.xyz * offset.x + smoke.up.xyz * offset.y;
+    o.height_offset = o.world.y - sprite.y;
     o.position = sprite.w > 0.0 ? mul(view.view_proj, float4(o.world, 1.0)) : float4(0.0, 0.0, 0.0, 0.0);
     o.uv = corner;
     o.alpha = sprite.w;
-    o.color = smoke.lights[instance_index].rgb;
+    o.color = smoke.sprites[instance_index].light.rgb;
     return o;
+}
+
+// gfx/misc/steam uses GL_ONE GL_ONE. Zero alpha makes OVER additive.
+// The puffs hang low over the lava: feather them before the depth test cuts them.
+[shader("fragment")]
+float4 jka_steam_fs(SmokeOut input) : SV_Target0 {
+    float base = smoothstep(-14.0, 10.0, input.height_offset);
+    return float4(smoke_texture.Sample(smoke_sampler, input.uv).rgb * input.color * (input.alpha * base), 0.0);
+}
+
+// The wisps rise from 18 to 34 units over the lava plane. Feather the lower part
+// before the depth test cuts through it. World height keeps this taper
+// upright at grazing angles and leaves overhead views symmetric.
+[shader("fragment")]
+float4 steam_fs(SmokeOut input) : SV_Target0 {
+    // Two rising ripples bend the texture and its silhouette together.
+    // World position offsets their phase across the pool. Keep the outer
+    // border pinned so the warp never exposes the edge of the quad.
+    float2 q = input.uv * 2.0 - 1.0;
+    float2 phase = float2(dot(input.world.xz, float2(0.035, 0.021)) + 5.0 * q.y,
+                          dot(input.world.xz, float2(-0.024, 0.043)) + 4.0 * q.x + 2.0 * q.y);
+    float2 curl = sin(phase - smoke.right.w * float2(2.0, 3.0));
+    q += float2(0.085, 0.12) * curl * (1.0 - q * q);
+    float mask = smoke_texture.Sample(smoke_sampler, q * 0.5 + 0.5).r;
+    float base = smoothstep(-18.0, 1.0, input.height_offset);
+    float edge = 1.0 - smoothstep(0.52, 1.0, dot(q, q));
+    float opacity = input.alpha * mask * (1.30 - 0.30 * mask) * base * edge;
+    return float4(input.color * opacity, opacity);
 }
 
 // Nearest of the samples (reversed depth).

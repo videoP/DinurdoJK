@@ -175,7 +175,7 @@ pub struct RenderSnapshot {
     /// High-rate subframe updates mirror this into `LatestViewState`.
     pub dynamic_crosshair_world: Option<[f32; 3]>,
     pub player_position: Option<Vec3>,
-    /// The viewed player's eye (renderer space) and aim as renderer yaw/pitch radians
+    /// The viewed player's eyes as drawn (renderer space) and aim as renderer yaw/pitch radians
     /// (latest input when it is the local player). The Tidewater dive lamp rides on it
     /// only in third person (cg_thirdPerson / spectator mode); None in first person and outside gameplay.
     pub player_view: Option<([f32; 3], [f32; 2])>,
@@ -187,6 +187,9 @@ pub struct RenderSnapshot {
     pub free_spectator: bool,
     /// The server's `sv_serverid`. With the server time it decides where every fish is, so all clients agree.
     pub fish_seed: Option<u32>,
+    /// 0..1: the camera follows a player under Force Speed (`cg_speedTrail 2`), which
+    /// lengthens r_motionBlur along the camera's travel.
+    pub speed_blur: f32,
     /// Fish that are away from their schools for a fishing line, ours or another player's.
     pub fish_claims: Arc<Vec<crate::renderer::marine_fish::FishClaim>>,
     pub vanilla_wake_mode: u8,
@@ -461,9 +464,9 @@ pub struct PostEffects {
     pub acid_rain_fumes: bool,
     pub rain_glass: bool,
     pub rain_surface_beads: u8,
-    /// Rain impacts: off, classic, BlueWater, or crown and jet.
+    /// Rain impacts, off or on.
     pub rain_splash: u8,
-    /// Lake rain normals: off, capillary, damped waves, spring.
+    /// Map water, Lakes and Tidewater rain normals: off, capillary, damped waves, spring.
     pub rain_water_ripples: u8,
     // The `snow_*` values below are the `r_sand*` ones in sand weather (`with_weather_level`).
     /// `r_snowDrift`: Fluid Ninja Snow snowdust placement, 0..2.
@@ -962,6 +965,7 @@ pub enum RenderCommand {
         inventory_select: Option<ui::UiInventorySelect>,
         jk2_flags: Vec<ui::Jk2FlagUi>,
         jk2_inventory: Option<ui::Jk2InventoryUi>,
+        powerups: Vec<ui::UiPowerup>,
         follow_name: Option<String>,
         game_timer: Option<String>,
         mini_scores: Option<ui::UiMiniScores>,

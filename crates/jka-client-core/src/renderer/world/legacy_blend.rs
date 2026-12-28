@@ -233,9 +233,11 @@ pub(in crate::renderer) fn resume<'a>(
     lighting: &wgpu::BindGroup,
     shadow: &wgpu::BindGroup,
     planar: &wgpu::BindGroup,
+    occlusion: Option<&wgpu::QuerySet>,
 ) -> wgpu::RenderPass<'a> {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("JKA ordered world blend continuation"),
+        occlusion_query_set: occlusion,
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: color,
             depth_slice: None,

@@ -137,6 +137,8 @@ impl PlayerPresenter {
                 self.detached_limb_visuals.remove(&entity);
                 self.thrown_sabers.remove(&entity);
                 self.team_power.remove(&entity);
+                self.force_vitals.remove(&entity);
+                self.absorbed_force.remove(&entity);
                 self.force_grip_targets.remove(&entity);
                 self.force_grip_targets
                     .retain(|_, target| *target != entity);
@@ -172,6 +174,11 @@ impl PlayerPresenter {
         if let Some(victim) = blood.wound.and_then(|wound| wound.victim) {
             self.wounded.insert(victim);
         }
+        if let Some(wound) = blood.wound.filter(|_| self.force_protect_style != 0) {
+            let struck = super::force_protect::strike(&mut self.protect_shells, &wound, event.server_time);
+            self.note_shield_hit(struck, event.server_time);
+        }
+        self.note_force_event(event);
         let state = &event.state;
         let until = event.server_time.saturating_add(1000);
         match event.event {
@@ -274,12 +281,23 @@ impl PlayerPresenter {
                 }
                 return;
             }
+            EntityEvent::EV_PREDEFSOUND if event.parm == 1 && self.force_protect_style != 0 => {
+                // PDSOUND_PROTECTHIT names no client, only the place.
+                if let Some(place) = crate::cgame::entity_vec3(state, "origin") {
+                    let struck = super::force_protect::absorb_hit(&mut self.protect_shells, place, event.server_time);
+                    self.note_shield_hit(struck, event.server_time);
+                }
+                return;
+            }
             EntityEvent::EV_PREDEFSOUND if event.parm == 3 => {
                 // PDSOUND_ABSORBHIT: the absorbing client flashes its shield.
                 if let Ok(client) = u16::try_from(state.field_i32("trickedentindex").unwrap_or(-1))
                 {
                     if client < 32 {
                         self.team_power.insert(client, (until, 3));
+                        if self.force_absorb_style != 0 {
+                            self.absorbed_force.entry(client).or_default().strike(event.server_time);
+                        }
                     }
                 }
                 return;

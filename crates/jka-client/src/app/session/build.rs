@@ -387,6 +387,12 @@ impl App {
             .set_saber_staff_multi_color(self.saber_staff_multi_color);
         session.weapon_fx.set_saber_trail(self.saber_trail);
         session.player_presenter.set_speed_trail(self.speed_trail);
+        session.player_presenter.set_force_protect_style(self.force_protect_style);
+        session.player_presenter.set_force_absorb_style(self.force_absorb_style);
+        session.player_presenter.set_always_show_absorb(self.always_show_absorb);
+        session.player_presenter.set_force_rage_style(self.force_rage_style);
+        session.player_presenter.set_force_grip_style(self.force_grip_style);
+        session.player_presenter.set_force_boon_style(self.force_boon_style);
         session.weapon_fx.set_simulated_projectiles(self.simulated_projectiles);
         session.weapon_fx.set_fx_fps_settings(
             self.video.fx_fps, self.video.fx_fps_scope, self.video.fx_fps_game,

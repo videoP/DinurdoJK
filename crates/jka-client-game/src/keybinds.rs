@@ -65,6 +65,7 @@ pub const CONTROL_ACTIONS: &[ControlAction] = &[
     ControlAction { label: "USE SELECTED FORCE", command: "+useforce", group: "Force Powers" },
     ControlAction { label: "PREVIOUS FORCE POWER", command: "forceprev", group: "Force Powers" },
     ControlAction { label: "NEXT FORCE POWER", command: "forcenext", group: "Force Powers" },
+    ControlAction { label: "FORCE WHEEL", command: "forcewheel", group: "Force Powers" },
     ControlAction { label: "FORCE PUSH", command: "force_throw", group: "Force Powers" },
     ControlAction { label: "FORCE PULL", command: "force_pull", group: "Force Powers" },
     ControlAction { label: "FORCE SPEED", command: "force_speed", group: "Force Powers" },
@@ -97,6 +98,7 @@ pub const CONTROL_ACTIONS: &[ControlAction] = &[
     ControlAction { label: "SURFACE TRACE", command: "trace", group: "Other" },
     ControlAction { label: "PUDDLE DEBUG", command: "puddle_debug", group: "Other" },
     ControlAction { label: "EQUIP / STOW", command: "fishing", group: "Fishing" },
+    ControlAction { label: "SPEAR GUN EQUIP / STOW", command: "spearfishing", group: "Fishing" },
     ControlAction { label: "FISH INVENTORY", command: "fish_inventory", group: "Fishing" },
 ];
 

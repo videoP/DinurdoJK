@@ -733,20 +733,6 @@ pub(in crate::cgame::player_presenter) fn is_asset_pending(error: &str) -> bool 
     error.contains(ASSET_PENDING)
 }
 
-/// OpenJK cache key for a player's model + skin registration.
-pub(in crate::cgame::player_presenter) fn player_model_key(
-    info: &crate::cgame::ClientInfo,
-) -> String {
-    let base = format!("{}|{}", info.model_qpath(), info.skin_qpath()).to_ascii_lowercase();
-    if info.local_body {
-        format!("{base}|body_local")
-    } else if let Some(body) = info.body_wire.and_then(|wire| wire.to_tuning().fingerprint()) {
-        format!("{base}|body_v2_{body:016x}")
-    } else {
-        format!("{base}|body_default")
-    }
-}
-
 pub(in crate::cgame::player_presenter) fn sibling_default_skin_qpath(
     model_qpath: &str,
 ) -> Option<String> {

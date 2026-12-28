@@ -47,13 +47,24 @@ fn deep_water_chance(name: &str) -> f32 {
         "cardinalShoal" | "durgonShoal" => 0.35,
         "idolShoal" => 0.30,
         "wrasseShoal" => 0.25,
-        "aweoweoShoal" | "eagleRay" => 0.20,
-        "turtle" | "napoleonWrasse" | "sunfish" => 0.15,
+        "aweoweoShoal" | "OcellatedEagleRay" | "BottlenoseDolphin" => 0.20,
+        "GreenSeaTurtle" | "LeatherbackTurtleAdult" | "napoleonWrasse" | "OceanSunfish" => 0.15,
         _ => 0.0,
     }
 }
-pub(super) struct Habitat { pub key: HabitatKey, pub bed: Vec<f32> }
+/// `swell`: the sea state's surf depth (m), 0 for flat water. Fish need that much more water under them and
+/// swim at least that far below the still surface, so a wave trough does not leave them in the air.
+pub(super) struct Habitat { pub key: HabitatKey, pub bed: Vec<f32>, pub swell: f32 }
 impl Habitat {
+    /// Metres from `p` down to the lowest bed corner around it.
+    pub fn bed_below(&self, p: Vec3) -> f32 {
+        let [nx,nz]=self.key.size;
+        let x=((p.x-self.key.origin[0])/self.key.cell).clamp(0.0,(nx-2) as f32) as usize;
+        let z=((p.z-self.key.origin[1])/self.key.cell).clamp(0.0,(nz-2) as f32) as usize;
+        let bed=[z*nx+x,z*nx+x+1,(z+1)*nx+x,(z+1)*nx+x+1].into_iter()
+            .map(|i|self.bed[i]).filter(|h|h.is_finite()).fold(0.0,f32::min);
+        ((p.y-self.key.plane-bed)/U).max(0.0)
+    }
     /// Lowest and highest swimming height, or None outside suitable water.
     fn column(&self, p: Vec3, sp: Species, length: f32) -> Option<(f32,f32)> {
         let x = (p.x-self.key.origin[0])/self.key.cell;
@@ -67,14 +78,14 @@ impl Habitat {
             if !h.is_finite() || h >= 0.0 { return None; }
             floor=floor.max(h);
         }}
-        if -floor/U < sp.min_depth { return None; }
+        if -floor/U < sp.min_depth+self.swell { return None; }
         let (lo,hi)=self.limits(floor,sp,length,deep_water_chance(sp.name) > 0.0);
         (lo<hi).then_some((lo,hi))
     }
     fn limits(&self, floor: f32, sp: Species, length: f32, deep: bool) -> (f32,f32) {
         let floor=if deep { floor.max(-DEEP_SWIM_METERS*U) } else { floor };
-        let lo=self.key.plane+floor+(if sp.mode=="glide" {0.04} else {0.18+length*0.35})*U;
-        let hi=self.key.plane+(sp.ceiling.min(-0.15)-length*0.20)*U;
+        let lo=self.key.plane+floor+(if sp.mode=="bed" {length*0.12} else if sp.mode=="glide" {0.04} else {0.18+length*0.35})*U;
+        let hi=self.key.plane+(sp.ceiling.min(-0.15).min(-self.swell)-length*0.20)*U;
         (lo,hi)
     }
     /// `column` without its steps between cells: never below the cell's highest corner.
@@ -129,6 +140,7 @@ pub(super) struct Fish {
     phase: [f32; 2], depth: f32, beat: f32,
     // Local to this client: the flight from players, and what the drawing smooths over time.
     pub drift: Vec3, pub rush: Vec3, extra: f32,
+    pub steering: super::authored::Steering,
     pub heading: Vec3, pub bend: f32, pub shown: f32,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -218,7 +230,7 @@ impl Population {
         let area=self.water_area();
         if area<=0.0 { return; }
         let share=(area/FULL_WATER).min(1.0);
-        let budget=((SPECIES.len() as f32*share).ceil() as usize).max(1);
+        let budget=((35.0*share).ceil() as usize).max(1);
         let mut large=if share>=1.0 { usize::MAX } else { (share*6.0).ceil() as usize };
         let h=Arc::clone(&self.habitat);
         // The surface's slot is not used: it can depend on local water settings.
@@ -229,13 +241,15 @@ impl Population {
         // All tiers are built here, independent of the camera and of the density setting.
         for tier in 0..DENSITY_TIERS {
             let (tier_start,tier_groups)=(self.fish.len(),self.groups.len());
+            let mut giants=0;
             let mut order:Vec<usize>=(0..SPECIES.len()).collect();
             for i in (1..order.len()).rev(){let j=(rng.next()*(i+1) as f32) as usize;order.swap(i,j);}
             for spid in order {
                 if self.groups.len()-tier_groups>=budget {break;}
                 let sp=SPECIES[spid];let longest=sp.length[1];
                 if longest>=LARGE && large==0 {continue;}
-                let count=match sp.mode {"bait"=>64,"fry"=>32,"school"=>24,"mill"|"hover"=>16,"forage"=>8,"pair"=>2,"patrol"=>6,_=>1};
+                if sp.mode=="giant" && (giants>0 || rng.next()>0.08) {continue;}
+                let count=match sp.mode {"bait"=>64,"fry"=>32,"school"=>24,"shoal"=>10,"mill"|"hover"=>16,"forage"=>8,"pair"=>2,"patrol"=>6,_=>1};
                 let count=if count>2 {((count as f32*share.sqrt()).round() as usize).max(3)} else {count};
                 if self.fish.len()-tier_start+count>MAX_FISH {continue;}
                 let length=(sp.length[0]+longest)*0.5;
@@ -248,11 +262,11 @@ impl Population {
                 let roam=match sp.mode {
                     "hover"=>0.0,"mill"=>0.4,"bait"=>sp.home_radius*0.3,"lurk"=>sp.home_radius,
                     "pair"=>sp.home_radius*rng.range(0.5,1.0),
-                    "patrol"|"cruise"|"turtle"|"glide"=>sp.home_radius*0.65,
+                    "patrol"|"cruise"|"turtle"|"glide"|"giant"=>sp.home_radius*0.65,
                     _=>sp.home_radius.min(12.0)*0.65,
                 };
                 // Larger fish need open water around them, not just enough depth.
-                let (room,reach)=if longest>=0.3 {(longest*6.0,longest*10.0)} else {(0.5,0.0)};
+                let (room,reach)=if sp.mode=="giant" || longest>=3.0 {(longest*2.5,longest*4.0)}else if longest>=0.3 {(longest*6.0,longest*10.0)} else {(0.5,0.0)};
                 let reach=(roam+spread*1.5+1.0).max(reach);
                 let mut found=None;let mut probes=0;
                 // Prefer the authored depth band; only then consider deeper water.
@@ -262,7 +276,8 @@ impl Population {
                         let p=Vec3::new(h.key.origin[0]+rng.range(self.tile[0],self.tile[1])*h.key.cell,h.key.plane,h.key.origin[1]+rng.range(self.tile[2],self.tile[3])*h.key.cell);
                         let Some((lo,hi))=h.column(p,sp,longest) else{continue};
                         // For open-water species this saturates at DEEP_SWIM_METERS.
-                        let depth=(h.key.plane-lo)/U+if sp.mode=="glide" {0.04}else{0.18+longest*0.35};
+                        // The authored bands start below the surf, so shallow species move out with it.
+                        let depth=(h.key.plane-lo)/U+if sp.mode=="glide" {0.04}else{0.18+longest*0.35}-h.swell;
                         if depth<sp.band[0]||(!deep&&depth>sp.band[1]) {continue;}
                         probes+=1;
                         if probes>24 {break 'search;}
@@ -302,8 +317,9 @@ impl Population {
                     self.fish.push(Fish{length:rng.range(sp.length[0],longest),seed:rng.next()*0.9,
                         spot:[rng.next().sqrt(),rng.angle(),rng.range(-1.0,1.0)],phase:[rng.angle(),rng.angle()],
                         depth:rng.range(sp.depth[0],sp.depth[1]),beat:rng.next(),
-                        drift:Vec3::ZERO,rush:Vec3::ZERO,extra:0.0,heading:Vec3::ZERO,bend:0.0,shown:1.0});
+                        drift:Vec3::ZERO,rush:Vec3::ZERO,extra:0.0,heading:Vec3::ZERO,steering:Default::default(),bend:0.0,shown:1.0});
                 }
+                if sp.mode=="giant" {giants+=1;}
                 self.groups.push(Group{sp:spid,first,end:self.fish.len(),home,shape,deep:deep_water_chance(sp.name)>0.0,
                     // The lowest nearby ray, so that the curve between two rays stays under both.
                     clear:std::array::from_fn(|i|(0..5).map(|k|rays[(i+RAYS+k-2)%RAYS]).fold(f32::INFINITY,f32::min)),
@@ -370,12 +386,12 @@ impl Population {
         let sp=SPECIES[self.groups[g].sp];let f=&self.fish[i];
         time*f64::from(sp.freq[0])+s*f64::from(sp.freq[1]*sp.cruise)+f64::from(f.beat+f.extra)
     }
-    /// Moves a fish away from `scare` and back towards its path. Returns its place on the path and its actual one.
-    pub fn advance(&mut self, g: usize, i: usize, s: f64, dt: f32, scare: &[Vec3], fresh: bool) -> (Vec3,Vec3) {
+    /// Moves a fish away from `scare` and back towards its path. Returns the path position, displaced position and start of an escape burst.
+    pub fn advance(&mut self, g: usize, i: usize, s: f64, dt: f32, scare: &[Vec3], fresh: bool) -> (Vec3,Vec3,bool) {
         let base=self.at(&self.groups[g],&self.fish[i],s);
         let sp=SPECIES[self.groups[g].sp];
         let f=&mut self.fish[i];
-        if fresh {f.drift=Vec3::ZERO;f.rush=Vec3::ZERO;f.heading=Vec3::ZERO;f.bend=0.0;f.shown=1.0;}
+        if fresh {f.drift=Vec3::ZERO;f.rush=Vec3::ZERO;f.heading=Vec3::ZERO;f.steering=Default::default();f.bend=0.0;f.shown=1.0;}
         let scale=f.length*U;let reach=sp.flee*U;
         let mut push=Vec3::ZERO;
         for &eye in scare {
@@ -385,14 +401,17 @@ impl Population {
                 push+=Vec3::new(d.x,d.y*0.4,d.z)*(k*k*12.0+k*3.0)*sp.accel*scale;
             }
         }
-        if push==Vec3::ZERO && f.drift==Vec3::ZERO && f.rush==Vec3::ZERO {return (base,base);}
+        if push==Vec3::ZERO && f.drift==Vec3::ZERO && f.rush==Vec3::ZERO {return (base,base,false);}
+        let threshold = (super::INK_SPEED * scale).powi(2);
+        let starting = push != Vec3::ZERO && f.rush.length_squared() <= threshold;
         f.rush+=(push-f.drift*(CALM*CALM)-f.rush*(2.0*CALM))*dt;
         f.rush=f.rush.clamp_length_max(sp.burst*scale);
         f.drift=(f.drift+f.rush*dt).clamp_length_max(DRIFT*U);
         f.extra+=sp.freq[1]*f.rush.length()/scale*dt;
         if push==Vec3::ZERO && f.drift.length()<0.005*U && f.rush.length()<0.005*U {f.drift=Vec3::ZERO;f.rush=Vec3::ZERO;}
         let f=self.fish[i];
-        (base,self.displaced(g,&f,base))
+        let escape = starting && f.rush.length_squared() > threshold && f.rush.dot(push) > 0.0;
+        (base,self.displaced(g,&f,base),escape)
     }
     /// A fish's path position plus its flight, kept inside the water.
     pub fn displaced(&self, g: usize, f: &Fish, base: Vec3) -> Vec3 {
@@ -430,7 +449,7 @@ mod tests {
             let (x,z)=(i%n,i/n);
             if (2..n-2).contains(&x)&&(2..n-2).contains(&z) {-depth*U} else {f32::NAN}
         }).collect();
-        Population::tiles(Habitat{key:HabitatKey{slot:0,origin:[0.0;2],size:[n,n],cell:U,plane:0.0},bed},server)
+        Population::tiles(Habitat{key:HabitatKey{slot:0,origin:[0.0;2],size:[n,n],cell:U,plane:0.0},bed,swell:0.0},server)
     }
     fn total(tiles: &[Population], density: f32) -> usize { tiles.iter().map(|p|p.enabled_count(density)).sum() }
 
@@ -473,13 +492,13 @@ mod tests {
     fn a_scared_fish_returns_to_the_shared_path() {
         let mut tiles=pool(40,8.0,7);
         let p=&mut tiles[0];
-        let (base,_)=p.advance(0,0,0.0,0.05,&[],true);
+        let (base,_,_)=p.advance(0,0,0.0,0.05,&[],true);
         let eye=base+Vec3::new(0.5*U,0.0,0.0);
         for _ in 0..40 {p.advance(0,0,0.0,0.05,&[eye],false);}
-        let (base,now)=p.advance(0,0,0.0,0.05,&[eye],false);
+        let (base,now,_)=p.advance(0,0,0.0,0.05,&[eye],false);
         assert!(now.distance(base)>0.05*U);
         for _ in 0..1200 {p.advance(0,0,0.0,0.05,&[],false);}
-        let (base,now)=p.advance(0,0,0.0,0.05,&[],false);
+        let (base,now,_)=p.advance(0,0,0.0,0.05,&[],false);
         assert_eq!(base,now);
     }
 }

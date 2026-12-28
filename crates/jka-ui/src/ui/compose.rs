@@ -106,6 +106,7 @@ pub fn build_vertices(
         | OverlayMode::BmodelPicker
         | OverlayMode::MapMods
         | OverlayMode::EmoteRadial
+        | OverlayMode::ForceRadial
         | OverlayMode::StrafeTrails
         | OverlayMode::RaceGhosts
         | OverlayMode::Telemarks
@@ -342,6 +343,9 @@ pub fn build_transient_vertices(
         });
         draw_placed(out, ui, HudElementId::EnemyInfo, width, height, |out| {
             build_enemy_info(out, ui, width, height);
+        });
+        draw_placed(out, ui, HudElementId::Powerups, width, height, |out| {
+            super::hud::powerups::build_powerups(out, ui, width, height);
         });
         // cg_drawScore is snapshot-dependent: keep it in the transient HUD
         // batch so score and team deltas update on score changes without

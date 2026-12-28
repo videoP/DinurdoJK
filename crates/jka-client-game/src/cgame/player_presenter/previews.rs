@@ -156,7 +156,7 @@ impl PlayerPresenter {
     pub fn profile_body_female(&self, info: &crate::cgame::ClientInfo) -> Option<bool> {
         let mut local_info = info.clone();
         local_info.local_body = true;
-        let key = super::player_model_key(&local_info);
+        let key = self.player_model_key(&local_info);
         match self.lookup_model(&key) {
             super::assets::loading::ModelLookup::Ready(model) if model.body_shape_available => Some(model.female),
             _ => None,

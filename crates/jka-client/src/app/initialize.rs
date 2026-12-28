@@ -81,6 +81,7 @@ impl App {
         crate::renderer::set_igpu_ab_mode(video.igpu_ab);
         crate::renderer::set_collision_world_only(video.collision_world);
         crate::renderer::set_shitter_precompute_enabled(video.shitter_precompute);
+        crate::renderer::set_shitter_sort_enabled(video.shitter_sort);
         crate::renderer::set_competitive_ab_mode(video.competitive_ab);
         crate::logging::set_developer_level(video.developer_level);
         crate::logging::set_renderer_verbose_level(video.renderer_verbose);
@@ -353,6 +354,7 @@ impl App {
             profile_model_search: String::new(),
             profile_model_staged: None,
             crosshair_image_textures: HashMap::new(),
+            force_icon_textures: HashMap::new(),
             profile_name_input: presentation.network.name.clone(),
             profile_force_preview_pending: None,
             profile_force_preview_active: None,
@@ -549,6 +551,7 @@ impl App {
             local_server: None,
             map_collision: None,
             fishing: Default::default(),
+            spearfishing: Default::default(),
             fishing_context_keys: Default::default(),
             remote_fishing: Default::default(),
             river_editor: crate::river_authoring::Editor::default(),
@@ -568,6 +571,12 @@ impl App {
             first_person_lightsaber: presentation.first_person_lightsaber,
             saber_trail: presentation.saber_trail,
             speed_trail: presentation.speed_trail,
+            force_protect_style: presentation.force_protect_style,
+            force_absorb_style: presentation.force_absorb_style,
+            always_show_absorb: presentation.always_show_absorb,
+            force_rage_style: presentation.force_rage_style,
+            force_grip_style: presentation.force_grip_style,
+            force_boon_style: presentation.force_boon_style,
             saber_team_colors: presentation.saber_team_colors,
             saber_staff_multi_color: presentation.saber_staff_multi_color,
             team_overlay: presentation.team_overlay,
@@ -579,8 +588,10 @@ impl App {
             draw_score_x: presentation.draw_score_x,
             draw_score_y: presentation.draw_score_y,
             draw_enemy_info: presentation.draw_enemy_info,
+            draw_powerup_icons: presentation.draw_powerup_icons,
             hud_score_shown: None,
             enemy_info_shown: None,
+            powerups_shown: Vec::new(),
             mini_scores_shown: None,
             team_overlay_shown: None,
             jk2_flags_shown: Vec::new(),

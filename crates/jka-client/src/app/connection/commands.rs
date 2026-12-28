@@ -52,6 +52,7 @@ impl App {
         video: &crate::ui::VideoSettings,
         presenter: &mut crate::cgame::player_presenter::PlayerPresenter,
     ) {
+        presenter.set_remote_body_customization(video.remote_body_customization);
         // Two bits per part (female, male). Jiggle has its own solver, so
         // r_physics does not gate it.
         let who: [u8; 3] = std::array::from_fn(|part| (video.jiggle_physics >> (2 * part)) & 3);
@@ -329,10 +330,11 @@ impl App {
         // Explicit weapon selection (including selecting the already-held saber)
         // and saber activation must exit the client-only fishing context first.
         // Do not wait for a weapon ID change or for the remote taunt to expire.
-        if self.fishing.active() && matches!(action,
+        if (self.fishing.active() || self.spearfishing.active()) && matches!(action,
             Some(GameCommand::WeaponNext | GameCommand::WeaponPrev | GameCommand::WeaponLast
                 | GameCommand::WeaponClean | GameCommand::Weapon | GameCommand::Generic(1))) {
-            self.stop_fishing();
+            self.stop_spearfishing();
+            if self.fishing.active() { self.stop_fishing(); }
             self.publish_transient_ui();
         }
         if !self.live_connected() && !local_active { return false; }

@@ -261,6 +261,24 @@ app_cvars! {
         }]
     }
 
+    APP_CG_DRAWPOWERUPICONS {
+        runtime: CvarDef::new("cg_drawPowerUpIcons", "1", "0|1", "Top-right icons of the powerups you hold, such as the Force Boon or Ysalamiri, with the seconds they last.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app: &App| CvarValue::String(u8::from(app.draw_powerup_icons).to_string()), |app, value| {
+            app.draw_powerup_icons = parse_bool(&value.to_string()).ok_or_else(|| "cg_drawPowerUpIcons expects 0 or 1".to_owned())?;
+            app.mark_config_dirty();
+            // The whole HUD: the list of registered icons changes too.
+            app.publish_ui();
+            Ok(())
+        }),
+        config: CvarBinding {
+            load_presentation: Some(|settings, _, value| {
+                settings.draw_powerup_icons = parse_bool(value).unwrap_or(settings.draw_powerup_icons);
+            }),
+            archive: Some((28012, |state| u8::from(state.presentation.draw_powerup_icons).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
     APP_CG_DRAWTEAMOVERLAY {
         runtime: CvarDef::new("cg_drawTeamOverlay", "", "0..6", "Team overlay: 0 off; 1/2 classic, 3/4 alternate, 5/6 compact scalable; even modes omit your own row.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cg_drawteamoverlay(app)), |app, value| App::cvar_set_cg_drawteamoverlay(app, APP_CG_DRAWTEAMOVERLAY.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cg_drawteamoverlay, None),
         config: CvarBinding {

@@ -2,6 +2,7 @@
 //! and sampleable, independently of JKA's linear-depth optical capture.
 
 use crate::shader_host::{self, Stage};
+use crate::under_mirror::{UnderMirror, UnderMirrorPipeline};
 
 const SOURCE: &str = include_str!("scene_copy.slang");
 
@@ -12,6 +13,7 @@ pub struct SceneCopyPipelines {
     layout: wgpu::BindGroupLayout,
     color: wgpu::RenderPipeline,
     depth: wgpu::RenderPipeline,
+    mirror: Option<UnderMirrorPipeline>,
 }
 
 impl SceneCopyPipelines {
@@ -79,7 +81,12 @@ impl SceneCopyPipelines {
         };
         let color = create_pipeline(false);
         let depth = create_pipeline(true);
-        Self { samples, layout, color, depth }
+        Self { samples, layout, color, depth, mirror: None }
+    }
+
+    /// With the underside mirror (`SceneCopy::mirror`), for water the camera can be under.
+    pub fn with_mirror(device: &wgpu::Device, samples: u32) -> Self {
+        Self { mirror: Some(UnderMirrorPipeline::new(device)), ..Self::new(device, samples) }
     }
 }
 
@@ -88,6 +95,8 @@ pub struct SceneCopy {
     pub key: (u32, u32, u32),
     pub color: wgpu::TextureView,
     pub depth: wgpu::TextureView,
+    /// `SceneCopyPipelines::with_mirror`.
+    pub mirror: Option<UnderMirror>,
     pipelines: SceneCopyPipelines,
 }
 
@@ -125,7 +134,9 @@ impl SceneCopy {
             "Blue Water opaque reversed depth copy",
             wgpu::TextureFormat::Depth32Float,
         );
+        let mirror = pipelines.mirror.as_ref().map(|p| UnderMirror::new(device, p, (width, height), &color, &depth));
         Self {
+            mirror,
             key: (width, height, pipelines.samples),
             color,
             depth,

@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
-use super::{bubbles, upwelling, NinjaLavaState, BUBBLE_VENTS};
+use super::{NinjaLavaState, BUBBLE_VENTS};
 use crate::ninja_fire_debug::CM_PER_MAP_UNIT;
 use crate::renderer::TransientLight;
 
@@ -102,6 +102,12 @@ fn half_to_f32(bits: u16) -> f32 {
         31 => if mantissa == 0.0 { sign * f32::INFINITY } else { f32::NAN },
         _ => sign * (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
     }
+}
+
+/// Where the lava tile lies at material time `time`: offset, then repeats per map unit
+/// along render x and against render z.
+pub(in crate::renderer) fn tile_mapping(time: f32) -> [f32; 3] {
+    [(TILE_PAN[0] * time).rem_euclid(1.0), (TILE_PAN[1] * time).rem_euclid(1.0), CM_PER_MAP_UNIT * TILE_UV_PER_CM]
 }
 
 /// The material's tone for a tile texel (idle pawn-trail sim density 1):
@@ -265,7 +271,6 @@ impl NinjaLavaState {
             radial_exponent: None, spot: None, segment: None, blade_segments: None,
         };
         // Bubbles: a warm glow through the rupture, then the fire pop's flash and drain.
-        let bubble_strength = bubbles();
         for index in 0..BUBBLE_VENTS {
             let mut glow = 0.0;
             let mut source = None;
@@ -290,7 +295,7 @@ impl NinjaLavaState {
             }
             let Some((anchor, scale)) = source else { continue; };
             let flicker = 0.88 + 0.12 * (time * 23.0 + index as f32 * 2.1).sin();
-            let intensity = glow * bubble_strength * flicker * BUBBLE_INTENSITY * gain;
+            let intensity = glow * flicker * BUBBLE_INTENSITY * gain;
             if glow > 0.02 && intensity > 0.01 {
                 lights.push(light(anchor + glam::Vec3::Y * (32.0 + 24.0 * scale), [1.0, 0.2, 0.012],
                     300.0 + 300.0 * scale, intensity));
@@ -299,7 +304,7 @@ impl NinjaLavaState {
         let upwell = self.activity[BUBBLE_VENTS];
         if upwell.live {
             let phase = ((self.time - upwell.start) / upwell.duration) as f32;
-            let intensity = UPWELL_INTENSITY * (std::f32::consts::PI * phase.clamp(0.0, 1.0)).sin() * upwelling() * gain;
+            let intensity = UPWELL_INTENSITY * (std::f32::consts::PI * phase.clamp(0.0, 1.0)).sin() * gain;
             if intensity > 0.01 {
                 lights.push(light(upwell.anchor + glam::Vec3::Y * 48.0, [1.0, 0.22, 0.02], 520.0, intensity));
             }

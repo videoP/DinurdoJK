@@ -483,7 +483,12 @@ pub(in crate::ui) fn build_persistent_inventory(
     };
     // The upstream y is inherited from CG_DrawUpperRight's preceding overlays.
     // This HUD currently has an independent right-stack anchor at 80 virtual px.
-    let mut y = 80.0;
+    let mut y = 80.0_f32;
+    // CG_DrawInventory continues below the powerup icons, unless HUD Edit moved those.
+    if !ui.powerups.is_empty() && ui.hud_layout.element(HudElementId::Powerups) == crate::ui::HudLayout::default().element(HudElementId::Powerups) {
+        let icons = crate::ui::hud_stock_rect(HudElementId::Powerups, &HudRectContext::from_snapshot(ui), w, h);
+        y = y.max((icons.y + icons.height) / scale + 8.0);
+    }
     // MVSDK CG_DrawInventory renders the tripmine weapon *before* holdables.
     if inventory.trip_mines > 0 {
         painter.image(JK2_WEAPON_ICONS[12], 0.0, y, 32.0, 32.0, WHITE);

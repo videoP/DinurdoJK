@@ -208,6 +208,13 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::FishingWave(sample)=>self.fishing.accept_wave_sample(sample),
             UserEvent::FishPicked(pick)=>self.accept_fish(pick),
+            UserEvent::MarineCall(event) => {
+                if self.video.ocean_settings.marine_fish > 0.0 {
+                    if let Some(sound) = self.game_session.as_mut().and_then(|s| s.sound_presenter.as_mut()) {
+                        sound.marine_sound(event);
+                    }
+                }
+            }
             UserEvent::Update(event) => {
                 self.handle_update_event(event);
             }
@@ -2444,6 +2451,24 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
 
+        // The Force wheel picks on release of its bind. Left click picks too, so
+        // a wheel opened from the console can still commit; right click cancels.
+        if self.overlay == OverlayMode::ForceRadial {
+            if let WindowEvent::MouseInput { state, button, .. } = &event {
+                let bound = self.mouse_button_bound_to_force_wheel(*button);
+                match state {
+                    ElementState::Released if bound => {
+                        self.release_radial_mouse_binding(*button);
+                        self.commit_force_radial();
+                    }
+                    ElementState::Pressed if !bound && *button == MouseButton::Left => self.commit_force_radial(),
+                    ElementState::Pressed if !bound && *button == MouseButton::Right => self.close_force_radial(),
+                    _ => {}
+                }
+                return;
+            }
+        }
+
         // Developer wheel owns mouse clicks *before* egui/normal game binds.
         // Clicking confirms the current relative-motion selection; releasing
         // the bound mouse button simply dismisses, without performing a tool.
@@ -2776,6 +2801,8 @@ impl ApplicationHandler<UserEvent> for App {
                     self.close_dev_radial();
                 } else if !focused && self.overlay == OverlayMode::EmoteRadial {
                     self.close_emote_radial();
+                } else if !focused && self.overlay == OverlayMode::ForceRadial {
+                    self.close_force_radial();
                 }
                 if !focused {
                     self.console_scroll_drag = None;
@@ -3284,6 +3311,23 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         return;
                     }
+                    OverlayMode::ForceRadial => {
+                        if self.key_bound_to_force_wheel(code) {
+                            if event.state == ElementState::Released {
+                                self.keys.remove(&code);
+                                self.execute_binding_release_from(
+                                    keybinds::bind_key_for_code(code),
+                                    BindKey::Keyboard(code),
+                                );
+                                self.commit_force_radial();
+                            }
+                        } else if code == KeyCode::Escape && event.state == ElementState::Pressed {
+                            if !event.repeat { self.close_force_radial(); }
+                        } else {
+                            self.handle_dev_wheel_gameplay_key(code, event.state, event.repeat);
+                        }
+                        return;
+                    }
                     OverlayMode::DevRadial => {
                         if self.key_bound_to_dev(code) {
                             if event.state == ElementState::Released {
@@ -3547,7 +3591,7 @@ impl App {
             }
             return;
         }
-        if matches!(self.overlay, OverlayMode::DevRadial | OverlayMode::EmoteRadial) {
+        if matches!(self.overlay, OverlayMode::DevRadial | OverlayMode::EmoteRadial | OverlayMode::ForceRadial) {
             if self.window_focused && (self.overlay != OverlayMode::EmoteRadial
                 || !self.emote_radial_search.pinned) {
                 if let DeviceEvent::MouseMotion { delta } = event {

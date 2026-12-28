@@ -115,7 +115,7 @@ pub struct ViewUniform {
     pub forward: [f32; 4],
     /// Screen right in xyz, Fluid Ninja material time in w.
     pub right: [f32; 4],
-    /// Screen up in xyz. In w, 1 = the Source underwater overlay's normal map is bound.
+    /// Screen up in xyz. In w, 1 = Tidewater underwater effects (0 = the vanilla tint, no medium).
     pub up: [f32; 4],
     pub distortion: [f32; 4],
     pub sun_direction: [f32; 4],
@@ -127,8 +127,9 @@ pub struct ViewUniform {
     pub material_lod: [f32; 4],
     /// x = live Fluid Ninja material diagnostic selection.
     pub ninja_debug: [u32; 4],
-    /// Tidewater medium per metre (rgb), from the ocean's settings.
+    /// Tidewater medium per metre (rgb), from the ocean's settings. In w: the underwater shimmer's strength.
     pub tidewater_absorption: [f32; 4],
+    /// In w: centimetres where the shimmer is full (0 = everywhere).
     pub tidewater_scattering: [f32; 4],
 }
 
@@ -212,7 +213,7 @@ pub struct RiverSurface {
     fused: bool,
     submerged: Option<wgpu::RenderPipeline>,
     submerged_key: Option<(wgpu::TextureFormat, u32, wgpu::TextureFormat)>,
-    /// Source underwater overlay normals (group 5 of the submerged pass; a 1x1 stand-in until loaded).
+    /// Underwater shimmer normals (group 5 of the submerged pass; a 1x1 stand-in until loaded).
     overlay_layout: wgpu::BindGroupLayout,
     overlay_group: wgpu::BindGroup,
     overlay_ready: bool,
@@ -371,7 +372,7 @@ impl RiverSurface {
             ],
         });
         let overlay_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("river Source underwater overlay"),
+            label: Some("river underwater shimmer"),
             entries: &[entry(8, wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 view_dimension: wgpu::TextureViewDimension::D2Array,
@@ -967,12 +968,12 @@ impl RiverSurface {
                 .is_some_and(|(key, _)| *key == (format, samples))
     }
 
-    /// True once the overlay's normal map is bound (`ViewUniform::up` w).
+    /// True once the shimmer's normal map is bound.
     pub fn overlay_ready(&self) -> bool {
         self.overlay_ready
     }
 
-    /// The coast normal array of the lakes' Source underwater overlay.
+    /// The lakes' water normal array, which the underwater shimmer scrolls.
     pub fn set_overlay_normals(&mut self, device: &wgpu::Device, normals: &wgpu::TextureView) {
         self.overlay_group = overlay_group(device, &self.overlay_layout, normals);
         self.overlay_ready = true;
@@ -1374,7 +1375,7 @@ impl RiverSurface {
 
 fn overlay_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, normals: &wgpu::TextureView) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("river Source underwater overlay"),
+        label: Some("river underwater shimmer"),
         layout,
         entries: &[wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(normals) }],
     })

@@ -46,14 +46,14 @@ pub mod ninja_coast_wave_clipmap;
 pub mod ninja_coast_whitewater;
 pub mod ninja_coast_dump;
 pub mod ninja_vortex;
-pub mod source_underwater;
+pub mod water_medium;
 pub use ninja_ocean::{Assets as NinjaOceanAssets, Authority as NinjaOceanAuthority};
 pub use ninja_vortex::Assets as NinjaVortexAssets;
 pub mod upstream_coast;
 pub mod lake_noise;
 pub mod lakes;
 pub mod tidewater;
-pub use tidewater::{TidewaterLighting, TidewaterHookParams, AB_SHORE_NO_RIBBON, AB_SHORE_NO_SPRAY};
+pub use tidewater::{DiveLampParams, ReefLightParams, TidewaterLighting, TidewaterHookParams, AB_SHORE_NO_RIBBON, AB_SHORE_NO_SPRAY};
 
 /// Tidewater ShoreBreak GPU phases, timed by the renderer's profiler
 /// (`r_gpuTimings 1`, printed by `r_perfTrace 1` as `[JKA SHORE PERF]`).
@@ -69,6 +69,8 @@ pub mod wake_foam;
 pub use lakes::LakeSettings;
 pub use tidewater::TidewaterSettings;
 pub use tidewater::HazeInput;
+pub use tidewater::fish_shadow::{sun_slope, DecalMap, FishShadowWindow, DECAL_FORMAT};
+pub use tidewater::fish_shadow::{CORAL_SPAN_M, FORMAT as FISH_SHADOW_FORMAT};
 pub mod sky_extend;
 pub mod volume;
 pub mod footprint_index;
@@ -1031,9 +1033,13 @@ pub struct OceanSettings {
     pub backend: u8,
     pub lake: LakeSettings,
     pub tidewater: TidewaterSettings,
-    /// Cosmetic procedural marine life, independent of the promoted ocean model:
+    /// Authored wildlife in BSP water, independent of the water renderer.
     /// 0 off, else the persistent school population multiplier (1 = original).
     pub marine_fish: f32,
+    /// r_marineFishShadows: the fish shade the surfaces and light shafts under Tidewater water.
+    pub marine_fish_shadows: bool,
+    /// r_reefShadows: the corals shade the surfaces and light shafts under Tidewater water.
+    pub reef_shadows: bool,
     /// Sunlight mirrored by BSP water onto the geometry and models above it
     /// (r_waterReflectedLight). 0 off, 1 = water's physical reflectance.
     pub reflected_light: f32,
@@ -1138,6 +1144,8 @@ pub struct OceanSettings {
     /// 0 native, 1 native FFT, 2 off, 3 wave curvature, 4 procedural animated.
     pub hybrid_caustics_mode: u8,
     pub hybrid_underwater_mode: u8,
+    /// `water_medium::VANILLA` or `TIDEWATER`: the view under every water but Hybrid, stock water included.
+    pub underwater_effects: u8,
     pub hybrid_ssr: bool,
     /// Hybrid quality: 0 original; 1 optimized honoring SSR; 2 optimized sky-only.
     /// 0 original; 1 compact; 2 compact without SSR; 3 adaptive compact with fine ripples and cheap glints.
@@ -1273,6 +1281,8 @@ impl Default for OceanSettings {
             lake: LakeSettings::default(),
             tidewater: TidewaterSettings::default(),
             marine_fish: 0.0,
+            marine_fish_shadows: true,
+            reef_shadows: true,
             reflected_light: 1.0,
             reflected_light_reach: 20.0,
             tidewater_authored: None,
@@ -1317,6 +1327,7 @@ impl Default for OceanSettings {
             hybrid_procedural_scale: 1.0,
             hybrid_procedural_speed: 1.0,
             hybrid_underwater_mode: 0,
+            underwater_effects: water_medium::TIDEWATER,
             hybrid_ssr: false,
             hybrid_material: 1,
             ninja_preset: 1,
@@ -1394,12 +1405,13 @@ impl OceanSettings {
 
     pub fn underwater_cull_distance_for_medium(self, tidewater_ready: bool) -> f32 {
         match self.backend {
+            // The vanilla tint hides nothing. (Not 0: that would leave the above-water depth cut.)
+            3 | 4 if self.underwater_effects == water_medium::VANILLA => f32::INFINITY,
             // Single underwater view path, unlike the doubled surface path below.
             // Same conservative 2x scene brightness and 0.2% cutoff as surface_cull_depth.
             4 if tidewater_ready =>
                 (2.0f32 / 0.002).ln() / tidewater::min_extinction(&self) * OCEAN_UNITS_PER_METER,
-            // Source underwater: radial distance where its fog passes 99.8%.
-            3 => source_underwater::Fog::of(&self.lake).cull_distance(),
+            3 => water_medium::lake_cull_distance(&self.lake),
             // Blue Water's medium also below a Ninja surface, not that surface's
             // above-water transmission depth.
             2 => self.blue_water_optics.absorption_cull_distance_units(),
@@ -1510,7 +1522,7 @@ impl OceanSettings {
     /// fields at the render boundary.
     pub fn resolved_for_gpu(mut self) -> Self {
         if self.backend == 3 {
-            // Lakes retain flat-plane classification and have their own underwater pass.
+            // Lakes retain flat-plane classification; `water_medium` draws the view below them.
             self.blue_water_caustics_mode = 2;
             self.blue_water_underwater_mode = 2;
             self.blue_water_adapter = false;
@@ -1533,6 +1545,10 @@ impl OceanSettings {
             self.spindrift = 0;
             self.interaction = false;
             self.optics.caustics = 0.0;
+            if self.underwater_effects == water_medium::VANILLA {
+                // No waterline or medium below it, no marine snow, no wet lens.
+                self.tidewater.ab |= tidewater::AB_NO_WATERLINE | tidewater::AB_NO_SNOW | tidewater::AB_NO_LENS;
+            }
         } else if self.backend == 2 {
             self.blue_water_refraction_mode = self.hybrid_refraction_mode;
             self.blue_water_caustics_mode = self.hybrid_caustics_mode;
@@ -1653,6 +1669,7 @@ impl OceanSettings {
         self.blue_water_caustics_mode = self.blue_water_caustics_mode.min(4);
         self.blue_water_underwater_mode = self.blue_water_underwater_mode.min(3);
         self.hybrid_underwater_mode = self.hybrid_underwater_mode.min(3);
+        self.underwater_effects = self.underwater_effects.min(water_medium::TIDEWATER);
         self.hybrid_caustics_mode = self.hybrid_caustics_mode.min(4);
         self.hybrid_refraction_mode = self.hybrid_refraction_mode.min(2);
         fn bounded(v: f32, fallback: f32, min: f32, max: f32) -> f32 {
@@ -1790,6 +1807,13 @@ pub struct OceanGpu {
     tidewater: Option<tidewater::TidewaterRenderer>,
     /// Target (samples, format) whose Tidewater compile failed: authored water stays.
     tidewater_failed: Option<(u32, wgpu::TextureFormat)>,
+    /// This frame's dive lamps for every receiver under Tidewater water; set before the prepare.
+    pub tidewater_lamps: DiveLampParams,
+    /// This frame's runtime dynamic lights for the corals and the fish; none with dynamic lights off.
+    pub tidewater_lights: ReefLightParams,
+    /// Dynamic lights are off: the underwater composite brightens the picture with the lamps instead
+    /// and no receiver shades them.
+    pub tidewater_lamp_overlay: bool,
     /// Ponlai's low-sun sky lift for the Ponlai sea's reflection band (1 for none).
     pub tidewater_sky_lift: f32,
     /// The Ponlai sea's haze volumes and composite parameters (renderer ponlai_relight SEA_HAZE_PARAMS).
@@ -1950,7 +1974,7 @@ impl OceanGpu {
         let render_bind_group = Self::create_render_bind_group(
             device, render_layout, &normal_view, &render_sampler, &render_buffer);
         Self {
-            blue_water, lakes: None, tidewater: None, tidewater_failed: None,
+            blue_water, lakes: None, tidewater: None, tidewater_failed: None, tidewater_lamps: bytemuck::Zeroable::zeroed(), tidewater_lights: bytemuck::Zeroable::zeroed(), tidewater_lamp_overlay: false,
             tidewater_sky_lift: 1.0, tidewater_haze: None,
             water_grade: blue_water_gpu::water_grade::WaterGrade::new(device),
             lake_normal: lake_normal.clone(), source_water_normal: None,

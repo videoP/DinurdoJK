@@ -34,7 +34,7 @@ from scipy.spatial import cKDTree
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ocean" / "reef"))
 import import_corals as bc  # noqa: E402
 
-FISH = 24
+FISH = 23  # The final reef model (ocean sunfish) is now supplied by pelagic.bin.
 LODS = 4
 FRAMES = 160        # per 6.67 s loop: 24 Hz, interpolated in the shader
 LOOP_EASE = 24      # samples at twice that rate

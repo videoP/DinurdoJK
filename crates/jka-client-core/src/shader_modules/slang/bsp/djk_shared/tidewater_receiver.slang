@@ -16,6 +16,8 @@ namespace tw_receiver {
 [[vk::binding(29, 3)]] SamplerState smpLinearRepeat;
 [[vk::binding(30, 3)]] SamplerState smpLinearClamp;
 [[vk::binding(31, 3)]] SamplerState smpAnisoRepeat;
+[[vk::binding(39, 3)]] Texture2D<float4> fishShadowMap;
+[[vk::binding(40, 3)]] Texture2D<float4> coralShadowMap;
 #include "tidewater_shared/tw_receiver_host.slang"
 #undef TW_HOST_UNIFORM
 #undef TW_HOST_SET
@@ -24,4 +26,5 @@ namespace tw_receiver {
 void twPrepare(float3 p) { if (ENABLE_TIDEWATER_LIGHTING) tw_receiver::twSetUnderwaterDerivatives(tw_receiver::positionMetres(p)); }
 float3 twDirect(float3 p,float3 n) { if (!ENABLE_TIDEWATER_LIGHTING) return float3(1.0); return tw_receiver::direct(p,n); }
 float3 twAmbient(float3 p,float3 n) { if (!ENABLE_TIDEWATER_LIGHTING) return float3(1.0); return tw_receiver::ambient(p,n); }
+float3 twLamp(float3 p,float3 n) { if (!ENABLE_TIDEWATER_LIGHTING) return float3(0.0); return tw_receiver::lamp(p,n); }
 float3 twShadow(float3 p,float3 n,float2 pixel) { if (!ENABLE_TIDEWATER_LIGHTING) return p; return tw_receiver::shadowPosition(p,n,pixel); }

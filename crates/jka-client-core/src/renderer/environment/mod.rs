@@ -6,6 +6,7 @@ pub mod clouds;
 pub mod fog;
 pub mod snow;
 pub mod surface_sprites;
+pub mod underwater;
 pub mod water;
 pub mod weather;
 

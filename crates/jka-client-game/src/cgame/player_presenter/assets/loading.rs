@@ -9,13 +9,14 @@ use crate::cgame::player_presenter::source_player::{
 };
 use crate::cgame::player_presenter::{
     asset_jobs, build_lod_gpu_meshes, BodyBake, materials, openjk_default_gla, parse_gla,
-    player_model_key, static_model_key, AlphaGen, Arc, AssetPriority, AssetRegistry, AssetSearchPath,
+    static_model_key, AlphaGen, Arc, AssetPriority, AssetRegistry, AssetSearchPath,
     AssetSource, AssetState,BTreeMap, DynamicModelAlphaMode, GlaAnimation, HashMap, JiggleProfile, JiggleRemeshTuning,
     Mutex, OnceLock, PlayerModelAsset, PlayerPresenter, PlayerSurfaceAsset, Requested,
     ResolvedMaterial, ResolvedStage, RgbGen, SaberDefinition, SaberModelAsset, Shader,
     SurfaceOverlay, TcGen, TcMod, TextureData, Textures, Vec3, Wave, WaveFunc, ASSET_PENDING,
     MAX_GLA_BYTES, MAX_GLM_BYTES, MAX_SKIN_BYTES, OPENJK_DEFAULT_GLA_NAME,
 };
+use crate::ui::settings::video::RemoteBodyCustomization;
 
 /// OpenJK Ghoul2 `RenderSurfaces` checks skin entries in file order and uses
 /// the first matching shader. `collect::<HashMap<_, _>>()` instead kept the
@@ -1085,19 +1086,21 @@ fn surface_flags_with_overrides(name: &str, flags: u32, overrides: &[SurfOverrid
 
 /// Every whole-body slider, before anything is fitted to the model. Returns the
 /// moved joints when height or age changed. A failure keeps the authored body.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::cgame::player_presenter) fn shape_body(
     glm: &mut jka_assets::ghoul2::GlmModel,
     gla: &GlaAnimation,
     female: bool,
     tuning: JiggleRemeshTuning,
     native_pivots: Option<&[[f32; 3]]>,
+    face: jka_assets::body_shape::procedural::FaceSource,
     visible: &dyn Fn(usize) -> bool,
     label: &str,
 ) -> Option<Vec<[f32; 3]>> {
     if tuning.body_shape.is_neutral() {
         return None;
     }
-    jka_assets::body_shape::procedural::apply(glm, gla, female, tuning.body_shape, native_pivots, visible)
+    jka_assets::body_shape::procedural::apply(glm, gla, female, tuning.body_shape, native_pivots, face, visible)
         .unwrap_or_else(|error| {
             println!("PLAYER BODY SHAPE WARNING: {label}: {error}");
             None
@@ -1199,9 +1202,18 @@ fn build_character_model(
     let visible = |surface: usize| visible.get(surface).copied().unwrap_or(false);
     let mut glm = glm;
     let body_shape_available = jka_assets::body_shape::procedural::supports(&glm, &gla, None);
+    // Belly refinement appends vertices. Preserve the authored sample density
+    // for the chest and hip fit, while still using the shaped positions.
+    let mut authored_counts = Vec::new();
     let body_shape_pivots = if body_shape_available {
-        jka_assets::body_shape::procedural::refine_belly(Arc::make_mut(&mut glm), &gla, None, jiggle_remesh.body_shape);
-        shape_body(Arc::make_mut(&mut glm), &gla, female, jiggle_remesh, None, &visible, &model_qpath).map(Arc::new)
+        if jiggle_remesh.body_shape.clamped().belly > 0.0 {
+            authored_counts = glm.lods[0].surfaces.iter().map(|s| s.vertices.len()).collect();
+            jka_assets::body_shape::procedural::refine_belly(Arc::make_mut(&mut glm), &gla, None, jiggle_remesh.body_shape);
+        }
+        shape_body(
+            Arc::make_mut(&mut glm), &gla, female, jiggle_remesh, None,
+            jka_assets::body_shape::procedural::FaceSource::Skeleton, &visible, &model_qpath,
+        ).map(Arc::new)
     } else { None };
     let body_shape_binding = body_shape_pivots.as_deref().map(|p| {
         jka_assets::body_shape::BodyShapeBinding::new(&gla, None, p).map(Arc::new)
@@ -1278,8 +1290,9 @@ fn build_character_model(
     }
 
     let jiggle = if humanoid && !jiggle_remesh.body_shape.is_young() {
-        match JiggleProfile::auto_humanoid(
+        match JiggleProfile::auto_refined_humanoid(
             &glm, &gla, body_shape_pivots.as_deref().map(Vec::as_slice), jiggle_remesh.body_shape.stomach_softness(),
+            &authored_counts,
         ) {
             Ok(Some(profile)) => {
                 devprintln!(
@@ -1737,6 +1750,42 @@ fn collect_gameplay_glm_media(surfaces: &[PlayerSurfaceAsset], textures: &mut Ve
 }
 
 impl PlayerPresenter {
+    pub fn set_remote_body_customization(&mut self, mode: RemoteBodyCustomization) {
+        self.remote_body_customization = mode;
+    }
+
+    fn player_body_tuning(&self, info: &crate::cgame::ClientInfo) -> JiggleRemeshTuning {
+        if info.local_body {
+            return self.jiggle_remesh;
+        }
+        let Some(wire) = info.body_wire else { return JiggleRemeshTuning::default() };
+        match self.remote_body_customization {
+            RemoteBodyCustomization::Off => JiggleRemeshTuning::default(),
+            RemoteBodyCustomization::AllExceptHeight => {
+                let mut tuning = wire.to_tuning();
+                tuning.body_shape.height = jka_assets::body_shape::BodyShapeParams::default().height;
+                tuning
+            }
+            RemoteBodyCustomization::All => wire.to_tuning(),
+        }
+    }
+
+    /// Include the effective body in the cache key so async completions are
+    /// only reused for the same geometry after a viewer setting changes.
+    pub(in crate::cgame::player_presenter) fn player_model_key(
+        &self,
+        info: &crate::cgame::ClientInfo,
+    ) -> String {
+        let base = format!("{}|{}", info.model_qpath(), info.skin_qpath()).to_ascii_lowercase();
+        if info.local_body {
+            format!("{base}|body_local")
+        } else if let Some(body) = self.player_body_tuning(info).fingerprint() {
+            format!("{base}|body_v2_{body:016x}")
+        } else {
+            format!("{base}|body_default")
+        }
+    }
+
     pub(in crate::cgame::player_presenter) fn load_model(
         &mut self,
         info: &crate::cgame::ClientInfo,
@@ -1826,7 +1875,7 @@ impl PlayerPresenter {
         &mut self,
         info: &crate::cgame::ClientInfo,
     ) -> Result<Arc<PlayerModelAsset>, String> {
-        let key = player_model_key(info);
+        let key = self.player_model_key(info);
         match self.lookup_model(&key) {
             ModelLookup::Ready(model) => return Ok(model),
             ModelLookup::Failed(error) => return Err(error),
@@ -1835,7 +1884,13 @@ impl PlayerPresenter {
             ModelLookup::Pending | ModelLookup::Missing => {}
         }
 
-        let result = self.load_model_uncached(info, key.clone());
+        let jiggle_remesh = self.player_body_tuning(info);
+        let result = build_player_model(
+            &mut SyncModelSource { presenter: self },
+            info,
+            key.clone(),
+            jiggle_remesh,
+        );
         match result {
             Ok(model) => {
                 let model = Arc::new(model);
@@ -1848,22 +1903,6 @@ impl PlayerPresenter {
                 Err(error)
             }
         }
-    }
-
-    pub(in crate::cgame::player_presenter) fn load_model_uncached(
-        &mut self,
-        info: &crate::cgame::ClientInfo,
-        key: String,
-    ) -> Result<PlayerModelAsset, String> {
-        let jiggle_remesh = if info.local_body { self.jiggle_remesh }
-            else { info.body_wire.as_ref().map_or_else(JiggleRemeshTuning::default,
-                crate::profile_wire::BodyWire::to_tuning) };
-        build_player_model(
-            &mut SyncModelSource { presenter: self },
-            info,
-            key,
-            jiggle_remesh,
-        )
     }
 
     pub(in crate::cgame::player_presenter) fn lookup_model(&self, key: &str) -> ModelLookup {
@@ -1899,9 +1938,7 @@ impl PlayerPresenter {
         let shared = Arc::clone(&self.load_shared);
         let job_info = info.clone();
         let job_key = key.to_owned();
-        let jiggle_remesh = if info.local_body { self.jiggle_remesh }
-            else { info.body_wire.as_ref().map_or_else(JiggleRemeshTuning::default,
-                crate::profile_wire::BodyWire::to_tuning) };
+        let jiggle_remesh = self.player_body_tuning(info);
         let requested = self
             .async_models
             .request(key, AssetPriority::High, move || {
@@ -2004,7 +2041,7 @@ impl PlayerPresenter {
         }
         for name in ["kyle", "jan"] {
             let info = crate::cgame::ClientInfo::solo_model(name);
-            let key = player_model_key(&info);
+            let key = self.player_model_key(&info);
             self.request_player_model(&info, &key);
         }
     }
@@ -2018,13 +2055,13 @@ impl PlayerPresenter {
         &mut self,
         info: &crate::cgame::ClientInfo,
     ) -> ModelResolution {
-        let key = player_model_key(info);
+        let key = self.player_model_key(info);
         let fallback = info.missing_model_fallback();
         match self.request_player_model(info, &key) {
             ModelLookup::Ready(model) => return ModelResolution::Ready(model),
             ModelLookup::Failed(primary_error) => {
                 // CG_LoadClientInfo failure policy: same as the synchronous path.
-                let fallback_key = player_model_key(&fallback);
+                let fallback_key = self.player_model_key(&fallback);
                 return match self.request_player_model(&fallback, &fallback_key) {
                     ModelLookup::Ready(model) => ModelResolution::Ready(model),
                     ModelLookup::Failed(fallback_error) => ModelResolution::Failed(format!(
@@ -2041,7 +2078,7 @@ impl PlayerPresenter {
         // never queue extra loads on behalf of a model that is merely pending.
         let plain = crate::cgame::ClientInfo::solo_model(if info.female { "jan" } else { "kyle" });
         for candidate in [&fallback, &plain] {
-            let candidate_key = player_model_key(candidate);
+            let candidate_key = self.player_model_key(candidate);
             if candidate_key == key {
                 continue;
             }
@@ -2156,7 +2193,7 @@ impl PlayerPresenter {
                 game, client, siege, forced, viewer.as_ref()) else { continue; };
             self.normalize_team_skin(&mut info);
             info.local_body = local_body_owner == Some(client);
-            self.request_player_model(&info, &player_model_key(&info));
+            self.request_player_model(&info, &self.player_model_key(&info));
             requests.push(GameplayModelRequest::Player(Box::new(info)));
         }
         for configured in characters {
@@ -2181,11 +2218,11 @@ impl PlayerPresenter {
         self.poll_asset_completions();
         let mut fallbacks = Vec::new();
         requests.retain(|request| match request {
-            GameplayModelRequest::Player(info) => match self.lookup_model(&player_model_key(info)) {
+            GameplayModelRequest::Player(info) => match self.lookup_model(&self.player_model_key(info)) {
                 ModelLookup::Ready(model) => { collect_gameplay_glm_media(&model.surfaces, textures, modes); false }
                 ModelLookup::Failed(_) => {
                     let fallback = info.missing_model_fallback();
-                    if player_model_key(&fallback) != player_model_key(info) { fallbacks.push(fallback); }
+                    if self.player_model_key(&fallback) != self.player_model_key(info) { fallbacks.push(fallback); }
                     false
                 }
                 ModelLookup::Pending => true,
@@ -2204,7 +2241,7 @@ impl PlayerPresenter {
             }
         });
         for info in fallbacks {
-            self.request_player_model(&info, &player_model_key(&info));
+            self.request_player_model(&info, &self.player_model_key(&info));
             requests.push(GameplayModelRequest::Player(Box::new(info)));
         }
     }

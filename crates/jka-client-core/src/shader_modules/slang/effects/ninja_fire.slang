@@ -168,6 +168,14 @@ let ray = in_vertex.world - flame.eye_time.xyz;
     let raw = ninja_flame_shade(in_vertex.uv, flame.eye_time.w, gap_cm);
     let shaded = float4(raw.rgb, raw.a * flame_window_fade(in_vertex.uv));
     if ((occlude && behind < length(ray))) { discard; }
+    // Bloodlust keeps the Burning Man flow and depth fade. Compress the
+    // brightest filaments so the red stays saturated through the bloom pass.
+    if (flame.airflow.z > 0.0) {
+        let beat = flame.airflow.z;
+        let heat = shaded.r / (shaded.r + 3.5);
+        let crimson = lerp(float3(0.14, 0.001, 0.012), float3(2.8, 0.018, 0.045), heat * heat);
+        return float4(crimson * (0.60 + 0.55 * beat), shaded.a * (0.78 * beat));
+    }
     let exposure = flame.airflow.x;
     let recovery = flame.airflow.y;
     if ((exposure == 0.0 && recovery == 0.0)) {

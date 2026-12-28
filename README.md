@@ -151,4 +151,10 @@ DinurdoJK uses code and technical references from OpenJK, TaystJK, jaPRO, JK2MV,
 
 Body shape sliders use Antonia Polygon by Olaf Delgado-Friedrichs and contributors (CC BY 3.0, modified) and Vitruvian by Sean Buckley and Olaf Delgado-Friedrichs (CC0). The younger end of the Age slider uses proportions and surface offsets derived from Vitruvian's [Age_Baby morph](https://github.com/Upliner/CharMorph-Vitruvian/blob/c252d1fc7f00ba59d87b66b3d32fa3471fc6ee44/morphs/L2/Age_Baby.npy).
 
+The eight facial controls use [Antonia's morphs](https://github.com/Upliner/CharMorph-Antonia) projected onto a 2 mm grid and aligned to the eye and lip joints of the game model. Choose **Face** in Profile or click the head to zoom in. Choose **Body** to return to the full figure.
+
+Shoulder width, ribcage width, arm and calf thickness, hand size and foot size use [Vitruvian's frame and limb morphs](https://github.com/Upliner/CharMorph-Vitruvian/tree/c252d1fc7f00ba59d87b66b3d32fa3471fc6ee44/morphs/L2). The bake separates hand and foot scaling from local surface changes so the game can move the joints with the mesh.
+
+The spear gun is [Speargun ( with Arms )](https://sketchfab.com/3d-models/speargun-with-arms-b5654f3b36d143349eb92e513707172c) by frkndgr (CC BY 4.0, modified: arms removed, converted to MD3).
+
 AI-assisted development is used extensively throughout the project.

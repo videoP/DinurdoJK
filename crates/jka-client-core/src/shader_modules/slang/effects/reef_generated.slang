@@ -8,10 +8,7 @@ struct Frame {
     float4 eye_time;
     float4 sun;
     float4 sun_color;
-    float4 wind;
-    float4 lamp_pos[4];
-    float4 lamp_dir[4];
-    float4 lamp_color[4];
+    float4 wind; // render height in pixels, 1 = 8-bit scene target
 };
 
 struct Out {
@@ -20,6 +17,10 @@ struct Out {
     [[vk::location(1)]] float3 normal : TEXCOORD1;
     [[vk::location(2)]] float4 data : TEXCOORD2;
     [[vk::location(3)]] nointerpolation float fade : TEXCOORD3;
+    // reef_tw::StillLight
+    [[vk::location(4)]] float4 lightAt : TEXCOORD4;
+    [[vk::location(5)]] float4 lightDirect : TEXCOORD5;
+    [[vk::location(6)]] float3 lightAmbient : TEXCOORD6;
 };
 
 struct OutR {
@@ -44,7 +45,13 @@ struct OutI {
     [[vk::location(9)]] nointerpolation float3 n0 : TEXCOORD9;
     [[vk::location(10)]] nointerpolation float3 n1 : TEXCOORD10;
     [[vk::location(11)]] nointerpolation float3 n2 : TEXCOORD11;
+    // reef_tw::StillLight
+    [[vk::location(12)]] float4 lightAt : TEXCOORD12;
+    [[vk::location(13)]] float4 lightDirect : TEXCOORD13;
+    [[vk::location(14)]] float3 lightAmbient : TEXCOORD14;
 };
+
+reef_tw::StillLight djk_make_light(float4 at, float4 direct, float3 ambient) { reef_tw::StillLight r; r.at = at; r.direct = direct; r.ambient = ambient; return r; }
 
 struct ImpCard {
     float4 lo;
@@ -105,11 +112,11 @@ bool fadedOut(float2 pixel, float fade);
 
 Out place(float3 pos, float3 normal, float4 data, float4 origin_scale, float4 q, float4 stretch_flex);
 
-float3 diveLamp(float3 P, float3 N);
+float3 reefRolloff(float3 c);
 
-float4 lit(float3 c, float3 N, float3 thin, float ao, float3 world);
+float4 lit(float3 c, float3 N, float3 thin, float ao, float3 world, float3 direct, float3 ambient);
 
-float4 coralShade(float4 D, float3 N, float3 world, float2 uvDx, float2 uvDy, float3 dPx, float3 dPy, bool front, bool masked, float3 direct, float3 ambient);
+float3 coralShade(float4 s0, float4 D, float3 N, float3 world, float2 uvDx, float2 uvDy, float3 dPx, float3 dPy, bool front, bool masked, float3 direct, float3 ambient);
 
 float3 coralGlow(float4 D, float2 uvDx, float2 uvDy);
 
@@ -164,8 +171,11 @@ return fade > 0.0 && frac( 52.9829189 * frac( dot( pixel, float2( 0.06711056, 0.
 
 
 [shader("vertex")]
-Out vs([[vk::location(0)]] float3 pos : TEXCOORD0, [[vk::location(1)]] float3 normal : TEXCOORD1, [[vk::location(2)]] float4 data : TEXCOORD2, [[vk::location(3)]] float4 origin_scale : TEXCOORD3, [[vk::location(4)]] float4 q : TEXCOORD4, [[vk::location(5)]] float4 colors_info : TEXCOORD5, [[vk::location(6)]] float4 stretch_flex : TEXCOORD6) {
-return place( pos, normal, data, origin_scale, q, stretch_flex );
+Out vs([[vk::location(0)]] float3 pos : TEXCOORD0, [[vk::location(1)]] float3 normal : TEXCOORD1, [[vk::location(2)]] float4 data : TEXCOORD2, [[vk::location(3)]] float4 origin_scale : TEXCOORD3, [[vk::location(4)]] float4 q : TEXCOORD4, [[vk::location(5)]] float4 colors_info : TEXCOORD5, [[vk::location(6)]] float4 stretch_flex : TEXCOORD6, [[vk::location(7)]] float4 map_ambient : TEXCOORD7) {
+Out o = place( pos, normal, data, origin_scale, q, stretch_flex );
+ let light = reef_tw::stillLight( o.world * 40.0 );
+ o.lightAt = light.at; o.lightDirect = light.direct; o.lightAmbient = light.ambient * map_ambient.rgb;
+ return o;
 }
 
 
@@ -186,39 +196,27 @@ return float4(1.0, 0.75, 0.12, 1.0);
 }
 
 
-float3 diveLamp(float3 P, float3 N) {
-var sum=float3(0.0);
- for (var i=0u; i<4u; i=i+1u) {
-  let at=frame.lamp_pos[i]; let aim=frame.lamp_dir[i]; let torch=frame.lamp_color[i];
-  if ((at.w <= 0.0)) { break; }
-  let d=at.xyz-P; let dist=max(length(d),1e-4); let L=d/dist;
-  let x=dist/at.w;
-  let cone=smoothstep(aim.w,torch.w,dot(-L,aim.xyz));
-  sum+=torch.rgb*(max(dot(N,L),0.0)*cone*exp(-3.0*x*x));
- }
- return sum;
+float3 reefRolloff(float3 c) {
+if (frame.wind.y > 0.5) { return reef_tw::twHighlightRolloff(c); }
+ return c;
 }
 
 
-float4 lit(float3 c, float3 N, float3 thin, float ao, float3 world) {
+// ambient: the map's light where the coral stands, dimmed by the water and by what shades the point.
+float4 lit(float3 c, float3 N, float3 thin, float ao, float3 world, float3 direct, float3 ambient) {
 let diffuse=max(dot(N,frame.sun.xyz),0.0);
- let lamp=c*diveLamp(world,N);
- let directMod=reefDirect(world*40.0,N);
- let ambientMod=reefAmbient(world*40.0,N);
- return float4(max(c*(0.28+0.22*ao)*ambientMod+ (c*diffuse+thin)*frame.sun_color.rgb*frame.sun.w*directMod+lamp,float3(0.0)),1.0);
+ let lamp=c*reef_tw::lamp(world*40.0,N);
+ return float4(max(c*(0.56+0.44*ao)*ambient+ (c*diffuse+thin)*frame.sun_color.rgb*frame.sun.w*direct+lamp,float3(0.0)),1.0);
 }
 
 
-float4 coralShade(float4 D, float3 N, float3 world, float2 uvDx, float2 uvDy, float3 dPx, float3 dPy, bool front, bool masked, float3 direct, float3 ambient) {
+// s0: the albedo map at D
+float3 coralShade(float4 s0, float4 D, float3 N, float3 world, float2 uvDx, float2 uvDy, float3 dPx, float3 dPy, bool front, bool masked, float3 direct, float3 ambient) {
 let layer = int( D.x + 0.5 );
- let s0 = textureSampleGrad( coralAlbedo, smpCoral, D.zw, layer, uvDx, uvDy );
  let pbr = frame.sun_color.w > 0.5;
- 
- let cut = djk_select( 1.0, s0.a, masked );
  let metal = djk_select( s0.a, 0.0, masked );
  if (( !pbr )) {
-  let c = lit( s0.rgb * lerp( 0.6, 1.0, D.y ), N, float3( 0.0 ), D.y, world );
-  return float4( c.rgb, cut );
+  return reefRolloff( lit( s0.rgb * lerp( 0.6, 1.0, D.y ), N, float3( 0.0 ), D.y, world, direct, ambient ).rgb );
  }
  let nxy = textureSampleGrad( coralNormal, smpCoral, D.zw, layer, uvDx, uvDy ).xy * 2.0 - 1.0;
  let mtl = textureSampleGrad( coralMaterial, smpCoral, D.zw, layer, uvDx, uvDy );
@@ -231,7 +229,7 @@ let layer = int( D.x + 0.5 );
  let Bn = -gv * rsqrt( max( dot( gv, gv ), 1e-30 ) );
  let n = normalize( ( Tn * nxy.x + Bn * nxy.y ) * djk_select( -1.0, 1.0, front ) + N * sqrt( max( 1.0 - dot( nxy, nxy ), 0.0 ) ) );
  let occ = D.y;
- let c = lit( s0.rgb * lerp( 0.6, 1.0, occ ), n, float3( 0.0 ), occ, world );
+ let c = lit( s0.rgb * lerp( 0.6, 1.0, occ ), n, float3( 0.0 ), occ, world, direct, ambient );
  let V = normalize( frame.eye_time.xyz - world );
  let L = frame.sun.xyz;
  let H = normalize( L + V );
@@ -249,7 +247,7 @@ let layer = int( D.x + 0.5 );
  let fres = f0 + ( float3( 1.0 ) - f0 ) * pow5( 1.0 - clamp( dot( H, V ), 0.0, 1.0 ) );
  
  let spec = ggx * vis * fres * ndl * PI * frame.sun_color.rgb * frame.sun.w * direct;
- return float4( c.rgb + spec + mtl.rgb, cut );
+ return reefRolloff( c.rgb + spec + mtl.rgb );
 }
 
 
@@ -332,7 +330,7 @@ let hidden = hiddenByOpaque( input.clip, input.trueClip );
 
 
 [shader("vertex")]
-OutI vs_impostor(uint vi : SV_VulkanVertexID, [[vk::location(3)]] float4 origin_scale : TEXCOORD3, [[vk::location(4)]] float4 q : TEXCOORD4, [[vk::location(5)]] float4 bounds : TEXCOORD5, [[vk::location(6)]] float4 stretch : TEXCOORD6) {
+OutI vs_impostor(uint vi : SV_VulkanVertexID, [[vk::location(3)]] float4 origin_scale : TEXCOORD3, [[vk::location(4)]] float4 q : TEXCOORD4, [[vk::location(5)]] float4 bounds : TEXCOORD5, [[vk::location(6)]] float4 stretch : TEXCOORD6, [[vk::location(7)]] float4 map_ambient : TEXCOORD7) {
 OutI o = (OutI)0;
  let scale = stretch.xyz * origin_scale.w;
  let centre = origin_scale.xyz + rotateQ( q, float3( 0.0, bounds.x, 0.0 ) * scale );
@@ -375,6 +373,8 @@ OutI o = (OutI)0;
  o.world = front; o.clip = mul(float4( front * 40.0, 1.0 ), frame.view_proj);
  o.origin_scale = origin_scale; o.q = q; o.bounds = bounds; o.stretch = stretch;
  o.quad = corner * 0.5;
+ let light = reef_tw::stillLight( front * 40.0 );
+ o.lightAt = light.at; o.lightDirect = light.direct; o.lightAmbient = light.ambient * map_ambient.rgb;
  return o;
 }
 
@@ -529,7 +529,9 @@ let scale = input.stretch.xyz * input.origin_scale.w;
  if (( kc > 0.0 )) { n += impNormalAt( hc, layer, gx, gy ) * kc; }
  let normal = n * rsqrt( max( dot( n, n ), 1e-10 ) );
  let N = normalize( rotateQ( input.q, normal / scale ) );
- return lit( albedo, N, float3( 0.0 ), 1.0, input.world );
+ let light = djk_make_light( input.lightAt, input.lightDirect, input.lightAmbient );
+ var shade = 1.0; let direct = reef_tw::stillDirect( light, input.world * 40.0, true, shade );
+ return float4( reefRolloff( lit( albedo, N, float3( 0.0 ), 1.0, input.world, direct, light.ambient * shade ).rgb ), 1.0 );
 }
 
 
@@ -539,7 +541,10 @@ float4 fs_hard(Out input, bool front : SV_IsFrontFace) : SV_Target0 {
 let N=normalize(input.normal);
  let uvDx=ddx(input.data.zw); let uvDy=ddy(input.data.zw);
  let dPx=ddx(input.world); let dPy=ddy(input.world);
- return coralShade( input.data, N, input.world, uvDx, uvDy, dPx, dPy, front, false, reefDirect( input.world*40.0, N ), reefAmbient( input.world*40.0, N ) );
+ let s0 = textureSampleGrad( coralAlbedo, smpCoral, input.data.zw, int( input.data.x + 0.5 ), uvDx, uvDy );
+ let light = djk_make_light( input.lightAt, input.lightDirect, input.lightAmbient );
+ var shade = 1.0; let direct = reef_tw::stillDirect( light, input.world*40.0, false, shade );
+ return float4( coralShade( s0, input.data, N, input.world, uvDx, uvDy, dPx, dPy, front, false, direct, light.ambient * shade ), 1.0 );
 }
 
 
@@ -549,8 +554,48 @@ float4 fs_soft(Out input, bool front : SV_IsFrontFace) : SV_Target0 {
 let N=normalize(input.normal)*djk_select(-1.0,1.0,front);
  let uvDx=ddx(input.data.zw); let uvDy=ddy(input.data.zw);
  let dPx=ddx(input.world); let dPy=ddy(input.world);
- let cs = coralShade( input.data, N, input.world, uvDx, uvDy, dPx, dPy, front, true, reefDirect( input.world*40.0, N ), reefAmbient( input.world*40.0, N ) );
- if (( cs.a < 0.5 || fadedOut( input.clip.xy, input.fade ) )) { discard; }
- return float4( cs.rgb, 1.0 );
+ let s0 = textureSampleGrad( coralAlbedo, smpCoral, input.data.zw, int( input.data.x + 0.5 ), uvDx, uvDy );
+ // The cutout before the lighting. The derivatives above are already taken.
+ if (( s0.a < 0.5 || fadedOut( input.clip.xy, input.fade ) )) { discard; }
+ let light = djk_make_light( input.lightAt, input.lightDirect, input.lightAmbient );
+ var shade = 1.0; let direct = reef_tw::stillDirect( light, input.world*40.0, false, shade );
+ return float4( coralShade( s0, input.data, N, input.world, uvDx, uvDy, dPx, dPy, front, true, direct, light.ambient * shade ), 1.0 );
 }
 
+
+// The shadow map (tw_fish_shadow.slang twCoralShadow). Here `frame` holds eye_time = window centre (x, z), its
+// height, 1 / width in metres; sun = slope (x, z), the water plane in metres. Every coral of the window is drawn,
+// so what is stored is the highest one along each ray.
+struct ShadowVary {
+    float4 clip : SV_Position;
+    [[vk::location(0)]] float3 uv : TEXCOORD0;
+    [[vk::location(1)]] float height : TEXCOORD1;
+};
+
+
+[shader("vertex")]
+ShadowVary vs_shadow([[vk::location(0)]] float3 pos : TEXCOORD0, [[vk::location(1)]] float3 normal : TEXCOORD1, [[vk::location(2)]] float4 data : TEXCOORD2, [[vk::location(3)]] float4 origin_scale : TEXCOORD3, [[vk::location(4)]] float4 q : TEXCOORD4, [[vk::location(5)]] float4 colors_info : TEXCOORD5, [[vk::location(6)]] float4 stretch_flex : TEXCOORD6) {
+let world = rotateQ( q, pos * stretch_flex.xyz * origin_scale.w ) + origin_scale.xyz;
+ let rise = world.y - frame.sun.z - frame.eye_time.z;
+ let at = ( world.xz - frame.sun.xy * rise - frame.eye_time.xy ) * frame.eye_time.w;
+ ShadowVary o = (ShadowVary)0;
+ o.clip = float4( at.x * 2.0, at.y * -2.0, 0.5, 1.0 );
+ o.uv = float3( data.zw, data.x );
+ o.height = clamp( rise + 16.0, 0.0, 64.0 ); // TW_CORAL_SHADOW_BASE
+ return o;
+}
+
+
+[shader("fragment")]
+float4 fs_shadow_hard(ShadowVary i) : SV_Target0 {
+return float4( 1.0, i.height, 0.0, 0.0 );
+}
+
+
+// Cut-out corals: a texel wider than a branch keeps the share the branch covers.
+[shader("fragment")]
+float4 fs_shadow_soft(ShadowVary i) : SV_Target0 {
+let coverage = coralAlbedo.Sample( smpCoral, float3( i.uv.xy, float( int( i.uv.z + 0.5 ) ) ) ).a;
+ if (( coverage < 0.05 )) { discard; }
+ return float4( coverage, coverage * i.height, 0.0, 0.0 );
+}

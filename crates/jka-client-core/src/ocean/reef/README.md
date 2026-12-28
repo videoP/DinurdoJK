@@ -26,7 +26,17 @@ Only authored data is used: albedo, normal, roughness and emissive maps from the
 
 ## Rendering
 
-`reef.wgsl` is the source; `shader_modules/slang/effects/generate_reef.py` ports it to `reef_generated.slang` and adds the Tidewater underwater receiver (caustics, attenuation, shared with BSP materials). Surface 24 is opaque coral, surface 25 is alpha-masked and two-sided.
+`shader_modules/slang/effects/reef_generated.slang` is the source, edited by hand (its WGSL original is retired; do not run `generate_reef.py`). The Tidewater underwater receiver (caustics, attenuation, dive lamps) is shared with BSP materials, models and fish. Surface 24 is opaque coral, surface 25 is alpha-masked and two-sided.
+
+The corals stand still, so `reef_tw::stillLight` finds what the water above does to their light per vertex (the light maps, the refraction, the attenuation) and `reef_tw::stillDirect` only reads the caustic textures per pixel. Keep both equal to `hookDirectModulation` / `hookAmbientModulation`. Cutouts are discarded before the lighting. Cells are walked nearest first and the meshes drawn in that order, so near corals hide far ones before those are lit. A colony's habitat share is stored and found again only when a depth or slope limit changes.
+
+The corals are lit from the sun's direction under water (`under_water` in `renderer/world/reef.rs`), the one their shadows fall along. Upstream shades with the direction above water. The beam is weakened by its spread, so a level coral top gets the same sunlight as the seabed.
+
+## Shadows
+
+Under Tidewater water the corals shade the seabed, models, fish, each other and the light shafts (`r_reefShadows`, on by default; "Coral shadows" on the Ocean page). Upstream draws its large hard corals into its sun cascades; here every coral, soft cut-outs included, goes into one map along the refracted sun (`ocean/tidewater/fish_shadow.rs`, 2048 texels over 64 m, about 22 MB with mips, made on first use). The corals stand still, so the map is a cached picture: `ReefMap::prepare_shadow` lays it out again only when the eye has moved 5 m, the sun, the water plane or a reef setting changed, or cells near the eye were generated. The map stores the highest coral along each ray, drawn as its coarsest mesh; a coral that lies under another within the same ray casts nothing of its own.
+
+Ambient light: each coral samples the map's light grid once where it stands, through the function the players use (`CoralLight`, `sample_entity_base_light`: relit color space, weather tint and Ponlai map grade included), and again only when the grid or a tint changes. It travels in `Instance::ambient` and is multiplied in per vertex. In the shader it takes `lifeShade` like the direct light, because the seabed's shadow dims its whole lightmap, ambient included. Without a light grid it is a flat 0.5 (`NO_GRID_AMBIENT`).
 
 ## LOD
 

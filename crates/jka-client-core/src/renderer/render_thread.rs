@@ -1492,6 +1492,10 @@ pub(in crate::renderer) fn render_thread_main(
     let mut shake_rng = crate::camera::ShakeRng::default();
     let mut motion_camera_sample_dt = 1.0 / 120.0;
     let mut motion_camera_changed_at = Instant::now();
+    // Models move while the camera stands still, so they count every snapshot.
+    let mut object_blur_sample = super::ObjectBlurSample {
+        serial: 0, camera: snapshot.camera, dt: 1.0 / 120.0, at: Instant::now(),
+    };
     let mut fishing_wave_sent: Option<(u64,u32,f32)> = None;
     let mut fishing_wave_sent_at=Instant::now();
 
@@ -2614,6 +2618,7 @@ pub(in crate::renderer) fn render_thread_main(
                         inventory_select,
                         jk2_flags,
                         jk2_inventory,
+                        powerups,
                         follow_name,
                         game_timer,
                         mini_scores,
@@ -2646,6 +2651,7 @@ pub(in crate::renderer) fn render_thread_main(
                             inventory_select,
                             jk2_flags,
                             jk2_inventory,
+                            powerups,
                             follow_name,
                             game_timer,
                             mini_scores,
@@ -3011,6 +3017,14 @@ pub(in crate::renderer) fn render_thread_main(
                     }
                     motion_camera_changed_at = now;
                 }
+                let now = Instant::now();
+                let camera_cut = position_delta.length_squared() > 256.0 * 256.0;
+                object_blur_sample = super::ObjectBlurSample {
+                    serial: object_blur_sample.serial + 1,
+                    camera: if camera_cut { next.camera } else { snapshot.camera },
+                    dt: now.duration_since(object_blur_sample.at).as_secs_f32().clamp(1.0 / 10_000.0, 0.05),
+                    at: now,
+                };
                 apply_snapshot_overlays(&mut renderer, &next);
                 snapshot = next;
             }
@@ -3233,6 +3247,8 @@ pub(in crate::renderer) fn render_thread_main(
                 renderer.dive_lamp_view = snapshot.player_view;
                 renderer.other_player_views = Arc::clone(&snapshot.other_player_views);
                 renderer.free_spectator = snapshot.free_spectator;
+                renderer.speed_blur = snapshot.speed_blur;
+                renderer.object_blur_sample = Some(object_blur_sample);
                 renderer.fish_seed = snapshot.fish_seed;
                 renderer.fish_claims = Arc::clone(&snapshot.fish_claims);
                 renderer.dynamic_model_renderer.static_impostor_frame = snapshot.static_impostors.clone();
@@ -3285,6 +3301,9 @@ pub(in crate::renderer) fn render_thread_main(
                 }
             }
         }else if snapshot.fishing_wave.is_none(){fishing_wave_sent=None;}
+        if let Some(sound) = renderer.marine_fish.take_call() {
+            let _ = proxy.send_event(UserEvent::MarineCall(sound));
+        }
         for pick in renderer.marine_fish.take_picks() { let _ = proxy.send_event(UserEvent::FishPicked(pick)); }
         let sun_status = renderer.static_sun_bake_status();
         if last_sun_bake_status != Some(sun_status) {

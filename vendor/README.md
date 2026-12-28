@@ -209,6 +209,25 @@ against a `Depth` bind group layout entry. Slang declares a depth texture it
 only loads as a float texture, and the DX12/Metal SPIR-V bridge is validated
 by wgpu-core, unlike Vulkan passthrough.
 
+# wgpu-core: bind groups and small buffer writes (DinurdoJK patch)
+
+`src/command/bind.rs` (used by `pass.rs` and `bundle.rs`): upstream remembers
+only the lowest bind group that changed and binds every group from there on. A
+new texture group (1) also bound the lighting, shadow and reflection groups
+(2-4) again, with their initialization checks, for every draw. The patch keeps
+one bit per group. A pipeline layout change still binds from the first group
+that differs.
+
+`src/device/queue.rs` (`write_buffer_inline`) with `update_buffer_inline` in
+wgpu-hal: on Vulkan, writes of up to 4 KiB are recorded with
+`vkCmdUpdateBuffer`. Upstream creates, maps and destroys a staging buffer for
+each one. DX12 has no such command and keeps the staging buffer.
+
+Measured 2026-12-28, RTX 3060 / 7900X, `-Fast`, hidden, 1440p, `finish` per
+frame: t1_sour 560 -> 442 us, t2_dpred 730 -> 605 us, mp/ffa3 with the Minimal
+preset 183 -> 150 us. Small writes on mp/ffa3: 9.4 -> 6.0-6.7 us per frame.
+Remove each part once upstream does the same.
+
 # spirv-tools-sys vendor
 
 `spirv-tools-sys-0.13.3` is the crates.io release with two changes, both marked

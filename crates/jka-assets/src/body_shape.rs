@@ -19,13 +19,25 @@ pub struct BodyShapeParams {
     pub waist: f32,
     pub hips: f32,
     pub thighs: f32,
+    pub shoulders: f32,
+    pub torso: f32,
+    pub arms: f32,
+    pub hands: f32,
+    pub calves: f32,
+    pub feet: f32,
+    /// Nose size and width, mouth size, lip fullness, eye size and spacing,
+    /// chin width and cheekbones. Same order as the Antonia face grid.
+    pub face: [f32; 8],
     /// Limited youth at 0, authored at 0.5, elderly at 1.
     pub age: f32,
 }
 
 impl Default for BodyShapeParams {
     fn default() -> Self {
-        Self { muscle: 0.5, weight: 0.5, height: 0.5, belly: 0.0, waist: 0.5, hips: 0.5, thighs: 0.5, age: 0.5 }
+        Self {
+            muscle: 0.5, weight: 0.5, height: 0.5, belly: 0.0, waist: 0.5, hips: 0.5, thighs: 0.5,
+            shoulders: 0.5, torso: 0.5, arms: 0.5, hands: 0.5, calves: 0.5, feet: 0.5, face: [0.5; 8], age: 0.5,
+        }
     }
 }
 
@@ -56,6 +68,13 @@ impl BodyShapeParams {
             waist: clamp(self.waist, own.waist),
             hips: clamp(self.hips, own.hips),
             thighs: clamp(self.thighs, own.thighs),
+            shoulders: clamp(self.shoulders, own.shoulders),
+            torso: clamp(self.torso, own.torso),
+            arms: clamp(self.arms, own.arms),
+            hands: clamp(self.hands, own.hands),
+            calves: clamp(self.calves, own.calves),
+            feet: clamp(self.feet, own.feet),
+            face: self.face.map(|v| clamp(v, 0.5)),
             age,
         }
     }

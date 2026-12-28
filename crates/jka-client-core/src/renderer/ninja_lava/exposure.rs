@@ -81,7 +81,7 @@ pub(in crate::renderer) struct LavaBody {
     /// Indices into the world's lava faces.
     pub(in crate::renderer) faces: Vec<usize>,
     /// Exact authored footprint and shared ocean broad phase.
-    pub(super) footprint: crate::ocean::footprint_index::FootprintIndex,
+    pub(in crate::renderer) footprint: crate::ocean::footprint_index::FootprintIndex,
     /// Authored plane (renderer Y).
     pub(in crate::renderer) plane: f32,
     /// Sheet bounds, renderer space.

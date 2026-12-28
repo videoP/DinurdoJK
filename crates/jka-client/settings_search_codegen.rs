@@ -26,7 +26,7 @@ const SOURCES: &[(&str, usize, &str)] = &[
     ("src/app/settings_page/video_surface.rs", 3, "Surface"),
     ("src/app/settings_page/video_ocean.rs", 3, "Water"),
     ("src/app/settings_page/video_river.rs", 3, "River"),
-    ("src/app/settings_page/video_lava.rs", 3, "Lava"),
+    ("src/app/settings_page/video_lava.rs", 3, "Surface"),
     ("src/app/settings_page/video_glass.rs", 3, "Glass"),
     ("src/app/settings_page/video_optimizations.rs", 3, "Optimizations"),
     ("src/app/settings_page/audio.rs", 4, "None"),
@@ -148,7 +148,7 @@ pub fn generate(manifest: &Path, out: &Path) -> std::io::Result<()> {
             let visibility = text.find("fn egui_visibility(").unwrap();
             if section == "Display" { &text[..visibility] } else { &text[visibility..] }
         } else if path.ends_with("settings_page/video_relighting.rs") {
-            let lighting = text.find("fn sky_lighting_diagnostics(").unwrap();
+            let lighting = text.find("fn world_lighting_rows(").unwrap();
             if section == "Sun" { &text[..lighting] } else { &text[lighting..] }
         } else if path.ends_with("egui_settings/debug.rs") {
             let baked = text.find("fn egui_baked_ao(").unwrap();

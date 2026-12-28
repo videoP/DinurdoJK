@@ -121,24 +121,6 @@ impl RainIntensity {
         }
     }
 
-    pub fn particle_count(self) -> u32 {
-        // V6 particles are persistent GPU simulation records shared by the
-        // compute update, falling-streak render, and impact/splash render.
-        match self {
-            Self::Light => 6_000,
-            Self::Rain => 14_000,
-            Self::Heavy => 28_000,
-        }
-    }
-
-    pub fn splash_particle_count(self) -> u32 {
-        match self {
-            Self::Light => 1_500,
-            Self::Rain => 3_500,
-            Self::Heavy => 6_000,
-        }
-    }
-
 }
 
 /// How puddles and wet ground are shaded. `High` reuses the GodotOcean water

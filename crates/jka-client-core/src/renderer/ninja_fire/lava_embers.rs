@@ -1,26 +1,16 @@
-//! r_lavaEmbers: Fire_Smoke_Explosive turret embers and Burning Man sparks (the
+//! Fire_Smoke_Explosive turret embers and Burning Man sparks (the
 //! r_ninjaFireEmbers GPU simulation and sprites, `embers.rs`) rising from the promoted lava
-//! (r_lavaPromotion). Not part of FNL Lava_Sparse; added on request. Mode 1 scatters
-//! them: every frame each of the three vents jumps to a new random spot on the open lava
-//! on screen, so embers rise sparsely all over it (same pools and GPU cost as bursts).
-//! Mode 3 keeps the earlier infrequent bursts from three spouts. While r_lavaBubbles is
-//! on, three more vents ride the bubbles and burst at each rupture (mode 2: for the whole
-//! bubble), on top of the mode's own vents. Embers that fall back
+//! (r_lavaPromotion). Not part of FNL Lava_Sparse; added on request. They are scattered:
+//! every frame each of the three vents jumps to a new random spot on the open lava
+//! on screen, so embers rise sparsely all over it. Three more vents ride the bubbles and
+//! burst at each rupture. Embers that fall back
 //! sink below the opaque lava, so no brush collision is gathered. Nothing is allocated
-//! while lava or this option is off.
+//! while lava is off.
 use crate::renderer::slang_source::SlangSource;
 use glam::{Mat4, Vec3};
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::embers::{EmberCompute, EmberFrame, ParticlePool, PoolKind};
 use super::{CM_PER_MAP_UNIT, FlameUniform, ADDITIVE_SPRITES, flame_pipeline, resolve_scopes};
-
-/// 0 off, 1 scattered over the visible lava, 2 diagnostic: every vent emits continuously
-/// in place, 3 infrequent bursts from three spouts.
-static MODE: AtomicU8 = AtomicU8::new(1);
-pub fn mode() -> u8 { MODE.load(Ordering::Relaxed) }
-pub fn set_mode(value: u8) { MODE.store(value.min(3), Ordering::Relaxed) }
-fn enabled() -> bool { mode() != 0 }
 
 const VENTS: usize = 3;
 /// One per lava bubble slot (`ninja_lava` BUBBLE_VENTS).
@@ -32,12 +22,10 @@ const SCALE: f32 = 0.35;
 const SPRITE_MULTIPLIER: f32 = 2.5;
 /// Vents stay inside the embers' 35 m wake distance.
 const REACH_UNITS: f32 = 3000.0 / CM_PER_MAP_UNIT;
-/// Mode 1 emission strength (pool fuel): turret embers at their full rate (about 6/s per
+/// Scattered emission strength (pool fuel): turret embers at their full rate (about 6/s per
 /// vent at s .35), Burning Man sparks thinned so they stay occasional.
 const SCATTER_EMBER_FUEL: f32 = 1.0;
 const SCATTER_SPARK_FUEL: f32 = 0.2;
-const BURST_SECONDS: f32 = 0.6;
-const IDLE_SECONDS: (f32, f32) = (3.0, 9.0);
 /// Burning Man sparks (NS_PASSIVE_Sparks, kind 2): authored scale, so a burst sends about
 /// 30 sparks swirling up (constant 1000 cm/s^2 lift and curl noise) about 2 m.
 const SPARK_SCALE: f32 = 1.0;
@@ -55,8 +43,6 @@ struct Vent {
     pool: ParticlePool,
     sparks: Option<ParticlePool>,
     anchor: Vec3,
-    burst_until: f32,
-    next_burst: f32,
 }
 
 struct Gpu {
@@ -69,7 +55,7 @@ struct Gpu {
     _blank: wgpu::Texture,
     pipeline: Option<((wgpu::TextureFormat, u32), wgpu::RenderPipeline)>,
     vents: Vec<Vent>,
-    /// r_lavaBubbles: one vent per bubble slot, released while bubbles are off.
+    /// One vent per bubble slot, released while no bubble events run.
     bubble_vents: Vec<Vent>,
 }
 
@@ -90,7 +76,7 @@ impl crate::renderer::Renderer {
     /// Loads the sparks' TilingCurl64 once while lava embers run (none: embers only).
     pub(in crate::renderer) fn prepare_lava_spark_curl(&mut self) {
         let state = &self.ninja_lava_embers;
-        if !enabled() || state.spark_curl.is_some() || state.spark_curl_failed {
+        if state.spark_curl.is_some() || state.spark_curl_failed {
             return;
         }
         match self.load_ninja_spark_curl() {
@@ -128,8 +114,7 @@ impl LavaEmbers {
         dt: f32,
     ) {
         self.active = false;
-        if !enabled() || self.failed {
-            if !enabled() { self.gpu = None; }
+        if self.failed {
             return;
         }
         if self.gpu.is_none() {
@@ -179,7 +164,7 @@ impl LavaEmbers {
         };
         queue.write_buffer(&gpu.uniform, 0, bytemuck::bytes_of(&uniform));
 
-        // Vents: created lazily at a first spot; a finished burst moves its vent while idle.
+        // Vents: created lazily at a first spot.
         while gpu.vents.len() < VENTS {
             let Some(anchor) = pick_vent(lava, camera, forward, view_proj, false, LIFT_UNITS, &mut self.rng) else {
                 if !self.reported_no_vent {
@@ -189,8 +174,7 @@ impl LavaEmbers {
                 break;
             };
             let seed = 0x9e37_79b9u32.wrapping_mul(gpu.vents.len() as u32 + 1) ^ self.rng;
-            let next_burst = time + rand_range(&mut self.rng, 0.0, IDLE_SECONDS.1);
-            match Vent::new(device, queue, gpu, self.spark_curl.as_ref(), anchor, seed, next_burst) {
+            match Vent::new(device, queue, gpu, self.spark_curl.as_ref(), anchor, seed) {
                 Ok(vent) => {
                     log::debug!("[NINJA LAVA] ember vent {} at {:?} (camera {:?})",
                         gpu.vents.len(), anchor.to_array(), camera.to_array());
@@ -209,7 +193,7 @@ impl LavaEmbers {
             while gpu.bubble_vents.len() < BUBBLE_VENTS {
                 let Some(anchor) = (0..BUBBLE_VENTS).find_map(|i| lava.bubble_vent(i)).map(|(anchor, _)| anchor) else { break; };
                 let seed = 0x85eb_ca6bu32.wrapping_mul(gpu.bubble_vents.len() as u32 + 1) ^ self.rng;
-                match Vent::new(device, queue, gpu, self.spark_curl.as_ref(), anchor, seed, 0.0) {
+                match Vent::new(device, queue, gpu, self.spark_curl.as_ref(), anchor, seed) {
                     Ok(vent) => gpu.bubble_vents.push(vent),
                     Err(error) => {
                         log::warn!("[NINJA LAVA] Lava bubble ember pool failed ({error})");
@@ -223,41 +207,23 @@ impl LavaEmbers {
             gpu.bubble_vents.clear();
         }
         for vent in &mut gpu.vents {
-            let (ember_fuel, spark_fuel) = match mode() {
-                // Scattered: a new on-screen spot every frame, so each spawn starts
-                // somewhere else; no spot this frame means no emission this frame.
-                1 => match pick_vent(lava, camera, forward, view_proj, true, LIFT_UNITS, &mut self.rng) {
-                    Some(anchor) => {
-                        vent.anchor = anchor;
-                        vent.pool.teleport();
-                        if let Some(sparks) = &mut vent.sparks {
-                            sparks.teleport();
-                        }
-                        (SCATTER_EMBER_FUEL, SCATTER_SPARK_FUEL)
+            // A new on-screen spot every frame, so each spawn starts somewhere else;
+            // no spot this frame means no emission this frame.
+            let fuel = match pick_vent(lava, camera, forward, view_proj, true, LIFT_UNITS, &mut self.rng) {
+                Some(anchor) => {
+                    vent.anchor = anchor;
+                    vent.pool.teleport();
+                    if let Some(sparks) = &mut vent.sparks {
+                        sparks.teleport();
                     }
-                    None => (0.0, 0.0),
-                },
-                2 => (1.0, 1.0),
-                _ => {
-                    if time >= vent.next_burst {
-                        vent.burst_until = time + BURST_SECONDS;
-                        vent.next_burst = vent.burst_until + rand_range(&mut self.rng, IDLE_SECONDS.0, IDLE_SECONDS.1);
-                    }
-                    let bursting = time < vent.burst_until;
-                    if !bursting && vent.burst_until > 0.0 {
-                        // Relocate once per burst, with zero emission, so no embers spawn along the move.
-                        if let Some(anchor) = pick_vent(lava, camera, forward, view_proj, false, LIFT_UNITS, &mut self.rng) {
-                            vent.anchor = anchor;
-                        }
-                        vent.burst_until = 0.0;
-                    }
-                    if bursting { (1.0, 1.0) } else { (0.0, 0.0) }
+                    (SCATTER_EMBER_FUEL, SCATTER_SPARK_FUEL)
                 }
+                None => (0.0, 0.0),
             };
-            vent.encode(device, queue, encoder, &gpu.compute, camera, (ember_fuel, spark_fuel), time, dt);
+            vent.encode(device, queue, encoder, &gpu.compute, camera, fuel, time, dt);
         }
         for (index, vent) in gpu.bubble_vents.iter_mut().enumerate() {
-            // Each rides its bubble and bursts at the rupture (mode 2: the whole bubble);
+            // Each rides its bubble and bursts at the rupture;
             // between bubbles it keeps ticking at zero fuel so airborne embers finish.
             let fuel = match lava.bubble_vent(index) {
                 Some((anchor, rupturing)) => {
@@ -270,7 +236,7 @@ impl LavaEmbers {
                         }
                     }
                     vent.anchor = anchor;
-                    if rupturing || mode() == 2 { 1.0 } else { 0.0 }
+                    if rupturing { 1.0 } else { 0.0 }
                 }
                 None => 0.0,
             };
@@ -374,7 +340,7 @@ impl Gpu {
 impl Vent {
     /// Ember pool at `anchor`, plus Burning Man sparks when their curl is loaded.
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, gpu: &Gpu, spark_curl: Option<&wgpu::TextureView>,
-        anchor: Vec3, seed: u32, next_burst: f32) -> Result<Self, String> {
+        anchor: Vec3, seed: u32) -> Result<Self, String> {
         let sparks = spark_curl.and_then(|curl| {
             ParticlePool::new(device, queue, &gpu.compute, curl, PoolKind::BurningManSparks,
                 anchor + Vec3::Y * SPARK_LIFT_UNITS, SPARK_SCALE, seed ^ 0x5bd1_e995).ok()
@@ -384,7 +350,7 @@ impl Vent {
         }
         let pool = ParticlePool::new(device, queue, &gpu.compute, &gpu.curl, PoolKind::TurretEmbers, anchor, SCALE, seed)?;
         pool.set_sprite_multiplier(queue, SPRITE_MULTIPLIER);
-        Ok(Self { pool, sparks, anchor, burst_until: 0.0, next_burst })
+        Ok(Self { pool, sparks, anchor })
     }
 
     #[allow(clippy::too_many_arguments)]

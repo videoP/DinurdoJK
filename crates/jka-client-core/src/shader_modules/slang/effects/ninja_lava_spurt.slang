@@ -59,16 +59,42 @@ return float3(sc.y * v.x + sc.x * v.z, v.y, -sc.x * v.x + sc.y * v.z);
 
 
 [shader("vertex")]
-LavaSpurtOut lava_spurt_vertex([[vk::location(0)]] float3 position : TEXCOORD0, [[vk::location(1)]] float3 normal : TEXCOORD1, [[vk::location(2)]] float4 origin_size : TEXCOORD2, [[vk::location(3)]] float4 rotation_heat : TEXCOORD3) {
-let local = position * float3(1.0, 0.65, 1.0);
+LavaSpurtOut lava_spurt_vertex([[vk::location(0)]] float3 launch : TEXCOORD0, [[vk::location(1)]] float3 normal : TEXCOORD1, [[vk::location(2)]] float4 origin_size : TEXCOORD2, [[vk::location(3)]] float4 rotation_heat : TEXCOORD3, [[vk::location(4)]] float3 shape : TEXCOORD4) {
+    // Start on the rupturing dome. Speeds and gravity are expressed in
+    // bubble radii per lifetime. The host scales lifetime with sqrt(radius).
+    let t = 1.0 - rotation_heat.z;
+    let rim = 0.26 + 5.0 * t * (launch.y - t);
+    let outward = shape.y * t;
+    let radial = float3(launch.x, 0.0, launch.z);
+    var local = float3(0.0);
+    var n = normal;
+    if (shape.z > 0.0) {
+        // Stretch the bead along its velocity as it separates, rounding
+        // off near the apex and elongating again on the way down.
+        let velocity = radial * shape.y + float3(0.0, 5.0 * (launch.y - 2.0 * t), 0.0);
+        let axis = normalize(velocity);
+        let stretch = 0.24 * length(velocity);
+        let along = axis * dot(axis, normal);
+        let radius = shape.z * (1.0 - smoothstep(-0.08, 0.22, -rim));
+        local = radial * (0.44 + outward) + float3(0.0, rim, 0.0) + radius * (normal + along * stretch);
+        n = normal - along * (stretch / (1.0 + stretch));
+    } else {
+        // Root stays submerged while the flared lip expands and falls.
+        let u = shape.x;
+        let height = max(rim, -0.58);
+        let flare = 0.06 + 0.6 * outward;
+        local = radial * (0.38 + 0.4 * outward + flare * u * u);
+        local.y = lerp(-0.60, height, u);
+        n = radial * (height + 0.60) - float3(0.0, 2.0 * flare * u, 0.0);
+    }
     let world = origin_size.xyz + float3(0.0, splash_surface_offset(origin_size.xyz), 0.0)
         + lava_spurt_rotate(local, rotation_heat.xy) * origin_size.w;
     LavaSpurtOut djk_out = (LavaSpurtOut)0;
     djk_out.clip = mul(float4(world, 1.0), camera.view_proj);
-    djk_out.normal = lava_spurt_rotate(normal * float3(1.0, 1.0 / 0.65, 1.0), rotation_heat.xy);
+    djk_out.normal = lava_spurt_rotate(n, rotation_heat.xy);
     djk_out.heat = rotation_heat.z;
     djk_out.debug_mode = rotation_heat.w;
-    djk_out.local_height = clamp(local.y * 0.5 + 0.5, 0.0, 1.0);
+    djk_out.local_height = saturate(local.y * 0.8);
     djk_out.world = world;
     return djk_out;
 }

@@ -39,7 +39,7 @@ video_cvars! {
     |app| { app.mark_config_dirty(); app.publish_ui(); };
 
     DRAW_SCREEN_TINTS, APP_DRAW_SCREEN_TINTS, "cg_drawScreenTints", "1", "0|1",
-    "Enable legacy CGame underwater screen tint on unpromoted BSP water.",
+    "Draw the stock CGame screen tints: lava, slime, and water when r_underwaterEffects is 0 (Vanilla).",
     CvarType::Bool, Bool, draw_screen_tints, |value| value,
     |app| { app.mark_config_dirty(); app.publish_ui(); };
 

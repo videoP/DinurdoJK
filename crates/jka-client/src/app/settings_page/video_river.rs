@@ -24,10 +24,9 @@ fn number(text: &str) -> Option<f64> {
 fn river_color(s: &mut RiverSettings, n: u32) -> Option<&mut f32> {
     let channel = (n % 3) as usize;
     Some(match n / 3 {
-        0 => &mut s.underwater_color[channel],
-        1 => &mut s.water.scattering[channel],
-        2 => &mut s.water.water_albedo[channel],
-        3 => &mut s.foam.base_color[channel],
+        0 => &mut s.water.scattering[channel],
+        1 => &mut s.water.water_albedo[channel],
+        2 => &mut s.foam.base_color[channel],
         _ => return None,
     })
 }
@@ -50,10 +49,8 @@ impl App {
                 entry.definition.appearance = s;
             }
             self.render_command(crate::renderer::RenderCommand::RiverMaterial(id, s));
-            // Underwater optics are a viewer preference: also the defaults.
+            // The view inside lava and slime is a viewer preference: also the defaults.
             let mut defaults = self.video.river_settings;
-            defaults.underwater_optics = s.underwater_optics;
-            defaults.underwater_color = s.underwater_color;
             defaults.underwater_visibility = s.underwater_visibility;
             defaults.underwater_darkening = s.underwater_darkening;
             self.commit_river_defaults(defaults);
@@ -186,7 +183,7 @@ impl App {
         }
         match p.kind {
             FluidKind::Water => {}
-            FluidKind::Lava => rows.note("Drawn with the Fluid Ninja lava material; its crust settings follow Video > Lava. Without Fluid Ninja it falls back to the water preview.", Tone::Faint),
+            FluidKind::Lava => rows.note("Drawn with the Fluid Ninja lava material; its crust settings follow Video > Surface. Without Fluid Ninja it falls back to the water preview.", Tone::Faint),
             FluidKind::Slime => rows.note("Drawn with the Fluid Ninja slime material: colour and emission follow Video > Surface. Without Fluid Ninja it falls back to the water preview.", Tone::Faint),
         }
         rows.text(act_text(|app, text| if let Some(v) = number(text).filter(|v| v.is_finite()) {
@@ -394,31 +391,12 @@ impl App {
         };
 
         rows.section("Underwater");
-        rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_river(|s| s.underwater_optics = k.min(1) as u8) }),
-            "Underwater effects",
-            "View below the river surface. Source: Half-Life 2's water fog in the colors below. Tidewater: the Tidewater ocean's water medium. Underwater blur uses the depth-of-field setting.",
-            "r_riverUnderwaterOptics", &["Source", "Tidewater"], usize::from(s.underwater_optics));
-        rows.set_default(Some(Value::Index(usize::from(RiverSettings::default().underwater_optics))));
-        if s.underwater_optics == crate::river_settings::TIDEWATER_UNDERWATER {
-            // One Tidewater medium: shared with the Tidewater ocean.
-            let (o, od) = (&self.video.ocean_settings, crate::ocean::OceanSettings::default());
-            rows.color(act(|app, value| if let Value::Color(rgb) = value { app.edit_shared_ocean(|o| o.tidewater.water_color = rgb) }),
-                "Water color", "Transmitted light through 5 m of water at clarity 1. Shared with the Tidewater ocean. Linear RGB.",
-                "r_tidewaterWaterColor", o.tidewater.water_color, &[]);
-            rows.set_default(Some(Value::Color(od.tidewater.water_color)));
-            rows.color(act(|app, value| if let Value::Color(rgb) = value { app.edit_shared_ocean(|o| o.tidewater.scattering_color = rgb) }),
-                "Scattering color", "Color and strength of in-scattered light. Shared with the Tidewater ocean. Linear RGB.",
-                "r_tidewaterScatteringColor", o.tidewater.scattering_color, &[]);
-            rows.set_default(Some(Value::Color(od.tidewater.scattering_color)));
-            rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.hybrid_transparency = n) }),
-                "Clarity", "Lower is murkier. Shared ocean transparency.",
-                "r_hybridTransparency", o.hybrid_transparency.clamp(0.3, 2.0), 0.3, 2.0, 0.01);
-            rows.set_default(Some(Value::Number(od.hybrid_transparency)));
-        } else {
-            color(rows, 0, "Underwater color", "Fog color below the water surface (sRGB).", s.underwater_color, d.underwater_color);
-            river!("Underwater visibility", "Distance where blue transmission falls to 5%. In map units; red and green fade sooner.", [underwater_visibility], 1.0, 65536.0, 1.0);
-            river!("Underwater darkening depth", "Downwelling-light depth distance in map units. Larger values darken more slowly.", [underwater_darkening], 1.0, 65536.0, 1.0);
+        self.underwater_effects_rows(rows);
+        if self.video.ocean_settings.underwater_effects != crate::ocean::water_medium::VANILLA {
+            self.tidewater_medium_rows(rows);
         }
+        river!("Lava and slime visibility", "How far you see inside river lava and slime, in map units: an eighth of this.", [underwater_visibility], 1.0, 65536.0, 1.0);
+        river!("Lava and slime darkening depth", "How deep light reaches inside river lava and slime, in map units: an eighth of this. Larger values darken more slowly.", [underwater_darkening], 1.0, 65536.0, 1.0);
         rows.cvar_switch("Underwater reflections",
             "Surface mirrors the submerged scene from below. Screen traced, fully outside Snell's window; off shows the water's own color there and skips the trace. Shared with oceans and lakes; all rivers, live, this session.",
             "r_underwaterReflections", crate::ocean::underwater_reflections());
@@ -429,9 +407,9 @@ impl App {
         } else {
             "Saved appearance defaults for new rivers. Existing rivers keep their own settings."
         }, Tone::Faint);
-        color(rows, 1, "Scattering color", "Color of light scattered through the river.", rgb(s.water.scattering), rgb(d.water.scattering));
-        color(rows, 2, "Surface albedo", "Diffuse surface color. Clear water is colored mainly by absorption and scattering.", rgb(s.water.water_albedo), rgb(d.water.water_albedo));
-        color(rows, 3, "Foam color", "Base color of foam under scene lighting.", rgb(s.foam.base_color), rgb(d.foam.base_color));
+        color(rows, 0, "Scattering color", "Color of light scattered through the river.", rgb(s.water.scattering), rgb(d.water.scattering));
+        color(rows, 1, "Surface albedo", "Diffuse surface color. Clear water is colored mainly by absorption and scattering.", rgb(s.water.water_albedo), rgb(d.water.water_albedo));
+        color(rows, 2, "Foam color", "Base color of foam under scene lighting.", rgb(s.foam.base_color), rgb(d.foam.base_color));
         river!("Scattering strength", "Amount of light scattered through the water.", [water.scattering[3]], 0.0, 5.0, 0.01);
         river!("Red absorption distance", "Red-channel distance. Larger values transmit more red light.", [water.absorption[0]], 0.1, 200.0, 0.1);
         river!("Green absorption distance", "Green-channel distance. Larger values transmit more green light.", [water.absorption[1]], 0.1, 200.0, 0.1);

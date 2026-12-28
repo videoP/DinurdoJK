@@ -443,6 +443,7 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
         batch.river_replaced = false;
         batch.lava_owned = !members.is_empty() && members.iter().all(|&i| full_batches.get(i).is_some_and(|b| b.lava_owned));
         batch.slime_owned = !members.is_empty() && members.iter().all(|&i| full_batches.get(i).is_some_and(|b| b.slime_owned));
+        batch.under_sea = members.iter().any(|&i| full_batches.get(i).is_some_and(|b| b.under_sea));
         batch.compact_group = None;
         batch.bounds_min = variant.bounds_min.map(|value| value - bounds_margin);
         batch.bounds_max = variant.bounds_max.map(|value| value + bounds_margin);

@@ -397,6 +397,29 @@ impl ShitterSlopeCache {
     }
 }
 
+/// One visible run of world indices: squared distance to the camera, first index, count.
+pub(in crate::renderer) type ShitterPiece = (f32, u32, u32);
+
+/// Squared distance from `eye` to the nearest point of a box; 0 inside it.
+pub(in crate::renderer) fn box_distance_squared(eye: [f32; 3], min: [f32; 3], max: [f32; 3]) -> f32 {
+    let mut sum = 0.0;
+    for axis in 0..3 {
+        let gap = (min[axis] - eye[axis]).max(eye[axis] - max[axis]).max(0.0);
+        sum += gap * gap;
+    }
+    sum
+}
+
+/// Near pieces first, so early depth rejects the pixels behind them. The index
+/// breaks ties: the order must not change between frames of a still camera.
+pub(in crate::renderer) fn push_nearest_first(
+    pieces: &mut Vec<ShitterPiece>, draws: &mut Vec<super::DrawIndexedIndirectArgs>,
+) {
+    pieces.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    for &(_, first, count) in pieces.iter() { push_shitter_draw(draws, first, count); }
+    pieces.clear();
+}
+
 pub(in crate::renderer) fn push_shitter_draw(draws: &mut Vec<super::DrawIndexedIndirectArgs>, first: u32, count: u32) {
     if count == 0 { return; }
     if let Some(last) = draws.last_mut() {
@@ -479,6 +502,10 @@ pub(in crate::renderer) fn upload_shitter_precomputed(
 
 // The two grid pipelines share the image bind group.
 pub(in crate::renderer) struct CollisionWorldTexturedPipeline {
+    /// Colours the pixels the grid left empty, in place of a full colour clear.
+    /// A swapchain image has no fast clear: on an RTX 3060 at 1440p that clear
+    /// was a quarter of this mode's GPU frame. `None` keeps the clear.
+    pub(in crate::renderer) background: Option<wgpu::RenderPipeline>,
     pub pipeline: wgpu::RenderPipeline,
     pub gray_pipeline: wgpu::RenderPipeline,
     pub precomputed: Option<[wgpu::RenderPipeline; 2]>, // orange, gray
@@ -649,6 +676,51 @@ fn create_shitter_world_pipeline(
     })
 }
 
+/// The grid's strict depth test never lets a drawn pixel keep the cleared depth,
+/// so an equal test at the far plane passes on empty pixels only.
+fn create_background_fill_pipeline(
+    device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32,
+) -> Result<wgpu::RenderPipeline, String> {
+    use crate::slang_runtime::Stage;
+    let source = include_str!("background_fill.slang");
+    let vertex = crate::renderer::compile_host_slang(device, source, "vs_main", Stage::Vertex)?;
+    let fragment = crate::renderer::compile_host_slang(device, source, "fs_main", Stage::Fragment)?;
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Shitter background fill"), bind_group_layouts: &[], immediate_size: 0,
+    });
+    let constant = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Constant,
+        dst_factor: wgpu::BlendFactor::Zero,
+        operation: wgpu::BlendOperation::Add,
+    };
+    Ok(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Shitter background fill"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &vertex, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format(),
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Equal),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module: &fragment, entry_point: Some("fs_main"), compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState { color: constant, alpha: constant }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: crate::pipeline_cache::get().as_ref(),
+    }))
+}
+
 impl Renderer {
     pub(in crate::renderer) fn ensure_collision_world_pipeline(&mut self) {
         let format = self.scene_format();
@@ -762,9 +834,12 @@ impl Renderer {
             &self.device, &self.camera_layout, &image_layout, format, self.msaa_samples,
             "Native BSP gray-grid Shitter pipeline", true, false,
         );
+        let background = create_background_fill_pipeline(&self.device, format, self.msaa_samples)
+            .inspect_err(|error| eprintln!("[SHITTER] background fill failed, clearing instead: {error}"))
+            .ok();
         if let Some(cached) = self.collision_world_pipeline.as_mut() {
             cached.textured = Some(CollisionWorldTexturedPipeline {
-                pipeline, gray_pipeline, precomputed: None, bind_group, image_layout, _images: images,
+                background, pipeline, gray_pipeline, precomputed: None, bind_group, image_layout, _images: images,
             });
         }
         println!("[SHITTER TEXTURE] orange={} ({}x{}), walkable-gray={} ({}x{}), picmip {}, one bind group, one sample per world fragment",

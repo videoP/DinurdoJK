@@ -73,6 +73,28 @@ pub fn item_pickup_sound(index: i32) -> Option<String> {
     }
 }
 
+/// `BG_FindItemForPowerup(tag)->icon` by tag: the first IT_POWERUP or IT_TEAM item.
+pub fn powerup_icons() -> &'static [Option<String>; MAX_POWERUPS] {
+    type Icons = std::sync::OnceLock<[Option<String>; MAX_POWERUPS]>;
+    static JKA: Icons = std::sync::OnceLock::new();
+    static JK2: Icons = std::sync::OnceLock::new();
+    (if jk2() { &JK2 } else { &JKA }).get_or_init(|| {
+        const IT_POWERUP: i32 = 5;
+        const IT_TEAM: i32 = 8;
+        let mut icons = std::array::from_fn(|_| None);
+        for index in 1..item_count() {
+            let Some(item) = item(index).filter(|item| matches!(item.item_type, IT_POWERUP | IT_TEAM)) else { continue };
+            if let Some(slot @ None) = usize::try_from(item.tag).ok().and_then(|tag| icons.get_mut(tag)) {
+                *slot = item_icon(index);
+            }
+        }
+        icons
+    })
+}
+
+/// `PW_NUM_POWERUPS`.
+pub const MAX_POWERUPS: usize = 16;
+
 /// Presentation index range of the active item list.
 pub fn item_count() -> i32 {
     if jk2() { PRESENTED_ITEMS } else { jka_movement::bg_item_count() }

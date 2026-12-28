@@ -32,7 +32,7 @@ const MATERIAL: &[u32] = &[0, 1, 2, 5, 6, 7];
 const OUTLINE_LEN: usize = 16 * 16 * 9;
 const CARD_INDICES: [u16; 18] = [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5, 0, 5, 6, 0, 6, 7];
 const NONE: &[u32] = &[];
-const LIGHTING: &[u32] = &[4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30];
+const LIGHTING: &[u32] = &[4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32];
 pub use jka_render_core::draw::STATIC_IMPOSTOR_MAX_LAYERS as MAX_LAYERS;
 /// A layer unused for this many prepared frames is dropped at the next rebuild.
 const LAYER_IDLE_FRAMES: u64 = 600;

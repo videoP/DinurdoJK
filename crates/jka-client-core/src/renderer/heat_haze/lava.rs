@@ -51,9 +51,10 @@ pub(in crate::renderer) struct LavaHazeState {
 }
 
 fn bounds(exposure: &LavaExposure, index: usize) -> Option<([f32; 3], [f32; 3])> {
-    let (mut lo, mut hi) = exposure.steam_bounds(index)?;
+    // Keep the steam floor below the authored plane. The visible sheet dips
+    // into this band and its opaque depth clips the air at the actual surface.
+    let (lo, mut hi) = exposure.steam_bounds(index)?;
     let b = &exposure.bodies[index];
-    lo[1] = b.plane;
     hi[1] = hi[1].min(b.plane + HEIGHT);
     (hi[1] > lo[1]).then_some((lo, hi))
 }

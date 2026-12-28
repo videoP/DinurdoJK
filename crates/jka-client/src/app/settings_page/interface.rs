@@ -189,6 +189,9 @@ impl App {
         rows.cvar_choice("Team scores",
             "Red and blue score readout. Plain and Coloured are one line in the upper right; Boxes sit at the top centre and also show duel scores. Move it in Edit HUD.",
             "cg_drawScores", &crate::app::hud::MINI_SCORE_STYLES, &self.draw_scores.to_string());
+        rows.cvar_choice("Powerup timers",
+            "Icons at the top right for the powerups you hold, such as the Force Boon or Ysalamiri, with the seconds they last. Move them in HUD Edit.",
+            "cg_drawPowerUpIcons", &[("0", "Off"), ("1", "On")], if self.draw_powerup_icons { "1" } else { "0" });
         rows.action(InterfaceId::EditHud, "HUD layout",
             "Move and scale HUD components. Opens HUD Edit Mode (also /hudedit); only enabled components appear and layouts are saved separately.",
             "Edit HUD", true, !self.front_end);

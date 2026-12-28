@@ -26,10 +26,6 @@ pub struct LakeSettings {
     pub cheap_refraction: f32,
     /// Source fog distance in feet ($fogend), above and below the surface.
     pub opaque_depth: f32,
-    /// Underwater overlay (HL2 water_warp01 wobble and blur) strength; 0 off, 1 HL2.
-    pub shimmer: f32,
-    /// Feet from the eye where the overlay is full; clear in the nearer half. 0 = everywhere (HL2).
-    pub shimmer_distance: f32,
     pub wake_strength: f32,
     /// Use the source JKA shader's per-pool appearance and motion cues.
     /// Disabled is bit-for-bit equivalent in uniforms to the old global lake path.
@@ -49,8 +45,6 @@ impl Default for LakeSettings {
             direction: 52.0,
             cheap_refraction: 0.026,
             opaque_depth: 8.0,
-            shimmer: 1.0,
-            shimmer_distance: 30.0,
             wake_strength: 10.0,
             source_hints: true,
             deep_color: [0.0, 0.08160421, 0.061574105],
@@ -78,8 +72,6 @@ impl LakeSettings {
         self.direction = finite(self.direction, defaults.direction, -180.0, 180.0);
         self.cheap_refraction = finite(self.cheap_refraction, defaults.cheap_refraction, 0.0, 0.05);
         self.opaque_depth = finite(self.opaque_depth, defaults.opaque_depth, 0.25, 300.0);
-        self.shimmer = finite(self.shimmer, defaults.shimmer, 0.0, 1.0);
-        self.shimmer_distance = finite(self.shimmer_distance, defaults.shimmer_distance, 0.0, 300.0);
         self.wake_strength = finite(self.wake_strength, defaults.wake_strength, 0.0, 10.0);
         self.deep_color =
             std::array::from_fn(|i| finite(self.deep_color[i], defaults.deep_color[i], 0.0, 1.0));
@@ -146,8 +138,6 @@ struct Slot {
 struct LakePrograms {
     water: LakePipeline,
     scene: SceneCopyPipelines,
-    /// The view from below (None: it failed to build).
-    underwater: Option<super::source_underwater::SourceUnderwater>,
     foam: super::wake_foam::WakeFoamPipeline,
     noise: wgpu::TextureView,
     map: MapEnvironment,
@@ -185,10 +175,7 @@ impl LakePrograms {
         );
         Self {
             water: LakePipeline::new(device, format, samples, jka_ninja::lake_wake_slang().as_deref()),
-            scene: SceneCopyPipelines::new(device, samples),
-            underwater: super::source_underwater::SourceUnderwater::new(device, format, samples)
-                .map_err(|error| eprintln!("[LAKE] Source underwater view unavailable: {error}"))
-                .ok(),
+            scene: SceneCopyPipelines::with_mirror(device, samples),
             foam: super::wake_foam::WakeFoamPipeline::new(device),
             noise: LakePipeline::noise(device, queue, &super::lake_noise::lake_noise(), 128),
             map,
@@ -205,8 +192,6 @@ pub(super) struct LakeRenderer {
     normal: wgpu::TextureView,
     /// Source water normal frames the slot bindings were built with.
     source_view: Option<wgpu::TextureView>,
-    /// Underwater post pass (None: it failed to build).
-    source_underwater: Option<super::source_underwater::SourceUnderwater>,
     slots: [Option<Slot>; OCEAN_MAX_SURFACES],
     map: MapEnvironment,
     faces: Option<[wgpu::TextureView; 6]>,
@@ -428,7 +413,6 @@ impl OceanGpu {
                 r.pipeline.pipeline = programs.water.pipeline;
                 r.pipeline.wireframe = programs.water.wireframe;
                 r.scene.set_pipelines(programs.scene);
-                r.source_underwater = programs.underwater;
             }
             None => self.lakes = Some(LakeRenderer {
                 config,
@@ -437,7 +421,6 @@ impl OceanGpu {
                 noise: programs.noise,
                 normal: self.lake_normal.clone(),
                 source_view: None,
-                source_underwater: programs.underwater,
                 slots: std::array::from_fn(|_| None),
                 map: programs.map,
                 faces: None,
@@ -656,6 +639,7 @@ impl OceanGpu {
                     device,
                     &r.scene.color,
                     &r.scene.depth,
+                    r.scene.mirror.as_ref(),
                     aerial.map(|a| (&a.volume_view, &a.sampler)),
                     cloud.map(|c| (&c.view, &c.sampler, &c.uniforms)),
                     Some(&slot.shore),
@@ -677,6 +661,8 @@ impl OceanGpu {
         for slot in r.slots.iter_mut().flatten() {
             slot.ready = false;
         }
+        // The camera's pool, whose underside mirrors what is under it.
+        let mut mirror = None;
         for promoted in &self.promoted_surfaces {
             let index = promoted.descriptor.index;
             if index >= OCEAN_MAX_SURFACES {
@@ -733,6 +719,7 @@ impl OceanGpu {
                     device,
                     &r.scene.color,
                     &r.scene.depth,
+                    r.scene.mirror.as_ref(),
                     aerial.map(|a| (&a.volume_view, &a.sampler)),
                     cloud.map(|c| (&c.view, &c.sampler, &c.uniforms)),
                     Some(&shore),
@@ -786,6 +773,10 @@ impl OceanGpu {
                 frame,
             );
             queue.write_buffer(&slot.bindings.camera, 0, bytemuck::bytes_of(&camera));
+            // The mirror is traced for one plane: pools at another height keep their own color.
+            let mirrored = super::underwater_reflections() && camera_water_surface > crate::renderer::NO_WATER_SURFACE
+                && (camera_water_surface - surface.plane_height).abs() < 0.25 * OCEAN_UNITS_PER_METER;
+            if mirrored { mirror = Some(camera); }
             let eye = [camera.position_time[0], camera.position_time[2]];
             let centre = if extension.is_some() {
                 eye
@@ -811,7 +802,7 @@ impl OceanGpu {
             uniforms.underwater = [
                 // Camera underwater: the Source $bottommaterial seen from below.
                 f32::from(camera_water_surface > crate::renderer::NO_WATER_SURFACE),
-                f32::from(super::underwater_reflections()),
+                f32::from(mirrored),
                 (surface.plane_height - promoted.bottom).max(0.0) / OCEAN_UNITS_PER_METER,
                 f32::from(sky.is_some()), // Native sky irradiance available for synthetic water colors.
             ];
@@ -905,6 +896,7 @@ impl OceanGpu {
             queue.write_buffer(&slot.bindings.boundary, 0, bytemuck::bytes_of(&boundary));
             slot.ready = true;
         }
+        if let Some(target) = r.scene.mirror.as_mut() { target.prepare(queue, mirror.as_ref()); }
     }
 }
 
@@ -1029,13 +1021,13 @@ mod tests {
     }
 }
 impl OceanGpu {
-    /// Underwater fog of the pool the eye is in, with that pool's source hints:
-    /// the same color its surface fades to from above. `water_surface` is the
+    /// Settings of the pool the eye is in, with that pool's source hints: the
+    /// color and fog distance its surface shows from above. `water_surface` is the
     /// renderer's `camera_water_surface`. Water without a promoted pool (an
     /// authored ocean box) keeps the shared lake color.
-    pub fn lake_underwater_fog(&self, eye: glam::Vec3, water_surface: f32) -> super::source_underwater::Fog {
+    pub fn lake_at(&self, eye: glam::Vec3, water_surface: f32) -> LakeSettings {
         let at = [eye.x, eye.z];
-        let settings = self.promoted_surfaces.iter()
+        self.promoted_surfaces.iter()
             .filter_map(|promoted| {
                 let (index, s) = (promoted.descriptor.index, promoted.descriptor.surface);
                 if index >= OCEAN_MAX_SURFACES { return None; }
@@ -1048,24 +1040,12 @@ impl OceanGpu {
                 (inside || extended).then_some((promoted, offset >= 0.75, !inside, offset))
             })
             .min_by(|a, b| (a.1, a.2).cmp(&(b.1, b.2)).then(a.3.total_cmp(&b.3)))
-            .map_or(self.settings.lake, |(promoted, ..)| lake_source_settings(self.settings.lake, &promoted.descriptor));
-        super::source_underwater::Fog::of(&settings)
+            .map_or(self.settings.lake, |(promoted, ..)| lake_source_settings(self.settings.lake, &promoted.descriptor))
     }
 
-    /// While submerged: HL2's water fog over the
-    /// finished scene and, for the coast material, its underwater overlay.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_lake_source_underwater(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, resolve: Option<&wgpu::TextureView>,
-        depth: &wgpu::TextureView, view: super::source_underwater::View) {
-        if self.settings.backend != 3 {
-            return;
-        }
-        let Some(r) = self.lakes.as_mut() else { return };
-        let Some(pass) = r.source_underwater.as_mut() else { return };
-        // After water and transparency.
-        r.scene.capture(device, encoder, color, depth);
-        pass.draw(device, queue, encoder, color, resolve, &r.scene, self.source_water_normal.as_ref(), view);
+    /// The lakes' scene copy, for the view from below (`water_medium`).
+    pub fn lake_scene(&self) -> Option<&SceneCopy> {
+        self.lakes.as_ref().filter(|_| self.settings.backend == 3).map(|r| &r.scene)
     }
 }
 

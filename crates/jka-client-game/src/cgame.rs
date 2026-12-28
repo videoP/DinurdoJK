@@ -2202,6 +2202,12 @@ impl ClientGameState {
         })
     }
 
+    pub fn is_base_enhanced(&self) -> bool {
+        self.configstring(CS_SERVERINFO).is_some_and(|info| {
+            crate::net::mod_support::ServerMod::detect(info) == crate::net::mod_support::ServerMod::BaseEnhanced
+        })
+    }
+
     /// TaystJK advertises cjp_client to both JA+ and jaPRO; those servers then
     /// append a 15th `deaths` integer to every scores record.
     pub fn supports_score_deaths(&self) -> bool {

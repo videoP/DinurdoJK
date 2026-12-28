@@ -48,7 +48,10 @@ float hot_air(Body b, float3 p) {
     let a = lerp(cell_weight(b, c, h), cell_weight(b, c + int2(1, 0), h), f.x);
     let z = lerp(cell_weight(b, c + int2(0, 1), h), cell_weight(b, c + int2(1, 1), h), f.x);
     let height = saturate(h / max(volume.control.x, 1.0));
-    return lerp(a, z, f.y) * smoothstep(0.0, 0.08, height) * (1.0 - height) * (1.0 - height * height);
+    // A level ray at the authored plane still crosses hot air. Taper only
+    // below the usual displacement troughs, down to the shared steam floor.
+    let base = smoothstep(b.lo.y, b.grid.w - 12.0, p.y);
+    return lerp(a, z, f.y) * base * (1.0 - height) * (1.0 - height * height);
 }
 
 [shader("fragment")]

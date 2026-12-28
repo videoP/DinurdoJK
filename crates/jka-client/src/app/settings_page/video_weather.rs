@@ -163,19 +163,16 @@ impl App {
                 "r_rainSurfaceBeads", &BEADS, &v.rain_surface_beads.to_string());
             rows.reset_by(BEADS[d.rain_surface_beads as usize].1,
                 act(|app, _| app.set_rain_surface_beads(VideoSettings::default().rain_surface_beads)));
-            const SPLASHES: [(&str, &str); 4] = [
-                ("0", "Off"), ("1", "Classic"), ("2", "BlueWater"), ("3", "Crown"),
-            ];
-            rows.cvar_choice("Rain splashes",
-                "Choose how drops hit surfaces. Classic draws a ring, BlueWater adds ripples, and Crown throws droplets and a rebound jet into the air.",
-                "r_rainSplash", &SPLASHES, &v.rain_splash.to_string());
-            rows.reset_by(SPLASHES[d.rain_splash as usize].1,
-                act(|app, _| app.set_rain_splash(VideoSettings::default().rain_splash)));
+            rows.switch(act(|app, value| if let Value::Bool(on) = value {
+                app.set_rain_splash(u8::from(on));
+            }), "Rain splashes", "Spray from falling drops. Water ripples are independent.",
+                "r_rainSplash", v.rain_splash != 0);
+            rows.set_default(Some(Value::Bool(d.rain_splash != 0)));
             const RIPPLES: [(&str, &str); 4] = [
                 ("0", "Off"), ("1", "Capillary"), ("2", "Damped"), ("3", "Spring"),
             ];
-            rows.cvar_choice("Lake rain ripples",
-                "Bend Lake reflections and refraction at rain impacts. Choose tight capillary rings, spreading damped waves or spring oscillations. Independent of Rain splashes.",
+            rows.cvar_choice("Rain ripples",
+                "Raindrops disturb map water, Lakes and Tidewater. Choose capillary waves, damped waves or spring oscillations. Independent of Rain splashes and player wakes.",
                 "r_rainWaterRipples", &RIPPLES, &v.rain_water_ripples.to_string());
             rows.reset_by(RIPPLES[d.rain_water_ripples as usize].1,
                 act(|app, _| app.set_rain_water_ripples(VideoSettings::default().rain_water_ripples)));

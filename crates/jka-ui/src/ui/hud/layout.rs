@@ -14,6 +14,8 @@ pub enum HudElementId {
     MiniScores,
     FlagStatus,
     EnemyInfo,
+    /// `cg_drawPowerUpIcons`.
+    Powerups,
     MovementKeys,
     Fps,
     Chat,
@@ -46,7 +48,7 @@ impl HudElementId {
     // position is now the clickable `OverlayMode::Trace` egui menu, which
     // isn't a draggable HUD element. The variant, its cvar prefix and its
     // offset field stay (see `element`/`element_mut`) so old configs still load.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Health,
         Self::Shield,
         Self::Ammo,
@@ -55,6 +57,7 @@ impl HudElementId {
         Self::MiniScores,
         Self::FlagStatus,
         Self::EnemyInfo,
+        Self::Powerups,
         Self::MovementKeys,
         Self::Fps,
         Self::Chat,
@@ -90,6 +93,7 @@ impl HudElementId {
             Self::MiniScores => "TEAM / DUEL SCORES",
             Self::FlagStatus => "FLAG STATUS",
             Self::EnemyInfo => "ENEMY INFO",
+            Self::Powerups => "POWERUP TIMERS",
             Self::MovementKeys => "MOVEMENT KEYS",
             Self::Fps => "FPS / PERF",
             Self::Chat => "CHAT",
@@ -128,6 +132,7 @@ impl HudElementId {
             Self::MiniScores => "cg_hudMiniScores",
             Self::FlagStatus => "cg_hudFlagStatus",
             Self::EnemyInfo => "cg_hudEnemyInfo",
+            Self::Powerups => "cg_hudPowerups",
             Self::MovementKeys => "cg_hudMovementKeys",
             Self::Fps => "cg_hudFps",
             Self::Chat => "cg_hudChat",
@@ -321,6 +326,7 @@ pub struct HudLayout {
     pub mini_scores: HudElementLayout,
     pub flag_status: HudElementLayout,
     pub enemy_info: HudElementLayout,
+    pub powerups: HudElementLayout,
     pub movement_keys: HudElementLayout,
     pub fps: HudElementLayout,
     pub chat: HudElementLayout,
@@ -367,6 +373,7 @@ impl Default for HudLayout {
             mini_scores: HudElementLayout { offset: [2.825, 1.946], scale: 0.996, ..HUD_UNMOVED },
             flag_status: HUD_UNMOVED,
             enemy_info: HudElementLayout { offset: [-3.937, 0.0], scale: 1.007, ..HUD_UNMOVED },
+            powerups: HUD_UNMOVED,
             movement_keys: HudElementLayout { offset: [-2.0, 0.0], ..HUD_UNMOVED },
             fps: HudElementLayout { offset: [-2.232, 3.89], scale: 0.983, ..HUD_UNMOVED },
             chat: HudElementLayout { offset: [30.0, -213.176], scale: 1.599, extent: [0.408, 1.15], ..HUD_UNMOVED },
@@ -436,6 +443,7 @@ impl HudLayout {
             HudElementId::MiniScores => self.mini_scores,
             HudElementId::FlagStatus => self.flag_status,
             HudElementId::EnemyInfo => self.enemy_info,
+            HudElementId::Powerups => self.powerups,
             HudElementId::MovementKeys => self.movement_keys,
             HudElementId::Fps => self.fps,
             HudElementId::Chat => self.chat,
@@ -474,6 +482,7 @@ impl HudLayout {
             HudElementId::MiniScores => &mut self.mini_scores,
             HudElementId::FlagStatus => &mut self.flag_status,
             HudElementId::EnemyInfo => &mut self.enemy_info,
+            HudElementId::Powerups => &mut self.powerups,
             HudElementId::MovementKeys => &mut self.movement_keys,
             HudElementId::Fps => &mut self.fps,
             HudElementId::Chat => &mut self.chat,
@@ -545,8 +554,12 @@ pub struct HudRectContext {
     pub enemy_info: bool,
     /// That panel's height in 640x480 units; the score line sits under it.
     enemy_info_height: f32,
+    /// How many powerup icons hang below it. The kill feed steps left of them too.
+    pub powerups: u8,
     /// Approximate score line width in 640x480 units, for the editor outline.
     mini_scores_width: f32,
+    /// The score line of cg_drawScores 1 and 2 is shown.
+    mini_scores_line: bool,
     /// Text rows stacked in the top-right corner; the kill feed hangs below.
     pub corner_rows: u8,
 }
@@ -582,7 +595,9 @@ impl HudRectContext {
             strafe_helper,
             enemy_info: false,
             enemy_info_height: 101.0,
+            powerups: 0,
             mini_scores_width: 59.0,
+            mini_scores_line: false,
             corner_rows: u8::from(crate::performance::overlay::corner(video.draw_fps) != 0) + u8::from(draw_timer),
         }
     }
@@ -612,6 +627,7 @@ impl HudRectContext {
         context.jk2_mode = ui.jk2_mode;
         context.flag_status_rows = ui.jk2_flags.len().clamp(2, 3) as u8;
         context.set_corner_content(ui.mini_scores.as_ref(), ui.enemy_info.as_ref());
+        context.powerups = ui.powerups.len().min(16) as u8;
         context
     }
 
@@ -637,6 +653,7 @@ impl HudRectContext {
             Some(crate::ui::UiMiniScores::Duel { .. }) => self.mini_scores_mode = 3,
             None => {}
         }
+        self.mini_scores_line = corner_line;
         self.corner_rows = u8::from(crate::performance::overlay::corner(self.draw_fps) != 0)
             + u8::from(self.draw_timer)
             + u8::from(corner_line);
@@ -760,6 +777,21 @@ pub fn hud_stock_rect(
             HudRect { x: w as f32 - 140.0 * sy, y: icon.y,
                 width: 135.0 * sy, height: 127.0 * sy }
         }
+        // CG_DrawUpperRight: 16 units below the enemy panel and the mini score line.
+        HudElementId::Powerups => {
+            use super::powerups::{FROM_RIGHT, STEP, WIDTH};
+            let score_line = f32::from(u8::from(ctx.mini_scores_line)) * 15.0 * sy;
+            let above = if ctx.enemy_info {
+                enemy_info_icon_rect(ctx.draw_fps, ctx.draw_timer, w, h).y + ctx.enemy_info_height * sy
+            } else {
+                // The FPS and timer rows are screen-pixel text.
+                (enemy_info_icon_rect(ctx.draw_fps, ctx.draw_timer, w, h).y - 5.0 * sy).max(0.0)
+            };
+            HudRect {
+                x: w as f32 - FROM_RIGHT * sy, y: above + score_line + 16.0 * sy,
+                width: WIDTH * sy, height: STEP * f32::from(ctx.powerups.max(1)) * sy,
+            }
+        }
         HudElementId::Chat => HudRect {
             x: 30.0 * sx, y: 373.0 * sy, width: CHATBOX_CUTOFF * sy, height: 52.0 * sy,
         },
@@ -841,7 +873,7 @@ pub fn hud_stock_rect(
         // Same column `killfeed::build_killfeed` draws into, six rows tall.
         HudElementId::KillFeed => {
             let [x, y, width, height] =
-                crate::ui::killfeed::column_bounds(w, h, ctx.corner_rows, ctx.enemy_info);
+                crate::ui::killfeed::column_bounds(w, h, ctx.corner_rows, ctx.enemy_info || ctx.powerups != 0);
             HudRect { x, y, width, height }
         }
         HudElementId::AccelMeter if ctx.strafe_helper.flags & crate::ui::SHELPER_Q3DF_ACCEL != 0 => virtual_rect(210.0, 232.0, 220.0, 16.0),
@@ -1290,6 +1322,7 @@ mod neighbor_resize_tests {
             ("cg_hudYawSpeed", "tl 2.950 -2.725 0.990 1.000 1.000"),
             ("cg_hudScore", "tl -0.490 37.910 0.991 1.000 1.000"),
             ("cg_hudEnemyInfo", "tl -3.937 0.000 1.007 1.000 1.000"),
+            ("cg_hudPowerups", "tl 0.000 0.000 1.000 1.000 1.000"),
             ("cg_hudMiniScores", "tl 2.825 1.946 0.996 1.000 1.000"),
             ("cg_hudKillFeed", "tl 0.000 -3.000 1.000 1.000 1.000"),
             ("cg_hudDepthMeter", "tl 0.000 0.000 1.000 1.000 1.000"),

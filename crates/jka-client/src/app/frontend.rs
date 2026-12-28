@@ -397,7 +397,15 @@ pub(super) fn read_profile_icon(
 /// One `gfx/2d/crosshair*` image (1 = `a` .. 10 = `j`) for the settings picker.
 /// Tries the engine's TGA-first order; the VFS picks the winning package.
 pub(super) fn read_crosshair_image(assets: &mut AssetSearchPath, index: u8) -> Option<LevelshotAsset> {
-    let name = *crate::ui::CROSSHAIR_IMAGE_NAMES.get(usize::from(index).checked_sub(1)?)?;
+    read_ui_image(assets, crate::ui::CROSSHAIR_IMAGE_NAMES.get(usize::from(index).checked_sub(1)?)?)
+}
+
+/// The stock HUD icon of a Force power, by `FP_*` number.
+pub(super) fn read_force_icon(assets: &mut AssetSearchPath, power: u8) -> Option<LevelshotAsset> {
+    read_ui_image(assets, crate::ui::FORCE_ICON_NAMES.get(usize::from(power))?)
+}
+
+fn read_ui_image(assets: &mut AssetSearchPath, name: &str) -> Option<LevelshotAsset> {
     for (extension, format) in [
         ("tga", image::ImageFormat::Tga),
         ("png", image::ImageFormat::Png),
@@ -407,7 +415,7 @@ pub(super) fn read_crosshair_image(assets: &mut AssetSearchPath, index: u8) -> O
         match assets.read(&candidate, LEVELSHOT_LIMIT_BYTES) {
             Ok(Some(asset)) => return Some(LevelshotAsset { bytes: asset.bytes, format }),
             Ok(None) => {}
-            Err(error) => eprintln!("Crosshair image {candidate}: {error}"),
+            Err(error) => eprintln!("UI image {candidate}: {error}"),
         }
     }
     None

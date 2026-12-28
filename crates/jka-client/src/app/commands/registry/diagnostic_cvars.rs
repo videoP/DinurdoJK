@@ -70,11 +70,6 @@ CvarDef::new("r_slimePromotion", "0", "0|1", "Promote authored slime top sheets 
     crate::renderer::set_slime_enabled(enabled);
     Ok(())
 }),
-CvarDef::new("r_slimeBubbles", "1", "0..1", "Acid bubble and upwell amplitude (0 disables local boiling; autonomous tile keeps moving). Session only.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::renderer::slime_bubbles()), |_app, value| {
-    let CvarValue::Float(v) = value else { unreachable!() };
-    crate::renderer::set_slime_bubbles(v);
-    Ok(())
-}),
 CvarDef::new("r_slimeEmission", "0.35", "0..1", "Acid emissive gain (not a dynamic light). Session only.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::renderer::slime_emission()), |_app, value| {
     let CvarValue::Float(v) = value else { unreachable!() };
     crate::renderer::set_slime_emission(v);
@@ -86,22 +81,12 @@ CvarDef::new("r_slimeSourceHints", "1", "0|1", "Acid takes each slime shader's a
     Ok(())
 }),
 CvarDef::new("r_slimeColor", "0.34 0.66 0.03", "r g b (0..1)", "Acid bright chemical colour; the dark mix is derived from it. With r_slimeSourceHints 1 only its brightness is used on pools whose shader has a colour cue. The original first-pass colour was 0.48 0.92 0.035. Session only.", CvarType::String, CvarFlags::NONE, LatchScope::None, |_app| { let c = crate::renderer::slime_color(); CvarValue::String(format!("{} {} {}", c[0], c[1], c[2])) }, |app, value| set_slime_color_text(app, "r_slimeColor", &value.to_string())).with_text_setter(set_slime_color_text, None),
-CvarDef::new("r_lavaUpwelling", "0", "0..1", "Localized procedural lava upwelling amplitude on promoted lava (r_lavaPromotion): 0 off, 1 full. Session only.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::renderer::lava_upwelling()), |_app, value| {
-    let CvarValue::Float(strength) = value else { unreachable!() };
-    crate::renderer::set_lava_upwelling(strength);
-    Ok(())
-}),
-CvarDef::new("r_lavaBubbles", "1", "0..1", "Localized procedural lava bubbles of varying size (dome, rupture, ragged cooling) on promoted lava: 0 off, 1 full amplitude. Each rupture pops a draining Ninja fire flame (Burning Man 3 field) and, with r_lavaEmbers on, a burst from its own ember vent. Session only.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::renderer::lava_bubbles()), |_app, value| {
-    let CvarValue::Float(strength) = value else { unreachable!() };
-    crate::renderer::set_lava_bubbles(strength);
-    Ok(())
-}),
-CvarDef::new("r_lavaBubbleSpurts", "1", "0|1", "Launch a molten animated mesh splash at each lava bubble rupture (requires r_lavaPromotion and r_lavaBubbles > 0). Reuses the local blood spurt mesh asset, independent of blood, fire and embers. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::lava_spurt_enabled()), |_app, value| {
+CvarDef::new("r_lavaBubbleSpurts", "1", "0|1", "Launch a procedural molten rim and droplets at each lava bubble rupture (requires r_lavaPromotion). Independent of blood, fire and embers. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::lava_spurt_enabled()), |_app, value| {
     let CvarValue::Bool(enabled) = value else { unreachable!() };
     crate::renderer::set_lava_spurt_enabled(enabled);
     Ok(())
 }),
-CvarDef::new("r_lavaBubbleSpurtsDebug", "0", "0..3", "Lava mesh splash diagnostics: 0 normal, 1 stage logs, 2 raised oversized magenta mesh, 3 same mesh with depth testing bypassed. Requires enabled lava bubbles and splashes. Session only.", CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_spurt_debug_mode())), |_app, value| {
+CvarDef::new("r_lavaBubbleSpurtsDebug", "0", "0..3", "Lava mesh splash diagnostics: 0 normal, 1 stage logs, 2 magenta mesh, 3 same mesh with depth testing bypassed. Requires enabled splashes. Session only.", CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_spurt_debug_mode())), |_app, value| {
     let CvarValue::Int(mode) = value else { unreachable!() };
     crate::renderer::set_lava_spurt_debug_mode(mode as u8);
     Ok(())
@@ -126,11 +111,6 @@ CvarDef::new("r_lavaCrustViscosity", "0", "0..1", "Variable-coefficient velocity
     crate::renderer::set_lava_crust_viscosity(strength);
     Ok(())
 }),
-CvarDef::new("r_lavaEmbers", "1", "0|1|2|3", "Ninja fire turret embers (glowing streaks and soft dots) and sparks on promoted lava (r_lavaPromotion): 0 off, 1 scattered sparsely over the visible open lava, 2 diagnostic continuous emission from three fixed vents, 3 infrequent bursts from three spouts. Session only.", CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_embers_mode())), |_app, value| {
-    let CvarValue::Int(mode) = value else { unreachable!() };
-    crate::renderer::set_lava_embers_mode(mode as u8);
-    Ok(())
-}),
 CvarDef::new("r_hvolTemporal", "1", "0|1", "Temporal accumulation for the Ninja heterogeneous volumes (lava steam, fire and player smoke): 1 reprojects last frame's half-resolution march (3x3 neighbourhood clamp, 0.9 history) and marches at twice the step; 0 marches every frame from scratch (A/B). Ninja fog is unaffected. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::hvol_temporal_enabled()), |_app, value| {
     let CvarValue::Bool(enabled) = value else { unreachable!() };
     crate::renderer::set_hvol_temporal_enabled(enabled);
@@ -146,9 +126,9 @@ CvarDef::new("r_lavaHeatHaze", "1", "0|1", "Subtle depth-aware heat shimmer abov
     crate::renderer::set_lava_haze_enabled(enabled);
     Ok(())
 }),
-CvarDef::new("r_lavaSteam", "1", "0|1", "Fluid Ninja LavaSteam over promoted lava (r_lavaPromotion): glowing volumetric steam driven by the lava tile sim, drawn through the froxel volumetric fog. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::renderer::lava_steam_enabled()), |_app, value| {
-    let CvarValue::Bool(enabled) = value else { unreachable!() };
-    crate::renderer::set_lava_steam_enabled(enabled);
+CvarDef::new("r_lavaSteam", "1", "0|1|2|3|4", "Steam over promoted lava (r_lavaPromotion). 0 off, 1 low sprites, 2 volumetric Fluid Ninja steam, 3 JKA particle steam in sparse, low, wide patches, 4 wispy ground fog without player interaction. Session only.", CvarType::Int { min: 0, max: 4 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::renderer::lava_steam_mode())), |_app, value| {
+    let CvarValue::Int(mode) = value else { unreachable!() };
+    crate::renderer::set_lava_steam_mode(mode as u8);
     Ok(())
 }),
 CvarDef::new("r_ninjaFireFlicker", "1", "0|1", "Animate the ninjafireon point light with the existing two-octave smooth flicker curve. 0 restores the authored steady intensity. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::ninja_fire_debug::flicker()), |_app, value| {

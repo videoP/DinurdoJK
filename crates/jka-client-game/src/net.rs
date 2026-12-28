@@ -390,7 +390,7 @@ impl NetworkSettings {
     }
 
     /// On servers without extended RGB, change *only* the numeric saber prefix;
-    /// never drop an authored z1/z6 or TaystJK cosmetic suffix.
+    /// never drop a packed cosmetic, body or TaystJK suffix.
     fn color_value_with_base(value: &str, base: u8) -> String {
         let digits = value.bytes().take_while(|c| c.is_ascii_digit()).count();
         format!("{base}{}", &value[digits..])
@@ -1377,9 +1377,23 @@ impl LiveInput {
 
     /// EternalJK CG_NoUseableForce: only powers a player can cycle count.
     pub fn has_selectable_force(ps: &PlayerState) -> bool {
+        Self::selectable_force_bits(ps) != 0
+    }
+
+    /// Known powers BG_CycleForce can land on (no jump or saber skills), as
+    /// `1 << FP_*` bits; empty while dead.
+    pub fn selectable_force_bits(ps: &PlayerState) -> i32 {
         const INVALID_FORCE_MASK: i32 = (1 << 1) | (1 << 15) | (1 << 16) | (1 << 17);
-        let known = ps.field_i32("fd.forcePowersKnown").unwrap_or(0);
-        ps.stats[0] > 0 && (known & !INVALID_FORCE_MASK) != 0
+        const FORCE_MASK: i32 = (1 << 18) - 1;
+        if ps.stats[0] <= 0 { return 0; }
+        ps.field_i32("fd.forcePowersKnown").unwrap_or(0) & FORCE_MASK & !INVALID_FORCE_MASK
+    }
+
+    /// Select one power directly (Force wheel), under cycle_force's rules.
+    pub fn select_force(&mut self, ps: &PlayerState, power: u8) -> bool {
+        if power >= 18 || Self::selectable_force_bits(ps) & (1 << power) == 0 { return false; }
+        self.force_select = power;
+        true
     }
 
     /// TaystJK BG_CycleInven / CG_NextInventory_f / CG_PrevInventory_f.
@@ -3813,7 +3827,8 @@ mod tests {
                 cape: crate::profile_wire::cosmetic_id("vadercape"),
             });
         let mut body = crate::profile_wire::BodyWire::neutral();
-        body.channels[0] = 10;
+        body.channels[0] = 5;
+        body.channels[17] = 6;
         let packed_body = body.encode(4);
         network.set_cvar("color1", &packed_cosmetics).expect("registered cvar").expect("valid cvar");
         network.set_cvar("color2", &packed_body).expect("registered cvar").expect("valid cvar");
@@ -4988,6 +5003,13 @@ mod tests {
         assert!(!LiveInput::has_selectable_force(&ps));
         ps.set_field_bits("fd.forcePowersKnown", (1 << 1) | (1 << 0));
         assert!(LiveInput::has_selectable_force(&ps));
+        assert_eq!(LiveInput::selectable_force_bits(&ps), 1 << 0);
+        input.force_select = 3;
+        assert!(!input.select_force(&ps, 1), "jump is never selectable");
+        assert!(!input.select_force(&ps, 2), "unknown power");
+        assert_eq!(input.force_select, 3);
+        assert!(input.select_force(&ps, 0));
+        assert_eq!(input.force_select, 0);
     }
 
     #[test]

@@ -5,6 +5,10 @@
 #ifndef TW_UNDERWATER_LIGHTING
 #define TW_UNDERWATER_LIGHTING 1
 #endif
+// DinurdoJK: share of the ambient term's fixed parts, so that r_tidewaterDepthDarkening fades to nothing.
+#ifndef TW_DEPTH_SHARE
+#define TW_DEPTH_SHARE 1.0
+#endif
 #if TW_UNDERWATER_LIGHTING == 1 || TW_UNDERWATER_LIGHTING == 2
 // Sources: WP1 UnderwaterLighting__lite/full; UnderwaterLighting.js. No PBR wrapper.
 #ifndef TW_HOOK_HOST_BINDINGS
@@ -168,7 +172,7 @@ float3 hookAmbientModulation( float3 P, float3 N ) {
 		let d = max( uwMapLookup( P.xz, false ).mean - P.y, 0.0 );
 		let under = smoothstep( 0.0, 0.1, d );
 		// diffuse downwelling light: effective path ~1.2x depth, plus a little in-scattered blue
-		let atten = exp( - ( frame.waterAbsorption + frame.waterScattering ) * d * 1.2 ) * 0.85 + float3( 0.0, 0.02, 0.04 ) * exp( d * -0.1 );
+		let atten = exp( - ( frame.waterAbsorption + frame.waterScattering ) * d * 1.2 ) * ( 1.0 - 0.15 * TW_DEPTH_SHARE ) + float3( 0.0, 0.02, 0.04 ) * exp( d * -0.1 ) * TW_DEPTH_SHARE;
 		result = lerp( (float3)(1.0), atten, under );
 	}
 	return result;

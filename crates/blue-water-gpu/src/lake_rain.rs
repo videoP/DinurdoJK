@@ -1,4 +1,4 @@
-//! Lake normal stamps from the GPU's rain contacts. Precompute the radial
+//! Water normal stamps from the GPU's rain contacts. Precompute the radial
 //! response to one impulse; adding slopes in the wake atlas superposes them
 //! without running a lake-wide simulation or reading particles back to the CPU.
 use crate::lake_ripples::{LAYERS, SPAN};
@@ -7,7 +7,7 @@ use wgpu::util::DeviceExt;
 
 #[derive(Clone, Copy)]
 pub struct Rain<'a> {
-    pub particles: &'a wgpu::Buffer,
+    pub particles: wgpu::BufferSlice<'a>,
     pub count: u32,
     pub mode: u8,
     pub units_per_meter: f32,
@@ -38,7 +38,9 @@ fn profiles() -> Vec<[f32; 4]> {
         }
         // Radial Laplacian d?h/dr? + (dh/dr)/r, symmetric at the origin.
         let lap = |h: &[f32; 96], i: usize| {
-            if i == 0 { return 4.0 * (h[1] - h[0]); }
+            if i == 0 {
+                return 4.0 * (h[1] - h[0]);
+            }
             h[i - 1] + h[i + 1] - 2.0 * h[i] + (h[i + 1] - h[i - 1]) / (2.0 * i as f32)
         };
         for i in 0..95 {
@@ -47,7 +49,8 @@ fn profiles() -> Vec<[f32; 4]> {
         std::mem::swap(&mut previous, &mut wave);
         for _ in 0..3 {
             for i in 0..95 {
-                velocity[i] = velocity[i] * 0.996 + 0.32 * (0.25 * lap(&spring, i) - 0.20 * spring[i]);
+                velocity[i] =
+                    velocity[i] * 0.996 + 0.32 * (0.25 * lap(&spring, i) - 0.20 * spring[i]);
             }
             for i in 0..95 {
                 spring[i] = (spring[i] + velocity[i] * 0.15) * 0.996;
@@ -64,7 +67,7 @@ pub(crate) struct RainPipeline {
 }
 
 impl RainPipeline {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, write_mask: wgpu::ColorWrites) -> Self {
         const SRC: &str = include_str!("lake_rain.slang");
         let vertex = shader_host::module(device, SRC, "rain_vertex", Stage::Vertex);
         let fragment = shader_host::module(device, SRC, "rain_fragment", Stage::Fragment);
@@ -80,9 +83,11 @@ impl RainPipeline {
             mapped_at_creation: false,
         });
         let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
-            binding, visibility,
+            binding,
+            visibility,
             ty: wgpu::BindingType::Buffer {
-                ty, has_dynamic_offset: binding == 0,
+                ty,
+                has_dynamic_offset: binding == 0,
                 min_binding_size: None,
             },
             count: None,
@@ -90,59 +95,109 @@ impl RainPipeline {
         let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Lake rain"),
             entries: &[
-                entry(0, wgpu::ShaderStages::VERTEX, wgpu::BufferBindingType::Uniform),
-                entry(1, wgpu::ShaderStages::FRAGMENT, wgpu::BufferBindingType::Storage { read_only: true }),
+                entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX,
+                    wgpu::BufferBindingType::Uniform,
+                ),
+                entry(
+                    1,
+                    wgpu::ShaderStages::FRAGMENT,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
             ],
         });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Lake rain"),
             layout: &bindings,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &params, offset: 0, size: std::num::NonZeroU64::new(32),
-                }) },
-                wgpu::BindGroupEntry { binding: 1, resource: table.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &params,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(32),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: table.as_entire_binding(),
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Lake rain"),
-            bind_group_layouts: &[Some(&bindings)], immediate_size: 0,
+            bind_group_layouts: &[Some(&bindings)],
+            immediate_size: 0,
         });
         let add = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One,
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Lake rain normals"), layout: Some(&layout),
+            label: Some("Lake rain normals"),
+            layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &vertex, entry_point: Some("rain_vertex"), compilation_options: Default::default(),
+                module: &vertex,
+                entry_point: Some("rain_vertex"),
+                compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 48, step_mode: wgpu::VertexStepMode::Instance,
+                    array_stride: 48,
+                    step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![0=>Float32x4, 1=>Float32x4, 2=>Float32x4],
                 })],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &fragment, entry_point: Some("rain_fragment"), compilation_options: Default::default(),
+                module: &fragment,
+                entry_point: Some("rain_fragment"),
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba16Float,
-                    blend: Some(wgpu::BlendState { color: add, alpha: add }),
-                    write_mask: wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN,
+                    blend: Some(wgpu::BlendState {
+                        color: add,
+                        alpha: add,
+                    }),
+                    write_mask,
                 })],
             }),
-            primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
-            multiview_mask: None, cache: None,
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
         });
-        Self { pipeline, params, group }
+        Self {
+            pipeline,
+            params,
+            group,
+        }
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, queue: &wgpu::Queue,
-        layer: usize, origin: [f32; 2], plane: f32, rain: Rain<'_>) {
+    pub fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        queue: &wgpu::Queue,
+        layer: usize,
+        origin: [f32; 2],
+        plane: f32,
+        rain: Rain<'_>,
+    ) {
         let offset = layer as u32 * 256;
-        let data = [origin[0], origin[1], plane, rain.units_per_meter, SPAN, rain.mode as f32, 0.0, 0.0];
+        let data = [
+            origin[0],
+            origin[1],
+            plane,
+            rain.units_per_meter,
+            SPAN,
+            rain.mode as f32,
+            0.0,
+            0.0,
+        ];
         queue.write_buffer(&self.params, u64::from(offset), bytemuck::cast_slice(&data));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[offset]);
-        pass.set_vertex_buffer(0, rain.particles.slice(..));
+        pass.set_vertex_buffer(0, rain.particles);
         pass.draw(0..6, 0..rain.count);
     }
 }

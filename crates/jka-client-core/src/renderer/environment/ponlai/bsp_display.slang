@@ -154,10 +154,7 @@ SkyMaskOut sky_mask([[vk::location(0)]] float3 position:POSITION,
     result.ray=mul(camera.clip_to_ray,clip).xyz;
     return result;
 }
-[shader("fragment")] float4 sky_color(float4 pixel:SV_Position, [[vk::location(0)]] float3 ray:TEXCOORD0):SV_Target0 {
-    float3 direction=normalize(ray);
-    float3 bent=mirage_direction(direction,length(fwidth(direction)));
-    float3 rgb=(camera.cloud_blend.z>0.5?live_composite(direction,bent,pixel.xy):sample_visible(bent))*camera.viewport_read_sdr.z;
+float3 display_color(float3 rgb, float4 pixel) {
     if(camera.viewport_read_sdr.w>0.5){
         rgb=sdr_grade(rgb*exp2(exposure.Load(int3(0,0,0)).x));
         float n=noise.Load(int3(int2(floor(pixel.xy)) & int2(63,63),0));
@@ -171,5 +168,30 @@ SkyMaskOut sky_mask([[vk::location(0)]] float3 position:POSITION,
         rgb=rgb+(dot(rgb,float3(0.2126,0.7152,0.0722))-rgb)*(camera.desaturate_cool.x*lerp(1.0,cool,camera.desaturate_cool.y));
         rgb=max(mul(rgb,balance),0.0);
     }
-    return float4(rgb,1.0);
+    return rgb;
+}
+[shader("fragment")] float4 sky_color(float4 pixel:SV_Position, [[vk::location(0)]] float3 ray:TEXCOORD0):SV_Target0 {
+    float3 direction=normalize(ray);
+    float3 bent=mirage_direction(direction,length(fwidth(direction)));
+    float3 rgb=(camera.cloud_blend.z>0.5?live_composite(direction,bent,pixel.xy):sample_visible(bent))*camera.viewport_read_sdr.z;
+    return float4(display_color(rgb, pixel), 1.0);
+}
+
+// Capture layers 5..9 store premultiplied cloud radiance and transmittance.
+// The selected sky and its sun are already in the destination. Apply the
+// nonlinear display transform to straight colour, then restore coverage.
+[shader("fragment")] float4 cloud_overlay(float4 pixel:SV_Position, [[vk::location(0)]] float3 ray:TEXCOORD0):SV_Target0 {
+    float3 d = normalize(ray);
+    if (d.y <= -0.00872654) return float4(0.0);
+    float3 upper = d.y < 0.0 ? normalize(float3(d.x, 0.0, d.z)) : d;
+    float4 cloud = sample_upper(sky, shell_direction(upper, camera.current_wind), true);
+    if (camera.cloud_blend.x < 1.0) {
+        float4 old = sample_upper(previous_sky, shell_direction(upper, camera.previous_wind), true);
+        cloud = lerp(old, cloud, smoothstep(0.0, 1.0, camera.cloud_blend.x));
+    }
+    float opacity = saturate(1.0 - cloud.a);
+    if (opacity < 0.0001) return float4(0.0);
+    float3 rgb = max(cloud.rgb, 0.0) * (camera.viewport_read_sdr.z / opacity);
+    opacity *= 1.0 - smoothstep(0.0, 0.00872654, -d.y);
+    return float4(display_color(rgb, pixel) * opacity, opacity);
 }

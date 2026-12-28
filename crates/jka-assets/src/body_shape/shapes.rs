@@ -3,9 +3,9 @@
 //! `customization/body/shapes.bin` is baked by `scripts/bake_body_shapes.py`
 //! from two open human models:
 //! - Vitruvian (Sean Buckley, Olaf Delgado-Friedrichs; CC0): fat, muscle,
-//!   waist and hips for both sexes, male glutes, young age, joints and skin weights.
+//!   waist, hips, shoulders, ribs, limbs, male glutes, young age, joints and skin weights.
 //! - Antonia Polygon (Olaf Delgado-Friedrichs and contributors; CC-BY 3.0):
-//!   breasts, female glutes, thighs and old age.
+//!   breasts, female glutes, thighs, old age and face.
 //!
 //! The round belly is authored in the bake script.
 //!
@@ -19,13 +19,14 @@ use std::{
 };
 
 pub const RUNTIME_SHAPES: &str = "customization/body/shapes.bin";
+const RUNTIME_FACE: &str = "customization/body/face.bin";
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const SEGMENTS: usize = 14;
 /// Segment order in the file: torso, head, then arm, forearm, hand, thigh,
 /// calf and foot for the left (+X) side, then the right.
 const FOREARMS: [usize; 2] = [3, 9];
 /// Displacement columns of a body point, in file order.
-const COLUMNS: usize = 14;
+const COLUMNS: usize = 20;
 /// Column values are stored in hundredths of a millimetre.
 const STEP: f32 = 1e-5;
 /// Slider keys of one size patch. Zero (no displacement) is implied.
@@ -71,7 +72,16 @@ pub(super) fn shapes() -> Result<&'static Shapes, String> {
         .map_err(|e| format!("{RUNTIME_SHAPES}: {e}"))?
         .ok_or_else(|| format!("missing {RUNTIME_SHAPES}; update dinurdo-assets"))?
         .bytes;
-    let shapes = Shapes::parse(&bytes)?;
+    let mut shapes = Shapes::parse(&bytes)?;
+    // Face data is optional. A missing or outdated grid cannot break body shaping.
+    match assets.read(RUNTIME_FACE, FaceGrid::BYTES) {
+        Ok(Some(file)) => match FaceGrid::parse(&file.bytes) {
+            Ok(grid) => shapes.face = Some(grid),
+            Err(error) => eprintln!("{RUNTIME_FACE}: {error}"),
+        },
+        Ok(None) => {}
+        Err(error) => eprintln!("{RUNTIME_FACE}: {error}"),
+    }
     let _ = SHAPES.set(shapes);
     *source = None;
     SHAPES.get().ok_or_else(|| "body shape initialization failed".into())
@@ -101,6 +111,57 @@ pub(super) struct Shapes {
     female_breast_shape: Patch,
     female_glute: Patch,
     male_glute: Patch,
+    pub(super) face: Option<FaceGrid>,
+}
+
+/// One half of Antonia's face sampled every 2 mm. Columns run from the
+/// midline outwards, rows from 60 mm below the lips to 116 mm above.
+pub(super) struct FaceGrid(Vec<[[i16; 3]; 8]>);
+
+impl FaceGrid {
+    const WIDTH: usize = 41;
+    const HEIGHT: usize = 89;
+    const BYTES: usize = 8 + Self::WIDTH * Self::HEIGHT * 8 * 3 * 2;
+
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() != Self::BYTES || !bytes.starts_with(b"JKFACE01") {
+            return Err("invalid face grid".into());
+        }
+        let mut r = Reader(&bytes[8..]);
+        let mut grid = vec![[[0i16; 3]; 8]; Self::WIDTH * Self::HEIGHT];
+        for value in grid.iter_mut().flatten().flatten() {
+            *value = i16::from_le_bytes(r.take()?);
+        }
+        Ok(Self(grid))
+    }
+
+    /// Coordinates and result are in donor millimetres. Interpolate before
+    /// the body rig scales the head. No clothing or body smoothing here.
+    pub(super) fn sample(&self, x: f32, z: f32, weights: &[f32; 8]) -> [f32; 3] {
+        let (u, v) = (x.abs() * 0.5, (z + 60.0) * 0.5);
+        if !(0.0..(Self::WIDTH - 1) as f32).contains(&u)
+            || !(0.0..(Self::HEIGHT - 1) as f32).contains(&v)
+        {
+            return [0.0; 3];
+        }
+        let index = v as usize * Self::WIDTH + u as usize;
+        let (a, b) = (u.fract(), v.fract());
+        let mut sum = [0.0; 3];
+        for (i, t) in [
+            (index, (1.0 - a) * (1.0 - b)),
+            (index + 1, a * (1.0 - b)),
+            (index + Self::WIDTH, (1.0 - a) * b),
+            (index + Self::WIDTH + 1, a * b),
+        ] {
+            for (delta, &weight) in self.0[i].iter().zip(weights) {
+                if weight != 0.0 {
+                    sum = add(sum, mul(delta.map(f32::from), t * weight));
+                }
+            }
+        }
+        sum[0] *= x.signum();
+        mul(sum, STEP * 1000.0)
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -180,7 +241,8 @@ impl Shapes {
     fn parse(bytes: &[u8]) -> Result<Self, String> {
         let mut r = Reader(bytes);
         let columns = match &r.take::<8>()? {
-            b"JKSHAPE3" => COLUMNS,
+            b"JKSHAPE4" => COLUMNS,
+            b"JKSHAPE3" => 14,
             // The previous pack still supports every original slider. Its
             // missing young contour stays zero, leaving the joint scaling.
             b"JKSHAPE2" => 13,
@@ -193,6 +255,7 @@ impl Shapes {
             female_breast_shape: r.patch()?,
             female_glute: r.patch()?,
             male_glute: r.patch()?,
+            face: None,
         };
         if !r.0.is_empty() || shapes.female_glute.half_width <= 0.0 || shapes.male_glute.half_width <= 0.0 {
             return Err("invalid body shape payload".into());
@@ -301,9 +364,13 @@ fn column_shares(params: BodyShapeParams) -> [f32; COLUMNS] {
     // Use torso length to compensate for that shrinkage at intermediate ages.
     let young = params.young_share();
     let contour = young * 0.2936 / ((1.0 - young) + young * 0.2936);
+    // Mirror one-sided width and girth morphs below the authored midpoint.
+    let signed = |value: f32| 2.0 * value - 1.0;
     [
         fat, thin, strong - 0.5 * soft, key(1.0), key(2.0), key(3.0), waist_narrow, waist_wide, hips_narrow,
         hips_wide, thighs_thin, thighs_thick, params.elder(), contour,
+        signed(params.shoulders), signed(params.torso), signed(params.arms),
+        signed(params.hands), signed(params.calves), signed(params.feet),
     ]
 }
 
@@ -437,7 +504,7 @@ pub(super) struct WeldedMesh {
     /// Arm group of each position, see [`Tissue::groups`].
     groups: Vec<usize>,
     /// Mostly head: hair, teeth and eyes keep to the face, they are not clothing.
-    head: Vec<bool>,
+    pub(super) head: Vec<bool>,
     edges: Vec<[u32; 2]>,
     /// Inner and outer faces of the same cloth.
     linings: Vec<[u32; 2]>,
@@ -1043,8 +1110,8 @@ mod tests {
             assert!((weights[13] - expected).abs() < 1e-6);
         }
         assert_eq!(shares(0.5), [0.0; COLUMNS]);
-        assert_eq!(shares(0.75)[12..], [0.5, 0.0]);
-        assert_eq!(shares(1.0)[12..], [1.0, 0.0]);
+        assert_eq!(shares(0.75)[12..14], [0.5, 0.0]);
+        assert_eq!(shares(1.0)[12..14], [1.0, 0.0]);
         let shipped = shapes().unwrap();
         for body in [&shipped.female, &shipped.male] {
             assert!(body.points.iter().any(|p| p.moves[13] != [0; 3]));
@@ -1052,8 +1119,45 @@ mod tests {
     }
 
     #[test]
+    fn frame_and_limb_columns_are_independent_and_present() {
+        let mut p = BodyShapeParams::default();
+        p.shoulders = 1.0;
+        p.torso = 0.0;
+        p.arms = 0.75;
+        p.hands = 0.25;
+        p.calves = 0.625;
+        p.feet = 0.375;
+        let shares = column_shares(p);
+        assert_eq!(shares[..14], [0.; 14]);
+        assert_eq!(shares[14..], [1., -1., 0.5, -0.5, 0.25, -0.25]);
+        let shipped = shapes().unwrap();
+        for body in [&shipped.female, &shipped.male] {
+            for col in 14..COLUMNS {
+                assert!(body.points.iter().any(|p| p.moves[col] != [0; 3]));
+            }
+        }
+    }
+
+    #[test]
+    fn shipped_face_grid_has_all_features_and_mirrors_at_the_midline() {
+        let face = shapes().unwrap().face.as_ref().unwrap();
+        for i in 0..8 {
+            assert!(face.0.iter().any(|point| point[i] != [0; 3]));
+        }
+        let mut weights = [0.0; 8];
+        weights[0] = 1.0;
+        assert!(face.sample(0.0, 34.0, &weights)[1] < -5.0);
+        weights[1] = 1.0;
+        let [x, y, z] = face.sample(18.0, 28.0, &weights);
+        assert!(x > 0.0);
+        assert_eq!(face.sample(-18.0, 28.0, &weights), [-x, y, z]);
+        assert_eq!(face.sample(0.0, 34.0, &weights)[0], 0.0);
+        assert_eq!(face.sample(90.0, 0.0, &weights), [0.0; 3]);
+    }
+
+    #[test]
     fn malformed_data_is_rejected() {
-        for bytes in [vec![], b"JKSHAPE1".to_vec(), b"JKSHAPE2".to_vec(), b"JKSHAPE3".to_vec(), vec![255; 4096]] {
+        for bytes in [vec![], b"JKSHAPE1".to_vec(), b"JKSHAPE2".to_vec(), b"JKSHAPE3".to_vec(), b"JKSHAPE4".to_vec(), vec![255; 4096]] {
             assert!(Shapes::parse(&bytes).is_err());
         }
     }

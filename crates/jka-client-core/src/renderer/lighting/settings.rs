@@ -227,6 +227,8 @@ impl Renderer {
     /// shadows are off. Rebinds only when the map identity changes.
     pub(in crate::renderer) fn sync_tidewater_receiver_binding(&mut self) {
         let source = self.ocean.as_ref().filter(|_| self.ocean_enabled).and_then(crate::ocean::OceanGpu::tidewater_lighting);
+        crate::renderer::world::draw::replace_sea_fades(
+            source.is_some() && self.ocean_settings.tidewater.depth_darkening > 0.0);
         self.dynamic_model_renderer.install_tidewater_lighting(&self.device, &mut self.pipeline_jobs,
             self.ocean.as_ref().filter(|_| self.ocean_enabled).and_then(crate::ocean::OceanGpu::tidewater_lighting));
         if self.shadow_resources.tidewater_receiver.sync(source) {

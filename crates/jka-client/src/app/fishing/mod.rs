@@ -17,8 +17,11 @@ mod trophies;
 mod reel_audio;
 mod chase_camera;
 mod approach;
+mod speared;
 pub(in crate::app) use chase_camera::shoulder_view as fishing_shoulder_view;
 pub(super) use remote::RemoteFishing;
+pub(super) use self::{approach::{Claims as FishClaims,CAUGHT_GONE},speared::SpearedFish,reel_audio::clip_path as reel_clip};
+pub(super) use visuals::surface as tackle_surface;
 use self::approach::{Claims,Visitor};
 use self::mechanics::{Bite,Fight,Outcome,Phase,Rng,Move};
 use self::line_cast::{Aerial,RodKind};
@@ -534,6 +537,7 @@ impl Fishing{
     }
     fn update(&mut self,world:&mut impl TraceWorld,water_map:&water::WaterMap<'_>,cam:Camera,hand:Option<RodHand>,hour:f32,dt:f32){
         self.spray.cooldown-=dt;
+        self.spray.sound_cooldown-=dt;
         if self.state==State::Broken && self.t>=0.78 {
             self.set(State::Idle);self.water=None;self.reset_wave();
         }
@@ -572,7 +576,7 @@ impl Fishing{
         let mut rate_t=0.0;if matches!(self.state,State::Floating|State::Fighting|State::Retrieving|State::Landing){if d_out<0.0{rate_t=(-d_out/dt/0.8).min(1.6)}else if matches!(self.state,State::Floating|State::Fighting|State::Retrieving){self.spool-=d_out.min(0.5)/0.023}if self.state==State::Landing{rate_t=if self.t<0.5{1.2}else{0.0}}}
         self.crank_rate+=(rate_t-self.crank_rate)*easing(10.0,dt);let dc=self.crank_rate*std::f32::consts::TAU*dt;self.crank+=dc;self.rotor+=(dc*5.2).min(3.1*std::f32::consts::TAU*dt);
         // Reel audio follows signed spool movement, independently of the
-        // strain/splash timer. Manual payout and automatic drag use the same
+        // strain and splash timers. Manual payout and automatic drag use the same
         // ratchet, and wheel notches are audible even without a held button.
         let strain=self.fight.as_ref().map_or(0.0,Fight::strain);
 
@@ -710,7 +714,8 @@ impl Fishing{
                     let surface=w.height+self.wave_offset;
                     let depth=(w.depth+self.wave_offset).max(0.08);
                     f.steer(dt,fwd,self.bobber-hand.map_or(eye,|h|h.origin),rate>0.0);
-                    let airborne=f.action==Move::Air;
+                    let previous=f.action;
+                    let airborne=previous==Move::Air;
                     let wave_fish=if airborne{self.bobber}else{self.bobber+Vec3::Y*wave_delta};
                     let next=f.propose(dt,rate,free,self.tip,wave_fish,surface,depth,&mut self.rng);
                     // Only commit accepted fish positions; collision and visible line
@@ -728,14 +733,11 @@ impl Fishing{
                     let outcome=f.resolve(dt,self.tip,self.bobber,hand.map_or(eye,|h|h.origin),&mut self.rng);
                     let breach=airborne!=(f.action==Move::Air);
                     let near=surface-self.bobber.y<f.surface_clearance(depth)+0.09;
-                    if breach || (near && !airborne && self.spray.cooldown<=0.0 && f.velocity.length()>0.18) {
-                        let thrash=matches!(f.action,Move::Shake|Move::Circle|Move::Rise) || f.effort>0.50;
-                        let strength=fish_splash(f.species,f.kg,if breach{if airborne{1.45}else{1.03}}else if thrash{0.80}else{0.26});
-                        self.spray.emit(horizontal(self.bobber)+Vec3::Y*surface,strength,f.velocity,self.wave_normal);
-                        if breach || (thrash && self.sound_t<=0.0) {
-                            self.sounds.push(splash_sound(strength)); self.sound_t=0.72;
+                    if breach || (near && !airborne && f.velocity.length()>0.18) {
+                        let point=horizontal(self.bobber)+Vec3::Y*surface;
+                        if let Some(sound)=self.spray.fight_contact(f,previous,point,self.wave_normal) {
+                            self.sounds.push(sound);
                         }
-                        self.spray.cooldown=if thrash{0.16}else{0.25};
                     }
                     self.finish_fight(outcome);
                 }
@@ -807,7 +809,7 @@ fn set_camera_number(dst:&mut f32,value:Option<&str>,min:f32,max:f32)->Result<St
     Ok(format!("{:.1}",*dst))
 }
 impl App{
-    fn fishing_allowed(&self)->bool {
+    pub(super) fn fishing_allowed(&self)->bool {
         let offline=self.net.is_none()&&self.local_server.is_some();
         let online=self.fishing_network_allowed();
         (offline||online)&&!self.front_end&&self.loading.is_none()
@@ -824,13 +826,7 @@ impl App{
         // Drop the presentation override now; do not leave it latched until
         // another cast or a remote taunt timeout. Keep physical key ownership
         // until release so a held reel button cannot become a weapon attack.
-        if let Some(session)=self.game_session.as_mut(){
-            session.fishing_active=false;
-            session.fishing_wake=None;
-            session.fishing_attachment=None;
-            session.player_presenter.set_fishing_owner(None);
-            session.player_presenter.set_fishing_portrait(false);
-        }
+        self.release_fishing_presentation();
     }
     /// `fishing spin|tenkara|fly`: pick a rod, equipping it if needed.
     pub(super) fn select_fishing_rod(&mut self,rod:u8){
@@ -840,6 +836,17 @@ impl App{
         self.push_console_line(self.fishing.rod.name());
         self.publish_transient_ui();
     }
+    /// Ends what the session shows in place of the held weapon.
+    pub(super) fn release_fishing_presentation(&mut self){
+        if let Some(session)=self.game_session.as_mut(){
+            session.fishing_active=false;
+            session.fishing_wake=None;
+            session.fishing_attachment=None;
+            session.player_presenter.set_fishing_owner(None);
+            session.player_presenter.set_fishing_portrait(false);
+            session.player_presenter.set_fishing_torso(None);
+        }
+    }
     pub(super) fn toggle_fishing(&mut self){if self.fishing.active(){self.stop_fishing();self.publish_transient_ui();return}if !self.fishing_allowed(){self.push_console_line("Fishing requires being in game and alive, not spectating, zoomed or in a vehicle");return}if self.live_buttons.contains("+attack")||self.live_buttons.contains("+altattack"){self.push_console_line("Release attack buttons before equipping the fishing rod");return}// Load and validate the whole small asset set before taking ownership of input.
         let meshes = match visuals::Meshes::load(&self.base, self.game.as_deref(), self.video.allow_asset_overrides) {
             Ok(meshes) => meshes,
@@ -848,6 +855,7 @@ impl App{
                 return;
             }
         };
+        self.stop_spearfishing();
         crate::emotes::stop_world();
         if self.fishing.trophies.request!=self.latest_request_id {self.clear_fishing_trophies();self.fishing.reset_trophies();}
         self.fishing.mesh = Some(meshes);

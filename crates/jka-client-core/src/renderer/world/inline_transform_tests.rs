@@ -142,7 +142,7 @@ fn inline_transform_gpu_matches_cpu() {
                 pvs_area_rejected: false,
                 model: 1,
                 gpu_vertex_start: start,
-                source_vertex_start: 0,
+                rain_ranges: Vec::new(),
                 base: base.clone(),
                 rt_indices: Vec::new(),
                 ao_field_triangles: None,

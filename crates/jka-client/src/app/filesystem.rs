@@ -302,6 +302,7 @@ impl App {
         self.profile_models.clear();
         self.profile_page.forget_thumbs();
         self.crosshair_image_textures.clear();
+        self.force_icon_textures.clear();
         self.profile_sabers.clear();
         self.profile_preview_key = None;
         self.profile_dynamic_models = Arc::new(Vec::new());

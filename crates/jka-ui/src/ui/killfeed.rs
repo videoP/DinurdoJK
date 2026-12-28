@@ -262,7 +262,7 @@ pub(in crate::ui) fn build_killfeed(
     // A fixed-width column anchored to the top-right of the stock rect; every
     // row hugs its right edge.
     let [column_x, column_y, column_w, _] =
-        column_bounds(w, h, corner_rows(ui), ui.enemy_info.is_some());
+        column_bounds(w, h, corner_rows(ui), ui.enemy_info.is_some() || !ui.powerups.is_empty());
     let gap = if style == KillfeedStyle::Quake { 1.0 } else { 3.0 } * s;
     let column = flex.absolute(
         Container::column().width(column_w).gap(gap).align(AlignItems::FLEX_END),
@@ -362,7 +362,7 @@ pub(in crate::ui) fn corner_rows(ui: &UiSnapshot) -> u8 {
 
 /// Where the feed's column sits before any HUD Edit offset: hung from the
 /// top-right corner, below the corner text rows, and left of the duel Enemy
-/// Info panel (`CG_DrawUpperRight`, 135 virtual px wide) while it is up.
+/// Info panel (`CG_DrawUpperRight`, 135 virtual px wide) or the powerup icons.
 /// Shared with `hud_stock_rect` so the HUD Edit outline matches the drawing.
 pub(in crate::ui) fn column_bounds(w: u32, h: u32, rows: u8, enemy_info: bool) -> [f32; 4] {
     let s = (h as f32 / 1080.0).clamp(0.6, 2.0);

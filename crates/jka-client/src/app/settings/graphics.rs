@@ -158,7 +158,7 @@ impl App {
     }
 
     pub(in crate::app) fn set_rain_splash(&mut self, mode: u8) {
-        self.video.rain_splash = mode.min(3);
+        self.video.rain_splash = mode.min(1);
         self.sync_post_effects();
         self.mark_config_dirty();
         self.publish_ui();
@@ -2107,6 +2107,9 @@ impl App {
 
     pub(in crate::app) fn commit_ocean_settings(&mut self) {
         if let Some(session) = self.game_session.as_mut() {
+            if self.video.ocean_settings.marine_fish <= 0.0 {
+                if let Some(sound) = session.sound_presenter.as_mut() { sound.stop_marine_sounds(); }
+            }
             session.lake_wakes_enabled = self.video.water_wake == 2 && self.video.ocean && self.video.ocean_settings.backend == 3 && self.video.ocean_settings.interaction && self.video.ocean_settings.interaction_strength > 0.0;
             session.ocean_ninja_enabled = jka_ninja::INCLUDED && self.video.ocean && self.video.ocean_settings.ninja_wake_requested();
             session.ocean_interaction_enabled = self.video.ocean
