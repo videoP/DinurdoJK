@@ -1,5 +1,5 @@
-//! Setup > Video > Weather, natively: conditions, shared wind, fog, aerial
-//! perspective and r_we weather.
+//! Setup > Video > Weather, natively: conditions, shared wind, fog and
+//! r_we weather.
 use super::video::{act, env, VideoId};
 use super::video_lighting::on_off;
 use super::{Rows, Value};
@@ -67,17 +67,6 @@ impl App {
             "r_fogColor", v.fog_color, &[u::FOG_COLOR_DEFAULT, [0.45, 0.5, 0.55], [0.75, 0.6, 0.4]]);
         rows.lock_last(act(|app, value| if let Value::Bool(on) = value { app.set_fog_color(!on, app.video.fog_color) }),
             !v.fog_color_custom);
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                app.environment_selected = u::ENV_ROW_BLUE_SKY_AERIAL;
-                app.video.blue_water_environment.aerial_perspective = k == 1;
-                app.sync_post_effects();
-                app.mark_config_dirty();
-                app.publish_ui();
-            }),
-            "Aerial Perspective (Haze)",
-            "Blue Water distance haze on world geometry. Independent of map fog, clouds and Relighting. Off skips both the aerial volume and its costly full-screen color/depth composite. Only visible with Blue Water Sky.",
-            "r_blueSkyAerial", &["Off", "On"], usize::from(s.aerial_perspective));
-        rows.reset_by(on_off(e.aerial_perspective), reset_env(u::ENV_ROW_BLUE_SKY_AERIAL));
 
         rows.section("Precipitation");
         let authored = match self.condition_weather() {

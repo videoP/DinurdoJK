@@ -143,8 +143,7 @@ impl Renderer {
             self.world_flares_sky.prewarm_scene_target(jobs, device, SKY_JOB, format, samples, false);
         }
         if let Some(ocean) = self.ocean.as_ref().filter(|ocean| ocean.original_surface_prepared()) {
-            let faces = self.world.as_ref().and_then(|world| world.primary_sky_faces());
-            ocean.request_pipelines(jobs, device, &self.queue, (width, height, samples, format), faces);
+            ocean.request_pipelines(jobs, device, &self.queue, (width, height, samples, format));
         }
         if self.sky_box_pipelines.is_some() {
             let (device, layout) = (device.clone(), self.world_pipeline_layout_lean.clone());

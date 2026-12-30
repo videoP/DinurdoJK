@@ -466,22 +466,6 @@ float4 shade_surface(VertexOut vertex) {
             vertex_lighting_view *= direct;
         }
     }
-    // Blue Water cloud shadows darken the surface's light once: its explicit
-    // $lightmap stage or its vertex lighting (the implicit lightmap is below).
-    if (ENABLE_FORWARD_CLOUD_SHADOWS && relight_flags == 0u) {
-        let cloud_explicit = explicit_lightmap_stage && input.lightmap_uv.x >= 0.0;
-        let cloud_vertex = !explicit_lightmap_stage && (material_flags() & MATERIAL_FLAG_VERTEX_LIT) != 0u
-            && (material_flags() & MATERIAL_FLAG_RGB_VERTEX) != 0u;
-        if (cloud_explicit || cloud_vertex) {
-            let cloud = forward_cloud_gain(input.world_position, input.world_normal);
-            if (cloud_explicit) {
-                source_sample = float4(source_sample.rgb * cloud, source_sample.a);
-            } else {
-                stage_color = float4(stage_color.rgb * cloud, stage_color.a);
-                vertex_lighting_view *= cloud;
-            }
-        }
-    }
     // The dive lamps add to the same light, whatever r_dynamicLights is.
     if (ENABLE_TIDEWATER_LIGHTING && relight_flags == 0u) {
         if (explicit_lightmap_stage && input.lightmap_uv.x >= 0.0) {
@@ -669,9 +653,6 @@ float4 shade_surface(VertexOut vertex) {
         }
         else if (ENABLE_WATER_DIRECT && relight_flags == 0u) {
             lightmap_color *= twDirect(input.world_position, input.world_normal);
-        }
-        if (ENABLE_FORWARD_CLOUD_SHADOWS && relight_flags == 0u) {
-            lightmap_color *= forward_cloud_gain(input.world_position, input.world_normal);
         }
         if (ENABLE_TIDEWATER_LIGHTING && relight_flags == 0u) {
             lightmap_color += twLamp(input.world_position, input.world_normal);

@@ -88,8 +88,8 @@ struct AuroraGpu {
     device: wgpu::Device,
     shader: SlangSource,
     display_layout: wgpu::BindGroupLayout,
-    /// Per target format, sample count, and whether the cached clouds cover the layer.
-    display: Vec<(Target, bool, wgpu::RenderPipeline)>,
+    /// Per target format and sample count.
+    display: Vec<(Target, wgpu::RenderPipeline)>,
     footprint_pipeline: wgpu::RenderPipeline,
     /// In `r_auroraStyle` order.
     styles: [wgpu::RenderPipeline; 3],
@@ -142,9 +142,8 @@ impl Renderer {
             return;
         }
         let time = self.aurora.clock.at(frame.time, look.speed);
-        let clouds = self.blue_water_sky.as_ref().and_then(|sky| sky.cloud_panorama());
         let gpu = self.aurora.gpu.as_mut().expect("prepared above");
-        if !gpu.ensure_display(frame.target, clouds.map(|(layout, _)| layout)) {
+        if !gpu.ensure_display(frame.target) {
             self.aurora.gpu = None;
             self.aurora.failed = true;
             return;
@@ -173,19 +172,14 @@ impl AuroraState {
         self.active
     }
 
-    /// Adds the layer over `batches`, the sky polygons of this view. Replaces bind groups 0 and 1.
+    /// Adds the layer over `batches`, the sky polygons of this view. Replaces bind group 0.
     pub(in crate::renderer) fn draw<'b>(
-        &self, pass: &mut wgpu::RenderPass<'_>, target: Target, portal: bool,
-        clouds: Option<(&wgpu::BindGroupLayout, &wgpu::BindGroup)>, batches: impl Iterator<Item = &'b WorldBatch>,
+        &self, pass: &mut wgpu::RenderPass<'_>, target: Target, portal: bool, batches: impl Iterator<Item = &'b WorldBatch>,
     ) {
         let Some(gpu) = self.gpu.as_ref().filter(|_| self.active) else { return };
-        let Some((_, _, pipeline)) = gpu.display.iter().find(|(t, clouded, _)| *t == target && *clouded == clouds.is_some())
-            else { return };
+        let Some((_, pipeline)) = gpu.display.iter().find(|(t, _)| *t == target) else { return };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &gpu.display_groups[gpu.drawing][usize::from(portal)], &[]);
-        if let Some((_, group)) = clouds {
-            pass.set_bind_group(1, group, &[]);
-        }
         for batch in batches {
             if portal { draw_world_batch_secondary(pass, batch, 0..1) } else { draw_world_batch(pass, batch, 0..1) }
         }
@@ -381,33 +375,29 @@ impl AuroraGpu {
         })
     }
 
-    /// The pipelines of this target, for a plain sky and for one with cached clouds. False when they do not build.
-    fn ensure_display(&mut self, target: Target, clouds: Option<&wgpu::BindGroupLayout>) -> bool {
-        for clouded in [false, true] {
-            if clouded && clouds.is_none() || self.display.iter().any(|(t, c, _)| *t == target && *c == clouded) {
-                continue;
-            }
-            // Only the current target is used; a resize or MSAA change starts over.
-            self.display.retain(|(t, _, _)| *t == target);
-            let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let pipeline = self.display_pipeline(target, clouds.filter(|_| clouded));
-            if let Err(error) = super::ninja_fire::resolve_scopes(memory, validation) {
-                log::warn!("[AURORA] unavailable: {error}");
-                return false;
-            }
-            self.display.push((target, clouded, pipeline));
+    /// The pipeline of this target. False when it does not build.
+    fn ensure_display(&mut self, target: Target) -> bool {
+        if self.display.iter().any(|(t, _)| *t == target) {
+            return true;
         }
+        // Only the current target is used; a resize or MSAA change starts over.
+        self.display.clear();
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let pipeline = self.display_pipeline(target);
+        if let Err(error) = super::ninja_fire::resolve_scopes(memory, validation) {
+            log::warn!("[AURORA] unavailable: {error}");
+            return false;
+        }
+        self.display.push((target, pipeline));
         true
     }
 
-    fn display_pipeline(&self, target: Target, clouds: Option<&wgpu::BindGroupLayout>) -> wgpu::RenderPipeline {
+    fn display_pipeline(&self, target: Target) -> wgpu::RenderPipeline {
         let device = &self.device;
-        let entry = if clouds.is_some() { "aurora_sky_behind_clouds" } else { "aurora_sky" };
-        let mut groups = vec![Some(&self.display_layout)];
-        groups.extend(clouds.map(Some));
+        let entry = "aurora_sky";
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(entry), bind_group_layouts: &groups, immediate_size: 0,
+            label: Some(entry), bind_group_layouts: &[Some(&self.display_layout)], immediate_size: 0,
         });
         // Display-range targets clip: a screen blend keeps the moon and bright stars.
         let dst_factor = if float_target(target.0) { wgpu::BlendFactor::One } else { wgpu::BlendFactor::OneMinusSrc };

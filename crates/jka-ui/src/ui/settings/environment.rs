@@ -40,42 +40,13 @@ impl SaberMarkMode {
 
 pub const MAX_FOG_STRENGTH: f32 = 10.0;
 
-pub const CLOUD_HEIGHT_MIN: f32 = -8192.0;
-
-pub const CLOUD_HEIGHT_MAX: f32 = 8192.0;
-
-pub const CLOUD_THICKNESS_MIN: f32 = 256.0;
-
-pub const CLOUD_THICKNESS_MAX: f32 = 4096.0;
-
 pub const VIDEO_ROW_FILM_GRAIN: usize = 32;
 
 pub const ENV_ROW_FOG_MODE: usize = 0;
 
 pub const ENV_ROW_FOG_STRENGTH: usize = 1;
 
-/// Fog-adjacent Blue Water geometry haze, distinct from authored map fog.
-pub const ENV_ROW_BLUE_SKY_AERIAL: usize = 43;
-
 pub const ENV_ROW_CLOUDS: usize = 2;
-
-pub const ENV_ROW_CLOUD_TYPE: usize = 3;
-
-pub const ENV_ROW_CLOUD_QUALITY: usize = 4;
-
-pub const ENV_ROW_CLOUD_COVERAGE: usize = 5;
-
-pub const ENV_ROW_CLOUD_HEIGHT: usize = 6;
-
-pub const ENV_ROW_CLOUD_THICKNESS: usize = 7;
-
-pub const ENV_ROW_CLOUD_SHADOWS: usize = 10;
-
-pub const ENV_ROW_CLOUD_RENDER_RESOLUTION: usize = 11;
-
-pub const ENV_ROW_CLOUD_TEMPORAL: usize = 12;
-
-pub const ENV_ROW_CLOUD_TUNING: usize = 13;
 
 pub const ENV_ROW_RAIN: usize = 14;
 
@@ -108,30 +79,4 @@ pub const ENV_ROW_RAIN_OPAQUE_DEPTH: usize = 40;
 pub const ENV_ROW_RAIN_LEAN_MODELS: usize = 41;
 
 pub const ENV_ROW_RAIN_LEAN_POST: usize = 42;
-
-pub const CLOUD_ROW_TEMPORAL_DEPTH_FIX: usize = 0;
-
-pub const CLOUD_ROW_SHEAR: usize = 1;
-
-pub const CLOUD_ROW_BASE_VARIATION: usize = 2;
-
-pub const CLOUD_ROW_AERIAL: usize = 3;
-
-pub const CLOUD_ROW_SKY_AMBIENT: usize = 4;
-
-pub const CLOUD_ROW_HISTORY_BLEND: usize = 5;
-
-pub const CLOUD_ROW_MOTION_REJECT: usize = 6;
-
-pub const CLOUD_ROW_HISTORY_DEPTH_REJECT: usize = 7;
-
-pub const CLOUD_ROW_THICKNESS_VARIATION: usize = 8;
-
-pub const CLOUD_ROW_SIZE: usize = 9;
-
-pub const CLOUD_ROW_SHAPE_EVOLUTION: usize = 11;
-
-pub const CLOUD_ROW_TERRAIN_INTERACTION: usize = 12;
-
-pub const CLOUD_ROW_EMPTY_SKIP: usize = 13;
 

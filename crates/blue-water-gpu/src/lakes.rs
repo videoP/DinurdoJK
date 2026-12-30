@@ -383,8 +383,6 @@ impl LakePipeline {
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         mirror: Option<&crate::under_mirror::UnderMirror>,
-        air: Option<(&wgpu::TextureView, &wgpu::Sampler)>,
-        cloud: Option<(&wgpu::TextureView, &wgpu::Sampler, &wgpu::Buffer)>,
         shore: Option<&wgpu::TextureView>,
         noise: Option<&wgpu::TextureView>,
         planar: Option<(&wgpu::TextureView, &wgpu::Sampler)>,
@@ -415,7 +413,6 @@ impl LakePipeline {
             std::mem::size_of::<SurfaceBoundary>() as u64,
             false,
         );
-        let (air_view, air_sampler) = air.unwrap_or((&self.air, &self.linear));
         let camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lake camera"),
             layout: &self.camera_layout,
@@ -426,14 +423,12 @@ impl LakePipeline {
                 entry_texture(3, &self.shadow_wide),
                 entry_sampler(4, &self.shadow_sampler),
                 entry_buffer(5, &self.motion),
-                entry_texture(6, air_view),
-                entry_sampler(7, air_sampler),
+                entry_texture(6, &self.air),
+                entry_sampler(7, &self.linear),
                 entry_buffer(8, &self.occluders),
                 entry_buffer(9, &self.occluder_params),
             ],
         });
-        let (cloud_view, cloud_sampler, cloud_params) =
-            cloud.unwrap_or((&self.cloud, &self.linear, &self.cloud_params));
         let material = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lake material"),
             layout: &self.material_layout,
@@ -443,9 +438,9 @@ impl LakePipeline {
                 entry_sampler(2, &self.linear),
                 entry_texture(3, color),
                 entry_texture(4, depth),
-                entry_texture(5, cloud_view),
-                entry_sampler(6, cloud_sampler),
-                entry_buffer(7, cloud_params),
+                entry_texture(5, &self.cloud),
+                entry_sampler(6, &self.linear),
+                entry_buffer(7, &self.cloud_params),
                 entry_texture(8, &self.photo),
                 entry_sampler(9, &self.linear),
                 entry_texture(10, noise.unwrap_or(&self.cloud)),
@@ -755,8 +750,6 @@ mod tests {
                     &device,
                     &scene_color,
                     &scene_depth,
-                    None,
-                    None,
                     None,
                     Some(&shore),
                     Some(noise),

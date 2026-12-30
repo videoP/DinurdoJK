@@ -3,10 +3,8 @@
 use super::{OceanGpu, OceanPvsTileMask, OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
 use blue_water_gpu::{
     lakes::{LakeBindings, LakePipeline, LakeUniforms, LakeVertex},
-    map_environment::MapEnvironment,
     original_surface::SurfaceBoundary,
     scene_copy::{SceneCopy, SceneCopyPipelines},
-    sky_environment::{CelestialLight, EnvironmentUniforms},
 };
 use bytemuck::Zeroable;
 
@@ -120,7 +118,6 @@ struct LakePrograms {
     scene: SceneCopyPipelines,
     foam: super::wake_foam::WakeFoamPipeline,
     noise: wgpu::TextureView,
-    map: MapEnvironment,
 }
 
 fn lake_job(config: (u32, wgpu::TextureFormat)) -> crate::pipeline_jobs::PipelineJobKey {
@@ -130,14 +127,11 @@ fn lake_job(config: (u32, wgpu::TextureFormat)) -> crate::pipeline_jobs::Pipelin
 impl LakePrograms {
     fn build(device: &wgpu::Device, queue: &wgpu::Queue, config: (u32, wgpu::TextureFormat)) -> Self {
         let (samples, format) = config;
-        let map = MapEnvironment::new(device);
-        map.stand_in(queue);
         Self {
             water: LakePipeline::new(device, format, samples, jka_ninja::lake_wake_slang().as_deref()),
             scene: SceneCopyPipelines::with_mirror(device, samples, format),
             foam: super::wake_foam::WakeFoamPipeline::new(device),
             noise: LakePipeline::noise(device, queue, &super::lake_noise::lake_noise(), 128),
-            map,
         }
     }
 }
@@ -154,11 +148,10 @@ pub(super) struct LakeRenderer {
     /// Source water normal frames the slot bindings were built with.
     source_view: Option<wgpu::TextureView>,
     slots: [Option<Slot>; OCEAN_MAX_SURFACES],
-    map: MapEnvironment,
-    faces: Option<[wgpu::TextureView; 6]>,
     environment: Option<wgpu::BindGroup>,
     environment_view: Option<wgpu::TextureView>,
-    pub(super) resources: Option<(Option<wgpu::TextureView>, Option<wgpu::TextureView>)>,
+    /// The slots bind the scene copies as they are.
+    pub(super) bound: bool,
     planar_view: Option<wgpu::TextureView>,
     ripple_view: Option<wgpu::TextureView>,
     ripples: Option<blue_water_gpu::lake_ripples::RippleAtlas>,
@@ -412,7 +405,7 @@ impl OceanGpu {
                 } else {
                     r.scene = SceneCopy::with_pipelines(device, target.0, target.1, programs.scene);
                     // Every slot binds the copies: rebind in `prepare_lakes`.
-                    r.resources = None;
+                    r.bound = false;
                 }
             }
             None => self.lakes = Some(LakeRenderer {
@@ -424,11 +417,9 @@ impl OceanGpu {
                 normal: self.lake_normal.clone(),
                 source_view: None,
                 slots: std::array::from_fn(|_| None),
-                map: programs.map,
-                faces: None,
                 environment: None,
                 environment_view: None,
-                resources: None,
+                bound: false,
                 room_revision: 0,
                 planar_view: None,
                 ripple_view: None,
@@ -465,10 +456,7 @@ impl OceanGpu {
         frame: u32,
         pvs: &[Option<OceanPvsTileMask>; OCEAN_MAX_SURFACES],
         sky_pvs_mask: super::OceanSlotMask,
-        sky_faces: Option<[&wgpu::TextureView; 6]>,
-        sky: Option<&blue_water_sky::EnvironmentMap>,
-        aerial: Option<&blue_water_render::AerialVolume>,
-        cloud: Option<&blue_water_clouds::CloudShadow>,
+        sky: super::SkyInput<'_>,
         seconds: f32,
         planar: Option<super::PlanarCaptures<'_>>,
         camera_water_surface: f32,
@@ -476,16 +464,13 @@ impl OceanGpu {
         ninja_actors: &[jka_river::river_ninja::ActorSample],
         ninja_load: impl FnOnce(bool) -> Result<super::NinjaOceanAssets, String>,
     ) {
-        let sunless = self.room_lights.active();
-        // No sun on this map: nor a native sky, which it does not show.
-        let sky = sky.filter(|_| !sunless);
         let Some(r) = self.lakes.as_mut() else { return; };
         if (r.scene.key.0, r.scene.key.1) != (key.0, key.1) {
             r.scene = SceneCopy::with_pipelines(device, key.0, key.1, r.scene.pipelines().clone());
             // Every slot binds the copies: rebind below.
-            r.resources = None;
+            r.bound = false;
         }
-        if r.scene.set_mirror_divisor(device, self.settings.reflections.divisor()) { r.resources = None; }
+        if r.scene.set_mirror_divisor(device, self.settings.reflections.divisor()) { r.bound = false; }
         let ripple_origin = super::lake_wakes::LakeWakes::origin(camera.position.to_array());
         let wake_enabled = self.settings.lake.wake_strength > 0.0;
         let wake_visible: [_; OCEAN_MAX_SURFACES] = std::array::from_fn(|i| {
@@ -584,54 +569,16 @@ impl OceanGpu {
         };
         let ninja_views = ninja.as_ref().map(|n| (n.0.clone(), n.1.clone()));
         let ninja_bind = ninja.as_ref().map(|n| (&n.0, &n.1, &n.2, n.3, &n.4));
-        let faces = sky_faces.map(|f| f.map(Clone::clone));
-        if r.faces != faces {
-            match sky_faces {
-                Some(faces) => r.map.bake(device, encoder, faces),
-                None => r.map.stand_in(queue),
-            }
-            r.faces = faces;
-        }
-        let fallback = &r.map.map;
-        let light = CelestialLight {
-            direction: glam::Vec3::from_array(
-                self.environment.sun_direction_intensity[..3]
-                    .try_into()
-                    .unwrap(),
-            ) * -1.0,
-            color: glam::Vec3::from_array(self.environment.sun_color[..3].try_into().unwrap()),
-            intensity: if sunless { 0.0 } else { self.environment.map_sun_intensity() },
-            night: false,
-        };
-        queue.write_buffer(
-            &fallback.uniforms,
-            0,
-            bytemuck::bytes_of(&EnvironmentUniforms::new(
-                &fallback.layout,
-                0,
-                &light,
-                light.direction,
-                -light.direction,
-                0.5,
-            )),
-        );
-        let (view, sampler, uniforms) = sky.map_or(
-            (&fallback.view, &fallback.sampler, &fallback.uniforms),
-            |s| (&s.view, &s.sampler, &s.uniforms),
-        );
+        let view = &sky.environment.view;
         if r.environment_view.as_ref() != Some(view) || r.pipeline.grade != self.water_grade {
             r.pipeline.grade = self.water_grade.clone();
-            r.environment = Some(r.pipeline.environment(device, view, sampler, uniforms));
+            r.environment = Some(r.pipeline.environment(device, view, &sky.environment.sampler, &sky.environment.uniforms));
             r.environment_view = Some(view.clone());
         }
-        let resources = (
-            aerial.map(|a| a.volume_view.clone()),
-            cloud.map(|c| c.view.clone()),
-        );
         let planar_view = planar.map(|p| p.0.clone());
         let ripple_view = r.ripples.as_ref().map(|p| p.view.clone());
         let source_view = self.source_water_normal.clone();
-        if r.resources.as_ref() != Some(&resources)
+        if !r.bound
             || r.source_view != source_view
             || r.planar_view != planar_view
             || r.ripple_view != ripple_view
@@ -645,8 +592,6 @@ impl OceanGpu {
                     &r.scene.color,
                     &r.scene.depth,
                     r.scene.mirror.as_ref(),
-                    aerial.map(|a| (&a.volume_view, &a.sampler)),
-                    cloud.map(|c| (&c.view, &c.sampler, &c.uniforms)),
                     Some(&slot.shore),
                     Some(&r.noise),
                     planar.map(|p| (p.0, p.1)),
@@ -660,7 +605,7 @@ impl OceanGpu {
                     self.pool_cubemaps[index].as_ref().map(|cubemap| &cubemap.view),
                 );
             }
-            r.resources = Some(resources);
+            r.bound = true;
             r.planar_view = planar_view;
             r.source_view = source_view;
             r.ripple_view = ripple_view;
@@ -755,8 +700,6 @@ impl OceanGpu {
                     &r.scene.color,
                     &r.scene.depth,
                     r.scene.mirror.as_ref(),
-                    aerial.map(|a| (&a.volume_view, &a.sampler)),
-                    cloud.map(|c| (&c.view, &c.sampler, &c.uniforms)),
                     Some(&shore),
                     Some(&r.noise),
                     planar.map(|p| (p.0, p.1)),
@@ -845,14 +788,14 @@ impl OceanGpu {
             let detail = slot.mesh.map.detail((distance / slot.mesh.scale) as f64);
             slot.first = detail.first;
             slot.count = slot.mesh.count(slot.first);
-            let mut uniforms = LakeUniforms::new(aerial.is_some());
+            let mut uniforms = LakeUniforms::new(false);
             uniforms.wind = [drift[0], drift[1], 0.0, 0.0];
             uniforms.underwater = [
                 // Camera underwater: the Source $bottommaterial seen from below.
                 f32::from(camera_water_surface > crate::renderer::NO_WATER_SURFACE),
                 f32::from(mirrored || map_image.is_some() && reflections.underside()),
                 (surface.plane_height - promoted.bottom).max(0.0) / OCEAN_UNITS_PER_METER,
-                f32::from(sky.is_some()), // Native sky irradiance available for synthetic water colors.
+                1.0, // Sky irradiance available for synthetic water colors.
             ];
             uniforms.room = self.room_lights.get(index).map_or([0.0; 4], |room| room.rect);
             uniforms.appearance[1] = 1.0; // Open-water material (reserved ABI slot).

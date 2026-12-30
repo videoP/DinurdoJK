@@ -140,7 +140,6 @@ pub(in crate::renderer) struct ShadowResources {
     pub(in crate::renderer) weather_surface_buffer: wgpu::Buffer,
     pub(in crate::renderer) receiver_bind_group: wgpu::BindGroup,
     /// Forward cloud shadows (group 3 bindings 18..=20), shared with models.
-    pub(in crate::renderer) forward_cloud: ForwardCloudBinding,
     pub(in crate::renderer) tidewater_receiver: TidewaterReceiverBinding,
     /// Reflected water light (group 3 bindings 32..=35), shared with models.
     pub(in crate::renderer) water_caustics: super::water_caustics::WaterCausticsBinding,
@@ -155,26 +154,6 @@ pub(in crate::renderer) struct ShadowResources {
     pub(in crate::renderer) bevy_translucent_pipeline: wgpu::RenderPipeline,
     pub(in crate::renderer) bevy_sky_pipeline: wgpu::RenderPipeline,
 }
-
-/// The cloud shadow map that world and model shaders sample directly, so the
-/// screen-space Blue Water cloud pass (and its depth prepass) is not needed.
-/// `view`/`sampler` are the installed cloud map or the 1x1 fallback; the
-/// uniform's `transform.z` gates the lookup in the shaders.
-pub(in crate::renderer) struct ForwardCloudBinding {
-    pub(in crate::renderer) _fallback_texture: wgpu::Texture,
-    pub(in crate::renderer) fallback_view: wgpu::TextureView,
-    pub(in crate::renderer) fallback_sampler: wgpu::Sampler,
-    pub(in crate::renderer) uniform: wgpu::Buffer,
-    pub(in crate::renderer) view: wgpu::TextureView,
-    pub(in crate::renderer) sampler: wgpu::Sampler,
-    /// Whether the uniform currently enables the lookup.
-    pub(in crate::renderer) active: bool,
-}
-
-/// Bytes of the shader-side ForwardCloudShadow: the Blue Water CloudShadow
-/// uniform (64 B) followed by the render-to-cloud-space transform.
-pub(in crate::renderer) const FORWARD_CLOUD_UNIFORM_SIZE: u64 = 80;
-pub(in crate::renderer) const FORWARD_CLOUD_SOURCE_SIZE: u64 = 64;
 
 /// Always present in the receiver layouts. The views/buffer are replaced only
 /// when WP10's resource generation or availability changes.
@@ -250,36 +229,6 @@ impl TidewaterReceiverBinding {
         })).chain(shadow_maps.into_iter().zip([&self.fish_shadow, &self.coral_shadow]).map(|(binding, view)| wgpu::BindGroupEntry {
             binding, resource: wgpu::BindingResource::TextureView(view),
         })).collect()
-    }
-}
-
-impl ForwardCloudBinding {
-    pub(in crate::renderer) fn new(device: &wgpu::Device) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("forward cloud shadow fallback"),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let fallback_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let fallback_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("forward cloud shadow sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        // Zero-initialized: transform.z == 0 keeps every lookup disabled.
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forward cloud shadow uniform"),
-            size: FORWARD_CLOUD_UNIFORM_SIZE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self {
-            view: fallback_view.clone(), sampler: fallback_sampler.clone(),
-            _fallback_texture: texture, fallback_view, fallback_sampler, uniform, active: false,
-        }
     }
 }
 
@@ -721,7 +670,6 @@ pub(in crate::renderer) fn create_shadow_resources(
         }),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
-    let forward_cloud = ForwardCloudBinding::new(device);
     let tidewater_receiver = TidewaterReceiverBinding::new(device);
     let water_caustics = super::water_caustics::WaterCausticsBinding::new(device);
     let seabed = super::seabed::SeabedBinding::new(device);
@@ -736,7 +684,6 @@ pub(in crate::renderer) fn create_shadow_resources(
         &weather_height_view,
         &weather_sampler,
         &weather_surface_buffer,
-        &forward_cloud,
         &tidewater_receiver,
         &water_caustics,
         &snow_melt_fallback,
@@ -824,7 +771,6 @@ pub(in crate::renderer) fn create_shadow_resources(
         receiver_buffer,
         weather_surface_buffer,
         receiver_bind_group,
-        forward_cloud,
         water_caustics,
         seabed,
         tidewater_receiver,

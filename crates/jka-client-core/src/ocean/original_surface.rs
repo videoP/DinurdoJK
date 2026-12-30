@@ -644,9 +644,8 @@ pub(super) struct SurfaceRenderer {
     scene: SceneCopy,
     /// Upstream's reflection tile table over `scene.depth` (`r_blueWaterSSRTiles`), rebuilt after each scene capture.
     reflection_tiles: Option<blue_water_gpu::reflection_tiles::ReflectionTiles>,
-    map_environment: Option<blue_water_gpu::map_environment::MapEnvironment>,
-    sky_faces: Option<[wgpu::TextureView; 6]>,
-    external_sky: Option<wgpu::TextureView>,
+    /// The sky atlas the slots bind; None: the flat ambient.
+    sky_view: Option<wgpu::TextureView>,
     foam: FoamMap,
     slots: [Option<SurfaceSlot>; OCEAN_MAX_SURFACES],
     underwater: UnderwaterPipelines,
@@ -654,9 +653,8 @@ pub(super) struct SurfaceRenderer {
     underwater_slot: Option<usize>,
     /// Native spindrift (`r_oceanSpindrift`), built on first use at a gale's wind.
     spindrift: Option<blue_water_fx::spindrift::Spindrift>,
-    /// This frame's camera x, z (m) and whether the aerial volume is live, for the spindrift draw later in the frame.
+    /// This frame's camera x, z (m), for the spindrift draw later in the frame.
     eye: [f64; 2],
-    aerial: bool,
     pub(super) ninja: Option<super::ninja_ocean::Surface>,
     /// Fluid Ninja whirlpool funnels (`r_ninjaVortex`): pipeline compiled off-thread once the
     /// map has a vortex over a Ninja sea, then its assets, twister sim and per-pool draws.
@@ -666,32 +664,6 @@ pub(super) struct SurfaceRenderer {
 }
 
 impl SurfaceRenderer {
-    /// Refresh sky inputs before slot bindings are rebuilt. The map cube is
-    /// baked only when its six source views change.
-    fn refresh_sky_sources(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        sky_faces: Option<[&wgpu::TextureView; 6]>,
-        sky_environment: Option<&::blue_water_sky::EnvironmentMap>,
-    ) -> (bool, bool) {
-        let next_external_sky = sky_environment.map(|sky| sky.view.clone());
-        let external_sky_changed = self.external_sky != next_external_sky;
-        self.external_sky = next_external_sky;
-        let next_faces = sky_faces.map(|faces| faces.map(Clone::clone));
-        let sky_changed = self.sky_faces != next_faces;
-        if sky_changed {
-            if let Some(faces) = sky_faces {
-                let environment = self.map_environment.get_or_insert_with(|| {
-                    blue_water_gpu::map_environment::MapEnvironment::new(device)
-                });
-                environment.bake(device, encoder, faces);
-            }
-            self.sky_faces = next_faces;
-        }
-        (sky_changed, external_sky_changed)
-    }
-
     pub(super) fn ninja_eye_source(&self, index: usize) -> Option<&wgpu::Buffer> {
         self.slots.get(index)?.as_ref().filter(|slot| slot.ready)?;
         self.ninja.as_ref()?.eye_source(index)
@@ -842,8 +814,7 @@ impl SurfaceRenderer {
         }
     }
 
-    fn build(device: &wgpu::Device, queue: &wgpu::Queue, waves: &wgpu::BindGroupLayout, config: SurfaceConfig,
-        sky_faces: Option<[wgpu::TextureView; 6]>) -> Self {
+    fn build(device: &wgpu::Device, queue: &wgpu::Queue, waves: &wgpu::BindGroupLayout, config: SurfaceConfig) -> Self {
         let key = config.target;
         let pipeline = OriginalSurfacePipeline::new_with_wave_layout(
             device, waves, key.3, key.2, config.reflection_steps, config.pixel_detail_mode, config.cost_probe)
@@ -868,19 +839,10 @@ impl SurfaceRenderer {
             device, pipeline.reconstruct_layout.as_ref().expect("reconstruction layout"),
             pipeline.adaptive_classify.as_ref().map(|(_, layout)| layout),
             key.0, key.1, pixel_factor(config.pixel_detail_mode), true));
-        let map_environment = sky_faces.as_ref().map(|faces| {
-            let mut environment = blue_water_gpu::map_environment::MapEnvironment::new(device);
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("native ocean map environment preparation"),
-            });
-            environment.bake(device, &mut encoder, faces.each_ref());
-            queue.submit([encoder.finish()]);
-            environment
-        });
         Self { config, copy_top: 0, key, pipeline, underwater, caustics, clipmap, mesh_job: None, ssr_job: None, alternate_ssr: None,
             scene, reflection_tiles, foam, reduced,
             underwater_slot: None, spindrift: None, eye: [0.0; 2],
-            aerial: false, map_environment, sky_faces, external_sky: None, ninja,
+            sky_view: None, ninja,
             vortex_pipeline: None, vortex: Default::default(), vortex_wanted: false,
             slots: std::array::from_fn(|_| None) }
     }
@@ -985,7 +947,6 @@ impl OceanGpu {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target: (u32, u32, u32, wgpu::TextureFormat),
-        sky_faces: Option<[&wgpu::TextureView; 6]>,
     ) -> bool {
         if self.settings.backend != 4 && (self.tidewater.is_some() || self.tidewater_failed.is_some()) {
             self.cancel_tidewater(jobs);
@@ -1034,7 +995,7 @@ impl OceanGpu {
             rverbose!(1, "[ENVIRONMENT READY] ocean surface activated at frame boundary {config:?}");
             return true;
         }
-        self.request_original_surface(jobs, device, queue, target, sky_faces);
+        self.request_original_surface(jobs, device, queue, target);
         false
     }
 
@@ -1045,17 +1006,15 @@ impl OceanGpu {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target: (u32, u32, u32, wgpu::TextureFormat),
-        sky_faces: Option<[&wgpu::TextureView; 6]>,
     ) {
         let config = SurfaceConfig::new(target, self.settings);
         let Some(blue) = self.blue_water.as_ref().filter(|_| !self.original_surface_ready(target)) else { return };
         let key = surface_job(config, blue.surface_waves.layout());
         if jobs.is_compiling(key) { return; }
         let (device, queue, waves) = (device.clone(), queue.clone(), blue.surface_waves.layout().clone());
-        let sky_faces = sky_faces.map(|faces| faces.map(Clone::clone));
         jobs.request(key, "native ocean surface", move || {
             let started = std::time::Instant::now();
-            let surface = SurfaceRenderer::build(&device, &queue, &waves, config, sky_faces);
+            let surface = SurfaceRenderer::build(&device, &queue, &waves, config);
             rverbose!(1, "[ENVIRONMENT PREPARED] ocean surface worker {:.1} ms {config:?}",
                 started.elapsed().as_secs_f64() * 1000.0);
             surface
@@ -1097,16 +1056,11 @@ impl OceanGpu {
         show_wireframe: bool,
         pvs: &[Option<OceanPvsTileMask>; OCEAN_MAX_SURFACES],
         sky_pvs_mask: super::OceanSlotMask,
-        sky_faces: Option<[&wgpu::TextureView; 6]>,
         water_distance: &wgpu::TextureView,
         camera_water_surface: f32,
         // Pool the camera stands clearly above (`CameraWater::Air`, renderer/environment/weather.rs).
         air_slot: Option<usize>,
-        sky_environment: Option<&::blue_water_sky::EnvironmentMap>,
-        sky_light: Option<::blue_water_sky::CelestialLight>,
-        sky_reflection_gains: [f32; 2], // [original, compact] (sky atlas only)
-        aerial: Option<&::blue_water_render::AerialVolume>,
-        cloud: Option<&::blue_water_clouds::CloudShadow>,
+        sky: super::SkyInput<'_>,
         volumes: &super::optics::Uniform,
         godot_receiver_color: Option<&wgpu::TextureView>,
         legacy_fog: Option<([f32; 4], [f32; 4])>,
@@ -1124,12 +1078,12 @@ impl OceanGpu {
     ) {
         if self.settings.backend == 4 {
             self.prepare_tidewater(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
-                sky_faces, sky_environment, sky_light, cloud, seconds, lake_planar, camera_water_surface, lake_rain, ninja_actors, ninja_load, shore_timer);
+                sky, seconds, lake_planar, camera_water_surface, lake_rain, ninja_actors, ninja_load, shore_timer);
             return;
         }
         if self.settings.backend == 3 {
             self.prepare_lakes(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
-                sky_faces, sky_environment, aerial, cloud, seconds, lake_planar,
+                sky, seconds, lake_planar,
                 camera_water_surface, lake_rain, ninja_actors, ninja_load);
             return;
         }
@@ -1148,8 +1102,9 @@ impl OceanGpu {
         }
         let grade_changed = renderer.pipeline.grade != self.water_grade;
         if grade_changed { renderer.pipeline.grade = self.water_grade.clone(); }
-        let (sky_changed, external_sky_changed) =
-            renderer.refresh_sky_sources(device, encoder, sky_faces, sky_environment);
+        let sky_view = sky.shown.then(|| sky.environment.view.clone());
+        let sky_changed = renderer.sky_view != sky_view;
+        renderer.sky_view = sky_view;
         // Only present while Godot caustics can reach a receiver; otherwise the
         // surface reads its own scene copy (identical when no caustic applies).
         let surface_color = godot_receiver_color.unwrap_or(&renderer.scene.color);
@@ -1164,7 +1119,6 @@ impl OceanGpu {
             && !renderer.config.ninja_ssr && camera.position.y - highest > 3.0 * OCEAN_UNITS_PER_METER {
             water_copy_top_row(camera, key.0, key.1)
         } else { 0 };
-        renderer.aerial = aerial.is_some();
         renderer.caustics.write(
             queue,
             [
@@ -1368,39 +1322,15 @@ impl OceanGpu {
                     absorbed: false,
                 }
             });
-            if sky_changed || new_slot || external_sky_changed || grade_changed {
-                if let Some(sky) = sky_environment {
-                    slot.bindings.set_sky_environment(
-                        device,
-                        &renderer.pipeline,
-                        &sky.view,
-                        &sky.sampler,
-                        &sky.uniforms,
-                    );
-                } else if renderer.sky_faces.is_some() {
-                    let map = &renderer
-                        .map_environment
-                        .as_ref()
-                        .expect("map sky environment")
-                        .map;
-                    slot.bindings.set_environment_atlas(
-                        device,
-                        &renderer.pipeline,
-                        &map.view,
-                        &map.sampler,
-                    );
+            if sky_changed || new_slot || grade_changed {
+                if sky.shown {
+                    let environment = sky.environment;
+                    slot.bindings.set_sky_environment(device, &renderer.pipeline,
+                        &environment.view, &environment.sampler, &environment.uniforms);
                 } else {
                     slot.bindings.use_ambient_atlas(device, &renderer.pipeline);
                 }
             }
-            slot.bindings.set_atmosphere_resources(
-                device,
-                &renderer.pipeline,
-                aerial.map(|air| (&air.volume_view, &air.sampler)),
-                cloud.map(|cloud| (&cloud.view, &cloud.sampler, &cloud.uniforms)),
-                surface_color,
-                &renderer.scene.depth,
-            );
             slot.bindings.set_scene(device, &renderer.pipeline, surface_color, &renderer.scene.depth);
             slot.bindings.set_wake(
                 device,
@@ -1515,9 +1445,7 @@ impl OceanGpu {
                 renderer
                     .clipmap
                     .surface_prefix(centre, f64::from(standoff), appearance);
-            // The upstream material owns aerial perspective for the water;
-            // the earlier opaque-air pass only sees submerged receivers.
-            prefix[20][3] = f32::from(aerial.is_some());
+            prefix[20][3] = 0.0; // no aerial volume
             if let Some((color_depth, params)) = legacy_fog {
                 prefix[19] = color_depth;
                 prefix[19][3] /= OCEAN_UNITS_PER_METER;
@@ -1592,18 +1520,8 @@ impl OceanGpu {
             slot.bindings.write_breaker_mode(queue,
                 if self.settings.backend == 2 { self.settings.hybrid_breaker } else { 0 },
                 fast_foam, self.settings.hybrid_fast_foam_detail,
-                // Material 0 is the reference: do not alter its default night
-                // appearance. The compact GGX material needs a separate night
-                // correction for the overly broad environment reflection lobe.
-                sky_reflection_gains[usize::from(renderer.config.cost_probe
-                    & blue_water_gpu::shader_composer::SURFACE_FAST_HYBRID != 0)]);
-            let sun = self.environment.sun_direction_intensity;
-            let tint = self.environment.sun_color;
-            let (direction, color) = sky_light.map_or(
-                ([-sun[0], -sun[1], -sun[2]], [tint[0], tint[1], tint[2]]),
-                |light| (light.direction.to_array(), light.color.to_array()),
-            );
-            let intensity = sky_light.map_or(self.environment.map_sun_intensity(), |light| light.intensity);
+                1.0);
+            let (direction, color, intensity) = (sky.light.direction.to_array(), sky.light.color.to_array(), sky.light.intensity);
             slot.caustic_receiver.write(
                 queue,
                 &blue_water_gpu::caustics::ReceiverParams {
@@ -1643,9 +1561,9 @@ impl OceanGpu {
             } else {
                 (camera.position.y - source.plane_height).abs() + 1.0
             };
-            if sky_environment.is_none() {
+            if !sky.shown {
                 slot.bindings
-                    .write_sun(queue, direction, color, self.environment.map_sun_intensity());
+                    .write_sun(queue, direction, color, intensity);
             }
             let ambient = self.environment.sky_ambient;
             slot.bindings
@@ -2221,7 +2139,7 @@ impl OceanGpu {
             significant_height: parameters.significant_height,
             flash: 0.0,
             eye: renderer.eye,
-            aerial: renderer.aerial,
+            aerial: false,
         };
         let pools: Vec<_> = renderer
             .slots

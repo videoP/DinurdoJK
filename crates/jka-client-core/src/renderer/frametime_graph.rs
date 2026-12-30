@@ -692,7 +692,7 @@ impl FrameTimeGraph {
             [get(GpuPass::World), get(GpuPass::Depth), get(GpuPass::HiZ),
              get(GpuPass::Cull), get(GpuPass::Cluster), get(GpuPass::Post),
              get(GpuPass::Ui), get(GpuPass::OceanSim), get(GpuPass::OceanSurface),
-             get(GpuPass::Clouds), get(GpuPass::BlueWaterClouds)]
+             get(GpuPass::PonlaiSkyDraw)]
         });
         let fallback_map = world.filter(|_| self.counters()).and_then(|world| {
             let address = world as *const WorldGpu as usize;

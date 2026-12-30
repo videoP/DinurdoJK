@@ -204,11 +204,7 @@ pub struct OpenWater<'a> {
     pub camera: &'a crate::camera::Camera,
     /// Render height of its surface.
     pub plane: f32,
-    pub sun: ::blue_water_sky::CelestialLight,
-    /// The live sky, else the map's skybox.
-    pub sky: Option<&'a ::blue_water_sky::EnvironmentMap>,
-    pub sky_faces: Option<[&'a wgpu::TextureView; 6]>,
-    pub cloud: Option<&'a ::blue_water_clouds::CloudShadow>,
+    pub sky: super::super::SkyInput<'a>,
 }
 
 #[derive(Default)]
@@ -216,8 +212,6 @@ pub struct AirHaze {
     pipelines: Option<HazePipelines>,
     failed: Option<(wgpu::TextureFormat, u32)>,
     targets: Option<HazeTargets>,
-    /// The map's skybox as an atlas, baked from these faces.
-    map_sky: Option<(MapEnvironment, [wgpu::TextureView; 6])>,
     previous: Option<PreviousView>,
 }
 impl AirHaze {
@@ -225,7 +219,7 @@ impl AirHaze {
     pub fn prepare(&mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device, format: wgpu::TextureFormat,
         samples: u32, active: bool) -> bool {
         if !active {
-            (self.targets, self.map_sky, self.previous) = (None, None, None);
+            (self.targets, self.previous) = (None, None);
             jobs.cancel_slot(HAZE_JOB, 0);
             return false;
         }
@@ -263,30 +257,15 @@ impl AirHaze {
     pub fn over_water(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
         water: OpenWater<'_>, scene: &wgpu::TextureView, depth: &wgpu::TextureView, size: (u32, u32), input: HazeInput<'_>) {
         if self.pipelines.is_none() { return; }
-        if water.sky.is_none() {
-            let Some(faces) = water.sky_faces else { return };
-            let kept = faces.map(Clone::clone);
-            if self.map_sky.as_ref().is_none_or(|(_, baked)| *baked != kept) {
-                let mut environment = self.map_sky.take().map_or_else(|| MapEnvironment::new(device), |(environment, _)| environment);
-                environment.bake(device, encoder, faces);
-                self.map_sky = Some((environment, kept));
-            }
-            if let Some((sky, _)) = &self.map_sky { write_map_sky(queue, sky, &water.sun); }
-        } else { self.map_sky = None; }
         let still = super::super::original_surface::surface_camera(water.camera, water.plane, size.0, size.1, [0.0; 2], 0.0, 0.0, 0);
         let mut frame = Frame::defaults();
         let now = frame.set_view(&still, &still, self.previous, [0.0; 2]);
-        frame.sun_dir = water.sun.direction.to_array();
-        frame.sun_color = (water.sun.color * water.sun.intensity).to_array();
+        frame.sun_dir = water.sky.light.direction.to_array();
+        frame.sun_color = (water.sky.light.color * water.sky.light.intensity).to_array();
         self.previous = Some(now);
-        let map_sky = self.map_sky.take();
-        let sky = water.sky.map(|sky| (&sky.view, &sky.uniforms))
-            .or(map_sky.as_ref().map(|(sky, _)| (&sky.map.view, &sky.map.uniforms)));
-        if let Some(sky) = sky {
-            self.draw(device, queue, encoder, HazeView { frame: &frame, pool: (0, water.plane), sky,
-                cloud: water.cloud.map(|cloud| (&cloud.view, &cloud.uniforms)) }, scene, depth, size, None, input);
-        }
-        self.map_sky = map_sky;
+        let sky = (&water.sky.environment.view, &water.sky.environment.uniforms);
+        self.draw(device, queue, encoder, HazeView { frame: &frame, pool: (0, water.plane), sky, cloud: None },
+            scene, depth, size, None, input);
     }
 }
 

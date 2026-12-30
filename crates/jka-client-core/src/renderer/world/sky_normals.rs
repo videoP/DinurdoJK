@@ -94,11 +94,6 @@ fn target(device: &wgpu::Device, size: (u32, u32)) -> (wgpu::Texture, wgpu::Text
 }
 
 impl Renderer {
-    pub(in crate::renderer) fn realtime_sky_normals_active(&self) -> bool {
-        self.blue_water_environment.world_lighting > 0.0
-            && self.blue_sky_diag & 8 == 0 && self.thermal_vision == 0 && self.world.is_some()
-    }
-
     /// Whether the smoothed normals can be drawn this frame. Workers make the two
     /// pipelines (once per renderer) and the normals (once per map); the target
     /// follows the render size. Time/sun never enter a key.

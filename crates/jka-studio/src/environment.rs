@@ -81,12 +81,7 @@ properties! {
     Snow Weather "Snowflake density" 0.00 50.00,
     WindVisuals Weather "Wind visuals" 0.00 1.00,
     Spectrum Ocean "Spectrum wind speed" 0.10 40.00,
-    Rayleigh Atmosphere "Blue scattering" 0.00 1.50,
-    Mie Atmosphere "Sun glow" 0.00 2.00,
-    ScatterAngle Atmosphere "Glow directionality" 0.00 0.95,
-    Multiple Atmosphere "Multiple scattering" 0.00 3.00,
     Fog Atmosphere "Fog strength" 0.0 10.0,
-    Haze Atmosphere "Turbidity" 1.0 10.0,
     EV Grade "Exposure (EV)" -4.0 4.0,
     Contrast Grade "Contrast" 0.0 2.0,
     Saturation Grade "Saturation" 0.0 2.0,
@@ -261,12 +256,17 @@ pub struct Clip {
     #[serde(default, skip_serializing_if = "WorldLighting::is_relit")]
     pub world: WorldLighting,
 }
-// Ignore only the retired sky renderer selector in projects and saved looks.
+// Ignore only properties of the retired sky renderer in projects and saved looks.
 // All other properties still go through normal curve decoding and validation.
 fn read_curves<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Curve>, D::Error> {
     #[derive(Deserialize)]
     enum RetiredProperty {
         SkyMode,
+        Rayleigh,
+        Mie,
+        ScatterAngle,
+        Multiple,
+        Haze,
     }
     #[derive(Deserialize)]
     #[serde(untagged)]

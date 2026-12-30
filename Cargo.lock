@@ -6,7 +6,6 @@ version = 4
 name = "DinurdoJK"
 version = "0.1.0"
 dependencies = [
- "blue-water-sky",
  "bytemuck",
  "chrono",
  "egui",
@@ -438,21 +437,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blue-water-clouds"
-version = "0.1.0"
-dependencies = [
- "blue-water-render",
- "blue-water-sim",
- "blue-water-sky",
- "bytemuck",
- "futures-lite",
- "glam 0.33.9",
- "image",
- "naga_oil",
- "wgpu",
-]
-
-[[package]]
 name = "blue-water-core"
 version = "0.1.0"
 dependencies = [
@@ -491,26 +475,6 @@ name = "blue-water-render"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "glam 0.33.9",
- "naga_oil",
- "wgpu",
-]
-
-[[package]]
-name = "blue-water-sim"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "blue-water-sky"
-version = "0.1.0"
-dependencies = [
- "blue-water-render",
- "blue-water-sim",
- "bytemuck",
- "futures-lite",
  "glam 0.33.9",
  "naga_oil",
  "wgpu",
@@ -1956,12 +1920,9 @@ dependencies = [
 name = "jka-client-core"
 version = "0.1.0"
 dependencies = [
- "blue-water-clouds",
  "blue-water-core",
  "blue-water-fx",
  "blue-water-gpu",
- "blue-water-render",
- "blue-water-sky",
  "bytemuck",
  "fastnoise-lite",
  "flate2",
@@ -2176,10 +2137,7 @@ name = "jka-renderer"
 version = "0.1.0"
 dependencies = [
  "ash",
- "blue-water-clouds",
  "blue-water-gpu",
- "blue-water-render",
- "blue-water-sky",
  "bytemuck",
  "dlss_wgpu",
  "egui",
@@ -2224,7 +2182,6 @@ name = "jka-river"
 version = "0.1.0"
 dependencies = [
  "blue-water-gpu",
- "blue-water-sky",
  "bytemuck",
  "glam 0.33.9",
  "jka-assets",

@@ -153,7 +153,7 @@ impl crate::renderer::Renderer {
         let (moon_up,moon_turn)=super::ponlai::day_cycle::moon_placement(crate::renderer::lighting::sun::moon_vector(moon_elevation,moon_azimuth).to_array().map(f64::from));
         let wind=self.weather_wind.sanitize();
         let sun=self.active_sun();
-        let condition=crate::blue_water_environment::effective_ponlai_weather(env.ponlai_weather,!self.clouds_enabled&&!self.ponlai_clouds_enabled);
+        let condition=crate::blue_water_environment::effective_ponlai_weather(env.ponlai_weather,!self.ponlai_clouds_enabled);
         let w=usize::from(condition);
         let key=SelectionKey {hour:self.ponlai_hour.to_bits(),moon:env.moon_phase.to_bits(),clouds:self.ponlai_clouds_enabled,
             stops:super::ponlai::frozen_request::pre_exposure_stops(self.ponlai_selection.last_ev),
@@ -161,7 +161,7 @@ impl crate::renderer::Renderer {
             density:env.ponlai_tune.density[w].to_bits(),cirrus:env.ponlai_tune.cirrus[w].to_bits(),
             fog:u8::from(env.ponlai_day_fog)|u8::from(env.ponlai_sea_fog)<<1,
             moon_at:[(moon_up*100.).round() as i32,(moon_turn*100.).round() as i32],
-            size:super::blue_water_sky::baked_sky_face_size(self.picmip),
+            size:sky_face_size(self.picmip),
             tune:ponlai_tune(&env.ponlai_tune,w).digest(),
             sun:sun.direction.map(|v|(-v).to_bits()), sun_color:sun.color.map(f32::to_bits),
             sun_intensity:sun.intensity.to_bits(),moon_intensity:env.effective_moon_intensity().to_bits(),night_sky:env.night_sky.to_bits(),sun_size:env.sun_size.to_bits(),moon_size:env.moon_size.to_bits(),
@@ -375,6 +375,9 @@ impl crate::renderer::Renderer {
 }
 
 /// The menu's per-weather tunables as the port's upstream Tune (clamped to upstream's ranges).
+/// Side of a captured sky face, halved by r_picmip as the map's textures are.
+fn sky_face_size(picmip:u32)->u32{(2048>>picmip.min(16)).max(2)}
+
 fn ponlai_tune(t:&crate::blue_water_environment::PonlaiTune, w:usize)->super::ponlai::tune::Tune{
     let f=|v:[f32;4]|v.map(f64::from);
     // Wet skies use Overcast's blend slot but keep their own saved cloud controls.

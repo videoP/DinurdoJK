@@ -49,6 +49,9 @@ impl App {
         rows.display_last(&format!("{:.2}×", v.deluxe_specular));
         rows.reset_by(&format!("{:.2}×", d.deluxe_specular), vreset(u::VIDEO_ROW_DELUXE_SPECULAR));
         rows.disable_last(!v.pbr || !v.deluxe_mapping);
+        rows.cvar_slider("Microshadows", "Small cracks and grooves in PBR materials also shadow direct light, not just ambient light. Affects only surfaces and models with an ambient occlusion map. 0 is off.",
+            "r_microShadows", v.micro_shadows, 0.0, 1.0, 0.05);
+        rows.disable_last(!v.pbr);
 
         rows.section("Texture sources");
         let labels = ["Off", "Only for PBR", "On"];

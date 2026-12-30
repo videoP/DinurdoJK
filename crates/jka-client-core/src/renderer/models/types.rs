@@ -437,10 +437,6 @@ pub(in crate::renderer) struct DynamicEntityLightingUniform {
     pub(in crate::renderer) values: [u32; 4],
     // Self-applied Legacy fog, see md3.wgsl apply_self_legacy_fog.
     pub(in crate::renderer) legacy_fog: EntityLegacyFog,
-    // Cloud ground shadow: xyz = unit direction toward the sun (render space),
-    // w = 1 while projected cloud shadows are active. The entity depth prepass
-    // uses it to publish a smooth sun-facing value (md3.wgsl).
-    pub(in crate::renderer) cloud_shadow_sun: [f32; 4],
     // Wet weather on entities, see model_weather.wgsl. Models carry no weather
     // bindings of their own, so the few values they need ride here, in the uniform
     // every model draw already binds.
@@ -506,7 +502,6 @@ impl DynamicEntityLightingUniform {
         mode: EntityAmbientLightingMode,
         legacy_fog: EntityLegacyFog,
         brightness: f32,
-        cloud_shadow_sun: [f32; 4],
         weather: EntityWeather,
     ) -> Self {
         let value = match mode {
@@ -517,7 +512,6 @@ impl DynamicEntityLightingUniform {
         Self {
             values: [value, brightness.to_bits(), 0, 0],
             legacy_fog,
-            cloud_shadow_sun,
             weather,
             studio_lights: [[0.0;4];128],
             studio_ambient:[0.0;4], studio_sun:[0.0;4], studio_sun_direction:[0.0;4],
@@ -677,9 +671,6 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) celestial_shadow_view: wgpu::TextureView,
     pub(in crate::renderer) celestial_shadow_sampler: wgpu::Sampler,
     pub(in crate::renderer) celestial_shadow_uniform: wgpu::Buffer,
-    pub(in crate::renderer) cloud_shadow_view: wgpu::TextureView,
-    pub(in crate::renderer) cloud_shadow_sampler: wgpu::Sampler,
-    pub(in crate::renderer) cloud_shadow_uniform: wgpu::Buffer,
     pub(in crate::renderer) tidewater_receiver: crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding,
     pub(in crate::renderer) water_caustics: crate::renderer::lighting::water_caustics::WaterCausticsBinding,
     /// Group 4 for every lit model pass: slots 4..=30, the shared per-frame
@@ -715,8 +706,6 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     pub(in crate::renderer) entity_legacy_fog: EntityLegacyFog,
     pub(in crate::renderer) entity_weather: EntityWeather,
     pub(in crate::renderer) entity_water: Arc<std::collections::HashMap<u16, crate::water_wetness::WaterProfile>>,
-    /// Last value written to the uniform's `cloud_shadow_sun`; w = 0 when off.
-    pub(in crate::renderer) cloud_shadow_sun: [f32; 4],
     /// `sky_world` holds GPU-written values (possibly from an earlier frame).
     pub(in crate::renderer) sky_world_live: bool,
     /// This frame's Blue Water pass refreshed `sky_world`.

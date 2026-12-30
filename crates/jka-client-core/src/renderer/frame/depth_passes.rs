@@ -277,10 +277,8 @@ impl Renderer {
                     let authored = world.authored_sky_light
                         .map(|rgb| SkySource::Uniform(world.remap_asset_hash, rgb));
                     let rc_sky = if self.sun_override { rc.relight_key.and_then(|key| {
-                        let map = if rc.shared_slot { self.relight_sky.environment() }
-                            else if self.sky_backend == 2 { self.ponlai_relight.environment() }
-                            else { self.blue_water_sky.as_ref().map(|a| a.sky.environment()) };
-                        map.map(|m| SkySource::Atmosphere(key, m))
+                        crate::renderer::environment::ponlai_relight::relight_environment(
+                            rc.shared_slot, &self.relight_sky, &self.ponlai_relight).map(|m| SkySource::Atmosphere(key, m))
                     }) } else { authored.or_else(|| world.primary_skybox.and_then(|indices| {
                         let [Some(rt), Some(bk), Some(lf), Some(ft), Some(up), Some(dn)] =
                             indices.map(|index| world.textures.get(index).map(|image| &image.view)) else { return None };

@@ -231,7 +231,6 @@ fn capture_variant(active: WorldShaderVariantKey, lamps_baked: bool) -> WorldSha
         weather_surface: false,
         compact_rain: false,
         weather_debug: false,
-        forward_cloud_shadows: false,
         water_caustics: false,
         seabed: false,
         dynamic_light_debug: false,

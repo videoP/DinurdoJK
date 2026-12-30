@@ -35,7 +35,6 @@ impl Renderer {
             &self.shadow_resources.weather_height_view,
             &self.shadow_resources.weather_sampler,
             &self.shadow_resources.weather_surface_buffer,
-            &self.shadow_resources.forward_cloud,
             &self.shadow_resources.tidewater_receiver,
             &self.shadow_resources.water_caustics,
             &self.shadow_resources.snow_melt_view,
@@ -186,7 +185,7 @@ impl Renderer {
     }
 
     /// The sun on wet surfaces and drops. The relit sun arrives dimmed already.
-    fn rain_sun(&self) -> scene::DirectionalSun {
+    pub(in crate::renderer) fn rain_sun(&self) -> scene::DirectionalSun {
         let mut sun = self.active_sun();
         if !self.sun_override { sun.intensity *= 1.0 - self.weather_sun_cut(); }
         sun

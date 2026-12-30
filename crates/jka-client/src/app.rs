@@ -221,7 +221,7 @@ use crate::{
     scene::{self, SpawnPoint},
     server_browser::{self, BrowserCommand, BrowserRequest, BrowserProtocol, BrowserUiState, TaggedBrowserEvent, ServerSource},
     ui::{
-        self, ChatMode, CloudRenderResolution, CloudType, ColorLutPreset, ConsolePathLinkUi,
+        self, ChatMode, ColorLutPreset, ConsolePathLinkUi,
         ConsoleSearchMatch, ConsoleSelection, ConsoleSize, CrtMask, CrtQuality, CrtReferenceResolution, CrtScope, CrtStyle, CullDebugMode, DemoKillMarkerUi,
         DemoTimelineUi, DofMode, DofQuality, DynamicLightsMode, DynamicShadowsMode,
         EntityAmbientLightingMode, FogMode, FootprintMode, FullscreenMode,
@@ -1180,8 +1180,6 @@ pub struct App {
     /// `r_riverPromotionDebug`, and the map analysis last sent to the renderer.
     river_promotion_debug: bool,
     river_debug_sent: Option<(usize, bool)>,
-    cloud_tuning_open: bool,
-    cloud_tuning_selected: usize,
     video: VideoSettings,
     /// Clock time actually applied to the sky, distinct from the archived manual slider.
     relight_clock_effective: Option<f32>,

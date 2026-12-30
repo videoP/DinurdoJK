@@ -12,7 +12,7 @@ fn inactive_targets_shrink_and_reenable_at_viewport_size() {
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Rgba16Float,
         ] {
-            let make = |ssr, resolved_depth, temporal, clouds| {
+            let make = |ssr, resolved_depth, temporal| {
                 create_targets(
                     &device,
                     64,
@@ -27,20 +27,13 @@ fn inactive_targets_shrink_and_reenable_at_viewport_size() {
                     ssr,
                     resolved_depth,
                     temporal,
-                    clouds,
-                    Default::default(),
                     (64, 32),
                 )
             };
             for _ in 0..2 {
-                let off = make(false, false, false, false);
+                let off = make(false, false, false);
                 assert!(off
                     ._history_textures
-                    .iter()
-                    .all(|texture| texture.width() == 1 && texture.height() == 1));
-                assert_eq!((off.cloud_width(), off.cloud_height()), (1, 1));
-                assert!(off
-                    ._cloud_transfer_textures
                     .iter()
                     .all(|texture| texture.width() == 1 && texture.height() == 1));
                 assert!(off.ssr_history.is_none());
@@ -48,19 +41,18 @@ fn inactive_targets_shrink_and_reenable_at_viewport_size() {
                 let off_bytes: u64 = off.memory_categories().iter().map(|(_, bytes)| bytes).sum();
                 drop(off);
 
-                let on = make(true, true, true, true);
+                let on = make(true, true, true);
                 assert!(on
                     ._history_textures
                     .iter()
                     .all(|texture| texture.width() == 64 && texture.height() == 32));
-                assert_eq!((on.cloud_width(), on.cloud_height()), (32, 16));
                 assert!(on.ssr_history.is_some());
                 assert!(create_ssr_visibility_resources(&device, &on, 1).is_some());
                 let on_bytes: u64 = on.memory_categories().iter().map(|(_, bytes)| bytes).sum();
                 assert!(on_bytes > off_bytes + 32_000);
             }
             // Fog/metering must retain resolved depth even with SSR disabled.
-            let fog = make(false, true, false, false);
+            let fog = make(false, true, false);
             assert!(fog.ssr_history.is_none());
             assert!(create_ssr_visibility_resources(&device, &fog, 1).is_some());
         }
@@ -111,8 +103,6 @@ fn depth_resolve_rebinds_replaced_targets_without_rebuilding_pipeline() {
                     true,
                     true,
                     false,
-                    false,
-                    Default::default(),
                     (width, 8),
                 )
             };
@@ -227,8 +217,8 @@ fn ssao_history_tracks_selected_resolution() {
         for (mode, expected) in [(0, (32, 16)), (1, (64, 32))] {
             let targets = create_targets(
                 &device, 64, 32, wgpu::TextureFormat::Rgba8Unorm, 1,
-                false, false, false, true, mode, false, false, false, false,
-                Default::default(), (64, 32),
+                false, false, false, true, mode, false, false, false,
+                (64, 32),
             );
             let history = targets.ssao_history.as_ref().unwrap();
             for texture in &history._textures {

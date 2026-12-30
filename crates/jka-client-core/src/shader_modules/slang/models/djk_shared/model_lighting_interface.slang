@@ -5,7 +5,6 @@ struct EntityLightingSettings {
     uint4 values;
     float4 legacy_fog_color_depth;
     float4 legacy_fog_params;
-    float4 cloud_shadow_sun;
     float4 weather_sun_direction;
     float4 weather_sun_radiance;
     float4 studio_lights[128];
@@ -20,7 +19,6 @@ struct EntityLightingSettings {
     uint4 values;
     float4 legacy_fog_color_depth;
     float4 legacy_fog_params;
-    float4 cloud_shadow_sun;
     float4 weather_sun_direction;
     float4 weather_sun_radiance;
     float4 studio_lights[128];

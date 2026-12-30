@@ -6,6 +6,8 @@
 [[vk::binding(4, 0)]] Texture2D<float4> sky_up;
 [[vk::binding(5, 0)]] Texture2D<float4> sky_dn;
 [[vk::binding(6, 0)]] SamplerState sky_sampler;
+// x: night 0..1, y: rain overcast 0..1.
+[[vk::binding(7, 0)]] ConstantBuffer<float4> tone;
 [[vk::binding(0, 1)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> destination;
 
 // environment.wgsl cube_uv_direction: the direction through a face's [0, 1] position.
@@ -44,6 +46,15 @@ float3 map_sky(float3 d) {
     return face_color(sky_dn, sky_uv(-d.y / a.z, d.x / a.z));
 }
 
+// sky_lean.slang vanilla_sky_night_tone: the sky box as it is drawn.
+float3 drawn_tone(float3 color) {
+    float3 luma = float3(0.2126, 0.7152, 0.0722);
+    float3 grey = dot(color, luma) * float3(0.90, 0.96, 1.04) * (1.0 - 0.38 * tone.y);
+    color = lerp(color, grey, 0.85 * tone.y);
+    float3 muted = lerp(color, float3(dot(color, luma)), tone.x * 0.35);
+    return muted * lerp(float3(1.0), float3(0.0125, 0.01875, 0.03), tone.x);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void bake(uint3 id : SV_DispatchThreadID) {
@@ -51,6 +62,6 @@ void bake(uint3 id : SV_DispatchThreadID) {
     uint face = id.x / 128 + 3 * (id.y / 128);
     float2 local = float2(id.xy % 128);
     float3 direction = normalize(cube_uv_direction((local - 0.5) / 126.0, face));
-    float3 color = map_sky(float3(direction.x, -direction.z, direction.y));
+    float3 color = drawn_tone(map_sky(float3(direction.x, -direction.z, direction.y)));
     destination[id.xy] = float4(color, dot(color, float3(0.2126, 0.7152, 0.0722)));
 }

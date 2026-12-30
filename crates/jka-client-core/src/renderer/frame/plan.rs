@@ -1,6 +1,6 @@
 //! Frame plan.
 use crate::renderer::{
-    weather, CullDebugMode, DofMode, DynamicLightsMode,
+    weather, CullDebugMode, DofMode,
     Renderer,
 };
 
@@ -190,19 +190,12 @@ impl Renderer {
         let rain_lens_copy = self.weather.rain.enabled
             && self.weather.rain.glass_enabled
             && self.weather.rain.fast_post;
-        // Blue Water's screen-space scene-light pass reads the prepass mask and
-        // linear depth. With forward cloud shadows it runs only for world
-        // lighting or lightning; cloud rendering itself uses the depth buffer.
-        let blue_water_scene_prepass = self.clouds_enabled
-            && ((self.cloud_shadows_enabled && !self.forward_cloud_shadows_active())
-                || self.blue_water_environment.world_lighting > 0.0);
         // Full post turns the r_aoDebug scene into plain AO values.
         let ao_debug_values = self.world.is_some() && !self.asset_preview_mode && matches!(crate::renderer::ao_fields::ao_debug(),
             crate::renderer::ao_fields::AoDebugView::Occlusion | crate::renderer::ao_fields::AoDebugView::Combined);
         let other_full_post_effects = self.thermal_vision != 0
             || ao_debug_values
             || self.ocean_in_world()
-            || (self.native_sky_surface_visible() && self.blue_water_environment.filmic)
             || self.tone_mapping_enabled
             || self.glow_mode.enabled()
             || self.halation_enabled
@@ -212,7 +205,6 @@ impl Renderer {
             || self.contact_shadows_enabled
             || fog_enabled
             || legacy_fog_prepass
-            || blue_water_scene_prepass
             || weather_air
             || self.ssr_enabled
             || self.reflection_debug_enabled
@@ -256,13 +248,11 @@ impl Renderer {
         // Retain the linear-depth consumers independently of the removed legacy
         // world-renderer selection.
         let other_linear_depth = self.thermal_vision != 0
-            || self.realtime_sky_normals_active()
             || self.ssao_enabled
             || self.motion_vectors_wanted()
             || self.contact_shadows_enabled
             || fog_enabled
             || legacy_fog_prepass
-            || blue_water_scene_prepass
             || weather_air
             || self.ssr_enabled
             || self.reflection_debug_enabled
@@ -278,7 +268,7 @@ impl Renderer {
             self.contact_shadows_enabled,
             fog_enabled,
             legacy_fog_prepass,
-            blue_water_scene_prepass,
+            false, // removed sky scene-light pass; keeps the recorded bit order
             false, // removed 2D snow haze; keeps the recorded bit order
             weather_air,
             self.ssr_enabled,
@@ -286,7 +276,7 @@ impl Renderer {
             self.motion_blur_strength > 0.001,
             self.dof_draws_this_plan(),
             rain_spatial_post,
-            self.realtime_sky_normals_active(),
+            false, // removed realtime sky normals; keeps the recorded bit order
         ].iter().enumerate().fold(0u32, |bits, (bit, &on)| bits | (u32::from(on) << bit));
         let rain_only_linear_depth = rain_spatial_post && !other_linear_depth;
         self.frame_plan = FramePlan {

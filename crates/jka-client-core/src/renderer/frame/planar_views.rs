@@ -318,8 +318,7 @@ impl Renderer {
                 let submerged = lake_view && reflection_view.plane[1] < 0.0;
                 let lake_sky = submerged || reflection_view.kind == PlanarReflectorKind::Ocean
                     && lake_capture && self.fast_sky == 0
-                    && ((self.sky_backend == 1 && self.blue_water_sky.is_some())
-                        || (self.sky_backend == 2 && self.ponlai_relight.environment().is_some()));
+                    && self.scene_sky.replaces_authored();
                 let reflection_visible = |batch: &WorldBatch| {
                     let sky = batch.source.pipeline.class == DrawClass::Sky;
                     !(batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug))

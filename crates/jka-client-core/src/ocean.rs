@@ -11,6 +11,7 @@
 //! WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
 //! WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
 
+use blue_water_gpu::sky_environment::{CelestialLight, EnvironmentMap};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
@@ -1841,30 +1842,28 @@ impl Default for OceanEnvironment {
     }
 }
 
-impl OceanEnvironment {
-    /// The map sun in Blue Water's sea units (about 6 by day) when no Blue Water
-    /// sky supplies the light: the Hybrid surface and the lakes take the same.
-    fn map_sun_intensity(&self) -> f32 {
-        self.sun_direction_intensity[3] * 5.0
-    }
-
-    fn sun_light(&self) -> ::blue_water_sky::CelestialLight {
-        let ([x, y, z, _], [r, g, b, _]) = (self.sun_direction_intensity, self.sun_color);
-        ::blue_water_sky::CelestialLight { direction: -glam::Vec3::new(x, y, z), color: glam::Vec3::new(r, g, b),
-            intensity: self.map_sun_intensity(), night: false }
-    }
-}
-
 /// `OceanEnvironment::sun_direction_intensity` of a sun in q3map units.
 fn map_sun(direction: [f32; 3], intensity: f32) -> [f32; 4] {
     let direction = glam::Vec3::from_array(direction).try_normalize().unwrap_or(glam::Vec3::new(-0.3, -0.8, -0.2));
     direction.extend((intensity / 250.0).clamp(0.0, 4.0)).to_array()
 }
 
-/// The map's own sun as the waters light themselves with it. `direction`: the light's travel.
-pub fn map_sun_light(direction: [f32; 3], color: [f32; 3], intensity: f32) -> ::blue_water_sky::CelestialLight {
-    OceanEnvironment { sun_direction_intensity: map_sun(direction, intensity),
-        sun_color: [color[0].max(0.0), color[1].max(0.0), color[2].max(0.0), 1.0], ..Default::default() }.sun_light()
+/// The sky over the water: the atlas it reflects and the key light it stands in. Every sky fills this, so no
+/// water, haze or storm asks which sky is drawn (renderer environment/scene_sky.rs).
+#[derive(Clone, Copy)]
+pub struct SkyInput<'a> {
+    pub environment: &'a EnvironmentMap,
+    /// In the atlas's units, about 5 by day; intensity 0 without a sun or moon.
+    pub light: CelestialLight,
+    /// The atlas shows a sky; else it is a plain stand-in, for a map that has none.
+    pub shown: bool,
+}
+
+/// A map sun (q3map units; `direction`: its light's travel) in the units of `SkyInput::light`.
+pub fn map_sun_light(direction: [f32; 3], color: [f32; 3], intensity: f32) -> CelestialLight {
+    let [x, y, z, relative] = map_sun(direction, intensity);
+    CelestialLight { direction: -glam::Vec3::new(x, y, z), color: glam::Vec3::from_array(color).max(glam::Vec3::ZERO),
+        intensity: relative * 5.0, night: false }
 }
 
 /// Matches `OceanRenderSettings` in ocean_optics.slang.
@@ -2248,7 +2247,7 @@ impl OceanGpu {
     /// Rebind only when the shared roof field changes (map load/reset).
     pub fn set_sky_admission(&mut self, field: (wgpu::TextureView, [f32; 4])) {
         if self.sky_admission.as_ref() != Some(&field) {
-            if let Some(lakes) = self.lakes.as_mut() { lakes.resources = None; }
+            if let Some(lakes) = self.lakes.as_mut() { lakes.bound = false; }
             self.sky_admission = Some(field);
         }
     }
@@ -2279,7 +2278,7 @@ impl OceanGpu {
         }
         if self.pool_environments != views {
             self.pool_environments = views;
-            if let Some(lakes) = self.lakes.as_mut() { lakes.resources = None; }
+            if let Some(lakes) = self.lakes.as_mut() { lakes.bound = false; }
             if let Some(tidewater) = self.tidewater.as_mut() { tidewater.rebind_pools(); }
         }
     }
@@ -2292,7 +2291,7 @@ impl OceanGpu {
         for (index, cubemap) in cubemaps {
             if let Some(slot) = self.pool_cubemaps.get_mut(index) { *slot = Some(cubemap.clone()); }
         }
-        if let Some(lakes) = self.lakes.as_mut() { lakes.resources = None; }
+        if let Some(lakes) = self.lakes.as_mut() { lakes.bound = false; }
         if let Some(tidewater) = self.tidewater.as_mut() { tidewater.rebind_pools(); }
     }
 
@@ -2552,31 +2551,6 @@ fn ocean_phases_due(now:f32, start:f32, period:f32, count:usize) -> usize {
 
 fn srgb_channel_to_linear(c:f32)->f32 { if c<=0.04045 { c/12.92 } else { ((c+0.055)/1.055).powf(2.4) } }
 fn linear_color(rgb:[f32;3])->[f32;4] { [srgb_channel_to_linear(rgb[0]),srgb_channel_to_linear(rgb[1]),srgb_channel_to_linear(rgb[2]),1.0] }
-/// Compact Hybrid material's existing night-time sky-lobe calibration. The
-/// atlas itself now carries the night-sky brightness, including moonlight and
-/// the unscaled stars/Milky Way; never apply the user's slider a second time.
-pub fn night_sky_reflection_gains(sun_travel_y: f32, blue_sky_active: bool) -> [f32; 2] {
-    if !blue_sky_active { return [1.0; 2]; }
-    let t = ((sun_travel_y + 0.04) / 0.14).clamp(0.0, 1.0);
-    let night = t * t * (3.0 - 2.0 * t);
-    [1.0, 1.0 - 0.65 * night]
-}
-
-#[cfg(test)]
-mod night_sky_reflection_tests {
-    use super::night_sky_reflection_gains;
-    #[test]
-    fn only_compact_material_calibration_remains() {
-        assert_eq!(night_sky_reflection_gains(-0.7, true), [1.0, 1.0]);
-        let night = night_sky_reflection_gains(0.5, true);
-        assert_eq!(night[0], 1.0);
-        assert!((night[1] - 0.35).abs() < 1e-6);
-        assert_eq!(night_sky_reflection_gains(0.5, false), [1.0, 1.0]);
-        let mid = night_sky_reflection_gains(0.03, true);
-        assert_eq!(mid[0], 1.0);
-        assert!(mid[1] > night[1] && mid[1] < 1.0);
-    }
-}
 
 /// Identical analytic wave parameters for the Hybrid native mesh and eye probe.
 /// xy: travel direction, z: radians/metre, w: amplitude in metres.

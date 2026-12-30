@@ -1,7 +1,7 @@
 //! Diagnostics profiling.
 use crate::renderer::{mpsc, Receiver, TryRecvError};
 
-pub(in crate::renderer) const GPU_PASS_COUNT: usize = 89;
+pub(in crate::renderer) const GPU_PASS_COUNT: usize = 79;
 
 pub(in crate::renderer) const GPU_QUERY_COUNT: u32 = (GPU_PASS_COUNT * 2) as u32;
 
@@ -48,60 +48,50 @@ pub(in crate::renderer) enum GpuPass {
     // Sub-timing inside World: OpenJK-style additive projected-light redraw of
     // only BSP triangle runs carrying a non-zero Legacy dlight surface mask.
     LegacyDlights = 19,
-    // Independent interval between the world and post passes: volumetric cloud
-    // march plus its temporal resolve.
-    Clouds = 20,
     // Sub-timing inside World: promoted/authored GodotOcean surface shading.
     // This excludes the scene-capture/underwater OceanOptics interval above.
-    OceanSurface = 21,
+    OceanSurface = 20,
     // Weather sub-timings. RainSim is an independent pre-depth compute interval
     // and belongs in the fallback frame sum. RainDraw is inside World and
     // RainLens is inside Post, so both stay diagnostic-only.
-    RainSim = 22,
-    RainDraw = 23,
-    RainLens = 24,
+    RainSim = 21,
+    RainDraw = 22,
+    RainLens = 23,
     // Shared volumetric weather/fog froxel build. Independent pre-world compute.
-    WeatherFog = 25,
+    WeatherFog = 24,
     // GodotOcean FFT cascade generation plus the wind-foam streak transport.
     // Independent pre-world compute, encoded before the depth prepass, so it
     // belongs in the fallback frame sum. It was previously inside the Frame
     // interval but attributed to no pass, which made the ocean look cheaper
     // than it is: OceanSurface only covers the surface draw and OceanOptics
     // only the scene capture/composite.
-    OceanSim = 26,
+    OceanSim = 25,
     // Sub-timings inside Post: these never contribute again to frame_ms.
-    SsrVisibility = 27,
-    SsrTrace = 28,
-    CoastalSim = 29,
+    SsrVisibility = 26,
+    SsrTrace = 27,
+    CoastalSim = 28,
     // Sub-timing inside World after transparency; bounded original effects.
-    BlueWaterUnderwater = 30,
-    BlueWaterSkyPrepare = 31,
-    BlueWaterSkyDraw = 32,
-    BlueWaterClouds = 33,
-    BlueWaterAerial = 34,
+    BlueWaterUnderwater = 29,
+    PonlaiSkyDraw = 30,
     // Diagnostics nested in world/pre-world. Not independent frame costs.
-    BlueWaterCausticsCompute = 35,
-    BlueWaterCausticsReceiver = 36,
-    BlueWaterSceneCapture = 37,
+    BlueWaterCausticsCompute = 31,
+    BlueWaterCausticsReceiver = 32,
+    BlueWaterSceneCapture = 33,
     // Sub-timing inside World: native surfaceSprites (CPU or resident path).
-    SurfaceSprites = 38,
+    SurfaceSprites = 34,
     // Sub-timings inside Post; never independent frame costs.
-    PostDof = 39,
-    PostBloom = 40,
+    PostDof = 35,
+    PostBloom = 36,
     // TAA/post resolve plus the brightness/gamma (or compact) presentation pass.
-    PostFinal = 41,
+    PostFinal = 37,
     // Independent pre-world compute, before every mover geometry consumer.
-    InlineTransform = 42,
+    InlineTransform = 38,
     // Independent static-cache preparation; dynamic shadows are encoded pre-world.
-    LocalShadowStatic = 43,
-    LocalShadowMoving = 44,
+    LocalShadowStatic = 39,
+    LocalShadowMoving = 40,
     /// Core primary BSP render-pass interval, excluding most model/post tails.
     /// Nested within World; never add WorldMainPass to World or Frame.
-    WorldMainPass = 45,
-    // Nested within BlueWaterSkyPrepare. Do not sum with the parent interval.
-    BlueWaterAtmoTables = 46,
-    BlueWaterEnvironment = 47,
-    BlueWaterAerialBuild = 48,
+    WorldMainPass = 41,
     // Live river (spawnriver) diagnostics. RiverSim is the whole per-frame
     // river compute (FFT detail, solver frames, window gather, material,
     // foam); it is encoded inside the OceanSim interval when an ocean exists,
@@ -109,64 +99,60 @@ pub(in crate::renderer) enum GpuPass {
     // RiverSim (solver frames + player collisions only). RiverDraw is nested
     // in World (scene copy, Single Layer Water body, composite, submerged).
     // With several rivers the first written endpoint wins (first river).
-    RiverSim = 49,
-    RiverSolve = 50,
-    RiverDraw = 51,
+    RiverSim = 42,
+    RiverSolve = 43,
+    RiverDraw = 44,
     // Native ocean prepare compute (Coast fluid sim tick, whitewater particles,
     // eye/probe solves) encoded before the world. Diagnostic only.
-    OceanPrepare = 52,
+    OceanPrepare = 45,
     // RC trace is nested inside the depth interval; display is after Post.
-    RcTrace = 53,
-    RcDisplay = 54,
+    RcTrace = 46,
+    RcDisplay = 47,
     // Split RC sub-steps, nested inside RcTrace: cache upkeep (probe
     // allocation, lifetimes, freelists, ray counts/offsets), ray tracing with
     // deposits, and merge + irradiance atlas + per-pixel shade.
-    RcSplitCache = 55,
-    RcSplitRays = 56,
-    RcSplitResolve = 57,
-    RcSplitSecondary = 58,
-    SurfelGather = 59,
-    SurfelDenoise = 60,
-    SurfelResolve = 61,
-    CapsuleShadows = 62,
-    SurfelPlacement = 63,
-    // Nested Blue Water diagnostics; do not add these to parent pass totals.
-    BlueWaterCloudCapture = 64,
-    BlueWaterCloudBillboards = 65,
-    BlueWaterCloudShadows = 66,
+    RcSplitCache = 48,
+    RcSplitRays = 49,
+    RcSplitResolve = 50,
+    RcSplitSecondary = 51,
+    SurfelGather = 52,
+    SurfelDenoise = 53,
+    SurfelResolve = 54,
+    CapsuleShadows = 55,
+    SurfelPlacement = 56,
     // Nested in CapsuleShadows, excluded from the frame total.
-    CapsuleReceivers = 67,
-    CapsuleEvaluate = 68,
-    CapsuleComposite = 69,
-    CapsuleBuild = 70,
+    CapsuleReceivers = 57,
+    CapsuleEvaluate = 58,
+    CapsuleComposite = 59,
+    CapsuleBuild = 60,
     // cg_shadows 3: character shadow-map atlas and the image-space gather.
-    CapsuleMapAtlas = 71,
-    CapsuleGather = 72,
+    CapsuleMapAtlas = 61,
+    CapsuleGather = 62,
     // Tidewater ShoreBreak. Crests, grid, particles and exit are nested in
     // OceanPrepare; ribbon in OceanSurface; the spray phases in World.
     // Diagnostic only, never part of the frame-time fallback sum.
-    ShoreCrests = 73,
-    ShoreGrid = 74,
-    ShoreParticles = 75,
-    ShoreExit = 76,
-    ShoreRibbon = 77,
-    ShoreSprayVolume = 78,
-    ShoreSand = 79,
-    ShoreResolve = 80,
-    ShoreDroplets = 81,
+    ShoreCrests = 63,
+    ShoreGrid = 64,
+    ShoreParticles = 65,
+    ShoreExit = 66,
+    ShoreRibbon = 67,
+    ShoreSprayVolume = 68,
+    ShoreSand = 69,
+    ShoreResolve = 70,
+    ShoreDroplets = 71,
     // Coral reef in the world pass: the coral meshes (hard + soft runs), then the octahedral impostors.
     // Nested in World; diagnostic only, never part of the frame-time fallback sum.
-    ReefMeshes = 82,
-    ReefImpostors = 83,
+    ReefMeshes = 72,
+    ReefImpostors = 73,
     // Snowfall: simulation (and the flake cull) before depth, sprites inside World.
-    SnowSim = 84,
-    SnowDraw = 85,
+    SnowSim = 74,
+    SnowDraw = 75,
     // Independent pre-world interval: the rows of the aurora sky texture.
-    Aurora = 86,
+    Aurora = 76,
     // Realtime AO (r_ambientOcclusion 6), nested in Post.
-    AoRealtime = 87,
+    AoRealtime = 77,
     // The model AO fields of r_ambientOcclusion 2..5, between World and Post. The reef's own are in World.
-    AoFields = 88,
+    AoFields = 78,
 }
 
 impl GpuPass {
@@ -197,7 +183,6 @@ impl GpuPass {
         Self::FxSpritesOpaque,
         Self::FxSpritesTranslucent,
         Self::LegacyDlights,
-        Self::Clouds,
         Self::OceanSurface,
         Self::RainSim,
         Self::RainDraw,
@@ -208,10 +193,7 @@ impl GpuPass {
         Self::SsrTrace,
         Self::CoastalSim,
         Self::BlueWaterUnderwater,
-        Self::BlueWaterSkyPrepare,
-        Self::BlueWaterSkyDraw,
-        Self::BlueWaterClouds,
-        Self::BlueWaterAerial,
+        Self::PonlaiSkyDraw,
         Self::BlueWaterCausticsCompute,
         Self::BlueWaterCausticsReceiver,
         Self::BlueWaterSceneCapture,
@@ -223,9 +205,6 @@ impl GpuPass {
         Self::LocalShadowStatic,
         Self::LocalShadowMoving,
         Self::WorldMainPass,
-        Self::BlueWaterAtmoTables,
-        Self::BlueWaterEnvironment,
-        Self::BlueWaterAerialBuild,
         Self::RiverSim,
         Self::RiverSolve,
         Self::RiverDraw,
@@ -241,9 +220,6 @@ impl GpuPass {
         Self::SurfelResolve,
         Self::CapsuleShadows,
         Self::SurfelPlacement,
-        Self::BlueWaterCloudCapture,
-        Self::BlueWaterCloudBillboards,
-        Self::BlueWaterCloudShadows,
         Self::CapsuleReceivers,
         Self::CapsuleEvaluate,
         Self::CapsuleComposite,
@@ -290,7 +266,6 @@ impl GpuPass {
             Self::FxSpritesOpaque => "fx_sprites_opaque",
             Self::FxSpritesTranslucent => "fx_sprites_translucent",
             Self::LegacyDlights => "legacy_dlights",
-            Self::Clouds => "clouds",
             Self::OceanSurface => "ocean_surface",
             Self::RainSim => "rain_sim",
             Self::SnowSim => "snow_sim",
@@ -306,13 +281,7 @@ impl GpuPass {
             Self::SsrTrace => "ssr_trace",
             Self::CoastalSim => "coastal_sim",
             Self::BlueWaterUnderwater => "blue_water_underwater",
-            Self::BlueWaterSkyPrepare => "blue_water_sky_prepare",
-            Self::BlueWaterSkyDraw => "blue_water_sky_draw",
-            Self::BlueWaterClouds => "blue_water_clouds",
-            Self::BlueWaterAerial => "blue_water_aerial",
-            Self::BlueWaterAtmoTables => "blue_water_atmo_tables",
-            Self::BlueWaterEnvironment => "blue_water_environment",
-            Self::BlueWaterAerialBuild => "blue_water_aerial_build",
+            Self::PonlaiSkyDraw => "ponlai_sky_draw",
             Self::BlueWaterCausticsCompute => "blue_water_caustics_compute",
             Self::BlueWaterCausticsReceiver => "blue_water_caustics_receiver",
             Self::BlueWaterSceneCapture => "blue_water_scene_capture",
@@ -338,9 +307,6 @@ impl GpuPass {
             Self::SurfelResolve => "surfel_resolve",
             Self::CapsuleShadows => "capsule_shadows",
             Self::SurfelPlacement => "surfel_placement",
-            Self::BlueWaterCloudCapture => "blue_water_cloud_capture",
-            Self::BlueWaterCloudBillboards => "blue_water_cloud_billboards",
-            Self::BlueWaterCloudShadows => "blue_water_cloud_shadows",
             Self::CapsuleReceivers => "capsule_receivers",
             Self::CapsuleEvaluate => "capsule_evaluate",
             Self::CapsuleComposite => "capsule_composite",
@@ -445,7 +411,6 @@ impl GpuTiming {
             GpuPass::World,
             GpuPass::AoFields,
             GpuPass::CapsuleShadows,
-            GpuPass::Clouds,
             GpuPass::Post,
             GpuPass::RcDisplay,
             GpuPass::Ui,

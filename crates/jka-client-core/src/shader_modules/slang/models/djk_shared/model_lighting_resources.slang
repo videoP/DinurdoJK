@@ -16,24 +16,6 @@ struct ModelCelestialShadows {
 [[vk::binding(9, 4)]] ConstantBuffer<ModelCelestialShadows> model_celestial : register(b9, space4);
 #endif
 
-// Blue Water cloud shadow map, shared with the world pass (bsp forward_cloud_shadows.slang).
-struct ModelCloudShadow {
-    float3 sun_direction;
-    float strength;
-    float2 wind_offset;
-    float2 camera;
-    float size;
-    float enabled;
-    float2 padding;
-    float4 clearing;
-    float4 transform;
-};
-#if !DJK_MODEL_GLASS
-[[vk::binding(12, 4)]] Texture2D<float4> model_cloud_map : register(t12, space4);
-[[vk::binding(13, 4)]] SamplerState model_cloud_sampler : register(s13, space4);
-[[vk::binding(14, 4)]] ConstantBuffer<ModelCloudShadow> model_cloud : register(b14, space4);
-#endif
-
 // The map's water light, shared with the world pass.
 #include "water_caustic_light.slang"
 #if !DJK_MODEL_GLASS

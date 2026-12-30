@@ -85,6 +85,9 @@ impl super::OceanGpu {
     /// Each frame, after the masks, the environment and the pools. `sunless`: the map has no sun
     /// (`Renderer::map_sunless`); Tidewater and the lakes then take the light grid's light instead
     /// of the stand-in sun. `enclosed`: it shows no sky either.
+    /// The pools are lit by their rooms: the map has no sun (`set_room_light`).
+    pub fn lit_by_rooms(&self) -> bool { self.room_lights.active() }
+
     pub fn set_room_light(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, sunless: bool, enclosed: bool,
         grid: Option<&ClassicEntityLightGrid>) {
         if !sunless || !matches!(self.settings.backend, 3 | 4) {

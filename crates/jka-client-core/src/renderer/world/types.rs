@@ -651,13 +651,6 @@ pub(in crate::renderer) struct AnimatedBatches {
 }
 
 impl WorldGpu {
-    /// The six pictures of the map's first skybox, when all of them are loaded.
-    pub(in crate::renderer) fn primary_sky_faces(&self) -> Option<[&wgpu::TextureView; 6]> {
-        let [Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)] =
-            self.primary_skybox?.map(|index| self.textures.get(index).map(|image| &image.view)) else { return None; };
-        Some([a, b, c, d, e, f])
-    }
-
     /// `dynamic_lights[index]` with its lamp-shadow power at the strength the
     /// light is drawn with (see `lighting::glow_estimate::sync_glow_estimates`).
     pub(in crate::renderer) fn lamp_shadow_light(&self, index: usize) -> scene::DynamicLight {

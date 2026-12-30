@@ -69,7 +69,6 @@ impl App {
 
             theme::Reset::Video(row) => self.reset_video_row(row),
             theme::Reset::Environment(row) => self.reset_environment_row(row),
-            theme::Reset::CloudTuning(row) => self.reset_cloud_tuning_row(row),
             theme::Reset::Physics(field) => self.reset_physics_field(field),
             theme::Reset::Ocean(field) => self.reset_ocean_global(field),
         }
@@ -665,12 +664,6 @@ impl App {
                 self.mark_config_dirty();
             }
             ui::ENV_ROW_FOG_STRENGTH => self.set_fog_strength(defaults.fog_strength),
-            ui::ENV_ROW_BLUE_SKY_AERIAL => {
-                self.video.blue_water_environment.aerial_perspective =
-                    defaults.blue_water_environment.aerial_perspective;
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
             ui::ENV_ROW_SUN_SOURCE => self.set_sun_override(false, false),
             ui::ENV_ROW_SUN_VISIBILITY => {
                 self.video.sun_visibility = defaults.sun_visibility;
@@ -715,19 +708,10 @@ impl App {
                 self.publish_ui();
             }
             ui::ENV_ROW_CLOUDS => {
-                self.video.set_cloud_model(defaults.cloud_model());
+                self.video.ponlai_clouds = defaults.ponlai_clouds;
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
-            ui::ENV_ROW_CLOUD_TYPE => {
-                self.video.cloud_type = defaults.cloud_type;
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
-            ui::ENV_ROW_CLOUD_QUALITY => self.set_cloud_quality(defaults.cloud_quality),
-            ui::ENV_ROW_CLOUD_COVERAGE => self.set_cloud_coverage(defaults.cloud_coverage),
-            ui::ENV_ROW_CLOUD_HEIGHT => self.set_cloud_height(defaults.cloud_height),
-            ui::ENV_ROW_CLOUD_THICKNESS => self.set_cloud_thickness(defaults.cloud_thickness),
             ui::ENV_ROW_WEATHER_WIND_SPEED => {
                 self.set_weather_wind_speed(defaults.weather_wind.speed)
             }
@@ -741,21 +725,6 @@ impl App {
                 self.set_weather_direction_variation(defaults.weather_wind.shift)
             }
             ui::ENV_ROW_WIND_VISUALS => self.set_wind_visuals(defaults.wind_visuals),
-            ui::ENV_ROW_CLOUD_SHADOWS => {
-                self.video.cloud_shadows = defaults.cloud_shadows;
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
-            ui::ENV_ROW_CLOUD_RENDER_RESOLUTION => {
-                self.video.cloud_render_resolution = defaults.cloud_render_resolution;
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
-            ui::ENV_ROW_CLOUD_TEMPORAL => {
-                self.video.cloud_temporal = defaults.cloud_temporal;
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
             ui::ENV_ROW_RAIN => self.set_weather_choice(defaults.weather_type),
             ui::ENV_ROW_RAIN_INTENSITY => {
                 self.video.rain_intensity = defaults.rain_intensity;
@@ -830,62 +799,6 @@ impl App {
                 self.video.ocean = defaults.ocean;
                 self.render_command(RenderCommand::SetOceanEnabled(self.video.ocean));
                 self.mark_config_dirty();
-            }
-            _ => {}
-        }
-    }
-
-    /// Cloud tuning rows go back through `apply_cloud_tuning`, which owns the
-    /// clamping and renderer sync for this block.
-    pub(in crate::app::egui_settings) fn reset_cloud_tuning_row(&mut self, row: usize) {
-        let defaults = VideoSettings::default();
-        match row {
-            ui::CLOUD_ROW_TEMPORAL_DEPTH_FIX => {
-                if self.video.cloud_temporal_depth_fix != defaults.cloud_temporal_depth_fix {
-                    self.apply_cloud_tuning(row, true, None);
-                }
-            }
-            ui::CLOUD_ROW_SKY_AMBIENT => {
-                if self.video.cloud_sky_ambient != defaults.cloud_sky_ambient {
-                    self.apply_cloud_tuning(row, true, None);
-                }
-            }
-            ui::CLOUD_ROW_SHAPE_EVOLUTION => {
-                if self.video.cloud_shape_evolution != defaults.cloud_shape_evolution {
-                    self.apply_cloud_tuning(row, true, None);
-                }
-            }
-            ui::CLOUD_ROW_TERRAIN_INTERACTION => {
-                if self.video.cloud_terrain_interaction != defaults.cloud_terrain_interaction {
-                    self.apply_cloud_tuning(row, true, None);
-                }
-            }
-            ui::CLOUD_ROW_EMPTY_SKIP => {
-                if self.video.cloud_empty_skip != defaults.cloud_empty_skip {
-                    self.apply_cloud_tuning(row, true, None);
-                }
-            }
-            ui::CLOUD_ROW_SHEAR => self.apply_cloud_tuning(row, false, Some(defaults.cloud_shear)),
-            ui::CLOUD_ROW_BASE_VARIATION => {
-                self.apply_cloud_tuning(row, false, Some(defaults.cloud_base_variation))
-            }
-            ui::CLOUD_ROW_AERIAL => {
-                self.apply_cloud_tuning(row, false, Some(defaults.cloud_aerial))
-            }
-            ui::CLOUD_ROW_HISTORY_BLEND => {
-                self.apply_cloud_tuning(row, false, Some(defaults.cloud_history_blend))
-            }
-            ui::CLOUD_ROW_MOTION_REJECT => {
-                self.apply_cloud_tuning(row, false, Some(defaults.cloud_motion_reject))
-            }
-            ui::CLOUD_ROW_THICKNESS_VARIATION => {
-                self.apply_cloud_tuning(row, false, Some(defaults.cloud_thickness_variation))
-            }
-            ui::CLOUD_ROW_SIZE => self.apply_cloud_tuning(row, false, Some(defaults.cloud_size)),
-            ui::CLOUD_ROW_HISTORY_DEPTH_REJECT => {
-                if self.video.cloud_history_depth_reject != defaults.cloud_history_depth_reject {
-                    self.apply_cloud_tuning(row, true, None);
-                }
             }
             _ => {}
         }

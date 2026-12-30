@@ -43,7 +43,6 @@ fn minimal_key() -> WorldShaderVariantKey {
         static_bsp_ao_atlas: false,
         baked_sun_relight: false,
         runtime_celestial: false,
-        forward_cloud_shadows: false,
         water_caustics: false,
         seabed: false,
         tidewater_lighting: false,

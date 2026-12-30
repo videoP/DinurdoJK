@@ -29,9 +29,6 @@ struct LightingInputs<'a> {
     celestial_uniform: &'a wgpu::Buffer,
     indirect_probe_view: &'a wgpu::TextureView,
     indirect_probe_info: &'a wgpu::Buffer,
-    cloud_view: &'a wgpu::TextureView,
-    cloud_sampler: &'a wgpu::Sampler,
-    cloud_uniform: &'a wgpu::Buffer,
     tidewater_receiver: &'a crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding,
     water_caustics: &'a crate::renderer::lighting::water_caustics::WaterCausticsBinding,
 }
@@ -63,11 +60,6 @@ impl LightingInputs<'_> {
                 wgpu::BindGroupEntry { binding: 10,
                     resource: wgpu::BindingResource::TextureView(self.indirect_probe_view) },
                 wgpu::BindGroupEntry { binding: 11, resource: self.indirect_probe_info.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 12,
-                    resource: wgpu::BindingResource::TextureView(self.cloud_view) },
-                wgpu::BindGroupEntry { binding: 13,
-                    resource: wgpu::BindingResource::Sampler(self.cloud_sampler) },
-                wgpu::BindGroupEntry { binding: 14, resource: self.cloud_uniform.as_entire_binding() },
             ].into_iter().chain(self.tidewater_receiver.entries(15, [31, 32])).chain(self.water_caustics.entries(26)).collect::<Vec<_>>(),
         })
     }
@@ -114,10 +106,6 @@ impl DynamicModelRenderer {
                 uniform_entry(9, wgpu::ShaderStages::FRAGMENT),
                 texture_3d_entry(10),
                 uniform_entry(11, wgpu::ShaderStages::FRAGMENT),
-                // Forward cloud shadows (model_lighting_resources.slang).
-                texture_entry(12),
-                sampler_entry(13),
-                uniform_entry(14, wgpu::ShaderStages::FRAGMENT),
             ].into_iter().chain(crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding::layout_entries(15, [31, 32]))
                 // Reflected water light (model_lighting_resources.slang).
                 .chain(crate::renderer::lighting::water_caustics::WaterCausticsBinding::layout_entries(26, wgpu::ShaderStages::FRAGMENT)).collect::<Vec<_>>(),
@@ -128,7 +116,6 @@ impl DynamicModelRenderer {
                 EntityAmbientLightingMode::default(),
                 EntityLegacyFog::default(),
                 1.0,
-                [0.0; 4],
                 EntityWeather::default(),
             )),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -322,12 +309,6 @@ impl DynamicModelRenderer {
             size: std::mem::size_of::<crate::renderer::ShadowReceiverUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM, mapped_at_creation: false,
         });
-        // Zeroed: transform.z == 0 disables the lookup until the renderer
-        // installs the shared forward cloud binding.
-        let cloud_shadow_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("model cloud shadow fallback uniform"), size: 80,
-            usage: wgpu::BufferUsages::UNIFORM, mapped_at_creation: false,
-        });
         let tidewater_receiver = crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding::new(device);
         let water_caustics = crate::renderer::lighting::water_caustics::WaterCausticsBinding::new(device);
         let fallback_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -364,9 +345,6 @@ impl DynamicModelRenderer {
             celestial_uniform: &celestial_shadow_uniform,
             indirect_probe_view: &indirect_probe_view,
             indirect_probe_info: &indirect_probe_info,
-            cloud_view: &white.view,
-            cloud_sampler: &clamp_sampler,
-            cloud_uniform: &cloud_shadow_uniform,
             tidewater_receiver: &tidewater_receiver,
             water_caustics: &water_caustics,
         };
@@ -521,9 +499,6 @@ impl DynamicModelRenderer {
             lighting_bind_group,
             celestial_shadow_sampler,
             celestial_shadow_uniform,
-            cloud_shadow_view: white.view.clone(),
-            cloud_shadow_sampler: clamp_sampler.clone(),
-            cloud_shadow_uniform,
             tidewater_receiver,
             water_caustics,
             entity_ambient_lighting: EntityAmbientLightingMode::default(),
@@ -541,7 +516,6 @@ impl DynamicModelRenderer {
             entity_legacy_fog: EntityLegacyFog::default(),
             entity_weather: EntityWeather::default(),
             entity_water: Arc::new(std::collections::HashMap::new()),
-            cloud_shadow_sun: [0.0; 4],
             sky_world_live: false,
             sky_world_refreshed: false,
             legacy_fog_compiled: false,
@@ -1243,19 +1217,6 @@ impl DynamicModelRenderer {
         self.rebind_model_lighting(device);
     }
 
-    /// Share the world receiver's forward cloud shadow map. Rebinds only when
-    /// the installed cloud map identity changes.
-    pub(in crate::renderer) fn install_cloud_shadows(&mut self, device: &wgpu::Device,
-        view: &wgpu::TextureView, sampler: &wgpu::Sampler, uniform: &wgpu::Buffer)
-    {
-        if &self.cloud_shadow_view == view && &self.cloud_shadow_sampler == sampler
-            && &self.cloud_shadow_uniform == uniform { return; }
-        self.cloud_shadow_view = view.clone();
-        self.cloud_shadow_sampler = sampler.clone();
-        self.cloud_shadow_uniform = uniform.clone();
-        self.rebind_model_lighting(device);
-    }
-
     /// Share the world receiver's reflected water light. Rebinds only when its
     /// views change (map install / unload), not per frame.
     pub(in crate::renderer) fn install_water_caustics(&mut self, device: &wgpu::Device, binding: &crate::renderer::lighting::water_caustics::WaterCausticsBinding) {
@@ -1296,9 +1257,6 @@ impl DynamicModelRenderer {
             celestial_uniform: &self.celestial_shadow_uniform,
             indirect_probe_view: &self.indirect_probe_view,
             indirect_probe_info: &self.indirect_probe_info,
-            cloud_view: &self.cloud_shadow_view,
-            cloud_sampler: &self.cloud_shadow_sampler,
-            cloud_uniform: &self.cloud_shadow_uniform,
             tidewater_receiver: &self.tidewater_receiver,
             water_caustics: &self.water_caustics,
         };
@@ -1369,7 +1327,7 @@ impl DynamicModelRenderer {
 
     pub(in crate::renderer) fn write_entity_lighting(&self, queue: &wgpu::Queue) {
         let mut uniform=DynamicEntityLightingUniform::new(self.entity_ambient_lighting,self.entity_legacy_fog,
-            self.model_brightness,self.cloud_shadow_sun,self.entity_weather);
+            self.model_brightness,self.entity_weather);
         uniform.values[2]=self.studio_lights.len().min(32) as u32;
         if let Some(env)=self.studio_environment {
             uniform.values[3]=1;
@@ -1441,16 +1399,6 @@ impl DynamicModelRenderer {
         self.entity_weather_light = weather_light;
         queue.write_buffer(&self.entity_lighting_buffer, super::types::ENTITY_WEATHER_LIGHT_OFFSET,
             bytemuck::bytes_of(&packed));
-    }
-
-    /// Entity prepass input for projected cloud shadows. Called every frame but
-    /// only touches the GPU when the direction or the on/off state changes.
-    pub(in crate::renderer) fn set_cloud_shadow_sun(&mut self, queue: &wgpu::Queue, sun: [f32; 4]) {
-        if sun == self.cloud_shadow_sun {
-            return;
-        }
-        self.cloud_shadow_sun = sun;
-        self.write_entity_lighting(queue);
     }
 
     pub(in crate::renderer) fn set_micro_shadows(&mut self, queue: &wgpu::Queue, strength: f32) {

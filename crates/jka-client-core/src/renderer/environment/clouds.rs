@@ -35,7 +35,7 @@ impl Renderer {
     ) -> ([[f32; 4]; MAX_CLOUD_FOREGROUND_BLADES * 2], f32) {
         let mut packed = [[0.0f32; 4]; MAX_CLOUD_FOREGROUND_BLADES * 2];
         // Thermal vision also draws each lit blade as a heat source.
-        if !(self.clouds_enabled || (1..=5).contains(&self.thermal_vision)) || self.cloud_foreground.is_empty() {
+        if !(1..=5).contains(&self.thermal_vision) || self.cloud_foreground.is_empty() {
             return (packed, 0.0);
         }
         let width = self.targets.render_size.0 as f32;

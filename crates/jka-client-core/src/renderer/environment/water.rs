@@ -321,10 +321,11 @@ impl Renderer {
     /// Starts the promoted water's pipelines ahead of the frame that draws it.
     pub(in crate::renderer) fn request_ocean_pipelines(&mut self) {
         let water = self.world.as_ref().filter(|world| self.ocean_enabled && !world.ocean_surfaces.is_empty());
-        if let (Some(ocean), Some(world)) = (self.ocean.as_ref(), water) {
+        if let (Some(ocean), Some(_)) = (self.ocean.as_ref(), water) {
             let ((format, samples), (width, height)) = (self.scene_target(), self.targets.render_size);
             ocean.request_pipelines(&mut self.pipeline_jobs, &self.device, &self.queue,
-                (width.max(1), height.max(1), samples, format), world.primary_sky_faces());
+                (width.max(1), height.max(1), samples, format));
+            self.scene_sky.request(&mut self.pipeline_jobs, &self.device);
         }
     }
 

@@ -2,7 +2,7 @@
 use crate::renderer::{
     create_bloom_pyramid, create_dof_target, create_temporal_ssao_history,
     create_temporal_ssr_history, sampler_entry, texture_entry, Arc, AtomicU64,
-    CloudRenderResolution, Duration, Instant, depth_format,
+    Duration, Instant, depth_format,
 };
 
 pub(in crate::renderer) struct AuthoredGlowTarget {
@@ -45,7 +45,7 @@ pub(in crate::renderer) struct MenuBackdropResources {
 }
 
 impl RenderTargets {
-    pub(in crate::renderer) fn memory_categories(&self) -> [(&'static str, u64); 6] {
+    pub(in crate::renderer) fn memory_categories(&self) -> [(&'static str, u64); 5] {
         use crate::renderer::diagnostics::memory::texture_bytes as bytes;
         let scene = bytes(&self._scene_texture)
             + bytes(&self._depth_texture)
@@ -61,8 +61,6 @@ impl RenderTargets {
                 .as_ref()
                 .map_or(0, |target| bytes(&target._texture));
         let temporal = self._history_textures.iter().map(bytes).sum();
-        let clouds = self._cloud_transfer_textures.iter().map(bytes).sum::<u64>()
-            + bytes(&self._cloud_march_texture);
         let depth = bytes(&self._ao_depth_texture)
             + bytes(&self._linear_depth_texture)
             + bytes(&self._motion_vector_texture)
@@ -85,31 +83,20 @@ impl RenderTargets {
             ("scene/depth/MSAA", scene),
             ("glow/bloom/DOF", post),
             ("temporal color", temporal),
-            ("legacy clouds", clouds),
             ("depth/motion/reflection/Hi-Z", depth),
             ("AO/SSR/weather", effects),
         ]
-    }
-
-    pub(in crate::renderer) fn cloud_width(&self) -> u32 {
-        self._cloud_march_texture.width()
-    }
-
-    pub(in crate::renderer) fn cloud_height(&self) -> u32 {
-        self._cloud_march_texture.height()
     }
 }
 
 impl crate::renderer::Renderer {
     pub(in crate::renderer) fn needs_resolved_depth_target(&self) -> bool {
-        // This is also read by legacy global fog and native eye adaptation.
+        // This is also read by legacy global fog.
         // Use settings rather than map/GPU readiness so later world loads do
         // not need to allocate a target in the middle of a frame.
         self.ssr_enabled
             || self.reflection_debug_enabled
             || self.weather.fog.mode == crate::ui::FogMode::LegacyDrawFog1
-            || (self.sky_backend == 1 && !crate::renderer::collision_world_only()
-                && self.blue_water_environment.filmic)
     }
 }
 
@@ -135,12 +122,6 @@ pub(in crate::renderer) struct RenderTargets {
     pub(in crate::renderer) ssr_history: Option<TemporalSsrHistory>,
     pub(in crate::renderer) _history_textures: [wgpu::Texture; 2],
     pub(in crate::renderer) history_views: [wgpu::TextureView; 2],
-    pub(in crate::renderer) _cloud_transfer_textures: [wgpu::Texture; 2],
-    pub(in crate::renderer) cloud_transfer_views: [wgpu::TextureView; 2],
-    /// Sparse output of the cloud march pass, consumed by the resolve pass in
-    /// the same frame. Not ping-ponged: nothing reads it across frames.
-    pub(in crate::renderer) _cloud_march_texture: wgpu::Texture,
-    pub(in crate::renderer) cloud_march_view: wgpu::TextureView,
     pub(in crate::renderer) _ao_depth_texture: wgpu::Texture,
     pub(in crate::renderer) ao_depth_view: wgpu::TextureView,
     pub(in crate::renderer) _linear_depth_texture: wgpu::Texture,
@@ -371,8 +352,6 @@ pub(in crate::renderer) fn create_targets(
     enable_ssr: bool,
     enable_resolved_depth: bool,
     enable_temporal: bool,
-    enable_clouds: bool,
-    cloud_render_resolution: CloudRenderResolution,
     output_size: (u32, u32),
 ) -> RenderTargets {
     let output_size = (output_size.0.max(1), output_size.1.max(1));
@@ -459,34 +438,6 @@ pub(in crate::renderer) fn create_targets(
     let (history_textures, history_views) = create_history_pair(
         device, "JKA temporal history ping-pong", history_width, history_height, color_format,
     );
-    let cloud_scale = cloud_render_resolution.scale().clamp(0.01, 1.0);
-    let (cloud_width, cloud_height) = if enable_clouds {
-        (
-            ((width.max(1) as f32 * cloud_scale).round() as u32).max(1),
-            ((height.max(1) as f32 * cloud_scale).round() as u32).max(1),
-        )
-    } else {
-        (1, 1)
-    };
-    let (cloud_transfer_textures, cloud_transfer_views) = create_history_pair(
-        device, "JKA volumetric cloud transfer ping-pong", cloud_width, cloud_height,
-        wgpu::TextureFormat::Rgba16Float,
-    );
-    let cloud_march_texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("JKA volumetric cloud sparse march"),
-        size: wgpu::Extent3d {
-            width: cloud_width,
-            height: cloud_height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let cloud_march_view = cloud_march_texture.create_view(&wgpu::TextureViewDescriptor::default());
     let ao_depth_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("JKA AO depth attachment"),
         size: wgpu::Extent3d {
@@ -633,10 +584,6 @@ pub(in crate::renderer) fn create_targets(
         ssr_history,
         _history_textures: history_textures,
         history_views,
-        _cloud_transfer_textures: cloud_transfer_textures,
-        cloud_transfer_views,
-        _cloud_march_texture: cloud_march_texture,
-        cloud_march_view,
         _ao_depth_texture: ao_depth_texture,
         ao_depth_view,
         _linear_depth_texture: linear_depth_texture,

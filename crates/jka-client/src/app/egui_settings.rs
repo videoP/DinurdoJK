@@ -1,6 +1,5 @@
 //! Shared Video settings logic (resets, preset previews, field ids) used by
 //! the native Setup pages. No egui drawing remains here.
-mod native_environment;
 mod geometry;
 mod glass;
 mod interface;

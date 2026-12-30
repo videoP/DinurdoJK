@@ -564,7 +564,6 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetOceanTime(..) => "SetOceanTime",
         RenderCommand::SetPerfTrace(..) => "SetPerfTrace",
         RenderCommand::SetGpuTimings(..) => "SetGpuTimings",
-        RenderCommand::SetBlueSkyDiag(..) => "SetBlueSkyDiag",
         RenderCommand::SetFxZeroAlphaDiscard(..) => "SetFxZeroAlphaDiscard",
         RenderCommand::SetDebugWorldVertexAlphaOne(..) => "SetDebugWorldVertexAlphaOne",
         RenderCommand::SetGhoul2BatchDraws(..) => "SetGhoul2BatchDraws",
@@ -1132,33 +1131,10 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         sky_backend: video.sky_backend,
         ponlai_hour: video.relight_time,
         blue_water_environment: effective_lighting.blue_water_environment,
-        cloud_portal_depth: video.cloud_portal_depth,
-        clouds: video.cloud_model() == 1,
-        ponlai_clouds: video.cloud_model() == 2,
-        cloud_type: video.cloud_type,
-        cloud_quality: video.cloud_quality,
-        cloud_coverage: video.cloud_coverage,
-        cloud_height: video.cloud_height,
-        cloud_thickness: video.cloud_thickness,
+        ponlai_clouds: video.ponlai_clouds,
         weather_wind: video.startup_weather_wind(),
         wind_visuals: video.wind_visuals,
         wind_debris: video.wind_visuals,
-        cloud_shadows: video.cloud_shadows,
-        cloud_render_resolution: video.cloud_render_resolution,
-        cloud_temporal: video.cloud_temporal,
-        cloud_temporal_depth_fix: video.cloud_temporal_depth_fix,
-        cloud_shear: video.cloud_shear,
-        cloud_base_variation: video.cloud_base_variation,
-        cloud_shape_evolution: video.cloud_shape_evolution,
-        cloud_terrain_interaction: video.cloud_terrain_interaction,
-        cloud_empty_skip: video.cloud_empty_skip,
-        cloud_aerial: video.cloud_aerial,
-        cloud_sky_ambient: video.cloud_sky_ambient,
-        cloud_history_blend: video.cloud_history_blend,
-        cloud_motion_reject: video.cloud_motion_reject,
-        cloud_history_depth_reject: video.cloud_history_depth_reject,
-        cloud_thickness_variation: video.cloud_thickness_variation,
-        cloud_size: video.cloud_size,
         rain: video.rain,
         rain_intensity: video.rain_intensity,
         rain_density_scale: 1.0,
@@ -2370,14 +2346,6 @@ pub(in crate::renderer) fn render_thread_main(
                             if enabled { "enabled" } else { "disabled" }
                         );
                     }
-                    Ok(RenderCommand::SetBlueSkyDiag(mask)) => {
-                        renderer.blue_sky_diag = mask & 15;
-                        println!("[BLUE SKY DIAG] mask={} sky_backend={} relighting={} clouds={} cloud_backend={} native_world_lighting={:.2} scene_format={:?} aerial_skip={} composite_skip={}",
-                            renderer.blue_sky_diag, renderer.sky_backend, renderer.relighting_mode,
-                            renderer.clouds_enabled, 1,
-                            renderer.blue_water_environment.world_lighting, renderer.scene_format(),
-                            renderer.blue_sky_diag & 2 != 0, renderer.blue_sky_diag & 6 != 0);
-                    }
                     Ok(RenderCommand::SetGpuTimings(enabled)) => {
                         gpu_timing_cvar = enabled;
                         user_gpu_timings = enabled
@@ -3170,8 +3138,8 @@ pub(in crate::renderer) fn render_thread_main(
                 .saturating_duration_since(*uploaded_at).as_secs_f64() * 1000.0;
             let measured_ms = first_world_command_drain_ms
                 + first_world_rebuild_ms + first_world_inline_ms;
-            rverbose!(2, "[MAP RENDER SETTINGS] sky backend={} | clouds enabled={} backend={} | sun override={} | ocean enabled={} backend={}",
-                renderer.sky_backend, renderer.clouds_enabled, 1,
+            rverbose!(2, "[MAP RENDER SETTINGS] sky backend={} | clouds={} | sun override={} | ocean enabled={} backend={}",
+                renderer.sky_backend, renderer.ponlai_clouds_enabled,
                 renderer.sun_override, renderer.ocean_enabled, renderer.ocean_settings.backend);
             rverbose!(2, "[MAP PRE-RENDER] post-upload {:.1} ms | command drain {:.1} ms ({} commands, slowest {:.1}: {}) | scene rebuild {:.1} | inline models {:.1} | remaining {:.1} ms (other loop work)",
                 post_upload_ms, first_world_command_drain_ms, first_world_command_count,
@@ -4262,7 +4230,7 @@ pub(in crate::renderer) fn render_thread_main(
                 );
             }
             println!(
-"[JKA PERF GPU] frame={}ms rt_build={}ms world={}ms dlights={}ms dyn_models={}ms fx_sprites={}ms ocean_sim={}ms coastal_sim={}ms ocean_surface={}ms ocean_optics={}ms grass={}ms grass_prepare={}ms grass_draw={}ms rain_sim={}ms rain_draw={}ms rain_froxel={}ms rain_lens={}ms snow_sim={}ms snow_draw={}ms post={}ms depth={}ms hiz={}ms cull={}ms cluster={}ms ui={}ms clouds={}ms ssr_visibility={}ms ssr_trace={}ms river_sim={}ms river_solve={}ms river_draw={}ms rc_trace={}ms rc_split_cache={}ms rc_split_rays={}ms rc_split_resolve={}ms rc_split_secondary={}ms ao_realtime={}ms ao_fields={}ms",
+"[JKA PERF GPU] frame={}ms rt_build={}ms world={}ms dlights={}ms dyn_models={}ms fx_sprites={}ms ocean_sim={}ms coastal_sim={}ms ocean_surface={}ms ocean_optics={}ms grass={}ms grass_prepare={}ms grass_draw={}ms rain_sim={}ms rain_draw={}ms rain_froxel={}ms rain_lens={}ms snow_sim={}ms snow_draw={}ms post={}ms depth={}ms hiz={}ms cull={}ms cluster={}ms ui={}ms ssr_visibility={}ms ssr_trace={}ms river_sim={}ms river_solve={}ms river_draw={}ms rc_trace={}ms rc_split_cache={}ms rc_split_rays={}ms rc_split_resolve={}ms rc_split_secondary={}ms ao_realtime={}ms ao_fields={}ms",
                 gpu_ms(GpuPass::Frame),
                 gpu_ms(GpuPass::RtBuild),
                 gpu_ms(GpuPass::World),
@@ -4288,7 +4256,6 @@ pub(in crate::renderer) fn render_thread_main(
                 gpu_ms(GpuPass::Cull),
                 gpu_ms(GpuPass::Cluster),
                 gpu_ms(GpuPass::Ui),
-                gpu_ms(GpuPass::Clouds),
                 gpu_ms(GpuPass::SsrVisibility),
                 gpu_ms(GpuPass::SsrTrace),
                 gpu_ms(GpuPass::RiverSim),

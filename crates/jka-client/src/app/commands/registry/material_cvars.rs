@@ -312,7 +312,7 @@ app_cvars! {
     }
 
     APP_R_PICMIP {
-        runtime: CvarDef::new("r_picmip", "", "0..16", "Classic texture-quality mip bias: omit this many highest map-texture mip levels on upload; also scales the cached Blue Water sky (2K base per main face, 2x2 down face).", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart, |app| CvarValue::String(App::cvar_get_r_picmip(app)), |app, value| App::cvar_set_r_picmip(app, APP_R_PICMIP.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_picmip, Some(|name, value| { value
+        runtime: CvarDef::new("r_picmip", "", "0..16", "Classic texture-quality mip bias: omit this many highest map-texture mip levels on upload.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::MapLoadOrVidRestart, |app| CvarValue::String(App::cvar_get_r_picmip(app)), |app, value| App::cvar_set_r_picmip(app, APP_R_PICMIP.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_picmip, Some(|name, value| { value
                         .trim()
                         .parse::<u32>()
                         .map(|picmip| picmip.min(16).to_string())

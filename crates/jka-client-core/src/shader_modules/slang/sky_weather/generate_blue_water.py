@@ -1,5 +1,5 @@
-"""Regenerate the Blue Water sky and cloud Slang (bw_*.slang) from the current vendor WGSL.
-Run after any change to vendor/blue-water-sea-and-sky/{sky,clouds,shared/render}/shaders:
+"""Regenerate the environment atlas blur (bw_sky_prefilter.slang) from the current vendor WGSL.
+Run after any change to vendor/blue-water-sea-and-sky/sky/shaders:
 
     python generate_blue_water.py
 
@@ -8,7 +8,6 @@ The vendor WGSL is composed with naga_oil at runtime (`#define_import_path`, nam
 is inlined once, deepest first, and a top-level name that two modules define (naga_oil
 keeps them in separate namespaces) is renamed in its owner and in the files importing it
 from there. The flat WGSL then goes through wgsl_port.port like the other generators.
-The host (renderer/environment/blue_water_slang.rs) picks a file by shader path + defines.
 """
 import re
 import sys
@@ -152,36 +151,9 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--collisions
     sys.exit(0)
 
 
-HOST = "crates/jka-client-core/src/renderer/environment/"
-# (WGSL, naga_oil defines) for every sky and cloud pipeline JKA builds.
-# Weather (rain, splashes, bolt) is not here: it stays WGSL until ported on its own.
+# (WGSL, naga_oil defines): the environment atlas blur, run by blue-water-gpu/src/map_environment.rs.
 VARIANTS = [
-    # The JKA host's BSP sky: cached faces, live dome while the sky time changes, cube bake.
-    (HOST + "blue_water_sky_cached.wgsl", ()),
-    (HOST + "blue_water_sky_cached.wgsl", ("SKY_SDR",)),
-    (HOST + "blue_water_sky_cached.wgsl", ("SKY_LIVE",)),
-    (HOST + "blue_water_sky_cached.wgsl", ("SKY_LIVE", "SKY_SDR")),
-    (HOST + "blue_water_sky_cube.wgsl", ()),
-    ("sky/shaders/precompute.wgsl", ()),
-    ("sky/shaders/milky_way.wgsl", ()),
-    ("sky/shaders/environment_bake.wgsl", ()),
-    ("sky/shaders/environment_bake.wgsl", ("CLOUDS",)),
     ("sky/shaders/prefilter.wgsl", ()),
-    ("sky/shaders/sky_mean.wgsl", ()),
-    ("sky/shaders/dome.wgsl", ()),
-    ("sky/shaders/dome.wgsl", ("CLOUDS",)),
-    ("clouds/shaders/noise.wgsl", ()),
-    ("clouds/shaders/detail_noise.wgsl", ()),
-    ("clouds/shaders/shadow_pass.wgsl", ()),
-    ("clouds/shaders/shadow_resolve.wgsl", ()),
-    ("clouds/shaders/ground.wgsl", ()),
-    ("clouds/shaders/ground_blend.wgsl", ()),
-    ("clouds/shaders/march_pass.wgsl", ()),
-    ("clouds/shaders/panorama_capture.wgsl", ("PANORAMA_CAPTURE",)),
-    ("clouds/shaders/resolve.wgsl", ()),
-    ("clouds/shaders/composite.wgsl", ()),
-    ("clouds/shaders/haze.wgsl", ()),
-    ("clouds/shaders/aerial.wgsl", ()),
 ]
 
 

@@ -1,7 +1,7 @@
 //! Render-loop ownership of the cached Ponlai transaction. Only a host with
 //! real frozen map shadow inputs may submit work. SDR uses the original cached global grade.
 use std::{path::PathBuf,sync::Arc};
-use blue_water_clouds::cached_sky::{MotionClock,Refresh,CAPTURE_SECONDS};
+use super::motion::{MotionClock,Refresh,CAPTURE_SECONDS};
 use super::display_state::FrozenLook;
 use crate::pipeline_jobs::{hash_config,PipelineJobKey,PipelineJobManager};
 use super::{bsp_display::{Display,Target},cache_owner::{Action,Owner},capture::{CaptureKey,Cube},generation::{self,Advance,Generation,Prepared,Progress,Request},haze_gpu::SunMaps};

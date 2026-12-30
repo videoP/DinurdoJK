@@ -8,7 +8,7 @@ use crate::app::App;
 use crate::blue_water_environment::Settings as Sky;
 use crate::ui as u;
 use crate::ui::kit::Tone;
-use crate::ui::{CloudRenderResolution, FogMode, PuddleQuality, VideoSettings};
+use crate::ui::{FogMode, PuddleQuality, VideoSettings};
 
 fn reset_env(row: usize) -> VideoId {
     VideoId::Reset(R::Environment(row))
@@ -18,11 +18,6 @@ fn percent(value: f32) -> String {
     format!("{:.0}%", value * 100.0)
 }
 
-const RESOLUTIONS: [CloudRenderResolution; 4] = [
-    CloudRenderResolution::Quarter, CloudRenderResolution::Half, CloudRenderResolution::ThreeQuarter, CloudRenderResolution::Full,
-];
-const RESOLUTION_LABELS: [&str; 4] = ["25%", "50%", "75%", "100%"];
-const QUALITY: [&str; 5] = ["Low", "Medium", "High", "Ultra", "Match sky"];
 // r_drawfog 0 stays for the console and the Shitter preset; the menu does not offer it.
 const FOGS: [FogMode; 3] = [FogMode::LegacyDrawFog1, FogMode::LegacyDrawFog2, FogMode::Volumetric];
 const FOG_LABELS: [&str; 3] = ["Legacy 1", "Legacy 2", "Volumetric"];
@@ -32,14 +27,13 @@ impl App {
     pub(super) fn environment_quality_rows(&self, rows: &mut Rows) -> (String, String) {
         let v = &self.video;
         let d = VideoSettings::default();
-        let on = v.cloud_model() == 1;
 
         rows.section("Clouds");
         rows.choice(act(|app, value| if let Value::Index(k) = value {
-            app.set_cv("r_clouds", &["0", "1", "2"][k.min(2)]);
-        }), "Cloud model", "Off, Blue Water, or native Ponlai cached clouds.", "r_clouds", & ["Off", "Blue Water", "Ponlai (cached)"], usize::from(v.cloud_model()));
-        rows.set_default(Some(Value::Index(usize::from(d.cloud_model()))));
-        if v.cloud_model() == 2 {
+            app.set_cv("r_clouds", ["0", "2"][k.min(1)]);
+        }), "Cloud model", "Ponlai cached clouds over any sky. They dim and colour the light on the map and the water.", "r_clouds", &["Off", "Ponlai (cached)"], usize::from(v.ponlai_clouds));
+        rows.set_default(Some(Value::Index(usize::from(d.ponlai_clouds))));
+        if v.ponlai_clouds {
             rows.note(if v.fast_sky != 0 {
                 "Fastsky hides clouds. Choose a sky on the Sky page to see them."
             } else if v.sky_backend == 2 && !v.sky_fractal_override {
@@ -48,34 +42,7 @@ impl App {
                 "Ponlai clouds overlay the selected sky. Lighting, fog and reflections follow the sky. Painted clouds in map textures remain visible."
             }, Tone::Dim);
         }
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                app.video.cloud_portal_depth = k.min(2) as u8;
-                app.sync_post_effects();
-                app.mark_config_dirty();
-                app.publish_ui();
-            }),
-            "Sky portal depth",
-            "How clouds treat sky-portal terrain. Off draws clouds over misc_skyportal geometry. Redraw re-renders the portal view depth-only. Reuse has the portal pass write depth itself (needs MSAA off, otherwise Redraw).",
-            "", &["Off", "Redraw", "Reuse"], usize::from(v.cloud_portal_depth.min(2)));
-        rows.set_default(Some(Value::Index(usize::from(d.cloud_portal_depth.min(2)))));
-        rows.disable_last(!on);
-        rows.switch(env(u::ENV_ROW_CLOUD_SHADOWS, usize::from(v.cloud_shadows)), "Cloud shadows",
-            "Moving cloud shadows on BSP surfaces.", "r_cloudShadows", v.cloud_shadows);
-        rows.reset_by(on_off(d.cloud_shadows), reset_env(u::ENV_ROW_CLOUD_SHADOWS));
-        rows.disable_last(!on);
-        let current = RESOLUTIONS.iter().position(|r| *r == v.cloud_render_resolution).unwrap_or(1);
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                app.set_environment_quality_segment(u::ENV_ROW_CLOUD_RENDER_RESOLUTION, k);
-            }),
-            "Render resolution",
-            "Cloud buffer size per axis before upscaling. 50% processes a quarter of the cloud pixels; 25% a sixteenth. Lower softens fine detail. Blue Water keeps its 4×4 temporal reconstruction at this resolution; cloud quality is independent of the fixed Ultra sky.",
-            "r_cloudRenderResolution", &RESOLUTION_LABELS, current);
-        rows.reset_by(RESOLUTION_LABELS[RESOLUTIONS.iter().position(|r| *r == d.cloud_render_resolution).unwrap_or(1)],
-            reset_env(u::ENV_ROW_CLOUD_RENDER_RESOLUTION));
-        rows.disable_last(!on);
-
-        if on { self.blue_cloud_quality_rows(rows); }
-        if v.cloud_model() == 2 {
+        if v.ponlai_clouds {
             let s = &v.blue_water_environment;
             rows.slider(act(|app, value| if let Value::Number(n) = value {
                     app.edit_sky_environment(|s| s.ponlai_motion_cycles = n.round().clamp(1.0, 12.0) as u8);
@@ -127,29 +94,6 @@ impl App {
         // Studio has no Weather page, so its cloud shaping stays here.
         if self.studio_graphics_native() { self.condition_tuning_rows(rows); }
         ("Environment quality".to_owned(), "Cloud, fog, wind and weather rendering methods and their cost.".to_owned())
-    }
-
-    fn blue_cloud_quality_rows(&self, rows: &mut Rows) {
-        let s = &self.video.blue_water_environment;
-        let e = Sky::default();
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-            app.edit_sky_environment(|s| s.cloud_impostors = k == 1);
-        }), "Cloud rendering method",
-            "Native is unchanged. Cached panorama raymarches high-resolution HDR cloud textures over several seconds; BSP sky samples the cache with wind advection, approximate shell parallax and crossfades. Initial capture displays clear sky. Not a volumetric near-cloud or fog renderer.",
-            "r_blueCloudImpostors", &["Realtime volumetric", "Cached panorama"], usize::from(s.cloud_impostors));
-        rows.set_default(Some(Value::Index(usize::from(e.cloud_impostors))));
-        if s.cloud_impostors {
-            rows.dropdown(act(|app, value| if let Value::Index(k) = value {
-                app.edit_sky_environment(|s| s.cloud_panorama_size = [1024, 2048, 4096][k.min(2)]);
-            }), "Panorama face resolution", "Independent of frame rate and picmip. Two HDR cubes use 96 MiB at 1K, 384 MiB at 2K, 1.5 GiB at 4K. Higher resolution takes longer to fill at the same budget.",
-                "r_blueCloudPanoramaSize", &["1024", "2048", "4096"], match s.cloud_panorama_size { 1024 => 0, 4096 => 2, _ => 1 });
-            rows.set_default(Some(Value::Index(1)));
-        }
-        rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_sky_environment(|s| s.cloud_quality = k.min(4) as u8) }),
-            "Cloud quality",
-            "Cloud detail and lighting budget. Independent of render resolution. Low uses coarser steps and simpler shapes; Medium restores fine shapes; High adds turbulence, accurate lighting and light shafts; Ultra uses finer steps and larger shadow maps. Match sky follows the sky quality.",
-            "", &QUALITY, usize::from(s.cloud_quality.min(4)));
-        rows.set_default(Some(Value::Index(usize::from(e.cloud_quality.min(4)))));
     }
 
     /// Blizzard and sandstorm particle optimizations, shared by both weathers.

@@ -57,50 +57,66 @@ fn blur_chain(layout: &CubeUvLayout) -> Vec<Blur> {
     chain
 }
 
-pub struct MapEnvironment {
-    pub map: EnvironmentMap,
-    bake: wgpu::ComputePipeline,
+/// Level 0 of the atlas: three faces by two of 128 texels, as cube_uv_direction lays them out.
+pub const SKY_TEXELS: [u32; 2] = [384, 256];
+
+/// The original prefilter over an atlas whose level 0 its owner fills: every sky's environment is
+/// blurred by this one chain, so its readers sample them all alike.
+pub struct EnvironmentPrefilter {
     blur: wgpu::ComputePipeline,
-    bake_output: wgpu::BindGroup,
-    blur_steps: Vec<(wgpu::BindGroup, wgpu::BindGroup, u32)>,
+    steps: Vec<(wgpu::BindGroup, wgpu::BindGroup, u32)>,
+    /// The atlas-sized texture the chain works through; free for its owner before `encode`.
+    pub scratch: wgpu::TextureView,
 }
 
-impl MapEnvironment {
-    pub fn new(device: &wgpu::Device) -> Self {
-        let map = EnvironmentMap::new(device, CubeUvLayout::from_max_mip(7));
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
-        let texture = |binding| entry(binding, wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
-        });
-        let sampler = |binding| entry(binding, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering));
-        let bake_input = [texture(0), texture(1), texture(2), texture(3), texture(4), texture(5), sampler(6)];
-        let blur_input = [texture(0), sampler(1), entry(2, wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None,
-        })];
-        let output = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Blue Water environment output"),
-            entries: &[entry(0, wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly, format: sky_environment::ENVIRONMENT_FORMAT,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            })],
-        });
-        let pipeline = |source, name, input: &[wgpu::BindGroupLayoutEntry]| {
-            let input = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(name), entries: input });
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(name), bind_group_layouts: &[Some(&input), Some(&output)], immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(name), layout: Some(&layout),
-                module: &shader_host::module(device, source, name, Stage::Compute), entry_point: Some(name),
-                compilation_options: Default::default(), cache: None,
-            })
-        };
-        let bake = pipeline(include_str!("map_environment.slang"), "bake", &bake_input);
-        // The sky crate's port of its own prefilter (generate_blue_water.py).
-        let blur = pipeline(include_str!(
-            "../../jka-client-core/src/shader_modules/slang/sky_weather/bw_sky_prefilter.slang"), "blur_main", &blur_input);
-        let ping = device.create_texture(&wgpu::TextureDescriptor {
+fn compute_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None }
+}
+fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    compute_entry(binding, wgpu::BindingType::Texture {
+        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+    })
+}
+fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    compute_entry(binding, wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None,
+    })
+}
+
+/// An atlas pass: `input` at group 0, the atlas it writes at group 1.
+fn atlas_pipeline(device: &wgpu::Device, source: &str, name: &str, input: &[wgpu::BindGroupLayoutEntry]) -> wgpu::ComputePipeline {
+    let output = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Blue Water environment output"),
+        entries: &[compute_entry(0, wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly, format: sky_environment::ENVIRONMENT_FORMAT,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        })],
+    });
+    let input = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(name), entries: input });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(name), bind_group_layouts: &[Some(&input), Some(&output)], immediate_size: 0,
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(name), layout: Some(&layout),
+        module: &shader_host::module(device, source, name, Stage::Compute), entry_point: Some(name),
+        compilation_options: Default::default(), cache: None,
+    })
+}
+
+fn atlas_output(device: &wgpu::Device, pipeline: &wgpu::ComputePipeline, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Blue Water environment output"), layout: &pipeline.get_bind_group_layout(1),
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) }],
+    })
+}
+
+impl EnvironmentPrefilter {
+    pub fn new(device: &wgpu::Device, map: &EnvironmentMap) -> Self {
+        let blur = atlas_pipeline(device, include_str!(
+            "../../jka-client-core/src/shader_modules/slang/sky_weather/bw_sky_prefilter.slang"), "blur_main",
+            &[texture_entry(0), compute_entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)), uniform_entry(2)]);
+        let scratch = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Blue Water original sky prefilter scratch"),
             size: wgpu::Extent3d { width: map.layout.width, height: map.layout.height, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
@@ -108,15 +124,8 @@ impl MapEnvironment {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[],
         }).create_view(&Default::default());
-        let output_group = |layout: &wgpu::BindGroupLayout, view| device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Blue Water environment output"), layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) }],
-        });
-        let bake_output = output_group(&bake.get_bind_group_layout(1), &map.view);
-        let mut blur_steps = Vec::new();
-        for params in blur_chain(&map.layout) {
-            let latitudinal = params.latitudinal != 0;
-            let (source, destination) = if latitudinal { (&map.view, &ping) } else { (&ping, &map.view) };
+        let steps = blur_chain(&map.layout).into_iter().map(|params| {
+            let (source, destination) = if params.latitudinal != 0 { (&map.view, &scratch) } else { (&scratch, &map.view) };
             let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Blue Water original prefilter parameters"), contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -128,9 +137,48 @@ impl MapEnvironment {
                     wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
                 ],
             });
-            blur_steps.push((input, output_group(&blur.get_bind_group_layout(1), destination), params.out_size));
+            (input, atlas_output(device, &blur, destination), params.out_size)
+        }).collect();
+        Self { blur, steps, scratch }
+    }
+
+    /// Every level below level 0, from level 0 as it stands.
+    pub fn encode(&self, pass: &mut wgpu::ComputePass<'_>) {
+        pass.set_pipeline(&self.blur);
+        for (input, output, size) in &self.steps {
+            pass.set_bind_group(0, input, &[]);
+            pass.set_bind_group(1, output, &[]);
+            pass.dispatch_workgroups((3 * size).div_ceil(8), (2 * size).div_ceil(8), 1);
         }
-        Self { map, bake, blur, bake_output, blur_steps }
+    }
+}
+
+/// Lays clouds over the sky box: reads the sky from the first view, writes level 0 (`SKY_TEXELS`) to the second.
+pub type CloudOverlay<'a> = &'a dyn Fn(&mut wgpu::CommandEncoder, &wgpu::TextureView, &wgpu::TextureView);
+
+/// The map's sky box as an environment atlas.
+pub struct MapEnvironment {
+    pub map: EnvironmentMap,
+    bake: wgpu::ComputePipeline,
+    tone: wgpu::Buffer,
+    bake_output: wgpu::BindGroup,
+    /// The sky box alone, for the clouds to be laid over.
+    under_clouds: wgpu::BindGroup,
+    prefilter: EnvironmentPrefilter,
+}
+
+impl MapEnvironment {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let map = EnvironmentMap::new(device, CubeUvLayout::from_max_mip(7));
+        let mut input: Vec<_> = (0..6).map(texture_entry).collect();
+        input.push(compute_entry(6, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)));
+        input.push(uniform_entry(7));
+        let bake = atlas_pipeline(device, include_str!("map_environment.slang"), "bake", &input);
+        let prefilter = EnvironmentPrefilter::new(device, &map);
+        let tone = device.create_buffer(&wgpu::BufferDescriptor { label: Some("JKA skybox tone"), size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        Self { bake_output: atlas_output(device, &bake, &map.view), under_clouds: atlas_output(device, &bake, &prefilter.scratch),
+            map, bake, tone, prefilter }
     }
 
     /// Stand-in ambient for a map without a skybox, also over the last map's.
@@ -142,12 +190,16 @@ impl MapEnvironment {
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
     }
 
-    pub fn bake(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
-        faces: [&wgpu::TextureView; 6]) {
+    /// The sky box, toned as it is drawn (`tone`: night, rain overcast), under `clouds`.
+    pub fn bake(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
+        faces: [&wgpu::TextureView; 6], tone: [f32; 2],
+        clouds: Option<CloudOverlay<'_>>) {
+        queue.write_buffer(&self.tone, 0, bytemuck::bytes_of(&[tone[0], tone[1], 0.0, 0.0]));
         let mut entries: Vec<_> = faces.iter().enumerate().map(|(binding, face)| wgpu::BindGroupEntry {
             binding: binding as u32, resource: wgpu::BindingResource::TextureView(face),
         }).collect();
         entries.push(wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.map.sampler) });
+        entries.push(wgpu::BindGroupEntry { binding: 7, resource: self.tone.as_entire_binding() });
         let input = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("JKA skybox environment input"), layout: &self.bake.get_bind_group_layout(0), entries: &entries,
         });
@@ -157,18 +209,13 @@ impl MapEnvironment {
             });
             pass.set_pipeline(&self.bake);
             pass.set_bind_group(0, &input, &[]);
-            pass.set_bind_group(1, &self.bake_output, &[]);
-            pass.dispatch_workgroups(384u32.div_ceil(8), 256u32.div_ceil(8), 1);
+            pass.set_bind_group(1, if clouds.is_some() { &self.under_clouds } else { &self.bake_output }, &[]);
+            pass.dispatch_workgroups(SKY_TEXELS[0].div_ceil(8), SKY_TEXELS[1].div_ceil(8), 1);
         }
-        for (input, output, size) in &self.blur_steps {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Original Blue Water sky prefilter"), timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.blur);
-            pass.set_bind_group(0, input, &[]);
-            pass.set_bind_group(1, output, &[]);
-            pass.dispatch_workgroups((3 * size).div_ceil(8), (2 * size).div_ceil(8), 1);
-        }
+        if let Some(clouds) = clouds { clouds(encoder, &self.prefilter.scratch, &self.map.view); }
+        self.prefilter.encode(&mut encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Environment atlas prefilter"), timestamp_writes: None,
+        }));
         self.map.generation += 1;
     }
 }

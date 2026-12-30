@@ -47,7 +47,6 @@ pub use jka_client_services::{
     jk2_diagnostics, neon_menu, protocol_link, pure, screenshot, server_browser, startup_timeline, vgs, vote,
 };
 pub mod global_cosmetics;
-pub mod cloud_wind;
 pub mod gamma;
 pub mod cpu_job_handle;
 pub mod download;

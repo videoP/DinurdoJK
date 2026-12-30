@@ -27,7 +27,6 @@ pub(in crate::app) const OPTIMIZATION_CVARS: &[(&str, &str, &str)] = &[
     ("r_fxGeometry", "gpu", "cpu"),
     ("r_fxZeroAlphaDiscard", "0", "0"),
     ("cg_eventWorkers", "1", "0"),
-    ("r_cloudEmptySkip", "0", "0"),
     ("r_fragmentShaderMode", "5", "0"),
     ("r_colorClearMode", "1", "0"),
     ("r_additiveStageFusion", "1", "0"),

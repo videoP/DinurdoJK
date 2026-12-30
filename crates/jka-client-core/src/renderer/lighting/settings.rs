@@ -209,22 +209,7 @@ impl Renderer {
             .set_model_brightness(&self.queue, brightness);
     }
 
-    /// Feeds the entity depth prepass the sun direction used by the projected
-    /// cloud shadow, so models give post a smooth sun-facing value instead of a
-    /// per-triangle depth-derived one. Off (w = 0) unless clouds and cloud
-    /// shadows are both on; the GPU write is skipped while nothing changed.
-    /// Blue Water cloud shadows sampled by the world and model shaders
-    /// (forward_cloud_shadows.slang) instead of the screen-space scene-light
-    /// pass, which needs the depth/mask prepass. Settings-derived only, so the
-    /// world variant changes only when these settings do.
-    pub(in crate::renderer) fn forward_cloud_shadows_active(&self) -> bool {
-        self.clouds_enabled && self.cloud_shadows_enabled
-            && !self.hardware_rt_requested()
-    }
-
-    /// Bind the Blue Water cloud shadow map to the world receiver (group 3)
-    /// and the model lighting group, or the fallback when forward cloud
-    /// shadows are off. Rebinds only when the map identity changes.
+    /// Installs Tidewater's light on the world receiver (group 3) and the model lighting group.
     pub(in crate::renderer) fn sync_tidewater_receiver_binding(&mut self) {
         let source = self.ocean.as_ref().filter(|_| self.ocean_enabled).and_then(crate::ocean::OceanGpu::tidewater_lighting);
         crate::renderer::world::draw::replace_sea_fades(
@@ -234,31 +219,6 @@ impl Renderer {
         if self.shadow_resources.tidewater_receiver.sync(source) {
             self.rebuild_weather_surface_receiver_bind_group();
         }
-    }
-
-    pub(in crate::renderer) fn sync_forward_cloud_binding(&mut self) {
-        let source = self.blue_water_sky.as_ref()
-            .filter(|_| self.forward_cloud_shadows_active())
-            .map(|sky| sky.clouds.shadow());
-        let forward = &self.shadow_resources.forward_cloud;
-        let (view, sampler) = source.map_or(
-            (&forward.fallback_view, &forward.fallback_sampler), |s| (&s.view, &s.sampler));
-        let changed = (&forward.view != view || &forward.sampler != sampler)
-            .then(|| (view.clone(), sampler.clone()));
-        let disable = source.is_none() && forward.active;
-        if let Some((view, sampler)) = changed {
-            self.shadow_resources.forward_cloud.view = view;
-            self.shadow_resources.forward_cloud.sampler = sampler;
-            self.rebuild_weather_surface_receiver_bind_group();
-        }
-        if disable {
-            self.queue.write_buffer(&self.shadow_resources.forward_cloud.uniform,
-                crate::renderer::lighting::shadow_resources::FORWARD_CLOUD_SOURCE_SIZE, &[0u8; 16]);
-            self.shadow_resources.forward_cloud.active = false;
-        }
-        let forward = &self.shadow_resources.forward_cloud;
-        self.dynamic_model_renderer.install_cloud_shadows(&self.device,
-            &forward.view, &forward.sampler, &forward.uniform);
     }
 
     /// r_waterCaustics for the beds of stock water, lakes and rivers. Tidewater's receivers have it in their own
@@ -305,22 +265,6 @@ impl Renderer {
         self.shadow_resources.water_caustics.write(&self.queue, light, sunless, strength, reach, bed);
         let binding = &self.shadow_resources.water_caustics;
         self.dynamic_model_renderer.install_water_caustics(&self.device, binding);
-    }
-
-    pub(in crate::renderer) fn sync_entity_cloud_shadow_sun(&mut self) {
-        // Forward cloud shadows shade models in their own shader; the facing
-        // code is only for the screen-space scene-light pass.
-        let sun = if self.clouds_enabled && self.cloud_shadows_enabled
-            && !self.forward_cloud_shadows_active() {
-            let toward_sun = -Vec3::from_array(self.active_sun().direction);
-            toward_sun
-                .try_normalize()
-                .map_or([0.0; 4], |d| [d.x, d.y, d.z, 1.0])
-        } else {
-            [0.0; 4]
-        };
-        self.dynamic_model_renderer
-            .set_cloud_shadow_sun(&self.queue, sun);
     }
 
     pub(in crate::renderer) fn set_dynamic_light_brightness(&mut self, brightness: f32) {

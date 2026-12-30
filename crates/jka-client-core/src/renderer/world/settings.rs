@@ -585,7 +585,6 @@ impl Renderer {
             // Same predicate as `runtime_sun_radiance.w`: with no celestial key
             // light the night-only relight paths are compiled out.
             runtime_celestial: self.runtime_celestial_enabled() && !source_map,
-            forward_cloud_shadows: !debug_maps && self.forward_cloud_shadows_active(),
             water_caustics: !debug_maps && self.water_caustics_active(),
             seabed: !debug_maps && self.seabed_active(),
             tidewater_lighting: self.ocean_enabled && !debug_maps && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some(),
@@ -791,7 +790,6 @@ impl Renderer {
         let surface_deformation = self.surface_deformation_shader_needed();
         let dynamic_light_debug = self.dynamic_light_debug;
         let sky_debug = self.sky_debug_shader_needed();
-        let forward_cloud_shadows = self.forward_cloud_shadows_active();
         let water_caustics = self.water_caustics_active();
         let seabed = self.material_map_debug == 0 && self.seabed_active();
         let cached_world_gi = self.material_map_debug == 0 && self.ray_tracing_supported
@@ -819,7 +817,6 @@ impl Renderer {
                     || key.dynamic_light_debug != dynamic_light_debug
                     || key.material_map_debug != self.material_map_debug
                     || key.sky_debug != sky_debug
-                    || (key.forward_cloud_shadows != forward_cloud_shadows && key.material_map_debug == 0)
                     || (key.water_caustics != water_caustics && key.material_map_debug == 0)
                     || key.seabed != seabed
                     || key.tidewater_lighting != (self.material_map_debug == 0 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some())

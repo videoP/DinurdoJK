@@ -280,7 +280,7 @@ impl Renderer {
         let sun = self.river_scene_sun();
         let to_sun = sun.map_or(Vec3::Y, |sun| Vec3::from_array(crate::scene::render_position(sun.toward_light)));
         let sun_color = sun.filter(|_| to_sun.y > 0.0).map_or(Vec3::ZERO, |sun| Vec3::from_array(sun.color));
-        let relit = self.sun_override || matches!(self.sky_backend, 1 | 2);
+        let relit = self.sun_override || self.sky_backend != 0;
         let world = self.world.as_ref();
         let map_sun = world.and_then(|world| world.sun).map_or(0.0, |sun| light_luminance(sun.color) * sun.intensity);
         let grid = world.and_then(|world| world.entity_light_grid.as_ref());

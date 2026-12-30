@@ -1,38 +1,13 @@
-//! Native atmosphere settings shared by menus, config and the render thread.
-use blue_water_sky::{CloudGenus, HighCloudGenus, HighClouds, SkyQuality, SkyScene};
+//! Sky, moon and Ponlai settings shared by menus, config and the render thread.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
-    pub quality: u8,
-    /// 0..3 select a cloud tier independently; 4 preserves the shared sky tier.
-    pub cloud_quality: u8,
-    /// Opt-in Blue Water HDR cloud panorama; native default is false.
-    pub cloud_impostors: bool,
-    pub cloud_panorama_size: u32,
     pub cloud_panorama_rays: u32,
     /// r_ponlaiCloudRefreshPasses: samples per pixel of a wind-driven Ponlai recapture (12 = a still sky's).
     pub ponlai_motion_cycles: u8,
     /// Wind advection multiplier for cached panoramas.
     pub cloud_panorama_wind: f32,
-    /// Parallax layer height, fraction of the cloud deck (0 base, 1 top).
-    pub cloud_panorama_height: f32,
-    /// Live experiments; deliberately not archived in the player's configuration.
-    pub cloud_debug: u8,
+    /// Not archived in the player's configuration.
     pub cloud_freeze: bool,
-    pub cloud_shadow_mode: u8,
-    pub cloud_shadow_far: f32,
-    pub cloud_far_step_scale: f32,
-    pub cloud_sun_steps: i32,
-    pub cloud_composite: bool,
-    pub cloud_altitude_rebase: bool,
-    pub genus: u8,
-    pub altitude: f32,
-    pub thickness: f32,
-    pub horizon: f32,
-    pub ambient: f32,
-    pub base_shadow: f32,
-    pub high_genus: u8,
-    pub high_amount: f32,
-    pub high_altitude: f32,
     pub moon_phase: f32,
     /// Moon world-light intensity in authored units, not the visible disc brightness.
     /// With moon_intensity_custom false, the phase curve selects the effective value.
@@ -41,22 +16,7 @@ pub struct Settings {
     pub moon_custom: bool,
     pub moon_elevation: f32,
     pub moon_azimuth: f32,
-    pub rayleigh: f32,
-    pub turbidity: f32,
-    pub mie: f32,
-    pub mie_g: f32,
-    pub multiple: f32,
-    pub visibility: f32,
-    /// Blend of the sky's ambient and celestial light over the baked world, 0 baked only.
-    /// The renderer zeroes it while the JKA sky is selected.
-    pub world_lighting: f32,
-    /// Sky-referenced eye adaptation with AgX and night readability; only active under the Blue Water sky.
-    pub filmic: bool,
-    /// Independent Blue Water aerial perspective/haze over opaque geometry.
-    /// Does not affect the sky dome, clouds, weather or relighting.
-    pub aerial_perspective: bool,
-    /// Blue Water night glow and floor (1 upstream, 0 removes the floor), shared by
-    /// the dome and environment lighting. Direct moonlight and stars are unchanged.
+    /// Night glow of the sky (0 none, 1 full). Direct moonlight and stars are unchanged.
     pub night_sky: f32,
     /// Display-only night white balance, as normalized RGB ratios and blend strength.
     pub ponlai_night_tint: [f32; 3],
@@ -174,46 +134,16 @@ impl PonlaiTune {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            quality: 3,
-            cloud_quality: 4,
-            cloud_impostors: true,
-            cloud_panorama_size: 2048,
             cloud_panorama_rays: 8192,
             ponlai_motion_cycles: 4,
             cloud_panorama_wind: 1.0,
-            cloud_panorama_height: 0.25,
-            cloud_debug: 0,
             cloud_freeze: false,
-            cloud_shadow_mode: 0,
-            cloud_shadow_far: 0.0,
-            cloud_far_step_scale: 1.0,
-            cloud_sun_steps: -1,
-            cloud_composite: true,
-            cloud_altitude_rebase: false,
-            genus: 0,
-            altitude: 1700.0,
-            thickness: 2400.0,
-            horizon: 0.06,
-            ambient: 1.1,
-            base_shadow: 0.2,
-            high_genus: 0,
-            high_amount: 0.2,
-            high_altitude: 8000.0,
             moon_phase: 0.5,
             moon_intensity: Self::FULL_MOON_WORLD_INTENSITY,
             moon_intensity_custom: false,
             moon_custom: false,
             moon_elevation: 35.0,
             moon_azimuth: 180.0,
-            rayleigh: 0.38,
-            turbidity: 2.2,
-            mie: 0.225,
-            mie_g: 0.72,
-            multiple: 1.0,
-            visibility: 17000.0,
-            world_lighting: 0.0,
-            filmic: true,
-            aerial_perspective: true,
             night_sky: 0.0,
             ponlai_night_tint: Self::PONLAI_NIGHT_TINT,
             ponlai_night_tint_strength: 1.0,
@@ -240,8 +170,8 @@ impl Settings {
         [r, g, b, self.ponlai_night_tint_strength]
     }
 
-    /// Celestial intensities use the native Blue Water reference units.
-    pub const FULL_MOON_WORLD_INTENSITY: f32 = blue_water_sky::state::MOONLIGHT as f32;
+    /// Full moonlight and daylight in the light units the sky and the waters share.
+    pub const FULL_MOON_WORLD_INTENSITY: f32 = 0.8;
     pub const SUN_REFERENCE_INTENSITY: f32 = 6.6;
 
     pub fn phase_moon_intensity(self) -> f32 {
@@ -267,37 +197,13 @@ impl Settings {
                 };
             };
         }
-        self.quality = 3;
-        self.cloud_quality = self.cloud_quality.min(4);
-        self.cloud_panorama_size = match self.cloud_panorama_size { 1024 | 2048 | 4096 => self.cloud_panorama_size, _ => 2048 };
         self.cloud_panorama_rays = self.cloud_panorama_rays.min(32768) / 64 * 64;
         self.ponlai_motion_cycles = self.ponlai_motion_cycles.clamp(1, 12);
-        self.cloud_debug = self.cloud_debug.min(5);
         limit!(cloud_panorama_wind, 0.0, 4.0);
-        limit!(cloud_panorama_height, 0.0, 1.0);
-        self.cloud_shadow_mode = self.cloud_shadow_mode.min(1);
-        self.cloud_sun_steps = self.cloud_sun_steps.clamp(-1, 8);
-        limit!(cloud_shadow_far, 0.0, 200000.0);
-        limit!(cloud_far_step_scale, 1.0, 4.0);
-        self.genus = self.genus.min(7);
-        self.high_genus = self.high_genus.min(3);
-        limit!(altitude, -1000.0, 15000.0);
-        limit!(thickness, 50.0, 12000.0);
-        limit!(horizon, 0.0, 1.0);
-        limit!(ambient, 0.0, 3.0);
-        limit!(base_shadow, 0.0, 1.0);
-        limit!(high_amount, 0.0, 1.0);
-        limit!(high_altitude, 2000.0, 20000.0);
         limit!(moon_phase, 0.0, 1.0);
         limit!(moon_intensity, 0.0, 16.0);
         limit!(moon_elevation, -90.0, 90.0);
         limit!(moon_azimuth, 0.0, 360.0);
-        limit!(rayleigh, 0.0, 1.5);
-        limit!(turbidity, 1.0, 10.0);
-        limit!(mie, 0.0, 2.0);
-        limit!(mie_g, 0.0, 0.95);
-        limit!(multiple, 0.0, 3.0);
-        limit!(visibility, 200.0, 100000.0);
         limit!(night_sky, 0.0, 1.0);
         limit!(ponlai_night_tint_strength, 0.0, 1.0);
         for (v, default) in self.ponlai_night_tint.iter_mut().zip(d.ponlai_night_tint) {
@@ -307,7 +213,6 @@ impl Settings {
         limit!(ponlai_map_grade, 0.0, 1.0);
         limit!(sun_size, 0.1, 30.0);
         limit!(moon_size, 0.1, 30.0);
-        limit!(world_lighting, 0.0, 1.0);
         self.ponlai_weather = self.ponlai_weather.min(6);
         for (i, cover) in self.ponlai_cloud_cover.iter_mut().enumerate() {
             *cover = if cover.is_finite() && *cover >= 0.0 { cover.min(1.0) } else { PONLAI_COVERAGE[i] };
@@ -315,99 +220,31 @@ impl Settings {
         self.ponlai_tune = self.ponlai_tune.sanitize();
         self
     }
-    pub fn quality(self) -> SkyQuality {
-        SkyQuality::Ultra
-    }
-    pub fn cloud_quality(self) -> SkyQuality {
-        match self.cloud_quality {
-            0 => SkyQuality::Low,
-            1 => SkyQuality::Medium,
-            2 => SkyQuality::High,
-            _ => SkyQuality::Ultra,
-        }
-    }
-    pub fn scene(
-        self,
-        elevation: f64,
-        azimuth: f64,
-        intensity: f32,
-        coverage: f32,
-        wind: [f32; 2],
-        clouds: bool,
-    ) -> SkyScene {
-        let s = self.sanitize();
-        let mut scene = SkyScene::north_atlantic(elevation, azimuth);
-        // The existing sun editor stores q3 light units; 255 is one daylight scale.
-        scene.sun_intensity = f64::from(intensity.max(0.0) / 255.0 * Self::SUN_REFERENCE_INTENSITY);
-        scene.moon_phase = f64::from(s.moon_phase);
-        if s.moon_custom {
-            scene.moon = Some(blue_water_sky::SkyAngles {
-                elevation: f64::from(s.moon_elevation),
-                azimuth: f64::from(s.moon_azimuth),
-            });
-        }
-        scene.atmosphere = blue_water_sky::model::AuthoredAtmosphere {
-            rayleigh: s.rayleigh as f64,
-            turbidity: s.turbidity as f64,
-            mie: s.mie as f64,
-            mie_g: s.mie_g as f64,
-            multiple: s.multiple as f64,
-        };
-        scene.clouds.coverage = coverage as f64;
-        scene.clouds.altitude = s.altitude as f64;
-        scene.clouds.thickness = s.thickness as f64;
-        scene.clouds.base_chosen = true;
-        scene.clouds.depth_chosen = true;
-        scene.clouds.horizon_coverage = s.horizon as f64;
-        scene.clouds.ambient = s.ambient as f64;
-        scene.clouds.base_shadow = s.base_shadow as f64;
-        scene.clouds.genus = match s.genus {
-            1 => Some(CloudGenus::Cumulus),
-            2 => Some(CloudGenus::Stratus),
-            3 => Some(CloudGenus::Cumulonimbus),
-            4 => Some(CloudGenus::Stratocumulus),
-            5 => Some(CloudGenus::Nimbostratus),
-            6 => Some(CloudGenus::Altocumulus),
-            7 => Some(CloudGenus::Altostratus),
-            _ => None,
-        };
-        scene.clouds.high = match s.high_genus {
-            0 => None,
-            v => Some(HighClouds {
-                genus: match v {
-                    2 => HighCloudGenus::Cirrostratus,
-                    3 => HighCloudGenus::Cirrocumulus,
-                    _ => HighCloudGenus::Cirrus,
-                },
-                amount: s.high_amount as f64,
-                altitude: s.high_altitude as f64,
-            }),
-        };
-        scene.clouds.wind_speed = f64::from(wind[0] / crate::ocean::OCEAN_UNITS_PER_METER);
-        scene.clouds.wind_heading = wind[1] as f64;
-        if !clouds {
-            scene.clouds.coverage = 0.0;
-            scene.clouds.high = None;
-            scene.clouds.fog = 0.0;
-        }
-        scene
-    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cloud_quality_is_independent_of_fixed_ultra_sky() {
-        for (value, tier) in [SkyQuality::Low, SkyQuality::Medium, SkyQuality::High, SkyQuality::Ultra].into_iter().enumerate() {
-            let settings = Settings { quality: value as u8, cloud_quality: value as u8, ..Default::default() };
-            assert_eq!(settings.cloud_quality(), tier);
-            assert_eq!(settings.quality(), SkyQuality::Ultra);
-            assert_eq!(settings.sanitize().quality, 3);
-        }
-        assert_eq!(Settings { cloud_quality: 255, ..Default::default() }.sanitize().cloud_quality(), SkyQuality::Ultra);
-    }
+/// Where the moon stands (elevation, compass azimuth, degrees) by its phase: along the sun's arc, opposite the sun
+/// when full, its orbit tilted off the sun's. As Blue Water's celestialModel.ts `CelestialModel.set`.
+pub fn moon_angles(sun_elevation: f64, sun_azimuth: f64, phase: f64) -> (f64, f64) {
+    use glam::DVec3;
+    const INCLINATION: f64 = 28.0;
+    let phase = phase.rem_euclid(1.0);
+    let direction = |elevation: f64, azimuth: f64| {
+        let (e, a) = (elevation.to_radians(), azimuth.to_radians());
+        DVec3::new(a.sin() * e.cos(), e.sin(), a.cos() * e.cos())
+    };
+    let night = sun_elevation < 0.0;
+    let height = sun_elevation.abs();
+    let (over, under) = if night { (sun_azimuth + 180.0, sun_azimuth) } else { (sun_azimuth, sun_azimuth + 180.0) };
+    let meridian = direction(height, over);
+    let pole = direction(90.0 - height, under);
+    let west = pole.cross(meridian).normalize();
+    let on_arc = |hour: f64| (meridian * hour.cos() + west * hour.sin()).normalize();
+    let sun_hour = if night { std::f64::consts::PI } else { 0.0 };
+    let sun = on_arc(sun_hour);
+    let moon = on_arc(sun_hour - std::f64::consts::TAU * phase);
+    let (sin, cos) = INCLINATION.to_radians().sin_cos();
+    let moon = (moon * cos - sun.cross(moon) * sin + sun * (sun.dot(moon) * (1.0 - cos))).normalize();
+    (moon.y.clamp(-1.0, 1.0).asin().to_degrees(), moon.x.atan2(moon.z).to_degrees())
 }
 
 #[cfg(test)]

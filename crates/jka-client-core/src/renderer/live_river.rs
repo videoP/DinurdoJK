@@ -757,14 +757,15 @@ impl super::Renderer {
             self.targets._scene_texture.width(),
             self.targets._scene_texture.height(),
         ];
-        let blue_water_ambient = (self.sun_override || self.sky_backend == 1) && self.blue_water_sky.is_some();
+        // Relit: the sky's own light, else the map's light grid.
+        let sky_ambient = self.sun_override && self.scene_sky.sky(&self.ponlai_relight).is_some();
         {
             let sun = self.river_scene_sun();
             let mut view = ViewUniform::new(
                 camera,
                 size,
                 sun,
-                blue_water_ambient,
+                sky_ambient,
                 clock as f32,
                 delta.min(0.1),
             );
@@ -900,9 +901,7 @@ impl super::Renderer {
         // Sample listener submersion from the solved and displaced river
         // height in one 1x1 GPU pass, no synchronous map or render stall.
         if let Some(water) = self.river_surface.as_mut().filter(|_| probe_needed) {
-            let environment = if self.sky_backend == 2 { self.ponlai_relight.environment().map(|e| &e.bind_group) }
-                else { self.blue_water_sky.as_ref().filter(|_| self.sun_override || self.sky_backend == 1)
-                    .map(|atmosphere| &atmosphere.sky.environment().bind_group) };
+            let environment = self.scene_sky.sky(&self.ponlai_relight).map(|sky| &sky.environment.bind_group);
             water.encode_audio_probe(
                 &self.device, &self.queue, encoder,
                 &self.camera_layout, &self.shadow_receiver_layout,

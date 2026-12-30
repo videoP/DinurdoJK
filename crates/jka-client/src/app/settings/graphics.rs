@@ -1,6 +1,6 @@
 //! Settings graphics.
 use crate::app::{
-    scene, ui, App, CloudRenderResolution, CloudType, ColorLutPreset, CrtMask, CrtQuality, CrtReferenceResolution, CrtScope, CrtStyle, CullDebugMode,
+    scene, ui, App, ColorLutPreset, CrtMask, CrtQuality, CrtReferenceResolution, CrtScope, CrtStyle, CullDebugMode,
     DofMode, DofQuality, DynamicLightsMode, DynamicShadowsMode,
     EntityAmbientLightingMode, FogMode, FootprintMode, FxGeometryMode,
     Ghoul2BatchMode, Ghoul2SkinningMode, GlowMode, Instant, PlanarReflectionDebugMode, PostEffects,
@@ -206,11 +206,8 @@ impl App {
         self.publish_ui();
     }
 
-    /// 0 off, 1 balanced (whole-image metering), 2 sky-referenced (Blue Water eye).
-    /// Off and balanced clear the sky-referenced flag, so the choice survives
-    /// switching skies instead of being re-enabled by the default.
+    /// 0 off, 1 balanced (whole-image metering).
     pub(in crate::app) fn set_auto_exposure_mode(&mut self, mode: u8) {
-        self.video.blue_water_environment.filmic = mode == 2;
         match mode {
             0 => self.video.auto_exposure = 0.0,
             1 if self.video.auto_exposure <= 0.0 => self.video.auto_exposure = 1.0,
@@ -788,102 +785,6 @@ impl App {
         Ok(out)
     }
 
-    pub(in crate::app) fn set_cloud_quality(&mut self, value: f32) {
-        self.video.cloud_quality = value.clamp(0.0, 1.0);
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
-    }
-
-    pub(in crate::app) fn set_cloud_coverage(&mut self, value: f32) {
-        self.video.cloud_coverage = value.clamp(0.0, 1.0);
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
-    }
-
-    /// Commit one CLOUD TUNING row. Every row on that page is either a toggle
-    /// or a 0..1 slider, so one entry point covers keyboard, mouse and reset.
-    pub(in crate::app) fn apply_cloud_tuning(
-        &mut self,
-        row: usize,
-        toggle: bool,
-        slider: Option<f32>,
-    ) {
-        let set = |value: Option<f32>, current: f32| value.unwrap_or(current).clamp(0.0, 1.0);
-        match row {
-            ui::CLOUD_ROW_TEMPORAL_DEPTH_FIX => {
-                if toggle {
-                    self.video.cloud_temporal_depth_fix = !self.video.cloud_temporal_depth_fix;
-                }
-            }
-            ui::CLOUD_ROW_SHEAR => {
-                self.video.cloud_shear = set(slider, self.video.cloud_shear);
-            }
-            ui::CLOUD_ROW_BASE_VARIATION => {
-                self.video.cloud_base_variation = set(slider, self.video.cloud_base_variation);
-            }
-            ui::CLOUD_ROW_SHAPE_EVOLUTION => {
-                if toggle {
-                    self.video.cloud_shape_evolution = !self.video.cloud_shape_evolution;
-                }
-            }
-            ui::CLOUD_ROW_TERRAIN_INTERACTION => {
-                if toggle {
-                    self.video.cloud_terrain_interaction = !self.video.cloud_terrain_interaction;
-                }
-            }
-            ui::CLOUD_ROW_EMPTY_SKIP => {
-                if toggle {
-                    self.video.cloud_empty_skip = !self.video.cloud_empty_skip;
-                }
-            }
-            ui::CLOUD_ROW_AERIAL => {
-                self.video.cloud_aerial = set(slider, self.video.cloud_aerial);
-            }
-            ui::CLOUD_ROW_SKY_AMBIENT => {
-                if toggle {
-                    self.video.cloud_sky_ambient = !self.video.cloud_sky_ambient;
-                }
-            }
-            ui::CLOUD_ROW_HISTORY_BLEND => {
-                self.video.cloud_history_blend = set(slider, self.video.cloud_history_blend);
-            }
-            ui::CLOUD_ROW_MOTION_REJECT => {
-                self.video.cloud_motion_reject = set(slider, self.video.cloud_motion_reject);
-            }
-            ui::CLOUD_ROW_THICKNESS_VARIATION => {
-                self.video.cloud_thickness_variation =
-                    set(slider, self.video.cloud_thickness_variation);
-            }
-            ui::CLOUD_ROW_SIZE => {
-                self.video.cloud_size = set(slider, self.video.cloud_size);
-            }
-            _ => {
-                if toggle {
-                    self.video.cloud_history_depth_reject = !self.video.cloud_history_depth_reject;
-                }
-            }
-        }
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
-    }
-
-    pub(in crate::app) fn set_cloud_height(&mut self, value: f32) {
-        self.video.cloud_height = value.clamp(ui::CLOUD_HEIGHT_MIN, ui::CLOUD_HEIGHT_MAX);
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
-    }
-
-    pub(in crate::app) fn set_cloud_thickness(&mut self, value: f32) {
-        self.video.cloud_thickness = value.clamp(ui::CLOUD_THICKNESS_MIN, ui::CLOUD_THICKNESS_MAX);
-        self.sync_post_effects();
-        self.mark_config_dirty();
-        self.publish_ui();
-    }
-
     /// Set the player's own wind; doing so selects custom wind.
     pub(in crate::app) fn set_weather_wind(&mut self, wind: crate::ocean::AtmosphericWind) {
         self.video.weather_wind = wind.sanitize();
@@ -1034,33 +935,10 @@ impl App {
             sky_backend: self.video.sky_backend,
             ponlai_hour: self.relight_clock_effective.unwrap_or(self.video.relight_time),
         blue_water_environment: effective.blue_water_environment,
-            cloud_portal_depth: self.video.cloud_portal_depth,
-            clouds: self.video.cloud_model() == 1,
-            ponlai_clouds: self.video.cloud_model() == 2,
-            cloud_type: self.video.cloud_type,
-            cloud_quality: self.video.cloud_quality,
-            cloud_coverage: self.video.cloud_coverage,
-            cloud_height: self.video.cloud_height,
-            cloud_thickness: self.video.cloud_thickness,
+            ponlai_clouds: self.video.ponlai_clouds,
             weather_wind,
             wind_visuals,
             wind_debris: self.video.wind_visuals,
-            cloud_shadows: self.video.cloud_shadows,
-            cloud_render_resolution: self.video.cloud_render_resolution,
-            cloud_temporal: self.video.cloud_temporal,
-            cloud_temporal_depth_fix: self.video.cloud_temporal_depth_fix,
-            cloud_shear: self.video.cloud_shear,
-            cloud_base_variation: self.video.cloud_base_variation,
-            cloud_shape_evolution: self.video.cloud_shape_evolution,
-            cloud_terrain_interaction: self.video.cloud_terrain_interaction,
-            cloud_empty_skip: self.video.cloud_empty_skip,
-            cloud_aerial: self.video.cloud_aerial,
-            cloud_sky_ambient: self.video.cloud_sky_ambient,
-            cloud_history_blend: self.video.cloud_history_blend,
-            cloud_motion_reject: self.video.cloud_motion_reject,
-            cloud_history_depth_reject: self.video.cloud_history_depth_reject,
-            cloud_thickness_variation: self.video.cloud_thickness_variation,
-            cloud_size: self.video.cloud_size,
             rain: legacy_rain.is_some(),
             rain_intensity: legacy_rain.map_or(self.video.rain_intensity, |rain| rain.intensity),
             rain_density_scale: legacy_rain.map_or(1.0, |rain| rain.density_scale),
@@ -1985,22 +1863,6 @@ impl App {
     pub(in crate::app) fn set_environment_quality_segment(&mut self, row: usize, target: usize) {
         self.environment_selected = row;
         match row {
-            ui::ENV_ROW_CLOUD_RENDER_RESOLUTION => {
-                const VALUES: [CloudRenderResolution; 4] = [
-                    CloudRenderResolution::Quarter,
-                    CloudRenderResolution::Half,
-                    CloudRenderResolution::ThreeQuarter,
-                    CloudRenderResolution::Full,
-                ];
-                let Some(value) = VALUES.get(target).copied() else {
-                    return;
-                };
-                if self.video.cloud_render_resolution != value {
-                    self.video.cloud_render_resolution = value;
-                    self.sync_post_effects();
-                    self.mark_config_dirty();
-                }
-            }
             ui::ENV_ROW_FOOTPRINTS => {
                 let Some(value) = FootprintMode::ALL.get(target).copied() else {
                     return;
@@ -2291,38 +2153,10 @@ impl App {
             ui::ENV_ROW_FOG_STRENGTH => {
                 self.set_fog_strength(self.video.fog_strength + direction as f32 * 0.5);
             }
-            ui::ENV_ROW_BLUE_SKY_AERIAL => {
-                self.video.blue_water_environment.aerial_perspective =
-                    !self.video.blue_water_environment.aerial_perspective;
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
             ui::ENV_ROW_CLOUDS => {
-                self.video.clouds = !self.video.clouds;
+                self.video.ponlai_clouds = !self.video.ponlai_clouds;
                 self.sync_post_effects();
                 self.mark_config_dirty();
-            }
-            ui::ENV_ROW_CLOUD_TYPE => {
-                let current = CloudType::ALL
-                    .iter()
-                    .position(|kind| *kind == self.video.cloud_type)
-                    .unwrap_or(0) as i32;
-                let next = (current + direction).rem_euclid(CloudType::ALL.len() as i32) as usize;
-                self.video.cloud_type = CloudType::ALL[next];
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
-            ui::ENV_ROW_CLOUD_QUALITY => {
-                self.set_cloud_quality(self.video.cloud_quality + direction as f32 * 0.05)
-            }
-            ui::ENV_ROW_CLOUD_COVERAGE => {
-                self.set_cloud_coverage(self.video.cloud_coverage + direction as f32 * 0.05)
-            }
-            ui::ENV_ROW_CLOUD_HEIGHT => {
-                self.set_cloud_height(self.video.cloud_height + direction as f32 * 128.0)
-            }
-            ui::ENV_ROW_CLOUD_THICKNESS => {
-                self.set_cloud_thickness(self.video.cloud_thickness + direction as f32 * 128.0)
             }
             ui::ENV_ROW_WEATHER_WIND_SPEED => {
                 self.set_weather_wind_speed(self.effective_weather_wind().speed + direction as f32 * 5.0 * 0.514_444 * crate::ocean::OCEAN_UNITS_PER_METER)
@@ -2337,27 +2171,6 @@ impl App {
             ),
             ui::ENV_ROW_WIND_VISUALS => {
                 self.set_wind_visuals(self.video.wind_visuals + direction as f32 * 0.1)
-            }
-            ui::ENV_ROW_CLOUD_SHADOWS => {
-                self.video.cloud_shadows = !self.video.cloud_shadows;
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
-            ui::ENV_ROW_CLOUD_RENDER_RESOLUTION => {
-                let current = CloudRenderResolution::ALL
-                    .iter()
-                    .position(|mode| *mode == self.video.cloud_render_resolution)
-                    .unwrap_or(1) as i32;
-                let next = (current + direction).rem_euclid(CloudRenderResolution::ALL.len() as i32)
-                    as usize;
-                self.video.cloud_render_resolution = CloudRenderResolution::ALL[next];
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
-            ui::ENV_ROW_CLOUD_TEMPORAL => {
-                self.video.cloud_temporal = !self.video.cloud_temporal;
-                self.sync_post_effects();
-                self.mark_config_dirty();
             }
             ui::ENV_ROW_RAIN => {
                 // Step through "Map authored" (0), then every weather type.
@@ -2479,11 +2292,6 @@ impl App {
                     "SIMULATED OCEAN: {} (APPLIED LIVE)",
                     if self.video.ocean { "ON" } else { "OFF" }
                 );
-            }
-            ui::ENV_ROW_CLOUD_TUNING => {
-                self.cloud_tuning_open = true;
-                self.cloud_tuning_selected = 0;
-                self.publish_ui();
             }
             ui::ENV_ROW_OCEAN_SETTINGS => {
                 self.ocean_settings_open = true;

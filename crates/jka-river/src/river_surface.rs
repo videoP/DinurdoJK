@@ -417,7 +417,7 @@ impl RiverSurface {
         });
         let sky_layout = crate::river_composite::sky_layout(device);
         let sky_group = crate::river_composite::sky_group(device, &sky_layout, None);
-        let env_layout = blue_water_sky::environment_bind_group_layout(device);
+        let env_layout = blue_water_gpu::sky_environment::environment_bind_group_layout(device);
         let ambient_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("river classic indirect field"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1404,7 +1404,7 @@ fn inert_environment(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> w
     let sampler = device.create_sampler(&Default::default());
     let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("river inert sky environment"),
-        size: std::mem::size_of::<blue_water_sky::EnvironmentUniforms>() as u64,
+        size: std::mem::size_of::<blue_water_gpu::sky_environment::EnvironmentUniforms>() as u64,
         usage: wgpu::BufferUsages::UNIFORM,
         mapped_at_creation: false,
     });

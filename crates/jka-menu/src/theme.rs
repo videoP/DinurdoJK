@@ -315,8 +315,6 @@ pub enum Reset {
     ColorPair(&'static str, &'static str),
     /// A `ui::ENV_ROW_*` row.
     Environment(usize),
-    /// A `ui::CLOUD_ROW_*` row.
-    CloudTuning(usize),
     /// A client-side visual-physics field on Video -> Physics.
     Physics(u8),
     /// A global ocean setting, indexed by `OceanField`.

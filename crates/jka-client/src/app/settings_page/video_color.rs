@@ -14,7 +14,7 @@ fn percent(value: f32) -> String {
 }
 
 const HDR_LABELS: [&str; 3] = ["Off", "HDR Math Only", "Full HDR Output"];
-const EXPOSURE: [&str; 3] = ["Off", "Balanced", "Sky-referenced"];
+const EXPOSURE: [&str; 2] = ["Off", "Balanced"];
 
 impl App {
     /// Whether HDR output `mode` (1..=3) is offered by the adapter in use.
@@ -44,14 +44,7 @@ impl App {
     }
 
     fn auto_exposure_mode(&self) -> usize {
-        let sky_ok = self.video.sky_backend == 1;
-        if sky_ok && self.video.blue_water_environment.filmic {
-            2
-        } else if self.video.auto_exposure > 0.0 {
-            1
-        } else {
-            0
-        }
+        usize::from(self.video.auto_exposure > 0.0)
     }
 
     pub(super) fn color_hdr_rows(&self, rows: &mut Rows) -> (String, String) {
@@ -145,12 +138,10 @@ impl App {
         rows.disable_last(hdr == 0);
         let exposure = self.auto_exposure_mode();
         rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if k != 2 || app.video.sky_backend == 1 {
-                    app.set_auto_exposure_mode(k as u8);
-                }
+                app.set_auto_exposure_mode(k.min(1) as u8);
             }),
             "Auto exposure mode",
-            "How exposure adapts. Off keeps exposure fixed. Balanced meters the whole image toward 18% grey (needs HDR and tone mapping) and lifts dark scenes toward daylight. Sky-referenced is the Blue Water eye: it meters against the sky's own brightness, closes on glare, stays dark at night, and brings AgX tone mapping and a night-readability lift with it. Sky-referenced needs the Blue Water sky.",
+            "How exposure adapts. Off keeps exposure fixed. Balanced meters the whole image toward 18% grey (needs HDR and tone mapping) and lifts dark scenes toward daylight.",
             "r_autoExposure", &EXPOSURE, exposure);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_auto_exposure_strength(n) }),
             "Balanced strength",
@@ -158,7 +149,7 @@ impl App {
             "r_autoExposure", v.auto_exposure, 0.0, 1.0, 0.01);
         rows.display_last(&percent(v.auto_exposure));
         rows.reset_by(&percent(d.auto_exposure), vreset(u::VIDEO_ROW_AUTO_EXPOSURE));
-        rows.disable_last(!(hdr != 0 && v.tone_mapping > 0.0 && exposure != 2));
+        rows.disable_last(!(hdr != 0 && v.tone_mapping > 0.0));
 
         rows.section("Color grading");
         let grade = v.color_grade;

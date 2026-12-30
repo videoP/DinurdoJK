@@ -9,16 +9,10 @@ struct AuroraView {
     /// Cosine and sine of the direction the layer is turned to.
     float4 turn;
 };
-struct PanoramaDisplay { float4 current_delta_radius; float4 previous_delta_radius; float4 params; float4 reserved; };
 [[vk::binding(0,0)]] ConstantBuffer<AuroraView> view;
 [[vk::binding(1,0)]] Texture2D<float4> older;
 [[vk::binding(2,0)]] Texture2D<float4> newer;
 [[vk::binding(3,0)]] SamplerState dome_sampler;
-// The cached cloud panorama (blue_water_sky_panorama.slang).
-[[vk::binding(0,1)]] ConstantBuffer<PanoramaDisplay> panorama;
-[[vk::binding(1,1)]] TextureCube<float4> cloud_current;
-[[vk::binding(2,1)]] TextureCube<float4> cloud_previous;
-[[vk::binding(3,1)]] SamplerState cloud_sampler;
 
 static const float DOME_SIZE = 1024.0;
 
@@ -58,30 +52,4 @@ float3 aurora_light(float3 d, float2 pixel) {
 [shader("fragment")]
 float4 aurora_sky(float4 pixel : SV_Position) : SV_Target0 {
     return float4(aurora_light(pixel_direction(pixel.xy), pixel.xy), 0.0);
-}
-
-float3 shell_direction(float3 direction, float4 offset_height) {
-    float height = max(offset_height.w, 1.0);
-    float3 e = offset_height.xyz;
-    if (direction.y <= 0.0 || height - e.y < 0.05 * height) return direction;
-    float planet = 6360000.0;
-    float b = dot(e, direction) + planet * direction.y;
-    float c = dot(e, e) + 2.0 * planet * (e.y - height) - height * height;
-    float disc = b * b - c;
-    if (disc <= 0.0) return direction;
-    return normalize(e + direction * max(-b + sqrt(disc), 0.0));
-}
-
-[shader("fragment")]
-float4 aurora_sky_behind_clouds(float4 pixel : SV_Position) : SV_Target0 {
-    float3 direction = pixel_direction(pixel.xy);
-    float cover = 0.0;
-    if (panorama.params.x > 0.5) {
-        cover = cloud_current.SampleLevel(cloud_sampler, shell_direction(direction, panorama.current_delta_radius), 0.0).a;
-        if (panorama.params.y < 0.999) {
-            float old = cloud_previous.SampleLevel(cloud_sampler, shell_direction(direction, panorama.previous_delta_radius), 0.0).a;
-            cover = lerp(old, cover, smoothstep(0.0, 1.0, panorama.params.y));
-        }
-    }
-    return float4(aurora_light(direction, pixel.xy) * (1.0 - clamp(cover, 0.0, 1.0)), 0.0);
 }

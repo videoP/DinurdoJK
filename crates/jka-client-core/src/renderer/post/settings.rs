@@ -1,6 +1,6 @@
 //! Post settings.
 use crate::renderer::{
-    ui, AutoExposureState, CloudHistoryKey, ColorLutPreset, GammaPostUniform, GlowMode, PlanarReflectionMode,
+    ui, AutoExposureState, ColorLutPreset, GammaPostUniform, GlowMode, PlanarReflectionMode,
     PostEffects, ReflectionQuality, Renderer,
 };
 
@@ -82,14 +82,6 @@ impl Renderer {
             || self.ninja_snow_volume.level != snow_level
             || (self.weather.snow.density_scale - snow_density_scale).abs() > 0.0005
             || (self.weather.snow.flake_density - effects.snow_flake_density).abs() > 0.0005;
-        let new_cloud_resolution = effects.cloud_render_resolution;
-        let cloud_resolution_changed = self.cloud_render_resolution != new_cloud_resolution;
-        // Anything that changes what the cloud history holds. Built from the
-        // post-sanitised values the renderer actually stores, so an input the
-        // sanitiser rewrites cannot look "changed" on every frame.
-        let cloud_history_key = CloudHistoryKey::of(&effects);
-        let cloud_history_changed = self.cloud_history_key.as_ref() != Some(&cloud_history_key);
-        self.cloud_history_key = Some(cloud_history_key);
         self.hdr_enabled = effects.hdr || self.hdr_output.is_some();
         self.tone_mapping_strength = effects.tone_mapping.clamp(0.0, 1.0);
         self.tone_mapping_enabled = self.tone_mapping_strength > 0.0;
@@ -198,7 +190,7 @@ impl Renderer {
         }
         let previous_sun = (self.sun_override, self.sky_sun_custom, self.sun_yaw, self.sun_pitch,
                             self.sun_intensity, self.sun_color);
-        let previous_relight_cloud = (self.clouds_enabled, self.cloud_coverage);
+        let previous_relight_cloud = self.relight_cloud_coverage_steps();
         let previous_sky_backend = self.sky_backend;
         let previous_moon = (
             self.blue_water_environment.moon_phase,
@@ -282,10 +274,7 @@ impl Renderer {
         // previous moon intensity, and moon-only changes may never upload it.
         self.sky_fractal_override = effects.sky_fractal_override;
         self.aurora.settings = effects.aurora.sanitize();
-        if self.sky_backend != effects.sky_backend.min(2) {
-            self.cloud_history_valid = false;
-        }
-        self.sky_backend = effects.sky_backend.min(2);
+        self.sky_backend = effects.sky_backend;
         self.ponlai_hour = if effects.ponlai_hour.is_finite() { effects.ponlai_hour } else { 15.0 };
         self.blue_water_environment = effects.blue_water_environment.sanitize();
         // effective_relighting routes the saved sky strength to the live pass
@@ -298,12 +287,6 @@ impl Renderer {
             self.blue_water_environment.moon_intensity,
             self.blue_water_environment.moon_intensity_custom,
         );
-        let cloud_portal_depth = effects.cloud_portal_depth.min(2);
-        if self.cloud_portal_depth != cloud_portal_depth {
-            self.cloud_history_valid = false;
-        }
-        self.cloud_portal_depth = cloud_portal_depth;
-        self.clouds_enabled = effects.clouds;
         self.ponlai_clouds_enabled = effects.ponlai_clouds;
         let auto_exposure_effective =
             self.effective_auto_exposure_strength() > 0.0;
@@ -319,23 +302,14 @@ impl Renderer {
                 }),
             );
         }
-        self.cloud_type = effects.cloud_type;
-        self.cloud_quality = effects.cloud_quality.clamp(0.0, 1.0);
-        self.cloud_coverage = effects.cloud_coverage.clamp(0.0, 1.0);
-        // This upload must follow both cloud fields: relit_celestial() now
+        // This upload must follow the sky and cloud fields: relit_celestial()
         // depends on them, including when Clouds is switched back to Off.
         if solar_uniforms_changed || previous_sky_backend != self.sky_backend
             || previous_moon != current_moon
-            || previous_relight_cloud != (self.clouds_enabled, self.cloud_coverage)
+            || previous_relight_cloud != self.relight_cloud_coverage_steps()
         {
             self.update_lighting_settings();
         }
-        self.cloud_height = effects
-            .cloud_height
-            .clamp(ui::CLOUD_HEIGHT_MIN, ui::CLOUD_HEIGHT_MAX);
-        self.cloud_thickness = effects
-            .cloud_thickness
-            .clamp(ui::CLOUD_THICKNESS_MIN, ui::CLOUD_THICKNESS_MAX);
         let atmospheric_wind = effects.weather_wind.sanitize();
         let atmospheric_wind_changed = self.weather_wind != atmospheric_wind;
         self.weather_wind = atmospheric_wind;
@@ -359,28 +333,6 @@ impl Renderer {
         let dry = !effects.rain && !effects.snow;
         self.weather.ground_debris.set_amount(if dry { effects.wind_debris } else { 0.0 });
         self.update_grass_environment();
-        self.cloud_shadows_enabled = effects.cloud_shadows;
-        self.cloud_render_resolution = new_cloud_resolution;
-        self.cloud_temporal_enabled = effects.cloud_temporal;
-        self.cloud_temporal_depth_fix = effects.cloud_temporal_depth_fix;
-        self.cloud_shear = effects.cloud_shear;
-        self.cloud_base_variation = effects.cloud_base_variation;
-        self.cloud_shape_evolution = effects.cloud_shape_evolution;
-        self.cloud_terrain_interaction = effects.cloud_terrain_interaction;
-        self.cloud_empty_skip = effects.cloud_empty_skip;
-        self.cloud_aerial = effects.cloud_aerial;
-        if self.cloud_terrain_interaction {
-            // Terrain interaction consumes the shared weather heightfield even
-            // when rain itself is disabled. Previously this resource was only
-            // uploaded by the rain path, leaving the cloud gate inert on dry maps.
-            self.ensure_weather_occlusion();
-        }
-        self.cloud_sky_ambient_enabled = effects.cloud_sky_ambient;
-        self.cloud_history_blend = effects.cloud_history_blend;
-        self.cloud_motion_reject = effects.cloud_motion_reject;
-        self.cloud_history_depth_reject = effects.cloud_history_depth_reject;
-        self.cloud_thickness_variation = effects.cloud_thickness_variation;
-        self.cloud_size = effects.cloud_size;
         self.weather.rain.enabled = effects.rain;
         self.weather.rain.glass_enabled = effects.rain_glass;
         self.weather.rain.surface_beads = effects.rain_surface_beads;
@@ -432,11 +384,6 @@ impl Renderer {
         self.weather.rain.puddle_quality = effects.puddle_quality;
         self.weather.rain.puddle_scatter = effects.puddle_scatter.clamp(0.0, 1.0);
         self.weather.rain.wet_grade = effects.rain_grade.clamp(0.0, 1.0);
-        if cloud_history_changed || !self.clouds_enabled {
-            self.cloud_history_valid = false;
-            self.cloud_history_read_index = 0;
-            self.cloud_temporal_frame_index = 0;
-        }
         let new_legacy_fog_effective = self.weather.fog.legacy_effective();
         let legacy_fog_pipeline_changed = old_legacy_fog_effective != new_legacy_fog_effective;
         self.weather.fog.write_legacy_control(&self.queue);
@@ -576,7 +523,6 @@ impl Renderer {
             || ssr_resources_changed
             || resolved_depth_changed
             || temporal_resources_changed
-            || cloud_resolution_changed
         {
             self.request_scene_rebuild();
         } else {

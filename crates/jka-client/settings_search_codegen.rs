@@ -131,17 +131,7 @@ pub fn generate(manifest: &Path, out: &Path) -> std::io::Result<()> {
         let text = fs::read_to_string(manifest.join(path))?;
         // Shared impl files contain multiple pages. Bound each extraction to
         // the actual page to avoid misleading category/search destinations.
-        let text: &str = if path.ends_with("egui_settings/native_environment.rs") {
-            let clouds = text.find("fn egui_native_clouds(").unwrap();
-            let moon = text.find("fn egui_native_moon(").unwrap();
-            let weather = text.find("fn egui_native_weather(").unwrap();
-            match section {
-                "Clouds" => &text[clouds..moon],
-                "Sun" => &text[moon..weather],
-                "Weather" => &text[weather..],
-                _ => "",
-            }
-        } else if path.ends_with("egui_settings/water.rs") {
+        let text: &str = if path.ends_with("egui_settings/water.rs") {
             let surface = text.find("fn egui_surface(").unwrap();
             let water = text.find("fn egui_water(").unwrap();
             if section == "Surface" { &text[surface..water] } else { &text[water..] }

@@ -63,7 +63,6 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) runtime_celestial: bool,
     /// Blue Water cloud shadows sampled in the world pass (bindings 18..=20 of
     /// group 3) instead of the screen-space scene-light pass and its prepass.
-    pub(in crate::renderer) forward_cloud_shadows: bool,
     /// Reflected water light added to the world's light (bindings 32..=35 of
     /// group 3, water_caustics.slang).
     pub(in crate::renderer) water_caustics: bool,
@@ -113,7 +112,7 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
 
 /// The settings the ubershader reads while drawing. A setting's position is its bit in
 /// `CameraUniform::world_features`.
-pub(in crate::renderer) const WORLD_FEATURES: [&str; 42] = [
+pub(in crate::renderer) const WORLD_FEATURES: [&str; 41] = [
     "ENABLE_PBR", "ENABLE_POM", "PBR_SHARED_MATERIAL_EVAL", "PBR_SHARED_TANGENT_FRAME", "POM_MIP_AWARE",
     "POM_ADAPTIVE_STEPS", "PBR_COMPANION_SAMPLER", "PBR_VERTEX_LIGHTGRID", "ENABLE_POINT_LIGHTS",
     "ENABLE_MAP_LIGHT_SIMULATION", "ENABLE_SOURCE_MAP_WORLD", "ENABLE_VERTEX_DLIGHTS", "ENABLE_AREA_LIGHTS",
@@ -122,7 +121,7 @@ pub(in crate::renderer) const WORLD_FEATURES: [&str; 42] = [
     "ENABLE_JUMP_SHADE", "ENABLE_WEATHER_SURFACE", "ENABLE_CLASSIC_RENDER_FLAGS", "ENABLE_BAKED_SUN_RELIGHT",
     "ENABLE_STATIC_BSP_AO", "ENABLE_PLANAR_DEBUG", "ENABLE_DELUXE", "ENABLE_DELUXE_SPECULAR",
     "ENABLE_SURFACE_DEFORMATION", "ENABLE_DYNAMIC_LIGHT_DEBUG", "ENABLE_SKY_DEBUG", "JK2_LEGACY_COLOR",
-    "ENABLE_STATIC_BSP_AO_ATLAS", "ENABLE_RUNTIME_CELESTIAL", "ENABLE_FORWARD_CLOUD_SHADOWS",
+    "ENABLE_STATIC_BSP_AO_ATLAS", "ENABLE_RUNTIME_CELESTIAL",
     "ENABLE_WATER_CAUSTICS", "ENABLE_TIDEWATER_LIGHTING", "ENABLE_RAY_TRACED_SHADOWS", "ENABLE_CSM_COVERAGE",
     "ENABLE_COMPACT_RAIN", "ENABLE_SEABED",
 ];
@@ -313,7 +312,7 @@ impl MaterialFragmentKey {
                 | MATERIAL_FLAG_VERTEX_LIT | MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_DYNAMIC_RECEIVER | MATERIAL_FLAG_OPAQUE_STAGE;
             keep_w |= MATERIAL_FLAG_BAKED_ADDITIVE;
         }
-        if variant.forward_cloud_shadows || variant.water_caustics {
+        if variant.water_caustics {
             keep |= MATERIAL_FLAG_VERTEX_LIT;
         }
         if variant.map_light_simulation || variant.source_map_world {
@@ -583,7 +582,6 @@ impl WorldShaderVariantKey {
             f64::from(u8::from(self.static_bsp_ao && self.static_bsp_ao_atlas)),
         ));
         constants.push(("ENABLE_RUNTIME_CELESTIAL", f64::from(u8::from(self.runtime_celestial))));
-        constants.push(("ENABLE_FORWARD_CLOUD_SHADOWS", f64::from(u8::from(self.forward_cloud_shadows))));
         constants.push(("ENABLE_WATER_CAUSTICS", f64::from(u8::from(self.water_caustics))));
         constants.push(("ENABLE_SEABED", f64::from(u8::from(self.seabed))));
         // The stock BSP shaders intentionally do not declare the experimental

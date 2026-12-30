@@ -387,7 +387,6 @@ pub mod chat_emoji;
 pub mod unicode_fonts;
 pub mod ui_gamma;
 pub mod ui_slang;
-pub mod portal_depth;
 pub mod post;
 pub mod reflections;
 pub mod render_thread;
@@ -627,7 +626,7 @@ use textures::{
 };
 use uniforms::{
     transient_light_gpu, transient_light_samples, AutoExposureState, AutoExposureUniform,
-    CameraUniform, CloudHistoryKey, CloudLayerSettings, CloudRenderSettings, CloudSunSettings,
+    CameraUniform, CloudLayerSettings, CloudRenderSettings, CloudSunSettings,
     DofUniform, DrawIndexedIndirectArgs, GammaPostUniform, GpuCullRecord, GpuCullSettings,
     GpuPointLight, IrradianceVolumeUniform, LightingSettings, MaterialUniform, PbrSettings,
     PlanarReflectionUniform, PostAaSettings, PostCameraFxSettings, PostCloudShadowSettings,
@@ -734,7 +733,7 @@ use crate::{
         SNOW_SHELL_DRAW_RADIUS, SNOW_SHELL_TESSELLATION,
     },
     ui::{
-        self, CloudRenderResolution, CloudType, ColorLutPreset, CullDebugMode,
+        self, ColorLutPreset, CullDebugMode,
         DlssMode, DlssModel, DofMode, DofQuality, DynamicLightsMode, DynamicShadowsMode, EntityAmbientLightingMode,
         FogMode, FootprintMode, Ghoul2BatchMode, Ghoul2SkinningMode,
         PlanarReflectionDebugMode, PlanarReflectionMode, PuddleQuality, PvsMode, RainIntensity,
@@ -882,9 +881,6 @@ const BEVY_CSM_SHADOW_NORMAL_BIAS: f32 = 1.8;
 const RT_DYNAMIC_TLAS_INSTANCE_BUDGET: usize = 1024;
 const RT_RIGID_BLAS_CACHE_LIMIT: usize = 2048;
 const RT_SKINNED_BLAS_CACHE_LIMIT: usize = 2048;
-/// Side of the cloud march's interleave block: one texel in grid x grid is
-/// marched per frame. Shared by the post uniform and the march viewport.
-const CLOUD_INTERLEAVE_GRID: u32 = 2;
 const FALLBACK_SUN_DIRECTION: [f32; 3] = [-0.38, -0.84, -0.39];
 const FALLBACK_SUN_COLOR: [f32; 3] = [0.57735026, 0.57735026, 0.57735026];
 const FALLBACK_SUN_INTENSITY: f32 = 250.0;
@@ -892,7 +888,6 @@ const PLANAR_AUTHORED_SCALE_DIVISOR: u32 = 1;
 const PLANAR_ENVIRONMENT_SCALE_DIVISOR: u32 = 4;
 const PLANAR_REFLECTION_SLOTS: usize = 4;
 const PLANAR_REFLECTION_HYSTERESIS: f32 = 1.15;
-use crate::cloud_wind;
 
 fn camera_depth_clear() -> f32 {
     0.0
@@ -1634,59 +1629,27 @@ struct Renderer {
     ponlai_hour: f32,
     ponlai_cache_root: std::path::PathBuf,
     ponlai_selection: environment::ponlai_host::Selection,
-    /// Opt-in Blue Water pass-isolation A/B; zero leaves all rendering unchanged.
-    blue_sky_diag: u8,
     blue_water_environment: crate::blue_water_environment::Settings,
-    /// `r_cloudPortalDepth`: 0 off, 1 redraw portal depth, 2 reuse portal pass depth.
-    cloud_portal_depth: u8,
-    /// Portal-camera depth the cloud passes clip against; see `portal_depth.rs`.
-    portal_depth: portal_depth::PortalDepth,
-    blue_water_sky: Option<environment::blue_water_sky::AtmosphereRenderer>,
+    /// 1x1 depth for the post layout's unused depth slot.
+    post_neutral_depth: wgpu::TextureView,
     // Only a completed Ponlai cube may be installed here. No menu option until generation is wired.
     ponlai_cached_sky: Option<environment::ponlai::bsp_display::Display>,
     ponlai_host: Option<environment::ponlai::host::Host>,
     /// Ponlai's environment and key for the relight readers, from the displayed cube.
     ponlai_relight: environment::ponlai_relight::Slot,
     relight_sky: environment::relight_sky::Slot,
+    scene_sky: environment::scene_sky::SceneSky,
+    model_sky_light: environment::model_sky_light::Slot,
     ponlai_shadow_pipelines: Option<environment::ponlai::bsp_shadow::Pipelines>,
     ponlai_shadow_pending: Option<environment::ponlai_host::ShadowPending>,
-    clouds_enabled: bool,
     ponlai_clouds_enabled: bool,
-    cloud_type: CloudType,
-    cloud_quality: f32,
-    cloud_coverage: f32,
-    cloud_height: f32,
-    cloud_thickness: f32,
     weather_wind: crate::ocean::AtmosphericWind,
-    cloud_shadows_enabled: bool,
-    cloud_render_resolution: CloudRenderResolution,
-    cloud_temporal_enabled: bool,
-    cloud_temporal_depth_fix: bool,
-    cloud_shear: f32,
-    cloud_base_variation: f32,
-    cloud_shape_evolution: bool,
-    cloud_terrain_interaction: bool,
-    cloud_empty_skip: bool,
-    cloud_aerial: f32,
-    cloud_sky_ambient_enabled: bool,
-    cloud_history_blend: f32,
-    cloud_motion_reject: f32,
-    cloud_history_depth_reject: bool,
-    cloud_thickness_variation: f32,
-    cloud_size: f32,
-    /// Linear average of the current map's skybox faces, used to tint cloud
-    /// ambient so a desert or night sky does not light clouds cold blue.
-    cloud_sky_average: [f32; 3],
     grass_enabled: bool,
     grass_precompute_enabled: bool,
     grass_mid_lod_enabled: bool,
     grass_front_to_back_enabled: bool,
     contact_shadow_debug: u8,
     ssr_debug: u8,
-    cloud_history_valid: bool,
-    cloud_history_key: Option<CloudHistoryKey>,
-    cloud_history_read_index: usize,
-    cloud_temporal_frame_index: u32,
     reflection_quality: ReflectionQuality,
     reflection_debug_enabled: bool,
     ssr_enabled: bool,
@@ -1920,7 +1883,6 @@ struct Renderer {
     camera_history_valid: bool,
     previous_view_proj: Mat4,
     previous_unjittered_view_proj: Mat4,
-    previous_cloud_view_proj: Mat4,
     previous_camera_position: Vec3,
     taa_frame_index: u32,
     ssao_history_valid: bool,
@@ -2011,7 +1973,7 @@ struct Renderer {
     rt_taa_resources: Option<post::rt_taa::RtTaaResources>,
     post_sampler: wgpu::Sampler,
     post_buffer: wgpu::Buffer,
-    post_bind_groups: [[[[wgpu::BindGroup; 2]; 2]; 2]; 2],
+    post_bind_groups: [[[wgpu::BindGroup; 2]; 2]; 2],
     history_read_index: usize,
     ssao_temporal_layout: wgpu::BindGroupLayout,
     ssao_temporal_pipeline: wgpu::RenderPipeline,

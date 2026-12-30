@@ -18,10 +18,8 @@ pub mod water_query;
 
 use super::{OceanGpu, OceanPvsTileMask, OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
 use blue_water_gpu::{
-    map_environment::MapEnvironment,
     original_surface::SurfaceCamera,
     scene_copy::{SceneCopy, SceneCopyPipelines},
-    sky_environment::{CelestialLight, EnvironmentUniforms},
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, DVec4, Mat4, Vec3};
@@ -760,7 +758,7 @@ const SKY_LIGHT: &[(u32, Kind)] = &[(0, Texture), (1, Uniform), (2, Storage)];
 /// WaterMaterial__depthFull: 0-1 the client sky atlas (tw_client_djk_water),
 /// 2 whale marks compiled out, 15 the pool clip, 16-17 the Ponlai sea's haze
 /// volumes and their composite's parameters (r_tidewaterPonlaiHaze), 18-19 the
-/// Blue Water cloud shadow map and its uniforms (tw_cloud_shadow), 20-24 the shared
+/// neutral cloud shadow map and its uniforms (tw_cloud_shadow), 20-24 the shared
 /// Fluid Ninja wake (tw_ninja_wake: velocity, pressure, flow map, window, host foam),
 /// 25-26 the Ponlai grade (tw_water_grade), 27 the rain impact normal atlas, 28-29 what the
 /// flat water mirrors (blue_water_gpu::under_mirror), 30 the room light (room_light.rs), 31 the planar captures, 32 the
@@ -774,19 +772,11 @@ const WATER: &[(u32, Kind)] = &[
     (25, Uniform), (26, Texture3D), (27, TextureArray), (28, Texture), (29, Texture), (30, Texture),
     (31, TextureArray), (32, Texture), (33, TextureCubeArray), (34, Texture),
 ];
-/// `TwCloudShadow` (blue_water_clouds::CloudShadowUniforms).
+/// `TwCloudShadow`.
 const CLOUD_SHADOW_BYTES: u64 = 64;
 /// `PonlaiSeaHaze` floats (renderer ponlai_relight SEA_HAZE_PARAMS).
 const SEA_HAZE_PARAMS: usize = 108;
 const GROUP0: [u32; 19] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
-
-/// The uniforms of a sky atlas baked from the map's skybox.
-fn write_map_sky(queue: &wgpu::Queue, sky: &MapEnvironment, light: &::blue_water_sky::CelestialLight) {
-    let light = &CelestialLight { direction: light.direction, color: light.color, intensity: light.intensity, night: light.night };
-    queue.write_buffer(&sky.map.uniforms, 0, bytemuck::bytes_of(&EnvironmentUniforms::new(
-        &sky.map.layout, 0, light, light.direction, -light.direction, 0.5,
-    )));
-}
 
 /// A cloud shadow map that shades nothing.
 fn no_cloud_shadow(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Buffer) {
@@ -1026,7 +1016,6 @@ pub(super) struct Pipelines {
     effects: post_effects::PostPipelines,
     /// `r_showtris` ocean wireframe, where the adapter draws lines.
     wireframe: Option<wgpu::RenderPipeline>,
-    environment: MapEnvironment,
     scene_copy: SceneCopyPipelines,
     wake_foam: super::wake_foam::WakeFoamPipeline,
     /// The texels of `Resources::wind_foam`, generated here on the worker.
@@ -1126,13 +1115,12 @@ impl Pipelines {
                 cache: crate::pipeline_cache::get().as_ref(),
             }))
         }).flatten();
-        let environment = MapEnvironment::new(device);
         if let Some(error) = futures_lite::future::block_on(scope.pop()) {
             return Err(format!("Tidewater pipelines: {error}"));
         }
         Ok(Self {
             format, samples, group0, init, conjugate, copy_h0, rows, columns, mips_a, mips_b, foam, query, sky_light,
-            foam_mip, foam_mip_layout, water, water_vs, water_pipeline_layout, water_layout, draw_layout, underwater, lighting, effects, wireframe, environment,
+            foam_mip, foam_mip_layout, water, water_vs, water_pipeline_layout, water_layout, draw_layout, underwater, lighting, effects, wireframe,
             scene_copy: SceneCopyPipelines::with_mirror(device, samples, format),
             wake_foam: super::wake_foam::WakeFoamPipeline::new(device),
             wind_foam: blue_water_core::foam_texture::FoamTexture::generate(),
@@ -1846,7 +1834,6 @@ pub(super) struct TidewaterRenderer {
     sea_offset: [f32; 2],
     time: f32,
     foam_baked: bool,
-    faces: Option<[wgpu::TextureView; 6]>,
     /// Sky atlas the material groups were built against.
     environment_view: Option<wgpu::TextureView>,
     /// Sky block matching `environment_view` (WP14 haze sky radiance).
@@ -1863,14 +1850,12 @@ pub(super) struct TidewaterRenderer {
     sea_haze_params: wgpu::Buffer,
     /// The Ponlai grade bound in the materials (`OceanGpu::water_grade`).
     grade: blue_water_gpu::water_grade::WaterGrade,
-    /// The cloud shadow map and uniforms bound in the materials and the haze
-    /// (the stand-in, all zero = no shade, while there are no cloud shadows), and the stand-in.
+    /// The cloud shadow the materials and the haze bind: all zero, no shade. No sky casts one.
     cloud: (wgpu::TextureView, wgpu::Buffer),
-    neutral_cloud: (wgpu::TextureView, wgpu::Buffer),
     /// Bound while a pool has no cubemap.
     no_cubemap: wgpu::TextureView,
     /// The shared wake window (cg_waterwake), its inputs, and the views and pool bound
-    /// in the materials (`cloud`'s stand-ins elsewhere).
+    /// in the materials (`cloud`'s elsewhere).
     ninja: super::ninja_lake::NinjaLake,
     ninja_assets: Option<super::lakes::NinjaLakeAssets>,
     ninja_assets_failed: bool,
@@ -1927,8 +1912,6 @@ impl TidewaterRenderer {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, pipelines: Pipelines, key: (u32, u32, u32, wgpu::TextureFormat)) -> Self {
         let cdlod = cdlod::Cdlod::new(cdlod::CdlodConfig::ocean());
         let res = Resources::new(device, queue, &pipelines, &cdlod);
-        // Stand-in ambient until map faces or the native sky arrive, as the lakes.
-        pipelines.environment.stand_in(queue);
         let buffer = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label), size, usage, mapped_at_creation: false,
         });
@@ -1945,7 +1928,6 @@ impl TidewaterRenderer {
             format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
         }).create_view(&Default::default());
         let sea_haze_params = buffer("Tidewater sea haze params", (SEA_HAZE_PARAMS * 4) as u64, uniform);
-        let neutral_cloud = no_cloud_shadow(device);
         let wake_foam = pipelines.wake_foam.clone();
         Self {
             scene: SceneCopy::with_pipelines(device, key.0, key.1, pipelines.scene_copy.clone()),
@@ -1981,7 +1963,6 @@ impl TidewaterRenderer {
             sea_offset: [0.0; 2],
             time: 0.0,
             foam_baked: false,
-            faces: None,
             environment_view: None,
             environment_uniforms: None,
             sky_light: None,
@@ -1991,8 +1972,7 @@ impl TidewaterRenderer {
             sea_haze_dummy,
             sea_haze_params,
             grade: blue_water_gpu::water_grade::WaterGrade::new(device),
-            cloud: neutral_cloud.clone(),
-            neutral_cloud,
+            cloud: no_cloud_shadow(device),
             no_cubemap: blue_water_gpu::lakes::empty_cubemap(device),
             ninja: super::ninja_lake::NinjaLake::new(device, wake_foam),
             ninja_assets: None,
@@ -2179,7 +2159,7 @@ impl TidewaterRenderer {
     fn material_group(&self, device: &wgpu::Device, environment: (&wgpu::TextureView, &wgpu::Buffer), clip: &wgpu::Buffer, material: &wgpu::Buffer, haze: &wgpu::TextureView, ninja: Option<&NinjaViews>, room: Option<&super::room_light::RoomLight>, map_environment: Option<&wgpu::TextureView>, cubemap: Option<&super::PoolCubemap>) -> wgpu::BindGroup {
         use wgpu::BindingResource::TextureView as V;
         let r = &self.res;
-        let off = &self.neutral_cloud.0;
+        let off = &self.cloud.0;
         let wake = |i: usize| V(ninja.map_or(off, |n| &n.0[i]));
         group(device, "Tidewater water", &self.pipelines.water_layout, &[
             V(environment.0), environment.1.as_entire_binding(),
@@ -2400,12 +2380,12 @@ impl OceanGpu {
     /// `ensure_original_surface` finds them by their job key once that target is live.
     pub fn request_pipelines(
         &self, jobs: &mut crate::pipeline_jobs::PipelineJobManager, device: &wgpu::Device, queue: &wgpu::Queue,
-        target: (u32, u32, u32, wgpu::TextureFormat), sky_faces: Option<[&wgpu::TextureView; 6]>,
+        target: (u32, u32, u32, wgpu::TextureFormat),
     ) {
         let (_, _, samples, format) = target;
         let config = (samples, format);
         match self.settings.backend {
-            2 => self.request_original_surface(jobs, device, queue, target, sky_faces),
+            2 => self.request_original_surface(jobs, device, queue, target),
             3 => self.request_lakes(jobs, device, queue, config),
             4 if !self.tidewater_ready(config) && self.tidewater_failed != Some(config) => {
                 let key = crate::pipeline_jobs::PipelineJobKey::new(JOB_FAMILY, 0, crate::pipeline_jobs::hash_config(&config));
@@ -2518,10 +2498,7 @@ impl OceanGpu {
         frame: u32,
         pvs: &[Option<OceanPvsTileMask>; OCEAN_MAX_SURFACES],
         sky_pvs_mask: super::OceanSlotMask,
-        sky_faces: Option<[&wgpu::TextureView; 6]>,
-        sky: Option<&::blue_water_sky::EnvironmentMap>,
-        sky_light: Option<::blue_water_sky::CelestialLight>,
-        cloud: Option<&::blue_water_clouds::CloudShadow>,
+        sky: super::SkyInput<'_>,
         seconds: f32,
         planar: Option<super::PlanarCaptures<'_>>,
         camera_water_surface: f32,
@@ -2543,9 +2520,6 @@ impl OceanGpu {
         // r_tidewaterShoreFullSea: the surf shading over the whole pool (frame.shoreFullSea).
         let full_sea = self.settings.tidewater.shore_break_on() && self.settings.tidewater.shore_strength > 0.0
             && self.settings.tidewater.shore_full_sea;
-        let sunless = self.room_lights.active();
-        // No sun on this map: nor a native sky's, which it does not show.
-        let (sky, sky_light) = if sunless { (None, None) } else { (sky, sky_light) };
         let Some(r) = self.tidewater.as_mut() else { return };
         // Selection ranges and shader morph thresholds must change together.
         // Not a new FFT or pipeline; the small node grid only when its cell count changes.
@@ -2588,28 +2562,9 @@ impl OceanGpu {
             rebuild = true;
         }
         rebuild |= r.scene.set_mirror_divisor(device, reflections.divisor());
-        // Sky: Ponlai / Blue Water atlas when live, else the map's skybox baked
-        // into the fallback atlas (as the lakes).
-        let faces = sky_faces.map(|f| f.map(Clone::clone));
-        if r.faces != faces {
-            match sky_faces {
-                Some(faces) => r.pipelines.environment.bake(device, encoder, faces),
-                None => r.pipelines.environment.stand_in(queue),
-            }
-            r.faces = faces;
-        }
-        let fallback = &r.pipelines.environment;
-        let mut map_light = self.environment.sun_light();
-        if sunless { map_light.intensity = 0.0; }
-        let (sun_dir, sun_tint, intensity, night) = {
-            let light = sky_light.unwrap_or(map_light);
-            (light.direction.to_array(), light.color.to_array(), light.intensity, light.night)
-        };
-        write_map_sky(queue, fallback, &::blue_water_sky::CelestialLight { direction: Vec3::from_array(sun_dir), color: Vec3::from_array(sun_tint), ..map_light });
-        let (environment_view, environment_uniforms) = sky.map_or(
-            (&fallback.map.view, &fallback.map.uniforms),
-            |s| (&s.view, &s.uniforms),
-        );
+        let light = sky.light;
+        let (sun_dir, sun_tint, intensity, night) = (light.direction.to_array(), light.color.to_array(), light.intensity, light.night);
+        let (environment_view, environment_uniforms) = (&sky.environment.view, &sky.environment.uniforms);
         if rebuild || r.environment_view.as_ref() != Some(environment_view) {
             for slot in r.slots.iter_mut().flatten() {
                 slot.material = None;
@@ -2634,14 +2589,6 @@ impl OceanGpu {
                 slot.material = None;
             }
             r.grade = self.water_grade.clone();
-        }
-        // Cloud shadows on the sea and in its haze: the map the world and the other waters read.
-        let cloud = cloud.map_or_else(|| r.neutral_cloud.clone(), |c| (c.view.clone(), c.uniforms.clone()));
-        if r.cloud != cloud {
-            for slot in r.slots.iter_mut().flatten() {
-                slot.material = None;
-            }
-            r.cloud = cloud;
         }
         if r.room_revision != self.room_lights.revision {
             for slot in r.slots.iter_mut().flatten() {
@@ -2774,7 +2721,7 @@ impl OceanGpu {
             f.night = f32::from(night);
             f.sun_color = sun_tint.map(|c| c * intensity);
             f.env_intensity = 1.0;
-            let sky_atlas_valid = f32::from(sky.is_some() || sky_faces.is_some());
+            let sky_atlas_valid = f32::from(sky.shown);
             let ambient = self.environment.sky_ambient;
             let room = self.room_lights.get(index);
             // The composites light the whole view with one value: the light over the camera.
@@ -3119,7 +3066,7 @@ impl OceanGpu {
             wave_height: TidewaterSettings::reference_waves().height * controls.wave_scale() as f32,
             bounds: r.slots[index].as_ref().filter(|slot| !slot.horizon)
                 .map(|_| [surface.minimum[0], surface.minimum[1], surface.maximum[0], surface.maximum[1]].map(|v| v / OCEAN_UNITS_PER_METER)),
-            room_light: sunless,
+            room_light: self.room_lights.active(),
             eye: [position[0], position[2]],
             seconds: f64::from(seconds),
         });

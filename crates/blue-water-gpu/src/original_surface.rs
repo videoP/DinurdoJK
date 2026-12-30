@@ -1053,11 +1053,7 @@ pub struct OriginalSurfaceBindings {
     pub material_group: wgpu::BindGroup,
     pub environment_group: wgpu::BindGroup,
     pub(crate) camera: wgpu::Buffer,
-    camera_aux: CameraAux,
-    current_aerial: Option<wgpu::TextureView>,
-    current_cloud: Option<wgpu::TextureView>,
     current_scene: Option<(wgpu::TextureView, wgpu::TextureView)>,
-    neutral_cloud: (wgpu::TextureView, wgpu::Sampler, wgpu::Buffer),
     surface: wgpu::Buffer,
     hybrid_swell: wgpu::Buffer,
     environment: wgpu::Buffer,
@@ -1082,17 +1078,6 @@ pub struct OriginalSurfaceBindings {
     pub surface_bytes: usize,
 }
 
-struct CameraAux {
-    shadows: wgpu::Buffer,
-    motion: wgpu::Buffer,
-    occluder: wgpu::Buffer,
-    occluder_uniform: wgpu::Buffer,
-    shadow_array: wgpu::TextureView,
-    shadow_wide: wgpu::TextureView,
-    shadow_sampler: wgpu::Sampler,
-    aerial: wgpu::TextureView,
-    aerial_sampler: wgpu::Sampler,
-}
 impl OriginalSurfaceBindings {
     pub fn new(
         device: &wgpu::Device,
@@ -1368,25 +1353,7 @@ impl OriginalSurfaceBindings {
             material_group,
             environment_group,
             camera,
-            camera_aux: CameraAux {
-                shadows,
-                motion,
-                occluder,
-                occluder_uniform,
-                shadow_array,
-                shadow_wide,
-                shadow_sampler,
-                aerial,
-                aerial_sampler,
-            },
-            current_aerial: None,
-            current_cloud: None,
             current_scene: None,
-            neutral_cloud: (
-                cloud_view.clone(),
-                cloud_sampler.clone(),
-                cloud_uniform.clone(),
-            ),
             surface,
             hybrid_swell,
             environment,
@@ -1565,53 +1532,6 @@ impl OriginalSurfaceBindings {
     }
     pub fn wake_generation(&self) -> u64 { self.wake_generation }
 
-    /// Bind the original atmosphere's froxels and cloud shadow resources, restoring clear air when absent.
-    pub fn set_atmosphere_resources(
-        &mut self,
-        device: &wgpu::Device,
-        pipeline: &OriginalSurfacePipeline,
-        aerial: Option<(&wgpu::TextureView, &wgpu::Sampler)>,
-        cloud: Option<(&wgpu::TextureView, &wgpu::Sampler, &wgpu::Buffer)>,
-        color: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-    ) {
-        let next_aerial = aerial.map(|(view, _)| view.clone());
-        if self.current_aerial != next_aerial {
-            let aux = &self.camera_aux;
-            let (view, sampler) = aerial.unwrap_or((&aux.aerial, &aux.aerial_sampler));
-            self.camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Blue Water live atmosphere camera"),
-                layout: &pipeline.camera_layout,
-                entries: &[
-                    entry_buffer(0, &self.camera),
-                    entry_buffer(1, &aux.shadows),
-                    entry_texture(2, &aux.shadow_array),
-                    entry_texture(3, &aux.shadow_wide),
-                    entry_sampler(4, &aux.shadow_sampler),
-                    entry_buffer(5, &aux.motion),
-                    entry_texture(6, view),
-                    entry_sampler(7, sampler),
-                    entry_buffer(8, &aux.occluder),
-                    entry_buffer(9, &aux.occluder_uniform),
-                ],
-            });
-            self.current_aerial = next_aerial;
-        }
-        let next_cloud = cloud.map(|(view, _, _)| view.clone());
-        if self.current_cloud != next_cloud {
-            let (view, sampler, uniform) = cloud.unwrap_or((
-                &self.neutral_cloud.0,
-                &self.neutral_cloud.1,
-                &self.neutral_cloud.2,
-            ));
-            self.cloud_view = view.clone();
-            self.cloud_sampler = sampler.clone();
-            self.cloud_uniform = uniform.clone();
-            self.current_scene = None;
-            self.set_scene(device, pipeline, color, depth);
-            self.current_cloud = next_cloud;
-        }
-    }
     /// Boundary uniform for optional external height-probe implementations.
     pub fn boundary_buffer(&self) -> &wgpu::Buffer { &self.boundary }
 

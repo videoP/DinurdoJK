@@ -14,7 +14,7 @@ pub(in crate::renderer) enum SkySource<'a> {
     /// Uniform radiance, e.g. the map's q3map2 sky surfacelight.
     Uniform(u64, [f32; 3]),
     /// Snapshot of the native relighting atmosphere, not the displayed BSP sky.
-    Atmosphere(u64, &'a ::blue_water_sky::environment::EnvironmentMap),
+    Atmosphere(u64, &'a ::blue_water_gpu::sky_environment::EnvironmentMap),
 }
 
 pub(in crate::renderer) struct SkyBake {

@@ -40,7 +40,7 @@ struct Composition {
 pub(in crate::renderer) struct SkyInputs<'a> {
     pub normals: &'a [GpuImage],
     pub transport: &'a [GpuImage],
-    pub environment: Option<&'a ::blue_water_sky::environment::EnvironmentMap>,
+    pub environment: Option<&'a ::blue_water_gpu::sky_environment::EnvironmentMap>,
     pub moon: Option<([f32; 3], f32)>,
     pub vanilla_toward_sun: Option<[f32; 3]>,
 }
@@ -237,7 +237,7 @@ impl VertexSkyGpu {
 
     fn dispatch(
         &self, device: &wgpu::Device, queue: &wgpu::Queue, vertices: &wgpu::Buffer,
-        environment: Option<&::blue_water_sky::environment::EnvironmentMap>,
+        environment: Option<&::blue_water_gpu::sky_environment::EnvironmentMap>,
         fallback: (&GpuImage, &wgpu::Sampler, &wgpu::Buffer), map_grade: &blue_water_gpu::water_grade::WaterGrade,
         moon: Option<([f32; 3], f32)>, vanilla_toward_sun: Option<[f32; 3]>,
         active: bool, strength: f32, isolate_sky: bool, receiver_offset: u32, gain: [f32; 4], relight: VertexRelight,
@@ -690,8 +690,8 @@ impl LightmapCache {
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         vertex_buffer: &wgpu::Buffer, original: &[crate::renderer::GpuVertex],
         samples: &[super::lightmap_sun::VertexSkySample], shares: &[(u32, u8)], generation: u64,
-        sky: Option<(Option<&::blue_water_sky::environment::EnvironmentMap>, Option<([f32; 3], f32)>, Option<[f32; 3]>, f32, bool, [f32; 4])>,
-        environment: Option<&::blue_water_sky::environment::EnvironmentMap>,
+        sky: Option<(Option<&::blue_water_gpu::sky_environment::EnvironmentMap>, Option<([f32; 3], f32)>, Option<[f32; 3]>, f32, bool, [f32; 4])>,
+        environment: Option<&::blue_water_gpu::sky_environment::EnvironmentMap>,
         _debug_alpha_one: bool,
         relight: VertexRelight,
     ) {
@@ -767,7 +767,7 @@ impl LightmapCache {
     fn reapply_vertex_sky(
         &self, device: &wgpu::Device, queue: &wgpu::Queue,
         vertices: &wgpu::Buffer,
-        environment: Option<&::blue_water_sky::environment::EnvironmentMap>,
+        environment: Option<&::blue_water_gpu::sky_environment::EnvironmentMap>,
     ) {
         if let Some(state) = &self.vertex_sky {
             state.dispatch(device, queue, vertices, environment,
@@ -781,7 +781,7 @@ impl LightmapCache {
     fn reapply_inline_vertex_sky(
         &self, device: &wgpu::Device, queue: &wgpu::Queue,
         vertices: &wgpu::Buffer,
-        environment: Option<&::blue_water_sky::environment::EnvironmentMap>,
+        environment: Option<&::blue_water_gpu::sky_environment::EnvironmentMap>,
     ) {
         if let Some(state) = self.vertex_sky.as_ref().filter(|state| state.active) {
             state.dispatch(device, queue, vertices, environment,

@@ -27,7 +27,7 @@ fn placement(section:VideoSection,label:&str,cvar:&str)->Placement {
     match section {
         Sun if label != "Sky mode" => Timeline(Track::Sky),
         Display if matches!(key.as_str(),"r_backend"|"r_gpuadapter"|"r_fullscreen"|"r_mode"|"r_swapinterval"|"r_maxframelatency")=>Skip,
-        EnvironmentQuality if label=="Cloud coverage" || matches!(key.as_str(),"r_cloudcoverage"|"r_ponlaicloudcover")=>Timeline(Track::Sky),
+        EnvironmentQuality if label=="Cloud coverage" || key=="r_ponlaicloudcover"=>Timeline(Track::Sky),
         Lighting if matches!(key.as_str(),"r_relightambient"|"r_sunlighting"|"r_sunshadowstrength")=>Timeline(Track::Lighting),
         Water|BlueWater if matches!(label,"Wave height"|"Swell direction"|"Peak wavelength (m)"|"Choppiness"|"Foam gain"|"Spectrum wind speed")=>Timeline(Track::Ocean),
         Color if key.starts_with("r_color") || matches!(key.as_str(),"r_gamma"|"r_tonemap"|"r_autoexposure")=>Timeline(Track::Grade),
@@ -140,7 +140,7 @@ impl App {
         rows.status(Id::None, "Changes", "Whether the profile file matches the current Studio graphics.",
             if unsaved { "Unsaved changes" } else { "Saved" }, if unsaved { Tone::Warning } else { Tone::Dim });
         rows.action(StudioId::HighQuality, "Studio defaults",
-            "Up to 8× MSAA, 16× anisotropic filtering, high model detail, shadows and reflections, and full-resolution clouds. Keeps your sky, grading and HUD. Changes auto-save when switching profiles or leaving Studio.",
+            "Up to 8× MSAA, 16× anisotropic filtering, high model detail, shadows and reflections. Keeps your sky, grading and HUD. Changes auto-save when switching profiles or leaving Studio.",
             "High quality", false, true);
         rows.buttons("Match gameplay copies your gameplay renderer settings (not saved until you Save). \
             Save writes the current Studio graphics to the selected profile.",

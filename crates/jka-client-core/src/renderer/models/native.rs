@@ -14,7 +14,7 @@ const CAMERA: &[u32] = &[0,1,2,3,4];
 /// Group 1: the per-texture material. Shared model lighting is group 4.
 const MATERIAL: &[u32] = &[0,1,2,3,4];
 /// Group 4: shared model lighting (model_lighting_resources.slang, tidewater_receiver.slang).
-const LIGHTING: &[u32] = &[4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32];
+const LIGHTING: &[u32] = &[4,5,6,7,8,9,10,11,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32];
 /// A group the pipeline layout leaves empty so the lighting group keeps index 4.
 const NONE: &[u32] = &[];
 const BONES: &[u32] = &[0,1];

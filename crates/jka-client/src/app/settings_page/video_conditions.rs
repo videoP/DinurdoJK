@@ -24,14 +24,12 @@ fn reset_env(row: usize) -> VideoId {
     VideoId::Reset(R::Environment(row))
 }
 
-const GENUS: [&str; 8] = ["Automatic weather", "Cumulus", "Stratus", "Cumulonimbus", "Stratocumulus", "Nimbostratus", "Altocumulus", "Altostratus"];
-const HIGH_GENUS: [&str; 4] = ["Automatic", "Cirrus", "Cirrostratus", "Cirrocumulus"];
 
 /// The cloudy conditions need the clouds that draw them; Storm brings its thunder.
 fn pick_condition(app: &mut App, value: Value) {
     let Value::Index(k) = value else { return };
     let k = k.min(6) as u8;
-    if PONLAI_CLOUDY.contains(&k) && app.video.cloud_model() != 2 {
+    if PONLAI_CLOUDY.contains(&k) && !app.video.ponlai_clouds {
         app.set_cv("r_clouds", "2");
     }
     app.set_cv("r_thunderstorm", if k == 5 { "1" } else { "0" });
@@ -46,11 +44,11 @@ impl App {
 
     /// Conditions drive the Ponlai sky and Ponlai clouds; nothing else reads them.
     fn conditions_apply(&self) -> bool {
-        self.ponlai_sky_drawn() || (self.video.fast_sky == 0 && self.video.cloud_model() == 2)
+        self.ponlai_sky_drawn() || (self.video.fast_sky == 0 && self.video.ponlai_clouds)
     }
 
     fn shown_condition(&self) -> u8 {
-        effective_ponlai_weather(self.video.blue_water_environment.ponlai_weather, self.video.cloud_model() == 0)
+        effective_ponlai_weather(self.video.blue_water_environment.ponlai_weather, !self.video.ponlai_clouds)
     }
 
     /// The rain the conditions bring while the Weather type is Match conditions.
@@ -94,11 +92,7 @@ impl App {
 
     /// Cloud and haze shaping of the current sky.
     pub(super) fn condition_tuning_rows(&self, rows: &mut Rows) {
-        match self.video.cloud_model() {
-            1 => self.blue_cloud_rows(rows),
-            2 => self.ponlai_cloud_rows(rows),
-            _ => {}
-        }
+        if self.video.ponlai_clouds { self.ponlai_cloud_rows(rows); }
         self.haze_rows(rows);
     }
 
@@ -216,40 +210,4 @@ impl App {
         tune!("Haze width scale", "Width of the haze's ground layer (sky.weather.widthScale).", "r_ponlaiHazeWidthScale", width_scale, 0.2, 5.0, 0.01, true);
     }
 
-    fn blue_cloud_rows(&self, rows: &mut Rows) {
-        let s = &self.video.blue_water_environment;
-        let e = Sky::default();
-        rows.section("Blue Water clouds");
-        rows.note("Heights are metres above the map's main sea plane.", Tone::Faint);
-        let v = &self.video;
-        let d = VideoSettings::default();
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_cloud_coverage(n) }),
-            "Cloud coverage",
-            "Fraction of sky filled with clouds. During Relight map, coverage also softens and weakens replacement sunlight and progressively removes the old baked direct sun. Static penumbrae require CSM.",
-            "", v.cloud_coverage, 0.0, 1.0, 0.01);
-        rows.display_last(&percent(v.cloud_coverage));
-        rows.reset_by(&percent(d.cloud_coverage), reset_env(u::ENV_ROW_CLOUD_COVERAGE));
-        rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_sky_environment(|s| s.genus = k.min(GENUS.len() - 1) as u8) }),
-            "Native cloud type", "Cloud genus of the main deck. Automatic uses Cumulus in fair weather and starts blending toward a deck above 66% cover.",
-            "", &GENUS, usize::from(s.genus).min(GENUS.len() - 1));
-        rows.set_default(Some(Value::Index(usize::from(e.genus))));
-        macro_rules! cloud {
-            ($label:literal, $help:literal, $field:ident, $lo:expr, $hi:expr, $step:expr) => {
-                rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.$field = n) }),
-                    $label, $help, "", s.$field, $lo, $hi, $step);
-                rows.set_default(Some(Value::Number(e.$field)));
-            };
-        }
-        cloud!("Cloud base (m)", "Height of the deck's base. Metres above the main sea plane.", altitude, -1000.0, 15000.0, 10.0);
-        cloud!("Cloud thickness (m)", "Vertical extent of the deck. In metres.", thickness, 50.0, 12000.0, 10.0);
-        cloud!("Horizon coverage", "Cloud cover toward the horizon.", horizon, 0.0, 1.0, 0.01);
-        cloud!("Cloud ambient light", "Ambient light inside the clouds.", ambient, 0.0, 3.0, 0.01);
-        cloud!("Cloud base shadow", "Darkening of the deck's underside.", base_shadow, 0.0, 1.0, 0.01);
-        rows.choice(act(|app, value| if let Value::Index(k) = value { app.edit_sky_environment(|s| s.high_genus = k.min(3) as u8) }),
-            "High clouds", "Genus of the high cloud layer. Automatic picks it from the weather state.",
-            "", &HIGH_GENUS, usize::from(s.high_genus.min(3)));
-        rows.set_default(Some(Value::Index(usize::from(e.high_genus.min(3)))));
-        cloud!("High cloud amount", "Cover of the high cloud layer.", high_amount, 0.0, 1.0, 0.01);
-        cloud!("High cloud altitude (m)", "Height of the high cloud layer. In metres.", high_altitude, 2000.0, 20000.0, 10.0);
-    }
 }

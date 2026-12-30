@@ -61,7 +61,6 @@ const STUDIO_HIGH: &[(&str, &str)] = &[
     ("r_characterShadowMapSize", "512"),
     ("r_characterShadowBlurQuality", "2"),
     ("r_reflectionQuality", "high"),
-    ("r_cloudRenderResolution", "full"),
 ];
 
 fn studio_msaa(supported: &[u32], limit: u32) -> u32 {

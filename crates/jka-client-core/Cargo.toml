@@ -8,10 +8,7 @@ publish.workspace = true
 [dependencies]
 blue-water-core = { path = "../blue-water-core" }
 blue-water-gpu = { path = "../blue-water-gpu" }
-blue-water-render = { path = "../blue-water-render" }
 blue-water-fx = { path = "../blue-water-fx" }
-blue-water-clouds = { path = "../blue-water-clouds" }
-blue-water-sky = { path = "../blue-water-sky" }
 bytemuck = { version = "=1.25.2", features = ["derive", "min_const_generics"] }
 futures-lite = "=2.6.1"
 fastnoise-lite = "=1.1.1"

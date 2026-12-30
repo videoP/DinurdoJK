@@ -87,8 +87,7 @@ fn profile_definition(def: &super::commands::registry::CvarDefinition) -> bool {
         || name.starts_with("r_cloud")
         || name.starts_with("r_blueSky")
         || name.starts_with("r_ponlai")
-        || name.starts_with("r_aurora")
-        || matches!(name, "r_blueCloudQuality" | "r_blueCloudImpostors"))
+        || name.starts_with("r_aurora"))
         && def.runtime.entry.latch == crate::console::LatchScope::None
         && def.config.archive.is_some()
         && def.config.load_video.is_some()

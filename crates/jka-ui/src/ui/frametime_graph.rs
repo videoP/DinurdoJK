@@ -52,8 +52,8 @@ pub struct SceneOverdraw {
 }
 
 /// Named GPU passes shown in the renderer card, in `gpu` array order.
-pub const GPU_PASS_LABELS: [&str; 11] = [
-    "WORLD", "DEPTH", "HIZ", "CULL", "CLUSTER", "POST", "UI", "FFT", "OCEAN", "CLOUDS", "BW CLOUDS",
+pub const GPU_PASS_LABELS: [&str; 10] = [
+    "WORLD", "DEPTH", "HIZ", "CULL", "CLUSTER", "POST", "UI", "FFT", "OCEAN", "PONLAI SKY",
 ];
 
 /// Time columns for the graph strip at this viewport: two pixels each, so a
@@ -72,7 +72,7 @@ pub fn build_frame_time_graph_vertices(
     gpu_buckets: &[f32],
     width: u32,
     height: u32,
-    gpu: Option<[Option<f32>; 11]>,
+    gpu: Option<[Option<f32>; 10]>,
     summary: FrameGraphSummary,
 ) {
     out.clear();
@@ -193,7 +193,7 @@ fn graph_strip(
 
 }
 
-fn renderer_card(p: &mut Painter, r: Bounds, gpu: Option<[Option<f32>; 11]>, sm: &FrameGraphSummary) {
+fn renderer_card(p: &mut Painter, r: Bounds, gpu: Option<[Option<f32>; 10]>, sm: &FrameGraphSummary) {
     let s = p.scale;
     card_fit(p, r, |p, b| {
         let c = p.c;

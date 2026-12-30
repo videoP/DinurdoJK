@@ -1,7 +1,4 @@
 //! environment implementation modules.
-pub mod blue_water_sky;
-pub mod blue_water_slang;
-pub mod blue_water_exposure;
 pub mod clouds;
 pub mod fog;
 pub mod snow;
@@ -10,15 +7,13 @@ pub mod underwater;
 pub mod water;
 pub mod weather;
 
-pub mod blue_water_air;
-
-pub mod blue_water_scene;
-
 // Native Ponlai port foundation; not selected by the runtime until integration is complete.
 pub mod ponlai;
 pub mod ponlai_host;
 pub mod ponlai_relight;
 pub mod relight_sky;
+pub mod scene_sky;
+pub mod model_sky_light;
 pub mod ponlai_map_grade;
 
 /// Unnormalized world ray for a reverse-Z clip position (x, y, 0, w).

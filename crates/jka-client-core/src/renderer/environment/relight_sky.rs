@@ -2,7 +2,7 @@
 //! Vanilla supplies a small, authored upper-hemisphere atlas with the same
 //! ABI as the atmospheric readers. Its geometry visibility remains in the
 //! existing independent sky-openness bake.
-use blue_water_sky::{CelestialLight, CubeUvLayout, EnvironmentMap, EnvironmentUniforms};
+use blue_water_gpu::sky_environment::{CelestialLight, CubeUvLayout, EnvironmentMap, EnvironmentUniforms};
 use glam::Vec3;
 use crate::{pipeline_jobs::hash_config, renderer::Renderer};
 
@@ -12,9 +12,6 @@ pub(in crate::renderer) struct Slot {
     key: u64,
     backend: u8,
     light: Option<CelestialLight>,
-    /// Engine-space upward diffuse irradiance for the analytic Vanilla model cube.
-    vanilla_rgb: [f32; 3],
-    model_key: u64,
     direct_key: Option<[u32; 6]>,
     tint_pipeline: Option<wgpu::ComputePipeline>,
 }
@@ -23,7 +20,7 @@ impl Slot {
     pub(in crate::renderer) fn environment(&self) -> Option<&EnvironmentMap> { self.map.as_ref().filter(|_| self.key != 0) }
     pub(in crate::renderer) fn light(&self) -> Option<CelestialLight> { self.light.filter(|_| self.key != 0) }
     pub(in crate::renderer) fn current(&self, key: u64) -> bool { key != 0 && self.key == key && self.map.is_some() }
-    fn clear(&mut self) { self.map = None; self.key = 0; self.light = None; self.model_key = 0; }
+    fn clear(&mut self) { self.map = None; self.key = 0; self.light = None; }
     fn map(&mut self, device: &wgpu::Device, layout: CubeUvLayout) -> &mut EnvironmentMap {
         if self.map.as_ref().is_none_or(|m| m.layout != layout) {
             self.map = Some(EnvironmentMap::new(device, layout));
@@ -126,7 +123,7 @@ impl Renderer {
             return Some(hash_config(&(0x56414e494c4c4153u64, world.remap_asset_hash, rgb.map(f32::to_bits),
                 sun.direction.map(|v| (v * 200.0).round() as i32), sun.color.map(f32::to_bits), sun.intensity.to_bits())).max(1));
         }
-        let base = self.native_relight_environment_key()?;
+        let base = self.ponlai_relight_environment_key()?;
         if base == 0 || !self.uses_resolved_sky_slot() { return Some(base); }
         let color = self.relit_native_sky_tint().map(|c| c.map(f32::to_bits));
         let solar = (self.relight_sun_color_mode != 0).then(|| self.relit_sun().color.map(f32::to_bits));
@@ -176,22 +173,20 @@ impl Renderer {
             map.generation += 1;
             let uniforms = EnvironmentUniforms::new(&layout, map.generation, &light, toward, Vec3::Y, 0.0);
             self.queue.write_buffer(&map.uniforms, 0, bytemuck::bytes_of(&uniforms));
-            slot.key = key; slot.light = Some(light); slot.vanilla_rgb = rgb;
+            slot.key = key; slot.light = Some(light);
             return;
         }
-        let Some(base_key) = self.native_relight_environment_key() else { return; };
-        if !self.native_relight_environment_current(base_key) { return; }
+        let Some(base_key) = self.ponlai_relight_environment_key() else { return; };
+        if !self.ponlai_relight.current(base_key) { return; }
         let color = self.relit_native_sky_tint();
-        let mut light = match self.native_relight_sky_light() { Some(light) => light, None => return };
+        let mut light = match self.ponlai_relight.light() { Some(light) => light, None => return };
         if !light.night { light.color = Vec3::from_array(sun.color); }
         light.intensity *= self.relight_weather_fraction();
         let solar_dir = -Vec3::from_array(self.active_sun().direction);
         let moon_dir = self.blue_water_moon_toward().unwrap_or(Vec3::Y);
         let phase = self.blue_water_environment.moon_phase;
         // Field borrows: the source atlas stays owned by its display backend.
-        let source = if self.sky_backend == 2 { self.ponlai_relight.environment() }
-            else { self.blue_water_sky.as_ref().map(|a| a.sky.environment()) };
-        let Some(source) = source else { return; };
+        let Some(source) = self.ponlai_relight.environment() else { return; };
         let slot = &mut self.relight_sky;
         let layout = source.layout;
         slot.map(&self.device, layout);
@@ -229,32 +224,5 @@ impl Renderer {
         self.queue.write_buffer(&map.uniforms, 0, bytemuck::bytes_of(&uniforms));
         self.queue.submit([encoder.finish()]);
         slot.key = key; slot.light = Some(light);
-    }
-
-    /// The native model sky pass normally fills this ambient cube. Vanilla
-    /// can fill the same eight vectors analytically without an atmosphere or
-    /// GPU dispatch. Preserve the existing model gain/room-protection contract.
-    pub(in crate::renderer) fn sync_vanilla_model_sky(&mut self) {
-        if self.sky_backend != 0 || !self.sun_override || self.sky_world_lighting_strength <= 0.0 { return; }
-        let Some(light) = self.relight_sky.light() else { return; };
-        let slot = &mut self.relight_sky;
-        let strength = self.sky_world_lighting_strength;
-        let key = hash_config(&(slot.key, strength.to_bits(), self.sky_world_light_isolation, self.sky_world_gain_mode)).max(1);
-        let models = &mut self.dynamic_model_renderer;
-        if !models.sky_world_live || slot.model_key != key {
-            let rgb = slot.vanilla_rgb;
-            let mut values = [[0.0f32; 4]; 8];
-            for (i, response) in [0.5, 0.5, 1.0, 0.0, 0.5, 0.5].into_iter().enumerate() {
-                values[i] = [rgb[0] * response, rgb[1] * response, rgb[2] * response, 0.0];
-            }
-            let t = (((if light.night { -1.0 } else { light.direction.y }) + 0.10) / 0.30).clamp(0.0, 1.0);
-            let fade = if self.sky_world_gain_mode == 0 { 1.0 } else { 1.0 - t*t*(3.0-2.0*t) };
-            let direct = light.radiance() * 0.2;
-            values[6] = [direct.x, direct.y, direct.z, strength * fade];
-            values[7] = [light.direction.x, light.direction.y, light.direction.z, if self.sky_world_light_isolation {1.0} else {0.0}];
-            self.queue.write_buffer(&models.entity_lighting_buffer, crate::renderer::models::types::ENTITY_SKY_WORLD_OFFSET, bytemuck::bytes_of(&values));
-            slot.model_key = key;
-        }
-        models.sky_world_refreshed = true;
     }
 }

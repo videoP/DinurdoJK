@@ -162,7 +162,7 @@ impl Renderer {
             pass.set_bind_group(
                 0,
                 &self.post_bind_groups[self.history_read_index][self.ssao_history_read_index]
-                    [self.ssr_history_read_index][self.cloud_history_read_index],
+                    [self.ssr_history_read_index],
                 &[],
             );
             if let Some(resources) = regional {
@@ -196,14 +196,12 @@ impl Renderer {
                 pass.set_pipeline(self.nir_post_pipeline.as_ref().unwrap());
                 pass.set_bind_group(0,
                     &self.post_bind_groups[self.history_read_index]
-                        [self.ssao_history_read_index][self.ssr_history_read_index]
-                        [self.cloud_history_read_index], &[]);
+                        [self.ssao_history_read_index][self.ssr_history_read_index], &[]);
             } else if (1..=5).contains(&self.thermal_vision) && self.thermal_post_pipeline.is_some() {
                 pass.set_pipeline(self.thermal_post_pipeline.as_ref().unwrap());
                 pass.set_bind_group(0,
                     &self.post_bind_groups[self.history_read_index]
-                        [self.ssao_history_read_index][self.ssr_history_read_index]
-                        [self.cloud_history_read_index], &[]);
+                        [self.ssao_history_read_index][self.ssr_history_read_index], &[]);
             } else if plan.rain_only_post {
                 if let Some(pipeline) = self.rain_post_pipeline.as_ref() {
                     if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
@@ -212,8 +210,7 @@ impl Renderer {
                     pass.set_bind_group(
                         0,
                         &self.post_bind_groups[self.history_read_index]
-                            [self.ssao_history_read_index][self.ssr_history_read_index]
-                            [self.cloud_history_read_index],
+                            [self.ssao_history_read_index][self.ssr_history_read_index],
                         &[],
                     );
                 } else if let Some(pipeline) = self.post_pipeline.as_ref() {
@@ -224,8 +221,7 @@ impl Renderer {
                     pass.set_bind_group(
                         0,
                         &self.post_bind_groups[self.history_read_index]
-                            [self.ssao_history_read_index][self.ssr_history_read_index]
-                            [self.cloud_history_read_index],
+                            [self.ssao_history_read_index][self.ssr_history_read_index],
                         &[],
                     );
                 } else {
@@ -253,8 +249,7 @@ impl Renderer {
                 pass.set_bind_group(
                     0,
                     &self.post_bind_groups[self.history_read_index]
-                        [self.ssao_history_read_index][self.ssr_history_read_index]
-                        [self.cloud_history_read_index],
+                        [self.ssao_history_read_index][self.ssr_history_read_index],
                     &[],
                 );
             }

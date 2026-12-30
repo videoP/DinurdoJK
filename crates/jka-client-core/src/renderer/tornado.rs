@@ -205,31 +205,21 @@ impl Renderer {
         self.tornado.prepare(&self.device, &self.queue, &mut self.pipeline_jobs, key, &self.ponlai_grade_lut_view);
     }
 
-    /// A tornado shown while Ponlai's clouds are laid over another sky: they are the sky it stands under, so it takes
-    /// its light from theirs, which nothing else does then.
-    pub(in crate::renderer) fn tornado_under_ponlai_clouds(&self) -> bool {
-        self.tornado.scene.is_some() && self.sky_backend != 2 && self.ponlai_capture_requested()
-    }
-
     fn tornado_light(&self, at: Vec3) -> Light {
         let near = self.water_light(at);
-        let ponlai = self.sky_backend == 2 || self.tornado_under_ponlai_clouds() && self.ponlai_relight.environment().is_some();
-        let (map, key) = match self.sky_backend {
-            _ if ponlai => (self.ponlai_relight.environment(), self.ponlai_relight.water_light()),
-            1 => (self.blue_water_sky.as_ref().map(|sky| sky.sky.environment()), self.blue_water_sky.as_ref().map(|sky| sky.sky.light())),
-            _ => (None, None),
-        };
-        let atlas = map.filter(|_| key.is_some()).map(|map| (map.view.clone(),
-            [1.0 / map.layout.width as f32, 1.0 / map.layout.height as f32, map.layout.max_mip as f32]));
+        let sky = self.scene_sky.sky(&self.ponlai_relight).filter(|sky| sky.shown && (sky.light.intensity > 0.0 || sky.light.night));
+        let atlas = sky.map(|sky| {
+            let map = sky.environment;
+            (map.view.clone(), [1.0 / map.layout.width as f32, 1.0 / map.layout.height as f32, map.layout.max_mip as f32])
+        });
         let mut grade = [[0.0; 4]; 15];
-        if let Some((columns, mode, exposure)) = self.ponlai_cached_sky.as_ref().filter(|_| ponlai && atlas.is_some())
+        if let Some((columns, mode, exposure)) = self.ponlai_cached_sky.as_ref().filter(|_| sky.is_some() && self.ponlai_lights_scene())
             .and_then(|sky| sky.water_grade().zip(sky.sky_exposure())).map(|((columns, mode), exposure)| (columns, mode, exposure)) {
             grade[0] = [mode, self.ponlai_relight.water_exposure(
                 exposure * (11.0 / 16.0) / crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY), 0.0, 0.0];
             grade[1..].copy_from_slice(&columns);
         }
-        let (to_sun, sun) = key.filter(|_| atlas.is_some())
-            .map_or((near.to_sun, near.sun), |key| (key.direction, key.color * key.intensity));
+        let (to_sun, sun) = sky.map_or((near.to_sun, near.sun), |sky| (sky.light.direction, sky.light.radiance()));
         Light { to_sun, sun, sky: near.sky, atlas, grade }
     }
 }
@@ -242,6 +232,8 @@ fn hash(seed: u32, index: u32) -> f32 {
 }
 
 impl Tornado {
+    pub(in crate::renderer) fn shown(&self) -> bool { self.scene.is_some() }
+
     /// Builds what it draws with while there is one, on a worker; without one all is freed.
     fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, jobs: &mut PipelineJobManager, key: Key, lut: &wgpu::TextureView) {
         let Some(fast) = self.scene.as_ref().map(|scene| scene.fast) else {

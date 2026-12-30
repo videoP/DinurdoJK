@@ -10,7 +10,7 @@ impl Target {
     pub fn supported(self)->bool{use wgpu::TextureFormat as F; if self.sdr {matches!(self.format,F::Rgba8Unorm|F::Bgra8Unorm|F::Rgba8UnormSrgb|F::Bgra8UnormSrgb|F::Rgba16Float)}else{self.format==F::Rgba16Float}}
     fn output_mode(self)->f32{if !self.sdr{0.}else if self.format.is_srgb()||self.format==wgpu::TextureFormat::Rgba16Float{2.}else{1.}}
 }
-pub struct Display {target:Target,pipeline:wgpu::RenderPipeline,layout:wgpu::BindGroupLayout,sampler:wgpu::Sampler,screen:wgpu::Buffer,portal:wgpu::Buffer,groups:Option<[wgpu::BindGroup;2]>,cube:Option<Cube>,grade:Option<super::display_gpu::DisplayGpu>,noise:wgpu::TextureView,has_clouds:bool,
+pub struct Display {target:Target,pipeline:wgpu::RenderPipeline,cloud_atlas:Option<wgpu::ComputePipeline>,layout:wgpu::BindGroupLayout,sampler:wgpu::Sampler,screen:wgpu::Buffer,portal:wgpu::Buffer,groups:Option<[wgpu::BindGroup;2]>,cube:Option<Cube>,grade:Option<super::display_gpu::DisplayGpu>,noise:wgpu::TextureView,has_clouds:bool,
     /// One readback of the installed cube's frozen meter: buffer, map state, the cube's P.
     readback:Option<(wgpu::Buffer,Arc<AtomicU8>,i32)>,
     /// A completed reading not yet taken by the host: (EV, P the cube was stored at).
@@ -39,6 +39,15 @@ pub struct Display {target:Target,pipeline:wgpu::RenderPipeline,layout:wgpu::Bin
     /// The installed cube holds clouds (`has_clouds` follows the live look), and the inverse
     /// pre-exposure of the cube fading out.
     cube_clouds:bool,previous_read:f32}
+fn cloud_atlas_pipeline(device:&wgpu::Device,display:&wgpu::BindGroupLayout)->Result<wgpu::ComputePipeline,String>{
+    use blue_water_gpu::shader_host::entry::{loaded,output};
+    let atlas=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("Ponlai clouds over a sky atlas"),entries:&[
+        loaded(0,wgpu::TextureViewDimension::D2),output(1,wgpu::TextureFormat::Rgba16Float,wgpu::TextureViewDimension::D2)]});
+    let layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Ponlai clouds over a sky atlas"),bind_group_layouts:&[Some(display),Some(&atlas)],immediate_size:0});
+    let source=format!("#define DJK_CLOUD_ATLAS\n{SLANG}");
+    let module=crate::renderer::world::shader_input::prepare_capsule_stage(device,&source,"cloud_atlas",crate::slang_runtime::Stage::Compute,&Default::default(),&[&[0,1,2,3,4,5,6,7,8,9,10,11],&[0,1]],(8,8,1))?;
+    Ok(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:Some("Ponlai clouds over a sky atlas"),layout:Some(&layout),module:&module,entry_point:Some("cloud_atlas"),compilation_options:Default::default(),cache:crate::pipeline_cache::get().as_ref()}))
+}
 /// The low sun's mirage (bsp_display.slang `mirage_direction`): r_ponlaiSunMirage, the frame's clock
 /// and whether a sea continues under the sky (it then covers what is drawn below the horizon).
 #[derive(Clone,Copy)]
@@ -73,21 +82,22 @@ impl Display {
         if !target.supported(){return Err("unsupported Ponlai cached display target".into());}
         // The incident meter runs for HDR too: its EV sets the pre-exposure and the HDR read.
         let grade=Some(super::display_gpu::DisplayGpu::new_cached(device,queue)?);
-        let visibility=wgpu::ShaderStages::VERTEX_FRAGMENT;
+        // Compute: the cloud layer over another sky's reflection atlas.
+        let visibility=wgpu::ShaderStages::VERTEX_FRAGMENT|wgpu::ShaderStages::COMPUTE;
         let layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("Ponlai cached sky layout"),entries:&[
             wgpu::BindGroupLayoutEntry{binding:0,visibility,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:None},count:None},
-            wgpu::BindGroupLayoutEntry{binding:1,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false},count:None},
-            wgpu::BindGroupLayoutEntry{binding:2,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),count:None},
-            wgpu::BindGroupLayoutEntry{binding:3,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
-            wgpu::BindGroupLayoutEntry{binding:4,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
-            wgpu::BindGroupLayoutEntry{binding:5,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false},count:None},
-            wgpu::BindGroupLayoutEntry{binding:6,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
-            wgpu::BindGroupLayoutEntry{binding:7,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D3,multisampled:false},count:None},
-            wgpu::BindGroupLayoutEntry{binding:8,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:1,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:2,visibility,ty:wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),count:None},
+            wgpu::BindGroupLayoutEntry{binding:3,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:4,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:5,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:6,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:7,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D3,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:8,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
             // The live sky (live.rs): its dome and cloud layer, screen-sized and mirrored in x.
-            wgpu::BindGroupLayoutEntry{binding:9,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
-            wgpu::BindGroupLayoutEntry{binding:10,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
-            wgpu::BindGroupLayoutEntry{binding:11,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D3,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:9,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:10,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
+            wgpu::BindGroupLayoutEntry{binding:11,visibility,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D3,multisampled:false},count:None},
         ]});
         let pl=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("Ponlai cached sky"),bind_group_layouts:&[Some(&layout)],immediate_size:0});
         let module=|stage,entry|crate::renderer::world::shader_input::prepare_capsule_stage(device,SLANG,entry,stage,&Default::default(),&[&[0,1,2,3,4,5,6,7,8,9,10,11]],(1,1,1));
@@ -98,6 +108,7 @@ impl Display {
         let fs=module(crate::slang_runtime::Stage::Fragment,entry)?;
         let scope=device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline=device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{label:Some("Ponlai cached BSP sky"),layout:Some(&pl),vertex:wgpu::VertexState{module:&vs,entry_point:Some("sky_mask"),compilation_options:Default::default(),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<crate::scene::GpuVertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&wgpu::vertex_attr_array![0=>Float32x3]})]},fragment:Some(wgpu::FragmentState{module:&fs,entry_point:Some(entry),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:target.format,blend,write_mask:if target.clouds_only { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL }})]}),primitive:wgpu::PrimitiveState{cull_mode:None,..Default::default()},depth_stencil:Some(wgpu::DepthStencilState{format:crate::renderer::depth_format(),depth_write_enabled:Some(false),depth_compare:Some(wgpu::CompareFunction::GreaterEqual),stencil:Default::default(),bias:Default::default()}),multisample:wgpu::MultisampleState{count:target.samples,..Default::default()},multiview_mask:None,cache:crate::pipeline_cache::get().as_ref()});
+        let cloud_atlas=if target.clouds_only{Some(cloud_atlas_pipeline(device,&layout)?)}else{None};
         if let Some(e)=futures_lite::future::block_on(scope.pop()){return Err(format!("Ponlai cached BSP pipeline: {e}"));}
         let camera=|label|device.create_buffer_init(&wgpu::util::BufferInitDescriptor{label:Some(label),contents:&[0;464],usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST});
         let sampler=device.create_sampler(&wgpu::SamplerDescriptor{label:Some("Ponlai cube sampler"),min_filter:wgpu::FilterMode::Linear,mag_filter:wgpu::FilterMode::Linear,..Default::default()});
@@ -105,7 +116,7 @@ impl Display {
         let noise=device.create_texture(&wgpu::TextureDescriptor{label:Some("Ponlai cached sky original blue noise"),size,mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::R32Float,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
         queue.write_texture(noise.as_image_copy(),include_bytes!("../../../../../../vendor/ponlai/blue-noise.r32f"),wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(256),rows_per_image:Some(64)},size);
         let table=target.sdr.then(||super::grade_table::GradeTable::new(device,grade.as_ref().unwrap().grade_lut()));
-        Ok(Self{target,pipeline,layout,sampler,screen:camera("Ponlai screen camera"),portal:camera("Ponlai portal camera"),groups:None,cube:None,grade,noise:noise.create_view(&Default::default()),has_clouds:false,readback:None,measured:None,hdr_exposure:None,hdr_grade:[0.;16],night_tint:[0.;4],sdr_grade:[0.;40],wind:[0.;2],current_wind:([0.;2],1.),previous_wind:([0.;2],1.),sun:([0.,1.,0.],1.),live_sun:([0.,1.,0.],1.),display_views:None,previous_views:None,lighting_key:None,blend:1.,table,cube_clouds:false,previous_read:1.,live:None})
+        Ok(Self{target,pipeline,cloud_atlas,layout,sampler,screen:camera("Ponlai screen camera"),portal:camera("Ponlai portal camera"),groups:None,cube:None,grade,noise:noise.create_view(&Default::default()),has_clouds:false,readback:None,measured:None,hdr_exposure:None,hdr_grade:[0.;16],night_tint:[0.;4],sdr_grade:[0.;40],wind:[0.;2],current_wind:([0.;2],1.),previous_wind:([0.;2],1.),sun:([0.,1.,0.],1.),live_sun:([0.,1.,0.],1.),display_views:None,previous_views:None,lighting_key:None,blend:1.,table,cube_clouds:false,previous_read:1.,live:None})
     }
     /// Called only for a GPU-completed capture or a validated cache upload.
     pub fn install(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,cube:Cube,look:&super::display_state::FrozenLook,tint:[f32;4],animated:bool)->Result<(),String>{
@@ -243,7 +254,7 @@ impl Display {
     pub fn irradiance(&self)->Option<&wgpu::TextureView>{self.cube.as_ref().map(|c|&c.irradiance)}
     /// The installed cube (its environment source feeds map relighting).
     pub fn cube(&self)->Option<&Cube>{self.cube.as_ref()}
-    pub fn ready(&self,target:Target,blue_water_clouds:bool)->bool{self.groups.is_some()&&self.target==target&&(!target.clouds_only||self.has_clouds)&&!(blue_water_clouds&&self.has_clouds)&&(self.target.sdr||self.hdr_exposure.is_some())}
+    pub fn ready(&self,target:Target)->bool{self.groups.is_some()&&self.target==target&&(!target.clouds_only||self.has_clouds)&&(self.target.sdr||self.hdr_exposure.is_some())}
     /// Drive the EV readback. Returns a new reading once: (EV, P the cube was stored at).
     pub fn poll_exposure(&mut self,device:&wgpu::Device)->Option<(f64,i32)>{
         if let Some((buffer,state,stops))=self.readback.as_ref(){
@@ -264,6 +275,25 @@ impl Display {
         let Some(cube)=self.cube.as_ref()else{return;};let mut a=[0f32;116];a[..16].copy_from_slice(&vp.to_cols_array());a[16..32].copy_from_slice(&super::super::sky_ray_matrix(vp).to_cols_array());a[32]=size[0].max(1) as f32;a[33]=size[1].max(1) as f32;// HDR: the exposed image the upstream display chain starts from, raw x 2^EV / 2^P (display-grade).
         let live=self.live.as_ref();let inverse_pre=live.map_or(cube.inverse_pre_exposure(),|(_,i)|*i);a[34]=if self.target.sdr{inverse_pre}else{self.hdr_exposure.unwrap_or(0.)*inverse_pre};a[54]=if live.is_some(){1.}else{0.};a[35]=self.target.output_mode();if self.table.as_ref().is_some_and(|t|t.holds(&self.columns())){a[55]=super::grade_table::GradeTable::SIZE as f32;}a[36..52].copy_from_slice(&self.hdr_grade);a[52]=self.blend;a[53]=if self.has_clouds&&(live.is_none()||self.cube_clouds){1.}else{0.};a[113]=cube.inverse_pre_exposure()/inverse_pre;a[114]=self.previous_read/inverse_pre;a[56..60].copy_from_slice(&self.wind_uniform(self.current_wind));a[60..64].copy_from_slice(&self.wind_uniform(self.previous_wind));a[64..104].copy_from_slice(&self.sdr_grade);a[104..112].copy_from_slice(&mirage.uniform(if live.is_some(){self.live_sun}else{self.sun}));a[112]=if mirage.open_sea{-1f32.to_radians().sin()}else{0.};queue.write_buffer(if portal{&self.portal}else{&self.screen},0,bytemuck::cast_slice(&a));
     }
+    /// Lay the shown clouds over another sky's reflection atlas: reads that sky from `source`, writes
+    /// `MapEnvironment` level 0 to `target`. After `update_camera`, whose uniforms it reads.
+    pub fn overlay_atlas(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,source:&wgpu::TextureView,target:&wgpu::TextureView){
+        let (Some(pipeline),Some(groups))=(self.cloud_atlas.as_ref(),self.groups.as_ref())else{return;};
+        let group=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("Ponlai clouds over a sky atlas"),layout:&pipeline.get_bind_group_layout(1),entries:&[
+            wgpu::BindGroupEntry{binding:0,resource:wgpu::BindingResource::TextureView(source)},
+            wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(target)}]});
+        let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("Ponlai clouds over a sky atlas"),timestamp_writes:None});
+        pass.set_pipeline(pipeline);pass.set_bind_group(0,&groups[0],&[]);pass.set_bind_group(1,&group,&[]);
+        let [w,h]=blue_water_gpu::map_environment::SKY_TEXELS;pass.dispatch_workgroups(w.div_ceil(8),h.div_ceil(8),1);
+    }
+    /// Changes whenever the shown clouds do: the cube, its fade, the wind and the exposure.
+    pub fn cloud_stamp(&self)->u64{
+        let cube=self.cube.as_ref().map(|c|(c.key.scene_digest,c.key.pre_exposure_bits));
+        crate::pipeline_jobs::hash_config(&(cube,self.blend.to_bits(),self.wind.map(f64::to_bits),
+            self.current_wind.0.map(f64::to_bits),self.hdr_exposure.map(f32::to_bits),self.night_tint.map(f32::to_bits)))
+    }
+    /// These clouds are a layer over another sky and can be laid over its atlas.
+    pub fn overlays_atlas(&self)->bool{self.cloud_atlas.is_some()&&self.groups.is_some()&&self.has_clouds}
     pub fn bind<'a>(&'a self,pass:&mut wgpu::RenderPass<'a>,portal:bool)->bool{
         let Some(groups)=self.groups.as_ref()else{return false;};pass.set_pipeline(&self.pipeline);pass.set_bind_group(0,&groups[usize::from(portal)],&[]);true
     }

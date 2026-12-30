@@ -151,15 +151,6 @@ impl App {
             "Client event preparation on workers. Multi-event receive batches are prepared on a worker pool, then all side effects apply in the original queue order; off does it on the CGame thread. Single-event batches stay inline.",
             "cg_eventWorkers", self.cg_event_workers);
 
-        rows.section("Clouds");
-        rows.switch(act(|app, value| if let Value::Bool(_) = value {
-                app.apply_cloud_tuning(u::CLOUD_ROW_EMPTY_SKIP, true, None);
-            }),
-            "Empty-space skip (A/B)",
-            "Larger cloud steps in clear sky. Only where the macro field is safely below the coverage threshold; fine stepping resumes near potential cloud.",
-            "r_cloudEmptySkip", v.cloud_empty_skip);
-        rows.reset_by(on_off(d.cloud_empty_skip), VideoId::Reset(R::CloudTuning(u::CLOUD_ROW_EMPTY_SKIP)));
-
         rows.section("Grass & rain");
         rows.cvar_switch("Surface sprites on GPU",
             "Bakes native vertical/flattened/oriented surfaceSprites into GPU-resident instances at map load and only culls 512-unit chunks per frame. Off regenerates and uploads every sprite on the CPU each frame (the original path). Effect-kind sprites always use the CPU path.",

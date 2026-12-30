@@ -1,6 +1,6 @@
 //! Api.
 use crate::renderer::{
-    scene, ui, Arc, Camera, CloudRenderResolution, CloudType, ColorLutPreset, CullDebugMode,
+    scene, ui, Arc, Camera, ColorLutPreset, CullDebugMode,
     DlssMode, DlssModel, DofMode, DofQuality, Duration, DynamicLightsMode, DynamicShadowsMode,
     EntityAmbientLightingMode, FogMode, FootprintMode, Ghoul2BatchMode,
     Ghoul2SkinningMode, Hash, InputLatencySample, Instant, JumpShadeState, PathBuf, PhysicalSize,
@@ -415,34 +415,11 @@ pub struct PostEffects {
     /// Existing effective day clock, also used by cached Ponlai.
     pub ponlai_hour: f32,
     pub blue_water_environment: crate::blue_water_environment::Settings,
-    pub cloud_portal_depth: u8,
-    pub clouds: bool,
     pub ponlai_clouds: bool,
-    pub cloud_type: CloudType,
-    pub cloud_quality: f32,
-    pub cloud_coverage: f32,
-    pub cloud_height: f32,
-    pub cloud_thickness: f32,
     pub weather_wind: crate::ocean::AtmosphericWind,
     pub wind_visuals: f32,
     /// `r_windVisuals` in every weather: `wind_visuals` is 0 in snow and acid rain.
     pub wind_debris: f32,
-    pub cloud_shadows: bool,
-    pub cloud_render_resolution: CloudRenderResolution,
-    pub cloud_temporal: bool,
-    pub cloud_temporal_depth_fix: bool,
-    pub cloud_shear: f32,
-    pub cloud_base_variation: f32,
-    pub cloud_shape_evolution: bool,
-    pub cloud_terrain_interaction: bool,
-    pub cloud_empty_skip: bool,
-    pub cloud_aerial: f32,
-    pub cloud_sky_ambient: bool,
-    pub cloud_history_blend: f32,
-    pub cloud_motion_reject: f32,
-    pub cloud_history_depth_reject: bool,
-    pub cloud_thickness_variation: f32,
-    pub cloud_size: f32,
     pub rain: bool,
     pub rain_intensity: RainIntensity,
     /// Compatibility multiplier for stacked JKA `r_we` rain clouds.
@@ -853,9 +830,6 @@ pub enum RenderCommand {
     /// Live Tesseract hmmdistance / hmmfadedistance for baked HMM relief.
     SetHmmFade { distance: f32, fade: f32 },
     SetGpuTimings(bool),
-    /// Blue Water diagnosis: 1 skip sky pixels, 2 skip aerial build/composite,
-    /// 4 skip aerial composite only, 8 skip Blue Water scene-light/cloud pass.
-    SetBlueSkyDiag(u8),
     SetFxZeroAlphaDiscard(bool),
     /// A/B diagnostic for BSP `alphaGen vertex`, no WGSL runtime branch.
     SetDebugWorldVertexAlphaOne(bool),

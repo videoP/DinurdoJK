@@ -1,6 +1,6 @@
 //! Post state.
 use crate::renderer::{
-    cloud_wind, create_auto_exposure_bind_group, create_bloom_bind_groups, create_bloom_pipeline,
+    create_auto_exposure_bind_group, create_bloom_bind_groups, create_bloom_pipeline,
     create_dof_bind_group, create_dof_pipeline,
     create_gamma_post_bind_group, create_post_bind_group, create_post_pipeline, create_post_pipeline_for,
     create_legacy_global_fog_pipeline,
@@ -11,7 +11,7 @@ use crate::renderer::{
     PostCloudSkyAmbientSettings, PostCloudTemporalSettings, PostCloudTemporalTuningSettings,
     PostCloudVariationSettings, PostCloudWindSettings, PostColorSettings, PostFilmSettings,
     PostGrainSettings, PostSceneSettings, PostUniform, Renderer, SsaoTemporalUniform,
-    SsrTemporalUniform, Vec3, WeatherOcclusionCache, CLOUD_INTERLEAVE_GRID, NO_WATER_SURFACE,
+    SsrTemporalUniform, Vec3, WeatherOcclusionCache, NO_WATER_SURFACE,
 };
 use bytemuck::Zeroable;
 
@@ -375,8 +375,6 @@ impl Renderer {
             Mat4::IDENTITY,
             Mat4::IDENTITY,
             Mat4::IDENTITY,
-            Mat4::IDENTITY,
-            Mat4::IDENTITY,
             0.0,
             [0.0; 2],
             [0.0; 4],
@@ -389,8 +387,6 @@ impl Renderer {
         &self,
         view_proj: Mat4,
         inv_view_proj: Mat4,
-        cloud_inv_view_proj: Mat4,
-        cloud_prev_view_proj: Mat4,
         prev_view_proj: Mat4,
         motion_prev_view_proj: Mat4,
         motion_blur_scale: f32,
@@ -417,11 +413,8 @@ impl Renderer {
             color: PostColorSettings {
                 gamma: self.output_gamma(),
                 // The floating-point scene format and display tone mapping are
-                // independent: 0 off, 0..1 SDR ACES, 3 HDR output, 4 upstream
-                // Blue Water SDR display grade + AgX.
-                tone_mapping: if self.hdr_output.is_some() { 3.0 } else if self.native_display_mapping_active() {
-                    4.0
-                } else {
+                // independent: 0 off, 0..1 SDR ACES, 3 HDR output.
+                tone_mapping: if self.hdr_output.is_some() { 3.0 } else {
                     self.tone_mapping_strength
                 },
                 bloom: if self.glow_mode.enabled() { 1.0 } else { 0.0 },
@@ -485,7 +478,7 @@ impl Renderer {
                 exposure: self.color_grade.exposure_ev,
             },
             exposure_controls: [self.effective_auto_exposure_strength(),
-                if self.native_display_mapping_active() { 1.0 } else { 0.0 }, f32::from(self.thermal_vision),
+                0.0, f32::from(self.thermal_vision),
                 if self.thermal_vision == 0 || self.thermal_vision == 6 { 0.0 } else {
                     let eye = crate::scene::jka_position([camera_pos_time[0], camera_pos_time[1], camera_pos_time[2]]);
                     let contents = self.world.as_ref().map_or(0, |world| {
@@ -518,25 +511,7 @@ impl Renderer {
             cloud_temporal_tuning: PostCloudTemporalTuningSettings { values: [0.0; 4] },
             cloud_variation: PostCloudVariationSettings { values: [0.0; 4] },
             cloud_temporal: PostCloudTemporalSettings { values: [0.0; 4] },
-            cloud_wind: if self.clouds_enabled {
-                cloud_wind::terms(
-                    cloud_wind::CloudWind {
-                        angle: self.weather_wind.direction.to_radians(),
-                        speed: self.weather_wind.speed,
-                        gust: self.weather_wind.gust,
-                        shift: self.weather_wind.shift.to_radians(),
-                    },
-                    camera_pos_time[3],
-                    if self.cloud_history_valid {
-                        self.previous_frame_time
-                    } else {
-                        camera_pos_time[3]
-                    },
-                )
-                .into()
-            } else {
-                PostCloudWindSettings::zeroed()
-            },
+            cloud_wind: PostCloudWindSettings::zeroed(),
             rain: [
                 if self.weather.rain.enabled && !self.weather.rain.fast_post { 1.0 } else { 0.0 },
                 self.weather.rain.intensity.shader_value(),
@@ -601,11 +576,11 @@ impl Renderer {
                 cloud_blade_count,
                 ocean_void_fog[2],
                 ocean_void_fog[3],
-                self.portal_depth.inverse_scale,
+                0.0,
             ],
             cloud_blades,
             camera_pos_time,
-            prev_camera_pos_time: if self.cloud_history_valid || (self.rt_taa_active() && history_valid) {
+            prev_camera_pos_time: if self.rt_taa_active() && history_valid {
                 [
                     self.previous_camera_position.x,
                     self.previous_camera_position.y,
@@ -617,8 +592,8 @@ impl Renderer {
             },
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
-            cloud_inv_view_proj: cloud_inv_view_proj.to_cols_array_2d(),
-            cloud_prev_view_proj: cloud_prev_view_proj.to_cols_array_2d(),
+            cloud_inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            cloud_prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             prev_view_proj: prev_view_proj.to_cols_array_2d(),
             motion_prev_view_proj: motion_prev_view_proj.to_cols_array_2d(),
         };
@@ -779,59 +754,57 @@ impl Renderer {
         self.post_bind_groups = std::array::from_fn(|history_index| {
             std::array::from_fn(|ssao_index| {
                 std::array::from_fn(|ssr_index| {
-                    std::array::from_fn(|cloud_index| {
-                        let ssao_view = self
-                            .targets
-                            .ssao_history
+                    let ssao_view = self
+                        .targets
+                        .ssao_history
+                        .as_ref()
+                        .map_or(&self.targets.scene_view, |history| {
+                            &history.views[ssao_index]
+                        });
+                    let (ssr_radiance_view, ssr_depth_view) =
+                        self.targets.ssr_history.as_ref().map_or(
+                            (&self.targets.scene_view, &self.targets.linear_depth_view),
+                            |history| {
+                                (
+                                    &history.radiance_views[ssr_index],
+                                    &history.depth_views[ssr_index],
+                                )
+                            },
+                        );
+                    let cloud_noise = self.active_host_cloud_noise();
+                    create_post_bind_group(
+                        &self.device,
+                        &self.post_layout,
+                        &self.targets.scene_view,
+                        &self.targets.linear_depth_view,
+                        &self.targets.history_views[history_index],
+                        ssao_view,
+                        ssr_radiance_view,
+                        ssr_depth_view,
+                        &self.post_sampler,
+                        &self.post_buffer,
+                        &self.weather.fog.resources.buffer,
+                        self.targets.bloom.as_ref(),
+                        self.targets.dof.as_ref(),
+                        &self.color_lut_view,
+                        &self.color_lut_sampler,
+                        &self.jk2_gamma_lut_view,
+                        &cloud_noise.detail_view,
+                        &cloud_noise.sampler,
+                        &self.white.view,
+                        &self.white.view,
+                        self.weather.rain.collision_view(),
+                        &cloud_noise.weather_view,
+                        &self.targets.motion_vector_view,
+                        &self.targets.ao_depth_view,
+                        &self.targets.reflection_mask_view,
+                        &self.auto_exposure_state_buffer,
+                        self.targets
+                            .ssr_visibility_view
                             .as_ref()
-                            .map_or(&self.targets.scene_view, |history| {
-                                &history.views[ssao_index]
-                            });
-                        let (ssr_radiance_view, ssr_depth_view) =
-                            self.targets.ssr_history.as_ref().map_or(
-                                (&self.targets.scene_view, &self.targets.linear_depth_view),
-                                |history| {
-                                    (
-                                        &history.radiance_views[ssr_index],
-                                        &history.depth_views[ssr_index],
-                                    )
-                                },
-                            );
-                        let cloud_noise = self.active_host_cloud_noise();
-                        create_post_bind_group(
-                            &self.device,
-                            &self.post_layout,
-                            &self.targets.scene_view,
-                            &self.targets.linear_depth_view,
-                            &self.targets.history_views[history_index],
-                            ssao_view,
-                            ssr_radiance_view,
-                            ssr_depth_view,
-                            &self.post_sampler,
-                            &self.post_buffer,
-                            &self.weather.fog.resources.buffer,
-                            self.targets.bloom.as_ref(),
-                            self.targets.dof.as_ref(),
-                            &self.color_lut_view,
-                            &self.color_lut_sampler,
-                            &self.jk2_gamma_lut_view,
-                            &cloud_noise.detail_view,
-                            &cloud_noise.sampler,
-                            &self.targets.cloud_transfer_views[cloud_index],
-                            &self.white.view,
-                            self.weather.rain.collision_view(),
-                            &cloud_noise.weather_view,
-                            &self.targets.motion_vector_view,
-                            &self.targets.ao_depth_view,
-                            &self.targets.reflection_mask_view,
-                            &self.auto_exposure_state_buffer,
-                            self.targets
-                                .ssr_visibility_view
-                                .as_ref()
-                                .unwrap_or(&self.white.view),
-                            self.portal_depth.view(),
-                        )
-                    })
+                            .unwrap_or(&self.white.view),
+                        &self.post_neutral_depth,
+                    )
                 })
             })
         });
@@ -859,7 +832,7 @@ impl Renderer {
             &self.jk2_gamma_lut_view,
             &noise.detail_view,
             &noise.sampler,
-            &self.targets.cloud_transfer_views[0],
+            &self.white.view,
             &self.white.view,
             self.weather.rain.collision_view(),
             &noise.weather_view,
@@ -868,7 +841,7 @@ impl Renderer {
             &self.targets.reflection_mask_view,
             &self.auto_exposure_state_buffer,
             self.targets.ssr_visibility_view.as_ref().unwrap_or(&self.white.view),
-            self.portal_depth.view(),
+            &self.post_neutral_depth,
         );
         self.gamma_post_bind_group = create_gamma_post_bind_group(
             &self.device,

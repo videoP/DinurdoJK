@@ -245,10 +245,6 @@ impl App {
         if developer && matches!(ao, 1..=5) {
             rows.subsettings(|rows| self.baked_ao_rows(rows, &d));
         }
-        rows.cvar_slider("Microshadows", "Small cracks and grooves in PBR materials also shadow direct light, not just ambient light. Affects only surfaces and models with an ambient occlusion map. 0 is off.",
-            "r_microShadows", v.micro_shadows, 0.0, 1.0, 0.05);
-        rows.disable_last(!v.pbr);
-
 
         rows.section("Models");
         let current = position(&AMBIENT, &v.entity_ambient_lighting, 0);

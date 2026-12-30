@@ -47,7 +47,7 @@ fn reset_moon_position(app: &mut App, _: Value) {
 }
 
 impl App {
-    /// Edit the Blue Water environment (sky, clouds, weather) as the egui
+    /// Edit the sky environment (sky, clouds, weather) as the egui
     /// page does: sanitize, sync and save.
     pub(super) fn edit_sky_environment(&mut self, edit: impl FnOnce(&mut Sky)) {
         let mut s = self.video.blue_water_environment;
@@ -80,10 +80,8 @@ impl App {
         } else {
             self.map_sun_editor_values().map(|(yaw, pitch, _, _)| (yaw, pitch)).unwrap_or((d.sun_yaw, d.sun_pitch))
         };
-        let mut celestial = ::blue_water_sky::state::CelestialModel::default();
-        celestial.set(f64::from(sun_pitch), f64::from((sun_yaw + 90.0).rem_euclid(360.0)),
-            f64::from(v.blue_water_environment.moon_phase));
-        let (elevation, azimuth) = ::blue_water_sky::state::angles_of(celestial.moon);
+        let (elevation, azimuth) = crate::blue_water_environment::moon_angles(f64::from(sun_pitch),
+            f64::from((sun_yaw + 90.0).rem_euclid(360.0)), f64::from(v.blue_water_environment.moon_phase));
         (elevation as f32, azimuth.rem_euclid(360.0) as f32)
     }
 
@@ -106,19 +104,19 @@ impl App {
     fn sky_mode_row(&self, rows: &mut Rows) {
         let v = &self.video;
         rows.section("Sky");
-        let sky_mode = if v.fast_sky != 0 { 0 } else if v.sky_fractal_override { 3 } else if v.sky_backend == 1 { 2 } else if v.sky_backend == 2 { 4 } else { 1 };
+        let sky_mode = if v.fast_sky != 0 { 0 } else if v.sky_fractal_override { 2 } else if v.sky_backend == 2 { 3 } else { 1 };
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 app.set_cv("r_fastsky", if k == 0 { "1" } else { "0" });
-                app.video.sky_backend = match k { 2 => 1, 4 => 2, _ => 0 };
-                app.video.sky_fractal_override = k == 3;
+                app.video.sky_backend = if k == 3 { 2 } else { 0 };
+                app.video.sky_fractal_override = k == 2;
                 app.reapply_relighting_sun_for_sky();
                 app.sync_post_effects();
                 app.mark_config_dirty();
                 app.publish_ui();
             }),
             "Sky mode",
-            "Which sky is drawn behind the map. Fastsky is the flat r_fastsky colour. Vanilla draws authored BSP sky stages. Realistic draws the cached atmosphere; Space replaces BSP sky faces with the fractal renderer. Clouds are chosen separately; relighting and shadows are preserved when the sky mode changes.",
-            "r_fastsky", &["Fastsky", "Vanilla", "Blue Water", "Space", "Ponlai (cached)"], sky_mode);
+            "Which sky is drawn behind the map. Fastsky is the flat r_fastsky colour. Vanilla draws authored BSP sky stages. Ponlai draws the cached atmosphere; Space replaces BSP sky faces with the fractal renderer. Clouds are chosen separately; relighting and shadows are preserved when the sky mode changes.",
+            "r_fastsky", &["Fastsky", "Vanilla", "Space", "Ponlai (cached)"], sky_mode);
     }
 
     fn aurora_rows(&self, rows: &mut Rows) {
@@ -189,23 +187,19 @@ impl App {
         self.aurora_rows(rows);
         self.sky_light_rows(rows, developer);
         let ponlai = v.sky_backend == 2 && v.fast_sky == 0 && !v.sky_fractal_override;
-        let moon = v.sun_override || v.sky_backend == 1 || ponlai;
-        // Settings of the drawn Blue Water / Ponlai sky.
-        let atmosphere = ponlai || (v.sky_backend != 2 && (v.sun_override || v.sky_backend == 1));
-        if atmosphere {
+        let moon = v.sun_override || ponlai;
+        if ponlai {
             rows.cvar_slider("Night sky brightness", "Diffuse night glow in the visible sky, water reflections and environment lighting. Stars and direct moonlight are unchanged.", "r_blueSkyNightSky", v.blue_water_environment.night_sky, 0.0, 1.0, 0.01);
             rows.set_default(Some(Value::Number(Sky::default().night_sky)));
         }
         self.sun_moon_source_rows(rows, &d, moon);
-        self.sun_rows(rows, &d, atmosphere);
+        self.sun_rows(rows, &d, moon);
         self.baked_sunlight_rows(rows, developer);
         if moon {
-            self.moon_rows(rows, atmosphere);
+            self.moon_rows(rows);
         }
         if ponlai {
             self.ponlai_atmosphere_rows(rows);
-        } else if v.sky_backend != 2 && (v.sun_override || v.sky_backend == 1) {
-            self.atmosphere_rows(rows);
         }
         ("Sky".to_owned(), "World relighting, sky renderer, sun and moon, and atmosphere.".to_owned())
     }
@@ -313,7 +307,7 @@ impl App {
         rows.reset_by(&format!("{:.1}°", auto.1), act(reset_moon_position));
     }
 
-    fn sun_rows(&self, rows: &mut Rows, d: &VideoSettings, atmosphere: bool) {
+    fn sun_rows(&self, rows: &mut Rows, d: &VideoSettings, sizes: bool) {
         let v = &self.video;
         rows.section("Sun");
         rows.slider(act(|app, value| if let Value::Number(n) = value {
@@ -325,7 +319,7 @@ impl App {
             "r_sunLighting", v.sun_lighting, 0.0, 4.0, 0.01);
         rows.set_default(Some(Value::Number(d.sun_lighting)));
         rows.display_last(&format!("{:.2}×", v.sun_lighting));
-        if atmosphere {
+        if sizes {
             rows.cvar_slider("Sun size", "Apparent size of the sun's disc and corona. 1 is upstream; sunlight is unchanged.", "r_blueSkySunSize", v.blue_water_environment.sun_size, 0.25, 30.0, 0.05);
             rows.set_default(Some(Value::Number(Sky::default().sun_size)));
         }
@@ -351,7 +345,7 @@ impl App {
             super::video::VideoId::Reset(crate::app::egui_theme::Reset::Environment(u::ENV_ROW_SUN_COLOR)));
     }
 
-    fn moon_rows(&self, rows: &mut Rows, atmosphere: bool) {
+    fn moon_rows(&self, rows: &mut Rows) {
         let s = &self.video.blue_water_environment;
         let e = Sky::default();
         rows.section("Moon");
@@ -375,10 +369,8 @@ impl App {
                 if !on { app.enable_sky_relighting(); }
             }),
             locked);
-        if atmosphere {
-            rows.cvar_slider("Moon size", "Apparent size of the moon's disc and halo. 1 is upstream; moonlight is unchanged.", "r_blueSkyMoonSize", s.moon_size, 0.25, 30.0, 0.05);
-            rows.set_default(Some(Value::Number(e.moon_size)));
-        }
+        rows.cvar_slider("Moon size", "Apparent size of the moon's disc and halo. 1 is upstream; moonlight is unchanged.", "r_blueSkyMoonSize", s.moon_size, 0.25, 30.0, 0.05);
+        rows.set_default(Some(Value::Number(e.moon_size)));
         let v = &self.video;
         if v.active_relighting_mode() == 1 && v.baked_sun_cache {
             let shown = VideoSettings::shadow_diameter(v.baked_moon_angular_diameter, s.moon_size);
@@ -417,21 +409,4 @@ impl App {
         rows.display_last(&format!("{:.0}%", s.ponlai_sun_mirage * 100.0));
     }
 
-    fn atmosphere_rows(&self, rows: &mut Rows) {
-        let s = &self.video.blue_water_environment;
-        let e = Sky::default();
-        rows.section("Atmosphere");
-        macro_rules! sky {
-            ($label:literal, $help:literal, $field:ident, $lo:expr, $hi:expr, $step:expr) => {
-                rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_sky_environment(|s| s.$field = n) }),
-                    $label, $help, "", s.$field, $lo, $hi, $step);
-                rows.set_default(Some(Value::Number(e.$field)));
-            };
-        }
-        sky!("Rayleigh / blue scattering", "How strongly air scatters blue light. Higher gives a bluer daytime sky and redder sunsets.", rayleigh, 0.0, 1.5, 0.01);
-        sky!("Atmospheric turbidity", "Haze and aerosol content. Higher is hazier and whiter.", turbidity, 1.0, 10.0, 0.05);
-        sky!("Mie / sun aureole", "Strength of the glow around the sun.", mie, 0.0, 2.0, 0.01);
-        sky!("Mie directionality", "How tightly the aureole hugs the sun. Higher is a smaller, brighter halo.", mie_g, 0.0, 0.95, 0.01);
-        sky!("Multiple scattering", "Light scattered more than once. Brightens the sky away from the sun.", multiple, 0.0, 3.0, 0.01);
-    }
 }

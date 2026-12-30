@@ -52,7 +52,6 @@ struct CaptureSceneState {
     // downgrade it. Only compare view-independent ownership/readiness here.
     require_ocean: bool,
     require_ninja_pools: crate::ocean::OceanSlotMask,
-    require_atmosphere: bool,
     require_baked_light: bool,
     require_static_sun: bool,
 }
@@ -85,7 +84,6 @@ impl CaptureSceneState {
             jk2_legacy_color: primary.jk2_legacy_color,
             require_ocean: primary.ocean_render_ready(),
             require_ninja_pools: primary.ocean.as_ref().map_or(0, |o| o.capture_ninja_ready_mask()),
-            require_atmosphere: primary.blue_water_sky.is_some(),
             require_baked_light: primary.baked_sun_cache_active(),
             require_static_sun: primary.static_sun_lightmap_active(),
         }
@@ -99,7 +97,6 @@ impl CaptureSceneState {
             post.dlss = false;
             post.rt_taa = 0;
             post.motion_blur_strength = 0.0;
-            post.cloud_temporal = false;
             if options.panorama {
                 // Cube faces must stay rectilinear; the existing spherical output
                 // projector runs once after all six views have been captured.
@@ -163,7 +160,6 @@ impl CaptureSceneState {
         let ready_pools = source.ocean.as_ref().map_or(0, |o| o.capture_ninja_ready_mask());
         let missing = if self.require_ocean && !source.ocean_render_ready() { "promoted ocean" }
             else if self.require_ninja_pools & !ready_pools != 0 { "Fluid Ninja ocean pools" }
-            else if self.require_atmosphere && source.blue_water_sky.is_none() { "native atmosphere" }
             else if self.require_baked_light && !source.baked_sun_cache_active() { "baked relighting" }
             else if self.require_static_sun && !source.static_sun_lightmap_active() { "static sun relighting" }
             else { return Ok(()); };
@@ -179,7 +175,6 @@ struct CapturePreparation {
     jobs: (u64, u64, u64, u64, usize, usize),
     world: Option<super::WorldShaderVariantKey>,
     lighting: Option<(u64, bool, bool)>,
-    atmosphere: bool,
     ocean: bool,
     ninja_pools: crate::ocean::OceanSlotMask,
     river_owners: u8,
@@ -193,7 +188,6 @@ impl CapturePreparation {
             jobs: (jobs.queued, jobs.completed, jobs.stale, jobs.failed, jobs.compiling, jobs.ready),
             world: world.map(|w| w.active_pipeline_variant),
             lighting: world.map(|w| (w.static_sun.generation, w.sun_bake.ready, w.sun_bake.has_masks())),
-            atmosphere: source.blue_water_sky.is_some(),
             ocean: source.ocean_render_ready(),
             ninja_pools: source.ocean.as_ref().map_or(0, |o| o.capture_ninja_ready_mask()),
             river_owners: source.river_promotion_active,
@@ -500,7 +494,6 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
     video.dlss = false;
     video.rt_taa = 0;
     video.motion_blur_strength = 0.0;
-    video.cloud_temporal = false;
     if options.panorama {
         video.ssao = false;
         video.contact_shadows = false;
@@ -582,7 +575,6 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
         check_cancel(&cancel)?;
         source.history_valid = false;
         source.camera_history_valid = false;
-        source.cloud_history_valid = false;
         source.ssao_history_valid = false;
         source.ssr_history_valid = false;
         // A visibility query from a different cube face cannot suppress this

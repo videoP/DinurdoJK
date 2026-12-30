@@ -848,8 +848,6 @@ impl App {
             coastal_debug_sent: None,
             river_promotion_debug: false,
             river_debug_sent: None,
-            cloud_tuning_open: false,
-            cloud_tuning_selected: 0,
             video,
             relight_clock_effective: None,
             relight_clock_last_poll: Instant::now() - std::time::Duration::from_secs(2),

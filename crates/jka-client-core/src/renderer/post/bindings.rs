@@ -406,3 +406,15 @@ pub(in crate::renderer) fn create_bloom_bind_groups(
         })
     }))
 }
+
+/// 1x1 depth for the post layout's depth slot, which nothing on this path reads.
+pub(in crate::renderer) fn neutral_depth_view(device: &wgpu::Device) -> wgpu::TextureView {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("post neutral depth"),
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: crate::renderer::depth_format(),
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    }).create_view(&wgpu::TextureViewDescriptor::default())
+}

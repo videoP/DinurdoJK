@@ -49,7 +49,6 @@ impl Renderer {
         if self.studio_revision != sample.revision {
             self.history_valid = false;
             self.camera_history_valid = false;
-            self.cloud_history_valid = false;
             self.ssao_history_valid = false;
             self.ssr_history_valid = false;
             self.studio_revision = sample.revision;

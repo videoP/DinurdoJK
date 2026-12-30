@@ -33,7 +33,6 @@ pub(crate) fn digest(text: &str) -> String {
     let projected = text
         // cg_crosshairImage was folded into cg_drawCrosshair; keep the old layout.
         .replace(", scope_mode: ", ", image: 0, scope_mode: ")
-        .replace(", cloud_quality: 4", "")
         .replace(", draw_slicks: false", "")
         .replace(", seabed: 1.0", "")
         .replace(", marine_fish: 0.0", "")
@@ -236,11 +235,8 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                     && !line.starts_with("seta r_jiggleBreastShape ")
                     && !line.starts_with("seta cl_serverFilters ")
                     // New controls are outside the frozen pre-registry archive.
-                    && !line.starts_with("seta r_blueCloudQuality ")
                     && !line.starts_with("seta r_skyWorldLightIsolation ")
                     && !line.starts_with("seta r_skyBackend ")
-                    && !line.starts_with("seta r_cloudBackend ")
-                    && !line.starts_with("seta r_cloudPortalDepth ")
                     && !line.starts_with("seta r_relightTime ")
                     && !line.starts_with("seta r_relightSunColorMode ")
                     && !line.starts_with("seta r_relightSkyColorMode ")
@@ -322,9 +318,6 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
 fn cvar_compatibility_config_input_matrix() {
     let fixture = Fixture::new();
     let path = fixture.0.join("input.cfg");
-    // Keep the historical coverage baseline for the frozen parser hashes.
-    // The new default is verified by the archive snapshot and below.
-    assert_eq!(config::load_video_settings(&path).cloud_coverage, 0.3);
     let mut actual = String::new();
     for name in NAMES
         .lines()
@@ -339,7 +332,7 @@ fn cvar_compatibility_config_input_matrix() {
             } else { *value };
             fs::write(
                 &path,
-                format!("seta r_cloudCoverage \"0.600\"\nseta {} \"{value}\"\n", name.to_ascii_uppercase()),
+                format!("seta {} \"{value}\"\n", name.to_ascii_uppercase()),
             )
             .unwrap();
             let video = config::load_video_settings(&path);
@@ -770,25 +763,17 @@ fn baked_sun_removal_loads_and_archives_without_changing_legacy_fixtures() {
 }
 
 #[test]
-fn blue_cloud_quality_loads_and_archives_independently_of_sky_and_resolution() {
+fn retired_sky_and_cloud_choices_fall_back_to_the_map_sky() {
     let fixture = Fixture::new();
-    let path = fixture.0.join("cloud-quality.cfg");
-    fs::write(&path, "seta r_blueSkyQuality 3\nseta r_blueCloudQuality 1\nseta r_cloudRenderResolution 75\n").unwrap();
+    let path = fixture.0.join("retired-sky.cfg");
+    fs::write(&path, "seta r_skyBackend 1\nseta r_clouds 1\n").unwrap();
     let video = config::load_video_settings(&path);
-    assert_eq!(video.blue_water_environment.quality(), blue_water_sky::SkyQuality::Ultra);
-    assert_eq!(video.blue_water_environment.cloud_quality(), blue_water_sky::SkyQuality::Medium);
-    assert_eq!(video.cloud_render_resolution, crate::ui::CloudRenderResolution::ThreeQuarter);
-    config::save_video_settings(
-        &path, video, &crate::keybinds::Bindings::default(),
-        &config::ClientPresentationSettings::default(), &config::AudioSettings::default(),
-    ).unwrap();
-    let saved = fs::read_to_string(&path).unwrap();
-    assert!(saved.contains("seta r_blueCloudQuality \"1\""));
-    let loaded = config::load_video_settings(&path);
-    assert_eq!(loaded.blue_water_environment, video.blue_water_environment);
-    assert_eq!(loaded.cloud_render_resolution, video.cloud_render_resolution);
-    fs::write(&path, "seta r_blueSkyQuality 0\nseta r_blueCloudQuality NaN\n").unwrap();
-    assert_eq!(config::load_video_settings(&path).blue_water_environment.cloud_quality(), blue_water_sky::SkyQuality::Ultra);
+    assert_eq!(video.sky_backend, 0);
+    assert!(!video.ponlai_clouds);
+    fs::write(&path, "seta r_skyBackend 2\nseta r_clouds 2\n").unwrap();
+    let video = config::load_video_settings(&path);
+    assert_eq!(video.sky_backend, 2);
+    assert!(video.ponlai_clouds);
 }
 
 #[test]

@@ -15,9 +15,6 @@ jka-ui = { path = "../jka-ui" }
 spirv-tools = { version = "=0.13.3", default-features = false, features = ["use-compiled-tools"] }
 jka-client-core = { path = "../jka-client-core", default-features = false }
 blue-water-gpu = { path = "../blue-water-gpu" }
-blue-water-render = { path = "../blue-water-render" }
-blue-water-clouds = { path = "../blue-water-clouds" }
-blue-water-sky = { path = "../blue-water-sky" }
 bytemuck = { version = "=1.25.2", features = ["derive", "min_const_generics"] }
 futures-lite = "=2.6.1"
 egui = "=0.36.2"

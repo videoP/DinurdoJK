@@ -67,7 +67,7 @@ pub(super) fn read(v: &VideoSettings, p: P) -> f32 {
         P::SunZ => toward_sun(v)[2],
         P::Shadow => v.sun_shadow_strength,
         P::Hour => v.relight_time,
-        P::Cover => v.cloud_coverage,
+        P::Cover => v.blue_water_environment.ponlai_cloud_cover[v.blue_water_environment.ponlai_weather.min(6) as usize],
         P::Moon => v.blue_water_environment.moon_phase,
         P::SunYaw => v.sun_yaw,
         P::SunPitch => v.sun_pitch,
@@ -98,10 +98,6 @@ pub(super) fn read(v: &VideoSettings, p: P) -> f32 {
         P::Snow => v.snow_flake_density,
         P::WindVisuals => v.wind_visuals,
         P::Spectrum => v.ocean_settings.blue_water_waves.wind_speed,
-        P::Rayleigh => v.blue_water_environment.rayleigh,
-        P::Mie => v.blue_water_environment.mie,
-        P::ScatterAngle => v.blue_water_environment.mie_g,
-        P::Multiple => v.blue_water_environment.multiple,
         P::RainGrade => v.rain_grade,
         P::Height => waves.height,
         P::Chop => waves.choppiness,
@@ -109,7 +105,6 @@ pub(super) fn read(v: &VideoSettings, p: P) -> f32 {
         P::Length => waves.wavelength,
         P::Foam => v.ocean_settings.foam_gain,
         P::Fog => v.fog_strength,
-        P::Haze => v.blue_water_environment.turbidity,
         P::EV => v.color_grade.exposure_ev,
         P::Contrast => v.color_grade.contrast,
         P::Saturation => v.color_grade.saturation,
@@ -230,7 +225,6 @@ impl App {
         v.relight_ambient_auto = d.relight_ambient_auto;
         v.sun_shadow_strength = d.sun_shadow_strength;
         // Clouds: coverage only.
-        v.cloud_coverage = d.cloud_coverage;
         v.blue_water_environment.ponlai_cloud_cover = d.blue_water_environment.ponlai_cloud_cover;
         // Weather page, all of it ("Map authored" by default).
         v.weather_type = d.weather_type;
@@ -281,7 +275,6 @@ impl App {
         v.fog_color_custom = d.fog_color_custom;
         v.fog_color = d.fog_color;
         v.footprints = d.footprints;
-        v.blue_water_environment.aerial_perspective = d.blue_water_environment.aerial_perspective;
         // Ocean: the wave look only; quality stays in the profile.
         let (waves, default_waves) = (&mut v.ocean_settings.blue_water_waves, &d.ocean_settings.blue_water_waves);
         waves.height = default_waves.height;
@@ -326,14 +319,12 @@ impl App {
         v.draw_triggers = false;
         v.draw_clip_brushes = false;
         v.draw_slicks = false;
-        v.blue_sky_diag = 0;
         v.contact_shadow_debug = 0;
         v.ssr_debug = 0;
         v.reflection_debug = false;
         v.dynamic_light_debug = false;
         v.material_map_debug = 0;
         v.tinted_glass_debug = 0;
-        v.blue_water_environment.cloud_debug = 0;
         self.studio_owned_defaults(&mut v);
         let mut direction = None;
         let mut sun_angles: [Option<f32>; 2] = [None; 2];
@@ -404,8 +395,7 @@ impl App {
                     }
                     P::Shadow => v.sun_shadow_strength = x,
                     P::Cover => {
-                        v.clouds = true;
-                        v.cloud_coverage = x;
+                        v.ponlai_clouds = true;
                         let sky = &mut v.blue_water_environment;
                         sky.ponlai_cloud_cover[sky.ponlai_weather.min(6) as usize] = x;
                     }
@@ -455,10 +445,6 @@ impl App {
                     P::Snow => v.snow_flake_density = x,
                     P::WindVisuals => v.wind_visuals = x,
                     P::Spectrum => v.ocean_settings.blue_water_waves.wind_speed = x,
-                    P::Rayleigh => v.blue_water_environment.rayleigh = x,
-                    P::Mie => v.blue_water_environment.mie = x,
-                    P::ScatterAngle => v.blue_water_environment.mie_g = x,
-                    P::Multiple => v.blue_water_environment.multiple = x,
                     P::RainGrade => v.rain_grade = x,
                     P::Height => v.ocean_settings.blue_water_waves.height = x,
                     P::Chop => v.ocean_settings.blue_water_waves.choppiness = x,
@@ -471,7 +457,6 @@ impl App {
                             v.fog_mode = crate::ui::FogMode::Volumetric;
                         }
                     }
-                    P::Haze => v.blue_water_environment.turbidity = x,
                     P::EV => v.color_grade.exposure_ev = x,
                     P::Contrast => v.color_grade.contrast = x,
                     P::Saturation => v.color_grade.saturation = x,

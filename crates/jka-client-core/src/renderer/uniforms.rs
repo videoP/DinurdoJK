@@ -1,6 +1,6 @@
 //! Uniforms.
 use crate::renderer::{
-    cloud_wind, CloudRenderResolution, CloudType, Pod, PostEffects, SunVisibilityMode,
+    Pod,
     TransientLight, Vec3, Zeroable, MAX_CLOUD_FOREGROUND_BLADES, PLANAR_REFLECTION_SLOTS,
     SHADOW_CASCADES,
 };
@@ -205,77 +205,6 @@ pub(in crate::renderer) struct DofUniform {
     pub(in crate::renderer) quality: [f32; 4],        // x: 0 performance, 1 adaptive, 2 high
 }
 
-/// Everything that invalidates the temporal cloud history when it changes: the
-/// sun, the cloud shape controls, the wind, and the temporal tuning itself.
-#[derive(Clone, PartialEq)]
-pub(in crate::renderer) struct CloudHistoryKey {
-    pub(in crate::renderer) sun_override: bool,
-    pub(in crate::renderer) sun_visibility: SunVisibilityMode,
-    pub(in crate::renderer) sun_yaw: f32,
-    pub(in crate::renderer) sun_pitch: f32,
-    pub(in crate::renderer) sun_intensity: f32,
-    pub(in crate::renderer) sun_color: [f32; 3],
-    pub(in crate::renderer) sun_color_mode: u8,
-    pub(in crate::renderer) clouds: bool,
-    pub(in crate::renderer) cloud_type: CloudType,
-    pub(in crate::renderer) quality: f32,
-    pub(in crate::renderer) coverage: f32,
-    pub(in crate::renderer) height: f32,
-    pub(in crate::renderer) thickness: f32,
-    pub(in crate::renderer) weather_wind: crate::ocean::AtmosphericWind,
-    pub(in crate::renderer) resolution: CloudRenderResolution,
-    pub(in crate::renderer) temporal: bool,
-    pub(in crate::renderer) temporal_depth_fix: bool,
-    pub(in crate::renderer) shear: f32,
-    pub(in crate::renderer) base_variation: f32,
-    pub(in crate::renderer) shape_evolution: bool,
-    pub(in crate::renderer) terrain_interaction: bool,
-    pub(in crate::renderer) empty_skip: bool,
-    pub(in crate::renderer) aerial: f32,
-    pub(in crate::renderer) sky_ambient: bool,
-    pub(in crate::renderer) history_blend: f32,
-    pub(in crate::renderer) motion_reject: f32,
-    pub(in crate::renderer) history_depth_reject: bool,
-    pub(in crate::renderer) thickness_variation: f32,
-    pub(in crate::renderer) size: f32,
-}
-
-impl CloudHistoryKey {
-    pub(in crate::renderer) fn of(effects: &PostEffects) -> Self {
-        Self {
-            sun_override: effects.sun_override,
-            sun_visibility: effects.sun_visibility,
-            sun_yaw: effects.sun_yaw.rem_euclid(360.0),
-            sun_pitch: effects.sun_pitch,
-            sun_intensity: effects.sun_intensity,
-            sun_color: effects.sun_color,
-            sun_color_mode: effects.relight_sun_color_mode,
-            clouds: effects.clouds,
-            cloud_type: effects.cloud_type,
-            quality: effects.cloud_quality,
-            coverage: effects.cloud_coverage,
-            height: effects.cloud_height,
-            thickness: effects.cloud_thickness,
-            weather_wind: effects.weather_wind.sanitize(),
-            resolution: effects.cloud_render_resolution,
-            temporal: effects.cloud_temporal,
-            temporal_depth_fix: effects.cloud_temporal_depth_fix,
-            shear: effects.cloud_shear,
-            base_variation: effects.cloud_base_variation,
-            shape_evolution: effects.cloud_shape_evolution,
-            terrain_interaction: effects.cloud_terrain_interaction,
-            empty_skip: effects.cloud_empty_skip,
-            aerial: effects.cloud_aerial,
-            sky_ambient: effects.cloud_sky_ambient,
-            history_blend: effects.cloud_history_blend,
-            motion_reject: effects.cloud_motion_reject,
-            history_depth_reject: effects.cloud_history_depth_reject,
-            thickness_variation: effects.cloud_thickness_variation,
-            size: effects.cloud_size,
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(in crate::renderer) struct CloudRenderSettings {
@@ -343,18 +272,6 @@ pub(in crate::renderer) struct PostCloudWindSettings {
     pub(in crate::renderer) detail_billow: [f32; 4],
 }
 
-impl From<cloud_wind::CloudWindTerms> for PostCloudWindSettings {
-    fn from(terms: cloud_wind::CloudWindTerms) -> Self {
-        Self {
-            direction: terms.direction,
-            offset: terms.offset,
-            delta: terms.delta,
-            detail_slip: terms.detail_slip,
-            detail_billow: terms.detail_billow,
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(in crate::renderer) struct PostUniform {
@@ -386,7 +303,7 @@ pub(in crate::renderer) struct PostUniform {
     pub(in crate::renderer) legacy_weather: [f32; 4], // y: space dust strength, z: model motion blur scale, w: longest motion blur in pixels, x: reserved
     pub(in crate::renderer) snow_haze: [f32; 4], // x unused (0); the rest carries output-mode values
     pub(in crate::renderer) underwater: [f32; 4], // surface Y over a submerged camera (NO_WATER_SURFACE if dry), absorption distance, promoted ocean plane Y for no-receiver fog, its square half-extent (0 = off)
-    pub(in crate::renderer) cloud_foreground: [f32; 4], // blade count, promoted ocean fog centre X/Z, 1 / sky-portal scale (0 = no portal depth bound)
+    pub(in crate::renderer) cloud_foreground: [f32; 4], // blade count, promoted ocean fog centre X/Z, unused (0)
     // Two vec4 per blade: [ax, ay, bx, by] pixels, then [glow radius px, nearest distance].
     pub(in crate::renderer) cloud_blades: [[f32; 4]; MAX_CLOUD_FOREGROUND_BLADES * 2],
     pub(in crate::renderer) camera_pos_time: [f32; 4],

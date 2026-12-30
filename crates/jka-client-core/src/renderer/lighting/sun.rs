@@ -9,7 +9,7 @@ use crate::renderer::{
 /// a fresh multi-ray lightmap bake for every sub-pixel input change. The residual
 /// 8% represents weak directional light penetrating a fully overcast sky; the
 /// authored indirect light remains the diffuse sky fill.
-pub(super) fn overcast_direct_fraction(coverage_steps: u8) -> f32 {
+pub(in crate::renderer) fn overcast_direct_fraction(coverage_steps: u8) -> f32 {
     let coverage = f32::from(coverage_steps.min(20)) / 20.0;
     1.0 - 0.92 * coverage.powf(1.35)
 }
@@ -57,7 +57,7 @@ impl Renderer {
     /// r_fastsky flat color with the same night tone as the vanilla sky shader
     /// (`vanilla_sky_night_tone` in bsp*.wgsl: 35% desaturation, then the
     /// 0.0125/0.01875/0.03 gain at full night). Keep the constants identical.
-    /// Gated on Relight world only: fastsky wins over the Blue Water display, so
+    /// Gated on Relight world only: fastsky wins over the selected sky, so
     /// `sky_backend` is irrelevant here. Plain clear-color math, no extra pass.
     pub(in crate::renderer) fn fast_sky_clear(&self) -> wgpu::Color {
         let color = crate::renderer::fast_sky_clear_color(self.fast_sky);
@@ -113,8 +113,8 @@ impl Renderer {
     /// Only relit BSPs inherit volumetric cloud coverage. Ordinary JKA
     /// lightmaps/CSM retain their previous lighting without this feature.
     pub(in crate::renderer) fn relight_cloud_coverage_steps(&self) -> u8 {
-        if self.sun_override && self.baked_sun_cache && self.clouds_enabled {
-            (self.cloud_coverage.clamp(0.0, 1.0) * 20.0).round() as u8
+        if self.sun_override && self.baked_sun_cache {
+            (self.overlay_cloud_cover() * 20.0).round() as u8
         } else {
             0
         }
@@ -260,7 +260,7 @@ impl Renderer {
             // active_sun already carries the resolved color. Automatic on a
             // native sky lights with that sky's own solar hue.
             if self.relight_sun_color_mode == 0 && self.sky_backend != 0 {
-                if let Some(light) = self.native_relight_sky_light().filter(|l| !l.night) {
+                if let Some(light) = self.ponlai_relight.light().filter(|l| !l.night) {
                     sun.color = light.color.to_array();
                 }
             }
@@ -321,9 +321,7 @@ impl Renderer {
             (f64::from(s.moon_elevation), f64::from(s.moon_azimuth))
         } else {
             let [yaw, pitch] = self.active_sun().q3_angles();
-            let mut celestial = ::blue_water_sky::state::CelestialModel::default();
-            celestial.set(f64::from(pitch), f64::from((yaw + 90.0).rem_euclid(360.0)), f64::from(s.moon_phase));
-            ::blue_water_sky::state::angles_of(celestial.moon)
+            crate::blue_water_environment::moon_angles(f64::from(pitch), f64::from((yaw + 90.0).rem_euclid(360.0)), f64::from(s.moon_phase))
         };
         (elevation, azimuth)
     }
@@ -331,7 +329,7 @@ impl Renderer {
     /// One existing cascade set: at night it follows the moon if moonlight is
     /// enabled and the moon is up, otherwise it keeps the sun. No extra pass.
     pub(in crate::renderer) fn blue_water_moon_shadow_direction(&self) -> Option<Vec3> {
-        if !(self.sun_override || self.blue_water_environment.world_lighting > 0.0)
+        if !self.sun_override
             || !self.cascaded_shadows_enabled
             || self.blue_water_environment.effective_moon_intensity() <= 0.0
         { return None; }
@@ -344,25 +342,12 @@ impl Renderer {
         })
     }
 
-    /// Relit water shares the physical environment even when its dome is hidden.
-    /// Without relighting, preserve the selected sky's original water lighting.
+    /// The scene's key light for the rivers (`scene_sky`).
     pub(in crate::renderer) fn river_scene_sun(&self) -> Option<crate::river_slw::SceneSun> {
-        if self.sky_backend == 2 {
-            if let Some(light) = self.ponlai_relight.light() {
-                return crate::river_slw::SceneSun::blue_water(
-                    light.direction.to_array(), light.color.to_array(), light.intensity);
-            }
-        } else if self.sun_override || self.sky_backend == 1 {
-            if let Some(atmosphere) = &self.blue_water_sky {
-                let light = atmosphere.sky.light();
-                return crate::river_slw::SceneSun::blue_water(
-                    light.direction.to_array(),
-                    light.color.to_array(),
-                    light.intensity,
-                );
-            }
+        if let Some(light) = self.ponlai_relight.light().filter(|_| self.ponlai_lights_scene()) {
+            return crate::river_slw::SceneSun::blue_water(light.direction.to_array(), light.color.to_array(), light.intensity);
         }
-        let sun = self.active_sun();
+        let sun = self.map_sky_sun();
         crate::river_slw::SceneSun::classic(sun.direction, sun.color, sun.intensity)
     }
 

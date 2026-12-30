@@ -6,7 +6,7 @@ use crate::ui::{CrosshairSettings, HudLayout, MovementKeysSettings, PlayerNameSe
 #[cfg(test)]
 use crate::camera::SpectatorCameraMode;
 #[cfg(test)]
-use crate::ui::{ColorLutPreset, Ghoul2SkinningMode, Ghoul2BatchMode, SunVisibilityMode, CrtScope, CrtStyle, CrtQuality, CrtReferenceResolution, CrtMask, FullscreenMode, RendererBackend, VsyncMode, HudElementId, HudElementLayout, CloudRenderResolution};
+use crate::ui::{ColorLutPreset, Ghoul2SkinningMode, Ghoul2BatchMode, SunVisibilityMode, CrtScope, CrtStyle, CrtQuality, CrtReferenceResolution, CrtMask, FullscreenMode, RendererBackend, VsyncMode, HudElementId, HudElementLayout};
 use std::{fs, path::Path};
 
 pub const GAMMA_MIN: f32 = 0.5;
@@ -1881,14 +1881,8 @@ mod tests {
     }
 
     #[test]
-    fn cloud_tuning_settings_survive_a_config_round_trip() {
-        // Every cloud tuning knob has to appear in both the writer and the
-        // parser. A knob present in only one silently resets to its default on
-        // the next launch, which is very hard to notice while A/B testing.
+    fn weather_wind_survives_a_config_round_trip() {
         let mut settings = VideoSettings::default();
-        settings.cloud_temporal_depth_fix = false;
-        settings.cloud_shear = 0.75;
-        settings.cloud_base_variation = 0.125;
         settings.weather_wind = crate::ocean::AtmosphericWind {
             speed: 720.0,
             direction: 135.0,
@@ -1896,16 +1890,6 @@ mod tests {
             shift: 28.0,
         };
         settings.wind_visuals = 0.67;
-        settings.cloud_shape_evolution = true;
-        settings.cloud_terrain_interaction = true;
-        settings.cloud_empty_skip = true;
-        settings.cloud_aerial = 0.25;
-        settings.cloud_sky_ambient = false;
-        settings.cloud_history_blend = 0.5;
-        settings.cloud_motion_reject = 1.0;
-        settings.cloud_history_depth_reject = false;
-        settings.cloud_thickness_variation = 0.875;
-        settings.cloud_size = 0.625;
 
         let dir = std::env::temp_dir().join(format!(
             "jka-cloud-cfg-{}-{:?}",
@@ -1925,21 +1909,8 @@ mod tests {
         let loaded = load_video_settings(&path);
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(loaded.cloud_temporal_depth_fix, false);
-        assert!((loaded.cloud_shear - 0.75).abs() < 1e-3);
-        assert!((loaded.cloud_base_variation - 0.125).abs() < 1e-3);
         assert_eq!(loaded.weather_wind, settings.weather_wind);
         assert!((loaded.wind_visuals - 0.67).abs() < 1e-3);
-        assert_eq!(loaded.cloud_shape_evolution, true);
-        assert_eq!(loaded.cloud_terrain_interaction, true);
-        assert_eq!(loaded.cloud_empty_skip, true);
-        assert!((loaded.cloud_aerial - 0.25).abs() < 1e-3);
-        assert_eq!(loaded.cloud_sky_ambient, false);
-        assert!((loaded.cloud_history_blend - 0.5).abs() < 1e-3);
-        assert!((loaded.cloud_motion_reject - 1.0).abs() < 1e-3);
-        assert_eq!(loaded.cloud_history_depth_reject, false);
-        assert!((loaded.cloud_thickness_variation - 0.875).abs() < 1e-3);
-        assert!((loaded.cloud_size - 0.625).abs() < 1e-3);
     }
 
     #[test]
@@ -2368,22 +2339,18 @@ mod sky_cloud_archive_regression {
         let file = std::env::temp_dir().join(format!("djk-sky-cloud-{}-{:?}.cfg", std::process::id(), std::thread::current().id()));
         let mut settings = VideoSettings::default();
         settings.sky_backend = 2;
-        settings.blue_water_environment.cloud_impostors = true;
-        settings.cloud_portal_depth = 2;
-        settings.set_cloud_model(2);
+        settings.ponlai_clouds = true;
         settings.relight_time = 22.25;
         settings.relight_match_system_time = true;
         save_video_settings(&file, settings, &crate::keybinds::Bindings::default(),
             &ClientPresentationSettings::default(), &AudioSettings::default()).unwrap();
         let text = fs::read_to_string(&file).unwrap();
-        for name in ["r_skyBackend", "r_blueCloudImpostors", "r_cloudPortalDepth", "r_relightTime", "r_relightMatchSystemTime"] {
+        for name in ["r_skyBackend", "r_clouds", "r_relightTime", "r_relightMatchSystemTime"] {
             assert!(text.contains(&format!("seta {name} ")), "missing archived {name}");
         }
         let loaded = load_video_settings(&file);
         assert_eq!(loaded.sky_backend, 2);
-        assert!(loaded.blue_water_environment.cloud_impostors);
-        assert_eq!(loaded.cloud_portal_depth, 2);
-        assert_eq!(loaded.cloud_model(), 2);
+        assert!(loaded.ponlai_clouds);
         assert_eq!(loaded.relight_time, 22.25);
         assert!(loaded.relight_match_system_time);
         let _ = fs::remove_file(file);

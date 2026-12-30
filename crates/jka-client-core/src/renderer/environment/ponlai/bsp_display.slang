@@ -188,6 +188,47 @@ float3 display_color(float3 rgb, float4 pixel) {
     return float4(display_color(rgb, pixel), 1.0);
 }
 
+// The cloud layer over another sky's reflection atlas (scene_sky.rs), as `cloud_overlay` lays it over that sky.
+#ifdef DJK_CLOUD_ATLAS
+[[vk::binding(0,1)]] Texture2D<float4> atlas_sky;
+[[vk::binding(1,1)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> atlas_out;
+// environment.wgsl cube_uv_direction, as in map_environment.slang.
+float3 cube_uv_direction(float2 uv_in,uint face){
+    float2 uv=uv_in*2.0-1.0;
+    if(face==0)return float3(1.0,uv.y,uv.x);
+    if(face==1)return float3(-uv.x,1.0,-uv.y);
+    if(face==2)return float3(-uv.x,uv.y,1.0);
+    if(face==3)return float3(-1.0,uv.y,-uv.x);
+    if(face==4)return float3(-uv.x,-1.0,uv.y);
+    return float3(uv.x,uv.y,-1.0);
+}
+// The atlas is linear whatever the scene's target holds.
+float3 atlas_color(float3 rgb){
+    if(camera.viewport_read_sdr.w>0.5)return srgb_decode(sdr_grade(rgb*exp2(exposure.Load(int3(0,0,0)).x)));
+    return display_color(rgb,float4(0.0));
+}
+[shader("compute")][numthreads(8,8,1)] void cloud_atlas(uint3 id:SV_DispatchThreadID){
+    if(id.x>=384||id.y>=256)return;
+    uint face=id.x/128+3*(id.y/128);float2 local=float2(id.xy%128);
+    // A texel covers many of the capture's: 4x4 taps.
+    float4 sum=float4(0.0);
+    for(uint i=0;i<16;i++){
+        float2 tap=(float2(float(i&3),float(i>>2))+0.5)*0.25-0.5;
+        float3 d=normalize(cube_uv_direction((local+tap-0.5)/126.0,face));
+        if(d.y<=-0.00872654)continue;
+        float4 cloud=cloud_layer(d.y<0.0?normalize(float3(d.x,0.0,d.z)):d);
+        float opacity=saturate(1.0-cloud.a);
+        if(opacity<0.0001)continue;
+        float3 rgb=max(cloud.rgb,0.0)*(camera.viewport_read_sdr.z/opacity);
+        opacity*=1.0-smoothstep(0.0,0.00872654,-d.y);
+        sum+=float4(atlas_color(rgb)*opacity,opacity);
+    }
+    sum*=0.0625;
+    float3 color=atlas_sky.Load(int3(int2(id.xy),0)).rgb*(1.0-sum.a)+sum.rgb;
+    atlas_out[id.xy]=float4(color,dot(color,float3(0.2126,0.7152,0.0722)));
+}
+#endif
+
 // Capture layers 5..9 store premultiplied cloud radiance and transmittance.
 // The selected sky and its sun are already in the destination. Apply the
 // nonlinear display transform to straight colour, then restore coverage.

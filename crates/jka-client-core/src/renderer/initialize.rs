@@ -23,7 +23,7 @@ use crate::renderer::{
     texture_entry_stages, thread, timed_init_step, unfilterable_texture_entry,
     unfilterable_texture_entry_stages, uniform_entry, upload_texture, ui, Arc,
     AutoExposureState, AutoExposureUniform, BTreeMap, CameraUniform, CloudLayerSettings,
-    CloudRenderResolution, CloudRenderSettings, CloudSunSettings, CloudType, ColorLutPreset,
+    CloudRenderSettings, CloudSunSettings, ColorLutPreset,
     CullDebugMode, CullDiagnosticsReadback, DebugVolumeRenderer, DeferredWorldBundles, DofMode, DofQuality,
     OceanVisibility,
     DofUniform, DynamicLightsMode, DynamicModelRenderer, DynamicShadowsMode,
@@ -673,8 +673,6 @@ impl Renderer {
             false,
             false,
             false,
-            false,
-            CloudRenderResolution::Half,
             (config.width, config.height),
         );
 
@@ -909,10 +907,6 @@ impl Renderer {
                     ),
                     nonfiltering_sampler_entry(6, wgpu::ShaderStages::FRAGMENT),
                     depth_array_texture_entry(7),
-                    // Forward cloud shadows (forward_cloud_shadows.slang).
-                    texture_entry(18),
-                    sampler_entry(19),
-                    uniform_entry(20, wgpu::ShaderStages::FRAGMENT),
                 ];
         shadow_receiver_layout_entries.extend(super::lighting::shadow_resources::TidewaterReceiverBinding::layout_entries(21, [39, 40]));
         // Reflected water light (water_caustics.slang).
@@ -2051,7 +2045,7 @@ impl Renderer {
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let mut weather = weather.join(&mut init_jobs);
+        let weather = weather.join(&mut init_jobs);
         let vanilla_wake_gpu = vanilla_wake_gpu.join(&mut init_jobs);
         let camera_bind_group = crate::foliage::scene_camera_group(&device, Some("camera bind group"), &camera_layout, &camera_buffer,
                         &weather.rain.gpu.wind_noise_view, &weather.rain.gpu.wind_noise_sampler, Some(vanilla_wake_gpu.bindings()));
@@ -2099,56 +2093,54 @@ impl Renderer {
             targets.ssr_visibility_view.as_ref(),
         );
 
-        let portal_depth = crate::renderer::portal_depth::PortalDepth::new(&device);
+        let post_neutral_depth = crate::renderer::post::bindings::neutral_depth_view(&device);
         let post_bind_groups = std::array::from_fn(|history_index| {
             std::array::from_fn(|ssao_index| {
                 std::array::from_fn(|ssr_index| {
-                    std::array::from_fn(|cloud_index| {
-                        let ssao_view = targets
-                            .ssao_history
-                            .as_ref()
-                            .map_or(&targets.scene_view, |history| &history.views[ssao_index]);
-                        let (ssr_radiance_view, ssr_depth_view) =
-                            targets.ssr_history.as_ref().map_or(
-                                (&targets.scene_view, &targets.linear_depth_view),
-                                |history| {
-                                    (
-                                        &history.radiance_views[ssr_index],
-                                        &history.depth_views[ssr_index],
-                                    )
-                                },
-                            );
-                        create_post_bind_group(
-                            &device,
-                            &post_layout,
-                            &targets.scene_view,
-                            &targets.linear_depth_view,
-                            &targets.history_views[history_index],
-                            ssao_view,
-                            ssr_radiance_view,
-                            ssr_depth_view,
-                            &post_sampler,
-                            &post_buffer,
-                            &weather.fog.resources.buffer,
-                            targets.bloom.as_ref(),
-                            targets.dof.as_ref(),
-                            &color_lut_view,
-                            &color_lut_sampler,
-                            &jk2_gamma_lut_view,
-                            &cloud_noise_fallback.detail_view,
-                            &cloud_noise_fallback.sampler,
-                            &targets.cloud_transfer_views[cloud_index],
-                            &white.view,
-                            &targets.scene_view,
-                            &cloud_noise_fallback.weather_view,
-                            &targets.motion_vector_view,
-                            &targets.ao_depth_view,
-                            &targets.reflection_mask_view,
-                            &auto_exposure_state_buffer,
-                            targets.ssr_visibility_view.as_ref().unwrap_or(&white.view),
-                            portal_depth.view(),
-                        )
-                    })
+                    let ssao_view = targets
+                        .ssao_history
+                        .as_ref()
+                        .map_or(&targets.scene_view, |history| &history.views[ssao_index]);
+                    let (ssr_radiance_view, ssr_depth_view) =
+                        targets.ssr_history.as_ref().map_or(
+                            (&targets.scene_view, &targets.linear_depth_view),
+                            |history| {
+                                (
+                                    &history.radiance_views[ssr_index],
+                                    &history.depth_views[ssr_index],
+                                )
+                            },
+                        );
+                    create_post_bind_group(
+                        &device,
+                        &post_layout,
+                        &targets.scene_view,
+                        &targets.linear_depth_view,
+                        &targets.history_views[history_index],
+                        ssao_view,
+                        ssr_radiance_view,
+                        ssr_depth_view,
+                        &post_sampler,
+                        &post_buffer,
+                        &weather.fog.resources.buffer,
+                        targets.bloom.as_ref(),
+                        targets.dof.as_ref(),
+                        &color_lut_view,
+                        &color_lut_sampler,
+                        &jk2_gamma_lut_view,
+                        &cloud_noise_fallback.detail_view,
+                        &cloud_noise_fallback.sampler,
+                        &white.view,
+                        &white.view,
+                        &targets.scene_view,
+                        &cloud_noise_fallback.weather_view,
+                        &targets.motion_vector_view,
+                        &targets.ao_depth_view,
+                        &targets.reflection_mask_view,
+                        &auto_exposure_state_buffer,
+                        targets.ssr_visibility_view.as_ref().unwrap_or(&white.view),
+                        &post_neutral_depth,
+                    )
                 })
             })
         });
@@ -2201,7 +2193,7 @@ impl Renderer {
             &jk2_gamma_lut_view,
             &cloud_noise_fallback.detail_view,
             &cloud_noise_fallback.sampler,
-            &targets.cloud_transfer_views[0],
+            &white.view,
             &white.view,
             &shadow_resources.weather_height_view,
             &cloud_noise_fallback.weather_view,
@@ -2210,7 +2202,7 @@ impl Renderer {
             &targets.reflection_mask_view,
             &auto_exposure_state_buffer,
             targets.ssr_visibility_view.as_ref().unwrap_or(&white.view),
-            portal_depth.view(),
+            &post_neutral_depth,
         );
         let gamma_post_bind_group = create_gamma_post_bind_group(
             &device,
@@ -2731,53 +2723,25 @@ impl Renderer {
             ponlai_hour: 15.0,
             ponlai_cache_root: jka_assets::pk3::dinurdojk_cache_directory(base).join("sky"),
             ponlai_selection: Default::default(),
-            blue_sky_diag: 0,
         blue_water_environment: crate::blue_water_environment::Settings::default(),
-            cloud_portal_depth: 0,
-            portal_depth,
-            blue_water_sky: None,
+            post_neutral_depth,
             ponlai_cached_sky: None,
             ponlai_host: None,
             ponlai_relight: Default::default(),
             relight_sky: Default::default(),
+            scene_sky: Default::default(),
+            model_sky_light: Default::default(),
             ponlai_shadow_pipelines: None,
             ponlai_shadow_pending: None,
             // Match the startup targets until the video settings are applied.
-            clouds_enabled: false,
             ponlai_clouds_enabled: false,
-            cloud_type: CloudType::Storm,
-            cloud_quality: 1.0,
-            cloud_coverage: 0.3,
-            cloud_height: 4600.0,
-            cloud_thickness: 1200.0,
             weather_wind: crate::ui::VideoSettings::DEFAULT_WEATHER_WIND,
-            cloud_shadows_enabled: true,
-            cloud_render_resolution: CloudRenderResolution::Full,
-            cloud_temporal_enabled: true,
-            cloud_temporal_depth_fix: true,
-            cloud_shear: 0.2,
-            cloud_base_variation: 1.0,
-            cloud_shape_evolution: false,
-            cloud_terrain_interaction: false,
-            cloud_empty_skip: false,
-            cloud_aerial: 0.0,
-            cloud_sky_ambient_enabled: false,
-            cloud_history_blend: 0.85,
-            cloud_motion_reject: 1.0,
-            cloud_history_depth_reject: false,
-            cloud_thickness_variation: 0.75,
-            cloud_size: 0.333,
-            cloud_sky_average: [0.45, 0.55, 0.75],
             grass_enabled: true,
             grass_precompute_enabled: true,
             grass_mid_lod_enabled: true,
             grass_front_to_back_enabled: true,
             contact_shadow_debug: 0,
             ssr_debug: 0,
-            cloud_history_valid: false,
-            cloud_history_key: None,
-            cloud_history_read_index: 0,
-            cloud_temporal_frame_index: 0,
             reflection_quality: ReflectionQuality::Off,
             reflection_debug_enabled: false,
             ssr_enabled: false,
@@ -2934,7 +2898,6 @@ impl Renderer {
             camera_history_valid: false,
             previous_view_proj: Mat4::IDENTITY,
             previous_unjittered_view_proj: Mat4::IDENTITY,
-            previous_cloud_view_proj: Mat4::IDENTITY,
             previous_camera_position: Vec3::ZERO,
             taa_frame_index: 0,
             ssao_history_valid: false,

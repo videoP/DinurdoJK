@@ -20,19 +20,18 @@
       }
     },
     "EntityLightingSettings": {
-      "size": 2320,
+      "size": 2304,
       "offsets": {
         "values": 0,
         "legacy_fog_color_depth": 16,
         "legacy_fog_params": 32,
-        "cloud_shadow_sun": 48,
-        "weather_sun_direction": 64,
-        "weather_sun_radiance": 80,
-        "studio_lights": 96,
-        "studio_ambient": 2144,
-        "studio_sun": 2160,
-        "studio_sun_direction": 2176,
-        "sky_world": 2192
+        "weather_sun_direction": 48,
+        "weather_sun_radiance": 64,
+        "studio_lights": 80,
+        "studio_ambient": 2128,
+        "studio_sun": 2144,
+        "studio_sun_direction": 2160,
+        "sky_world": 2176
       }
     },
     "BoneMatrix": {

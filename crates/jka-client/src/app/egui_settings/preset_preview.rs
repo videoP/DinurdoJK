@@ -59,11 +59,6 @@ fn row_for_preset_cvar(name: &str) -> Option<theme::Reset> {
         "r_drawfog" => Reset::Environment(ui::ENV_ROW_FOG_MODE),
         "r_sunVisibility" => Reset::Environment(ui::ENV_ROW_SUN_VISIBILITY),
         "r_clouds" => Reset::Environment(ui::ENV_ROW_CLOUDS),
-        "r_cloudQuality" => Reset::Environment(ui::ENV_ROW_CLOUD_QUALITY),
-        "r_cloudRenderResolution" => Reset::Environment(ui::ENV_ROW_CLOUD_RENDER_RESOLUTION),
-        "r_cloudShadows" => Reset::Environment(ui::ENV_ROW_CLOUD_SHADOWS),
-        "r_cloudTemporal" => Reset::Environment(ui::ENV_ROW_CLOUD_TEMPORAL),
-        "r_cloudTemporalDepthFix" => Reset::CloudTuning(ui::CLOUD_ROW_TEMPORAL_DEPTH_FIX),
         "r_grass" => Reset::Environment(ui::ENV_ROW_GRASS),
         "r_footprints" => Reset::Environment(ui::ENV_ROW_FOOTPRINTS),
         "r_ocean" => Reset::Environment(ui::ENV_ROW_OCEAN),
@@ -95,9 +90,7 @@ pub(in crate::app) fn preset_cvar_section(name: &str) -> Option<VideoSection> {
         "r_glow" | "r_halation" | "r_motionBlur" | "r_dofMode" | "r_depthOfField"
         | "r_dofQuality" | "r_chromaticAberration" | "r_vignette" | "r_filmGrain" => S::PostProcessing,
         "r_sunVisibility" => S::Lighting,
-        "r_clouds" | "r_cloudShadows" => S::EnvironmentQuality,
-        "r_cloudQuality" | "r_cloudRenderResolution" | "r_cloudTemporal"
-        | "r_cloudTemporalDepthFix" => S::EnvironmentQuality,
+        "r_clouds" => S::EnvironmentQuality,
         "r_drawfog" => S::EnvironmentQuality,
         "r_grass" | "r_footprints" => S::Surface,
         "r_ocean" => S::Water,
@@ -154,9 +147,6 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
         | Reset::Video(ui::VIDEO_ROW_GEN_NORMAL_MAPS)
         | Reset::Video(ui::VIDEO_ROW_DELUXE_MAPPING)
         | Reset::Environment(ui::ENV_ROW_CLOUDS)
-        | Reset::Environment(ui::ENV_ROW_CLOUD_SHADOWS)
-        | Reset::Environment(ui::ENV_ROW_CLOUD_TEMPORAL)
-        | Reset::CloudTuning(ui::CLOUD_ROW_TEMPORAL_DEPTH_FIX)
         | Reset::Environment(ui::ENV_ROW_GRASS)
         | Reset::Environment(ui::ENV_ROW_OCEAN) => {
             let cvar = match reset {
@@ -173,9 +163,6 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
                 Reset::Video(ui::VIDEO_ROW_GEN_NORMAL_MAPS) => "r_genNormalMaps",
                 Reset::Video(ui::VIDEO_ROW_DELUXE_MAPPING) => "r_deluxeMapping",
                 Reset::Environment(ui::ENV_ROW_CLOUDS) => "r_clouds",
-                Reset::Environment(ui::ENV_ROW_CLOUD_SHADOWS) => "r_cloudShadows",
-                Reset::Environment(ui::ENV_ROW_CLOUD_TEMPORAL) => "r_cloudTemporal",
-                Reset::CloudTuning(ui::CLOUD_ROW_TEMPORAL_DEPTH_FIX) => "r_cloudTemporalDepthFix",
                 Reset::Environment(ui::ENV_ROW_GRASS) => "r_grass",
                 Reset::Environment(ui::ENV_ROW_OCEAN) => "r_ocean",
                 _ => unreachable!(),
@@ -272,13 +259,6 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
             Some("filtered") => "Filtered / High".to_owned(),
             _ => return None,
         },
-        Reset::Environment(ui::ENV_ROW_CLOUD_RENDER_RESOLUTION) => match preset_value(preset, "r_cloudRenderResolution") {
-            Some("quarter") => "25%".to_owned(),
-            Some("half") => "50%".to_owned(),
-            Some("three_quarter") => "75%".to_owned(),
-            Some("full") => "100%".to_owned(),
-            _ => return None,
-        },
         Reset::Environment(ui::ENV_ROW_FOOTPRINTS) => match preset_value(preset, "r_footprints") {
             Some("off") => "Off".to_owned(),
             Some("2d") => "2D stamp".to_owned(),
@@ -348,9 +328,7 @@ mod tests {
         assert_eq!(preset_cvar_section("r_dlss"), Some(VideoSection::Display));
         assert_eq!(preset_cvar_section("r_drawfog"), Some(VideoSection::EnvironmentQuality));
         assert_eq!(preset_cvar_section("r_clouds"), Some(VideoSection::EnvironmentQuality));
-        assert_eq!(preset_cvar_section("r_cloudShadows"), Some(VideoSection::EnvironmentQuality));
         assert_eq!(preset_cvar_section("r_ocean"), Some(VideoSection::Water));
-        assert_eq!(preset_cvar_section("r_cloudQuality"), Some(VideoSection::EnvironmentQuality));
         assert_eq!(preset_cvar_section("r_reflectionQuality"), Some(VideoSection::Effects));
     }
 

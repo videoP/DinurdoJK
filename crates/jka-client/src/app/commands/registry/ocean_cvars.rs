@@ -251,7 +251,7 @@ video_scalar_cvars! { SCALAR_DEFINITIONS, commit_ocean_settings;
     }
     APP_R_TIDEWATERUNDERWATERTONEMAP {
         name: "r_tidewaterUnderwaterTonemap", default: "1",
-        range: "0..1", description: "The r_tonemap curve on the view under Tidewater water only: deeper contrast and no clipped highlights, without r_hdr or r_tonemap. r_tonemap, HDR output and the filmic sky replace it. 0 off, 1 full. Applies live.",
+        range: "0..1", description: "The r_tonemap curve on the view under Tidewater water only: deeper contrast and no clipped highlights, without r_hdr or r_tonemap. r_tonemap or HDR output replaces it. 0 off, 1 full. Applies live.",
         kind: CvarType::Float { min: 0.0, max: 1.0 }, field: ocean_settings.tidewater.underwater_tonemap, archive: 39256
     }
     APP_R_TIDEWATERBREAKDETAIL {

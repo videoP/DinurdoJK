@@ -2079,7 +2079,6 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
     weather_height_view: &wgpu::TextureView,
     weather_sampler: &wgpu::Sampler,
     weather_surface_buffer: &wgpu::Buffer,
-    forward_cloud: &crate::renderer::lighting::shadow_resources::ForwardCloudBinding,
     tidewater_receiver: &super::shadow_resources::TidewaterReceiverBinding,
     water_caustics: &super::water_caustics::WaterCausticsBinding,
     snow_melt_view: &wgpu::TextureView,
@@ -2092,11 +2091,6 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
         fog_control_buffer, weather_height_view, weather_sampler, weather_surface_buffer,
     );
     let mut entries = vec![a, b, c, d, e, f, g, h,
-            wgpu::BindGroupEntry { binding: 18,
-                resource: wgpu::BindingResource::TextureView(&forward_cloud.view) },
-            wgpu::BindGroupEntry { binding: 19,
-                resource: wgpu::BindingResource::Sampler(&forward_cloud.sampler) },
-            wgpu::BindGroupEntry { binding: 20, resource: forward_cloud.uniform.as_entire_binding() },
     ];
     entries.extend(tidewater_receiver.entries(21, [39, 40]));
     entries.extend(water_caustics.entries(32));

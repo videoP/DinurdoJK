@@ -1,7 +1,7 @@
 //! Settings video.
 use crate::ui::{
     AoModels,
-    CloudRenderResolution, CloudType, ColorLutPreset, CullDebugMode, DlssMode, DlssModel, DofMode, DofQuality,
+    ColorLutPreset, CullDebugMode, DlssMode, DlssModel, DofMode, DofQuality,
     DynamicLightsMode, DynamicShadowsMode, EntityAmbientLightingMode, FogMode,
     FootprintMode, FullscreenMode, FxGeometryMode, Ghoul2BatchMode, Ghoul2SkinningMode,
     CrtMask, CrtQuality, CrtReferenceResolution, CrtScope, CrtStyle, PlanarReflectionDebugMode,
@@ -583,21 +583,9 @@ pub struct VideoSettings {
     /// Aurora layer over any sky.
     pub aurora: crate::aurora::Settings,
     pub sky_backend: u8,
-    /// Session-only Blue Water GPU pass isolation; diagnostic, never archived.
-    pub blue_sky_diag: u8,
     pub blue_water_environment: crate::blue_water_environment::Settings,
-    /// Sky-portal geometry vs volumetric clouds: 0 off (clouds draw over portal
-    /// geometry), 1 redraw portal depth, 2 reuse the portal pass depth.
-    pub cloud_portal_depth: u8,
-    pub clouds: bool,
-    /// Preferred enabled cloud model: 1 Blue Water, 2 Ponlai. `clouds` remains the legacy enable gate.
-    pub cloud_backend: u8,
-    pub cloud_type: CloudType,
-    pub cloud_quality: f32,
-    pub cloud_coverage: f32,
-    pub cloud_height: f32,
-    pub cloud_thickness: f32,
-    pub cloud_shadows: bool,
+    /// `r_clouds` 2: Ponlai's cached clouds.
+    pub ponlai_clouds: bool,
     /// One authoritative atmospheric wind shared by clouds, precipitation, grass, and ocean.
     pub weather_wind: crate::ocean::AtmosphericWind,
     /// Wind source (`r_weatherWindCustom`): false takes the map's authored wind.
@@ -741,21 +729,6 @@ pub struct VideoSettings {
     pub water_impact_strength: f32,
     pub ocean_settings: crate::ocean::OceanSettings,
     pub river_settings: crate::river_settings::Settings,
-    pub cloud_render_resolution: CloudRenderResolution,
-    pub cloud_temporal: bool,
-    pub cloud_temporal_depth_fix: bool,
-    pub cloud_shear: f32,
-    pub cloud_base_variation: f32,
-    pub cloud_shape_evolution: bool,
-    pub cloud_terrain_interaction: bool,
-    pub cloud_empty_skip: bool,
-    pub cloud_aerial: f32,
-    pub cloud_sky_ambient: bool,
-    pub cloud_history_blend: f32,
-    pub cloud_motion_reject: f32,
-    pub cloud_history_depth_reject: bool,
-    pub cloud_thickness_variation: f32,
-    pub cloud_size: f32,
     /// Player-facing source of truth for reflection technique budgets.
     pub reflection_quality: ReflectionQuality,
     /// Development overlay showing the resolver result per visible surface/pixel.
@@ -893,8 +866,6 @@ pub struct VideoSettings {
 }
 
 impl VideoSettings {
-    pub fn cloud_model(&self) -> u8 { if !self.clouds { 0 } else if self.cloud_backend == 2 { 2 } else { 1 } }
-    pub fn set_cloud_model(&mut self, model: u8) { self.clouds = model != 0; self.cloud_backend = if model == 2 { 2 } else { 1 }; }
 
     /// `fs_allowAssetOverrides`: 0 off, 1 only for PBR, 2 on.
     pub fn asset_override_mode(&self) -> u8 {
@@ -1381,17 +1352,8 @@ impl Default for VideoSettings {
             sky_fractal_override: false,
             aurora: crate::aurora::Settings::default(),
             sky_backend: 0,
-            blue_sky_diag: 0,
             blue_water_environment: crate::blue_water_environment::Settings::default(),
-            cloud_portal_depth: 0,
-            clouds: true,
-            cloud_backend: 1,
-            cloud_type: CloudType::Storm,
-            cloud_quality: 1.0,
-            cloud_coverage: 0.3,
-            cloud_height: 4600.0,
-            cloud_thickness: 1200.0,
-            cloud_shadows: true,
+            ponlai_clouds: false,
             weather_wind: Self::DEFAULT_WEATHER_WIND,
             weather_wind_custom: false,
             wind_visuals: 0.5,
@@ -1466,21 +1428,6 @@ impl Default for VideoSettings {
                 backend: 3,
                 ..crate::ocean::OceanSettings::default()
             },
-            cloud_render_resolution: CloudRenderResolution::Full,
-            cloud_temporal: true,
-            cloud_temporal_depth_fix: true,
-            cloud_shear: 0.2,
-            cloud_base_variation: 1.0,
-            cloud_shape_evolution: false,
-            cloud_terrain_interaction: false,
-            cloud_empty_skip: false,
-            cloud_aerial: 0.0,
-            cloud_sky_ambient: false,
-            cloud_history_blend: 0.85,
-            cloud_motion_reject: 1.0,
-            cloud_history_depth_reject: false,
-            cloud_thickness_variation: 0.75,
-            cloud_size: 0.333,
             reflection_quality: ReflectionQuality::High,
             reflection_debug: false,
             chromatic_aberration: 0.0,
@@ -1761,26 +1708,16 @@ impl VideoSettings {
         // Baked is the existing rendering path: preserve every saved sun,
         // sky-bake, filtering and nearby-shadow preference. Realtime uses
         // independent sky diffuse with live direct lighting.
-        effective.blue_water_environment.world_lighting = 0.0;
         effective.sky_world_lighting_strength = if self.sun_override {
             self.sky_world_lighting_strength.clamp(0.0, 1.0)
         } else { 0.0 };
-        if self.active_relighting_mode() >= 2 {
-            // Live: the fullscreen sky pass supplies the sky gain.
-            effective.blue_water_environment.world_lighting = if self.sky_backend == 0 { 0.0 } else { effective.sky_world_lighting_strength };
-            // Sky display does not select the lighting delivery. The sun
-            // comes from the shared explicit-sun path (scaled by
-            // r_sunLighting); the atmosphere gain only takes over toward dusk/night.
-            if self.active_relighting_mode() == 2 {
-                // Do not bake/remove authored sun or lamps. Sky visibility
-                // is independent of those controls. No fullscreen sky gain
-                // on top of the new additive BSP irradiance.
-                effective.baked_sun_cache = false;
-                effective.baked_sun_removal = 0.0;
-                effective.baked_sun_removal_auto = false;
-                effective.baked_sun_removal_contour = false;
-                effective.blue_water_environment.world_lighting = 0.0;
-            }
+        if self.active_relighting_mode() == 2 {
+            // Do not bake/remove authored sun or lamps. Sky visibility
+            // is independent of those controls.
+            effective.baked_sun_cache = false;
+            effective.baked_sun_removal = 0.0;
+            effective.baked_sun_removal_auto = false;
+            effective.baked_sun_removal_contour = false;
         }
         if !self.sun_override {
             effective.baked_sun_cache = false;
@@ -1852,16 +1789,14 @@ mod relighting_tests {
                     video.relighting_mode = mode;
                     video.sky_world_light_isolation = isolation;
                     video.baked_sun_cache = cache;
-                    video.sky_backend = 1;
+                    video.sky_backend = 2;
                     let reference = video.effective_relighting();
                     let shadows = video.effective_shadow_mode();
-                    for backend in [0, 1] {
+                    for backend in [0, 2] {
                         for fast_sky in [0, 1, 7] {
                             video.sky_backend = backend;
                             video.fast_sky = fast_sky;
                             let actual = video.effective_relighting();
-                            assert_eq!(actual.blue_water_environment.world_lighting,
-                                reference.blue_water_environment.world_lighting);
                             assert_eq!(actual.baked_sun_cache, reference.baked_sun_cache);
                             assert_eq!(video.effective_sky_world_bake(), reference.effective_sky_world_bake());
                             assert_eq!(actual.sky_world_lighting_strength, reference.sky_world_lighting_strength);
@@ -1903,7 +1838,6 @@ mod relighting_tests {
         saved.baked_indirect_saturation = 0.3;
         saved.baked_indirect_power = 2.5;
         saved.baked_indirect_highlight_preserve = 0.7;
-        saved.blue_water_environment.world_lighting = 0.9;
         saved.promote_shader_glow = 1;
         saved.emissive_area_lights = 1;
         saved.map_light_simulation = true;
@@ -1915,7 +1849,6 @@ mod relighting_tests {
         assert_eq!(off.baked_sun_removal, 0.0);
         assert_eq!((off.baked_indirect_scale, off.baked_indirect_saturation, off.baked_indirect_power), (1.0, 1.0, 1.0));
         assert_eq!(off.baked_indirect_highlight_preserve, 0.0);
-        assert_eq!(off.blue_water_environment.world_lighting, 0.0);
         assert_eq!(off.emissive_area_lights, 0);
         assert_eq!(off.added_map_light_sources(), 0);
         assert!(off.map_light_simulation, "source .map previews must not depend on relighting");
@@ -1930,7 +1863,6 @@ mod relighting_tests {
         assert_eq!(on.baked_sun_removal, 0.8);
         assert_eq!((on.baked_indirect_scale, on.baked_indirect_saturation, on.baked_indirect_power), (0.4, 0.3, 2.5));
         assert_eq!(on.baked_indirect_highlight_preserve, 0.7);
-        assert_eq!(on.blue_water_environment.world_lighting, 0.0);
     }
 }
 

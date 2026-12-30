@@ -13,20 +13,8 @@ use crate::renderer::{
 };
 
 impl Renderer {
-    pub(in crate::renderer) fn native_display_mapping_active(&self) -> bool {
-        // The meter reads the Blue Water sky's environment map, so it is only
-        // meaningful when that sky is the one on screen (native clouds alone
-        // leave the JKA skybox visible).
-        // SDR direct sky has already mapped its radiance into display range.
-        self.gameplay_scene_format() == wgpu::TextureFormat::Rgba16Float
-            && self.native_sky_surface_visible() && self.blue_water_sky.is_some() && self.blue_water_environment.filmic
-    }
-
     pub(in crate::renderer) fn effective_auto_exposure_strength(&self) -> f32 {
-        if self.native_display_mapping_active() {
-            // Native display mode owns sky-referenced eye adaptation and AgX.
-            1.0
-        } else if self.hdr_enabled && self.tone_mapping_enabled && self.auto_exposure_enabled {
+        if self.hdr_enabled && self.tone_mapping_enabled && self.auto_exposure_enabled {
             self.auto_exposure_strength
         } else {
             0.0
@@ -253,8 +241,6 @@ impl Renderer {
             self.ssr_enabled,
             self.needs_resolved_depth_target(),
             self.taa_enabled || self.rt_taa_mode > 0,
-            false,
-            self.cloud_render_resolution,
             (self.config.width, self.config.height),
         );
         self.world_flares.invalidate_depth_binding();
@@ -301,9 +287,6 @@ impl Renderer {
         self.rebuild_post_bind_group();
         self.rebuild_gpu_visibility_resources();
         self.history_valid = false;
-        self.cloud_history_valid = false;
-        self.cloud_history_read_index = 0;
-        self.cloud_temporal_frame_index = 0;
         self.taa_frame_index = 0;
         self.history_read_index = 0;
         self.ssao_history_valid = false;

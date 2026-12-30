@@ -6,7 +6,6 @@ publish.workspace = true
 
 [dependencies]
 blue-water-gpu = { path = "../blue-water-gpu" }
-blue-water-sky = { path = "../blue-water-sky" }
 bytemuck = { version = "=1.25.2", features = ["derive", "min_const_generics"] }
 glam.workspace = true
 jka-assets = { path = "../jka-assets" }

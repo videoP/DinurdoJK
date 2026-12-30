@@ -93,7 +93,7 @@ fn footstep_ground_trace_ab_is_live_and_not_archived() {
 }
 
 #[test]
-fn blue_cloud_experiments_apply_live_validate_and_stay_out_of_archives() {
+fn cloud_freeze_applies_live_and_retired_sky_choices_are_refused() {
     use winit::platform::windows::EventLoopBuilderExtWindows;
     let event_loop = winit::event_loop::EventLoop::<crate::runtime::UserEvent>::with_user_event()
         .with_any_thread(true).build().unwrap();
@@ -102,47 +102,17 @@ fn blue_cloud_experiments_apply_live_validate_and_stay_out_of_archives() {
     fs::write(&path, "").unwrap();
     let mut app = App::new(fixture.0.clone(), None, crate::scene::MapSource::Bsp("mp/ffa3".into()),
         false, event_loop.create_proxy()).unwrap();
-    let controls = [
-        ("r_blueCloudDebug", "0", "4"),
-        ("r_blueCloudFreeze", "0", "1"),
-        ("r_blueCloudShadowMode", "0", "1"),
-        ("r_blueCloudShadowFar", "0", "60000"),
-        ("r_blueCloudFarStepScale", "1", "1.5"),
-        ("r_blueCloudSunSteps", "-1", "0"),
-        ("r_blueCloudComposite", "1", "0"),
-        ("r_blueCloudAltitudeRebase", "0", "1"),
-    ];
-    for (name, default, experiment) in controls {
-        assert_eq!(app.console_cvar_value(name).as_deref(), Some(default));
-        assert_eq!(crate::app::cvar_registry().find(name).unwrap().entry.latch, crate::console::LatchScope::None);
-        app.set_console_cvar(name, experiment).unwrap();
-        assert_eq!(app.console_cvar_value(name).as_deref(), Some(experiment));
-    }
-    let settings = app.video.blue_water_environment;
-    assert_eq!(settings.cloud_debug, 4);
-    assert!(settings.cloud_freeze && settings.cloud_altitude_rebase);
-    assert_eq!(settings.cloud_shadow_mode, 1);
-    assert_eq!(settings.cloud_shadow_far, 60000.0);
-    assert_eq!(settings.cloud_far_step_scale, 1.5);
-    assert_eq!(settings.cloud_sun_steps, 0);
-    assert!(!settings.cloud_composite);
-    for (name, value) in [("r_blueCloudDebug", "6"), ("r_blueCloudFreeze", "2"),
-        ("r_blueCloudSunSteps", "-2"), ("r_blueCloudShadowFar", "NaN"),
-        ("r_blueCloudFarStepScale", "inf")] {
-        assert!(app.set_console_cvar(name, value).is_err(), "{name} accepted {value}");
-    }
+    app.set_console_cvar("r_blueCloudFreeze", "1").unwrap();
+    assert!(app.video.blue_water_environment.cloud_freeze);
+    assert!(app.set_console_cvar("r_blueCloudFreeze", "2").is_err());
+    assert!(app.set_console_cvar("r_skyBackend", "1").is_err());
+    assert!(app.set_console_cvar("r_clouds", "1").is_err());
+    app.set_console_cvar("r_clouds", "2").unwrap();
+    assert!(app.video.ponlai_clouds);
     app.flush_config();
     let saved = fs::read_to_string(path).unwrap();
-    for (name, _, _) in controls {
-        if name == "r_blueCloudShadowMode" {
-            assert!(saved.contains("seta r_blueCloudShadowMode \"1\""), "shadow mode was not archived");
-            continue;
-        }
-        assert!(!saved.contains(name), "diagnostic {name} was archived");
-    }
-    for (name, default, _) in controls {
-        app.set_console_cvar(name, default).unwrap();
-    }
+    assert!(saved.contains("seta r_clouds \"2\""));
+    assert!(!saved.contains("r_blueCloudFreeze"), "diagnostic r_blueCloudFreeze was archived");
 }
 
 #[test]
@@ -412,9 +382,6 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
     assert_eq!(app.console_cvar_value("r_worldGI").as_deref(), Some("8.2"));
     app.execute_command_line("reset r_worldGI");
     assert_eq!(app.console_cvar_value("r_worldGI").as_deref(), Some("0"));
-    assert_eq!(app.console_cvar_value("r_cloudCoverage").as_deref(), Some("0.300"));
-    // Replay the frozen legacy matrix with its original starting coverage.
-    app.set_console_cvar("r_cloudCoverage", "0.600").unwrap();
     assert_command_encoding_ab_controls(&mut app);
     let names: Vec<_> = include_str!("../../../testdata/cvars/runtime-matrix.txt")
         .lines()
@@ -775,7 +742,7 @@ fn relighting_master_preserves_edits_and_round_trips_through_canonical_cvar() {
     app.set_console_cvar("r_relightMap", "1").unwrap();
     assert_eq!(app.video.sun_yaw, 123.0);
     assert!(app.video.effective_relighting().sun_lighting > 0.0);
-    for backend in ["0", "1"] {
+    for backend in ["0", "2"] {
         app.set_console_cvar("r_skyBackend", backend).unwrap();
         app.set_console_cvar("r_fastsky", "1").unwrap();
         app.set_console_cvar("r_lightmapSignal", "11").unwrap();

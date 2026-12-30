@@ -20,10 +20,6 @@ impl Renderer {
         self.dof_focus_valid = false;
         self.previous_frame_time = 0.0;
         self.previous_unjittered_view_proj = Mat4::IDENTITY;
-        self.previous_cloud_view_proj = Mat4::IDENTITY;
-        self.cloud_history_valid = false;
-        self.cloud_history_read_index = 0;
-        self.cloud_temporal_frame_index = 0;
         self.taa_frame_index = 0;
         self.history_read_index = 0;
         self.ssao_history_valid = false;
@@ -347,7 +343,7 @@ impl Renderer {
         }
         // Same conditions draw.rs uses for the box sky (minus per-frame debug
         // toggles); a mismatch only wastes the background build.
-        if self.sky_backend == 0 && !self.clouds_enabled && self.fast_sky == 0 {
+        if self.sky_backend == 0 && self.fast_sky == 0 {
             self.prewarm_sky_box_pipelines();
         }
         // Not reusing the outgoing world: free it before uploading so peak
@@ -560,12 +556,11 @@ impl Renderer {
         upload_timings.segments.lap("light buffer + static AO request");
         self.update_grass_environment();
         upload_timings.segments.lap("grass environment");
-        // The CPU solve is already running on the weather worker. Rain, snow and
-        // cloud terrain interaction share this same heightfield, so any of them
+        // The CPU solve is already running on the weather worker. Rain and
+        // snow share this same heightfield, so either
         // may request the GPU upload during the map switch.
         if self.weather.rain.enabled
             || self.weather.snow.enabled
-            || self.cloud_terrain_interaction
         {
             self.ensure_weather_occlusion();
         }

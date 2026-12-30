@@ -28,17 +28,11 @@ impl App {
             v.sky_fractal_override != d.sky_fractal_override,
             v.aurora != d.aurora,
             s.moon_custom != e.moon_custom,
-            s.quality != e.quality,
             differs(s.moon_phase, e.moon_phase),
             s.moon_intensity_custom != e.moon_intensity_custom,
             s.moon_intensity_custom && differs(s.moon_intensity, e.moon_intensity),
             differs(s.moon_elevation, e.moon_elevation),
             differs(s.moon_azimuth, e.moon_azimuth),
-            differs(s.rayleigh, e.rayleigh),
-            differs(s.turbidity, e.turbidity),
-            differs(s.mie, e.mie),
-            differs(s.mie_g, e.mie_g),
-            differs(s.multiple, e.multiple),
             differs(s.night_sky, e.night_sky),
             differs(s.sun_size, e.sun_size),
             differs(s.moon_size, e.moon_size),
@@ -67,7 +61,7 @@ impl App {
         flags.into_iter().filter(|changed| *changed).count()
     }
 
-    /// Restores every setting the Sky page shows. The Blue Water environment
+    /// Restores every setting the Sky page shows. The sky environment
     /// struct also holds clouds and weather, so only the sky fields are copied back.
     pub(in crate::app) fn reset_sun_page(&mut self) {
         let d = VideoSettings::default();
@@ -108,18 +102,12 @@ pub(in crate::app) fn reset_sky_look(v: &mut VideoSettings, authored: Option<(f3
         v.sun_intensity = intensity;
         v.sun_color = color;
         let s = &mut v.blue_water_environment;
-        s.quality = e.quality;
         s.moon_phase = e.moon_phase;
         s.moon_intensity = e.moon_intensity;
         s.moon_intensity_custom = e.moon_intensity_custom;
         s.moon_custom = e.moon_custom;
         s.moon_elevation = e.moon_elevation;
         s.moon_azimuth = e.moon_azimuth;
-        s.rayleigh = e.rayleigh;
-        s.turbidity = e.turbidity;
-        s.mie = e.mie;
-        s.mie_g = e.mie_g;
-        s.multiple = e.multiple;
         s.night_sky = e.night_sky;
         s.sun_size = e.sun_size;
         s.moon_size = e.moon_size;

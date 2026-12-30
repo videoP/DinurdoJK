@@ -1,17 +1,5 @@
 // Shared model family: model prepass.
 
-float cloud_shadow_facing_code(float3 normal) {
-    let sun = entity_lighting.cloud_shadow_sun;
-    if (sun.w < 0.5) {
-        return 0.0;
-    }
-    let length_sq = dot(normal, normal);
-    if (length_sq < 1.0e-6) {
-        return 0.0;
-    }
-    let facing = smoothstep(0.0, 0.3, dot(normal * rsqrt(length_sq), sun.xyz));
-    return (26.0 + 100.0 * facing) / 255.0;
-}
 #if DJK_MODEL_SKINNED
 #include "skin_heat_alpha.slang"
 #endif
@@ -22,7 +10,7 @@ PrepassOut prepass_output(float3 world_position, float3 normal, float heat_alpha
     result_.motion_vector = float2(0.0);
     let thermal = select(heat_alpha >= 0.0, 0.83 + 0.17 * (1.0 - clamp(heat_alpha, 0.0, 1.0)), 0.81);
 
-    result_.reflection_policy = float4(0.125, cloud_shadow_facing_code(normal), thermal, 2.0 / 3.0);
+    result_.reflection_policy = float4(0.125, 0.0, thermal, 2.0 / 3.0);
     return result_;
 }
 #if DJK_MODEL_SKINNED
