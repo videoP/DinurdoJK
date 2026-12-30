@@ -385,6 +385,7 @@ struct BloodHit {
     direction: [f32; 3],
     count: i32,
     scale: f32,
+    lingers: bool,
 }
 
 #[derive(Default)]
@@ -504,6 +505,13 @@ impl BloodEvents {
         self.bleed_pulsed(origin, inherited_velocity, forward, style, 1.0);
     }
 
+    /// What a speared fish loses.
+    pub fn bleed_lingering(&mut self, origin: [f32; 3], inherited_velocity: [f32; 3]) {
+        let first = self.drops.len();
+        self.bleed(origin, inherited_velocity, [0.0; 3], BleedStyle::Leak);
+        for drop in &mut self.drops[first..] { drop.lingers = true; }
+    }
+
     // Only the constant diagnostic gush uses the cardiac envelope. Actual
     // ragdoll leaks and saber impacts keep their independent cadence.
     pub fn bleed_pulsed(&mut self, origin: [f32; 3], inherited_velocity: [f32; 3], forward: [f32; 3], style: BleedStyle, pulse: f32) {
@@ -609,14 +617,14 @@ impl BloodEvents {
 
     pub fn note_hit(&mut self, victim: Option<u16>, time: i32, origin: [f32; 3], direction: [f32; 3], count: i32) {
         if self.hits.len() < MAX_DROPLETS {
-            self.hits.push(BloodHit { victim, time, origin, direction, count, scale: SMALL_HIT_SCALE });
+            self.hits.push(BloodHit { victim, time, origin, direction, count, scale: SMALL_HIT_SCALE, lingers: false });
         }
     }
 
-    /// A wound without a player or pain event behind it. `scale` is that of [`pain_hit_scale`].
+    /// A wound without a player or pain event behind it, that of a speared fish: its clouds linger. `scale` is that of [`pain_hit_scale`].
     pub fn note_wound(&mut self, time: i32, origin: [f32; 3], direction: [f32; 3], count: i32, scale: f32) {
         if self.hits.len() < MAX_DROPLETS {
-            self.hits.push(BloodHit { victim: None, time, origin, direction, count, scale });
+            self.hits.push(BloodHit { victim: None, time, origin, direction, count, scale, lingers: true });
         }
     }
 
@@ -649,7 +657,9 @@ impl BloodEvents {
             // a new bleeding wound (punches, kicks, falls, Force damage...).
         }
         for hit in hits.drain(..) {
+            let first = self.drops.len();
             self.spray(hit.origin, hit.direction, hit.count, hit.scale);
+            for drop in &mut self.drops[first..] { drop.lingers = hit.lingers; }
         }
         self.hits = hits;
         self.pains = pains;
@@ -712,7 +722,7 @@ impl BloodEvents {
                     if let Some(id) = drop.spurt {
                         self.spurts.finish(id, None, time_ms);
                     }
-                    self.liquid_impact(contact, drop.velocity, drop.size_cm, time_ms, world, surfaces);
+                    self.liquid_impact(contact, drop.velocity, drop.size_cm, drop.lingers, time_ms, world, surfaces);
                     continue;
                 }
                 if trace.fraction < 1.0 || trace.start_solid != 0 || drop.remaining <= 0.0 {
@@ -794,15 +804,16 @@ impl BloodEvents {
         self.begin_frame(time_ms);
         if self.control & ENABLED_BIT == 0 { return false; }
         if let Some(contact) = liquid::first_contact(world, surfaces, Vec3::from_array(start), Vec3::from_array(end), trace) {
-            self.liquid_impact(contact, velocity, size_cm, time_ms, world, surfaces);
+            self.liquid_impact(contact, velocity, size_cm, false, time_ms, world, surfaces);
             return true;
         }
         self.impact(trace, velocity, size_cm, true, SplatKind::Ordinary, surfaces, time_ms)
     }
 
-    fn liquid_impact(&mut self, contact: LiquidContact, velocity: Vec3, size_cm: f32,
+    fn liquid_impact(&mut self, contact: LiquidContact, velocity: Vec3, size_cm: f32, lingers: bool,
         time_ms: i32, world: &mut impl TraceWorld, surfaces: &jka_assets::bsp::MarkSurfaces) {
-        let Some(liquid) = LiquidBlood::new(contact.contents, contact.placement) else { return; };
+        let Some(mut liquid) = LiquidBlood::new(contact.contents, contact.placement) else { return; };
+        liquid.lingers = lingers;
         let point = Vec3::from_array(contact.point);
         let normal = Vec3::from_array(contact.normal);
         let size_cm = size_cm.clamp(6.0, 48.0);

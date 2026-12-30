@@ -31,9 +31,10 @@ ported (including `PM_SetWaterLevel`'s boat-rider exemption). The rest of the
 sailing branch's `bg_pmove.c` is not taken: it forked before upstream movement
 fixes this import already has. `native/japro_sailing.c` mirrors the jaPRO cgame's
 `SP_misc_sailing_ocean/shore/current` from the client's BSP lump, and Rust applies
-`CS_SAILING_OCEANS` (1660+i) through `BG_SailingApplyOceanWeatherString`. Rivers
-and waterspouts need runtime state (solved river field, snapshot waterspout) that
-is not fed yet, so those paths stay inactive. Refresh these files from the fork
+`CS_SAILING_OCEANS` (1660+i) through `BG_SailingApplyOceanWeatherString`. The
+snapshot's `ET_WATERSPOUT` is fed each tick (`sailing_set_waterspout`). Rivers need
+runtime state (the solved river field) that is not fed yet, so that path stays
+inactive. Refresh these files from the fork
 whenever its BG sailing code changes; prediction must match the server exactly. The host preserves the reference's alias
 between `pmove.ps` and `cg.predictedPlayerState`, including direct crouch-jump
 writes. It installs remote player velocities for the player collision fix.

@@ -109,7 +109,7 @@ pub(super) enum VideoSection {
     Physics,
     Sun,
     BlueWater,
-    Clouds,
+    EnvironmentQuality,
     Weather,
     Surface,
     Water,
@@ -132,8 +132,8 @@ impl VideoSection {
     pub(in crate::app) const ENVIRONMENT: [(Self, &'static str); 8] = [
         (Self::Sun, "Sky"),
         (Self::EnvironmentLooks, "Looks & profiles"),
-        (Self::Clouds, "Clouds"),
         (Self::Weather, "Weather"),
+        (Self::EnvironmentQuality, "Environment quality"),
         (Self::Surface, "Surface"),
         (Self::Water, "Ocean"),
         (Self::River, "Fluids"),

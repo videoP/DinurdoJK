@@ -20,13 +20,43 @@ const STATS_SLOTS: usize = 3;
 // diagnostic. Avoid measuring every frame on the high-FPS iGPU/RTX A/B path.
 const STATS_REFRESH: Duration = Duration::from_millis(100);
 const STATS_BYTES: u64 = 3 * 8;
-/// Query 1 (ocean surface) resolves at the next legal resolve-buffer offset.
-const OCEAN_STATS_OFFSET: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+/// Queries for scene draws. A query cannot span a pass break, so one scene part
+/// takes one query per pass it is drawn in; the counts are summed on readback.
+const SCENE_QUERIES: usize = 128;
+/// The ocean surface has its own query after the scene ones.
+const OCEAN_QUERY: u32 = SCENE_QUERIES as u32;
+/// One resolve of scene queries. The world prefix can finish in an encoder of
+/// its own, so a frame resolves at most twice. A multiple of the resolve alignment.
+const SCENE_AREA: u64 = SCENE_QUERIES as u64 * STATS_BYTES;
+const SCENE_AREAS: usize = 2;
+const OCEAN_STATS_OFFSET: u64 = SCENE_AREA * SCENE_AREAS as u64;
 const RESOLVED_BYTES: u64 = OCEAN_STATS_OFFSET + STATS_BYTES;
+const _: () = assert!(SCENE_AREA % wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT == 0);
 
-/// Only the first/main BSP render pass is measured; this is NOT a count for
-/// shadows, dynamic models, post, or the entire frame. These are real hardware
-/// invocation/primitive counts, not shader instructions or RAM traffic.
+/// Scene draws measured apart from each other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::renderer) enum ScenePart {
+    /// The primary BSP pass: opaque world, movers, grass, reefs, sky.
+    World,
+    /// Depth-writing models.
+    Models,
+    /// Blended world stages.
+    Blended,
+    /// Translucent models, sabers and effects.
+    Effects,
+}
+const SCENE_PARTS: usize = 4;
+
+/// Hardware counts of one frame's scene draws: vertex invocations, clipped
+/// primitives, fragment invocations. `None` = the part was not drawn.
+#[derive(Clone, Copy)]
+struct SceneStats {
+    shader_mode: u8,
+    render_pixels: u64,
+    parts: [Option<[u64; 3]>; SCENE_PARTS],
+    ocean: Option<[u64; 3]>,
+}
+
 /// Hardware counts for the `OceanSurface` interval (every ocean surface draw:
 /// clipmaps, analytic tail, Blue Water original surface, near detail).
 /// `fragment_invocations / ocean visibility samples_passed` is the overshade
@@ -38,6 +68,7 @@ pub(in crate::renderer) struct OceanSurfaceStats {
     pub fragment_invocations: u64,
 }
 
+/// Counts of `ScenePart::World` only, for perf captures.
 #[derive(Clone, Copy, Default)]
 pub(in crate::renderer) struct PrimaryBspStats {
     pub shader_mode: u8,
@@ -51,11 +82,39 @@ struct StatsSlot {
     resolved: wgpu::Buffer,
     readback: wgpu::Buffer,
     pending: Option<Receiver<Result<(), wgpu::BufferAsyncError>>>,
-    written: bool,
-    resolved_this_frame: bool,
+    /// The part each scene query measured, in query order.
+    parts: Vec<ScenePart>,
+    /// Scene queries resolved after each resolve (cumulative).
+    resolved_ends: [usize; SCENE_AREAS],
+    resolved_areas: usize,
+    /// More pass breaks than queries: the counts are partial, so not shown.
+    overflowed: bool,
     ocean_written: bool,
     ocean_resolved: bool,
     shader_mode: u8,
+    render_pixels: u64,
+}
+
+impl StatsSlot {
+    fn resolved_any(&self) -> bool { self.resolved_areas != 0 || self.ocean_resolved }
+
+    /// Sum the scene queries of each part. `values` is the mapped readback.
+    fn scene_stats(&self, values: &[u64]) -> SceneStats {
+        let counts = |at: usize| [values[at], values[at + 1], values[at + 2]];
+        let mut parts = [None::<[u64; 3]>; SCENE_PARTS];
+        let mut start = 0;
+        for (area, &end) in self.resolved_ends[..self.resolved_areas].iter().enumerate() {
+            for (i, &part) in self.parts[start..end].iter().enumerate() {
+                let sums = parts[part as usize].get_or_insert([0; 3]);
+                for (sum, count) in sums.iter_mut().zip(counts(area * SCENE_AREA as usize / 8 + i * 3)) { *sum += count; }
+            }
+            start = end;
+        }
+        SceneStats {
+            shader_mode: self.shader_mode, render_pixels: self.render_pixels, parts,
+            ocean: self.ocean_resolved.then(|| counts(OCEAN_STATS_OFFSET as usize / 8)),
+        }
+    }
 }
 
 const GRAPH_REFRESH: Duration = Duration::from_millis(33);
@@ -114,7 +173,9 @@ pub(in crate::renderer) struct FrameTimeGraph {
     size: (u32, u32),
     stats_slots: Vec<StatsSlot>,
     stats_current: Option<usize>,
-    stats_latest: Option<PrimaryBspStats>,
+    /// The scene part whose query is open in the current pass.
+    stats_open: Option<ScenePart>,
+    stats_latest: Option<SceneStats>,
     ocean_stats_latest: Option<OceanSurfaceStats>,
     stats_last_query: Option<Instant>,
     // World address, coarse batch count, active variant, computed-at, counts.
@@ -154,6 +215,7 @@ impl Default for FrameTimeGraph {
             size: (0, 0),
             stats_slots: Vec::new(),
             stats_current: None,
+            stats_open: None,
             stats_latest: None,
             ocean_stats_latest: None,
             stats_last_query: None,
@@ -189,8 +251,9 @@ impl FrameTimeGraph {
 
     /// Nonblocking polling plus a free query slot. Never stall waiting for an
     /// earlier GPU frame, and don't overwrite buffers still mapped asynchronously.
-    pub fn begin_stats_frame(&mut self, device: &wgpu::Device) {
+    pub fn begin_stats_frame(&mut self, device: &wgpu::Device, render_size: (u32, u32)) {
         self.stats_current = None;
+        self.stats_open = None;
         // Only the renderer card shows these; a render_perf_capture also
         // records them (same 10 Hz cadence).
         if !self.counters() && !crate::renderer::diagnostics::perf_capture::enabled() { return; }
@@ -201,8 +264,8 @@ impl FrameTimeGraph {
                 | wgpu::PipelineStatisticsTypes::FRAGMENT_SHADER_INVOCATIONS;
             self.stats_slots = (0..STATS_SLOTS).map(|_| StatsSlot {
                 query: device.create_query_set(&wgpu::QuerySetDescriptor {
-                    label: Some("FPS graph primary BSP pipeline statistics"),
-                    ty: wgpu::QueryType::PipelineStatistics(flags), count: 3,
+                    label: Some("FPS graph scene pipeline statistics"),
+                    ty: wgpu::QueryType::PipelineStatistics(flags), count: OCEAN_QUERY + 1,
                 }),
                 resolved: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("BSP stats resolve"), size: RESOLVED_BYTES,
@@ -214,9 +277,9 @@ impl FrameTimeGraph {
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 }),
-                pending: None, written: false, resolved_this_frame: false,
-                ocean_written: false, ocean_resolved: false,
-                shader_mode: 0,
+                pending: None, parts: Vec::new(), resolved_ends: [0; SCENE_AREAS], resolved_areas: 0,
+                overflowed: false, ocean_written: false, ocean_resolved: false,
+                shader_mode: 0, render_pixels: 0,
             }).collect();
         }
         let _ = device.poll(wgpu::PollType::Poll);
@@ -226,13 +289,8 @@ impl FrameTimeGraph {
                 Ok(Ok(())) => {
                     if let Ok(data) = slot.readback.slice(..).get_mapped_range() {
                         let values: &[u64] = bytemuck::cast_slice(&data);
-                        if slot.resolved_this_frame && values.len() >= 3 {
-                            self.stats_latest = Some(PrimaryBspStats {
-                                shader_mode: slot.shader_mode,
-                                vertex_invocations: values[0],
-                                clipped_primitives: values[1],
-                                fragment_invocations: values[2],
-                            });
+                        if values.len() * 8 >= RESOLVED_BYTES as usize {
+                            self.stats_latest = (!slot.overflowed).then(|| slot.scene_stats(values));
                         }
                         let ocean = (OCEAN_STATS_OFFSET / 8) as usize;
                         if slot.ocean_resolved && values.len() >= ocean + 3 {
@@ -260,36 +318,76 @@ impl FrameTimeGraph {
         self.stats_current = self.stats_slots.iter().position(|slot| slot.pending.is_none());
         if let Some(current) = self.stats_current {
             self.stats_last_query = Some(now);
-            self.stats_slots[current].written = false;
-            self.stats_slots[current].resolved_this_frame = false;
-            self.stats_slots[current].ocean_written = false;
-            self.stats_slots[current].ocean_resolved = false;
+            let slot = &mut self.stats_slots[current];
+            slot.parts.clear();
+            slot.resolved_areas = 0;
+            slot.overflowed = false;
+            slot.ocean_written = false;
+            slot.ocean_resolved = false;
+            slot.render_pixels = u64::from(render_size.0) * u64::from(render_size.1);
         }
     }
 
     pub fn latest_primary_bsp_stats(&self) -> Option<PrimaryBspStats> {
-        self.stats_latest
+        let stats = self.stats_latest?;
+        let [vertex_invocations, clipped_primitives, fragment_invocations] = stats.parts[ScenePart::World as usize]?;
+        Some(PrimaryBspStats {
+            shader_mode: stats.shader_mode, vertex_invocations, clipped_primitives, fragment_invocations,
+        })
+    }
+
+    /// Fragment invocations of each scene part over the pixels rendered.
+    fn overdraw(&self) -> Option<ui::SceneOverdraw> {
+        let stats = self.stats_latest?;
+        let ratio = |counts: Option<[u64; 3]>| counts.map(|c| c[2] as f32 / stats.render_pixels.max(1) as f32);
+        let part = |part: ScenePart| ratio(stats.parts[part as usize]);
+        Some(ui::SceneOverdraw {
+            world: part(ScenePart::World), models: part(ScenePart::Models), blended: part(ScenePart::Blended),
+            ocean: ratio(stats.ocean), effects: part(ScenePart::Effects),
+        })
     }
 
     pub fn latest_ocean_surface_stats(&self) -> Option<OceanSurfaceStats> {
         self.ocean_stats_latest
     }
 
-    /// Query index 0 brackets the primary BSP pass; index 1 the ocean surface.
-    pub fn stats_query_set(&self) -> Option<wgpu::QuerySet> {
-        self.stats_slots.get(self.stats_current?).map(|slot| slot.query.clone())
+    /// Measure the scene draws that follow in this pass as `part`. End or pause
+    /// it before the pass ends.
+    pub fn begin_scene_stats(&mut self, pass: &mut wgpu::RenderPass<'_>, part: ScenePart) {
+        let Some(slot) = self.stats_current.and_then(|i| self.stats_slots.get_mut(i)) else { return; };
+        if self.stats_open.is_some() { return; }
+        if slot.parts.len() == SCENE_QUERIES {
+            slot.overflowed = true;
+            return;
+        }
+        pass.begin_pipeline_statistics_query(&slot.query, slot.parts.len() as u32);
+        slot.parts.push(part);
+        self.stats_open = Some(part);
     }
 
-    pub fn stats_query_ended(&mut self, shader_mode: u8) {
+    /// Returns the part that was open, so a pass break can continue it with
+    /// `begin_scene_stats` in the next pass.
+    pub fn end_scene_stats(&mut self, pass: &mut wgpu::RenderPass<'_>) -> Option<ScenePart> {
+        let part = self.stats_open.take()?;
+        pass.end_pipeline_statistics_query();
+        Some(part)
+    }
+
+    pub fn set_stats_shader_mode(&mut self, shader_mode: u8) {
         if let Some(slot) = self.stats_current.and_then(|i| self.stats_slots.get_mut(i)) {
-            slot.written = true;
             slot.shader_mode = shader_mode;
         }
     }
 
-    pub fn ocean_stats_query_ended(&mut self) {
-        if let Some(slot) = self.stats_current.and_then(|i| self.stats_slots.get_mut(i)) {
-            slot.ocean_written = true;
+    pub fn begin_ocean_stats(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(slot) = self.stats_current.and_then(|i| self.stats_slots.get_mut(i)) else { return; };
+        pass.begin_pipeline_statistics_query(&slot.query, OCEAN_QUERY);
+        slot.ocean_written = true;
+    }
+
+    pub fn end_ocean_stats(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.stats_current.and_then(|i| self.stats_slots.get(i)).is_some_and(|slot| slot.ocean_written) {
+            pass.end_pipeline_statistics_query();
         }
     }
 
@@ -297,25 +395,29 @@ impl FrameTimeGraph {
     pub fn resolve_ocean_stats(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(slot) = self.stats_current.and_then(|i| self.stats_slots.get_mut(i)) else { return; };
         if slot.ocean_written && !slot.ocean_resolved {
-            encoder.resolve_query_set(&slot.query, 1..2, &slot.resolved, OCEAN_STATS_OFFSET);
+            encoder.resolve_query_set(&slot.query, OCEAN_QUERY..OCEAN_QUERY + 1, &slot.resolved, OCEAN_STATS_OFFSET);
             slot.ocean_resolved = true;
         }
     }
 
-    /// Call after the main BSP pass ended and before a possible threaded encoder split.
+    /// Resolve the scene queries recorded since the last call. Call after the last
+    /// scene pass, and before a threaded encoder split hands the prefix off.
     pub fn resolve_stats(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(slot) = self.stats_current.and_then(|i| self.stats_slots.get_mut(i)) else { return; };
-        if slot.written && !slot.resolved_this_frame {
-            encoder.resolve_query_set(&slot.query, 0..1, &slot.resolved, 0);
-            slot.resolved_this_frame = true;
-        }
+        let area = slot.resolved_areas;
+        let start = if area == 0 { 0 } else { slot.resolved_ends[area - 1] };
+        let end = slot.parts.len();
+        if start == end || area == SCENE_AREAS { return; }
+        encoder.resolve_query_set(&slot.query, start as u32..end as u32, &slot.resolved, area as u64 * SCENE_AREA);
+        slot.resolved_ends[area] = end;
+        slot.resolved_areas += 1;
     }
 
     /// Copy on a separate command buffer, matching the existing GPU timestamp
     /// profiler's Vulkan-safe resolve/readback ordering.
     pub fn stats_copy(&self, device: &wgpu::Device) -> Option<wgpu::CommandBuffer> {
         let slot = self.stats_slots.get(self.stats_current?)?;
-        if !slot.resolved_this_frame && !slot.ocean_resolved { return None; }
+        if !slot.resolved_any() { return None; }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("BSP pipeline statistics readback"),
         });
@@ -325,7 +427,7 @@ impl FrameTimeGraph {
 
     pub fn submit_stats(&mut self) {
         let Some(slot) = self.stats_current.take().and_then(|i| self.stats_slots.get_mut(i)) else { return; };
-        if !slot.resolved_this_frame && !slot.ocean_resolved { return; }
+        if !slot.resolved_any() { return; }
         let (tx, rx) = mpsc::channel();
         slot.readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
@@ -450,7 +552,7 @@ impl FrameTimeGraph {
                     GpuPass::World if get(GpuPass::WorldMainPass).is_some() =>
                         ("world_other", rest(ms, &[GpuPass::WorldMainPass])),
                     GpuPass::Post if get(GpuPass::PostFinal).is_some() =>
-                        ("post_other", rest(ms, &[GpuPass::PostDof, GpuPass::PostBloom, GpuPass::PostFinal])),
+                        ("post_other", rest(ms, &[GpuPass::PostDof, GpuPass::PostBloom, GpuPass::AoRealtime, GpuPass::PostFinal])),
                     _ => (pass.label(), ms),
                 };
                 if ms < 0.005 { continue; }
@@ -461,6 +563,13 @@ impl FrameTimeGraph {
                 for i in (at..end).rev() { result.ranked[i+1] = result.ranked[i]; }
                 result.ranked[at] = GpuPassCost { name, ms };
                 result.ranked_count = (result.ranked_count+1).min(result.ranked.len());
+            }
+            // Ambient occlusion keeps a row even when costlier passes fill the list.
+            for pass in [GpuPass::AoRealtime, GpuPass::AoFields] {
+                let Some(ms) = get(pass).filter(|&ms| ms >= 0.005) else { continue; };
+                let name = pass.label();
+                if result.ranked[..result.ranked_count].iter().any(|v| v.name == name) { continue; }
+                if let Some(last) = result.ranked.last_mut() { *last = GpuPassCost { name, ms }; }
             }
         }
         self.history.gpu = result;
@@ -614,7 +723,8 @@ impl FrameTimeGraph {
             // Filled only while r_cullDebug runs.
             cull: previous_info.filter(|_| ui_state.video.cull_debug != ui::CullDebugMode::Off).map(|info| [info.cull_visible, info.cull_frustum_rejected,
                 info.cull_hiz_rejected, info.cull_pvs_rejected, info.cull_area_rejected]),
-            bsp: self.stats_latest.map(|v| (v.shader_mode, [v.vertex_invocations,
+            overdraw: self.overdraw(),
+            bsp: self.latest_primary_bsp_stats().map(|v| (v.shader_mode, [v.vertex_invocations,
                 v.clipped_primitives, v.fragment_invocations])),
             ocean: self.ocean_stats_latest.map(|v| ([v.vertex_invocations,
                 v.clipped_primitives, v.fragment_invocations], ocean_samples_passed)),

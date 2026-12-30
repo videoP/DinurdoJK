@@ -1142,7 +1142,7 @@ impl Renderer {
             let sun: [f32; 3] = std::array::from_fn(|i| light.color[i] * light.intensity.max(0.0) / 255.0);
             // No sky brightness is known here; a clear day's is about this much of its sun.
             let fill = (sun[0] * 0.2126 + sun[1] * 0.7152 + sun[2] * 0.0722) * 0.2 * self.sky_world_lighting_strength;
-            let minlight = self.world.as_ref().map_or([0.0; 3], |w| w.source_map_lighting.minlight.map(|v| v.max(0.0)));
+            let minlight = self.relight_minlight_target();
             crate::renderer::environment::ponlai::map_grade::Live::new(grade, sun, [fill; 3], self.relight_ambient_target(), minlight)
         });
         if self.live_map_grade != grade {
@@ -1238,7 +1238,7 @@ impl Renderer {
         let ambient = std::array::from_fn::<_, 3, _>(|i| {
             (target[i] - world.source_map_lighting.ambient[i].max(0.0) * retained).max(0.0)
         });
-        let minlight = world.source_map_lighting.minlight.map(|v| if restore > 0.0 { v.max(0.0) } else { 0.0 });
+        let minlight = if restore > 0.0 { self.relight_minlight_target() } else { [0.0; 3] };
         let supported = (cached_relight || realtime_sky || self.baked_sun_cache || (self.added_map_light_sources() != 0)) && !world.source_map;
         let removal = supported
             && world.baked_sun_encoding.is_some()

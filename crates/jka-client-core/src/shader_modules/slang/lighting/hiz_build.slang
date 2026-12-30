@@ -1,14 +1,14 @@
 // WP03 source port; original WGSL remains authoritative until validation.
 #include "abi.slang"
 // Hi-Z pyramid, mip 0: reduces the camera depth buffer into a texture whose
-// sides are the previous power of two of the viewport.
+// sides are a quarter of the viewport's previous power of two.
 //
 // Camera depth is reversed-Z (near -> 1, far -> 0), so the conservative
 // occluder depth over a region is the MINIMUM (the farthest surface), and an
 // undrawn pixel (cleared to 0) correctly poisons the region to "not occluded".
 //
 // Every pyramid texel owns the exact range of source pixels its UV interval
-// overlaps (1..3 pixels per axis, because the ratio is in [1, 2)). Together
+// overlaps (4..9 pixels per axis, because the ratio is in [4, 8)). Together
 // with exact 2x2 reductions above this mip, texel i of every level covers
 // exactly UV [i/n, (i+1)/n), which is what the culling shader indexes with.
 [[vk::binding(0, 0)]] Texture2D<float> source_depth : register(t0, space0);

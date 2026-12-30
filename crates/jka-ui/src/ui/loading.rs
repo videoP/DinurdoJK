@@ -188,7 +188,23 @@ pub(in crate::ui) fn build_progress_hud(
         backend: if progress.total == 0 { BakeBackend::Waiting } else { BakeBackend::Gpu },
         progress, stage_fraction: true, indeterminate: progress.total == 0, step_count: false,
     });
-    let rows = [ao, direct, gi, fluid, sky];
+    let fish = ui.marine_fish_progress.as_ref().map(|progress| BakeHudRow {
+        title: "Marine fish", stage: progress.label, backend: BakeBackend::Cpu,
+        progress, stage_fraction: false, indeterminate: progress.total == 0, step_count: false,
+    });
+    let reef = ui.reef_progress.as_ref().map(|progress| BakeHudRow {
+        title: "Coral reef", stage: progress.label, backend: BakeBackend::Cpu,
+        progress, stage_fraction: false, indeterminate: progress.total == 0, step_count: true,
+    });
+    let ocean = ui.ocean_progress.as_ref().map(|progress| BakeHudRow {
+        title: "Water surfaces", stage: progress.label, backend: BakeBackend::Cpu,
+        progress, stage_fraction: false, indeterminate: progress.total == 0, step_count: true,
+    });
+    let river = ui.river_progress.as_ref().map(|progress| BakeHudRow {
+        title: "Map river", stage: progress.label, backend: BakeBackend::Gpu,
+        progress, stage_fraction: false, indeterminate: progress.total == 0, step_count: true,
+    });
+    let rows = [ao, direct, gi, fluid, sky, ocean, river, fish, reef];
     let shader = ui.shader_compile_hud.as_ref();
     let bake_count = rows.iter().flatten().count();
     if (shader.is_none() && bake_count == 0) || w == 0 || h == 0 { return; }

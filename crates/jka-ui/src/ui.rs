@@ -96,7 +96,7 @@ pub mod settings_packages;
 pub mod menu_bar;
 pub mod asset_mapping;
 pub mod frametime_graph;
-pub use frametime_graph::{build_frame_time_graph_vertices, frame_graph_columns, FrameGraphSummary};
+pub use frametime_graph::{build_frame_time_graph_vertices, frame_graph_columns, FrameGraphSummary, SceneOverdraw};
 pub mod perf_overlay;
 pub use perf_overlay::ColumnInputs;
 use perf_overlay::{build_perf_column, perf_column_rect};
@@ -210,7 +210,7 @@ pub use settings::rendering::{
     VIDEO_ROW_PATCH_SUBDIVISIONS, VIDEO_ROW_PATCH_LOD_ERROR,
     VIDEO_ROW_DRAW_CURVES, VIDEO_ROW_MODEL_LOD_SCALE,
     ColorLutPreset, CrtMask, CrtQuality, CrtReferenceResolution, CrtScope, CrtStyle, CullDebugMode,
-    DlssMode, DlssModel, DofMode, DofQuality, DynamicLightsMode, GlowMode,
+    DlssMode, DlssModel, DofMode, DofQuality, DynamicLightsMode, AoModels, GlowMode,
     DynamicShadowsMode, EntityAmbientLightingMode, FullscreenMode,
     FxGeometryMode, Ghoul2BatchMode, Ghoul2SkinningMode, InlineTransformMode, PlanarReflectionDebugMode,
     PlanarReflectionMode, PvsMode, ReflectionQuality, RendererBackend, SunVisibilityMode,
@@ -222,7 +222,7 @@ pub use settings::rendering::{
     SUN_INTENSITY_MAX, VIDEO_ROW_AMBIENT_OCCLUSION, VIDEO_ROW_ANTI_ALIASING,
     VIDEO_ROW_ASSET_OVERRIDES, VIDEO_ROW_AUTO_EXPOSURE, VIDEO_ROW_BAKED_AO_CURRENT_CELL,
     VIDEO_ROW_BAKED_AO_RANGE, VIDEO_ROW_BAKED_AO_RESOLUTION, VIDEO_ROW_BAKED_AO_SAMPLES,
-    VIDEO_ROW_BAKED_AO_STRENGTH, VIDEO_ROW_GLOW, VIDEO_ROW_BRIGHTNESS,
+    VIDEO_ROW_GLOW, VIDEO_ROW_BRIGHTNESS,
     VIDEO_ROW_CHROMATIC_ABERRATION, VIDEO_ROW_COLOR_LUT, VIDEO_ROW_CONTACT_SHADOWS,
     VIDEO_ROW_CULL_DEBUG, VIDEO_ROW_DELUXE_MAPPING, VIDEO_ROW_DELUXE_SPECULAR,
     VIDEO_ROW_DEPTH_OF_FIELD, VIDEO_ROW_DETAIL_TEXTURES, VIDEO_ROW_DEVELOPER_TOOLS,
@@ -1954,6 +1954,9 @@ pub struct UiSnapshot {
     /// A native loading frame requested by vid_restart, acknowledged after present.
     pub video_restart_loading: bool,
     pub settings_update_present: Option<u64>,
+    /// Map load whose loading screen is gone in this snapshot; the renderer
+    /// answers with `UserEvent::MapVisible` once it has presented the world.
+    pub map_visible_request: Option<u64>,
     pub settings_update_active: bool,
     pub setup_selected: usize,
     pub mode: OverlayMode,
@@ -2134,6 +2137,10 @@ pub struct UiSnapshot {
     pub update_notice: Option<update_notice::UpdateNoticeUi>,
     pub fluid_spawn_progress: Option<MapLoadingBar>,
     pub ponlai_sky_progress: Option<MapLoadingBar>,
+    pub marine_fish_progress: Option<MapLoadingBar>,
+    pub reef_progress: Option<MapLoadingBar>,
+    pub ocean_progress: Option<MapLoadingBar>,
+    pub river_progress: Option<MapLoadingBar>,
     pub static_ao_progress: Option<MapLoadingBar>,
     pub world_gi_progress: Option<MapLoadingBar>,
     pub sun_bake_progress: Option<MapLoadingBar>,
@@ -2151,6 +2158,7 @@ impl Default for UiSnapshot {
             frontend_blank: false,
             video_restart_loading: false,
             settings_update_present: None,
+            map_visible_request: None,
             settings_update_active: false,
             setup_selected: 1,
             mode: OverlayMode::None,
@@ -2268,6 +2276,10 @@ impl Default for UiSnapshot {
             update_notice: None,
             fluid_spawn_progress: None,
             ponlai_sky_progress: None,
+            marine_fish_progress: None,
+            reef_progress: None,
+            ocean_progress: None,
+            river_progress: None,
             static_ao_progress: None,
             world_gi_progress: None,
             sun_bake_progress: None,

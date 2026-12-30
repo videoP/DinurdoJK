@@ -2,7 +2,7 @@
 use crate::renderer::{
     legacy_dlight_receives, legacy_fog_pass_jobs, material_specialization_jobs, scene, Arc, Auto4CollapseCache, BTreeMap,
     BTreeSet, CullMode, DirectionalSun, DrawBatch, GpuImage, GpuVertex, GrassMapGpu, Hash,
-    InlineModelInstance, InspectorTextureMeta, InspectorVertex, LocalShadowResources, Mat4,
+    InlineModelInstance, InspectorTextureMeta, LocalShadowResources, Mat4,
     MaterialFragmentKey, PipelineKey, PreparedPortalPlanBatchRef, PvsMode, RtAlphaMaskSource, SnowShellGpu,
     StaticAoWorldSource, SurfaceSpriteEffectGpu, TextureData, Vec3, WorldShaderVariantKey,
 };
@@ -84,7 +84,8 @@ pub(in crate::renderer) struct UniformArena {
     /// `deduplicated()` arenas hand out one shared slot per distinct content.
     /// World upload uses this: PVS pieces of one material have identical
     /// uniforms, and shared slots let their bind groups be shared too.
-    dedup: Option<std::collections::HashMap<Vec<u8>, UniformSlot>>,
+    dedup: Option<std::collections::HashMap<Vec<u8>, UniformSlot,
+        std::hash::BuildHasherDefault<crate::scene::FoldHasher>>>,
 }
 
 impl UniformArena {
@@ -110,7 +111,7 @@ impl UniformArena {
     /// Return the existing slot for byte-identical contents. Only for arenas
     /// whose slots are never rewritten individually after upload.
     pub(in crate::renderer) fn deduplicated(mut self) -> Self {
-        self.dedup = Some(std::collections::HashMap::new());
+        self.dedup = Some(Default::default());
         self
     }
 
@@ -205,6 +206,24 @@ impl WorldBatch {
     }
 }
 
+/// What picks a batch's pipelines and reflectors. Known before its bind groups
+/// exist, so a map load starts compiling while it still creates them.
+pub(in crate::renderer) trait WorldStage {
+    fn source(&self) -> &DrawBatch;
+    fn fragment_key(&self) -> MaterialFragmentKey;
+    fn is_inline_entity(&self) -> bool;
+    fn ocean_pool(&self) -> Option<u8>;
+    fn bounds(&self) -> ([f32; 3], [f32; 3]);
+}
+
+impl WorldStage for WorldBatch {
+    fn source(&self) -> &DrawBatch { &self.source }
+    fn fragment_key(&self) -> MaterialFragmentKey { self.fragment_key }
+    fn is_inline_entity(&self) -> bool { self.is_inline_entity }
+    fn ocean_pool(&self) -> Option<u8> { self.ocean_pool }
+    fn bounds(&self) -> ([f32; 3], [f32; 3]) { (self.bounds_min, self.bounds_max) }
+}
+
 #[derive(Clone)]
 pub(in crate::renderer) struct WorldBatch {
     pub(in crate::renderer) full_indexed_range: std::ops::Range<u32>,
@@ -216,7 +235,8 @@ pub(in crate::renderer) struct WorldBatch {
     /// projected lights use these to redraw only triangles belonging to a
     /// surface whose OpenJK-style dlight mask is non-zero. Inline BSP models
     /// intentionally leave this empty and use their existing all-light fallback.
-    pub(in crate::renderer) legacy_dlight_runs: Vec<LegacyDlightRun>,
+    /// Shared with the AUTO variants drawn with this batch's state.
+    pub(in crate::renderer) legacy_dlight_runs: Arc<[LegacyDlightRun]>,
     /// Shared: AUTO variants of one geometry reference the same merged runs.
     pub(in crate::renderer) face_cull_runs: Arc<[FacePlaneRun]>,
     /// Only nonzero for a packed run of coincident, single-sided BSP planar faces.
@@ -248,7 +268,7 @@ pub(in crate::renderer) struct WorldBatch {
     /// Reaches below a promoted water surface, inside its footprint. Fixed at upload.
     pub(in crate::renderer) under_sea: bool,
     pub(in crate::renderer) bind_group: wgpu::BindGroup,
-    /// Fixed at upload from the material uniform (r_fragmentShaderMode 1).
+    /// Fixed at upload from the material uniform (r_fragmentShaderMode 5).
     pub(in crate::renderer) fragment_key: MaterialFragmentKey,
     /// Index of this batch's `(source.pipeline, fragment_key)` in
     /// `WorldGpu::pso_slot_keys`, so `WorldPipelineVariant::pipeline` reads a Vec instead of
@@ -327,7 +347,7 @@ impl WorldPipelineCompilePlan {
         Self {
             base_keys,
             legacy_dlight_keys,
-            fog_jobs: legacy_fog_pass_jobs(&world.coarse_batches),
+            fog_jobs: legacy_fog_pass_jobs(&[&world.coarse_batches]),
             material_jobs: material_specialization_jobs(world.all_world_batches()),
             encoded_only_jobs: super::legacy_blend::encoded_only_jobs(world.all_world_batches(), variant),
             encoded_jobs: super::legacy_blend::encoded_jobs(world.all_world_batches()),
@@ -365,7 +385,7 @@ pub(in crate::renderer) struct WorldPipelineVariant {
         BTreeMap<(PipelineKey, bool), wgpu::RenderPipeline>,
     pub(in crate::renderer) reflection_fog_pass_pipelines:
         BTreeMap<(PipelineKey, bool), wgpu::RenderPipeline>,
-    /// r_fragmentShaderMode 1: base-pass PSOs per material, keyed by the batch's
+    /// r_fragmentShaderMode 5: base-pass PSOs per material, keyed by the batch's
     /// full key; the value carries the narrowed key the PSO was built with, which
     /// identifies the program for redundant-bind checks. Empty in mode 0, and
     /// without the stages that only draw in display space.
@@ -373,9 +393,16 @@ pub(in crate::renderer) struct WorldPipelineVariant {
     /// Each `WorldGpu::pso_slot_keys` entry resolved once.
     /// Empty until `WorldGpu::refresh_pso_slots` runs for this variant.
     pub(super) slots: Vec<WorldPipelineSlot>,
+    /// The map load left out the reflected-view passes. `activate_world_pipeline_variant`
+    /// compiles them in the background; until then no reflected view is drawn.
+    pub(in crate::renderer) reflected_views_pending: bool,
+    /// The general maps hold the ubershader, which draws each stage until its own
+    /// program is in `specialized_pipelines`.
+    pub(in crate::renderer) fallback: Option<std::sync::Arc<super::fallback::Fallback>>,
 }
 
-/// Which base-pass program is bound: the general one (`None`) or a specialized one.
+/// Which base-pass program is bound: the general one (`None`), a specialized one, or
+/// the ubershader (`StageProgram::Ubershader`).
 pub(in crate::renderer) type WorldPipelineBinding = (PipelineKey, Option<MaterialFragmentKey>);
 
 #[derive(Clone)]
@@ -440,7 +467,10 @@ impl WorldPipelineVariant {
     fn lookup_binding(&self, key: PipelineKey, fragment_key: MaterialFragmentKey) -> WorldPipelineBinding {
         let job = (key, fragment_key);
         (key, self.specialized_pipelines.get(&job).or_else(|| self.encoded_specialized_pipelines.get(&job))
-            .map(|&(narrowed, _)| narrowed))
+            .map(|&(narrowed, _)| narrowed)
+            .or_else(|| self.fallback.is_some().then(|| MaterialFragmentKey {
+                program: super::programs::StageProgram::Ubershader, ..Default::default()
+            })))
     }
 
     fn lookup_pipeline(
@@ -503,6 +533,7 @@ pub(in crate::renderer) struct ReflectionProbeGpuSet {
     pub(in crate::renderer) sampler: wgpu::Sampler,
     pub(in crate::renderer) source_count: usize,
     pub(in crate::renderer) capture_pending: bool,
+    pub(in crate::renderer) refresh: crate::renderer::reflections::cubemap::ProbeRefresh,
     pub(in crate::renderer) brdf_view: wgpu::TextureView,
 }
 
@@ -596,7 +627,7 @@ pub(in crate::renderer) struct InlineModelGpu {
     pub(in crate::renderer) rt_indices: Vec<u32>,
     /// Opaque compiled-pose triangles for this mover's cached AO field
     /// (`r_aoFields`); `None` when it has none or is too large for a field.
-    pub(in crate::renderer) ao_field_triangles: Option<Arc<Vec<[[f32; 3]; 3]>>>,
+    pub(in crate::renderer) ao_field_triangles: Option<crate::renderer::TriangleList>,
     /// Authored alpha-tested stages that have no opaque depth-writing sibling.
     /// These are added to the same mover BLAS as non-opaque geometries.
     pub(in crate::renderer) rt_mask_sources: Vec<RtAlphaMaskSource>,
@@ -607,6 +638,8 @@ pub(in crate::renderer) struct InlineModelGpu {
     /// pose), `Some(None)` = hidden (not in the snapshot). Portal membership
     /// is carried in each submitted pose, never attached to a BSP model handle.
     pub(in crate::renderer) uploaded: Option<Option<InlineModelInstance>>,
+    /// `WorldGpu::inline_pose_revision` when this model last moved, appeared or left.
+    pub(in crate::renderer) pose_revision: u64,
 }
 
 #[derive(Default)]
@@ -637,25 +670,50 @@ impl WorldGpu {
     /// rebuild each variant's slot table. Call after batches are created or
     /// their keys change, and after a variant is inserted.
     pub(in crate::renderer) fn refresh_pso_slots(&mut self) {
-        let mut slots: std::collections::HashMap<(PipelineKey, MaterialFragmentKey), u32,
-            std::hash::BuildHasherDefault<crate::scene::FoldHasher>> = Default::default();
-        let mut keys = Vec::new();
-        for batch in self.coarse_batches.iter_mut().chain(&mut self.full_batches).chain(&mut self.auto4_batches) {
-            let key = (batch.source.pipeline, batch.fragment_key);
-            batch.pso_slot = *slots.entry(key).or_insert_with(|| {
-                keys.push(key);
-                (keys.len() - 1) as u32
+        use rayon::prelude::*;
+        type Key = (PipelineKey, MaterialFragmentKey);
+        /// Keys numbered in first-seen order.
+        #[derive(Default)]
+        struct Numbering {
+            slots: std::collections::HashMap<Key, u32, std::hash::BuildHasherDefault<crate::scene::FoldHasher>>,
+            keys: Vec<Key>,
+        }
+        impl Numbering {
+            fn slot(&mut self, key: Key) -> u32 {
+                *self.slots.entry(key).or_insert_with(|| {
+                    self.keys.push(key);
+                    (self.keys.len() - 1) as u32
+                })
+            }
+        }
+        // AUTO recipes make this 100k+ large batches on big maps. Number each
+        // chunk on the rayon pool, then renumber the chunks' keys in order.
+        const CHUNK: usize = 1024;
+        let mut all = Numbering::default();
+        for batches in [&mut self.coarse_batches, &mut self.full_batches, &mut self.auto4_batches] {
+            let chunks = batches.par_chunks_mut(CHUNK).map(|chunk| {
+                let mut local = Numbering::default();
+                for batch in chunk { batch.pso_slot = local.slot((batch.source.pipeline, batch.fragment_key)); }
+                local.keys
+            }).collect::<Vec<_>>();
+            let numbers = chunks.into_iter()
+                .map(|keys| keys.into_iter().map(|key| all.slot(key)).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            batches.par_chunks_mut(CHUNK).zip(numbers).for_each(|(chunk, numbers)| {
+                for batch in chunk { batch.pso_slot = numbers[batch.pso_slot as usize]; }
             });
         }
+        let keys = all.keys;
         for variant in self.pipeline_variants.values_mut() {
             variant.build_slot_pipelines(&keys);
         }
         self.pso_slot_keys = keys;
-        let covers_depth = self.all_world_batches().all(|batch| {
-            let source = &batch.source;
-            !source.pipeline.depth_write || source.pipeline.class == scene::DrawClass::Sky
-                || (source.fog_is_global && source.fog[3] > 0.001 && source.global_fog_post_eligible)
-        });
+        let covers_depth = [&self.coarse_batches, &self.full_batches, &self.auto4_batches].into_iter()
+            .all(|batches| batches.par_iter().all(|batch| {
+                let source = &batch.source;
+                !source.pipeline.depth_write || source.pipeline.class == scene::DrawClass::Sky
+                    || (source.fog_is_global && source.fog[3] > 0.001 && source.global_fog_post_eligible)
+            }));
         self.global_fog_covers_depth = covers_depth;
     }
 
@@ -685,6 +743,12 @@ impl CachedGiReceiver {
 
 pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) reef: Option<super::reef::ReefMap>,
+    /// r_seabed's rocks and pebbles, on a map uploaded with an ocean.
+    pub(in crate::renderer) seabed_rocks: Option<super::seabed_rocks::SeabedRocks>,
+    /// The reef being built for this world after `r_reef` was switched on during play.
+    pub(in crate::renderer) reef_live: Option<super::reef::LiveReef>,
+    /// The water pools being built for this world after `r_ocean` was switched on during play.
+    pub(in crate::renderer) ocean_live: Option<super::ocean_pools::LiveOcean>,
     /// Rend2 tr.hdrLighting is set only by authored HDR lightmaps, not by
     /// promoting an ordinary lightmap into an FP16 GPU texture.
     /// Bit 0: legacy baked color. Bit 1: LDR lightmap samples already UNORM.
@@ -764,7 +828,11 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) primary_skybox: Option<[usize; 6]>,
     /// Every sky shader draws an outer box (see `sky_outer_box_covers_background`).
     pub(in crate::renderer) sky_covers_background: bool,
+    /// Any sky surface, movers included.
+    pub(in crate::renderer) has_sky: bool,
     pub(in crate::renderer) stock_fish_water: Option<std::sync::Arc<crate::ocean::bathymetry::StockFishWater>>,
+    /// The cubemaps the promoted pools reflect (r_waterReflections 5).
+    pub(in crate::renderer) water_cubemaps: crate::renderer::reflections::water_cubemaps::WaterCubemaps,
     /// Distinct promoted water planes/footprints; also drives Godot-style spray placement.
     pub(in crate::renderer) ocean_surfaces: Vec<crate::ocean::OceanSurface>,
     /// Conservative authored floor for each promoted surface, in slot order.
@@ -785,6 +853,8 @@ pub(in crate::renderer) struct WorldGpu {
     pub(in crate::renderer) ocean_pvs_footprints: crate::ocean::OceanPvsFootprints,
     pub(in crate::renderer) inline_models: Vec<InlineModelGpu>,
     pub(in crate::renderer) inline_transform: Option<super::inline_transform::InlineTransformGpu>,
+    /// Bumped by every inline-model pose or presence change.
+    pub(in crate::renderer) inline_pose_revision: u64,
     pub(in crate::renderer) vertex_buffer: wgpu::Buffer,
     /// Streamed Tesseract HMM relief (r_hmm); None with r_hmm 0.
     pub(in crate::renderer) hmm: Option<super::hmm::HmmStream>,
@@ -801,11 +871,12 @@ pub(in crate::renderer) struct WorldGpu {
     /// Coarsest clipmap cell size; the clipmap centre snaps to this lattice.
     pub(in crate::renderer) cull_records_buffer: wgpu::Buffer,
     pub(in crate::renderer) indirect_buffer: wgpu::Buffer,
-    /// Hi-Z early-pass draw list, one entry per cull record: last frame's
-    /// visible batches, rewritten each frame by `cs_early`.
+    /// Hi-Z early-pass draw lists, a third of the buffer per culling side: last
+    /// frame's visible occluders, rewritten each frame by `cs_early`.
     pub(in crate::renderer) early_indirect_buffer: wgpu::Buffer,
     pub(in crate::renderer) active_cull_indices_buffer: wgpu::Buffer,
     pub(in crate::renderer) compact_indirect_buffer: wgpu::Buffer,
+    /// One count per compact group, then at the very end the three early Hi-Z counts.
     pub(in crate::renderer) compact_count_buffer: wgpu::Buffer,
     /// Planar reflection passes pack their visible compact-group members here
     /// (every slot of one frame, back to back) and draw each group with one
@@ -967,7 +1038,7 @@ pub(in crate::renderer) struct WorldGpu {
     /// same detail image. Conflicting MATERIAL_* uses collapse to generic.
     pub(in crate::renderer) detail_texture_by_base: Vec<u8>,
     pub(in crate::renderer) material_debug: scene::MaterialDebugInfo,
-    pub(in crate::renderer) inspector_vertices: Vec<InspectorVertex>,
+    pub(in crate::renderer) inspector_vertices: crate::renderer::diagnostics::inspector::InspectorVertices,
     pub(in crate::renderer) inspector_textures: Vec<InspectorTextureMeta>,
     pub(in crate::renderer) inspector_lightmaps: Vec<InspectorTextureMeta>,
     /// Dense replacement geometry is generated only near the latest verified

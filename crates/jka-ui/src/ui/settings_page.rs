@@ -44,7 +44,8 @@ pub enum Control {
     Text { field: FieldView, hint: String, action: Option<String> },
     /// Colour field that opens the shared picker (`ui::color_picker`):
     /// display RGB 0..1, the HSV the picker shows, and preset swatches.
-    Color { rgb: [f32; 3], hsv: [f32; 3], presets: Vec<[f32; 3]> },
+    /// `lock` as for `Slider`: locked, the colour follows its master and reads "Map default".
+    Color { rgb: [f32; 3], hsv: [f32; 3], presets: Vec<[f32; 3]>, lock: Option<bool> },
     /// Independent on/off chips (bit flags).
     Toggles { options: Vec<String>, on: Vec<bool> },
     /// One button in the control column.
@@ -622,9 +623,13 @@ pub fn layout(v: &SettingsView, width: u32, height: u32) -> Layout {
                             il.parts.push([right - action_w, control[1], action_w, control[3]]);
                         }
                     }
-                    Control::Color { .. } => {
+                    Control::Color { lock, .. } => {
                         let fw = (COLOR_FIELD_W * s).min(control_w);
-                        il.control = [right - fw, control[1], fw, control[3]];
+                        let lock_w = if lock.is_some() { LOCK_W * s } else { 0.0 };
+                        il.control = [right - lock_w - fw, control[1], fw, control[3]];
+                        if lock.is_some() {
+                            il.parts.push([right - lock_w + 4.0 * s, control[1], lock_w - 4.0 * s, control[3]]);
+                        }
                     }
                     Control::Toggles { options, .. } => {
                         let pw = control[2] / options.len().max(1) as f32;
@@ -703,7 +708,10 @@ pub fn layout(v: &SettingsView, width: u32, height: u32) -> Layout {
     let popup = v.open.and_then(|i| {
         let (ItemKind::Row { control, .. }, Some(il)) = (&v.items.get(i)?.kind, items.get(i)) else { return None };
         let c = il.control;
-        if let Control::Color { presets, .. } = control {
+        if let Control::Color { presets, lock, .. } = control {
+            if *lock == Some(true) {
+                return None;
+            }
             // The picker area first, then one row of preset swatches.
             let pad = PICKER_PAD * s;
             let pw = PICKER_W * s;
@@ -866,6 +874,8 @@ pub fn hit(l: &Layout, v: &SettingsView, p: [f32; 2]) -> Option<Hit> {
                     Control::Segmented { .. } => {
                         il.parts.iter().position(|b| on(*b)).map_or(Hit::Row(i), |k| Hit::Segment(i, k))
                     }
+                    Control::Color { lock: Some(_), .. } if il.parts.first().is_some_and(|b| on(*b)) => Hit::Lock(i),
+                    Control::Color { lock: Some(true), .. } => Hit::Row(i),
                     Control::Dropdown { .. } | Control::Color { .. } if on(il.control) => Hit::Dropdown(i),
                     Control::Slider { lock: Some(_), .. } if il.parts.get(2).is_some_and(|b| on(*b)) => Hit::Lock(i),
                     // A locked slider follows its master: track and value box are inert.
@@ -1557,10 +1567,16 @@ fn draw_control(p: &mut Painter, v: &SettingsView, il: &ItemLayout, i: usize, co
                 neon_button(p, ab, label, false, enabled, v.hover == Some(Hit::Button(i, 0)));
             }
         }
-        Control::Color { rgb, .. } => {
-            let open = v.open == Some(i);
+        Control::Color { rgb, lock, .. } => {
+            if let (Some(locked), Some(rect)) = (*lock, il.parts.first().copied()) {
+                padlock(p, rect, locked, enabled, v.hover == Some(Hit::Lock(i)));
+            }
+            let locked = *lock == Some(true);
+            let enabled = enabled && !locked;
+            let open = v.open == Some(i) && !locked;
             let hot = enabled && v.hover == Some(Hit::Dropdown(i));
-            super::color_picker::draw_field(p, b, *rgb, &super::color_picker::hex(*rgb), open, hot, enabled);
+            let text = if locked { "Map default".to_owned() } else { super::color_picker::hex(*rgb) };
+            super::color_picker::draw_field(p, b, *rgb, &text, open, hot, enabled);
         }
         Control::Toggles { options, on } => {
             p.fill(b, c.field);
@@ -1971,7 +1987,7 @@ fn draw_popup(p: &mut Painter, v: &SettingsView, l: &Layout) {
     p.fill([pb[0] + 6.0 * s, pb[1] + 8.0 * s, pb[2], pb[3]], [0.0, 0.0, 0.0, 0.40]);
     p.fill(inset(*pb, -1.0, -1.0), alpha(c.cyan, 0.55));
     p.fill(*pb, c.card);
-    if let Control::Color { rgb, hsv, presets } = control {
+    if let Control::Color { rgb, hsv, presets, .. } = control {
         let active = match v.picking {
             Some(part) => Some(part),
             None => match v.hover { Some(Hit::Picker(at, part)) if at == *i => Some(part), _ => None },

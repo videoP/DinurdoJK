@@ -27,7 +27,10 @@ impl App {
     /// water brush top the view ray reaches (OpenJK SOLID | TERRAIN | WATER), or an
     /// authored sea's plane (`misc_sailing_ocean`, which may have no brush) in front of
     /// the first solid hit. Prints why and returns None when there is none.
-    pub(in crate::app) fn water_crosshair_point(&mut self, verb: &str) -> Option<[f32; 3]> {
+    pub(in crate::app) fn water_crosshair_point(&mut self, verb: &str) -> Option<[f32; 3]> { self.surface_crosshair_point(verb, true) }
+
+    /// As `water_crosshair_point`, on the ground too unless `water_only`.
+    pub(in crate::app) fn surface_crosshair_point(&mut self, verb: &str, water_only: bool) -> Option<[f32; 3]> {
         use jka_movement::{TraceQuery, TraceWorld, ENTITY_NONE};
         const CONTENTS_WATER: i32 = 0x4;
         const REACH: f32 = 131_072.0;
@@ -41,7 +44,7 @@ impl App {
                 mask: 0x1 | 0x1000 | CONTENTS_WATER });
             if trace.fraction < 1.0 && trace.start_solid == 0 {
                 limit = trace.fraction * REACH;
-                if trace.contents & CONTENTS_WATER != 0 { best = Some((limit, trace.end)); }
+                if !water_only || trace.contents & CONTENTS_WATER != 0 { best = Some((limit, trace.end)); }
             }
         }
         if direction[2] < -1.0e-4 {
@@ -54,7 +57,7 @@ impl App {
                 }
             }
         }
-        if best.is_none() { self.push_console_line(format!("^3{verb}: aim at a water surface")); }
+        if best.is_none() { self.push_console_line(format!("^3{verb}: aim at {}", if water_only { "a water surface" } else { "the ground or water" })); }
         best.map(|(_, point)| point)
     }
 

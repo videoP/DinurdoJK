@@ -621,11 +621,11 @@ mod tests {
     }
 
     #[test]
-    fn quality_presets_default_to_hybrid_fragment_shaders() {
+    fn quality_presets_default_to_specialized_fragment_shaders() {
         for preset in QualityPreset::ALL {
             assert!(
                 preset.settings().contains(&("r_fragmentShaderMode", "5")),
-                "{} must default to Hybrid world shaders",
+                "{} must default to specialized world shaders",
                 preset.label()
             );
         }

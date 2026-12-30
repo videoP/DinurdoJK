@@ -115,6 +115,8 @@ impl Renderer {
                 0,
                 bytemuck::bytes_of(&settings),
             );
+            let world_features = self.world.as_ref()
+                .map_or([0; 4], |world| world.active_pipeline_variant.world_features());
             for (slot, view) in planar_views.iter().enumerate() {
                 let Some(view) = view else { continue };
                 let reflected_camera = CameraUniform {
@@ -140,6 +142,7 @@ impl Renderer {
                     previous_unjittered_view_proj: view.view_proj.to_cols_array_2d(),
                     jump_shade: [0.0; 4],
                     foliage_wind: foliage_wind,
+                    world_features,
                 };
                 self.queue.write_buffer(
                     &self.planar_camera_buffers[slot],
@@ -190,7 +193,7 @@ impl Renderer {
             area_mask, view_proj, force_sight_on, ocean_owners, probe_mask, skip_legacy_world_effects,
             capture_api_calls, ..
         } = *view;
-        let lake_capture = self.ocean_settings.backend == 3;
+        let lake_capture = matches!(self.ocean_settings.backend, 3 | 4);
         if lake_capture && self.pvs_mode != PvsMode::Off {
             // At most one lake view: the selection gives the lake a single slot.
             if let (Some(world), Some(lake)) = (
@@ -251,7 +254,7 @@ impl Renderer {
             // on the blurred env fallback. The outer box stage in the PVS
             // carries the faces; BSP sky and cloud stages still draw on top.
             let planar_sky_box_batch = self.planar_sky_box_pipelines.as_ref()
-                .filter(|_| sky_box_allowed && !planar_binding_test && self.ocean_settings.backend == 3)
+                .filter(|_| sky_box_allowed && !planar_binding_test && lake_capture)
                 .and_then(|_| {
                     let active = active_batch_selection(world, self.pvs_mode);
                     active.indices.iter().map(|&index| &active.batches[index]).find(|batch| {
@@ -260,7 +263,11 @@ impl Renderer {
                     })
                 });
             let mut reflection_packed = 0_u32;
-            for (slot, reflection_view) in planar_views.iter().enumerate() {
+            // The slots share one depth target. The water reads its own capture's (seen from below), so that comes last.
+            let is_water = |slot: &usize| planar_views[*slot].is_some_and(|view| view.kind == PlanarReflectorKind::Ocean);
+            let slots = 0..planar_views.len();
+            for slot in slots.clone().filter(|slot| !is_water(slot)).chain(slots.filter(is_water)) {
+                let reflection_view = &planar_views[slot];
                 let Some(reflection_view) = reflection_view else {
                     continue;
                 };
@@ -307,8 +314,10 @@ impl Renderer {
                 // Procedural skies are not authored BSP stages. Leave the lake's
                 // sky texels empty (alpha -1) so its selected environment fills
                 // them, retaining actual reflected geometry and the existing mask.
-                let lake_sky = reflection_view.kind == PlanarReflectorKind::Ocean
-                    && self.ocean_settings.backend == 3 && self.fast_sky == 0
+                // Nor is there a sky to reflect from under the water.
+                let submerged = lake_view && reflection_view.plane[1] < 0.0;
+                let lake_sky = submerged || reflection_view.kind == PlanarReflectorKind::Ocean
+                    && lake_capture && self.fast_sky == 0
                     && ((self.sky_backend == 1 && self.blue_water_sky.is_some())
                         || (self.sky_backend == 2 && self.ponlai_relight.environment().is_some()));
                 let reflection_visible = |batch: &WorldBatch| {
@@ -445,7 +454,7 @@ impl Renderer {
                             } else if self.fast_sky != 0 {
                                 self.fast_sky_clear()
                             } else if reflection_view.kind == PlanarReflectorKind::Ocean
-                                && self.ocean_settings.backend == 3
+                                && lake_capture
                             {
                                 // Every unwritten lake texel takes the lake's own sky
                                 // (alpha -1), not only under the Blue Water sky. Authored
@@ -524,7 +533,7 @@ impl Renderer {
                 if capture_api_calls { info.perf_encode_calls.set_index_buffer = info.perf_encode_calls.set_index_buffer.saturating_add(1); }
                 pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 if let (Some(sky), Some(faces)) = (
-                    planar_sky_box_batch.filter(|_| reflection_view.kind == PlanarReflectorKind::Ocean),
+                    planar_sky_box_batch.filter(|_| reflection_view.kind == PlanarReflectorKind::Ocean && !submerged),
                     self.planar_sky_box_pipelines.as_ref(),
                 ) {
                     if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }

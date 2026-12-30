@@ -153,10 +153,11 @@ impl crate::renderer::Renderer {
         let (moon_up,moon_turn)=super::ponlai::day_cycle::moon_placement(crate::renderer::lighting::sun::moon_vector(moon_elevation,moon_azimuth).to_array().map(f64::from));
         let wind=self.weather_wind.sanitize();
         let sun=self.active_sun();
-        let w=usize::from(env.ponlai_weather.min(6));
+        let condition=crate::blue_water_environment::effective_ponlai_weather(env.ponlai_weather,!self.clouds_enabled&&!self.ponlai_clouds_enabled);
+        let w=usize::from(condition);
         let key=SelectionKey {hour:self.ponlai_hour.to_bits(),moon:env.moon_phase.to_bits(),clouds:self.ponlai_clouds_enabled,
             stops:super::ponlai::frozen_request::pre_exposure_stops(self.ponlai_selection.last_ev),
-            weather:env.ponlai_weather,wind:[wind.speed.to_bits(),wind.direction.to_bits()],cover:env.ponlai_cloud_cover[w].to_bits(),
+            weather:condition,wind:[wind.speed.to_bits(),wind.direction.to_bits()],cover:env.ponlai_cloud_cover[w].to_bits(),
             density:env.ponlai_tune.density[w].to_bits(),cirrus:env.ponlai_tune.cirrus[w].to_bits(),
             fog:u8::from(env.ponlai_day_fog)|u8::from(env.ponlai_sea_fog)<<1,
             moon_at:[(moon_up*100.).round() as i32,(moon_turn*100.).round() as i32],
@@ -177,7 +178,7 @@ impl crate::renderer::Renderer {
             self.ponlai_selection.observed=Some((key,at));
         }
         // The wind carries the shown clouds every frame, also while a changed setting's capture is
-        // pending; only the live sky holds them (its cloud maps are marched once, where they stood).
+        // pending and under the live sky, whose cloud maps follow them.
         if let Some(host)=self.ponlai_host.as_mut(){
             // The mean wind, as Blue Water's clouds take it: gusts blow at the ground, and applied
             // to the clouds they made the whole sky speed up and slow down every few seconds.
@@ -187,15 +188,14 @@ impl crate::renderer::Renderer {
             // Calm air: no drift, so hold the cloud clock instead of regenerating a full
             // settled capture every few seconds (only clouds.evolve would differ).
             let calm=!(wind.speed>0.0);
-            let live=self.ponlai_cached_sky.as_ref().is_some_and(|d|d.live());
+            let live=self.sky_backend==2 && !self.sky_fractal_override && (self.sun_bake_deferred || self.ponlai_selection.live_active);
             host.set_unseen(self.sky_visibility.hidden());
-            let refresh=!self.sun_bake_deferred && !self.ponlai_selection.live_active
-                && self.ponlai_selection.submitted==Some(key) && self.ponlai_shadow_pending.is_none();
-            if let Err(e)=host.animate(&self.device,&mut self.ponlai_cached_sky,f64::from(shader_time),env.cloud_freeze||calm||live,velocity,env.cloud_panorama_rays,u32::from(env.ponlai_motion_cycles),refresh){eprintln!("[PONLAI] cloud motion: {e}");}
+            let refresh=!live && !self.sun_bake_deferred && self.ponlai_selection.submitted==Some(key) && self.ponlai_shadow_pending.is_none();
+            if let Err(e)=host.animate(&self.device,&mut self.ponlai_cached_sky,f64::from(shader_time),env.cloud_freeze||calm,velocity,env.cloud_panorama_rays,u32::from(env.ponlai_motion_cycles),refresh,live){eprintln!("[PONLAI] cloud motion: {e}");}
         }
         if self.ponlai_shadow_pending.is_some(){ self.poll_ponlai_bsp_capture(); }
-        // While the clock moves the live sky draws it (tick_ponlai_live): no capture and no cloud
-        // motion, except a first capture on a map with no cube shown yet (the live sky starts from it).
+        // While the clock moves the live sky draws it (tick_ponlai_live) and captures its own clouds:
+        // no settled capture, except a first capture on a map with no cube shown yet (the live sky starts from it).
         let first=self.ponlai_cached_sky.is_none() && self.ponlai_selection.submitted.is_none();
         if self.sun_bake_deferred && !first { return; }
         if self.ponlai_selection.submitted==Some(key) { return; }
@@ -351,9 +351,26 @@ impl crate::renderer::Renderer {
         let meter=out.baked.then(||{let now=std::time::Instant::now();let dt=self.ponlai_selection.live_meter_at.map_or(SKY_INTERVAL,|t|now.duration_since(t).as_secs_f64());self.ponlai_selection.live_meter_at=Some(now);dt});
         let views=LiveViews{sky:out.sky.clone(),cloud:out.cloud.clone(),down:out.down.clone()};
         let irradiance=out.irradiance.clone();
+        if out.baked{
+            self.ponlai_relight.install_live(&self.device,&self.queue,super::ponlai_relight::Source{environment:out.environment,seen:out.seen,read:out.panorama_read as f32},&request.look);
+        }
         if let Some(sky)=self.ponlai_cached_sky.as_mut(){
             if let Err(e)=sky.set_live(&self.device,&self.queue,Some((views,(1./pre) as f32)),Some(&request.look),Some(&irradiance),meter,tint,stops){eprintln!("[PONLAI] live sky: {e}");}
         }
+        // The clouds (and the sea's haze) are captured, not live: capture them again for this light.
+        let sea_haze=self.ocean.is_some()&&self.ocean_settings.tidewater.ponlai_haze;
+        if !self.sun_bake_deferred||!(request.look.has_clouds||sea_haze){return;}
+        let (Some(host),Some(sky))=(self.ponlai_host.as_ref(),self.ponlai_cached_sky.as_ref()) else{return;};
+        let Some(seconds)=host.live_due(sky,request.look.sun_dir) else{return;};
+        let capture=(||->Result<_,String>{
+            let (mut input,weather,_)=self.ponlai_inputs(&key)?;
+            input.eye=bsp_shadow::engine_metres(ground)?.transform_point3(self.ponlai_selection.anchor.unwrap_or(camera.position));
+            input.assemble(&weather,true)
+        })();
+        let cycles=u32::from(self.blue_water_environment.ponlai_motion_cycles);
+        let result=capture.and_then(|request|self.ponlai_host.as_mut().ok_or("missing Ponlai host")?.refresh_live(request,cycles,seconds));
+        // The cube shown is no longer the submitted settings': capture those once the clock holds.
+        match result{Ok(())=>self.ponlai_selection.submitted=None,Err(e)=>eprintln!("[PONLAI] live clouds: {e}")}
     }
 }
 

@@ -196,7 +196,7 @@ commands! {
         }
         let lines = self.prepared_map_cache.as_ref()
             .and_then(|cache| cache.map.coastal_bathymetry.as_ref())
-            .map(|job| job.report_lines())
+            .map(|job| { job.request_bake(); job.report_lines() })
             .unwrap_or_else(|| vec!["No coastal geometry job for this map (enable ocean and load a BSP with promoted water).".to_owned()]);
         for line in lines { self.push_console_line(line); }
         CommandResult::Handled
@@ -1167,6 +1167,27 @@ commands! {
         self.local_vortices.clear();
         self.send_ocean_vortices();
         self.push_console_line(format!("clearvortex: removed {count} whirlpool(s)"));
+        CommandResult::Handled
+    }
+
+    cmd_spawntornado ["spawntornado", ] ("spawntornado [coreRadius] [height] [direction]", "Developer test: a client-only tornado at the crosshair, on land or water, in place of the map's misc_sailing_waterspout. Core radius of the strongest wind (default 260) and height to the cloud (default 6000) in map units; direction 1 counter-clockwise from above (default), -1 clockwise. No wind. 'cleartornado' removes it.", CommandScope::Always) |self, command| {
+        let words: Vec<_> = command.split_whitespace().collect();
+        let number = |index: usize, default: f32| words.get(index).map_or(Some(default), |word| word.parse::<f32>().ok().filter(|v| v.is_finite()));
+        let (Some(core), Some(height), Some(direction)) = (number(1, 260.0).filter(|v| (16.0..=32768.0).contains(v)),
+            number(2, 6000.0).filter(|v| (256.0..=262144.0).contains(v)), number(3, 1.0).filter(|v| *v != 0.0)) else {
+            self.push_console_line("^1spawntornado: core radius 16-32768, height 256-262144, direction 1 or -1".to_owned());
+            return CommandResult::Handled;
+        };
+        let Some(origin) = self.surface_crosshair_point("spawntornado", false) else { return CommandResult::Handled; };
+        self.place_test_tornado(origin, core, height, direction.signum());
+        self.push_console_line(format!("Tornado at ({:.0} {:.0} {:.0}), core radius {core:.0}, height {height:.0}{}",
+            origin[0], origin[1], origin[2], if self.video.tornado != 0 { "" } else { " (hidden: r_tornado 0)" }));
+        CommandResult::Handled
+    }
+
+    cmd_cleartornado ["cleartornado", ] ("cleartornado", "Remove the client-only tornado (spawntornado). The map's own returns.", CommandScope::Always) |self, _command| {
+        let removed = self.clear_test_tornado();
+        self.push_console_line(if removed { "cleartornado: removed" } else { "cleartornado: none placed" }.to_owned());
         CommandResult::Handled
     }
 

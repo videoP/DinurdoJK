@@ -1896,6 +1896,8 @@ pub(in crate::renderer) fn rt_receiver_layout_entries(_features: ReceiverFeature
     // Weather snow melt mask.
     entries.push(texture_entry_stages(37, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT));
     entries.push(texture_entry_stages(38, wgpu::ShaderStages::FRAGMENT));
+    entries.push(texture_entry_stages(41, wgpu::ShaderStages::FRAGMENT));
+    entries.extend(super::seabed::SeabedBinding::layout_entries(42));
     entries
 }
 
@@ -2009,6 +2011,8 @@ pub(in crate::renderer) fn create_rt_receiver_bind_group(
     entries.push(wgpu::BindGroupEntry { binding: 38, resource: wgpu::BindingResource::TextureView(
         shadow.rain_beads.as_ref().unwrap_or(&shadow.snow_melt_fallback),
     ) });
+    entries.push(wgpu::BindGroupEntry { binding: 41, resource: wgpu::BindingResource::TextureView(&shadow.rain_surface) });
+    entries.extend(shadow.seabed.entries(42));
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA hardware ray-traced lighting/weather receiver bind group"),
         layout,
@@ -2080,6 +2084,8 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
     water_caustics: &super::water_caustics::WaterCausticsBinding,
     snow_melt_view: &wgpu::TextureView,
     rain_beads: &wgpu::TextureView,
+    rain_surface: &wgpu::TextureView,
+    seabed: &super::seabed::SeabedBinding,
 ) -> wgpu::BindGroup {
     let [a, b, c, d, e, f, g, h] = shadow_receiver_entries(
         shadow_array_view, shadow_sampler, sky_array_view, receiver_buffer,
@@ -2096,6 +2102,8 @@ pub(in crate::renderer) fn create_shadow_receiver_bind_group(
     entries.extend(water_caustics.entries(32));
     entries.push(wgpu::BindGroupEntry { binding: 37, resource: wgpu::BindingResource::TextureView(snow_melt_view) });
     entries.push(wgpu::BindGroupEntry { binding: 38, resource: wgpu::BindingResource::TextureView(rain_beads) });
+    entries.push(wgpu::BindGroupEntry { binding: 41, resource: wgpu::BindingResource::TextureView(rain_surface) });
+    entries.extend(seabed.entries(42));
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA cascaded sun/weather receiver bind group"), layout, entries: &entries,
     })

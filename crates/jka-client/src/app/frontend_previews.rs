@@ -1833,10 +1833,10 @@ impl App {
         };
         let policy = PlayerViewPolicyState::from_entity_view(entity_view, player_view.legs_timer);
         let render_third_person = mode == JoinMode::Player
-            && rendering_third_person(self.third_person, self.first_person_lightsaber || self.spearfishing.active(), policy);
+            && rendering_third_person(self.third_person, self.fpls_mode != 0 || self.spearfishing.active(), policy);
         let first_person_saber = mode == JoinMode::Player
             && !render_third_person
-            && self.first_person_lightsaber
+            && self.fpls_mode != 0
             && matches!(policy.weapon, 2 | 3);
         let latch_input_available =
             mode == JoinMode::Player && policy.health > 0 && policy.vehicle_num == 0;
@@ -1911,6 +1911,7 @@ impl App {
                     .local_player_presenter
                     .as_mut()
                     .expect("local player presenter initialized");
+                presenter.fpls_mode = self.fpls_mode;
                 presenter.set_skinning_mode(self.video.ghoul2_skinning);
                 presenter.set_early_frustum_cull(self.video.ghoul2_early_cull);
                 presenter.set_lod_bias(self.video.ghoul2_lod_bias);
@@ -1928,6 +1929,10 @@ impl App {
                     ghoul2_view,
                     player_view.pm_type == 0, // PM_NORMAL; noclip is 3.
                 );
+                // cg_fpls: the camera rides the posed head bolt.
+                if let Some((_, head)) = presenter.take_fpls_view_origin() {
+                    self.camera.position = glam::Vec3::from_array(scene::render_position(head));
+                }
                 match result {
                     Ok(draws) => self.solo_dynamic_models = Arc::new(draws),
                     Err(error) => {

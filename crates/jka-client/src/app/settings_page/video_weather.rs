@@ -1,5 +1,5 @@
-//! Setup > Video > Weather, natively: shared wind, fog, aerial perspective and
-//! r_we weather.
+//! Setup > Video > Weather, natively: conditions, shared wind, fog, aerial
+//! perspective and r_we weather.
 use super::video::{act, env, VideoId};
 use super::video_lighting::on_off;
 use super::{Rows, Value};
@@ -8,7 +8,7 @@ use crate::app::App;
 use crate::blue_water_environment::Settings as Sky;
 use crate::ui as u;
 use crate::ui::kit::Tone;
-use crate::ui::{FogMode, FootprintMode, PuddleQuality, VideoSettings};
+use crate::ui::{FootprintMode, VideoSettings};
 use crate::world_effects::WeatherType;
 
 fn percent(value: f32) -> String {
@@ -23,14 +23,13 @@ fn reset_env(row: usize) -> VideoId {
     VideoId::Reset(R::Environment(row))
 }
 
+/// Low end of the slider: 0 means "map default" to the renderer.
+const MIN_FOG_STRENGTH: f32 = 0.05;
 const KNOT: f32 = 0.514_444 * crate::ocean::OCEAN_UNITS_PER_METER;
-const FOGS: [FogMode; 4] = [FogMode::Off, FogMode::LegacyDrawFog1, FogMode::LegacyDrawFog2, FogMode::Volumetric];
-const FOG_LABELS: [&str; 4] = ["Off", "Legacy 1", "Legacy 2", "Volumetric"];
 const FOOTPRINTS: [FootprintMode; 5] = [
     FootprintMode::Off, FootprintMode::TwoD, FootprintMode::ThreeD, FootprintMode::Ninja, FootprintMode::NinjaComposite,
 ];
 const FOOTPRINT_LABELS: [&str; 5] = ["Off", "2D stamp", "3D + 2D stamp", "Ninja", "Ninja composite"];
-const PUDDLES: [PuddleQuality; 2] = [PuddleQuality::Standard, PuddleQuality::High];
 
 impl App {
     pub(super) fn weather_rows(&self, rows: &mut Rows) -> (String, String) {
@@ -38,6 +37,8 @@ impl App {
         let d = VideoSettings::default();
         let s = &v.blue_water_environment;
         let e = Sky::default();
+
+        self.condition_rows(rows);
 
         rows.section("Wind");
         rows.note("One atmospheric wind shared by clouds, rain, grass, ocean chop, spray and foam streaks.", Tone::Faint);
@@ -51,38 +52,21 @@ impl App {
         }
 
         rows.section("Fog");
-        let current = FOGS.iter().position(|m| *m == v.fog_mode).unwrap_or(0);
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if let Some(&mode) = FOGS.get(k) {
-                    app.environment_selected = u::ENV_ROW_FOG_MODE;
-                    app.video.fog_mode = mode;
-                    app.sync_post_effects();
-                    app.mark_config_dirty();
-                }
-            }),
-            "Fog mode",
-            "How map fog is drawn. Legacy 1 mirrors OpenJK r_drawfog 1: fog redrawn after all material stages. Legacy 2 mirrors the JKA/OpenJK default: global fog during material stages, local brush fog redrawn. Volumetric marches a froxel grid instead, so fog receives light and shows god rays.",
-            "r_drawfog", &FOG_LABELS, current);
-        rows.reset_to(R::Environment(u::ENV_ROW_FOG_MODE), &["0", "1", "2", "3"]);
-        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_fog_strength(n) }),
-            "Fog strength", "Multiplies the map's authored density. Leave at the map default unless a map is unplayably thick.",
-            "", v.fog_strength, 0.0, u::MAX_FOG_STRENGTH, 0.05);
-        let fog_text = |strength: f32| if strength <= 0.001 { "Map default".to_owned() } else { format!("{strength:.2}Ãƒâ€”") };
-        rows.display_last(&fog_text(v.fog_strength));
-        rows.reset_by(&fog_text(d.fog_strength), reset_env(u::ENV_ROW_FOG_STRENGTH));
-        rows.choice(act(|app, value| if let Value::Index(k) = value { app.set_fog_color(k == 1, app.video.fog_color) }),
+        // 0 is the map's own density; unlocked, a multiple of it.
+        let locked = v.fog_strength <= 0.001;
+        let strength = if locked { 1.0 } else { v.fog_strength };
+        rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_fog_strength(n.max(MIN_FOG_STRENGTH)) }),
+            "Fog strength",
+            "Locked, fog keeps the map's own density. Unlock to scale it relative to the map's; on a map with no fog of its own, unlocked adds fog.",
+            "r_fogStrength", strength, MIN_FOG_STRENGTH, u::MAX_FOG_STRENGTH, 0.05);
+        rows.display_last(&if locked { "Map default".to_owned() } else { format!("{strength:.2}\u{d7}") });
+        rows.lock_last(act(|app, value| if let Value::Bool(on) = value { app.set_fog_strength(if on { 0.0 } else { 1.0 }) }), locked);
+        rows.color(act(|app, value| if let Value::Color(rgb) = value { app.set_fog_color(true, rgb) }),
             "Fog color",
-            "Map authored keeps the colors the mapper chose. Custom recolors all map fog, including fog in pits and rooms. Shows only where there is fog: raise Fog strength on maps without their own.",
-            "r_fogColorMode", &["Map authored", "Custom"], usize::from(v.fog_color_custom));
-        rows.set_default(Some(Value::Index(usize::from(d.fog_color_custom))));
-        if v.fog_color_custom {
-            rows.subsettings(|rows| {
-                rows.color(act(|app, value| if let Value::Color(rgb) = value { app.set_fog_color(true, rgb) }),
-                    "Custom fog color", "Color of fully opaque fog.",
-                    "r_fogColor", v.fog_color, &[u::FOG_COLOR_DEFAULT, [0.45, 0.5, 0.55], [0.75, 0.6, 0.4]]);
-                rows.reset_by(&crate::ui::color_picker::hex(d.fog_color), act(|app, _| app.set_fog_color(true, u::FOG_COLOR_DEFAULT)));
-            });
-        }
+            "Locked, fog keeps the colors the mapper chose. Unlock to recolor all map fog, including fog in pits and rooms. Shows only where there is fog.",
+            "r_fogColor", v.fog_color, &[u::FOG_COLOR_DEFAULT, [0.45, 0.5, 0.55], [0.75, 0.6, 0.4]]);
+        rows.lock_last(act(|app, value| if let Value::Bool(on) = value { app.set_fog_color(!on, app.video.fog_color) }),
+            !v.fog_color_custom);
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 app.environment_selected = u::ENV_ROW_BLUE_SKY_AERIAL;
                 app.video.blue_water_environment.aerial_perspective = k == 1;
@@ -95,8 +79,11 @@ impl App {
             "r_blueSkyAerial", &["Off", "On"], usize::from(s.aerial_perspective));
         rows.reset_by(on_off(e.aerial_perspective), reset_env(u::ENV_ROW_BLUE_SKY_AERIAL));
 
-        rows.section("Weather");
-        let authored = format!("Map authored ({})", self.world_effects.authored_weather_type().label());
+        rows.section("Precipitation");
+        let authored = match self.condition_weather() {
+            Some(weather) => format!("Match conditions ({})", weather.label()),
+            None => format!("Match conditions (map: {})", self.world_effects.authored_weather_type().label()),
+        };
         let labels: Vec<&str> = std::iter::once(authored.as_str()).chain(WeatherType::ALL.iter().map(|w| w.label())).collect();
         let selected = v.weather_type
             .and_then(|choice| WeatherType::ALL.iter().position(|w| *w == choice))
@@ -109,19 +96,10 @@ impl App {
                 }
             }),
             "Weather type",
-            "Active particle weather. Map authored shows what the map or server sets (named in brackets); any other choice overrides it. The settings below follow the weather on screen.",
+            "Active particle weather. Match conditions brings rain with the Rain and Storm conditions, else what the map or server sets (named in brackets); any other choice overrides both. The settings below follow the weather on screen.",
             "r_we", &labels, selected);
         rows.reset_by(&authored, reset_env(u::ENV_ROW_RAIN));
         let current = self.effective_weather_type();
-        // Snow, sand and acid rain have no airborne dust specks or gust wisps.
-        if !matches!(current, WeatherType::Snow | WeatherType::Sand | WeatherType::AcidRain) {
-            rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_wind_visuals(n) }),
-                "Wind visuals",
-                "Airborne dust and gust wisps. Camera-centred specks and sparse wisps; off by default, independent of Weather type. Driven by the atmospheric wind; sheltered areas are suppressed by the weather heightfield.",
-                "r_windVisuals", v.wind_visuals, 0.0, 1.0, 0.01);
-            rows.display_last(&percent(v.wind_visuals));
-            rows.reset_by(&percent(d.wind_visuals), reset_env(u::ENV_ROW_WIND_VISUALS));
-        }
         if matches!(current, WeatherType::LightRain | WeatherType::Rain | WeatherType::HeavyRain) {
             rows.slider(act(|app, value| if let Value::Number(n) = value {
                     app.set_baked_field(|v| v.rain_fog = n.clamp(0.0, crate::weather::fog::SNOW_FOG_MAX));
@@ -153,6 +131,14 @@ impl App {
             rows.reset_by(on_off(d.acid_rain_fumes), act(|app, _| app.set_baked_field(|v| v.acid_rain_fumes = VideoSettings::default().acid_rain_fumes)));
         }
         if current.is_rain() {
+            rows.cvar_choice("Rain light",
+                "Map light keeps the map's own light and sky. Weather light dims the sun with the rain amount and turns the sky grey.",
+                "r_rainWeatherLight", &[("0", "Map light"), ("1", "Weather light")],
+                if v.rain_weather_light { "1" } else { "0" });
+            rows.reset_by("Weather light", act(|app, _| app.set_baked_field(|v| v.rain_weather_light = true)));
+            rows.cvar_switch("Map light on drops", "Drops and splashes take the light around them: bright under lamps, dark in the dark.",
+                "r_rainLightGrid", v.rain_light_grid);
+            rows.reset_by(on_off(d.rain_light_grid), act(|app, _| app.set_baked_field(|v| v.rain_light_grid = true)));
             rows.switch(env(u::ENV_ROW_RAIN_GLASS, usize::from(v.rain_glass)), "Rain on lens",
                 "Water on the camera itself. Droplets and rivulets refract the finished scene and fade out under shelter; HUD and menus stay undistorted.",
                 "r_rainGlass", v.rain_glass);
@@ -177,12 +163,13 @@ impl App {
             rows.reset_by(RIPPLES[d.rain_water_ripples as usize].1,
                 act(|app, _| app.set_rain_water_ripples(VideoSettings::default().rain_water_ripples)));
             self.glass_promotion_row(rows);
-            let current = PUDDLES.iter().position(|p| *p == v.puddle_quality).unwrap_or(1);
-            rows.choice(env(u::ENV_ROW_PUDDLE_WATER, current), "Puddle water",
-                "How puddles and wet ground are shaded. High uses the ocean's water response (Fresnel, sun and light glints) and streaked reflections of neon and lit surfaces; the cost is only on wet pixels.",
-                "", &["Standard", "High"], current);
-            rows.reset_by(["Standard", "High"][PUDDLES.iter().position(|p| *p == d.puddle_quality).unwrap_or(1)],
-                reset_env(u::ENV_ROW_PUDDLE_WATER));
+            rows.slider(act(|app, value| if let Value::Number(n) = value {
+                    app.set_baked_field(|v| v.rain_streaks = n.clamp(0.0, 2.0));
+                }), "Reflection streaks",
+                "How far reflections smear on wet ground. Needs Reflections at Medium or higher and Puddle water at High.",
+                "r_rainStreaks", v.rain_streaks, 0.0, 2.0, 0.05);
+            rows.display_last(&percent(v.rain_streaks));
+            rows.reset_by(&percent(d.rain_streaks), act(|app, _| app.set_baked_field(|v| v.rain_streaks = VideoSettings::default().rain_streaks)));
             rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_puddle_scatter(n) }),
                 "Scattered puddles", "Puddles on large level ground. How readily rain collects on plazas and roads; enclosed basins flood regardless.",
                 "", v.puddle_scatter, 0.0, 1.0, 0.01);
@@ -193,7 +180,9 @@ impl App {
                 "", v.rain_grade, 0.0, 1.0, 0.01);
             rows.display_last(&percent(v.rain_grade));
             rows.reset_by(&percent(d.rain_grade), reset_env(u::ENV_ROW_RAIN_GRADE));
+            self.thunderstorm_rows(rows, &d);
         }
+        if self.has_tornado() { self.tornado_rows(rows); }
         if current == WeatherType::Snow {
             self.snow_ground_rows(rows, &d);
         }
@@ -203,7 +192,74 @@ impl App {
         if matches!(current, WeatherType::Fog | WeatherType::HeavyRainFog | WeatherType::LightFog) {
             rows.note("Legacy particle-cloud mode. Use the Fog section above for rendered fog.", Tone::Dim);
         }
-        ("Weather".to_owned(), "Shared world wind, fog, precipitation and atmospheric effects.".to_owned())
+        self.condition_tuning_rows(rows);
+        ("Weather".to_owned(), "Sky conditions, wind, fog and precipitation.".to_owned())
+    }
+
+    fn tornado_rows(&self, rows: &mut Rows) {
+        let (v, d) = (&self.video.tornado_look, VideoSettings::default().tornado_look);
+        rows.section("Tornado");
+        if self.video.tornado == 0 { rows.note("Turned off on the Environment quality page.", Tone::Dim); return; }
+        rows.cvar_slider("Width", "Width of the whole column.", "r_tornadoWidth", v.width, 0.25, 3.0, 0.05);
+        rows.display_last(&percent(v.width));
+        rows.reset_by(&percent(d.width), act(|app, _| app.set_baked_field(|v| v.tornado_look.width = VideoSettings::default().tornado_look.width)));
+        rows.cvar_slider("Height", "How high it reaches before it meets the cloud.", "r_tornadoHeight", v.height, 0.5, 2.5, 0.05);
+        rows.display_last(&percent(v.height));
+        rows.reset_by(&percent(d.height), act(|app, _| app.set_baked_field(|v| v.tornado_look.height = VideoSettings::default().tornado_look.height)));
+        rows.cvar_slider("Taper", "Bottom narrower than the top. 0% is a straight tube, 100% comes to a point.", "r_tornadoTaper", v.taper, 0.0, 1.0, 0.05);
+        rows.display_last(&percent(v.taper));
+        rows.reset_by(&percent(d.taper), act(|app, _| app.set_baked_field(|v| v.tornado_look.taper = VideoSettings::default().tornado_look.taper)));
+        rows.cvar_slider("Top flare", "How far it opens out where it meets the cloud.", "r_tornadoFlare", v.flare, 0.0, 3.0, 0.05);
+        rows.display_last(&percent(v.flare));
+        rows.reset_by(&percent(d.flare), act(|app, _| app.set_baked_field(|v| v.tornado_look.flare = VideoSettings::default().tornado_look.flare)));
+        rows.cvar_slider("Cloud fade", "How gradually the outer edge of its cloud thins out into the sky.", "r_tornadoFade", v.fade, 0.0, 1.0, 0.05);
+        rows.display_last(&percent(v.fade));
+        rows.reset_by(&percent(d.fade), act(|app, _| app.set_baked_field(|v| v.tornado_look.fade = VideoSettings::default().tornado_look.fade)));
+        rows.cvar_slider("Cloud spread", "How far out the cloud around its top reaches.", "r_tornadoCloud", v.cloud, 0.25, 2.5, 0.05);
+        rows.display_last(&percent(v.cloud));
+        rows.reset_by(&percent(d.cloud), act(|app, _| app.set_baked_field(|v| v.tornado_look.cloud = VideoSettings::default().tornado_look.cloud)));
+        rows.cvar_slider("Bend", "How far the column curves from side to side. 0% is straight.", "r_tornadoBend", v.bend, 0.0, 4.0, 0.05);
+        rows.display_last(&percent(v.bend));
+        rows.reset_by(&percent(d.bend), act(|app, _| app.set_baked_field(|v| v.tornado_look.bend = VideoSettings::default().tornado_look.bend)));
+        rows.cvar_slider("Bend length", "Longer is one slow curve, shorter is more of a snake.", "r_tornadoBendLength", v.bend_length, 0.4, 2.5, 0.05);
+        rows.display_last(&percent(v.bend_length));
+        rows.reset_by(&percent(d.bend_length), act(|app, _| app.set_baked_field(|v| v.tornado_look.bend_length = VideoSettings::default().tornado_look.bend_length)));
+        rows.cvar_slider("Top drift", "How far the top drifts about with its cloud. The column trails behind.", "r_tornadoWander", v.wander, 0.0, 3.0, 0.05);
+        rows.display_last(&percent(v.wander));
+        rows.reset_by(&percent(d.wander), act(|app, _| app.set_baked_field(|v| v.tornado_look.wander = VideoSettings::default().tornado_look.wander)));
+        rows.cvar_slider("Bulges", "Thicker and thinner parts that travel up the column.", "r_tornadoBulge", v.bulge, 0.0, 3.0, 0.05);
+        rows.display_last(&percent(v.bulge));
+        rows.reset_by(&percent(d.bulge), act(|app, _| app.set_baked_field(|v| v.tornado_look.bulge = VideoSettings::default().tornado_look.bulge)));
+        rows.cvar_slider("Dust", "Dust or spray around the foot.", "r_tornadoDust", v.dust, 0.0, 2.0, 0.05);
+        rows.display_last(&percent(v.dust));
+        rows.reset_by(&percent(d.dust), act(|app, _| app.set_baked_field(|v| v.tornado_look.dust = VideoSettings::default().tornado_look.dust)));
+        rows.cvar_slider("Speed", "How fast it turns and moves.", "r_tornadoSpeed", v.speed, 0.25, 2.0, 0.05);
+        rows.display_last(&percent(v.speed));
+        rows.reset_by(&percent(d.speed), act(|app, _| app.set_baked_field(|v| v.tornado_look.speed = VideoSettings::default().tornado_look.speed)));
+    }
+
+    fn thunderstorm_rows(&self, rows: &mut Rows, d: &VideoSettings) {
+        let v = &self.video;
+        rows.section("Thunderstorm");
+        rows.cvar_switch("Thunderstorm", "Lightning in and under the clouds, with thunder that follows at the speed of sound. Picking Storm conditions turns this on; picking another turns it off.",
+            "r_thunderstorm", v.thunderstorm);
+        rows.reset_by(on_off(d.thunderstorm), act(|app, _| app.set_baked_field(|v| v.thunderstorm = VideoSettings::default().thunderstorm)));
+        if !v.thunderstorm { return; }
+        rows.cvar_slider("Strike rate", "100% is a strike about every 3.5 seconds.", "r_lightningRate", v.lightning_rate, 0.0, 4.0, 0.05);
+        rows.display_last(&percent(v.lightning_rate));
+        rows.reset_by(&percent(d.lightning_rate), act(|app, _| app.set_baked_field(|v| v.lightning_rate = VideoSettings::default().lightning_rate)));
+        let distance = |scale: f32| format!("{:.1} - {:.1} km", 2.5 * scale, 14.0 * scale);
+        rows.cvar_slider("Bolt distance", "How far off the bolts strike. Nearer is brighter and louder.",
+            "r_lightningDistance", v.lightning_distance, 0.1, 1.0, 0.01);
+        rows.display_last(&distance(v.lightning_distance));
+        rows.reset_by(&distance(d.lightning_distance), act(|app, _| app.set_baked_field(|v| v.lightning_distance = VideoSettings::default().lightning_distance)));
+        rows.cvar_slider("Flash brightness", "The light each strike throws on the map and the clouds. Lower it if flashing bothers you; the bolts stay.",
+            "r_lightningFlash", v.lightning_flash, 0.0, 2.0, 0.05);
+        rows.display_last(&percent(v.lightning_flash));
+        rows.reset_by(&percent(d.lightning_flash), act(|app, _| app.set_baked_field(|v| v.lightning_flash = VideoSettings::default().lightning_flash)));
+        rows.cvar_slider("Thunder volume", "Scaled by effects volume.", "s_thunderVolume", v.thunder_volume, 0.0, 1.0, 0.01);
+        rows.display_last(&percent(v.thunder_volume));
+        rows.reset_by(&percent(d.thunder_volume), act(|app, _| app.set_baked_field(|v| v.thunder_volume = VideoSettings::default().thunder_volume)));
     }
 
     /// Wind > Custom: the player's own `r_weatherWind`.
@@ -217,16 +273,16 @@ impl App {
         let direction = wind.direction.rem_euclid(360.0);
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_wind_direction(n) }),
             "Wind direction", "Compass heading the wind blows toward. In degrees.", "", direction, 0.0, 360.0, 1.0);
-        rows.display_last(&format!("{direction:.0}Ã‚Â°"));
-        rows.reset_by(&format!("{:.0}Ã‚Â°", d.weather_wind.direction.rem_euclid(360.0)), reset_env(u::ENV_ROW_WEATHER_WIND_DIRECTION));
+        rows.display_last(&format!("{direction:.0}°"));
+        rows.reset_by(&format!("{:.0}°", d.weather_wind.direction.rem_euclid(360.0)), reset_env(u::ENV_ROW_WEATHER_WIND_DIRECTION));
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_gust_strength(n) }),
             "Gust strength", "Continuous speed variation of the wind.", "", wind.gust, 0.0, 1.0, 0.01);
         rows.display_last(&percent(wind.gust));
         rows.reset_by(&percent(d.weather_wind.gust), reset_env(u::ENV_ROW_WEATHER_GUST_STRENGTH));
         rows.slider(act(|app, value| if let Value::Number(n) = value { app.set_weather_direction_variation(n) }),
             "Direction variation", "Maximum angular wandering of the wind.", "", wind.shift, 0.0, 180.0, 1.0);
-        rows.display_last(&format!("{:.0}Ã‚Â°", wind.shift));
-        rows.reset_by(&format!("{:.0}Ã‚Â°", d.weather_wind.shift), reset_env(u::ENV_ROW_WEATHER_DIRECTION_VARIATION));
+        rows.display_last(&format!("{:.0}°", wind.shift));
+        rows.reset_by(&format!("{:.0}°", d.weather_wind.shift), reset_env(u::ENV_ROW_WEATHER_DIRECTION_VARIATION));
     }
 
     /// Fluid Ninja snow: cloud color, weather light, ground coverage, light and color.
@@ -240,7 +296,6 @@ impl App {
         rows.logarithmic_last();
         rows.display_last(&percent(v.snow_flake_density));
         rows.reset_by(&percent(d.snow_flake_density), act(|app, _| app.set_baked_field(|v| v.snow_flake_density = VideoSettings::default().snow_flake_density)));
-        self.flake_strategy_rows(rows);
         self.ground_fog_row(rows, d);
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.set_baked_field(|v| v.snow_slope_drift = n.clamp(0.0, crate::ui::SLOPE_DRIFT_MAX));
@@ -250,7 +305,7 @@ impl App {
         rows.display_last(&percent(v.snow_slope_drift));
         rows.reset_by(&percent(d.snow_slope_drift), act(|app, _| app.set_baked_field(|v| v.snow_slope_drift = VideoSettings::default().snow_slope_drift)));
         self.dust_row(rows, d, "Blowing snowdust",
-            "Snowdust in the air: the drifting puffs of TaystJK's fog weather. 0% is off.");
+            "Snowdust in the air: the drifting puffs of OpenJK's fog weather. 0% is off.");
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.set_baked_field(|v| v.snow_fog = n.clamp(0.0, crate::weather::fog::SNOW_FOG_MAX));
             }), "Override map fog with snow fog",
@@ -346,19 +401,6 @@ impl App {
         });
     }
 
-    /// Blizzard and sandstorm particle optimizations, shared by both weathers.
-    fn flake_strategy_rows(&self, rows: &mut Rows) {
-        let v = &self.video;
-        const BATCHES: [u32; 4] = [1, 4, 8, 16];
-        let batch = BATCHES.iter().position(|b| *b == v.snow_flake_batch).unwrap_or(0);
-        rows.choice(act(|app, value| if let Value::Index(k) = value {
-                if let Some(&batch) = BATCHES.get(k) { app.set_baked_field(|v| v.snow_flake_batch = batch); }
-            }), "Flake batching",
-            "Optimization for heavy snow or sand. Simulates one flake and draws several clustered around it; the number on screen and the drawing cost stay the same. Saves memory only above about 200% snow density (330% sand).",
-            "r_snowFlakeBatch", &["Off", "4x", "8x", "16x"], batch);
-        rows.reset_by("Off", act(|app, _| app.set_baked_field(|v| v.snow_flake_batch = 1)));
-    }
-
     /// The ground fog, one density for snow and sand.
     fn ground_fog_row(&self, rows: &mut Rows, d: &VideoSettings) {
         let v = self.video.ground_fog;
@@ -393,7 +435,6 @@ impl App {
         rows.logarithmic_last();
         rows.display_last(&percent(v.density));
         rows.reset_by(&percent(d.density), act(|app, _| app.set_baked_field(|v| v.sand.density = VideoSettings::default().sand.density)));
-        self.flake_strategy_rows(rows);
         self.ground_fog_row(rows, d_all);
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.set_baked_field(|v| v.sand.slope_drift = n.clamp(0.0, crate::ui::SLOPE_DRIFT_MAX));
@@ -403,7 +444,7 @@ impl App {
         rows.display_last(&percent(v.slope_drift));
         rows.reset_by(&percent(d.slope_drift), act(|app, _| app.set_baked_field(|v| v.sand.slope_drift = VideoSettings::default().sand.slope_drift)));
         self.dust_row(rows, d_all, "Blowing dust",
-            "Dust in the air: the drifting puffs of TaystJK's fog weather. 0% is off.");
+            "Dust in the air: the drifting puffs of OpenJK's fog weather. 0% is off.");
         rows.slider(act(|app, value| if let Value::Number(n) = value {
                 app.set_baked_field(|v| v.sand.fog = n.clamp(0.0, crate::weather::fog::SNOW_FOG_MAX));
             }), "Override map fog with sand fog",

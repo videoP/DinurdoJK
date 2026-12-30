@@ -182,7 +182,8 @@ impl BspModelLod {
         &mut self, members: &[Vec<usize>], full: &[WorldBatch],
         states: &mut [crate::renderer::Auto4GeometryState],
     ) {
-        self.recipe_members = members.iter().map(|recipe| {
+        use rayon::prelude::*;
+        self.recipe_members = members.par_iter().map(|recipe| {
             recipe.iter().filter_map(|&m| {
                 let r = &full.get(m)?.full_indexed_range;
                 self.range_lookup.get(&(r.start, r.end)).copied()
@@ -190,7 +191,7 @@ impl BspModelLod {
         }).collect();
         self.recipe_versions.resize_with(members.len(), Vec::new);
         self.recipe_reservations.resize(members.len(), None);
-        self.recipe_has_patches = members.iter().map(|recipe| recipe.iter().any(|&m| {
+        self.recipe_has_patches = members.par_iter().map(|recipe| recipe.iter().any(|&m| {
             full.get(m).is_some_and(|b| b.patch_geometry.is_some())
         })).collect();
         for (i, list) in self.recipe_members.iter().enumerate() {

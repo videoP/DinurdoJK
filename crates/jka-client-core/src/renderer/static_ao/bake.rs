@@ -271,7 +271,7 @@ pub(super) const STATIC_AO_RESORT_DISTANCE: f32 = 48.0;
 pub(super) const STATIC_AO_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Progressive, resumable BSP AO (world atlas). The sparse raw-occlusion
-/// cache is loaded (possibly partial) and sent at the current strength, then
+/// cache is loaded (possibly partial) and sent at `STATIC_AO_STRENGTH`, then
 /// remaining tiles are baked nearest to the *live* camera first and streamed
 /// to the render thread, which fades them in. Progress is saved periodically and on
 /// cancellation, so leaving a map never throws finished tiles away.
@@ -297,9 +297,9 @@ pub(in crate::renderer) fn collect_static_ao_lightmap_triangles(
 }
 
 /// Lightmap receiver triangles and the first source vertex of each.
-pub(in crate::renderer) fn collect_static_ao_lightmap_triangles_with_vertices(
+pub(in crate::renderer) fn collect_static_ao_lightmap_triangles_with_vertices<'a>(
     vertices: &[GpuVertex],
-    batches: &[DrawBatch],
+    batches: impl IntoIterator<Item = &'a DrawBatch>,
 ) -> (Vec<StaticAoLightmapTriangle>, Vec<u32>) {
     let mut seen = BTreeSet::<(u32, u32, usize)>::new();
     let mut triangles = Vec::new();
@@ -350,9 +350,9 @@ pub(in crate::renderer) fn collect_static_ao_lightmap_triangles_with_vertices(
     (triangles, first_vertices)
 }
 
-pub(in crate::renderer) fn collect_static_ao_vertex_receivers(
+pub(in crate::renderer) fn collect_static_ao_vertex_receivers<'a>(
     vertex_count: usize,
-    batches: &[DrawBatch],
+    batches: impl IntoIterator<Item = &'a DrawBatch>,
 ) -> Vec<u8> {
     let mut receivers = vec![0u8; vertex_count];
     for batch in batches {
@@ -374,9 +374,9 @@ pub(in crate::renderer) fn collect_static_ao_vertex_receivers(
     receivers
 }
 
-pub(in crate::renderer) fn collect_static_ao_render_triangles(
+pub(in crate::renderer) fn collect_static_ao_render_triangles<'a>(
     vertices: &[GpuVertex],
-    batches: &[DrawBatch],
+    batches: impl IntoIterator<Item = &'a DrawBatch>,
 ) -> Vec<StaticAoRenderTriangle> {
     let mut triangles = Vec::new();
     visit_static_ao_render_triangles(vertices, batches, |triangle| {
@@ -390,9 +390,9 @@ pub(in crate::renderer) fn collect_static_ao_render_triangles(
 /// Same order as `collect_static_ao_render_triangles`: each triangle's unit
 /// geometric normal flipped to agree with its shading normals (zero if they
 /// give no direction).
-pub(in crate::renderer) fn collect_static_ao_render_facing(
+pub(in crate::renderer) fn collect_static_ao_render_facing<'a>(
     vertices: &[GpuVertex],
-    batches: &[DrawBatch],
+    batches: impl IntoIterator<Item = &'a DrawBatch>,
 ) -> Vec<[f32; 3]> {
     let mut facing = Vec::new();
     visit_static_ao_render_triangles(vertices, batches, |triangle| {
@@ -406,9 +406,9 @@ pub(in crate::renderer) fn collect_static_ao_render_facing(
     facing
 }
 
-fn visit_static_ao_render_triangles(
+fn visit_static_ao_render_triangles<'a>(
     vertices: &[GpuVertex],
-    batches: &[DrawBatch],
+    batches: impl IntoIterator<Item = &'a DrawBatch>,
     mut visit: impl FnMut(&[GpuVertex]),
 ) {
     let mut seen = BTreeSet::<(u32, u32)>::new();

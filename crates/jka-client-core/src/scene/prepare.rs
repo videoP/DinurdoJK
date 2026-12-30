@@ -2,7 +2,7 @@
 use crate::scene::{
     append_authored_ocean_planes, append_material_batches, append_static_lightstyle_batch,
     static_extra_lightstyle_eligible, assign_planar_reflection_planes,
-    assign_reflection_probes, authored_sky_light, authored_surface_emission, authored_sun, bsp_brush_entities, bsp_dynamic_lights, bsp_fx_runners,
+    assign_reflection_probes, authored_sky_light, authored_sun, bsp_brush_entities, bsp_dynamic_lights, bsp_fx_runners,
     bsp_global_fog_num, bsp_global_fog_params, bsp_physics_collision_mesh,
     bsp_portal_surface_anchors, bsp_sky_portal, bsp_glow_points, bsp_heat_triangles, bsp_surface_lights, bsp_weather_occlusion_source,
     append_world_flare_shadow_sources,
@@ -559,11 +559,14 @@ pub(in crate::scene) fn prepare_internal(
     phase_lap(&mut load_timings, 0, &mut phase_clock);
     let (inline_mesh, inline_batch_models) = inline_visual;
     let mut river_plans = Vec::new();
+    let mut river_debug = Vec::new();
     if options.river_promotion != 0 && !options.visual_only && !options.menu_look {
         match super::river_promotion::detect(&bsp, &mesh, &inline_mesh, &inline_batch_models, &library) {
             Ok(bodies) => {
                 super::river_promotion::report(&bsp, &bodies);
-                river_plans = super::river_promotion::plan::build(&bsp, &bodies);
+                river_debug = bodies.iter()
+                    .map(|body| super::river_promotion::debug::BodyDebug::new(&bsp, body)).collect();
+                river_plans = super::river_promotion::plan::build(&bsp, &bodies, &mut river_debug);
             },
             Err(error) => eprintln!("[RIVER PROMOTION] skipped: {error}"),
         }
@@ -620,16 +623,28 @@ pub(in crate::scene) fn prepare_internal(
     };
 
     let stable_mesh = if options.client_physics || collision.is_some() {
-        Some(match stable_mesh_job {
+        Some(Arc::new(match stable_mesh_job {
             Some(job) => job.join()??,
             None => bsp.world_mesh(4).map_err(|error| error.to_string())?,
-        })
+        }))
     } else { None };
-    let physics_collision = if options.client_physics {
-        bsp_physics_collision_mesh(&bsp, stable_mesh.as_ref().expect("physics mesh built"))
-    } else {
-        crate::cgame_shared::PhysicsMapMesh::default()
-    };
+    // Nothing in preparation reads the physics mesh, so its BVH is built on a
+    // worker and joined when the prepared map is put together.
+    let mut physics_collision = crate::cgame_shared::PhysicsMapMesh::default();
+    let mut physics_job = None;
+    if options.client_physics {
+        let mesh = stable_mesh.as_ref().expect("physics mesh built");
+        if let Some(jobs) = jobs {
+            let (bsp, mesh) = (Arc::clone(&bsp), Arc::clone(mesh));
+            physics_job = Some(jobs.submit(Task::MapPrepare, move || {
+                let started = Instant::now();
+                let physics = bsp_physics_collision_mesh(&bsp, &mesh);
+                (physics, started.elapsed().as_secs_f64() * 1000.0)
+            })?);
+        } else {
+            physics_collision = bsp_physics_collision_mesh(&bsp, mesh);
+        }
+    }
     // R_MarkFragments reads the runtime shader's flags, so the scripts win over
     // the flags compiled into the BSP shader lump.
     let mark_shader_flags: Vec<(u32, u32)> = bsp
@@ -962,7 +977,9 @@ pub(in crate::scene) fn prepare_internal(
     let bsp_shader_names: Vec<String> = bsp.shaders.iter()
         .map(|shader| String::from_utf8_lossy(&shader.name).to_ascii_lowercase())
         .collect();
-    let authored_surface_emission = authored_surface_emission(&bsp_shader_names, &library, &mut assets, &mut warnings);
+    // Reads and averages an image per emitter; joined with the warnings below.
+    let surface_emission = super::source::SurfaceEmitters::collect(&bsp_shader_names, &library)
+        .start(&mut assets, jobs)?;
     let describe_started = Instant::now();
     let stats_before = (
         textures.load_stats.read_ms,
@@ -971,6 +988,7 @@ pub(in crate::scene) fn prepare_internal(
         textures.load_stats.decoded_images,
         textures.images.len(),
     );
+    textures.defer_shader_lights();
     let mut surface_materials: Vec<_> = bsp
         .shaders
         .iter()
@@ -1009,6 +1027,7 @@ pub(in crate::scene) fn prepare_internal(
             material
         })
         .collect();
+    materials::resolve_shader_lights(&mut surface_materials, &mut textures);
     let mut weather_occlusion = collision.as_ref().and_then(|_| {
         bsp_weather_occlusion_source(&bsp, stable_mesh.as_ref().expect("weather mesh built"), &surface_materials)
     });
@@ -1075,10 +1094,21 @@ pub(in crate::scene) fn prepare_internal(
         .collect();
     let tints_ms = tints_started.elapsed().as_secs_f64() * 1000.0;
 
-    let lights_started = Instant::now();
-    let (surface_lights, surface_light_stats, mut static_bake_lights, static_lamp_pieces) =
-        bsp_surface_lights(&mesh, &surface_materials);
-    let surface_lights_ms = lights_started.elapsed().as_secs_f64() * 1000.0;
+    // First read after the geometry stage, which it overlaps on a worker.
+    let surface_emitters: Vec<_> =
+        surface_materials.iter().map(crate::scene::lighting::SurfaceEmission::from).collect();
+    let build_surface_lights = {
+        let mesh = Arc::clone(&mesh);
+        move || {
+            let started = Instant::now();
+            let lights = bsp_surface_lights(&mesh, &surface_emitters);
+            (lights, started.elapsed().as_secs_f64() * 1000.0)
+        }
+    };
+    let (surface_lights_job, surface_lights_now) = match jobs {
+        Some(jobs) => (Some(jobs.submit(Task::MapPrepare, build_surface_lights)?), None),
+        None => (None, Some(build_surface_lights())),
+    };
 
     let debug_started = Instant::now();
     let material_debug = material_debug_info(
@@ -1095,7 +1125,7 @@ pub(in crate::scene) fn prepare_internal(
     load_timings.material_ms = material_stage.elapsed().as_secs_f64() * 1000.0;
     rverbose!(
         2,
-        "[MAP MATERIALS] total {:.1} ms | describe {:.1} (of which texture read/probe {:.1}, decode {:.1}, mip {:.1}; {} decoded, {} new image slot(s); light-image averaging {:.1}) | grass tints {:.1} | surface lights {:.1} | material debug {:.1}",
+        "[MAP MATERIALS] total {:.1} ms | describe {:.1} (of which texture read/probe {:.1}, decode {:.1}, mip {:.1}; {} decoded, {} new image slot(s); light-image averaging {:.1}) | grass tints {:.1} | material debug {:.1}",
         load_timings.material_ms,
         describe_ms,
         textures.load_stats.read_ms - stats_before.0,
@@ -1105,7 +1135,6 @@ pub(in crate::scene) fn prepare_internal(
         textures.images.len() - stats_before.4,
         materials::LIGHT_IMAGE_AVERAGE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1.0e6,
         tints_ms,
-        surface_lights_ms,
         debug_started.elapsed().as_secs_f64() * 1000.0,
     );
     if let Some(jobs) = jobs {
@@ -1513,6 +1542,13 @@ pub(in crate::scene) fn prepare_internal(
             );
         }
 
+        let patch = mesh.patches.iter().find(|p| p.surface == batch.surface
+            && p.vertices.contains(&(mesh.indices[batch.indices.start] as usize)));
+        // Every face but the sky: the grid pipelines also draw Force Sight-only faces.
+        if shitter_materials.is_some() && !material.sky {
+            super::geometry::bake_grid_uvs(&mut geometry, patch.map(|p| (p.lod.width, p.lod.height)));
+        }
+
         let has_environment_stage = material_has_promotable_environment_stage(material);
         let planar_group = if options.planar_environment
             && has_environment_stage
@@ -1580,7 +1616,7 @@ pub(in crate::scene) fn prepare_internal(
             WorldGeometryChunk {
                 vertices: geometry,
                 surface_ids,
-                patches: mesh.patches.iter().find(|p| p.surface == batch.surface && p.vertices.contains(&(mesh.indices[batch.indices.start] as usize))).into_iter().map(|p| super::PreparedPatchDraw {
+                patches: patch.into_iter().map(|p| super::PreparedPatchDraw {
                     surface: p.surface, vertices: 0..batch.indices.len() as u32, lod: Arc::new(p.lod.clone()),
                 }).collect(),
             },
@@ -1731,6 +1767,9 @@ pub(in crate::scene) fn prepare_internal(
     }
     let walk_ms = walk_stage.elapsed().as_secs_f64() * 1000.0;
 
+    let water_brush_bounds = crate::ocean::volume::from_bsp(&bsp);
+    let ground_debris = super::ground_debris::GroundDebris::collect(&mesh, &surface_materials, &textures, &water_brush_bounds);
+    let seabed = super::seabed::bed_shaders(&surface_materials, &groups, &water_brush_bounds);
     let pack_stage = Instant::now();
     // Ordering is a pure function of one group's pieces, so every group is
     // ordered at once; the groups stay in key order for the sequential pack below.
@@ -1756,7 +1795,9 @@ pub(in crate::scene) fn prepare_internal(
     // brush uses them, so they keep their authored draw.
     let water_volumes = jka_assets::bsp::bathymetry::water_volume_shaders(&bsp);
     for (key, ordered_pieces) in ordered_groups {
-        let material = &surface_materials[key.shader];
+        // Flagged before the stages are laid out: which of them fold together depends on it.
+        let bed = seabed[key.shader].then(|| crate::materials::SurfaceMaterial { seabed: true, ..surface_materials[key.shader].clone() });
+        let material = bed.as_ref().unwrap_or(&surface_materials[key.shader]);
         let fog_plane = crate::weather::fog::bsp_fog_plane(&bsp, key.fog_num);
         let not_a_water_volume = material.water && !water_volumes.contains(&key.shader);
         let material_debug_index = bsp.shaders.get(key.shader).and_then(|shader| {
@@ -2035,6 +2076,13 @@ pub(in crate::scene) fn prepare_internal(
     phase_lap(&mut load_timings, 7, &mut phase_clock);
     let mut lights = bsp_dynamic_lights(&bsp);
     let entity_light_count = lights.len();
+    let lights_wait_started = Instant::now();
+    let (built_lights, surface_lights_ms) = match surface_lights_job {
+        Some(job) => job.join()?,
+        None => surface_lights_now.expect("surface lights built without a worker pool"),
+    };
+    let surface_lights_wait_ms = lights_wait_started.elapsed().as_secs_f64() * 1000.0;
+    let (surface_lights, surface_light_stats, mut static_bake_lights, static_lamp_pieces) = built_lights;
     let surface_light_count = surface_lights.len();
     lights.extend(surface_lights);
     if surface_light_stats.authored_candidates > 0 || surface_light_stats.promoted_candidates > 0 {
@@ -2405,6 +2453,8 @@ pub(in crate::scene) fn prepare_internal(
     load_timings.texture_images = texture_stats.decoded_images;
     load_timings.generated_normal_ms = texture_stats.generated_normal_ms;
     load_timings.generated_normals = texture_stats.generated_normals;
+    let (authored_surface_emission, emission_warnings) = surface_emission.finish()?;
+    warnings.extend(emission_warnings);
     warnings.extend(textures.warnings);
     warnings.sort();
     warnings.dedup();
@@ -2413,7 +2463,7 @@ pub(in crate::scene) fn prepare_internal(
     // Join the plan started after the geometry stage. `portal_plans_ms` is the
     // plan's own compute time; `portal_wait_ms` is how long the loader stalled.
     let portal_wait_started = Instant::now();
-    let (vertices, batches, pvs_batches, visibility, portal_draw_plan) =
+    let (vertices, mut batches, mut pvs_batches, visibility, portal_draw_plan) =
         if let Some(plan) = portal_memo_hit {
             let (vertices, batches, pvs_batches, visibility) = portal_inputs
                 .take()
@@ -2452,6 +2502,17 @@ pub(in crate::scene) fn prepare_internal(
             )
         };
     let portal_wait_ms = portal_wait_started.elapsed().as_secs_f64() * 1000.0;
+    let physics_wait_started = Instant::now();
+    let mut physics_ms = 0.0;
+    if let Some(job) = physics_job {
+        (physics_collision, physics_ms) = job.join()?;
+    }
+    rverbose!(
+        2,
+        "[MAP OVERLAP] worker time / loader wait: surface lights {surface_lights_ms:.1} / {surface_lights_wait_ms:.1} ms | draw plan {:.1} / {portal_wait_ms:.1} ms | physics mesh {physics_ms:.1} / {:.1} ms",
+        load_timings.portal_plans_ms,
+        physics_wait_started.elapsed().as_secs_f64() * 1000.0,
+    );
     phase_lap(&mut load_timings, 14, &mut phase_clock);
     if !reused.is_empty() {
         devprintln!(
@@ -2524,17 +2585,18 @@ pub(in crate::scene) fn prepare_internal(
     devprintln!(1, "{name}: RBSP world flares: {} authored candidate(s)", world_flares.len());
     // Keep flare shadow candidates separate from lightmap/GI illumination.
     // Final fixture combining runs at world upload, after fixed EFX promotion.
+    let lamp_origins = crate::scene::lighting::flare_lamp_origins(&bsp, &world_flares);
     let (inferred, relocated) = append_world_flare_shadow_sources(
         &mut static_bake_lights, &world_flares,
-        |origin| crate::scene::lighting::flare_lamp_origin(&bsp, origin));
+        |origin| lamp_origins.get(&origin.map(f32::to_bits)).copied().unwrap_or(origin));
     devprintln!(1, "{name}: flare shadow candidates: {inferred} ({relocated} moved out of solid geometry)");
     if relocated != 0 {
         println!("{name}: {relocated} of {inferred} flare shadow lamp(s) were inside solid brushes and moved to open space");
     }
 
-    if options.river_promotion == 3 {
+    if options.river_promotion == super::river_promotion::REPLACE {
         super::river_promotion::ownership::admit(
-            &mut river_plans, &batches, &pvs_batches, &legacy_dlight_triangle_surfaces,
+            &mut river_plans, &mut river_debug, &mut batches, &mut pvs_batches, &legacy_dlight_triangle_surfaces,
         );
     }
     let (coastal_bathymetry, stock_fish_water) = if options.ocean {
@@ -2550,6 +2612,7 @@ pub(in crate::scene) fn prepare_internal(
     Ok(PreparedMap {
         river_plans: Arc::new(river_plans),
         river_promotion_mode: options.river_promotion,
+        river_debug: Arc::new(river_debug),
         patch_draws,
         inline_patch_draws,
         coastal_bathymetry,
@@ -2563,7 +2626,7 @@ pub(in crate::scene) fn prepare_internal(
         debug_volumes,
         authored_oceans,
         sailing_spawns: crate::ocean::authoring::sailing_spawns(&bsp),
-        water_brush_bounds: crate::ocean::volume::from_bsp(&bsp),
+        water_brush_bounds,
         thermal_liquids: bsp.models.first().map_or_else(Vec::new, |world| {
             world.brushes.clone().filter_map(|id| {
                 let brush = bsp.brushes.get(id)?;
@@ -2625,6 +2688,7 @@ pub(in crate::scene) fn prepare_internal(
         reflection_probes,
         grass_patches,
         grass_planting,
+        ground_debris,
         grass_local_fogs,
         surface_sprite_effects,
         surface_sprite_bake,

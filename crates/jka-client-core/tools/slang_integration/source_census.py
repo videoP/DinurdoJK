@@ -118,7 +118,6 @@ def main():
     inventory['family_counts']=family_counts
     inventory['family_missing_source_files']=missing_sources
     inventory['remaining_family_records']=[e for e in normalized if e['family_source_status']!='ported' or not e['source_exists']]
-    inventory['existing_slang_recipes']=[{'entry':'fs_world_minimal','recipe':i,'source':'crates/jka-client-core/src/shader_modules/materials/bsp_minimal.slang','spirv_status':'existing-candidate','dxil_status':'source-candidate-unapproved','sha256':digest((library/'materials'/f'slang-bsp-minimal-{i}.spv').read_bytes())} for i in range(3)]
     inventory['runtime_capture']={'status':'instrumentation added; no game capture executed','observed_pipeline_count':0,'generated_source_candidate_count':0,'validation_status':'not-run'}
     inventory['warning']='Static census, not a completed port. Expanded WGSL and extracted Rust strings are reference inputs; merged family Slang candidates retain their original unvalidated status. Runtime captures are required to enumerate dynamically generated and layout-specialized variants; no source-only record is approved.'
     a.inventory.write_text(json.dumps(inventory,indent=2)+'\n',encoding='utf-8')

@@ -8,58 +8,49 @@ use crate::renderer::{
     SHADOW_CASCADES,
 };
 
+/// Clip-space extent of one caster box in a live CSM layer, padded for the filter.
+pub(in crate::renderer) fn live_csm_box(matrix: Mat4, min: [f32; 3], max: [f32; 3]) -> [f32; 4] {
+    let mut low=Vec3::splat(f32::INFINITY); let mut high=Vec3::splat(f32::NEG_INFINITY);
+    for x in [min[0],max[0]] {for y in [min[1],max[1]] {for z in [min[2],max[2]] {
+        let p=matrix.transform_point3(Vec3::new(x,y,z)); low=low.min(p); high=high.max(p);
+    }}}
+    let pad=0.02;
+    [low.x-pad,low.y-pad,high.x+pad,high.y+pad]
+}
+
 /// Conservative light-space footprint of the live caster pass. Empty regions
 /// skip all PCF reads on baked static receivers. GPU skinning uses conservative
 /// resident-mesh/bone bounds without skinning its vertices again on the CPU.
-pub(in crate::renderer) fn live_csm_region(
-    world: &crate::renderer::world::types::WorldGpu,
+/// Clip space; inverted when there are no model casters.
+pub(in crate::renderer) fn live_csm_model_region(
     renderer: &crate::renderer::DynamicModelRenderer,
     matrix: Mat4,
     models: &[crate::renderer::DynamicModelSurface],
-    include_models: bool,
     entities: Option<&std::collections::HashSet<u16>>,
-    include_inline: bool,
-    include_grass: bool,
-    include_animated_static: bool,
 ) -> [f32; 4] {
-    if include_grass { return [-1.0,-1.0,1.0,1.0]; }
-    let mut low=Vec3::splat(f32::INFINITY); let mut high=Vec3::splat(f32::NEG_INFINITY);
+    let mut region=[1.0,1.0,-1.0,-1.0];
     let mut add_box=|min:[f32;3], max:[f32;3]| {
-        for x in [min[0],max[0]] {for y in [min[1],max[1]] {for z in [min[2],max[2]] {
-            let p=matrix.transform_point3(Vec3::new(x,y,z)); low=low.min(p); high=high.max(p);
-        }}}
+        region=super::shadow_coverage::union_region(region,live_csm_box(matrix,min,max));
     };
-    if include_inline {
-        for batch in &world.coarse_batches {
-            if (batch.is_inline_entity || (include_animated_static && crate::renderer::lighting::lightmap_sun::moving_static_material(&batch.source, crate::renderer::SunVisibilityMode::Filtered))) && !crate::renderer::hidden_inline_batch(batch,&world.inline_models)
-                && crate::renderer::aabb_intersects_shadow_frustum(batch.bounds_min,batch.bounds_max,matrix,true) {
-                add_box(batch.bounds_min,batch.bounds_max);
-            }
+    // Project each caster's own box: one world AABB around scattered items
+    // spans the whole cascade between them, and every receiver inside the
+    // region pays the cascade filter for no shadow.
+    for model in models.iter().filter(|m|m.raster_visible && entities.is_none_or(|e| e.contains(&m.entity_num)) && matches!(m.alpha_mode,
+        crate::renderer::DynamicModelAlphaMode::Opaque | crate::renderer::DynamicModelAlphaMode::Mask)) {
+        if let Some(skin)=model.ghoul2_gpu.as_ref() {
+            let Some((origin,radius))=renderer.shadow_skin_sphere(skin) else {return [-1.0,-1.0,1.0,1.0];};
+            add_box((origin-Vec3::splat(radius)).to_array(),(origin+Vec3::splat(radius)).to_array());continue;
         }
+        if model.fx_gpu_sprites.is_some() {return [-1.0,-1.0,1.0,1.0];}
+        let mut min=Vec3::splat(f32::INFINITY); let mut max=Vec3::splat(f32::NEG_INFINITY);
+        for vertex in model.vertices.iter() {let p=Vec3::from_array(vertex.position);min=min.min(p);max=max.max(p);}
+        if min.is_finite() {add_box(min.to_array(),max.to_array());}
     }
-    if include_models {
-        // Project each caster's own box: one world AABB around scattered items
-        // spans the whole cascade between them, and every receiver inside the
-        // region pays the cascade filter for no shadow.
-        for model in models.iter().filter(|m|m.raster_visible && entities.is_none_or(|e| e.contains(&m.entity_num)) && matches!(m.alpha_mode,
-            crate::renderer::DynamicModelAlphaMode::Opaque | crate::renderer::DynamicModelAlphaMode::Mask)) {
-            if let Some(skin)=model.ghoul2_gpu.as_ref() {
-                let Some((origin,radius))=renderer.shadow_skin_sphere(skin) else {return [-1.0,-1.0,1.0,1.0];};
-                add_box((origin-Vec3::splat(radius)).to_array(),(origin+Vec3::splat(radius)).to_array());continue;
-            }
-            if model.fx_gpu_sprites.is_some() {return [-1.0,-1.0,1.0,1.0];}
-            let mut min=Vec3::splat(f32::INFINITY); let mut max=Vec3::splat(f32::NEG_INFINITY);
-            for vertex in model.vertices.iter() {let p=Vec3::from_array(vertex.position);min=min.min(p);max=max.max(p);}
-            if min.is_finite() {add_box(min.to_array(),max.to_array());}
-        }
-        for prop in renderer.static_prop_frame.iter().flat_map(|props| props.visible_surfaces())
-            .filter(|prop| entities.is_none_or(|e| e.contains(&prop.surface.entity_num))) {
-            add_box(prop.bounds.0, prop.bounds.1);
-        }
+    for prop in renderer.static_prop_frame.iter().flat_map(|props| props.visible_surfaces())
+        .filter(|prop| entities.is_none_or(|e| e.contains(&prop.surface.entity_num))) {
+        add_box(prop.bounds.0, prop.bounds.1);
     }
-    if !low.is_finite() {return [1.0,1.0,-1.0,-1.0];}
-    let pad=0.02;
-    [low.x-pad,low.y-pad,high.x+pad,high.y+pad]
+    region
 }
 
 /// Entity shadow state: per-cascade light-camera uniforms (the entity shaders take
@@ -121,6 +112,7 @@ impl EntityShadowState {
             previous_unjittered_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             jump_shade: [0.0; 4],
             foliage_wind: [0.0; 4],
+            world_features: [0; 4],
         };
         queue.write_buffer(&self.cameras[index].0, 0, bytemuck::bytes_of(&light_camera));
     }

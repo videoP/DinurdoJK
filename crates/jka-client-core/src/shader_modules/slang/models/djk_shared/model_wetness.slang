@@ -39,7 +39,7 @@ float model_wetness(float3 world_normal) {
 }
 
 float3 model_wet_albedo(float3 dry, float wet) {
-    return dry * max(1.0 - 0.38 * wet, 0.08);
+    return dry * max(1.0 - 0.46 * wet, 0.08);
 }
 
 float4 model_wet_color_with_water(float4 dry, float3 world_normal, float3 world_position, float water_wet) {

@@ -35,6 +35,13 @@ pub enum PlayerFxRequest {
         origin: [f32; 3],
         axis: [[f32; 3]; 3],
     },
+    /// Start one waterbreath EFX or refresh its animated *head_front bolt.
+    WaterBreath {
+        entity_num: u16,
+        start: bool,
+        origin: [f32; 3],
+        axis: [[f32; 3]; 3],
+    },
     /// Continuously presented Force power effect. `cg_fxFPS` samples its emission
     /// per owner, independently of other players and ordinary one-shot EFX.
     ForceEffect {

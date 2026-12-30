@@ -30,7 +30,7 @@ pub const RAIN_WETNESS_FADE_END: f32 = 1150.0;
 const RAIN_FILM_FADE_START: f32 = 1400.0;
 const RAIN_FILM_FADE_END: f32 = 4200.0;
 // Extra reflectivity of a wet film under High puddle water.
-const RAIN_FILM_GLOSS_HIGH: f32 = 1.5;
+const RAIN_FILM_GLOSS_HIGH: f32 = 2.0;
 // Where the puddle coat hands its environment over from the reflection probe to
 // the map's skybox, as the vertical component of the mirror ray, and the largest
 // share the skybox is ever allowed. See `weather_coat_sky_share` in
@@ -51,7 +51,7 @@ fn camera_depth_compare() -> wgpu::CompareFunction {
     wgpu::CompareFunction::GreaterEqual
 }
 
-fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+pub(super) fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding, visibility,
         ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
@@ -107,6 +107,8 @@ pub struct WeatherSurfaceEnvironment<'a> {
     pub wind: [f32; 2],
     /// The map has a real skybox for the water to mirror.
     pub has_sky: bool,
+    /// Finish the puddle color on its receiver when SSR doesn't need a screen mask.
+    pub forward_puddle_film: bool,
     pub wake: &'a [WakeEvent],
     /// Weather light while snow ground is active, else 0 (wind.z): 1 + sky contribution, plus 2 while
     /// the lightmap holds it and 4 while the relit vertex colors do.
@@ -161,6 +163,8 @@ struct RainRenderUniform {
     // Rain amount, pixel angle and game units per metre.
     ponlai: [f32; 4],
     veil: [f32; 4],
+    /// Light grid on, its scale, encoded light values, reserved.
+    grid: [f32; 4],
 }
 
 const RAIN_MAX_WATER_VOLUMES: usize = crate::ocean::optics::MAX_VOLUMES;
@@ -220,6 +224,7 @@ pub struct RainGpuResources {
     pub sim_bind_group: wgpu::BindGroup,
     pub sim_pipeline: wgpu::ComputePipeline,
     pub render_uniform_buffer: wgpu::Buffer,
+    pub render_layout: wgpu::BindGroupLayout,
     pub render_bind_group: wgpu::BindGroup,
     pub render_pipeline_layout: wgpu::PipelineLayout,
     pub render_shader: wgpu::ShaderModule,
@@ -277,6 +282,8 @@ pub struct RainSystem {
     pub water_field_dirty: bool,
     /// A/B: remove rain as a reason for full spatial post.
     pub fast_post: bool,
+    // Process-wide A/B switch. Keep identical weather state and timing for both paths.
+    pub reference_surface: bool,
     /// A/B: one texture load per drop instead of per-drop water triangle scans.
     pub water_field_enabled: bool,
     /// Early drop centre clip rejection.
@@ -306,6 +313,17 @@ pub struct RainSystem {
     pub surface_beads: u8,
     pub splash_mode: u8,
     ponlai_drift: [f32; 2],
+    /// `r_rainWeatherLight`: rain clouds dim the map's sun and grey its sky.
+    pub weather_light: bool,
+    /// Sky hue, sun cut and overcast last uploaded, None while off.
+    pub weather_light_shown: Option<(u32, u32, u32)>,
+    /// `r_rainLightGrid`: drops and splashes take the map's light grid.
+    pub light_grid: bool,
+    light_grid_ready: bool,
+    /// Scale of the grid's light, and 1 where its values are display encoded.
+    pub light_grid_look: [f32; 3],
+    /// `r_rainStreaks`: length of the reflection streaks on wet ground.
+    pub streaks: f32,
     pub water_ripples: u8,
     pub ripple_surface: bool,
 }
@@ -381,6 +399,7 @@ impl RainSystem {
             water_volumes: Vec::new(),
             water_field_dirty: true,
             fast_post: false,
+            reference_surface: std::env::var_os("DJK_REFERENCE_RAIN_SURFACE").is_some(),
             water_field_enabled: false,
             fast_vertex: false,
             lean_depth: false,
@@ -397,9 +416,26 @@ impl RainSystem {
             surface_beads: 0,
             splash_mode: 1,
             ponlai_drift: [0.0; 2],
+            weather_light: true,
+            weather_light_shown: None,
+            light_grid: true,
+            light_grid_ready: false,
+            light_grid_look: [1.0, 0.0, 0.0],
+            streaks: 1.0,
             water_ripples: 1,
             ripple_surface: false,
         }
+    }
+
+    /// The map's light grid for the drops: ambient cube atlas, cell validity, sampler, transform.
+    pub fn install_light_grid(
+        &mut self,
+        device: &wgpu::Device,
+        grid: Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::Sampler, &wgpu::Buffer)>,
+    ) {
+        self.light_grid_ready = grid.is_some();
+        self.gpu.render_bind_group = create_rain_render_bind_group(device, &self.gpu.render_layout,
+            &self.gpu.particle_buffer, &self.gpu.render_uniform_buffer, &self.gpu.visible, grid);
     }
 
     /// Rain-intensity response shared by the wet film and the colour grade.
@@ -863,9 +899,11 @@ impl RainSystem {
             ),
             WeatherOcclusionCache::Pending(_) | WeatherOcclusionCache::Building(_) | WeatherOcclusionCache::Unavailable => ([0.0; 4], 0, 0, 0),
         };
-        // .z: 1 field ready, 2 melt snow, 4 leave meltwater, 8 procedural beads, 16 tiled beads.
+        // .z: 1 field ready, 2 melt snow, 4 leave meltwater, 8 procedural beads, 16 tiled beads,
+        // 32 finish puddle color in the world shader.
         // Several readers use the entire word as the field-ready check.
         let beads = if active != 0 { u32::from(self.surface_beads.min(2)) << 3 } else { 0 };
+        let film = if active != 0 && environment.forward_puddle_film { 32 } else { 0 };
         let melt = match environment.snow_melt {
             _ if active == 0 => 0,
             0 => 0,
@@ -891,12 +929,12 @@ impl RainSystem {
                 ],
                 occlusion_uv,
                 // .w: snow ground sky color RGB8 and the weather light sun cut (otherwise unused).
-                occlusion_size: [width, height, active | melt | beads, environment.snow_sky_sun_cut],
+                occlusion_size: [width, height, active | melt | beads | film, environment.snow_sky_sun_cut],
                 look: {
                     let high = self.puddle_quality.is_high();
                     [
                         self.puddle_scatter,
-                        if high { 1.0 } else { 0.0 },
+                        if high { self.streaks } else { 0.0 },
                         if high { 1.0 } else { 0.0 },
                         if high { RAIN_FILM_GLOSS_HIGH } else { 1.0 },
                     ]
@@ -949,7 +987,7 @@ impl RainSystem {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-    ) -> Option<wgpu::TextureView> {
+    ) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
         let cache = std::mem::replace(&mut self.occlusion, WeatherOcclusionCache::Unavailable);
         let built = match cache {
             WeatherOcclusionCache::Ready(info) => {
@@ -970,10 +1008,10 @@ impl RainSystem {
             rverbose!(1, "Weather occlusion: no usable static BSP solid footprint");
             return None;
         };
-        let basin_cells = built.surface_field.iter().filter(|cell| super::cpu_field::scores(**cell)[1] > 0.01).count();
-        let scatter_cells = built.surface_field.iter().filter(|cell| super::cpu_field::scores(**cell)[0] > 0.05).count();
-        let topography_cells = built
-            .surface_field
+        let (surface, detail, spread) = built.field.surface_layers();
+        let basin_cells = surface.iter().filter(|cell| super::cpu_field::scores(**cell)[1] > 0.01).count();
+        let scatter_cells = surface.iter().filter(|cell| super::cpu_field::scores(**cell)[0] > 0.05).count();
+        let topography_cells = surface
             .iter()
             .filter(|cell| cell[1] > WEATHER_NO_SURFACE_HEIGHT + 1.0)
             .count();
@@ -983,12 +1021,27 @@ impl RainSystem {
             "JKA map-wide weather occlusion heightfield",
             built.info.width,
             built.info.height,
-            &built.surface_field,
-            &built.cover_detail,
-            &built.spread,
+            surface,
+            detail,
+            spread,
             &built.shelter,
         );
         let weather_height_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let rain_surface = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("BSP rain exposure and puddle distribution"),
+                size: wgpu::Extent3d { width: built.info.width, height: built.info.height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&built.rain_surface),
+        ).create_view(&wgpu::TextureViewDescriptor::default());
         let empty_water = vec![
             [WEATHER_NO_SURFACE_HEIGHT, WEATHER_NO_SURFACE_HEIGHT, 0.0, 0.0];
             (built.info.width * built.info.height) as usize
@@ -1027,8 +1080,7 @@ impl RainSystem {
         self.gpu._water_height_texture = water_height_texture;
         self.gpu.water_height_view = water_height_view;
         self.water_field_dirty = true;
-        self.cpu_field = Some(Arc::new(CpuField::with_detail(built.info, built.surface_field, built.cover_detail, built.spread, built.heat)
-            .with_snow_ground(built.snow_ground, built.glow)));
+        self.cpu_field = Some(Arc::new(built.field));
         self.occlusion = WeatherOcclusionCache::Ready(built.info);
         rverbose!(
             1,
@@ -1036,7 +1088,7 @@ impl RainSystem {
             built.info.width, built.info.height, built.brush_count, built.triangle_count,
             built.topography_triangle_count, basin_cells, topography_cells, scatter_cells, built.build_ms,
         );
-        Some(weather_height_view)
+        Some((weather_height_view, rain_surface))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1203,6 +1255,7 @@ impl RainSystem {
             splash_light: to_sun.extend((sun_intensity / 250.0).clamp(0.0, 1.0)).to_array(),
             color: [lit.x, lit.y, lit.z, 1.0],
             look: [f32::from(self.acid()), f32::from(camera_underwater), f32::from(self.fast_vertex), 0.85],
+            grid: [f32::from(self.light_grid && self.light_grid_ready), self.light_grid_look[0], self.light_grid_look[1], self.light_grid_look[2]],
         };
         queue.write_buffer(&self.gpu.render_uniform_buffer, 0, bytemuck::bytes_of(&render));
     }
@@ -1474,6 +1527,77 @@ pub fn create_rain_sim_bind_group(
     })
 }
 
+pub(super) fn light_volume_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D3,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// Stand-ins for the light grid's bindings: one black cell.
+pub(super) fn no_light_grid(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Sampler, wgpu::Buffer) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("weather without light grid"),
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let info = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("weather without light grid"),
+        size: 96,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    (texture.create_view(&Default::default()), sampler, info)
+}
+
+/// Without a grid the bindings hold one black cell, which `RainRenderUniform::grid` keeps unread.
+fn create_rain_render_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    particles: &wgpu::Buffer,
+    uniform: &wgpu::Buffer,
+    visible: &wgpu::Buffer,
+    grid: Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::Sampler, &wgpu::Buffer)>,
+) -> wgpu::BindGroup {
+    let none;
+    let (volume, cells, sampler, info) = match grid {
+        Some(grid) => grid,
+        None => {
+            none = no_light_grid(device);
+            (&none.0, &none.0, &none.1, &none.2)
+        }
+    };
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("JKA GPU rain render bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: particles.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: uniform.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: visible.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(volume) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(cells) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry { binding: 6, resource: info.as_entire_binding() },
+        ],
+    })
+}
+
 fn create_rain_gpu_resources(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1631,23 +1755,20 @@ fn create_rain_gpu_resources(
             storage_buffer_entry(0, true, wgpu::ShaderStages::VERTEX),
             uniform_entry(1, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
             storage_buffer_entry(2, true, wgpu::ShaderStages::VERTEX),
+            light_volume_entry(3),
+            light_volume_entry(4),
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            uniform_entry(6, wgpu::ShaderStages::VERTEX),
         ],
     });
-    let render_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("JKA GPU rain render bind group"),
-        layout: &render_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: particle_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: render_uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry { binding: 2, resource: visible.as_entire_binding() },
-        ],
-    });
+    let render_bind_group = create_rain_render_bind_group(
+        device, &render_layout, &particle_buffer, &render_uniform_buffer, &visible, None,
+    );
     let render_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("JKA GPU rain render pipeline layout"),
         bind_group_layouts: &[Some(camera_layout), Some(&render_layout)],
@@ -1676,6 +1797,7 @@ fn create_rain_gpu_resources(
         sim_bind_group,
         sim_pipeline,
         render_uniform_buffer,
+        render_layout,
         render_bind_group,
         render_pipeline_layout,
         render_shader,

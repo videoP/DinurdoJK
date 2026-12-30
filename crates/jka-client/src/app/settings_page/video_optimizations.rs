@@ -38,18 +38,18 @@ impl App {
             "r_pvsMode", &["Off", "Minimal", "Full", "Auto"], current);
         rows.reset_by(["Off", "Minimal", "Full", "Auto"][PVS.iter().position(|m| *m == d.pvs_mode).unwrap_or(3)], vreset(u::VIDEO_ROW_PVS));
         rows.switch(step(u::VIDEO_ROW_GPU_DRIVEN, usize::from(v.gpu_driven)), "GPU-driven draws",
-            "Builds the draw list on the GPU. A compute pass instead of the CPU; helps on maps with many batches.",
+            "Tests world batches for visibility in a compute pass. Usually slower than Off on Jedi Academy maps, where PVS and merged batches already leave few draws.",
             "r_gpuDriven", v.gpu_driven);
         rows.pending_key("gpu_driven");
         rows.reset_by(on_off(d.gpu_driven), vreset(u::VIDEO_ROW_GPU_DRIVEN));
         rows.switch(step(u::VIDEO_ROW_HIZ, usize::from(v.hiz_occlusion)), "Hi-Z occlusion",
-            "Skips geometry hidden behind walls. Tests batches against a hierarchical depth pyramid; needs GPU-driven draws.",
+            "Skips batches hidden behind walls, using a depth pyramid; needs GPU-driven draws. The pyramid usually costs more than it saves on Jedi Academy maps.",
             "r_hizOcclusion", v.hiz_occlusion);
         rows.reset_by(on_off(d.hiz_occlusion), vreset(u::VIDEO_ROW_HIZ));
         rows.disable_last(!v.gpu_driven);
         rows.cvar_choice("BSP fragment program",
-            "Controls how world materials share fragment programs. Changes apply after background compilation.",
-            "r_fragmentShaderMode", &[("0", "General"), ("1", "Material"), ("2", "Material + minimal"), ("3", "Shared families"), ("4", "Generated pairs"), ("5", "Hybrid"), ("6", "Hybrid (unreduced)")], &self.cv("r_fragmentShaderMode"));
+            "Specialized builds a compact program per kind of material and draws fastest. With Ubershader fallback, surfaces whose program is still compiling are drawn by one program that holds every feature. Ubershader always uses that one, which is slow. General builds one program per map and settings. Changes apply after background compilation.",
+            "r_fragmentShaderMode", &[("0", "General"), ("7", "Ubershader"), ("5", "Specialized"), ("8", "Specialized + Ubershader fallback")], &self.cv("r_fragmentShaderMode"));
         rows.cvar_choice("World colour clear",
             "0 always clears; 1 skips under authored sky when safe; 2 never clears the main world color attachment, even with fast sky. Mode 2 permits HOM/undefined pixels and may not reproduce old OpenGL framebuffer persistence on every WGPU backend. Depth and offscreen-effect clears are unchanged.",
             "r_colorClearMode", &[("0", "Always"), ("1", "Auto"), ("2", "Never (HOM)")], &self.cv("r_colorClearMode"));

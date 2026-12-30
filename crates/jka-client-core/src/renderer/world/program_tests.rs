@@ -70,52 +70,38 @@ fn medium_plain_stages_drop_only_proven_unused_features() {
     assert!(!effective_stage_variant(medium, overlay).surface_deformation);
     let v = effective_stage_variant(WorldShaderVariantKey { snow_ground: true, ..medium }, overlay);
     assert!(v.surface_deformation && v.snow_ground && !v.pbr);
+    // The seabed is compiled into its own ground and the stages over it, not into the other walls.
+    let sea = WorldShaderVariantKey { seabed: true, ..medium };
+    let mut bed = wall;
+    bed.flags_w |= crate::material_flags::MATERIAL_FLAG_SEABED;
+    assert!(effective_stage_variant(sea, bed).seabed);
+    assert!(!effective_stage_variant(sea, wall).seabed && !effective_stage_variant(medium, bed).seabed);
+    bed.flags &= !MATERIAL_FLAG_OPAQUE_STAGE;
+    assert!(!effective_stage_variant(sea, bed).seabed);
+    bed.flags_w |= crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY;
+    assert!(effective_stage_variant(sea, bed).seabed);
 }
 
 #[test]
-fn shared_families_ignore_material_options_and_generated_keys_retain_operations() {
+fn ray_traced_worlds_use_the_specialized_program() {
     let pipeline = super::super::pipelines::ocean_pipeline_key();
-    let v = WorldShaderVariantKey {
-        material_specialization: true,
-        program_mode: WorldProgramMode::Shared,
-        ..Default::default()
-    };
-    let a = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
-    let b = MaterialFragmentKey::from_material([3, 0, MATERIAL_FLAG_RGB_VERTEX | MATERIAL_FLAG_RGB_WAVE, 0], 0.0);
-    assert_eq!(program_key(v, pipeline, a), program_key(v, pipeline, b));
-    let v = WorldShaderVariantKey {
-        program_mode: WorldProgramMode::Generated,
-        ..v
-    };
-    assert_ne!(program_key(v, pipeline, a), program_key(v, pipeline, b));
-    let unsupported = WorldShaderVariantKey {
-        ray_traced_shadows: true,
-        ..v
-    };
-    assert_eq!(
-        program_key(unsupported, pipeline, a).program,
-        StageProgram::Specialized
-    );
+    let v = WorldShaderVariantKey { material_specialization: true, ray_traced_shadows: true, ..Default::default() };
+    let wall = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
+    assert_eq!(program_key(v, pipeline, wall).program, StageProgram::Specialized);
 }
 
 #[test]
 fn glass_primary_stages_keep_the_specialized_fs_main_program() {
-    // Only fs_main shades promoted glass; minimal/shared/generated entries
+    // Only fs_main shades promoted glass; minimal/generated entries
     // would draw it as an opaque stage.
     let pipeline = super::super::pipelines::ocean_pipeline_key();
     let glass = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, MATERIAL_FLAG_GLASS], 0.0);
-    for mode in [WorldProgramMode::Shared, WorldProgramMode::Generated] {
-        let v = WorldShaderVariantKey {
-            material_specialization: true,
-            program_mode: mode,
-            ..Default::default()
-        };
-        let key = program_key(v, pipeline, glass);
-        assert_eq!(key.program, StageProgram::Specialized);
-        assert!(!uses_minimal_entry(key));
-        // The glass bit only selects the program; it never splits PSOs.
-        assert_eq!(key.flags_w & MATERIAL_FLAG_GLASS, 0);
-    }
+    let v = WorldShaderVariantKey { material_specialization: true, ..Default::default() };
+    let key = program_key(v, pipeline, glass);
+    assert_eq!(key.program, StageProgram::Specialized);
+    assert!(!uses_minimal_entry(key));
+    // The glass bit only selects the program; it never splits PSOs.
+    assert_eq!(key.flags_w & MATERIAL_FLAG_GLASS, 0);
 }
 
 #[test]
@@ -125,94 +111,58 @@ fn foliage_material_flag_survives_world_program_specialization() {
     let flag = crate::material_flags::MATERIAL_FLAG_FOLIAGE_WIND;
     let foliage = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_RGB_VERTEX, flag], 0.5);
     let ordinary = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_RGB_VERTEX, 0], 0.5);
-    for mode in [WorldProgramMode::Specialized, WorldProgramMode::Generated] {
-        let variant = WorldShaderVariantKey {
-            material_specialization: true, program_mode: mode, ..Default::default()
-        };
-        let promoted = program_key(variant, pipeline, foliage);
-        let still = program_key(variant, pipeline, ordinary);
-        assert_eq!(promoted.flags_w & flag, flag);
-        assert_eq!(promoted.flags_w_mask & flag, flag);
-        assert_eq!(still.flags_w & flag, 0);
-        assert_eq!(still.flags_w_mask & flag, flag);
-    }
+    let variant = WorldShaderVariantKey { material_specialization: true, ..Default::default() };
+    let promoted = program_key(variant, pipeline, foliage);
+    let still = program_key(variant, pipeline, ordinary);
+    assert_eq!(promoted.flags_w & flag, flag);
+    assert_eq!(promoted.flags_w_mask & flag, flag);
+    assert_eq!(still.flags_w & flag, 0);
+    assert_eq!(still.flags_w_mask & flag, flag);
 }
 
 
 #[test]
-fn inline_baked_receiver_exclusion_cannot_promote_wind_in_any_program_mode() {
+fn inline_baked_receiver_exclusion_cannot_promote_wind() {
     let pipeline = super::super::pipelines::ocean_pipeline_key();
     for wind in [false, true] {
         let word = MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION
             | if wind { MATERIAL_FLAG_FOLIAGE_WIND } else { 0 };
         let uniform = MaterialUniform { header: [0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, word], ..Default::default() };
         let raw = MaterialFragmentKey::from_uniform(&uniform);
-        for mode in [WorldProgramMode::Specialized, WorldProgramMode::Shared,
-            WorldProgramMode::Generated, WorldProgramMode::Hybrid] {
-            for baked_sun_relight in [false, true] {
-                let variant = WorldShaderVariantKey { material_specialization: true,
-                    program_mode: mode, baked_sun_relight, ..Default::default() };
-                let key = program_key(variant, pipeline, raw);
-                // This is the shader's material_flags_w() merge: bits omitted
-                // from specialization must remain readable from the uniform.
-                let bound = (word & !key.flags_w_mask) | (key.flags_w & key.flags_w_mask);
-                assert_eq!(bound & MATERIAL_FLAG_FOLIAGE_WIND != 0, wind);
-                assert_ne!(bound & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION, 0);
-                let ordinary = MaterialFragmentKey::from_material(
-                    [0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, word & !MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION], 0.0);
-                assert_eq!(key, program_key(variant, pipeline, ordinary),
-                    "receiver policy must not create another shader variant");
-            }
+        for baked_sun_relight in [false, true] {
+            let variant = WorldShaderVariantKey { material_specialization: true, baked_sun_relight, ..Default::default() };
+            let key = program_key(variant, pipeline, raw);
+            // This is the shader's material_flags_w() merge: bits omitted
+            // from specialization must remain readable from the uniform.
+            let bound = (word & !key.flags_w_mask) | (key.flags_w & key.flags_w_mask);
+            assert_eq!(bound & MATERIAL_FLAG_FOLIAGE_WIND != 0, wind);
+            assert_ne!(bound & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION, 0);
+            let ordinary = MaterialFragmentKey::from_material(
+                [0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, word & !MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION], 0.0);
+            assert_eq!(key, program_key(variant, pipeline, ordinary),
+                "receiver policy must not create another shader variant");
         }
     }
 }
 
 #[test]
-fn program_cache_distinguishes_mode_interface_and_tcmod_sequence() {
+fn program_cache_distinguishes_interface_and_tcmod_sequence() {
     use super::super::pipelines::WorldPassPipelineIdentity;
     let mut pipeline = super::super::pipelines::ocean_pipeline_key();
     pipeline.class = crate::renderer::DrawClass::Opaque;
-    let m = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
-    let v = WorldShaderVariantKey {
-        material_specialization: true,
-        ..Default::default()
+    let v = WorldShaderVariantKey { material_specialization: true, ..Default::default() };
+    let make = |raw| {
+        let key = program_key(v, pipeline, raw);
+        WorldPassPipelineIdentity::specialized(v, false, pipeline, key, uses_minimal_entry(key),
+            wgpu::TextureFormat::Bgra8UnormSrgb, 1)
     };
-    let make = |variant, raw| {
-        let key = program_key(variant, pipeline, raw);
-        WorldPassPipelineIdentity::specialized(
-            variant,
-            false,
-            pipeline,
-            key,
-            super::super::pipelines::material_minimal_entry(variant, &pipeline),
-            wgpu::TextureFormat::Bgra8UnormSrgb,
-            1,
-        )
-    };
-    let original = make(v, m);
-    assert_ne!(
-        original,
-        make(
-            WorldShaderVariantKey {
-                minimal_entries: true,
-                ..v
-            },
-            m
-        )
-    );
-    let shared = WorldShaderVariantKey {
-        program_mode: WorldProgramMode::Shared,
-        ..v
-    };
-    let generated = WorldShaderVariantKey {
-        program_mode: WorldProgramMode::Generated,
-        ..v
-    };
-    assert_ne!(make(shared, m), make(generated, m));
-    let mut modified = m;
-    modified.vertex_recipe.tc_mods[0] = 1;
-    assert_ne!(make(generated, m), make(generated, modified));
-    assert_eq!(make(shared, m), make(shared, modified));
+    let plain = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
+    let mut scroll = plain;
+    scroll.vertex_recipe.tc_mods[0] = 1;
+    let mut scale = plain;
+    scale.vertex_recipe.tc_mods[0] = 2;
+    assert_ne!(make(plain), make(scroll));
+    assert_ne!(make(scroll), make(scale));
 }
 
 #[test]
@@ -220,65 +170,54 @@ fn trace_stage_eligibility_matches_program_selection() {
     // The trace's reasons must never say ELIGIBLE while the program selector
     // actually chooses a specialized fallback (or vice versa) for common cases.
     let mut pipeline = super::super::pipelines::ocean_pipeline_key();
+    pipeline.sky_outer = !pipeline.sky_outer; // the reserved ocean key itself is always rejected
     pipeline.class = crate::renderer::DrawClass::Opaque;
     let plain = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
-    for mode in 2..=5 {
-        let variant = WorldShaderVariantKey {
-            material_specialization: true,
-            minimal_entries: mode == 2,
-            program_mode: WorldProgramMode::from_console(mode),
-            ..Default::default()
-        };
-        assert!(stage_rejection_reasons(variant, pipeline, plain, mode).is_empty());
-        assert_ne!(program_key(variant, pipeline, plain).program, StageProgram::Specialized);
-        let lit = WorldShaderVariantKey { point_lights: true, ..variant };
-        assert!(stage_rejection_reasons(lit, pipeline, plain, mode)
-            .iter().any(|why| why.contains("point lighting")));
-        assert_eq!(program_key(lit, pipeline, plain).program, StageProgram::Specialized);
-        let mut autosprite = pipeline;
-        autosprite.auto_sprite2 = true;
-        assert!(stage_rejection_reasons(variant, autosprite, plain, mode)
-            .iter().any(|why| why.contains("autosprite2")));
-        assert_eq!(program_key(variant, autosprite, plain).program, StageProgram::Specialized);
-        let glass = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, MATERIAL_FLAG_GLASS], 0.0);
-        assert!(stage_rejection_reasons(variant, pipeline, glass, mode)
-            .iter().any(|why| why.contains("glass")));
-        assert_eq!(program_key(variant, pipeline, glass).program, StageProgram::Specialized);
-    }
-    let generated = WorldShaderVariantKey {
-        material_specialization: true,
-        program_mode: WorldProgramMode::Generated,
-        ..Default::default()
+    let variant = WorldShaderVariantKey { material_specialization: true, ..Default::default() };
+    assert!(stage_rejection_reasons(variant, pipeline, plain).is_empty());
+    assert_ne!(program_key(variant, pipeline, plain).program, StageProgram::Specialized);
+    let check = |v, p, m, text: &str| {
+        assert!(stage_rejection_reasons(v, p, m).iter().any(|why| why.contains(text)), "{text}");
+        assert_eq!(program_key(v, p, m).program, StageProgram::Specialized, "{text}");
     };
+    check(WorldShaderVariantKey { point_lights: true, ..variant }, pipeline, plain, "point lighting");
+    check(variant, PipelineKey { auto_sprite2: true, ..pipeline }, plain, "billboard");
+    let glass = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, MATERIAL_FLAG_GLASS], 0.0);
+    check(variant, pipeline, glass, "glass");
     let special_tcgen = MaterialFragmentKey::from_material([7, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
-    assert!(stage_rejection_reasons(generated, pipeline, special_tcgen, 4)
-        .iter().any(|why| why.contains("tcGen")));
-    assert_eq!(program_key(generated, pipeline, special_tcgen).program, StageProgram::Specialized);
+    check(variant, pipeline, special_tcgen, "tcGen");
 }
 
 #[test]
-fn ocean_key_stages_keep_the_world_programs() {
-    let mut pipeline = super::super::pipelines::ocean_pipeline_key();
-    pipeline.class = crate::renderer::DrawClass::Opaque;
-    let wall = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
-    let mode1 = WorldShaderVariantKey { material_specialization: true, ..Default::default() };
-    assert_eq!(program_key(mode1, pipeline, wall).program, StageProgram::Specialized);
-    let generated = WorldShaderVariantKey { program_mode: WorldProgramMode::Generated, ..mode1 };
-    assert_eq!(program_key(generated, pipeline, wall).program, StageProgram::GeneratedBasic);
-}
-
-
-#[test]
-fn hybrid_mode_five_selects_work_not_material_names() {
+fn specialized_mode_selects_work_not_material_names() {
     let mut pipeline = super::super::pipelines::ocean_pipeline_key();
     pipeline.class = crate::renderer::DrawClass::Opaque;
     let variant = WorldShaderVariantKey {
         material_specialization: true,
-        program_mode: WorldProgramMode::Hybrid,
         ..Default::default()
     };
-    assert_eq!(WorldProgramMode::from_console(5), WorldProgramMode::Hybrid);
-    assert_eq!(active_mode(variant), 5);
+    assert_eq!(active_mode(variant), MODE_SPECIALIZED);
+    assert_eq!(shown_mode(variant, MODE_SPECIALIZED_FALLBACK), MODE_SPECIALIZED_FALLBACK);
+    assert_eq!(active_mode(WorldShaderVariantKey::default()), MODE_GENERAL);
+    assert_eq!(shown_mode(WorldShaderVariantKey::default(), MODE_SPECIALIZED_FALLBACK), MODE_GENERAL);
+    assert_eq!(active_mode(variant.as_ubershader()), MODE_UBERSHADER);
+}
+
+#[test]
+fn the_ubershader_takes_every_setting_at_run_time() {
+    use super::variants::{UBERSHADER_CONSTANTS, WORLD_FEATURES};
+    let settings = WorldShaderVariantKey { pbr: true, live_gi: true, legacy_fog: true, tidewater_lighting: true,
+        ..Default::default() };
+    // Every on/off setting is a run-time bit, or named as one that stays compiled in.
+    for (name, _) in WorldShaderVariantKey::default().compilation_constants() {
+        assert!(WORLD_FEATURES.contains(&name) || UBERSHADER_CONSTANTS.contains(&name), "{name}");
+    }
+    let bits: u32 = settings.world_features().iter().map(|word| word.count_ones()).sum();
+    assert_eq!(bits, 4);
+    assert_eq!(WorldShaderVariantKey::default().world_features(), [0; 4]);
+    // So settings do not tell its pipelines apart.
+    assert_eq!(settings.as_ubershader().ubershader_identity(),
+        WorldShaderVariantKey::default().as_ubershader().ubershader_identity());
 
     // Ordinary texture, baked lightmap and vertex-color stages all use a
     // compact *specialized* entry: alpha and material constants remain fixed.
@@ -327,8 +266,7 @@ fn rain_only_changes_stages_that_can_get_wet() {
     let mut pipeline = super::super::pipelines::ocean_pipeline_key();
     pipeline.class = crate::renderer::DrawClass::Opaque;
     let dry = WorldShaderVariantKey {
-        material_specialization: true, material_reduction: true,
-        program_mode: WorldProgramMode::Hybrid, ..Default::default()
+        material_specialization: true, ..Default::default()
     };
     let rain = WorldShaderVariantKey { weather_surface: true, ..dry };
     let stage = |tc_gen, flags| MaterialFragmentKey::from_material([tc_gen, 0, flags, 0], 0.0);
@@ -344,12 +282,11 @@ fn rain_only_changes_stages_that_can_get_wet() {
     let key = program_key(rain, pipeline, wall);
     assert_eq!(key.program, StageProgram::GeneratedEnhanced);
     assert!(program_variant(rain, key).weather_surface);
-    // The debug view recolors every stage, and other modes keep the old rule.
+    // The debug view recolors every stage.
     let debug = WorldShaderVariantKey { weather_debug: true, ..rain };
     let key = program_key(debug, pipeline, stage(0, 0));
     assert_eq!(key.program, StageProgram::Specialized);
     assert!(program_variant(debug, key).weather_surface);
-    assert!(!supported_variant(WorldShaderVariantKey { program_mode: WorldProgramMode::Generated, ..rain }));
 }
 
 #[test]
@@ -357,8 +294,7 @@ fn compact_stages_keep_exceptions_on_the_full_program() {
     let mut pipeline = super::super::pipelines::ocean_pipeline_key();
     pipeline.class = crate::renderer::DrawClass::Opaque;
     let snow_map = WorldShaderVariantKey {
-        material_specialization: true, surface_deformation: true,
-        program_mode: WorldProgramMode::Hybrid, ..Default::default()
+        material_specialization: true, surface_deformation: true, ..Default::default()
     };
     let wall = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP, 0], 0.0);
     assert_eq!(program_key(snow_map, pipeline, wall).program, StageProgram::Specialized);
@@ -370,16 +306,14 @@ fn compact_stages_keep_exceptions_on_the_full_program() {
 }
 
 #[test]
-fn hybrid_lean_lighting_uses_generated_enhanced_receivers() {
+fn lean_lighting_uses_generated_enhanced_receivers() {
     let mut pipeline = super::super::pipelines::ocean_pipeline_key();
     pipeline.class = crate::renderer::DrawClass::Opaque;
     let lit = WorldShaderVariantKey {
         point_lights: true, lean_point_lights: true, cascaded_shadows: true, local_shadows: true,
-        material_specialization: true, program_mode: WorldProgramMode::Hybrid, ..Default::default()
+        material_specialization: true, ..Default::default()
     };
     assert!(supported_variant(lit));
-    // Other compact modes keep the old restriction.
-    assert!(!supported_variant(WorldShaderVariantKey { program_mode: WorldProgramMode::Generated, ..lit }));
     let receiver = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_IMPLICIT_LIGHTMAP | MATERIAL_FLAG_DYNAMIC_RECEIVER, 0], 0.0);
     assert_eq!(program_key(lit, pipeline, receiver).program, StageProgram::GeneratedEnhanced);
     // Only receivers and marked lightmap stages are lit; others stay compact.
@@ -387,15 +321,12 @@ fn hybrid_lean_lighting_uses_generated_enhanced_receivers() {
     assert_eq!(program_key(lit, pipeline, plain).program, StageProgram::Minimal);
     let marked = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_EXPLICIT_LIGHTMAP, MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP], 0.0);
     assert_eq!(program_key(lit, pipeline, marked).program, StageProgram::GeneratedEnhanced);
-    // The irradiance volume is carried by the Lean templates in Hybrid only.
+    // The irradiance volume is carried by the Lean templates.
     let irradiance = WorldShaderVariantKey { irradiance_volume: true, ..lit };
     assert!(supported_variant(irradiance));
     assert_eq!(program_key(irradiance, pipeline, receiver).program, StageProgram::GeneratedEnhanced);
-    assert!(!supported_variant(WorldShaderVariantKey { program_mode: WorldProgramMode::Specialized, ..irradiance }));
 }
 
-// Use the explicit policy switch, not the process environment, so these tests
-// exercise both A/B arms in the same test process.
 fn reduction_test_pipeline() -> PipelineKey {
     PipelineKey {
         class: crate::renderer::DrawClass::Opaque,
@@ -406,7 +337,6 @@ fn reduction_test_pipeline() -> PipelineKey {
 fn reduction_test_variant() -> WorldShaderVariantKey {
     WorldShaderVariantKey {
         material_specialization: true,
-        program_mode: WorldProgramMode::Hybrid,
         // Force the ordinary compatibility fallback (the full program).
         point_lights: true,
         pbr: true,
@@ -438,7 +368,6 @@ fn specialized_reduction_reuses_native_identity_across_irrelevant_settings() {
     let on = reduction_test_variant();
     let off = WorldShaderVariantKey {
         material_specialization: true,
-        program_mode: on.program_mode,
         point_lights: true,
         legacy_fog: true,
         static_bsp_ao: true,
@@ -447,16 +376,12 @@ fn specialized_reduction_reuses_native_identity_across_irrelevant_settings() {
     let identity = |v, m| WorldPassPipelineIdentity::specialized(
         v, true, p, m, false, wgpu::TextureFormat::Rgba8Unorm, 4,
     );
-    let a = program_key_with_reduction(on, p, m, true);
-    let b = program_key_with_reduction(off, p, m, true);
+    let a = program_key(on, p, m);
+    let b = program_key(off, p, m);
     assert_eq!(a.program, StageProgram::Specialized);
     assert_eq!(a, b, "irrelevant settings must not survive in the material key");
     assert_eq!(program_variant(on, a), off);
     assert_eq!(identity(on, a), identity(off, b));
-    let original = program_key_with_reduction(on, p, m, false);
-    assert_eq!(original.specialized_features, Some(specialized_feature_bits(on)));
-    assert_eq!(program_variant(on, original), on.base_pass_key());
-    assert_ne!(identity(on, original), identity(off, b));
 }
 
 #[test]
@@ -481,7 +406,7 @@ fn specialized_reduction_preserves_material_effects_and_gi_receivers() {
     let v = reduction_test_variant();
     let effective = |v, flags, word, tc_gen| {
         let material = MaterialFragmentKey::from_material([tc_gen, 0, flags, word], 0.0);
-        let key = program_key_with_reduction(v, p, material, true);
+        let key = program_key(v, p, material);
         assert_eq!(key.program, StageProgram::Specialized);
         program_variant(v, key)
     };
@@ -515,60 +440,40 @@ fn specialized_reduction_preserves_material_effects_and_gi_receivers() {
 }
 
 #[test]
-fn specialized_reduction_keeps_special_entries_and_ocean_layout() {
-    use super::super::pipelines::WorldPassPipelineIdentity;
+fn specialized_reduction_keeps_special_entries_on_their_full_features() {
     let p = reduction_test_pipeline();
     let v = reduction_test_variant();
     let m = MaterialFragmentKey::from_material([0, 0, 0, 0], 0.0);
+    let full = Some(specialized_feature_bits(v));
     for special in [PipelineKey { auto_sprite: true, ..p }, PipelineKey { auto_sprite2: true, ..p },
         PipelineKey { deform_move: true, ..p },
         PipelineKey { additive_fusion_count: 2, ..p }, PipelineKey { class: crate::renderer::DrawClass::Sky, ..p },
         super::super::pipelines::ocean_pipeline_key()]
     {
-        assert_eq!(program_key_with_reduction(v, special, m, true), program_key_with_reduction(v, special, m, false));
+        assert_eq!(program_key(v, special, m).specialized_features, full);
     }
     // The composite entry strips like an ordinary stage, except the relight
     // gain that only its folded stages may need.
     let composite = PipelineKey { legacy_srgb_three_stage: true, ..p };
-    let key = program_key_with_reduction(v, composite, m, true);
-    assert_ne!(key, program_key_with_reduction(v, composite, m, false));
+    let key = program_key(v, composite, m);
+    assert_ne!(key.specialized_features, full);
     assert_eq!(program_variant(v, key).baked_sun_relight, v.baked_sun_relight);
     for special in [MaterialFragmentKey::from_material([4, 0, 0, 0], 0.0),
         MaterialFragmentKey::from_material([0, 0, 0, MATERIAL_FLAG_GLASS], 0.0),
         MaterialFragmentKey::from_material([0, 0, 0, MATERIAL_FLAG_BAKED_ADDITIVE], 0.0),
         MaterialFragmentKey::from_material([0, 0, 0, MATERIAL_FLAG_VANILLA_WATER_WAKE], 0.0)]
     {
-        assert_eq!(program_key_with_reduction(v, p, special, true), program_key_with_reduction(v, p, special, false));
+        assert_eq!(program_key(v, p, special).specialized_features, full);
     }
-    for blocked in [WorldShaderVariantKey { ray_traced_shadows: true, ..v }] {
-        assert_eq!(program_key_with_reduction(blocked, p, m, true), program_key_with_reduction(blocked, p, m, false));
-    }
-    let dry = WorldShaderVariantKey { point_lights: false, program_mode: WorldProgramMode::Specialized, ..v };
-    let key = program_key_with_reduction(dry, p, m, true);
-    assert_eq!(key.program, StageProgram::Specialized);
+    let traced = WorldShaderVariantKey { ray_traced_shadows: true, ..v };
+    assert_eq!(program_key(traced, p, m).specialized_features, Some(specialized_feature_bits(traced)));
 }
 
 #[test]
-fn specialized_reduction_keeps_generated_shared_and_minimal_policy() {
-    let p = reduction_test_pipeline();
-    let material = MaterialFragmentKey::from_material([0, 0, 0, 0], 0.0);
-    for mode in [WorldProgramMode::Shared, WorldProgramMode::Generated, WorldProgramMode::Hybrid] {
-        let v = WorldShaderVariantKey { program_mode: mode, material_specialization: true, ..Default::default() };
-        assert_eq!(program_key_with_reduction(v, p, material, true), program_key_with_reduction(v, p, material, false));
-    }
-    // The later Hybrid branch (supported variant, plain material, global PBR)
-    // also selects the specialized fallback rather than a generated recipe.
-    let hybrid = WorldShaderVariantKey { program_mode: WorldProgramMode::Hybrid, material_specialization: true,
-        pbr: true, ..Default::default() };
-    let key = program_key_with_reduction(hybrid, p, material, true);
-    assert_eq!(key.program, StageProgram::Specialized);
-    assert!(!program_variant(hybrid, key).pbr);
-    // Alpha comparison remains fixed in a reduced masked PSO.
-    let masked = PipelineKey { class: crate::renderer::DrawClass::Mask, ..p };
+fn specialized_masked_stage_keeps_its_alpha_test() {
+    let masked = PipelineKey { class: crate::renderer::DrawClass::Mask, ..reduction_test_pipeline() };
     let cutout = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_MASK_TEXTURE_ALPHA, 0], 0.5);
-    let key = program_key_with_reduction(reduction_test_variant(), masked, cutout, true);
+    let key = program_key(reduction_test_variant(), masked, cutout);
     assert_eq!(key.alpha_func, 2);
     assert_ne!(key.flags & MATERIAL_FLAG_MASK_TEXTURE_ALPHA, 0);
 }
-
-

@@ -284,7 +284,12 @@ impl App {
         let (zoom_scope, rocket_lock) = self.combat_overlay_state();
         let hack_progress = self.hack_progress_ui();
 
+        let loading = self.unified_loading_ui();
+        let map_visible_request = self.map_visible_timing.as_ref()
+            .filter(|_| loading.is_none() && self.loading.is_none() && !self.front_end)
+            .map(|timing| timing.request_id);
         let mut snapshot = UiSnapshot {
+            map_visible_request,
             jk2_mode: self.fs_roots.active_jk2.is_some() || self.live_input.is_jk2(),
             nwh_hex_colors: self.console_nwh_hex_colors(),
             falling_death_fade: self.falling_death_alpha(),
@@ -419,7 +424,7 @@ impl App {
             startup_splash_art: !self.front_end,
             // Studio draws its own progress modal; the native fullscreen
             // loading HUD must never replace the editing canvas.
-            loading: self.unified_loading_ui(),
+            loading,
             update_notice: self.native_update_notice_ui(),
             shader_compile_hud: None, // Render thread owns worker progress.
             sun_bake_progress: self.sun_bake_progress.and_then(|(completed, stage)| {
@@ -447,6 +452,10 @@ impl App {
             }),
             fluid_spawn_progress: None, // render-owned, like shader compile progress
             ponlai_sky_progress: None, // render-owned cached sky progress
+            marine_fish_progress: None, // render-owned
+            reef_progress: None, // render-owned
+            ocean_progress: None, // render-owned
+            river_progress: None, // render-owned
             static_ao_progress: self
                 .static_ao_progress
                 .map(|(completed, total)| MapLoadingBar {

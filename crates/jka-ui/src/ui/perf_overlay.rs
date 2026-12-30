@@ -584,7 +584,7 @@ fn gpu_passes(col: &mut Column, ui: &UiSnapshot) {
 fn pass_name(label: &str) -> String {
     let mut name = label.replace('_', " ");
     let first = name.split(' ').next().map_or(0, str::len);
-    let upper = if matches!(&name[..first], "ui" | "rc" | "rt" | "ssr" | "fx") { first } else { 1 };
+    let upper = if matches!(&name[..first], "ui" | "rc" | "rt" | "ssr" | "fx" | "ao") { first } else { 1 };
     if let Some(head) = name.get_mut(..upper) { head.make_ascii_uppercase(); }
     name
 }

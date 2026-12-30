@@ -30,11 +30,12 @@ mod screenshot;
 mod streamer;
 pub(in crate::app) mod studio;
 mod video;
-mod video_clouds;
 mod video_color;
+mod video_conditions;
 mod video_debug;
 mod video_display;
 mod video_effects;
+mod video_environment_quality;
 mod video_geometry;
 mod video_glass;
 mod video_lava;
@@ -524,7 +525,7 @@ impl Rows {
         }
     }
 
-    /// Give the last slider a padlock. Locked, the value follows its master
+    /// Give the last slider or colour row a padlock. Locked, the value follows its master
     /// and the slider is inert; `id` receives `Value::Bool(locked)` when the
     /// padlock is clicked. Reset on the row relocks it (unless the row has
     /// its own reset routine, which then owns the lock).
@@ -539,11 +540,14 @@ impl Rows {
 
     fn set_lock(&mut self, id: Id, cvar: &str, locked: bool) {
         let (Some(item), Some(slot)) = (self.items.last_mut(), self.locks.last_mut()) else { return };
-        let ItemKind::Row { control: Control::Slider { lock, .. }, .. } = &mut item.kind else { return };
+        let ItemKind::Row { control: Control::Slider { lock, .. } | Control::Color { lock, .. }, .. } = &mut item.kind else { return };
         *lock = Some(locked);
         *slot = Some((id, cvar.to_owned()));
         item.values.resettable = true;
         item.values.default = "Locked".to_owned();
+        if locked && matches!(item.kind, ItemKind::Row { control: Control::Color { .. }, .. }) {
+            item.values.current = "Map default".to_owned();
+        }
         item.values.modified = !locked;
     }
 
@@ -686,7 +690,7 @@ impl Rows {
         rgb: [f32; 3], presets: &[[f32; 3]]) {
         let rgb = rgb.map(|c| c.clamp(0.0, 1.0));
         let hsv = color_picker::rgb_to_hsv(rgb, 0.0);
-        self.row(id, label, help, cvar, Control::Color { rgb, hsv, presets: presets.to_vec() });
+        self.row(id, label, help, cvar, Control::Color { rgb, hsv, presets: presets.to_vec(), lock: None });
     }
 
     /// Independent on/off chips; applies `Value::Index(k)` to toggle chip k.
@@ -1122,6 +1126,8 @@ impl App {
             "Updating renderer or awaiting display confirmation..."
         } else if restart {
             "Some settings need a renderer update. They remain pending until you use the footer."
+        } else if self.water_surface_status == crate::runtime::WaterSurfaceStatus::Preparing {
+            "Building this map's water surfaces. Stock water shows until they are ready."
         } else if self.water_surface_status == crate::runtime::WaterSurfaceStatus::Compiling {
             "Compiling water shaders. Stock water shows until they are ready."
         } else {
@@ -1604,8 +1610,8 @@ impl App {
                 }
             }
             Hit::Lock(i) => {
-                if let Some(ItemKind::Row { control: Control::Slider { lock: Some(locked), .. }, .. }) =
-                    view.items.get(i).map(|it| &it.kind)
+                if let Some(ItemKind::Row { control: Control::Slider { lock: Some(locked), .. }
+                    | Control::Color { lock: Some(locked), .. }, .. }) = view.items.get(i).map(|it| &it.kind)
                 {
                     self.settings_apply_lock(&rows, i, !locked);
                 }

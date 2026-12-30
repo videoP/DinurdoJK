@@ -2,7 +2,7 @@
 use crate::cgame::player_presenter::{
     angles_to_axis, bg_g2_player_angles, jk2_g2_player_angles, dismember_source_entity, dismember_source_ready,
     find_siege_class_visual, flatten_matrix3x4, foot_bolts_timed, footsteps,
-    fpls_mode1_surface_hidden, ghoul2_entity_radius, ghoul2_lod_for_view, ghoul2_model_scale,
+    fpls_surface_hidden, ghoul2_entity_radius, ghoul2_lod_for_view, ghoul2_model_scale,
     ghoul2_render_origin, ghoul2_render_transform, model_bolt_matrix_timed,
     model_bolt_origin_timed, multiply_3x4, openjk_look_target_origin,
     openjk_player_entity_needs_reset, openjk_vectoangles, player_angle_entity, player_entity_rgb,
@@ -390,26 +390,22 @@ impl PlayerPresenter {
         if !self.dynamic_cuts.reference_inline { crate::emotes::network::set_render_time(current_time); }
         self.japro_cinfo2 = game.japro_cinfo2();
         self.cold_breath_effects = game.cold_breath_effects();
-        self.breath_view_contents = match (view, self.collision_world.as_mut()) {
-            (Some(view), Some(world)) => {
-                use jka_movement::{TraceWorld, ENTITY_NONE};
-                world.point_contents(view.jka_position(), ENTITY_NONE)
-            }
-            _ => 0,
-        };
+        let breath_view = view.filter(|_| self.breath_due(entities, preserve_entity, current_time));
         self.cloth.begin_frame(current_time);
         self.stage_view_position = view.map(|view| view.position.to_array());
         // JK2 MVSDK's CG_FootstepForSurface ALWAYS uses CG_Trace (brush models
         // and solid entities included). Preserve the original allocation-free
         // JKA world-only path unless its diagnostic cg_footstepTrace is enabled.
         self.expire_saber_gore_hits(current_time);
-        if !self.saber_gore_hits.is_empty()
+        if breath_view.is_some()
+            || !self.saber_gore_hits.is_empty()
             || self.pending_gore.iter().any(|hit| hit.trace && hit.time <= current_time)
             || self.footstep_trace
             || (jka_assets::pk3::active_jk2().is_some() && self.footstep_stages.sounds)
         {
             crate::net::solid_entities_into(entities, current_time, &mut self.presentation_solids);
         }
+        self.breath_view_contents = breath_view.map_or(0, |view| self.breath_contents(view));
         // TaystJK CG_Player reads the viewing player's authoritative snapshot.
         // Never use the target's forcePowersActive to decide whether we see it.
         self.force_sight_level = 0;
@@ -909,6 +905,12 @@ impl PlayerPresenter {
     pub fn drawn_head(&self, entity: u16, origin: [f32; 3]) -> Option<[f32; 3]> {
         let offset = self.entities.get(&entity)?.head_offset?;
         Some(std::array::from_fn(|i| origin[i] + offset[i]))
+    }
+
+    /// TaystJK CG_Player under cg_fpls 1 and 2: `cg.refdef.vieworg` is the posed head bolt.
+    /// The player drawn that way this frame, with the bolt in JKA coordinates.
+    pub fn take_fpls_view_origin(&mut self) -> Option<(u16, [f32; 3])> {
+        self.fpls_view_origin.take()
     }
 
     pub fn present_player_entity(
@@ -1694,8 +1696,11 @@ impl PlayerPresenter {
                     runtime.head_look_yaw = None;
                 }
             }
-            // Exact CG_Player behavior immediately before BG_G2PlayerAngles.
-            look_angles[0] = 0.0;
+            // Exact CG_Player behavior immediately before BG_G2PlayerAngles:
+            // only the cg_fpls player's head follows the view pitch.
+            if !first_person_saber {
+                look_angles[0] = 0.0;
+            }
 
             let (ci_legs, ci_torso) = runtime.animation.client_animation_ids();
             let model_scale_int = entity.state.field_i32("iModelScale").unwrap_or(0);
@@ -2371,6 +2376,16 @@ impl PlayerPresenter {
                 self.studio_bones.insert(entity.number,points);
             }
         }
+        if first_person_saber && self.fpls_mode < 3 && entity.entity_type == ET_PLAYER {
+            // ci->bolt_head: *head_top, else the ceyebrow bone. No wall trace upstream.
+            let mut bolt = |name| model_bolt_matrix_timed(&mut self.perf, &model.glm, &model.gla, &pose, name)
+                .ok()
+                .flatten();
+            // render_axis already carries the model scale.
+            self.fpls_view_origin = bolt("*head_top").or_else(|| bolt("ceyebrow")).map(|m| {
+                (entity.number, transform_jka_model_point([m[0][3], m[1][3], m[2][3]], render_axis, render_origin))
+            });
+        }
         // A corpse keeps the last living pose, so a respawn off screen does not start from it.
         if entity.entity_type == ET_PLAYER && e_flags & EF_DEAD == 0 {
             let scale = ghoul2_model_scale(entity);
@@ -2641,16 +2656,16 @@ impl PlayerPresenter {
             );
         }
 
-        // TaystJK FPLS mode 1: keep the posed arms/hands (and their torso/hip
-        // ancestors) visible, hide head and hose branches to avoid obscuring
-        // the camera. The local Ghoul2 saber stays attached to its hand bolt;
+        // TaystJK cg_fpls: mode 1 hides the head and hose branches and keeps the
+        // posed body; modes 2 and 3 also hide hips and torso, which takes the
+        // arms and legs with them. The local Ghoul2 saber stays attached to its hand bolt;
         // the separate CG_AddViewWeapon path remains unchanged.
         let fpls_surfaces;
         let body_surfaces = if first_person_saber {
             fpls_surfaces = model
                 .surfaces
                 .iter()
-                .filter(|surface| !fpls_mode1_surface_hidden(&model.glm, surface.surface_index))
+                .filter(|surface| !fpls_surface_hidden(&model.glm, surface.surface_index, self.fpls_mode))
                 .cloned()
                 .collect::<Vec<_>>();
             fpls_surfaces.as_slice()

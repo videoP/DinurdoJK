@@ -204,6 +204,16 @@ pub(in crate::app) fn normalize_anti_aliasing(video: &mut VideoSettings) -> bool
     before != (video.msaa_samples, video.fxaa, video.smaa, video.taa, video.dlss)
 }
 
+/// Water pools being built for a world that was uploaded without them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::app) enum OceanBuild {
+    #[default]
+    Idle,
+    Requested,
+    /// The map has to be loaded again.
+    Failed,
+}
+
 impl App {
     fn report_video_applied(&mut self, applied: AppliedVideoMode) {
         self.console_status = format!(
@@ -791,16 +801,10 @@ impl App {
             || requested.shitter_world != prepared.shitter_world
     }
 
-    /// The reef is built at world upload, so enabling r_reef on a map uploaded without it
-    /// needs the map reloaded. Disabling it and changing its density are live.
-    pub(in crate::app) fn reef_restart_required(&self) -> bool {
-        self.video.ocean && self.video.ocean_settings.reef.enabled() && !self.applied_reef
-    }
-
-    /// Water pools are built at world upload. Off, and switching between the
-    /// promoted renderers, is live; enabling on a world without pools is not.
+    /// Turning promoted water on is live: `sync_ocean` has the pools built for a
+    /// world uploaded without them. Only if that failed does it need a reload.
     pub(in crate::app) fn ocean_restart_required(&self) -> bool {
-        self.video.ocean && !self.applied_ocean
+        self.video.ocean && !self.applied_ocean && self.ocean_build == OceanBuild::Failed
     }
 
     /// BSP-model LODs are simplified at world upload. Entity MD3 LODs and
@@ -942,9 +946,6 @@ impl App {
         }
         if self.bsp_model_lod_restart_required() {
             add("md3_auto_lod", "Generate missing model LODs", "Compiled map models: Off -> On".to_owned());
-        }
-        if self.reef_restart_required() {
-            add("reef", "Coral reef", "Off -> On".to_owned());
         }
         if self.video.texture_compression != self.applied_texture_compression {
             add("texture_compression", "Texture compression", format!("{} -> {}",
@@ -1189,9 +1190,6 @@ impl App {
         }
         if self.bsp_model_lod_restart_required() {
             restore.push(("r_md3AutoLod", "0".to_owned()));
-        }
-        if self.reef_restart_required() {
-            restore.push(("r_reef", "0".to_owned()));
         }
         if self.video.texture_compression != self.applied_texture_compression {
             restore.push(("r_ext_compress_textures", self.applied_texture_compression.to_string()));

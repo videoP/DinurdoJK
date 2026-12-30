@@ -466,19 +466,11 @@ struct ShitterPrecomputedVertex {
 }
 
 fn shitter_precomputed_vertex(vertex: &scene::GpuVertex) -> ShitterPrecomputedVertex {
-    let [x, y, z] = vertex.position;
-    let [nx, ny, nz] = vertex.normal.map(f32::abs);
-    let uv = (if ny >= nx && ny >= nz {
-        [x, z]
-    } else if nx >= nz {
-        [z, y]
-    } else {
-        [x, y]
-    }).map(|v| v * (1.0 / 128.0));
+    let [_, ny, nz] = vertex.normal.map(f32::abs);
     ShitterPrecomputedVertex {
         position: vertex.position,
         shade: 0.16 + 0.20 * ny + 0.06 * nz,
-        uv,
+        uv: vertex.uv, // the grid UV, baked at map load
     }
 }
 
@@ -506,14 +498,31 @@ pub(in crate::renderer) struct CollisionWorldTexturedPipeline {
     /// A swapchain image has no fast clear: on an RTX 3060 at 1440p that clear
     /// was a quarter of this mode's GPU frame. `None` keeps the clear.
     pub(in crate::renderer) background: Option<wgpu::RenderPipeline>,
-    pub pipeline: wgpu::RenderPipeline,
-    pub gray_pipeline: wgpu::RenderPipeline,
-    pub precomputed: Option<[wgpu::RenderPipeline; 2]>, // orange, gray
+    /// Orange and gray, by `GridVertex`; each pair is built when first needed.
+    grids: [Option<[wgpu::RenderPipeline; 2]>; 3],
     pub bind_group: wgpu::BindGroup,
     // Retain the layout and images so changing r_textureMode can rebind the
     // live sampler without reloading textures or recompiling the pipeline.
     image_layout: wgpu::BindGroupLayout,
     _images: [super::GpuImage; 2],
+}
+
+impl CollisionWorldTexturedPipeline {
+    pub(in crate::renderer) fn grid(&self, vertex: GridVertex) -> Option<&[wgpu::RenderPipeline; 2]> {
+        self.grids[vertex as usize].as_ref()
+    }
+}
+
+/// Where the grid's vertex shader gets its UV.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::renderer) enum GridVertex {
+    /// World position. For a map that was not prepared for Shitter: its vertices
+    /// still hold the authored UVs.
+    Projected,
+    /// The world vertex buffer of a Shitter-prepared map.
+    Baked,
+    /// `ShitterPrecomputedVertex` (`r_shitterPrecompute`).
+    Packed,
 }
 
 pub(in crate::renderer) struct CollisionWorldPipeline {
@@ -606,7 +615,7 @@ fn create_shitter_world_pipeline(
     samples: u32,
     label: &'static str,
     gray: bool,
-    precomputed: bool,
+    vertex: GridVertex,
 ) -> wgpu::RenderPipeline {
     let shader = crate::renderer::slang_source::no_module(device);
     let layouts = [Some(camera_layout), Some(image_layout)];
@@ -623,19 +632,21 @@ fn create_shitter_world_pipeline(
         wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
         wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3,
             offset: std::mem::offset_of!(scene::GpuVertex, normal) as u64, shader_location: 1 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2,
+            offset: std::mem::offset_of!(scene::GpuVertex, uv) as u64, shader_location: 2 },
     ];
     let precomputed_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x2];
-    let (stride, attributes): (usize, &[wgpu::VertexAttribute]) = if precomputed {
-        (std::mem::size_of::<ShitterPrecomputedVertex>(), &precomputed_attributes)
-    } else {
-        (std::mem::size_of::<scene::GpuVertex>(), &normal_attributes)
+    let (entry_point, stride, attributes): (_, usize, &[wgpu::VertexAttribute]) = match vertex {
+        GridVertex::Projected => ("vs_main", std::mem::size_of::<scene::GpuVertex>(), &normal_attributes[..2]),
+        GridVertex::Baked => ("vs_baked", std::mem::size_of::<scene::GpuVertex>(), &normal_attributes),
+        GridVertex::Packed => ("vs_precomputed", std::mem::size_of::<ShitterPrecomputedVertex>(), &precomputed_attributes),
     };
     crate::renderer::screen_slang::render(device, crate::renderer::screen_slang::ScreenShader::CollisionWorld, &wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
-            entry_point: Some(if precomputed { "vs_precomputed" } else { "vs_main" }),
+            entry_point: Some(entry_point),
             compilation_options: Default::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: stride as u64,
@@ -736,18 +747,20 @@ impl Renderer {
             });
         }
         self.ensure_shitter_textured_pipeline();
-        if super::shitter_precompute_enabled()
-            && self.world.as_ref().is_some_and(|world| world.shitter_prepared)
+        let prepared = self.world.as_ref().is_some_and(|world| world.shitter_prepared);
+        if let Some(textured) = self.collision_world_pipeline.as_mut()
+            .and_then(|cached| cached.textured.as_mut())
         {
-            if let Some(textured) = self.collision_world_pipeline.as_mut()
-                .and_then(|cached| cached.textured.as_mut())
-            {
-                if textured.precomputed.is_none() {
-                    textured.precomputed = Some([false, true].map(|gray| {
+            for (vertex, needed, labels) in [
+                (GridVertex::Projected, !prepared, ["Shitter projected orange", "Shitter projected gray"]),
+                (GridVertex::Baked, prepared, ["Shitter baked orange", "Shitter baked gray"]),
+                (GridVertex::Packed, prepared && super::shitter_precompute_enabled(),
+                    ["Shitter precomputed orange", "Shitter precomputed gray"]),
+            ] {
+                if needed && textured.grids[vertex as usize].is_none() {
+                    textured.grids[vertex as usize] = Some([false, true].map(|gray| {
                         create_shitter_world_pipeline(&self.device, &self.camera_layout,
-                            &textured.image_layout, format, samples,
-                            if gray { "Shitter precomputed gray" } else { "Shitter precomputed orange" },
-                            gray, true)
+                            &textured.image_layout, format, samples, labels[usize::from(gray)], gray, vertex)
                     }));
                 }
             }
@@ -826,20 +839,12 @@ impl Renderer {
             &self.device, &image_layout, &images, &self.repeat_sampler,
         );
         let format = self.scene_format();
-        let pipeline = create_shitter_world_pipeline(
-            &self.device, &self.camera_layout, &image_layout, format, self.msaa_samples,
-            "Native BSP orange-grid Shitter pipeline", false, false,
-        );
-        let gray_pipeline = create_shitter_world_pipeline(
-            &self.device, &self.camera_layout, &image_layout, format, self.msaa_samples,
-            "Native BSP gray-grid Shitter pipeline", true, false,
-        );
         let background = create_background_fill_pipeline(&self.device, format, self.msaa_samples)
             .inspect_err(|error| eprintln!("[SHITTER] background fill failed, clearing instead: {error}"))
             .ok();
         if let Some(cached) = self.collision_world_pipeline.as_mut() {
             cached.textured = Some(CollisionWorldTexturedPipeline {
-                background, pipeline, gray_pipeline, precomputed: None, bind_group, image_layout, _images: images,
+                background, grids: [None, None, None], bind_group, image_layout, _images: images,
             });
         }
         println!("[SHITTER TEXTURE] orange={} ({}x{}), walkable-gray={} ({}x{}), picmip {}, one bind group, one sample per world fragment",
@@ -953,20 +958,16 @@ mod shitter_grid_tests {
     use super::{ShitterSlopeCache, shitter_face_gray, shitter_runs_from_indices};
 
     #[test]
-    fn precomputed_grid_matches_shader_axis_ties_and_shade() {
+    fn precomputed_grid_keeps_the_baked_uv_and_shade() {
         use bytemuck::Zeroable;
         let mut vertex = crate::scene::GpuVertex::zeroed();
         vertex.position = [128.0, 256.0, -384.0];
-        for (normal, uv, shade) in [
-            ([1., 1., 1.], [1., -3.], 0.42),
-            ([-1., 0., 1.], [-3., 2.], 0.22),
-            ([0., 0., -1.], [1., 2.], 0.22),
-            ([0., -1., 0.], [1., -3.], 0.36),
-        ] {
+        vertex.uv = [1., -3.];
+        for (normal, shade) in [([1., 1., 1.], 0.42), ([-1., 0., 1.], 0.22), ([0., -1., 0.], 0.36)] {
             vertex.normal = normal;
             let packed = super::shitter_precomputed_vertex(&vertex);
             assert_eq!(packed.position, vertex.position);
-            assert_eq!(packed.uv, uv);
+            assert_eq!(packed.uv, vertex.uv);
             assert!((packed.shade - shade).abs() < 1e-6);
         }
         assert_eq!(std::mem::size_of::<super::ShitterPrecomputedVertex>(), 24);

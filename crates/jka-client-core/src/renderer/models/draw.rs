@@ -436,7 +436,7 @@ impl DynamicModelRenderer {
                 if !buffered_additive && surface.alpha_mode == crate::renderer::DynamicModelAlphaMode::AdditiveOne {
                     continue;
                 }
-                let texture_key = self.ensure_texture(brightness, device, queue, surface.texture.as_ref(), None);
+                let texture_key = self.ensure_texture(brightness, device, queue, surface.texture.as_ref(), None, None);
                 self.draws.push(DynamicPreparedDraw {
                     entity_num: surface.entity_num, portal_only: false,
                     first_index: run.first_index,
@@ -541,6 +541,7 @@ impl DynamicModelRenderer {
                 } else {
                     source_material.and_then(|material| material.normal_map.as_ref())
                 },
+                source_material.and_then(|material| material.pbr.as_ref()).and_then(|pbr| pbr.rmo_map.as_ref()),
             );
             if self.prepare_fx_surface(surface, &texture_key, &mut vertices, &mut indices,
                 &mut fx_sprite_instances) {

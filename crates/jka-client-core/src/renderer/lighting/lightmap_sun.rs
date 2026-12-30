@@ -112,7 +112,7 @@ impl ChartPrefetch {
     /// `receivers` must be the same triangles `Geometry::new` collects for this
     /// geometry; a size mismatch at use simply recomputes inline.
     pub(in crate::renderer) fn spawn(
-        receivers: Vec<crate::renderer::StaticAoLightmapTriangle>,
+        receivers: Arc<Vec<crate::renderer::StaticAoLightmapTriangle>>,
         sizes: Vec<[u32; 2]>,
     ) -> Option<Self> {
         let worker_sizes = sizes.clone();
@@ -228,9 +228,10 @@ impl Geometry {
         world_batch_count: usize,
         vertex_gpu_indices: Vec<u32>,
         patch_groups: Vec<(std::ops::Range<u32>, u32)>,
+        // `collect_relight_receivers` of these vertices, batches and groups.
+        receivers: Arc<Vec<crate::renderer::StaticAoLightmapTriangle>>,
     ) -> Self {
         debug_assert_eq!(vertices.len(), vertex_gpu_indices.len());
-        let receivers = Arc::new(collect_relight_receivers(&vertices, &batches, &patch_groups));
         if !patch_groups.is_empty() {
             rverbose!(2, "[SUN LIGHTMAP] isolated {} reverse-patch pair(s)", patch_groups.len() / 2);
         }
@@ -3958,14 +3959,17 @@ mod tests {
                 .collect(),
         );
         let mapping = (0..vertices.len() as u32).collect();
+        let batches = vec![floor.clone(), roof, sky];
+        let receivers = Arc::new(collect_relight_receivers(&vertices, &batches, &[]));
         let geometry = Geometry::new(
             vertices,
-            vec![floor.clone(), roof, sky],
+            batches,
             Arc::new(vec![]),
             &map.material_debug,
             3,
             mapping,
             Vec::new(),
+            receivers,
         );
         let key = Key {
             run:0,

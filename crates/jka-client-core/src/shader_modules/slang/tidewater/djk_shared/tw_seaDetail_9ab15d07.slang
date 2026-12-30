@@ -1,15 +1,15 @@
 #ifndef TW_SHARED_9AB15D07B87E
 #define TW_SHARED_9AB15D07B87E
 // ---- seaDetail
-// DinurdoJK: TW_SLICKS 0 compiles the calm streaks out (r_tidewaterSlicks 0): the slick bands and
-// the ripple damping of the windrows. Otherwise slickAmount scales both; upstream is 1.
+// DinurdoJK: TW_SLICKS 0 compiles the calm streaks out (r_tidewaterSlicks 0). Otherwise slickAmount
+// scales them; upstream is 1. Upstream's windrows are gone: tw_wind_foam.slang draws the wind's foam lines.
 #ifndef TW_SLICKS
 #define TW_SLICKS 1
 #endif
 
-struct SeaDetailSample { float rough; float gust; float slick; float streak;};
-SeaDetailSample twMakeSeaDetailSample( float a0, float a1, float a2, float a3 ) {
-    SeaDetailSample r; r.rough = a0; r.gust = a1; r.slick = a2; r.streak = a3; return r;
+struct SeaDetailSample { float rough; float gust; float slick;};
+SeaDetailSample twMakeSeaDetailSample( float a0, float a1, float a2 ) {
+    SeaDetailSample r; r.rough = a0; r.gust = a1; r.slick = a2; return r;
 }
 
 
@@ -42,18 +42,10 @@ SeaDetailSample seaDetailSample( float2 xz ) {
 	}
 #endif
 
-	// windrows: thin foam lines ~10 m apart that come and go along their length
-	let st = seaDetailLoad( float2( along / 380.0, across / 11.0 ) + float2( 0.13, 0.71 ) ).w;
-	let breakUp = seaDetailLoad( float2( along / 140.0, across / 40.0 ) + float2( 0.51, 0.29 ) ).x;
-	let freshWind = smoothstep( 6.0, 12.0, frame.windSpeed );
-	let streak = smoothstep( 0.68, 0.82, st ) * smoothstep( 0.4, 0.62, breakUp ) * freshWind * seaDetailParams.streakAmount;
-
-	// windrows show mostly as smooth lanes (surfactant and debris collect in the convergence lines
-	// and damp the ripples), with only a trace of foam
 	var rough = lerp( 0.5, 1.5, gust );
 #if TW_SLICKS
-	rough *= ( 1.0 - slick * 0.8 ) * ( 1.0 - streak / max( seaDetailParams.streakAmount, 1e-3 ) * 0.45 * seaDetailParams.slickAmount );
+	rough *= 1.0 - slick * 0.8;
 #endif
-	return twMakeSeaDetailSample( rough, gust, slick, streak );
+	return twMakeSeaDetailSample( rough, gust, slick );
 }
 #endif

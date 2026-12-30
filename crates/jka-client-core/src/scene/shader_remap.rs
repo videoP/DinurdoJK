@@ -204,6 +204,7 @@ fn copy_geometry_specialization(source: &DrawBatch, replacement: &mut DrawBatch)
     replacement.reflection_roughness_hint = source.reflection_roughness_hint;
     replacement.authored_ocean = source.authored_ocean;
     replacement.acid_slime |= source.acid_slime;
+    replacement.seabed |= source.seabed;
     replacement.resolve_exclusive_liquid();
 }
 
@@ -235,9 +236,10 @@ fn rebuild_batches(
         if let Some(Some(target)) = world_override {
             if let Some(material) = replacements.get(target) {
                 let start = out.len();
+                let bed = first.seabed.then(|| SurfaceMaterial { seabed: true, ..material.clone() });
                 append_material_batches(
                     &mut out,
-                    material,
+                    bed.as_ref().unwrap_or(material),
                     usize::try_from(first.bsp_shader_index).unwrap_or(usize::MAX),
                     usize::try_from(first.material_debug_index).ok(),
                     first.vertex_lit,
@@ -505,6 +507,8 @@ pub fn apply_shader_remaps_in_place(
     if state.has_authored_remaps() {
         map.river_plans = Default::default();
         map.river_promotion_mode = 0;
+        map.river_debug = Default::default();
+        map.release_river_water();
     }
     let texture_base = map.textures.len();
 
@@ -636,11 +640,17 @@ fn apply_bsp_diffuse_lighting(batches: &mut [DrawBatch], mode: u8) -> bool {
 }
 
 pub fn apply_bsp_diffuse_lighting_in_place(map: &mut PreparedMap, mode: u8) {
+    if mode == 0 { return; }
+    let owners = super::visibility::auto4_piece_owners(&map.batches, &map.pvs_batches);
     let coarse = apply_bsp_diffuse_lighting(&mut map.batches, mode);
     let full = apply_bsp_diffuse_lighting(&mut map.pvs_batches, mode);
-    if coarse || full {
-        // AUTO4 may merge stages by effective material state; recompute its
-        // material/geometry membership when the derived recipe changes.
+    // The AUTO4 plan reads material state only through these owners. The colour
+    // fields changed above rarely move one, and then the same plan would come out
+    // of a rebuild that costs hundreds of milliseconds on a large map.
+    if (coarse || full)
+        && (map.portal_draw_plan.piece_count != map.pvs_batches.len()
+            || super::visibility::auto4_piece_owners(&map.batches, &map.pvs_batches) != owners)
+    {
         map.portal_draw_plan = map.visibility.as_ref().map_or_else(Default::default, |vis| {
             super::build_prepared_portal_draw_plan(
                 &map.batches, &map.pvs_batches, vis, &map.vertices, |_| {},

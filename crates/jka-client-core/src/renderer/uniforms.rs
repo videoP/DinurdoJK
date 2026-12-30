@@ -26,6 +26,9 @@ pub(in crate::renderer) struct CameraUniform {
     pub(in crate::renderer) jump_shade: [f32; 4],
     // Shared foliage wind: current XZ velocity (grass inheritance), noise transport XZ.
     pub(in crate::renderer) foliage_wind: [f32; 4],
+    /// `WorldShaderVariantKey::world_features` of the world shaders drawn with this camera.
+    /// Only the ubershader reads it; the others have their settings compiled in.
+    pub(in crate::renderer) world_features: [u32; 4],
 }
 
 #[repr(C)]
@@ -399,7 +402,7 @@ pub(in crate::renderer) struct PostUniform {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(in crate::renderer) struct SsaoTemporalUniform {
-    // x/y: full-resolution viewport, z: temporal history valid.
+    // x/y: full-resolution viewport, z: temporal history valid, w: noise frame index.
     pub(in crate::renderer) viewport_history: [f32; 4],
     pub(in crate::renderer) camera_pos_time: [f32; 4],
     pub(in crate::renderer) previous_camera_pos: [f32; 4],
@@ -598,7 +601,7 @@ pub(in crate::renderer) struct LightingSettings {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(in crate::renderer) struct PbrSettings {
-    pub(in crate::renderer) values: [u32; 4], // PBR enabled, parallax enabled, height scale * 1000, reserved
+    pub(in crate::renderer) values: [u32; 4], // PBR enabled, microshadow strength * 1000, height scale * 1000, baked color flags
     // x deluxe enabled, y deluxe specular, z detail distance fade enabled,
     // w detail fade distance in JKA map units.
     pub(in crate::renderer) deluxe: [f32; 4],

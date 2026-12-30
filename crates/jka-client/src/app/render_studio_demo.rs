@@ -563,7 +563,7 @@ impl StudioDemoSource {
         observer: Option<StudioCameraKey>,
         viewport: [u32; 2],
         guard_subject: bool,
-        fpls: bool,
+        fpls_mode: i32,
         view_weapon: crate::camera::ViewWeaponSettings,
         now: Instant,
     ) -> Result<StudioSourceFrame, String> {
@@ -571,7 +571,8 @@ impl StudioDemoSource {
         let scene_view = observer.is_some();
         let session = &mut self.playback;
         session.studio_camera_active = true;
-        session.player_presenter.studio_fpls = fpls;
+        session.player_presenter.studio_fpls = fpls_mode != 0;
+        session.player_presenter.fpls_mode = fpls_mode;
         session.studio_external_player_entities.clear();
         session.studio_external_player_entities.extend_from_slice(composite_entity_numbers);
         session.set_audio_suppressed(!playing || clip.comparison.is_some());
@@ -729,9 +730,8 @@ impl StudioDemoSource {
             now,
             third_person,
             spectator,
-            // cg_fpls (EternalJK mode 3: body surfaces off, saber kept) for
-            // first-person views of the recorded player, as in gameplay.
-            fpls,
+            // cg_fpls for first-person views of the recorded player, as in gameplay.
+            fpls_mode != 0,
             0,
             false,
             None,
@@ -1712,6 +1712,7 @@ impl App {
             return;
         }
         self.poll_studio_race_overlays();
+        let open_sea_winds = self.open_sea_winds();
         // The capture acknowledgement advances the export clock. Re-presenting
         // bones/FX/audio at the same clock while FFmpeg is busy is wasted work.
         if self.render_studio.export.as_ref().is_some_and(|e| !e.can_request())
@@ -1959,6 +1960,7 @@ impl App {
                 sound.set_mix(effects * level, voice * level, separation);
                 sound.set_music_volume(music * level);
                 sound.set_emote_music_volume(emote * level);
+                sound.set_open_sea(open_sea_winds, &self.promoted_oceans);
             }
             // The GameSession presenter prunes entities not reported as live
             // on each frame. Keep Studio actors resident across interpolation,
@@ -1996,7 +1998,7 @@ impl App {
                 observer,
                 viewport,
                 self.render_studio.timeline.director_at(time).is_some_and(|shot| shot.auto) && clip.comparison.is_none(),
-                self.first_person_lightsaber,
+                self.fpls_mode,
                 self.view_weapon,
                 now,
             ) {

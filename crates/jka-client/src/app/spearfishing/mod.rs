@@ -8,7 +8,7 @@ use self::line::{facing,wet,Event,Spear};
 use self::model::{jka,metres,Model,Pose,MUZZLE,SPEAR_TIP};
 use super::fishing::{reel_clip,FishClaims,SpearedFish,CAUGHT_GONE};
 use super::{App,OverlayMode,PlayerViewPolicyState,rendering_third_person};
-use crate::renderer::{marine_fish::FishPick,DynamicModelSurface};
+use crate::renderer::{marine_fish::{DrawnBy,FishPick},DynamicModelSurface};
 use crate::ui::fishing::Hud;
 use glam::{Mat3,Vec3};
 use std::{collections::HashSet,sync::Arc,time::{Duration,Instant}};
@@ -37,7 +37,7 @@ const SHOW:f32=0.45;
 const SETTLE:f32=0.8;
 /// Seconds between drops of blood from a fish on the line, and how long it bleeds.
 const DRIP:f32=0.45;
-const BLEEDING:f32=7.0;
+const BLEEDING:f32=14.0;
 
 const FIRE_SOUNDS:[&str;4]=["sound/japro/fishing/line_snap_01.ogg","sound/japro/fishing/line_snap_02.ogg","sound/japro/fishing/line_snap_03.ogg","sound/japro/fishing/line_snap_04.ogg"];
 const FISH_SOUNDS:[&str;3]=["sound/japro/fishing/fish_flop_01.ogg","sound/japro/fishing/fish_flop_02.ogg","sound/japro/fishing/fish_flop_03.ogg"];
@@ -73,6 +73,8 @@ pub(super) struct Spearfishing{
     shots:usize,since_shot:f32,spear:Option<Spear>,claims:FishClaims,pick:Option<FishPick>,
     /// Where the spear was when it came back with its fish.
     landed_from:Option<Pose>,
+    /// Seconds since the gun came out.
+    out:f32,
     reel_sound:f32,hud_t:f32,notice:&'static str,notice_t:f32,
     cues:Vec<Cue>,model:Option<Model>,draws:Arc<Vec<DynamicModelSurface>>,
     last:Option<Instant>,request:u64,holstered:bool,
@@ -154,7 +156,7 @@ impl Spearfishing{
     /// Advances the gun. True when it fires.
     fn advance(&mut self,dt:f32,speed:f32)->bool{
         let before=self.clip();
-        self.t+=dt;self.sway+=dt;self.since_shot+=dt;self.notice_t=(self.notice_t-dt).max(0.0);
+        self.t+=dt;self.out+=dt;self.sway+=dt;self.since_shot+=dt;self.notice_t=(self.notice_t-dt).max(0.0);
         self.swim+=((speed/160.0).min(1.0)-self.swim)*(1.0-(-4.0*dt).exp());
         let now=self.clip();
         match self.state{
@@ -194,6 +196,9 @@ impl Spearfishing{
     }
 }
 
+/// The fish models have their left along X, up along Y and look along Z.
+fn fish_axes(pose:&Pose)->Mat3{Mat3::from_cols(metres(pose.basis.y_axis*U),metres(pose.basis.z_axis*U),metres(pose.basis.x_axis*U))}
+
 impl App{
     pub(super) fn stop_spearfishing(&mut self){
         if !self.spearfishing.active(){return}
@@ -209,7 +214,7 @@ impl App{
         let (Some(at),Some(fish))=(spear.fish_pose(),spear.fish.take())else{return};
         let velocity=metres(spear.velocity);
         self.spearfishing.claims.release(spear.claim,CAUGHT_GONE);
-        self.fishing.drop_speared(fish.fish,metres(at.origin),velocity,fish.wet);
+        self.fishing.drop_speared(fish.fish,metres(at.origin),fish_axes(&at),fish.swim,velocity,fish.wet);
     }
     /// The answer to Keep or Release, from a button or the panel.
     pub(super) fn settle_speared_fish(&mut self,keep:bool){
@@ -238,7 +243,7 @@ impl App{
         }
         crate::emotes::stop_world();
         let gun=&mut self.spearfishing;
-        gun.request=self.latest_request_id;gun.last=None;gun.shots=0;gun.set(State::Draw);gun.cues.push(Cue::Local(DRAW_SOUND));
+        gun.request=self.latest_request_id;gun.last=None;gun.shots=0;gun.out=0.0;gun.set(State::Draw);gun.cues.push(Cue::Local(DRAW_SOUND));
         if let Some(sound)=self.game_session.as_mut().and_then(|s|s.sound_presenter.as_mut()){
             for clip in FIRE_SOUNDS.into_iter().chain(FISH_SOUNDS).chain([LAUNCH_SOUND,LOOSE_SOUND,SEAT_SOUND,COCK_SOUND,DRAW_SOUND,HIT_SOUND,SPLASH_SOUND]){let _=sound.register_test_sound(clip);}
         }
@@ -287,7 +292,7 @@ impl App{
         if let Some(keep)=self.spearfishing.settle.take(){self.settle_speared_fish(keep);}
         // A held saber forces third person. The gun does not, here and wherever the view is chosen.
         let player=self.current_player_state().map(|p|(
-            rendering_third_person(self.third_person,self.first_person_lightsaber||self.spearfishing.active(),PlayerViewPolicyState::from_player_state(p)),
+            rendering_third_person(self.third_person,self.fpls_mode != 0||self.spearfishing.active(),PlayerViewPolicyState::from_player_state(p)),
             crate::app::playerstate_vec3(p,"velocity").map_or(0.0,|v|Vec3::from_array(v).length())));
         let (third,speed)=player.unwrap_or((false,0.0));
         let session=self.game_session.as_ref();
@@ -369,7 +374,8 @@ impl App{
                 let at=gun.landed_from.map_or(to,|from|from.lerp(to,k));
                 spear.position=at.origin;spear.direction=at.basis.x_axis;spear.velocity=Vec3::ZERO;
                 if let Some(f)=spear.fish.as_mut(){
-                    f.age+=dt;f.swim+=0.3*dt;f.bleed-=dt;f.energy=(f.energy-dt*0.5).max(0.0);
+                    // The last of its strength, then it hangs still.
+                    f.age+=dt;f.swim+=2.5*f.energy*dt;f.bleed-=dt;f.energy=(f.energy-dt*0.4).max(0.0);
                     // Side on, for a good look.
                     let across=Pose{basis:Mat3::from_cols(Vec3::Y,-Vec3::X,Vec3::Z),origin:Vec3::new(SPEAR_TIP-7.0,0.0,0.0)};
                     f.seat=f.seat.lerp(across,1.0-(-7.0*dt).exp());
@@ -405,12 +411,15 @@ impl App{
             let sag=from.distance(to)*if taut{0.004}else{0.05};
             self.fishing.draw_tether(camera,from,to,sag,if taut{0.6}else{0.0},&mut draws);
             if let (Some(at),Some(f))=(spear.fish_pose(),spear.fish){
-                // The fish models have their left along X, up along Y and look along Z.
-                let axes=Mat3::from_cols(metres(at.basis.y_axis*U),metres(at.basis.z_axis*U),metres(at.basis.x_axis*U));
-                let flap=0.02+0.16*f.energy*(f.age*17.0).sin();
+                // The school goes on drawing it, on the spear, until the close-up model is loaded.
+                let ready=self.fishing.speared_ready(f.fish);
+                gun.claims.drawn_by(spear.claim,if ready{DrawnBy::Claimant}else{DrawnBy::School(Some((metres(at.origin)*U).to_array()))});
+                let axes=fish_axes(&at);
+                let flap=0.16*f.energy*(f.age*17.0).sin();
                 self.fishing.draw_speared(f.fish,metres(at.origin),axes,flap,f.swim,camera,&mut draws);
             }
         }
+        if gun.out<10.0{self.fishing.warm_speared(metres(eye+forward*40.0),self.camera.position/U,&mut draws);}
         gun.draws=Arc::new(draws);gun.model=Some(model);
         if wound.is_some(){gun.cues.push(Cue::Local(FISH_SOUNDS[gun.shots%FISH_SOUNDS.len()]));}
         let cues=std::mem::take(&mut gun.cues);

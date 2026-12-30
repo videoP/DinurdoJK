@@ -115,6 +115,130 @@ fn valvebiped_name(name: &str) -> Option<String> {
     Some(format!("ValveBiped.Bip01_{side}_{limb}"))
 }
 
+// Some UE bodies (e.g. Colossus) skin a second, parallel deform arm.
+// Mapping both copies leaves the unused mannequin in charge of the fit
+// pivots. Transfer its automatic aliases to the weighted branch as a unit.
+fn prefer_skinned_arms(
+    index: &HashMap<String, usize>,
+    parents: &[Option<usize>],
+    vertices: &[RigVertex],
+    bone_map: &HashMap<String, String>,
+    bones: &mut [SourceBone],
+) {
+    for side in ["l", "r"] {
+        let chain = |prefix: &str| {
+            let [Some(c), Some(u), Some(f), Some(h)] =
+                ["clavicle", "upperarm", "lowerarm", "hand"]
+                    .map(|part| index.get(&format!("{prefix}{part}_{side}")).copied())
+            else {
+                return None;
+            };
+            (parents[u] == Some(c) && parents[f] == Some(u) && parents[h] == Some(f))
+                .then_some((c, h))
+        };
+        let (Some((standard, _)), Some((deform, hand))) = (chain(""), chain("deform_")) else {
+            continue;
+        };
+        if parents[standard] != parents[deform] {
+            continue;
+        }
+        // Merged parents precede children. Include helpers and metacarpals
+        // when checking whether the original arm is really unused.
+        let mut branch = vec![None; bones.len()];
+        for (i, parent) in parents.iter().enumerate() {
+            branch[i] = if i == standard || i == deform {
+                Some(i)
+            } else {
+                parent.and_then(|p| branch[p])
+            };
+        }
+        if bone_map.keys().any(|name| index.get(name).is_some_and(|&i| branch[i].is_some())) {
+            continue;
+        }
+        let mut weighted = vec![false; bones.len()];
+        for vertex in vertices {
+            for &(i, _) in &vertex.influences {
+                weighted[i] = true;
+            }
+        }
+        if !weighted[hand] || (0..bones.len()).any(|i| weighted[i] && branch[i] == Some(standard)) {
+            continue;
+        }
+        for (name, &i) in index {
+            if branch[i] != Some(standard) {
+                continue;
+            }
+            if let Some(&j) = index.get(&format!("deform_{name}")) {
+                if branch[j] == Some(deform) && valvebiped_name(name).is_some() {
+                    bones[j].name = std::mem::replace(&mut bones[i].name, name.clone());
+                }
+            }
+        }
+    }
+}
+
+// Separate head and body exports can quantize neck weights differently.
+// Match only coincident *open edges* in the merged bind pose. An isolated
+// contact or a ring inside overlapping clothing is not a seam.
+fn match_neck_boundaries(
+    index: &HashMap<String, usize>,
+    vertices: &mut [RigVertex],
+    draws: &[RigDraw],
+) {
+    let neck = [index.get("neck_01"), index.get("neck_02")];
+    if neck == [None, None] || draws.iter().all(|d| d.key.0 == 0) {
+        return;
+    }
+    let key = |v: &RigVertex| {
+        v.influences.iter().any(|(i, _)| neck.contains(&Some(i)))
+            .then(|| v.position.map(|x| (x * 100.).round() as i32))
+    };
+    // Count by position across material and UV splits within each part.
+    let keys: Vec<_> = vertices.iter().map(key).collect();
+    let mut edges = HashMap::new();
+    for draw in draws {
+        for tri in draw.indices.chunks_exact(3) {
+            let points = [0, 1, 2].map(|k| keys[tri[k] as usize]);
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                let (Some(a), Some(b)) = (points[i], points[j]) else { continue };
+                if a == b { continue; }
+                let (pair, ids) = if a < b {
+                    ([a, b], [tri[i], tri[j]])
+                } else {
+                    ([b, a], [tri[j], tri[i]])
+                };
+                edges.entry((draw.key.0, pair)).and_modify(|e| *e = None).or_insert(Some(ids));
+            }
+        }
+    }
+    let mut matches = HashMap::new();
+    for (&(part, pair), ids) in &edges {
+        if part == 0 || ids.is_none() { continue; }
+        if let Some(Some(source)) = edges.get(&(0, pair)) {
+            for (pos, &id) in pair.iter().zip(source) {
+                matches.entry((part, *pos)).and_modify(|n: &mut u32| *n = (*n).min(id)).or_insert(id);
+            }
+        }
+    }
+    if matches.is_empty() { return; }
+    // All UV copies in the matching part need the leader's skinning.
+    for draw in draws.iter().filter(|d| d.key.0 != 0) {
+        for &id in &draw.indices {
+            let i = id as usize;
+            let Some(pos) = keys[i] else { continue };
+            if let Some(&source) = matches.get(&(draw.key.0, pos)) {
+                let leader = &vertices[source as usize];
+                if vertices[i].position != leader.position || vertices[i].influences != leader.influences {
+                    let weights = leader.influences.clone();
+                    vertices[i].position = leader.position;
+                    vertices[i].influences = weights;
+                }
+            }
+        }
+    }
+}
+
 struct PartBones {
     names: Vec<String>,
     parents: Vec<Option<usize>>,
@@ -487,6 +611,7 @@ pub fn character_rig_input_mapped(
     if draws.is_empty() {
         return Err(format!("{model_name}: no drawable sections"));
     }
+    match_neck_boundaries(&index_of, &mut pool, &draws);
     geometry.lods.push((pool, draws));
     // The rig skeleton is rigid. A scaled bone (Fortnite heads scale
     // `faceAttach`) still moves its children, so rigid world frames are taken
@@ -517,6 +642,7 @@ pub fn character_rig_input_mapped(
             }
         })
         .collect();
+    prefer_skinned_arms(&index_of, &parents, &geometry.lods[0].0, bone_map, &mut bones);
     // Use only the original UE skeleton for hair recognition, never surface
     // height, scalp geometry or newly generated bones.
     promote_hair_bones(&names, &socket_attached, &rigid, &geometry, bone_map, &mut bones);
@@ -533,6 +659,71 @@ pub fn character_rig_input_mapped(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_transfer_aliases_to_a_complete_replacement_arm() {
+        let mut mesh: Value = serde_json::from_slice(&one_triangle_character()).unwrap();
+        let mut joints = vec![mesh["bones"][0].clone()];
+        for prefix in ["", "deform_"] {
+            for (k, name) in ["clavicle", "upperarm", "lowerarm", "hand", "index_metacarpal", "index_01"]
+                .iter().enumerate()
+            {
+                let mut joint = mesh["bones"][1].clone();
+                joint["Name"] = json!(format!("{prefix}{name}_r"));
+                joint["ParentIndex"] = json!(if k == 0 { 0 } else { joints.len() - 1 });
+                joints.push(joint);
+            }
+        }
+        mesh["bones"] = json!(joints);
+        for vertex in mesh["vertices"].as_array_mut().unwrap() {
+            vertex["Influences"][0]["Bone"] = json!(10);
+        }
+        mesh["vertices"][1]["Influences"][0]["Bone"] = json!(12);
+        let fit = |mesh: &Value, map| {
+            let data = serde_json::to_vec(mesh).unwrap();
+            let shaders = vec!["skin".to_owned()];
+            let part = CharacterPart { name: "body", mesh: &data, shaders: &shaders, attach: None };
+            character_rig_input_mapped("test", &[part], &map).unwrap().0.bones
+        };
+        let bones = fit(&mesh, HashMap::new());
+        assert_eq!(bones[4].name, "hand_r");
+        assert_eq!(bones[10].name, "ValveBiped.Bip01_R_Hand");
+        assert_eq!(bones[12].name, "ValveBiped.Bip01_R_Finger1");
+        let map = HashMap::from([("deform_hand_r".to_owned(), "Custom".to_owned())]);
+        assert_eq!(fit(&mesh, map)[10].name, "Custom");
+        mesh["vertices"][2]["Influences"][0]["Bone"] = json!(5);
+        assert_eq!(fit(&mesh, HashMap::new())[10].name, "deform_hand_r");
+        mesh["vertices"][2]["Influences"][0]["Bone"] = json!(10);
+        mesh["bones"][10]["ParentIndex"] = json!(8);
+        assert_eq!(fit(&mesh, HashMap::new())[10].name, "deform_hand_r");
+    }
+
+    #[test]
+    fn neck_transfer_requires_a_shared_boundary() {
+        let names = HashMap::from([("neck_01".to_owned(), 0)]);
+        let make = |x, y, w| RigVertex {
+            position: [x, y, 0.],
+            normal: [0., 0., 1.],
+            uv: [0., 0.],
+            influences: vec![(0, w), (1, 1. - w)],
+        };
+        let mut vertices = vec![
+            make(0., 0., 0.8), make(1., 0., 0.8), make(0., 1., 0.8),
+            make(0., 0., 0.7), make(1., 0., 0.7), make(0., -1., 0.7),
+        ];
+        let mut draws = [
+            RigDraw { key: (0, 0, 0), indices: vec![0, 1, 2] },
+            RigDraw { key: (1, 0, 0), indices: vec![4, 3, 5] },
+        ];
+        match_neck_boundaries(&names, &mut vertices, &draws);
+        assert_eq!(vertices[0].influences, vertices[3].influences);
+        assert_eq!(vertices[1].influences, vertices[4].influences);
+        assert_eq!(vertices[5].influences[0].1, 0.7);
+        draws[0].indices.extend([1, 0, 2]);
+        vertices[3] = make(0., 0., 0.6);
+        match_neck_boundaries(&names, &mut vertices, &draws);
+        assert_eq!(vertices[3].influences[0].1, 0.6);
+    }
 
     fn one_triangle_character() -> Vec<u8> {
         let bone = |name: &str, parent: i64, y: f64| json!({"Name": name, "ParentIndex": parent, "Transform": {"Translation": {"X": 0.0, "Y": y, "Z": 10.0}}});

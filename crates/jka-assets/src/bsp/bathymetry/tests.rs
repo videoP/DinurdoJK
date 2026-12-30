@@ -805,3 +805,21 @@ fn water_volume_shaders_keep_brush_and_top_plane_sheets_only() {
     // 0/1 are on a water brush, 4 lies on its top plane; seph_surf (2) floats above it.
     assert_eq!(volume.into_iter().collect::<Vec<_>>(), vec![0, 1, 4]);
 }
+
+#[test]
+fn shore_bands_with_a_mask_match_the_whole_raster() {
+    let geometry=Geometry {
+        solids:vec![box_solid([-100.,-100.,-100.],[100.,100.,5.]),box_solid([7.5,-100.,-100.],[100.,100.,15.])],
+        triangles:vec![],liquids:vec![],
+    };
+    let (origin,size,footprint)=([-20.,-20.],[37,41],rectangle([-100.,-100.],[100.,100.]));
+    let whole=geometry.upstream_shore_heights(origin,size,1.,10.,&footprint,true).unwrap();
+    for (band,rows) in whole.chunks(SHORE_BAND_ROWS*size[0]).enumerate() {
+        let wanted:Vec<bool>=(0..rows.len()).map(|i|i%3==0).collect();
+        let mut out=vec![f32::NAN;rows.len()];
+        geometry.shore_band(origin,size,1.,10.,&footprint,true,band,Some(&wanted),&mut out);
+        for ((got,full),wanted) in out.iter().zip(rows).zip(wanted) {
+            assert!(if wanted {got.to_bits()==full.to_bits()} else {got.is_nan()});
+        }
+    }
+}

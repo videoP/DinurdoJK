@@ -46,7 +46,12 @@ float4 river_eye_water_at(float3 eye) {
         let d = river_vertex_height(float2(lo.x, hi.y), eye);
         top = c * (1.0 - fraction.y) + d * (fraction.y - fraction.x) + a * fraction.x;
     }
-    return float4(top, bed, djk_select(0.0, 1.0, eye.z < top), 0.0);
+    // w: the lens crosses the surface, so the waterline is in view (river_view.up.w 2).
+    let per = river_view.forward.w * RIVER_CM_PER_UNIT;
+    let reach = per * (abs(river_view.forward.z) + abs(river_view.right.z) / river_view.distortion.x
+        + abs(river_view.up.z) / (river_view.distortion.x * river_view.distortion.y)) * 1.1 + 1.0;
+    let crossing = river_view.up.w > 1.5 && authored.underwater_depth.z <= 0.5 && abs(eye.z - top) < reach;
+    return float4(top, bed, djk_select(0.0, 1.0, eye.z < top), djk_select(0.0, 1.0, crossing));
 }
 
 // A single invocation per live body. The renderer clears the shared draw
@@ -66,7 +71,7 @@ uint djk_length_river_eye_result() { uint n, stride; river_eye_result.GetDimensi
 void classify_river_eye() {
     let result = river_eye_water_at(river_view.eye.xyz);
     river_eye_result[0] = result;
-    if (result.z > 0.5) {
+    if (result.z > 0.5 || result.w > 0.5) {
         river_submerged_args[0] = 3u;
         river_submerged_args[1] = 1u;
     }
@@ -157,7 +162,7 @@ RiverSubmergedOut vs_submerged(uint index : SV_VulkanVertexID) {
     let xy = float2(float((index << 1u) & 2u), float(index & 2u));
     djk_out.clip = float4(xy * 2.0 - 1.0, 0.0, 1.0);
     djk_out.eye_water = river_eye_cached;
-    if (djk_out.eye_water.z < 0.5) { djk_out.clip = float4(2.0, 2.0, 0.0, 1.0); }
+    if (djk_out.eye_water.z < 0.5 && djk_out.eye_water.w < 0.5) { djk_out.clip = float4(2.0, 2.0, 0.0, 1.0); }
     return djk_out;
 }
 
@@ -245,9 +250,19 @@ float4 river_tidewater_view(float3 ambient, float2 uv, float2 size, float eye_de
 
 [shader("fragment")]
 float4 fs_submerged(RiverSubmergedOut input) : SV_Target0 {
-    if (input.eye_water.z < 0.5) { discard; }
     let size = float2(textureDimensions(scene_depth));
-    let uv = input.clip.xy / size;
+    var uv = input.clip.xy / size;
+    // Pixels below the waterline: where the near plane crosses the level surface over the eye.
+    let below_cm = input.eye_water.x - river_view.eye.z
+        - river_view.forward.w * RIVER_CM_PER_UNIT * river_underwater_ray(uv).z;
+    let slope = float2(ddx(below_cm), ddy(below_cm));
+    if (input.eye_water.z < 0.5 && input.eye_water.w < 0.5) { discard; }
+    let crossing = input.eye_water.w > 0.5;
+    let below = djk_select(1e4, below_cm / max(length(slope), 1e-9), crossing);
+    let line_px = abs(below);
+    if (line_px < TW_MENISCUS_BAND) {
+        uv += slope / max(length(slope), 1e-9) * sign(below) * twMeniscusBend(line_px, TW_MENISCUS_BAND) / size;
+    }
     let scene = textureLoad(scene_color, int2(input.clip.xy), 0);
     let eye_depth = max(input.eye_water.x - river_view.eye.z, 0.0);
     if (authored.underwater_depth.z > 0.5) {
@@ -258,8 +273,13 @@ float4 fs_submerged(RiverSubmergedOut input) : SV_Target0 {
         return float4(lerp(medium, medium * 0.88 + authored.underwater.rgb * 0.12, near_surface), scene.a);
     }
     let ambient = river_tidewater_ambient();
-    let here = river_tidewater_view(ambient, uv, size, eye_depth * 0.01);
-    let strength = river_view.tidewater_absorption.w * here.w;
+    var here = river_tidewater_view(ambient, uv, size, eye_depth * 0.01);
+    if (below <= 0.0) { here = float4(textureSampleLevel(scene_color, normal_sampler, uv, 0.0).rgb, 0.0); }
+    if (line_px < TW_MENISCUS_BAND) {
+        here.rgb = twMeniscusLine(here.rgb, line_px, TW_MENISCUS_BAND, ambient / (RIVER_PI * 0.9), river_view.sun_illuminance.rgb);
+    }
+    // No shimmer over the waterline: its taps would cross it.
+    let strength = river_view.tidewater_absorption.w * here.w * djk_select(1.0, saturate(line_px / 64.0 - 0.25), crossing);
     if (strength <= 0.0) { return float4(here.rgb, scene.a); }
     // The shimmer (ocean/water_medium.slang). The taps look through the water directly instead of reading a small
     // copy of the finished picture.

@@ -468,7 +468,7 @@ impl GameSession {
         } else {
             rendering_third_person(third_person, first_person_lightsaber, sample.policy)
         };
-        let ghoul2_view = if let Some(view) = self.studio_presentation_view {
+        let mut ghoul2_view = if let Some(view) = self.studio_presentation_view {
             Some(view)
         } else if self.app_camera_view {
             ghoul2_view
@@ -505,6 +505,9 @@ impl GameSession {
         } else {
             None
         };
+        if let Some(view) = &mut ghoul2_view {
+            view.in_surface_water |= river_contact.is_some_and(|water| water.camera);
+        }
         let mut in_lava = false;
         if reactions {
             // The foot probe of a thick fluid says which fluid it is.
@@ -1168,7 +1171,6 @@ impl GameSession {
                 .filter(|&id| sound.voice_active(id))
                 .collect::<std::collections::HashSet<_>>()
         }).unwrap_or_default();
-        self.player_presenter.set_breath_talking(talking);
         let player_present_started = Instant::now();
         if !self.studio_camera_active {
             // Normal demo fake-follow can use the same Ghoul2 surface-only FPLS
@@ -1191,6 +1193,13 @@ impl GameSession {
                 )
             }
         });
+        let hidden_demo_entity = hidden_demo_client.and_then(|client| u16::try_from(client).ok());
+        let first_person = if sample_owns_camera && !sample_third_person {
+            followed_entity_num
+        } else {
+            hidden_demo_entity
+        };
+        self.player_presenter.set_breath_context(talking, first_person);
         let (blur, last) = self.speed_blur;
         let step = target_server_time.saturating_sub(last).clamp(0, 150) as f32 / 150.0;
         let speeding = followed_entity.as_ref().filter(|_| sample_owns_camera)
@@ -1207,7 +1216,7 @@ impl GameSession {
                 &self.siege_classes,
                 target_server_time,
                 followed_entity_num,
-                hidden_demo_client.and_then(|client| u16::try_from(client).ok()),
+                hidden_demo_entity,
                 ghoul2_view,
                 self.forced_player_models.as_ref(),
             ),
@@ -1289,13 +1298,13 @@ impl GameSession {
             player_present_started.elapsed().as_secs_f64() * 1000.0;
         // EternalJK keeps the local Ghoul2 instance active for first-person
         // saber/melee so the attached hilt and blade bolts keep presenting,
-        // and cg_fpls mode 1 hides only head/hoses, keeping hands and arms.
+        // and cg_fpls picks which body surfaces stay (`fpls_surface_hidden`).
         // Other weapons use the separate CG_AddViewWeapon viewmodel path.
         const WP_MELEE: i32 = 2;
         const WP_SABER: i32 = 3;
         // FPLS also applies when following a saber player: in spectator
-        // first-person mode it hides the head/hoses while keeping posed arms,
-        // hands and saber. With cg_fpls 0 the camera is third person instead.
+        // first-person mode it hides the same surfaces and keeps the saber.
+        // With cg_fpls 0 the camera is third person instead.
         let first_person_saber = !self.fishing_active && sample_owns_camera
             && !sample_third_person
             && first_person_lightsaber
@@ -1908,6 +1917,19 @@ impl GameSession {
         // OpenJK assigns cg.time from the CGame frame's serverTime. Keep the
         // successful frame time for jaPRO asynchronous commands such as `/do`.
         self.cgame_time = target_server_time;
+        // TaystJK CG_Player replaces cg.refdef.vieworg with the head bolt under
+        // cg_fpls 1 and 2, dropping the step, landing and bob offsets already in it.
+        // Studio shots keep their authored camera.
+        let mut sample = sample;
+        self.fpls_view = self.player_presenter.take_fpls_view_origin()
+            .filter(|_| !self.studio_camera_active)
+            .map(|(number, eye)| (number, scene::render_position(eye)));
+        if let Some((number, eye)) = self.fpls_view {
+            self.view_offset_z = 0.0;
+            if first_person_saber && followed_entity_num == Some(number) {
+                sample.eye_position = eye;
+            }
+        }
         Ok((
             if completed {
                 DemoAdvance::Completed

@@ -4,6 +4,7 @@ use crate::scene::{
     PipelineKey, PreparedMap, PreparedPortalDrawPlan, PreparedPortalGeometry,
     PreparedPortalMergedVariant, PreparedPortalPlanBatchRef, Range, Visibility,
 };
+use rayon::prelude::*;
 
 pub(in crate::scene) fn pvs_signature(vis: &Visibility, target_clusters: &[usize]) -> Vec<u64> {
     vis.pvs_signature(target_clusters)
@@ -177,6 +178,7 @@ pub fn draw_batches_share_state(a: &DrawBatch, b: &DrawBatch) -> bool {
         && a.acid_slime == b.acid_slime
         && a.thermal_lava == b.thermal_lava
         && a.weather_ground_overlay == b.weather_ground_overlay
+        && a.seabed == b.seabed
         && a.pipeline == b.pipeline
         && a.foliage_wind == b.foliage_wind
         && a.texture == b.texture
@@ -229,6 +231,200 @@ pub fn draw_batches_share_state(a: &DrawBatch, b: &DrawBatch) -> bool {
         && a.skybox == b.skybox
 }
 
+/// Numbers distinct values in first-seen order. The values stay with the caller,
+/// which compares candidates by id, so no key is ever cloned.
+#[derive(Default)]
+struct Interner {
+    newest: HashMap<u64, u32, std::hash::BuildHasherDefault<FoldHasher>>,
+    /// Previous id with the same hash, or `u32::MAX`.
+    older: Vec<u32>,
+}
+
+impl Interner {
+    fn find(&self, hash: u64, same: impl Fn(usize) -> bool) -> Option<usize> {
+        let mut id = self.newest.get(&hash).copied().unwrap_or(u32::MAX);
+        while id != u32::MAX {
+            if same(id as usize) {
+                return Some(id as usize);
+            }
+            id = self.older[id as usize];
+        }
+        None
+    }
+
+    /// Give the next id to a value `find` did not know.
+    fn push(&mut self, hash: u64) {
+        let id = self.older.len() as u32;
+        self.older.push(self.newest.insert(hash, id).unwrap_or(u32::MAX));
+    }
+}
+
+fn fold_hash<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = FoldHasher::default();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Draw lists of the 64 clusters covered by one PVS word.
+struct PlanWord {
+    /// One range of `refs` per cluster.
+    clusters: Vec<Range<usize>>,
+    refs: Vec<PreparedPortalPlanBatchRef>,
+    /// Recipes not known yet: slot in `refs`, hash, range of `members`.
+    unresolved: Vec<(usize, u64, Range<usize>)>,
+    members: Vec<usize>,
+    known_hits: usize,
+}
+
+struct PlanScratch {
+    visible: Vec<Vec<u32>>,
+    members_by_owner: Vec<Vec<usize>>,
+    slots: Vec<PlanSlot>,
+}
+
+#[derive(Clone, Copy)]
+enum PlanSlot {
+    Base(usize),
+    Owner(usize),
+}
+
+impl PlanScratch {
+    fn new(owners: usize) -> Self {
+        Self {
+            visible: vec![Vec::new(); 64],
+            members_by_owner: vec![Vec::new(); owners],
+            slots: Vec::new(),
+        }
+    }
+}
+
+fn group_plan_word(
+    word: usize,
+    cluster_count: usize,
+    full: &[DrawBatch],
+    owners: &[Option<usize>],
+    variant_members: &[Vec<usize>],
+    variant_lookup: &Interner,
+    scratch: &mut PlanScratch,
+) -> PlanWord {
+    let clusters = (cluster_count - word * 64).min(64);
+    let in_range = u64::MAX >> (64 - clusters);
+    // Pieces visible from each cluster, ascending by piece index (the order the
+    // grouping below must see them in).
+    for list in &mut scratch.visible {
+        list.clear();
+    }
+    for (index, piece) in full.iter().enumerate() {
+        let mut bits = in_range
+            & if piece.pvs_signature.is_empty() {
+                u64::MAX
+            } else {
+                piece.pvs_signature.get(word).copied().unwrap_or(0)
+            };
+        while bits != 0 {
+            scratch.visible[bits.trailing_zeros() as usize].push(index as u32);
+            bits &= bits - 1;
+        }
+    }
+
+    let mut out = PlanWord {
+        clusters: Vec::with_capacity(clusters),
+        refs: Vec::new(),
+        unresolved: Vec::new(),
+        members: Vec::new(),
+        known_hits: 0,
+    };
+    let PlanScratch { visible, members_by_owner, slots } = scratch;
+    for visible in &visible[..clusters] {
+        // Pieces are in MINIMAL submission order, so first-touch order of each
+        // owner reproduces MINIMAL's draw order exactly.
+        slots.clear();
+        for &index in visible {
+            let index = index as usize;
+            match owners[index] {
+                Some(owner) if auto4_collapsible(&full[index]) => {
+                    let list = &mut members_by_owner[owner];
+                    if list.is_empty() {
+                        slots.push(PlanSlot::Owner(owner));
+                    }
+                    list.push(index);
+                }
+                _ => slots.push(PlanSlot::Base(index)),
+            }
+        }
+        let first = out.refs.len();
+        for &slot in slots.iter() {
+            let owner = match slot {
+                PlanSlot::Base(index) => {
+                    out.refs.push(PreparedPortalPlanBatchRef::Base(index));
+                    continue;
+                }
+                PlanSlot::Owner(owner) => owner,
+            };
+            let members = &mut members_by_owner[owner];
+            if let [only] = members[..] {
+                out.refs.push(PreparedPortalPlanBatchRef::Base(only));
+            } else {
+                let hash = fold_hash(&members[..]);
+                if let Some(id) = variant_lookup.find(hash, |id| variant_members[id] == *members) {
+                    out.known_hits += 1;
+                    out.refs.push(PreparedPortalPlanBatchRef::Merged(id));
+                } else {
+                    let start = out.members.len();
+                    out.members.extend_from_slice(members);
+                    out.unresolved.push((out.refs.len(), hash, start..out.members.len()));
+                    // Replaced with its number before anyone reads it.
+                    out.refs.push(PreparedPortalPlanBatchRef::Merged(usize::MAX));
+                }
+            }
+            members.clear();
+        }
+        out.clusters.push(first..out.refs.len());
+    }
+    out
+}
+
+struct RecipeDetails {
+    ranges: Vec<(u32, u32)>,
+    ranges_hash: u64,
+    contiguous: bool,
+    index_count: usize,
+    area_signature: [u64; 4],
+    area_mixed: bool,
+    bounds: ([f32; 3], [f32; 3]),
+}
+
+impl RecipeDetails {
+    fn of(members: &[usize], full: &[DrawBatch], bounds: &[([f32; 3], [f32; 3])]) -> Self {
+        let ranges = members
+            .iter()
+            .map(|&member| (full[member].vertices.start, full[member].vertices.end))
+            .collect::<Vec<_>>();
+        let first_area = full[members[0]].area_signature;
+        let mut area_signature = [0_u64; 4];
+        let mut area_mixed = false;
+        let mut merged = bounds[members[0]];
+        for &member in members {
+            let signature = full[member].area_signature;
+            area_mixed |= signature != first_area;
+            for (word, value) in area_signature.iter_mut().zip(signature) {
+                *word |= value;
+            }
+            merged = auto4_union_bounds(merged.0, merged.1, bounds[member].0, bounds[member].1);
+        }
+        Self {
+            ranges_hash: fold_hash(&ranges[..]),
+            contiguous: ranges.windows(2).all(|pair| pair[0].1 == pair[1].0),
+            index_count: ranges.iter().map(|&(start, end)| end.saturating_sub(start) as usize).sum(),
+            ranges,
+            area_signature,
+            area_mixed,
+            bounds: merged,
+        }
+    }
+}
+
 /// Build AUTO 4's immutable cluster -> draw-recipe table while the map is still
 /// on the CPU preparation path. For each camera cluster the exact PVS-visible
 /// FULL pieces are regrouped under the MINIMAL batch that owns them, so a warm
@@ -250,164 +446,133 @@ where
         return PreparedPortalDrawPlan::default();
     }
 
-    #[derive(Clone, Copy)]
-    enum Slot {
-        Base(usize),
-        Owner(usize),
-    }
-
     let owners = auto4_piece_owners(coarse, full);
     let bounds = full
-        .iter()
-        .map(|piece| auto4_source_bounds(piece, vertices))
+        .par_iter()
+        .map(|piece| {
+            crate::thread_activity::label_rayon_worker();
+            auto4_source_bounds(piece, vertices)
+        })
         .collect::<Vec<_>>();
-    let piece_len = |index: usize| {
-        full[index]
-            .vertices
-            .end
-            .saturating_sub(full[index].vertices.start) as usize
-    };
 
-    // Pieces visible from each cluster, ascending by piece index (the order the
-    // per-cluster loop must see them in). Built by walking each piece's set bits
-    // once instead of testing every piece against every cluster.
-    let mut visible_pieces = vec![Vec::<u32>::new(); cluster_count];
-    for (index, piece) in full.iter().enumerate() {
-        let index = index as u32;
-        if piece.pvs_signature.is_empty() {
-            for list in &mut visible_pieces {
-                list.push(index);
-            }
-            continue;
-        }
-        for (word_index, &word) in piece.pvs_signature.iter().enumerate() {
-            let mut bits = word;
-            while bits != 0 {
-                let cluster = word_index * 64 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                if let Some(list) = visible_pieces.get_mut(cluster) {
-                    list.push(index);
-                }
-            }
-        }
-    }
-
-    type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FoldHasher>>;
-    let mut members_by_owner = vec![Vec::<usize>::new(); coarse.len()];
-    let mut slots = Vec::<Slot>::new();
-    let mut variants = Vec::<PreparedPortalMergedVariant>::new();
-    let mut variant_lookup = FastMap::<Vec<usize>, usize>::default();
-    let mut geometries = Vec::<PreparedPortalGeometry>::new();
-    let mut geometry_lookup = FastMap::<Vec<(u32, u32)>, usize>::default();
+    let mut variant_members = Vec::<Vec<usize>>::new();
+    let mut variant_lookup = Interner::default();
     let mut plans = Vec::<Vec<PreparedPortalPlanBatchRef>>::new();
-    let mut plan_lookup = FastMap::<Vec<PreparedPortalPlanBatchRef>, usize>::default();
+    let mut plan_lookup = Interner::default();
     let mut plan_by_cluster = Vec::with_capacity(cluster_count);
-    let mut packed_index_count = 0usize;
     let mut reused_variant_hits = 0usize;
     let mut reused_plan_hits = 0usize;
     // Keep loading-screen traffic bounded on maps with hundreds/thousands of
     // clusters while still providing smooth enough progress feedback.
     let progress_stride = cluster_count.div_ceil(128).max(1);
 
-    for cluster in 0..cluster_count {
-        // Pieces are in MINIMAL submission order, so first-touch order of each
-        // owner reproduces MINIMAL's draw order exactly.
-        slots.clear();
-        for &visible_index in &visible_pieces[cluster] {
-            let index = visible_index as usize;
-            let piece = &full[index];
-            match owners[index] {
-                Some(owner) if auto4_collapsible(piece) => {
-                    let list = &mut members_by_owner[owner];
-                    if list.is_empty() {
-                        slots.push(Slot::Owner(owner));
-                    }
-                    list.push(index);
+    // Grouping, hashing and lookups of already known lists run on rayon, one
+    // PVS word (64 clusters) per task. New recipes and plans get their numbers
+    // afterwards in cluster order, so the result never depends on scheduling.
+    // Working a few words at a time bounds the memory held by unmerged lists.
+    const WORDS_PER_ROUND: usize = 32;
+    let words = cluster_count.div_ceil(64);
+    for first_word in (0..words).step_by(WORDS_PER_ROUND) {
+        let round = first_word..(first_word + WORDS_PER_ROUND).min(words);
+        let mut grouped = round
+            .into_par_iter()
+            .map_init(
+                || PlanScratch::new(coarse.len()),
+                |scratch, word| {
+                    crate::thread_activity::label_rayon_worker();
+                    group_plan_word(
+                        word, cluster_count, full, &owners, &variant_members, &variant_lookup, scratch,
+                    )
+                },
+            )
+            .collect::<Vec<_>>();
+
+        for group in &mut grouped {
+            reused_variant_hits += group.known_hits;
+            for (slot, hash, range) in std::mem::take(&mut group.unresolved) {
+                let members = &group.members[range];
+                let known = variant_lookup.find(hash, |id| variant_members[id] == members);
+                let variant = known.unwrap_or(variant_members.len());
+                if known.is_some() {
+                    reused_variant_hits += 1;
+                } else {
+                    variant_members.push(members.to_vec());
+                    variant_lookup.push(hash);
                 }
-                _ => slots.push(Slot::Base(index)),
+                group.refs[slot] = PreparedPortalPlanBatchRef::Merged(variant);
             }
         }
 
-        let mut refs = Vec::with_capacity(slots.len());
-        for &slot in &slots {
-            let owner = match slot {
-                Slot::Base(index) => {
-                    refs.push(PreparedPortalPlanBatchRef::Base(index));
-                    continue;
+        let looked_up = grouped
+            .par_iter()
+            .map(|group| {
+                group
+                    .clusters
+                    .iter()
+                    .map(|range| {
+                        let refs = &group.refs[range.clone()];
+                        let hash = fold_hash(refs);
+                        (hash, plan_lookup.find(hash, |id| plans[id] == refs))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        for (group, looked_up) in grouped.iter().zip(looked_up) {
+            for (range, (hash, known)) in group.clusters.iter().zip(looked_up) {
+                let refs = &group.refs[range.clone()];
+                let known = known.or_else(|| plan_lookup.find(hash, |id| plans[id] == refs));
+                plan_by_cluster.push(known.unwrap_or(plans.len()));
+                if known.is_some() {
+                    reused_plan_hits += 1;
+                } else {
+                    plans.push(refs.to_vec());
+                    plan_lookup.push(hash);
                 }
-                Slot::Owner(owner) => owner,
-            };
-            let members = std::mem::take(&mut members_by_owner[owner]);
-            if members.len() == 1 {
-                refs.push(PreparedPortalPlanBatchRef::Base(members[0]));
-                continue;
+                let completed = plan_by_cluster.len();
+                if completed == cluster_count || completed % progress_stride == 0 {
+                    progress(u32::try_from(completed).unwrap_or(u32::MAX));
+                }
             }
-            if let Some(&variant) = variant_lookup.get(&members) {
-                reused_variant_hits += 1;
-                refs.push(PreparedPortalPlanBatchRef::Merged(variant));
-                continue;
-            }
-            let ranges = members
-                .iter()
-                .map(|&member| (full[member].vertices.start, full[member].vertices.end))
-                .collect::<Vec<_>>();
-            let geometry = *geometry_lookup.entry(ranges).or_insert_with(|| {
-                let contiguous = members
-                    .windows(2)
-                    .all(|pair| full[pair[0]].vertices.end == full[pair[1]].vertices.start);
-                if !contiguous {
-                    packed_index_count += members
-                        .iter()
-                        .map(|&member| piece_len(member))
-                        .sum::<usize>();
+        }
+    }
+
+    // Everything else about a recipe depends only on its own member list.
+    let details = variant_members
+        .par_iter()
+        .map(|members| {
+            crate::thread_activity::label_rayon_worker();
+            RecipeDetails::of(members, full, &bounds)
+        })
+        .collect::<Vec<_>>();
+    let mut variants = Vec::<PreparedPortalMergedVariant>::with_capacity(variant_members.len());
+    let mut geometries = Vec::<PreparedPortalGeometry>::new();
+    let mut geometry_ranges = Vec::<Vec<(u32, u32)>>::new();
+    let mut geometry_lookup = Interner::default();
+    let mut packed_index_count = 0usize;
+    for (members, details) in variant_members.into_iter().zip(details) {
+        let geometry = geometry_lookup
+            .find(details.ranges_hash, |id| geometry_ranges[id] == details.ranges)
+            .unwrap_or_else(|| {
+                if !details.contiguous {
+                    packed_index_count += details.index_count;
                 }
                 geometries.push(PreparedPortalGeometry {
                     members: members.clone(),
-                    contiguous,
+                    contiguous: details.contiguous,
                 });
+                geometry_ranges.push(details.ranges);
+                geometry_lookup.push(details.ranges_hash);
                 geometries.len() - 1
             });
-            let first_area = full[members[0]].area_signature;
-            let mut area_signature = [0_u64; 4];
-            let mut area_mixed = false;
-            let (mut bounds_min, mut bounds_max) = bounds[members[0]];
-            for &member in &members {
-                let signature = full[member].area_signature;
-                area_mixed |= signature != first_area;
-                for (word, value) in area_signature.iter_mut().zip(signature) {
-                    *word |= value;
-                }
-                (bounds_min, bounds_max) =
-                    auto4_union_bounds(bounds_min, bounds_max, bounds[member].0, bounds[member].1);
-            }
-            let variant = variants.len();
-            variants.push(PreparedPortalMergedVariant {
-                representative: members[0],
-                members: members.clone(),
-                geometry,
-                area_signature,
-                area_mixed,
-                bounds_min,
-                bounds_max,
-            });
-            variant_lookup.insert(members, variant);
-            refs.push(PreparedPortalPlanBatchRef::Merged(variant));
-        }
-
-        let plan_id = if let Some(&plan_id) = plan_lookup.get(&refs) {
-            reused_plan_hits += 1;
-            plan_id
-        } else {
-            plans.push(refs.clone());
-            plan_lookup.insert(refs, plans.len() - 1);
-            plans.len() - 1
-        };
-        plan_by_cluster.push(plan_id);
-
-        let completed = cluster + 1;
-        if completed == cluster_count || completed % progress_stride == 0 {
-            progress(u32::try_from(completed).unwrap_or(u32::MAX));
-        }
+        variants.push(PreparedPortalMergedVariant {
+            representative: members[0],
+            members,
+            geometry,
+            area_signature: details.area_signature,
+            area_mixed: details.area_mixed,
+            bounds_min: details.bounds.0,
+            bounds_max: details.bounds.1,
+        });
     }
 
     PreparedPortalDrawPlan {

@@ -964,6 +964,8 @@ impl App {
             halation: self.video.halation,
             ssao: self.video.ssao,
             ao_fields: self.video.ao_fields,
+            ao_models: self.video.ao_models,
+            ao_half_res: self.video.ao_half_res,
             character_shadow_map_size: self.video.character_shadow_map_size,
             character_shadow_softness: self.video.character_shadow_softness,
             character_shadow_max_tiles: self.video.character_shadow_max_tiles,
@@ -973,7 +975,6 @@ impl App {
             static_bsp_ao: self.video.static_bsp_ao,
             static_bsp_ao_texel: self.video.static_bsp_ao_texel,
             static_bsp_ao_samples: self.video.static_bsp_ao_samples,
-            static_bsp_ao_strength: self.video.static_bsp_ao_strength,
             static_bsp_ao_range: self.video.static_bsp_ao_range,
             static_bsp_ao_current_cell: self.video.static_bsp_ao_current_cell,
             fxaa: self.video.fxaa,
@@ -1043,6 +1044,7 @@ impl App {
             cloud_thickness: self.video.cloud_thickness,
             weather_wind,
             wind_visuals,
+            wind_debris: self.video.wind_visuals,
             cloud_shadows: self.video.cloud_shadows,
             cloud_render_resolution: self.video.cloud_render_resolution,
             cloud_temporal: self.video.cloud_temporal,
@@ -1073,6 +1075,9 @@ impl App {
             legacy_space_dust_count: legacy_atmosphere.space_dust_count,
             legacy_weather_frozen: legacy_atmosphere.frozen,
             legacy_acid_rain: self.world_effects.acid_rain_strength(),
+            rain_weather_light: self.video.rain_weather_light,
+            rain_light_grid: self.video.rain_light_grid,
+            rain_streaks: self.video.rain_streaks,
             rain_fog: self.video.rain_fog,
             acid_rain_fog: self.video.acid_rain_fog,
             acid_rain_fumes: self.video.acid_rain_fumes,
@@ -1548,8 +1553,8 @@ impl App {
                 self.mark_config_dirty();
             }
             ui::VIDEO_ROW_AMBIENT_OCCLUSION => {
-                let index = match self.video.ambient_occlusion_mode() { 1 | 2 => 1, 3 => 2, _ => 0 };
-                self.video.set_ambient_occlusion_mode([0, 2, 3][(index + direction).rem_euclid(3) as usize]);
+                let index = match self.video.ambient_occlusion_mode() { 0 => 0, 1 | 2 => 1, mode => i32::from(mode) - 1 };
+                self.video.set_ambient_occlusion_mode([0, 2, 3, 4, 5, 6][(index + direction).rem_euclid(6) as usize]);
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
@@ -1951,17 +1956,6 @@ impl App {
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
-            ui::VIDEO_ROW_BAKED_AO_STRENGTH => {
-                const VALUES: [u32; 4] = [25, 50, 75, 100];
-                let current = VALUES
-                    .iter()
-                    .position(|&v| v == self.video.static_bsp_ao_strength)
-                    .unwrap_or(2) as i32;
-                self.video.static_bsp_ao_strength =
-                    VALUES[(current + direction).rem_euclid(VALUES.len() as i32) as usize];
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
             ui::VIDEO_ROW_BAKED_AO_RANGE => {
                 const VALUES: [u32; 4] = [50, 100, 150, 200];
                 let current = VALUES
@@ -2091,11 +2085,7 @@ impl App {
         // Prepare settings before enabling: this also switches the simulation
         // when both backends happen to already have GPU resources.
         self.commit_ocean_settings();
-        if !enabled || self.applied_ocean {
-            self.render_command(RenderCommand::SetOceanEnabled(enabled));
-        } else {
-            self.console_status = "OCEAN: PRESS APPLY VIDEO SETTINGS TO ENABLE PROMOTION".into();
-        }
+        self.render_command(RenderCommand::SetOceanEnabled(enabled));
     }
 
     /// Brings loaded or edited ocean settings to their effective form: shared
@@ -2481,21 +2471,14 @@ impl App {
                     session.ocean_interaction_enabled = self.video.ocean
                 && self.video.ocean_settings.interaction && self.video.water_wake == 2;
                 }
-                // OFF releases the FFT resources immediately. If the current
-                // world already carries its promoted ocean clipmap, ON can also
-                // be restored live without rebuilding the renderer.
-                if !self.video.ocean || self.applied_ocean {
-                    self.render_command(RenderCommand::SetOceanEnabled(self.video.ocean));
-                }
+                // OFF releases the FFT resources immediately. For ON, `sync_ocean`
+                // has the pools built if this world was loaded without them.
+                self.render_command(RenderCommand::SetOceanEnabled(self.video.ocean));
                 self.mark_config_dirty();
-                self.console_status = if self.video.ocean && !self.applied_ocean {
-                    "SIMULATED OCEAN: ON (PRESS APPLY VIDEO SETTINGS OR RUN VID_RESTART)".into()
-                } else {
-                    format!(
-                        "SIMULATED OCEAN: {} (APPLIED LIVE)",
-                        if self.video.ocean { "ON" } else { "OFF" }
-                    )
-                };
+                self.console_status = format!(
+                    "SIMULATED OCEAN: {} (APPLIED LIVE)",
+                    if self.video.ocean { "ON" } else { "OFF" }
+                );
             }
             ui::ENV_ROW_CLOUD_TUNING => {
                 self.cloud_tuning_open = true;

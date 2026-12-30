@@ -338,6 +338,8 @@ pub struct SurfaceMaterial {
     pub thermal_lava: bool,
     /// Authored surfaceparm slime or compiled CONTENTS_SLIME.
     pub acid_slime: bool,
+    /// Set on the copy the world packs for a shader with ground on the ocean's bed (`scene::seabed`).
+    pub seabed: bool,
     /// Thermal evidence, independent from ordinary JKA Dynamic Glow:
     /// 0 = none, 1 = additive/screen stage, 2 = strong authored glow stage,
     /// 3 = explicit q3map_surfacelight. Levels 1/2 are *stage-local* and
@@ -449,6 +451,7 @@ impl Default for SurfaceMaterial {
             force_sight_only: false,
             thermal_lava: false,
             acid_slime: false,
+            seabed: false,
             thermal_emission: 0,
             glass_promotion: false,
             glass_tint: [1.0; 3],
@@ -995,6 +998,8 @@ pub struct Textures {
     /// Resolve normal/RMO/roughness/metallic/height/specular companions.
     /// Map preparation clears it when r_pbr is off; emissive stays.
     pbr_companions: bool,
+    /// `describe` leaves `shader_light` to `resolve_shader_lights`.
+    defer_shader_lights: bool,
 }
 
 /// A `videoMap` texture. MP4 sources keep the original RoQ as a fallback
@@ -1114,7 +1119,14 @@ impl Textures {
             warnings: Vec::new(),
             load_stats: TextureLoadStats::default(),
             pbr_companions: true,
+            defer_shader_lights: false,
         }
+    }
+
+    /// Materials described from here on get their promoted light from
+    /// `resolve_shader_lights`, which reads all their images in parallel.
+    pub fn defer_shader_lights(&mut self) {
+        self.defer_shader_lights = true;
     }
 
     pub fn set_pbr_companions(&mut self, enabled: bool) {
@@ -2823,6 +2835,53 @@ fn cull_mode(value: &str) -> CullMode {
     }
 }
 
+/// Longest side of a model's normal and `_rmo` maps. The packs ship many at 2048, about 22 MB each with
+/// mips, and models upload them uncompressed.
+const MODEL_PBR_MAX_SIDE: u32 = 1024;
+
+/// The PBR maps of an MD3 surface, as indices into `Textures::images`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelPbrMaps {
+    pub normal: Option<usize>,
+    /// R roughness, G metalness, B occlusion.
+    pub rmo: Option<usize>,
+}
+
+/// The same maps, in the same order, as `stage_enhancements` finds for a world stage: authored first,
+/// then the companions of the base image. `None` when the image has neither.
+pub fn model_pbr_maps(
+    source: Option<&shader::Stage>,
+    base_index: usize,
+    assets: &mut AssetSearchPath,
+    textures: &mut Textures,
+) -> Option<ModelPbrMaps> {
+    let mut find = |path: Option<&String>, suffixes: &[&str]| {
+        path.and_then(|path| textures.load_optional_linear(assets, path, false))
+            .or_else(|| optional_companion(assets, textures, base_index, suffixes, None))
+    };
+    let normal = find(source.and_then(|stage| stage.normal_height_map.as_ref()), NORMAL_HEIGHT_SUFFIXES)
+        .or_else(|| find(source.and_then(|stage| stage.normal_map.as_ref()), NORMAL_SUFFIXES));
+    let rmo = find(source.and_then(|stage| stage.rmo_map.as_ref()), RMO_SUFFIXES);
+    if normal.is_none() && rmo.is_none() { return None; }
+    for index in normal.iter().chain(&rmo) {
+        drop_top_mips(&mut textures.images[*index], MODEL_PBR_MAX_SIDE);
+    }
+    Some(ModelPbrMaps { normal, rmo })
+}
+
+/// Start `image` at its first mip level that is no larger than `max_side`.
+fn drop_top_mips(image: &mut TextureData, max_side: u32) {
+    if image.rgba16f.is_some() { return; }
+    let (mut width, mut height, mut levels, mut skip) = (image.width, image.height, image.mip_level_count, 0usize);
+    while width.max(height) > max_side && levels > 1 {
+        skip += width as usize * height as usize * 4;
+        (width, height, levels) = ((width / 2).max(1), (height / 2).max(1), levels - 1);
+    }
+    if skip == 0 || skip >= image.rgba.len() { return; }
+    image.rgba = image.rgba[skip..].to_vec().into();
+    (image.width, image.height, image.mip_level_count) = (width, height, levels);
+}
+
 fn stage_enhancements(
     source: Option<&shader::Stage>,
     base_index: Option<usize>,
@@ -3084,13 +3143,62 @@ fn emissive_surface_light_stats(texture: &TextureData) -> Option<([f32; 3], f32)
     Some((color, value))
 }
 
-fn shader_stage_light_stats(stage: &MaterialStage, textures: &Textures) -> Option<([f32; 3], f32)> {
+type LightStats = Option<([f32; 3], f32)>;
+
+/// `emissive_surface_light_stats` by image index, for the images already read.
+type LightStatsByImage = std::collections::HashMap<usize, LightStats>;
+
+fn image_light_stats(index: usize, textures: &Textures, known: &LightStatsByImage) -> Option<LightStats> {
+    known.get(&index).copied()
+        .or_else(|| textures.images.get(index).map(emissive_surface_light_stats))
+}
+
+fn stage_blends_additively(stage: &MaterialStage) -> bool {
+    stage.alpha_gen != AlphaGen::LightingSpecular && matches!(
+        stage.blend,
+        Some(BlendFunc { src: BlendFactor::One, dst: BlendFactor::One })
+            | Some(BlendFunc { src: BlendFactor::SrcAlpha, dst: BlendFactor::One })
+    )
+}
+
+/// Finish the materials described since `Textures::defer_shader_lights`. The
+/// per-image averages dominate, so each distinct image is read once, in parallel.
+/// Loading policies applied since only drop mips; the averages use the base level.
+pub fn resolve_shader_lights(materials: &mut [SurfaceMaterial], textures: &mut Textures) {
+    use rayon::prelude::*;
+    textures.defer_shader_lights = false;
+    // `describe` skips sky, nodraw and stageless fog. The last has no stages.
+    let promotes = |material: &SurfaceMaterial| !material.sky && !material.hidden;
+    let images = materials.iter()
+        .filter(|material| promotes(material))
+        .flat_map(|material| &material.stages)
+        .flat_map(|stage| {
+            let own = match stage.texture {
+                StageTexture::Image(index) if stage.glow || stage_blends_additively(stage) => Some(index),
+                _ => None,
+            };
+            own.into_iter().chain(stage.enhancements.emissive_texture)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let textures = &*textures;
+    let known: LightStatsByImage = images.into_iter().collect::<Vec<_>>().into_par_iter()
+        .filter_map(|index| {
+            crate::thread_activity::label_rayon_worker();
+            Some((index, emissive_surface_light_stats(textures.images.get(index)?)))
+        })
+        .collect();
+    for material in materials.iter_mut().filter(|material| promotes(material)) {
+        material.shader_light = shader_light_promotion(&material.stages, textures, &known);
+    }
+}
+
+fn shader_stage_light_stats(stage: &MaterialStage, textures: &Textures, known: &LightStatsByImage) -> LightStats {
     let (mut color, mut value) = match stage.texture {
-        StageTexture::Image(index) => match textures.images.get(index) {
+        StageTexture::Image(index) => match image_light_stats(index, textures, known) {
             // If the image is present and analysis says it is effectively dark,
             // that is useful negative evidence. Do not turn a black additive
             // stage into a white light merely because its blend mode is additive.
-            Some(texture) => emissive_surface_light_stats(texture)?,
+            Some(stats) => stats?,
             // Missing texture data can still be promoted from authored glow/
             // additive semantics; its colour simply cannot be inferred yet.
             None => ([1.0; 3], 260.0),
@@ -3126,7 +3234,11 @@ fn shader_stage_light_stats(stage: &MaterialStage, textures: &Textures) -> Optio
     Some((color, value.clamp(48.0, 1000.0)))
 }
 
-fn shader_light_promotion(stages: &[MaterialStage], textures: &Textures) -> Option<ShaderLightPromotion> {
+fn shader_light_promotion(
+    stages: &[MaterialStage],
+    textures: &Textures,
+    known: &LightStatsByImage,
+) -> Option<ShaderLightPromotion> {
     // Per part: [value, weighted rgb] for all stages and for fixed stages.
     #[derive(Default, Clone, Copy)]
     struct Sum { value: f32, rgb: [f32; 3], bake_value: f32, bake_rgb: [f32; 3] }
@@ -3156,15 +3268,11 @@ fn shader_light_promotion(stages: &[MaterialStage], textures: &Textures) -> Opti
             && matches!(stage.alpha_gen, AlphaGen::Identity | AlphaGen::Const)
             && matches!(stage.tc_gen, TcGen::Base | TcGen::Lightmap | TcGen::Vector(..))
             && stage.tc_mods.iter().all(|m|matches!(m,TcMod::Scale(..)|TcMod::Transform(..)));
-        let additive = stage.alpha_gen != AlphaGen::LightingSpecular && matches!(
-            stage.blend,
-            Some(BlendFunc { src: BlendFactor::One, dst: BlendFactor::One })
-                | Some(BlendFunc { src: BlendFactor::SrcAlpha, dst: BlendFactor::One })
-        );
+        let additive = stage_blends_additively(stage);
         // One stage is one light: a glow stage that also blends additively is
         // counted once, in the glow+additive part (on with either toggle).
         if stage.glow || additive {
-            if let Some((color, value)) = shader_stage_light_stats(stage, textures) {
+            if let Some((color, value)) = shader_stage_light_stats(stage, textures, known) {
                 match (stage.glow, additive) {
                     (true, false) => add(0, color, value * 1.15, fixed),
                     (false, true) => add(1, color, value, fixed),
@@ -3174,11 +3282,7 @@ fn shader_light_promotion(stages: &[MaterialStage], textures: &Textures) -> Opti
         }
 
         if let Some(index) = stage.enhancements.emissive_texture {
-            if let Some((color, value)) = textures
-                .images
-                .get(index)
-                .and_then(emissive_surface_light_stats)
-            {
+            if let Some((color, value)) = image_light_stats(index, textures, known).flatten() {
                 add(3, color, value, fixed);
             }
         }
@@ -3828,8 +3932,8 @@ pub fn describe(
     // that overlap so the renderer can give q3map_surfacelight priority when the
     // authored path is enabled, while still allowing Glow/Additive/Emissive A/B
     // testing when authored area lights are switched off.
-    let shader_light = if !sky && !base_hidden {
-        shader_light_promotion(&stages, textures)
+    let shader_light = if !sky && !base_hidden && !textures.defer_shader_lights {
+        shader_light_promotion(&stages, textures, &LightStatsByImage::new())
     } else {
         None
     };
@@ -3919,6 +4023,7 @@ pub fn describe(
         // material bits. Prefer its explicit Glass declaration when present.
         thermal_lava: definition.lava,
         acid_slime: definition.slime,
+        seabed: false,
         thermal_emission: if definition.surface_light > 0.0 {
             3 // explicit authored area emitter; unlike glow, affects the whole material
         } else {
@@ -4708,7 +4813,7 @@ rgbGen const ( 0 0 0 )
             depth_test_disabled: false,
             glow: false,
         };
-        let promoted = shader_light_promotion(&[stage], &textures).expect("emissive map should promote");
+        let promoted = shader_light_promotion(&[stage], &textures, &LightStatsByImage::new()).expect("emissive map should promote");
         assert_eq!(promoted.reasons, SHADER_LIGHT_EMISSIVE_COMPANION);
         assert!(promoted.color[0] > promoted.color[1]);
     }

@@ -116,6 +116,7 @@ pub(in crate::renderer) fn upload_reflection_probes(
         sampler,
         source_count: probes.len(),
         capture_pending: probes.iter().any(|p| p.rgba.is_empty()),
+        refresh: Default::default(),
         brdf_view: crate::renderer::reflections::cubemap::create_brdf_lut(device, queue),
     }
 }

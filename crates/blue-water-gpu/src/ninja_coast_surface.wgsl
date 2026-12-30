@@ -626,7 +626,7 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     }
 #endif
     let layer = diffuse * ambient / 3.141592653589793 + direct.diffuse * sun * shadow + attrs.emissive;
-    let lit_color = layer + direct.specular * sun * shadow + vol_luminance + reflected * brdf;
+    let lit_color = layer + direct.specular * sun * shadow + vol_luminance + reflected * brdf * step(-0.5, surface.reflections.x);
     let color = mix(lit_color, ninja_wake_foam_white(lit_color), wake_foam);
     // r_ninjaCoastDebug 6..8: lit components, same fog path as the surface.
     if debug == 6u { return vec4<f32>(jka_surface_legacy_fog(apply_fog(vol_luminance,input.world),input.world),1.0); }

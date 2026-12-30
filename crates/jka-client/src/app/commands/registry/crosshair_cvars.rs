@@ -194,7 +194,7 @@ app_cvars! {
     }
 
     APP_CG_CROSSHAIRSIZESCALE {
-        runtime: CvarDef::new("cg_crosshairSizeScale", "", "0..1", "TaystJK crosshair sizing: 0 physical pixels, 1 virtual HUD units (vehicle reticles double).", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app: &App| CvarValue::String(bool_value(app.crosshair.size_scale)), |app, value| App::cvar_set_cg_crosshairsizescale(app, "cg_crosshairSizeScale", &value.to_string())).with_text_setter(App::cvar_set_cg_crosshairsizescale, None),
+        runtime: CvarDef::new("cg_crosshairSizeScale", "", "0..1", "jaPRO crosshair sizing: 0 physical pixels, 1 virtual HUD units (vehicle reticles double).", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app: &App| CvarValue::String(bool_value(app.crosshair.size_scale)), |app, value| App::cvar_set_cg_crosshairsizescale(app, "cg_crosshairSizeScale", &value.to_string())).with_text_setter(App::cvar_set_cg_crosshairsizescale, None),
         config: CvarBinding {
             load_presentation: Some(|settings, _name, value| {
                 settings.crosshair.size_scale = parse_bool(value).unwrap_or(settings.crosshair.size_scale);
@@ -215,7 +215,7 @@ app_cvars! {
     }
 
     APP_CG_DRAWVEHLEADINDICATOR {
-        runtime: CvarDef::new("cg_drawVehLeadIndicator", "", "0..1", "Draw TaystJK vehicle projectile lead indicator.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app: &App| CvarValue::String(bool_value(app.crosshair.vehicle_lead_indicator)), |app, value| App::cvar_set_cg_drawvehleadindicator(app, "cg_drawVehLeadIndicator", &value.to_string())).with_text_setter(App::cvar_set_cg_drawvehleadindicator, None),
+        runtime: CvarDef::new("cg_drawVehLeadIndicator", "", "0..1", "Draw OpenJK vehicle projectile lead indicator.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app: &App| CvarValue::String(bool_value(app.crosshair.vehicle_lead_indicator)), |app, value| App::cvar_set_cg_drawvehleadindicator(app, "cg_drawVehLeadIndicator", &value.to_string())).with_text_setter(App::cvar_set_cg_drawvehleadindicator, None),
         config: CvarBinding {
             load_presentation: Some(|settings, _name, value| {
                 settings.crosshair.vehicle_lead_indicator = parse_bool(value).unwrap_or(settings.crosshair.vehicle_lead_indicator);

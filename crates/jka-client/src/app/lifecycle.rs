@@ -474,6 +474,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::SettingsUpdatePresented(serial) => self.on_settings_update_presented(serial),
+            UserEvent::MapVisible { request_id, at } => self.on_map_visible(request_id, at),
             UserEvent::SettingsUpdateFinished(serial) => self.on_settings_update_finished(serial),
             UserEvent::RendererRestartLoadingPresented => {
                 self.retire_renderer_after_loading_screen();
@@ -767,6 +768,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.egui_repaint_requested = true;
                 self.publish_ui();
             }
+            UserEvent::OceanPrepared { map_hash, result } => self.finish_ocean_build(map_hash, result),
             UserEvent::BakedSunAutoStatus(status) => {
                 self.baked_sun_auto_status = status;
                 self.publish_ui();
@@ -1389,6 +1391,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // refresh_authored_oceans) the server's CS_SAILING_OCEANS state.
                 jka_movement::sailing_load(&map.sailing_spawns);
                 self.map_vortices = jka_movement::sailing_vortices(&map.sailing_spawns);
+                self.tornado = super::tornado::Tornado::for_map(&map.sailing_spawns);
                 self.local_vortices.clear();
                 self.send_ocean_vortices();
                 self.sailing_ocean_states = Default::default();
@@ -1397,6 +1400,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.map_collision = map.collision.clone();
                 self.map_mark_surfaces = map.mark_surfaces.clone();
                 self.map_static_models = Arc::clone(&map.static_models);
+                let stats = map.bsp_stats.as_ref();
+                self.map_inline_model_bounds = stats.map_or_else(Default::default, |s| Arc::clone(&s.inline_model_bounds));
+                self.map_inline_model_glass_faces = stats.map_or_else(Default::default, |s| Arc::clone(&s.inline_model_glass_faces));
+                self.map_inline_model_midpoints = stats.map_or_else(Default::default, |s| Arc::clone(&s.inline_model_midpoints));
                 self.map_visibility = map.visibility.clone();
                 self.map_physics_collision = map.physics_collision.clone();
                 self.physics_mesh_label = self
@@ -1493,6 +1500,7 @@ impl ApplicationHandler<UserEvent> for App {
                         map.static_models.placements.len(), map.fx_runners.len());
                 } else if self.preserve_game_state_on_next_map_upload {
                     self.preserve_game_state_on_next_map_upload = false;
+                    self.refresh_session_materials(request_id);
                 } else if self.game_session.is_some() || self.net.is_some() {
                     // Demo/network sessions already own their authoritative state.
                     // Never create a second local authority while their map uploads.
@@ -1799,7 +1807,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(timing) = self.live_join_timing.as_mut() {
                         let elapsed = timing.elapsed_ms();
                         timing.first_world_frame_ms = Some(elapsed);
-                        rverbose!(1, "[JOIN] connect -> first rendered world frame {elapsed:.1} ms ({name})");
+                        rverbose!(1, "[JOIN] connect -> first world frame after Alt+Tab {elapsed:.1} ms ({name})");
                     }
                 }
             }
@@ -1823,6 +1831,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // The renderer is the authority on what the resident world holds.
                 if let Some(built) = upload_timings.built {
                     self.applied_ocean = built.ocean && self.latest_prepare_options.ocean;
+                    self.ocean_build = Default::default();
                     self.applied_reef = built.reef;
                     self.applied_bsp_model_lod = built.bsp_model_lod;
                 }
@@ -1837,6 +1846,7 @@ impl ApplicationHandler<UserEvent> for App {
                         // still rebuild. The flag must be visible rather than
                         // falsely claiming the resident path succeeded.
                         self.coastal_debug_sent = None;
+                        self.river_debug_sent = None;
                         self.shore_source_sent = None;
                         self.promoted_oceans = upload_timings.promoted_oceans.clone();
                         rverbose!(1,
@@ -1873,6 +1883,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // The renderer clears map-relative debug geometry on every
                 // upload, including reloads whose promoted descriptors match.
                 self.coastal_debug_sent = None;
+                self.river_debug_sent = None;
                 self.shore_source_sent = None;
                 if self.promoted_oceans != upload_timings.promoted_oceans {
                     self.promoted_oceans = upload_timings.promoted_oceans.clone();
@@ -1957,11 +1968,11 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     rverbose!(
                         1,
-                        "[JOIN] connect -> first rendered world frame {elapsed:.1} ms ({name})"
+                        "[JOIN] connect -> world ready behind the loading screen {elapsed:.1} ms ({name})"
                     );
                     if crate::logging::renderer_verbose_enabled(1) {
                         self.push_console_line(format!(
-                            "^5[JOIN]^7 connect -> first rendered world frame {elapsed:.1} ms"
+                            "^5[JOIN]^7 connect -> world ready behind the loading screen {elapsed:.1} ms"
                         ));
                     }
                 }
@@ -1983,7 +1994,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.push_console_line(format!(
                         "^5[MAP LOAD]^7 {name} {:.1} ms {} | prep {:.1} | bsp {:.1} | collision {:.1} | shaders {:.1} | textures decode {:.1} | geometry {:.1} | renderer setup {:.1} | workers {}",
                         first_frame_ms,
-                        if presented { "first-frame" } else { "background-ready" },
+                        if presented { "world-ready" } else { "background-ready" },
                         timings.prepare_wall_ms,
                         timings.bsp_parse_ms,
                         timings.collision_ms,
@@ -2199,10 +2210,19 @@ impl ApplicationHandler<UserEvent> for App {
                         ));
                     }
                 }
-                self.console_status = format!("{} {name}: {:.3} seconds",
-                    if upload_timings.studio_world_reused { "RESTORED" } else { "LOADED" },
-                    first_frame_ms / 1000.0);
-                self.push_console_line(format!("^2{}", self.console_status));
+                // The loading screen still covers this frame. `MapVisible`
+                // reports the load once the player sees the map, unless nobody
+                // is watching (Alt+Tab) or nothing covers it (Studio, menu).
+                if !presented { self.map_visible_timing = None; }
+                if let Some(timing) = self.map_visible_timing.as_mut() {
+                    timing.world_ready_ms = Some(timing.started.elapsed().as_secs_f64() * 1000.0);
+                } else {
+                    self.console_status = format!("{} {name}: {:.3} seconds{}",
+                        if upload_timings.studio_world_reused { "RESTORED" } else { "LOADED" },
+                        first_frame_ms / 1000.0,
+                        if presented { "" } else { " (in the background)" });
+                    self.push_console_line(format!("^2{}", self.console_status));
+                }
                 let completed_loading = self.loading.take();
                 // Runtime shader-remap uploads go straight to the render thread
                 // and therefore finish here (there is no MapPrepared event).

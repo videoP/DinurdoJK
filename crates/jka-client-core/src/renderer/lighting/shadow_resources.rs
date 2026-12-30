@@ -108,11 +108,15 @@ pub(in crate::renderer) struct ShadowResources {
     pub(in crate::renderer) dynamic_sky_layers: u32,
     pub(in crate::renderer) live_layers_initialized: u32,
     pub(in crate::renderer) live_layers_occupied: u32,
+    pub(in crate::renderer) live_bsp_casters: [Option<super::shadow_coverage::LiveBspCasters>; SHADOW_CASCADES],
+    /// What each live layer holds, while that is only BSP casters at rest.
+    pub(in crate::renderer) live_layer_contents: [Option<(super::shadow_coverage::LiveLayerView, u64)>; SHADOW_CASCADES],
     /// One-second diagnostic counters, enabled with JKA_CSM_CACHE_DEBUG=1.
     pub(in crate::renderer) cache_debug_epoch: std::time::Instant,
     pub(in crate::renderer) cache_debug_frames: u32,
     pub(in crate::renderer) cache_debug_captures: u32,
     pub(in crate::renderer) cache_debug_sky_copies: u32,
+    pub(in crate::renderer) cache_debug_live_passes: u32,
     /// Last array slice: original BSP sun, never sampled by runtime CSM.
     pub(in crate::renderer) original_sun_cache: Option<OriginalSunShadowCache>,
     pub(in crate::renderer) _sky_texture: wgpu::Texture,
@@ -125,6 +129,7 @@ pub(in crate::renderer) struct ShadowResources {
     // neighboring heights in one instruction for a smooth shelter boundary.
     pub(in crate::renderer) _weather_fallback_texture: wgpu::Texture,
     pub(in crate::renderer) weather_height_view: wgpu::TextureView,
+    pub(in crate::renderer) rain_surface: wgpu::TextureView,
     pub(in crate::renderer) weather_sampler: wgpu::Sampler,
     /// Weather snow melt mask (group 3 binding 37), or its 1x1 fallback.
     pub(in crate::renderer) snow_melt_view: wgpu::TextureView,
@@ -139,6 +144,8 @@ pub(in crate::renderer) struct ShadowResources {
     pub(in crate::renderer) tidewater_receiver: TidewaterReceiverBinding,
     /// Reflected water light (group 3 bindings 32..=35), shared with models.
     pub(in crate::renderer) water_caustics: super::water_caustics::WaterCausticsBinding,
+    /// Promoted ocean seabed (group 3 bindings 42..=44).
+    pub(in crate::renderer) seabed: super::seabed::SeabedBinding,
     pub(in crate::renderer) caster_buffers: Vec<wgpu::Buffer>,
     pub(in crate::renderer) caster_bind_groups: Vec<wgpu::BindGroup>,
     pub(in crate::renderer) pipeline: wgpu::RenderPipeline,
@@ -322,7 +329,14 @@ impl ShadowResources {
         self.dynamic_sky_layers = 0;
         self.live_layers_initialized = 0;
         self.live_layers_occupied = 0;
+        self.forget_live_layers();
         self.original_sun_cache = None;
+    }
+
+    /// The live layers may hold another world's casters, or none: draw them again.
+    pub(in crate::renderer) fn forget_live_layers(&mut self) {
+        self.live_bsp_casters = [None; SHADOW_CASCADES];
+        self.live_layer_contents = [None; SHADOW_CASCADES];
     }
 
     pub(in crate::renderer) fn ensure_sky_snapshot(&mut self, device: &wgpu::Device) {
@@ -710,6 +724,7 @@ pub(in crate::renderer) fn create_shadow_resources(
     let forward_cloud = ForwardCloudBinding::new(device);
     let tidewater_receiver = TidewaterReceiverBinding::new(device);
     let water_caustics = super::water_caustics::WaterCausticsBinding::new(device);
+    let seabed = super::seabed::SeabedBinding::new(device);
     let receiver_bind_group = create_shadow_receiver_bind_group(
         device,
         receiver_layout,
@@ -726,6 +741,8 @@ pub(in crate::renderer) fn create_shadow_resources(
         &water_caustics,
         &snow_melt_fallback,
         &snow_melt_fallback,
+        &snow_melt_fallback,
+        &seabed,
     );
     /*let receiver_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("JKA cascaded sun shadow receiver bind group"),
@@ -784,10 +801,13 @@ pub(in crate::renderer) fn create_shadow_resources(
         dynamic_sky_layers: 0,
         live_layers_initialized: 0,
         live_layers_occupied: 0,
+        live_bsp_casters: [None; SHADOW_CASCADES],
+        live_layer_contents: [None; SHADOW_CASCADES],
         cache_debug_epoch: std::time::Instant::now(),
         cache_debug_frames: 0,
         cache_debug_captures: 0,
         cache_debug_sky_copies: 0,
+        cache_debug_live_passes: 0,
         original_sun_cache: None,
         _sky_texture: sky_texture,
         sky_array_view,
@@ -796,6 +816,7 @@ pub(in crate::renderer) fn create_shadow_resources(
         bevy_sampler,
         _weather_fallback_texture: weather_fallback_texture,
         weather_height_view,
+        rain_surface: snow_melt_fallback.clone(),
         weather_sampler,
         snow_melt_view: snow_melt_fallback.clone(),
         snow_melt_fallback,
@@ -805,6 +826,7 @@ pub(in crate::renderer) fn create_shadow_resources(
         receiver_bind_group,
         forward_cloud,
         water_caustics,
+        seabed,
         tidewater_receiver,
         caster_buffers,
         caster_bind_groups,

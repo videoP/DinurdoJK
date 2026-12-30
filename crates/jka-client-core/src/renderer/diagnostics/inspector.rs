@@ -8,14 +8,29 @@ use crate::renderer::{
     SHADOW_CASCADES,
 };
 
-#[derive(Debug, Clone, Copy)]
-pub(in crate::renderer) struct InspectorVertex {
-    pub(in crate::renderer) position: [f32; 3],
-    pub(in crate::renderer) normal: [f32; 3],
-    pub(in crate::renderer) uv: [f32; 2],
-    pub(in crate::renderer) lightmap_uv: [f32; 2],
-    /// Exactly the RGBA supplied to the BSP vertex shader, after lightstyle selection.
-    pub(in crate::renderer) color: [f32; 4],
+/// `color` is exactly the RGBA supplied to the BSP vertex shader, after lightstyle selection.
+pub(in crate::renderer) type InspectorVertex = crate::renderer::GpuVertex;
+
+/// The map's decoded triangle list as `DrawBatch::vertices` indexes it: the
+/// world, then the inline models in their compiled pose. The world part is the
+/// array the baked-light caches keep, not a copy.
+pub(in crate::renderer) struct InspectorVertices {
+    pub(in crate::renderer) world: std::sync::Arc<Vec<InspectorVertex>>,
+    pub(in crate::renderer) inline: Vec<InspectorVertex>,
+}
+
+impl InspectorVertices {
+    pub(in crate::renderer) fn len(&self) -> usize { self.world.len() + self.inline.len() }
+
+    /// `None` outside the map, or across the end of the world part: no batch spans both.
+    pub(in crate::renderer) fn get(&self, range: std::ops::Range<usize>) -> Option<&[InspectorVertex]> {
+        let world = self.world.len();
+        if range.start < world || range.end <= world {
+            self.world.get(range)
+        } else {
+            self.inline.get(range.start - world..range.end - world)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -334,7 +349,7 @@ fn pick_world_triangle(
         if start >= end || end - start < 3 {
             continue;
         }
-        for (triangle_index, triangle) in world.inspector_vertices[start..end]
+        for (triangle_index, triangle) in world.inspector_vertices.get(start..end).unwrap_or_default()
             .chunks_exact(3)
             .enumerate()
         {
@@ -388,7 +403,10 @@ fn pick_dynamic_triangle(
         if !surface.raster_visible || surface.wireframe_class == DynamicWireframeClass::Effect {
             continue;
         }
-        if surface.ghoul2_gpu.is_some() || surface.fx_gpu_sprites.is_some() {
+        // A GPU-drawn MD3 keeps its placed CPU vertices.
+        let bind_pose = surface.ghoul2_gpu.is_some()
+            && surface.geometry_source != crate::renderer::ModelGeometrySource::Md3;
+        if bind_pose || surface.fx_gpu_sprites.is_some() {
             continue;
         }
         for (triangle_index, triangle) in surface.indices.chunks_exact(3).enumerate() {
@@ -651,7 +669,7 @@ impl Renderer {
         let source = &batch.source;
         // Trace the *active/installed* world variant, not the requested cvar:
         // background PSO compilation may still be in flight. We can also
-        // predict the other mode policies without switching modes or drawing.
+        // predict the specialized program without switching modes or drawing.
         let active_variant = world.active_pipeline_variant;
         let active_mode = crate::renderer::world::programs::active_mode(active_variant);
         let mut fragment_report = vec![format!(
@@ -672,33 +690,26 @@ impl Renderer {
             batch.fragment_key.tc_gen, batch.fragment_key.alpha_func,
             batch.fragment_key.vertex_recipe.tc_mods,
         ));
-        for mode in 2..=5 {
-            let mut candidate = active_variant;
-            candidate.material_specialization = true;
-            candidate.minimal_entries = mode == 2;
-            candidate.program_mode = crate::renderer::world::programs::WorldProgramMode::from_console(mode);
-            let reasons = crate::renderer::world::programs::stage_rejection_reasons(
-                candidate, source.pipeline, batch.fragment_key, mode,
+        let candidate = crate::renderer::WorldShaderVariantKey { material_specialization: true, ..active_variant };
+        let reasons = crate::renderer::world::programs::stage_rejection_reasons(
+            candidate, source.pipeline, batch.fragment_key,
+        );
+        if reasons.is_empty() {
+            let predicted = crate::renderer::world::programs::program_key(
+                candidate, source.pipeline, batch.fragment_key,
             );
-            if reasons.is_empty() {
-                let predicted = crate::renderer::world::programs::program_key(
-                    candidate, source.pipeline, batch.fragment_key,
+            fragment_report.push(format!(
+                "SPECIALIZED MODE: ELIGIBLE -> {:?} (if installed)", predicted.program,
+            ));
+            if active_variant.material_specialization && actual_program != Some(predicted.program) {
+                fragment_report.push(
+                    "  WARNING: installed PSO does not match eligible mode; check compile/job selection or batch variant".to_owned()
                 );
-                fragment_report.push(format!(
-                    "MODE {mode}: ELIGIBLE -> {:?} (if installed)", predicted.program,
-                ));
-                if active_mode == mode && actual_program != Some(predicted.program) {
-                    fragment_report.push(
-                        "  WARNING: installed PSO does not match eligible mode; check compile/job selection or batch variant".to_owned()
-                    );
-                }
-            } else {
-                fragment_report.push(format!(
-                    "MODE {mode}: FALLBACK -> mode-1-style specialized (or general special path)"
-                ));
-                for reason in reasons {
-                    fragment_report.push(format!("  - {reason}"));
-                }
+            }
+        } else {
+            fragment_report.push("SPECIALIZED MODE: FALLBACK -> specialized full program (or general special path)".to_owned());
+            for reason in reasons {
+                fragment_report.push(format!("  - {reason}"));
             }
         }
         fragment_report.push(
@@ -708,8 +719,7 @@ impl Renderer {
         let triangle_offset = usize::try_from(triangle_start).unwrap_or(usize::MAX);
         let hit_triangle = triangle_offset
             .checked_add(3)
-            .filter(|end| *end <= world.inspector_vertices.len())
-            .map(|end| &world.inspector_vertices[triangle_offset..end]);
+            .and_then(|end| world.inspector_vertices.get(triangle_offset..end));
         // Use the same presented vertices for UV/color interpolation as the
         // intersection above. The source UVs remain unchanged by mover poses.
         let inline_pose = (batch.inline_model_slot != u32::MAX)
@@ -1666,7 +1676,30 @@ impl Renderer {
     /// Per frame, before the lightmap composition: apply preview transitions.
     pub(in crate::renderer) fn sync_cached_sun_preview_shadows(&mut self) {
         let applied = self.cached_sun_preview_shadow_mode();
-        if applied != self.cascaded_shadow_mode { self.set_cascaded_shadows(applied); }
+        if applied != self.cascaded_shadow_mode || self.shadow_map_needed(applied) != self.cascaded_shadows_enabled {
+            self.set_cascaded_shadows(applied);
+        }
+    }
+
+    /// Whether a map has a sun that can cast. Without one the cascades would follow
+    /// `FALLBACK_SUN_DIRECTION`, a light the map does not have. Relighting brings its
+    /// own sun; a native or custom sky does too, where the map shows sky.
+    pub(in crate::renderer) fn sun_shadows_possible(&self, map_sun: bool, map_sky: bool) -> bool {
+        self.sun_override || map_sun || (map_sky && (self.sky_backend != 0 || self.sky_sun_custom))
+    }
+
+    /// The loaded map has no sun: none of its own, nor one a sky or relighting brings.
+    pub(in crate::renderer) fn map_sunless(&self) -> bool {
+        self.world.as_ref().is_some_and(|world| !self.sun_shadows_possible(world.sun.is_some(), world.has_sky))
+    }
+
+    /// The Entity map is receiver-compatible with the cascade path (same shader
+    /// variant, one cascade), so it shares the enabled flag. Character shadow
+    /// tiles do not depend on it.
+    fn shadow_map_needed(&self, mode: DynamicShadowsMode) -> bool {
+        mode == DynamicShadowsMode::EntityMap
+            || (mode.is_csm() && self.world.as_ref()
+                .is_none_or(|world| self.sun_shadows_possible(world.sun.is_some(), world.has_sky)))
     }
 
     pub(in crate::renderer) fn set_cascaded_shadows(&mut self, mode: DynamicShadowsMode) {
@@ -1675,8 +1708,10 @@ impl Renderer {
             // before CSM uses those layers again; lightmap pixels remain valid.
             self.shadow_resources.rendered_generations = [0; SHADOW_CASCADES];
             self.shadow_resources.last_csm_mode = None;
+            self.shadow_resources.forget_live_layers();
         }
         self.cascaded_shadow_mode = mode;
+        self.cascaded_shadows_enabled = self.shadow_map_needed(mode);
         self.capsule_shadow_mode = u8::from(mode.character_maps() && self.thermal_vision == 0);
         if mode == DynamicShadowsMode::CascadedShadowMapsEntities {
             self.shadow_resources.sky_snapshot = None;
@@ -1686,9 +1721,6 @@ impl Renderer {
         // specialization and GPU inputs. UI greying alone is not a gate.
         self.set_lamp_shadow_sources(self.baked_local_sources);
         self.update_lighting_settings();
-        // The Entity map is receiver-compatible with the cascade path (same
-        // shader variant, one cascade), so it shares the enabled flag.
-        self.cascaded_shadows_enabled = mode.is_csm() || mode == DynamicShadowsMode::EntityMap;
         // Re-aim on entry instead of easing from a stale light.
         self.entity_shadow.initialized = false;
         self.rebuild_weather_surface_receiver_bind_group();
@@ -1859,7 +1891,7 @@ mod ocean_promotion_diagnostic_tests {
     #[test]
     fn shader_stage_key_uses_real_geometry_not_padded_bounds() {
         let vertex = |position, normal| InspectorVertex {
-            position, normal, uv: [0.0; 2], lightmap_uv: [0.0; 2], color: [1.0; 4],
+            position, normal, uv: [0.0; 2], lightmap_uv: [0.0; 2], color: [1.0; 4], alpha_cutoff: 0.0,
         };
         let vertices = [
             vertex([4.0, 20.0, 6.0], [0.0, 1.0, 0.0]),

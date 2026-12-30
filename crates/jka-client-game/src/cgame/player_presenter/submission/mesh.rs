@@ -818,6 +818,12 @@ mod promotion_tests {
     }
 }
 
+/// From the knee down. JKA and JK2 use the anatomical names, imported skeletons plain ones.
+fn is_lower_leg_bone(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["tibia", "calf", "shin", "talus", "tarsal", "foot", "toe"].iter().any(|part| name.contains(part))
+}
+
 /// Approximate one skinned triangle by its strongest *combined* skinning
 /// bone. Use the same residual final weight as Ghoul2 skinning. Assign once,
 /// not once per influencing bone: overlapping duplicate casters would compound AO.
@@ -873,7 +879,7 @@ mod ao_group_tests {
 }
 
 impl Ghoul2GpuMeshSource {
-    pub(in crate::cgame::player_presenter) fn ao_groups(&self) -> &Arc<Vec<crate::renderer::GlmAoGroup>> {
+    pub(in crate::cgame::player_presenter) fn ao_groups(&self, gla: &jka_assets::ghoul2::GlaAnimation) -> &Arc<Vec<crate::renderer::GlmAoGroup>> {
         self.ao_groups.get_or_init(|| {
             use std::collections::{BTreeMap, HashSet};
             let mut groups = BTreeMap::<u32, Vec<[[f32; 3]; 3]>>::new();
@@ -893,10 +899,12 @@ impl Ghoul2GpuMeshSource {
                 let [p,q,r] = positions.map(Vec3::from_array);
                 if !p.is_finite() || !q.is_finite() || !r.is_finite()
                     || (q-p).cross(r-p).length_squared() <= 1e-12 { continue; }
-                groups.entry(bone).or_default().push(positions);
+                groups.entry(bone).or_default().push(crate::renderer::outward_triangle(
+                    positions, [va.normal, vb.normal, vc.normal]));
             }
             Arc::new(groups.into_iter().map(|(bone, triangles)| crate::renderer::GlmAoGroup {
                 bone, triangles: Arc::new(triangles),
+                lower_leg: gla.skeleton.get(bone as usize).is_some_and(|bone| is_lower_leg_bone(&bone.name)),
             }).collect())
         })
     }

@@ -10,6 +10,7 @@ const SOURCE: &str = include_str!("scene_copy.slang");
 #[derive(Clone)]
 pub struct SceneCopyPipelines {
     samples: u32,
+    format: wgpu::TextureFormat,
     layout: wgpu::BindGroupLayout,
     color: wgpu::RenderPipeline,
     depth: wgpu::RenderPipeline,
@@ -18,6 +19,10 @@ pub struct SceneCopyPipelines {
 
 impl SceneCopyPipelines {
     pub fn new(device: &wgpu::Device, samples: u32) -> Self {
+        Self::with_format(device, samples, wgpu::TextureFormat::Rgba16Float)
+    }
+
+    fn with_format(device: &wgpu::Device, samples: u32, format: wgpu::TextureFormat) -> Self {
         let entry = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -47,7 +52,7 @@ impl SceneCopyPipelines {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let color_targets = [Some(wgpu::TextureFormat::Rgba16Float.into())];
+        let color_targets = [Some(format.into())];
         let create_pipeline = |depth_only: bool| {
             let entry = if depth_only { "fragment_depth" } else { "fragment_main" };
             let fragment = module(entry, Stage::Fragment);
@@ -81,13 +86,23 @@ impl SceneCopyPipelines {
         };
         let color = create_pipeline(false);
         let depth = create_pipeline(true);
-        Self { samples, layout, color, depth, mirror: None }
+        Self { samples, format, layout, color, depth, mirror: None }
     }
 
     /// With the underside mirror (`SceneCopy::mirror`), for water the camera can be under.
-    pub fn with_mirror(device: &wgpu::Device, samples: u32) -> Self {
-        Self { mirror: Some(UnderMirrorPipeline::new(device)), ..Self::new(device, samples) }
+    /// `scene` is the copied target's format: the copy of an 8-bit scene keeps it, which
+    /// loses nothing and halves its color.
+    pub fn with_mirror(device: &wgpu::Device, samples: u32, scene: wgpu::TextureFormat) -> Self {
+        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba16Float, Rgba8Unorm, Rgba8UnormSrgb};
+        let format = match scene {
+            Bgra8Unorm | Bgra8UnormSrgb | Rgba8Unorm | Rgba8UnormSrgb => scene,
+            _ => Rgba16Float,
+        };
+        Self { mirror: Some(UnderMirrorPipeline::new(device)), ..Self::with_format(device, samples, format) }
     }
+
+    /// Of the color copy.
+    pub fn format(&self) -> wgpu::TextureFormat { self.format }
 }
 
 pub struct SceneCopy {
@@ -128,13 +143,13 @@ impl SceneCopy {
         };
         let color = target(
             "Blue Water opaque color copy",
-            wgpu::TextureFormat::Rgba16Float,
+            pipelines.format,
         );
         let depth = target(
             "Blue Water opaque reversed depth copy",
             wgpu::TextureFormat::Depth32Float,
         );
-        let mirror = pipelines.mirror.as_ref().map(|p| UnderMirror::new(device, p, (width, height), &color, &depth));
+        let mirror = pipelines.mirror.as_ref().map(|p| UnderMirror::new(device, p, (width, height), 2, &color, &depth));
         Self {
             mirror,
             key: (width, height, pipelines.samples),
@@ -146,7 +161,15 @@ impl SceneCopy {
 
     pub fn pipelines(&self) -> &SceneCopyPipelines { &self.pipelines }
 
-    /// Copy a scene of another sample count into the same textures.
+    /// Resolution of `mirror`: scene pixels per pixel, along each axis. True when its views changed.
+    pub fn set_mirror_divisor(&mut self, device: &wgpu::Device, divisor: u32) -> bool {
+        let Some(pipeline) = self.pipelines.mirror.as_ref() else { return false };
+        if self.mirror.as_ref().is_some_and(|mirror| mirror.divisor == divisor) { return false; }
+        self.mirror = Some(UnderMirror::new(device, pipeline, (self.key.0, self.key.1), divisor, &self.color, &self.depth));
+        true
+    }
+
+    /// Copy a scene of another sample count into the same textures: `pipelines` of the same format.
     pub fn set_pipelines(&mut self, pipelines: SceneCopyPipelines) {
         self.key.2 = pipelines.samples;
         self.pipelines = pipelines;

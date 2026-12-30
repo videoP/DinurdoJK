@@ -1,7 +1,7 @@
 ﻿//! Environment water.
 use crate::renderer::{PvsMode, Renderer};
 
-type BlueWaterJob = crate::renderer::startup_jobs::StartupJob<crate::ocean::blue_water::BlueWaterOcean>;
+pub(in crate::renderer) type BlueWaterJob = crate::renderer::startup_jobs::StartupJob<crate::ocean::blue_water::BlueWaterOcean>;
 
 impl Renderer {
     pub(in crate::renderer) fn set_grass_enabled(&mut self, enabled: bool) {
@@ -37,9 +37,10 @@ impl Renderer {
     /// Why the selected water renderer is or is not on screen, for the menu.
     pub(in crate::renderer) fn water_surface_status(&self) -> crate::runtime::WaterSurfaceStatus {
         use crate::runtime::WaterSurfaceStatus as Status;
-        let Some(world) = self.world.as_ref().filter(|world| self.ocean_enabled && world.built.ocean) else {
-            return Status::Off;
-        };
+        let Some(world) = self.world.as_ref().filter(|_| self.ocean_enabled) else { return Status::Off; };
+        if !world.built.ocean {
+            return if world.ocean_live.is_some() { Status::Preparing } else { Status::Off };
+        }
         if world.ocean_surfaces.is_empty() { return Status::NoWater; }
         if self.ocean.as_ref().is_some_and(|ocean| ocean.tidewater_unavailable()) { return Status::Failed; }
         if self.ocean_render_ready() { Status::Ready } else { Status::Compiling }
@@ -208,7 +209,7 @@ impl Renderer {
         let sanitized = settings.sanitize();
         self.river_interaction = (sanitized.interaction, sanitized.interaction_strength);
         let mut settings = sanitized.resolved_for_gpu();
-        let had_lake_planar = self.lake_planar_enabled();
+        let had_water_planar = self.water_planar().map(|on| on.then_some(self.ocean_settings.reflections.resolution));
         // Atmospheric wind is renderer-global. Ocean-specific settings may
         // arrive through their legacy API, but they cannot fork the wind field.
         settings.wind = self.weather_wind;
@@ -242,7 +243,7 @@ impl Renderer {
         }
         let descriptors = self.authored_ocean_definitions.clone();
         self.set_authored_oceans(descriptors);
-        if had_lake_planar != self.lake_planar_enabled() {
+        if had_water_planar != self.water_planar().map(|on| on.then_some(self.ocean_settings.reflections.resolution)) {
             self.rebuild_planar_reflection_resources();
             self.rebuild_frame_plan();
             self.activate_world_pipeline_variant();
@@ -317,6 +318,27 @@ impl Renderer {
         self.configure_ocean_interaction();
     }
 
+    /// Starts the promoted water's pipelines ahead of the frame that draws it.
+    pub(in crate::renderer) fn request_ocean_pipelines(&mut self) {
+        let water = self.world.as_ref().filter(|world| self.ocean_enabled && !world.ocean_surfaces.is_empty());
+        if let (Some(ocean), Some(world)) = (self.ocean.as_ref(), water) {
+            let ((format, samples), (width, height)) = (self.scene_target(), self.targets.render_size);
+            ocean.request_pipelines(&mut self.pipeline_jobs, &self.device, &self.queue,
+                (width.max(1), height.max(1), samples, format), world.primary_sky_faces());
+        }
+    }
+
+    /// The loaded map's shore bed, for the coast effects and wildlife.
+    pub(in crate::renderer) fn set_shore_source(&mut self, source: Option<std::sync::Arc<crate::ocean::upstream_coast::Source>>) {
+        let same = match (&self.upstream_shore_source, &source) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same { self.marine_fish.clear(); }
+        self.upstream_shore_source = source;
+    }
+
     /// The wake simulation exists only beside an ocean.
     fn configure_ocean_interaction(&mut self) {
         let settings = &self.ocean_settings;
@@ -352,7 +374,9 @@ impl Renderer {
     }
 }
 
-pub(in crate::renderer) use crate::ocean::surfaces::{water_surface_extent, ocean_surface_key, is_upward_water_face};
+pub(in crate::renderer) use crate::ocean::surfaces::{ocean_surface_key, is_upward_water_face};
+#[cfg(test)]
+pub(in crate::renderer) use crate::ocean::surfaces::water_surface_extent;
 
 /// Ground-truth "is any ocean on screen" from the GPU.
 ///

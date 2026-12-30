@@ -91,6 +91,21 @@ enum FixedState {
         samples: wgt::MultisampleState,
         colors: Vec<Option<wgt::ColorTargetState>>,
     },
+    // Last, so the disk identities of the other parts keep their discriminants.
+    /// The ubershader's fragment part: the depth settings are `DynamicDepth`.
+    DynamicDepthFragment {
+        pass: RenderPassKey,
+        samples: wgt::MultisampleState,
+    },
+}
+
+/// Depth settings recorded when the pipeline is bound. Compiling the ubershader takes
+/// the driver over 20 seconds, so its depth settings must not make another part.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DynamicDepth {
+    pub(super) test: bool,
+    pub(super) write: bool,
+    pub(super) compare: vk::CompareOp,
 }
 
 impl FixedState {
@@ -115,7 +130,18 @@ impl FixedState {
                 "output",
                 &[D::BLEND_CONSTANTS],
             ),
+            Self::DynamicDepthFragment { .. } => (
+                L::FRAGMENT_SHADER,
+                "fragment",
+                &[D::STENCIL_REFERENCE, D::DEPTH_TEST_ENABLE, D::DEPTH_WRITE_ENABLE, D::DEPTH_COMPARE_OP],
+            ),
         }
+    }
+}
+
+impl FixedState {
+    fn is_fragment(&self) -> bool {
+        matches!(self, Self::Fragment { .. } | Self::DynamicDepthFragment { .. })
     }
 }
 
@@ -182,13 +208,16 @@ impl Drop for Library {
     }
 }
 
-pub(super) struct LinkedLibraries([Arc<Library>; 4]);
+pub(super) struct LinkedLibraries {
+    parts: [Arc<Library>; 4],
+    pub(super) depth: Option<DynamicDepth>,
+}
 
 impl core::fmt::Debug for LinkedLibraries {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
             .debug_list()
-            .entries(self.0.iter().map(|part| part.raw))
+            .entries(self.parts.iter().map(|part| part.raw))
             .finish()
     }
 }
@@ -500,7 +529,7 @@ fn library(
             });
             // Both arms bypass application disk data for the fragment part. Only
             // the lifetime of its VkPipelineCache differs.
-            let probe = if matches!(state, FixedState::Fragment { .. }) {
+            let probe = if state.is_fragment() {
                 fragment_cache_probe()
             } else {
                 None
@@ -519,7 +548,7 @@ fn library(
                     // Persist the four reusable GPL pieces, not a duplicate
                     // final link.
                     let scope = match &state {
-                        FixedState::Fragment { .. } => Scope::Fragment,
+                        FixedState::Fragment { .. } | FixedState::DynamicDepthFragment { .. } => Scope::Fragment,
                         FixedState::Vertex { .. } => Scope::PreRaster,
                         FixedState::VertexInput { .. } => Scope::VertexInput,
                         FixedState::Output { .. } => Scope::FragmentOutput,
@@ -566,7 +595,7 @@ fn library(
                     )
                 });
             let lookup = progress.begin("Checking Vulkan disk cache");
-            let owner = spirv_hash.filter(|_| matches!(state, FixedState::Fragment { .. }));
+            let owner = spirv_hash.filter(|_| state.is_fragment());
             let disk = probe.is_none().then(|| pipeline_disk_cache::open(
                 raw,
                 device.shared.pipeline_cache_validation_key,
@@ -682,13 +711,14 @@ fn stage_rejection(
     vertex: &Stage<'_>,
     fragment: &Stage<'_>,
     lean: bool,
+    ubershader: bool,
 ) -> Option<&'static str> {
     let pair = (vertex.entry_point, fragment.entry_point);
     let specialized = matches!(pair,
         ("vs_generated", "fs_generated") | ("vs_world_minimal", "fs_world_minimal"));
     let ordinary = matches!(pair,
         ("vs_main" | "vs_main_legacy", "fs_main" | "fs_main_legacy_fog"));
-    if !specialized && !ordinary {
+    if !specialized && !ordinary && !ubershader {
         return Some("entry-pair");
     }
     match (vertex.module, fragment.module) {
@@ -703,7 +733,7 @@ fn stage_rejection(
     if !vertex.constants.is_empty() || !fragment.constants.is_empty() {
         return Some("overrides");
     }
-    if specialized {
+    if specialized || ubershader {
         return None;
     }
     if pair != ("vs_main", "fs_main") {
@@ -720,7 +750,10 @@ pub(super) fn try_link(
     full: &vk::GraphicsPipelineCreateInfo<'_>,
     attempted: &mut bool,
 ) -> Option<(vk::Pipeline, LinkedLibraries)> {
-    if !matches!(desc.label, Some("JKA BSP pipeline" | "JKA encoded BSP pipeline")) {
+    // One program for every map: its parts are shared by all its pipelines, and no
+    // blend, cull or depth setting may compile it again.
+    let ubershader = desc.label == Some("JKA BSP ubershader pipeline");
+    if !ubershader && !matches!(desc.label, Some("JKA BSP pipeline" | "JKA encoded BSP pipeline")) {
         return None;
     }
     let request = if trace() {
@@ -784,7 +817,7 @@ pub(super) fn try_link(
     {
         return reject("unsupported-render-state");
     }
-    if let Some(reason) = stage_rejection(vertex_stage, fragment, desc.layout.graphics_lean_world) {
+    if let Some(reason) = stage_rejection(vertex_stage, fragment, desc.layout.graphics_lean_world, ubershader) {
         return reject(reason);
     }
     // make_render_pass constructs a single subpass with these attachment formats
@@ -799,9 +832,15 @@ pub(super) fn try_link(
     // select complete-pipeline persistence only before GPL work has started.
     *attempted = true;
     let linked = (|| {
+        let render_pass = if ubershader {
+            // The depth layout follows the depth settings; the driver must not see it.
+            device.shared.make_render_pass(pass.clone()).ok()?
+        } else {
+            full.render_pass
+        };
         let base = vk::GraphicsPipelineCreateInfo::default()
             .layout(full.layout)
-            .render_pass(full.render_pass);
+            .render_pass(render_pass);
         let mut input = vk::GraphicsPipelineCreateInfo::default();
         input.p_vertex_input_state = full.p_vertex_input_state;
         input.p_input_assembly_state = full.p_input_assembly_state;
@@ -860,28 +899,42 @@ pub(super) fn try_link(
             vertex,
         )?;
 
+        let depth = desc
+            .depth_stencil
+            .as_ref()
+            .filter(|state| ubershader && !state.stencil.is_enabled())
+            .map(|state| DynamicDepth {
+                test: state.is_depth_enabled(),
+                write: state.is_depth_enabled() && state.depth_write_enabled.unwrap_or_default(),
+                compare: super::conv::map_comparison(state.depth_compare.unwrap_or_default()),
+            });
+        let any_depth = vk::PipelineDepthStencilStateCreateInfo::default();
         let mut pixel = base;
-        pixel.p_depth_stencil_state = full.p_depth_stencil_state;
+        pixel.p_depth_stencil_state = if depth.is_some() { &any_depth } else { full.p_depth_stencil_state };
         pixel.p_multisample_state = full.p_multisample_state;
         let pixel = library(
             device,
             cache,
             desc.layout,
-            FixedState::Fragment {
-                pass: pass.clone(),
-                samples: desc.multisample,
-                depth: desc.depth_stencil.clone().map(|mut d| {
-                    // Bias is rasterization state, not depth/stencil state.
-                    d.bias = wgt::DepthBiasState::default();
-                    d
-                }),
+            if depth.is_some() {
+                FixedState::DynamicDepthFragment { pass: pass.clone(), samples: desc.multisample }
+            } else {
+                FixedState::Fragment {
+                    pass: pass.clone(),
+                    samples: desc.multisample,
+                    depth: desc.depth_stencil.clone().map(|mut d| {
+                        // Bias is rasterization state, not depth/stencil state.
+                        d.bias = wgt::DepthBiasState::default();
+                        d
+                    }),
+                }
             },
             Some((fragment, naga::ShaderStage::Fragment)),
             request,
             pixel,
         )?;
 
-        let mut output = vk::GraphicsPipelineCreateInfo::default().render_pass(full.render_pass);
+        let mut output = vk::GraphicsPipelineCreateInfo::default().render_pass(render_pass);
         output.p_color_blend_state = full.p_color_blend_state;
         output.p_multisample_state = full.p_multisample_state;
         let output = library(
@@ -921,7 +974,7 @@ pub(super) fn try_link(
         }
         result
             .ok()
-            .map(|raw| (raw, LinkedLibraries([input, vertex, pixel, output])))
+            .map(|raw| (raw, LinkedLibraries { parts: [input, vertex, pixel, output], depth }))
     })();
     if linked.is_none() && request != 0 {
         eprintln!(

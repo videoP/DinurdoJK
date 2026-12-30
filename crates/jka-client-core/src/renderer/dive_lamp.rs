@@ -1,4 +1,4 @@
-//! r_tidewaterDiveLamp: a camera-held dive lamp while the eye is under Tidewater water.
+//! r_tidewaterDiveLamp: a camera-held dive lamp while the eye is under water, any but Hybrid's.
 //!
 //! The lamp is held by the viewed player: their eye and aim (the local player, or the one
 //! followed when spectating). In first person that is the camera itself, so the latched
@@ -19,6 +19,10 @@
 //! (tidewater/djk_shared/tw_dive_lamp.slang), outside the dynamic-light list. With dynamic lights off
 //! that block holds no lamps: the underwater composite brightens the finished picture in the same
 //! cones instead (`OceanGpu::tidewater_lamp_overlay`), so only a submerged camera sees them.
+//!
+//! Lakes, rivers and stock JKA water have no such receivers, and Tidewater's composite does not run with the
+//! vanilla underwater effects: there `ocean::water_medium` draws the same overlay (`overlay_lamps`).
+//!
 //! Other players near the camera carry the same lamp while their eye is under the water
 //! (`other_dive_lamps`), with this client's settings.
 use glam::Vec3;
@@ -55,10 +59,11 @@ pub(in crate::renderer) struct DiveLamp {
 }
 
 impl DiveLamp {
-    fn new(eye: Vec3, forward: Vec3, tidewater: &crate::ocean::TidewaterSettings) -> Option<Self> {
-        // r_tidewaterFrozen: the underwater composites dim the scene by the light under the
-        // slush; the lamp is below it, so it is raised by the same factor to stay as bright.
-        let strength = tidewater.dive_lamp / tidewater.ice_light();
+    /// `ice_light`: the share of light under r_tidewaterFrozen's slush, 1 where nothing dims the picture by it.
+    fn new(eye: Vec3, forward: Vec3, tidewater: &crate::ocean::TidewaterSettings, ice_light: f32) -> Option<Self> {
+        // The underwater composites dim the scene by the light under the slush; the lamp is
+        // below it, so it is raised by the same factor to stay as bright.
+        let strength = tidewater.dive_lamp / ice_light;
         let (range_m, cone_degrees) = (tidewater.dive_lamp_range, tidewater.dive_lamp_cone);
         let u = crate::ocean::OCEAN_UNITS_PER_METER;
         let forward = forward.try_normalize()?;
@@ -74,6 +79,14 @@ impl DiveLamp {
             outer_cos: cone_degrees.to_radians().cos(),
         })
     }
+}
+
+/// The players' eyes within `reach` of the camera, nearest first, and where they look.
+fn nearest(views: &[([f32; 3], [f32; 2])], camera: Vec3, reach: f32) -> Vec<(Vec3, [f32; 2])> {
+    let mut near: Vec<_> = views.iter().map(|&(eye, angles)| (Vec3::from_array(eye), angles))
+        .filter(|(eye, _)| eye.distance(camera) <= reach).collect();
+    near.sort_unstable_by(|a, b| a.0.distance_squared(camera).total_cmp(&b.0.distance_squared(camera)));
+    near
 }
 
 /// The lamps for `OceanGpu::tidewater_lamps`, in map units.
@@ -96,13 +109,31 @@ impl super::Renderer {
         if self.ocean_settings.backend != 4 || self.camera_water_surface <= super::NO_WATER_SURFACE {
             return None;
         }
+        self.viewed_lamp(camera_position, camera_forward, tidewater.ice_light())
+    }
+
+    fn viewed_lamp(&self, camera_position: Vec3, camera_forward: Vec3, ice_light: f32) -> Option<DiveLamp> {
         // Set only in third person (cg_thirdPerson / spectator follow mode): hold the lamp
         // on the player's drawn head and aim it where they look. Otherwise the camera is the eye.
         let (eye, forward) = match self.dive_lamp_view {
             Some((eye, angles)) => (Vec3::from_array(eye), aim(angles)),
             _ => (camera_position, camera_forward),
         };
-        DiveLamp::new(eye, forward, &tidewater)
+        DiveLamp::new(eye, forward, &self.ocean_settings.tidewater, ice_light)
+    }
+
+    /// The lamps `ocean::water_medium` overlays on the picture, for a submerged camera whose water does not
+    /// light itself with them: the viewed player's, then those of the nearest other players under water.
+    pub(in crate::renderer) fn overlay_lamps(&mut self, camera_position: Vec3, camera_forward: Vec3) -> crate::ocean::DiveLampParams {
+        let tidewater = self.ocean_settings.tidewater;
+        let Some(own) = self.viewed_lamp(camera_position, camera_forward, 1.0) else { return bytemuck::Zeroable::zeroed(); };
+        let mut lamps = vec![own];
+        // Farther than this the water, or the picture's size, leaves nothing of a lamp to see.
+        let reach = (100.0 + tidewater.dive_lamp_range) * crate::ocean::OCEAN_UNITS_PER_METER;
+        let near = nearest(&self.other_player_views, camera_position, reach);
+        lamps.extend(near.into_iter().filter(|&(eye, _)| self.point_in_water(eye)).take(MAX_LAMPS - 1)
+            .filter_map(|(eye, angles)| DiveLamp::new(eye, aim(angles), &tidewater, 1.0)));
+        params(&lamps)
     }
 
     /// The lamps of the nearest other players whose eye is under Tidewater water, nearest first.
@@ -116,14 +147,10 @@ impl super::Renderer {
         let ready = self.ocean.as_ref().is_some_and(|gpu| gpu.tidewater_medium_ready());
         let reach = self.ocean_settings.underwater_cull_distance_for_medium(ready)
             + tidewater.dive_lamp_range * crate::ocean::OCEAN_UNITS_PER_METER;
-        let mut near: Vec<_> = self.other_player_views.iter()
-            .map(|&(eye, angles)| (Vec3::from_array(eye).distance(camera_position), eye, angles))
-            .filter(|&(distance, eye, _)| distance <= reach
-                && self.water_boxes.iter().any(|volume| volume.contains(eye, &world.ocean_masks)))
-            .collect();
-        near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        near.truncate(MAX_LAMPS - 1);
-        near.into_iter().filter_map(|(_, eye, angles)| DiveLamp::new(Vec3::from_array(eye), aim(angles),
-            &tidewater)).collect()
+        nearest(&self.other_player_views, camera_position, reach).into_iter()
+            .filter(|(eye, _)| self.water_boxes.iter().any(|volume| volume.contains(eye.to_array(), &world.ocean_masks)))
+            .take(MAX_LAMPS - 1)
+            .filter_map(|(eye, angles)| DiveLamp::new(eye, aim(angles), &tidewater, tidewater.ice_light()))
+            .collect()
     }
 }

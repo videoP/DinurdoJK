@@ -39,7 +39,7 @@ fn category(item: SearchItem) -> &'static str {
             VideoSection::Sun => "Sky",
             VideoSection::BlueWater | VideoSection::Water => "Ocean",
             VideoSection::River => "Fluids",
-            VideoSection::Clouds => "Clouds",
+            VideoSection::EnvironmentQuality => "Environment quality",
             VideoSection::Weather => "Weather",
             VideoSection::Surface => "Surface interaction",
             VideoSection::Glass => "Glass",

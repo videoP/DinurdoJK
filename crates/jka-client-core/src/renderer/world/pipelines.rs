@@ -87,10 +87,8 @@ impl Renderer {
 
     pub(in crate::renderer) fn rebuild_world_pipelines(&mut self, prepared: Option<super::scene_target::PreparedWorld>) {
         // `prepared` is the exact set, built by `advance_scene_switch`. Without it
-        // matching PSOs are still required before the next draw, but not a full
-        // synchronous PBR/Hybrid compilation. The shared raster
-        // fallback is installed first and the requested variant is queued on
-        // the world pipeline worker, exactly as for a newly uploaded BSP.
+        // matching PSOs are still required before the next draw. Resident ones are
+        // reused; ray tracing follows from the world pipeline worker.
         let started = Instant::now();
         self.pipeline_jobs.cancel_slot("world-variant", 0);
         self.world_variant_pending = None;
@@ -101,10 +99,6 @@ impl Renderer {
         if rt_requested {
             key.ray_traced_shadows = false;
             key.rt_receiver_glass = false;
-        }
-        let pbr_requested = key.pbr;
-        if pbr_requested {
-            key = key.initial_upload_fallback();
         }
         let scene_format = self.scene_format();
         let samples = self.msaa_samples;
@@ -122,7 +116,7 @@ impl Renderer {
             (key, create_world_pipeline_variant_from_plan(
                 &self.device, layout,
                 scene_format, samples, key, &plan, &self.world_pipeline_catalog,
-                &never_cancel, false,
+                &never_cancel, false, None,
             ).expect("uncancelled BSP format/MSAA rebuild must create a complete variant"))
         });
         if let Some(world) = &mut self.world {
@@ -143,9 +137,9 @@ impl Renderer {
             self.log_rt_dynamic_lighting_status();
             return;
         }
-        rverbose!(1, "[WORLD PSO] Format/MSAA fallback ready in {:.1} ms (PBR deferred: {pbr_requested}, RT deferred: {rt_requested})",
+        rverbose!(1, "[WORLD PSO] World pipelines rebuilt in {:.1} ms (RT deferred: {rt_requested})",
             started.elapsed().as_secs_f64() * 1000.0);
-        if pbr_requested || rt_requested {
+        if rt_requested {
             self.activate_world_pipeline_variant();
         }
     }
@@ -255,6 +249,7 @@ impl Renderer {
             self.glow_mode.authored(),
             self.depth_of_field_strength > 0.001,
             self.ssao_enabled,
+            u8::from(!self.ao_half_res),
             self.ssr_enabled,
             self.needs_resolved_depth_target(),
             self.taa_enabled || self.rt_taa_mode > 0,
@@ -287,6 +282,7 @@ impl Renderer {
             self.weather
                 .wind_visuals
                 .rebuild_render_pipelines(scene_format, samples);
+            self.weather.ground_debris.rebuild_render_pipeline(scene_format, samples);
             self.grass_renderer
                 .rebuild_pipeline(&self.device, scene_format, samples);
             self.surface_sprite_effect_renderer
@@ -312,6 +308,7 @@ impl Renderer {
         self.history_read_index = 0;
         self.ssao_history_valid = false;
         self.ssao_history_read_index = 0;
+        self.ssao_frame_index = 0;
         self.ssr_history_valid = false;
         self.ssr_history_read_index = 0;
         self.ssr_frame_index = 0;
@@ -711,6 +708,9 @@ pub(in crate::renderer) fn material_uniform(
     if source.weather_ground_overlay {
         out.header[3] |= crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY;
     }
+    if source.seabed && !(source.thermal_lava || source.acid_slime || source.water || source.water_overlay) {
+        out.header[3] |= crate::material_flags::MATERIAL_FLAG_SEABED;
+    }
     // Stage-level glow/additive emission is resolved by the authored thermal
     // capture at individual texels, not in the opaque depth prepass. Only an
     // explicit q3map_surfacelight has whole-surface heat (level 3).
@@ -869,7 +869,7 @@ pub(in crate::renderer) struct WorldPassPipelineIdentity {
     pub samples: u32,
     /// Narrowed material key of a specialized base-pass PSO; None for general ones.
     pub material: Option<MaterialFragmentKey>,
-    /// The specialized PSO uses the minimal entry points (r_fragmentShaderMode 2).
+    /// The specialized PSO uses the minimal entry points.
     pub minimal: bool,
 }
 
@@ -888,11 +888,21 @@ impl WorldPassPipelineIdentity {
         // The flags only add specialized PSOs; the general ones are the same program
         // in every mode, so switching r_fragmentShaderMode reuses them.
         variant.material_specialization = false;
-        variant.minimal_entries = false;
-        variant.program_mode = super::programs::WorldProgramMode::Specialized;
-        variant.material_reduction = false;
         variant.glow_replay = false;
         variant.thermal_replay = false;
+        if variant.ubershader {
+            // One program for every setting: only what is still compiled in counts.
+            variant = variant.ubershader_identity();
+            let pass = match pass {
+                WorldPipelinePass::Base { .. } => WorldPipelinePass::Base { authored_fog: true },
+                WorldPipelinePass::Reflection { .. } => WorldPipelinePass::Reflection { authored_fog: true },
+                pass => pass,
+            };
+            let native_key = if matches!(pass, WorldPipelinePass::Base { .. } | WorldPipelinePass::EncodedWorld) {
+                ubershader_native_key(native_key)
+            } else { native_key };
+            return Self { variant, pass, native_key, target_format, samples, material: None, minimal: false };
+        }
         Self { variant, pass, native_key, target_format, samples, material: None, minimal: false }
     }
 
@@ -1107,20 +1117,6 @@ impl Renderer {
     }
 }
 
-/// r_fragmentShaderMode 2: plain stages draw with `vs_world_minimal` /
-/// `fs_world_minimal` (default world vertex input, fs_main semantics) when the
-/// variant allows it. Fused additive, three-stage sRGB and autoSprite2 stages keep
-/// their own entry points.
-pub(in crate::renderer) fn material_minimal_entry(
-    variant: WorldShaderVariantKey,
-    key: &PipelineKey,
-) -> bool {
-    variant.minimal_entry_compatible()
-        && material_specialization_eligible(key)
-        && !key.legacy_srgb_three_stage
-        && !(key.auto_sprite || key.auto_sprite2 || key.deform_move)
-}
-
 /// Base-pass pipelines that use the shared `shade_surface` material code. Sky and
 /// fused additive entry points keep the general program, and so does the ocean's
 /// key (stages sharing it; the ocean surface has its own PSO). Every other stage is specialized,
@@ -1130,12 +1126,12 @@ pub(in crate::renderer) fn material_specialization_eligible(key: &PipelineKey) -
     key.class != DrawClass::Sky && key.additive_fusion_count < 2 && *key != ocean_pipeline_key()
 }
 
-pub(in crate::renderer) fn material_specialization_jobs<'a>(
-    batches: impl Iterator<Item = &'a WorldBatch>,
+pub(in crate::renderer) fn material_specialization_jobs<'a, B: super::types::WorldStage + 'a>(
+    batches: impl Iterator<Item = &'a B>,
 ) -> Vec<(PipelineKey, MaterialFragmentKey)> {
     batches
-        .filter(|batch| material_specialization_eligible(&batch.source.pipeline))
-        .map(|batch| (batch.source.pipeline, batch.fragment_key))
+        .map(|batch| (batch.source().pipeline, batch.fragment_key()))
+        .filter(|(key, _)| material_specialization_eligible(key))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -1167,6 +1163,16 @@ fn specialized_native_key(mut key: PipelineKey) -> PipelineKey {
     if key.depth_test_disabled {
         key.depth_write = false;
         key.depth_equal = false;
+    }
+    key
+}
+
+/// `specialized_native_key` for the ubershader. Every one of its pipelines has the
+/// alpha test, so Opaque joins the other two classes; the blend is its own field.
+fn ubershader_native_key(key: PipelineKey) -> PipelineKey {
+    let mut key = specialized_native_key(key);
+    if material_specialization_eligible(&key) && key.class == DrawClass::Opaque {
+        key.class = DrawClass::Transparent;
     }
     key
 }
@@ -1216,7 +1222,7 @@ fn specialized_pipeline_map(
         .collect()
 }
 
-/// r_fragmentShaderMode 1 on the synchronous paths (map load, format/MSAA rebuild).
+/// Per-material programs on the synchronous paths (map load, format/MSAA rebuild).
 /// Empty unless the variant asks for specialization.
 pub(in crate::renderer) fn create_specialized_world_pipelines(
     device: &wgpu::Device,
@@ -1248,33 +1254,29 @@ fn log_material_specialization(
     rverbose!(1, "Fragment specialization: {} material key(s) -> {} specialized PSO(s)         (opaque {}, mask {}, transparent {}) in {:.1} ms",
         jobs.len(), pipelines.len(), count(DrawClass::Opaque), count(DrawClass::Mask),
         count(DrawClass::Transparent), started.elapsed().as_secs_f64() * 1000.0);
-    use super::programs::{StageProgram, WorldProgramMode, program_key, program_variant};
-    if variant.program_mode != WorldProgramMode::Specialized {
-        let mut families = BTreeMap::<StageProgram, usize>::new();
-        let mut fallbacks = BTreeMap::<&str, usize>::new();
-        for &(pipeline, raw) in jobs {
-            let choice = program_key(variant, pipeline, raw);
-            *families.entry(choice.program).or_default() += 1;
-            if matches!(choice.program, StageProgram::Specialized) {
-                // In mode 5 reusing a specialized program can be a deliberate
-                // choice, not a compatibility failure.
-                let reason = if variant.program_mode == WorldProgramMode::Hybrid
-                    && super::programs::stage_rejection_reasons(variant, pipeline, raw, 5).is_empty()
-                {
-                    "hybrid policy: reusable material-specialized program"
-                } else {
-                    super::programs::fallback_reason(variant, pipeline, raw)
-                };
-                *fallbacks.entry(reason).or_default() += 1;
-            }
+    use super::programs::{StageProgram, program_key, program_variant};
+    let mut families = BTreeMap::<StageProgram, usize>::new();
+    let mut fallbacks = BTreeMap::<&str, usize>::new();
+    for &(pipeline, raw) in jobs {
+        let choice = program_key(variant, pipeline, raw);
+        *families.entry(choice.program).or_default() += 1;
+        if choice.program == StageProgram::Specialized {
+            // Reusing a specialized program can be a deliberate choice,
+            // not a compatibility failure.
+            let reason = if super::programs::stage_rejection_reasons(variant, pipeline, raw).is_empty() {
+                "policy: reusable material-specialized program"
+            } else {
+                super::programs::fallback_reason(variant, pipeline, raw)
+            };
+            *fallbacks.entry(reason).or_default() += 1;
         }
-        let programs = pipelines.iter().map(|&(pipeline, material)| (
-            program_variant(variant, material), material, pipeline.class != DrawClass::Opaque,
-            (pipeline.auto_sprite || pipeline.auto_sprite2), pipeline.legacy_srgb_three_stage,
-        )).collect::<BTreeSet<_>>();
-        println!("[WORLD STAGE RECIPES] mode={} variant=[{}] prepared_recipes={} program_pairs={} pipelines={} coverage={families:?} fallbacks={fallbacks:?} compile_ms={:.1}",
-            super::programs::active_mode(variant), variant.short_label(), jobs.len(), programs.len(), pipelines.len(), started.elapsed().as_secs_f64()*1000.0);
     }
+    let programs = pipelines.iter().map(|&(pipeline, material)| (
+        program_variant(variant, material), material, pipeline.class != DrawClass::Opaque,
+        (pipeline.auto_sprite || pipeline.auto_sprite2), pipeline.legacy_srgb_three_stage,
+    )).collect::<BTreeSet<_>>();
+    println!("[WORLD STAGE RECIPES] mode={} variant=[{}] prepared_recipes={} program_pairs={} pipelines={} coverage={families:?} fallbacks={fallbacks:?} compile_ms={:.1}",
+        super::programs::active_mode(variant), variant.short_label(), jobs.len(), programs.len(), pipelines.len(), started.elapsed().as_secs_f64()*1000.0);
 }
 
 /// PSOs are GPU-device-local. Keep a bounded history across BSP replacements so
@@ -1313,13 +1315,29 @@ impl WorldPipelineReuseCatalog {
         variants: &BTreeMap<WorldShaderVariantKey, WorldPipelineVariant>,
         format: wgpu::TextureFormat, samples: u32,
     ) {
-        for (&variant, set) in variants {
+        for (&key, set) in variants {
+            let variant = key;
             for (&(key, _), (material, pipeline)) in &set.encoded_specialized_pipelines {
                 self.insert(WorldPassPipelineIdentity::specialized_encoded(
                     variant, key, *material, super::legacy_blend::encoded_format(format), samples,
                 ), pipeline);
             }
-            if let Some(no_height) = &set.encoded_no_height_keys {
+            for (&(key, _), (material, pipeline)) in &set.specialized_pipelines {
+                self.insert(WorldPassPipelineIdentity::specialized(
+                    variant, variant.legacy_fog, key, *material,
+                    super::programs::uses_minimal_entry(*material), format, samples,
+                ), pipeline);
+            }
+            // While a set falls back, everything else in it is the ubershader's.
+            let variant = if set.fallback.is_some() { variant.as_ubershader() } else { variant };
+            if variant.ubershader {
+                let encoded_format = super::legacy_blend::encoded_format(format);
+                for (&key, pipeline) in &set.encoded_world_pipelines {
+                    self.insert(WorldPassPipelineIdentity::new(
+                        variant, WorldPipelinePass::EncodedWorld, key, encoded_format, samples,
+                    ), pipeline);
+                }
+            } else if let Some(no_height) = &set.encoded_no_height_keys {
                 let encoded_format = super::legacy_blend::encoded_format(format);
                 for (&key, pipeline) in &set.encoded_world_pipelines {
                     self.insert(WorldPassPipelineIdentity::new(
@@ -1333,12 +1351,6 @@ impl WorldPipelineReuseCatalog {
                 self.insert(WorldPassPipelineIdentity::new(
                     variant, WorldPipelinePass::Base { authored_fog: fog },
                     key, format, samples,
-                ), pipeline);
-            }
-            for (&(key, _), (material, pipeline)) in &set.specialized_pipelines {
-                self.insert(WorldPassPipelineIdentity::specialized(
-                    variant, variant.legacy_fog, key, *material,
-                    super::programs::uses_minimal_entry(*material), format, samples,
                 ), pipeline);
             }
             for (&original, pipeline) in &set.legacy_dlight_pipelines {
@@ -1402,7 +1414,7 @@ impl WorldPipelineReuseCatalog {
     }
 }
 
-fn reflected_pipeline_key(mut original: PipelineKey) -> PipelineKey {
+pub(in crate::renderer) fn reflected_pipeline_key(mut original: PipelineKey) -> PipelineKey {
     original.cull = match original.cull {
         CullMode::None => CullMode::None,
         CullMode::Front => CullMode::Back,
@@ -1565,12 +1577,15 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
     reusable: &WorldPipelineReuseCatalog,
     cancelled: &std::sync::atomic::AtomicBool,
     parallel_load: bool,
+    // Takes each per-material program as soon as it is built (see `fallback.rs`).
+    ready: Option<&super::fallback::ReadyStages>,
 ) -> Option<WorldPipelineVariant> {
     let parallel_passes = parallel_load || thread::current().name() == Some("pipeline-compile-world");
     // Runtime settings changes also compile a whole set of passes. Keep
     // completed Slang modules alive until this variant finishes or cancels,
     // including reuse across serial groups and non-adjacent material jobs.
-    let _stage_scope = parallel_passes
+    // The ubershader's few modules are too large to read again for every pipeline.
+    let _stage_scope = (parallel_passes || shader_variant.ubershader)
         .then(|| super::shader_input::map_stage_scope(device));
     // Every eligible material has a specialized PSO in this complete variant.
     // The general base PSO is never selected for such a key; retain general
@@ -1728,12 +1743,19 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         }
         let (unique, slots) = specialized_pipeline_plan(&jobs, shader_variant);
         let label = format!("world-specialized-runtime [{}]", shader_variant.short_label());
-        let compiled = compile_cached_world_pass(&label, &unique, reusable, cancelled,
-            |&(key, material)| WorldPassPipelineIdentity::specialized(
-                shader_variant, shader_variant.legacy_fog, key, material,
-                super::programs::uses_minimal_entry(material), surface_format, msaa_samples),
-            |&(key, material)| super::programs::material_pipeline(
-                device, layout, surface_format, msaa_samples, shader_variant, key, material, false), parallel_load)?;
+        let identity = |&(key, material): &(PipelineKey, MaterialFragmentKey)| WorldPassPipelineIdentity::specialized(
+            shader_variant, shader_variant.legacy_fog, key, material,
+            super::programs::uses_minimal_entry(material), surface_format, msaa_samples);
+        let ready = ready.map(|ready| ready.group(false, &jobs, &unique, &slots,
+            |stage| reusable.pipelines.get(&identity(stage))));
+        let compiled = compile_cached_world_pass(&label, &unique, reusable, cancelled, identity,
+            |stage| {
+                let &(key, material) = stage;
+                let pipeline = super::programs::material_pipeline(
+                    device, layout, surface_format, msaa_samples, shader_variant, key, material, false);
+                if let Some(ready) = &ready { ready.publish(stage, &pipeline); }
+                pipeline
+            }, parallel_load)?;
         log_material_specialization(&jobs, &unique, shader_variant, started);
         specialized_pipeline_map(&jobs, &unique, &slots, compiled)
     } else {
@@ -1763,14 +1785,24 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         let jobs = plan.material_jobs.iter().copied()
             .filter(|job| plan.encoded_jobs.contains(job)).collect::<Vec<_>>();
         let (unique, slots) = specialized_pipeline_plan(&jobs, shader_variant);
-        let compiled = compile_cached_world_pass("encoded-specialized-runtime", &unique, reusable, cancelled,
-            |&(key, material)| WorldPassPipelineIdentity::specialized_encoded(
-                shader_variant, key, material, encoded_format, msaa_samples),
-            |&(key, material)| super::programs::material_pipeline(device, layout, encoded_format,
-                msaa_samples, shader_variant, key, material, true), parallel_load)?;
+        let identity = |&(key, material): &(PipelineKey, MaterialFragmentKey)| WorldPassPipelineIdentity::specialized_encoded(
+            shader_variant, key, material, encoded_format, msaa_samples);
+        let ready = ready.map(|ready| ready.group(true, &jobs, &unique, &slots,
+            |stage| reusable.pipelines.get(&identity(stage))));
+        let compiled = compile_cached_world_pass("encoded-specialized-runtime", &unique, reusable, cancelled, identity,
+            |stage| {
+                let &(key, material) = stage;
+                let pipeline = super::programs::material_pipeline(device, layout, encoded_format,
+                    msaa_samples, shader_variant, key, material, true);
+                if let Some(ready) = &ready { ready.publish(stage, &pipeline); }
+                pipeline
+            }, parallel_load)?;
         Some(specialized_pipeline_map(&jobs, &unique, &slots, compiled))
     };
-    let encoded_world_group = || -> Option<_> { Some(if let Some(no_height) = &plan.encoded_no_height_keys {
+    // The ubershader always takes the path that reuses resident pipelines.
+    let no_keys = BTreeSet::new();
+    let encoded_catalog = if shader_variant.ubershader { Some(&no_keys) } else { plan.encoded_no_height_keys.as_ref() };
+    let encoded_world_group = || -> Option<_> { Some(if let Some(no_height) = encoded_catalog {
         if encoded_needed {
             let encoded_format = super::legacy_blend::encoded_format(surface_format);
             let jobs: Vec<_> = encoded_general_keys().into_iter()
@@ -1861,6 +1893,8 @@ pub(in crate::renderer) fn create_world_pipeline_variant_from_plan(
         camera_portal_fog_pass_pipelines,
         specialized_pipelines,
         slots: Vec::new(),
+        reflected_views_pending: false,
+        fallback: None,
     })
 }
 
@@ -1876,7 +1910,7 @@ pub(in crate::renderer) fn create_shader_complexity_pipelines(
     let jobs = keys.to_vec();
     let pipelines = compile_pipeline_jobs("bsp-shader-complexity", jobs.clone(), |&key| {
         create_world_pipeline(device, layout, surface_format, key, samples,
-            false, false, variant.base_pass_key(), false, true)
+            false, false, variant.base_pass_key().without_ubershader(), false, true)
     });
     jobs.into_iter().zip(pipelines).collect()
 }
@@ -1961,27 +1995,21 @@ pub(in crate::renderer) fn create_legacy_dlight_pass_pipelines(
 
 /// Distinct `(pipeline, surface_writes_depth)` pairs of the legacy fog passes, in the
 /// order the batches first introduce them. Sky is skipped, as the passes never fog it.
-pub(in crate::renderer) fn legacy_fog_pass_jobs(
-    batches: &[WorldBatch],
+pub(in crate::renderer) fn legacy_fog_pass_jobs<B: super::types::WorldStage>(
+    sets: &[&[B]],
 ) -> Vec<(PipelineKey, bool)> {
     let mut seen = BTreeSet::new();
     let mut jobs = Vec::new();
-    let mut start = 0usize;
-    while start < batches.len() {
-        let mut end = start + 1;
-        while end < batches.len() && same_world_surface(&batches[start], &batches[end]) {
-            end += 1;
-        }
-        let surface_writes_depth = batches[start..end]
-            .iter()
-            .any(|batch| batch.source.pipeline.depth_write);
-        for batch in &batches[start..end] {
-            let original = batch.source.pipeline;
-            if original.class != DrawClass::Sky && seen.insert((original, surface_writes_depth)) {
-                jobs.push((original, surface_writes_depth));
+    for batches in sets {
+        for surface in batches.chunk_by(|a, b| same_source_surface(a.source(), b.source())) {
+            let surface_writes_depth = surface.iter().any(|batch| batch.source().pipeline.depth_write);
+            for batch in surface {
+                let original = batch.source().pipeline;
+                if original.class != DrawClass::Sky && seen.insert((original, surface_writes_depth)) {
+                    jobs.push((original, surface_writes_depth));
+                }
             }
         }
-        start = end;
     }
     jobs
 }
@@ -2010,7 +2038,11 @@ pub(in crate::renderer) fn legacy_fog_pass_pipeline_key(
 }
 
 pub(in crate::renderer) fn same_world_surface(a: &WorldBatch, b: &WorldBatch) -> bool {
-    a.source.vertices == b.source.vertices && a.source.bsp_shader_index == b.source.bsp_shader_index
+    same_source_surface(&a.source, &b.source)
+}
+
+fn same_source_surface(a: &DrawBatch, b: &DrawBatch) -> bool {
+    a.vertices == b.vertices && a.bsp_shader_index == b.bsp_shader_index
 }
 
 pub(in crate::renderer) fn create_legacy_fog_pass_pipelines(
@@ -2021,7 +2053,7 @@ pub(in crate::renderer) fn create_legacy_fog_pass_pipelines(
     batches: &[WorldBatch],
     shader_variant: WorldShaderVariantKey,
 ) -> BTreeMap<(PipelineKey, bool), wgpu::RenderPipeline> {
-    let jobs = legacy_fog_pass_jobs(batches);
+    let jobs = legacy_fog_pass_jobs(&[batches]);
     let compiled = compile_pipeline_jobs(
         "legacy-fog-pass",
         jobs.clone(),
@@ -2086,7 +2118,7 @@ pub(in crate::renderer) fn create_reflection_fog_pass_pipelines(
     batches: &[WorldBatch],
     shader_variant: WorldShaderVariantKey,
 ) -> BTreeMap<(PipelineKey, bool), wgpu::RenderPipeline> {
-    let jobs = legacy_fog_pass_jobs(batches);
+    let jobs = legacy_fog_pass_jobs(&[batches]);
     let compiled = compile_pipeline_jobs(
         "reflection-fog-pass",
         jobs.clone(),
@@ -2534,7 +2566,6 @@ mod ocean_dry_layout_reuse_tests {
     fn specialized_planner_coalesces_only_equivalent_descriptor_state() {
         let variant = WorldShaderVariantKey {
             material_specialization: true,
-            program_mode: super::super::programs::WorldProgramMode::Hybrid,
             ..Default::default()
         };
         let key = ordinary_key();

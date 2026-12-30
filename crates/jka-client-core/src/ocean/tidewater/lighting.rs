@@ -20,8 +20,8 @@ const MAP_EXTENTS: [f32; 2] = [128.0, 1024.0];
 const REACH: f32 = 3.0;
 /// Camera travel (m) from the maps' centre that rebakes them without waiting for new waves.
 const MAP_RECENTRE_M: f32 = 4.0;
-/// The wave field and the sun direction the caustics were drawn for.
-type CausticKey = (u64, [u32; 3]);
+/// The wave field and the sun direction the caustics were drawn for, and whether as noise.
+type CausticKey = (u64, [u32; 3], bool);
 
 // Preserve the assembled module's declared dependency layout, as in QUERY.
 // The splat VS actually reads only slot 1; the FS reads no resources.
@@ -198,11 +198,11 @@ pub struct DiveLampParams {
     pub color: [[f32; 4]; 4],
 }
 impl DiveLampParams {
-    /// Positions from the water plane, and ranges, in metres.
-    pub(super) fn in_metres(mut self, plane: f32) -> Self {
+    pub fn is_dark(&self) -> bool { self.position[0][3] <= 0.0 }
+    /// Positions from `origin` (map units), and ranges, in metres.
+    pub(in crate::ocean) fn in_metres(mut self, origin: Vec3) -> Self {
         for lamp in &mut self.position {
-            lamp[1] -= plane;
-            *lamp = lamp.map(|v| v / OCEAN_UNITS_PER_METER);
+            *lamp = [lamp[0] - origin.x, lamp[1] - origin.y, lamp[2] - origin.z, lamp[3]].map(|v| v / OCEAN_UNITS_PER_METER);
         }
         self
     }
@@ -277,6 +277,8 @@ fn next_generation() -> u64 {
 
 pub(super) struct LightingResources {
     caustics: [CausticTexture; 2],
+    /// r_waterCausticsNoise, made on first use. The inner None: it failed.
+    noise: Option<Option<caustic_noise::CausticNoise>>,
     indices: [wgpu::Buffer; 2],
     splat_groups: [[wgpu::BindGroup; 2]; 2],
     /// Fine1's sorted index list and its two draws, reset from `sort_reset`.
@@ -293,7 +295,7 @@ pub(super) struct LightingResources {
     map_groups: [wgpu::BindGroup; 2],
     fish_shadow: fish_shadow::ShadowMap,
     /// Made when corals first cast shadows, with the picture it holds.
-    coral_shadow: Option<(fish_shadow::ShadowMap, u64)>,
+    coral_shadow: Option<fish_shadow::CoralMap>,
     caustics_params: wgpu::Buffer,
     map_params: wgpu::Buffer,
     // Kept alive for the bake's declared dependency (not the post block).
@@ -370,7 +372,7 @@ impl LightingResources {
         // even across map loads / OceanGpu instances. Not the TAA frame index.
         let generation = next_generation();
         let fish_shadow = fish_shadow::ShadowMap::fish(device, &p.fish_mip);
-        Self { fish_shadow, coral_shadow: None, caustics, indices, splat_groups, sorted, sorted_draws, sort_reset, sort_group, wide, wide_group, mips_a, mips_b, maps, map_groups, caustics_params,
+        Self { fish_shadow, coral_shadow: None, noise: None, caustics, indices, splat_groups, sorted, sorted_draws, sort_reset, sort_group, wide, wide_group, mips_a, mips_b, maps, map_groups, caustics_params,
             map_params, _underwater_params: underwater_params, receiver, generation, ready: false, fresh: false,
             caustic_key: None, map_key: None, map_centre: [0.0; 2], map_origin: [[0.0; 2]; 2] }
     }
@@ -384,26 +386,40 @@ impl LightingResources {
         if self.ready { queue.write_buffer(&self.receiver, 0, bytemuck::bytes_of(&TidewaterHookParams::zeroed())); }
     }
 
+    /// Whether r_waterCausticsNoise can draw.
+    pub(super) fn prepare_noise(&mut self, device: &wgpu::Device) -> bool {
+        self.noise.get_or_insert_with(|| caustic_noise::CausticNoise::new(device)
+            .map_err(|error| eprintln!("[TIDEWATER] r_waterCausticsNoise unavailable: {error}")).ok()).is_some()
+    }
+
+    /// `noise`: `prepare_noise` said yes. `maps_read`: something samples the caustic maps, else they are not drawn.
+    /// `strength` is r_waterCaustics, `caustic_scale` that under the receivers' ice.
     pub(super) fn encode(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, p: &LightingPipelines,
-        group0: &wgpu::BindGroup, (field, new_field): (u64, bool), spread: bool, frame: &Frame, plane: f32, bounds: [f32; 4], bounded: f32, sea_detail: [f32; 8], caustic_scale: f32, depth_darkening: f32, sort: bool, lamps: DiveLampParams, lights: ReefLightParams) {
+        group0: &wgpu::BindGroup, (field, new_field): (u64, bool), spread: bool, noise: bool, frame: &Frame, plane: f32, bounds: [f32; 4], bounded: f32, sea_detail: [f32; 8], maps_read: bool, strength: f32, caustic_scale: f32, depth_darkening: f32, sort: bool, lamps: DiveLampParams, lights: ReefLightParams) {
         // DinurdoJK: the caustics are a function of the wave field and the sun, and the maps of
         // those, the water's colour and their window. Upstream redraws both every frame; here
         // they follow the wave field (r_tidewaterFftRate). With `spread`, in the two frames after it.
         let bits = |v: [f32; 3]| v.map(f32::to_bits);
-        let caustic_key = (field, bits(frame.sun_dir));
+        let caustic_key = (field, bits(frame.sun_dir), noise);
         let map_key = (caustic_key, bits(frame.water_absorption), bits(frame.water_scattering));
         let hold = spread && new_field && self.ready;
-        let draw_caustics = self.caustic_key != Some(caustic_key) && !hold;
+        // Forgotten while unread, so that they are drawn in the first frame that reads them again.
+        if !maps_read { self.caustic_key = None; }
+        let draw_caustics = maps_read && self.caustic_key != Some(caustic_key) && !(hold && self.caustic_key.is_some());
         // The receivers fade over the maps' windows: a few metres off centre is out of sight.
         let moved = (0..2).any(|a| (frame.camera_pos[[0, 2][a]] - self.map_centre[a]).abs() > MAP_RECENTRE_M);
         let bake_maps = !self.ready || moved
             || self.map_key != Some(map_key) && !hold && !(spread && draw_caustics);
         if draw_caustics {
         self.caustic_key = Some(caustic_key);
+        let noise = self.noise.as_ref().and_then(Option::as_ref).filter(|_| noise);
+        if let Some(noise) = noise {
+            noise.encode(queue, encoder, [&self.caustics[0].render, &self.caustics[1].render], f64::from(frame.time), frame.wind_dir);
+        }
         // DinurdoJK: a steep sea stretches the 4 m layer's triangles until each texel is under a
         // hundred faint ones (4 ms). The compute pass drops those off the target and hands the
         // widest to a half-size one.
-        if sort {
+        if sort && noise.is_none() {
             encoder.copy_buffer_to_buffer(&self.sort_reset, 0, &self.sorted_draws, 0, std::mem::size_of_val(&SORTED_DRAWS) as u64);
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -428,7 +444,8 @@ impl LightingResources {
             pass.draw_indexed_indirect(&self.sorted_draws, WIDE_DRAW);
         }
         // Caustics.js:124-142,171-180. One clear per scale, two focal depths.
-        for i in 0..2 {
+        let splats = if noise.is_some() { 0 } else { 2 };
+        for i in 0..splats {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(["Tidewater caustics fine", "Tidewater caustics broad"][i]),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -492,6 +509,8 @@ impl LightingResources {
             }
         }
         }
+        // The light shafts' strength.
+        queue.write_buffer(&self.caustics_params, 0, bytemuck::cast_slice(&[CAUSTIC_STRENGTH * strength, 0.0, 0.0, 0.0]));
         let origin = self.map_origin;
         let vec4 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         queue.write_buffer(&self.receiver, 0, bytemuck::bytes_of(&TidewaterHookParams {
@@ -502,7 +521,7 @@ impl LightingResources {
             map_reach: [REACH, 0.0, 0.0, 0.0],
             sea_detail, caustics: [CAUSTIC_STRENGTH * caustic_scale, 0.0, 0.0, 0.0],
             wind_time: [frame.wind_dir[0], frame.wind_dir[1], frame.wind_speed, frame.time],
-            lamps: lamps.in_metres(plane),
+            lamps: lamps.in_metres(Vec3::Y * plane),
             // `show_fish_shadows` fills it in once the map is drawn.
             fish: Zeroable::zeroed(),
             // `show_coral_shadows` likewise.
@@ -518,18 +537,14 @@ impl LightingResources {
     pub(super) fn fish_shadow(&self) -> &fish_shadow::ShadowMap { &self.fish_shadow }
     /// The corals' map for the light shafts; the fish's stands in until there is one (its window is then zero).
     pub(super) fn coral_shadow(&self) -> &wgpu::TextureView {
-        self.coral_shadow.as_ref().map_or(&self.fish_shadow.sampled, |(map, _)| &map.sampled)
+        self.coral_shadow.as_ref().map_or(&self.fish_shadow.sampled, |held| &held.map.sampled)
     }
     pub(super) fn draw_coral_shadows(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, mip: &wgpu::RenderPipeline,
         id: u64, draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) {
-        if self.coral_shadow.as_ref().is_some_and(|(_, held)| *held == id) { return; }
-        if self.coral_shadow.is_none() {
+        if fish_shadow::CoralMap::hold(&mut self.coral_shadow, device, encoder, mip, fish_shadow::FORMAT, id, draw) {
             // The receivers bind the new map from the next frame.
             self.generation = next_generation();
         }
-        let (map, held) = self.coral_shadow.get_or_insert_with(|| (fish_shadow::ShadowMap::corals(device, mip), 0));
-        map.encode(encoder, mip, draw);
-        *held = id;
     }
     pub(super) fn show_coral_shadows(&self, queue: &wgpu::Queue, window: &fish_shadow::FishShadowWindow) {
         queue.write_buffer(&self.receiver, std::mem::offset_of!(TidewaterHookParams, coral) as u64, bytemuck::bytes_of(window));
@@ -550,7 +565,7 @@ impl LightingResources {
             sea_detail_noise,
             caustics_fine: &self.caustics[0].sampled, caustics_broad: &self.caustics[1].sampled,
             fish_shadow: &self.fish_shadow.sampled,
-            coral_shadow: self.coral_shadow.as_ref().map(|(map, _)| &map.sampled),
+            coral_shadow: self.coral_shadow.as_ref().map(|held| &held.map.sampled),
             hook_params: &self.receiver, generation: self.generation,
         })
     }

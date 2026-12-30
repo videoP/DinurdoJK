@@ -569,6 +569,16 @@ pub fn sim_rate_substeps(native: u32) -> u32 {
     scaled.clamp(native.min(2), native)
 }
 
+// r_riverPromotionFlow (live): strength of promoted rivers' sources and drains.
+// 1 lifts the source by 5% of its depth and lowers the drains by 10%.
+pub const PROMOTION_FLOW_MAX: f32 = 10.0;
+static PROMOTION_FLOW: AtomicU32 = AtomicU32::new(0x4080_0000); // 4.0
+pub fn promotion_flow() -> f32 { f32::from_bits(PROMOTION_FLOW.load(Ordering::Relaxed)) }
+pub fn set_promotion_flow(flow: f32) { PROMOTION_FLOW.store(flow.clamp(0.0, PROMOTION_FLOW_MAX).to_bits(), Ordering::Relaxed); }
+/// The native 0.001 is g n^2 for metres, applied to speeds in cm/s: 100 times the
+/// drag. Placed rivers keep it (Unreal's look); a nearly flat map stream would stand still.
+const PROMOTED_HYDRAULICS: Hydraulics = Hydraulics { friction: 0.00001, ..Hydraulics::WATER };
+
 impl LocalSource {
     pub fn validate(self) -> Result<(), String> {
         if !self.hydraulics.is_valid() {
@@ -705,6 +715,12 @@ impl LiveRiver {
             && self.body_group().is_some()
             && self.block_cull().is_some()
             && self.eye_state.is_some()
+    }
+
+    /// Steps until a promoted river replaces the map's own water; `None` once its flow is steady.
+    pub fn promotion_progress(&self) -> Option<(u32, u32)> {
+        if !self.promotion_replaces || self.settled { return None; }
+        self.convergence.as_ref().map(SolveConvergence::progress)
     }
 
     pub fn draw_enabled(&self) -> bool {
@@ -1331,15 +1347,34 @@ impl LiveRiver {
         };
         let controls = Controls {
             speed: 1.0,
+            hydraulics: PROMOTED_HYDRAULICS,
             ..Controls::default()
         };
         let frame = Frame::new(grid, controls, 1.0 / 60.0)?;
         let p = frame.parameters();
-        let wall = (high - low + 512.0) * cm;
+        // Dry cells block water by their collider flag alone. Their height only
+        // shapes the edge of the drawn sheet, so it is the nearest water's.
+        let mut rim: Vec<Option<usize>> = plan.cells.iter().enumerate().map(|(i, c)| c.wet.then_some(i)).collect();
+        let mut frontier: std::collections::VecDeque<usize> = (0..count).filter(|&i| rim[i].is_some()).collect();
+        while let Some(i) = frontier.pop_front() {
+            let (x, y) = (i % w as usize, i / w as usize);
+            let around = [
+                (x > 0).then(|| i - 1),
+                (x + 1 < w as usize).then(|| i + 1),
+                (y > 0).then(|| i - w as usize),
+                (y + 1 < h as usize).then(|| i + w as usize),
+            ];
+            for j in around.into_iter().flatten() {
+                if rim[j].is_none() {
+                    rim[j] = rim[i];
+                    frontier.push_back(j);
+                }
+            }
+        }
         let mut geo = Vec::with_capacity(count);
         let mut seed = Vec::with_capacity(count);
         let mut info = Vec::with_capacity(count);
-        for c in &plan.cells {
+        for (c, rim) in plan.cells.iter().zip(&rim) {
             if c.wet {
                 let depth = (c.level - c.bed) * cm;
                 if !depth.is_finite() || depth <= 0.0 || depth > p.max_depth {
@@ -1378,6 +1413,8 @@ impl LiveRiver {
                     flow_velocity: [c.exchange * cm, 0.0],
                 });
             } else {
+                let water = rim.map(|i| &plan.cells[i]);
+                let wall = (water.map_or(high, |w| w.level) - low) * cm;
                 geo.push(Geometry {
                     bottom: wall,
                     collider: 1.0,
@@ -1387,7 +1424,12 @@ impl LiveRiver {
                     height: wall,
                     ..Water::default()
                 });
-                info.push(WaterInfo::default());
+                // The solver keeps this cell dry, but its water is drawn on into the
+                // rock, which hides it. A cut at the cell edge would show the bed.
+                info.push(WaterInfo {
+                    depth: water.filter(|_| c.covered).map_or(0.0, |w| (w.level - w.bed) * cm),
+                    ..WaterInfo::default()
+                });
             }
         }
         let previous: Vec<_> = geo.iter().map(|g| g.bottom).collect();
@@ -1415,6 +1457,7 @@ impl LiveRiver {
             },
         )?;
         simulation.enable_promoted_boundaries();
+        simulation.set_promoted_flow(promotion_flow());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("promoted river initial solve"),
         });
@@ -1957,6 +2000,9 @@ impl LiveRiver {
         ninja_source: Option<crate::river_ninja::FrameSource<'_>>,
     ) -> Result<(), String> {
         let (ninja_requested, diag) = self.refresh_frame_inputs(device, encoder, ninja_source);
+        if crate::river_promotion::is_promoted(self.id) {
+            if let Solver::Dense(simulation) = &mut self.solver { simulation.set_promoted_flow(promotion_flow()); }
+        }
         let is_water = self.is_water();
         let start = (diag >= 2).then(Instant::now);
         if !(engine_delta > 0.0) || !engine_delta.is_finite() {

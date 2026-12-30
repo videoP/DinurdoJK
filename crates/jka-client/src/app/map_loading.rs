@@ -414,7 +414,7 @@ impl MapLoadingState {
 
 pub(in crate::app) fn prepared_map_has_ocean_surface(map: &scene::PreparedMap) -> bool {
     map.batches.iter().any(|batch| {
-        if !batch.water_primary {
+        if !batch.water_primary || batch.river_promoted {
             return false;
         }
         let start = batch.vertices.start as usize;
@@ -769,6 +769,27 @@ impl App {
 
     pub(in crate::app) fn request_studio_demo_map(&mut self, source: scene::MapSource) {
         self.request_map_internal(source, MapLoadPurpose::StudioDemo);
+    }
+
+    /// The player can see the map: this, not the first frame rendered behind
+    /// the loading screen, is the load time to report.
+    pub(in crate::app) fn on_map_visible(&mut self, request_id: u64, at: Instant) {
+        let Some(timing) = self.map_visible_timing.take_if(|timing| timing.request_id == request_id) else {
+            return;
+        };
+        let visible_ms = at.saturating_duration_since(timing.started).as_secs_f64() * 1000.0;
+        let name = self.initial_source.label();
+        self.console_status = format!("LOADED {name}: {:.3} seconds", visible_ms / 1000.0);
+        self.push_console_line(format!("^2{}", self.console_status));
+        if crate::logging::renderer_verbose_enabled(1) {
+            let ready_ms = timing.world_ready_ms.unwrap_or(visible_ms);
+            self.push_console_line(format!(
+                "^5[MAP VISIBLE]^7 {name} {visible_ms:.1} ms from {} to the first frame without the loading screen | world ready {ready_ms:.1} | then media/session/reveal {:.1}",
+                if timing.joining { "connect" } else { "map request" },
+                visible_ms - ready_ms,
+            ));
+        }
+        self.publish_ui();
     }
 
     /// Native flat BSP rendering requires no map job: the normal world mesh
@@ -1148,6 +1169,7 @@ impl App {
         purpose: MapLoadPurpose,
         sub_bsp_names: Result<Vec<String>, String>,
     ) {
+        let started = Instant::now();
         if purpose != MapLoadPurpose::FrontendBackground {
             self.stop_menu_ambience();
             // Flow test emitters belong to one map session; a (re)load starts clean.
@@ -1210,6 +1232,21 @@ impl App {
             // restarts and remap-only uploads retain unsaved lighting edits.
             self.relighting_profiles.reload_request = Some(request_id);
         }
+        // Studio draws its own progress and the menu scene never covers the
+        // screen, so neither has a loading screen to time.
+        self.map_visible_timing = matches!(purpose, MapLoadPurpose::Gameplay | MapLoadPurpose::LivePrefetch)
+            .then(|| {
+                // Until the join is active, the player has waited since `connect`.
+                let join = self.live_join_timing.as_ref().filter(|timing| timing.active_ms.is_none());
+                super::session::types::MapVisibleTiming {
+                    request_id,
+                    started: join.map(|timing| timing.started)
+                        .or(self.renderer_restart_started)
+                        .unwrap_or(started),
+                    joining: join.is_some(),
+                    world_ready_ms: None,
+                }
+            });
         self.map_loader_latest_requested.store(request_id, std::sync::atomic::Ordering::Release);
         self.frontend_background_request_id =
             (purpose == MapLoadPurpose::FrontendBackground).then_some(request_id);
@@ -1287,7 +1324,7 @@ impl App {
             .loader_tx
             .send(MapLoadRequest {
                 request_id,
-                started: Instant::now(),
+                started,
                 game: self.game.clone(),
                 source,
                 prepare_options,
@@ -1311,8 +1348,10 @@ impl App {
         self.local_cgame_prep = None;
         // `MapPrepared` creates a local game when no session or connection owns the
         // map; a demo requests its map just before building the session that will.
-        if purpose == MapLoadPurpose::Gameplay && self.net.is_none()
-            && self.game_session.as_ref().is_none_or(|session| session.local) {
+        // A session kept across a `r_pbr` change takes its new presenters from here.
+        if purpose == MapLoadPurpose::Gameplay
+            && (self.net.is_none() && self.game_session.as_ref().is_none_or(|session| session.local)
+                || self.preserve_game_state_on_next_map_upload && self.session_materials_stale()) {
             self.start_local_cgame_prep(request_id);
         }
         self.publish_ui();

@@ -207,19 +207,10 @@ impl App {
         session
             .weapon_fx
             .set_mark_surfaces(self.map_mark_surfaces.clone());
-        session
-            .entity_presenter
-            .set_static_models(Arc::clone(&self.map_static_models)); }
-        session.entity_presenter.set_static_md3_instances(self.video.static_md3_instances);
-        session.entity_presenter.set_static_md3_bvh(self.video.static_md3_bvh);
-        session.entity_presenter.set_static_md3_pvs_fallback(self.video.static_md3_pvs_fallback);
-        session.entity_presenter.set_occlusion_stats(self.video.occlusion_stats);
+        session.weapon_fx.set_inline_model_bounds(Arc::clone(&self.map_inline_model_bounds));
+        session.weapon_fx.set_inline_model_glass_faces(Arc::clone(&self.map_inline_model_glass_faces)); }
         session.weapon_fx.set_runner_culling(self.video.fx_occlusion == 1 || crate::ninja_fire_debug::promotion_enabled());
-        if inherit_map { session
-            .player_presenter
-            .set_collision_world(self.map_collision.clone()); }
-        self.apply_session_motion_fx_settings(session);
-        self.apply_session_fx_lod_and_client_options(session);
+        self.configure_session_presenters(session, inherit_map);
         if self.audio.game.blood != 0 && (!inherit_map || session.phase != crate::app::SessionPhase::WaitingForMap) {
             if let Err(error) = session.weapon_fx.reload_blood_assets(&self.base, game) {
                 log::warn!("[BLOOD] {error}");
@@ -229,12 +220,62 @@ impl App {
             .client_game
             .set_predicted_event_correction(self.network.correct_predicted_events);
         self.attach_session_sound_presenter(session, game, inherit_map);
-        if inherit_map { if let Err(error) = session
-            .player_presenter
-            .set_physics_map_mesh(&self.map_physics_collision)
-        {
-            eprintln!("RAPIER MAP COLLISION ERROR: {error}");
-        } }
+    }
+
+    /// Settings and map state of the player and entity presenters.
+    fn configure_session_presenters(&self, session: &mut GameSession, inherit_map: bool) {
+        if inherit_map {
+            session.entity_presenter.set_static_models(Arc::clone(&self.map_static_models));
+        }
+        session.entity_presenter.set_static_md3_instances(self.video.static_md3_instances);
+        session.entity_presenter.set_static_md3_bvh(self.video.static_md3_bvh);
+        session.entity_presenter.set_static_md3_pvs_fallback(self.video.static_md3_pvs_fallback);
+        session.entity_presenter.set_occlusion_stats(self.video.occlusion_stats);
+        if inherit_map {
+            session.player_presenter.set_collision_world(self.map_collision.clone());
+        }
+        self.apply_session_motion_fx_settings(session);
+        self.apply_session_fx_lod_and_client_options(session);
+        if inherit_map {
+            if let Err(error) = session.player_presenter.set_physics_map_mesh(&self.map_physics_collision) {
+                eprintln!("RAPIER MAP COLLISION ERROR: {error}");
+            }
+        }
+    }
+
+    /// The running session still draws models with the materials of the other
+    /// `r_pbr` value: it outlives the `vid_restart` that applies the change.
+    pub(in crate::app) fn session_materials_stale(&self) -> bool {
+        self.game_session.as_ref()
+            .is_some_and(|session| session.entity_presenter.shader_definitions_for(self.video.pbr).is_none())
+    }
+
+    /// Give a session kept across a map rebuild presenters for the current
+    /// `r_pbr`. Game state, effects and sound do not depend on it and stay.
+    pub(in crate::app) fn refresh_session_materials(&mut self, request_id: u64) {
+        if !self.session_materials_stale() { return; }
+        let assets = match self.take_local_cgame_prep(request_id) {
+            Some(assets) => Ok(assets),
+            None => Self::build_cgame_cpu_assets(
+                &self.base, self.game.as_deref(), self.video.pbr, self.video.allow_asset_overrides),
+        };
+        let (_, _, player, entity, _) = match assets {
+            Ok(assets) => assets,
+            Err(error) => {
+                eprintln!("PBR CHANGE: keeping the old model materials: {error}");
+                return;
+            }
+        };
+        let Some(mut session) = self.game_session.take() else { return; };
+        session.player_presenter = player;
+        session.entity_presenter = entity;
+        session.dynamic_models = Arc::new(Vec::new());
+        session.static_props = None;
+        session.fx_light_promoter.invalidate_materials();
+        self.configure_session_presenters(&mut session, true);
+        session.player_presenter.set_shader_remaps(self.shader_remaps.clone());
+        session.entity_presenter.set_shader_remaps(self.shader_remaps.clone());
+        self.game_session = Some(session);
     }
 
     pub(in crate::app) fn load_local_saber_movement(
@@ -446,6 +487,7 @@ impl App {
                 sound.set_water_sound_settings(self.audio.water_sounds);
                 sound.set_ambient_volume(self.audio.ambient_volume);
                 sound.set_underwater_oceans(&self.authored_oceans);
+                if inherit_map { sound.set_inline_model_midpoints(Arc::clone(&self.map_inline_model_midpoints)); }
                 if inherit_map { sound.set_steam_audio_map(
                     self.steam_audio_acoustic_mesh.clone(),
                     self.steam_audio_bake.clone(),

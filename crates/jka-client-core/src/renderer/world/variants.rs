@@ -1,7 +1,7 @@
 //! World variants.
 use crate::material_flags::*;
 use crate::renderer::Hash;
-use super::programs::{StageProgram, VertexRecipe, WorldProgramMode};
+use super::programs::{StageProgram, VertexRecipe};
 
 /// Cold-path key for a compiled BSP shader/pipeline family.  Unlike the runtime
 /// settings uniforms, these flags are supplied as WGSL `override` constants at
@@ -20,7 +20,7 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) pbr_companion_sampler: bool,
     pub(in crate::renderer) pbr_vertex_lightgrid: bool,
     pub(in crate::renderer) point_lights: bool,
-    /// Forward+ without PBR, RT or a source map: the compact Hybrid programs may
+    /// Forward+ without PBR, RT or a source map: the compact programs may
     /// light their stages. Kept stable across material reductions.
     pub(in crate::renderer) lean_point_lights: bool,
     pub(in crate::renderer) map_light_simulation: bool,
@@ -43,6 +43,8 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) jump_shade: bool,
     /// Wetness/puddle shading compiled in. Off for dry scenes (see `weather_surface_needed`).
     pub(in crate::renderer) weather_surface: bool,
+    /// Skip unused reflection, debug and bead branches on ordinary wet receivers.
+    pub(in crate::renderer) compact_rain: bool,
     /// A puddle debug view is selected. It recolors every stage, wet or not, so
     /// per-stage removal of wetness is off. No shader constant.
     pub(in crate::renderer) weather_debug: bool,
@@ -66,6 +68,9 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     /// group 3, water_caustics.slang).
     pub(in crate::renderer) water_caustics: bool,
     pub(in crate::renderer) tidewater_lighting: bool,
+    /// r_seabed on a map with an ocean: sand, seagrass and rubble on its bed (bindings 42..=44 of group 3,
+    /// seabed.slang).
+    pub(in crate::renderer) seabed: bool,
     /// An r_planarDebug view is selected.
     pub(in crate::renderer) planar_debug: bool,
     /// Directional baked lighting (deluxemap / lightgrid) on PBR surfaces; implies `pbr`.
@@ -83,31 +88,49 @@ pub(in crate::renderer) struct WorldShaderVariantKey {
     pub(in crate::renderer) snow_ground: bool,
     /// That ground is sand (MI_Sand_Composite). Implies `snow_ground`.
     pub(in crate::renderer) sand_ground: bool,
+    /// Rain weather light is applied per pixel (`rain_weather_light_in_shader`). Only keeps
+    /// stages off the minimal entries, which have no weather light.
+    pub(in crate::renderer) rain_weather_light: bool,
     /// r_dynamicLightDebug receiver view.
     pub(in crate::renderer) dynamic_light_debug: bool,
     /// 0 uses the authored material, 1 shows the normal map, 2 shows height.
     pub(in crate::renderer) material_map_debug: u8,
     /// Sky cost probe or the experimental fractal sky override is active.
     pub(in crate::renderer) sky_debug: bool,
-    /// r_fragmentShaderMode 1: base-pass PSOs are also compiled per
-    /// MaterialFragmentKey. Only selects which programs a variant holds; no WGSL
-    /// override of its own.
+    /// r_fragmentShaderMode 5: base-pass PSOs are compiled per MaterialFragmentKey
+    /// (see `programs::program_key`). Only selects which programs a variant holds;
+    /// no shader constant of its own.
     pub(in crate::renderer) material_specialization: bool,
-    /// r_fragmentShaderMode 2: eligible specialized PSOs use the dedicated
-    /// minimal entry points (`vs_world_minimal` / `fs_world_minimal`).
-    pub(in crate::renderer) minimal_entries: bool,
-    pub(in crate::renderer) program_mode: WorldProgramMode,
-    /// r_fragmentShaderMode 5: specialized fallback stages drop global
-    /// features their material cannot reach (planar, snow deformation,
-    /// relight, PBR, detail, cached GI). Removes code only; makes those
-    /// stages independent of map content so maps share Slang/driver caches.
-    pub(in crate::renderer) material_reduction: bool,
+    /// The one program that holds every feature and reads the settings of this key from
+    /// `CameraUniform::world_features` while drawing (`slang_ubershader.rs`).
+    pub(in crate::renderer) ubershader: bool,
     /// The authored glow and thermal replays run, which draw their display-space
     /// stages once more in the base format. They only select which PSOs a variant
     /// holds; `WorldPassPipelineIdentity::new` drops them.
     pub(in crate::renderer) glow_replay: bool,
     pub(in crate::renderer) thermal_replay: bool,
 }
+
+/// The settings the ubershader reads while drawing. A setting's position is its bit in
+/// `CameraUniform::world_features`.
+pub(in crate::renderer) const WORLD_FEATURES: [&str; 42] = [
+    "ENABLE_PBR", "ENABLE_POM", "PBR_SHARED_MATERIAL_EVAL", "PBR_SHARED_TANGENT_FRAME", "POM_MIP_AWARE",
+    "POM_ADAPTIVE_STEPS", "PBR_COMPANION_SAMPLER", "PBR_VERTEX_LIGHTGRID", "ENABLE_POINT_LIGHTS",
+    "ENABLE_MAP_LIGHT_SIMULATION", "ENABLE_SOURCE_MAP_WORLD", "ENABLE_VERTEX_DLIGHTS", "ENABLE_AREA_LIGHTS",
+    "ENABLE_IRRADIANCE_VOLUME", "ENABLE_VOXEL_GI", "ENABLE_CACHED_WORLD_GI", "ENABLE_LOCAL_SHADOWS",
+    "ENABLE_CASCADED_SHADOWS", "ENABLE_PLANAR_REFLECTIONS", "ENABLE_DETAIL_TEXTURES", "ENABLE_LEGACY_FOG",
+    "ENABLE_JUMP_SHADE", "ENABLE_WEATHER_SURFACE", "ENABLE_CLASSIC_RENDER_FLAGS", "ENABLE_BAKED_SUN_RELIGHT",
+    "ENABLE_STATIC_BSP_AO", "ENABLE_PLANAR_DEBUG", "ENABLE_DELUXE", "ENABLE_DELUXE_SPECULAR",
+    "ENABLE_SURFACE_DEFORMATION", "ENABLE_DYNAMIC_LIGHT_DEBUG", "ENABLE_SKY_DEBUG", "JK2_LEGACY_COLOR",
+    "ENABLE_STATIC_BSP_AO_ATLAS", "ENABLE_RUNTIME_CELESTIAL", "ENABLE_FORWARD_CLOUD_SHADOWS",
+    "ENABLE_WATER_CAUSTICS", "ENABLE_TIDEWATER_LIGHTING", "ENABLE_RAY_TRACED_SHADOWS", "ENABLE_CSM_COVERAGE",
+    "ENABLE_COMPACT_RAIN", "ENABLE_SEABED",
+];
+/// The settings the ubershader keeps compiled in. They pick what a pipeline is, not what
+/// the player has on: the display-space output, the additive dlight redraw and the
+/// alpha test, which every ubershader pipeline has.
+pub(in crate::renderer) const UBERSHADER_CONSTANTS: [&str; 3] =
+    ["LEGACY_WORLD_ENCODED_BLEND", "ENABLE_LEGACY_DLIGHTS", "ENABLE_ALPHA_TEST"];
 
 // MaterialUniform header.z bits that are never read by the world WGSL (CPU,
 // depth-prepass or RT only). Fixing them would only split pipelines.
@@ -120,7 +143,7 @@ const MATERIAL_FLAGS_WAVES: u32 = MATERIAL_FLAG_RGB_WAVE | MATERIAL_FLAG_ALPHA_W
 const MATERIAL_TC_GEN_DYNAMIC: u32 = u32::MAX;
 const MATERIAL_FLAGS_W_PLANAR: u32 = MATERIAL_FLAG_AUTHORED_ENVIRONMENT | MATERIAL_FLAG_PLANAR_SRC_ALPHA | MATERIAL_FLAG_PLANAR_ONE_MINUS_SRC_ALPHA;
 
-/// TaystJK-style per-material fragment specialization (r_fragmentShaderMode 1).
+/// TaystJK-style per-material fragment specialization (r_fragmentShaderMode 5).
 ///
 /// The material checks in the world WGSL read `MaterialUniform.header` through
 /// `material_flags()` / `material_flags_w()` / `material_tc_gen()`. A pipeline built
@@ -154,8 +177,8 @@ impl MaterialFragmentKey {
         Self {
             flags: header[2] & !MATERIAL_FLAGS_UNREAD,
             flags_mask: !MATERIAL_FLAGS_UNREAD,
-            flags_w: header[3] & (MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_RAIN_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA | MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION | crate::material_flags::MATERIAL_FLAG_NO_WEATHER_GROUND | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY),
-            flags_w_mask: MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_RAIN_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA | MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION | crate::material_flags::MATERIAL_FLAG_NO_WEATHER_GROUND | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY,
+            flags_w: header[3] & (MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_RAIN_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA | MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION | crate::material_flags::MATERIAL_FLAG_NO_WEATHER_GROUND | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY | crate::material_flags::MATERIAL_FLAG_SEABED),
+            flags_w_mask: MATERIAL_FLAG_DETAIL | MATERIAL_FLAGS_W_PLANAR | MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP | MATERIAL_FLAG_GLASS | MATERIAL_FLAG_RAIN_GLASS | MATERIAL_FLAG_SKY_OVERLAY | MATERIAL_FLAG_VERTEX_OVERLAY | MATERIAL_FLAG_BAKED_ADDITIVE | MATERIAL_FLAG_FOLIAGE_WIND | MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | MATERIAL_FLAG_VANILLA_WATER_WAKE | MATERIAL_FLAG_WORLD_SPECULAR_ALPHA | MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION | crate::material_flags::MATERIAL_FLAG_NO_WEATHER_GROUND | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY | crate::material_flags::MATERIAL_FLAG_SEABED,
             tc_gen: header[0],
             alpha_func: if alpha_cutoff > 0.0 {
                 2
@@ -179,7 +202,7 @@ impl MaterialFragmentKey {
         key
     }
 
-    /// TaystJK-style classification (r_fragmentShaderMode 1): keep only the
+    /// TaystJK-style classification: keep only the
     /// header bits whose code the global variant actually compiles in, so
     /// materials that differ elsewhere share one PSO (TaystJK collapses stages
     /// into a small set of shader types the same way). On Minimal that leaves
@@ -253,6 +276,13 @@ impl MaterialFragmentKey {
                     | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY;
                 fix_tc_gen = true;
             }
+        }
+        if variant.seabed {
+            // seabed_receiver_active and seabed_overlay_cover.
+            keep |= MATERIAL_FLAG_OPAQUE_STAGE;
+            keep_w |= MATERIAL_FLAG_REVERSE_LIGHTMAP_DIFFUSE | crate::material_flags::MATERIAL_FLAG_SEABED
+                | crate::material_flags::MATERIAL_FLAG_WEATHER_GROUND_OVERLAY;
+            fix_tc_gen = true;
         }
         if variant.pbr || variant.pom {
             keep |= MATERIAL_FLAGS_PBR | MATERIAL_FLAG_DYNAMIC_RECEIVER;
@@ -375,9 +405,7 @@ impl WorldShaderVariantKey {
     /// the jump-shade helper are kept by the minimal entries themselves. The base
     /// pass never compiles Legacy dlights in (see `base_pass_key`).
     pub(in crate::renderer) fn minimal_entry_compatible(self) -> bool {
-        self.minimal_entries
-            && self.material_specialization
-            && !self.pbr
+        !self.pbr
             && !self.pom
             && !self.point_lights
             && !self.map_light_simulation
@@ -399,36 +427,50 @@ impl WorldShaderVariantKey {
             && !self.deluxe
             && !self.detail_textures_enabled
             && !self.surface_deformation
+            && !self.rain_weather_light
+            && !self.seabed
             && !self.dynamic_light_debug
+    }
+
+    /// The same settings, drawn by the ubershader.
+    pub(in crate::renderer) fn as_ubershader(self) -> Self {
+        Self { ubershader: true, material_specialization: false, ..self }
+    }
+
+    /// The same settings, drawn by the general program. For passes whose camera does
+    /// not carry this key's `world_features`.
+    pub(in crate::renderer) fn without_ubershader(self) -> Self {
+        Self { ubershader: false, ..self }
+    }
+
+    /// What still tells two ubershader pipelines apart: the projected-dlight code
+    /// and the vertex stream it shares with baked relighting.
+    pub(in crate::renderer) fn ubershader_identity(self) -> Self {
+        Self {
+            ubershader: true,
+            legacy_dlights: self.legacy_dlights,
+            baked_sun_relight: self.legacy_dlights || self.baked_sun_relight,
+            ..Self::default()
+        }
+    }
+
+    /// `CameraUniform::world_features`: one bit per `WORLD_FEATURES` entry that is on.
+    pub(in crate::renderer) fn world_features(self) -> [u32; 4] {
+        let mut words = [0; 4];
+        let tidewater = ("ENABLE_TIDEWATER_LIGHTING", f64::from(u8::from(self.tidewater_lighting)));
+        for (name, value) in self.compilation_constants().into_iter().chain([tidewater]) {
+            if value == 0.0 { continue; }
+            if let Some(bit) = WORLD_FEATURES.iter().position(|feature| *feature == name) {
+                words[bit / 32] |= 1 << (bit % 32);
+            }
+        }
+        words
     }
 
     /// The authored Legacy dlight contribution is a separate depth-equal pass.
     /// The base material BSP pass has ENABLE_LEGACY_DLIGHTS=0 even while the
     /// selected dynamic-light mode is Legacy. Treat its compiled PSOs as the
     /// *same program* across otherwise-identical variants (no runtime flags).
-    /// Temporary upload/format-rebuild fallback while expensive PBR PSOs are
-    /// built by the world worker. The shader itself sees matching disabled
-    /// constants; it never selects a PBR specialization accidentally.
-    pub(in crate::renderer) fn initial_upload_fallback(mut self) -> Self {
-        self.pbr = false;
-        self.pom = false;
-        self.pbr_shared_material_eval = false;
-        self.pbr_shared_tangent_frame = false;
-        self.pom_mip_aware = false;
-        self.pom_adaptive_steps = false;
-        self.pbr_companion_sampler = false;
-        self.pbr_vertex_lightgrid = false;
-        self.deluxe = false;
-        self.deluxe_specular = false;
-        // No per-material PSOs are needed for the initial raster fallback.
-        // Fully specialized mode 5 remains the requested background variant.
-        self.material_specialization = false;
-        self.minimal_entries = false;
-        self.program_mode = super::programs::WorldProgramMode::Specialized;
-        self.material_reduction = false;
-        self
-    }
-
     pub(in crate::renderer) fn base_pass_key(mut self) -> Self {
         self.legacy_dlights = false;
         self
@@ -505,6 +547,7 @@ impl WorldShaderVariantKey {
                 "ENABLE_WEATHER_SURFACE",
                 f64::from(u8::from(self.weather_surface)),
             ),
+            ("ENABLE_COMPACT_RAIN", f64::from(u8::from(self.compact_rain))),
             (
                 "ENABLE_CLASSIC_RENDER_FLAGS",
                 f64::from(u8::from(self.classic_render_flags)),
@@ -542,6 +585,7 @@ impl WorldShaderVariantKey {
         constants.push(("ENABLE_RUNTIME_CELESTIAL", f64::from(u8::from(self.runtime_celestial))));
         constants.push(("ENABLE_FORWARD_CLOUD_SHADOWS", f64::from(u8::from(self.forward_cloud_shadows))));
         constants.push(("ENABLE_WATER_CAUSTICS", f64::from(u8::from(self.water_caustics))));
+        constants.push(("ENABLE_SEABED", f64::from(u8::from(self.seabed))));
         // The stock BSP shaders intentionally do not declare the experimental
         // ray-query override. Only the lazily-created RT shader receives it, so
         // selecting any raster shadow mode keeps the normal WGSL/layout exactly
@@ -603,6 +647,7 @@ impl WorldShaderVariantKey {
             enabled.push("area");
         }
         if self.live_gi { enabled.push("live-gi"); }
+        if self.seabed { enabled.push("seabed"); }
         if self.cached_world_gi { enabled.push("cached-world-gi"); }
         if self.local_shadows {
             enabled.push("local-shadow");
@@ -623,7 +668,7 @@ impl WorldShaderVariantKey {
             enabled.push("jump-shade");
         }
         if self.weather_surface {
-            enabled.push("wet");
+            enabled.push(if self.compact_rain { "wet-compact" } else { "wet" });
         }
         if self.classic_render_flags {
             enabled.push("classic");
@@ -657,14 +702,10 @@ impl WorldShaderVariantKey {
             _ => {}
         }
         if self.material_specialization {
-            enabled.push(match self.program_mode {
-                WorldProgramMode::Shared => "shared-families",
-                WorldProgramMode::Generated => "generated-stages",
-                WorldProgramMode::Hybrid if self.material_reduction => "hybrid-reduced",
-                WorldProgramMode::Hybrid => "hybrid-unreduced",
-                WorldProgramMode::Specialized if self.minimal_entries => "mat-spec+minimal",
-                WorldProgramMode::Specialized => "mat-spec",
-            });
+            enabled.push("specialized");
+        }
+        if self.ubershader {
+            enabled.push("ubershader");
         }
         if self.sky_debug {
             enabled.push("sky-debug");
@@ -706,39 +747,15 @@ mod baked_sky_flag_tests {
 }
 
 #[cfg(test)]
-mod upload_fallback_tests {
-    use super::{WorldShaderVariantKey, WorldProgramMode};
-
-    #[test]
-    fn pbr_upload_fallback_keeps_non_pbr_lighting_features() {
-        let requested = WorldShaderVariantKey {
-            pbr: true, pom: true, pbr_shared_material_eval: true,
-            pom_mip_aware: true, pbr_vertex_lightgrid: true,
-            deluxe: true, deluxe_specular: true,
-            cascaded_shadows: true, local_shadows: true,
-            material_specialization: true, program_mode: WorldProgramMode::Hybrid,
-            ..Default::default()
-        };
-        let fallback = requested.initial_upload_fallback();
-        assert!(!fallback.pbr && !fallback.pom && !fallback.deluxe);
-        assert!(!fallback.pbr_shared_material_eval && !fallback.pom_mip_aware);
-        assert!(!fallback.pbr_vertex_lightgrid && !fallback.deluxe_specular);
-        assert!(!fallback.material_specialization);
-        assert_eq!(fallback.program_mode, WorldProgramMode::Specialized);
-        assert!(fallback.cascaded_shadows && fallback.local_shadows);
-    }
-}
-
-#[cfg(test)]
 mod forward_plus_lean_tests {
     use super::*;
 
     #[test]
     fn raster_forward_plus_uses_lean_without_losing_point_lights() {
         let v = WorldShaderVariantKey { point_lights: true, lean_point_lights: true,
-            material_specialization: true, minimal_entries: true, ..Default::default() };
+            material_specialization: true, ..Default::default() };
         assert!(!v.minimal_entry_compatible());
-        assert!(!super::super::programs::supported_variant(v));
+        assert!(super::super::programs::supported_variant(v));
         assert!(v.compilation_constants().contains(&("ENABLE_POINT_LIGHTS", 1.0)));
         let m = MaterialFragmentKey::from_material([0, 0, MATERIAL_FLAG_EXPLICIT_LIGHTMAP, MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP], 0.0);
         assert_ne!(m.for_variant(v, false).flags_w & MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP, 0);

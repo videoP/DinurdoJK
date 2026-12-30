@@ -1217,7 +1217,7 @@ pub struct RenderPipeline {
     raw: vk::Pipeline,
     is_multiview: bool,
     // Linked libraries must stay alive even if they are evicted from the cache.
-    _libraries: Option<graphics_libraries::LinkedLibraries>,
+    libraries: Option<graphics_libraries::LinkedLibraries>,
     _shared_ordinary: Option<Arc<ordinary_pipeline_identity::SharedOrdinaryPipeline>>,
 }
 

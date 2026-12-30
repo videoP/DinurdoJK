@@ -202,6 +202,31 @@ pub fn swell_direction_from_stage(source: &DrawBatch, vertices: &[GpuVertex]) ->
     swell_direction_from_base_uv_velocity(slice, base_velocity)
 }
 
+/// The image of a water shader's `tcGen environment` stage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnvironmentImage {
+    /// Index into the world's textures.
+    pub texture: usize,
+    /// The stage's `tcMod scale`.
+    pub scale: [f32; 2],
+}
+
+impl EnvironmentImage {
+    /// The first such stage of a batch: its own, or one folded into it.
+    pub fn of(batch: &crate::scene::DrawBatch) -> Option<Self> {
+        std::iter::once(batch).chain(&batch.additive_companions)
+            .find(|stage| matches!(stage.tc_gen, jka_assets::shader::TcGen::Environment)
+                && !stage.texture_is_lightmap && stage.texture.is_some())
+            .map(|stage| Self {
+                texture: stage.texture.unwrap(),
+                scale: stage.tc_mods.iter().fold([1.0; 2], |s, tc_mod| match tc_mod {
+                    jka_assets::shader::TcMod::Scale(x, y) => [s[0] * x, s[1] * y],
+                    _ => s,
+                }),
+            })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PromotedOcean {
     pub index: usize,
@@ -219,6 +244,8 @@ pub struct PromotedOcean {
     /// World-space swell heading recovered from the authored water stage's
     /// tcMod scroll, when its base UV mapping gives us a stable direction.
     pub swell_direction: Option<f32>,
+    /// What the authored shader reflects (`WaterReflections::MAP`).
+    pub environment: Option<EnvironmentImage>,
 }
 
 impl PromotedOcean {
@@ -433,6 +460,7 @@ pub(super) mod tests {
             roughness: Some(0.4),
             source_deformation: None, source_alpha: None,
             swell_direction: None,
+            environment: None,
         }
     }
 

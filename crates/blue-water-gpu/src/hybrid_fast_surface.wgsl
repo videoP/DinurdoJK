@@ -226,7 +226,8 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
 #ifdef JKA_NINJA_OPEN_SEA
     alpha = mix(alpha, max(alpha, 0.3), ninja_wake_foam);
 #endif
-    let reflectance = 0.02 + 0.98 * pow(1.0 - max(dot(up, view), 0.0), 5.0);
+    // reflections.x -1: r_waterReflections off, the sky included.
+    let reflectance = (0.02 + 0.98 * pow(1.0 - max(dot(up, view), 0.0), 5.0)) * step(-0.5, surface.reflections.x);
     let direction = reflect(-view, up);
     let sun_direction = sky_env.light_direction;
     let sun_intensity = sky_env.light_intensity;

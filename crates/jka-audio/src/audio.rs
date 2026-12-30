@@ -132,6 +132,18 @@ pub const fn mix_rate_for_khz(khz: u8, _jk2: bool) -> u32 {
 
 pub const UNDERWATER_LOOP: &str = "sound/marine/bubbly_movement_loop__s4-878.ogg";
 
+/// GodotOceanWaves' open-sea beds (tidewater-open-sea.LICENSE in jka-client-game).
+pub const OPEN_SEA_LOOPS: [&str; 2] = [
+    "sound/japro/water/ambience/ocean_loop.wav",
+    "sound/japro/water/ambience/wind_loop.wav",
+];
+/// Upper gain of a water bed: the open sea's recording is quiet and plays at up to +15 dB.
+const MAX_WATER_BED_GAIN: f32 = 6.0;
+
+/// Head-locked beds that sound in the open air: a submerged listener hears them
+/// through the water, and they are not the player's own sounds ringing in a room.
+fn is_open_sea_loop(path: &str) -> bool { OPEN_SEA_LOOPS.contains(&path) }
+
 fn is_local_water_recording(path: &str) -> bool {
     path.starts_with("sound/japro/water/underwater/")
         || path.starts_with("sound/japro/water/transitions/")
@@ -345,6 +357,43 @@ impl RegisteredSound {
     pub(crate) fn from_mono(samples: Vec<f32>, rate: u32) -> Option<Self> {
         if samples.is_empty() { return None; }
         Some(Self { samples: samples.into(), sample_rate: source::SampleRate::new(rate)?, legacy_asset: false, legacy_pcm: Default::default() })
+    }
+    /// The sound at the given absolute peak, as heard beside its source and from far off, where the air leaves only
+    /// what lies under `cutoff` Hz.
+    pub fn near_and_far(&self, cutoff: f32, peak: f32) -> Option<[Arc<Self>; 2]> {
+        const STEP: usize = 4;
+        let rate = self.sample_rate.get();
+        // Two one-pole stages; what is left at the lower rate's limit is some 45 dB down.
+        let k = 1.0 - (-std::f32::consts::TAU * cutoff / rate as f32).exp();
+        let (mut a, mut b) = (0.0f32, 0.0f32);
+        let far = self.samples.iter().enumerate().filter_map(|(i, sample)| {
+            a += (sample - a) * k;
+            b += (a - b) * k;
+            (i % STEP == 0).then_some(b)
+        }).collect();
+        let near = Self::from_mono(self.samples.to_vec(), rate)?;
+        Some([near, Self::from_mono(far, rate / STEP as u32)?].map(|sound| Arc::new(sound.normalized(peak))))
+    }
+    /// A loop at the given absolute peak, whole and with only what lies under `cutoff` Hz; both still join up.
+    /// `drive` over 0 presses its loudest parts together, which makes all the rest louder.
+    pub fn whole_and_deep(&self, cutoff: f32, peak: f32, drive: f32) -> Option<[Arc<Self>; 2]> {
+        const STEP: usize = 4;
+        let rate = self.sample_rate.get();
+        let k = 1.0 - (-std::f32::consts::TAU * cutoff / rate as f32).exp();
+        let (mut a, mut b) = (0.0f32, 0.0f32);
+        let mut low = |sample: &f32| {
+            a += (sample - a) * k;
+            b += (a - b) * k;
+            b
+        };
+        // Once round first: the filter then starts as it ends.
+        for sample in self.samples.iter() { low(sample); }
+        let deep: Vec<f32> = self.samples.iter().map(low).step_by(STEP).collect();
+        Some([Self::from_mono(self.samples.to_vec(), rate)?, Self::from_mono(deep, rate / STEP as u32)?].map(|sound| {
+            let sound = sound.normalized(1.0);
+            let samples = sound.samples.iter().map(|sample| if drive > 0.0 { peak * (sample * drive).tanh() / drive.tanh() } else { sample * peak }).collect();
+            Arc::new(Self { samples, ..sound })
+        }))
     }
     /// Scale to the given absolute peak; silent input is returned unchanged.
     pub(crate) fn normalized(self, peak: f32) -> Self {
@@ -4169,7 +4218,7 @@ impl AudioBackend {
         let query = &mut self.source_water_query;
         for voice in &self.voices {
             if matches!(voice.request.channel, 8 | 11 | 14) { continue; }
-            let wet = !native && match voice.request.origin {
+            let wet = !native && !is_open_sea_loop(&voice.request.qpath) && match voice.request.origin {
                 SoundOrigin::Local => local_wet,
                 SoundOrigin::Entity(p) | SoundOrigin::Fixed(p) => query.as_mut().is_some_and(|q| q(p)),
             };
@@ -4859,7 +4908,7 @@ impl AudioBackend {
         let is_dry_voice = matches!(request.channel, 8 | 11 | 14) || water_recording_local
             || is_drowning_sound(&request.qpath);
         let voice_mixer = if is_dry_voice { &self.music_mixer } else { &self.mixer };
-        let own_send = !is_dry_voice && !world_positional && !matches!(request.channel, 8 | 9 | 11 | 13 | 14)
+        let own_send = !is_dry_voice && !world_positional && !is_open_sea_loop(&request.qpath) && !matches!(request.channel, 8 | 9 | 11 | 13 | 14)
             && matches!(request.origin, SoundOrigin::Local | SoundOrigin::Entity(_) | SoundOrigin::Fixed(_));
         gains.eal_local_wet.store(own_send, Ordering::Relaxed);
         let wet_player = if !is_dry_voice
@@ -4927,7 +4976,7 @@ impl AudioBackend {
                 self.mixer.connect(send, false).detach();
             }
         }
-        if !is_dry_voice { player.set_source_water(self.source_is_submerged(request.origin)); }
+        if !is_dry_voice { player.set_source_water(!is_open_sea_loop(&request.qpath) && self.source_is_submerged(request.origin)); }
         self.voices.push(Voice { loop_start, player, wet_player, sound: retained_sound, gains, request, steam_audio_capable, volume, doppler: 1.0 });
     }
 
@@ -4949,7 +4998,7 @@ impl AudioBackend {
     /// mixer clock manage fades, pausing, time scale and device restart.
     pub fn set_water_bed(&mut self, path: &str, origin: SoundOrigin, sound: Arc<RegisteredSound>, volume: f32) {
         self.reap_finished_voices();
-        let volume = volume.clamp(0.0, 1.0);
+        let volume = volume.clamp(0.0, MAX_WATER_BED_GAIN);
         if let Some(v) = self.voices.iter_mut().find(|v| v.loop_start.is_some() && v.request.qpath == path) {
             v.request.origin = origin;
             v.volume = volume;

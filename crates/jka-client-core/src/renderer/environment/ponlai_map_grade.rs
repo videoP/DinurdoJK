@@ -8,7 +8,12 @@ use blue_water_gpu::water_grade::{Values, WaterGrade};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
-/// A moving clock changes the grade a little every frame: take it once a second.
+/// The models' light takes a moving clock's grade at most this often, and only once it looks different.
+const MODEL_SECONDS: f32 = 1.0 / 30.0;
+/// The same for the light volume, which is graded whole each time.
+const VOLUME_SECONDS: f32 = 0.1;
+
+/// A moving clock changes the grade a little every frame: the map's own light takes it once a second.
 pub(in crate::renderer) fn drifted(old: Option<&Values>, new: Option<&Values>, at: Option<Instant>) -> bool {
     old.zip(new).is_some_and(|(old, new)| old[0] == new[0])
         && at.is_some_and(|at| at.elapsed().as_secs_f32() < 1.0)
@@ -192,12 +197,18 @@ impl Renderer {
         let linear = self.dynamic_model_renderer.classic_light_linear;
         let new = values.map(|grade| EntityMapGrade { grade, linear });
         let old = self.dynamic_model_renderer.entity_map_grade;
-        if new != old && (old.map(|old| old.linear) != new.map(|new| new.linear)
-            || !drifted(old.as_ref().map(|old| &old.grade), values.as_ref(), self.entity_map_grade_at)) {
+        let take = match (&old, &new) {
+            // Only the clock moved.
+            (Some(old), Some(new)) if old.linear == new.linear && old.grade[0] == new.grade[0] =>
+                self.entity_map_grade_at.is_none_or(|at| at.elapsed().as_secs_f32() >= MODEL_SECONDS)
+                    && crate::renderer::environment::ponlai::map_grade::seen_apart(&old.grade, &new.grade),
+            _ => old != new,
+        };
+        if take {
             self.dynamic_model_renderer.entity_map_grade = new;
             self.entity_map_grade_at = Some(Instant::now());
         }
-        self.sync_graded_light_volume(values);
+        self.sync_graded_light_volume(self.dynamic_model_renderer.entity_map_grade.map(|taken| taken.grade));
     }
 
     fn sync_graded_light_volume(&mut self, values: Option<Values>) {
@@ -216,7 +227,7 @@ impl Renderer {
             return;
         };
         if let Some(volume) = &state.volume {
-            if volume.shown == values || drifted(Some(&volume.shown), Some(&values), Some(volume.at)) { return; }
+            if volume.shown == values || (volume.shown[0] == values[0] && volume.at.elapsed().as_secs_f32() < VOLUME_SECONDS) { return; }
             volume.grade.write(&self.queue, &values);
         } else {
             let descriptor = |label, size, format, usage| wgpu::TextureDescriptor {

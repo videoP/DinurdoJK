@@ -352,6 +352,10 @@ impl Renderer {
         ui_state.shader_compile_hud.clone_from(&self.ui_state.shader_compile_hud);
         ui_state.fluid_spawn_progress = self.ui_state.fluid_spawn_progress;
         ui_state.ponlai_sky_progress = self.ui_state.ponlai_sky_progress;
+        ui_state.marine_fish_progress = self.ui_state.marine_fish_progress;
+        ui_state.reef_progress = self.ui_state.reef_progress;
+        ui_state.ocean_progress = self.ui_state.ocean_progress;
+        ui_state.river_progress = self.ui_state.river_progress;
         self.ui_state = ui_state;
         if needs_key_atlas {
             self.load_ui_key_atlas_now();
@@ -496,7 +500,29 @@ impl Renderer {
         }
         let sky = if self.ponlai_shadow_pending.is_some(){Some(("Frozen BSP shadow / readback",0,0))}else{self.ponlai_host.as_ref().and_then(|host| host.hud_progress())};
         let old_sky = self.ui_state.ponlai_sky_progress.map(|p| (p.label,p.completed,p.total));
-        if self.ui_state.shader_compile_hud != status || old_sky != sky {
+        let fish = self.marine_fish.hud_progress();
+        let old_fish = self.ui_state.marine_fish_progress.map(|p| (p.label, p.completed, p.total));
+        let reef = self.world.as_ref().and_then(|world| world.reef_live.as_ref()).and_then(|live| live.hud_progress());
+        let old_reef = self.ui_state.reef_progress.map(|p| (p.label, p.completed, p.total));
+        let ocean = self.world.as_ref().and_then(|world| world.ocean_live.as_ref()).and_then(|live| live.hud_progress());
+        let old_ocean = self.ui_state.ocean_progress.map(|p| (p.label, p.completed, p.total));
+        // With several rivers, the one furthest behind.
+        let river = self.live_rivers.iter().filter_map(|river| river.promotion_progress()).min()
+            .map(|(completed, total)| ("Waiting for steady flow", completed, total));
+        let old_river = self.ui_state.river_progress.map(|p| (p.label, p.completed, p.total));
+        if self.ui_state.shader_compile_hud != status || old_sky != sky || old_fish != fish || old_reef != reef || old_ocean != ocean || old_river != river {
+            self.ui_state.river_progress = river.map(|(label, completed, total)| crate::ui::MapLoadingBar {
+                phase: crate::ui::MapLoadingPhase::Gpu, label, completed, total, skipped: false, no_work: false,
+            });
+            self.ui_state.ocean_progress = ocean.map(|(label, completed, total)| crate::ui::MapLoadingBar {
+                phase: crate::ui::MapLoadingPhase::Build, label, completed, total, skipped: false, no_work: false,
+            });
+            self.ui_state.reef_progress = reef.map(|(label, completed, total)| crate::ui::MapLoadingBar {
+                phase: crate::ui::MapLoadingPhase::Build, label, completed, total, skipped: false, no_work: false,
+            });
+            self.ui_state.marine_fish_progress = fish.map(|(label, completed, total)| crate::ui::MapLoadingBar {
+                phase: crate::ui::MapLoadingPhase::Build, label, completed, total, skipped: false, no_work: false,
+            });
             self.ui_state.shader_compile_hud = status;
             self.ui_state.ponlai_sky_progress = sky.map(|(label, completed, total)| crate::ui::MapLoadingBar {
                 phase: crate::ui::MapLoadingPhase::Gpu, label, completed, total, skipped: false, no_work: false,

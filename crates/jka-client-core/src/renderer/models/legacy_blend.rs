@@ -6,6 +6,7 @@ use crate::renderer::{
     Arc, DynamicModelVertex, HashMap, ModelGeometrySource, pipeline_hash, sampler_entry, texture_entry, DynamicModelAlphaMode as Mode,
     DynamicModelRenderer, DynamicModelSurface, Mat4, PipelineJobKey, PipelineJobManager, camera_depth_compare, depth_format,
 };
+use crate::renderer::frametime_graph::ScenePart;
 use crate::renderer::world::transfer_tiles::{TransferArea, TransferTiles, tile_layout};
 
 pub(in crate::renderer) fn eligible(mode: Mode) -> bool {
@@ -834,6 +835,7 @@ impl DynamicModelRenderer {
         native_unorm_view: Option<&wgpu::TextureView>,
         transfer_rect: Option<LegacyTransferRect>,
         resolve_scene: bool,
+        stats: &mut crate::renderer::frametime_graph::FrameTimeGraph,
     ) {
         if !self.legacy_blend_active() {
             return;
@@ -908,7 +910,9 @@ impl DynamicModelRenderer {
                 }),
                 ..Default::default()
             });
+            stats.begin_scene_stats(&mut pass, ScenePart::Effects);
             self.draw_encoded_legacy_models(&mut pass, camera);
+            stats.end_scene_stats(&mut pass);
             drop(pass);
             // The alias pass never resolves (its attachment is the UNORM view).
             // Keep the resolved scene equal to resolve(MSAA): only pixels the
@@ -973,7 +977,9 @@ impl DynamicModelRenderer {
             pass.set_pipeline(&blend.passes.encode.full);
             pass.set_bind_group(0, &encode_source, &[]);
             pass.draw(0..3, 0..1);
+            stats.begin_scene_stats(&mut pass, ScenePart::Effects);
             self.draw_encoded_legacy_models(&mut pass, camera);
+            stats.end_scene_stats(&mut pass);
         }
         let decode_source = blend.bind(device, blend.color_view());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

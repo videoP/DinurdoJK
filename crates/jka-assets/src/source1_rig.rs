@@ -2151,7 +2151,26 @@ pub fn attach_humanoid_bolts_between_rigs(
                 let source = donor_gla.skeleton.get(*bone).ok_or("invalid donor tag bone")?;
                 let target = crate::skeleton::source_for_target(&target_gla.skeleton, &donor_gla.skeleton, *bone)
                     .ok_or_else(|| format!("no target tag bone {}", source.name))?;
-                corrections.push(mul(&target_gla.skeleton[target].base_pose, &source.base_pose_inv));
+                let dest = &target_gla.skeleton[target];
+                let mut correction = mul(&dest.base_pose, &source.base_pose_inv);
+                // JK2 lacks JKA's animated left grip tag. Falling back to
+                // lhand loses the entire reach and puts the saber through
+                // the wrist. In the shared humanoid bind axes, this is the
+                // median tag-minus-wrist vector after undoing hand rotation
+                // over JKA's seven A6 swings, dual stance and JUMPATTACK6.
+                // Preserve the donor triangle's local offset and orientation.
+                // attach_humanoid_bolts scales reach to the fitted palm.
+                if donor_gla.num_bones() == 53 && target_gla.num_bones() == 72
+                    && donor.hierarchy[surface.surface_index].name.eq_ignore_ascii_case("*l_hand")
+                    && source.name.eq_ignore_ascii_case("lhang_tag_bone")
+                    && dest.name.eq_ignore_ascii_case("lhand")
+                {
+                    const LEFT_DUAL_GRIP: [f32; 3] = [0.431, -1.162, -2.356];
+                    for k in 0..3 {
+                        correction[k][3] += LEFT_DUAL_GRIP[k];
+                    }
+                }
+                corrections.push(correction);
                 *bone = target;
             }
             for vertex in &mut surface.vertices {

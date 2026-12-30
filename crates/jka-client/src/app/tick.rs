@@ -124,8 +124,11 @@ impl App {
         self.poll_race_ghost_loads();
         self.poll_race_ghost_web();
         self.sync_coastal_debug();
+        self.sync_river_debug();
         self.tick_collision_debug();
+        self.sync_ocean();
         self.sync_shore_source();
+        self.sync_reef();
         self.sync_shader_promotion();
         self.sync_ninja_reactions();
         let trail_lines = self.strafe_trails.poll();
@@ -254,7 +257,9 @@ impl App {
             }
         }
 
+        self.sync_weather_override();
         self.sync_echofield_weather();
+        self.tick_thunderstorm();
         // Multiplayer advances flipkick only when an actual usercmd is authored
         // in tick_network. Render frames can greatly outnumber those commands.
         self.tick_network(dt);
@@ -492,6 +497,7 @@ impl App {
         if timed { self.hitch.pending.post_playback = lap(); }
         self.tick_water_wetness(now);
         self.refresh_authored_oceans();
+        self.tick_tornado();
         self.update_sailing_debug();
         if !session_is_playing {
             self.tick_frontend_cinematic(now);
@@ -785,6 +791,7 @@ impl App {
         let (mesh, lines) = if mode == 0 {
             (None, Vec::new())
         } else if let Some(job) = job {
+            job.request_bake();
             job.debug_view(mode, &self.promoted_oceans)
         } else {
             (
@@ -797,6 +804,87 @@ impl App {
         for line in lines {
             self.push_console_line(line);
         }
+    }
+
+    /// `r_riverPromotionDebug`: sends the loaded map's river analysis once per map or change.
+    fn sync_river_debug(&mut self) {
+        use crate::scene::river_promotion::debug;
+        let on = self.river_promotion_debug;
+        let rivers = self.prepared_map_cache.as_ref()
+            .map(|cache| (std::sync::Arc::clone(&cache.map.river_debug), cache.map.river_promotion_mode));
+        let key = (rivers.as_ref().map_or(0, |(rivers, _)| std::sync::Arc::as_ptr(rivers) as usize), on);
+        if self.river_debug_sent == Some(key) || on && rivers.is_none() {
+            return;
+        }
+        let shown = rivers.filter(|_| on);
+        let mesh = shown.as_ref().and_then(|(rivers, _)| debug::mesh(rivers));
+        self.render_command(RenderCommand::SetRiverDebugMesh(mesh));
+        if let Some((rivers, mode)) = shown {
+            if mode == 0 {
+                self.push_console_line("^3This map was loaded without river promotion:^7 set r_riverPromotion 1, then vid_restart.".to_owned());
+            } else {
+                for line in debug::describe(&rivers) {
+                    self.push_console_line(line);
+                }
+            }
+        }
+        self.river_debug_sent = Some(key);
+    }
+
+    /// Promoted water switched on for a map uploaded without its pools: the renderer builds them in the background from
+    /// the prepared map and answers with `UserEvent::OceanPrepared`.
+    fn sync_ocean(&mut self) {
+        use super::display::OceanBuild;
+        if self.applied_ocean || !self.video.ocean || self.ocean_build != OceanBuild::Idle
+            || self.loading.is_some() || self.shader_remap_upload || self.loaded_map_prepare_options().is_none() {
+            return;
+        }
+        let Some(map) = self.prepared_map_cache.as_ref().map(|cache| std::sync::Arc::clone(&cache.map)) else { return };
+        self.ocean_build = OceanBuild::Requested;
+        self.render_command(RenderCommand::PrepareOcean(map));
+    }
+
+    /// The loaded map now is what it would have been, loaded with the ocean on.
+    pub(in crate::app) fn finish_ocean_build(&mut self, map_hash: u64, result: Result<crate::runtime::OceanPrepared, String>) {
+        use super::display::OceanBuild;
+        if self.ocean_build != OceanBuild::Requested { return; }
+        let Some(cache) = self.prepared_map_cache.as_mut().filter(|cache| cache.map.map_hash == map_hash) else {
+            self.ocean_build = OceanBuild::Idle;
+            return;
+        };
+        match result {
+            Ok(prepared) => {
+                let map = std::sync::Arc::make_mut(&mut cache.map);
+                map.coastal_bathymetry = prepared.coastal;
+                map.stock_fish_water = None;
+                let has_ocean = super::map_loading::prepared_map_has_ocean_surface(map);
+                cache.prepare_options.ocean = true;
+                self.latest_prepare_options.ocean = true;
+                self.applied_ocean = true;
+                self.ocean_build = OceanBuild::Idle;
+                self.promoted_oceans = prepared.promoted;
+                self.coastal_debug_sent = None;
+                self.shader_promotion.set_ocean_prepared(has_ocean);
+            }
+            Err(error) => {
+                self.ocean_build = OceanBuild::Failed;
+                self.push_console_line(format!("^3Promoted water needs this map loaded again:^7 {error}. Press Apply or run vid_restart."));
+            }
+        }
+        self.egui_repaint_requested = true;
+        self.publish_ui();
+    }
+
+    /// `r_reef` switched on for a map uploaded without a reef: the renderer builds it in the background from the
+    /// prepared map, once the map has its water.
+    fn sync_reef(&mut self) {
+        if self.applied_reef || !self.video.ocean || !self.video.ocean_settings.reef.enabled()
+            || self.loading.is_some() || !self.applied_ocean || self.loaded_map_prepare_options().is_none() {
+            return;
+        }
+        let Some(map) = self.prepared_map_cache.as_ref().map(|cache| std::sync::Arc::clone(&cache.map)) else { return };
+        self.applied_reef = true;
+        self.render_command(RenderCommand::PrepareReef(map));
     }
 
     /// Hands the renderer the loaded map's shore bed for the coast effects.

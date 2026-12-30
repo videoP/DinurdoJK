@@ -475,12 +475,14 @@ pub(in crate::renderer) fn create_world_bind_group(
 /// equal keys get identical bind groups. PVS pieces of one material (21k FULL
 /// pieces from 1.4k materials on racepack8) then share one set instead of each
 /// creating their own; wgpu bind group creation does not scale across threads.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(in crate::renderer) struct WorldBindKey {
     lightmap: Option<usize>,
     texture: Option<usize>,
     texture_is_lightmap: bool,
     texture_is_white: bool,
+    /// Textures of an animated stage: each frame has its own bind groups.
+    frames: Vec<usize>,
     /// normal, roughness, height, metallic, specular, emissive.
     pbr: [Option<usize>; 6],
     reflection_probe: Option<usize>,
@@ -498,7 +500,6 @@ pub(in crate::renderer) struct WorldBindKey {
 }
 
 impl WorldBindKey {
-    /// `None` for animated stages: their per-frame bind groups stay per batch.
     pub(in crate::renderer) fn new(
         source: &DrawBatch,
         detail: &GpuImage,
@@ -507,16 +508,15 @@ impl WorldBindKey {
         additive: &[UniformSlot; 2],
         fog: &UniformSlot,
         glow_fog: Option<&UniformSlot>,
-    ) -> Option<Self> {
-        if source.animation.as_ref().is_some_and(|animation| animation.frames.len() > 1) {
-            return None;
-        }
+    ) -> Self {
         let slot = |slot: &UniformSlot| (slot.buffer.clone(), slot.offset);
-        Some(Self {
+        Self {
             lightmap: source.lightmap,
             texture: source.texture,
             texture_is_lightmap: source.texture_is_lightmap,
             texture_is_white: source.texture_is_white,
+            frames: source.animation.as_ref().filter(|animation| animation.frames.len() > 1)
+                .map(|animation| animation.frames.to_vec()).unwrap_or_default(),
             pbr: [
                 source.normal_texture,
                 source.roughness_texture,
@@ -537,18 +537,18 @@ impl WorldBindKey {
             additive: [slot(&additive[0]), slot(&additive[1])],
             fog: slot(fog),
             glow_fog: glow_fog.map(slot),
-        })
+        }
     }
 }
 
 /// For each item, the index of the first item with an equal key (itself when
-/// it has no key or is the first): only those create bind groups.
+/// it is the first): only those create bind groups.
 pub(in crate::renderer) fn bind_group_representatives<'a>(
-    keys: impl Iterator<Item = Option<&'a WorldBindKey>>,
+    keys: impl Iterator<Item = &'a WorldBindKey>,
 ) -> Vec<usize> {
     let mut first = HashMap::<&WorldBindKey, usize>::new();
     keys.enumerate()
-        .map(|(index, key)| key.map_or(index, |key| *first.entry(key).or_insert(index)))
+        .map(|(index, key)| *first.entry(key).or_insert(index))
         .collect()
 }
 
@@ -600,6 +600,7 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
     detail_auto_textures: &HashMap<String, GpuImage>,
     surface_deformation: &crate::surface_deformation::SurfaceDeformationGpu,
     world: &mut WorldGpu,
+    wanted: impl Fn(&crate::renderer::WorldBatch) -> bool,
 ) {
     let WorldGpu {
         coarse_batches,
@@ -659,7 +660,9 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
         let exclude_atlas = batch.is_inline_entity && surfel_atlas;
         u8::from(unbaked_inline) | (u8::from(exclude_atlas) << 1)
     };
-    let keys: Vec<Option<WorldBindKey>> = coarse_batches.iter().chain(full_batches.iter())
+    let mut batches: Vec<&mut crate::renderer::WorldBatch> = coarse_batches.iter_mut().chain(full_batches.iter_mut())
+        .filter(|batch| wanted(batch)).collect();
+    let keys: Vec<WorldBindKey> = batches.iter()
         .map(|batch| {
             let detail = detail_texture_for_source(
                 &batch.source, detail_texture, detail_texture_auto,
@@ -672,10 +675,10 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
             )
         })
         .collect();
-    let representatives = bind_group_representatives(keys.iter().map(Option::as_ref));
+    let representatives = bind_group_representatives(keys.iter());
     drop(keys);
     let created: Vec<Option<(wgpu::BindGroup, wgpu::BindGroup, Option<wgpu::BindGroup>, Option<WorldBatchAnimation>)>> =
-        coarse_batches.par_iter().chain(full_batches.par_iter()).enumerate().map(|(index, batch)| {
+        batches.par_iter().enumerate().map(|(index, batch)| {
         if representatives[index] != index {
             return None;
         }
@@ -798,7 +801,7 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
         Some((bind_group, fast_bind_group, authored_glow_bind_group, animation))
     }).collect();
     let mut created = created;
-    for (index, batch) in coarse_batches.iter_mut().chain(full_batches.iter_mut()).enumerate() {
+    for (index, batch) in batches.iter_mut().enumerate() {
         let representative = representatives[index];
         if representative == index {
             let (bind_group, fast_bind_group, glow, animation) =
@@ -808,14 +811,13 @@ pub(in crate::renderer) fn rebuild_world_bind_groups(
             batch.authored_glow_bind_group = glow;
             batch.animation = animation;
         } else {
-            let (bind_group, fast_bind_group, glow, _) = created[representative]
+            let (bind_group, fast_bind_group, glow, animation) = created[representative]
                 .as_ref()
                 .expect("representative precedes its sharers");
             batch.bind_group = bind_group.clone();
             batch.fast_bind_group = fast_bind_group.clone();
             batch.authored_glow_bind_group = glow.clone();
-            // Keyed batches are never animated.
-            batch.animation = None;
+            batch.animation = animation.clone();
         }
     }
     created.clear();

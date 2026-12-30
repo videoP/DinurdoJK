@@ -1974,6 +1974,7 @@ pub(in crate::renderer) fn create_world_wireframe_pipeline(
     msaa_samples: u32,
     shader_variant: WorldShaderVariantKey,
 ) -> wgpu::RenderPipeline {
+    let shader_variant = shader_variant.without_ubershader();
     let shader_constants = shader_variant.compilation_constants().into_iter()
         .filter(|(name, _)| *name != "JK2_LEGACY_COLOR")
         .collect::<Vec<_>>();
@@ -2186,14 +2187,19 @@ pub(in crate::renderer) fn world_stage_inputs(
     // ENABLE_ALPHA_TEST is per pipeline rather than per variant: an Opaque stage
     // never has an alpha cutoff, and leaving the discard out keeps early depth
     // rejection for ordinary walls and floors.
+    // The ubershader reads the settings while drawing, and always has the alpha test:
+    // a material without a cutoff rejects nothing.
+    let ubershader = shader_variant.is_some_and(|variant| variant.ubershader);
     let global_shader_constants = shader_variant.map(|variant| {
-        let mut constants = variant.compilation_constants();
+        let mut constants = if ubershader {
+            vec![("ENABLE_LEGACY_DLIGHTS", f64::from(u8::from(variant.legacy_dlights)))]
+        } else { variant.compilation_constants() };
         if encoded_blend {
             constants.push(("LEGACY_WORLD_ENCODED_BLEND", 1.0));
         }
         constants.push((
             "ENABLE_ALPHA_TEST",
-            f64::from(u8::from(key.class != DrawClass::Opaque)),
+            f64::from(u8::from(ubershader || key.class != DrawClass::Opaque)),
         ));
         constants
     });
@@ -2252,7 +2258,8 @@ pub(in crate::renderer) fn world_stage_inputs(
     } else if minimal_entry {
         "fs_world_minimal"
     } else {
-        world_base_fragment_entry(key, legacy_fog, shader_variant.is_some())
+        // The ubershader's fogged entry serves both fog states.
+        world_base_fragment_entry(key, legacy_fog || ubershader, shader_variant.is_some())
     };
     let is_rt = shader_variant.is_some_and(|variant| variant.ray_traced_shadows);
     let ordinary_fragment = !is_rt && matches!(fragment_entry_point, "fs_main" | "fs_main_legacy_fog");
@@ -2276,7 +2283,7 @@ pub(in crate::renderer) fn world_stage_inputs(
         constants
     });
     let shader_constants = global_shader_constants.map(|mut constants| {
-        if shader_variant.is_some_and(|v| v.tidewater_lighting)
+        if shader_variant.is_some_and(|v| v.tidewater_lighting) && !ubershader
             && key.class != DrawClass::Sky && key != PipelineKey::authored_ocean()
             && matches!(fragment_entry_point, "fs_main" | "fs_main_legacy_fog" | "fs_generated") {
             constants.push(("ENABLE_TIDEWATER_LIGHTING", 1.0));
@@ -2298,7 +2305,7 @@ pub(in crate::renderer) fn world_stage_inputs(
     }
 }
 
-/// `create_world_pipeline` plus an optional per-material key (r_fragmentShaderMode 1),
+/// `create_world_pipeline` plus an optional per-material key (r_fragmentShaderMode 5),
 /// whose header bits become override constants of this PSO.
 pub(in crate::renderer) fn create_world_pipeline_specialized(
     device: &wgpu::Device,
@@ -2312,8 +2319,8 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
     legacy_dlight_pass: bool,
     shader_complexity: bool,
     material_key: Option<MaterialFragmentKey>,
-    // r_fragmentShaderMode 2: vs_world_minimal / fs_world_minimal (see
-    // material_minimal_entry); only for a plain base-pass stage.
+    // vs_world_minimal / fs_world_minimal (see programs::uses_minimal_entry);
+    // only for a plain base-pass stage.
     minimal_entry: bool,
     reflection_capture: bool,
     encoded_blend: bool,
@@ -2442,6 +2449,11 @@ pub(in crate::renderer) fn create_world_pipeline_specialized(
             "JKA BSP Legacy projected-dlight pass pipeline"
         } else if fog_pass {
             "JKA BSP legacy fog-pass pipeline"
+        } else if shader_variant.is_some_and(|variant| variant.ubershader)
+            && key.class != DrawClass::Sky
+        {
+            // wgpu-hal shares its compiled parts between every pipeline with this label.
+            "JKA BSP ubershader pipeline"
         } else if encoded_blend && !is_rt && key.additive_fusion_count < 2
             && matches!(key.class, DrawClass::Opaque | DrawClass::Mask)
             && matches!(fragment_entry_point, "fs_main" | "fs_main_legacy_fog")

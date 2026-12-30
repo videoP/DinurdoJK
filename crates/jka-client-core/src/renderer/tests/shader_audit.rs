@@ -36,6 +36,7 @@ fn minimal_key() -> WorldShaderVariantKey {
         legacy_fog: false,
         jump_shade: false,
         weather_surface: false,
+        compact_rain: false,
         weather_debug: false,
         classic_render_flags: false,
         static_bsp_ao: false,
@@ -44,6 +45,7 @@ fn minimal_key() -> WorldShaderVariantKey {
         runtime_celestial: false,
         forward_cloud_shadows: false,
         water_caustics: false,
+        seabed: false,
         tidewater_lighting: false,
         planar_debug: false,
         deluxe: false,
@@ -55,9 +57,6 @@ fn minimal_key() -> WorldShaderVariantKey {
         dynamic_light_debug: false,
         material_map_debug: 0,
         material_specialization: false,
-        minimal_entries: false,
-        program_mode: super::world::programs::WorldProgramMode::Specialized,
-        material_reduction: false,
         sky_debug: false,
     }
 }

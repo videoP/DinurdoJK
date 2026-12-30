@@ -182,8 +182,8 @@ pub struct RenderSnapshot {
     /// The other living players' eyes and aims, in the same form as `player_view`: their Tidewater
     /// dive lamps. Empty outside gameplay.
     pub other_player_views: Arc<Vec<([f32; 3], [f32; 2])>>,
-    /// Detached free-fly spectator (or free demo camera): no player body is in the water, so fish do not
-    /// flee the camera and the Tidewater lens does not wet.
+    /// Detached free-fly spectator, free demo camera or a Profile/preview camera: no player body is in the
+    /// water, so fish do not flee the camera and the Tidewater lens does not wet.
     pub free_spectator: bool,
     /// The server's `sv_serverid`. With the server time it decides where every fish is, so all clients agree.
     pub fish_seed: Option<u32>,
@@ -250,6 +250,10 @@ pub struct RenderSnapshot {
     pub camera_shake: Option<crate::camera::CameraShake>,
     pub ninja_blood: Option<crate::ninja_blood::BloodScene>,
     pub saber_melt: Option<Arc<crate::saber_melt::MeltScene>>,
+    /// Lightning, for as long as a thunderstorm runs.
+    pub thunderstorm: Option<Arc<crate::thunderstorm::StormFrame>>,
+    /// The tornado of a `misc_sailing_waterspout`, while it stands.
+    pub tornado: Option<crate::tornado::TornadoFrame>,
     pub ninja_fire: Option<crate::ninja_fire_debug::FireScene>,
 }
 
@@ -329,6 +333,8 @@ pub struct PostEffects {
     pub halation: bool,
     pub ssao: bool,
     pub ao_fields: bool,
+    pub ao_models: crate::ui::AoModels,
+    pub ao_half_res: bool,
     pub character_shadow_map_size: u16,
     pub character_shadow_softness: f32,
     pub character_shadow_max_tiles: u8,
@@ -338,7 +344,6 @@ pub struct PostEffects {
     pub static_bsp_ao: bool,
     pub static_bsp_ao_texel: u32,
     pub static_bsp_ao_samples: u32,
-    pub static_bsp_ao_strength: u32,
     pub static_bsp_ao_range: u32,
     pub static_bsp_ao_current_cell: bool,
     pub fxaa: bool,
@@ -420,6 +425,8 @@ pub struct PostEffects {
     pub cloud_thickness: f32,
     pub weather_wind: crate::ocean::AtmosphericWind,
     pub wind_visuals: f32,
+    /// `r_windVisuals` in every weather: `wind_visuals` is 0 in snow and acid rain.
+    pub wind_debris: f32,
     pub cloud_shadows: bool,
     pub cloud_render_resolution: CloudRenderResolution,
     pub cloud_temporal: bool,
@@ -456,6 +463,12 @@ pub struct PostEffects {
     pub legacy_weather_frozen: bool,
     /// 0..1 toxic atmospheric treatment for the selected legacy acid-rain cloud.
     pub legacy_acid_rain: f32,
+    /// `r_rainWeatherLight`.
+    pub rain_weather_light: bool,
+    /// `r_rainLightGrid`.
+    pub rain_light_grid: bool,
+    /// `r_rainStreaks`.
+    pub rain_streaks: f32,
     /// Shared outdoor fog override for light, regular and heavy rain.
     pub rain_fog: f32,
     /// `r_acidRainFog`: as `snow_fog`, in the acid rain colour.
@@ -744,8 +757,15 @@ pub enum RenderCommand {
     SetCollisionDebugMesh { map_hash: u64, xray: bool, mesh: Option<jka_assets::bsp::DebugVolumeMesh> },
     /// `r_coastalDebug`: static Phase 2.5 classification/boundary/cell overlay.
     SetCoastalDebugMesh(Option<jka_assets::bsp::DebugVolumeMesh>),
+    /// `r_riverPromotionDebug`: water bodies, sources and drains of river promotion.
+    SetRiverDebugMesh(Option<jka_assets::bsp::DebugVolumeMesh>),
     /// The map's BSP bed for Blue Water shores, Ninja Coast and Tidewater.
     SetShoreSource(Option<Arc<crate::ocean::upstream_coast::Source>>),
+    /// Builds the water pools of the resident world, which was uploaded without them, in the background.
+    /// Answered with `UserEvent::OceanPrepared`.
+    PrepareOcean(Arc<PreparedMap>),
+    /// `r_reef` was switched on after this map was uploaded without a reef: build one in the background.
+    PrepareReef(Arc<PreparedMap>),
     /// Preview a sun ray; debug modes also colorize BSP baked-sun inputs.
     /// 0 = active sun ray only, 1 = baked removal amount, 2 = authored-sun visibility.
     SetSunRayPreview { enabled: bool, debug_mode: u8 },
@@ -758,7 +778,7 @@ pub enum RenderCommand {
     SetWorldFlares { mode: u8, enhanced_intensity: f32, enhanced_core: f32, enhanced_wash: f32, enhanced_locality: f32 },
     SetDrawInlineModels(bool),
     SetInlineTransformMode(ui::InlineTransformMode),
-    /// r_fragmentShaderMode: 0 general world fragment program, 1 per-material specialized.
+    /// r_fragmentShaderMode: 0 general world fragment program, 5 per-material programs.
     SetFragmentShaderMode(u8),
     SetWorldSortMode(u8),
     SetPostSpecialize(bool),
@@ -886,6 +906,8 @@ pub enum RenderCommand {
         deluxe_mapping: bool,
         deluxe_specular: f32,
     },
+    /// `r_microShadows`, 0..1.
+    SetMicroShadows(f32),
     SetCascadedShadows(DynamicShadowsMode),
     SetCullDebug(CullDebugMode),
     /// `r_shadowMapSize`: sun cascade array edge in texels.
@@ -1235,7 +1257,7 @@ pub(in crate::renderer) struct FrameInfo {
     pub(in crate::renderer) world_pvs_culled: u32,
     /// The GPU does the view culling, so the CPU counts stop at the PVS.
     pub(in crate::renderer) world_gpu_culled: bool,
-    /// Main world pass base-program binds: specialized (r_fragmentShaderMode 1) vs general.
+    /// Main world pass base-program binds: specialized (r_fragmentShaderMode 5) vs general.
     pub(in crate::renderer) world_specialized_binds: u32,
     pub(in crate::renderer) world_general_binds: u32,
     pub(in crate::renderer) world_shader_programs: crate::runtime::WorldShaderPrograms,

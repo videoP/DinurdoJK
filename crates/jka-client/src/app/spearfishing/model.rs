@@ -56,7 +56,7 @@ fn pack_metal_rough(vfs:&mut AssetSearchPath,stem:&str)->Result<SourceMaterialPa
     normal.rgba=normal.rgba.chunks_exact(4).zip(rmo.rgba.chunks_exact(4)).flat_map(|(n,r)|[255-n[0],n[1],r[0],r[1]]).collect::<Vec<u8>>().into();
     normal.label=format!("{stem}_n+rmo");
     Ok(SourceMaterialParams{normal_map:Some(Arc::new(normal)),phong_boost:0.0,phong_exponent:1.0,phong_fresnel:[0.0;3],
-        rimlight_boost:0.0,rimlight_exponent:1.0,half_lambert:false,volume_bump:false,metal_rough:true})
+        rimlight_boost:0.0,rimlight_exponent:1.0,half_lambert:false,volume_bump:false,metal_rough:true,pbr:None})
 }
 impl Model{
     pub(super) fn load(base:&Path,game:Option<&Path>,overrides:bool,pbr:bool)->Result<Self,String>{

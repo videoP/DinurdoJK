@@ -1,7 +1,7 @@
 //! Camera counterpart of rend2 prefilterEnvMap.glsl's six cube directions.
 use glam::{Mat4, Vec3};
 
-pub(super) fn view_projection(position: Vec3, face: usize) -> (Mat4, Vec3) {
+pub(crate) fn view_projection(position: Vec3, face: usize) -> (Mat4, Vec3) {
     let directions = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
     let up = match face { 2 => -Vec3::Z, 3 => Vec3::Z, _ => Vec3::Y };
     let convert = |v: Vec3| Vec3::new(v.x, v.z, -v.y);

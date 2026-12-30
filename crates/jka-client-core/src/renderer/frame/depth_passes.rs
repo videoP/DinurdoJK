@@ -354,32 +354,35 @@ impl Renderer {
     }
 
     /// Early depth from last frame's visible batches, then the depth pyramid.
+    /// Runs before the full depth prepass, which clears this depth again: the
+    /// prepass draws both sides of every wall and the rest shape of rippling
+    /// ones, so its depth can cover something the main pass shows.
     pub(super) fn encode_hiz(
         &mut self,
-        view: &PassView,
         encoder: &mut wgpu::CommandEncoder,
         info: &mut FrameInfo,
         plan: &FramePlan,
+        capture_api_calls: bool,
     ) {
-        let PassView { camera, area_mask, force_sight_on, ocean_owners, capture_api_calls, .. } = *view;
-        let main_view_aabb_visible = |min, max| view.aabb_visible(min, max);
         let hiz_world_active = self
             .world
             .as_ref()
             .is_some_and(|world| world.active_cull_count > 0 && world.cull_bind_group.is_some());
 
-        // Bevy-style early phase. Hi-Z is the only depth consumer, so instead
-        // of the full prepass draw just last frame's visible batches (a
-        // compute pass turns the visibility `cs_main` left in `instance_count`
-        // into an indirect draw list) into the depth buffer, depth-only. The
-        // pyramid built from that is a conservative subset of the true depth,
-        // and everything the main-pass cull then keeps is drawn by the main
-        // pass itself; there is no late prepass because nothing reads it.
-        if plan.hiz_early && hiz_world_active {
+        // Bevy-style early phase: a compute pass packs last frame's visible
+        // occluders into one indirect list per culling side, and those are drawn
+        // depth-only. The pyramid built from that is a conservative subset of
+        // the true depth. There is no late prepass because nothing reads it.
+        if plan.use_hiz && hiz_world_active {
+            // Until a worker has built them nothing is drawn, so nothing is hidden.
+            let pipelines = self.hiz_occluders.pipelines(&self.device, &self.camera_layout, &mut self.pipeline_jobs, 1);
             if let Some(world) = &self.world {
                 if let Some(cull_bind_group) = &world.cull_bind_group {
                     self.gpu_profiler
-                        .write_encoder_timestamp(encoder, GpuPass::Depth, false);
+                        .write_encoder_timestamp(encoder, GpuPass::HiZ, false);
+                    let counts = &world.compact_count_buffer;
+                    let counts_offset = counts.size() - 3 * std::mem::size_of::<u32>() as u64;
+                    encoder.clear_buffer(counts, counts_offset, None);
                     {
                         if capture_api_calls { info.perf_encode_calls.compute_passes = info.perf_encode_calls.compute_passes.saturating_add(1); }
                         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -388,9 +391,8 @@ impl Renderer {
                         });
                         if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
                         pass.set_pipeline(&self.gpu_cull_early_pipeline);
-                        if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
+                        if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(2); }
                         pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                        if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
                         pass.set_bind_group(1, cull_bind_group, &[]);
                         pass.dispatch_workgroups(world.active_cull_count.div_ceil(64), 1, 1);
                     }
@@ -410,75 +412,32 @@ impl Renderer {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                    pass.set_bind_group(0, &self.camera_bind_group, &[]);
-                    if capture_api_calls { info.perf_encode_calls.set_vertex_buffer = info.perf_encode_calls.set_vertex_buffer.saturating_add(1); }
-                    pass.set_vertex_buffer(0, world.vertex_buffer.slice(..));
-                    if capture_api_calls { info.perf_encode_calls.set_vertex_buffer = info.perf_encode_calls.set_vertex_buffer.saturating_add(1); }
-                    pass.set_vertex_buffer(1, world.legacy_dlight_surface_id_buffer.slice(..));
-                    if capture_api_calls { info.perf_encode_calls.set_index_buffer = info.perf_encode_calls.set_index_buffer.saturating_add(1); }
-                    pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    let active = active_batch_selection(world, self.pvs_mode);
-                    let effective_area_mask = effective_area_mask(world, self.pvs_mode, area_mask);
-                    let mut current_is_mask: Option<bool> = None;
-                    for &batch_index in active.indices {
-                        let batch = &active.batches[batch_index];
-                        if (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug))
-                            || !batch_area_visible(batch, effective_area_mask)
-                            || (self.face_plane_cull && batch_face_plane_rejected(batch, camera.position.to_array())) {
-                            continue;
+                    if let Some(pipelines) = &pipelines {
+                        pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                        pass.set_vertex_buffer(0, world.vertex_buffer.slice(..));
+                        pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        let args = std::mem::size_of::<DrawIndexedIndirectArgs>() as u64;
+                        let capacity = world.early_indirect_buffer.size() / args / 3;
+                        for (side, pipeline) in pipelines.iter().enumerate() {
+                            if capture_api_calls {
+                                info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1);
+                                info.perf_encode_calls.multi_draw_indexed_indirect_count = info.perf_encode_calls.multi_draw_indexed_indirect_count.saturating_add(1);
+                            }
+                            pass.set_pipeline(pipeline);
+                            pass.multi_draw_indexed_indirect_count(
+                                &world.early_indirect_buffer,
+                                side as u64 * capacity * args,
+                                counts,
+                                counts_offset + side as u64 * std::mem::size_of::<u32>() as u64,
+                                world.active_cull_count.min(capacity as u32),
+                            );
                         }
-                        if batch.river_replaced || ocean_suppresses_batch(ocean_owners, batch) {
-                            continue;
-                        }
-                        // Moving world geometry is drawn with a specialized
-                        // color vertex shader; the common Hi-Z depth shader
-                        // would otherwise write its original static location.
-                        if batch.source.pipeline.deform_move {
-                            continue;
-                        }
-                        // Same depth-seeding rule as the linear-depth pass:
-                        // sibling blend/depth-equal stages must not independently
-                        // occlude geometry through an earlier alpha mask.
-                        if !batch.source.pipeline.depth_write || batch.source.pipeline.depth_equal {
-                            continue;
-                        }
-                        if !main_view_aabb_visible(batch.bounds_min, batch.bounds_max) {
-                            continue;
-                        }
-                        let is_mask = match batch.source.pipeline.class {
-                            DrawClass::Opaque => false,
-                            DrawClass::Mask if batch.source.alpha_cutoff != 0.0 => true,
-                            _ => continue,
-                        };
-                        if current_is_mask != Some(is_mask) {
-                            if capture_api_calls { info.perf_encode_calls.set_pipeline = info.perf_encode_calls.set_pipeline.saturating_add(1); }
-                            pass.set_pipeline(if is_mask {
-                                &self.hiz_prepass_mask_pipeline
-                            } else {
-                                &self.hiz_prepass_pipeline
-                            });
-                            current_is_mask = Some(is_mask);
-                        }
-                        if capture_api_calls { info.perf_encode_calls.set_bind_group = info.perf_encode_calls.set_bind_group.saturating_add(1); }
-                        pass.set_bind_group(1, &batch.bind_group, &[]);
-                        if capture_api_calls { info.perf_encode_calls.draw_indexed_indirect = info.perf_encode_calls.draw_indexed_indirect.saturating_add(1); }
-                        pass.draw_indexed_indirect(
-                            &world.early_indirect_buffer,
-                            u64::from(batch.cull_index)
-                                * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64,
-                        );
                     }
-                    drop(pass);
-                    self.gpu_profiler
-                        .write_encoder_timestamp(encoder, GpuPass::Depth, true);
                 }
             }
         }
 
         if plan.use_hiz && hiz_world_active {
-            self.gpu_profiler
-                .write_encoder_timestamp(encoder, GpuPass::HiZ, false);
             {
                 if capture_api_calls { info.perf_encode_calls.compute_passes = info.perf_encode_calls.compute_passes.saturating_add(1); }
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

@@ -18,7 +18,9 @@ static const float AO_RADIUS_WORLD = 96.0;
 static const float AO_STRENGTH = 0.88;
 static const float AO_MAX_PIXEL_RADIUS = 96.0;
 static const uint SLICE_COUNT = 2u;
-static const uint SAMPLES_PER_SIDE = 2u;
+static const uint SAMPLES_PER_SIDE = 4u;
+// Sine of the angle a sample must clear above the surface, so a flat surface does not occlude itself.
+static const float AO_HORIZON_BIAS = 0.03;
 static const uint SECTOR_COUNT = 32u;
 static const float PI = 3.14159265358979323846;
 #include "djk_shared/interface__vs_main_e284e91dda9c.slang"
@@ -40,6 +42,11 @@ float depth_at_uv(float2 uv) {
     let dims_f = float2(float(dims.x), float(dims.y));
     let pixel = int2(floor(clamp_uv(uv) * dims_f));
     return depth_at_pixel(pixel);
+}
+
+// r_aoHalfRes: each target pixel stands for the first full-resolution pixel of its 2x2 block.
+bool half_resolution() {
+    return settings.previous_camera_pos.w > 0.5;
 }
 
 float3 world_ray(float2 uv) {
@@ -84,7 +91,16 @@ struct SurfaceFrame {
     float3 screen_x_world;
     float3 screen_y_world;
     float world_per_pixel;
+    // Camera ray at a pixel position, before normalizing: ray_origin + ray_x * x + ray_y * y.
+    float3 ray_origin;
+    float3 ray_x;
+    float3 ray_y;
 };
+
+float3 camera_to_far(float2 ndc) {
+    let far = transform(settings.inv_view_proj, float4(ndc, 0.0, 1.0));
+    return far.xyz / max(abs(far.w), 1e-6) - settings.camera_pos_time.xyz;
+}
 
 SurfaceFrame reconstruct_surface_frame(float2 uv, float centre_depth) {
     let full_dims = max(settings.viewport_history.xy, float2(1.0));
@@ -128,6 +144,9 @@ SurfaceFrame reconstruct_surface_frame(float2 uv, float centre_depth) {
     frame.screen_x_world = same_depth_x;
     frame.screen_y_world = same_depth_y;
     frame.world_per_pixel = world_per_pixel;
+    frame.ray_origin = camera_to_far(float2(-1.0, 1.0));
+    frame.ray_x = (camera_to_far(float2(1.0, 1.0)) - frame.ray_origin) * texel.x;
+    frame.ray_y = (camera_to_far(float2(-1.0, -1.0)) - frame.ray_origin) * texel.y;
     return frame;
 }
 
@@ -190,7 +209,8 @@ float3 sample_slice_axis(float3 view_to_camera, float angle) {
     return normalize(tangent * cos(angle) + bitangent * sin(angle));
 }
 
-float sample_visibility_slice(SurfaceFrame frame, float2 uv, float3 slice_axis, float2 screen_direction, float group_jitter) {
+float sample_visibility_slice(SurfaceFrame frame, float2 uv, float3 slice_axis, float2 screen_direction,
+    float group_jitter, float radial_jitter) {
     let view_to_camera = -frame.view_ray;
     let slice_plane_normal = normalize(cross(view_to_camera, slice_axis));
     let projected_normal = frame.normal -
@@ -209,11 +229,9 @@ float sample_visibility_slice(SurfaceFrame frame, float2 uv, float3 slice_axis, 
 
     var sectors = 0u;
     for (var sample_index = 0u; sample_index < SAMPLES_PER_SIDE; sample_index = sample_index + 1u) {
-
-        let ordinal = (float(sample_index) + 0.5 + group_jitter * 0.35) /
-            float(SAMPLES_PER_SIDE);
-        let radial_fraction = 0.12 + 0.88 * ordinal;
-        let pixel_distance = max(radius_pixels * radial_fraction, 1.25);
+        // Squared spacing as in XeGTAO: contact occlusion needs samples a few pixels away.
+        let ordinal = (float(sample_index) + radial_jitter) / float(SAMPLES_PER_SIDE);
+        let pixel_distance = max(radius_pixels * ordinal * ordinal, 1.25);
 
         for (var side = 0u; side < 2u; side = side + 1u) {
             let d = select(side == 1u, 1.0, -1.0);
@@ -224,21 +242,24 @@ float sample_visibility_slice(SurfaceFrame frame, float2 uv, float3 slice_axis, 
                 continue;
             }
 
-            let sample_depth = depth_at_pixel(int2(floor(sample_full_pixel)));
+            let sample_pixel = floor(sample_full_pixel);
+            let sample_depth = depth_at_pixel(int2(sample_pixel));
             if (!valid_depth(sample_depth)) {
                 continue;
             }
 
-            let same_depth_offset =
-                frame.screen_x_world * signed_pixels.x +
-                frame.screen_y_world * signed_pixels.y;
+            // The ray of the pixel the depth came from, not of the unrounded position.
+            let sample_centre = sample_pixel + float2(0.5);
             let sample_ray = normalize(
-                frame.view_ray * frame.centre_depth + same_depth_offset
+                frame.ray_origin + frame.ray_x * sample_centre.x + frame.ray_y * sample_centre.y
             );
             let sample_world = settings.camera_pos_time.xyz + sample_ray * sample_depth;
             let delta_front = sample_world - frame.centre_world;
             let sample_distance = length(delta_front);
             if (sample_distance <= 1e-4 || sample_distance > AO_RADIUS_WORLD * 1.35) {
+                continue;
+            }
+            if (dot(frame.normal, delta_front) <= AO_HORIZON_BIAS * sample_distance) {
                 continue;
             }
 
@@ -278,7 +299,8 @@ float current_ssao(float2 uv, float centre_depth) {
 
     let frame = reconstruct_surface_frame(uv, centre_depth);
     let full_dims = max(settings.viewport_history.xy, float2(1.0));
-    let pixel = floor(clamp_uv(uv) * full_dims);
+    let full_pixel = floor(clamp_uv(uv) * full_dims);
+    let pixel = half_resolution() ? full_pixel * 0.5 : full_pixel;
     let frame_index = settings.viewport_history.w;
     let noise = interleaved_gradient_noise(pixel, frame_index);
     let view_to_camera = -frame.view_ray;
@@ -291,12 +313,15 @@ float current_ssao(float2 uv, float centre_depth) {
         let slice_axis = sample_slice_axis(view_to_camera, angle);
         let screen_direction = slice_axis_to_screen_direction(frame, slice_axis);
         let jitter = frac(noise + float(slice_index) * 0.38196601125);
+        // Separate from the sector jitter, so distance and rounding do not vary together.
+        let radial_jitter = frac(jitter * 7.13 + frame_index * 0.7548776662);
         visibility += sample_visibility_slice(
             frame,
             uv,
             slice_axis,
             screen_direction,
-            jitter
+            jitter,
+            radial_jitter
         );
     }
 
@@ -324,7 +349,12 @@ float temporal_ssao(float2 uv, float centre_depth, float current) {
         return current;
     }
 
-    let previous = history_texture.Sample(history_sampler, reprojection.xy);
+    var history_uv = reprojection.xy;
+    if (half_resolution()) {
+        // Texel i holds full pixel 2i.
+        history_uv = (reprojection.xy * settings.viewport_history.xy * 0.5 + 0.25) / float2(djk_dimensions(history_texture));
+    }
+    let previous = history_texture.Sample(history_sampler, history_uv);
     if (!valid_depth(previous.g)) {
         return current;
     }
@@ -345,12 +375,16 @@ float temporal_ssao(float2 uv, float centre_depth, float current) {
 
 [shader("fragment")]
 float4 fs_main(VertexOut input) : SV_Target0 {
-    let centre_depth = depth_at_uv(input.uv);
+    var uv = input.uv;
+    if (half_resolution()) {
+        uv = (floor(input.position.xy) * 2.0 + 0.5) / settings.viewport_history.xy;
+    }
+    let centre_depth = depth_at_uv(uv);
     if (!valid_depth(centre_depth)) {
         return float4(1.0, 0.0, 0.0, 1.0);
     }
 
-    let current = current_ssao(input.uv, centre_depth);
-    let ao = temporal_ssao(input.uv, centre_depth, current);
+    let current = current_ssao(uv, centre_depth);
+    let ao = temporal_ssao(uv, centre_depth, current);
     return float4(ao, centre_depth, 0.0, 1.0);
 }

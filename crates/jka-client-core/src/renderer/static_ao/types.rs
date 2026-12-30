@@ -8,7 +8,6 @@ pub(in crate::renderer) struct StaticAoJobKey {
     pub(in crate::renderer) samples: u32,
     /// World units per atlas texel.
     pub(in crate::renderer) texel: u32,
-    pub(in crate::renderer) strength: u32,
     pub(in crate::renderer) range: u32,
     pub(in crate::renderer) current_cell_only: bool,
 }

@@ -66,9 +66,11 @@ fn remapped_sun_geometry(
         }
     }
     let patch_groups = crate::renderer::lighting::lightmap_sun::reversed_patch_groups(&vertices, patch_ranges);
+    let receivers = Arc::new(crate::renderer::lighting::lightmap_sun::collect_relight_receivers(
+        &vertices, &batches, &patch_groups));
     crate::renderer::lighting::lightmap_sun::Geometry::new(
         Arc::new(vertices), batches, textures, &map.base.material_debug,
-        map.batches.len(), gpu_indices, patch_groups)
+        map.batches.len(), gpu_indices, patch_groups, receivers)
 }
 
 /// The original indexed triangles, not the number/order of shader passes, are
@@ -151,6 +153,7 @@ fn compatible_live_stage_layout(
             || old.source.thermal_source_stage != next.source.thermal_source_stage
             || old.source.thermal_lava != next.source.thermal_lava
             || old.source.weather_ground_overlay != next.source.weather_ground_overlay
+            || old.source.seabed != next.source.seabed
             || old.source.acid_slime != next.source.acid_slime
             || old.source.thermal_emission != next.source.thermal_emission
             || old.source.planar_reflection != next.source.planar_reflection
@@ -627,7 +630,8 @@ impl Renderer {
         }
         let compact_groups = build_draw_compaction_groups(&mut records, &mut coarse, &mut full);
         let mut auto4 = if map.base.visibility.is_some() {
-            instantiate_portal_draw_plans(&map.portal_draw_plan, &full, inline_full_start, &mut records, &mut indirect,
+            instantiate_portal_draw_plans(&map.portal_draw_plan, map.portal_draw_plan.clone_members(),
+                &full, inline_full_start, &mut records, &mut indirect,
                 world.hmm.as_ref().map_or(0.0, |hmm| hmm.margin))
         } else { None };
         let mut auto4_states = Vec::new();
@@ -658,7 +662,7 @@ impl Renderer {
         // reset by Queue::write_buffer. Recreate this small scratch allocation.
         let early_indirect_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("JKA live-remap Hi-Z early indirect"),
-            size: (records.len() * std::mem::size_of::<DrawIndexedIndirectArgs>()) as u64,
+            size: (records.len().max(1) * 3 * std::mem::size_of::<DrawIndexedIndirectArgs>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
             mapped_at_creation: false,
         });
@@ -707,7 +711,7 @@ impl Renderer {
         };
         let compact_count_buffer = update_or_grow_buffer(
             &self.device, &self.queue, &world.compact_count_buffer,
-            "JKA live-remap compact counts", bytemuck::cast_slice(&vec![0u32; compact_groups.len().max(1)]),
+            "JKA live-remap compact counts", bytemuck::cast_slice(&vec![0u32; compact_groups.len().max(1) + 3]),
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
         );
         let cull_debug_reason_buffer = update_or_grow_buffer(
@@ -921,6 +925,7 @@ impl Renderer {
         // without rebuilding the BSP. All cached static shadow depths must
         // be recaptured before they can be sampled again.
         self.shadow_resources.static_cascades = [None; crate::renderer::SHADOW_CASCADES];
+        self.shadow_resources.forget_live_layers();
         rverbose!(1, "[SHADER REMAP] live stage replacement completed in {:.2} ms; BSP vertex/index buffers, PVS, RT source and map state retained", started.elapsed().as_secs_f64() * 1000.0);
         Ok(WorldUploadTimings::default())
     }

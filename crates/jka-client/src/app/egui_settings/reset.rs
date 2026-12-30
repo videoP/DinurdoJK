@@ -556,11 +556,6 @@ impl App {
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
-            ui::VIDEO_ROW_BAKED_AO_STRENGTH => {
-                self.video.static_bsp_ao_strength = defaults.static_bsp_ao_strength;
-                self.sync_post_effects();
-                self.mark_config_dirty();
-            }
             ui::VIDEO_ROW_BAKED_AO_RANGE => {
                 self.video.static_bsp_ao_range = defaults.static_bsp_ao_range;
                 self.sync_post_effects();
@@ -664,7 +659,8 @@ impl App {
         let defaults = VideoSettings::default();
         match row {
             ui::ENV_ROW_FOG_MODE => {
-                self.video.fog_mode = defaults.fog_mode;
+                // Not the field default (Off), which the menu does not offer.
+                self.video.fog_mode = ui::FogMode::LegacyDrawFog2;
                 self.sync_post_effects();
                 self.mark_config_dirty();
             }
@@ -832,9 +828,7 @@ impl App {
             }
             ui::ENV_ROW_OCEAN => {
                 self.video.ocean = defaults.ocean;
-                if !self.video.ocean || self.applied_ocean {
-                    self.render_command(RenderCommand::SetOceanEnabled(self.video.ocean));
-                }
+                self.render_command(RenderCommand::SetOceanEnabled(self.video.ocean));
                 self.mark_config_dirty();
             }
             _ => {}

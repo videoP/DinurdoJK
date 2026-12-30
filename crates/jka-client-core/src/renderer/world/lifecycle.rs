@@ -28,6 +28,7 @@ impl Renderer {
         self.history_read_index = 0;
         self.ssao_history_valid = false;
         self.ssao_history_read_index = 0;
+        self.ssao_frame_index = 0;
         self.ssr_history_valid = false;
         self.ssr_history_read_index = 0;
         self.ssr_frame_index = 0;
@@ -41,7 +42,11 @@ impl Renderer {
         self.studio_cached_worlds.clear();
         self.studio_active_world = None;
         let keep = self.world.as_ref().map(|world| world.built).unwrap_or_default();
-        self.load_map_internal(map, None, None, None, keep)
+        // The app still waits for a live water build; only its shore job may be left to do.
+        let ocean_live = self.world.as_mut().and_then(|world| world.ocean_live.take());
+        let timings = self.load_map_internal(map, None, None, None, keep);
+        if let Some(world) = self.world.as_mut() { world.ocean_live = ocean_live.map(|live| live.restarted()); }
+        timings
     }
 
     /// Studio views share immutable uploads on the same device. Mutable world
@@ -100,7 +105,13 @@ impl Renderer {
         // water instead of carrying a stale hydraulic claim across the remap.
         self.clear_promoted_rivers();
         match self.remap_resident_world(&plan, base_texture_count) {
-            Ok(timings) => timings,
+            Ok(timings) => {
+                // Pools being built describe the batches that were just replaced.
+                if let Some(world) = self.world.as_mut() {
+                    world.ocean_live = world.ocean_live.take().map(|live| live.restarted());
+                }
+                timings
+            }
             Err(reason) => {
                 rverbose!(1, "[SHADER REMAP] resident update unavailable ({reason}); using full compatibility reconstruction");
                 let keep = self.world.as_ref().map(|world| world.built).unwrap_or_default();
@@ -214,14 +225,22 @@ impl Renderer {
         // GPU/world upload. First rain enable should normally only upload the
         // already-computed field instead of stalling the render thread.
         // Reflected water light reads the water brushes and the same blockers
-        // (for open sky over the water) before rain takes them.
+        // (for open sky over the water) before rain takes them, and the lightgrid
+        // for the water no sun reaches.
+        let floor = std::array::from_fn(|c| map.source_map_lighting.minlight[c].max(map.source_map_lighting.ambient[c]).max(0.0));
         let water_field = crate::renderer::lighting::water_caustics::build_field(
-            &map.water_brush_bounds, map.weather_occlusion.as_ref().map(|job| job.source()));
+            &map.water_brush_bounds, map.weather_occlusion.as_ref().map(|job| job.source()),
+            map.static_light_grid.as_ref(), floor, map.sun.is_none());
         if self.shadow_resources.water_caustics.install(&self.device, &self.queue, water_field) {
             self.rebuild_weather_surface_receiver_bind_group();
         }
+        self.map_water.clone_from(&map.water_brush_bounds);
+        self.clear_seabed();
+        self.sync_seabed();
         let weather_occlusion = map.weather_occlusion.take();
         self.weather.rain.start_map_occlusion(weather_occlusion);
+        self.weather.ground_debris.install(map.ground_debris.clone());
+        self.shadow_resources.rain_surface = self.shadow_resources.snow_melt_fallback.clone();
         self.inspector_vertex_range = None;
         self.inspector_entity_num = None;
         // Acceleration structures point at the previous world's buffers. Drop
@@ -302,21 +321,19 @@ impl Renderer {
         // a normal raster variant first.  If RT Shadows is selected we build the
         // acceleration structures immediately after WorldGpu is installed, then
         // lazily compile/switch to the dedicated RT pipeline variant.
-        let mut initial_shader_variant = self.world_shader_variant_key_for_source_map(source_map);
+        let map_sky = map.batches.iter().chain(map.inline_batches.iter())
+            .any(|batch| batch.pipeline.class == crate::renderer::DrawClass::Sky);
+        let sun_shadows = self.cascaded_shadow_mode == crate::renderer::DynamicShadowsMode::EntityMap
+            || (self.cascaded_shadow_mode.is_csm() && self.sun_shadows_possible(map.sun.is_some(), map_sky));
+        let has_lamps = !map.lights.is_empty() || !map.static_bake_lights.is_empty();
+        let mut initial_shader_variant = self.world_shader_variant_key_for_map(source_map, sun_shadows, has_lamps);
         // The incoming BSP's sun is not installed in self.world yet.
         initial_shader_variant.baked_sun_relight |= self.baked_sun_removal > 0.0 || self.baked_sun_removal_auto || self.baked_sun_removal_contour
             && !source_map && map.sun.is_some();
         initial_shader_variant.ray_traced_shadows = false;
         initial_shader_variant.rt_receiver_glass = false;
-        // PBR/Hybrid PSOs can take seconds each on a cold Vulkan driver. Do not
-        // synchronously compile that entire permutation during world upload:
-        // install an exact, non-PBR raster fallback, then activate the desired
-        // shader variant through the existing cancellable background compiler.
-        // PBR textures and companion data are still uploaded normally below.
-        if initial_shader_variant.pbr {
-            initial_shader_variant = initial_shader_variant.initial_upload_fallback();
-            rverbose!(1, "[WORLD PSO] PBR requested: loading raster fallback; PBR pipeline compilation deferred");
-        }
+        let ubershader_fallback = initial_shader_variant.material_specialization
+            && self.fragment_shader_mode == super::programs::MODE_SPECIALIZED_FALLBACK;
 
         let detail_texture_by_base = build_auto_detail_by_base_texture(
             map.textures.len(),
@@ -351,6 +368,16 @@ impl Renderer {
                     || self.baked_sun_removal_contour));
         let pre_build_ms = load_map_started.elapsed().as_secs_f64() * 1000.0;
         let shared_texture_count = map.textures.len();
+        // Read the coral files beside the upload; joined where the reef takes them.
+        // Same conditions as the reef's own build, minus what only its scan can tell.
+        let mut reef_assets = (resident.is_none() && build.reef && !source_map
+            && map.collision.is_some() && !map.water_brush_bounds.is_empty())
+            .then(|| {
+                let (base, game) = (self.base.clone(), self.detail_texture_game.clone());
+                std::thread::Builder::new().name("reef-assets".into())
+                    .spawn(move || super::reef::ReefMap::read_assets(&base, game.as_deref())).ok()
+            })
+            .flatten();
         let (mut world, mut upload_timings) = if let Some(entry) = resident {
             retained_videos = Some(entry.videos);
             let timings = WorldUploadTimings {
@@ -403,6 +430,8 @@ impl Renderer {
             if reuse.is_some() { self.world.as_ref() } else { shared },
             reuse.unwrap_or(if shared.is_some() { shared_texture_count } else { 0 }),
             prefetch_lightmap_charts,
+            self.planar_policy(),
+            ubershader_fallback,
         ) };
         drop(kept_images);
         if restored {
@@ -413,9 +442,9 @@ impl Renderer {
         world.refresh_pso_slots();
         let active = world.active_pipeline_variant;
         let (slang, naga) = super::shader_input::compiler_counts();
-        eprintln!("[SHADER INPUT MAP] backend={:?} minimal_entries={} successful Slang-source requests={} non-Slang-source requests={} [session totals; DX12 bridge uses Naga lowering]",
+        eprintln!("[SHADER INPUT MAP] backend={:?} specialized={} successful Slang-source requests={} non-Slang-source requests={} [session totals; DX12 bridge uses Naga lowering]",
             self.device.adapter_info().backend,
-            active.minimal_entries, slang, naga);
+            active.material_specialization, slang, naga);
         self.world_pipeline_catalog.extend_from_variants(
             &world.pipeline_variants, world.remap_scene_format, world.remap_msaa_samples,
         );
@@ -433,26 +462,33 @@ impl Renderer {
         self.shadow_resources.static_cascades = [None; crate::renderer::SHADOW_CASCADES];
         self.shadow_resources.rendered_generations = [0; crate::renderer::SHADOW_CASCADES];
         self.shadow_resources.last_csm_mode = None;
+        self.shadow_resources.forget_live_layers();
         self.rc_cached_preview = None;
         self.world_gi_status = None;
         if let Some(reef) = world.reef.as_mut() {
-            reef.load_assets(&self.base, self.detail_texture_game.as_deref());
+            reef.load_assets(|| match reef_assets.take() {
+                Some(reader) => reader.join().unwrap_or_else(|_| Err("asset reader panicked".to_owned())),
+                None => super::reef::ReefMap::read_assets(&self.base, self.detail_texture_game.as_deref()),
+            });
         }
         self.world = Some(world);
+        // Whether this map has a sun decides if the sun shadow maps run.
+        self.sync_cached_sun_preview_shadows();
+        self.marine_fish.reseed();
         self.ensure_ocean(blue_water);
         // Start the promoted water's pipelines now, so the map does not open on its authored water.
-        let water = self.world.as_ref().filter(|world| self.ocean_enabled && !world.ocean_surfaces.is_empty());
-        if let (Some(ocean), Some(world)) = (self.ocean.as_ref(), water) {
-            let ((format, samples), (width, height)) = (self.scene_target(), self.targets.render_size);
-            ocean.request_pipelines(&mut self.pipeline_jobs, &self.device, &self.queue,
-                (width.max(1), height.max(1), samples, format), world.primary_sky_faces());
-        }
+        self.request_ocean_pipelines();
         self.install_promoted_rivers(&river_plans, river_mode);
         self.write_material_enhancement_settings();
         // Both BSP and model shaders sample the same immutable map irradiance
         // volume. Rebind model materials only at map install (not each frame).
         self.dynamic_model_renderer.install_irradiance_volume(
             &self.device, self.world.as_ref().map(|world| &world._static_light_grid));
+        let grid = self.world.as_ref().map(|world| &world._static_light_grid).filter(|grid| grid.enabled);
+        let grid = grid.map(|grid| (&grid.irradiance_volume_view,
+            &grid.lighting_view, &grid.sampler, &grid.irradiance_volume_uniform_buffer));
+        self.weather.rain.install_light_grid(&self.device, grid);
+        self.weather.ground_debris.install_light_grid(&self.device, grid);
         if let Some(picmip) = self.world.as_ref().map(|world| world.remap_picmip) {
             self.dynamic_model_renderer.set_fish_picmip(picmip);
         }
@@ -546,9 +582,9 @@ impl Renderer {
         self.rebuild_frame_plan();
         upload_timings.frame_plan_ms = frame_plan_started.elapsed().as_secs_f64() * 1000.0;
         upload_timings.segments.lap("planar reflections + frame plan");
-        // Loading the world may discover authored/environment planar reflectors,
-        // which changes the specialized BSP feature key after build_world had to
-        // create its first variant. Activate (or lazily build) the final key now.
+        // The final key can differ from the one build_world compiled (RT starts
+        // from the raster programs), and a map with mirrors still lacks its
+        // reflected-view passes. Activate or start building what is missing.
         let variant_started = Instant::now();
         self.activate_world_pipeline_variant();
         upload_timings.variant_ms = variant_started.elapsed().as_secs_f64() * 1000.0;
@@ -739,6 +775,7 @@ impl Renderer {
         self.shadow_resources.static_cascades = [None; crate::renderer::SHADOW_CASCADES];
         self.shadow_resources.rendered_generations = [0; crate::renderer::SHADOW_CASCADES];
         self.shadow_resources.last_csm_mode = None;
+        self.shadow_resources.forget_live_layers();
         self.shadow_resources.sky_snapshot = None;
         self.world = None;
         self.marine_fish.clear();
@@ -754,9 +791,12 @@ impl Renderer {
         self.inspector_entity_num = None;
         self.surface_deformation.clear(&self.queue);
         self.weather.rain.start_map_occlusion(None);
+        self.weather.ground_debris.install(None);
+        self.shadow_resources.rain_surface = self.shadow_resources.snow_melt_fallback.clone();
         if self.shadow_resources.water_caustics.install(&self.device, &self.queue, None) {
             self.rebuild_weather_surface_receiver_bind_group();
         }
+        self.clear_seabed();
         self.weather
             .fog
             .install_map(None, &[], std::iter::empty::<([f32; 4], u64)>());

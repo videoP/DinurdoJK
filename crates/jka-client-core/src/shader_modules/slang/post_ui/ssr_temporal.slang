@@ -186,21 +186,22 @@ SsrWeather ssr_weather(float3 world, float3 normal) {
         max(weather_surface.film_fade.y, fade_start + 1.0),
         length(to_surface)
     );
-    let field = weather_sample_field(
-        weather_occlusion_height,
-        world,
-        weather_surface.occlusion_uv.xy,
-        weather_surface.occlusion_uv.zw,
-        normalize(normal).y
-    );
-
     let normal_y = normalize(normal).y;
+    let accumulation = clamp(weather_surface.puddle.x, 0.0, 1.0);
+    let can_pool = accumulation > 0.001 && normal_y > 0.75;
+    if (!can_pool && (weather_surface.amount_distance.x <= 0.0 ||
+        distance_weight <= 0.0 || normal_y <= -0.45)) return result;
+    let bounds = weather_surface.occlusion_uv;
+    let exposure = weather_block_exposure(weather_occlusion_height, world, bounds.xy, bounds.zw);
+    let field = weather_read_field(weather_occlusion_height, world, bounds.xy, bounds.zw,
+        normal_y, weather_surface.amount_distance.x > 0.0, can_pool, exposure);
+    if (field.exposure <= 0.0) return result;
+
     let orientation = smoothstep(-0.45, 0.12, normal_y);
     var wetness = clamp(weather_surface.amount_distance.x * weather_surface.amount_distance.w
         * distance_weight * field.exposure * orientation, 0.0, 1.0);
 
-    let accumulation = clamp(weather_surface.puddle.x, 0.0, 1.0);
-    if (accumulation > 0.001 && field.exposure > 0.001) {
+    if (can_pool && field.exposure > 0.001) {
         let shape = weather_puddle_shape(field, world.xz, accumulation, weather_surface.look.x);
         let upright = smoothstep(0.75, 0.95, normal_y);
         let coverage = shape.coverage * field.exposure * upright;
@@ -228,28 +229,37 @@ float3 scene_level(float2 uv) {
     return scene_texture.SampleLevel(scene_sampler, clamp(uv, float2(0.0), float2(1.0)), 0.0).rgb;
 }
 
-static const float SSR_STREAK_MAX_SPACING_PX = 2.0;
+static const int SSR_STREAK_TAPS = 8;
 static const float SSR_STREAK_GOLDEN = 0.6180339887;
 
-float ssr_streak_offset(float index, float jitter) {
-    return index + frac(jitter + index * SSR_STREAK_GOLDEN) - 0.5;
-}
-
-float3 ssr_streaked_scene(float2 hit_uv, float3 hit_world, float length_px, float jitter) {
+// Smear of a wet film along the screen vertical. Each tap moves through its own eighth of the
+// streak from frame to frame, so the history blends the taps instead of showing copies.
+float3 ssr_streaked_scene(float2 hit_uv, float3 hit_world, float receiver_distance, float length_px, float jitter) {
     let viewport = max(settings.viewport_history.xy, float2(1.0));
-    var axis_px = (project_uv(hit_world + float3(0.0, 96.0, 0.0)).xy - hit_uv) * viewport;
+    let axis_px = (project_uv(hit_world + float3(0.0, 96.0, 0.0)).xy - hit_uv) * viewport;
     let axis_length = length(axis_px);
     if (length_px < 1.0 || axis_length < 0.5) {
         return scene_level(hit_uv);
     }
-    axis_px = axis_px / axis_length;
-    let spacing_px = min(length_px * 0.25, SSR_STREAK_MAX_SPACING_PX);
-    let spacing_uv = axis_px * spacing_px / viewport;
-    return scene_level(hit_uv + spacing_uv * ssr_streak_offset(-2.0, jitter)) * 0.06
-        + scene_level(hit_uv + spacing_uv * ssr_streak_offset(-1.0, jitter)) * 0.24
-        + scene_level(hit_uv + spacing_uv * ssr_streak_offset(0.0, jitter)) * 0.40
-        + scene_level(hit_uv + spacing_uv * ssr_streak_offset(1.0, jitter)) * 0.24
-        + scene_level(hit_uv + spacing_uv * ssr_streak_offset(2.0, jitter)) * 0.06;
+    let half_uv = axis_px / axis_length * (length_px * 0.5) / viewport;
+    var sum = scene_level(hit_uv) * 0.5;
+    var total = 0.5;
+    [unroll] for (int tap = 0; tap < SSR_STREAK_TAPS; tap++) {
+        let index = float(tap);
+        let along = (index + frac(jitter + index * SSR_STREAK_GOLDEN)) * (2.0 / float(SSR_STREAK_TAPS)) - 1.0;
+        let uv = hit_uv + half_uv * along;
+        if (any(uv <= 0.0) || any(uv >= 1.0)) { continue; }
+        // Nothing in front of the wet surface is in its reflection.
+        let depth = depth_at_uv(uv);
+        if (valid_depth(depth) && depth < receiver_distance * 0.9) { continue; }
+        let radiance = scene_level(uv);
+        let weight = exp(-3.0 * along * along);
+        // Lamps are clipped to white in the scene: give their streak back some of the light.
+        let lamp = smoothstep(0.7, 1.0, dot(radiance, float3(0.2126, 0.7152, 0.0722)));
+        sum += min(radiance, float3(4.0)) * (weight * (1.0 + 1.5 * lamp));
+        total += weight;
+    }
+    return sum / total;
 }
 
 SsrSample ssr_label(SsrSample djk_sample, bool use_label, float3 colour) {
@@ -501,12 +511,13 @@ SsrSample current_ssr(float2 uv, float centre_depth, float2 frag_coord, float4 r
     let travel_fade = select(high_quality && weather_reflective, 1.0 - hi * hi, 1.0 - hi);
     result.radiance = scene(hit_projection.xy);
 
+    // look.y: r_rainStreaks.
     let film_streak = clamp(wetness, 0.0, 1.0) * (1.0 - water) * weather_surface.look.y;
     if (high_quality && film_streak > 0.01) {
 
         let patchiness = 0.6 + 0.8 * weather_value_noise(world.xz / 140.0);
-        let length_px = settings.viewport_history.y * 0.030 * film_streak * patchiness;
-        result.radiance = ssr_streaked_scene(hit_projection.xy, final_world, length_px, jitter);
+        let length_px = settings.viewport_history.y * min(0.10 * film_streak * patchiness, 0.25);
+        result.radiance = ssr_streaked_scene(hit_projection.xy, final_world, centre_depth, length_px, jitter);
     }
     let max_weight = lerp(lerp(0.42, 0.60, wetness), 0.92, smoothstep(0.05, 0.80, puddle));
     result.weight = clamp(strength * travel_fade * edge_fade, 0.0, max_weight);

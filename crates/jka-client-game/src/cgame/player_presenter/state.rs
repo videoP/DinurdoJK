@@ -110,7 +110,8 @@ impl PlayerPresenter {
     }
 
     /// SoundPresenter -> S_GetVoiceVolume, sampled before CG_Player each frame.
-    pub fn set_breath_talking(&mut self, entities: impl IntoIterator<Item = u16>) {
+    pub fn set_breath_context(&mut self, entities: impl IntoIterator<Item = u16>, first_person: Option<u16>) {
+        self.breath_first_person = first_person;
         self.breath_talking.clear();
         self.breath_talking.extend(entities);
     }
@@ -121,6 +122,7 @@ impl PlayerPresenter {
         self.physics_reference = None;
         self.fx_requests.clear();
         self.breath_puff_times.clear();
+        self.breath_first_person = None;
         self.breath_talking.clear();
         self.footsteps.clear();
         self.entities.clear();
@@ -318,6 +320,7 @@ impl PlayerPresenter {
             remote_fishing_hands:HashMap::new(),
             fish_sling_local:None,fish_sling_remote:false,fish_sling_anchors:HashMap::new(),
             breath_puff_times: HashMap::new(),
+            breath_first_person: None,
             breath_talking: HashSet::new(),
             cold_breath_effects: false,
             breath_view_contents: 0,
@@ -336,6 +339,8 @@ impl PlayerPresenter {
             viewer_foot_bolts: None,
             studio_bone_masks:HashMap::new(),studio_bones:HashMap::new(),
             studio_saber_clients:Vec::new(),studio_saber_tips:HashMap::new(),studio_fpls:false,
+            fpls_mode: 1,
+            fpls_view_origin: None,
             viewer_anim_debug: None,
             river_ninja_bones: None,
             ninja_fire_pose: None,

@@ -22,9 +22,11 @@ pub(super) fn classic_light_alpha_allowed(alpha_mode: crate::renderer::DynamicMo
 }
 
 /// rd-vanilla's byte product applies to every lit entity surface. Source 1
-/// materials keep their own per-pixel lighting (model_surface_adapters.slang).
+/// materials keep their own per-pixel lighting (model_surface_adapters.slang),
+/// where an `r_pbr` MD3 follows the same curve to stay as bright as without it.
 pub(super) fn uses_byte_light(surface: &crate::renderer::DynamicModelSurface) -> bool {
-    surface.ghoul2_gpu.as_ref().is_none_or(|skin| skin.source_material.is_none())
+    surface.ghoul2_gpu.as_ref().is_none_or(|skin| skin.source_material.as_ref()
+        .is_none_or(|material| material.pbr.is_some()))
 }
 
 /// Append the same CPU-lit vertex stream for raster or RT. Index rebasing,

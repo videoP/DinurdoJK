@@ -96,14 +96,7 @@ impl DeferredWorldBundles {
         for command in &self.commands {
             if pipeline != Some(&command.pipeline) {
                 encoder.set_pipeline(&command.pipeline);
-                use super::programs::StageProgram;
-                let kind = match command.binding.1.map(|key| key.program) {
-                    None => 0,
-                    Some(StageProgram::Specialized) => 1,
-                    Some(StageProgram::Minimal) => 2,
-                    Some(StageProgram::SharedBasic | StageProgram::SharedEnhanced) => 3,
-                    Some(StageProgram::GeneratedBasic | StageProgram::GeneratedEnhanced) => 4,
-                };
+                let kind = super::programs::StageProgram::bind_kind(command.binding.1.map(|key| key.program));
                 self.program_binds[kind] += 1;
                 pipeline = Some(&command.pipeline);
                 // Bind-group layouts can change with pipeline variants.

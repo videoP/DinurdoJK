@@ -414,7 +414,7 @@ app_cvars! {
     }
 
     APP_R_BSPDIFFUSELIGHTING {
-        runtime: CvarDef::new("r_bspDiffuseLighting", "2", "0..2", "Static BSP rgbGen lightingDiffuse: 0 old black RGB; 1 TaystJK world RGBA (identity alpha becomes zero); 2 use baked vertex RGB on vertex-lit BSP surfaces. Requires vid_restart; does not affect entity models.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::VidRestart,
+        runtime: CvarDef::new("r_bspDiffuseLighting", "2", "0..2", "Static BSP rgbGen lightingDiffuse: 0 old black RGB; 1 OpenJK world RGBA (identity alpha becomes zero); 2 use baked vertex RGB on vertex-lit BSP surfaces. Requires vid_restart; does not affect entity models.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::VidRestart,
             |app: &App| CvarValue::String(app.video.bsp_diffuse_lighting.to_string()),
             |app, value| App::cvar_set_bsp_diffuse_lighting(app, APP_R_BSPDIFFUSELIGHTING.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_bsp_diffuse_lighting, Some(|name, value| match value.trim() {
@@ -1099,14 +1099,14 @@ app_cvars! {
     }
 
     APP_R_FRAGMENTSHADERMODE {
-        runtime: CvarDef::new("r_fragmentShaderMode", "", "0..6", "BSP fragment program: 0 general; 1 material specialization; 2 material + minimal; 3 shared families; 4 generated recipes; 5 hybrid (per-material feature stripping, shares shaders across maps); 6 previous hybrid without stripping. Vulkan compiles supported BSP fragments with Slang, others with Naga. Switches after background compilation.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_fragmentShaderMode", "", "0|5|7|8", "BSP fragment program: 0 general (one program per map and settings); 5 specialized (compact programs per material, shared across maps); 7 ubershader (one program for every map and setting, slow to draw); 8 specialized, with the ubershader on surfaces whose program is still compiling. Ray tracing uses 0 or 5. Switches after background compilation.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(app.video.fragment_shader_mode.to_string()),
             |app, value| App::cvar_set_r_fragmentshadermode(app, APP_R_FRAGMENTSHADERMODE.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_r_fragmentshadermode, None),
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
-                if let Ok(mode) = value.trim().parse::<u8>() {
-                    settings.fragment_shader_mode = mode.min(6);
+                if let Ok(mode @ (0 | 5 | 7 | 8)) = value.trim().parse::<u8>() {
+                    settings.fragment_shader_mode = mode;
                 }
             }),
             archive: Some((428, |state| format!("{}", state.video.fragment_shader_mode))),
@@ -1119,8 +1119,8 @@ app_cvars! {
                         .trim()
                         .parse::<u8>()
                         .ok()
-                        .filter(|mode| *mode <= 6)
-                        .ok_or_else(|| format!("{name}: expected 0..6"))?;
+                        .filter(|mode| matches!(mode, 0 | 5 | 7 | 8))
+                        .ok_or_else(|| format!("{name}: expected 0, 5, 7 or 8"))?;
                     if self.video.fragment_shader_mode != mode {
                         if mode == 5 && self.startup_first_frame_seen && crate::slang_runtime::gpl_bench_map().is_some() {
                             eprintln!("[GPL BENCH] event=mode-switch unix_us={} from={} to=5", crate::slang_runtime::gpl_bench_stamp(), self.video.fragment_shader_mode);
@@ -1131,13 +1131,10 @@ app_cvars! {
                         self.publish_ui();
                     }
                     self.console_status = format!("FRAGMENT SHADERS: {}", match mode {
-                        1 => "TAYSTJK SPECIALIZED",
-                        2 => "SPECIALIZED + MINIMAL ENTRIES",
-                        3 => "SHARED FAMILIES",
-                        4 => "GENERATED STAGE PROGRAMS",
-                        5 => "HYBRID MATERIAL PROGRAMS",
-                        6 => "HYBRID, NO PER-MATERIAL STRIPPING",
-                        _ => "GENERAL",
+                        0 => "GENERAL",
+                        7 => "UBERSHADER",
+                        8 => "SPECIALIZED + UBERSHADER FALLBACK",
+                        _ => "SPECIALIZED",
                     });
                     Ok(())
                 }
@@ -1357,7 +1354,7 @@ app_cvars! {
     }
 
     APP_R_SHITTER_PRECOMPUTE {
-        runtime: CvarDef::new("r_shitterPrecompute", "", "0..1", "Experimental Shitter static BSP vertex stream: 0 calculate grid UV/brightness in vertex shader, 1 precompute both on CPU and use compact static vertex data. Moving inline BSP retains original vertex shader. Live; archived; default 0.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_shitterPrecompute", "", "0..1", "Experimental Shitter static BSP vertex stream: 0 calculate grid brightness in vertex shader, 1 precompute it on CPU and use compact static vertex data (grid UVs are baked at map load either way). Moving inline BSP retains original vertex shader. Live; archived; default 0.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |_app: &App| CvarValue::String(u8::from(crate::renderer::shitter_precompute_enabled()).to_string()),
             |app, value| App::cvar_set_shitter_precompute(app, APP_R_SHITTER_PRECOMPUTE.entry.name, &value.to_string()),
         ).with_text_setter(App::cvar_set_shitter_precompute, Some(|name, value| {
@@ -2539,6 +2536,30 @@ app_cvars! {
         ]
     }
 
+    APP_R_MICROSHADOWS {
+        runtime: CvarDef::new("r_microShadows", "0", "0..1", "Microshadows: PBR ambient occlusion maps also shadow direct light at low angles. 0 is off, 1 is full strength.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(format!("{:.3}", app.video.micro_shadows)), |app, value| App::cvar_set_r_microshadows(app, APP_R_MICROSHADOWS.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_microshadows, None),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                if let Ok(v) = value.parse::<f32>() {
+                    if v.is_finite() { settings.micro_shadows = v.clamp(0.0, 1.0); }
+                }
+            }),
+            archive: Some((56025, |state| format!("{:.3}", state.video.micro_shadows))),
+            ..CvarBinding::NONE
+        },
+        implementations: [
+            impl App {
+                fn cvar_set_r_microshadows(&mut self, name: &str, value: &str) -> Result<(), String> {
+                    self.video.micro_shadows = Self::parse_cvar_finite(name, value)?.clamp(0.0, 1.0);
+                    self.render_command(RenderCommand::SetMicroShadows(self.video.micro_shadows));
+                    self.mark_config_dirty();
+                    self.publish_ui();
+                    Ok(())
+                }
+            }
+        ]
+    }
+
     APP_CG_ENEMYGROUND_MARKERS {
         runtime: CvarDef::new("cg_enemyGroundMarkers", "0", "0|1", "Draw a thin enemy ground ring beneath eligible opponents using the classic blob mark projector. In team games the ring follows the enemy team (red/blue); otherwise it stays yellow. Independent of shadow mode; off by default.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::String(bool_value(app.video.enemy_ground_markers)),
@@ -2900,7 +2921,7 @@ app_cvars! {
     }
 
     APP_R_RELIGHTAMBIENTAUTO {
-        runtime: CvarDef::new("r_relightAmbientAuto", "1", "0|1", "Use authored map ambient in Baked and Live relighting; 0 uses manual ambient.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_relightAmbientAuto", "1", "0|1", "Use authored map ambient and minimum light (_minlight) in Baked and Live relighting; 0 replaces both with manual ambient.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(app.video.relight_ambient_auto.to_string()), |app,value| App::cvar_set_relight_ambient_auto(app, APP_R_RELIGHTAMBIENTAUTO.entry.name, &value.to_string())).with_text_setter(App::cvar_set_relight_ambient_auto, None),
         config: CvarBinding { load_video: Some(|settings, _name, value, _context| { settings.relight_ambient_auto = parse_bool(value).unwrap_or(settings.relight_ambient_auto); }), archive: Some((26082, |state| state.video.relight_ambient_auto.to_string())), ..CvarBinding::NONE },
         implementations: [impl App { fn cvar_set_relight_ambient_auto(app: &mut Self, name: &str, value: &str) -> Result<(), String> {
@@ -3132,7 +3153,7 @@ app_cvars! {
                 "r_flares",
                 "",
                 "0..2 (Off/Legacy/Enhanced)",
-                "Authored BSP flare presentation: 0 Off, 1 Legacy (OpenJK/TaystJK), 2 Enhanced screen-space lens flare. r_worldFlares is a legacy enable override.",
+                "Authored BSP flare presentation: 0 Off, 1 Legacy (OpenJK), 2 Enhanced screen-space lens flare. r_worldFlares is a legacy enable override.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -4471,6 +4492,25 @@ app_cvars! {
         }]
     }
 
+    APP_R_CULLDEBUG {
+        runtime: CvarDef::new("r_cullDebug", "", "0..3", "Why world draws were culled: 0 off, 1 counters, 2 Hi-Z dots, 3 all rejection dots. With r_perfTrace 1 the counts also go to the log. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+            |app: &App| CvarValue::String(app.video.cull_debug.index().to_string()),
+            |app, value| App::cvar_set_r_culldebug(app, APP_R_CULLDEBUG.entry.name, &value.to_string())
+        ).with_text_setter(App::cvar_set_r_culldebug, None),
+        config: CvarBinding { default: Some(|state| state.video.cull_debug.index().to_string()), ..CvarBinding::NONE },
+        implementations: [impl App {
+            fn cvar_set_r_culldebug(&mut self, name: &str, value: &str) -> Result<(), String> {
+                let mode = value.trim().parse::<usize>().ok()
+                    .and_then(|index| crate::ui::CullDebugMode::ALL.get(index))
+                    .ok_or_else(|| format!("{name} expects 0..3"))?;
+                self.video.cull_debug = *mode;
+                self.sync_cull_debug();
+                self.publish_ui();
+                Ok(())
+            }
+        }]
+    }
+
     APP_R_OCCLUSIONSTATS {
         runtime: CvarDef::new("r_occlusionStats", "", "0..1", "Sample and print MD3 BVH and FX CPU grouping stats once/sec. Counts are CPU candidate pruning, NOT GPU wall Hi-Z rejections. Off by default for unbiased benchmark runs.", CvarType::String, CvarFlags::NONE, LatchScope::None,
             |app: &App| CvarValue::String(bool_value(app.video.occlusion_stats)),
@@ -4647,7 +4687,7 @@ app_cvars! {
                 "r_gpuDriven",
                 "",
                 "0..1",
-                "GPU-visible draw compaction.",
+                "Test world batches for visibility in a compute pass. Usually slower than 0 on Jedi Academy maps.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -4721,7 +4761,7 @@ app_cvars! {
                 "r_hizOcclusion",
                 "",
                 "0..1",
-                "Hi-Z occlusion culling.",
+                "Hi-Z occlusion culling of world batches; needs r_gpuDriven 1. Usually costs more than it saves on Jedi Academy maps.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -5467,7 +5507,7 @@ app_cvars! {
     }
 
     APP_R_LODSCALE {
-        runtime: CvarDef::new("r_lodScale", "", "0.1..100", "TaystJK Ghoul2, MD3 and compiled BSP-model projected-radius LOD scale (default 5). Larger keeps higher-detail models farther away; r_lodbias is added afterward.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_lodscale(app)), |app, value| App::cvar_set_r_lodscale(app, APP_R_LODSCALE.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_lodscale, None),
+        runtime: CvarDef::new("r_lodScale", "", "0.1..100", "OpenJK Ghoul2, MD3 and compiled BSP-model projected-radius LOD scale (default 5). Larger keeps higher-detail models farther away; r_lodbias is added afterward.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_r_lodscale(app)), |app, value| App::cvar_set_r_lodscale(app, APP_R_LODSCALE.entry.name, &value.to_string())).with_text_setter(App::cvar_set_r_lodscale, None),
         config: CvarBinding {
                 load_video: Some(|settings, _name, value, _context| {
                     settings.lod_scale = normalize_lod_scale(value, settings.lod_scale);
@@ -5671,7 +5711,7 @@ app_cvars! {
     }
 
     APP_R_PRESENTCOPY {
-        runtime: CvarDef::new("r_presentCopy", "", "0..1", "Render into an offscreen image and copy it into the swapchain image at the end of the frame (TaystJK Vulkan structure). Ignored on frames with menus, CRT, SMAA or HDR output. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None,
+        runtime: CvarDef::new("r_presentCopy", "", "0..1", "Render into an offscreen image and copy it into the swapchain image at the end of the frame (EternalJK Vulkan structure). Ignored on frames with menus, CRT, SMAA or HDR output. Session-only.", CvarType::String, CvarFlags::NONE, LatchScope::None,
          |app| CvarValue::String(App::cvar_get_r_presentcopy(app)),
          |app, value| App::cvar_set_r_presentcopy(app, APP_R_PRESENTCOPY.entry.name, &value.to_string())
         ).with_text_setter(App::cvar_set_r_presentcopy, None),

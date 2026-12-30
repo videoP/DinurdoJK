@@ -35,6 +35,10 @@ float3 _causticsSample( float3 P, float depth, float level, float2 slope, float 
 // DinurdoJK: split from _causticsSample for receivers that find the entry point themselves (the corals'
 // vertex stage). side: the horizontal direction of the light under water, any length.
 float3 _causticsAt( float2 entry, float2 side, float depth, float level, float foam, bool hasFoam, float2 gdx, float2 gdy, bool useGrad, bool mono, bool ownK, float detailK ) {
+	// foam and bubble clouds scatter the light back up: the floor under them is shaded
+	let shade = twSelect( 1.0, 1.0 - sat( foam ) * 0.6, hasFoam );
+	// DinurdoJK: r_waterCaustics 0 reads no map (they are not drawn then).
+	if ( caustics.strength <= 0.0 ) { return (float3)( shade ); }
 	// deeper -> softer (finite sun disk + forward scattering)
 	let blur = twSelect( clamp( depth * 0.4 - 0.2, 0.0, 3.0 ), level, level >= 0.0 );
 	let wD = sat( ( depth - 1.2 ) / 2.8 ); // blend between the two focal planes
@@ -62,9 +66,7 @@ float3 _causticsAt( float2 entry, float2 side, float depth, float level, float f
 	// noise five times and dropped it whenever the baked factor was passed in.
 	if ( ownK ) { k *= causticsDetailK( entry ); } else { k *= detailK; }
 	if ( hasFoam ) { k *= 1.0 - sat( foam ); }
-	let result = lerp( (float3)(1.0), c, k );
-	// foam and bubble clouds scatter the light back up: the floor under them is shaded
-	return twSelect( result, result * ( 1.0 - sat( foam ) * 0.6 ), hasFoam );
+	return lerp( (float3)(1.0), c, k ) * shade;
 }
 
 float3 causticsSample( float3 P, float depth, float2 slope, float foam, float2 gdx, float2 gdy ) {

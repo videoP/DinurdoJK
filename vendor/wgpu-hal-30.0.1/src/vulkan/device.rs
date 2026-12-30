@@ -2429,7 +2429,7 @@ impl crate::Device for super::Device {
                 return Ok(super::RenderPipeline {
                     raw,
                     is_multiview: false,
-                    _libraries: Some(libraries),
+                    libraries: Some(libraries),
                     _shared_ordinary: None,
                 });
             }
@@ -2571,7 +2571,7 @@ impl crate::Device for super::Device {
             self.counters.render_pipelines.add(1);
             return Ok(super::RenderPipeline {
                 raw: existing.raw, is_multiview: desc.multiview_mask.is_some(),
-                _libraries: None, _shared_ordinary: Some(existing),
+                libraries: None, _shared_ordinary: Some(existing),
             });
         }
         progress.end(final_lookup, Operation::Lookup);
@@ -2703,7 +2703,7 @@ impl crate::Device for super::Device {
         Ok(super::RenderPipeline {
             raw,
             is_multiview: desc.multiview_mask.is_some(),
-            _libraries: None,
+            libraries: None,
             _shared_ordinary: shared_ordinary,
         })
     }

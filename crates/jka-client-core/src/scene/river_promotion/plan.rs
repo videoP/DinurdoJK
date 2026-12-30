@@ -1,6 +1,7 @@
 //! Cold-path hydraulic reconstruction. A failed plan leaves authored water.
+use super::debug::{BodyDebug, Outcome, Terminal};
 use super::{Body, Face};
-use jka_assets::bsp::river::CollisionSurface;
+use jka_assets::bsp::river::{CollisionSurface, SolidBrush};
 use jka_river::river_promotion::{Cell, Plan, ID_BIT, MAX_CELLS, MAX_PLANS};
 use std::collections::VecDeque;
 
@@ -148,6 +149,59 @@ fn connected(g: &Raster, wet: &[bool]) -> bool {
     }
     n == wet.iter().filter(|&&v| v).count()
 }
+/// The largest 4-connected part of `open`.
+fn largest_component(g: &Raster, open: &[bool]) -> Vec<bool> {
+    let mut seen = vec![false; open.len()];
+    let mut best = Vec::new();
+    for start in 0..open.len() {
+        if !open[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut part = vec![start];
+        let mut at = 0;
+        while at < part.len() {
+            let i = part[at];
+            at += 1;
+            for (x, y) in N4 {
+                if let Some(j) = g.offset(i, x, y) {
+                    if open[j] && !seen[j] {
+                        seen[j] = true;
+                        part.push(j)
+                    }
+                }
+            }
+        }
+        if part.len() > best.len() {
+            best = part
+        }
+    }
+    let mut mask = vec![false; open.len()];
+    for i in best {
+        mask[i] = true
+    }
+    mask
+}
+/// The cell of `open` nearest to `start` along the channel `footprint`.
+fn nearest_open(g: &Raster, footprint: &[bool], open: &[bool], start: usize) -> Option<usize> {
+    let mut seen = vec![false; open.len()];
+    seen[start] = true;
+    let mut queue = VecDeque::from([start]);
+    while let Some(i) = queue.pop_front() {
+        if open[i] {
+            return Some(i);
+        }
+        for (x, y) in N4 {
+            if let Some(j) = g.offset(i, x, y) {
+                if footprint[j] && !seen[j] {
+                    seen[j] = true;
+                    queue.push_back(j)
+                }
+            }
+        }
+    }
+    None
+}
 fn interp(t: [[f32; 3]; 3], w: [f32; 3]) -> f32 {
     (0..3).map(|k| t[k][2] * w[k]).sum()
 }
@@ -165,13 +219,16 @@ fn reconstruct(
     body: &Body,
     all: &[Body],
     collision: &[CollisionSurface],
+    brushes: &[SolidBrush],
     id: u64,
+    debug: &mut BodyDebug,
 ) -> Result<Plan, String> {
     let mut dx = 16.0f32;
     let g = loop {
-        let corner = std::array::from_fn(|k| (body.min[k] / dx).floor() * dx - 2.0 * dx);
+        // The solver draws nothing in the outer two cells; the third is for the bank.
+        let corner = std::array::from_fn(|k| (body.min[k] / dx).floor() * dx - 3.0 * dx);
         let dimensions: [f32; 2] =
-            std::array::from_fn(|k| ((body.max[k] - corner[k]) / dx).ceil() + 2.0);
+            std::array::from_fn(|k| ((body.max[k] - corner[k]) / dx).ceil() + 3.0);
         if dimensions.iter().all(|&d| (1.0..=768.0).contains(&d)) {
             let g = Raster {
                 corner,
@@ -250,41 +307,98 @@ fn reconstruct(
     if authored < 24 {
         return Err("too few cells".into());
     }
+    // Water level of the sheet's cells and of the cells just around it.
+    let level: Vec<Option<f32>> = (0..cells.len()).map(|i| {
+        if cells[i].wet { return Some(cells[i].level) }
+        N8.iter().filter_map(|&(x, y)| g.offset(i, x, y)).find(|&j| cells[j].wet).map(|j| cells[j].level)
+    }).collect();
+    // Rock is what is solid at the water level itself. An overhang whose
+    // underside clears the water there leaves the channel open below it.
     let mut solid = vec![false; g.len()];
+    for brush in brushes {
+        let range = |k: usize| {
+            let at = |v: f32| (v - g.corner[k]) / g.dx - 0.5;
+            let low = at(brush.mins[k]).ceil().max(0.0) as u32;
+            let high = at(brush.maxs[k]).floor().min(g.dims[k] as f32 - 1.0);
+            low..if high < 0.0 { low } else { high as u32 + 1 }
+        };
+        for y in range(1) {
+            for x in range(0) {
+                let i = (y * g.dims[0] + x) as usize;
+                let Some(z) = level[i].filter(|z| brush.mins[2] < z - 0.25 && brush.maxs[2] >= z - 0.25) else {
+                    continue;
+                };
+                budget = budget.checked_sub(1).ok_or("raster budget exceeded")?;
+                if brush.column(g.xy(i)).is_some_and(|[low, high]| low < z - 0.25 && high >= z - 0.25) {
+                    solid[i] = true
+                }
+            }
+        }
+    }
+    // Solid seen from above: rock where there is no floor below the overhang either.
+    let mut below = vec![false; g.len()];
+    let mut bank = vec![false; g.len()];
     for s in collision {
         if s.wall {
             continue;
         }
         g.raster(s.triangle, &mut budget, |i, w| {
             let c = &mut cells[i];
+            let z = interp(s.triangle, w);
             if !c.wet {
+                // Curved ground has no brush: a slope just above the water hides it as well.
+                bank[i] |= level[i].is_some_and(|l| (l - 0.25..l + 64.0).contains(&z));
                 return;
             }
-            let z = interp(s.triangle, w);
             if z < c.level - 0.25 {
                 c.bed = c.bed.max(z)
             } else if s.solid_bottom_z.is_some_and(|b| b < c.level - 0.25) {
-                solid[i] = true
+                below[i] = true
             }
         })?
     }
+    for i in 0..cells.len() {
+        if cells[i].wet {
+            solid[i] |= below[i] && !cells[i].bed.is_finite();
+            cells[i].covered = true
+        } else if let Some(l) = level[i].filter(|_| solid[i] || bank[i]) {
+            // One cell on into the bank: the sheet's own edge falls between cells.
+            cells[i].level = l;
+            cells[i].covered = true
+        }
+    }
+    // Rocks and banks standing out of the water are dry walls of the channel,
+    // not holes in its bed. The authored sheet runs through them, so it alone
+    // describes the shape of the river; water moves only through `open`.
     let mut missing = 0;
+    let mut rocks = 0;
+    let mut wet = vec![false; cells.len()];
     for (i, c) in cells.iter_mut().enumerate() {
-        if c.wet && (!c.bed.is_finite() || c.level - c.bed > 512.0 || solid[i]) {
+        if !c.wet {
+            continue;
+        }
+        if solid[i] {
+            wet[i] = true;
+            c.wet = false;
+            rocks += 1
+        } else if !c.bed.is_finite() || c.level - c.bed > 512.0 {
             c.wet = false;
             missing += 1
+        } else {
+            wet[i] = true
         }
     }
     if missing * 100 > authored * 5 {
-        return Err(format!(
-            "collision bed coverage {}/{}",
-            authored - missing,
-            authored
-        ));
+        return Err(format!("no floor under {missing} of {authored} water cells"));
     }
-    let wet: Vec<_> = cells.iter().map(|c| c.wet).collect();
     if !connected(&g, &wet) {
-        return Err("disconnected collision-resolved channel".into());
+        return Err("the water is in separate pieces".into());
+    }
+    // Pools cut off by rocks keep their still water.
+    let open = largest_component(&g, &cells.iter().map(|c| c.wet).collect::<Vec<_>>());
+    let open_cells = open.iter().filter(|&&v| v).count();
+    if open_cells * 2 < authored {
+        return Err(format!("solid ground blocks the channel: {open_cells} of {authored} cells connect"));
     }
     let sk = skeleton(&g, &wet)?;
     let ends: Vec<_> = (0..sk.len())
@@ -296,6 +410,7 @@ fn reconstruct(
     struct End {
         lanes: Vec<usize>,
         role: i32,
+        reason: &'static str,
         known: bool,
         head: f32,
         speed: f32,
@@ -355,45 +470,51 @@ fn reconstruct(
             all.iter().flat_map(|b| b.faces.iter()),
             dx,
         );
-        let role = if mouth {
-            1
+        let (role, reason) = if mouth {
+            (1, "reaches the sea")
         } else if waterfall {
-            -1
+            (-1, "under a waterfall")
         } else if speed > 12.0 && dot.abs() > speed * 0.55 {
             if dot > 0.0 {
-                1
+                (1, "painted flow leaves here")
             } else {
-                -1
+                (-1, "painted flow enters here")
             }
         } else if drop.abs() > dx * 0.5 {
             if drop > 0.0 {
-                1
+                (1, "water falls away here")
             } else {
-                -1
+                (-1, "water comes down here")
             }
         } else {
-            0
+            (0, "guessed: no flow or slope")
         };
+        // The sheet often runs on behind rocks or a wall. Water enters and
+        // leaves at the last cells of the channel that it can reach.
+        let anchor = nearest_open(&g, &wet, &open, edge).ok_or("unreachable terminal")?;
+        let ap = g.xy(anchor);
         // Connected terminal strip, extending across the channel only. Flood
         // within a 3-cell-thick cross-section, not into neighbouring branches.
         let mut lanes = Vec::new();
-        let mut queue = VecDeque::from([edge]);
-        let mut seen = std::collections::BTreeSet::from([edge]);
+        let mut queue = VecDeque::from([anchor]);
+        let mut seen = std::collections::BTreeSet::from([anchor]);
         while let Some(i) = queue.pop_front() {
             if !wet[i] {
                 continue;
             }
             let a = g.xy(i);
-            let along = (a[0] - ep[0]) * dir[0] + (a[1] - ep[1]) * dir[1];
+            let along = (a[0] - ap[0]) * dir[0] + (a[1] - ap[1]) * dir[1];
             if !(-dx * 2.5..=dx * 1.5).contains(&along)
-                || (a[0] - ep[0]).hypot(a[1] - ep[1]) > dx * 32.0
+                || (a[0] - ap[0]).hypot(a[1] - ap[1]) > dx * 32.0
             {
                 continue;
             }
-            if assigned[i] {
-                return Err("overlapping terminal strips".into());
+            if open[i] {
+                if assigned[i] {
+                    return Err("overlapping terminal strips".into());
+                }
+                lanes.push(i);
             }
-            lanes.push(i);
             for (x, y) in N4 {
                 if let Some(j) = g.offset(i, x, y) {
                     if wet[j] && seen.insert(j) {
@@ -411,12 +532,13 @@ fn reconstruct(
         let head = if mouth {
             ocean_level.unwrap()
         } else {
-            cells[edge].level
+            cells[anchor].level
         };
-        eprintln!("[RIVER PROMOTION] terminal {:?} role={} phase={:.1} drop={:.1} waterfall={} ocean={} cells={}",ep,role,speed,drop,waterfall,mouth,lanes.len());
+        eprintln!("[RIVER PROMOTION] terminal {:?} role={} phase={:.1} drop={:.1} waterfall={} ocean={} cells={}",ap,role,speed,drop,waterfall,mouth,lanes.len());
         terminals.push(End {
             lanes,
             role,
+            reason,
             known: role != 0,
             head,
             speed,
@@ -432,8 +554,24 @@ fn reconstruct(
             }
         }
     }
+    debug.dx = dx;
+    debug.terminals = terminals.iter().filter(|e| e.role != 0).map(|e| {
+        let points: Vec<_> = e.lanes.iter().map(|&i| {
+            let p = g.xy(i);
+            [p[0], p[1], cells[i].level]
+        }).collect();
+        let mean: [f32; 3] =
+            std::array::from_fn(|k| points.iter().map(|p| p[k]).sum::<f32>() / points.len() as f32);
+        Terminal { source: e.role < 0, reason: e.reason, position: mean, cells: points }
+    }).collect();
+    debug.flow = (0..cells.len()).filter(|&i| {
+        cells[i].wet && i % g.dims[0] as usize % 6 == 3 && i / g.dims[0] as usize % 6 == 3
+    }).map(|i| {
+        let p = g.xy(i);
+        ([p[0], p[1], cells[i].level], cells[i].velocity)
+    }).collect();
     if !terminals.iter().any(|e| e.role < 0) || !terminals.iter().any(|e| e.role > 0) {
-        return Err("no supported inlet/outlet pair".into());
+        return Err("found no source and drain pair".into());
     }
     for e in &terminals {
         if e.role == 0 {
@@ -451,11 +589,25 @@ fn reconstruct(
             };
         }
     }
-    let replace = missing == 0
-        && terminals.iter().all(|e| e.known)
-        && body.faces.iter().all(|f| f.complete)
-        && ocean_level.is_none(); // receiving water transition remains preview-only until coupled
-    eprintln!("[RIVER PROMOTION] plan id={id} grid={:?} dx={dx} wet={} missing={missing} replace={replace}",g.dims,authored-missing);
+    let blocker = if missing != 0 {
+        Some("part of the water has no floor")
+    } else if terminals.iter().any(|e| !e.known) {
+        Some("a drain is only a guess")
+    } else if body.faces.iter().any(|f| !f.complete) {
+        Some("some of its faces are not water sheets")
+    } else if ocean_level.is_some() {
+        // The receiving water transition remains preview-only until coupled.
+        Some("it runs into a sea")
+    } else {
+        None
+    };
+    let replace = blocker.is_none();
+    debug.plan = Some(id);
+    debug.reason = blocker.map_or_else(String::new, |why| format!("preview only, {why}"));
+    if replace {
+        debug.outcome = Outcome::River
+    }
+    eprintln!("[RIVER PROMOTION] plan id={id} grid={:?} dx={dx} wet={} rocks={rocks} missing={missing} replace={replace}",g.dims,authored-missing-rocks);
     Ok(Plan {
         id,
         corner: g.corner,
@@ -472,7 +624,11 @@ fn reconstruct(
     })
 }
 
-pub(in crate::scene) fn build(bsp: &jka_assets::bsp::Bsp, bodies: &[Body]) -> Vec<Plan> {
+pub(in crate::scene) fn build(
+    bsp: &jka_assets::bsp::Bsp,
+    bodies: &[Body],
+    debug: &mut [BodyDebug],
+) -> Vec<Plan> {
     if !bodies.iter().any(|b| b.candidate) {
         return Vec::new();
     }
@@ -480,6 +636,19 @@ pub(in crate::scene) fn build(bsp: &jka_assets::bsp::Bsp, bodies: &[Body]) -> Ve
         Ok(c) => c,
         Err(e) => {
             eprintln!("[RIVER PROMOTION] collision unavailable: {e}");
+            for (_, d) in bodies.iter().zip(debug).filter(|(b, _)| b.candidate) {
+                d.reason = format!("no collision: {e}")
+            }
+            return Vec::new();
+        }
+    };
+    let brushes = match jka_assets::bsp::river::solid_brushes(bsp, 0) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[RIVER PROMOTION] solid brushes unavailable: {e}");
+            for (_, d) in bodies.iter().zip(debug).filter(|(b, _)| b.candidate) {
+                d.reason = format!("no collision: {e}")
+            }
             return Vec::new();
         }
     };
@@ -489,15 +658,25 @@ pub(in crate::scene) fn build(bsp: &jka_assets::bsp::Bsp, bodies: &[Body]) -> Ve
         .iter()
         .enumerate()
         .filter(|(_, b)| b.candidate)
-        .take(MAX_PLANS)
     {
-        match reconstruct(b, bodies, &collision, ID_BIT | i as u64) {
+        if plans.len() == MAX_PLANS {
+            debug[i].reason = format!("only {MAX_PLANS} rivers are promoted on one map");
+            continue;
+        }
+        match reconstruct(b, bodies, &collision, &brushes, ID_BIT | i as u64, &mut debug[i]) {
             Ok(p) if total + p.cells.len() <= MAX_CELLS * 2 => {
                 total += p.cells.len();
                 plans.push(p)
             }
-            Ok(_) => eprintln!("[RIVER PROMOTION] total cell budget exceeded"),
-            Err(e) => eprintln!("[RIVER PROMOTION] body={i} retained: {e}"),
+            Ok(_) => {
+                eprintln!("[RIVER PROMOTION] total cell budget exceeded");
+                debug[i].outcome = Outcome::Rejected;
+                debug[i].reason = "the map's rivers are too large together".to_owned()
+            }
+            Err(e) => {
+                eprintln!("[RIVER PROMOTION] body={i} retained: {e}");
+                debug[i].reason = e
+            }
         }
     }
     plans

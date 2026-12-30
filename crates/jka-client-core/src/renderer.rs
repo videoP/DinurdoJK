@@ -354,6 +354,9 @@ pub mod ninja_lava;
 pub mod ninja_lava_steam;
 pub mod frame;
 pub mod marine_fish;
+mod life_shadows;
+mod thunderstorm;
+mod tornado;
 pub mod frametime_graph;
 pub mod glass;
 pub mod initialize;
@@ -461,10 +464,10 @@ pub use api::{
     CloudForegroundBlade, CompanionId, CompanionSceneView, DynamicModelAlphaMode,
     DynamicModelSurface, DynamicModelVertex, DynamicWireframeClass, EguiRenderData, ModelGeometrySource,
     CapsuleProxyMesh, CapsuleProxySource,
-    FxGpuSpriteInstance, FxGpuSprites, FxGpuResidentSprites, FxGpuResidentFrame, Ghoul2GpuBone, Ghoul2GpuSkinning, Ghoul2GpuVertex, ModelDeform, Ghoul2SkinGore, GlmAoGroup, GlmAoSource,
+    FxGpuSpriteInstance, FxGpuSprites, FxGpuResidentSprites, FxGpuResidentFrame, Ghoul2GpuBone, Ghoul2GpuSkinning, Ghoul2GpuVertex, ModelDeform, Ghoul2SkinGore, GlmAoGroup, GlmAoSource, TriangleList, outward_triangle,
     InlineModelInstance, InspectorEntityHint, PostEffects, RayTracedRigidInstance, RenderCommand, SunBakeStage,
     BakedSunAutoStatus, BakedSunDirectionStatus,
-    RenderSnapshot, StaticImpostorAtlas, StaticImpostorFrame, StaticImpostorInstance, StaticPropFrame, StaticPropSet, StaticPropSurface, VisibilityDebugPolicy, FrontendSceneToken, TileCostCommand, ScreenshotFormat, SourceMaterialParams, SpectatorHighlight,
+    RenderSnapshot, StaticImpostorAtlas, StaticImpostorFrame, StaticImpostorInstance, StaticPropFrame, StaticPropSet, StaticPropSurface, VisibilityDebugPolicy, FrontendSceneToken, TileCostCommand, ScreenshotFormat, ModelPbr, SourceMaterialParams, SpectatorHighlight,
     StudioSourceFrame, StudioSceneFrame, StudioSceneLighting,
     SpectatorHighlightTeam, TransientLight,
     PBR_PROFILE_COMPANION_SAMPLER_TRILINEAR, PBR_PROFILE_MATERIALS, PBR_PROFILE_PARALLAX_OCCLUSION,
@@ -509,9 +512,9 @@ use environment::surface_sprites::{
     FX_GPU_SPRITE_INSTANCE_ATTRIBUTES, GHOUL2_GPU_VERTEX_ATTRIBUTES,
     RT_RECEIVER_RAW_COLOR_ATTRIBUTES, RT_RECEIVER_RAW_COLOR_LOCATION,
 };
-use environment::water::{
-    is_upward_water_face, ocean_surface_key, water_surface_extent, OceanVisibility,
-};
+use environment::water::{is_upward_water_face, ocean_surface_key, OceanVisibility};
+#[cfg(test)]
+use environment::water::water_surface_extent;
 use frame::early_submit::EarlyPresentTarget;
 use frame::studio_transition::StudioTransitionGpu;
 use frame::late_latch::{sample_view_rotation, LatestViewState, ViewSampleMeasurement};
@@ -1159,6 +1162,11 @@ struct Renderer {
     /// Tidewater's view under lakes and stock water (`environment/underwater.rs`).
     water_medium: Option<crate::ocean::water_medium::WaterMedium>,
     water_medium_failed: Option<(u32, wgpu::TextureFormat)>,
+    /// The droplets on the lens after surfacing.
+    lens_drain: crate::ocean::lens_drain::LensDrain,
+    air_haze: crate::ocean::AirHaze,
+    /// The map's water brushes, in every water mode.
+    map_water: Vec<crate::ocean::WaterVolume>,
     /// What `water_medium` draws this frame.
     camera_medium: Option<crate::ocean::water_medium::CameraMedium>,
     detail_texture: GpuImage,
@@ -1234,6 +1242,9 @@ struct Renderer {
     eye_wave_log: crate::ocean::eye_wave::EyeWaveLog,
     ocean_enabled: bool,
     marine_fish: marine_fish::MarineFish,
+    life_shadows: life_shadows::LifeShadowDecal,
+    thunderstorm: thunderstorm::Thunderstorm,
+    tornado: tornado::Tornado,
     ocean_sky_extend: bool,
     /// Mesh-free far-plane continuation, live only in r_oceanSkyExtend 2.
     ocean_sky_infinite: bool,
@@ -1524,6 +1535,8 @@ struct Renderer {
     halation_enabled: bool,
     ssao_enabled: bool,
     ao_fields_enabled: bool,
+    ao_models: crate::ui::AoModels,
+    ao_half_res: bool,
     ao_fields: ao_fields::AoFields,
     capsule_shadow_mode: u8,
     /// Light cameras for those tiles (camera-layout bind groups).
@@ -1540,7 +1553,6 @@ struct Renderer {
     /// World units per AO atlas texel.
     static_bsp_ao_texel: u32,
     static_bsp_ao_samples: u32,
-    static_bsp_ao_strength: u32,
     static_bsp_ao_range: u32,
     static_bsp_ao_current_cell: bool,
     static_ao_pending: Option<StaticAoPendingJob>,
@@ -1871,6 +1883,10 @@ struct Renderer {
     /// the shared worker pool. The current hot variant remains active meanwhile.
     /// With the scene format, sample count and job it was requested as.
     world_variant_pending: Option<(WorldShaderVariantKey, wgpu::TextureFormat, u32, PipelineJobKey)>,
+    /// r_fragmentShaderMode 8: the programs that job has finished so far.
+    world_variant_ready: Option<((WorldShaderVariantKey, wgpu::TextureFormat, u32), Arc<world::fallback::ReadyStages>)>,
+    /// The ubershader set that will draw a new variant until it is compiled.
+    ubershader_pending: Option<((WorldShaderVariantKey, wgpu::TextureFormat, u32), PipelineJobKey)>,
     pbr_enabled: bool,
     material_map_debug: u8,
     pbr_cubemaps: bool,
@@ -1881,6 +1897,7 @@ struct Renderer {
     hmm_fade: [f32; 2],
     deluxe_mapping_enabled: bool,
     deluxe_specular: f32,
+    micro_shadows: f32,
     bc_compression_supported: bool,
     cascaded_shadows_enabled: bool,
     cascaded_shadow_mode: DynamicShadowsMode,
@@ -1908,6 +1925,7 @@ struct Renderer {
     taa_frame_index: u32,
     ssao_history_valid: bool,
     ssao_history_read_index: usize,
+    ssao_frame_index: u32,
     ssr_history_valid: bool,
     ssr_history_read_index: usize,
     ssr_frame_index: u32,
@@ -1944,6 +1962,8 @@ struct Renderer {
     cull_debug_shader: wgpu::ShaderModule,
     cull_debug_pipeline: Option<wgpu::RenderPipeline>,
     ground_occluders: world::ground_occluders::GroundOccluders,
+    /// The same pipelines for the single-sampled Hi-Z early pass.
+    hiz_occluders: world::ground_occluders::GroundOccluders,
     cluster_compute_layout: wgpu::BindGroupLayout,
     cluster_compute_pipeline: wgpu::ComputePipeline,
     lighting_layout: wgpu::BindGroupLayout,

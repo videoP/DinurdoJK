@@ -57,7 +57,7 @@ app_cvars! {
         }]
     }
     APP_S_OCEANAMBIENCEVOLUME {
-        runtime: CvarDef::new("s_oceanAmbienceVolume", "1", "0..1", "Distant ocean surf ambience volume.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("s_oceanAmbienceVolume", "1", "0..1", "Distant ocean surf ambience volume. With r_oceanType 5 also the open-sea wave and wind beds, mixed by the wind speed.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Float(app.audio.water_sounds.ocean),
             |app, value| App::cvar_set_oceanambiencevolume(app, APP_S_OCEANAMBIENCEVOLUME.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_oceanambiencevolume, None),
@@ -123,7 +123,7 @@ app_cvars! {
         }]
     }
     APP_S_SHORELINESURFVOLUME {
-        runtime: CvarDef::new("s_shorelineSurfVolume", "1", "0..1", "Shallow coast lapping volume; reserved for dynamic surf as well.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("s_shorelineSurfVolume", "1", "0..1", "Lake and shallow coast lapping volume; reserved for dynamic surf as well.", CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Float(app.audio.water_sounds.surf),
             |app, value| App::cvar_set_shorelinesurfvolume(app, APP_S_SHORELINESURFVOLUME.entry.name, &value.to_string()))
             .with_text_setter(App::cvar_set_shorelinesurfvolume, None),
@@ -432,7 +432,7 @@ app_cvars! {
     }
 
     APP_CG_BLOOD {
-        runtime: CvarDef::new("cg_blood", "0", "0|1|2|3", "0: no blood (legacy marks); 1: Ninja blood, SkinGore, skull/brain on gib events; 2: same blood and complete TaystJK gib models, with Ninja blood instead of legacy gib decals; 3: dynamic gibs from the actual Ghoul2 player model.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cg_blood(app)), |app, value| App::cvar_set_cg_blood(app, APP_CG_BLOOD.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cg_blood, None),
+        runtime: CvarDef::new("cg_blood", "0", "0|1|2|3", "0: no blood (legacy marks); 1: Ninja blood, SkinGore, skull/brain on gib events; 2: same blood and complete jaPRO gib models, with Ninja blood instead of legacy gib decals; 3: dynamic gibs from the actual Ghoul2 player model.", CvarType::String, CvarFlags::ARCHIVE, LatchScope::None, |app| CvarValue::String(App::cvar_get_cg_blood(app)), |app, value| App::cvar_set_cg_blood(app, APP_CG_BLOOD.entry.name, &value.to_string())).with_text_setter(App::cvar_set_cg_blood, None),
         config: CvarBinding {
                 load_audio: Some(|settings, _name, value| {
                     settings.game.blood = int_in(value, 3).unwrap_or(settings.game.blood)

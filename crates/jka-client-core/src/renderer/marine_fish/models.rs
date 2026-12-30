@@ -126,7 +126,7 @@ impl Model {
         // glTF roughness 0.6, metal 0, as every material of the pack has, in the terms of the renderer's phong: a GGX
         // lobe of that width is N.H^13.4, so R.V^3.4, normalised by (13.4 + 2) / 8. Reflectance rises from 0.04 to 1.
         let material = SourceMaterialParams { normal_map: Some(Arc::new(normal)), phong_boost: 1.92, phong_exponent: 3.4,
-            phong_fresnel: [0.32, 0.2, 1.6], rimlight_boost: 0.4, rimlight_exponent: 3.4, half_lambert: false, volume_bump: true, metal_rough: false };
+            phong_fresnel: [0.32, 0.2, 1.6], rimlight_boost: 0.4, rimlight_exponent: 3.4, half_lambert: false, volume_bump: true, metal_rough: false, pbr: None };
         Ok(Self { meshes, joints, bones, frames: clip.frames, seconds: clip.seconds, glow: glow.map(Arc::new), pivots: pivots.into_iter().map(|(p, w)| p / w.max(1e-6)).collect(), texture: Arc::new(texture), material })
     }
 }
@@ -145,6 +145,10 @@ enum Slot { #[default] Idle, Loading, Ready(Arc<Model>), Missing }
 struct Loader { slots: [Slot; FISH], queue: Vec<usize>, running: bool }
 static LOADER: Mutex<Loader> = Mutex::new(Loader { slots: [const { Slot::Idle }; FISH], queue: Vec::new(), running: false });
 
+/// Whether `get` has this fish. Does not ask for it.
+pub fn ready(fish: usize) -> bool {
+    matches!(LOADER.lock().unwrap_or_else(|e| e.into_inner()).slots.get(fish), Some(Slot::Ready(_)))
+}
 /// The fish, or None while a worker reads it (a few tenths of a second, once per species) or if its files are missing.
 /// Only species that were asked for stay in memory, about 8 MB each.
 pub fn get(base: &Path, game: Option<&Path>, fish: usize) -> Option<Arc<Model>> {

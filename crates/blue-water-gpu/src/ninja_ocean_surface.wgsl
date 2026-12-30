@@ -99,7 +99,7 @@ fn fragment(input: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     reflected = mix(sky, trace.color, trace.confidence);
 #endif
     let color = diffuse * ambient / 3.141592653589793 + (direct.diffuse + direct.specular) * sun * shadow
-        + vol.luminance + reflected * brdf + attrs.emissive;
+        + vol.luminance + reflected * brdf * step(-0.5, surface.reflections.x) + attrs.emissive;
     return vec4<f32>(jka_surface_legacy_fog(apply_fog(color,input.world),input.world),1.0);
 }
 @fragment

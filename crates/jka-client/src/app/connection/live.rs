@@ -85,7 +85,7 @@ impl App {
         self.disconnect_notice = None;
         self.server_password_prompt = None;
         // Start before DNS/socket setup so the join metric really measures from
-        // the user's connect action to the first rendered world frame.
+        // the user's connect action to the first frame that shows the map.
         self.live_join_timing = Some(LiveJoinTiming::new());
         self.missing_map_prompt = None;
         self.live_missing_map_authorized = false;
@@ -845,6 +845,9 @@ impl App {
         self.map_collision = None;
         self.map_mark_surfaces = None;
         self.map_static_models = Arc::default();
+        self.map_inline_model_bounds = Arc::default();
+        self.map_inline_model_glass_faces = Arc::default();
+        self.map_inline_model_midpoints = Arc::default();
         self.map_visibility = None;
         self.map_physics_collision = PhysicsMapMesh::default();
         self.map_movement = None;
@@ -860,6 +863,7 @@ impl App {
         self.map_authored_oceans.clear();
         self.authored_oceans.clear();
         jka_movement::sailing_reset();
+        self.tornado = Default::default();
         self.map_vortices.clear();
         self.local_vortices.clear();
         self.send_ocean_vortices();
@@ -1135,7 +1139,7 @@ impl App {
                     match send_result {
                         Ok(()) => self.push_console_line(format!(
                             "^2sv_pure:^7 {} pure reply sent ({} general PK3s; {}).",
-                            if jk2 { "JK2MV" } else { "TaystJK" }, response.reported_paks, response.detail
+                            if jk2 { "JK2MV" } else { "OpenJK" }, response.reported_paks, response.detail
                         )),
                         Err(error) => {
                             if jk2 {
@@ -1185,6 +1189,8 @@ impl App {
             session
                 .weapon_fx
                 .set_mark_surfaces(self.map_mark_surfaces.clone());
+            session.weapon_fx.set_inline_model_bounds(Arc::clone(&self.map_inline_model_bounds));
+            session.weapon_fx.set_inline_model_glass_faces(Arc::clone(&self.map_inline_model_glass_faces));
             session
                 .entity_presenter
                 .set_static_models(Arc::clone(&self.map_static_models));
@@ -1401,7 +1407,7 @@ impl App {
                         let active_ms = timing.elapsed_ms();
                         timing.active_ms.get_or_insert(active_ms);
                         format!(
-                            "[JOIN] active +{active_ms:.1} ms | info {} | cgame {} | gamestate {} | first-world {}",
+                            "[JOIN] active +{active_ms:.1} ms | info {} | cgame {} | gamestate {} | world-ready {}",
                             timing.server_info_ms.map_or_else(|| "n/a".into(), |v| format!("{v:.1}")),
                             timing.cgame_ready_ms.map_or_else(|| "n/a".into(), |v| format!("{v:.1}")),
                             timing.gamestate_ms.map_or_else(|| "n/a".into(), |v| format!("{v:.1}")),

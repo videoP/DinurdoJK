@@ -569,7 +569,8 @@ let N=normalize(input.normal)*djk_select(-1.0,1.0,front);
 struct ShadowVary {
     float4 clip : SV_Position;
     [[vk::location(0)]] float3 uv : TEXCOORD0;
-    [[vk::location(1)]] float height : TEXCOORD1;
+    // strength, stored height, stored height of the bed (life_shadows.slang; the receivers' map has no room for it)
+    [[vk::location(1)]] float3 caster : TEXCOORD1;
 };
 
 
@@ -581,14 +582,15 @@ let world = rotateQ( q, pos * stretch_flex.xyz * origin_scale.w ) + origin_scale
  ShadowVary o = (ShadowVary)0;
  o.clip = float4( at.x * 2.0, at.y * -2.0, 0.5, 1.0 );
  o.uv = float3( data.zw, data.x );
- o.height = clamp( rise + 16.0, 0.0, 64.0 ); // TW_CORAL_SHADOW_BASE
+ let heights = clamp( float2( rise, origin_scale.y - frame.sun.z - frame.eye_time.z ) + 16.0, float2( 0.0 ), float2( 64.0 ) ); // TW_CORAL_SHADOW_BASE
+ o.caster = float3( colors_info.y, heights );
  return o;
 }
 
 
 [shader("fragment")]
 float4 fs_shadow_hard(ShadowVary i) : SV_Target0 {
-return float4( 1.0, i.height, 0.0, 0.0 );
+return float4( 1.0, i.caster.yz, 0.0 ) * i.caster.x;
 }
 
 
@@ -597,5 +599,5 @@ return float4( 1.0, i.height, 0.0, 0.0 );
 float4 fs_shadow_soft(ShadowVary i) : SV_Target0 {
 let coverage = coralAlbedo.Sample( smpCoral, float3( i.uv.xy, float( int( i.uv.z + 0.5 ) ) ) ).a;
  if (( coverage < 0.05 )) { discard; }
- return float4( coverage, coverage * i.height, 0.0, 0.0 );
+ return float4( 1.0, i.caster.yz, 0.0 ) * ( coverage * i.caster.x );
 }

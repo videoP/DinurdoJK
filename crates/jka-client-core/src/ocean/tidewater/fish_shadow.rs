@@ -1,7 +1,7 @@
 //! Fish and coral shadows under Tidewater water: maps along the refracted sun, read by the underwater
 //! receivers and the light shafts (`tw_fish_shadow.slang`). `renderer/marine_fish` draws the fish every frame;
 //! `renderer/world/reef.rs` draws the corals only when their picture changes, since they stand still.
-//! The other waters have no such receivers: `renderer/marine_fish/decal.rs` lays the fish's map over the scene.
+//! The other waters have no such receivers: `renderer/life_shadows.rs` lays the same maps over the scene.
 //! DinurdoJK's own: Tidewater's fish cast none, and its corals go through its sun cascades.
 use super::*;
 
@@ -66,7 +66,6 @@ pub(super) struct ShadowMap {
 }
 impl ShadowMap {
     pub fn fish(device: &wgpu::Device, pipeline: &wgpu::RenderPipeline) -> Self { Self::new(device, pipeline, "Tidewater fish shadows", SIZE, FORMAT) }
-    pub fn corals(device: &wgpu::Device, pipeline: &wgpu::RenderPipeline) -> Self { Self::new(device, pipeline, "Tidewater coral shadows", CORAL_SIZE, FORMAT) }
     fn new(device: &wgpu::Device, pipeline: &wgpu::RenderPipeline, label: &'static str, size: u32, format: wgpu::TextureFormat) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -109,17 +108,40 @@ impl ShadowMap {
     }
 }
 
-/// The fish's map for water without Tidewater's lighting. z: coverage * height of the bed under the caster.
-pub const DECAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-pub struct DecalMap { map: ShadowMap, mip: wgpu::RenderPipeline }
-impl DecalMap {
-    pub fn new(device: &wgpu::Device) -> Result<Self, String> {
-        let mip = mip_pipeline(device, "Fish shadow decal mip", DECAL_FORMAT)?;
-        Ok(Self { map: ShadowMap::new(device, &mip, "Fish shadow decal", SIZE, DECAL_FORMAT), mip })
+/// The corals' map and the id of the picture it holds.
+pub(super) struct CoralMap { pub map: ShadowMap, id: u64 }
+impl CoralMap {
+    /// Has `slot` hold picture `id`, drawn by `draw` unless it is there already. True when the map is a new one.
+    pub fn hold(slot: &mut Option<Self>, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, mip: &wgpu::RenderPipeline,
+        format: wgpu::TextureFormat, id: u64, draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) -> bool {
+        if slot.as_ref().is_some_and(|held| held.id == id) { return false; }
+        let new = slot.is_none();
+        let held = slot.get_or_insert_with(|| Self { map: ShadowMap::new(device, mip, "Coral shadows", CORAL_SIZE, format), id });
+        held.map.encode(encoder, mip, draw);
+        held.id = id;
+        new
     }
-    pub fn sampled(&self) -> &wgpu::TextureView { &self.map.sampled }
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) {
-        self.map.encode(encoder, &self.mip, draw);
+}
+
+/// The maps for water without Tidewater's lighting (`renderer/life_shadows.rs`), each made when first drawn.
+/// z: coverage * height of the bed under the caster.
+pub const DECAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub struct DecalMaps { mip: wgpu::RenderPipeline, fish: Option<ShadowMap>, corals: Option<CoralMap> }
+impl DecalMaps {
+    pub fn new(device: &wgpu::Device) -> Result<Self, String> {
+        Ok(Self { mip: mip_pipeline(device, "Life shadow decal mip", DECAL_FORMAT)?, fish: None, corals: None })
+    }
+    /// The fish's and the corals' map. While only one exists it stands in for the other, whose window is then zero.
+    pub fn sampled(&self) -> Option<[&wgpu::TextureView; 2]> {
+        let (fish, corals) = (self.fish.as_ref().map(|map| &map.sampled), self.corals.as_ref().map(|held| &held.map.sampled));
+        Some([fish.or(corals)?, corals.or(fish)?])
+    }
+    pub fn encode_fish(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) {
+        self.fish.get_or_insert_with(|| ShadowMap::new(device, &self.mip, "Fish shadow decal", SIZE, DECAL_FORMAT))
+            .encode(encoder, &self.mip, draw);
+    }
+    pub fn encode_corals(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, id: u64, draw: impl FnOnce(&mut wgpu::RenderPass<'_>)) {
+        CoralMap::hold(&mut self.corals, device, encoder, &self.mip, DECAL_FORMAT, id, draw);
     }
 }
 
@@ -129,7 +151,7 @@ impl OceanGpu {
     pub fn tidewater_fish_sun(&self) -> Option<Vec3> {
         self.tidewater_lighting()?;
         let post = self.tidewater.as_ref()?.post.as_ref()?;
-        let [x, z] = sun_slope(post.sun_dir)?;
+        let [x, z] = sun_slope(post.frame.sun_dir)?;
         Some(-Vec3::new(x, 1.0, z).normalize())
     }
 
@@ -139,7 +161,7 @@ impl OceanGpu {
         let r = self.tidewater.as_ref()?;
         if !r.res.lighting.as_ref()?.is_fresh() { return None; }
         let post = r.post.as_ref()?;
-        Some((FishShadowWindow::new(post.sun_dir, post.params.cam_pos, forward)?, post.plane))
+        Some((FishShadowWindow::new(post.frame.sun_dir, post.params.cam_pos, forward)?, post.plane))
     }
 
     /// Draws the map with `draw` and shows it to the receivers and the light shafts until the next frame.
@@ -157,7 +179,7 @@ impl OceanGpu {
     pub fn tidewater_coral_sun(&self) -> Option<([f32; 2], f32)> {
         self.tidewater_lighting()?;
         let post = self.tidewater.as_ref()?.post.as_ref()?;
-        Some((sun_slope(post.sun_dir)?, post.plane))
+        Some((sun_slope(post.frame.sun_dir)?, post.plane))
     }
 
     /// Shows the coral shadows to the receivers and the light shafts until the next frame. `draw` runs only when

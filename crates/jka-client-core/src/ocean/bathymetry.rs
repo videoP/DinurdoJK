@@ -27,6 +27,9 @@ pub enum Status {
     Failed(String),
 }
 
+/// The shore grids and their report take tens of seconds on a large map, and only
+/// the `r_coastalDebug` overlay and the `coastal_debug` command read them. They are
+/// baked when one of those asks; the water itself uses `upstream_shore`.
 pub struct Job {
     pub upstream_shore: Arc<super::upstream_coast::Source>,
     pub status: Mutex<Status>,
@@ -35,6 +38,64 @@ pub struct Job {
     /// Exact promoted footprints survive even when a grid is rejected, so the
     /// debug view never substitutes the enclosing rectangle.
     footprints: Vec<(u32, f32, Vec<bathymetry::FootprintTriangle>)>,
+    /// Taken by the first `request_bake`.
+    bake: Mutex<Option<Bake>>,
+}
+
+/// Input of the shore grid bake.
+struct Bake {
+    bsp: Arc<Bsp>,
+    regions: Vec<Region>,
+    options: Options,
+    warnings: Vec<String>,
+    key: [u64; 2],
+    directory: PathBuf,
+}
+
+impl Bake {
+    fn run(self) -> Result<Status, String> {
+        let started = Instant::now();
+        let Self { bsp, regions, options, warnings, key, directory } = self;
+        let file = directory.join("bathymetry.bin");
+        let cached = std::fs::metadata(&file)
+            .ok()
+            .filter(|m| m.len() <= 128 * 1024 * 1024)
+            .and_then(|_| std::fs::read(&file).ok())
+            .and_then(|b| Atlas::decode(&b, key).ok());
+        let cache_hit = cached.is_some();
+        let mut atlas = if let Some(atlas) = cached {
+            atlas
+        } else {
+            let geometry = Geometry::from_bsp(&bsp)?;
+            let mut atlas = geometry.bake_shoreline_bands(&regions, options, SHORELINE_SCREENING_DEPTH)?;
+            atlas.warnings.extend(warnings);
+            atlas.bake_ms = started.elapsed().as_secs_f64() * 1000.0;
+            atlas
+        };
+        if !cache_hit {
+            let save = (|| -> std::io::Result<()> {
+                std::fs::create_dir_all(&directory)?;
+                let temporary = directory.join(format!("bathymetry-{}.tmp", std::process::id()));
+                std::fs::write(&temporary, atlas.encode(key))?;
+                std::fs::rename(&temporary, &file)
+            })();
+            if let Err(e) = save {
+                atlas.warnings.push(format!("cache write failed: {e}"));
+            }
+        }
+        let report_error = atlas.write_debug(&directory).err();
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let report = directory.join("bathymetry.html");
+        eprintln!(
+            "COASTAL GEOMETRY: {} grids; {} bytes; {:.2} ms {}; report {}",
+            atlas.grids.len(),
+            atlas.memory_bytes(),
+            total_ms,
+            if cache_hit { "cache hit" } else { "background bake" },
+            report.display()
+        );
+        Ok(Status::Ready { atlas: Arc::new(atlas), cache_hit, total_ms, report, report_error })
+    }
 }
 
 fn water_surfaces<'a>(
@@ -90,8 +151,15 @@ pub fn stock_fish_water(
     }))
 }
 
+impl StockFishWater {
+    /// The shore job that a map prepared with the ocean gets while it loads.
+    pub fn start_coastal(&self, map: &crate::scene::PreparedMap, base: &Path) -> Option<Arc<Job>> {
+        start(self.source.bsp(), &map.vertices, &map.batches, &map.pvs_batches, map.map_hash, base, None)
+    }
+}
+
 /// This runs on the map loader, uses the exact uploader's faces/clustering/cap,
-/// then hands all geometry work and cache IO to a dedicated background thread.
+/// and leaves all geometry work and cache IO to `Job::request_bake`.
 pub fn start(
     bsp: Arc<Bsp>,
     vertices: &[GpuVertex],
@@ -192,90 +260,36 @@ pub fn start(
         status: Mutex::new(Status::Pending),
         selection_ms: selection_started.elapsed().as_secs_f64() * 1000.0,
         footprints: debug_footprints,
+        bake: Mutex::new(Some(Bake { bsp, regions, options, warnings, key, directory })),
     });
-    let output = Arc::clone(&job);
-    let spawned = std::thread::Builder::new()
-        .name("jka-coastal-bake".into())
-        .spawn(move || {
-            let started = Instant::now();
-            let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || -> Result<Status, String> {
-                    let file = directory.join("bathymetry.bin");
-                    let cached = std::fs::metadata(&file)
-                        .ok()
-                        .filter(|m| m.len() <= 128 * 1024 * 1024)
-                        .and_then(|_| std::fs::read(&file).ok())
-                        .and_then(|b| Atlas::decode(&b, key).ok());
-                    let cache_hit = cached.is_some();
-                    let mut atlas = if let Some(atlas) = cached {
-                        atlas
-                    } else {
-                        let geometry = Geometry::from_bsp(&bsp)?;
-                        let mut atlas = geometry.bake_shoreline_bands(
-                            &regions,
-                            options,
-                            SHORELINE_SCREENING_DEPTH,
-                        )?;
-                        atlas.warnings.extend(warnings);
-                        atlas.bake_ms = started.elapsed().as_secs_f64() * 1000.0;
-                        atlas
-                    };
-                    let mut report_error = None;
-                    if !cache_hit {
-                        let save = (|| -> std::io::Result<()> {
-                            std::fs::create_dir_all(&directory)?;
-                            let temporary =
-                                directory.join(format!("bathymetry-{}.tmp", std::process::id()));
-                            std::fs::write(&temporary, atlas.encode(key))?;
-                            std::fs::rename(&temporary, &file)
-                        })();
-                        if let Err(e) = save {
-                            atlas.warnings.push(format!("cache write failed: {e}"));
-                        }
-                    }
-                    if let Err(e) = atlas.write_debug(&directory) {
-                        report_error = Some(e);
-                    }
-                    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-                    eprintln!(
-                        "COASTAL GEOMETRY: {} grids; {} bytes; {:.2} ms {}; report {}",
-                        atlas.grids.len(),
-                        atlas.memory_bytes(),
-                        total_ms,
-                        if cache_hit {
-                            "cache hit"
-                        } else {
-                            "background bake"
-                        },
-                        directory.join("bathymetry.html").display()
-                    );
-                    Ok(Status::Ready {
-                        atlas: Arc::new(atlas),
-                        cache_hit,
-                        total_ms,
-                        report: directory.join("bathymetry.html"),
-                        report_error,
-                    })
-                },
-            ));
-            let status = match work {
-                Ok(Ok(status)) => status,
-                Ok(Err(e)) => Status::Failed(e),
-                Err(_) => Status::Failed("bathymetry bake panicked; legacy water retained".into()),
-            };
-            if let Ok(mut output) = output.status.lock() {
-                *output = status;
-            }
-        });
-    if let Err(e) = spawned {
-        if let Ok(mut status) = job.status.lock() {
-            *status = Status::Failed(format!("could not start coastal worker: {e}"));
-        }
-    }
     Some(job)
 }
 
 impl Job {
+    /// Bake the shore grids on a background thread, once per job.
+    pub fn request_bake(self: &Arc<Self>) {
+        let Some(bake) = self.bake.lock().ok().and_then(|mut bake| bake.take()) else { return };
+        let job = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("jka-coastal-bake".into())
+            .spawn(move || {
+                let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bake.run()));
+                let status = match work {
+                    Ok(Ok(status)) => status,
+                    Ok(Err(e)) => Status::Failed(e),
+                    Err(_) => Status::Failed("bathymetry bake panicked; legacy water retained".into()),
+                };
+                if let Ok(mut output) = job.status.lock() {
+                    *output = status;
+                }
+            });
+        if let Err(e) = spawned {
+            if let Ok(mut status) = self.status.lock() {
+                *status = Status::Failed(format!("could not start coastal worker: {e}"));
+            }
+        }
+    }
+
     /// Immutable promoted-water triangles in native BSP XY, with Z level.
     /// Available immediately, even while bathymetry is baking or if it fails.
     pub fn water_footprints(&self) -> &[(u32, f32, Vec<bathymetry::FootprintTriangle>)] {
@@ -731,6 +745,7 @@ mod tests {
                 .coastal_bathymetry
                 .as_ref()
                 .expect("promoted-water background job");
+            job.request_bake();
             let deadline = Instant::now() + std::time::Duration::from_secs(60);
             loop {
                 let status = job.status.lock().unwrap();

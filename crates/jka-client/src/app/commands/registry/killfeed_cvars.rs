@@ -268,7 +268,7 @@ app_cvars! {
 
     APP_CG_CHATBOXEMOJIS {
         runtime: CvarDef::new("cg_chatBoxEmojis", "1", "0|1",
-            "Render TaystJK gfx/emoji PNG named emotes in chat (Unicode emoji unaffected).",
+            "Render EternalJK gfx/emoji PNG named emotes in chat (Unicode emoji unaffected).",
             CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Bool(app.chat_settings.emojis),
             |app, value| {

@@ -360,7 +360,7 @@ pub(crate) const SECRET_CVARS: &[&str] = &["rconPassword", "password", "ui_passw
 /// (replaying the alias at startup would override that target).
 const SETA_UNSAVED_CVARS: &[&str] = &[
     "teamoverlay", "cg_displayCameraPosition", "cg_displayNetSettings",
-    "r_splitToning", "r_lakeWake", "r_lakePlanar",
+    "r_splitToning", "r_lakeWake",
     "r_rtResolution", "r_inlineGpuTransform",
     "r_saberCorePulse",
 ];
@@ -485,8 +485,8 @@ mod tests {
         use crate::config::cvars::{ArchiveState, VideoLoadState};
         // These used to have distinct parsing rules in the console and .cfg.
         for (name, valid, invalid) in [
-            ("r_lakeDirection", "-45", "inf"),
-            ("r_lakeSourceHints", "off", "maybe"),
+            ("r_tidewaterShimmer", "2", "inf"),
+            ("r_tidewaterSourceHints", "off", "maybe"),
             ("r_blueWaterSSRSteps", "32", "999999"),
         ] {
             let def = cvar_definition(name).expect("scalar declaration");
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn conditional_video_restarts_are_registered_with_the_cvar() {
-        for name in ["r_ocean", "r_oceanType", "r_reef", "r_grass", "r_md3AutoLod", "r_bspModelLod", "r_gpuDriven", "r_ext_compress_textures"] {
+        for name in ["r_ocean", "r_oceanType", "r_grass", "r_md3AutoLod", "r_bspModelLod", "r_gpuDriven", "r_ext_compress_textures"] {
             assert!(cvar_registry().find(name).unwrap().restart_required.is_some(), "{name}");
         }
     }

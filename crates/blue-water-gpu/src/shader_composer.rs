@@ -884,6 +884,11 @@ fn compose_surface_probed(
             "let sky = shelter_reflect(contact, sky_lobe(sky_atlas, sky_sampler, sky_env, lobe));",
             "let sky = shelter_reflect(contact, sky_lobe(sky_atlas, sky_sampler, sky_env, lobe)) * (jka_admission * jka_hybrid.breaker.w);",
         );
+        // r_waterReflections off (reflections.x -1): no share of the water is a reflection.
+        let core = core.replace(
+            "let reflectance = mean_fresnel(dot(up, view), lobe.sigma_view);",
+            "let reflectance = mean_fresnel(dot(up, view), lobe.sigma_view) * step(-0.5, surface.reflections.x);",
+        );
         let core = core.replace(entry, &format!("{entry}{admission}\n    let jka_admission = jka_water_sky_admission(input.grid);"));
         let core = if near_detail {
             // Only near fragments run the original, expensive material. The

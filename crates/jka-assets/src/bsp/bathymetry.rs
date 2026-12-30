@@ -14,6 +14,7 @@ mod upstream_shore;
 mod promotion;
 mod report;
 pub use cache::fingerprint;
+pub use upstream_shore::SHORE_BAND_ROWS;
 pub use promotion::{
     build_water_footprints, cluster_water_faces, WaterCluster, WaterFace, WaterFootprint,
     WaterFootprintTile, WaterTriangle, triangle_intersects_rect,

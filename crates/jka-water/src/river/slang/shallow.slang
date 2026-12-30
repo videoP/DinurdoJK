@@ -121,8 +121,10 @@ void source_and_sink(uint3 id : SV_DispatchThreadID) {
             water = float4(geo.x, 0.0, 0.0, 0.0);
         } else if (info.z != 0.0) {
             let depth = max(water.y, 0.0);
-            let target_depth = clamp(info.x - geo.x, 0.0, params.limits.z);
-            let limit = abs(info.z) * boundary.times.x;
+            // info.y is the resting depth. times.y (r_riverPromotionFlow) scales how far
+            // a source lifts and a drain lowers it, and how fast.
+            let target_depth = clamp(info.y + (info.x - geo.x - info.y) * boundary.times.y, 0.0, params.limits.z);
+            let limit = abs(info.z) * boundary.times.x * boundary.times.y;
             let delta = djk_select(-min(max(depth - target_depth, 0.0), limit), min(max(target_depth - depth, 0.0), limit), info.z > 0.0);
             water.y = max(depth + delta, 0.0);
             water.x = geo.x + water.y;
@@ -475,7 +477,13 @@ void prepare_surface(uint3 id : SV_DispatchThreadID) {
     else if (extrap) { height = input.x; }
     if (weight_depth > 1e-8) { depth /= weight_depth; }
     else if (extrap) { depth = input.y; }
-    if (is_border || ((boundary.flags.z & 2u) != 0u && read_geometry(at).y >= 1.0 - 1e-5)) { depth = 0.0; }
+    if (is_border) { depth = 0.0; }
+    else if ((boundary.flags.z & 2u) != 0u && read_geometry(at).y >= 1.0 - 1e-5) {
+        // A promoted river is drawn on into the rock it touches (info.y > 0 there),
+        // but not past its open ends.
+        let covered = water_info_at(index(at)).y;
+        depth = djk_select(0.0, max(depth, 0.01 * covered), covered > 0.0);
+    }
 
 
     if (presentation.extension.x > 0.5 && !extrap) {

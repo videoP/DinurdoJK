@@ -562,6 +562,8 @@ fn capture(source: &mut Renderer, request: &mut PhotoCaptureRequest, plan: Optio
     source.install_ninja_fire_capture_state(&scene.fire);
     source.set_ninja_blood_scene(snap.ninja_blood.clone());
     source.set_saber_melt_scene(snap.saber_melt.clone());
+    source.set_storm_scene(snap.thunderstorm.clone());
+    source.set_tornado_scene(snap.tornado.clone());
         source.vanilla_wake_mode = snap.vanilla_wake_mode;
     source.vanilla_wake_contacts = Arc::clone(&snap.vanilla_wake_contacts);
     source.river_actors = Arc::clone(&snap.ocean_actors);

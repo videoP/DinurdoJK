@@ -75,6 +75,7 @@ struct CubeUvPoint {
     float2 uv;
     float face;
 };
+static const int CUBE_PROBES = 12; // lakes.rs MAX_CUBEMAP_PROBES
 struct Lake {
     float4 offset;
     float4 wind;
@@ -99,6 +100,8 @@ struct Lake {
     float4 deep_color;
     float4 ripples;
     float4 underwater;
+    float4 room;
+    float4 cube_boxes[3 * CUBE_PROBES]; // probe, minimum and maximum of each; the first w is their number
 };
 struct VertexIn {
     [[vk::location(0)]] float3 position : TEXCOORD0;
@@ -212,6 +215,8 @@ static const uint SHADOW_QUALITY = 1u;
 static const float SOURCE_WATER_COAST_TILE_M = 19.2;
 [[vk::binding(16, 1)]] ConstantBuffer<JkaWaterBoundary> jka_boundary : register(b16, space1);
 [[vk::binding(22, 1)]] Texture2D<float4> jka_sky_roof : register(t22, space1);
+// The pool's light on a map without a sun (lake.room.z > 0): rgb E / PI, a 1 where no sky reflects.
+[[vk::binding(31, 1)]] Texture2D<float4> jka_room_light : register(t31, space1);
 static const float JKA_WATER_COVER_REACH = 2048.0;
 float3 curved(float3 world);
 float4 world_to_clip(float3 world);
@@ -275,7 +280,8 @@ float2 source_water_amounts();
 float3 source_water_coast_sample(float2 uv, float2 gx, float2 gy, bool loaded);
 float3 source_water_normal(float2 world, bool beneath, float2 ninja);
 float source_water_fog(float below, float3 ray);
-float3 source_water_fog_mix(float t);
+void jka_lake_light(float2 xz, out float3 sun, out float3 sky);
+float3 jka_lake_scatter(float3 down, float path, float3 sun, float3 sky);
 float source_water_open_shelf(bool open);
 float3 source_water_reflection(float3 world, float3 up, float2 offset, float3 fallback);
 float4 source_water_beneath(VertexOut input, float3 n);
@@ -735,12 +741,18 @@ if (lake.deformation.y < 0.5 || lake.deformation.x <= 0.0) { return float3(0.0);
     let fade_slope = (-6.0 * t * (1.0 - t) / 20.0) * delta.xz / max(range, 1e-4);
     
     
-    let time = camera.time * lake.deformation.w;
+    // Both layers travel with the wind, the second 20 degrees off it (lakes.rs relief_at).
+    // Taller waves are longer (deformation.w), and each layer runs at its own length's deep-water speed,
+    // sqrt(g * length / 2 pi): 6.25 m and 7.8 m waves at 3.12 and 3.49 m/s, times the root of the stretch.
+    let stretch = max(lake.deformation.w, 1.0);
+    let drift = lake.wind.xy / sqrt(stretch);
     let first = textureSampleLevel(jka_lake_noise, jka_lake_repeat,
-        xz / 32.0 + time * lake.wind.xy * 0.025, 0.0).rgb;
+        xz / (32.0 * stretch) - drift * 0.09762, 0.0).rgb;
     let second = textureSampleLevel(jka_lake_noise, jka_lake_repeat,
-        float2(xz.y, -xz.x) / 40.0 + time * float2(-0.019, 0.031), 0.0).rgb;
-    let field = first * 0.6 + float3(second.x, -second.z * 0.8, second.y * 0.8) * 0.4;
+        float2(xz.y, -xz.x) / (40.0 * stretch) + float2(drift.x * 0.030582 - drift.y * 0.081791,
+            drift.x * 0.081791 + drift.y * 0.030582), 0.0).rgb;
+    var field = first * 0.6 + float3(second.x, -second.z * 0.8, second.y * 0.8) * 0.4;
+    field.yz /= stretch;
     let uv = (xz - lake.mask.xy) * lake.mask.zw;
     let shore = textureSampleLevel(lake_mask, mask_sampler, uv, 0.0).r;
     let gain = lake.deformation.x * shore;
@@ -943,51 +955,151 @@ if (loaded) {
     }
     return textureSampleGrad(lake_fallback_normal, jka_lake_repeat, uv, gx, gy).rgb;
 }
+// A layer's offset, given for wind along +x, after the wind's drift so far.
+float2 source_water_scroll(float2 along_x) {
+    return lake.wind.x * along_x + lake.wind.y * float2(-along_x.y, along_x.x);
+}
 float3 source_water_normal(float2 world, bool beneath, float2 ninja) {
-let oriented = lake.wind.w > 0.5;
-    let dir = lake.wind.xy;
-    let local = djk_select(world,
-        float2(dot(world, dir), dot(world, float2(-dir.y, dir.x))), oriented);
-    let lx = ddx(local);
-    let ly = ddy(local);
-    let t = camera.time * lake.deformation.w;
+let lx = ddx(world);
+    let ly = ddy(world);
     float3 n = (float3)0;
     let loaded = textureDimensions(source_water_frames).x > 1u;
     
-    let tc = local / SOURCE_WATER_COAST_TILE_M;
+    let tc = world / SOURCE_WATER_COAST_TILE_M;
     let gx = lx / SOURCE_WATER_COAST_TILE_M;
     let gy = ly / SOURCE_WATER_COAST_TILE_M;
     let f45 = float2(tc.x + tc.y, tc.y - tc.x);
-    let scroll = djk_select(float2(0.90630779, 0.42261826) * 0.02,
-        float2(0.70710678, 0.70710678) * 0.05, beneath);
-    let n0 = source_water_coast_sample(tc + scroll * t, gx, gy, loaded);
-    let n1 = source_water_coast_sample(f45 * 0.1 + float2(0.01, 0.01) * t,
+    // HL2's three scroll directions, turned as one so that together they travel with the wind. Speeds are the
+    // deep-water ones of each layer's median ripple: 2.1 m, 15 m and 4.7 m long at 1.83, 4.85 and 2.72 m/s.
+    let scroll0 = source_water_scroll(djk_select(float2(-0.09365, 0.01765), float2(-0.09404, -0.01544), beneath));
+    let scroll1 = source_water_scroll(float2(-0.14731, -0.20520));
+    let scroll2 = source_water_scroll(float2(-0.02296, 0.13983));
+    let n0 = source_water_coast_sample(tc + scroll0, gx, gy, loaded);
+    let n1 = source_water_coast_sample(f45 * 0.1 + float2(scroll1.x + scroll1.y, scroll1.y - scroll1.x) * 0.1,
         float2(gx.x + gx.y, gx.y - gx.x) * 0.1, float2(gy.x + gy.y, gy.y - gy.x) * 0.1, loaded);
-    let n2 = source_water_coast_sample(float2(tc.y, tc.x) * 0.45 + float2(-0.025, 0.025) * t,
+    let n2 = source_water_coast_sample(float2(tc.y, tc.x) * 0.45 + scroll2.yx * 0.45,
         gx.yx * 0.45, gy.yx * 0.45, loaded);
     n = 0.33 * (n0 + n1 + n2) * 2.0 - 1.0;
-    if (oriented) {
-        n = float3(dir.x * n.x - dir.y * n.y, dir.y * n.x + dir.x * n.y, n.z);
-    }
     
     let relief = jka_lake_surface(world).yz;
     return float3(n.xy - relief + ninja, n.z);
 }
+// The path over which distortion and the grazing reflection fade in from the shore.
+static const float JKA_LAKE_SHORE_FADE_M = 60.96;
 float source_water_fog(float below, float3 ray) {
 let path = below * length(ray) / max(abs(ray.y), 1e-3);
-    return saturate(path / max(lake.transmission.w, 0.001));
+    return saturate(path / JKA_LAKE_SHORE_FADE_M);
 }
-float3 source_water_fog_mix(float t) {
-let c = lake.deep_color.rgb;
-    let peak = max(max(c.r, c.g), max(c.b, 1e-4));
-    let rate = float3(1.0) + 4.0 * (float3(1.0) - saturate(c / peak));
-    return float3(1.0) - exp2(-4.321928 * max(t, 0.0) * rate);
+// The water is Tidewater's (WaterMaterial__depthFull): absorption and scattering per metre in
+// lake.fresh_absorption / fresh_backscatter, lit by the sun and the sky (E / PI).
+void jka_lake_light(float2 xz, out float3 sun, out float3 sky) {
+    if (lake.room.z > 0.0) {
+        sun = float3(0.0);
+        sky = jka_room_light.SampleLevel(mask_sampler, (xz - lake.room.xy) * lake.room.zw, 0.0).rgb;
+        return;
+    }
+    let admission = jka_water_sky_admission(xz);
+    sun = sky_env.light_color * sky_env.light_intensity * admission;
+    sky = lerp(float3(0.3), env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0)) / PI, admission);
+}
+// Single scattering toward the eye along `path` metres of the refracted view `down`.
+float3 jka_lake_scatter(float3 down, float path, float3 sun, float3 sky) {
+    let sigA = lake.fresh_absorption.rgb;
+    let sigS = lake.fresh_backscatter.rgb;
+    let sigT = max(sigA + sigS, float3(1e-4));
+    let toward = sky_env.light_direction;
+    let under = -refract(-toward, float3(0.0, 1.0, 0.0), 1.0 / 1.333); // toward the sun from underwater
+    let muS = max(under.y, 0.1);
+    let muV = max(-down.y, 0.15);
+    let sunIn = sun * (1.0 - (0.02 + 0.98 * pow(1.0 - saturate(max(toward.y, 0.02)), 5.0)));
+    let g = 0.86;
+    let hg = (1.0 - g * g) / (4.0 * PI) / pow(max(1.0 + g * g - 2.0 * g * dot(down, under), 1e-4), 1.5);
+    let phase = hg * 0.7 + 0.02387324;
+    let bb = sigS * 0.035;
+    let multiple = bb * (0.33 * 4.0) / (sigA + bb);
+    let kSun = sigT * (1.0 + muV / muS);
+    let kSky = sigT * (1.0 + muV / 0.75);
+    return sunIn * (sigS * phase + multiple * sigT / PI) * (1.0 - exp(-kSun * path)) / kSun
+        + sky * (sigS * 0.25 + multiple * sigT) * (1.0 - exp(-kSky * path)) / kSky;
 }
 float source_water_open_shelf(bool open) {
 return djk_select(0.0, 1.0, open && jka_boundary.shelf.w > 0.0);
 }
+// What the flat water's top reflects, traced beforehand (under_mirror.rs): the end of the
+// wave's reflected ray is seen in the flat water where its mirror image lies.
+float3 source_water_top_mirror(float3 world, float3 up, float3 fallback) {
+    let ray = reflect(normalize(world - camera.position), up);
+    let here = mul(float4(world, 1.0), camera.view_projection);
+    if (here.w <= 1e-3) { return fallback; }
+    let screen = here.xy / here.w * float2(0.5, -0.5) + 0.5;
+    let flat_distance = under_mirror_distance.SampleLevel(mask_sampler, screen, 0.0).x;
+    let end = world + float3(ray.x, max(ray.y, 0.005), ray.z) * flat_distance;
+    let image = mul(float4(end.x, -end.y, end.z, 1.0), camera.view_projection);
+    var uv = screen;
+    if (image.w > 1e-3) { uv = clamp(image.xy / image.w * float2(0.5, -0.5) + 0.5, float2(0.001), float2(0.999)); }
+    let seen = under_mirror.SampleLevel(mask_sampler, uv, 0.0);
+    // A ray heading down runs into the next wave.
+    return lerp(fallback, seen.rgb / max(seen.a, 1e-3), seen.a * smoothstep(-0.06, 0.02, ray.y));
+}
 float3 source_water_reflection(float3 world, float3 up, float2 offset, float3 fallback) {
-if (lake.reflection.y > 1.5 && lake.reflection.x >= 0.0) {
+    if (lake.tint.w <= 0.0) { return fallback; }
+    return lerp(fallback, source_water_scene_reflection(world, up, offset, fallback), lake.tint.w);
+}
+// The image of the map shader's `tcGen environment` stage, looked up as the stock renderer does
+// (bsp_tcgen.slang) but with each wave's own ray. lake.reflection.zw: its tcMod scale.
+[[vk::binding(32, 1)]] Texture2D<float4> jka_map_environment : register(t32, space1);
+float3 source_water_map_environment(float3 world, float3 up) {
+    let ray = reflect(normalize(world - camera.position), up);
+    let uv = (0.5 - ray.zy * 0.5) * lake.reflection.zw;
+    return jka_map_environment.SampleGrad(jka_lake_repeat, uv, ddx(uv), ddy(uv)).rgb;
+}
+// The pool's parallax-corrected cubemaps: the wave's ray ends on the box around the nearest probe, seen from that
+// probe (Lagarde and Zanuttini 2012). Color * coverage and coverage; 0 where only sky is.
+[[vk::binding(33, 1)]] TextureCubeArray<float4> jka_pool_cubemap : register(t33, space1);
+float4 source_pool_cubemap(float3 pos, float3 R) {
+    // A wave's ray heading down sees the horizon: the sky there would show as white streaks indoors.
+    let ray = float3(R.x, max(R.y, 0.005), R.z);
+    let inverse_ray = 1.0 / float3(abs(ray.x) < 1e-5 ? 1e-5 : ray.x, ray.y, abs(ray.z) < 1e-5 ? 1e-5 : ray.z);
+    let pos_dx = ddx(pos); let pos_dy = ddy(pos); let ray_dx = ddx(ray); let ray_dy = ddy(ray);
+    // The two nearest probes.
+    int2 index = int2(0, 0);
+    float2 away = float2(1e9, 1e9);
+    let count = int(lake.cube_boxes[0].w);
+    for (int i = 0; i < count; i++) {
+        let d = distance(lake.cube_boxes[i * 3].xz, pos.xz);
+        if (d < away.x) { away = float2(d, away.x); index = int2(i, index.x); }
+        else if (d < away.y) { away.y = d; index.y = i; }
+    }
+    // Half and half on the border between them.
+    let near = count < 2 ? 1.0 : 0.5 + 0.5 * smoothstep(0.0, 0.2, (away.y - away.x) / max(away.x + away.y, 1e-3));
+    float4 seen = float4(0.0, 0.0, 0.0, 0.0);
+    for (int k = 0; k < 2; k++) {
+        let share = k == 0 ? near : 1.0 - near;
+        if (share <= 0.0) { break; }
+        let at = index[k] * 3;
+        let low = lake.cube_boxes[at + 1].xyz; let high = lake.cube_boxes[at + 2].xyz;
+        let origin = clamp(pos, low, high);
+        let ends = max((low - origin) * inverse_ray, (high - origin) * inverse_ray);
+        let far = min(ends.x, min(ends.y, ends.z));
+        let hit = origin + ray * far - lake.cube_boxes[at].xyz;
+        // (derivatives of the ray's end, without the jumps between probes and between the box's sides)
+        let hit_dx = pos_dx + ray_dx * far; let hit_dy = pos_dy + ray_dy * far;
+        // The cubes are in the map's axes.
+        seen += share * jka_pool_cubemap.SampleGrad(jka_lake_repeat, float4(hit.x, -hit.z, hit.y, float(index[k])),
+            float3(hit_dx.x, -hit_dx.z, hit_dx.y), float3(hit_dy.x, -hit_dy.z, hit_dy.y));
+    }
+    return seen;
+}
+float3 source_water_cubemap(float3 world, float3 up, float3 fallback) {
+    let seen = source_pool_cubemap(world, reflect(normalize(world - camera.position), up));
+    return fallback * (1.0 - seen.a) + seen.rgb;
+}
+// lake.reflection.y: 0 sky, 1 SSR, 2 planar, 3 SSR traced beforehand, 4 the map's environment image, 5 the pool's cubemap.
+float3 source_water_scene_reflection(float3 world, float3 up, float2 offset, float3 fallback) {
+if (lake.reflection.y > 4.5) { return source_water_cubemap(world, up, fallback); }
+    if (lake.reflection.y > 3.5) { return source_water_map_environment(world, up); }
+    if (lake.reflection.y > 2.5) { return source_water_top_mirror(world, up, fallback); }
+    if (lake.reflection.y > 1.5 && lake.reflection.x >= 0.0) {
         let projected = mul(float4(world.x, 0.0, world.z, 1.0), camera.view_projection);
         if (projected.w <= 0.0) { return fallback; }
         let uv = clamp(projected.xy / projected.w * float2(0.5, -0.5) + float2(0.5) + offset,
@@ -1000,26 +1112,30 @@ if (lake.reflection.y > 1.5 && lake.reflection.x >= 0.0) {
 }
 // r_underwaterReflections (lake.underwater.y). HL2's $bottommaterial only refracts; still water seen
 // from below also mirrors what is under it, fully past Snell's window (48.6 degrees). Traced off the flat
-// plane at half resolution (under_mirror.rs).
+// plane or captured beforehand (under_mirror.rs).
 [[vk::binding(29, 1)]] Texture2D<float4> under_mirror : register(t29, space1);          // color * weight, weight
 [[vk::binding(30, 1)]] Texture2D<float4> under_mirror_distance : register(t30, space1); // metres
 // `ray`: the wave's reflected ray. It ends as far off as the flat water's does, and what is seen there is what
 // the flat water shows where that point's mirror image lies.
 float3 source_water_mirror(float3 world, float3 ray, float2 screen) {
-    let water = lake.deep_color.rgb;
+    float3 sun;
+    float3 sky;
+    jka_lake_light(world.xz, sun, sky);
+    let water = jka_lake_scatter(ray, 1e4, sun, sky);
+    let extinction = lake.fresh_absorption.rgb + lake.fresh_backscatter.rgb;
     // Where nothing submerged is seen, a dim bed at the pool's own depth: endless water would glow brighter
     // than anything in it.
     let bed_distance = lake.underwater.z / max(-ray.y, 1e-3);
     let unseen = djk_select(water, lerp(water * 0.25, water,
-        source_water_fog_mix(bed_distance / max(lake.transmission.w, 0.001))), lake.underwater.z > 0.0);
+        float3(1.0) - exp(-extinction * bed_distance)), lake.underwater.z > 0.0);
     let flat_distance = under_mirror_distance.SampleLevel(mask_sampler, screen, 0.0).x;
     let image = mul(float4(world + float3(ray.x, -ray.y, ray.z) * flat_distance, 1.0), camera.view_projection);
     var uv = screen;
     if (image.w > 1e-3) { uv = clamp(image.xy / image.w * float2(0.5, -0.5) + 0.5, float2(0.001), float2(0.999)); }
     let seen = under_mirror.SampleLevel(mask_sampler, uv, 0.0);
     let away = under_mirror_distance.SampleLevel(mask_sampler, uv, 0.0).x;
-    let color = lerp(seen.rgb / max(seen.a, 1e-3), water, source_water_fog_mix(away / max(lake.transmission.w, 0.001)));
-    return lerp(unseen, color, seen.a);
+    let color = lerp(seen.rgb / max(seen.a, 1e-3), water, float3(1.0) - exp(-extinction * away));
+    return lerp(unseen, color, seen.a * lake.tint.w);
 }
 // Unpolarized Fresnel from water into air; 1 past the critical angle.
 float source_water_beneath_fresnel(float cosine) {
@@ -1061,7 +1177,13 @@ let size = int2(textureDimensions(scene_depth));
         let up = normalize(float3(n.x, n.z, n.y));
         let ray = normalize(input.world - camera.position);
         let fresnel = source_water_beneath_fresnel(dot(ray, up));
-        if (fresnel > 0.02) {
+        if (lake.reflection.y > 3.5 && lake.reflection.y < 4.5) {
+            float3 sun;
+            float3 sky;
+            jka_lake_light(input.world.xz, sun, sky);
+            let far = jka_lake_scatter(float3(ray.x, -abs(ray.y), ray.z), 1e4, sun, sky);
+            color = lerp(color, lerp(far, source_water_map_environment(input.world, up), lake.tint.w), fresnel);
+        } else if (fresnel > 0.02) {
             var mirrored = reflect(ray, up);
             mirrored.y = min(mirrored.y, -0.005);
             color = lerp(color, source_water_mirror(input.world, normalize(mirrored), uv), fresnel);
@@ -1093,9 +1215,9 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     
     let shelf = source_water_open_shelf(behind.open);
     let shelf_path = jka_boundary.shelf.w / max(abs(normalize(input.world - camera.position).y), 1e-3)
-        / max(lake.transmission.w, 0.001);
+        / JKA_LAKE_SHORE_FADE_M;
     let fog_unwarped = lerp(djk_select(
-        saturate(max(behind.in_front, 0.0) / max(lake.transmission.w, 0.001)), 1.0, behind.open),
+        saturate(max(behind.in_front, 0.0) / JKA_LAKE_SHORE_FADE_M), 1.0, behind.open),
         saturate(shelf_path), shelf);
     
     let amounts = source_water_amounts() * fog_unwarped;
@@ -1106,14 +1228,15 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     let shifted = clamp(int2(refract_uv * float2(size)), int2(0), size - 1);
     var refract_pixel = pixel;
     var fog = fog_unwarped;
-    var fog_color_mix = djk_select(
-        source_water_fog_mix(max(behind.in_front, 0.0) / max(lake.transmission.w, 0.001)),
-        float3(1.0), behind.open);
+    // Tidewater: the bed is seen along the refracted ray.
+    let bent = refract(-view, up, 1.0 / 1.333);
+    let down = normalize(float3(bent.x, min(bent.y, -0.08), bent.z));
+    var path = djk_select(max(behind.in_front, 0.0), 400.0, behind.open);
     let depth = textureLoad(scene_depth, shifted, 0);
     if (depth <= 0.0) {
         refract_pixel = shifted;
         fog = 1.0;
-        fog_color_mix = float3(1.0);
+        path = 400.0;
     } else {
         let ndc = (float2(shifted) + 0.5) / float2(size)
             * float2(2.0, -2.0) + float2(-1.0, 1.0);
@@ -1124,30 +1247,38 @@ if (!jka_water_contains(input.world.xz)) { discard; }
         if (below > 0.0) {
             refract_pixel = shifted;
             fog = source_water_fog(below, hit - camera.position);
-            fog_color_mix = source_water_fog_mix(
-                below * length(hit - camera.position) / max(abs(hit.y - camera.position.y), 1e-3)
-                    / max(lake.transmission.w, 0.001));
+            path = min(below / -down.y, length(hit - input.world));
         }
     }
     if (shelf > 0.0) {
         fog = saturate(shelf_path);
-        fog_color_mix = source_water_fog_mix(shelf_path);
+        path = jka_boundary.shelf.w / -down.y;
     }
     
     
+    let in_room = lake.room.z > 0.0;
+    var room_light = float4(0.0);
+    if (in_room) { room_light = jka_room_light.SampleLevel(mask_sampler, (input.world.xz - lake.room.xy) * lake.room.zw, 0.0); }
     var water_body_light = float3(1.0);
-    if (lake.underwater.w > 0.5) {
+    if (in_room) {
+        water_body_light = room_light.rgb;
+    } else if (lake.underwater.w > 0.5) {
         let sky_diffuse = env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0));
         let incident = sky_diffuse + sky_env.light_color * sky_env.light_intensity * max(sky_env.light_direction.y, 0.0);
         water_body_light = lerp(float3(1.0), min(incident / PI, float3(1.0)), jka_water_sky_admission(input.world.xz));
     }
     var refraction = lerp(textureLoad(scene_color, refract_pixel, 0).rgb, jka_boundary.shelf.rgb * water_body_light, shelf);
-    refraction = lerp(refraction, lake.deep_color.rgb * water_body_light, fog_color_mix);
+    let through = exp(-(lake.fresh_absorption.rgb + lake.fresh_backscatter.rgb) * path);
+    float3 sun_light;
+    float3 sky_light;
+    jka_lake_light(input.world.xz, sun_light, sky_light);
+    refraction = refraction * through + jka_lake_scatter(down, path, sun_light, sky_light);
 
     let sky_dir = reflect(-view, up);
-    let sky = env_radiance(sky_atlas, sky_sampler, sky_env,
+    var sky = env_radiance(sky_atlas, sky_sampler, sky_env,
         normalize(float3(sky_dir.x, max(sky_dir.y, 0.0), sky_dir.z)),
         clamp(lake.appearance.x, 0.08, 1.0)) * jka_water_sky_admission(input.world.xz);
+    if (room_light.a > 0.5) { sky = room_light.rgb; }
     let reflection = source_water_reflection(input.world, up,
         float2(n.x, -n.y) * amounts.y, sky);
 
@@ -1158,7 +1289,9 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     // A deep pool seen from above has nearly constant transmission and almost
     // zero grazing reflection. Let the ripple crests catch a little sky there.
     let crest = smoothstep(0.012, 0.28, length(rain_slope));
-    let fresnel = lerp(grazing * saturate((fog - 0.05) * 20.0), 1.0, 0.14 * crest);
+    // reflection.y -1: r_waterReflections off, the sky included.
+    let fresnel = lerp(grazing * saturate((fog - 0.05) * 20.0), 1.0, 0.14 * crest)
+        * step(-0.5, lake.reflection.y);
     var water = lerp(refraction, reflection, fresnel);
     let towards_light = sky_env.light_direction.xz;
     let relief = dot(rain_slope, towards_light) / max(0.3, length(towards_light));
@@ -1175,7 +1308,8 @@ if (!jka_water_contains(input.world.xz)) { discard; }
             * cloud_shadow(cloud_map, cloud_sampler, cloud_params, input.world);
         let lit = lerp(1.0, shadow, clamp(sun_intensity / 2.0, 0.0, 1.0));
         let admission = jka_water_sky_admission(input.world.xz);
-        let daylight = env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0)) * admission;
+        var daylight = env_irradiance(sky_atlas, sky_sampler, sky_env, float3(0.0, 1.0, 0.0)) * admission;
+        if (in_room) { daylight = room_light.rgb * PI; }
         let foam_light = (daylight + sun_radiance * max(dot(up, sun_direction), 0.0) * lit) * (1.0 / PI);
         // Wake foam keeps only a quarter of the sun/sky tint (ninja_wake_foam_white in Coast).
         let foam_grey = 0.5 * (dot(foam_light, float3(0.2126, 0.7152, 0.0722))
@@ -1184,7 +1318,7 @@ if (!jka_water_contains(input.world.xz)) { discard; }
     }
     if (lake.offset.z > 0.5) { water = aerial_apply(water, input.world); }
     // The ungraded map shows through what the fog, the mirror and the foam leave of the refraction.
-    let seen = (1.0 - dot(fog_color_mix, float3(1.0 / 3.0))) * (1.0 - fresnel) * (1.0 - saturate(ninja.z)) * (1.0 - shelf);
+    let seen = dot(through, float3(1.0 / 3.0)) * (1.0 - fresnel) * (1.0 - saturate(ninja.z)) * (1.0 - shelf);
     return float4(djkWaterGrade(water, float3(0.0), 1.0 - seen, sky_sampler), 1.0);
 }
 bool jka_water_is_admitted_exterior(float2 grid) {

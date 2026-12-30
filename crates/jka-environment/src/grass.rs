@@ -456,6 +456,8 @@ pub struct GrassRenderer {
     hybrid_requested: bool,
     /// `r_grassQuality`: LOD distances of the clumps and the Hybrid.
     clump_quality: u8,
+    /// `r_windVisuals`: amount of flying grass.
+    debris: f32,
     clumps_load_attempted: bool,
     /// Weather wind: UE heading and strength (1 = default JKA wind).
     wind: ([f32; 2], f32),
@@ -807,6 +809,7 @@ impl GrassRenderer {
             clumps_requested: false,
             hybrid_requested: false,
             clump_quality: MAX_QUALITY,
+            debris: 0.0,
             clumps_load_attempted: false,
             wind: ([0.0; 2], 0.0),
             map_layout,
@@ -845,6 +848,8 @@ impl GrassRenderer {
     }
 
     pub fn set_quality(&mut self, quality: u8) { self.clump_quality = quality; }
+
+    pub fn set_debris(&mut self, amount: f32) { self.debris = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 0.0 }; }
 
     pub fn set_interaction_sources(&mut self, actors: Arc<Vec<crate::ocean::interaction::ActorSample>>, impacts: Arc<Vec<interaction::GrassImpact>>) {
         self.interactions.set_sources(actors, impacts);
@@ -1422,7 +1427,7 @@ impl GrassRenderer {
                 let frame = ninja_clumps::ClumpFrame {
                     map, camera: camera_position, player: player_position, view_proj, pvs_cluster,
                     server_time_ms: server_time, frame_time, heading: self.wind.0, strength: self.wind.1,
-                    actors, impacts: self.interactions.impacts(), front_to_back: enable_front_to_back, quality: self.clump_quality,
+                    actors, impacts: self.interactions.impacts(), front_to_back: enable_front_to_back, quality: self.clump_quality, debris: self.debris,
                     format: self.pipeline_format, samples: self.pipeline_samples, legacy_fog: self.legacy_fog_compiled,
                     burn: self.burn.enabled().then_some(if burning { burn_params } else { [0.0; 4] }),
                 };

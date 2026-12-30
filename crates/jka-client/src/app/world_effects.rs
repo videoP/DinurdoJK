@@ -27,7 +27,7 @@ impl App {
     }
     pub(in crate::app) fn reset_world_effects(&mut self) {
         self.world_effects = crate::world_effects::LegacyWorldEffects::default();
-        self.world_effects.force_weather(self.video.weather_type);
+        self.apply_weather_override();
         self.sync_post_effects();
     }
 
@@ -74,6 +74,25 @@ impl App {
         self.world_effects.weather_type()
     }
 
+    /// What overrides the map's particle weather: the player's Weather type, else
+    /// the rain of the Rain and Storm conditions.
+    fn weather_override(&self) -> Option<WeatherType> {
+        self.video.weather_type.or_else(|| self.condition_weather())
+    }
+
+    fn apply_weather_override(&mut self) {
+        self.applied_weather_override = self.weather_override();
+        self.world_effects.force_weather(self.applied_weather_override);
+    }
+
+    /// Per frame: conditions change from the menu, cvars, sky mode and cloud model.
+    pub(in crate::app) fn sync_weather_override(&mut self) {
+        if self.weather_override() == self.applied_weather_override { return; }
+        self.apply_weather_override();
+        self.sync_post_effects();
+        self.publish_ui();
+    }
+
     /// The wind every weather, water and foliage consumer uses: the player's own
     /// when Wind is Custom, else the map's, else the default.
     pub(in crate::app) fn effective_weather_wind(&self) -> AtmosphericWind {
@@ -84,6 +103,15 @@ impl App {
             .wind_override()
             .or_else(|| self.map_weather_wind())
             .unwrap_or(VideoSettings::DEFAULT_WEATHER_WIND)
+    }
+
+    /// The Tidewater sea on screen, for its audio (`TidewaterSettings::open_sea_winds`).
+    pub(in crate::app) fn open_sea_winds(&self) -> Option<[f32; 2]> {
+        (self.video.ocean && self.applied_ocean && self.video.ocean_settings.backend == 4)
+            .then(|| {
+                let ocean = &self.video.ocean_settings;
+                ocean.tidewater.open_sea_winds(ocean, self.effective_weather_wind())
+            })
     }
 
     /// jaPRO `misc_dynamic_weather`: the server's `CS_WEATHER`, else the wind the
@@ -99,8 +127,8 @@ impl App {
     /// Select the Weather type, `None` for "Map authored". It overrides only
     /// particle weather, so the authored weather and wind zones survive.
     pub(in crate::app) fn set_weather_choice(&mut self, choice: Option<WeatherType>) {
-        self.world_effects.force_weather(choice);
         self.video.weather_type = choice;
+        self.apply_weather_override();
         self.video.rain = choice.is_some_and(WeatherType::is_rain);
         self.video.rain_intensity = match choice {
             Some(WeatherType::LightRain) => RainIntensity::Light,

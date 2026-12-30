@@ -258,10 +258,12 @@ float3 apply_rain_grade(float3 color, float amount) {
     }
     let luma = luminance(color);
     
-    var graded = max((color - float3(0.40)) * (1.0 + 0.10 * amount) + float3(0.40), float3(0.0));
-    
+    // Contrast and tint on display-like (square root) values: on linear light they cut every dark surface to black.
     let coolness = 1.0 - smoothstep(0.30, 0.95, luma);
-    graded += float3(-0.006, 0.004, 0.016) * (coolness * amount);
+    let shown = sqrt(max(color, float3(0.0)));
+    var graded = max((shown - float3(0.40)) * (1.0 + 0.10 * amount) + float3(0.40)
+        + float3(-0.006, 0.004, 0.016) * (coolness * amount) * smoothstep(0.0, 0.25, shown), float3(0.0));
+    graded *= graded;
     
     let chroma = max(graded.r, max(graded.g, graded.b)) - min(graded.r, min(graded.g, graded.b));
     let vivid = smoothstep(0.55, 0.85, chroma) * smoothstep(0.20, 0.50, luma);

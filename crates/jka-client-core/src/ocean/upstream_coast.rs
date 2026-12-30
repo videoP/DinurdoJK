@@ -24,6 +24,37 @@ struct State {
     terrain: Option<Arc<Vec<Terrain>>>,
     ready: Option<(u32, Arc<Maps>)>,
 }
+/// How far `Source::marine_fish_bed` is, in bands of rows. `total` is 0 until the map geometry is ready.
+#[derive(Default)]
+pub struct BedProgress {
+    pub done: std::sync::atomic::AtomicU32,
+    pub total: std::sync::atomic::AtomicU32,
+    /// Set when nobody wants the bed any more.
+    pub cancelled: std::sync::atomic::AtomicBool,
+}
+/// `work(0..count)` in order, on low-priority threads that leave half of the cores to the game.
+pub fn background_map<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 8).min(count.max(1));
+    let mut parts: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads).map(|_| scope.spawn(|| {
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            let mut parts = Vec::new();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= count { return parts; }
+                parts.push((i, work(i)));
+            }
+        })).collect();
+        handles.into_iter().flat_map(|h| h.join().expect("background worker panicked")).collect()
+    });
+    parts.sort_unstable_by_key(|part| part.0);
+    parts.into_iter().map(|part| part.1).collect()
+}
 pub struct Source {
     bsp: Arc<jka_assets::bsp::Bsp>,
     footprints: Footprints,
@@ -75,6 +106,7 @@ pub struct CoastPatch {
     pub heights: Vec<f32>,
 }
 impl Source {
+    pub(super) fn bsp(&self) -> Arc<jka_assets::bsp::Bsp> { Arc::clone(&self.bsp) }
     pub fn report(&self, at: [f64; 2], settings: &super::OceanSettings) -> Vec<String> {
         let mut lines = vec![format!(
             "BLUE WATER COAST: enabled={} shelter={} backend={} | Hs {:.2}m, wavelength {:.2}m, wind {:.2}m/s, direction {:.1}deg | eye XZ {:.1},{:.1}m",
@@ -150,37 +182,65 @@ impl Source {
     /// Marine habitat worker. Share the existing immutable BSP raster geometry,
     /// but never replace Ninja's live wanted-tile queue. Coordinates are render XZ;
     /// the bathymetry raster is JKA XY (Y = -render Z).
-    pub fn marine_fish_bed(&self, slot: usize, plane: f32, origin: [f32; 2], size: [usize; 2], cell: f32) -> Result<Vec<f32>, String> {
+    pub fn marine_fish_bed(&self, slot: usize, plane: f32, origin: [f32; 2], size: [usize; 2], cell: f32, progress: &BedProgress) -> Result<Vec<f32>, String> {
+        use jka_assets::bsp::bathymetry::{Geometry, SHORE_BAND_ROWS as ROWS};
+        use std::sync::atomic::Ordering::Relaxed;
         let (_, level, triangles) = self.footprints.iter().find(|(s, _, _)| *s as usize == slot)
             .ok_or_else(|| "no promoted BSP footprint".to_owned())?;
         if (*level - plane).abs() > 1.0 { return Err("water plane mismatch".into()); }
         let geometry = self.ninja_geometry.get_or_init(||
-            jka_assets::bsp::bathymetry::Geometry::from_bsp(&self.bsp).map(Arc::new)).clone()?;
+            Geometry::from_bsp(&self.bsp).map(Arc::new)).clone()?;
         let [nx,nz] = size;
+        if nx < 2 || nz < 2 || nx > 1025 || nz > 1025 || !cell.is_finite() || cell < 1.0 {
+            return Err("invalid marine habitat bounds".into());
+        }
         let start = [origin[0], -(origin[1] + (nz-1) as f32 * cell)];
-        let mut heights = geometry.upstream_shore_heights(start, size, cell, *level, triangles, true)?;
-        for z in 0..nz/2 {
-            for x in 0..nx { heights.swap(z*nx+x, (nz-1-z)*nx+x); }
-        }
-        // Unlike the wave solver, fish may not use extrapolated depths beyond
-        // the authored water polygon. Use the same signed-edge test as BSP.
-        for z in 0..nz {
-            for x in 0..nx {
-                let p = [origin[0]+x as f32*cell, -(origin[1]+z as f32*cell)];
-                let inside = triangles.iter().any(|t| {
-                    let mut pos=false; let mut neg=false; let mut area=0.0_f64;
-                    for i in 0..3 {
-                        let a=t[i]; let b=t[(i+1)%3];
-                        let e=f64::from(b[0]-a[0])*f64::from(p[1]-a[1])-f64::from(b[1]-a[1])*f64::from(p[0]-a[0]);
-                        pos|=e>1e-6; neg|=e< -1e-6;
-                        area+=f64::from(a[0])*f64::from(b[1])-f64::from(a[1])*f64::from(b[0]);
+        let bounds: Vec<[[f32; 2]; 2]> = triangles.iter().map(|t| [
+            [0, 1].map(|a| t.iter().map(|p| p[a]).fold(f32::INFINITY, f32::min) - cell),
+            [0, 1].map(|a| t.iter().map(|p| p[a]).fold(f32::NEG_INFINITY, f32::max) + cell),
+        ]).collect();
+        let bands = nz.div_ceil(ROWS);
+        progress.total.store(bands as u32, Relaxed);
+        let parts = background_map(bands, |band| {
+            if progress.cancelled.load(Relaxed) { return Vec::new(); }
+            let y0 = band*ROWS;
+            let rows = ROWS.min(nz-y0);
+            // Unlike the wave solver, fish may not use extrapolated depths beyond
+            // the authored water polygon. Use the same signed-edge test as BSP.
+            let at = |x: usize, y: usize| [origin[0]+x as f32*cell, -(origin[1]+(nz-1-y) as f32*cell)];
+            let (low, high) = (at(0, y0)[1], at(0, y0+rows-1)[1]);
+            let near: Vec<usize> = (0..triangles.len()).filter(|&i| bounds[i][1][1] >= low && bounds[i][0][1] <= high).collect();
+            let mut wanted = vec![false; nx*rows];
+            for x0 in (0..nx).step_by(16) {
+                let x1 = (x0+16).min(nx);
+                let (low, high) = (at(x0, y0)[0], at(x1-1, y0)[0]);
+                let near: Vec<usize> = near.iter().copied().filter(|&i| bounds[i][1][0] >= low && bounds[i][0][0] <= high).collect();
+                if near.is_empty() { continue; }
+                for y in y0..y0+rows {
+                    for x in x0..x1 {
+                        let p = at(x, y);
+                        wanted[(y-y0)*nx+x] = near.iter().any(|&i| {
+                            let t = &triangles[i];
+                            let mut pos=false; let mut neg=false; let mut area=0.0_f64;
+                            for i in 0..3 {
+                                let a=t[i]; let b=t[(i+1)%3];
+                                let e=f64::from(b[0]-a[0])*f64::from(p[1]-a[1])-f64::from(b[1]-a[1])*f64::from(p[0]-a[0]);
+                                pos|=e>1e-6; neg|=e< -1e-6;
+                                area+=f64::from(a[0])*f64::from(b[1])-f64::from(a[1])*f64::from(b[0]);
+                            }
+                            area.abs()>1e-6 && !(pos&&neg)
+                        });
                     }
-                    area.abs()>1e-6 && !(pos&&neg)
-                });
-                if !inside { heights[z*nx+x]=f32::NAN; }
+                }
             }
-        }
-        Ok(heights)
+            let mut heights = vec![f32::NAN; nx*rows];
+            geometry.shore_band(start, size, cell, *level, triangles, true, band, Some(&wanted), &mut heights);
+            progress.done.fetch_add(1, Relaxed);
+            heights
+        });
+        if progress.cancelled.load(Relaxed) { return Err("cancelled".into()); }
+        let raster = parts.concat();
+        Ok(raster.chunks_exact(nx).rev().flatten().copied().collect())
     }
     fn ninja_level(&self, slot: usize, plane: f32) -> f32 {
         self.footprints.iter().find(|(s, _, _)| *s as usize == slot).map_or(plane, |(_, level, _)| *level)

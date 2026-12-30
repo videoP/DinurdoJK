@@ -8,6 +8,7 @@
 #include "djk_shared/tw_post_sky.slang"
 #include "djk_shared/tw_underwater_tonemap.slang"
 #include "djk_shared/tw_dive_lamp.slang"
+#include "djk_shared/tw_meniscus.slang"
 [[vk::binding(14,1)]] Texture2D<float4> underwaterMediumTex;
 [[vk::binding(15,1)]] Texture2D<float4> underwaterShaftTex;
 // Exact integration: define TW_POST_SCENE_CALLBACK and supply PostFX-equivalent function.
@@ -74,8 +75,7 @@ float4 underwaterComposite(float2 uv, float2 pixel, float3 skyIrradiance) {
 	// ---- meniscus band: rounded water edge acting like a cylindrical lens; samples are pushed
 	// away from the line on both sides
 	let bandW = underwaterParams.band;
-	let tBand = clamp( lineDist / bandW, 0.0, 1.0 );
-	let bendPx = tBand * sqrt( max( 1.0 - tBand * tBand, 0.0 ) ) * bandW * 0.8;
+	let bendPx = twMeniscusBend( lineDist, bandW );
 	let uvB = uv - float2(0.0, lineDir * bendPx / float( mSize.y ));
 	var base = postSceneSample( uvB );
 
@@ -164,9 +164,7 @@ float4 underwaterComposite(float2 uv, float2 pixel, float3 skyIrradiance) {
 	}
 
 	// meniscus contact line and bright rim
-	let line = smoothstep( 2.0, 0.0, lineDist );
-	let rim = smoothstep( bandW, bandW * 0.4, lineDist ) * smoothstep( 0.5, 2.5, lineDist );
-	let withLine = result * ( 1.0 - line * 0.55 ) + rim * 0.15 * ( skyIrradiance * 2.5 + frame.sunColor * 0.02 );
+	let withLine = twMeniscusLine( result, lineDist, bandW, skyIrradiance, frame.sunColor );
 	if ( under && underwaterParams.dither > 0.5 ) { return float4(underwaterDither( withLine, pixel ), 1.0); }
 	return float4(withLine, 1.0);
 }

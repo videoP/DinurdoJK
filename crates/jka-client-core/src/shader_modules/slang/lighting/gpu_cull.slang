@@ -38,6 +38,11 @@ struct CullSettings {
 [[vk::binding(8, 1)]] RWStructuredBuffer<uint> debug_counts : register(u8, space1);
 [[vk::binding(9, 1)]] RWStructuredBuffer<DrawIndexedIndirectArgs> early_draws : register(u9, space1);
 
+// An active entry is a cull record index with its Hi-Z occluder class on top
+// (visibility/pvs.rs): 0 never occludes, 1..3 = 1 + the culling side it is drawn with.
+uint record_index(uint entry) { return entry & 0x3fffffffu; }
+uint occluder_class(uint entry) { return entry >> 30u; }
+
 float3 corner(CullRecord record, uint index) {
     return float3(
         select((index & 1u) != 0u, record.maximum.x, record.minimum.x),
@@ -165,7 +170,7 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
     if (active_index >= settings.active_compaction.x || active_index >= countOf(active_indices)) {
         return;
     }
-    let index = active_indices[active_index];
+    let index = record_index(active_indices[active_index]);
     if (index >= countOf(records) || index >= countOf(draws)) {
         return;
     }
@@ -232,19 +237,21 @@ void cs_main(uint3 gid : SV_DispatchThreadID) {
     }
 }
 
-// Early Hi-Z phase: build the draw list for the occluder prepass from what was
+// Early Hi-Z phase: build the draw lists for the occluder prepass from what was
 // visible last frame (`instance_count` was left at 1 by `cs_main`) and still
-// passes the frustum. No Hi-Z test here: there is no pyramid yet, and drawing a
-// superset of the true occluders only makes the pyramid, and so the later
-// culling, more conservative, never wrong.
+// passes the frustum. No Hi-Z test here: there is no pyramid yet. Each culling
+// side has its own third of `early_draws`, packed from its start, and its count
+// in the last three `compact_counts`, so the CPU records one draw per side.
 [shader("compute")] [numthreads(64, 1, 1)]
 void cs_early(uint3 gid : SV_DispatchThreadID) {
     let active_index = gid.x;
     if (active_index >= settings.active_compaction.x || active_index >= countOf(active_indices)) {
         return;
     }
-    let index = active_indices[active_index];
-    if (index >= countOf(records) || index >= countOf(draws) || index >= countOf(early_draws)) {
+    let entry = active_indices[active_index];
+    let index = record_index(entry);
+    let side = occluder_class(entry);
+    if (side == 0u || index >= countOf(records) || index >= countOf(draws)) {
         return;
     }
 
@@ -254,10 +261,19 @@ void cs_early(uint3 gid : SV_DispatchThreadID) {
         && record.draw.z == 0u
         && !outside_face_plane(record)
         && !outside_frustum(record);
-    early_draws[index].index_count = select(draw_it, record.draw.x, 0u);
-    early_draws[index].instance_count = select(draw_it, 1u, 0u);
-    early_draws[index].first_index = record.draw.y;
-    early_draws[index].base_vertex = 0;
-    early_draws[index].first_instance = 0u;
+    if (!draw_it) {
+        return;
+    }
+    let capacity = countOf(early_draws) / 3u;
+    uint slot; InterlockedAdd(compact_counts[countOf(compact_counts) - 4u + side], 1u, slot);
+    if (slot >= capacity) {
+        return;
+    }
+    let output_index = (side - 1u) * capacity + slot;
+    early_draws[output_index].index_count = record.draw.x;
+    early_draws[output_index].instance_count = 1u;
+    early_draws[output_index].first_index = record.draw.y;
+    early_draws[output_index].base_vertex = 0;
+    early_draws[output_index].first_instance = 0u;
 }
 

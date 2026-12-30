@@ -1,6 +1,6 @@
 //! WP5: opt-in, process-frozen experiments on fixed-interface world base passes.
 //! Unmask only existing uniform-driven operations; never change material data.
-use super::{StageProgram, WorldProgramMode};
+use super::StageProgram;
 use crate::material_flags::*;
 use crate::renderer::{DrawClass, MaterialFragmentKey, PipelineKey, WorldShaderVariantKey};
 use std::sync::OnceLock;
@@ -71,7 +71,6 @@ fn apply(
     // never mutate that key here. Scope to mode 5 and ordinary fixed entries.
     if options == 0
         || !variant.material_specialization
-        || variant.program_mode != WorldProgramMode::Hybrid
         || variant.ray_traced_shadows
         || !matches!(
             key.program,
@@ -159,7 +158,6 @@ mod tests {
     fn variant() -> WorldShaderVariantKey {
         WorldShaderVariantKey {
             material_specialization: true,
-            program_mode: WorldProgramMode::Hybrid,
             ..Default::default()
         }
     }
@@ -318,8 +316,6 @@ mod tests {
         for program in [
             StageProgram::GeneratedBasic,
             StageProgram::GeneratedEnhanced,
-            StageProgram::SharedBasic,
-            StageProgram::SharedEnhanced,
         ] {
             assert_eq!(choose(ALL, v, p, m, program), key(v, p, m, program));
         }
@@ -329,7 +325,7 @@ mod tests {
                 ..v
             },
             WorldShaderVariantKey {
-                program_mode: WorldProgramMode::Specialized,
+                material_specialization: false,
                 ..v
             },
         ] {

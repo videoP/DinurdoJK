@@ -34,6 +34,19 @@ impl FlowMetrics {
             && self.depth_change_cm / self.water_depth_sum_cm < 0.005
             && self.velocity_change_cm_s / wet < 10.0
     }
+
+    /// An authored channel starts full, so it only has to look calm: the level
+    /// moves by less than about a centimetre per sample and the river is
+    /// neither draining nor flooding. A share of the volume would ask too much
+    /// of a shallow stream.
+    fn presentable(self, authored_wet: f64, authored_depth_sum_cm: f64) -> bool {
+        let wet = self.wet_cells.max(1.0);
+        self.wet_cells >= authored_wet * 0.85
+            && self.water_depth_sum_cm >= authored_depth_sum_cm * 0.75
+            && self.water_depth_sum_cm <= authored_depth_sum_cm * 1.25
+            && self.depth_change_cm / wet < 1.0
+            && self.velocity_change_cm_s / wet < 10.0
+    }
 }
 
 enum Readback {
@@ -167,6 +180,11 @@ impl SolveConvergence {
         self.authored_reference = Some((wet, depth_sum_cm));
     }
 
+    /// Steps done and in total: the first snapshot, then the steady samples in a row.
+    pub(super) fn progress(&self) -> (u32, u32) {
+        (u32::from(self.has_snapshot) + self.consecutive, 1 + REQUIRED_STEADY_SAMPLES)
+    }
+
     /// A live source edit invalidates comparisons from the old flow. Reuse the
     /// probe allocation and drain any outstanding async map without counting it.
     pub(super) fn restart(&mut self, simulated_seconds: f64) {
@@ -234,11 +252,10 @@ impl SolveConvergence {
         drop(view); // Release BufferView before unmapping its buffer.
         self.readback.unmap();
         self.samples += 1;
-        let qualifies = metrics.qualifies() && self.authored_reference.is_none_or(|(wet, depth)| {
-            metrics.wet_cells >= wet * 0.85
-                && metrics.water_depth_sum_cm >= depth * 0.75
-                && metrics.water_depth_sum_cm <= depth * 1.25
-        });
+        let qualifies = match self.authored_reference {
+            Some((wet, depth)) => metrics.presentable(wet, depth),
+            None => metrics.qualifies(),
+        };
         self.consecutive = if qualifies { self.consecutive + 1 } else { 0 };
         let mean_depth = metrics.depth_change_cm / metrics.wet_cells.max(1.0);
         let mean_velocity = metrics.velocity_change_cm_s / metrics.wet_cells.max(1.0);

@@ -74,7 +74,7 @@ pub struct RenderStats {
 pub struct WorldShaderPrograms {
     pub requested: u8,
     pub active: u8,
-    /// General, specialized, mode-2 minimal, shared, generated.
+    /// General, specialized, minimal, generated.
     pub binds: [u32; 5],
     /// A requested world variant is still compiling in the background.
     pub pending: bool,
@@ -164,6 +164,13 @@ pub struct WorldBuiltFeatures {
     pub bsp_model_lod: bool,
 }
 
+/// Water pools built for a world that was uploaded without them.
+pub struct OceanPrepared {
+    pub promoted: Vec<crate::ocean::appearance::PromotedOcean>,
+    /// The map's shore bake; None where no pool has a shore to bake.
+    pub coastal: Option<Arc<crate::ocean::bathymetry::Job>>,
+}
+
 /// What the promoted water surface is doing right now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WaterSurfaceStatus {
@@ -171,6 +178,8 @@ pub enum WaterSurfaceStatus {
     #[default]
     Off,
     Ready,
+    /// The map was loaded without promoted water, and its surfaces are being built now.
+    Preparing,
     /// Shaders are still compiling; stock water draws until they are ready.
     Compiling,
     /// The loaded map has no water the promoted renderers can replace.
@@ -336,6 +345,9 @@ pub enum UserEvent {
     /// swapchain can now be retired without exposing a stale gameplay frame.
     RendererRestartLoadingPresented,
     SettingsUpdatePresented(u64),
+    /// First presented frame that draws the world with no loading screen over
+    /// it, for the load named by `UiSnapshot::map_visible_request`.
+    MapVisible { request_id: u64, at: std::time::Instant },
     SettingsUpdateFinished(u64),
     /// Emitted only after a frame with egui has successfully presented.
     RendererFirstMenuFrame,
@@ -379,6 +391,8 @@ pub enum UserEvent {
     /// Original authored-sun removal calibration result (not static-sun relighting progress).
     BakedSunAutoStatus(crate::renderer::BakedSunAutoStatus),
     WaterSurfaceStatus(WaterSurfaceStatus),
+    /// Answer to `RenderCommand::PrepareOcean`. An error leaves stock water until the map is loaded again.
+    OceanPrepared { map_hash: u64, result: Result<OceanPrepared, String> },
     BakedSunDirectionStatus(crate::renderer::BakedSunDirectionStatus),
     /// Targeted current-BSP acoustic preparation requested by `snd_restart`.
     /// This does not rebuild or upload the rendered world.

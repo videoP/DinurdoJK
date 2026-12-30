@@ -139,6 +139,10 @@ pub(in crate::renderer) fn build_draw_compaction_groups(
 
     let mut candidates = Vec::<CandidateGroup>::new();
     for set in [WorldBatchSet::Coarse, WorldBatchSet::Full] {
+        // Candidates by some of the fields `same_draw_state` needs equal, in
+        // creation order, so the first match is the one a full scan would find.
+        let mut by_state = std::collections::HashMap::<_, Vec<usize>,
+            std::hash::BuildHasherDefault<scene::FoldHasher>>::default();
         let batches: &[WorldBatch] = match set {
             WorldBatchSet::Coarse => coarse_batches,
             WorldBatchSet::Full => full_batches,
@@ -160,18 +164,15 @@ pub(in crate::renderer) fn build_draw_compaction_groups(
             if batch.lava_owned || batch.slime_owned {
                 continue;
             }
-            if let Some(group) = candidates.iter_mut().find(|group| {
-                if group.representative_set != set {
-                    return false;
-                }
-                let representative = match group.representative_set {
-                    WorldBatchSet::Coarse => &coarse_batches[group.representative_index],
-                    WorldBatchSet::Full => &full_batches[group.representative_index],
-                };
-                same_draw_state(&representative.source, &batch.source)
-            }) {
-                group.members.push((set, batch_index));
+            let source = &batch.source;
+            let similar = by_state.entry((source.pipeline, source.texture, source.lightmap,
+                source.emissive_texture, source.normal_texture)).or_default();
+            if let Some(&group) = similar.iter().find(|&&group|
+                same_draw_state(&batches[candidates[group].representative_index].source, source))
+            {
+                candidates[group].members.push((set, batch_index));
             } else {
+                similar.push(candidates.len());
                 candidates.push(CandidateGroup {
                     representative_set: set,
                     representative_index: batch_index,

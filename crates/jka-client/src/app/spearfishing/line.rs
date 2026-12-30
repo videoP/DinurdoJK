@@ -208,7 +208,7 @@ impl Spear{
         let at=self.position;
         let Some(f)=self.fish.as_mut()else{return 0.0};
         let (fight,stamina)=f.fish.fight();
-        f.age+=dt;f.swim+=(0.3+2.2*f.energy)*dt;f.bleed-=dt;
+        f.age+=dt;f.swim+=2.5*f.energy*dt;f.bleed-=dt;
         let effort=if reel{1.6}else{1.0};
         f.energy=(f.energy-dt*effort/(1.5+stamina*0.6)).max(0.0);
         if !wet(world,at){return 0.0}

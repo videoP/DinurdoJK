@@ -115,6 +115,17 @@ pub(in crate::renderer) fn entity(grade: &Values, linear: bool, share: f32, ligh
     (light.ambient, light.directed, light.sun_directed) = (ambient, directed, less(lit, shaded));
 }
 
+/// Whether a model lit by one grade looks different from one lit by the other: half a display level, in
+/// shade, daylight or warm sun.
+pub(in crate::renderer) fn seen_apart(a: &Values, b: &Values) -> bool {
+    let shown = |grade: &Values, light: [f32; 3]| graded_light(grade, light)
+        .map(|v| crate::renderer::brightness_settings::srgb_encode(v.max(0.0)));
+    [[0.05; 3], [0.4; 3], [1.0, 0.85, 0.6]].into_iter().any(|light| {
+        let (a, b) = (shown(a, light), shown(b, light));
+        (0..3).any(|i| (a[i] - b[i]).abs() > 0.5 / 255.0)
+    })
+}
+
 /// What the grade does to `light` on the same grey surface: the live sun is added to and taken
 /// from the graded lightmap (moving shadows, cascades), so it takes the factor of a sunlit texel.
 pub(in crate::renderer) fn factor(grade: &Values, light: [f32; 3]) -> [f32; 3] {

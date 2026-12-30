@@ -21,11 +21,13 @@ pub struct Droplet {
     pub may_walk: bool,
     pub spurt: Option<std::num::NonZeroU32>,
     pub splat: SplatKind,
+    /// See `LiquidBlood::lingers`.
+    pub lingers: bool,
 }
 
 impl Droplet {
     pub fn new(pos: Vec3, velocity: Vec3, size_cm: f32, may_walk: bool) -> Self {
-        Self { pos, velocity, size_cm, may_walk, remaining: 3.0, spurt: None, splat: SplatKind::Ordinary }
+        Self { pos, velocity, size_cm, may_walk, remaining: 3.0, spurt: None, splat: SplatKind::Ordinary, lingers: false }
     }
 }
 

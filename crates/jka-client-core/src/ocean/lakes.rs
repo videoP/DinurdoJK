@@ -12,113 +12,91 @@ use bytemuck::Zeroable;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LakeSettings {
-    /// Maximum displacement above/below the map plane, in inches.
-    pub amplitude: f32,
-    pub speed: f32,
-    pub water_color: [f32; 3],
-    pub tint_color: [f32; 3],
-    pub reflections: f32,
-    /// Lake-local: 0 sky, 1 SSR, 2 planar. Independent of global reflection settings.
-    pub reflection_mode: u8,
-    /// Drift direction of the surface relief, degrees.
-    pub direction: f32,
-    /// Source distortion: scales HL2's $refractamount/$reflectamount (0.026 = HL2).
-    pub cheap_refraction: f32,
-    /// Source fog distance in feet ($fogend), above and below the surface.
-    pub opaque_depth: f32,
     pub wake_strength: f32,
-    /// Use the source JKA shader's per-pool appearance and motion cues.
-    /// Disabled is bit-for-bit equivalent in uniforms to the old global lake path.
-    pub source_hints: bool,
-    /// Source fog color ($fogcolor).
-    pub deep_color: [f32; 3],
+    /// r_lakeWaveHeight: how far the waves reach above/below the map plane, in metres. 0 is flat.
+    pub wave_height: f32,
 }
 impl Default for LakeSettings {
-    fn default() -> Self {
-        Self {
-            amplitude: 6.65,
-            speed: 1.45,
-            water_color: [0.41818184, 0.9619174, 1.0],
-            tint_color: [0.09994107; 3],
-            reflections: 0.525,
-            reflection_mode: 2,
-            direction: 52.0,
-            cheap_refraction: 0.026,
-            opaque_depth: 8.0,
-            wake_strength: 10.0,
-            source_hints: true,
-            deep_color: [0.0, 0.08160421, 0.061574105],
-        }
-    }
+    fn default() -> Self { Self { wake_strength: 10.0, wave_height: DEFAULT_WAVE_HEIGHT } }
 }
 impl LakeSettings {
-    pub fn sanitize(mut self) -> Self {
-        fn finite(v: f32, d: f32, lo: f32, hi: f32) -> f32 {
-            if v.is_finite() {
-                v.clamp(lo, hi)
-            } else {
-                d
-            }
-        }
-        let defaults = Self::default();
-        self.amplitude = finite(self.amplitude, defaults.amplitude, 0.0, 12.0);
-        self.speed = finite(self.speed, defaults.speed, 0.0, 3.0);
-        self.reflections = finite(self.reflections, defaults.reflections, 0.0, 1.0);
-        self.reflection_mode = self.reflection_mode.min(2);
-        self.water_color =
-            std::array::from_fn(|i| finite(self.water_color[i], defaults.water_color[i], 0.0, 1.0));
-        self.tint_color =
-            std::array::from_fn(|i| finite(self.tint_color[i], defaults.tint_color[i], 0.0, 1.0));
-        self.direction = finite(self.direction, defaults.direction, -180.0, 180.0);
-        self.cheap_refraction = finite(self.cheap_refraction, defaults.cheap_refraction, 0.0, 0.05);
-        self.opaque_depth = finite(self.opaque_depth, defaults.opaque_depth, 0.25, 300.0);
-        self.wake_strength = finite(self.wake_strength, defaults.wake_strength, 0.0, 10.0);
-        self.deep_color =
-            std::array::from_fn(|i| finite(self.deep_color[i], defaults.deep_color[i], 0.0, 1.0));
+    /// Highest r_lakeWaveHeight, in metres.
+    pub const MAX_WAVE_HEIGHT: f32 = 1.0;
 
+    pub fn sanitize(mut self) -> Self {
+        self.wake_strength = if self.wake_strength.is_finite() {
+            self.wake_strength.clamp(0.0, 10.0)
+        } else {
+            Self::default().wake_strength
+        };
+        self.wave_height = if self.wave_height.is_finite() {
+            self.wave_height.clamp(0.0, Self::MAX_WAVE_HEIGHT)
+        } else {
+            DEFAULT_WAVE_HEIGHT
+        };
         self
     }
 }
 
-/// Lake-specific interpretation of the existing Godot promotion descriptor.
-/// The ocean's 10-unit amplitude floor and FFT-derived chop/foam are not lake
-/// concepts: use the saved lake controls as reference scales, not replacements.
-fn lake_source_settings(mut lake: LakeSettings, source: &super::appearance::PromotedOcean) -> LakeSettings {
-    if !lake.source_hints {
-        return lake;
+const METRES_PER_INCH: f32 = 0.0254;
+/// HL2's ripples (6.65 inches), in metres.
+const DEFAULT_WAVE_HEIGHT: f32 = 0.17;
+/// The same heights in inches, as map shaders give theirs.
+const DEFAULT_AMPLITUDE: f32 = DEFAULT_WAVE_HEIGHT / METRES_PER_INCH;
+const MAX_AMPLITUDE: f32 = LakeSettings::MAX_WAVE_HEIGHT / METRES_PER_INCH;
+
+impl super::OceanSettings {
+    /// Lake wave height (r_lakeWaveHeight) in inches. 0 is flat.
+    pub fn lake_amplitude(&self) -> f32 {
+        self.lake.sanitize().wave_height / METRES_PER_INCH
+    }
+}
+
+/// `lake_amplitude` of one pool, with its source hints.
+fn pool_amplitude(settings: &super::OceanSettings, source: &super::appearance::PromotedOcean) -> f32 {
+    let amplitude = settings.lake_amplitude();
+    if !settings.tidewater.source_hints {
+        return amplitude;
     }
     let variation = source.heuristic.variation.clamp(0.0, 1.0);
     // Explicit deformVertexes/bulge controls physical displacement; otherwise
-    // texture variation is merely weak evidence of surface activity. A slider
-    // set to zero must remain a true zero even when source geometry was wavy.
-    let amplitude_ratio = source.source_deformation
+    // texture variation is merely weak evidence of surface activity. A flat
+    // setting stays flat even when source geometry was wavy.
+    let ratio = source.source_deformation
         .filter(|a| a.is_finite() && *a > 0.0)
-        .map_or(0.65 + 0.55 * variation, |a| (a / 6.65).clamp(0.15, 2.0));
-    lake.amplitude = (lake.amplitude * amplitude_ratio).clamp(0.0, 12.0);
-    lake.speed = (lake.speed * (0.75 + 0.50 * variation)).clamp(0.0, 3.0);
+        .map_or(0.65 + 0.55 * variation, |a| (a / DEFAULT_AMPLITUDE).clamp(0.15, 2.0));
+    (amplitude * ratio).clamp(0.0, MAX_AMPLITUDE)
+}
 
-    // color is already the source texture/stage/vertex tint in sRGB. Baked
-    // brightness and foam highlights aren't physically meaningful absorption;
-    // keep only its hue, while the lake sliders still set absolute brightness.
-    let color = source.color;
-    let peak = color.iter().copied().fold(0.0f32, f32::max);
-    let low = color.iter().copied().fold(1.0f32, f32::min);
-    if color.iter().all(|c| c.is_finite()) && peak > 0.02 && peak - low > peak * 0.08 {
-        let hue = color.map(|c| (c / peak).clamp(0.0, 1.0));
-        let recolor = |original: [f32; 3]| {
-            let intensity = original.iter().copied().fold(0.0f32, f32::max);
-            hue.map(|c| c * intensity)
-        };
-        lake.water_color = recolor(lake.water_color);
-        // The Water color (Source $fogcolor, also the underwater fog) takes the
-        // map's hue only while it is still the default, so a red water shader
-        // does not turn green with depth. A color the user picked always wins.
-        if lake.deep_color == LakeSettings::default().deep_color {
-            lake.deep_color = recolor(lake.deep_color);
-        }
+/// How much longer than the default waves of `amplitude` inches are (lake.slang `deformation.w`). By the root of the
+/// height, so that the tallest stay just under the steepness real waves break at (1/7).
+fn wave_stretch(amplitude: f32) -> f32 {
+    (amplitude / DEFAULT_AMPLITUDE).max(1.0).sqrt()
+}
+
+/// Seconds the surface has travelled along the shared wind (`LakeUniforms::wind`); lake.slang gives each
+/// layer its speed, which depends on wave length and not on the wind. A steady wind is a plain
+/// function of the clock; a change of wind moves the offset so the surface goes on from where it is.
+#[derive(Default)]
+struct WindDrift {
+    offset: [f64; 2],
+    rate: Option<[f64; 2]>,
+}
+impl WindDrift {
+    /// Wind (units per second, 1 m/s) under which the waves slow down, to a stop without wind.
+    const CALM: f64 = OCEAN_UNITS_PER_METER as f64;
+
+    fn at(&mut self, wind: super::AtmosphericWind, seconds: f32) -> [f32; 2] {
+        let wind = wind.sanitize();
+        let speed = (f64::from(wind.speed) / Self::CALM).min(1.0);
+        let (sin, cos) = f64::from(wind.direction).to_radians().sin_cos();
+        let rate = [cos * speed, sin * speed];
+        let old = self.rate.replace(rate).unwrap_or(rate);
+        std::array::from_fn(|i| {
+            self.offset[i] += f64::from(seconds) * (old[i] - rate[i]);
+            (self.offset[i] + f64::from(seconds) * rate[i]) as f32
+        })
     }
-
-    lake
 }
 
 struct Slot {
@@ -129,6 +107,8 @@ struct Slot {
     mesh: LakeMesh,
     first: usize,
     shore: wgpu::TextureView,
+    /// `shore` on the CPU, for `relief_at`.
+    shore_pixels: Vec<u8>,
     count: u32,
     geometry_key: (usize, [u32; 4], u32, bool),
     horizon: bool,
@@ -151,31 +131,10 @@ impl LakePrograms {
     fn build(device: &wgpu::Device, queue: &wgpu::Queue, config: (u32, wgpu::TextureFormat)) -> Self {
         let (samples, format) = config;
         let map = MapEnvironment::new(device);
-        // Stand-in ambient when the map has no skybox. Native sky or map faces replace it below.
-        let pixel: [u16; 4] = [0x3400, 0x3600, 0x3800, 0x3c00];
-        let pixels = vec![pixel; (map.map.layout.width * map.map.layout.height) as usize];
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &map.map.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&pixels),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(map.map.layout.width * 8),
-                rows_per_image: Some(map.map.layout.height),
-            },
-            wgpu::Extent3d {
-                width: map.map.layout.width,
-                height: map.map.layout.height,
-                depth_or_array_layers: 1,
-            },
-        );
+        map.stand_in(queue);
         Self {
             water: LakePipeline::new(device, format, samples, jka_ninja::lake_wake_slang().as_deref()),
-            scene: SceneCopyPipelines::with_mirror(device, samples),
+            scene: SceneCopyPipelines::with_mirror(device, samples, format),
             foam: super::wake_foam::WakeFoamPipeline::new(device),
             noise: LakePipeline::noise(device, queue, &super::lake_noise::lake_noise(), 128),
             map,
@@ -190,6 +149,8 @@ pub(super) struct LakeRenderer {
     pipeline: LakePipeline,
     noise: wgpu::TextureView,
     normal: wgpu::TextureView,
+    /// The surface over the eye above its pool's plane, solved with this frame's uniforms.
+    eye_sample: Option<super::eye_wave::EyeWaveSample>,
     /// Source water normal frames the slot bindings were built with.
     source_view: Option<wgpu::TextureView>,
     slots: [Option<Slot>; OCEAN_MAX_SURFACES],
@@ -202,9 +163,12 @@ pub(super) struct LakeRenderer {
     ripple_view: Option<wgpu::TextureView>,
     ripples: Option<blue_water_gpu::lake_ripples::RippleAtlas>,
     wake_tracker: super::lake_wakes::LakeWakes,
-    /// r_lakeNinjaWake: the Fluid Ninja lake wake window and its bound outputs.
+    drift: WindDrift,
+    /// The Fluid Ninja lake wake window and its bound outputs (cg_waterwake).
     ninja_lake: super::ninja_lake::NinjaLake,
     ninja_views: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    /// `RoomLights::revision` of the slot bindings.
+    room_revision: u64,
     /// Fluid Ninja inputs for the lake wake, loaded on first use.
     ninja_assets: Option<NinjaLakeAssets>,
     ninja_assets_failed: bool,
@@ -317,6 +281,38 @@ impl LakeMesh {
     }
 }
 
+const SHORE_SIZE: u32 = 128;
+
+/// lake.slang `jka_lake_surface`: the relief's height (metres above the plane) at `xz` (metres), `eye_height` metres
+/// under the eye. Without the players' ripples, which only tilt the normal.
+fn relief_at(lake: &LakeUniforms, shore: &[u8], xz: [f32; 2], eye_height: f32) -> f32 {
+    if lake.deformation[1] < 0.5 || lake.deformation[0] <= 0.0 { return 0.0; }
+    let t = ((eye_height.abs() - 12.0) / 20.0).clamp(0.0, 1.0);
+    let kept = 1.0 - t * t * (3.0 - 2.0 * t);
+    if kept <= 0.0 { return 0.0; }
+    let noise = super::lake_noise::lake_noise();
+    let size = (noise.len() as f32).sqrt() as usize;
+    // Bilinear between texel centres, as the samplers read.
+    let bilinear = |u: f32, v: f32, size: usize, repeat: bool, texel: &dyn Fn(usize) -> f32| {
+        let (x, y) = (u * size as f32 - 0.5, v * size as f32 - 0.5);
+        let index = |i: f32| if repeat { (i as i64).rem_euclid(size as i64) as usize } else { (i as i64).clamp(0, size as i64 - 1) as usize };
+        let (x0, y0) = (x.floor(), y.floor());
+        let row = |y: f32| {
+            let (a, b) = (texel(index(y) * size + index(x0)), texel(index(y) * size + index(x0 + 1.0)));
+            a + (b - a) * (x - x0)
+        };
+        let (top, bottom) = (row(y0), row(y0 + 1.0));
+        top + (bottom - top) * (y - y0)
+    };
+    let stretch = lake.deformation[3].max(1.0);
+    let (dx, dz) = (lake.wind[0] / stretch.sqrt(), lake.wind[1] / stretch.sqrt());
+    let first = bilinear(xz[0] / (32.0 * stretch) - dx * 0.09762, xz[1] / (32.0 * stretch) - dz * 0.09762, size, true, &|i| noise[i][0]);
+    let second = bilinear(xz[1] / (40.0 * stretch) + dx * 0.030582 - dz * 0.081791, -xz[0] / (40.0 * stretch) + dx * 0.081791 + dz * 0.030582, size, true, &|i| noise[i][0]);
+    let shore = bilinear((xz[0] - lake.mask[0]) * lake.mask[2], (xz[1] - lake.mask[1]) * lake.mask[3], SHORE_SIZE as usize, false,
+        &|i| f32::from(shore[i]) / 255.0);
+    (first * 0.6 + second * 0.4) * kept * lake.deformation[0] * shore
+}
+
 // Cached shoreline attenuation, sampled once per vertex. Conservative texel padding
 // pins the real outline (including hole rims); no per-frame edge searches are needed.
 fn shore_pixels(bounds: [f32; 4], edges: &[[f32; 4]], size: u32) -> Vec<u8> {
@@ -349,10 +345,9 @@ fn shore_pixels(bounds: [f32; 4], edges: &[[f32; 4]], size: u32) -> Vec<u8> {
 fn shoreline(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    bounds: [f32; 4],
-    edges: &[[f32; 4]],
+    pixels: &[u8],
 ) -> wgpu::TextureView {
-    const SIZE: u32 = 128;
+    const SIZE: u32 = SHORE_SIZE;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("cached lake shoreline fade"),
         size: wgpu::Extent3d {
@@ -369,7 +364,7 @@ fn shoreline(
     });
     queue.write_texture(
         texture.as_image_copy(),
-        &shore_pixels(bounds, edges, SIZE),
+        pixels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(SIZE),
@@ -412,13 +407,20 @@ impl OceanGpu {
                 r.config = config;
                 r.pipeline.pipeline = programs.water.pipeline;
                 r.pipeline.wireframe = programs.water.wireframe;
-                r.scene.set_pipelines(programs.scene);
+                if r.scene.pipelines().format() == programs.scene.format() {
+                    r.scene.set_pipelines(programs.scene);
+                } else {
+                    r.scene = SceneCopy::with_pipelines(device, target.0, target.1, programs.scene);
+                    // Every slot binds the copies: rebind in `prepare_lakes`.
+                    r.resources = None;
+                }
             }
             None => self.lakes = Some(LakeRenderer {
                 config,
                 scene: SceneCopy::with_pipelines(device, target.0, target.1, programs.scene),
                 pipeline: programs.water,
                 noise: programs.noise,
+                eye_sample: None,
                 normal: self.lake_normal.clone(),
                 source_view: None,
                 slots: std::array::from_fn(|_| None),
@@ -427,10 +429,12 @@ impl OceanGpu {
                 environment: None,
                 environment_view: None,
                 resources: None,
+                room_revision: 0,
                 planar_view: None,
                 ripple_view: None,
                 ripples: None,
                 wake_tracker: Default::default(),
+                drift: WindDrift::default(),
                 ninja_lake: super::ninja_lake::NinjaLake::new(device, programs.foam),
                 ninja_views: None,
                 ninja_assets: None,
@@ -466,24 +470,26 @@ impl OceanGpu {
         aerial: Option<&blue_water_render::AerialVolume>,
         cloud: Option<&blue_water_clouds::CloudShadow>,
         seconds: f32,
-        planar: Option<(&wgpu::TextureView, &wgpu::Sampler, &[Option<[f32; 4]>; 4])>,
+        planar: Option<super::PlanarCaptures<'_>>,
         camera_water_surface: f32,
         lake_rain: Option<blue_water_gpu::lake_rain::Rain<'_>>,
         ninja_actors: &[jka_river::river_ninja::ActorSample],
         ninja_load: impl FnOnce(bool) -> Result<super::NinjaOceanAssets, String>,
     ) {
+        let sunless = self.room_lights.active();
+        // No sun on this map: nor a native sky, which it does not show.
+        let sky = sky.filter(|_| !sunless);
         let Some(r) = self.lakes.as_mut() else { return; };
         if (r.scene.key.0, r.scene.key.1) != (key.0, key.1) {
             r.scene = SceneCopy::with_pipelines(device, key.0, key.1, r.scene.pipelines().clone());
             // Every slot binds the copies: rebind below.
             r.resources = None;
         }
+        if r.scene.set_mirror_divisor(device, self.settings.reflections.divisor()) { r.resources = None; }
         let ripple_origin = super::lake_wakes::LakeWakes::origin(camera.position.to_array());
         let wake_enabled = self.settings.lake.wake_strength > 0.0;
         let wake_visible: [_; OCEAN_MAX_SURFACES] = std::array::from_fn(|i| {
-            let sky = self.sky_extend_enabled
-                && sky_pvs_mask & (1 << i) != 0
-                && self.sky_extend_regions[i].is_some();
+            let sky = self.sky_extend.region(i, sky_pvs_mask).is_some();
             Self::native_pool_visible(pvs[i], sky)
         });
         if wake_enabled {
@@ -495,9 +501,7 @@ impl OceanGpu {
                 })
                 .map(|p| {
                     let i = p.descriptor.index;
-                    let sky = (self.sky_extend_enabled && sky_pvs_mask & (1 << i) != 0)
-                        .then_some(self.sky_extend_regions[i])
-                        .flatten();
+                    let sky = self.sky_extend.region(i, sky_pvs_mask);
                     (i, p.descriptor.surface, sky)
                 })
                 .collect();
@@ -552,9 +556,8 @@ impl OceanGpu {
                 next += 1;
             }
         }
-        // Fluid Ninja lake wake (r_lakeNinjaWake, gated by cg_waterwake).
-        let ninja_on = jka_ninja::INCLUDED && self.settings.lake_ninja_wake
-            && jka_river::river_ninja::wake_enabled();
+        // Fluid Ninja lake wake (cg_waterwake).
+        let ninja_on = jka_ninja::INCLUDED && jka_river::river_ninja::wake_enabled();
         if ninja_on && r.ninja_assets.is_none() && !r.ninja_assets_failed {
             match ninja_load(true) {
                 Ok(a) => {
@@ -583,8 +586,9 @@ impl OceanGpu {
         let ninja_bind = ninja.as_ref().map(|n| (&n.0, &n.1, &n.2, n.3, &n.4));
         let faces = sky_faces.map(|f| f.map(Clone::clone));
         if r.faces != faces {
-            if let Some(faces) = sky_faces {
-                r.map.bake(device, encoder, faces);
+            match sky_faces {
+                Some(faces) => r.map.bake(device, encoder, faces),
+                None => r.map.stand_in(queue),
             }
             r.faces = faces;
         }
@@ -596,7 +600,7 @@ impl OceanGpu {
                     .unwrap(),
             ) * -1.0,
             color: glam::Vec3::from_array(self.environment.sun_color[..3].try_into().unwrap()),
-            intensity: self.environment.map_sun_intensity(),
+            intensity: if sunless { 0.0 } else { self.environment.map_sun_intensity() },
             night: false,
         };
         queue.write_buffer(
@@ -632,9 +636,10 @@ impl OceanGpu {
             || r.planar_view != planar_view
             || r.ripple_view != ripple_view
             || r.ninja_views != ninja_views
+            || r.room_revision != self.room_lights.revision
         {
             // Bindings retain the viewport copies and live atmosphere resources between frames.
-            for slot in r.slots.iter_mut().flatten() {
+            for (index, slot) in r.slots.iter_mut().enumerate().filter_map(|(i, slot)| Some((i, slot.as_mut()?))) {
                 slot.bindings = r.pipeline.bindings(
                     device,
                     &r.scene.color,
@@ -650,6 +655,9 @@ impl OceanGpu {
                     r.ripples.as_ref().map(|p| &p.view),
                     self.sky_admission.as_ref().map(|a| &a.0),
                     ninja_bind,
+                    self.room_lights.get(index).map(|room| &room.view),
+                    self.pool_environments[index].as_ref(),
+                    self.pool_cubemaps[index].as_ref().map(|cubemap| &cubemap.view),
                 );
             }
             r.resources = Some(resources);
@@ -657,24 +665,50 @@ impl OceanGpu {
             r.source_view = source_view;
             r.ripple_view = ripple_view;
             r.ninja_views = ninja_views;
+            r.room_revision = self.room_lights.revision;
         }
         for slot in r.slots.iter_mut().flatten() {
             slot.ready = false;
         }
-        // The camera's pool, whose underside mirrors what is under it.
+        // The nearest plane over the eye, whose surface the lens can touch (`Renderer::promoted_pool_over`).
+        let at = [camera.position.x, camera.position.z];
+        let eye_pool = self.promoted_surfaces.iter()
+            .map(|promoted| (promoted.descriptor.index, promoted.descriptor.surface))
+            .filter(|(index, s)| *index < OCEAN_MAX_SURFACES && self.masks.contains(*index, at)
+                && (0..2).all(|axis| at[axis] >= s.minimum[axis] && at[axis] <= s.maximum[axis]))
+            .min_by(|a, b| (a.1.plane_height - camera.position.y).abs().total_cmp(&(b.1.plane_height - camera.position.y).abs()))
+            .map(|(index, _)| index);
+        r.eye_sample = None;
+        let drift = r.drift.at(self.settings.wind, seconds);
+        let reflections = self.settings.reflections;
+        // The half-resolution pass traces one plane: under water the camera pool's underside, else what the top
+        // of the nearest pool below the eye reflects.
+        let sides = if camera_water_surface > crate::renderer::NO_WATER_SURFACE { blue_water_gpu::under_mirror::UNDERSIDE }
+            else { blue_water_gpu::under_mirror::TOP_SIDE };
+        let reflected_plane = (reflections.half_res_ssr() && sides == blue_water_gpu::under_mirror::TOP_SIDE).then(|| {
+            let distance2 = |s: &super::OceanSurface| {
+                let off = |axis: usize| (s.minimum[axis] - at[axis]).max(at[axis] - s.maximum[axis]).max(0.0);
+                off(0).powi(2) + off(1).powi(2) + (camera.position.y - s.plane_height).powi(2)
+            };
+            self.promoted_surfaces.iter()
+                .filter(|promoted| wake_visible.get(promoted.descriptor.index) == Some(&true))
+                .map(|promoted| promoted.descriptor.surface)
+                .filter(|s| camera.position.y > s.plane_height)
+                .min_by(|a, b| distance2(a).total_cmp(&distance2(b)))
+                .map(|s| s.plane_height)
+        }).flatten();
         let mut mirror = None;
+        let mut mirror_planar = None;
         for promoted in &self.promoted_surfaces {
             let index = promoted.descriptor.index;
             if index >= OCEAN_MAX_SURFACES {
                 continue;
             }
-            let extension = (self.sky_extend_enabled && sky_pvs_mask & (1 << index) != 0)
-                .then_some(self.sky_extend_regions[index])
-                .flatten();
+            let extension = self.sky_extend.region(index, sky_pvs_mask);
             if !Self::native_pool_visible(pvs[index], extension.is_some()) {
                 continue;
             }
-            let horizon = extension.is_some() && self.sky_infinite_enabled;
+            let horizon = extension.is_some() && self.sky_extend.infinite;
             let horizon_radius = if horizon {
                 (camera.far_distance() / OCEAN_UNITS_PER_METER * 1.05).max(1_000_000.0)
             } else {
@@ -689,9 +723,9 @@ impl OceanGpu {
             ];
             let start = self.masks.ranges[index][0] as usize * 2;
             let count = self.masks.ranges[index][1] as usize * 2;
-            let settings = lake_source_settings(self.settings.lake, &promoted.descriptor);
             // Amplitude is per pool after source hints; zero needs no relief mesh.
-            let flat = settings.amplitude <= 0.0;
+            let amplitude = pool_amplitude(&self.settings, &promoted.descriptor);
+            let flat = amplitude <= 0.0;
             let geometry_key = (
                 std::sync::Arc::as_ptr(&self.masks) as usize,
                 bounds.map(f32::to_bits),
@@ -714,7 +748,8 @@ impl OceanGpu {
                     .map(Vec::as_slice)
                     .filter(|edges| !edges.is_empty())
                     .unwrap_or(&rectangle);
-                let shore = shoreline(device, queue, bounds, edges);
+                let shore_pixels = shore_pixels(bounds, edges, SHORE_SIZE);
+                let shore = shoreline(device, queue, &shore_pixels);
                 let bindings = r.pipeline.bindings(
                     device,
                     &r.scene.color,
@@ -730,6 +765,9 @@ impl OceanGpu {
                     r.ripples.as_ref().map(|p| &p.view),
                     self.sky_admission.as_ref().map(|a| &a.0),
                     ninja_bind,
+                    self.room_lights.get(index).map(|room| &room.view),
+                    self.pool_environments[index].as_ref(),
+                    self.pool_cubemaps[index].as_ref().map(|cubemap| &cubemap.view),
                 );
                 use wgpu::util::DeviceExt;
                 let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -755,6 +793,7 @@ impl OceanGpu {
                     mesh,
                     first: 0,
                     shore,
+                    shore_pixels,
                     geometry_key,
                     horizon,
                     ready: false,
@@ -774,9 +813,17 @@ impl OceanGpu {
             );
             queue.write_buffer(&slot.bindings.camera, 0, bytemuck::bytes_of(&camera));
             // The mirror is traced for one plane: pools at another height keep their own color.
-            let mirrored = super::underwater_reflections() && camera_water_surface > crate::renderer::NO_WATER_SURFACE
+            let mirrored = reflections.underside() && reflections.mode != super::WaterReflections::MAP && camera_water_surface > crate::renderer::NO_WATER_SURFACE
                 && (camera_water_surface - surface.plane_height).abs() < 0.25 * OCEAN_UNITS_PER_METER;
-            if mirrored { mirror = Some(camera); }
+            // Above the water the same pass traces what the nearest pool's plane reflects.
+            let looked_up = reflected_plane.is_some_and(|plane| (plane - surface.plane_height).abs() < 0.25 * OCEAN_UNITS_PER_METER);
+            if mirrored || looked_up { mirror = Some(camera); }
+            if mirrored {
+                mirror_planar = super::planar_underside(planar.filter(|_| reflections.mode == super::WaterReflections::PLANAR),
+                    surface.plane_height, camera.position_time[1]);
+            }
+            let map_image = promoted.descriptor.environment
+                .filter(|_| reflections.mode == super::WaterReflections::MAP && self.pool_environments[index].is_some());
             let eye = [camera.position_time[0], camera.position_time[2]];
             let centre = if extension.is_some() {
                 eye
@@ -798,14 +845,16 @@ impl OceanGpu {
             let detail = slot.mesh.map.detail((distance / slot.mesh.scale) as f64);
             slot.first = detail.first;
             slot.count = slot.mesh.count(slot.first);
-            let mut uniforms = LakeUniforms::new(settings.direction.to_radians(), aerial.is_some());
+            let mut uniforms = LakeUniforms::new(aerial.is_some());
+            uniforms.wind = [drift[0], drift[1], 0.0, 0.0];
             uniforms.underwater = [
                 // Camera underwater: the Source $bottommaterial seen from below.
                 f32::from(camera_water_surface > crate::renderer::NO_WATER_SURFACE),
-                f32::from(mirrored),
+                f32::from(mirrored || map_image.is_some() && reflections.underside()),
                 (surface.plane_height - promoted.bottom).max(0.0) / OCEAN_UNITS_PER_METER,
                 f32::from(sky.is_some()), // Native sky irradiance available for synthetic water colors.
             ];
+            uniforms.room = self.room_lights.get(index).map_or([0.0; 4], |room| room.rect);
             uniforms.appearance[1] = 1.0; // Open-water material (reserved ABI slot).
             uniforms.frames = slot
                 .mesh
@@ -824,10 +873,10 @@ impl OceanGpu {
                 });
             uniforms.clipmap = [32.0, centre[0], centre[1], detail.morph];
             uniforms.deformation = [
-                settings.amplitude * 0.0254,
+                amplitude * 0.0254,
                 1.0,
                 detail.first as f32,
-                settings.speed,
+                wave_stretch(amplitude),
             ];
             uniforms.offset[3] = f32::from(horizon);
             if let Some(layer) = layers[index] {
@@ -838,38 +887,36 @@ impl OceanGpu {
                     layer as f32,
                 ];
             }
-            uniforms.deep_color = [
-                settings.deep_color[0],
-                settings.deep_color[1],
-                settings.deep_color[2],
-                0.0,
-            ];
-            uniforms.transmission = [0.0, settings.cheap_refraction, 0.0, settings.opaque_depth * 0.3048];
-            uniforms.reflection[1] = settings.reflection_mode as f32;
-            if settings.source_hints {
+            // Tidewater's water: the same colors, clarity and source hints.
+            let (absorption, scattering) = super::tidewater::pool_medium(&self.settings, &promoted.descriptor);
+            uniforms.fresh_absorption = [absorption[0], absorption[1], absorption[2], 0.0];
+            uniforms.fresh_backscatter = [scattering[0], scattering[1], scattering[2], 0.0];
+            // HL2's $refractamount.
+            uniforms.transmission = [0.0, 0.026, 0.0, 0.0];
+            uniforms.reflection[1] = if looked_up { 3.0 } else { f32::from(reflections.mode) };
+            if self.settings.tidewater.source_hints {
                 if let Some(roughness) = promoted.descriptor.roughness.filter(|v| v.is_finite()) {
                     uniforms.appearance[0] = roughness.clamp(0.08, 1.0);
                 }
-                if let Some(degrees) = promoted.descriptor.swell_direction.filter(|v| v.is_finite()) {
-                    // Godot reports angle about -Z, Lake's wind uses +Z.
-                    // Steer both the vertex relief field and the Source normals.
-                    let radians = -degrees.to_radians();
-                    uniforms.wind[0] = radians.cos();
-                    uniforms.wind[1] = radians.sin();
-                    uniforms.wind[3] = 1.0; // Normal-map orientation is opt-in.
+            }
+            if reflections.mode == super::WaterReflections::MAP {
+                uniforms.reflection = map_image.map_or([-1.0, 0.0, 0.0, 0.0], |image| [-1.0, 4.0, image.scale[0], image.scale[1]]);
+            }
+            if reflections.off() {
+                uniforms.reflection = [-1.0, -1.0, 0.0, 0.0];
+            }
+            if reflections.mode == super::WaterReflections::CUBEMAP {
+                uniforms.reflection = [-1.0, 0.0, 0.0, 0.0];
+                if let Some(cubemap) = &self.pool_cubemaps[index] {
+                    uniforms.reflection[1] = 5.0;
+                    uniforms.cubemap = cubemap.shader_boxes(surface.plane_height);
                 }
             }
-            // w gates the world reflection (SSR/planar); 0 leaves the sky only.
-            uniforms.tint = [1.0, 1.0, 1.0, settings.reflections];
-            if settings.reflection_mode == 2 {
-                if let Some((_, _, planes)) = planar {
-                    if let Some(slot) = planes.iter().position(|plane| {
-                        plane.is_some_and(|p| {
-                            p[1].abs() > 0.99 && (p[1] * surface.plane_height + p[3]).abs() < 0.5
-                        })
-                    }) {
-                        uniforms.reflection[0] = slot as f32;
-                    }
+            // w: how much of the scene (SSR/planar) replaces the sky; 0 leaves the sky only.
+            uniforms.tint = [1.0, 1.0, 1.0, reflections.strength];
+            if reflections.mode == super::WaterReflections::PLANAR {
+                if let Some(slot) = planar.and_then(|(_, _, planes, _)| super::planar_slot(planes, surface.plane_height)) {
+                    uniforms.reflection[0] = slot as f32;
                 }
             }
             uniforms.mask = [
@@ -879,6 +926,11 @@ impl OceanGpu {
                 OCEAN_UNITS_PER_METER / (bounds[3] - bounds[1]).max(0.001),
             ];
             queue.write_buffer(&slot.bindings.uniforms, 0, bytemuck::bytes_of(&uniforms));
+            if eye_pool == Some(index) {
+                let height = relief_at(&uniforms, &slot.shore_pixels, eye, camera.position_time[1]) * OCEAN_UNITS_PER_METER;
+                r.eye_sample = Some(super::eye_wave::EyeWaveSample { slot: index, adapter: height, naive: height, native: Some(height),
+                    eye_xz: at, time: self.elapsed });
+            }
             // The coarse mesh is clipped to the exact footprint, including holes.
             let mut boundary = slot.boundary;
             boundary.sky_plane[0] = promoted.descriptor.surface.plane_height;
@@ -896,7 +948,7 @@ impl OceanGpu {
             queue.write_buffer(&slot.bindings.boundary, 0, bytemuck::bytes_of(&boundary));
             slot.ready = true;
         }
-        if let Some(target) = r.scene.mirror.as_mut() { target.prepare(queue, mirror.as_ref()); }
+        if let Some(target) = r.scene.mirror.as_mut() { target.prepare(device, queue, mirror.as_ref(), sides, mirror_planar); }
     }
 }
 
@@ -905,41 +957,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_hints_remap_each_pool_without_changing_saved_global_lake_settings() {
-        let global = LakeSettings::default();
-        let mut red = super::super::appearance::tests::pool(0, 0.8);
-        red.color = [0.9, 0.1, 0.15];
-        red.source_deformation = Some(12.0);
-        red.source_alpha = Some(0.25);
-        red.roughness = Some(0.7);
-        red.swell_direction = Some(90.0);
-        let adapted = lake_source_settings(global, &red);
-        assert!(adapted.water_color[0] > adapted.water_color[1]);
-        assert!(adapted.deep_color[0] > adapted.deep_color[1]);
-        assert!(adapted.amplitude > global.amplitude);
-        assert_eq!(adapted.reflection_mode, global.reflection_mode);
-        assert_eq!(adapted.reflections, global.reflections);
-        assert_eq!(global, LakeSettings::default(), "do not rewrite global sliders");
-        let mut picked = global;
-        picked.deep_color = [0.0, 0.45, 0.45];
-        assert_eq!(lake_source_settings(picked, &red).deep_color, picked.deep_color,
-            "a Water color the user picked is not recolored by the source hue");
+    fn pool_ripples_follow_wave_height_and_source_hints() {
+        let mut settings = super::super::OceanSettings::default();
+        assert!((settings.lake_amplitude() - DEFAULT_AMPLITUDE).abs() < 1e-4);
+        let mut wavy = super::super::appearance::tests::pool(0, 0.8);
+        wavy.source_deformation = Some(12.0);
+        assert!(pool_amplitude(&settings, &wavy) > settings.lake_amplitude());
+        settings.tidewater.source_hints = false;
+        assert_eq!(pool_amplitude(&settings, &wavy), settings.lake_amplitude());
+        settings.lake.wave_height = 9.0;
+        assert_eq!(settings.lake_amplitude(), MAX_AMPLITUDE);
+        settings.lake.wave_height = 0.0;
+        assert_eq!(pool_amplitude(&settings, &wavy), 0.0);
+    }
 
-        let mut disabled = global;
-        disabled.source_hints = false;
-        assert_eq!(lake_source_settings(disabled, &red), disabled, "A/B off means zero source changes");
-
-        let mut white = super::super::appearance::tests::pool(1, 0.0);
-        white.color = [1.0, 1.0, 1.0];
-        let neutral = lake_source_settings(global, &white);
-        assert_eq!(neutral.water_color, global.water_color, "uncolored fallback textures are not pigment");
-        assert_eq!(neutral.deep_color, global.deep_color);
-
-        let mut frozen = global;
-        frozen.amplitude = 0.0;
-        frozen.speed = 0.0;
-        assert_eq!(lake_source_settings(frozen, &red).amplitude, 0.0);
-        assert_eq!(lake_source_settings(frozen, &red).speed, 0.0);
+    #[test]
+    fn lake_surface_follows_the_wind_without_jumping_when_it_changes() {
+        let east = super::super::AtmosphericWind::default();
+        let mut drift = WindDrift::default();
+        let start = drift.at(east, 100.0);
+        assert!((start[0] - 100.0).abs() < 1e-3 && start[1].abs() < 1e-3);
+        let turned = super::super::AtmosphericWind { direction: 90.0, speed: 405.0, ..east };
+        let same = drift.at(turned, 100.0);
+        assert!((same[0] - start[0]).abs() < 1e-3 && (same[1] - start[1]).abs() < 1e-3, "{same:?}");
+        let later = drift.at(turned, 101.0);
+        assert!((later[0] - start[0]).abs() < 1e-3 && (later[1] - start[1] - 1.0).abs() < 1e-3, "{later:?}");
+        let calm = super::super::AtmosphericWind { speed: 0.0, ..east };
+        assert_eq!(drift.at(calm, 101.0), drift.at(calm, 500.0), "no wind, still water");
     }
 
     #[test]
@@ -1021,11 +1065,10 @@ mod tests {
     }
 }
 impl OceanGpu {
-    /// Settings of the pool the eye is in, with that pool's source hints: the
-    /// color and fog distance its surface shows from above. `water_surface` is the
-    /// renderer's `camera_water_surface`. Water without a promoted pool (an
-    /// authored ocean box) keeps the shared lake color.
-    pub fn lake_at(&self, eye: glam::Vec3, water_surface: f32) -> LakeSettings {
+    /// The pool the eye is in, whose source hints color the water around it. `water_surface`
+    /// is the renderer's `camera_water_surface`. None: water without a promoted pool (an
+    /// authored ocean box).
+    pub fn lake_at(&self, eye: glam::Vec3, water_surface: f32) -> Option<&super::appearance::PromotedOcean> {
         let at = [eye.x, eye.z];
         self.promoted_surfaces.iter()
             .filter_map(|promoted| {
@@ -1033,14 +1076,18 @@ impl OceanGpu {
                 if index >= OCEAN_MAX_SURFACES { return None; }
                 let inside = (0..2).all(|axis| at[axis] >= s.minimum[axis] && at[axis] <= s.maximum[axis])
                     && self.masks.contains(index, at);
-                let extended = self.sky_extend_enabled
-                    && self.sky_extend_regions[index].is_some_and(|region| region.contains(at));
+                let extended = self.sky_extend.region(index, super::OceanSlotMask::MAX).is_some_and(|region| region.contains(at));
                 // The plane first: another pool may lie above or below this one.
                 let offset = (s.plane_height - water_surface).abs();
                 (inside || extended).then_some((promoted, offset >= 0.75, !inside, offset))
             })
             .min_by(|a, b| (a.1, a.2).cmp(&(b.1, b.2)).then(a.3.total_cmp(&b.3)))
-            .map_or(self.settings.lake, |(promoted, ..)| lake_source_settings(self.settings.lake, &promoted.descriptor))
+            .map(|(promoted, ..)| &promoted.descriptor)
+    }
+
+    /// The relief over the eye in pool `slot`, as the ocean's eye wave.
+    pub(super) fn lake_eye_sample(&self, slot: usize) -> Option<super::eye_wave::EyeWaveSample> {
+        self.lakes.as_ref()?.eye_sample.filter(|sample| sample.slot == slot)
     }
 
     /// The lakes' scene copy, for the view from below (`water_medium`).

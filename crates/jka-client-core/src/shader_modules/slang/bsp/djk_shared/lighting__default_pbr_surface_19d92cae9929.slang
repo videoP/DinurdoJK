@@ -134,10 +134,15 @@ StaticPbrLighting result = (StaticPbrLighting)0;
 }
 
 
+#include "bsp_micro_shadow.slang"
+
 StaticPbrLighting evaluate_baked_pbr_value(StaticPbrLighting initial, PbrSurface surface, float3 l, float3 lightmap_color, float deluxe_specular_scale, bool enable_specular, bool legacy) {
 var result = initial;
     let factors = rend2_baked_light_factors(max(dot(surface.geometric_n, l), 0.0), max(dot(surface.n, l), 0.0));
-    result.diffuse_factor = float3(factors.z * (1.0 - surface.metallic) * lerp(1.0, surface.ao, factors.y));
+    // Only the directional part: the ambient share (factors.y) has its own AO.
+    let micro = bsp_micro_shadow(surface.ao, surface.n, l);
+    let diffuse_light = factors.z - (factors.z - factors.y) * (1.0 - micro);
+    result.diffuse_factor = float3(diffuse_light * (1.0 - surface.metallic) * lerp(1.0, surface.ao, factors.y));
     result.ibl_radiance = lightmap_color * (factors.x * 3.14159265359 + factors.y * surface.ao);
 
     if ((enable_specular && deluxe_specular_scale > 0.0)) {
@@ -151,7 +156,7 @@ var result = initial;
             let lobe = rend2_baked_specular_lobe(surface.roughness, max(dot(n, h), 0.0), ndotv, ndotl);
             let f = fresnel_schlick(max(dot(h, v), 0.0), djk_select(surface.f0, surface.baked_f0, legacy));
             let radiance = djk_select(lightmap_color, legacy_rgb_encode(lightmap_color), legacy);
-            result.specular = f * radiance * factors.x * lobe * deluxe_specular_scale;
+            result.specular = f * radiance * factors.x * lobe * deluxe_specular_scale * micro;
         }
     }
     return result;

@@ -39,7 +39,7 @@ use crate::renderer::{
     TextureFilter, UiSnapshot, Vec3, VsyncMode, WeatherSystem, Window, WorldPipelineReuseCatalog, FALLBACK_SUN_COLOR,
     FALLBACK_SUN_DIRECTION, FALLBACK_SUN_INTENSITY, LOCAL_SHADOW_MAP_SIZE,
     MAX_CLOUD_FOREGROUND_BLADES, NO_WATER_SURFACE, PBR_PROFILE_MATERIALS,
-    PBR_PROFILE_PARALLAX_OCCLUSION, PLANAR_REFLECTION_SLOTS, SCREEN_FX_BUFFER_BYTES,
+    PLANAR_REFLECTION_SLOTS, SCREEN_FX_BUFFER_BYTES,
     SHADOW_CASTER_CULL, UI_BUFFER_BYTES, UI_DYNAMIC_BUFFER_BYTES, UI_TRANSIENT_BUFFER_BYTES,
 };
 use crate::ui::GlowMode;
@@ -93,6 +93,7 @@ fn initial_camera_uniform(render_flags: [u32; 4]) -> CameraUniform {
         previous_unjittered_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
         jump_shade: [0.0; 4],
         foliage_wind: [0.0; 4],
+        world_features: [0; 4],
     }
 }
 
@@ -668,6 +669,7 @@ impl Renderer {
             false,
             false,
             false,
+            1,
             false,
             false,
             false,
@@ -918,6 +920,9 @@ impl Renderer {
         // Weather snow melt mask (weather/melt.rs).
         shadow_receiver_layout_entries.push(texture_entry_stages(37, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT));
         shadow_receiver_layout_entries.push(texture_entry_stages(38, wgpu::ShaderStages::FRAGMENT));
+        shadow_receiver_layout_entries.push(texture_entry_stages(41, wgpu::ShaderStages::FRAGMENT));
+        // Promoted seabed (seabed.slang).
+        shadow_receiver_layout_entries.extend(super::lighting::seabed::SeabedBinding::layout_entries(42));
         let shadow_receiver_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("JKA cascaded-shadow receiver layout"),
             entries: &shadow_receiver_layout_entries,
@@ -1054,7 +1059,7 @@ impl Renderer {
             contents: bytemuck::bytes_of(&PbrSettings {
                 values: [
                     u32::from(PBR_PROFILE_MATERIALS),
-                    u32::from(PBR_PROFILE_PARALLAX_OCCLUSION),
+                    0,
                     40,
                     0,
                 ],
@@ -2384,6 +2389,9 @@ impl Renderer {
             source_water_normal: None,
             water_medium: None,
             water_medium_failed: None,
+            lens_drain: Default::default(),
+            air_haze: Default::default(),
+            map_water: Vec::new(),
             camera_medium: None,
             detail_texture,
             detail_texture_auto,
@@ -2433,6 +2441,9 @@ impl Renderer {
             eye_wave_log: Default::default(),
             ocean_enabled: false,
             marine_fish: Default::default(),
+            life_shadows: Default::default(),
+            thunderstorm: Default::default(),
+            tornado: Default::default(),
             ocean_sky_extend: true,
             ocean_sky_infinite: true,
             ocean_extension_mask: 0,
@@ -2640,6 +2651,8 @@ impl Renderer {
             halation_enabled: false,
             ssao_enabled: false,
             ao_fields_enabled: false,
+            ao_models: crate::ui::AoModels::Full,
+            ao_half_res: true,
             ao_fields: super::ao_fields::AoFields::new(base),
             capsule_shadow_mode: 0,
             character_shadow_cameras: None,
@@ -2651,9 +2664,8 @@ impl Renderer {
             capsule_shadow_direct_strength: 1.25,
             capsule_shadows,
             static_bsp_ao_enabled: false,
-            static_bsp_ao_texel: 4,
+            static_bsp_ao_texel: 1,
             static_bsp_ao_samples: 32,
-            static_bsp_ao_strength: 100,
             static_bsp_ao_range: 100,
             static_bsp_ao_current_cell: false,
             static_ao_pending: None,
@@ -2895,6 +2907,8 @@ impl Renderer {
             settings_batch_open: false,
             variant_activation_pending: false,
             world_variant_pending: None,
+            world_variant_ready: None,
+            ubershader_pending: None,
             pbr_enabled: true,
             material_map_debug: 0,
             pbr_cubemaps: true,
@@ -2902,6 +2916,7 @@ impl Renderer {
             hmm_fade: [256.0, 192.0],
             deluxe_mapping_enabled: true,
             deluxe_specular: 1.0,
+            micro_shadows: 0.0,
             bc_compression_supported,
             cascaded_shadows_enabled: false,
             cascaded_shadow_mode: DynamicShadowsMode::Off,
@@ -2924,6 +2939,7 @@ impl Renderer {
             taa_frame_index: 0,
             ssao_history_valid: false,
             ssao_history_read_index: 0,
+            ssao_frame_index: 0,
             ssr_history_valid: false,
             ssr_history_read_index: 0,
             ssr_frame_index: 0,
@@ -2956,6 +2972,7 @@ impl Renderer {
             cull_debug_shader,
             cull_debug_pipeline,
             ground_occluders: Default::default(),
+            hiz_occluders: Default::default(),
             cluster_compute_layout,
             cluster_compute_pipeline,
             lighting_layout,

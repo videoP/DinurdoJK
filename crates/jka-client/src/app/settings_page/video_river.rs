@@ -132,6 +132,20 @@ impl App {
     }
 
     pub(super) fn river_rows(&self, rows: &mut Rows) -> (String, String) {
+        rows.section("Map rivers");
+        rows.choice(act(|app, value| if let Value::Index(k) = value {
+                let _ = app.set_console_cvar("r_riverPromotion", &k.to_string());
+            }),
+            "River promotion", "Turn the map's own rivers into simulated ones. Preview keeps the map's water visible. Needs a map reload.",
+            "r_riverPromotion", &["Off", "Replace", "Preview"], usize::from(crate::scene::river_promotion::mode()));
+        rows.cvar_slider("River flow",
+            "How hard the map's rivers flow. Applies at once, but a long river takes a minute to reach full speed.",
+            "r_riverPromotionFlow", crate::river_runtime::promotion_flow(), 0.0, crate::river_runtime::PROMOTION_FLOW_MAX, 0.5);
+        rows.switch(act(|app, value| if let Value::Bool(on) = value {
+                let _ = app.set_console_cvar("r_riverPromotionDebug", if on { "1" } else { "0" });
+            }),
+            "Show sources and drains", "Blue river, orange rejected river, gray other water, green source, red drain. The console lists positions and reasons.",
+            "r_riverPromotionDebug", self.river_promotion_debug);
         self.river_target_rows(rows);
         self.river_drain_rows(rows);
         // Water appearance does not apply to lava/slime, which use their own material.
@@ -390,16 +404,9 @@ impl App {
             rows.set_default(Some(Value::Color(default)));
         };
 
-        rows.section("Underwater");
-        self.underwater_effects_rows(rows);
-        if self.video.ocean_settings.underwater_effects != crate::ocean::water_medium::VANILLA {
-            self.tidewater_medium_rows(rows);
-        }
+        self.underwater_rows(rows, super::video_ocean::Water::River);
         river!("Lava and slime visibility", "How far you see inside river lava and slime, in map units: an eighth of this.", [underwater_visibility], 1.0, 65536.0, 1.0);
         river!("Lava and slime darkening depth", "How deep light reaches inside river lava and slime, in map units: an eighth of this. Larger values darken more slowly.", [underwater_darkening], 1.0, 65536.0, 1.0);
-        rows.cvar_switch("Underwater reflections",
-            "Surface mirrors the submerged scene from below. Screen traced, fully outside Snell's window; off shows the water's own color there and skips the trace. Shared with oceans and lakes; all rivers, live, this session.",
-            "r_underwaterReflections", crate::ocean::underwater_reflections());
 
         rows.section("Water material");
         rows.note(if self.river_editor.selected.is_some() {

@@ -19,6 +19,7 @@ pub mod water_query;
 use super::{OceanGpu, OceanPvsTileMask, OCEAN_MAX_SURFACES, OCEAN_UNITS_PER_METER};
 use blue_water_gpu::{
     map_environment::MapEnvironment,
+    original_surface::SurfaceCamera,
     scene_copy::{SceneCopy, SceneCopyPipelines},
     sky_environment::{CelestialLight, EnvironmentUniforms},
 };
@@ -49,6 +50,13 @@ const fn soften(color: [f32; 3]) -> [f32; 3] {
     [peak - (peak - r) * COLOR_SATURATION, peak - (peak - g) * COLOR_SATURATION, peak - (peak - b) * COLOR_SATURATION]
 }
 
+/// Scattering and crest follow the water color: each keeps its default's ratio to it.
+fn follow_water(water: [f32; 3], at_default: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| if water[i] == DEFAULT_WATER_COLOR[i] { at_default[i] } else {
+        (water[i] * at_default[i] / DEFAULT_WATER_COLOR[i]).min(1.0)
+    })
+}
+
 /// The same optical coefficients feed every Frame and the CPU depth cutoff.
 fn optical_coefficients(clarity: f32, water_color: [f32; 3], scattering_color: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let k = 1.0 / f64::from(clarity).max(0.2);
@@ -68,25 +76,25 @@ fn optical_coefficients(clarity: f32, water_color: [f32; 3], scattering_color: [
     (absorption, scattering)
 }
 
+/// `medium` of one promoted pool, with its source hints (lakes).
+pub fn pool_medium(ocean: &super::OceanSettings, source: &super::appearance::PromotedOcean) -> ([f32; 3], [f32; 3]) {
+    let colors = pool_colors(ocean, source);
+    optical_coefficients(clarity(ocean), colors.water, colors.scattering)
+}
+
 /// Absorption and scattering per metre of the player's Tidewater settings, for the river's Tidewater underwater view.
 pub fn medium(ocean: &super::OceanSettings) -> ([f32; 3], [f32; 3]) {
-    optical_coefficients(clarity(ocean), ocean.tidewater.water_color, ocean.tidewater.scattering_color)
+    optical_coefficients(clarity(ocean), ocean.tidewater.water_color, ocean.tidewater.scattering_color())
 }
 
 /// Least-extinguished channel per metre, matching the active optical uniforms.
 pub fn min_extinction(ocean: &super::OceanSettings) -> f32 {
-    let (absorption, scattering) = optical_coefficients(clarity(ocean), ocean.tidewater.water_color, ocean.tidewater.scattering_color);
-    (0..3).map(|i| absorption[i] + scattering[i]).fold(f32::INFINITY, f32::min)
+    least_extinction(medium(ocean))
 }
 
-/// Least extinction per metre of the bed seen through the surface from above.
-/// Tidewater lighting: `min_extinction`. Ponlai sea lighting: the bed fades as
-/// exp(-kappa * duFloor * path) (WaterMaterial `floorSeen`), kappa >= SIG_A + BB
-/// (blue: 0.040 + 0.0046), duFloor >= 1.04, independent of the clarity.
-pub fn bed_extinction(ocean: &super::OceanSettings) -> f32 {
-    const PONLAI_FLOOR_MIN: f32 = (0.040 + 0.0046) * 1.04;
-    let tidewater = min_extinction(ocean);
-    if ocean.tidewater.ponlai_sea { tidewater.min(PONLAI_FLOOR_MIN) } else { tidewater }
+/// Least-extinguished channel of one absorption and scattering pair.
+pub fn least_extinction((absorption, scattering): ([f32; 3], [f32; 3])) -> f32 {
+    (0..3).map(|i| absorption[i] + scattering[i]).fold(f32::INFINITY, f32::min)
 }
 
 /// Tidewater clarity resolved from the shared transparency control.
@@ -114,23 +122,27 @@ pub struct TidewaterSettings {
     pub shore_full_sea: bool,
     pub fetch: f32,
     pub whitecaps: f32,
-    /// r_tidewaterSlicks: calm streaks, the wind-aligned lanes of damped ripples (slicks and
-    /// the smooth part of windrows). 0 off (TW_SLICKS compiled out), 1 = upstream.
+    /// r_tidewaterSlicks: calm streaks, the wind-aligned lanes of damped ripples.
+    /// 0 off (TW_SLICKS compiled out), 1 = upstream.
     pub slicks: f32,
+    /// r_tidewaterWindFoam: long lines of foam drawn by the wind. 0 off (TW_WIND_FOAM compiled out).
+    pub wind_foam: f32,
+    /// r_tidewaterWindFoamAngle: degrees between those lines and the wind.
+    pub wind_foam_angle: f32,
+    /// r_tidewaterSpray: amount of sea spray, drops and mist, 0 off (`wind_spray`).
+    pub spray: f32,
     pub map_authoring: bool,
     /// Use promoted JKA shader hue for default color pickers, per pool.
     pub source_hints: bool,
     /// r_tidewaterAB diagnostic bits (0 = everything on): 1 caustic / light-map
     /// producers off, 2 horizon extension off, 4 seabed refraction trace off,
-    /// 8 waterline post off, 16 unused, 32 no
-    /// shafts, 64 no marine snow; 128 / 256 reserved (WP14 haze, droplets).
+    /// 8 waterline off (every water), 16 caustics unsorted in high waves (`AB_PLAIN_CAUSTICS`), 32 no shafts,
+    /// 64 no marine snow, 128 no haze, 256 no lens droplets (every water).
     pub ab: u16,
     pub lod_range_factor: f32,
     /// r_tidewaterLodWaveHeight: coarser mesh for lower waves (`Cdlod::set_lod`).
     pub lod_wave_height: bool,
     pub water_color: [f32; 3],
-    pub scattering_color: [f32; 3],
-    pub crest_color: [f32; 3],
     /// Strength of underwater sun shafts (0 disables their pass, 1 = upstream).
     pub shafts_strength: f32,
     /// r_tidewaterMurk: drifting haze under water, 0 even.
@@ -143,11 +155,13 @@ pub struct TidewaterSettings {
     pub shimmer: f32,
     /// Feet from the eye where the shimmer is full; clear in the nearer half. 0 = everywhere.
     pub shimmer_distance: f32,
-    /// r_tidewaterDistortion: how far the waves bend what is above them, seen from below; 0 off.
-    pub distortion: f32,
-    /// r_tidewaterPonlaiSea: shade the Tidewater surface with Ponlai's Water.ts lighting
-    /// (reflection lobe, horizon band, Beckmann glint, Lee et al. water body).
-    pub ponlai_sea: bool,
+    /// r_tidewaterPonlaiReflection: Ponlai's sea reflection (Water.ts) in place of Tidewater's: the
+    /// mean over the unresolved slopes and the darkened horizon band.
+    pub ponlai_reflection: bool,
+    /// r_tidewaterPonlaiHaze: the Ponlai sky's own haze over the sea.
+    pub ponlai_haze: bool,
+    /// r_tidewaterPonlaiGlint: Ponlai's sun and moon glint.
+    pub ponlai_glint: bool,
     /// Marine snow particle count relative to the new 6000-instance default.
     pub snow_density: f32,
     /// Marine snow tint (linear RGB; upstream MarineSnow.js albedo 0.9 1 0.95).
@@ -180,17 +194,17 @@ pub struct TidewaterSettings {
     /// r_tidewaterFrozenFloeScale: pancake floe size over the GLSL Studies
     /// original (0.3-1.6 m floes in a 6 m tile at 1).
     pub floe_scale: f32,
-    /// r_tidewaterNinjaWake: the shared Fluid Ninja wake (waves and foam of players, NPCs,
-    /// movers and shots) in a 50 m window around the camera. Needs cg_waterwake != 0.
-    pub ninja_wake: bool,
     /// r_tidewaterNinjaWakeHeight: how far that wake raises the mesh, over the Lake material's own.
     /// 0 leaves the mesh alone.
     pub ninja_wake_height: f32,
 }
 
 impl TidewaterSettings {
+    pub fn scattering_color(&self) -> [f32; 3] { follow_water(self.water_color, DEFAULT_SCATTERING_COLOR) }
+    pub fn crest_color(&self) -> [f32; 3] { follow_water(self.water_color, DEFAULT_CREST_COLOR) }
+
     /// The slush cover hides the wake, so a frozen sea does not run it.
-    pub(super) fn ninja_wake_on(&self) -> bool { self.ninja_wake && self.frozen <= 0.0 }
+    pub(super) fn ninja_wake_on(&self) -> bool { self.frozen <= 0.0 }
 }
 
 /// Share of the light reaching the water under a full slush cover
@@ -209,6 +223,8 @@ pub const AB_NO_LIGHTING: u16 = 1;
 pub const AB_NO_HORIZON: u16 = 2;
 pub const AB_NO_SEABED: u16 = 4;
 pub const AB_NO_WATERLINE: u16 = 8;
+/// The Tidewater ocean's air haze (`air_haze`).
+pub const AB_NO_HAZE: u16 = 128;
 pub const AB_NO_SNOW: u16 = 64;
 pub const AB_NO_LENS: u16 = 256;
 /// The 4 m caustics as upstream draws them, without the sort (`LightingResources::encode`).
@@ -228,10 +244,9 @@ pub const AB_SHORE_FULL_EXIT: u16 = 32768;
 
 impl Default for TidewaterSettings {
     fn default() -> Self {
-        Self { shore_break: true, shore_strength: 1.0, shore_full_sea: false, fetch: 120.0, whitecaps: 0.5, slicks: 0.3, map_authoring: true, source_hints: true, ab: 0, lod_range_factor: 2.5, lod_wave_height: true,
-            water_color: DEFAULT_WATER_COLOR, scattering_color: DEFAULT_SCATTERING_COLOR,
-            crest_color: DEFAULT_CREST_COLOR, shafts_strength: 0.5, murk: 1.0, depth_darkening: 1.0, shimmer: 1.0, shimmer_distance: 30.0, distortion: 1.0, ponlai_sea: false, snow_density: 1.0, snow_color: DEFAULT_SNOW_COLOR,
-            dive_lamp: 1.0, dive_lamp_color: [1.0, 0.77, 0.58], dive_lamp_range: 8.0, dive_lamp_cone: 32.5, saber_light_range: 1.0, underwater_tonemap: 1.0, break_detail: 1, fft_rate: 48.0, frozen: 0.0, floe_scale: 3.0, ninja_wake: true, ninja_wake_height: 4.0 }
+        Self { shore_break: true, shore_strength: 1.0, shore_full_sea: false, fetch: 120.0, whitecaps: 0.5, slicks: 0.3, wind_foam: 1.0, wind_foam_angle: 90.0, spray: 1.0, map_authoring: true, source_hints: true, ab: 0, lod_range_factor: 2.5, lod_wave_height: true,
+            water_color: DEFAULT_WATER_COLOR, shafts_strength: 0.5, murk: 1.0, depth_darkening: 1.0, shimmer: 1.0, shimmer_distance: 30.0, ponlai_reflection: false, ponlai_haze: false, ponlai_glint: false, snow_density: 1.0, snow_color: DEFAULT_SNOW_COLOR,
+            dive_lamp: 1.0, dive_lamp_color: [1.0, 0.77, 0.58], dive_lamp_range: 8.0, dive_lamp_cone: 32.5, saber_light_range: 1.0, underwater_tonemap: 1.0, break_detail: 1, fft_rate: 48.0, frozen: 0.0, floe_scale: 3.0, ninja_wake_height: 4.0 }
     }
 }
 
@@ -248,10 +263,10 @@ struct PoolColors {
 fn pool_colors(shared: &super::OceanSettings, source: &super::appearance::PromotedOcean) -> PoolColors {
     let t = shared.tidewater;
     let mut colors = PoolColors {
-        water: t.water_color, scattering: t.scattering_color,
-        crest: t.crest_color,
+        water: t.water_color, scattering: t.scattering_color(), crest: t.crest_color(),
     };
-    if !t.source_hints { return colors; }
+    // A custom water color overrides the source cue.
+    if !t.source_hints || t.water_color != DEFAULT_WATER_COLOR { return colors; }
     let rgb = source.color;
     let peak = rgb.iter().copied().fold(0.0f32, f32::max);
     let low = rgb.iter().copied().fold(1.0f32, f32::min);
@@ -269,11 +284,9 @@ fn pool_colors(shared: &super::OceanSettings, source: &super::appearance::Promot
         let intensity = reference.iter().copied().fold(0.0f32, f32::max);
         hue.map(|c| c * intensity)
     };
-    // Explicit picker overrides win independently. Resetting a picker to
-    // its default re-enables its per-source cue, as for Lake's fog color.
-    if colors.water == DEFAULT_WATER_COLOR { colors.water = soften(recolor(DEFAULT_WATER_COLOR)); }
-    if colors.scattering == DEFAULT_SCATTERING_COLOR { colors.scattering = recolor(DEFAULT_SCATTERING_COLOR); }
-    if colors.crest == DEFAULT_CREST_COLOR { colors.crest = soften(recolor(DEFAULT_CREST_COLOR)); }
+    colors.water = soften(recolor(DEFAULT_WATER_COLOR));
+    colors.scattering = recolor(DEFAULT_SCATTERING_COLOR);
+    colors.crest = soften(recolor(DEFAULT_CREST_COLOR));
     colors
 }
 
@@ -325,16 +338,16 @@ impl TidewaterSettings {
         self.fetch = finite(self.fetch, d.fetch, 5.0, 2000.0);
         self.whitecaps = finite(self.whitecaps, d.whitecaps, 0.0, 1.0);
         self.slicks = finite(self.slicks, d.slicks, 0.0, 1.0);
+        self.wind_foam = finite(self.wind_foam, d.wind_foam, 0.0, 2.0);
+        self.wind_foam_angle = finite(self.wind_foam_angle, d.wind_foam_angle, 0.0, 90.0);
+        self.spray = finite(self.spray, d.spray, 0.0, 2.0);
         self.shore_strength = finite(self.shore_strength, d.shore_strength, 0.0, 3.0);
         self.lod_range_factor = finite(self.lod_range_factor, d.lod_range_factor, 1.0, 2.5);
         self.water_color = std::array::from_fn(|i| finite(self.water_color[i], d.water_color[i], 0.0, 1.0));
-        self.scattering_color = std::array::from_fn(|i| finite(self.scattering_color[i], d.scattering_color[i], 0.0, 1.0));
-        self.crest_color = std::array::from_fn(|i| finite(self.crest_color[i], d.crest_color[i], 0.0, 1.0));
         self.shafts_strength = finite(self.shafts_strength, d.shafts_strength, 0.0, 3.0);
         self.murk = finite(self.murk, d.murk, 0.0, 2.0);
         self.depth_darkening = finite(self.depth_darkening, d.depth_darkening, 0.0, 2.0);
         self.shimmer = finite(self.shimmer, d.shimmer, 0.0, 2.5);
-        self.distortion = finite(self.distortion, d.distortion, 0.0, 3.0);
         self.shimmer_distance = finite(self.shimmer_distance, d.shimmer_distance, 0.0, 300.0);
         self.snow_density = finite(self.snow_density, d.snow_density, 0.0, 4.0);
         self.snow_color = std::array::from_fn(|i| finite(self.snow_color[i], d.snow_color[i], 0.0, 1.0));
@@ -351,7 +364,7 @@ impl TidewaterSettings {
         self
     }
 
-    fn reference_waves() -> &'static super::BlueWaterWaves {
+    pub(super) fn reference_waves() -> &'static super::BlueWaterWaves {
         static REFERENCE: std::sync::OnceLock<super::BlueWaterWaves> = std::sync::OnceLock::new();
         REFERENCE.get_or_init(super::BlueWaterWaves::default)
     }
@@ -384,9 +397,29 @@ impl TidewaterSettings {
         }).unwrap_or(usize::MAX)
     }
 
+    /// The local wind sea's wind (m/s) under the shared atmospheric wind.
+    fn local_wind(wind: super::AtmosphericWind) -> f32 {
+        (wind.speed / OCEAN_UNITS_PER_METER).clamp(0.5, 30.0)
+    }
+
+    /// Wind speed (m/s) summed over the sea's wave spectra, the local wind sea and the
+    /// swell: GodotOceanWaves main.gd `total_wind_speed`, which mixes the open-sea audio.
+    fn total_wind_speed(wind: super::AtmosphericWind) -> f32 {
+        Self::local_wind(wind) + spectrum::WaveSystem::swell_default().wind_speed as f32
+    }
+
+    /// Wind speeds (m/s) the open sea's ocean and wind loops follow. Upstream's waves grow only with
+    /// its wind; ours have their own height, so the ocean loop also hears the wind that would raise
+    /// them: a fully developed sea's, height = 0.22 U^2 / g (Pierson-Moskowitz).
+    pub fn open_sea_winds(&self, ocean: &super::OceanSettings, wind: super::AtmosphericWind) -> [f32; 2] {
+        let total = Self::total_wind_speed(wind);
+        let height = Self::reference_waves().height * self.resolved(ocean).wave_scale() as f32;
+        [total.max((height * 9.81 / 0.22).max(0.0).sqrt()), total]
+    }
+
     fn resolved(&self, ocean: &super::OceanSettings) -> ResolvedTidewaterSettings {
         let reference = Self::reference_waves();
-        let wind = (ocean.wind.speed / OCEAN_UNITS_PER_METER).clamp(0.5, 30.0);
+        let wind = Self::local_wind(ocean.wind);
         // Same JKA-to-renderer heading conversion as hybrid_swell_uniform and
         // the shared render wind: renderer Z is negative JKA Y.
         let mut wind_dir = (-ocean.wind.direction).rem_euclid(360.0);
@@ -418,7 +451,7 @@ impl TidewaterSettings {
                 lerp(spectrum::WaveSystem::swell_default().short_waves_fade, 0.5)],
             clarity: clarity(ocean),
             foam_gain: ocean.foam_gain,
-            water_color: self.water_color, scattering_color: self.scattering_color,
+            water_color: self.water_color, scattering_color: self.scattering_color(),
         }
     }
 }
@@ -491,7 +524,7 @@ struct Frame {
     wind_dir: [f32; 2],
     reversed_depth: f32,
     horizon_depth: f32, // 1 when the open sea uses the positive clip-Z floor
-    /// x: 1 Ponlai sea shading (r_tidewaterPonlaiSea), y: Ponlai `shared.skyLift`,
+    /// x: PONLAI_* bits (r_tidewaterPonlai*), y: Ponlai `shared.skyLift`,
     /// z: Ponlai `keyChroma` (1 sun key, 0 moon key), w: 1 when the sky atlas is valid.
     ponlai_sea: [f32; 4],
 }
@@ -519,6 +552,30 @@ impl Frame {
         f.wind_dir = [0.348_937_36, 0.937_146_05];
         f.reversed_depth = 1.0;
         f
+    }
+
+    /// The camera over a pool's plane. Returns what the next frame passes as `previous`.
+    fn set_view(&mut self, jittered: &SurfaceCamera, still: &SurfaceCamera,
+        previous: Option<PreviousView>, ndc_jitter: [f32; 2]) -> PreviousView {
+        let now = (still.view_projection, [still.position_time[0], still.position_time[1], still.position_time[2]], ndc_jitter);
+        let previous = previous.unwrap_or(now);
+        self.view = still.view;
+        self.proj = still.projection;
+        self.view_proj = jittered.view_projection;
+        self.inv_view = still.inverse_view;
+        self.inv_proj = still.inverse_projection;
+        self.inv_view_proj = jittered.inverse_view_projection;
+        self.view_proj_no_jitter = now.0;
+        self.camera_pos = now.1;
+        self.jitter = ndc_jitter;
+        (self.prev_view_proj_no_jitter, self.prev_camera_pos, self.prev_jitter) = previous;
+        self.near = still.near;
+        self.far = still.far;
+        let [width, height, texel_x, texel_y] = still.viewport;
+        self.resolution = [width, height];
+        self.inv_resolution = [texel_x, texel_y];
+        self.output_resolution = [width, height];
+        now
     }
 }
 
@@ -580,9 +637,22 @@ const MATERIAL: MaterialParams = MaterialParams {
 /// foamSharpness, foamScale.
 const WATER_SURFACE: [f32; 8] = [1.0, 1.0, 1.0, 2.2, 0.09, 0.0, 0.0, 0.0];
 
-/// `SeaDetailParams`, 32 bytes: offset (m), gust, slick (r_tidewaterSlicks), streak.
-fn sea_detail_params(offset: [f32; 2], slicks: f32) -> [f32; 8] {
-    [offset[0], offset[1], 1.0, slicks, 0.3, 0.0, 0.0, 0.0]
+/// `SeaDetailParams`, 32 bytes: offset (m), gust, slick (r_tidewaterSlicks), then `wind_foam`,
+/// which only the water reads.
+fn sea_detail_params(offset: [f32; 2], slicks: f32, [cover, along_x, along_z]: [f32; 3]) -> [f32; 8] {
+    [offset[0], offset[1], 1.0, slicks, cover, 0.0, along_x, along_z]
+}
+
+/// The wind's foam lines (tw_wind_foam.slang): the mean share of the water they cover, and the unit
+/// vector along them. They start with upstream's windrows, about 6 m/s, and thicken into a gale.
+fn wind_foam(settings: &TidewaterSettings, wind: f32, wind_dir: [f32; 2]) -> [f32; 3] {
+    let ease = |lo: f32, hi: f32| {
+        let t = ((wind - lo) / (hi - lo)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let cover = if settings.frozen > 0.0 { 0.0 } else { settings.wind_foam * (0.025 * ease(4.0, 10.0) + 0.03 * ease(9.0, 22.0)) };
+    let (sin, cos) = settings.wind_foam_angle.to_radians().sin_cos();
+    [cover, wind_dir[0] * cos - wind_dir[1] * sin, wind_dir[0] * sin + wind_dir[1] * cos]
 }
 
 /// `Draw` (group 2), 160 bytes. The water vertex writes its own world position,
@@ -596,16 +666,22 @@ fn draw_record() -> [f32; 40] {
 }
 
 pub mod lighting;
+pub mod caustic_waves;
+pub mod caustic_noise;
 pub mod fish_shadow;
 pub mod post_effects;
-pub mod haze_lens;
+pub mod air_haze;
 pub mod shoreline;
 pub mod shorebreak;
-pub use haze_lens::HazeInput;
+pub mod wind_spray;
+pub use air_haze::{AirHaze, HazeInput, OpenWater};
 pub use lighting::{DiveLampParams, ReefLightParams, TidewaterLighting, TidewaterHookParams};
 use lighting::{LightingPipelines, LightingResources};
 
 // ------------------------------------------------------------------ layouts
+
+/// `TwDjkClip`: six vectors and the pool's cubemap probes.
+const CLIP_FLOATS: usize = 24 + 12 * super::PoolCubemap::MAX_PROBES;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -614,6 +690,7 @@ enum Kind {
     ReadStorage,
     Texture,
     TextureArray,
+    TextureCubeArray,
     /// A filterable 3D texture (the Ponlai sea's haze volumes).
     Texture3D,
     Unfilterable,
@@ -646,6 +723,7 @@ fn layout_entry(slot: u32, kind: Kind, visibility: wgpu::ShaderStages) -> wgpu::
         ReadStorage => buffer(B::Storage { read_only: true }),
         Texture => texture(D::D2, true),
         TextureArray => texture(D::D2Array, true),
+        TextureCubeArray => texture(D::CubeArray, true),
         Texture3D => texture(D::D3, true),
         Unfilterable => texture(D::D2, false),
         Store2D => storage(D::D2),
@@ -681,24 +759,48 @@ const QUERY: &[(u32, Kind)] = &[
 const SKY_LIGHT: &[(u32, Kind)] = &[(0, Texture), (1, Uniform), (2, Storage)];
 /// WaterMaterial__depthFull: 0-1 the client sky atlas (tw_client_djk_water),
 /// 2 whale marks compiled out, 15 the pool clip, 16-17 the Ponlai sea's haze
-/// volumes and their composite's parameters (r_tidewaterPonlaiSea), 18-19 the
+/// volumes and their composite's parameters (r_tidewaterPonlaiHaze), 18-19 the
 /// Blue Water cloud shadow map and its uniforms (tw_cloud_shadow), 20-24 the shared
 /// Fluid Ninja wake (tw_ninja_wake: velocity, pressure, flow map, window, host foam),
 /// 25-26 the Ponlai grade (tw_water_grade), 27 the rain impact normal atlas, 28-29 what the
-/// underside mirrors (blue_water_gpu::under_mirror).
+/// flat water mirrors (blue_water_gpu::under_mirror), 30 the room light (room_light.rs), 31 the planar captures, 32 the
+/// map shader's environment image, 33 the pool's cubemap, 34 Blue Water's foam texture (tw_wind_foam).
 const WATER: &[(u32, Kind)] = &[
     (0, Texture), (1, Uniform), (3, TextureArray), (4, TextureArray), (5, Uniform), (6, Uniform),
     (7, Texture), (8, Uniform), (9, Texture), (10, Uniform), (11, ReadStorage), (12, Uniform),
     (13, Texture), (14, Unfilterable), (15, Uniform), (16, Texture3D), (17, Uniform),
     (18, Texture), (19, Uniform),
     (20, Texture), (21, Texture), (22, Texture), (23, Uniform), (24, Texture),
-    (25, Uniform), (26, Texture3D), (27, TextureArray), (28, Texture), (29, Texture),
+    (25, Uniform), (26, Texture3D), (27, TextureArray), (28, Texture), (29, Texture), (30, Texture),
+    (31, TextureArray), (32, Texture), (33, TextureCubeArray), (34, Texture),
 ];
 /// `TwCloudShadow` (blue_water_clouds::CloudShadowUniforms).
 const CLOUD_SHADOW_BYTES: u64 = 64;
 /// `PonlaiSeaHaze` floats (renderer ponlai_relight SEA_HAZE_PARAMS).
 const SEA_HAZE_PARAMS: usize = 108;
 const GROUP0: [u32; 19] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+
+/// The uniforms of a sky atlas baked from the map's skybox.
+fn write_map_sky(queue: &wgpu::Queue, sky: &MapEnvironment, light: &::blue_water_sky::CelestialLight) {
+    let light = &CelestialLight { direction: light.direction, color: light.color, intensity: light.intensity, night: light.night };
+    queue.write_buffer(&sky.map.uniforms, 0, bytemuck::bytes_of(&EnvironmentUniforms::new(
+        &sky.map.layout, 0, light, light.direction, -light.direction, 0.5,
+    )));
+}
+
+/// A cloud shadow map that shades nothing.
+fn no_cloud_shadow(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Buffer) {
+    (
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Tidewater cloud shadow stand-in"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+        }).create_view(&Default::default()),
+        device.create_buffer(&wgpu::BufferDescriptor { label: Some("Tidewater no cloud shadow"), size: CLOUD_SHADOW_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+    )
+}
 
 fn group0_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     use wgpu::SamplerBindingType as S;
@@ -862,8 +964,20 @@ fn kernel(
     table: &[(u32, Kind)],
     workgroup: (u32, u32, u32),
 ) -> Result<Kernel, String> {
+    kernel_with(device, group0, label, source, &Default::default(), table, workgroup)
+}
+
+fn kernel_with(
+    device: &wgpu::Device,
+    group0: &wgpu::BindGroupLayout,
+    label: &'static str,
+    source: &str,
+    defines: &std::collections::BTreeMap<String, String>,
+    table: &[(u32, Kind)],
+    workgroup: (u32, u32, u32),
+) -> Result<Kernel, String> {
     let ids: Vec<u32> = table.iter().map(|entry| entry.0).collect();
-    let module = stage(device, source, "main", crate::slang_runtime::Stage::Compute, &[&GROUP0, &ids], workgroup)
+    let module = stage_with(device, source, "main", crate::slang_runtime::Stage::Compute, defines, &[&GROUP0, &ids], workgroup)
         .map_err(|error| format!("{label} {error}"))?;
     let layout = group1_layout(device, label, table, wgpu::ShaderStages::COMPUTE);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -915,6 +1029,8 @@ pub(super) struct Pipelines {
     environment: MapEnvironment,
     scene_copy: SceneCopyPipelines,
     wake_foam: super::wake_foam::WakeFoamPipeline,
+    /// The texels of `Resources::wind_foam`, generated here on the worker.
+    wind_foam: blue_water_core::foam_texture::FoamTexture,
 }
 
 impl Pipelines {
@@ -1017,8 +1133,9 @@ impl Pipelines {
         Ok(Self {
             format, samples, group0, init, conjugate, copy_h0, rows, columns, mips_a, mips_b, foam, query, sky_light,
             foam_mip, foam_mip_layout, water, water_vs, water_pipeline_layout, water_layout, draw_layout, underwater, lighting, effects, wireframe, environment,
-            scene_copy: SceneCopyPipelines::with_mirror(device, samples),
+            scene_copy: SceneCopyPipelines::with_mirror(device, samples, format),
             wake_foam: super::wake_foam::WakeFoamPipeline::new(device),
+            wind_foam: blue_water_core::foam_texture::FoamTexture::generate(),
         })
     }
 }
@@ -1026,14 +1143,19 @@ impl Pipelines {
 // Water fragment variants: each clear bit compiles a feature out of `fs`
 // (WaterMaterial__depthFull TW_* defines). A large share of the screen is water, and
 // a feature switched only at runtime still costs its registers in every pixel.
+/// `frame.ponlaiSea.x`, WaterMaterial's PONLAI_REFLECTION, PONLAI_HAZE and PONLAI_GLINT.
+fn ponlai_bits(settings: &TidewaterSettings) -> u8 {
+    u8::from(settings.ponlai_reflection) | u8::from(settings.ponlai_haze) << 1 | u8::from(settings.ponlai_glint) << 2
+}
+
 /// TW_SHOREBREAK: ShoreBreak surf shading (pixels the shore field can cover).
 const WV_SHORE: u16 = 1;
 /// TW_POOL_CLIP: the footprint discard of bounded pools (sky-extended pools skip it,
 /// keeping early depth testing).
 const WV_CLIP: u16 = 2;
-/// TW_PONLAI_SEA: r_tidewaterPonlaiSea's sea lighting.
+/// TW_PONLAI_SEA: any of the r_tidewaterPonlai* features.
 const WV_PONLAI: u16 = 4;
-/// TW_SSR: r_hybridSSR's reflection march.
+/// TW_SSR: r_waterReflections' scene reflections: `WV_MARCH`'s, or the half-resolution trace.
 const WV_SSR: u16 = 8;
 /// TW_FROZEN: r_tidewaterFrozen's slush layer (2 in a lean variant: the water shading compiled out).
 const WV_FROZEN: u16 = 16;
@@ -1045,8 +1167,15 @@ const WV_SLICKS: u16 = 64;
 const WV_BELOW: u16 = 128;
 /// TW_SEABED: what lies under the water, seen through it (the traced bed and the scene behind).
 const WV_SEABED: u16 = 256;
+/// TW_ROOM_LIGHT: the light grid's light in place of the sky's, on maps without a sun (room_light.rs).
+const WV_ROOM: u16 = 512;
+/// TW_SSR_MARCH: with WV_SSR, the reflection march at every pixel. Without it the shader looks up
+/// the trace of the camera pool's plane (r_waterReflectionResolution) the planar capture or the map's image (`Slot::mirrored`).
+const WV_MARCH: u16 = 1024;
+/// TW_WIND_FOAM: r_tidewaterWindFoam's lines, with wind enough for them.
+const WV_WINDFOAM: u16 = 2048;
 /// Every bit: `Pipelines.water` itself.
-const WV_ALL: u16 = 511;
+const WV_ALL: u16 = 4095;
 /// Camera height over the waves (m) above which a pool drops WV_BELOW. The shader can only
 /// take the underside within 1.5 m of the surface; the rest covers the query readback's delay.
 const BELOW_REACH_M: f32 = 3.0;
@@ -1081,9 +1210,13 @@ fn build_water_variant(
         ("TW_POOL_CLIP".to_owned(), flag(WV_CLIP)),
         ("TW_PONLAI_SEA".to_owned(), flag(WV_PONLAI)),
         ("TW_SSR".to_owned(), flag(WV_SSR)),
+        ("TW_SSR_MARCH".to_owned(), flag(WV_MARCH)),
+        ("TW_SSR_MIRROR".to_owned(), if bits & WV_MARCH != 0 { "0" } else { "1" }.to_owned()),
         ("TW_SLICKS".to_owned(), flag(WV_SLICKS)),
+        ("TW_WIND_FOAM".to_owned(), flag(WV_WINDFOAM)),
         ("TW_FROM_BELOW".to_owned(), flag(WV_BELOW)),
         ("TW_SEABED".to_owned(), flag(WV_SEABED)),
+        ("TW_ROOM_LIGHT".to_owned(), flag(WV_ROOM)),
         // A lean variant with the slush is drawn only while frozen: 2 compiles the water shading
         // out (`Pipelines.water`, the fallback, keeps the default 1, a runtime switch).
         ("TW_FROZEN".to_owned(), if bits & WV_FROZEN != 0 { "2" } else { "0" }.to_owned()),
@@ -1352,10 +1485,12 @@ struct PostView {
     cam_h: Option<f32>,
     /// The host's flat-plane / eye-wave classification, before any readback.
     submerged: bool,
-    /// WP14 AirHaze: the frame's sun direction and the query's camera state.
-    sun_dir: [f32; 3],
-    camera_underwater: bool,
+    /// The pool's frame, with the query's camera state: for the air haze.
+    frame: Frame,
 }
+
+/// Last frame's view projection, eye and jitter.
+type PreviousView = ([[f32; 4]; 4], [f32; 3], [f32; 2]);
 
 /// Above the surface by more than this (m) the lens is all air: the passes
 /// are skipped. Within it of the surface the water mask is drawn (the shader's
@@ -1506,6 +1641,7 @@ struct Resources {
     derivatives: MipTexture,
     foam: MipTexture,
     sea_noise: wgpu::TextureView,
+    wind_foam: wgpu::TextureView,
     surface: wgpu::Buffer,
     cdlod: wgpu::Buffer,
     query_results: wgpu::Buffer,
@@ -1582,7 +1718,7 @@ impl Resources {
         let init = |label: &'static str, contents: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label), contents, usage: uniform,
         });
-        let sea_detail = init("Tidewater sea detail params", bytemuck::cast_slice(&sea_detail_params([0.0; 2], 0.0)));
+        let sea_detail = init("Tidewater sea detail params", bytemuck::cast_slice(&sea_detail_params([0.0; 2], 0.0, [0.0; 3])));
         let surface = init("Tidewater water surface params", bytemuck::cast_slice(&WATER_SURFACE));
         let cdlod_params = init("Tidewater CDLOD params", &cdlod.morph_bytes());
         let draw = init("Tidewater draw", bytemuck::cast_slice(&draw_record()));
@@ -1635,7 +1771,8 @@ impl Resources {
         let (positions, indices) = grid_buffers(device, cdlod);
         Self {
             no_shore, lighting, ocean, sea_detail, query_inputs, sim_frame, sim_group0, fft_frames, fft_groups, samplers, displacement, derivatives, foam,
-            sea_noise, surface, cdlod: cdlod_params, query_results, init_group, conjugate_group,
+            sea_noise, wind_foam: blue_water_gpu::foam_texture::FoamMap::upload(device, queue, &p.wind_foam).view,
+            surface, cdlod: cdlod_params, query_results, init_group, conjugate_group,
             copy_group, rows_group, columns_group, mips_a_groups, mips_b_groups, foam_group, query_group,
             foam_mip_groups, draw, draw_group, positions, indices, index_count: cdlod.indices.len() as u32,
         }
@@ -1670,6 +1807,8 @@ struct Slot {
     surf_split: bool,
     /// The camera may see the surface from below (WV_BELOW).
     below: bool,
+    /// Its scene reflections are looked up, half-resolution trace, planar capture or map image (no WV_MARCH).
+    mirrored: bool,
     exit_nodes: u32,
     /// With `surf_split`: the shore-field nodes within the exit pass's 50 m (a
     /// prefix of the split copy's first range, which keeps the sorted order).
@@ -1679,12 +1818,12 @@ struct Slot {
     clip: wgpu::Buffer,
     material: Option<wgpu::BindGroup>,
     material_params: wgpu::Buffer,
-    last_material: Option<(bool, [f32; 3], [u32; 3])>,
+    last_material: Option<(f32, f32, [f32; 3], [u32; 3])>,
     nodes: wgpu::Buffer,
     count: u32,
     ready: bool,
     horizon: bool,
-    previous: Option<([[f32; 4]; 4], [f32; 3], [f32; 2])>,
+    previous: Option<PreviousView>,
 }
 
 /// Fluid Ninja wake bindings: velocity, pressure, flow map, host foam, window uniform.
@@ -1699,6 +1838,9 @@ pub(super) struct TidewaterRenderer {
     last_controls: Option<ResolvedTidewaterSettings>,
     wind_dir: [f32; 2],
     wind_speed: f32,
+    /// `wind_foam` as the settings ask.
+    wind_foam: [f32; 3],
+    spray: wind_spray::WindSpray,
     cdlod: cdlod::Cdlod,
     query: water_query::WaterQuery,
     sea_offset: [f32; 2],
@@ -1715,6 +1857,8 @@ pub(super) struct TidewaterRenderer {
     /// the stand-in, and the composite's parameters.
     sea_haze_view: Option<wgpu::TextureView>,
     rain_atlas: Option<blue_water_gpu::lake_ripples::RippleAtlas>,
+    /// The renderer's planar captures the pool materials bind.
+    planar_view: Option<wgpu::TextureView>,
     sea_haze_dummy: wgpu::TextureView,
     sea_haze_params: wgpu::Buffer,
     /// The Ponlai grade bound in the materials (`OceanGpu::water_grade`).
@@ -1723,8 +1867,9 @@ pub(super) struct TidewaterRenderer {
     /// (the stand-in, all zero = no shade, while there are no cloud shadows), and the stand-in.
     cloud: (wgpu::TextureView, wgpu::Buffer),
     neutral_cloud: (wgpu::TextureView, wgpu::Buffer),
-    haze_lens: haze_lens::Effects,
-    /// r_tidewaterNinjaWake: the shared wake window, its inputs, and the views and pool bound
+    /// Bound while a pool has no cubemap.
+    no_cubemap: wgpu::TextureView,
+    /// The shared wake window (cg_waterwake), its inputs, and the views and pool bound
     /// in the materials (`cloud`'s stand-ins elsewhere).
     ninja: super::ninja_lake::NinjaLake,
     ninja_assets: Option<super::lakes::NinjaLakeAssets>,
@@ -1746,12 +1891,14 @@ pub(super) struct TidewaterRenderer {
     lighting_wanted: bool,
     /// Lean water variants by WaterVariant bits (WV_ALL is `pipelines.water`);
     /// only the ones drawn with are built, dropped with the renderer (format / samples change).
-    water_variants: [Option<wgpu::RenderPipeline>; WV_ALL as usize + 1],
-    water_variant_failed: [bool; WV_ALL as usize + 1],
+    water_variants: Vec<Option<wgpu::RenderPipeline>>,
+    water_variant_failed: Vec<bool>,
     /// Since when (`OceanGpu::elapsed`) a wanted variant has been missing, and whether that was logged.
     water_variant_missing: Option<(f32, bool)>,
-    /// WV_PONLAI | WV_SSR | WV_FROZEN | WV_SLICKS as the settings ask this frame.
+    /// WV_PONLAI | WV_SSR | WV_FROZEN | WV_SLICKS | WV_WINDFOAM as the settings ask this frame, WV_ROOM as the map does.
     water_globals: u16,
+    /// `RoomLights::revision` of the bound materials.
+    room_revision: u64,
     /// FFT pacing (r_tidewaterFftRate): real seconds since the last update began,
     fft_pending: f32,
     /// how far the last field's time is ahead of real time (its expected publish delay),
@@ -1781,19 +1928,7 @@ impl TidewaterRenderer {
         let cdlod = cdlod::Cdlod::new(cdlod::CdlodConfig::ocean());
         let res = Resources::new(device, queue, &pipelines, &cdlod);
         // Stand-in ambient until map faces or the native sky arrive, as the lakes.
-        let map = &pipelines.environment.map;
-        let pixel: [u16; 4] = [0x3400, 0x3600, 0x3800, 0x3c00];
-        let pixels = vec![pixel; (map.layout.width * map.layout.height) as usize];
-        queue.write_texture(
-            map.texture.as_image_copy(),
-            bytemuck::cast_slice(&pixels),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(map.layout.width * 8),
-                rows_per_image: Some(map.layout.height),
-            },
-            wgpu::Extent3d { width: map.layout.width, height: map.layout.height, depth_or_array_layers: 1 },
-        );
+        pipelines.environment.stand_in(queue);
         let buffer = |label, size, usage| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label), size, usage, mapped_at_creation: false,
         });
@@ -1810,15 +1945,7 @@ impl TidewaterRenderer {
             format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
         }).create_view(&Default::default());
         let sea_haze_params = buffer("Tidewater sea haze params", (SEA_HAZE_PARAMS * 4) as u64, uniform);
-        let neutral_cloud = (
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Tidewater cloud shadow stand-in"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-            }).create_view(&Default::default()),
-            buffer("Tidewater no cloud shadow", CLOUD_SHADOW_BYTES, uniform),
-        );
+        let neutral_cloud = no_cloud_shadow(device);
         let wake_foam = pipelines.wake_foam.clone();
         Self {
             scene: SceneCopy::with_pipelines(device, key.0, key.1, pipelines.scene_copy.clone()),
@@ -1827,10 +1954,11 @@ impl TidewaterRenderer {
             eye_sample: None,
             underwater_params: buffer("Tidewater underwater params", std::mem::size_of::<UnderwaterParams>() as u64, uniform),
             lighting_wanted: true,
-            water_variants: std::array::from_fn(|_| None),
-            water_variant_failed: [false; WV_ALL as usize + 1],
+            water_variants: (0..=WV_ALL).map(|_| None).collect(),
+            water_variant_failed: vec![false; usize::from(WV_ALL) + 1],
             water_variant_missing: None,
-            water_globals: WV_ALL & !(WV_SHORE | WV_CLIP | WV_FROZEN | WV_WAKE),
+            water_globals: WV_ALL & !(WV_SHORE | WV_CLIP | WV_FROZEN | WV_WAKE | WV_ROOM | WV_MARCH),
+            room_revision: 0,
             fft_pending: 0.0,
             fft_lead: 0.0,
             fft_phase: None,
@@ -1846,6 +1974,8 @@ impl TidewaterRenderer {
             last_controls: None,
             wind_dir: Frame::defaults().wind_dir,
             wind_speed: Frame::defaults().wind_speed,
+            wind_foam: [0.0; 3],
+            spray: Default::default(),
             cdlod,
             query: water_query::WaterQuery::new(),
             sea_offset: [0.0; 2],
@@ -1857,12 +1987,13 @@ impl TidewaterRenderer {
             sky_light: None,
             sea_haze_view: None,
             rain_atlas: None,
+            planar_view: None,
             sea_haze_dummy,
             sea_haze_params,
             grade: blue_water_gpu::water_grade::WaterGrade::new(device),
             cloud: neutral_cloud.clone(),
             neutral_cloud,
-            haze_lens: haze_lens::Effects::new(),
+            no_cubemap: blue_water_gpu::lakes::empty_cubemap(device),
             ninja: super::ninja_lake::NinjaLake::new(device, wake_foam),
             ninja_assets: None,
             ninja_assets_failed: false,
@@ -1927,8 +2058,10 @@ impl TidewaterRenderer {
     /// is computed for its expected publish time, and foam decays over the
     /// time between fields (its own frame dt).
     fn simulate(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, dt: f32, controls: ResolvedTidewaterSettings,
-        slicks: f32, rate: f32) {
+        tw: &TidewaterSettings) {
         self.apply_controls(queue, controls);
+        self.wind_foam = wind_foam(tw, self.wind_speed, self.wind_dir);
+        let rate = tw.fft_rate;
         let dt = dt.max(0.0);
         self.time += dt;
         let mut frame = self.frame_with_controls();
@@ -1939,7 +2072,7 @@ impl TidewaterRenderer {
         let speed = frame.wind_speed * 0.7 * dt;
         self.sea_offset[0] += frame.wind_dir[0] * speed;
         self.sea_offset[1] += frame.wind_dir[1] * speed;
-        queue.write_buffer(&self.res.sea_detail, 0, bytemuck::cast_slice(&sea_detail_params(self.sea_offset, slicks)));
+        queue.write_buffer(&self.res.sea_detail, 0, bytemuck::cast_slice(&sea_detail_params(self.sea_offset, tw.slicks, self.wind_foam)));
 
         let period = if rate > 0.0 { 1.0 / rate } else { 0.0 };
         // Each update is split over the frames of its period, for an even frame cost.
@@ -2038,7 +2171,12 @@ impl TidewaterRenderer {
         }
     }
 
-    fn material_group(&self, device: &wgpu::Device, environment: (&wgpu::TextureView, &wgpu::Buffer), clip: &wgpu::Buffer, material: &wgpu::Buffer, haze: &wgpu::TextureView, ninja: Option<&NinjaViews>) -> wgpu::BindGroup {
+    /// The pools' images changed: build their material groups anew.
+    pub(super) fn rebind_pools(&mut self) {
+        for slot in self.slots.iter_mut().flatten() { slot.material = None; }
+    }
+
+    fn material_group(&self, device: &wgpu::Device, environment: (&wgpu::TextureView, &wgpu::Buffer), clip: &wgpu::Buffer, material: &wgpu::Buffer, haze: &wgpu::TextureView, ninja: Option<&NinjaViews>, room: Option<&super::room_light::RoomLight>, map_environment: Option<&wgpu::TextureView>, cubemap: Option<&super::PoolCubemap>) -> wgpu::BindGroup {
         use wgpu::BindingResource::TextureView as V;
         let r = &self.res;
         let off = &self.neutral_cloud.0;
@@ -2056,6 +2194,11 @@ impl TidewaterRenderer {
             // Until the first wet frame the layer is disabled. Reuse a bound array view.
             V(self.rain_atlas.as_ref().map_or(&r.displacement.sampled, |atlas| &atlas.view)),
             V(self.scene.mirror.as_ref().map_or(off, |m| &m.seen)), V(self.scene.mirror.as_ref().map_or(off, |m| &m.distance)),
+            V(room.map_or(off, |room| &room.view)),
+            V(self.planar_view.as_ref().unwrap_or(&r.displacement.sampled)),
+            V(map_environment.unwrap_or(off)),
+            V(cubemap.map_or(&self.no_cubemap, |cubemap| &cubemap.view)),
+            V(&r.wind_foam),
         ])
     }
 
@@ -2100,6 +2243,7 @@ impl TidewaterRenderer {
     /// Variant bits of a pool's nodes, `reach` as in `NodeRange`.
     fn range_variant(&self, index: usize, slot: &Slot, reach: u16) -> u16 {
         self.water_globals | if slot.horizon { 0 } else { WV_CLIP } | if slot.below { WV_BELOW } else { 0 }
+            | if self.water_globals & WV_SSR != 0 && !slot.mirrored { WV_MARCH } else { 0 }
             | if slot.surf && (!slot.surf_split || reach & WV_SHORE != 0) { WV_SHORE } else { 0 }
             | if self.ninja_bound.as_ref().is_some_and(|(pool, _)| *pool == index) { reach & WV_WAKE } else { 0 }
     }
@@ -2278,6 +2422,7 @@ impl OceanGpu {
         for bits in 0..u32::from(WV_ALL) {
             jobs.cancel_slot(JOB_FAMILY, WATER_VARIANT_SLOT + bits);
         }
+        jobs.cancel_slot(JOB_FAMILY, wind_spray::JOB_SLOT);
         self.tidewater = None;
     }
 
@@ -2291,12 +2436,15 @@ impl OceanGpu {
         use crate::pipeline_jobs::{hash_config, PipelineJobKey};
         let elapsed = self.elapsed;
         let Some(r) = self.tidewater.as_mut() else { return };
-        r.water_globals = if self.settings.tidewater.ponlai_sea { WV_PONLAI } else { 0 }
+        r.request_wind_spray(jobs, device, self.settings.tidewater.spray > 0.0 && self.settings.tidewater.frozen <= 0.0);
+        r.water_globals = if ponlai_bits(&self.settings.tidewater) != 0 { WV_PONLAI } else { 0 }
             // the slush hides the water's reflections: no SSR variant while frozen
-            | if self.settings.hybrid_ssr && self.settings.tidewater.frozen <= 0.0 { WV_SSR } else { 0 }
+            | if self.settings.reflections.on() && self.settings.tidewater.frozen <= 0.0 { WV_SSR } else { 0 }
             | if self.settings.tidewater.frozen > 0.0 { WV_FROZEN } else { 0 }
             | if self.settings.tidewater.slicks > 0.0 { WV_SLICKS } else { 0 }
-            | if self.settings.tidewater.ab & AB_NO_SEABED == 0 { WV_SEABED } else { 0 };
+            | if r.wind_foam[0] > 0.0 { WV_WINDFOAM } else { 0 }
+            | if self.settings.tidewater.ab & AB_NO_SEABED == 0 { WV_SEABED } else { 0 }
+            | if self.room_lights.active() { WV_ROOM } else { 0 };
         let mut wanted = [false; WV_ALL as usize + 1];
         for (index, slot) in r.slots.iter().enumerate() {
             let Some(slot) = slot.as_ref().filter(|s| s.ready && s.count > 0) else { continue };
@@ -2351,7 +2499,7 @@ impl OceanGpu {
             if let Some(lighting) = r.res.lighting.as_mut() { lighting.invalidate(queue); }
             let controls = self.settings.tidewater.resolved(&self.settings);
             r.effects.trim(self.settings.tidewater.ab);
-            r.simulate(queue, encoder, dt, controls, self.settings.tidewater.slicks, self.settings.tidewater.fft_rate);
+            r.simulate(queue, encoder, dt, controls, &self.settings.tidewater);
         }
     }
 
@@ -2375,6 +2523,7 @@ impl OceanGpu {
         sky_light: Option<::blue_water_sky::CelestialLight>,
         cloud: Option<&::blue_water_clouds::CloudShadow>,
         seconds: f32,
+        planar: Option<super::PlanarCaptures<'_>>,
         camera_water_surface: f32,
         rain: Option<blue_water_gpu::lake_rain::Rain<'_>>,
         ninja_actors: &[jka_river::river_ninja::ActorSample],
@@ -2383,7 +2532,7 @@ impl OceanGpu {
     ) {
         let elapsed = self.elapsed;
         let fishing_request=self.fishing_wave_request;
-        let ponlai_sea = [f32::from(self.settings.tidewater.ponlai_sea), self.tidewater_sky_lift];
+        let ponlai_sea = [f32::from(ponlai_bits(&self.settings.tidewater)), self.tidewater_sky_lift];
         let sea_haze = self.tidewater_haze.clone();
         use blue_water_gpu::lake_ripples::{LAYERS, RippleAtlas, SPAN};
         let rain = rain.filter(|_| self.settings.tidewater.frozen <= 0.0);
@@ -2394,6 +2543,9 @@ impl OceanGpu {
         // r_tidewaterShoreFullSea: the surf shading over the whole pool (frame.shoreFullSea).
         let full_sea = self.settings.tidewater.shore_break_on() && self.settings.tidewater.shore_strength > 0.0
             && self.settings.tidewater.shore_full_sea;
+        let sunless = self.room_lights.active();
+        // No sun on this map: nor a native sky's, which it does not show.
+        let (sky, sky_light) = if sunless { (None, None) } else { (sky, sky_light) };
         let Some(r) = self.tidewater.as_mut() else { return };
         // Selection ranges and shader morph thresholds must change together.
         // Not a new FFT or pipeline; the small node grid only when its cell count changes.
@@ -2414,41 +2566,46 @@ impl OceanGpu {
             queue.write_buffer(&r.res.cdlod, 0, &r.cdlod.morph_bytes());
         }
         r.collect_readbacks();
+        // The plane the mirror pass traced last: the camera's pool is picked after the pools are set up.
+        let mirror_plane = r.post.as_ref().map(|post| post.plane);
+        let reflections = self.settings.reflections;
+        let half_res_ssr = reflections.half_res_ssr() && self.settings.tidewater.frozen <= 0.0;
+        let planar = planar.filter(|_| reflections.mode == super::WaterReflections::PLANAR);
+        let planar_view = planar.map(|(view, ..)| view.clone());
+        if r.planar_view != planar_view {
+            r.rebind_pools();
+            r.planar_view = planar_view;
+        }
         r.post = None;
         r.effects.trim(ab);
         if let Some(lighting) = r.res.lighting.as_mut() { lighting.invalidate(queue); }
         // Retain the exact CPU frame/clip values for the camera pool selected below.
         let mut lighting_frames = [None; OCEAN_MAX_SURFACES];
+        let mut frames: [Option<Frame>; OCEAN_MAX_SURFACES] = [None; OCEAN_MAX_SURFACES];
         let mut rebuild = false;
         if r.scene.key != (key.0, key.1, key.2) {
             r.scene = SceneCopy::with_pipelines(device, key.0, key.1, r.pipelines.scene_copy.clone());
             rebuild = true;
         }
+        rebuild |= r.scene.set_mirror_divisor(device, reflections.divisor());
         // Sky: Ponlai / Blue Water atlas when live, else the map's skybox baked
         // into the fallback atlas (as the lakes).
         let faces = sky_faces.map(|f| f.map(Clone::clone));
         if r.faces != faces {
-            if let Some(faces) = sky_faces {
-                r.pipelines.environment.bake(device, encoder, faces);
+            match sky_faces {
+                Some(faces) => r.pipelines.environment.bake(device, encoder, faces),
+                None => r.pipelines.environment.stand_in(queue),
             }
             r.faces = faces;
         }
         let fallback = &r.pipelines.environment;
-        let sun = self.environment.sun_direction_intensity;
-        let tint = self.environment.sun_color;
-        let (sun_dir, sun_tint, intensity, night) = sky_light.map_or(
-            ([-sun[0], -sun[1], -sun[2]], [tint[0], tint[1], tint[2]], self.environment.map_sun_intensity(), false),
-            |light| (light.direction.to_array(), light.color.to_array(), light.intensity, light.night),
-        );
-        let light = CelestialLight {
-            direction: Vec3::from_array(sun_dir),
-            color: Vec3::from_array(sun_tint),
-            intensity: self.environment.map_sun_intensity(),
-            night: false,
+        let mut map_light = self.environment.sun_light();
+        if sunless { map_light.intensity = 0.0; }
+        let (sun_dir, sun_tint, intensity, night) = {
+            let light = sky_light.unwrap_or(map_light);
+            (light.direction.to_array(), light.color.to_array(), light.intensity, light.night)
         };
-        queue.write_buffer(&fallback.map.uniforms, 0, bytemuck::bytes_of(&EnvironmentUniforms::new(
-            &fallback.map.layout, 0, &light, light.direction, -light.direction, 0.5,
-        )));
+        write_map_sky(queue, fallback, &::blue_water_sky::CelestialLight { direction: Vec3::from_array(sun_dir), color: Vec3::from_array(sun_tint), ..map_light });
         let (environment_view, environment_uniforms) = sky.map_or(
             (&fallback.map.view, &fallback.map.uniforms),
             |s| (&s.view, &s.uniforms),
@@ -2463,7 +2620,7 @@ impl OceanGpu {
         // Snow owns a persistent bind group; release it only when its sky resources change.
         r.effects.update_snow_sky(environment_view, environment_uniforms);
         r.environment_uniforms = Some(environment_uniforms.clone());
-        // The Ponlai sea's haze (r_tidewaterPonlaiSea): the cube's volumes, else the stand-in, disabled.
+        // The Ponlai sea's haze (r_tidewaterPonlaiHaze): the cube's volumes, else the stand-in, disabled.
         let haze_view = sea_haze.as_ref().map_or(&r.sea_haze_dummy, |(view, _)| view).clone();
         queue.write_buffer(&r.sea_haze_params, 0, bytemuck::cast_slice(sea_haze.as_ref().map_or(&[0.0f32; SEA_HAZE_PARAMS], |(_, params)| params)));
         if r.sea_haze_view.as_ref() != Some(&haze_view) {
@@ -2486,6 +2643,12 @@ impl OceanGpu {
             }
             r.cloud = cloud;
         }
+        if r.room_revision != self.room_lights.revision {
+            for slot in r.slots.iter_mut().flatten() {
+                slot.material = None;
+            }
+            r.room_revision = self.room_lights.revision;
+        }
 
         for slot in r.slots.iter_mut().flatten() {
             slot.ready = false;
@@ -2499,9 +2662,7 @@ impl OceanGpu {
             if index >= OCEAN_MAX_SURFACES {
                 continue;
             }
-            let extension = (self.sky_extend_enabled && sky_pvs_mask & (1 << index) != 0)
-                .then_some(self.sky_extend_regions[index])
-                .flatten();
+            let extension = self.sky_extend.region(index, sky_pvs_mask);
             if !Self::native_pool_visible(pvs[index], extension.is_some()) {
                 continue;
             }
@@ -2544,13 +2705,14 @@ impl OceanGpu {
                     ranges: Vec::new(),
                     surf_split: false,
                     below: true,
+                    mirrored: false,
                     exit_nodes: 0,
                     exit_split: None,
                     group0: group0(device, &r.pipelines.group0, &frame_buffer, &r.res.samplers, &r.res.no_shore, 0),
                     frame: frame_buffer,
                     clip: device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("Tidewater pool clip"),
-                        size: 64,
+                        size: CLIP_FLOATS as u64 * 4,
                         usage: U::UNIFORM | U::COPY_DST,
                         mapped_at_creation: false,
                     }),
@@ -2589,35 +2751,20 @@ impl OceanGpu {
             let wave_height = if self.settings.tidewater.frozen > 0.0 {
                 self.settings.tidewater.frozen_wave_height(&self.settings)
             } else { 0.0 };
-            let material_key = (self.settings.hybrid_ssr, colors.crest,
+            let scene_reflection = if reflections.on() { reflections.strength } else { 0.0 };
+            let sky_reflection = if reflections.off() { 0.0 } else { 1.0 };
+            let material_key = (scene_reflection, sky_reflection, colors.crest,
                 [self.settings.tidewater.frozen.to_bits(), self.settings.tidewater.floe_scale.to_bits(), wave_height.to_bits()]);
             if slot.last_material != Some(material_key) {
                 let material = MaterialParams {
-                    ssr: f32::from(material_key.0), crest_color: material_key.1,
+                    ssr: material_key.0, reflection_strength: material_key.1, crest_color: material_key.2,
                     frozen: self.settings.tidewater.frozen, floe_scale: self.settings.tidewater.floe_scale,
                     wave_height, ..MATERIAL
                 };
                 queue.write_buffer(&slot.material_params, 0, bytemuck::bytes_of(&material));
                 slot.last_material = Some(material_key);
             }
-            let (prev_vp, prev_eye, prev_jitter) = slot.previous.unwrap_or((still.view_projection, position, ndc_jitter));
-            f.view = still.view;
-            f.proj = still.projection;
-            f.view_proj = jittered.view_projection;
-            f.inv_view = still.inverse_view;
-            f.inv_proj = still.inverse_projection;
-            f.inv_view_proj = jittered.inverse_view_projection;
-            f.view_proj_no_jitter = still.view_projection;
-            f.prev_view_proj_no_jitter = prev_vp;
-            f.camera_pos = position;
-            f.near = still.near;
-            f.prev_camera_pos = prev_eye;
-            f.far = still.far;
-            f.resolution = [width, height];
-            f.inv_resolution = [width.recip(), height.recip()];
-            f.output_resolution = [width, height];
-            f.jitter = ndc_jitter;
-            f.prev_jitter = prev_jitter;
+            slot.previous = Some(f.set_view(&jittered, &still, slot.previous, ndc_jitter));
             f.frame_index = frame;
             f.time = r.time;
             f.shore_full_sea = f32::from(self.settings.tidewater.shore_break_on()
@@ -2629,7 +2776,9 @@ impl OceanGpu {
             f.env_intensity = 1.0;
             let sky_atlas_valid = f32::from(sky.is_some() || sky_faces.is_some());
             let ambient = self.environment.sky_ambient;
-            f.sky_irradiance = [ambient[0], ambient[1], ambient[2]];
+            let room = self.room_lights.get(index);
+            // The composites light the whole view with one value: the light over the camera.
+            f.sky_irradiance = room.map_or([ambient[0], ambient[1], ambient[2]], |room| room.at([camera.position.x, camera.position.z]));
             // (w: the pool's plane in metres, which the sea's haze takes to Ponlai's heights)
             // w: sky atlas valid (host flag read by tw_post_sky; no dedicated Frame slot remains).
             f.ponlai_sea = [ponlai_sea[0], ponlai_sea[1], if night { 0.0 } else { 1.0 }, sky_atlas_valid];
@@ -2642,10 +2791,9 @@ impl OceanGpu {
                 }
                 None => f.camera_underwater = f32::from(submerged),
             }
-            let horizon = extension.is_some() && ab & AB_NO_HORIZON == 0;
+            let horizon = extension.is_some() && self.sky_extend.infinite && ab & AB_NO_HORIZON == 0;
             f.horizon_depth = f32::from(horizon);
             queue.write_buffer(&slot.frame, 0, bytemuck::bytes_of(&f));
-            slot.previous = Some((still.view_projection, position, ndc_jitter));
 
             // Promoted water that does not continue to the sky stays inside its footprint.
             // params: x bounded, y seabed trace off (r_tidewaterAB 4), z far-clip continuation.
@@ -2669,7 +2817,8 @@ impl OceanGpu {
                 let half = f64::from(super::ninja_lake::EXTENT_M) * 0.5;
                 ([x - half, z - half, x + half, z + half], wake_levels)
             });
-            let mut clip = [0.0f32; 16]; // TwDjkClip
+            let mut clip = [0.0f32; CLIP_FLOATS]; // TwDjkClip
+            if let Some(room) = room { clip[16..20].copy_from_slice(&room.rect); }
             clip[5] = no_seabed;
             if extension.is_some() {
                 clip[6] = f32::from(horizon);
@@ -2686,11 +2835,25 @@ impl OceanGpu {
             clip[8] = r.cdlod.wake.map_or(0.0, |(_, levels)| levels as f32);
             clip[9] = wake_height;
             // The mirror is traced for the plane of the camera's pool only.
-            clip[10] = f32::from(super::underwater_reflections()
-                && r.post.as_ref().is_none_or(|post| post.plane == surface.plane_height));
-            clip[11] = self.settings.tidewater.distortion;
+            let traced = mirror_plane.is_none_or(|plane| plane == surface.plane_height);
+            slot.mirrored = reflections.mode != super::WaterReflections::SSR || traced && half_res_ssr;
+            let map_image = promoted.descriptor.environment.filter(|_| self.pool_environments[index].is_some());
+            clip[10] = f32::from(reflections.underside()
+                && if reflections.mode == super::WaterReflections::MAP { map_image.is_some() } else { traced });
+            // From below the capture holds the submerged side (`planar_underside`).
+            clip[20] = planar.filter(|_| position[1] > 0.0).and_then(|(_, _, planes, _)| super::planar_slot(planes, surface.plane_height))
+                .map_or(-1.0, |slot| slot as f32);
+            clip[21] = if reflections.mode == super::WaterReflections::SSR { f32::from(slot.mirrored) } else { 2.0 };
+            if let Some(image) = map_image {
+                clip[21..24].copy_from_slice(&[3.0, image.scale[0], image.scale[1]]);
+            }
+            if let Some(cubemap) = self.pool_cubemaps[index].as_ref().filter(|_| reflections.mode == super::WaterReflections::CUBEMAP) {
+                clip[21] = 4.0;
+                clip[24..].copy_from_slice(cubemap.shader_boxes(surface.plane_height).as_flattened());
+            }
             clip[7] = if r.cdlod.zone.is_some() { zone_levels as f32 } else { 0.0 };
             queue.write_buffer(&slot.clip, 0, bytemuck::cast_slice(&clip));
+            frames[index] = Some(f);
             if r.res.lighting.is_some() {
                 lighting_frames[index] = Some((f, [surface.minimum[0], surface.minimum[1], surface.maximum[0], surface.maximum[1]], clip[4]));
             }
@@ -2774,7 +2937,7 @@ impl OceanGpu {
             slot.horizon = extension.is_some();
             slot.ready = true;
         }
-        // The shared Fluid Ninja wake (r_tidewaterNinjaWake, gated by cg_waterwake), as the lakes.
+        // The shared Fluid Ninja wake (cg_waterwake), as the lakes.
         let ninja_on = jka_ninja::INCLUDED && self.settings.tidewater.ninja_wake_on()
             && jka_river::river_ninja::wake_enabled();
         if ninja_on && r.ninja_assets.is_none() && !r.ninja_assets_failed {
@@ -2823,7 +2986,7 @@ impl OceanGpu {
             if needs {
                 let slot = r.slots[index].as_ref().unwrap();
                 let material = r.material_group(device, (environment_view, environment_uniforms), &slot.clip, &slot.material_params, &haze_view,
-                    r.ninja_bound.as_ref().filter(|(pool, _)| *pool == index).map(|(_, views)| views));
+                    r.ninja_bound.as_ref().filter(|(pool, _)| *pool == index).map(|(_, views)| views), self.room_lights.get(index), self.pool_environments[index].as_ref(), self.pool_cubemaps[index].as_ref());
                 r.slots[index].as_mut().unwrap().material = Some(material);
             }
         }
@@ -2839,7 +3002,10 @@ impl OceanGpu {
             })
             .min_by(|a, b| a.2.cmp(&b.2).then(a.3.total_cmp(&b.3)))
             .map(|(index, surface, ..)| (index, surface));
-        let Some((index, surface)) = camera_pool else { r.haze_lens.no_view(); return };
+        let Some((index, surface)) = camera_pool else {
+            r.prepare_wind_spray(device, queue, encoder, false, None);
+            return;
+        };
         let plane = surface.plane_height;
         r.shore.prepare(device, queue, encoder, &r.pipelines, &r.res, &mut r.slots,
             index, surface, [eye.x, eye.z], r.time, self.settings.tidewater.shore_strength, shore_timer);
@@ -2909,13 +3075,16 @@ impl OceanGpu {
             r.pipelines.lighting.as_ref(), r.res.lighting.as_mut(), lighting_frames[index],
         ) {
             // r_tidewaterFrozen: the cover diffuses the sun, nothing focuses it.
-            let caustic_scale = self.settings.tidewater.ice_caustics();
+            let caustic_scale = self.settings.tidewater.ice_caustics() * self.settings.caustics;
             // Fast enough to fit in between: the waves, the caustics and the maps in separate frames.
             let tw = &self.settings.tidewater;
             let spread = tw.fft_rate > 0.0 && dt * tw.fft_rate * 3.0 < 1.0;
             // Under this wave height (m) the sort costs more than the overlap it saves.
             let sort = ab & AB_PLAIN_CAUSTICS == 0 && tw.frozen_wave_height(&self.settings) >= 0.6;
-            lighting.encode(queue, encoder, p, &r.slots[index].as_ref().unwrap().group0, r.fft_published, spread, &f, plane, bounds, bounded, sea_detail_params(r.sea_offset, self.settings.tidewater.slicks), caustic_scale, tw.depth_darkening, sort,
+            // r_waterCaustics 0 leaves the maps undrawn, unless r_waterReflectedLight reads them.
+            let maps_read = self.settings.caustics > 0.0 || self.settings.reflected_light > 0.0;
+            let noise = maps_read && self.settings.caustics_noise && lighting.prepare_noise(device);
+            lighting.encode(queue, encoder, p, &r.slots[index].as_ref().unwrap().group0, r.fft_published, spread, noise, &f, plane, bounds, bounded, sea_detail_params(r.sea_offset, self.settings.tidewater.slicks, [0.0; 3]), maps_read, self.settings.caustics, caustic_scale, tw.depth_darkening, sort,
                 if self.tidewater_lamp_overlay { DiveLampParams::zeroed() } else { self.tidewater_lamps }, self.tidewater_lights);
         }
         if let Some(ticket)=readback {
@@ -2933,19 +3102,34 @@ impl OceanGpu {
         // Underwater.update: the lens of the camera's pool.
         let still = super::original_surface::surface_camera(camera, plane, key.0, key.1, [0.0; 2], seconds, dt, frame);
         let position = [still.position_time[0], still.position_time[1], still.position_time[2]];
-        // Waves can show their underside to an eye a little above the plane.
-        let mirror = (super::underwater_reflections() && position[1] < POST_REACH_M).then(|| super::original_surface::surface_camera(
-            camera, plane, key.0, key.1, jitter, seconds, dt, frame));
-        if let Some(target) = r.scene.mirror.as_mut() { target.prepare(queue, mirror.as_ref()); }
+        // Waves can show their underside to an eye a little above the plane, and their top to one below it.
+        use blue_water_gpu::under_mirror::{TOP_SIDE, UNDERSIDE};
+        let sides = if reflections.underside() && reflections.mode != super::WaterReflections::MAP && position[1] < POST_REACH_M { UNDERSIDE } else { 0 }
+            | if half_res_ssr && position[1] > -POST_REACH_M { TOP_SIDE } else { 0 };
+        let mirror = super::original_surface::surface_camera(camera, plane, key.0, key.1, jitter, seconds, dt, frame);
+        if let Some(target) = r.scene.mirror.as_mut() { target.prepare(device, queue, Some(&mirror), sides, super::planar_underside(planar, plane, position[1])); }
         let p = still.projection;
         let cam_h = r.eye_sample.map(|(height, ..)| position[1] - height);
         let camera_underwater = r.query.cpu_camera_state(f64::from(position[1]), None)
             .map_or(submerged, |(_, under)| under);
-        // ShoreBreak wet-glass film: strict eye-vs-CPU-height depth, no 0.35 m band.
-        r.haze_lens.lens.update(dt.max(0.0), cam_h.map(|h| -h), index, plane);
+        let spray_on = self.settings.tidewater.spray > 0.0 && self.settings.tidewater.frozen <= 0.0;
+        let spray_sea = r.last_controls.as_ref().filter(|_| !camera_underwater).map(|controls| wind_spray::Sea {
+            amount: self.settings.tidewater.spray,
+            slot: index,
+            wave_height: TidewaterSettings::reference_waves().height * controls.wave_scale() as f32,
+            bounds: r.slots[index].as_ref().filter(|slot| !slot.horizon)
+                .map(|_| [surface.minimum[0], surface.minimum[1], surface.maximum[0], surface.maximum[1]].map(|v| v / OCEAN_UNITS_PER_METER)),
+            room_light: sunless,
+            eye: [position[0], position[2]],
+            seconds: f64::from(seconds),
+        });
+        r.prepare_wind_spray(device, queue, encoder, spray_on, spray_sea);
+        let Some(mut frame) = frames[index] else { return };
+        frame.camera_underwater = f32::from(camera_underwater);
         r.post = Some(PostView {
             slot: index,
             plane,
+            frame,
             params: UnderwaterParams {
                 cam_world: still.inverse_view,
                 cam_pos: position,
@@ -2971,8 +3155,6 @@ impl OceanGpu {
             },
             cam_h,
             submerged,
-            sun_dir,
-            camera_underwater,
         });
         r.prepare_snow(device, queue, ab, self.settings.tidewater.snow_color, self.settings.tidewater.snow_density, self.settings.tidewater.depth_darkening);
     }
@@ -2997,10 +3179,8 @@ impl OceanGpu {
         if self.backend() != 4 || !self.settings.tidewater.source_hints { return base; }
         self.promoted_surfaces.iter().fold(base, |depth, pool| {
             let colors = pool_colors(&self.settings, &pool.descriptor);
-            let mut settings = self.settings;
-            settings.tidewater.water_color = colors.water;
-            settings.tidewater.scattering_color = colors.scattering;
-            depth.max(settings.surface_cull_depth())
+            let medium = optical_coefficients(clarity(&self.settings), colors.water, colors.scattering);
+            depth.max(super::tidewater_cull_depth(least_extinction(medium)))
         })
     }
 
@@ -3015,6 +3195,11 @@ impl OceanGpu {
                         && r.slots[post.slot].as_ref().is_some_and(|s| s.ready)
                 })
             })
+    }
+
+    /// How deep (metres, negative above) the eye was under the waves at the last query, over the camera's pool.
+    pub fn tidewater_eye_depth(&self) -> Option<f32> {
+        Some(-self.tidewater.as_ref()?.post.as_ref()?.cam_h?)
     }
 
     pub(super) fn trim_tidewater_effects(&mut self) {
@@ -3125,7 +3310,7 @@ impl OceanGpu {
         format: wgpu::TextureFormat,
         depth: &wgpu::TextureView,
         size: (u32, u32),
-        haze: Option<HazeInput<'_>>,
+        haze: Option<(&mut AirHaze, HazeInput<'_>)>,
         // Share of the final post's own tonemap (1 = full): the lens tonemap makes up the rest.
         post_tonemap: f32,
     ) -> bool {
@@ -3141,8 +3326,8 @@ impl OceanGpu {
         if ab & AB_NO_WATERLINE != 0 || r.pipelines.underwater.is_none() || !r.pipelines.effects.medium_available()
             || !(post.submerged || post.cam_h.unwrap_or(post.params.cam_pos[1]) < POST_REACH_M)
         {
-            if let Some(input) = haze {
-                r.haze_before_waterline(device, queue, encoder, scene, depth, size, None, input);
+            if let (Some((air, input)), Some(view)) = (haze, r.haze_view()) {
+                air.draw(device, queue, encoder, view, scene, depth, size, None, input);
             }
             return false;
         }
@@ -3156,7 +3341,7 @@ impl OceanGpu {
         let post = r.post.as_mut().unwrap();
         post.params.tonemap = tonemap;
         post.params.shimmer = shimmer;
-        post.params.lamps = if self.tidewater_lamp_overlay { self.tidewater_lamps.in_metres(post.plane) } else { DiveLampParams::zeroed() };
+        post.params.lamps = if self.tidewater_lamp_overlay { self.tidewater_lamps.in_metres(Vec3::Y * post.plane) } else { DiveLampParams::zeroed() };
         queue.write_buffer(&r.underwater_params, 0, bytemuck::bytes_of(&post.params));
         fn color<'v>(
             view: &'v wgpu::TextureView,
@@ -3236,8 +3421,8 @@ impl OceanGpu {
             let t = r.targets.as_ref().unwrap();
             (t.medium.clone(), t.copy.clone())
         };
-        let hazed = haze.is_some_and(|input| r.haze_before_waterline(device, queue, encoder,
-            scene, depth, size, Some((&medium, &copy)), input));
+        let hazed = haze.zip(r.haze_view()).is_some_and(|((air, input), view)| air.draw(device, queue, encoder,
+            view, scene, depth, size, Some((&medium, &copy)), input));
 
         let r = &*r;
         let (Some(post), Some(u), Some(targets)) = (r.post.as_ref(), r.pipelines.underwater.as_ref(), r.targets.as_ref()) else {

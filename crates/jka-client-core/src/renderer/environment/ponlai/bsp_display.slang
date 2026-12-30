@@ -2,7 +2,8 @@
 struct Camera { float4x4 vp; float4x4 clip_to_ray; float4 viewport_read_sdr; float4 balance0; float4 balance1; float4 balance2; float4 desaturate_cool; float4 cloud_blend; float4 current_wind; float4 previous_wind; float4 tone_in0; float4 tone_in1; float4 tone_in2; float4 tone_out0; float4 tone_out1; float4 tone_out2; float4 tone_num; float4 tone_den; float4 shade; float4 highlight_grey;
     // The low sun's mirage (bsp_display.rs `Mirage`): xyz toward the sun, w its disc's radius (radians);
     // then refraction, mirage line height, edge ripple (all in disc radii) and the clock (wraps at 1024 s).
-    // mirage_floor.x: the lowest direction (y) it bends, 0 or below the horizon.
+    // mirage_floor.x: the lowest direction (y) it bends, 0 or below the horizon. y, z: the current and
+    // previous capture's stored radiance to viewport_read_sdr.z's scale (captures differ in pre-exposure).
     float4 mirage_sun; float4 mirage; float4 mirage_floor; };
 [[vk::binding(0,0)]] ConstantBuffer<Camera> camera;
 [[vk::binding(1,0)]] Texture2DArray<float4> sky;
@@ -100,7 +101,16 @@ float3 composite(Texture2DArray<float4> tex,Texture2D<float4> down,float3 d,floa
     if(d.y<0.0)rgb=lerp(rgb,bg,smoothstep(0.0,0.00872654,-d.y));
     return max(rgb,0.0);
 }
-// The live dome at this pixel (cloud_blend.z): the sky, sun, moon and stars, no cloud layer (live.rs);
+// The captured cloud layer alone (premultiplied radiance, transmittance), in viewport_read_sdr.z's scale.
+float4 cloud_layer(float3 s){
+    float4 current=sample_upper(sky,shell_direction(s,camera.current_wind),true);
+    current.rgb*=camera.mirage_floor.y;
+    if(camera.cloud_blend.x>=1.0)return current;
+    float4 old=sample_upper(previous_sky,shell_direction(s,camera.previous_wind),true);
+    old.rgb*=camera.mirage_floor.z;
+    return lerp(old,current,smoothstep(0.0,1.0,camera.cloud_blend.x));
+}
+// The live dome at this pixel (cloud_blend.z): the sky, sun, moon and stars (live.rs), under the last captured clouds;
 // below the horizon the same fade into the background (sky_down holds the live background on the screen camera).
 float3 live_composite(float3 d,float3 bent,float2 pixel){
     float3 bg=sky_down.SampleLevel(sky_sampler,float2(0.5,0.5),0.0).rgb;
@@ -109,13 +119,14 @@ float3 live_composite(float3 d,float3 bent,float2 pixel){
     if(any(bent!=d)){float4 clip=mul(camera.vp,float4(bent,0.0));uv=float2(0.5,-0.5)*clip.xy/clip.w+0.5;}
     uv.x=1.0-uv.x;
     float3 rgb=live_sky.SampleLevel(sky_sampler,uv,0.0).rgb;
+    if(camera.cloud_blend.y>0.5){float4 c=cloud_layer(bent.y<0.0?normalize(float3(bent.x,0.0,bent.z)):bent);rgb=rgb*saturate(c.a)+c.rgb;}
     if(bent.y<0.0)rgb=lerp(rgb,bg,smoothstep(0.0,0.00872654,-bent.y));
     return max(rgb,0.0);
 }
 float3 sample_visible(float3 d){
     float3 current=composite(sky,sky_down,d,camera.current_wind);
     if(camera.cloud_blend.x>=1.0)return current;
-    return lerp(composite(previous_sky,previous_down,d,camera.previous_wind),current,smoothstep(0.0,1.0,camera.cloud_blend.x));
+    return lerp(composite(previous_sky,previous_down,d,camera.previous_wind)*camera.mirage_floor.z,current,smoothstep(0.0,1.0,camera.cloud_blend.x));
 }
 float3 desaturate(float3 rgb){
     float3x3 balance=float3x3(camera.balance0.xyz,camera.balance1.xyz,camera.balance2.xyz);
@@ -184,11 +195,7 @@ float3 display_color(float3 rgb, float4 pixel) {
     float3 d = normalize(ray);
     if (d.y <= -0.00872654) return float4(0.0);
     float3 upper = d.y < 0.0 ? normalize(float3(d.x, 0.0, d.z)) : d;
-    float4 cloud = sample_upper(sky, shell_direction(upper, camera.current_wind), true);
-    if (camera.cloud_blend.x < 1.0) {
-        float4 old = sample_upper(previous_sky, shell_direction(upper, camera.previous_wind), true);
-        cloud = lerp(old, cloud, smoothstep(0.0, 1.0, camera.cloud_blend.x));
-    }
+    float4 cloud = cloud_layer(upper);
     float opacity = saturate(1.0 - cloud.a);
     if (opacity < 0.0001) return float4(0.0);
     float3 rgb = max(cloud.rgb, 0.0) * (camera.viewport_read_sdr.z / opacity);

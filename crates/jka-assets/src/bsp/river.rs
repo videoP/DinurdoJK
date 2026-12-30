@@ -519,6 +519,24 @@ pub struct SolidBrush {
     pub maxs: [f32; 3],
 }
 
+impl SolidBrush {
+    /// Lowest and highest solid point straight above and below `xy`.
+    pub fn column(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+        let [mut low, mut high] = [self.mins[2], self.maxs[2]];
+        for &(n, distance) in &self.planes {
+            let rest = distance - n[0] * x - n[1] * y;
+            if n[2].abs() < 1e-5 {
+                if rest < 0.0 { return None; }
+            } else if n[2] > 0.0 {
+                high = high.min(rest / n[2]);
+            } else {
+                low = low.max(rest / n[2]);
+            }
+        }
+        (low < high).then_some([low, high])
+    }
+}
+
 /// BSP model `model`'s solid brushes (0 = world; inline models in model
 /// space), for Flow gas collision.
 pub fn solid_brushes(bsp: &Bsp, model: usize) -> Result<Vec<SolidBrush>, String> {

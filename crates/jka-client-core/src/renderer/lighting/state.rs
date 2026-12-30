@@ -282,11 +282,11 @@ impl Renderer {
     }
 
     /// r_tidewaterSaberLightRange for this light: 1 unless it is a saber's with the blade under Tidewater
-    /// water. Call after this frame's `refresh_water_boxes`.
+    /// or lake water. Call after this frame's `refresh_water_boxes`.
     fn underwater_saber_range(&self, light: &TransientLight) -> f32 {
         let range = self.ocean_settings.tidewater.saber_light_range;
         if range <= 1.0 || light.kind != crate::fx::system::FxLightKind::Saber
-            || !self.ocean_enabled || self.ocean_settings.backend != 4 { return 1.0; }
+            || !self.ocean_enabled || !matches!(self.ocean_settings.backend, 3 | 4) { return 1.0; }
         let Some(world) = self.world.as_ref() else { return 1.0; };
         if self.water_boxes.iter().any(|volume| volume.contains(light.position, &world.ocean_masks)) { range } else { 1.0 }
     }
@@ -581,6 +581,13 @@ impl Renderer {
         }
     }
 
+    /// The map's `_minlight` floor for Baked and Live relighting.
+    /// Manual ambient replaces it, so ambient 0 can reach black.
+    pub(in crate::renderer) fn relight_minlight_target(&self) -> [f32; 3] {
+        if !self.relight_ambient_auto { return [0.0; 3]; }
+        self.world.as_ref().map_or([0.0; 3], |world| world.source_map_lighting.minlight.map(|v| v.max(0.0)))
+    }
+
     pub(in crate::renderer) fn update_grass_environment(&self) {
         // Grass shader contract: relight.x 0 authored, 1 Baked, 3 Live
         // (shaders test > 2.5). r_relightMap Live is 2.
@@ -651,7 +658,7 @@ impl Renderer {
         let map_minlight = if let Some(live) = self.live_map_grade {
             live.minlight
         } else if self.fully_realtime_world() {
-            self.world.as_ref().map_or([0.0; 3], |world| world.source_map_lighting.minlight.map(|v| v.max(0.0)))
+            self.relight_minlight_target()
         } else {
             source_map_lighting.minlight
         };
@@ -778,10 +785,11 @@ impl Renderer {
                 | (crate::renderer::world_gi_debug() << 16)],
             runtime_sun_direction: {
                 let toward = -Vec3::from_array(runtime_light.direction);
-                // w is reserved for the authored vanilla-sky night blend.
+                // w: the authored vanilla-sky night blend, plus 2 per 1/64 of rain overcast.
                 // Reuse the already-uploaded light settings; no new bind group,
                 // per-frame CPU sky texture rewrite, or world pipeline variant.
-                [toward.x, toward.y, toward.z, self.vanilla_sky_night_strength()]
+                [toward.x, toward.y, toward.z,
+                    self.vanilla_sky_night_strength() + 2.0 * (self.rain_overcast() * 64.0).round()]
             },
             runtime_sun_radiance: {
                 let rgb = radiance(runtime_light);

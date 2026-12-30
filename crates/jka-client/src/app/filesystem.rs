@@ -398,6 +398,9 @@ impl App {
         self.map_collision = None;
         self.map_mark_surfaces = None;
         self.map_static_models = Arc::default();
+        self.map_inline_model_bounds = Arc::default();
+        self.map_inline_model_glass_faces = Arc::default();
+        self.map_inline_model_midpoints = Arc::default();
         self.map_visibility = None;
         self.map_movement = None;
         self.spawns.clear();

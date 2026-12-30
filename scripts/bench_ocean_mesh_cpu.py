@@ -78,7 +78,7 @@ def main():
     original_lines = original.decode("utf-8", errors="replace").splitlines()
     overrides = {**bench.COMMON, "r_blueWaterHeight": str(args.wave_height), "r_oceanType": "3",
                  "r_fullscreen": "1", "r_oceanAdaptiveMeshDebug": "0",
-                 "r_fragmentShaderMode": "1", "cl_commandRate": "100"}
+                 "r_fragmentShaderMode": "5", "cl_commandRate": "100"}
     (out / "settings.json").write_text(json.dumps({"overrides": overrides,
         "cases": definitions, "args": vars(args), "note": "Other settings retained from user cfg, including local tolerance."}, indent=2))
     results = []
@@ -87,7 +87,7 @@ def main():
             order = cases if trial % 2 == 0 else cases[::-1]
             labels = []
             lines = [f"set {name} {value}" for name, value in overrides.items()]
-            lines += ["waitshadermode 1 180"]
+            lines += ["waitshadermode 5 180"]
             for case in order:
                 mode, segments, levels = definitions[case]
                 lines += [f"set r_oceanAdaptiveMesh {mode}", f"set r_blueWaterMeshSegments {segments}",

@@ -380,6 +380,10 @@ pub struct SoundPresenter {
     /// a stale snapshot loopSound cannot be re-submitted in the same frame.
     killed_loop_entities: HashSet<u16>,
     inline_model_midpoints: Arc<[[f32; 3]]>,
+    tornado: Option<TornadoSound>,
+    tornado_layers: Option<TornadoLayers>,
+    /// Where the listener last was.
+    ears: Option<[f32; 3]>,
     announcer: Announcer,
     /// The `CS_MUSIC` value the level track was last started from.
     map_music: Option<String>,
@@ -410,6 +414,59 @@ struct Announcer {
     level_start_time: i32,
     /// (PERS_HITS, PERS_TEAM, viewed client) at the previous snapshot.
     last_hits: Option<(i32, i32, i32)>,
+}
+
+/// What the sound of a tornado needs of it, in the map's frame and units.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TornadoSound {
+    /// The entity's own loop.
+    pub noise: String,
+    pub foot: [f32; 3],
+    /// From there to the cloud.
+    pub height: f32,
+    pub radius: f32,
+    /// 0..1 as it forms.
+    pub level: f32,
+}
+
+/// Hz under which its rumble lies: what carries.
+const TORNADO_DEEP: f32 = 220.0;
+const TORNADO_DRIVE: f32 = 2.5;
+const TORNADO_HOWL: &str = "sound/ambience/outdoor/windy1_lp.wav";
+/// Units from the listener its layers are placed at: within the full volume of any loop, JK2's 80 too.
+const TORNADO_BESIDE: f32 = 60.0;
+
+struct TornadoLayer {
+    name: &'static str,
+    volume: f32,
+    pitch: f32,
+    /// How far up from the listener's height toward the cloud it comes from.
+    up: f32,
+    /// Distance from the column at which half of it is left, in heights of it.
+    half: f32,
+}
+const TORNADO_LAYERS: [TornadoLayer; 3] = [
+    TornadoLayer { name: "rumble", volume: 1.0, pitch: 0.8, up: 0.2, half: 1.0 },
+    TornadoLayer { name: "roar", volume: 1.0, pitch: 0.9, up: 0.0, half: 0.35 },
+    TornadoLayer { name: "howl", volume: 0.8, pitch: 0.75, up: 0.5, half: 0.5 },
+];
+
+struct TornadoLayers { noise: String, sounds: [Option<Arc<crate::audio::RegisteredSound>>; 3] }
+
+impl TornadoSound {
+    /// Where a layer is placed for a listener, and its level.
+    fn heard(&self, ears: [f32; 3], layer: &TornadoLayer) -> ([f32; 3], f32) {
+        let top = self.foot[2] + self.height;
+        let level = ears[2].clamp(self.foot[2], top);
+        let length = |v: [f32; 3]| v.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let to = |z: f32| [self.foot[0] - ears[0], self.foot[1] - ears[1], z - ears[2]];
+        let away = (length(to(level)) - self.radius).max(0.0) / self.height.max(1.0);
+        let source = to(level + (top - level) * layer.up);
+        let far = length(source);
+        // In the middle of it, it is all around.
+        let beside = TORNADO_BESIDE * (far / self.radius.max(1.0)).min(1.0) / far.max(1.0);
+        (std::array::from_fn(|i| ears[i] + source[i] * beside), self.level * layer.volume / (1.0 + away / layer.half))
+    }
 }
 
 fn emote_owner(connection: Option<u16>, listener: &Listener, entities: &[PresentedEntity], followed: Option<&PresentedEntity>) -> (u16,[f32;3]) {
@@ -489,6 +546,9 @@ impl SoundPresenter {
             event_loops: HashMap::new(),
             killed_loop_entities: HashSet::new(),
             inline_model_midpoints: Arc::from(Vec::new()),
+            tornado: None,
+            tornado_layers: None,
+            ears: None,
             announcer: Announcer::default(),
             map_music: None,
             ambient: AmbientRuntime::default(),
@@ -499,6 +559,35 @@ impl SoundPresenter {
             music_dip_until: 0,
             music_base: 0.25,
         }
+    }
+
+    pub fn set_tornado(&mut self, tornado: Option<TornadoSound>) { self.tornado = tornado; }
+
+    /// The tornado is heard from its whole column and for kilometres, past any range of the game's own loops. Each
+    /// layer therefore plays right beside the listener, on the side it comes from, at the level left of it there.
+    fn tornado_loops(&mut self) -> Vec<(LoopRequest, Arc<crate::audio::RegisteredSound>)> {
+        let Some(tornado) = self.tornado.clone() else {
+            self.tornado_layers = None;
+            return Vec::new();
+        };
+        if self.tornado_layers.as_ref().is_none_or(|layers| layers.noise != tornado.noise) {
+            let assets = &mut self.assets;
+            let mut layer = |qpath: &str| assets.register(qpath).map(|sound| sound.whole_and_deep(TORNADO_DEEP, 0.95, TORNADO_DRIVE));
+            let (noise, howl) = (layer(&tornado.noise), layer(TORNADO_HOWL));
+            for (qpath, result) in [(tornado.noise.as_str(), &noise), (TORNADO_HOWL, &howl)] {
+                if let Err(error) = result { self.warn_once(qpath, error); }
+            }
+            let [roar, rumble] = noise.ok().flatten().map_or([None, None], |sounds| sounds.map(Some));
+            let howl = howl.ok().flatten().map(|[howl, _]| howl);
+            self.tornado_layers = Some(TornadoLayers { noise: tornado.noise.clone(), sounds: [rumble, roar, howl] });
+        }
+        let (Some(ears), Some(layers)) = (self.ears, &self.tornado_layers) else { return Vec::new() };
+        TORNADO_LAYERS.iter().zip(&layers.sounds).enumerate().filter_map(|(i, (layer, sound))| {
+            let (origin, volume) = tornado.heard(ears, layer);
+            // Past every entity's own emitters; named apart, so that none counts against another's level.
+            (volume > 0.002).then_some(LoopRequest { pitch: Some(layer.pitch), emitter: (1 << 20) + i as u64,
+                qpath: format!("{}*{}", tornado.noise, layer.name), origin: SoundOrigin::Fixed(origin), volume }).zip(sound.clone())
+        }).collect()
     }
 
     /// OpenJK `cgs.inlineModelMidpoints` for the loaded BSP.
@@ -793,7 +882,7 @@ impl SoundPresenter {
             }
         }
         self.killed_loop_entities.clear();
-        let mut resolved = Vec::with_capacity(requests.len());
+        let mut resolved = self.tornado_loops();
         for request in requests {
             match self.assets.register(&request.qpath) {
                 Ok(sound) => resolved.push((request, sound)),
@@ -1015,6 +1104,14 @@ impl SoundPresenter {
         self.play_local_channel(candidates, 0)
     }
 
+    /// A sound the caller prepared itself, all around the listener.
+    pub fn play_prepared(&mut self, qpath: &str, sound: Arc<crate::audio::RegisteredSound>, volume: f32) {
+        if let Some(backend) = &mut self.backend {
+            backend.play_ambient(
+                SoundRequest { qpath: qpath.to_owned(), entity: 1023, channel: 0, origin: SoundOrigin::Local }, sound, volume);
+        }
+    }
+
     fn play_local_channel(&mut self, candidates: &[&str], channel:i32) -> bool {
         if self.backend.is_none() {
             return false;
@@ -1188,6 +1285,20 @@ impl SoundPresenter {
         }
     }
 
+    /// The Tidewater sea the open-sea beds follow, each frame: the wind speeds of its
+    /// ocean and wind loops (none without that sea) and the map water it replaces.
+    pub fn set_open_sea(&mut self, winds: Option<[f32; 2]>, promoted: &[crate::ocean::appearance::PromotedOcean]) {
+        self.water_sounds.sea_winds = winds;
+        // Render space to JKA: Y is up and Z is negative JKA Y.
+        let pools = promoted.iter().map(|pool| {
+            let s = pool.surface;
+            ([s.minimum[0], -s.maximum[1], s.plane_height], [s.maximum[0], -s.minimum[1], s.plane_height], s.plane_height)
+        });
+        if !pools.clone().eq(self.water_sounds.sea_pools.iter().copied()) {
+            self.water_sounds.sea_pools = pools.collect();
+        }
+    }
+
     pub fn stop_marine_sounds(&mut self) {
         self.water_sounds.marine = Default::default();
         if let Some(backend) = &mut self.backend { backend.stop_marine_shots(); }
@@ -1303,6 +1414,7 @@ impl SoundPresenter {
         followed_entity: Option<&PresentedEntity>,
         water_depth_metres: Option<f32>,
     ) {
+        self.ears = Some(listener.origin);
         // The waterHeight plane is in JKA Z, unlike renderer Y. Unlike an
         // infinite ocean plane, check the authored map brush bounds too.
         let authored_depth = self.underwater_oceans.iter().filter_map(|(mins, maxs, height)| {

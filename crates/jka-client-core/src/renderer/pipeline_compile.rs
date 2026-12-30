@@ -103,7 +103,8 @@ where
             };
             let _permit = (on_world_worker && ordinal == 0)
                 .then(crate::pipeline_jobs::RuntimeCompilePermit::acquire);
-            if on_world_worker {
+            // A map load's compile can outlive its loading screen (see `world/fallback.rs`).
+            if on_world_worker || thread_name.is_some_and(|name| name.starts_with("map-world-pso")) {
                 crate::pipeline_jobs::apply_compile_thread_priority();
             }
             if is_cancelled() {

@@ -160,6 +160,8 @@ mod egui_trace_menu;
 mod frontend;
 mod jk2_demo_browser;
 mod menu_ambience;
+mod thunderstorm;
+mod tornado;
 mod hitch;
 mod map_editor;
 mod lead_indicator;
@@ -637,6 +639,7 @@ pub struct App {
     /// gamestate baseline is installed, preserving OpenJK command sequencing.
     pending_live_server_commands: VecDeque<jka_protocol::server::ServerCommand>,
     live_join_timing: Option<LiveJoinTiming>,
+    map_visible_timing: Option<session::types::MapVisibleTiming>,
     network: crate::net::NetworkSettings,
     /// Secure per-server accounts discovered in the OS credential store. Secrets
     /// themselves are never cached here; this list contains endpoint/type/user/label.
@@ -717,6 +720,8 @@ pub struct App {
     audio: config::AudioSettings,
     menu_emote_sound: Option<crate::cgame::sound_presenter::SoundPresenter>,
     menu_ambience: menu_ambience::MenuAmbience,
+    thunderstorm: thunderstorm::Thunderstorm,
+    tornado: tornado::Tornado,
     window_focused: bool,
     window_occluded: bool,
     pending_frontend_map_launch: bool,
@@ -767,6 +772,11 @@ pub struct App {
     map_mark_surfaces: Option<std::sync::Arc<jka_assets::bsp::MarkSurfaces>>,
     /// The map's `misc_model_static` props (client-placed MD3s, jaPRO cgame).
     map_static_models: Arc<jka_assets::bsp::StaticModels>,
+    /// The map's inline brush models: `(mins, maxs)`, glass quads and sound midpoints. A session
+    /// that adopts an already loaded map takes them from here.
+    map_inline_model_bounds: Arc<[([f32; 3], [f32; 3])]>,
+    map_inline_model_glass_faces: Arc<[Option<[[f32; 3]; 4]>]>,
+    map_inline_model_midpoints: Arc<[[f32; 3]]>,
     map_visibility: Option<jka_assets::bsp::Visibility>,
     steam_audio_acoustic_mesh: Option<Arc<jka_assets::bsp::AcousticMesh>>,
     steam_audio_bake: Option<Arc<crate::steam_audio::SteamAudioBakeData>>,
@@ -779,7 +789,8 @@ pub struct App {
     spectator_camera_state: SpectatorCameraState,
     wallrun_camera_yaw: wallrun_camera::WallrunCameraYaw,
     wallrun_camera_mode: u8,
-    first_person_lightsaber: bool,
+    /// cg_fpls 0..3 (see `PlayerPresenter::fpls_mode`).
+    fpls_mode: i32,
     saber_trail: i32,
     speed_trail: i32,
     force_protect_style: i32,
@@ -1166,6 +1177,9 @@ pub struct App {
     coastal_debug_mode: u8,
     shore_source_sent: Option<usize>,
     coastal_debug_sent: Option<(usize, u8, u8)>,
+    /// `r_riverPromotionDebug`, and the map analysis last sent to the renderer.
+    river_promotion_debug: bool,
+    river_debug_sent: Option<(usize, bool)>,
     cloud_tuning_open: bool,
     cloud_tuning_selected: usize,
     video: VideoSettings,
@@ -1191,6 +1205,8 @@ pub struct App {
     /// actual applied state instead of brittle literal table values.
     quality_preset_selected: Option<quality::QualityPreset>,
     quality_preset_values: Vec<(String, String)>,
+    /// The override last given to `world_effects` (`weather_override`).
+    applied_weather_override: Option<crate::world_effects::WeatherType>,
     applied_fullscreen: FullscreenMode,
     applied_renderer_backend: RendererBackend,
     applied_gpu_adapter: u8,
@@ -1207,8 +1223,10 @@ pub struct App {
     /// Captured before switching the monitor into Vulkan exclusive mode.
     desktop_resolution: Option<[u32; 2]>,
     applied_grass: bool,
+    /// Whether the resident GPU world has its promoted water pools. `sync_ocean` asks for missing ones.
     applied_ocean: bool,
-    /// Whether the resident GPU world was uploaded with the coral reef (r_reef above 0).
+    ocean_build: display::OceanBuild,
+    /// Whether the resident GPU world has the coral reef (r_reef above 0), or the renderer was asked to build it.
     applied_reef: bool,
     /// Whether the resident GPU world holds simplified BSP-model LODs (r_md3AutoLod).
     applied_bsp_model_lod: bool,

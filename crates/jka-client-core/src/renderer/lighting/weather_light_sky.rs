@@ -20,6 +20,7 @@ use super::{
 use super::super::sky_openness_cache;
 use crate::renderer::environment::ponlai_map_grade;
 use crate::renderer::{Arc, GpuImage, Renderer, StaticAoBvh, SunVisibilityMode, Vec3};
+use jka_assets::bsp::OpenSpace;
 use rayon::prelude::*;
 use std::hash::Hasher;
 use std::sync::{atomic::{AtomicBool, Ordering}, mpsc};
@@ -273,6 +274,31 @@ fn with_normals(geometry: &Geometry, sizes: &[[u32; 2]], shares: Vec<Vec<u8>>) -
 struct Probes {
     positions: Vec<Option<[f32; 3]>>,
     bounds: [u32; 3],
+    size: [f32; 3],
+}
+
+/// Not `sky_transport::hash`: that file is part of every sky cache's version.
+fn scatter(mut x: u32) -> u32 {
+    x = (x ^ (x >> 16)).wrapping_mul(0x7feb_352d);
+    x = (x ^ (x >> 15)).wrapping_mul(0x846c_a68b);
+    x ^ (x >> 16)
+}
+
+impl Probes {
+    /// Where q3map2 lit them (TraceGrid): a probe in solid, such as the row just under a floor, moves
+    /// by growing random offsets of up to half a cell until it is out. One that finds no way out is unusable.
+    fn leave_solid(&mut self, open: &OpenSpace) {
+        const STEPS: u32 = 200;
+        let size = self.size;
+        self.positions.par_iter_mut().enumerate().for_each(|(index, probe)| {
+            let Some(base) = *probe else { return; };
+            if open.contains(base, OpenSpace::AT_PROBE) { return; }
+            *probe = (1..=STEPS).map(|step| std::array::from_fn(|axis| {
+                let random = scatter((index as u32).wrapping_mul(0x9e37_79b9) ^ (step * 3 + axis as u32));
+                base[axis] + step as f32 / STEPS as f32 * ((random & 65535) as f32 / 65535.0 - 0.5) * size[axis]
+            })).find(|&at| open.contains(at, OpenSpace::MOVED));
+        });
+    }
 }
 
 fn bake_pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
@@ -289,13 +315,15 @@ impl Renderer {
     /// Starts the sky share trace the first time a map needs it and installs
     /// the result. Polls only; never blocks on the worker.
     pub(in crate::renderer) fn sync_weather_light_sky(&mut self) {
-        let wanted = self.weather_snow_ground_wanted() && self.ninja_snow_volume.weather_light_selected();
+        let wanted = (self.weather_snow_ground_wanted() && self.ninja_snow_volume.weather_light_selected())
+            || self.rain_weather_light_wanted();
         // Ponlai's map grade fades by the same share.
         if wanted || self.ponlai_map_grade_values().is_some() { self.step_weather_light_sky(); }
         self.restore_graded_vertices();
         self.ninja_snow_volume.weather_light_waiting = wanted
             && self.world.as_ref().is_some_and(|world| world.static_sun.weather_light.pending.is_some());
         self.sync_weather_lightmaps();
+        self.sync_rain_weather_light();
     }
 
     /// Which light holds the weather light already: the lightmap pages, the relit vertex colors.
@@ -439,14 +467,19 @@ impl Renderer {
             let (geometry, worker_sizes, worker_cancel) = (geometry.clone(), sizes.clone(), Arc::clone(&cancel));
             let workers = super::bake_worker_count(0, 1);
             let device = self.device.clone();
-            let probes = world.entity_light_grid.as_ref().map_or(Probes { positions: Vec::new(), bounds: [0; 3] },
-                |grid| Probes { positions: grid.probe_positions(), bounds: grid.layout().2 });
+            let mut probes = world.entity_light_grid.as_ref().map_or(Probes { positions: Vec::new(), bounds: [0; 3], size: [0.0; 3] },
+                |grid| Probes { positions: grid.probe_positions(), bounds: grid.layout().2, size: grid.layout().1 });
+            let open = world.entity_light_grid.as_ref().and_then(|grid| grid.open_space.clone());
             let spawned = std::thread::Builder::new().name("weather-light-sky".into()).spawn(move || {
                 let started = Instant::now();
-                let result = rayon::ThreadPoolBuilder::new().num_threads(workers).build()
+                let result = rayon::ThreadPoolBuilder::new().num_threads(workers)
+                    .start_handler(|_| crate::renderer::lighting::sun_bake::lower_priority()).build()
                     .map_err(|error| error.to_string())
-                    .and_then(|pool| pool.install(|| trace(&geometry, &worker_sizes, &probes, &worker_cancel)
-                        .map(|shares| Shares { pages: with_normals(&geometry, &worker_sizes, shares.pages), ..shares })))
+                    .and_then(|pool| pool.install(|| {
+                        if let Some(open) = &open { probes.leave_solid(open); }
+                        trace(&geometry, &worker_sizes, &probes, &worker_cancel)
+                            .map(|shares| Shares { pages: with_normals(&geometry, &worker_sizes, shares.pages), ..shares })
+                    }))
                     .map(|Shares { pages, vertices, vertex_colors, probes }| Traced {
                         pages, vertices, vertex_colors, probes, pipeline: bake_pipeline(&device),
                         grade_pipelines: ponlai_map_grade::Pipelines::new(&device),

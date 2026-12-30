@@ -1,4 +1,5 @@
 //! World settings.
+use super::fallback::LoadProgress;
 use crate::renderer::{
     auto_detail_fallback_index, create_wireframe_pipeline,
     create_world_pipeline_variant_from_plan, create_world_wireframe_pipeline, pipeline_hash,
@@ -499,18 +500,27 @@ impl Renderer {
 
     pub(in crate::renderer) fn world_shader_variant_key(&self) -> WorldShaderVariantKey {
         let source_map = self.world.as_ref().is_some_and(|world| world.source_map);
-        self.world_shader_variant_key_for_source_map(source_map)
+        self.world_shader_variant_key_for_map(source_map, self.cascaded_shadows_enabled, self.map_has_lamps())
     }
 
-    pub(in crate::renderer) fn world_shader_variant_key_for_source_map(
+    /// Lamp shadows have no source on a map without lights.
+    fn map_has_lamps(&self) -> bool {
+        self.world.as_ref().is_none_or(|world| world.light_count != 0)
+    }
+
+    /// The map's own properties are arguments: a map being loaded is not in `self.world` yet.
+    pub(in crate::renderer) fn world_shader_variant_key_for_map(
         &self,
         source_map: bool,
+        sun_shadows: bool,
+        has_lamps: bool,
     ) -> WorldShaderVariantKey {
+        let lamp_shadows = self.baked_local_shadows && has_lamps;
         let legacy_dlights = self.dynamic_lights_mode == DynamicLightsMode::Legacy;
         let vertex_dlights = self.dynamic_lights_mode == DynamicLightsMode::Vertex;
         let point_lights = self.point_lighting_enabled_for(source_map);
         let map_light_simulation = self.map_light_simulation_active_for(source_map);
-        let shadowable_local_lights = point_lights || self.any_area_lights_enabled() || self.baked_local_shadows;
+        let shadowable_local_lights = point_lights || self.any_area_lights_enabled() || lamp_shadows;
         let material_map_debug = self.material_map_debug;
         let debug_maps = material_map_debug != 0;
         // RC receivers share the existing GI descriptor slots but have an
@@ -550,10 +560,10 @@ impl Renderer {
             // Inferred lamps also need cube comparisons while leaving direct
             // illumination disabled.
             local_shadows: (self.local_light_shadows_enabled
-                || self.baked_local_shadows
+                || lamp_shadows
                 || self.dynamic_lights_mode == DynamicLightsMode::RayTracedHardware)
                 && shadowable_local_lights,
-            cascaded_shadows: self.cascaded_shadows_enabled,
+            cascaded_shadows: sun_shadows,
             ray_traced_shadows: !debug_maps && self.hardware_rt_requested() && self.ray_tracing_supported,
             rt_receiver_glass: !debug_maps && self.hardware_rt_requested() && self.ray_tracing_supported
                 && crate::renderer::lighting::rt_diagnostics::config().receiver.glass,
@@ -566,16 +576,18 @@ impl Renderer {
             // further gated by the camera uniform so jumps never respecialize.
             jump_shade: self.jump_shade.engaged(),
             weather_surface: self.weather_surface_needed(),
+            compact_rain: self.compact_rain_needed(),
             weather_debug: self.weather.rain.puddle_debug_mode != 0,
             classic_render_flags: self.classic_world_render_flags() != 0,
             static_bsp_ao: self.static_bsp_ao_enabled,
             static_bsp_ao_atlas: self.static_bsp_ao_enabled,
-            baked_sun_relight: self.baked_lighting_shader_needed(),
+            baked_sun_relight: self.baked_lighting_shader_needed_for(has_lamps),
             // Same predicate as `runtime_sun_radiance.w`: with no celestial key
             // light the night-only relight paths are compiled out.
             runtime_celestial: self.runtime_celestial_enabled() && !source_map,
             forward_cloud_shadows: !debug_maps && self.forward_cloud_shadows_active(),
             water_caustics: !debug_maps && self.water_caustics_active(),
+            seabed: !debug_maps && self.seabed_active(),
             tidewater_lighting: self.ocean_enabled && !debug_maps && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some(),
             planar_debug: self.planar_reflection_debug_mode != PlanarReflectionDebugMode::Off,
             deluxe: self.deluxe_shader_enabled(),
@@ -584,11 +596,12 @@ impl Renderer {
             surface_deformation: self.surface_deformation_shader_needed(),
             snow_ground: self.surface_deformation.weather_ground(),
             sand_ground: self.surface_deformation.weather_sand(),
+            rain_weather_light: self.rain_weather_light_in_shader(),
             dynamic_light_debug: self.dynamic_light_debug,
-            material_specialization: !debug_maps && self.fragment_shader_mode >= 1,
-            minimal_entries: !debug_maps && self.fragment_shader_mode == 2,
-            program_mode: super::programs::WorldProgramMode::from_console(self.fragment_shader_mode),
-            material_reduction: !debug_maps && self.fragment_shader_mode == 5,
+            material_specialization: !debug_maps && super::programs::specializes(self.fragment_shader_mode),
+            // Ray tracing has its own templates and layout, and keeps the general program.
+            ubershader: !debug_maps && self.fragment_shader_mode == super::programs::MODE_UBERSHADER
+                && !(self.hardware_rt_requested() && self.ray_tracing_supported),
             sky_debug: self.sky_debug_shader_needed(),
             glow_replay: self.glow_mode.authored(),
             thermal_replay: self.thermal_replay_active(),
@@ -606,9 +619,13 @@ impl Renderer {
     /// Shared by frame routing and shader specialization: the fast renderer
     /// cannot apply these controls, even when every other effect is disabled.
     pub(in crate::renderer) fn baked_lighting_shader_needed(&self) -> bool {
+        self.baked_lighting_shader_needed_for(self.map_has_lamps())
+    }
+
+    fn baked_lighting_shader_needed_for(&self, has_lamps: bool) -> bool {
         // Worker readiness is a uniform/binding change, never a shader variant.
         (self.baked_sun_cache && self.cascaded_shadow_mode.is_csm())
-            || self.added_map_light_sources() != 0 || self.baked_local_shadows ||
+            || self.added_map_light_sources() != 0 || (self.baked_local_shadows && has_lamps) ||
         (self.baked_indirect_scale - 1.0).abs() > 0.0001
             || (self.baked_indirect_saturation - 1.0).abs() > 0.0001
             || (self.baked_indirect_power - 1.0).abs() > 0.0001
@@ -730,6 +747,13 @@ impl Renderer {
             || rain.puddle_debug_mode != 0
     }
 
+    fn compact_rain_needed(&self) -> bool {
+        let rain = &self.weather.rain;
+        self.weather_surface_needed()
+            && !rain.reference_surface && rain.puddle_debug_mode == 0 && rain.surface_beads == 0
+            && self.reflection_quality == crate::renderer::ReflectionQuality::Off
+    }
+
     /// Keeps the active world variant in step with the flags whose source can change
     /// without a pipeline-aware setter: wetness accumulating or drying out, classic
     /// lighting toggles, cached-AO availability and planar debug views. One compare
@@ -769,6 +793,7 @@ impl Renderer {
         let sky_debug = self.sky_debug_shader_needed();
         let forward_cloud_shadows = self.forward_cloud_shadows_active();
         let water_caustics = self.water_caustics_active();
+        let seabed = self.material_map_debug == 0 && self.seabed_active();
         let cached_world_gi = self.material_map_debug == 0 && self.ray_tracing_supported
             && crate::renderer::cached_world_gi_requested(self.sun_override, self.relighting_mode);
         let live_gi = self.material_map_debug == 0 && self.ray_tracing_supported
@@ -778,6 +803,7 @@ impl Renderer {
             || self.world.as_ref().is_some_and(|world| {
                 let key = &world.active_pipeline_variant;
                 key.weather_surface != needed
+                    || key.compact_rain != self.compact_rain_needed()
                     || key.weather_debug != (self.weather.rain.puddle_debug_mode != 0)
                     || key.jk2_legacy_color != self.jk2_legacy_color
                     || key.classic_render_flags != classic
@@ -789,11 +815,13 @@ impl Renderer {
                     || key.surface_deformation != surface_deformation
                     || key.snow_ground != self.surface_deformation.weather_ground()
                     || key.sand_ground != self.surface_deformation.weather_sand()
+                    || key.rain_weather_light != self.rain_weather_light_in_shader()
                     || key.dynamic_light_debug != dynamic_light_debug
                     || key.material_map_debug != self.material_map_debug
                     || key.sky_debug != sky_debug
                     || (key.forward_cloud_shadows != forward_cloud_shadows && key.material_map_debug == 0)
                     || (key.water_caustics != water_caustics && key.material_map_debug == 0)
+                    || key.seabed != seabed
                     || key.tidewater_lighting != (self.material_map_debug == 0 && self.ocean.as_ref().and_then(crate::ocean::OceanGpu::tidewater_lighting).is_some())
                     || key.cached_world_gi != cached_world_gi
                     || key.live_gi != live_gi
@@ -816,7 +844,6 @@ impl Renderer {
     /// r_fragmentShaderMode. The specialized programs are compiled in the
     /// background like any other variant; the switch happens once they are ready.
     pub(in crate::renderer) fn set_fragment_shader_mode(&mut self, mode: u8) {
-        let mode = mode.min(6);
         if self.fragment_shader_mode == mode {
             return;
         }
@@ -866,7 +893,11 @@ impl Renderer {
             self.world_variant_pending = None;
             return;
         };
-        if current_key == key {
+        // A variant from a map load can still lack its reflected-view passes.
+        let complete = self.world.as_ref()
+            .and_then(|world| world.pipeline_variants.get(&key))
+            .is_some_and(|variant| variant.complete());
+        if current_key == key && complete {
             // The user may have returned to the active variant while a costly
             // earlier request is still compiling. Cancel its remaining PSOs.
             if self.world_variant_pending.is_some() {
@@ -876,7 +907,7 @@ impl Renderer {
             return;
         }
 
-        if self
+        if current_key != key && self
             .world
             .as_ref()
             .is_some_and(|world| world.pipeline_variants.contains_key(&key))
@@ -897,11 +928,27 @@ impl Renderer {
                 );
             }
             self.log_rt_dynamic_lighting_status();
-            return;
+            if complete { return; }
         }
 
         let (scene_format, samples) = self.scene_target();
-        if let Some(variant) = self.poll_world_variant(key, (scene_format, samples)) {
+        // A map load that started with the ubershader finishes its own compile.
+        let loading = self.world.as_ref().and_then(|world| world.pipeline_variants.get(&key))
+            .and_then(|set| set.fallback.clone());
+        let finished = match loading.map_or(LoadProgress::None, |loading| loading.poll()) {
+            LoadProgress::Compiling(stages) => {
+                self.adopt_ready_stages(key, stages);
+                self.world_variant_pending = Some((key, scene_format, samples,
+                    PipelineJobKey::new("world-variant-load", 0, 0)));
+                return;
+            }
+            LoadProgress::Done(variant) => { self.world_variant_pending = None; Some(variant) }
+            LoadProgress::None => self.poll_world_variant(key, (scene_format, samples)),
+        };
+        if finished.is_none() {
+            self.fall_back_to_ubershader(key, (scene_format, samples));
+        }
+        if let Some(variant) = finished {
             let install_started = std::time::Instant::now();
             if let Some(world) = &mut self.world {
                 world.pipeline_variants.insert(key, variant);
@@ -926,6 +973,38 @@ impl Renderer {
                 );
             }
             self.log_rt_dynamic_lighting_status();
+            // A map load's set still lacks its reflected-view passes.
+            if self.world.as_ref().and_then(|world| world.pipeline_variants.get(&key))
+                .is_some_and(|set| !set.complete()) {
+                self.activate_world_pipeline_variant();
+            }
+        }
+    }
+
+    /// While `key` compiles, draw it with the ubershader and with those of its programs
+    /// that are ready.
+    fn fall_back_to_ubershader(&mut self, key: WorldShaderVariantKey, target: super::scene_target::SceneTarget) {
+        if self.fragment_shader_mode != super::programs::MODE_SPECIALIZED_FALLBACK
+            || !key.material_specialization || key.ray_traced_shadows { return; }
+        let Some(drawn) = self.world.as_ref().map(|world| world.pipeline_variants.get(&key)
+            .map(|set| set.fallback.is_some())) else { return };
+        if drawn.is_none() {
+            let Some(set) = self.poll_ubershader_set(key, target) else { return };
+            let Some(world) = &mut self.world else { return };
+            if world.active_pipeline_variant.material_map_debug != key.material_map_debug {
+                self.history_valid = false;
+            }
+            world.pipeline_variants.insert(key, set);
+            world.active_pipeline_variant = key;
+            world.refresh_pso_slots();
+            self.world_pipeline_catalog.extend_from_variants(&world.pipeline_variants, target.0, target.1);
+            rverbose!(1, "World lighting shaders active (ubershader until compiled): {}", key.short_label());
+        }
+        if drawn != Some(false) {
+            let ready = self.world_variant_ready.as_ref()
+                .filter(|(wanted, _)| *wanted == (key, target.0, target.1))
+                .map(|(_, ready)| ready.take()).unwrap_or_default();
+            self.adopt_ready_stages(key, ready);
         }
     }
 
@@ -991,6 +1070,9 @@ impl Renderer {
             );
         }
         let device = self.device.clone();
+        let ready = (self.fragment_shader_mode == super::programs::MODE_SPECIALIZED_FALLBACK)
+            .then(std::sync::Arc::<super::fallback::ReadyStages>::default);
+        self.world_variant_ready = ready.clone().map(|ready| ((key, scene_format, samples), ready));
         let request_started = std::time::Instant::now();
         let queued =
             self.pipeline_jobs
@@ -1009,7 +1091,7 @@ impl Renderer {
                         key,
                         &plan,
                         &reusable_pipelines,
-                        cancel, false,
+                        cancel, false, ready.as_deref(),
                     );
                     crate::pipeline_jobs::trace_readiness(format_args!(
                         "phase=variant-worker-end job={:016x} complete={} worker_ms={:.3}",

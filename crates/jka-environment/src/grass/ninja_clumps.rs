@@ -360,6 +360,8 @@ pub(super) struct ClumpFrame<'a> {
     pub front_to_back: bool,
     /// `r_grassQuality`.
     pub quality: u8,
+    /// `r_windVisuals`: amount of flying grass, 0 = off.
+    pub debris: f32,
     pub format: wgpu::TextureFormat,
     pub samples: u32,
     pub legacy_fog: bool,
@@ -641,7 +643,10 @@ impl NinjaClumps {
         let (job_device, layout) = (device.clone(), self.shadow_layout.clone());
         poll(&mut self.shadow, jobs, key, "clump shadow", move ||
             build_pipeline(&job_device, source, &layout, Geometry::Clumps, Pass::Shadow, format, samples, false, false));
-        if let Some(debris) = &mut self.debris { debris.ensure_pipelines(jobs, device, format, samples, legacy_fog); }
+        if let Some(debris) = &mut self.debris {
+            debris.set_amount(frame.debris);
+            debris.ensure_pipelines(jobs, device, format, samples, legacy_fog);
+        }
         if !ready { return None; }
         self.ensure_burning(jobs, device, Geometry::Clumps, frame);
 
@@ -688,7 +693,10 @@ impl NinjaClumps {
         let (job_device, layout) = (device.clone(), self.blade_shadow_layout.clone());
         poll(&mut self.blade_shadow, jobs, key, "hybrid shadow", move ||
             build_pipeline(&job_device, source, &layout, Geometry::Blades, Pass::Shadow, format, samples, false, false));
-        if let Some(debris) = &mut self.debris { debris.ensure_pipelines(jobs, device, format, samples, legacy_fog); }
+        if let Some(debris) = &mut self.debris {
+            debris.set_amount(frame.debris);
+            debris.ensure_pipelines(jobs, device, format, samples, legacy_fog);
+        }
         if !ready { return false; }
         self.ensure_burning(jobs, device, Geometry::Blades, frame);
 

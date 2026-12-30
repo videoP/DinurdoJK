@@ -3,7 +3,7 @@ use crate::renderer::{
     aabb_behind_plane, aabb_intersects_clip_frustum, batch_area_visible, DrawClass, effective_area_mask, scene, Camera, CullMode,
     GpuVertex, Mat4, PlanarReflectionMode, PlanarReflectionResources, PlanarReflectionUniform,
     PlanarReflectionView, PlanarReflector, PlanarReflectorKind, PvsMode, ReflectionQuality,
-    Renderer, Vec2, Vec3, Vec4, WorldBatch, WorldGpu, depth_format, PLANAR_AUTHORED_SCALE_DIVISOR,
+    Renderer, Vec2, Vec3, Vec4, WorldGpu, depth_format, PLANAR_AUTHORED_SCALE_DIVISOR,
     PLANAR_ENVIRONMENT_SCALE_DIVISOR, PLANAR_REFLECTION_HYSTERESIS, PLANAR_REFLECTION_SLOTS,
 };
 
@@ -13,43 +13,67 @@ use crate::renderer::world::types::LakeReflectionPvs;
 pub mod target;
 pub(in crate::renderer) use target::COLOR_FORMAT as PLANAR_COLOR_FORMAT;
 
+/// The settings that decide whether a map's reflectors get reflected views. The
+/// upload asks before the world is installed, so that it compiles the shaders the
+/// map will draw with.
+#[derive(Clone, Copy)]
+pub(in crate::renderer) struct PlanarPolicy {
+    budget: usize,
+    mode: PlanarReflectionMode,
+    ocean_enabled: bool,
+    lake_planar: Option<bool>,
+}
+
+impl PlanarPolicy {
+    pub(in crate::renderer) fn active(&self, reflectors: &[PlanarReflector]) -> bool {
+        self.budget > 0 && reflectors.iter().any(|reflector| {
+            let enabled = planar_reflector_enabled(self.mode, reflector.kind);
+            if reflector.kind == PlanarReflectorKind::Ocean {
+                self.ocean_enabled && self.lake_planar.unwrap_or(enabled)
+            } else {
+                enabled
+            }
+        })
+    }
+}
+
 impl Renderer {
-    pub(in crate::renderer) fn lake_planar_enabled(&self) -> bool {
-        self.ocean_enabled
-            && self.ocean_settings.backend == 3
-            && self.ocean_settings.lake.reflection_mode == 2
-            && self.ocean_settings.lake.reflections > 0.0
+    /// Whether the promoted Source or Tidewater water shows a planar capture; None: another water,
+    /// which follows the global planar mode.
+    pub(in crate::renderer) fn water_planar(&self) -> Option<bool> {
+        let settings = &self.ocean_settings;
+        matches!(settings.backend, 3 | 4).then(|| {
+            self.ocean_enabled
+                && settings.reflections.on()
+                && settings.reflections.mode == crate::ocean::WaterReflections::PLANAR
+                // The slush hides the water's reflections.
+                && (settings.backend == 3 || settings.tidewater.frozen <= 0.0)
+        })
+    }
+
+    pub(in crate::renderer) fn planar_policy(&self) -> PlanarPolicy {
+        let lake_planar = self.water_planar();
+        PlanarPolicy {
+            budget: self.reflection_quality.planar_slot_budget()
+                .max(usize::from(lake_planar == Some(true)))
+                .min(PLANAR_REFLECTION_SLOTS),
+            mode: self.planar_reflection_mode,
+            ocean_enabled: self.ocean_enabled,
+            lake_planar,
+        }
     }
 
     pub(in crate::renderer) fn rebuild_planar_reflection_resources(&mut self) {
         if crate::renderer::device_lost() {
             return;
         }
-        let lake_planar = (self.ocean_settings.backend == 3).then(|| self.lake_planar_enabled());
+        let lake_planar = self.water_planar();
         for flare_view in &mut self.world_flares_planar {
             flare_view.invalidate_depth_binding();
         }
-        let planar_budget = self
-            .reflection_quality
-            .planar_slot_budget()
-            .max(usize::from(lake_planar == Some(true)))
-            .min(PLANAR_REFLECTION_SLOTS);
-        let active = planar_budget > 0
-            && self.world.as_ref().is_some_and(|world| {
-                world.planar_reflectors.iter().any(|reflector| {
-                    (reflector.kind != PlanarReflectorKind::Ocean || self.ocean_enabled)
-                        && if reflector.kind == PlanarReflectorKind::Ocean {
-                            lake_planar.unwrap_or_else(|| {
-                                planar_reflector_enabled(
-                                    self.planar_reflection_mode,
-                                    reflector.kind,
-                                )
-                            })
-                        } else {
-                            planar_reflector_enabled(self.planar_reflection_mode, reflector.kind)
-                        }
-                })
-            });
+        let policy = self.planar_policy();
+        let planar_budget = policy.budget;
+        let active = self.world.as_ref().is_some_and(|world| policy.active(&world.planar_reflectors));
         // Promoted tcGen-environment surfaces are intentionally broad/rough
         // reflections, so an environment-only pool can be rendered at quarter
         // resolution. If a real authored mirror is active, keep the pool at
@@ -66,7 +90,7 @@ impl Renderer {
             PLANAR_AUTHORED_SCALE_DIVISOR
         } else {
             match self.reflection_quality {
-                _ if lake_planar == Some(true) => PLANAR_ENVIRONMENT_SCALE_DIVISOR,
+                _ if lake_planar == Some(true) => self.ocean_settings.reflections.divisor(),
                 ReflectionQuality::Ultra => PLANAR_AUTHORED_SCALE_DIVISOR,
                 _ => PLANAR_ENVIRONMENT_SCALE_DIVISOR,
             }
@@ -129,35 +153,36 @@ pub(in crate::renderer) fn planar_reflector_enabled(
     }
 }
 
-pub(in crate::renderer) fn collect_planar_reflectors(
-    batches: &[WorldBatch],
+pub(in crate::renderer) fn collect_planar_reflectors<B: crate::renderer::world::types::WorldStage>(
+    batches: &[B],
     vertices: &[GpuVertex],
 ) -> Vec<PlanarReflector> {
     let mut seen_ranges = std::collections::BTreeSet::new();
     let mut reflectors = Vec::new();
     for (batch_index, batch) in batches.iter().enumerate() {
-        let kind = if batch.ocean_pool.is_some() {
+        let source = batch.source();
+        let kind = if batch.ocean_pool().is_some() {
             PlanarReflectorKind::Ocean
-        } else if batch.source.planar_reflection {
+        } else if source.planar_reflection {
             PlanarReflectorKind::Authored
-        } else if batch.source.planar_environment_candidate {
+        } else if source.planar_environment_candidate {
             PlanarReflectorKind::Environment
         } else {
             continue;
         };
-        if !seen_ranges.insert((batch.source.vertices.start, batch.source.vertices.end)) {
+        if !seen_ranges.insert((source.vertices.start, source.vertices.end)) {
             continue;
         }
         let normal = Vec3::new(
-            batch.source.planar_plane[0],
-            batch.source.planar_plane[1],
-            batch.source.planar_plane[2],
+            source.planar_plane[0],
+            source.planar_plane[1],
+            source.planar_plane[2],
         );
         if normal.length_squared() <= 0.5 {
             continue;
         }
-        let start = batch.source.vertices.start as usize;
-        let end = batch.source.vertices.end as usize;
+        let start = source.vertices.start as usize;
+        let end = source.vertices.end as usize;
         let Some(slice) = vertices.get(start..end) else {
             continue;
         };
@@ -173,30 +198,31 @@ pub(in crate::renderer) fn collect_planar_reflectors(
         if !area.is_finite() || area <= 0.01 {
             continue;
         }
+        let (bounds_min, bounds_max) = batch.bounds();
         let centre = [
-            (batch.bounds_min[0] + batch.bounds_max[0]) * 0.5,
-            (batch.bounds_min[1] + batch.bounds_max[1]) * 0.5,
-            (batch.bounds_min[2] + batch.bounds_max[2]) * 0.5,
+            (bounds_min[0] + bounds_max[0]) * 0.5,
+            (bounds_min[1] + bounds_max[1]) * 0.5,
+            (bounds_min[2] + bounds_max[2]) * 0.5,
         ];
         reflectors.push(PlanarReflector {
             kind,
-            plane: batch.source.planar_plane,
+            plane: source.planar_plane,
             // Authored JKA mirrors use misc_portal_surface exactly. Promoted
             // environment surfaces have no portal entity, so retain their
             // surface centre and nudge it to the camera side at selection time.
-            portal_camera: if kind == PlanarReflectorKind::Authored { batch.source.portal_camera } else { None },
+            portal_camera: if kind == PlanarReflectorKind::Authored { source.portal_camera } else { None },
             pvs_origin: if kind == PlanarReflectorKind::Authored {
-                batch.source.planar_pvs_origin
+                source.planar_pvs_origin
             } else {
                 centre
             },
             cull: if kind == PlanarReflectorKind::Ocean {
                 CullMode::None
             } else {
-                batch.source.pipeline.cull
+                source.pipeline.cull
             },
-            bounds_min: batch.bounds_min,
-            bounds_max: batch.bounds_max,
+            bounds_min,
+            bounds_max,
             area,
             coarse_batch_index: batch_index,
         });
@@ -828,6 +854,8 @@ pub(in crate::renderer) fn select_planar_reflection_views(
     reflection_quality: ReflectionQuality,
     ocean_enabled: bool,
     lake_planar: Option<bool>,
+    // Source and Tidewater water reflects from below as well.
+    underside: bool,
     previous_planes: &[Option<[f32; 4]>; PLANAR_REFLECTION_SLOTS],
     time_seconds: f32,
 ) -> [Option<PlanarReflectionView>; PLANAR_REFLECTION_SLOTS] {
@@ -877,6 +905,7 @@ pub(in crate::renderer) fn select_planar_reflection_views(
         let mut normal = Vec3::new(plane[0], plane[1], plane[2]);
         let signed_distance = normal.dot(camera.position) + plane[3];
         if signed_distance.abs() < 0.25
+            || !underside && lake_planar == Some(true) && reflector.kind == PlanarReflectorKind::Ocean && signed_distance < 0.0
             || matches!(reflector.cull, CullMode::Back) && signed_distance <= 0.0
             || matches!(reflector.cull, CullMode::Front) && signed_distance >= 0.0
         {

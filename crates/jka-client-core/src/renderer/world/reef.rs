@@ -3,8 +3,8 @@
 use crate::{ocean::{reef::{Settings, CORALS, CORAL_MESHES}, FishShadowWindow, CORAL_SPAN_M, WaterVolume, OCEAN_UNITS_PER_METER as U}, scene::{ClassicEntityLightGrid, DrawBatch, DrawClass, EntityLightGridStamp, GpuVertex, DirectionalSun}};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
-use std::sync::Arc;
-use crate::renderer::ao_fields::{ReefAoCaster, MAX_REEF_CASTERS};
+use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
+use crate::renderer::{outward_triangle, TriangleList, ao_fields::{AoCaster, MAX_REEF_CASTERS}};
 use crate::renderer::brightness_settings::srgb_decode;
 use crate::renderer::models::types::{sample_entity_base_light, EntityMapGrade, EntityWeatherLight};
 use jka_assets::bsp::Visibility;
@@ -20,7 +20,7 @@ const CACHE_MARGIN: i32 = 6;
 /// Visible instances per frame, nearest first (also the instance buffer's size: 68 bytes each, 4.5 MB). A safety cap,
 /// not the draw range: at 8192 a dense reef stopped in a disc of 25-30 m around the eye (user report 2026-12-19).
 const MAX_VISIBLE: usize = 65_536;
-const CELL: f32 = 8.0;
+pub(super) const CELL: f32 = 8.0;
 const WATER: i32 = 4;
 const SOLID: i32 = 1;
 const MAX_TOP: f32 = 0.6;
@@ -88,7 +88,7 @@ const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] =
 /// Coral ambient on a map without a light grid.
 const NO_GRID_AMBIENT: f32 = 0.5;
 /// Seconds between passes over the corals while their ambient light keeps changing.
-const LIGHT_SECONDS: f32 = 0.5;
+pub(super) const LIGHT_SECONDS: f32 = 0.5;
 /// What the corals' ambient light is read from: the light grid and tints the players use.
 pub(in crate::renderer) struct CoralLight<'a> {
     pub(in crate::renderer) grid: Option<&'a ClassicEntityLightGrid>,
@@ -98,18 +98,18 @@ pub(in crate::renderer) struct CoralLight<'a> {
     pub(in crate::renderer) linear: bool,
 }
 #[derive(PartialEq)]
-struct CoralLightKey {
+pub(super) struct CoralLightKey {
     grid: Option<EntityLightGridStamp>,
     weather: Option<EntityWeatherLight>,
     grade: Option<EntityMapGrade>,
     linear: bool,
 }
 impl CoralLight<'_> {
-    fn key(&self) -> CoralLightKey {
+    pub(super) fn key(&self) -> CoralLightKey {
         CoralLightKey { grid: self.grid.map(ClassicEntityLightGrid::ambient_stamp), weather: self.weather.cloned(), grade: self.grade, linear: self.linear }
     }
     /// At `position` (engine units).
-    fn ambient(&self, position: Vec3) -> [u8; 4] {
+    pub(super) fn ambient(&self, position: Vec3) -> [u8; 4] {
         let light = self.grid.and_then(|grid| sample_entity_base_light(grid, to_jka(position), None, self.weather, self.grade.as_ref()));
         let rgb = light.map_or([NO_GRID_AMBIENT; 3], |light| light.ambient.map(|c| {
             let c = (c / 255.0).clamp(0.0, 1.0);
@@ -121,12 +121,12 @@ impl CoralLight<'_> {
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Frame {
-    view_proj: [[f32; 4]; 4],
-    eye_time: [f32; 4],
-    sun: [f32; 4],
-    sun_color: [f32; 4],
-    wind: [f32; 4],
+pub(super) struct Frame {
+    pub view_proj: [[f32; 4]; 4],
+    pub eye_time: [f32; 4],
+    pub sun: [f32; 4],
+    pub sun_color: [f32; 4],
+    pub wind: [f32; 4],
 }
 struct Colony {
     instance: Instance,
@@ -145,6 +145,12 @@ struct Colony {
     patch: f32,
     /// Density share the depth and slope limits leave this colony, for `ReefCell::limits`.
     habitat: f32,
+}
+impl Colony {
+    /// Where the map's light on it is read (engine units).
+    fn lit_at(&self) -> Vec3 {
+        (Vec3::from_slice(&self.instance.origin_scale[..3])+Vec3::Y*(self.radius*0.5))*U
+    }
 }
 /// A generated 8 m cell: its colonies plus what lets `prepare_frame` reject the whole cell before walking them.
 struct ReefCell {
@@ -176,8 +182,7 @@ impl ReefCell {
         if self.lit==pass {return;}
         self.lit=pass;
         for c in &mut self.colonies {
-            let foot=Vec3::from_slice(&c.instance.origin_scale[..3]);
-            c.instance.ambient=light.ambient((foot+Vec3::Y*(c.radius*0.5))*U);
+            c.instance.ambient=light.ambient(c.lit_at());
         }
     }
     /// Habitat limits ramp the density down instead of cutting at a contour. The colonies stand still, so this
@@ -193,9 +198,14 @@ impl ReefCell {
     }
 }
 /// Metres the eye moves before the corals' shadow map is laid out round it again.
-const SHADOW_STEP: f32 = 5.0;
+pub(super) const SHADOW_STEP: f32 = 5.0;
 /// Seconds between pictures while the cells round the eye are still being generated.
-const SHADOW_STREAM_SECONDS: f32 = 0.5;
+pub(super) const SHADOW_STREAM_SECONDS: f32 = 0.5;
+/// The id of a new shadow map picture, unique among the corals' and the seabed rocks'.
+pub(super) fn next_picture()->u64 {
+    static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1,Ordering::Relaxed)
+}
 /// What a shadow map picture was made for.
 #[derive(Clone, Copy, PartialEq)]
 struct ShadowKey {
@@ -206,6 +216,8 @@ struct ShadowKey {
     settings: Settings,
     limits: [f32; 3],
     gen_rate: f32,
+    /// `light_pass` for casters as strong as the sun is where they stand; None at full strength.
+    lit: Option<u64>,
     /// Generated cells round the window. Each always holds the same corals, so their number stands for them.
     ready: usize,
 }
@@ -217,9 +229,9 @@ struct ShadowPicture {
     /// (mesh, soft, instances), the hard meshes first.
     draws: Vec<(usize, bool, Range<u32>)>,
 }
-struct Rng(u32);
+pub(super) struct Rng(pub u32);
 impl Rng {
-    fn next(&mut self) -> f32 {
+    pub fn next(&mut self) -> f32 {
         self.0 = self.0.wrapping_add(0x6d2b79f5);
         let mut t = (self.0 ^ (self.0 >> 15)).wrapping_mul(self.0 | 1);
         t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
@@ -230,18 +242,21 @@ impl Rng {
 }
 /// The way to the sun as the water bends it, like the corals' shadows, and how much the beam spreads: level ground
 /// gets the same light as under the unbent sun, so the corals match the seabed. A sun below the horizon stays.
-fn under_water(sun: Vec3) -> (Vec3, f32) {
+pub(super) fn under_water(sun: Vec3) -> (Vec3, f32) {
     const ETA: f32 = 1.0 / 1.333;
     if sun.y <= 0.0 { return (sun, 1.0); }
     let up = (1.0 - ETA * ETA * (1.0 - sun.y * sun.y)).max(0.0).sqrt();
     (Vec3::new(sun.x * ETA, up, sun.z * ETA), sun.y / up)
 }
-fn to_jka(p: Vec3) -> [f32; 3] { [p.x, -p.z, p.y] }
-fn is_water(collision: &mut CollisionWorld, p: Vec3) -> bool {
+pub(super) fn to_jka(p: Vec3) -> [f32; 3] { [p.x, -p.z, p.y] }
+pub(super) fn is_water(collision: &mut CollisionWorld, p: Vec3) -> bool {
     let c = collision.point_contents(to_jka(p), jka_movement::ENTITY_NONE);
     c & WATER != 0 && c & SOLID == 0
 }
-fn cell(p: Vec3) -> (i32, i32) { ((p.x / CELL).floor() as i32, (p.z / CELL).floor() as i32) }
+pub(super) fn is_solid(collision: &mut CollisionWorld, p: Vec3) -> bool {
+    collision.point_contents(to_jka(p), jka_movement::ENTITY_NONE) & SOLID != 0
+}
+pub(super) fn cell(p: Vec3) -> (i32, i32) { ((p.x / CELL).floor() as i32, (p.z / CELL).floor() as i32) }
 /// Smoothed value noise on a unit lattice, 0..1.
 fn value_noise(x: f32, z: f32) -> f32 {
     let lattice=|x: i32, z: i32| {
@@ -271,11 +286,11 @@ fn pick_coral(rng: &mut Rng, zone: usize) -> Option<usize> {
 }
 
 #[derive(Clone, Copy)]
-struct Piece {
-    vertices: [Vec3; 3],
-    normal: Vec3,
+pub(super) struct Piece {
+    pub vertices: [Vec3; 3],
+    pub normal: Vec3,
     material: u8,
-    cumulative_area: f32,
+    pub cumulative_area: f32,
 }
 
 // Clip to the actual cell footprint before sampling. A huge terrain triangle
@@ -294,6 +309,52 @@ fn clip_polygon(poly: &[Vec3], axis: usize, edge: f32, lower: bool) -> Vec<Vec3>
         prev = next;
     }
     out
+}
+
+/// The submerged up-facing ground of `batches`, cut into cells: the reef and the seabed rocks grow on it.
+pub(super) fn index_ground<'a>(vertices: &[GpuVertex], batches: impl Iterator<Item = &'a DrawBatch>, volumes: &[WaterVolume])
+    -> BTreeMap<(i32,i32), Vec<Piece>> {
+    let mut pieces = BTreeMap::<(i32,i32), Vec<Piece>>::new();
+    let mut seen = BTreeSet::new();
+    for b in batches {
+        if !b.competitive_primary_stage || b.water || b.thermal_lava || b.acid_slime || b.force_sight_only
+            || !matches!(b.pipeline.class, DrawClass::Opaque | DrawClass::Mask)
+            || !seen.insert((b.vertices.start,b.vertices.end)) { continue; }
+        let Some(vs) = vertices.get(b.vertices.start as usize..b.vertices.end as usize) else { continue; };
+        for tri in vs.chunks_exact(3) {
+            let [a,bp,c] = [0,1,2].map(|i| Vec3::from_array(tri[i].position));
+            if !a.is_finite() || !bp.is_finite() || !c.is_finite() { continue; }
+            let normal = Vec3::from_array(tri[0].normal) + Vec3::from_array(tri[1].normal) + Vec3::from_array(tri[2].normal);
+            if !normal.is_finite() || normal.y <= 0.0 { continue; }
+            let n = normal.normalize_or_zero();
+            let lo = a.min(bp).min(c); let hi = a.max(bp).max(c);
+            // Broadphase only: exact water contents checked during sampling.
+            if !volumes.iter().any(|v| (0..3).all(|axis| hi[axis] + 2.0 >= v.minimum[axis] && lo[axis] <= v.maximum[axis])) { continue; }
+            let (x0,z0) = cell(lo/U); let (x1,z1) = cell(hi/U);
+            let step = CELL*U;
+            for x in x0..=x1 {
+                let xpoly = clip_polygon(&[a,bp,c],0,x as f32*step,true);
+                let xpoly = clip_polygon(&xpoly,0,(x+1) as f32*step,false);
+                if xpoly.len()<3 {continue;}
+                for z in z0..=z1 {
+                    if !volumes.iter().any(|v| x as f32*step <= v.maximum[0] && (x+1) as f32*step >= v.minimum[0]
+                        && z as f32*step <= v.maximum[2] && (z+1) as f32*step >= v.minimum[2]
+                        && hi.y+2.0 >= v.minimum[1] && lo.y <= v.maximum[1]) {continue;}
+                    let poly = clip_polygon(&xpoly,2,z as f32*step,true);
+                    let poly = clip_polygon(&poly,2,(z+1) as f32*step,false);
+                    for i in 1..poly.len().saturating_sub(1) {
+                        let v = [poly[0],poly[i],poly[i+1]];
+                        let area = (v[1]-v[0]).cross(v[2]-v[0]).length()*0.5/(U*U);
+                        if !area.is_finite() || area <= 0.000001 {continue;}
+                        let list = pieces.entry((x,z)).or_default();
+                        let cumulative_area = list.last().map_or(0.0, |p|p.cumulative_area)+area;
+                        list.push(Piece {vertices:v,normal:n,material:b.surface_material,cumulative_area});
+                    }
+                }
+            }
+        }
+    }
+    pieces
 }
 
 pub(in crate::renderer) struct ReefMap {
@@ -329,7 +390,7 @@ pub(in crate::renderer) struct ReefMap {
     impostors_ready: bool,
     /// Index in `draws` where the soft (alpha-masked) meshes start; `draws` is ordered hard first, soft after.
     soft_start: usize,
-    ao_casters: Vec<ReefAoCaster>,
+    ao_casters: Vec<AoCaster>,
     /// The placement rate the cached cells were generated at (0 until the first frame).
     gen_rate: f32,
     /// Last logged visible count and when.
@@ -347,7 +408,7 @@ pub(in crate::renderer) struct ReefMap {
     /// read it. None: missing or malformed, nothing drawn.
     pack: Option<MeshPack>,
     /// AO caster triangles per base mesh, decoded on first use (bounded by the pack's mesh count).
-    ao_templates: Vec<Option<Arc<Vec<[[f32;3];3]>>>>,
+    ao_templates: Vec<Option<TriangleList>>,
 }
 /// In dinurdo-assets.pk4 (import_corals.py): the shapes' meshes, and three DDS 2D arrays with one layer per
 /// texture set (the layer is each vertex's data.x): BC3 sRGB albedo (alpha = cutout on masked sets, metallic on
@@ -386,14 +447,16 @@ impl MeshPack {
 }
 /// The texture arrays (DDS bytes) read at world install, dropped once uploaded.
 struct CoralMaps {albedo:Arc<Vec<u8>>,normal:Arc<Vec<u8>>,material:Vec<u8>}
+/// The coral files of `ReefMap::read_assets`.
+pub(in crate::renderer) struct ReefAssets {pack:MeshPack,maps:CoralMaps}
 /// The smallest generation step covering the wanted placement rate.
 fn generation_rate(want: f32) -> f32 { GENERATION_RATES.iter().copied().find(|&r| r >= want).unwrap_or(GENERATION_RATES[GENERATION_RATES.len()-1]) }
 impl ReefMap {
     /// Index submerged terrain at world upload. Actual candidate generation is
     /// streamed near the camera; cached cells reproduce exactly after eviction.
     pub(in crate::renderer) fn prepare(vertices: &[GpuVertex], batches: &[DrawBatch], volumes: &[WaterVolume],
-        collision: Option<&mut CollisionWorld>, _visibility: Option<&Visibility>, picmip: u32) -> Option<Self> {
-        if collision.is_none() {
+        has_collision: bool, picmip: u32) -> Option<Self> {
+        if !has_collision {
             eprintln!("[REEF] skipped: no collision world");
             return None;
         }
@@ -401,46 +464,7 @@ impl ReefMap {
             eprintln!("[REEF] skipped: no BSP water brush bounds");
             return None;
         }
-        let mut pieces = BTreeMap::<(i32,i32), Vec<Piece>>::new();
-        let mut seen = BTreeSet::new();
-        for b in batches {
-            if !b.competitive_primary_stage || b.water || b.thermal_lava || b.acid_slime || b.force_sight_only
-                || !matches!(b.pipeline.class, DrawClass::Opaque | DrawClass::Mask)
-                || !seen.insert((b.vertices.start,b.vertices.end)) { continue; }
-            let Some(vs) = vertices.get(b.vertices.start as usize..b.vertices.end as usize) else { continue; };
-            for tri in vs.chunks_exact(3) {
-                let [a,bp,c] = [0,1,2].map(|i| Vec3::from_array(tri[i].position));
-                if !a.is_finite() || !bp.is_finite() || !c.is_finite() { continue; }
-                let normal = Vec3::from_array(tri[0].normal) + Vec3::from_array(tri[1].normal) + Vec3::from_array(tri[2].normal);
-                if !normal.is_finite() || normal.y <= 0.0 { continue; }
-                let n = normal.normalize_or_zero();
-                let lo = a.min(bp).min(c); let hi = a.max(bp).max(c);
-                // Broadphase only: exact water contents checked during sampling.
-                if !volumes.iter().any(|v| (0..3).all(|axis| hi[axis] + 2.0 >= v.minimum[axis] && lo[axis] <= v.maximum[axis])) { continue; }
-                let (x0,z0) = cell(lo/U); let (x1,z1) = cell(hi/U);
-                let step = CELL*U;
-                for x in x0..=x1 {
-                    let xpoly = clip_polygon(&[a,bp,c],0,x as f32*step,true);
-                    let xpoly = clip_polygon(&xpoly,0,(x+1) as f32*step,false);
-                    if xpoly.len()<3 {continue;}
-                    for z in z0..=z1 {
-                        if !volumes.iter().any(|v| x as f32*step <= v.maximum[0] && (x+1) as f32*step >= v.minimum[0]
-                            && z as f32*step <= v.maximum[2] && (z+1) as f32*step >= v.minimum[2]
-                            && hi.y+2.0 >= v.minimum[1] && lo.y <= v.maximum[1]) {continue;}
-                        let poly = clip_polygon(&xpoly,2,z as f32*step,true);
-                        let poly = clip_polygon(&poly,2,(z+1) as f32*step,false);
-                        for i in 1..poly.len().saturating_sub(1) {
-                            let v = [poly[0],poly[i],poly[i+1]];
-                            let area = (v[1]-v[0]).cross(v[2]-v[0]).length()*0.5/(U*U);
-                            if !area.is_finite() || area <= 0.000001 {continue;}
-                            let list = pieces.entry((x,z)).or_default();
-                            let cumulative_area = list.last().map_or(0.0, |p|p.cumulative_area)+area;
-                            list.push(Piece {vertices:v,normal:n,material:b.surface_material,cumulative_area});
-                        }
-                    }
-                }
-            }
-        }
+        let pieces=index_ground(vertices,batches.iter(),volumes);
         eprintln!("[REEF] indexed {} seabed cells; candidates stream near camera (no map-wide cap)",pieces.len());
         if pieces.is_empty() {return None;}
         Some(Self {pieces,volumes:volumes.to_vec(),cells:BTreeMap::new(),last_cell:None,cell_order:Vec::new(),visible:Vec::new(),pending:Vec::new(),light:None,light_pass:0,gpu:None,groups:Vec::new(),flat:Vec::new(),draws:Vec::new(),shadow:ShadowPicture::default(),
@@ -543,6 +567,55 @@ impl ReefMap {
         }
     }
 
+    fn upload_maps(&mut self, device:&wgpu::Device, queue:&wgpu::Queue) {
+        if self.coral_views.is_some() {return;}
+        let maps=self.coral_maps.take();
+        self.coral_views=Some([
+            texture_array(device,queue,maps.as_ref().map(|m|m.albedo.as_slice()),CORAL_ALBEDO,self.picmip),
+            texture_array(device,queue,maps.as_ref().map(|m|m.normal.as_slice()),CORAL_NORMAL,self.picmip),
+            texture_array(device,queue,maps.as_ref().map(|m|m.material.as_slice()),CORAL_MATERIAL,self.picmip),
+            texture_array(device,queue,None,CORAL_IMPOSTOR_ALBEDO,0),
+            texture_array(device,queue,None,CORAL_IMPOSTOR_NORMAL,0),
+        ]);
+    }
+    fn land_impostors(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, result:Result<super::reef_impostor::Atlases,String>) {
+        self.impostor_rx=None;
+        match result {
+            Ok(atlases)=>if let Some(views)=self.coral_views.as_mut() {
+                use super::reef_impostor::{PARAMS,NORMAL_MIPS};
+                let size=PARAMS.size();
+                views[3]=impostor_array(device,queue,&atlases.albedo,size,atlases.layers,PARAMS.mips,CORAL_IMPOSTOR_ALBEDO);
+                views[4]=impostor_array(device,queue,&atlases.normal,size/2,atlases.layers,NORMAL_MIPS,CORAL_IMPOSTOR_NORMAL);
+                self.impostor_outlines=atlases.outlines;
+                if let Some(g)=self.gpu.as_mut() {g.rebind(device,views,&self.impostor_outlines);}
+                self.impostors_ready=true;
+            },
+            Err(error)=>eprintln!("[REEF] impostors: {error}; corals keep their last mesh"),
+        }
+    }
+    /// The whole reef for a map already in play, GPU objects included, so that the frame it appears on only draws it.
+    /// None: the map has no place for corals, their assets are missing, or the map is gone (nobody else holds `stage`).
+    fn build_live(map:Arc<crate::scene::PreparedMap>, target:LiveReefTarget, stage:&Arc<AtomicU32>)->Option<Self> {
+        let next=|at:u32| {stage.store(at,Ordering::Relaxed);Arc::strong_count(stage)>1};
+        let mut reef=Self::prepare(&map.vertices,&map.batches,&map.water_brush_bounds,true,target.picmip)?;
+        drop(map);
+        if !next(1) {return None;}
+        reef.load_assets(||Self::read_assets(&target.base,target.game.as_deref()));
+        reef.pack.as_ref()?;
+        let (device,queue)=(&target.device,&target.queue);
+        reef.upload_maps(device,queue);
+        if !next(2) {return None;}
+        if let Some(result)=reef.impostor_rx.take().and_then(|rx|rx.recv().ok()) {reef.land_impostors(device,queue,result);}
+        if !next(3) {return None;}
+        let (pack,views)=(reef.pack.as_ref()?,reef.coral_views.as_ref()?);
+        let mut gpu=Gpu::new(device,queue,target.format,target.samples,&target.receiver,MAX_VISIBLE,pack,views,&reef.impostor_outlines);
+        if reef.impostors_ready {gpu.ensure_impostor(device);}
+        if let Some((format,samples))=target.glow {gpu.ensure_glow(device,format,samples);gpu.ensure_glow_copy(device);}
+        if let Some(format)=target.shadows {gpu.ensure_shadow(device,views,format);}
+        reef.gpu=Some(gpu);
+        Some(reef)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::renderer) fn prepare_frame(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, format:wgpu::TextureFormat,
         samples:u32, settings:Settings, view_proj:Mat4, eye:Vec3, time:f32, sun:DirectionalSun, coral_light:CoralLight,
@@ -574,31 +647,10 @@ impl ReefMap {
         let scan=fixed.unwrap_or(clarity_m.max(AUTO_AIR_RANGE));
         let range=(scan/CELL).ceil() as i32;
         self.stream(eye,range,collision,visibility);
-        if self.coral_views.is_none() {
-            let maps=self.coral_maps.take();
-            self.coral_views=Some([
-                texture_array(device,queue,maps.as_ref().map(|m|m.albedo.as_slice()),CORAL_ALBEDO,self.picmip),
-                texture_array(device,queue,maps.as_ref().map(|m|m.normal.as_slice()),CORAL_NORMAL,self.picmip),
-                texture_array(device,queue,maps.as_ref().map(|m|m.material.as_slice()),CORAL_MATERIAL,self.picmip),
-                texture_array(device,queue,None,CORAL_IMPOSTOR_ALBEDO,0),
-                texture_array(device,queue,None,CORAL_IMPOSTOR_NORMAL,0),
-            ]);
-        }
+        self.upload_maps(device,queue);
         // The impostor bake: bind its atlases when it lands (the bind group is rebuilt, nothing else).
         if let Some(result)=self.impostor_rx.as_ref().and_then(|rx|rx.try_recv().ok()) {
-            self.impostor_rx=None;
-            match result {
-                Ok(atlases)=>if let Some(views)=self.coral_views.as_mut() {
-                    use super::reef_impostor::{PARAMS,NORMAL_MIPS};
-                    let size=PARAMS.size();
-                    views[3]=impostor_array(device,queue,&atlases.albedo,size,atlases.layers,PARAMS.mips,CORAL_IMPOSTOR_ALBEDO);
-                    views[4]=impostor_array(device,queue,&atlases.normal,size/2,atlases.layers,NORMAL_MIPS,CORAL_IMPOSTOR_NORMAL);
-                    self.impostor_outlines=atlases.outlines;
-                    if let Some(g)=self.gpu.as_mut() {g.rebind(device,views,&self.impostor_outlines);}
-                    self.impostors_ready=true;
-                },
-                Err(error)=>eprintln!("[REEF] impostors: {error}; corals keep their last mesh"),
-            }
+            self.land_impostors(device,queue,result);
         }
         if self.gpu.as_ref().is_none_or(|g|g.format!=format || g.samples!=samples) {
             let (Some(pack),Some(views))=(self.pack.as_ref(),self.coral_views.as_ref()) else {return;};
@@ -736,7 +788,7 @@ impl ReefMap {
                 let matrix=Mat4::from_scale_rotation_translation(stretch*instance.origin_scale[3],Quat::from_array(instance.q),origin);
                 let strength=crate::renderer::ao_fields::distance_fade(distance,ao_range);
                 let Some(pack)=self.pack.as_ref() else {break;};
-                self.ao_casters.push(ReefAoCaster{triangles:ao_template(&mut self.ao_templates,pack,base),matrix,strength});
+                self.ao_casters.push(AoCaster{triangles:ao_template(&mut self.ao_templates,pack,base),matrix,strength});
             }
         }
         for &(distance,mesh,instance,_,_,_,_) in &visible {
@@ -787,8 +839,11 @@ impl ReefMap {
     /// the water plane it was made for and its id. The corals stand still, so that is when the eye has moved
     /// `SHADOW_STEP`, the sun or the water plane has moved, a density or habitat setting changed, or cells of the
     /// window were generated. After `prepare_frame`; `slope`, `plane`: `OceanGpu::tidewater_coral_sun`.
+    /// `sun_share`: the sun's part of the light at a point (map units), for shadows laid over the scene
+    /// (`life_shadows.rs`); None for Tidewater's receivers, which weigh the shadow themselves.
     pub(in crate::renderer) fn prepare_shadow(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, settings:Settings, eye:Vec3,
-        slope:[f32;2], plane:f32, wave_height:f32) -> Option<(FishShadowWindow,f32,u64)> {
+        slope:[f32;2], plane:f32, wave_height:f32, sun_share:Option<&dyn Fn(Vec3)->f32>) -> Option<(FishShadowWindow,f32,u64)> {
+        let format=if sun_share.is_some() {crate::ocean::DECAL_FORMAT} else {crate::ocean::FISH_SHADOW_FORMAT};
         let want=settings.rate();
         let (Some(g),Some(views))=(self.gpu.as_mut(),self.coral_views.as_ref()) else {return None;};
         if want<=0.0 || self.gen_rate<=0.0 {return None;}
@@ -805,9 +860,9 @@ impl ReefMap {
         let middle=cell(Vec3::new(anchor[0],0.0,anchor[1]));
         let keys=||(middle.0-reach..=middle.0+reach).flat_map(move |x|(middle.1-reach..=middle.1+reach).map(move |z|(x,z)));
         let ready=keys().filter(|k|self.cells.contains_key(k)).count();
-        let key=ShadowKey{anchor,slope,plane,settings,limits,gen_rate:self.gen_rate,ready};
+        let key=ShadowKey{anchor,slope,plane,settings,limits,gen_rate:self.gen_rate,lit:sun_share.map(|_|self.light_pass),ready};
         let now=std::time::Instant::now();
-        if let (true,Some(held),Some((window,id,at)))=(g.shadow.is_some(),held,s.shown.as_ref()) {
+        if let (true,Some(held),Some((window,id,at)))=(g.shadow.as_ref().is_some_and(|shadow|shadow.format==format),held,s.shown.as_ref()) {
             // Around a fresh eye the cells arrive a few per frame: a picture every so often, then the whole one.
             let streaming=!self.pending.is_empty() && ShadowKey{ready,..*held}==key
                 && now.duration_since(*at).as_secs_f32()<SHADOW_STREAM_SECONDS;
@@ -826,8 +881,11 @@ impl ReefMap {
                 let pos=Vec3::from_array(c.instance.origin_scale[..3].try_into().unwrap());
                 if pos.distance(eye_m)>=drawn {continue;}
                 let t=&CORALS[c.species];
+                let strength=sun_share.map_or(1.0,|share|share(c.lit_at()));
+                if strength<0.02 {continue;}
                 let mut instance=c.instance;
                 instance.origin_scale[3]*=MARGIN_SCALE+(1.0-MARGIN_SCALE)*c.habitat;
+                instance.colors_info[1]=strength;
                 casters.push((*t.variants[c.variant].meshes.last().unwrap(),t.surface==25,instance,c.radius));
             }
         }
@@ -846,14 +904,13 @@ impl ReefMap {
             }
         }
         let instances:Vec<Instance>=casters.iter().map(|c|c.2).collect();
-        g.prepare_shadow(device,queue,views,&instances,&window,plane_m);
-        static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
-        let id=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        g.prepare_shadow(device,queue,views,&instances,&window,plane_m,format);
+        let id=next_picture();
         s.key=Some(key);
         s.shown=Some((window,id,now));
         Some((window,plane,id))
     }
-    /// Draws the picture `prepare_shadow` laid out (`OceanGpu::show_tidewater_coral_shadows`).
+    /// Draws the picture `prepare_shadow` laid out (`OceanGpu::show_tidewater_coral_shadows`, `LifeShadowDecal::draw`).
     pub(in crate::renderer) fn draw_shadow(&self, pass:&mut wgpu::RenderPass<'_>) {
         let Some((g,shadow))=self.gpu.as_ref().and_then(|g|g.shadow.as_ref().map(|s|(g,s))) else {return;};
         if self.shadow.draws.is_empty() {return;}
@@ -867,27 +924,30 @@ impl ReefMap {
             pass.draw_indexed(m.indices.clone(),m.base_vertex,instances.clone());
         }
     }
-    pub(in crate::renderer) fn ao_casters(&self)->&[ReefAoCaster] { &self.ao_casters }
-    /// Read the coral meshes and texture arrays through the game asset path (dinurdo-assets.pk4); the maps are
-    /// uploaded with the reef GPU state, then dropped. Any failure leaves the reef undrawn.
-    pub(in crate::renderer) fn load_assets(&mut self, base:&std::path::Path, game:Option<&std::path::Path>) {
-        if self.gpu.is_some() || (self.pack.is_some() && (self.coral_maps.is_some() || self.coral_views.is_some())) {return;}
-        let mut assets=match crate::renderer::AssetSearchPath::open_game(base,game) {
-            Ok(assets)=>assets,
-            Err(error)=>{eprintln!("[REEF] asset path: {error}; reef not drawn");return;}
-        };
+    /// Whether the picture `prepare_shadow` laid out has a coral in it.
+    pub(in crate::renderer) fn casts_shadows(&self)->bool { !self.shadow.draws.is_empty() }
+    pub(in crate::renderer) fn ao_casters(&self)->&[AoCaster] { &self.ao_casters }
+    /// Read the coral meshes and texture arrays through the game asset path (dinurdo-assets.pk4). Needs no map,
+    /// so a map load runs it beside the world upload.
+    pub(in crate::renderer) fn read_assets(base:&std::path::Path, game:Option<&std::path::Path>)->Result<ReefAssets,String> {
+        let mut assets=crate::renderer::AssetSearchPath::open_game(base,game).map_err(|error|format!("asset path: {error}"))?;
         let mut read=|qpath:&str| match assets.read(qpath,96*1024*1024) {
             Ok(Some(asset))=>Ok(asset.bytes),
             Ok(None)=>Err(format!("{qpath} missing (dinurdo-assets.pk4)")),
             Err(error)=>Err(format!("{qpath}: {error}")),
         };
-        let loaded=read(CORAL_PACK).and_then(MeshPack::parse).and_then(|pack|{
-            if pack.meshes.len()!=CORAL_MESHES {return Err(format!("{} meshes, the coral table expects {CORAL_MESHES} (rerun import_corals.py)",pack.meshes.len()));}
-            if !CORALS.iter().all(|s|pack.has(s)) {return Err("the pack lacks the coral templates".to_owned());}
-            Ok(pack)
-        }).and_then(|pack|Ok((pack,CoralMaps{albedo:Arc::new(read(CORAL_ALBEDO.0)?),normal:Arc::new(read(CORAL_NORMAL.0)?),material:read(CORAL_MATERIAL.0)?})));
-        match loaded {
-            Ok((pack,maps))=>{
+        let pack=MeshPack::parse(read(CORAL_PACK)?)?;
+        if pack.meshes.len()!=CORAL_MESHES {return Err(format!("{} meshes, the coral table expects {CORAL_MESHES} (rerun import_corals.py)",pack.meshes.len()));}
+        if !CORALS.iter().all(|s|pack.has(s)) {return Err("the pack lacks the coral templates".to_owned());}
+        let maps=CoralMaps{albedo:Arc::new(read(CORAL_ALBEDO.0)?),normal:Arc::new(read(CORAL_NORMAL.0)?),material:read(CORAL_MATERIAL.0)?};
+        Ok(ReefAssets{pack,maps})
+    }
+    /// Install the corals' assets, from `read` unless they are already here; the maps are uploaded with the reef
+    /// GPU state, then dropped. Any failure leaves the reef undrawn.
+    pub(in crate::renderer) fn load_assets(&mut self, read:impl FnOnce()->Result<ReefAssets,String>) {
+        if self.gpu.is_some() || (self.pack.is_some() && (self.coral_maps.is_some() || self.coral_views.is_some())) {return;}
+        match read() {
+            Ok(ReefAssets{pack,maps})=>{
                 // Layers follow the table (species, then variant), like the bake.
                 let mut layer=0u32;
                 self.impostor_layers=CORALS.iter().map(|s|s.variants.iter().map(|v|{
@@ -993,12 +1053,16 @@ impl ReefMap {
 }
 // High-detail geometry of one base mesh in engine units, decoded on first actual AO use and
 // shared by every caster of that variant while the map is loaded.
-fn ao_template(cache:&mut Vec<Option<Arc<Vec<[[f32;3];3]>>>>,pack:&MeshPack,base:usize)->Arc<Vec<[[f32;3];3]>> {
+fn ao_template(cache:&mut Vec<Option<TriangleList>>,pack:&MeshPack,base:usize)->TriangleList {
     if cache.len()<pack.meshes.len() {cache.resize(pack.meshes.len(),None);}
     Arc::clone(cache[base].get_or_insert_with(|| {
         let (vertices,indices)=(pack.vertices(base),pack.indices(base));
-        let pos=|i:usize| std::array::from_fn(|a| f32::from_le_bytes(vertices[i*40+a*4..i*40+a*4+4].try_into().unwrap())*U);
-        Arc::new(indices.chunks_exact(12).map(|t|std::array::from_fn(|j|pos(u32::from_le_bytes(t[j*4..j*4+4].try_into().unwrap()) as usize))).collect())
+        // Position at byte 0, normal at byte 12.
+        let vec3=|i:usize,at:usize| -> [f32;3] {std::array::from_fn(|a| f32::from_le_bytes(vertices[i*40+at+a*4..i*40+at+a*4+4].try_into().unwrap()))};
+        Arc::new(indices.chunks_exact(12).map(|t| {
+            let corners:[usize;3]=std::array::from_fn(|j|u32::from_le_bytes(t[j*4..j*4+4].try_into().unwrap()) as usize);
+            outward_triangle(corners.map(|i|vec3(i,0).map(|x|x*U)),corners.map(|i|vec3(i,12)))
+        }).collect())
     }))
 }
 /// One authored texture array (the corals, the reef fish): every layer's mip chain as BC when the device supports it, else
@@ -1061,6 +1125,56 @@ fn impostor_array(device:&wgpu::Device,queue:&wgpu::Queue,bc:&[u8],size:u32,laye
         mip_level_count:mips,sample_count:1,dimension:wgpu::TextureDimension::D2,format,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST,view_formats:&[]},
         wgpu::util::TextureDataOrder::LayerMajor,&data).create_view(&wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2Array),..Default::default()})
 }
+/// What a reef built during play has to match.
+pub(in crate::renderer) struct LiveReefTarget {
+    pub device:wgpu::Device, pub queue:wgpu::Queue, pub format:wgpu::TextureFormat, pub samples:u32,
+    pub receiver:TidewaterReceiverBinding,
+    /// The authored glow source, if corals replay into it.
+    pub glow:Option<(wgpu::TextureFormat,u32)>,
+    /// The format of their shadow map, if they cast.
+    pub shadows:Option<wgpu::TextureFormat>, pub picmip:u32,
+    pub base:std::path::PathBuf, pub game:Option<std::path::PathBuf>,
+}
+/// `r_reef` switched on after the map was uploaded without it: the reef is built on a worker and handed over whole.
+/// It belongs to the world, so a map change drops it.
+pub(in crate::renderer) enum LiveReef {
+    Wanted(Arc<crate::scene::PreparedMap>),
+    Building { stage:Arc<AtomicU32>, result:std::sync::mpsc::Receiver<Option<Box<ReefMap>>> },
+}
+impl LiveReef {
+    const STAGES:[&'static str;4]=["Finding the sea bed","Loading corals","Preparing distant corals","Building shaders"];
+    pub(in crate::renderer) fn hud_progress(&self)->Option<(&'static str,u32,u32)> {
+        let Self::Building{stage,..}=self else {return None;};
+        let at=stage.load(Ordering::Relaxed);
+        Some((Self::STAGES[at as usize],at,Self::STAGES.len() as u32))
+    }
+    pub(in crate::renderer) fn start(slot:&mut Option<Self>,target:impl FnOnce()->LiveReefTarget) {
+        let map=match slot.take() {Some(Self::Wanted(map))=>map,other=>{*slot=other;return;}};
+        let target=target();
+        let stage=Arc::new(AtomicU32::new(0));let report=Arc::clone(&stage);
+        let (tx,result)=std::sync::mpsc::channel();
+        match std::thread::Builder::new().name("reef-live".into()).spawn(move || {
+            crate::renderer::lighting::sun_bake::lower_priority();
+            let started=std::time::Instant::now();
+            let reef=ReefMap::build_live(map,target,&report);
+            eprintln!("[REEF] live build: {} in {:.0} ms",if reef.is_some() {"ready"} else {"no reef"},started.elapsed().as_secs_f64()*1000.0);
+            let _=tx.send(reef.map(Box::new));
+        }) {
+            Ok(_)=>*slot=Some(Self::Building{stage,result}),
+            Err(error)=>eprintln!("[REEF] live build worker: {error}"),
+        }
+    }
+    pub(in crate::renderer) fn finish(slot:&mut Option<Self>,reef:&mut Option<ReefMap>) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(Self::Building{result,..})=slot.as_ref() else {return;};
+        match result.try_recv() {
+            Err(TryRecvError::Empty)=>return,
+            Ok(built)=>*reef=built.map(|built|*built),
+            Err(TryRecvError::Disconnected)=>eprintln!("[REEF] live build stopped; reef not drawn"),
+        }
+        *slot=None;
+    }
+}
 struct Mesh {indices:Range<u32>,base_vertex:i32}
 /// The impostor card's triangles: a fan over vs_impostor's eight fitted corners.
 const CARD_INDICES:[u16;18]=[0,1,2,0,2,3,0,3,4,0,4,5,0,5,6,0,6,7];
@@ -1089,6 +1203,8 @@ struct Gpu {
     shadow:Option<ShadowGpu>,
 }
 struct ShadowGpu {
+    /// Of the map it draws into.
+    format:wgpu::TextureFormat,
     /// Hard, soft.
     pipelines:[wgpu::RenderPipeline;2],
     uniform:wgpu::Buffer,bind:wgpu::BindGroup,
@@ -1172,10 +1288,20 @@ impl Gpu {
     }
 
     /// Uploads a shadow map picture: `Frame` as `vs_shadow` reads it, and the casters.
-    fn prepare_shadow(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,coral:&[wgpu::TextureView;5],casters:&[Instance],window:&FishShadowWindow,plane:f32) {
-        let buffer=|capacity:usize|device.create_buffer(&wgpu::BufferDescriptor{label:Some("Reef shadow casters"),
-            size:(capacity*std::mem::size_of::<Instance>()) as u64,usage:wgpu::BufferUsages::VERTEX|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
-        if self.shadow.is_none() {
+    fn prepare_shadow(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,coral:&[wgpu::TextureView;5],casters:&[Instance],window:&FishShadowWindow,plane:f32,format:wgpu::TextureFormat) {
+        self.ensure_shadow(device,coral,format);
+        let Some(s)=self.shadow.as_mut() else {return;};
+        if s.capacity<casters.len() {s.capacity=casters.len().next_power_of_two();s.instances=Self::caster_buffer(device,s.capacity);}
+        queue.write_buffer(&s.instances,0,bytemuck::cast_slice(casters));
+        let frame=Frame{eye_time:window.at,sun:[window.slope[0],window.slope[1],plane,0.0],..Zeroable::zeroed()};
+        queue.write_buffer(&s.uniform,0,bytemuck::bytes_of(&frame));
+    }
+    fn caster_buffer(device:&wgpu::Device,capacity:usize)->wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor{label:Some("Reef shadow casters"),
+            size:(capacity*std::mem::size_of::<Instance>()) as u64,usage:wgpu::BufferUsages::VERTEX|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false})
+    }
+    fn ensure_shadow(&mut self,device:&wgpu::Device,coral:&[wgpu::TextureView;5],format:wgpu::TextureFormat) {
+        if self.shadow.as_ref().is_none_or(|shadow|shadow.format!=format) {
             let uniform=device.create_buffer(&wgpu::BufferDescriptor{label:Some("Reef shadow frame"),size:std::mem::size_of::<Frame>() as u64,usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
             let bind=Self::bind_group(device,&self.bind_layout,&uniform,&self.sampler,coral,&Self::outline_buffer(device,&[]));
             // Group 0 alone: the receiver reads the map this pass writes.
@@ -1186,17 +1312,12 @@ impl Gpu {
             let pipelines=[false,true].map(|soft|screen_slang::render(device,screen_slang::ScreenShader::ReefShadow,&wgpu::RenderPipelineDescriptor{
                 label:Some(if soft{"Reef coral shadow (cut-out)"}else{"Reef coral shadow"}),layout:Some(&layout),
                 vertex:wgpu::VertexState{module:&self.shader,entry_point:Some("vs_shadow"),buffers:&[Some(wgpu::VertexBufferLayout{array_stride:40,step_mode:wgpu::VertexStepMode::Vertex,attributes:&V}),Some(wgpu::VertexBufferLayout{array_stride:INSTANCE_STRIDE,step_mode:wgpu::VertexStepMode::Instance,attributes:&INSTANCE_ATTRIBUTES})],compilation_options:Default::default()},
-                fragment:Some(wgpu::FragmentState{module:&self.shader,entry_point:Some(if soft{"fs_shadow_soft"}else{"fs_shadow_hard"}),targets:&[Some(wgpu::ColorTargetState{format:crate::ocean::FISH_SHADOW_FORMAT,blend:Some(wgpu::BlendState{color:max,alpha:max}),write_mask:wgpu::ColorWrites::ALL})],compilation_options:Default::default()}),
+                fragment:Some(wgpu::FragmentState{module:&self.shader,entry_point:Some(if soft{"fs_shadow_soft"}else{"fs_shadow_hard"}),targets:&[Some(wgpu::ColorTargetState{format,blend:Some(wgpu::BlendState{color:max,alpha:max}),write_mask:wgpu::ColorWrites::ALL})],compilation_options:Default::default()}),
                 primitive:wgpu::PrimitiveState{cull_mode:None,..Default::default()},
                 depth_stencil:None,multisample:Default::default(),multiview_mask:None,cache:crate::pipeline_cache::get().as_ref(),
             }));
-            self.shadow=Some(ShadowGpu{pipelines,uniform,bind,instances:buffer(1024),capacity:1024});
+            self.shadow=Some(ShadowGpu{format,pipelines,uniform,bind,instances:Self::caster_buffer(device,1024),capacity:1024});
         }
-        let Some(s)=self.shadow.as_mut() else {return;};
-        if s.capacity<casters.len() {s.capacity=casters.len().next_power_of_two();s.instances=buffer(s.capacity);}
-        queue.write_buffer(&s.instances,0,bytemuck::cast_slice(casters));
-        let frame=Frame{eye_time:window.at,sun:[window.slope[0],window.slope[1],plane,0.0],..Zeroable::zeroed()};
-        queue.write_buffer(&s.uniform,0,bytemuck::bytes_of(&frame));
     }
 
     /// The authored-glow replay pipelines: the emissive map only, depth tested against the finished scene

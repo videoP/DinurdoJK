@@ -1004,11 +1004,43 @@ let source_luma = luminance(color);
 }
 
 
+// r_aoHalfRes: texel i holds the AO of full pixel 2i. Blend the texels around this pixel, by depth.
+float ssao_upsampled(int2 pixel, float centre_depth) {
+    let last = int2(textureDimensions(ssao_history_texture)) - int2(1);
+    let base = pixel >> 1;
+    let part = float2(pixel & 1) * 0.5;
+    var sum = 0.0;
+    var total = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let offset = int2(i & 1, i >> 1);
+        let share = (offset.x == 1 ? part.x : 1.0 - part.x) * (offset.y == 1 ? part.y : 1.0 - part.y);
+        if (share <= 0.0) { continue; }
+        let texel = textureLoad(ssao_history_texture, min(base + offset, last), 0);
+        if (!valid_depth(texel.g)) { continue; }
+        let weight = share / (0.002 + abs(texel.g - centre_depth) / centre_depth);
+        sum += texel.r * weight;
+        total += weight;
+    }
+    return total > 0.0 ? clamp(sum / total, 0.0, 1.0) : 1.0;
+}
+
+
 float ssao_factor(int2 pixel, float centre_depth) {
 if ((!valid_depth(centre_depth))) { return 1.0; }
+    if (settings.color.w > 1.5) { return ssao_upsampled(pixel, centre_depth); }
     let sample_value = textureLoad(ssao_history_texture, pixel, 0);
     if ((!valid_depth(sample_value.g))) { return 1.0; }
     return clamp(sample_value.r, 0.0, 1.0);
+}
+
+
+// r_aoDebug 1 and 3: the AO value itself, with only the sRGB target's encode undone, so that a grey means the
+// same in every mode. taa_params.y: 2 realtime AO, 4 the baked, field and authored AO that the scene holds,
+// times `WHITE` of passes/ao_world.slang, 3 both.
+float3 ssao_debug_color(int2 pixel, float centre_depth, float2 uv) {
+    var ao = settings.taa_params.y > 3.5 ? 1.0 : ssao_factor(pixel, centre_depth);
+    if (settings.taa_params.y > 2.5) { ao *= clamp(scene(uv).r / 0.8, 0.0, 1.0); }
+    return float3(ao <= 0.04045 ? ao / 12.92 : pow((ao + 0.055) / 1.055, 2.4));
 }
 
 
@@ -1653,7 +1685,11 @@ let gamma = max(settings.color.x, 0.05);
     var color = scene(input.uv);
 
     if ((post_feature(POST_FEATURE_REFLECTION_DEBUG) && settings.taa_params.y > 0.5)) {
-        color = reflection_debug_color(pixel, centre_depth, color);
+        if (settings.taa_params.y > 1.5) {
+            color = ssao_debug_color(pixel, centre_depth, input.uv);
+        } else {
+            color = reflection_debug_color(pixel, centre_depth, color);
+        }
         return float4(color, 1.0);
     }
 
@@ -1794,7 +1830,12 @@ let gamma = max(settings.color.x, 0.05);
     let centre_depth = depth_at_pixel(pixel);
 
     if ((settings.taa_params.y > 0.5)) {
-        let debug_color = reflection_debug_color(pixel, centre_depth, scene(input.uv));
+        var debug_color = float3(0.0);
+        if (settings.taa_params.y > 1.5) {
+            debug_color = ssao_debug_color(pixel, centre_depth, input.uv);
+        } else {
+            debug_color = reflection_debug_color(pixel, centre_depth, scene(input.uv));
+        }
         TaaFragmentOut debug_out = (TaaFragmentOut)0;
         debug_out.display = float4(debug_color, 1.0);
         debug_out.history = float4(debug_color, 1.0);

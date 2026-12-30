@@ -79,13 +79,13 @@ impl App {
         rows.display_last(&percent(a.river_volume));
         rows.section("Water soundscape");
         rows.cvar_switch("Enhanced water sounds", "Water ambience, swimming effects and positional wildlife sounds. Enable Fish on the Ocean page for animal encounters.", "s_waterSounds", a.water_sounds.enabled);
-        rows.cvar_slider("Ocean ambience", "Distant coastal surf.", "s_oceanAmbienceVolume", a.water_sounds.ocean, 0.0, 1.0, 0.01);
+        rows.cvar_slider("Ocean ambience", "Distant coastal surf. With the Tidewater ocean, also open-sea waves and wind that follow the wind speed.", "s_oceanAmbienceVolume", a.water_sounds.ocean, 0.0, 1.0, 0.01);
         rows.display_last(&percent(a.water_sounds.ocean));
         rows.cvar_slider("Underwater ambience", "Underwater bubbles and nearby animal calls. The bubbles grow louder as you swim.", "s_underwaterAmbienceVolume", a.water_sounds.underwater, 0.0, 1.0, 0.01);
         rows.display_last(&percent(a.water_sounds.underwater));
         rows.cvar_slider("Water movement", "Swimming, wading, splashes, immersion transitions and nearby animal movement.", "s_waterMovementVolume", a.water_sounds.movement, 0.0, 1.0, 0.01);
         rows.display_last(&percent(a.water_sounds.movement));
-        rows.cvar_slider("Shoreline surf", "Shallow coast lapping (dynamic breakers planned separately).", "s_shorelineSurfVolume", a.water_sounds.surf, 0.0, 1.0, 0.01);
+        rows.cvar_slider("Lake and shore lapping", "Gentle lapping over lakes and along shallow ocean coasts.", "s_shorelineSurfVolume", a.water_sounds.surf, 0.0, 1.0, 0.01);
         rows.display_last(&percent(a.water_sounds.surf));
         rows.section("Device");
         rows.choice(super::video::act(|app, value| if let Value::Index(k) = value {

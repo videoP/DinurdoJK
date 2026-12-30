@@ -1034,8 +1034,8 @@ app_cvars! {
         runtime: CvarDef::new(
                 "cg_fpls",
                 "",
-                "0..1",
-                "Allow first-person saber/melee when cg_thirdPerson is disabled.",
+                "0..3",
+                "First-person saber/melee when cg_thirdPerson is disabled: 0 off, 1 body without head, 2 saber only, 3 saber only with a steady camera. 1 and 2 move the camera with the animated head.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,
@@ -1046,24 +1046,32 @@ app_cvars! {
         config: CvarBinding {
                 load_presentation: Some(|settings, _name, value| {
                     {
-                        settings.first_person_lightsaber =
-                            parse_bool(value).unwrap_or(settings.first_person_lightsaber)
+                        settings.fpls_mode = value
+                            .trim()
+                            .parse::<i32>()
+                            .ok()
+                            .map(|value| value.clamp(0, 3))
+                            .unwrap_or(settings.fpls_mode)
                     }
                 }),
                 archive: Some((366, |state| {
                     let presentation = state.presentation;
-                    format!("{}", u8::from(presentation.first_person_lightsaber))
+                    format!("{}", presentation.fpls_mode)
                 })),
                 ..CvarBinding::NONE
             },
         implementations: [
             impl App {
                 fn cvar_get_cg_fpls(&self) -> String {
-                    bool_value(self.first_person_lightsaber)
+                    self.fpls_mode.to_string()
                 }
-                fn cvar_set_cg_fpls(&mut self, name: &str, value: &str) -> Result<(), String> {
+                fn cvar_set_cg_fpls(&mut self, _name: &str, value: &str) -> Result<(), String> {
                     {
-                        self.first_person_lightsaber = Self::parse_cvar_bool(name, value)?;
+                        self.fpls_mode = value
+                            .trim()
+                            .parse::<i32>()
+                            .map_err(|_| "cg_fpls expects 0, 1, 2, or 3".to_owned())?
+                            .clamp(0, 3);
                         self.third_person_camera.reset();
                         self.mark_config_dirty();
                         self.update_solo_player_view_and_presentation();
@@ -1156,7 +1164,7 @@ app_cvars! {
     APP_CG_SPEEDTRAIL {
         runtime: CvarDef::new(
             "cg_speedTrail", "1", "0|1|2",
-            "Force Speed trail: 0 off, 1 TaystJK afterimages, 2 smear on the model plus stronger r_motionBlur along the run.",
+            "Force Speed trail: 0 off, 1 OpenJK afterimages, 2 smear on the model plus stronger r_motionBlur along the run.",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(app.speed_trail.to_string()),
             |app, value| {

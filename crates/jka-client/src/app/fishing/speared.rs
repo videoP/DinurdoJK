@@ -39,7 +39,9 @@ impl Fishing{
     /// False when the sling is full.
     pub(in crate::app) fn sling_speared(&mut self,fish:SpearedFish)->bool{self.sling_fish(fish.species,fish.kg)}
     /// Lets go of a dead fish: it sinks, or falls to the ground. Metres, render axes.
-    pub(in crate::app) fn drop_speared(&mut self,fish:SpearedFish,at:Vec3,velocity:Vec3,wet:bool){self.drop_limp(fish.species,fish.kg,at,velocity,wet);}
+    pub(in crate::app) fn drop_speared(&mut self,fish:SpearedFish,at:Vec3,basis:Mat3,swim:f32,velocity:Vec3,wet:bool){
+        self.drop_limp(fish.species,fish.kg,at,basis,swim,velocity,wet);
+    }
     /// A fish coming out of the water.
     pub(in crate::app) fn splash_speared(&mut self,fish:SpearedFish,at:Vec3,velocity:Vec3)->&'static [&'static str]{
         let strength=fish_splash(fish.species,fish.kg,0.9);
@@ -50,6 +52,12 @@ impl Fishing{
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn draw_speared(&self,fish:SpearedFish,at:Vec3,basis:Mat3,flap:f32,swim:f32,eye:Vec3,draws:&mut Vec<DynamicModelSurface>){
         if let Some(mesh)=&self.mesh{mesh.draw_trophy(fish.species,fish.kg,at,basis,false,flap,swim,1.0,eye,draws);}
+    }
+    /// Whether `draw_speared` has the model. It is read when first drawn, which takes some frames.
+    pub(in crate::app) fn speared_ready(&self,fish:SpearedFish)->bool{crate::renderer::marine_fish::models::ready(fish.species)}
+    /// A fish too small to see: has the shaders of the close-up fish ready before the first hit.
+    pub(in crate::app) fn warm_speared(&self,at:Vec3,eye:Vec3,draws:&mut Vec<DynamicModelSurface>){
+        if let Some(mesh)=&self.mesh{mesh.draw_trophy(0,SPECIES[0].kg[0],at,Mat3::from_diagonal(Vec3::splat(0.001)),false,0.0,0.0,1.0,eye,draws);}
     }
     pub(in crate::app) fn draw_tether(&self,eye:Vec3,from:Vec3,to:Vec3,sag:f32,strain:f32,draws:&mut Vec<DynamicModelSurface>){
         if let Some(mesh)=&self.mesh{mesh.draw_tether(eye,from,to,sag,strain,draws);}

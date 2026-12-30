@@ -1004,6 +1004,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 pipeline.raw,
             )
         };
+        // DinurdoJK patch: see `graphics_libraries::DynamicDepth` (needs Vulkan 1.3).
+        if let Some(depth) = pipeline.libraries.as_ref().and_then(|libraries| libraries.depth) {
+            unsafe {
+                self.device.raw.cmd_set_depth_test_enable(self.active, depth.test);
+                self.device.raw.cmd_set_depth_write_enable(self.active, depth.write);
+                self.device.raw.cmd_set_depth_compare_op(self.active, depth.compare);
+            }
+        }
     }
 
     unsafe fn set_index_buffer<'a>(

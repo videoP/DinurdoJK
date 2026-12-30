@@ -4,6 +4,8 @@
 #if !DJK_MODEL_GLASS
 
 [[vk::binding(3, 1)]] Texture2D<float4> normal_texture : register(t3, space1);
+// ModelPbr::rmo_map: R roughness, G metalness, B occlusion.
+[[vk::binding(4, 1)]] Texture2D<float4> rmo_texture : register(t4, space1);
 #if !DJK_MODEL_ENCODED
 
 [[vk::binding(0, 3)]] Texture2D<float4> gore_damage : register(t0, space3);

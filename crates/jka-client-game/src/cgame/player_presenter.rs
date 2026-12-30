@@ -58,7 +58,7 @@ use assets::loading::{
 };
 pub(in crate::cgame) use assets::loading::stage_uv_affine;
 use assets::types::{
-    fpls_mode1_surface_hidden, Ghoul2GpuMeshSource, PlayerModelAsset, PlayerSurfaceAsset,
+    fpls_surface_hidden, Ghoul2GpuMeshSource, PlayerModelAsset, PlayerSurfaceAsset,
     ResolvedMaterial, ResolvedStage, SaberModelAsset, SurfaceOverlay,
 };
 #[cfg(test)]
@@ -257,8 +257,9 @@ pub struct PlayerPresenter {
     fish_sling_local: Option<(u16,crate::profile_wire::FishSling)>,
     fish_sling_remote: bool,
     fish_sling_anchors: HashMap<u16,FishAnchor>,
-    /// TaystJK cent->breathPuffTime, separate per client, in server milliseconds.
-    breath_puff_times: HashMap<u16, i32>,
+    breath_puff_times: HashMap<u16, breath::BreathTiming>,
+    /// A first-person body can still be posed for sabers or portal views.
+    breath_first_person: Option<u16>,
     /// Per-entity S_GetVoiceVolume > 0, sampled from the existing audio backend.
     breath_talking: HashSet<u16>,
     /// CG_ParseWeatherEffect's map-latched flag, mirrored from CGame.
@@ -314,6 +315,11 @@ pub struct PlayerPresenter {
     /// Render Studio first-person views of a demo player (victim POV, player
     /// eyes): apply cg_fpls to that player instead of hiding it entirely.
     pub studio_fpls: bool,
+    /// TaystJK cg_fpls for the first-person saber/melee player: 1 hides the head,
+    /// 2 and 3 the whole body. 1 and 2 put the camera on the head bolt.
+    pub fpls_mode: i32,
+    /// The cg_fpls player drawn this frame and its head bolt (JKA coordinates).
+    fpls_view_origin: Option<(u16, [f32; 3])>,
     studio_saber_tips: HashMap<u16,([f32;3],[f32;3])>,
     /// What the viewer's model was told to play and the lerp frames it is on, for
     /// the `hitchmark` recorder.

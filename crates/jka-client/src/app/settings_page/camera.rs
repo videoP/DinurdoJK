@@ -58,9 +58,10 @@ impl App {
         rows.switch(ThirdPerson, "Third person",
             "Show your player from behind. With First-person saber / melee on, turning this off keeps saber and melee in first person too; special forced-camera states stay separate.",
             "cg_thirdPerson", tp.enabled);
-        rows.switch(FirstPersonSaber, "First-person saber / melee",
-            "Stay in first person with saber and melee. Lets cg_thirdPerson 0 apply to them as well; on by default and saved.",
-            "cg_fpls", self.first_person_lightsaber);
+        rows.dropdown(FirstPersonSaber, "First-person saber / melee",
+            "Stay in first person with saber and melee when Third person is off. The first two styles move the camera with your animated head; the steady one keeps the normal first-person camera.",
+            "cg_fpls", &["Off", "Body, no head", "Saber only", "Saber only, steady camera"],
+            self.fpls_mode.clamp(0, 3) as usize);
         rows.slider(Range, "Range",
             "Distance behind the player.",
             "cg_thirdPersonRange", tp.range, 20.0, 500.0, 1.0);

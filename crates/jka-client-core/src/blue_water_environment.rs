@@ -134,6 +134,14 @@ pub const PONLAI_DECKED: [usize; 2] = [2, 3];
 /// Upstream Weather.ts endpoint coverage, matching the native weather port.
 pub const PONLAI_COVERAGE: [f32; 7] = [0.0, 0.32, 0.67, 0.94, 1.0, 1.0, 0.75];
 pub const PONLAI_WEATHERS: [&str; 7] = ["Clear", "Fair", "Cloudy", "Overcast", "Rain", "Storm", "Fog"];
+/// Cloudy to Storm: conditions that are mostly their clouds.
+pub const PONLAI_CLOUDY: std::ops::RangeInclusive<u8> = 2..=5;
+/// The condition the Ponlai sky and light show: with clouds off the cloudy ones read Clear, so the
+/// light always matches the sky. The selection itself is kept.
+pub fn effective_ponlai_weather(weather: u8, clouds_off: bool) -> u8 {
+    let weather = weather.min(6);
+    if clouds_off && PONLAI_CLOUDY.contains(&weather) { 0 } else { weather }
+}
 impl PonlaiTune {
     pub fn draw_distance_km(&self) -> [f32; 7] { self.far_fade.map(|f| (250.0 - 205.0 * f.clamp(0.0, 1.0)).min(200.0)) }
     pub fn set_draw_distance_km(&mut self, values: [f32; 7]) {

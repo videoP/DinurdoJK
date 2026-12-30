@@ -254,6 +254,9 @@ float3 shadeWaterFull(float shoreZ, float shadow, WIn s, float2 fragXY, float2 s
   float skyStrip=smoothstep(-.07,.08,horizon)*(1.-smoothstep(.1,.43,horizon));
   refl+=float3(.66,.81,.90)*skyStrip*arch*F*.42;
   sunSpec*=(1.+.51*arch)*(1.-.91*sunPath.y)*(1.-.70*smoothstep(.04,.45,crest.z));
+  // r_waterReflections off
+  F *= mat.reflectionStrength;
+  refl *= mat.reflectionStrength;
   float3 col = body * (1.0 - F) + refl + shadow*sunSpec;
   float3 fc = shadeFoam(normalize(lerp(N, float3(0.0, 1.0, 0.0), 0.3)), s.foamDense,uSunDir);
   float dns = clamp(s.foamDense, 0.0, 1.0);

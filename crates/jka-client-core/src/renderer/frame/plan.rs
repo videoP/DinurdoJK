@@ -196,7 +196,11 @@ impl Renderer {
         let blue_water_scene_prepass = self.clouds_enabled
             && ((self.cloud_shadows_enabled && !self.forward_cloud_shadows_active())
                 || self.blue_water_environment.world_lighting > 0.0);
+        // Full post turns the r_aoDebug scene into plain AO values.
+        let ao_debug_values = self.world.is_some() && !self.asset_preview_mode && matches!(crate::renderer::ao_fields::ao_debug(),
+            crate::renderer::ao_fields::AoDebugView::Occlusion | crate::renderer::ao_fields::AoDebugView::Combined);
         let other_full_post_effects = self.thermal_vision != 0
+            || ao_debug_values
             || self.ocean_in_world()
             || (self.native_sky_surface_visible() && self.blue_water_environment.filmic)
             || self.tone_mapping_enabled
@@ -216,9 +220,11 @@ impl Renderer {
             || self.film_grain_strength > 0.001
             || self.motion_blur_strength > 0.001
             || self.dof_draws_this_plan();
+        // SSR already requests full post. After clear, only the fading color
+        // grade needs it, and that fades with the wet film, before puddles dry.
         let rain_full_post_effects = rain_spatial_post
-            || (self.weather.rain.puddle_amount > weather::RAIN_PUDDLE_EPSILON
-                && !self.weather.rain.fast_post);
+            || (!self.weather.rain.fast_post && self.weather.rain.wet_grade > 0.001
+                && self.weather.rain.surface_wetness > weather::RAIN_WETNESS_EPSILON);
         let full_post_effects = other_full_post_effects || rain_full_post_effects;
         let rain_only_post = self.weather.rain.lean_post
             && rain_full_post_effects
@@ -230,7 +236,7 @@ impl Renderer {
         // Snow sprites target the scene format. Only the legacy atmosphere needs
         // spatial post here. Live snow volumes declare their own depth needs in draw.
         let compact_post_reason = self.weather.snow.enabled
-            || (self.ao_fields_enabled && self.world.is_some() && !self.asset_preview_mode)
+            || ((self.ao_fields_enabled || crate::renderer::ao_fields::ao_debug() != crate::renderer::ao_fields::AoDebugView::Off) && self.world.is_some() && !self.asset_preview_mode)
             || hdr_resolve
             || self.dlss_active()
             || gamma_enabled
@@ -247,9 +253,8 @@ impl Renderer {
         // shaders/frame recorder and reuse one compact post pass for both.
         let use_hiz = self.gpu_driven_enabled && self.hiz_occlusion_enabled;
 
-        // Hi-Z uses a separate depth-only early pass when no full linear-depth
-        // consumer is active. Retain the consumers independently of the
-        // removed legacy world-renderer selection.
+        // Retain the linear-depth consumers independently of the removed legacy
+        // world-renderer selection.
         let other_linear_depth = self.thermal_vision != 0
             || self.realtime_sky_normals_active()
             || self.ssao_enabled
@@ -303,7 +308,6 @@ impl Renderer {
             rain_only_linear_depth,
             rain_only_post,
             use_hiz,
-            hiz_early: use_hiz && !needs_linear_depth,
             use_gpu_culling: self.gpu_driven_enabled || self.cull_debug_mode != CullDebugMode::Off,
             // Area lights use the same clustered lists as entity/point lights,
             // but remain independently toggleable. The active BSP pipeline is
@@ -341,12 +345,10 @@ pub(in crate::renderer) struct FramePlan {
     pub(in crate::renderer) rain_only_linear_depth: bool,
     /// Rain is the only spatial post effect and the rain-only PSO is requested.
     pub(in crate::renderer) rain_only_post: bool,
+    /// A depth-only early pass of last frame's visible occluders builds the depth
+    /// pyramid (Bevy's two-phase occlusion culling, minus the late prepass
+    /// nothing here would read).
     pub(in crate::renderer) use_hiz: bool,
-    /// Hi-Z is the only consumer of depth this frame, so no full prepass is
-    /// drawn: a depth-only early pass of last frame's visible batches builds
-    /// the pyramid instead (Bevy's two-phase occlusion culling, minus the late
-    /// prepass nothing here would read).
-    pub(in crate::renderer) hiz_early: bool,
     pub(in crate::renderer) use_gpu_culling: bool,
     pub(in crate::renderer) use_clustered_lighting: bool,
 }

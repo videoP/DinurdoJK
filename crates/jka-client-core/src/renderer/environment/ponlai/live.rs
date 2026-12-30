@@ -7,11 +7,11 @@
 //! - the periodic sky bake every `skyUpdateInterval`, cross-faded (Sky.ts `samplePanorama`);
 //! - VolumetricHaze's running branch: one visibility sample, reprojected, and the light pass;
 //! - the dome for the camera (SkyDome.ts), into screen-sized targets the BSP sky reads.
-//! The live sky is the sky, sun, moon and stars only (user choice, 2026-12-19): no cloud view is traced
-//! and the cloud panorama is refreshed once when it starts (the bake's input, at the frozen capture's
-//! placement); the cloud shadow map follows the sun. The dome runs without a view (clouds.viewValid 0) and
-//! the BSP sky does not compose its cloud layer; the frozen cube brings the clouds back when the clock
-//! holds. Quality is upstream's top tier (Quality.ts skyUpdateInterval 0.5 s). The periodic bake runs
+//! The dome draws the sky, sun, moon and stars: no cloud view is traced (clouds.viewValid 0). The clouds in
+//! front are captured ones: the host keeps capturing them for the clock's light in the background
+//! (Host::refresh_live) and the BSP sky composes the last ones over the dome, so they trail the clock.
+//! The cloud maps follow it as upstream's do (one panorama phase and the shadow rows per frame): the
+//! bake's clouds light the map and the meter. Quality is upstream's top tier (Quality.ts skyUpdateInterval 0.5 s). The periodic bake runs
 //! whole in its frame (upstream's skyWholeBake), not spread over frames in slices.
 use glam::{Mat4,Quat,Vec3};
 use super::{capture::clear_background,cloud_schedule::{self,Slot},dome_inputs::DomeInputs,
@@ -60,7 +60,9 @@ impl Targets{
 /// What the BSP sky reads this frame.
 pub struct Output<'a>{pub sky:&'a wgpu::TextureView,pub cloud:&'a wgpu::TextureView,pub down:&'a wgpu::TextureView,pub irradiance:&'a wgpu::TextureView,
     /// A periodic bake ran this frame (its irradiance is new: the meter reads it).
-    pub baked:bool}
+    pub baked:bool,
+    /// That bake's environment source and seen panorama, and the read that undoes their store.
+    pub environment:&'a wgpu::TextureView,pub seen:&'a wgpu::TextureView,pub panorama_read:f64}
 
 pub struct Live{
     p:Prepared,started:std::time::Instant,frame:u64,
@@ -87,10 +89,10 @@ impl Live{
         if self.targets.as_ref().is_none_or(|t|t.size!=camera.size){self.targets=Some(Targets::new(device,camera.size));}
         let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor{label:Some("Ponlai live sky")});
         self.p.atmo.update(device,&mut encoder,request.medium,state.view);
-        // The cloud maps once (at the frozen placement); then the column tops and the shadow rows.
+        // The cloud maps whole at the start, then their share per frame (a clear sky keeps its panorama).
         let store=match self.dome{
-            Some(store)=>{cloud_schedule::encode_columns(device,&mut encoder,&self.p.atmo,&self.p.cloud,state)?;cloud_schedule::encode_shadow_rows(device,&mut encoder,&self.p.atmo,&self.p.cloud,state,self.frame,SHADOW_ROWS)?;store},
-            None=>{let store=cloud_schedule::encode_live_maps(device,&mut encoder,&self.p.atmo,&self.p.cloud,state,0,true,8,&mut self.dome_stops)?;self.dome=Some(store);store},
+            Some(store) if !request.look.has_clouds=>{cloud_schedule::encode_columns(device,&mut encoder,&self.p.atmo,&self.p.cloud,state)?;cloud_schedule::encode_shadow_rows(device,&mut encoder,&self.p.atmo,&self.p.cloud,state,self.frame,SHADOW_ROWS)?;store},
+            dome=>{let store=cloud_schedule::encode_live_maps(device,&mut encoder,&self.p.atmo,&self.p.cloud,state,self.frame,dome.is_none(),SHADOW_ROWS,&mut self.dome_stops)?;self.dome=Some(store);store},
         };
         let dome_read=1./store;
         let basis=camera.basis();
@@ -147,7 +149,8 @@ impl Live{
         self.p.capture.dome().encode(device,&mut encoder,&snapshot,&bindings,&[&targets.sky,&targets.cloud,&targets.meter])?;
         queue.submit([encoder.finish()]);
         self.frame+=1;
-        let irradiance=self.p.bake.products(state)?.irradiance;
-        Ok(Output{sky:&targets.sky,cloud:&targets.cloud,down:&targets.down,irradiance,baked})
+        let products=self.p.bake.products(state)?;
+        Ok(Output{sky:&targets.sky,cloud:&targets.cloud,down:&targets.down,irradiance:products.irradiance,baked,
+            environment:self.p.bake.environment_view(),seen:products.panorama,panorama_read:products.panorama_read})
     }
 }

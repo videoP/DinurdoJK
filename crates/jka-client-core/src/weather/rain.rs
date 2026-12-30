@@ -8,19 +8,11 @@ pub const WEATHER_NO_SURFACE_HEIGHT: f32 = -1.0e20;
 pub struct WeatherOcclusionInfo { pub min_xz: [f32; 2], pub inv_extent_xz: [f32; 2], pub width: u32, pub height: u32 }
 
 pub struct WeatherOcclusionBuildResult {
-    pub info: WeatherOcclusionInfo, pub surface_field: Vec<[f32; 4]>,
-    /// Adaptive height tiles packed into mip 1.
-    pub cover_detail: Vec<[f32; 4]>,
-    /// Ground deposition beneath overhead openings, mip 2.
-    pub spread: Vec<[f32; 4]>,
-    /// Heights below which nothing is exposed, mip 3 (`field/shelter.rs`).
+    pub info: WeatherOcclusionInfo,
+    pub field: super::cpu_field::CpuField,
+    pub rain_surface: Vec<[u16; 4]>,
+    /// Packed bounds for fully sheltered and open surfaces, mip 3 (`field/shelter.rs`).
     pub shelter: Vec<[f32; 4]>,
-    /// Heat that melts weather snow; empty without hot surfaces.
-    pub heat: Vec<[f32; 4]>,
-    /// Same grid: storeys that can hold snow (`field::build_snow_ground`).
-    pub snow_ground: Vec<[f32; 3]>,
-    /// Bright spots of glow textures, render space.
-    pub glow: Vec<Vec3>,
     /// Same grid: two lowest drawn undersides (see field.rs `build_sky_cover`).
     pub sky_cover: Vec<[f32; 2]>,
     /// Same grid, two layers: air under the cover (`field::build_air_gaps`).
@@ -91,15 +83,14 @@ pub fn build_weather_occlusion_cpu(source: &WeatherOcclusionSource) -> Option<We
     let shelter = super::field::build_shelter(info, &surface_field, &cover_detail, &spread);
     let heat = super::field::build_heat(source, &snow_ground);
     let glow = source.glow.iter().map(|&[x, y, z]| Vec3::new(x, z, -y)).collect();
+    let field = super::cpu_field::CpuField::with_detail(info, surface_field, cover_detail, spread, heat)
+        .with_snow_ground(snow_ground, glow);
+    let rain_surface = field.bake_rain_surface();
     Some(WeatherOcclusionBuildResult {
         info,
-        surface_field,
-        cover_detail,
-        spread,
+        field,
+        rain_surface,
         shelter,
-        heat,
-        snow_ground,
-        glow,
         sky_cover,
         air_gaps,
         brush_count,

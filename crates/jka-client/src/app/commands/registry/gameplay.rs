@@ -261,6 +261,7 @@ commands! {
     }
 
     cmd_devmap ["devmap", "map"] ("devmap <map>", "Load a map for local development: devmap <map>.", CommandScope::Always) |self, command| {
+        let entered = std::time::Instant::now();
         let words: Vec<_> = command.split_whitespace().collect();
         match words.as_slice() {
             [_verb, name] => {
@@ -296,6 +297,10 @@ commands! {
                             // Only `menudevmap` keeps the main-menu look for the next load.
                             self.menu_look_play = std::mem::take(&mut self.menu_look_oneshot);
                             self.request_map(source);
+                            // Leaving the old session is part of the wait.
+                            if let Some(timing) = self.map_visible_timing.as_mut() {
+                                timing.started = entered;
+                            }
                             self.console_map_barrier = !self.console_command_buffer.is_empty();
                         }
                         Err(error) => {

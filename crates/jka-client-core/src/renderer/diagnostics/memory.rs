@@ -148,7 +148,7 @@ impl Renderer {
             let mut indices = std::collections::HashSet::new();
             let mut totals = [0usize; 6];
             for world in self.studio_scenes.values().filter_map(|scene| scene.world.as_ref()) {
-                totals[0] += bytes(&world.inspector_vertices) + bytes(&world.inspector_textures)
+                totals[0] += bytes(&world.inspector_vertices.world) + bytes(&world.inspector_vertices.inline) + bytes(&world.inspector_textures)
                     + bytes(&world.inspector_lightmaps);
                 totals[1] += bytes(&world.static_ao_gpu_vertices) + bytes(&world.static_ao_source_to_gpu);
                 totals[2] += bytes(&world.coarse_batches) + bytes(&world.full_batches) + bytes(&world.auto4_batches)

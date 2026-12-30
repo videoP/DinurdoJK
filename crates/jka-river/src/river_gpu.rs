@@ -930,6 +930,12 @@ impl Simulation {
         self.boundary_template.flags[2] |= 2;
     }
 
+    /// Strength of a promoted domain's sources and drains, from the next solver frame.
+    /// Uses the sink dissipation slot, which only the native sink boxes read.
+    pub fn set_promoted_flow(&mut self, flow: f32) {
+        self.boundary_template.times[1] = flow;
+    }
+
     /// Existing inlet-box storage stays bound in either mode; the native loop
     /// count and rise cap are copied with the next solver frame's parameters.
     pub fn set_height_source(&mut self, enabled: bool, rise_limit_cm: f32) {

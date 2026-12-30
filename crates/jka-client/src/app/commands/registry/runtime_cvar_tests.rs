@@ -295,40 +295,24 @@ fn lake_promotion_switches_live_and_round_trips_without_overwriting_ocean() {
     assert_eq!(app.video.ocean_settings.backend, 2);
     let ocean=app.video.ocean_settings;
     app.set_console_cvar("r_oceanType","4").unwrap();
-    app.set_console_cvar("r_lakeDirection","-35").unwrap();
-    app.set_console_cvar("r_lakeReflections","0.35").unwrap();
-    app.set_console_cvar("r_lakeSpeed","1.8").unwrap();
-    app.set_console_cvar("r_lakeTint","0.4 0.8 0.9").unwrap();
+    app.set_console_cvar("r_waterReflectionStrength","0.35").unwrap();
     app.set_console_cvar("r_reflectionQuality","off").unwrap();
-    app.set_console_cvar("r_lakeReflectionMode","2").unwrap();
-    assert_eq!(app.video.ocean_settings.lake.reflection_mode,2);
+    app.set_console_cvar("r_waterReflections","2").unwrap();
+    assert_eq!(app.video.ocean_settings.reflections.mode,2);
     assert_eq!(app.video.reflection_quality,crate::ui::ReflectionQuality::Off);
-    app.set_console_cvar("r_lakeRefraction","0.02").unwrap();
-    app.set_console_cvar("r_lakeOpaqueDepth","12.5").unwrap();
     app.set_console_cvar("r_underwaterEffects","0").unwrap();
     assert_eq!(app.video.ocean_settings.underwater_effects,crate::ocean::water_medium::VANILLA);
     app.set_console_cvar("r_lakeWake","0.6").unwrap();
     assert_eq!(app.video.ocean_settings.lake.wake_strength,0.6);
-    assert_eq!(app.video.ocean_settings.lake.opaque_depth,12.5);
-    app.set_console_cvar("r_lakeDeepColor","0.02 0.1 0.2").unwrap();
-    assert_eq!(app.video.ocean_settings.lake.deep_color,[0.02,0.1,0.2]);
-    assert_eq!(app.video.ocean_settings.lake.cheap_refraction,0.02);
-    app.set_console_cvar("r_lakeReflectionMode","1").unwrap();
-    app.set_console_cvar("r_lakeAmplitude","12").unwrap();
-    app.set_console_cvar("r_lakeWaterColor","0.2 0.5 0.8").unwrap();
-    assert_eq!(app.video.ocean_settings.lake.amplitude,12.0);
-    assert_eq!(app.video.ocean_settings.lake.reflections,0.35);
-    assert_eq!(app.video.ocean_settings.lake.speed,1.8);
-    assert_eq!(app.video.ocean_settings.lake.tint_color,[0.4,0.8,0.9]);
-    assert_eq!(app.video.ocean_settings.lake.reflection_mode,1);
+    app.set_console_cvar("r_waterReflections","1").unwrap();
+    assert_eq!(app.video.ocean_settings.reflections.strength,0.35);
+    assert_eq!(app.video.ocean_settings.reflections.mode,1);
     assert_eq!(app.video.reflection_quality,crate::ui::ReflectionQuality::Off);
-    assert_eq!(app.video.ocean_settings.lake.water_color,[0.2,0.5,0.8]);
     assert!(app.video.ocean);
     assert_eq!(app.video.ocean_settings.backend,3);
     let resolved=app.video.ocean_settings.resolved_for_gpu();
     assert!(!resolved.blue_water_adapter && !resolved.interaction);
     assert_eq!(resolved.blue_water_caustics_mode,2);
-    assert_eq!(resolved.optics.fog_color,[0.02,0.1,0.2]);
     app.flush_config();
     let saved=crate::config::load_video_settings(&path);
     assert!(saved.ocean);
@@ -441,6 +425,7 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
     let mut old_predict_backend = -1i32;
     let mut old_snap_mode = -1i32;
     let mut old_jiggle_mode = 0u8;
+    let mut old_static_ao_strength = 100u32;
     for name in &names {
         if *name == "cg_predictbackend" {
             for value in INPUTS { old_predict_backend = jka_protocol::commands::atoi(value.as_bytes()).clamp(-1, 1); }
@@ -460,6 +445,12 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
                     "3" | "both" | "on" | "true" => 3,
                     _ => old_jiggle_mode,
                 };
+            }
+            continue;
+        }
+        if *name == "r_staticbspaostrength" {
+            for value in INPUTS {
+                if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| (0.0..=100.0).contains(v)) { old_static_ao_strength = v.round() as u32; }
             }
             continue;
         }
@@ -484,6 +475,7 @@ fn cvar_runtime_setters_and_latches_match_baseline() {
                     "cg_snapmode" => Some(old_snap_mode.to_string()),
                     "r_detailtexture" => Some("auto".to_owned()),
                     "r_jigglephysics" => Some(old_jiggle_mode.to_string()),
+                    "r_staticbspaostrength" => Some(old_static_ao_strength.to_string()),
                     _ => app.console_cvar_value(name),
                 })
                 .collect();

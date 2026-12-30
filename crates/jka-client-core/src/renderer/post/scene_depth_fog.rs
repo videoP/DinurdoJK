@@ -16,8 +16,9 @@ struct Params {
     curve: [f32; 4],
 }
 
-/// Color attachment format as blended (UNORM alias of an sRGB target), samples.
-type Key = (wgpu::TextureFormat, u32);
+/// Color attachment format as blended (UNORM alias of an sRGB target), its samples,
+/// and those of the depth read: 1 for the water's opaque copy under MSAA.
+type Key = (wgpu::TextureFormat, u32, u32);
 
 struct Pipeline {
     key: Key,
@@ -28,7 +29,11 @@ struct Pipeline {
 #[derive(Default)]
 pub(in crate::renderer) struct SceneDepthFog {
     uniform: Option<wgpu::Buffer>,
-    pipeline: Option<Pipeline>,
+    /// For a depth with the target's samples, and for a resolved one under MSAA.
+    /// Both stay: which is read changes as water comes in and out of view.
+    pipelines: [Option<Pipeline>; 2],
+    /// Which of them this frame uses.
+    current: usize,
     /// Bindings for the depth view they were made from.
     group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     /// The shader did not compile: the prepass path takes over.
@@ -52,20 +57,27 @@ impl SceneDepthFog {
     pub fn failed(&self) -> bool { self.failed }
 
     /// Polls or queues the pipeline and writes this frame's parameters.
-    /// `fog` is `FogSystem::legacy_global_fog_params`.
+    /// `fog` is `FogSystem::legacy_global_fog_params`; `water` also readies the
+    /// pipeline for the water's opaque copy, before that is first on screen.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue, jobs: &mut PipelineJobManager,
-        target: wgpu::TextureFormat, samples: u32, depth: &wgpu::TextureView, size: [u32; 2],
+        target: wgpu::TextureFormat, samples: u32, depth: &wgpu::TextureView, water: bool,
         view_proj: Mat4, (color, depth_for_opaque, scale, exp2): ([f32; 3], f32, f32, bool),
     ) {
-        let key = (attachment_format(target), samples);
-        if self.pipeline.as_ref().is_none_or(|ready| ready.key != key) {
-            let job = PipelineJobKey::new("scene-depth-fog", 0, pipeline_hash(&key));
+        let format = attachment_format(target);
+        self.current = usize::from(depth.texture().sample_count() != samples);
+        for (slot, depth_samples) in [(0, samples), (1, 1)] {
+            let key = (format, samples, depth_samples);
+            if (slot != self.current && !(slot == 1 && water && samples > 1))
+                || self.pipelines[slot].as_ref().is_some_and(|ready| ready.key == key) {
+                continue;
+            }
+            let job = PipelineJobKey::new("scene-depth-fog", slot as u32, pipeline_hash(&key));
             if let Some(built) = jobs.take_ready::<Result<Pipeline, String>>(job) {
                 match built {
                     Ok(pipeline) => {
-                        self.pipeline = Some(pipeline);
+                        self.pipelines[slot] = Some(pipeline);
                         self.group = None;
                     }
                     Err(error) => {
@@ -80,7 +92,9 @@ impl SceneDepthFog {
                 jobs.request(job, "scene-depth global fog", move || build(&device, key));
             }
         }
-        let Some(pipeline) = self.pipeline.as_ref().filter(|ready| ready.key == key) else { return };
+        let Some(pipeline) = self.pipelines[self.current].as_ref()
+            .filter(|ready| (ready.key.0, ready.key.1) == (format, samples)) else { return };
+        let size = depth.texture().size();
         let uniform = self.uniform.get_or_insert_with(|| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("JKA scene-depth global fog"), size: size_of::<Params>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
@@ -103,7 +117,7 @@ impl SceneDepthFog {
         let params = Params {
             inverse_w_row: view_proj.inverse().row(3).to_array(),
             color_depth: [color[0], color[1], color[2], depth_for_opaque.max(0.001)],
-            curve: [scale, f32::from(u8::from(exp2)), 2.0 / size[0].max(1) as f32, 2.0 / size[1].max(1) as f32],
+            curve: [scale, f32::from(u8::from(exp2)), 2.0 / size.width.max(1) as f32, 2.0 / size.height.max(1) as f32],
         };
         queue.write_buffer(uniform, 0, bytemuck::bytes_of(&params));
     }
@@ -112,13 +126,14 @@ impl SceneDepthFog {
     /// cannot stay attached. Returns whether it drew.
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, size: [u32; 2]) -> bool {
         let texture = target.texture();
-        let key = (attachment_format(texture.format()), texture.sample_count());
-        let Some(pipeline) = self.pipeline.as_ref().filter(|ready| ready.key == key) else { return false };
+        let format = attachment_format(texture.format());
+        let Some(pipeline) = self.pipelines[self.current].as_ref()
+            .filter(|ready| (ready.key.0, ready.key.1) == (format, texture.sample_count())) else { return false };
         let Some((_, group)) = self.group.as_ref() else { return false };
         // The texture's format does not tell the view's: the swapchain image is
         // stored as UNORM and rendered through an sRGB view.
-        let alias = (!is_float(key.0)).then(|| texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("JKA global fog display-space alias"), format: Some(key.0), ..Default::default()
+        let alias = (!is_float(format)).then(|| texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("JKA global fog display-space alias"), format: Some(format), ..Default::default()
         }));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("JKA scene-depth global fog"),
@@ -137,8 +152,8 @@ impl SceneDepthFog {
 }
 
 fn build(device: &wgpu::Device, key: Key) -> Result<Pipeline, String> {
-    let (format, samples) = key;
-    let msaa = if samples > 1 { "#define DJK_MSAA_DEPTH\n" } else { "" };
+    let (format, samples, depth_samples) = key;
+    let msaa = if depth_samples > 1 { "#define DJK_MSAA_DEPTH\n" } else { "" };
     let source = format!("// DJK_ROW_MAJOR\n{msaa}{}", include_str!("scene_depth_fog.slang"));
     let vertex = crate::renderer::compile_host_slang(device, &source, "vs_main", Stage::Vertex)?;
     let fragment = crate::renderer::compile_host_slang(device, &source, "fs_main", Stage::Fragment)?;
@@ -153,7 +168,7 @@ fn build(device: &wgpu::Device, key: Key) -> Result<Pipeline, String> {
                 min_binding_size: wgpu::BufferSize::new(size_of::<Params>() as u64),
             }),
             entry(1, wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Depth, multisampled: samples > 1,
+                sample_type: wgpu::TextureSampleType::Depth, multisampled: depth_samples > 1,
                 view_dimension: wgpu::TextureViewDimension::D2,
             }),
         ],

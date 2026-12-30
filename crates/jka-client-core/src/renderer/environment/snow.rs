@@ -426,6 +426,9 @@ pub(in crate::renderer) fn tessellate_snow_cell(
 }
 
 impl SnowShellGpu {
+    /// The next frame builds the wall drifts again.
+    pub(in crate::renderer) fn rebuild_walls(&mut self) { self.wall_field = None; }
+
     pub(in crate::renderer) fn has_snow(&self) -> bool {
         !self.source.triangles.is_empty()
     }

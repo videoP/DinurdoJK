@@ -81,7 +81,8 @@ impl Renderer {
             && competitive_probe_mask(self.competitive_ab)
                 & (probe::CPU_VISIBILITY_ONLY | probe::BSP_ONE_STAGE
                     | probe::HIDE_BSP_PROPS | probe::HIDE_TRANSPARENT) == 0;
-        self.hiz_occlusion_enabled = hiz_occlusion && self.gpu_driven_enabled;
+        // The early occluder pass is a counted multi-draw.
+        self.hiz_occlusion_enabled = hiz_occlusion && self.gpu_driven_enabled && self.gpu_compaction_supported;
         self.rebuild_frame_plan();
         self.update_gpu_cull_settings();
     }

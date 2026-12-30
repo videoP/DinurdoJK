@@ -124,6 +124,7 @@ pub struct OceanFrame {
     pub dispatches: [Dispatch; 6],
 }
 
+#[derive(Clone)]
 pub struct OceanFft {
     pub sizes: [f64; CASCADES],
     pub depth: f64,

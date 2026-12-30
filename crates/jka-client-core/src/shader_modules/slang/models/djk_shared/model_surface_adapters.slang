@@ -62,7 +62,8 @@ SourceLighting source_add_light(SourceLighting sum, float3 n, float3 v, float3 d
 
 // Direct light on a metal/rough surface, GGX with Smith visibility. The classic light scale has no 1/pi, so the
 // specular lobe carries the pi instead.
-float3 metal_rough_light(float3 n, float3 v, float3 direction, float3 radiance, float3 diffuse, float3 f0, float rough) {
+#include "micro_shadow.slang"
+float3 metal_rough_light(float3 n, float3 v, float3 direction, float3 radiance, float3 diffuse, float3 f0, float rough, float occlusion) {
     let length_sq = dot(direction, direction);
     if (length_sq <= 1.0e-8) { return float3(0.0); }
     let l = direction * rsqrt(length_sq);
@@ -75,49 +76,117 @@ float3 metal_rough_light(float3 n, float3 v, float3 direction, float3 radiance, 
     let d = nh * nh * (a2 - 1.0) + 1.0;
     let visibility = 0.5 / max(nl * sqrt(a2 + (1.0 - a2) * nv * nv) + nv * sqrt(a2 + (1.0 - a2) * nl * nl), 1.0e-5);
     let fresnel = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0);
-    return radiance / 255.0 * nl * (diffuse + fresnel * visibility * a2 / max(d * d, 1.0e-7));
+    // studio_sun_direction.w: r_microShadows.
+    let micro = micro_shadow(occlusion, nl, entity_lighting.studio_sun_direction.w);
+    return radiance / 255.0 * nl * micro * (diffuse + fresnel * visibility * a2 / max(d * d, 1.0e-7));
 }
 
-// SourceMaterialParams::metal_rough: `surface` is normal x, normal y, roughness, metalness. Models have no reflection
-// probe, so the light around the surface stands in for its reflection. That light is too even for a gloss: on a
-// non-metal it would only be a grey veil, so there it counts by how much of it comes from the mirrored side.
-float4 metal_rough_color(VertexOut input, float4 tex, float4 surface) {
+struct MetalRough {
+    float3 normal;
+    float roughness;
+    float3 albedo;
+    float metalness;
+    // Of the non-metal part.
+    float3 reflectance;
+    // Ambient light and reflections, as in the world; direct light only through micro_shadow.
+    float occlusion;
+};
+
+// Models have no reflection probe, so the light around the surface stands in for its reflection. That light is too
+// even for a gloss: on a non-metal it would only be a grey veil, so there it counts by how much of it comes from the
+// mirrored side.
+float4 metal_rough_shade(VertexOut input, MetalRough surface, float alpha) {
     let draw = skin_draws[input.draw_index];
-    let xy = surface.rg * 2.0 - 1.0;
-    let z = sqrt(max(1.0 - dot(xy, xy), 0.0));
-    let n = source_tangent_normal(normalize(input.normal), input.world_position, input.uv, float3(surface.rg, z * 0.5 + 0.5));
+    let n = surface.normal;
     let v = normalize(camera.camera_pos_time.xyz - input.world_position);
-    let rough = clamp(surface.b, 0.08, 1.0);
-    let albedo = tex.rgb * input.color.rgb;
-    let diffuse = albedo * (1.0 - surface.a);
-    let f0 = lerp(float3(0.04), albedo, surface.a);
+    let rough = clamp(surface.roughness, 0.08, 1.0);
+    let diffuse = surface.albedo * (1.0 - surface.metalness);
+    let f0 = lerp(surface.reflectance, surface.albedo, surface.metalness);
     // Environment BRDF fit by Karis.
     let r = rough * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
     let a004 = min(r.x * r.x, exp2(-9.28 * clamp(dot(n, v), 0.0, 1.0))) * r.x + r.y;
     let mirror = f0 * (r.z - 1.04 * a004) + (r.w + 1.04 * a004);
-    let alpha = tex.a * input.color.a;
     if (draw.params.y == 0u) {
         // Rough surfaces gather light from around their normal.
         let toward = normalize(lerp(reflect(-v, n), n, rough * rough));
         let seen = lit_color(toward, input.world_position, float4(1.0)).rgb;
         let behind = lit_color(-toward, input.world_position, float4(1.0)).rgb;
         let side = seen / max(seen + behind, float3(1.0e-4));
-        return float4(lit_color(n, input.world_position, float4(diffuse, 1.0)).rgb
-            + seen * mirror * lerp(side * side, float3(1.0), surface.a), alpha);
+        return float4((lit_color(n, input.world_position, float4(diffuse, 1.0)).rgb
+            + seen * mirror * lerp(side * side, float3(1.0), surface.metalness)) * surface.occlusion, alpha);
     }
-    var color = draw.classic_ambient.xyz / 255.0 * twModelAmbient(input.world_position, n) * (diffuse + mirror * lerp(0.25, 1.0, surface.a));
+    let ambient = draw.classic_ambient.xyz / 255.0 * twModelAmbient(input.world_position, n);
     let direct = twModelDirect(input.world_position, n);
-    color += metal_rough_light(n, v, draw.classic_direction.xyz, draw.classic_directed.xyz * direct, diffuse, f0, rough);
-    color += metal_rough_light(n, v, draw.classic_sun_direction.xyz, draw.classic_sun_directed.xyz * direct, diffuse, f0, rough);
+    var color = ambient * surface.occlusion * (diffuse + mirror * lerp(0.25, 1.0, surface.metalness));
+    color += metal_rough_light(n, v, draw.classic_direction.xyz, draw.classic_directed.xyz * direct, diffuse, f0, rough, surface.occlusion);
+    color += metal_rough_light(n, v, draw.classic_sun_direction.xyz, draw.classic_sun_directed.xyz * direct, diffuse, f0, rough, surface.occlusion);
+    if ((draw.params.y & 2u) != 0u) {
+        // The curve of rd-vanilla's byte product (model_light_texture), so an MD3 is as bright as without PBR maps.
+        let light = ambient
+            + draw.classic_directed.xyz * direct / 255.0 * max(dot(n, draw.classic_direction.xyz), 0.0)
+            + draw.classic_sun_directed.xyz * direct / 255.0 * max(dot(n, draw.classic_sun_direction.xyz), 0.0);
+        color *= legacy_effect_decode(min(light, float3(1.0))) / max(light, float3(1.0e-4));
+    }
     return float4(color * model_brightness() * sky_world_model_gain(n, input.world_position)
-        + diffuse * model_brightness() * model_indirect_probe_light(input.world_position, n), alpha);
+        + diffuse * surface.occlusion * model_brightness() * model_indirect_probe_light(input.world_position, n), alpha);
+}
+
+// SourceMaterialParams::metal_rough: `packed` is normal x, normal y, roughness, metalness.
+MetalRough packed_metal_rough(VertexOut input, float4 tex, float4 packed) {
+    let xy = packed.rg * 2.0 - 1.0;
+    let z = sqrt(max(1.0 - dot(xy, xy), 0.0));
+    MetalRough surface;
+    surface.normal = source_tangent_normal(normalize(input.normal), input.world_position, input.uv, float3(packed.rg, z * 0.5 + 0.5));
+    surface.roughness = packed.b;
+    surface.albedo = tex.rgb * input.color.rgb;
+    surface.metalness = packed.a;
+    surface.reflectance = float3(0.04);
+    surface.occlusion = 1.0;
+    return surface;
+}
+
+// The world's `cotangent_normal` for `_n` textures: scale xy, then rebuild z.
+float3 pbr_normal(float3 n, float3 position, float2 uv, float2 texel, float2 scale) {
+    let dp1 = ddx(position);
+    let dp2 = ddy(position);
+    let duv1 = ddx(uv);
+    let duv2 = ddy(uv);
+    let determinant = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(determinant) <= 1.0e-4 * length(duv1) * length(duv2)) { return n; }
+    let t = (dp1 * duv2.y - dp2 * duv1.y) / determinant;
+    let b = (dp2 * duv1.x - dp1 * duv2.x) / determinant;
+    let xy = (texel * 2.0 - 1.0) * scale;
+    let z = sqrt(clamp(1.0 - dot(xy, xy), 0.0, 1.0));
+    return normalize(t * (xy.x * rsqrt(max(dot(t, t), 1.0e-12))) + b * (xy.y * rsqrt(max(dot(b, b), 1.0e-12))) + n * z);
+}
+
+// SourceMaterialParams::pbr: the map's kind of `_n` and `_rmo` textures.
+MetalRough pbr_metal_rough(VertexOut input, float4 tex, float2 normal_texel) {
+    let draw = skin_draws[input.draw_index];
+    let rmo = rmo_texture.Sample(base_sampler, input.uv);
+    MetalRough surface;
+    surface.normal = pbr_normal(normalize(input.normal), input.world_position, input.uv, normal_texel, draw.source_fresnel.xy);
+    surface.roughness = select(draw.source_phong.x >= 0.0, draw.source_phong.x, rmo.r);
+    surface.albedo = tex.rgb * input.color.rgb;
+    if ((draw.params.y & 2u) != 0u && any(input.color.rgb != float3(1.0))) {
+        surface.albedo = model_light_texture(tex.rgb, -abs(input.color.rgb));
+    }
+    surface.metalness = clamp(rmo.g, 0.0, 1.0);
+    surface.reflectance = draw.source_phong.yzw * select((uint(draw.source_fresnel.w) & 16u) != 0u, rmo.a, 1.0);
+    surface.occlusion = clamp(rmo.b, 0.0, 1.0);
+    return surface;
 }
 
 float4 source_material_color(VertexOut input, float4 tex) {
     let draw = skin_draws[input.draw_index];
 
     let normal_texel = normal_texture.Sample(base_sampler, input.uv);
-    if ((uint(draw.source_fresnel.w) & 4u) != 0u) { return metal_rough_color(input, tex, normal_texel); }
+    if ((uint(draw.source_fresnel.w) & 4u) != 0u) {
+        MetalRough surface;
+        if ((uint(draw.source_fresnel.w) & 8u) != 0u) { surface = pbr_metal_rough(input, tex, normal_texel.rg); }
+        else { surface = packed_metal_rough(input, tex, normal_texel); }
+        return metal_rough_shade(input, surface, tex.a * input.color.a);
+    }
     if (draw.params.y == 0u) {
         if ((uint(draw.source_fresnel.w) & 2u) != 0u) {
             // Rough reflection of the volume's light: phong.z is the reflectance at grazing angles.

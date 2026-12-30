@@ -13,7 +13,7 @@ impl Renderer {
         let old_auto_exposure_effective = self.effective_auto_exposure_strength() > 0.0;
         let old_bloom_pyramid = self.glow_mode.enabled() || self.halation_enabled;
         let old_authored_glow = self.glow_mode.authored();
-        let old_ssao_enabled = self.ssao_enabled;
+        let old_ssao = (self.ssao_enabled, self.ssao_enabled && self.ao_half_res);
         let old_static_bsp_ao_enabled = self.static_bsp_ao_enabled;
         let old_ssr_enabled = self.ssr_enabled;
         let old_resolved_depth_target = self.targets._ssr_visibility_texture.is_some();
@@ -122,6 +122,8 @@ impl Renderer {
             self.ao_fields.disable();
         }
         self.ao_fields_enabled = ao_fields_enabled;
+        self.ao_models = effects.ao_models;
+        self.ao_half_res = effects.ao_half_res;
         self.capsule_shadow_mode = if self.thermal_vision == 0 {
             u8::from(self.cascaded_shadow_mode.character_maps())
         } else {
@@ -136,20 +138,17 @@ impl Renderer {
         self.static_bsp_ao_enabled = effects.static_bsp_ao;
         let old_bake_key = (
             self.static_bsp_ao_samples,
-            self.static_bsp_ao_strength,
             self.static_bsp_ao_range,
             self.static_bsp_ao_current_cell,
             self.static_bsp_ao_texel,
         );
         self.static_bsp_ao_samples = effects.static_bsp_ao_samples;
         self.static_bsp_ao_texel = crate::ui::static_bsp_ao_texel_value(effects.static_bsp_ao_texel);
-        self.static_bsp_ao_strength = effects.static_bsp_ao_strength;
         self.static_bsp_ao_range = effects.static_bsp_ao_range;
         self.static_bsp_ao_current_cell = effects.static_bsp_ao_current_cell;
         let bake_quality_changed = old_bake_key
             != (
                 self.static_bsp_ao_samples,
-                self.static_bsp_ao_strength,
                 self.static_bsp_ao_range,
                 self.static_bsp_ao_current_cell,
                 self.static_bsp_ao_texel,
@@ -165,8 +164,7 @@ impl Renderer {
         if old_static_bsp_ao_enabled != self.static_bsp_ao_enabled {
             self.request_static_ao(false);
         } else if self.static_bsp_ao_enabled && bake_quality_changed {
-            // Caches are keyed by every bake setting and hold raw occlusion
-            // (strength is applied after loading), so a change reuses them.
+            // Caches are keyed by every bake setting, so a change reuses them.
             self.request_static_ao(false);
         }
         self.taa_enabled = desired_taa;
@@ -356,6 +354,10 @@ impl Renderer {
         } else {
             0.0
         };
+        self.grass_renderer.set_debris(effects.wind_debris);
+        // Wet or snowed-over ground stays where it is.
+        let dry = !effects.rain && !effects.snow;
+        self.weather.ground_debris.set_amount(if dry { effects.wind_debris } else { 0.0 });
         self.update_grass_environment();
         self.cloud_shadows_enabled = effects.cloud_shadows;
         self.cloud_render_resolution = new_cloud_resolution;
@@ -411,6 +413,9 @@ impl Renderer {
         self.weather.rain.tint = effects.rain_tint.map(|channel| channel.clamp(0.0, 1.0));
         self.weather.rain.acid_strength = effects.legacy_acid_rain.clamp(0.0, 1.0);
         self.weather.rain.acid_fumes = effects.acid_rain_fumes;
+        self.weather.rain.weather_light = effects.rain_weather_light;
+        self.weather.rain.light_grid = effects.rain_light_grid;
+        self.weather.rain.streaks = effects.rain_streaks.clamp(0.0, 2.0);
         self.weather.rain.frozen = effects.rain_frozen;
         self.weather.snow.enabled = snow_enabled;
         self.weather.snow.density_scale = if snow_density_scale.is_finite() {
@@ -534,7 +539,7 @@ impl Renderer {
         let bloom_pyramid_changed =
             old_bloom_pyramid != (self.glow_mode.enabled() || self.halation_enabled);
         let authored_glow_resources_changed = old_authored_glow != self.glow_mode.authored();
-        let ssao_resources_changed = old_ssao_enabled != self.ssao_enabled;
+        let ssao_resources_changed = old_ssao != (self.ssao_enabled, self.ssao_enabled && self.ao_half_res);
         let ssr_resources_changed = old_ssr_enabled != self.ssr_enabled;
         let resolved_depth_changed =
             old_resolved_depth_target != self.needs_resolved_depth_target();

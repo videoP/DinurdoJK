@@ -25,6 +25,8 @@ mod fill;
 mod programs;
 #[path = "slang_spirv_store.rs"]
 pub mod spirv_store;
+#[path = "slang_ubershader.rs"]
+mod ubershader;
 
 const COMPAT: &str = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/full_compat.slang"));
 const PROFILE: &str = "spirv_1_3";
@@ -50,6 +52,10 @@ pub(super) enum FragmentSource {
     /// `RtLean` with the live GI receiver spliced in.
     RtLeanLiveGi(bool),
     Generated(WorldShaderVariantKey, MaterialFragmentKey),
+    /// `LeanLiveGi` with every setting read while drawing.
+    Ubershader,
+    /// `Sky`, likewise.
+    UbershaderSky,
 }
 
 impl FragmentSource {
@@ -65,6 +71,8 @@ impl FragmentSource {
             Self::RtLeanLiveGi(false) => "rt-lean-scalar-live-gi",
             Self::RtLeanLiveGi(true) => "rt-lean-glass-live-gi",
             Self::Generated(..) => "generated",
+            Self::Ubershader => "ubershader",
+            Self::UbershaderSky => "ubershader-sky",
         }
     }
 
@@ -233,7 +241,22 @@ fn diagnostics_source() -> &'static Source {
 fn source(route: FragmentSource, indexed_lights: bool) -> Result<&'static Source, String> {
     static LIVE_GI: [OnceLock<Result<Source, String>>; 2] = [const { OnceLock::new() }; 2];
     static RT_LIVE_GI: [OnceLock<Result<Source, String>>; 2] = [const { OnceLock::new() }; 2];
+    static UBERSHADER: [OnceLock<Result<Source, String>>; 2] = [const { OnceLock::new() }; 2];
     let (slot, base) = match route {
+        FragmentSource::Ubershader | FragmentSource::UbershaderSky => {
+            let surface = matches!(route, FragmentSource::Ubershader);
+            // The cluster reads and the live GI receiver are part of it.
+            let base = if surface { FragmentSource::LeanLiveGi } else { FragmentSource::Sky };
+            return UBERSHADER[usize::from(surface)].get_or_init(|| {
+                let base = source(base, surface)?;
+                let text = ubershader::compose(&base.text, surface)?;
+                Ok(Source { digest: Sha256::digest(text.as_bytes()).into(), text,
+                    override_types: base.override_types.iter()
+                        .filter(|(name, _)| !crate::renderer::world::variants::WORLD_FEATURES.contains(name))
+                        .map(|(&name, &ty)| (name, ty)).collect(),
+                    fragment_index: OnceLock::new(), vertex_index: OnceLock::new() })
+            }).as_ref().map_err(Clone::clone);
+        }
         FragmentSource::LeanLiveGi => (&LIVE_GI[usize::from(indexed_lights)], FragmentSource::Lean),
         FragmentSource::RtLeanLiveGi(glass) => (&RT_LIVE_GI[usize::from(glass)], FragmentSource::RtLean(glass)),
         _ => return Ok(template_source(route, indexed_lights)),
@@ -258,7 +281,8 @@ fn template_source(route: FragmentSource, indexed_lights: bool) -> &'static Sour
         FragmentSource::Companion => return companion_source(),
         FragmentSource::Diagnostics => return diagnostics_source(),
         FragmentSource::RtLean(glass) => return rt_source(glass),
-        FragmentSource::LeanLiveGi | FragmentSource::RtLeanLiveGi(_) => unreachable!("composed by source()"),
+        FragmentSource::LeanLiveGi | FragmentSource::RtLeanLiveGi(_)
+        | FragmentSource::Ubershader | FragmentSource::UbershaderSky => unreachable!("composed by source()"),
     };
     slot.get_or_init(|| {
         let template = snow_template(jka_ninja::SnowWorldSlang::Lean,
@@ -830,7 +854,9 @@ pub(super) fn prepare_stage(
                 .and_then(|(root, path)| spirv_store::read(root, path, &digest, linked_digest.as_ref(), true))
                 .and_then(|(mut words, linked)| {
                     remap_bindings(&mut words, map).ok()?;
-                    validate_fragment(&words, route).ok()?;
+                    // Checked before it was saved, and the store has a checksum. Checking
+                    // the ubershader again takes longer than loading the rest of it.
+                    if route != FragmentSource::Ubershader { validate_fragment(&words, route).ok()?; }
                     if linked { actual_digest = linked_digest?; }
                     Some(words)
                 });
@@ -1104,11 +1130,11 @@ fn report_miss(root: &std::path::Path, id: &str, record: &[String]) {
 #[cfg(test)]
 mod live_gi_tests {
     use super::*;
-    use crate::renderer::world::programs::{StageProgram, WorldProgramMode};
+    use crate::renderer::world::programs::StageProgram;
     #[test]
     fn hybrid_live_gi_splices_only_the_enabled_template() {
         let template = include_str!(concat!(env!("DJK_SHADER_DIR"), "/djk_slang/bsp/full_lean_public.slang"));
-        let off = WorldShaderVariantKey { program_mode: WorldProgramMode::Hybrid, ..Default::default() };
+        let off = WorldShaderVariantKey::default();
         let material = MaterialFragmentKey { program: StageProgram::GeneratedEnhanced, ..Default::default() };
         let before = generated_fragment(template, off, material).unwrap();
         assert!(!before.contains("float3 live_gi_indirect("));

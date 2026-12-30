@@ -1,6 +1,9 @@
 //! What the camera sees under water (r_underwaterEffects): the stock screen tint, or Tidewater's medium.
 //! The Tidewater ocean composites its own; `ocean::water_medium` covers lakes and stock water, and
-//! river_underwater.slang the rivers. Hybrid keeps Blue Water's view.
+//! river_underwater.slang the rivers. Hybrid keeps Blue Water's view. `ocean::water_medium` also draws the dive
+//! lamp (r_tidewaterDiveLamp) wherever the water does not light itself with it, over the vanilla tint too.
+//! The waterline on the lens and the droplets after surfacing (r_tidewaterAB 8 and 256) belong to the Tidewater view
+//! in every water.
 use crate::ocean::water_medium::{self, CameraMedium, Light, Medium, WaterMedium};
 use crate::renderer::{Renderer, NO_WATER_SURFACE};
 use glam::Vec3;
@@ -10,6 +13,8 @@ const CONTENTS_LAVA: i32 = 0x2;
 const CONTENTS_WATER: i32 = 0x4;
 const CONTENTS_FOG: i32 = 0x8;
 const CONTENTS_SLIME: i32 = 0x0002_0000;
+/// The waterline's band of bent light still shows a little past the lens (map units).
+const LENS_MARGIN: f32 = 0.5;
 
 /// Which renderer owns the water around the eye.
 #[derive(Clone, Copy, PartialEq)]
@@ -20,10 +25,42 @@ impl Renderer {
         self.ocean_settings.underwater_effects != water_medium::VANILLA
     }
 
+    /// The Tidewater view with its waterline across the lens.
+    pub(in crate::renderer) fn waterline_wanted(&self) -> bool {
+        self.tidewater_underwater_effects() && self.ocean_settings.tidewater.ab & crate::ocean::AB_NO_WATERLINE == 0
+    }
+
+    /// The Tidewater view with droplets on the lens after surfacing. Hybrid keeps Blue Water's view.
+    pub(in crate::renderer) fn lens_droplets_wanted(&self) -> bool {
+        self.tidewater_underwater_effects() && self.ocean_settings.tidewater.ab & crate::ocean::AB_NO_LENS == 0
+            && !(self.ocean_enabled && self.ocean_settings.backend == 2)
+    }
+
+    /// Tidewater's sea haze over this water: the Tidewater ocean unless r_tidewaterAB 128, lakes and stock water with
+    /// r_seaHaze. Hybrid has Blue Water's aerial perspective.
+    pub(in crate::renderer) fn sea_haze_wanted(&self) -> bool {
+        match (self.ocean_enabled, self.ocean_settings.backend) {
+            (true, 4) => self.ocean_settings.tidewater.ab & crate::ocean::AB_NO_HAZE == 0,
+            (true, 2) => false,
+            _ => self.ocean_settings.sea_haze,
+        }
+    }
+
+    /// Render height of the nearest water surface below the eye, promoted or stock.
+    pub(in crate::renderer) fn water_below(&self, eye: Vec3) -> Option<f32> {
+        self.world.as_ref()?;
+        let away = |v: &crate::ocean::WaterVolume| {
+            let x = (v.minimum[0] - eye.x).max(eye.x - v.maximum[0]).max(0.0);
+            let z = (v.minimum[2] - eye.z).max(eye.z - v.maximum[2]).max(0.0);
+            x.hypot(z).hypot(v.maximum[1] - eye.y)
+        };
+        self.map_water.iter().filter(|v| v.maximum[1] < eye.y).min_by(|a, b| away(a).total_cmp(&away(b))).map(|v| v.maximum[1])
+    }
+
     /// Compiles the medium on a worker as soon as a map is up, so the first dive finds it ready.
     pub(in crate::renderer) fn ensure_water_medium(&mut self) {
         use crate::pipeline_jobs::{hash_config, PipelineJobKey};
-        if self.world.is_none() || !self.tidewater_underwater_effects() {
+        if self.world.is_none() || !self.tidewater_underwater_effects() && self.ocean_settings.tidewater.dive_lamp <= 0.0 {
             if self.water_medium.take().is_none() { self.pipeline_jobs.cancel_slot(JOB, 0); }
             return;
         }
@@ -48,39 +85,49 @@ impl Renderer {
     }
 
     /// Classifies the water at the camera, then sets the vanilla tint or this frame's medium.
-    /// Call after `refresh_water_boxes` whenever the ocean renders.
+    /// Call after `refresh_water_boxes` whenever the ocean renders. `lens_reach`: how far from the eye the near
+    /// plane reaches (map units); `dt`: seconds since the last frame.
     pub(in crate::renderer) fn refresh_camera_medium(
-        &mut self, eye: Vec3, ocean_owners: crate::ocean::OceanSlotMask, render_ocean: bool,
+        &mut self, eye: Vec3, forward: Vec3, lens_reach: f32, ocean_owners: crate::ocean::OceanSlotMask, render_ocean: bool, dt: f32,
     ) {
         self.ensure_water_medium();
+        let backend = self.ocean_settings.backend;
+        // Waves and a lake's relief lift the surface over the eye off its plane.
         let promoted = (render_ocean && self.camera_water_surface > NO_WATER_SURFACE)
-            .then_some(self.camera_water_surface);
+            .then_some(self.camera_water_surface + self.eye_wave_offset);
         let (contents, stock_surface) = self.camera_contents(eye);
         let water = if promoted.is_some() || contents & CONTENTS_WATER != 0 && self.eye_in_promoted_pool(eye, ocean_owners) {
             Some(Water::Ocean)
         } else if contents & CONTENTS_WATER == 0 {
             None
-        } else if self.eye_in_promoted_river(eye) {
+        } else if self.river_level_over(eye).is_some() {
             Some(Water::River)
         } else {
             Some(Water::Stock)
         };
         let tidewater = self.tidewater_underwater_effects();
-        let backend = self.ocean_settings.backend;
         let surface = match water {
             Some(Water::Ocean) if backend == 3 => promoted,
             Some(Water::Stock) => stock_surface,
             _ => None,
         };
+        self.wet_lens(eye, water, promoted.or(stock_surface), dt);
         self.camera_medium = None;
-        if let Some(surface) = surface.filter(|_| self.water_medium.is_some()) {
+        let waterline = self.waterline_wanted();
+        // Out of the water, but part of the lens may be in it.
+        let dipped = water.zip(surface).or_else(|| (water.is_none() && waterline && self.water_medium.is_some())
+            .then(|| self.water_under_lens(eye, lens_reach, ocean_owners, render_ocean)).flatten());
+        if let Some((kind, surface)) = dipped.filter(|_| tidewater && self.water_medium.is_some()) {
             let light = self.water_light(eye);
-            let lake = water == Some(Water::Ocean);
-            let medium = match self.ocean.as_ref().filter(|_| lake) {
-                Some(ocean) => Medium::lake(&self.ocean_settings, &ocean.lake_at(eye, surface), self.lake_body_light(&light), &light),
+            let lake = kind == Water::Ocean;
+            let pool = self.ocean.as_ref().filter(|_| lake).and_then(|ocean| ocean.lake_at(eye, surface));
+            let medium = match pool {
+                Some(pool) => Medium::of(crate::ocean::tidewater::pool_medium(&self.ocean_settings, pool), &light),
                 None => Medium::tidewater(&self.ocean_settings, &light),
             };
-            self.camera_medium = Some(CameraMedium { medium, to_sun: light.to_sun, surface, lake });
+            self.camera_medium = Some(CameraMedium { medium, to_sun: light.to_sun, surface, lake,
+                waterline: (waterline && (surface - eye.y).abs() < lens_reach + LENS_MARGIN).then_some(light),
+                lamps: bytemuck::Zeroable::zeroed(), lamp_extinction: medium.extinction() });
         }
         // The tint: chosen, or standing in for a medium that is compiling or failed.
         let tinted = match water {
@@ -92,6 +139,68 @@ impl Renderer {
         };
         let tint = self.screen_tint(contents, tinted);
         self.set_vanilla_water_tint(tint);
+        // The dive lamp, where no receiver and no composite of the water's own has it (dive_lamp.rs).
+        let overlaid = match water {
+            None => false,
+            Some(Water::Ocean) => backend == 3 || backend == 4 && !tidewater && !self.runtime_transient_lights_enabled(),
+            Some(_) => true,
+        };
+        if !overlaid || self.water_medium.is_none() { return; }
+        let lamps = self.overlay_lamps(eye, forward);
+        if lamps.is_dark() { return; }
+        // Over the vanilla tint the water is clear. A river draws its own Tidewater medium.
+        let lamp_extinction = if tidewater && water == Some(Water::River) {
+            let (absorption, scattering) = crate::ocean::tidewater::medium(&self.ocean_settings);
+            Vec3::from_array(absorption) + Vec3::from_array(scattering)
+        } else { Vec3::ZERO };
+        self.camera_medium.get_or_insert(CameraMedium {
+            medium: Medium::CLEAR, to_sun: Vec3::Y, surface: eye.y, waterline: None, lake: false, lamps, lamp_extinction,
+        }).lamps = lamps;
+    }
+
+    /// The surface less than `reach` under an eye in the air: a lake's, or stock water's.
+    fn water_under_lens(&mut self, eye: Vec3, reach: f32, owners: crate::ocean::OceanSlotMask, render_ocean: bool) -> Option<(Water, f32)> {
+        let reach = reach + LENS_MARGIN;
+        if render_ocean && self.ocean_settings.backend == 3 {
+            let slot = self.eye_wave_slot.filter(|slot| owners & (1 << slot) != 0);
+            let plane = slot.and_then(|slot| self.world.as_ref()?.ocean_surfaces.get(slot)).map(|s| s.plane_height);
+            if let Some(surface) = plane.map(|plane| plane + self.eye_wave_offset) {
+                if eye.y >= surface && eye.y - surface < reach { return Some((Water::Ocean, surface)); }
+            }
+        }
+        let low = eye - Vec3::Y * reach;
+        let wet = |contents: i32| contents & (CONTENTS_WATER | CONTENTS_LAVA | CONTENTS_SLIME) == CONTENTS_WATER;
+        let (mut below, mut above) = (low.y, eye.y);
+        {
+            let mut probe = self.contents_probe(eye)?;
+            if !wet(probe(low.y)) { return None; }
+            while above - below > 0.05 {
+                let middle = (below + above) * 0.5;
+                if wet(probe(middle)) { below = middle } else { above = middle }
+            }
+        }
+        // Water with a renderer of its own draws its own line.
+        (!self.eye_in_promoted_pool(low, owners) && self.river_level_over(low).is_none()).then_some((Water::Stock, below))
+    }
+
+    /// Feeds the droplets on the lens (`ocean::lens_drain`) the surface over the eye. `surface`: of stock water or a
+    /// promoted pool.
+    fn wet_lens(&mut self, eye: Vec3, water: Option<Water>, surface: Option<f32>, dt: f32) {
+        // Tidewater measures the eye against its own waves, a few frames old, also from just above them.
+        let sea = self.ocean.as_ref().filter(|_| self.ocean_enabled && self.ocean_settings.backend == 4)
+            .and_then(crate::ocean::OceanGpu::tidewater_eye_depth);
+        let surface = match (sea, water) {
+            (Some(depth), Some(Water::Ocean) | None) => Some(eye.y + depth * crate::ocean::OCEAN_UNITS_PER_METER),
+            (_, Some(Water::River)) => self.river_level_over(eye),
+            (_, Some(_)) => surface,
+            _ => None,
+        };
+        self.lens_drain.update(dt, eye, surface, !self.free_spectator);
+    }
+
+    /// Whether `at` is in the map's water, stock or promoted.
+    pub(in crate::renderer) fn point_in_water(&mut self, at: Vec3) -> bool {
+        self.contents_probe(at).is_some_and(|mut contents| contents(at.y) & CONTENTS_WATER != 0)
     }
 
     /// TaystJK CG_Draw2DScreenTints: lava, then slime, then water.
@@ -114,19 +223,25 @@ impl Renderer {
     /// Contents at refdef.vieworg, not at the player origin or waterlevel, and the height of the water's
     /// surface when that is water. Fog counts as neither lava, slime nor water.
     fn camera_contents(&mut self, eye: Vec3) -> (i32, Option<f32>) {
-        use jka_movement::TraceWorld;
-        let wanted = self.water_medium.is_some();
-        let Some(world) = self.world.as_mut().filter(|world| !world.source_map) else { return (0, None) };
-        let Some(collision) = world.view_contents_collision.as_mut() else { return (0, None) };
-        let at = crate::scene::jka_position(eye.to_array());
-        let mut probe = |z: f32| collision.point_contents([at[0], at[1], z], jka_movement::ENTITY_NONE);
-        let mut contents = probe(at[2]);
-        // CONTENTS_SLIME is 0x20000; CONTENTS_FOG (0x8) is not slime.
-        if contents & CONTENTS_FOG != 0 { contents &= !CONTENTS_WATER; }
-        // JKA's up axis is the renderer's, so the height needs no conversion.
+        let wanted = self.tidewater_underwater_effects();
+        let Some(mut probe) = self.contents_probe(eye) else { return (0, None) };
+        let contents = probe(eye.y);
         let surface = (wanted && contents & (CONTENTS_WATER | CONTENTS_LAVA | CONTENTS_SLIME) == CONTENTS_WATER)
-            .then(|| water_medium::surface_above(at[2], probe));
+            .then(|| water_medium::surface_above(eye.y, probe));
         (contents, surface)
+    }
+
+    /// The map's contents at any height over or under `at`. None without a BSP.
+    fn contents_probe(&mut self, at: Vec3) -> Option<impl FnMut(f32) -> i32 + '_> {
+        use jka_movement::TraceWorld;
+        let collision = self.world.as_mut().filter(|world| !world.source_map)?.view_contents_collision.as_mut()?;
+        // JKA's up axis is the renderer's, so the height needs no conversion.
+        let [x, y, _] = crate::scene::jka_position(at.to_array());
+        Some(move |z: f32| {
+            let contents = collision.point_contents([x, y, z], jka_movement::ENTITY_NONE);
+            // CONTENTS_SLIME is 0x20000; CONTENTS_FOG (0x8) is not slime.
+            if contents & CONTENTS_FOG != 0 { contents & !CONTENTS_WATER } else { contents }
+        })
     }
 
     fn eye_in_promoted_pool(&self, eye: Vec3, owners: crate::ocean::OceanSlotMask) -> bool {
@@ -140,24 +255,27 @@ impl Renderer {
         }))
     }
 
-    fn eye_in_promoted_river(&self, eye: Vec3) -> bool {
+    /// Height of the promoted river `eye` is in.
+    fn river_level_over(&self, eye: Vec3) -> Option<f32> {
         let at = crate::scene::jka_position(eye.to_array());
-        self.world.as_ref().is_some_and(|world| world.river_tint_plans.iter().any(|plan| {
+        self.world.as_ref()?.river_tint_plans.iter().find_map(|plan| {
             if !plan.replace || !self.live_rivers.iter().any(|r| r.id == plan.id && r.promotion_active)
-                || plan.dx <= 0.0 { return false; }
+                || plan.dx <= 0.0 { return None; }
             let x = ((at[0] - plan.corner[0]) / plan.dx).floor();
             let y = ((at[1] - plan.corner[1]) / plan.dx).floor();
             if x < 0.0 || y < 0.0 || x >= plan.dims[0] as f32 || y >= plan.dims[1] as f32 {
-                return false;
+                return None;
             }
             plan.cells.get(y as usize * plan.dims[0] as usize + x as usize)
-                .is_some_and(|cell| cell.wet && at[2] >= cell.bed && at[2] <= cell.level)
-        }))
+                .filter(|cell| cell.wet && at[2] >= cell.bed && at[2] <= cell.level)
+                // JKA's up axis is the renderer's.
+                .map(|cell| cell.level)
+        })
     }
 
     /// Sun and sky light at the eye. The map's light grid says how much of its sun reaches here and what else
     /// does, as the rivers read it. Under a relit sky dimmer than the map's sun the grid is dimmed with it.
-    fn water_light(&self, eye: Vec3) -> Light {
+    pub(in crate::renderer) fn water_light(&self, eye: Vec3) -> Light {
         use jka_render_core::light::light_luminance;
         let sun = self.river_scene_sun();
         let to_sun = sun.map_or(Vec3::Y, |sun| Vec3::from_array(crate::scene::render_position(sun.toward_light)));
@@ -184,26 +302,18 @@ impl Renderer {
         Light { to_sun, sun: sun_color * std::f32::consts::PI * share, sky, sun_share: if sun_color == Vec3::ZERO { 0.0 } else { share } }
     }
 
-    /// Towards the sun, for fish shadows outside Tidewater. None when no sun shines.
-    pub(in crate::renderer) fn fish_shadow_sun(&self) -> Option<Vec3> {
+    /// Towards the sun, for fish and coral shadows outside Tidewater. None when no sun shines.
+    pub(in crate::renderer) fn life_shadow_sun(&self) -> Option<Vec3> {
         let to_sun = Vec3::from_array(crate::scene::render_position(self.river_scene_sun()?.toward_light));
         crate::ocean::sun_slope(to_sun.to_array()).map(|_| to_sun)
     }
 
     /// The sun's part of the light on level ground at `at`: how dark a shadow there is at most.
-    pub(in crate::renderer) fn fish_shadow_strength(&self, at: Vec3) -> f32 {
+    pub(in crate::renderer) fn life_shadow_strength(&self, at: Vec3) -> f32 {
         use jka_render_core::light::light_luminance;
         let light = self.water_light(at);
         let sun = light_luminance(light.sun.to_array()) / std::f32::consts::PI * light.to_sun.y.max(0.0);
         // As much as Tidewater's own fish shadows take (tw_receiver_host.slang `lifeShade`).
         (sun / (sun + light_luminance(light.sky.to_array())).max(1e-4)).min(0.75)
-    }
-
-    /// Light on the lake's own color: under a native sky its surface dims that color with the daylight
-    /// (lake.slang `water_body_light`); otherwise the color is as set.
-    fn lake_body_light(&self, light: &Light) -> Vec3 {
-        let native_sky = (self.sun_override || self.sky_backend == 1) && self.blue_water_sky.is_some() || self.sky_backend == 2;
-        if !native_sky { return Vec3::ONE; }
-        (light.sky + light.sun / std::f32::consts::PI * light.to_sun.y.max(0.0)).min(Vec3::ONE)
     }
 }

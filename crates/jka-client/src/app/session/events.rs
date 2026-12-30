@@ -720,6 +720,10 @@ impl GameSession {
             self.note_view_kick(&event);
             self.note_weapon_shake(&event);
             self.note_water_impact(&event, target_server_time);
+            self.player_presenter.note_breath_event(
+                &event, &self.client_game, target_server_time,
+                &self.presented_entities, self.audio_followed_entity.as_ref(),
+            );
             if let Some(impact) = crate::grass::interaction::GrassImpact::from_event(&event) {
                 let impacts = std::sync::Arc::make_mut(&mut self.grass_impacts);
                 impacts.retain(|old| target_server_time.saturating_sub(old.time_ms) < crate::grass::interaction::IMPACT_HISTORY_MS && old.time_ms <= target_server_time);

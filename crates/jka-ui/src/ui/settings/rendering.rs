@@ -1,6 +1,19 @@
 //! Settings rendering.
 
 
+/// What the models' own AO fields do. Every field drawn falls on everything around its model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AoModels {
+    #[default]
+    Full,
+    /// MD3 props do not darken themselves.
+    CleanProps,
+    /// Nor do characters.
+    Clean,
+    /// Like `Clean`, and of an upright character only the legs below the knee cast.
+    LowerLegs,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GlowMode {
     #[default]
@@ -984,8 +997,6 @@ pub const VIDEO_ROW_GPU_ADAPTER: usize = 103;
 pub const VIDEO_ROW_BAKED_AO_SAMPLES: usize = 42;
 
 pub const VIDEO_ROW_BAKED_AO_RESOLUTION: usize = 43;
-
-pub const VIDEO_ROW_BAKED_AO_STRENGTH: usize = 44;
 
 pub const VIDEO_ROW_BAKED_AO_RANGE: usize = 45;
 

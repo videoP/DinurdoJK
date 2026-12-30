@@ -424,10 +424,13 @@ impl GameSession {
         // JKA player-view default; authoritative POV keeps the exact playerState path.
         let mut eye = entity.origin;
         eye[2] += 26.0;
+        let eye_position = self.fpls_view
+            .filter(|(number, _)| *number == entity.number)
+            .map_or_else(|| scene::render_position(eye), |(_, head)| head);
         Some(DemoFakeView {
             client_num,
             native_origin: entity.origin,
-            eye_position: scene::render_position(eye),
+            eye_position,
             view_angles: entity.angles,
             velocity: [
                 entity.state.field_f32("pos.trDelta[0]").unwrap_or(0.0),
@@ -1256,11 +1259,11 @@ impl App {
         let spectator_mode = spectator_view.then_some(self.spectator_camera.mode);
         let render_third_person = match spectator_mode {
             Some(mode) => rendering_spectator_third_person(
-                mode, self.first_person_lightsaber, sample.policy.weapon,
+                mode, self.fpls_mode != 0, sample.policy.weapon,
             ),
             None => rendering_third_person(
                 self.third_person,
-                self.first_person_lightsaber || self.spearfishing.active(),
+                self.fpls_mode != 0 || self.spearfishing.active(),
                 sample.policy,
             ),
         };
@@ -1462,6 +1465,10 @@ impl App {
             pm_type: sample.policy.pm_type,
             health: sample.policy.health,
         });
+        // cg_fpls 1 and 2 overwrite vieworg with the head bolt: only the bob's angles stay.
+        if self.game_session.as_ref().is_some_and(|session| session.fpls_view.is_some()) {
+            self.camera.position = glam::Vec3::from_array(sample.eye_position);
+        }
         // CG_OffsetFirstPersonView starts from cg.refdef.viewangles, so the
         // playerState roll (e.g. a speeder's lean via PM_SetPMViewAngle) stays.
         self.camera.roll += sample.view_angles[2].to_radians();
@@ -1485,7 +1492,7 @@ impl App {
         self.render_view_latch = ViewLatchMode::Disabled;
         self.camera.clear_first_person_bob();
         let render_third_person = rendering_spectator_third_person(
-            self.spectator_camera.mode, self.first_person_lightsaber, fake.weapon,
+            self.spectator_camera.mode, self.fpls_mode != 0, fake.weapon,
         );
         if !render_third_person {
             self.camera.position = glam::Vec3::from_array(fake.eye_position);
@@ -1876,7 +1883,15 @@ impl App {
         // sample in first person, while third person retains this previous-frame
         // collision/orbit camera because that state lives here in App. Free demo
         // view has already advanced above, so its hint is exact for this frame.
-        let ghoul2_view = self.current_ghoul2_view();
+        let mut ghoul2_view = self.current_ghoul2_view();
+        if let Some(view) = &mut ghoul2_view {
+            let [x, y, z] = view.jka_position();
+            view.in_surface_water = self.video.ocean && self.applied_ocean
+                && self.authored_oceans.iter().any(|o| {
+                    x >= o.mins[0] && x <= o.maxs[0] && y >= o.mins[1] && y <= o.maxs[1]
+                        && z >= o.mins[2] && z <= o.height
+                });
+        }
         let local_frame = self
             .local_server
             .as_ref()
@@ -1893,6 +1908,7 @@ impl App {
         let world_debug_allowed = self.world_visibility_debug_allowed();
         let studio_scene = self.studio_demo_scene_active();
         let weather_wind = self.effective_weather_wind();
+        let open_sea_winds = self.open_sea_winds();
         let (advance, sample, debug_lines) = {
             let playback = self
                 .game_session
@@ -2107,6 +2123,7 @@ impl App {
             }else{None};
             playback.player_presenter.set_fishing_portrait(playback.fishing_active && self.fishing.portrait_requested());
             playback.player_presenter.set_fishing_torso(self.spearfishing.torso());
+            playback.player_presenter.fpls_mode = self.fpls_mode;
             playback.player_presenter.set_remote_fishing_owners(if playback.live {self.remote_fishing.mask()}else{0});
             let sling_owner=if playback.local {Some(0)} else if playback.live {connection_client_num.map(|n|n as u16)} else {None};
             playback.player_presenter.set_fish_sling(sling_owner.map(|n|(n,self.fishing.sling())),
@@ -2141,7 +2158,7 @@ impl App {
                     angles,
                     self.third_person,
                     self.spectator_camera,
-                    self.first_person_lightsaber || self.spearfishing.active(),
+                    self.fpls_mode != 0 || self.spearfishing.active(),
                     self.cg_debug_events,
                     self.cg_event_workers,
                     ghoul2_view,
@@ -2260,7 +2277,7 @@ impl App {
                     f64::from(server_time),
                     self.third_person,
                     self.spectator_camera,
-                    self.first_person_lightsaber || self.spearfishing.active(),
+                    self.fpls_mode != 0 || self.spearfishing.active(),
                     self.cg_debug_events,
                     self.cg_event_workers,
                     ghoul2_view,
@@ -2278,7 +2295,7 @@ impl App {
                     now,
                     self.third_person,
                     self.spectator_camera,
-                    self.first_person_lightsaber || self.spearfishing.active(),
+                    self.fpls_mode != 0 || self.spearfishing.active(),
                     self.cg_debug_events,
                     self.cg_event_workers,
                     ghoul2_view,
@@ -2977,6 +2994,7 @@ impl App {
                     bsp.into_iter().chain(river).reduce(f32::max)
                 } else { None };
                 if let Some(sound) = &mut playback.sound_presenter {
+                    sound.set_open_sea(open_sea_winds, &self.promoted_oceans);
                     let yaw = self.camera.yaw;
                     sound.frame(
                         crate::audio::Listener {

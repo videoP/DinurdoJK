@@ -361,8 +361,16 @@ var stage_color = material.color;
 }
 
 
-float4 vanilla_sky_night_tone(float4 color) {
-let night = clamp(lighting_settings.runtime_sun_direction.w, 0.0, 1.0);
+float4 vanilla_sky_night_tone(float4 authored) {
+    var color = authored;
+    // runtime_sun_direction.w: night 0..1, plus 2 per 1/64 of rain overcast (r_rainWeatherLight).
+    let packed = max(lighting_settings.runtime_sun_direction.w, 0.0);
+    let overcast = saturate(floor(packed * 0.5) / 64.0);
+    if (overcast > 0.0) {
+        let grey = dot(color.rgb, float3(0.2126, 0.7152, 0.0722)) * float3(0.90, 0.96, 1.04) * (1.0 - 0.38 * overcast);
+        color = float4(lerp(color.rgb, grey, 0.85 * overcast), color.a);
+    }
+    let night = clamp(packed - 2.0 * floor(packed * 0.5), 0.0, 1.0);
     if ((night <= 0.0)) { return color; }
     let luminance = dot(color.rgb, float3(0.2126, 0.7152, 0.0722));
     let muted = lerp(color.rgb, float3(luminance), night * 0.35);

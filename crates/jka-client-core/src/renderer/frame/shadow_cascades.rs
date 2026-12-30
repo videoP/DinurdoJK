@@ -1,6 +1,7 @@
 //! Cascaded sun shadows: cached static layers and the live layers over them.
 use super::pass_view::PassView;
 use crate::grass::GrassPreparedDraw;
+use crate::renderer::lighting::shadow_coverage::{add_caster, region_in_layer, union_region, LiveBspCasters, LiveLayerView};
 use crate::renderer::*;
 
 impl Renderer {
@@ -23,29 +24,78 @@ impl Renderer {
         let mut live_csm_coverage = [[0;4]; SHADOW_CASCADES];
         if !moving_csm { self.shadow_resources.ensure_sky_snapshot(&self.device); }
         if let Some(world) = &self.world {
+            // BSP casters of the live layers: movers, and cutouts that animate.
+            let live_bsp_caster = |batch: &WorldBatch| {
+                if batch.is_inline_entity {
+                    if !self.draw_inline_models { return false; }
+                } else if moving_csm || !crate::renderer::lighting::lightmap_sun::moving_static_material(&batch.source, self.sun_visibility) {
+                    return false;
+                }
+                let source = &batch.source;
+                let drawn = match source.pipeline.class {
+                    DrawClass::Opaque => source.alpha_cutoff == 0.0,
+                    DrawClass::Mask => source.alpha_cutoff != 0.0,
+                    DrawClass::Transparent => self.sun_visibility == SunVisibilityMode::Filtered
+                        && crate::renderer::lighting::lightmap_sun::translucent_sun_caster(source),
+                    _ => false,
+                };
+                drawn && !(source.force_sight_only && !force_sight_on)
+                    && !hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug)
+                    && !hidden_inline_batch(batch, &world.inline_models)
+                    && !source.pipeline.depth_equal
+                    && (source.pipeline.blend == BlendMode::Opaque || self.sun_visibility == SunVisibilityMode::Filtered)
+                    && !(self.tinted_glass_enabled
+                        && crate::renderer::lighting::glass_transmission::classify_glass(
+                            source,
+                            source.texture.and_then(|index| world.glass_texture_names.get(index)).map(String::as_str),
+                            None, true).is_some())
+            };
             for cascade in 0..SHADOW_CASCADES {
                 let cache_generation = self.shadow_resources.static_cascades[cascade]
                     .map_or(0, |cached| cached.generation);
                 let rebuild_static = !moving_csm && self.shadow_resources.rendered_generations[cascade] != cache_generation;
                 self.shadow_resources.cache_debug_captures += u32::from(rebuild_static);
-                let inline_casters = world.coarse_batches.iter()
-                    .any(|batch| ((batch.is_inline_entity && self.draw_inline_models)
-                        || (!moving_csm && !batch.is_inline_entity && crate::renderer::lighting::lightmap_sun::moving_static_material(&batch.source,self.sun_visibility)))
-                        && !hidden_inline_batch(batch, &world.inline_models)
-                        && aabb_intersects_shadow_frustum(batch.bounds_min, batch.bounds_max,
-                            shadow_matrices[cascade], true));
+                let live_view = LiveLayerView {
+                    map: world.remap_asset_hash,
+                    matrix: shadow_matrices[cascade],
+                    visibility: self.sun_visibility,
+                    switches: [self.draw_inline_models, self.draw_bsp_model_surfaces, self.tinted_glass_enabled, force_sight_on, moving_csm],
+                };
+                let bsp_casters = match self.shadow_resources.live_bsp_casters[cascade] {
+                    Some(scan) if scan.view == live_view && scan.poses == world.inline_pose_revision => scan,
+                    _ => {
+                        let mut scan = LiveBspCasters { view: live_view, poses: world.inline_pose_revision,
+                            signature: 0, animated: false, region: [1.0, 1.0, -1.0, -1.0] };
+                        for (index, batch) in world.coarse_batches.iter().enumerate() {
+                            if !live_bsp_caster(batch) || !aabb_intersects_shadow_frustum(
+                                batch.bounds_min, batch.bounds_max, live_view.matrix, true) { continue; }
+                            let pose = world.inline_models.get(batch.inline_model_slot as usize).map_or(0, |model| model.pose_revision);
+                            scan.signature = add_caster(scan.signature, index, pose);
+                            scan.animated |= crate::renderer::lighting::lightmap_sun::moving_static_material(&batch.source, self.sun_visibility);
+                            scan.region = union_region(scan.region, crate::renderer::lighting::entity_shadows::live_csm_box(
+                                live_view.matrix, batch.bounds_min, batch.bounds_max));
+                        }
+                        self.shadow_resources.live_bsp_casters[cascade] = Some(scan);
+                        scan
+                    }
+                };
+                let inline_casters = bsp_casters.signature != 0;
                 let inline_sky_casters = !moving_csm && self.draw_inline_models && self.sun_visibility != SunVisibilityMode::Legacy
                     && world.coarse_batches.iter().any(|b| b.is_inline_entity
                         && b.source.pipeline.class == DrawClass::Sky
                         && !matches!(b.source.tc_gen, TcGen::SkyCloud(_))
                         && !hidden_inline_batch(b, &world.inline_models));
-                let models_in_cascade = csm_entity_casters && cascade < ENTITY_SHADOW_CAMERAS;
+                let model_region = if csm_entity_casters && cascade < ENTITY_SHADOW_CAMERAS {
+                    crate::renderer::lighting::entity_shadows::live_csm_model_region(
+                        &self.dynamic_model_renderer, shadow_matrices[cascade], dynamic_models, Some(map_entities))
+                } else { [1.0, 1.0, -1.0, -1.0] };
+                let models_in_cascade = region_in_layer(model_region);
                 let grass_in_cascade = !moving_csm && cascade == 0 && self.grass_enabled
                     && world.grass.is_some() && prepared_grass.is_some();
                 let dynamic_overlay = inline_casters || models_in_cascade || grass_in_cascade;
-                live_csm_coverage[cascade] = crate::renderer::lighting::entity_shadows::live_csm_region(
-                    world, &self.dynamic_model_renderer, shadow_matrices[cascade], dynamic_models,
-                    models_in_cascade, Some(map_entities), inline_casters, grass_in_cascade, !moving_csm).map(f32::to_bits);
+                live_csm_coverage[cascade] = if grass_in_cascade { [-1.0, -1.0, 1.0, 1.0] }
+                    else if models_in_cascade { union_region(bsp_casters.region, model_region) }
+                    else { bsp_casters.region }.map(f32::to_bits);
                 // Static world depth and live caster depth have separate layers.
 
                 if rebuild_static && self.sun_visibility != SunVisibilityMode::Legacy {
@@ -250,11 +300,16 @@ impl Renderer {
                 self.shadow_resources.rendered_generations[cascade] = cache_generation;
             }
 
-                let has_live_casters = dynamic_overlay;
-                let render_live_layer = crate::renderer::lighting::shadow_coverage::update_live_layer(
+                // Models, grass and animated cutouts are drawn every frame. Movers at
+                // rest are not: the layer still holds them from the last draw.
+                let at_rest = (!models_in_cascade && !grass_in_cascade && !bsp_casters.animated)
+                    .then_some((live_view, bsp_casters.signature));
+                let kept = at_rest.is_some() && self.shadow_resources.live_layer_contents[cascade] == at_rest;
+                self.shadow_resources.live_layer_contents[cascade] = at_rest;
+                if !kept && crate::renderer::lighting::shadow_coverage::update_live_layer(
                     &mut self.shadow_resources.live_layers_initialized,
-                    &mut self.shadow_resources.live_layers_occupied, cascade, has_live_casters);
-                if !moving_csm || render_live_layer {
+                    &mut self.shadow_resources.live_layers_occupied, cascade, dynamic_overlay) {
+                    self.shadow_resources.cache_debug_live_passes += 1;
                     if capture_api_calls { info.perf_encode_calls.render_passes = info.perf_encode_calls.render_passes.saturating_add(1); }
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("JKA CSM live casters"),
@@ -274,23 +329,11 @@ impl Renderer {
                     pass.set_index_buffer(world.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     // Inline BSP movers are *not* baked, even in regular CSM.
                     // They have to be redrawn over the static snapshot.
-                    if dynamic_overlay && inline_casters {
+                    if inline_casters {
                         let mut mask_pipeline_active = false;
                         for batch in &world.coarse_batches {
-                            if (!batch.is_inline_entity && (moving_csm || !crate::renderer::lighting::lightmap_sun::moving_static_material(&batch.source,self.sun_visibility)))
-                                || (batch.is_inline_entity && !self.draw_inline_models)
-                                || (batch.source.force_sight_only && !force_sight_on || hidden_bsp_model_surface(self.draw_bsp_model_surfaces, batch, &world.material_debug))
-                                || hidden_inline_batch(batch, &world.inline_models)
-                                || batch.source.pipeline.depth_equal
-                                || (self.tinted_glass_enabled
-                                    && crate::renderer::lighting::glass_transmission::classify_glass(
-                                        &batch.source,
-                                        batch.source.texture.and_then(|index| world.glass_texture_names.get(index)).map(String::as_str),
-                                        None, true).is_some())
-                                || (batch.source.pipeline.blend != BlendMode::Opaque
-                                    && self.sun_visibility != SunVisibilityMode::Filtered)
-                                || !aabb_intersects_shadow_frustum(
-                                    batch.bounds_min, batch.bounds_max, shadow_matrices[cascade], true)
+                            if !live_bsp_caster(batch) || !aabb_intersects_shadow_frustum(
+                                batch.bounds_min, batch.bounds_max, shadow_matrices[cascade], true)
                             { continue; }
                             match batch.source.pipeline.class {
                                 DrawClass::Opaque if batch.source.alpha_cutoff == 0.0 => {
@@ -354,18 +397,20 @@ impl Renderer {
         if *CSM_DEBUG.get_or_init(|| std::env::var("JKA_CSM_CACHE_DEBUG").ok().as_deref() == Some("1"))
             && self.shadow_resources.cache_debug_epoch.elapsed().as_secs_f32() >= 1.0
         {
-            println!("[CSM STATIC CACHE] mode={:?} frames={} static_passes_skipped={} static_recaptures={} depth_copies=0 sky_copies={} sky_snapshot={}",
+            println!("[CSM STATIC CACHE] mode={:?} frames={} static_passes_skipped={} static_recaptures={} live_passes={} sky_copies={} sky_snapshot={}",
                 self.cascaded_shadow_mode,
                 self.shadow_resources.cache_debug_frames,
                 self.shadow_resources.cache_debug_frames.saturating_mul(SHADOW_CASCADES as u32)
                     .saturating_sub(self.shadow_resources.cache_debug_captures),
                 self.shadow_resources.cache_debug_captures,
+                self.shadow_resources.cache_debug_live_passes,
                 self.shadow_resources.cache_debug_sky_copies,
                 self.shadow_resources.sky_snapshot.is_some());
             self.shadow_resources.cache_debug_epoch = std::time::Instant::now();
             self.shadow_resources.cache_debug_frames = 0;
             self.shadow_resources.cache_debug_captures = 0;
             self.shadow_resources.cache_debug_sky_copies = 0;
+            self.shadow_resources.cache_debug_live_passes = 0;
         }
     }
 }

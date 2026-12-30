@@ -2,7 +2,7 @@
 """Unattended r_fragmentShaderMode benchmark (10-second captures, counterbalanced).
 
     python scripts\\bench_shader_modes.py --scenario isolation --spots costa,ffa3
-    python scripts\\bench_shader_modes.py --scenario realistic --modes 1,4 --trials 3
+    python scripts\\bench_shader_modes.py --scenario realistic --modes 0,5 --trials 3
     python scripts\\bench_shader_modes.py --dry-run ...
 
 One launch per (spot, trial). Inside a launch every requested mode is measured
@@ -110,7 +110,7 @@ FRAME_COLUMNS = [
     "primary_submit_api_ms", "present_ms", "gpu_latest_available_ms", "gpu_latest_world_ms",
     "world_encoded_batches", "world_multidraw_groups", "frame_inline_set_pipeline_calls",
     "world_general_program_binds", "world_specialized_program_binds", "world_minimal_program_binds",
-    "world_shared_program_binds", "world_generated_program_binds", "world_shader_mode_active",
+    "world_generated_program_binds", "world_shader_mode_active",
     "world_variant_pending", "world_active_pipelines", "world_active_specialized_pipelines",
     "bsp_primary_vertex_invocations_latest", "bsp_primary_fragment_invocations_latest",
 ]
@@ -121,7 +121,7 @@ SUMMARY_MEANS = [
     "world_encoded_batches", "world_multidraw_groups", "frame_inline_set_pipeline_calls",
     "frame_inline_set_bind_group_calls", "frame_inline_draw_indexed_calls",
     "world_general_program_binds", "world_specialized_program_binds", "world_minimal_program_binds",
-    "world_shared_program_binds", "world_generated_program_binds",
+    "world_generated_program_binds",
     "world_active_pipelines", "world_active_specialized_pipelines",
     "bsp_primary_vertex_invocations_latest", "bsp_primary_clipped_primitives_latest",
     "bsp_primary_fragment_invocations_latest",
@@ -181,7 +181,7 @@ def build_script(args, spot, tag, trial, seq, sets):
         for i, mode in enumerate(seq[: len(seq) // 2]):
             lines += [f"set r_fragmentShaderMode {mode}", f"waitshadermode {mode} {args.compile_timeout}",
                       "perfsample 2 shotsettle", "screenshot_png", "perfsample 2 shotwrite"]
-        lines += ["set cg_draw2D 1", "set r_fragmentShaderMode 1", "quit"]
+        lines += ["set cg_draw2D 1", "set r_fragmentShaderMode 5", "quit"]
         return lines, []
     for i, mode in enumerate(seq):
         label = f"{tag}_{spot_id(spot)}_t{trial}_s{i}_m{mode}"
@@ -196,7 +196,7 @@ def build_script(args, spot, tag, trial, seq, sets):
         ]
         if args.screenshots and trial == 0 and i < len(seq) // 2:
             lines += ["screenshot_png", "perfsample 1 shot"]
-    lines += ["set r_fragmentShaderMode 1", "quit"]
+    lines += ["set r_fragmentShaderMode 5", "quit"]
     return lines, labels
 
 
@@ -399,7 +399,7 @@ def report(results, args, outdir):
     variants = sorted({(r.get("mode"), (r.get("fingerprint") or "").split("active_world=")[-1].split(";")[0]) for r in fps_ok})
     lines.append("active world variants: " + ", ".join(f"m{m}:{v}" for m, v in variants))
     lines.append("")
-    base_mode = args.modes[0] if 1 not in args.modes else 1
+    base_mode = args.modes[0]
     base_exe, base_case = next(iter(args.exe_map)), next(iter(args.case_map))
     groups = [(e, c, m) for e in args.exe_map for c in args.case_map for m in args.modes]
     for spot in dict.fromkeys(r["spot"] for r in results):
@@ -435,7 +435,7 @@ def report(results, args, outdir):
             is_base = group == (base_exe, base_case, base_mode)
             delta = "" if is_base or pm is None else f"{pm:+.2f}%" + (f" ±{pci:.2f}" if pci else "")
             binds = "/".join(f"{avg(k):.0f}" for k in ("world_general_program_binds", "world_specialized_program_binds",
-                                                      "world_minimal_program_binds", "world_shared_program_binds",
+                                                      "world_minimal_program_binds",
                                                       "world_generated_program_binds"))
             lines.append(
                 f"{exe_name:>8} {case_name:>8} {mode:>4} {len(rows):>2} {fps:8.1f} {ci or 0:6.1f} {avg('frame_p50_ms'):6.3f} "
@@ -499,7 +499,7 @@ def main():
     p.add_argument("--spots", default="costa,ffa3")
     p.add_argument("--spot-def", action="append", default=[],
                    help="name=map:x:y:z:yaw:pitch (repeatable) adds a camera spot usable in --spots")
-    p.add_argument("--modes", default="0,1,2,3,4")
+    p.add_argument("--modes", default="0,5")
     p.add_argument("--trials", type=int, default=3)
     p.add_argument("--seconds", type=float, default=10.0)
     p.add_argument("--settle", type=float, default=3.0)

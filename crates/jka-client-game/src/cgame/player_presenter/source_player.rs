@@ -160,7 +160,7 @@ fn ue_surface_lighting(normal_map: Arc<TextureData>) -> SourceMaterialParams {
         rimlight_boost: 0.6,
         rimlight_exponent: 6.0,
         half_lambert: false,
-        volume_bump: false, metal_rough: false,
+        volume_bump: false, metal_rough: false, pbr: None,
     }
 }
 
@@ -408,7 +408,7 @@ fn resolve_source_material(
                 },
                 rimlight_exponent: phong.rimlight_exponent,
                 half_lambert: parameters.half_lambert,
-                volume_bump: false, metal_rough: false,
+                volume_bump: false, metal_rough: false, pbr: None,
             });
         }
         return Ok(material);

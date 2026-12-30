@@ -111,6 +111,8 @@ material_word! { HEADER_W;
     MATERIAL_FLAG_WEATHER_GROUND_OVERLAY = 0x00002000;
     /// First authored BSP glass stage receives rain once across the stage stack.
     MATERIAL_FLAG_RAIN_GLASS = 0x00004000;
+    /// Ground of the map's ocean bed: takes the promoted seabed under water (seabed.slang).
+    MATERIAL_FLAG_SEABED = 0x00008000;
     /// Dynamic lights are applied at the authored lightmap stage.
     MATERIAL_FLAG_DLIGHT_IN_LIGHTMAP = 0x00010000;
     /// Promoted primary glass stage.

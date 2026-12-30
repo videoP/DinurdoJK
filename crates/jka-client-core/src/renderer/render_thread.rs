@@ -312,6 +312,8 @@ fn apply_snapshot_overlays(renderer: &mut Renderer, snapshot: &RenderSnapshot) {
     renderer.set_ninja_fire_scene(snapshot.ninja_fire.clone(), snapshot.weather_server_time_ms);
     renderer.set_ninja_blood_scene(snapshot.ninja_blood.clone());
     renderer.set_saber_melt_scene(snapshot.saber_melt.clone());
+    renderer.set_storm_scene(snapshot.thunderstorm.clone());
+    renderer.set_tornado_scene(snapshot.tornado.clone());
 }
 
 // Frame-local consumers must still run for every rendered frame, including
@@ -509,7 +511,10 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetEntityMarkers(..) => "SetEntityMarkers",
         RenderCommand::SetCollisionDebugMesh { .. } => "SetCollisionDebugMesh",
         RenderCommand::SetCoastalDebugMesh(..) => "SetCoastalDebugMesh",
+        RenderCommand::SetRiverDebugMesh(..) => "SetRiverDebugMesh",
         RenderCommand::SetShoreSource(..) => "SetShoreSource",
+        RenderCommand::PrepareOcean(..) => "PrepareOcean",
+        RenderCommand::PrepareReef(..) => "PrepareReef",
         RenderCommand::SetRelightBakeDeferred(..) => "SetRelightBakeDeferred",
         RenderCommand::SetSkyTimePlaying(..) => "SetSkyTimePlaying",
         RenderCommand::SetSunRayPreview { .. } => "SetSunRayPreview",
@@ -594,6 +599,7 @@ fn menu_trace_command_name(command: &RenderCommand) -> &'static str {
         RenderCommand::SetTintedGlassDebug(..) => "SetTintedGlassDebug",
         RenderCommand::SetMaterialMapDebug(_) => "SetMaterialMapDebug",
         RenderCommand::SetPbrSettings { .. } => "SetPbrSettings",
+        RenderCommand::SetMicroShadows(_) => "SetMicroShadows",
         RenderCommand::SetCascadedShadows(..) => "SetCascadedShadows",
         RenderCommand::SetCullDebug(..) => "SetCullDebug",
         RenderCommand::SetShadowMapSize(..) => "SetShadowMapSize",
@@ -1056,6 +1062,8 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         halation: video.halation,
         ssao: video.ssao,
         ao_fields: video.ao_fields,
+        ao_models: video.ao_models,
+        ao_half_res: video.ao_half_res,
         character_shadow_map_size: video.character_shadow_map_size,
         character_shadow_softness: video.character_shadow_softness,
         character_shadow_max_tiles: video.character_shadow_max_tiles,
@@ -1065,7 +1073,6 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         static_bsp_ao: video.static_bsp_ao,
         static_bsp_ao_texel: video.static_bsp_ao_texel,
         static_bsp_ao_samples: video.static_bsp_ao_samples,
-        static_bsp_ao_strength: video.static_bsp_ao_strength,
         static_bsp_ao_range: video.static_bsp_ao_range,
         static_bsp_ao_current_cell: video.static_bsp_ao_current_cell,
         fxaa: video.fxaa,
@@ -1135,6 +1142,7 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         cloud_thickness: video.cloud_thickness,
         weather_wind: video.startup_weather_wind(),
         wind_visuals: video.wind_visuals,
+        wind_debris: video.wind_visuals,
         cloud_shadows: video.cloud_shadows,
         cloud_render_resolution: video.cloud_render_resolution,
         cloud_temporal: video.cloud_temporal,
@@ -1163,6 +1171,9 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         legacy_space_dust_count: 0,
         legacy_weather_frozen: false,
         legacy_acid_rain: 0.0,
+        rain_weather_light: video.rain_weather_light,
+        rain_light_grid: video.rain_light_grid,
+        rain_streaks: video.rain_streaks,
         rain_fog: video.rain_fog,
         acid_rain_fog: video.acid_rain_fog,
         acid_rain_fumes: video.acid_rain_fumes,
@@ -1291,6 +1302,7 @@ pub(in crate::renderer) fn apply_scene_settings(renderer: &mut Renderer, video: 
         video.deluxe_mapping,
         video.deluxe_specular,
     );
+    renderer.set_micro_shadows(video.micro_shadows);
     renderer.set_shadow_map_size(video.shadow_map_size);
     renderer.request_cascaded_shadows(video.effective_shadow_mode());
     renderer.set_cull_debug(video.cull_debug);
@@ -1398,6 +1410,8 @@ pub(in crate::renderer) fn render_thread_main(
     renderer.set_ninja_fire_scene(snapshot.ninja_fire.clone(), snapshot.weather_server_time_ms);
     renderer.set_ninja_blood_scene(snapshot.ninja_blood.clone());
     renderer.set_saber_melt_scene(snapshot.saber_melt.clone());
+    renderer.set_storm_scene(snapshot.thunderstorm.clone());
+    renderer.set_tornado_scene(snapshot.tornado.clone());
     let ready_ms = renderer_init_started.elapsed().as_secs_f64() * 1000.0;
     if ready_ms > 3000.0 {
         eprintln!("[RENDER INIT SLOW] base {base_init_ms:.1} ms, ready after video state {ready_ms:.1} ms");
@@ -1466,6 +1480,7 @@ pub(in crate::renderer) fn render_thread_main(
     let mut frontend_capture: Option<(PathBuf, bool, crate::renderer::FrontendSceneToken)> = None;
     let mut frontend_capture_token = None;
     let mut pending_background_present: Option<(u64, String)> = None;
+    let mut last_map_visible: Option<u64> = None;
     let mut pending_video_display_present: Option<u64> = None;
     // When the current pending world finished uploading; see the unfocused
     // background-ready fallback after the frame result.
@@ -2079,14 +2094,27 @@ pub(in crate::renderer) fn render_thread_main(
                     Ok(RenderCommand::SetCoastalDebugMesh(mesh)) => {
                         renderer.set_coastal_debug_mesh(mesh);
                     }
+                    Ok(RenderCommand::SetRiverDebugMesh(mesh)) => {
+                        renderer.debug_volumes.set_river_debug_mesh(&renderer.device, mesh.as_ref());
+                    }
                     Ok(RenderCommand::SetShoreSource(upstream_source)) => {
-                        let same_source = match (&renderer.upstream_shore_source, &upstream_source) {
-                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        if !same_source { renderer.marine_fish.clear(); }
-                        renderer.upstream_shore_source = upstream_source;
+                        renderer.set_shore_source(upstream_source);
+                    }
+                    Ok(RenderCommand::PrepareOcean(map)) => {
+                        use crate::renderer::world::ocean_pools::LiveOcean;
+                        match renderer.world.as_mut().filter(|world| world.remap_asset_hash == map.map_hash) {
+                            Some(world) => { world.ocean_live.get_or_insert(LiveOcean::Wanted(map)); }
+                            None => { let _ = proxy.send_event(UserEvent::OceanPrepared {
+                                map_hash: map.map_hash, result: Err("another map is on screen".into()) }); }
+                        }
+                    }
+                    Ok(RenderCommand::PrepareReef(map)) => {
+                        // A world still being replaced reports what it was built with, and the app asks again.
+                        if let Some(world) = renderer.world.as_mut().filter(|world| world.remap_asset_hash == map.map_hash
+                            && !world.source_map && world.reef.is_none() && world.reef_live.is_none()) {
+                            world.built.reef = true;
+                            world.reef_live = Some(crate::renderer::world::reef::LiveReef::Wanted(map));
+                        }
                     }
                     Ok(RenderCommand::SetRelightBakeDeferred(deferred)) => {
                         renderer.relight_slider_held = deferred;
@@ -2490,6 +2518,9 @@ pub(in crate::renderer) fn render_thread_main(
                     }) => {
                         renderer.set_pbr_settings(enabled, cubemaps, deluxe_mapping, deluxe_specular);
                     }
+                    Ok(RenderCommand::SetMicroShadows(strength)) => {
+                        renderer.set_micro_shadows(strength);
+                    }
                     Ok(RenderCommand::SetCascadedShadows(mode)) => {
                         renderer.request_cascaded_shadows(mode);
                     }
@@ -2847,7 +2878,7 @@ pub(in crate::renderer) fn render_thread_main(
                         renderer.dynamic_model_renderer.frame_texture_keys.clear();
                         for texture in &textures {
                             renderer.dynamic_model_renderer.ensure_texture(&mut renderer.baked_brightness,
-                                &renderer.device, &renderer.queue, Some(texture), None);
+                                &renderer.device, &renderer.queue, Some(texture), None, None);
                         }
                         renderer.dynamic_model_renderer.frame_texture_keys.clear();
                         for texture in &screen { renderer.ensure_screen_fx_texture(texture); }
@@ -2950,6 +2981,9 @@ pub(in crate::renderer) fn render_thread_main(
             // Do not install a completed old-map result while a deferred map upload is pending.
             if deferred_load_map.is_none() {
                 fluid_jobs.poll(&mut renderer, &proxy);
+            }
+            if let Some((map_hash, result)) = renderer.poll_live_ocean() {
+                let _ = proxy.send_event(UserEvent::OceanPrepared { map_hash, result });
             }
             if let Some((completed, total)) = renderer.poll_static_ao_progress() {
                 static_ao_progress_shown = completed < total;
@@ -3242,7 +3276,6 @@ pub(in crate::renderer) fn render_thread_main(
                 }
                 if let Some(ocean)=renderer.ocean.as_mut(){
                     ocean.set_fishing_wave_request(if preparation_only{None}else{snapshot.fishing_wave});
-                    ocean.set_free_spectator(snapshot.free_spectator);
                 }
                 renderer.dive_lamp_view = snapshot.player_view;
                 renderer.other_player_views = Arc::clone(&snapshot.other_player_views);
@@ -3527,6 +3560,13 @@ pub(in crate::renderer) fn render_thread_main(
                     if let Some(worker) = companion_renderers.get(&scene_frame.id) {
                         worker.publish_scene(scene_frame);
                     }
+                }
+                if let Some(request_id) = renderer.ui_state.map_visible_request
+                    .filter(|id| last_map_visible != Some(*id)
+                        && renderer.ui_state.loading.is_none()
+                        && renderer.world.is_some() && info.world_encoded_batches != 0) {
+                    last_map_visible = Some(request_id);
+                    let _ = proxy.send_event(UserEvent::MapVisible { request_id, at: Instant::now() });
                 }
                 if let Some(serial) = renderer.ui_state.settings_update_present
                     .filter(|_| !renderer.egui_active && renderer.ui_state.loading.is_some()) {
@@ -4023,6 +4063,11 @@ pub(in crate::renderer) fn render_thread_main(
                 fps_cap,
                 renderer.surface_config_generation,
             );
+            if renderer.cull_debug_mode != crate::ui::CullDebugMode::Off {
+                println!("[JKA CULL] visible={} frustum={} hiz={} pvs={} area={}",
+                    last_info.cull_visible, last_info.cull_frustum_rejected, last_info.cull_hiz_rejected,
+                    last_info.cull_pvs_rejected, last_info.cull_area_rejected);
+            }
             if renderer.world_sort_mode != 0 {
                 println!("[JKA WORLD SORT] mode={} eligible={} runs={} moved={} theoretical_binds={}->{} actual_base_binds={}spec/{}general",
                     renderer.world_sort_mode,
@@ -4030,10 +4075,11 @@ pub(in crate::renderer) fn render_thread_main(
                     last_info.world_sort_binds_before, last_info.world_sort_binds_after,
                     last_info.world_specialized_binds, last_info.world_general_binds);
             }
-            println!("[JKA WORLD PROGRAMS] requested={} active={} path={} binds[general={} specialized={} minimal={} shared={} generated={}]",
+            println!("[JKA WORLD PROGRAMS] requested={} active={} path={} binds[general={} specialized={} minimal={} generated={} ubershader={}]",
                 last_info.world_shader_programs.requested, last_info.world_shader_programs.active, last_info.world_path,
                 last_info.world_shader_programs.binds[0], last_info.world_shader_programs.binds[1],
-                last_info.world_shader_programs.binds[2], last_info.world_shader_programs.binds[3], last_info.world_shader_programs.binds[4]);
+                last_info.world_shader_programs.binds[2], last_info.world_shader_programs.binds[3],
+                last_info.world_shader_programs.binds[4]);
             // A/B line: which world renderer ran, plus the unified prepare split.
             // Unified prepares the camera and dynamic scene in separate phases.
             println!(
@@ -4216,7 +4262,7 @@ pub(in crate::renderer) fn render_thread_main(
                 );
             }
             println!(
-"[JKA PERF GPU] frame={}ms rt_build={}ms world={}ms dlights={}ms dyn_models={}ms fx_sprites={}ms ocean_sim={}ms coastal_sim={}ms ocean_surface={}ms ocean_optics={}ms grass={}ms grass_prepare={}ms grass_draw={}ms rain_sim={}ms rain_draw={}ms rain_froxel={}ms rain_lens={}ms snow_sim={}ms snow_draw={}ms post={}ms depth={}ms hiz={}ms cull={}ms cluster={}ms ui={}ms clouds={}ms ssr_visibility={}ms ssr_trace={}ms river_sim={}ms river_solve={}ms river_draw={}ms rc_trace={}ms rc_split_cache={}ms rc_split_rays={}ms rc_split_resolve={}ms rc_split_secondary={}ms",
+"[JKA PERF GPU] frame={}ms rt_build={}ms world={}ms dlights={}ms dyn_models={}ms fx_sprites={}ms ocean_sim={}ms coastal_sim={}ms ocean_surface={}ms ocean_optics={}ms grass={}ms grass_prepare={}ms grass_draw={}ms rain_sim={}ms rain_draw={}ms rain_froxel={}ms rain_lens={}ms snow_sim={}ms snow_draw={}ms post={}ms depth={}ms hiz={}ms cull={}ms cluster={}ms ui={}ms clouds={}ms ssr_visibility={}ms ssr_trace={}ms river_sim={}ms river_solve={}ms river_draw={}ms rc_trace={}ms rc_split_cache={}ms rc_split_rays={}ms rc_split_resolve={}ms rc_split_secondary={}ms ao_realtime={}ms ao_fields={}ms",
                 gpu_ms(GpuPass::Frame),
                 gpu_ms(GpuPass::RtBuild),
                 gpu_ms(GpuPass::World),
@@ -4253,6 +4299,8 @@ pub(in crate::renderer) fn render_thread_main(
                 gpu_ms(GpuPass::RcSplitRays),
                 gpu_ms(GpuPass::RcSplitResolve),
                 gpu_ms(GpuPass::RcSplitSecondary),
+                gpu_ms(GpuPass::AoRealtime),
+                gpu_ms(GpuPass::AoFields),
             );
             println!(
                 "[JKA WEATHER PERF] ab[fast_post={} water_field={} fast_vertex={} lean_depth={} static_depth={} opaque_depth={} lean_models={} lean_post={}] rain_only_depth={} rain_only_post={} rain[sim={}ms draw={}ms froxel={}ms lens={}ms] frame={}ms depth={}ms post={}ms",

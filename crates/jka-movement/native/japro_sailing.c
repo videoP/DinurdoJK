@@ -284,6 +284,28 @@ int jka_sailing_spawn( const char *const *keys, const char *const *values,
 	return result;
 }
 
+/* CG_WaterspoutUpdate: this frame's ET_WATERSPOUT for the predicted wind, or NULL without one. `state` (10 floats):
+ * origin, radius, coreRadius, height, tangentialSpeed, inflowSpeed, liftSpeed, intensity. */
+void jka_sailing_set_waterspout( const float *state, unsigned int seed ) {
+	sailingWaterspout_t waterspout;
+
+	if ( !state ) {
+		BG_SailingClearWaterspout();
+		return;
+	}
+	memset( &waterspout, 0, sizeof( waterspout ) );
+	VectorCopy( state, waterspout.origin );
+	waterspout.radius = state[3];
+	waterspout.coreRadius = state[4];
+	waterspout.height = state[5];
+	waterspout.tangentialSpeed = state[6];
+	waterspout.inflowSpeed = state[7];
+	waterspout.liftSpeed = state[8];
+	waterspout.intensity = state[9];
+	waterspout.seed = seed;
+	BG_SailingSetWaterspout( &waterspout );
+}
+
 /* CS_SAILING_OCEANS + index. Nonzero when applied. */
 int jka_sailing_apply_ocean_state( int index, const char *state ) {
 	return BG_SailingApplyOceanWeatherString( index, state ) ? 1 : 0;

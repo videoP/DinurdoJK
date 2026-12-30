@@ -127,6 +127,37 @@ pub fn puddle_shape(
 }
 
 impl CpuField {
+    /// Base, adaptive cover and spread mips for the collision texture.
+    pub fn surface_layers(&self) -> (&[[f32; 4]], &[[f32; 4]], &[[f32; 4]]) {
+        (&self.texels, &self.detail, &self.spread)
+    }
+
+    /// Map-lifetime BSP rain inputs at weather-grid resolution (8 MiB maximum).
+    /// RG stores both puddle noises, B the receiving floor's exposure, A the
+    /// spread grain. Dynamic accumulation, ripples, wind and wakes stay live.
+    pub(super) fn bake_rain_surface(&self) -> Vec<[u16; 4]> {
+        use crate::materials::f32_to_f16_bits;
+        use rayon::prelude::*;
+        let w = self.info.width as usize;
+        let h = self.info.height as usize;
+        let mut pixels = vec![[0; 4]; w * h];
+        let dx = 1.0 / (w as f32 * self.info.inv_extent_xz[0]);
+        let dz = 1.0 / (h as f32 * self.info.inv_extent_xz[1]);
+        pixels.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
+            let z = self.info.min_xz[1] + (j as f32 + 0.5) * dz;
+            for (i, pixel) in row.iter_mut().enumerate() {
+                let x = self.info.min_xz[0] + (i as f32 + 0.5) * dx;
+                let y = self.texels[j * w + i][1];
+                let exposure = if y > WEATHER_NO_SURFACE_HEIGHT {
+                    self.surface_exposure([x, y, z])
+                } else { 0.0 };
+                *pixel = [relief(x, z), cluster(x, z), exposure, value_noise(x / 26., z / 26.)]
+                    .map(f32_to_f16_bits);
+            }
+        });
+        pixels
+    }
+
     pub fn new(info: WeatherOcclusionInfo, texels: Vec<[f32; 4]>) -> Self {
         Self::with_detail(info, texels, Vec::new(), Vec::new(), Vec::new())
     }

@@ -150,6 +150,7 @@ impl Renderer {
             self.glow_mode.authored(),
             self.depth_of_field_strength > 0.001,
             self.ssao_enabled,
+            u8::from(!self.ao_half_res),
             self.ssr_enabled,
             self.needs_resolved_depth_target(),
             self.taa_enabled || self.rt_taa_mode > 0,
@@ -336,6 +337,7 @@ impl Renderer {
                 &self.detail_auto_textures,
                 &self.surface_deformation,
                 world,
+                |_| true,
             );
             for effect in &mut world.surface_sprite_effects {
                 if let Some(texture) = world.textures.get(effect.source.texture) {

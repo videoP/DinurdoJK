@@ -1113,7 +1113,7 @@ impl OceanGpu {
         mesh_perf: &mut super::NativeMeshCpuStats,
         profile_cpu: bool,
         seconds: f32,
-        lake_planar: Option<(&wgpu::TextureView, &wgpu::Sampler, &[Option<[f32; 4]>; 4])>,
+        lake_planar: Option<super::PlanarCaptures<'_>>,
         lake_rain: Option<blue_water_gpu::lake_rain::Rain<'_>>,
         player_interaction: Option<&super::interaction::RenderResources>,
         ninja_actors: &[jka_river::river_ninja::ActorSample],
@@ -1124,7 +1124,7 @@ impl OceanGpu {
     ) {
         if self.settings.backend == 4 {
             self.prepare_tidewater(device, queue, encoder, camera, key, jitter, dt, frame, pvs, sky_pvs_mask,
-                sky_faces, sky_environment, sky_light, cloud, seconds, camera_water_surface, lake_rain, ninja_actors, ninja_load, shore_timer);
+                sky_faces, sky_environment, sky_light, cloud, seconds, lake_planar, camera_water_surface, lake_rain, ninja_actors, ninja_load, shore_timer);
             return;
         }
         if self.settings.backend == 3 {
@@ -1231,10 +1231,7 @@ impl OceanGpu {
             let source = promoted.descriptor.surface;
             // The Godot path gates sky continuation by the current camera's
             // BSP cluster. Merely having a sky contact on the map is NOT enough.
-            let extension = (self.sky_extend_enabled
-                && sky_pvs_mask & (1 << index) != 0)
-                .then_some(self.sky_extend_regions[index])
-                .flatten();
+            let extension = self.sky_extend.region(index, sky_pvs_mask);
             // The original native draw previously fell back to an unrestricted
             // footprint when cluster_at returned None. Reuse Godot's explicit
             // all-zero visibility tiles to reject it before *any* native pass.
@@ -1496,7 +1493,7 @@ impl OceanGpu {
                 dt,
                 frame,
             );
-            slot.horizon = extension.is_some() && self.sky_infinite_enabled;
+            slot.horizon = extension.is_some() && self.sky_extend.infinite;
             slot.bindings.write_camera(queue, &surface_view);
             let foam = super::linear_color(self.settings.foam_color);
             // The native foam shader already stretches its texture along
@@ -1573,9 +1570,10 @@ impl OceanGpu {
             // High tier's original 16-step reflection trace reads the same
             // opaque color and reversed depth as surface transmission.
             // Upstream leaves shadows.yzw unused: y is r_underwaterReflections.
-            prefix[21][1] = if super::underwater_reflections() { 1.0 } else { 0.0 };
+            prefix[21][1] = if self.settings.reflections.underside() && self.settings.reflections.mode != super::WaterReflections::MAP { 1.0 } else { 0.0 };
             prefix[22] = [
-                if self.settings.blue_water_ssr { 1.0 } else { 0.0 },
+                // -1: nothing reflected, the sky included.
+                if self.settings.reflections.off() { -1.0 } else if self.settings.blue_water_ssr { 1.0 } else { 0.0 },
                 400.0,
                 self.settings.blue_water_refraction,
                 self.settings.blue_water_refraction_mode as f32,
@@ -2722,7 +2720,7 @@ mod tests {
         let target = (1920, 1080, 1, wgpu::TextureFormat::Rgba16Float);
         let mut settings = super::super::OceanSettings::default();
         settings.backend = 2;
-        settings.hybrid_ssr = true;
+        settings.reflections.mode = super::super::WaterReflections::SSR;
         // Statistics are native-only and must not accidentally turn on the
         // adaptive flag in compact Hybrid's shared pipeline-key namespace.
         settings.wave_statistics = 3;
@@ -2738,7 +2736,7 @@ mod tests {
             assert_eq!(key.cost_probe & COST_PROBE_SSR != 0, mode == 2);
         }
         settings.hybrid_material = 3;
-        settings.hybrid_ssr = false;
+        settings.reflections.mode = super::super::WaterReflections::SKY;
         let key = SurfaceConfig::new(target, settings.resolved_for_gpu());
         assert_ne!(key.cost_probe & COST_PROBE_SSR, 0);
         assert_ne!(key.cost_probe & SURFACE_ADAPTIVE_HYBRID, 0);

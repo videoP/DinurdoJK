@@ -9,15 +9,29 @@ use std::{
     sync::atomic::{AtomicU8, Ordering},
 };
 
+pub mod debug;
 pub mod ownership;
 pub mod plan;
+
+/// `r_riverPromotion`.
+pub const REPLACE: u8 = 1;
+pub const PREVIEW: u8 = 2;
 
 static MODE: AtomicU8 = AtomicU8::new(0);
 pub fn mode() -> u8 {
     MODE.load(Ordering::Relaxed)
 }
 pub fn set_mode(mode: u8) {
-    MODE.store(mode.min(3), Ordering::Relaxed);
+    MODE.store(mode.min(PREVIEW), Ordering::Relaxed);
+}
+
+impl crate::scene::PreparedMap {
+    /// The map's river plans are gone: its water may be promoted by the ocean again.
+    pub(in crate::scene) fn release_river_water(&mut self) {
+        for batch in self.batches.iter_mut().chain(&mut self.pvs_batches) {
+            batch.river_promoted = false;
+        }
+    }
 }
 
 const MAX_TRIANGLES: usize = 100_000;

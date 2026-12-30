@@ -137,11 +137,9 @@ pub(in crate::cgame::player_presenter) struct PlayerSurfaceAsset {
     pub(in crate::cgame::player_presenter) source_material: Option<SourceMaterialParams>,
 }
 
-// TaystJK CG_ForceFPLSPlayerModel with cg_fpls 1: hide the head and the
-// TIE-pilot face hoses, but keep the posed body (including hands/arms).
-// Modes 2 and 3 additionally hide hips/torso; using their rules for our
-// boolean cg_fpls accidentally made both arms disappear with their parents.
-const FPLS_MODE1_OFF_SURFACES: &[&str] = &[
+// TaystJK CG_ForceFPLSPlayerModel. Every cg_fpls mode hides the head and the
+// TIE-pilot face hoses.
+const FPLS_HEAD_SURFACES: &[&str] = &[
     "head_eyes_mouth",
     "heada_eyes_mouth",
     "head",
@@ -154,21 +152,29 @@ const FPLS_MODE1_OFF_SURFACES: &[&str] = &[
     "torso_r_hose",
 ];
 
-pub(in crate::cgame::player_presenter) fn fpls_mode1_surface_hidden(
+/// Modes 2 and 3, "removes everything but the saber hilt": the arms and legs
+/// descend from these.
+const FPLS_BODY_SURFACES: &[&str] = &["hips", "hipsa", "torso", "torsoa"];
+
+pub(in crate::cgame::player_presenter) fn fpls_surface_hidden(
     glm: &GlmModel,
     surface_index: usize,
+    mode: i32,
 ) -> bool {
+    let body: &[&str] = if matches!(mode, 2 | 3) { FPLS_BODY_SURFACES } else { &[] };
+    let named = |name: &str, list: &[&str]| list.iter().any(|entry| name.eq_ignore_ascii_case(entry));
+    // Source-converted models have a flat hierarchy without the stock names.
+    if !body.is_empty() && !glm.hierarchy.iter().any(|surface| named(&surface.name, body)) {
+        return true;
+    }
     // Ghoul2 TURN_OFF uses G2SURFACEFLAG_NODESCENDANTS, so exclude children
-    // of a hidden head or hose even if the skin names the child differently.
+    // of a hidden surface even if the skin names the child differently.
     let mut index = surface_index;
     for _ in 0..=glm.hierarchy.len() {
         let Some(surface) = glm.hierarchy.get(index) else {
             return false;
         };
-        if FPLS_MODE1_OFF_SURFACES
-            .iter()
-            .any(|hidden| surface.name.eq_ignore_ascii_case(hidden))
-        {
+        if named(&surface.name, FPLS_HEAD_SURFACES) || named(&surface.name, body) {
             return true;
         }
         let Ok(parent) = usize::try_from(surface.parent_index) else {
@@ -188,10 +194,10 @@ mod fpls_tests {
     use jka_assets::ghoul2::GlmSurfaceHierarchy;
 
     #[test]
-    fn fpls_mode1_keeps_arms_and_hands_but_hides_head_descendants() {
+    fn fpls_modes_hide_the_upstream_surfaces_and_their_descendants() {
         // Model hierarchy: hips -> torso -> arms/hands, head/face and hoses.
-        // When torso was TURN_OFF (our old mode-3 mapping), the arm surfaces
-        // inherited that state and vanished; TaystJK mode 1 keeps them.
+        // Mode 1 keeps the arms. Modes 2 and 3 turn hips and torso off, and
+        // every surface below them inherits that.
         let nodes = [
             ("hips", -1),
             ("Torso", 0),
@@ -218,10 +224,13 @@ mod fpls_tests {
             lods: Vec::new(),
         };
         for visible in [0, 1, 2, 3, 8, 9] {
-            assert!(!fpls_mode1_surface_hidden(&glm, visible), "surface {visible} should remain");
+            assert!(!fpls_surface_hidden(&glm, visible, 1), "surface {visible} should remain");
         }
         for hidden in [4, 5, 6, 7] {
-            assert!(fpls_mode1_surface_hidden(&glm, hidden), "surface {hidden} should be hidden");
+            assert!(fpls_surface_hidden(&glm, hidden, 1), "surface {hidden} should be hidden");
+        }
+        for mode in [2, 3] {
+            assert!((0..nodes.len()).all(|surface| fpls_surface_hidden(&glm, surface, mode)));
         }
     }
 }

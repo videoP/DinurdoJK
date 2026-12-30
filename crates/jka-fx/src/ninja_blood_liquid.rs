@@ -17,6 +17,8 @@ pub enum LiquidPlacement {
 pub struct LiquidBlood {
     pub contents: u32,
     pub placement: LiquidPlacement,
+    /// From a speared fish: the cloud hangs in the water for longer.
+    pub lingers: bool,
 }
 
 impl LiquidBlood {
@@ -24,13 +26,14 @@ impl LiquidBlood {
         // Hot liquid consumes the pigment on contact.
         if contents & LAVA != 0 { return None; }
         let contents = if contents & SLIME != 0 { SLIME } else { contents & WATER };
-        (contents != 0).then_some(Self { contents, placement })
+        (contents != 0).then_some(Self { contents, placement, lingers: false })
     }
 
     pub fn is_cloud(self) -> bool { self.placement == LiquidPlacement::Submerged }
 
     pub fn lifetime_ms(self) -> f32 {
-        if self.contents == SLIME { 1600.0 } else { 2600.0 }
+        let life = if self.contents == SLIME { 1600.0 } else { 2600.0 };
+        if self.lingers { life * 2.5 } else { life }
     }
 
     pub fn spread(self) -> f32 {

@@ -4,13 +4,17 @@ use crate::profile_wire::{self, FishSling};
 
 const MAX_DROPS:usize=8;
 const DROP_LIFE:f32=8.0;
+/// Seconds a dead one is seen sinking, and in which it rolls over.
+const LIMP_LIFE:f32=7.0;
+const LIMP_ROLL:f32=2.5;
 
 struct DropFish {
     species:usize, kg:f32, position:Vec3, velocity:Vec3, yaw:f32,
     age:f32, grounded:bool, wet:bool, next_hop:f32,
-    /// Dead: neither swims nor hops.
-    limp:bool,
+    limp:Option<Limp>,
 }
+/// Dead: neither swims nor hops. It rolls over from how it was let go, still in the pose it died in.
+struct Limp{from:Quat,swim:f32,since:f32}
 #[derive(Default)]
 pub(super) struct Trophies {
     pub(super) request:u64,
@@ -40,18 +44,19 @@ impl Fishing {
         let direction=(away+horizontal(velocity)*0.4).normalize_or_zero();
         if self.trophies.drops.len()>=MAX_DROPS{self.trophies.drops.remove(0);}
         self.trophies.drops.push(DropFish{species,kg,position,velocity:direction*1.65-Vec3::Y*0.55,
-            yaw:direction.x.atan2(direction.z),age:DROP_LIFE-0.8,grounded:false,wet:true,next_hop:0.0,limp:false});
+            yaw:direction.x.atan2(direction.z),age:DROP_LIFE-0.8,grounded:false,wet:true,next_hop:0.0,limp:None});
     }
     fn spawn_drop(&mut self,species:usize,kg:f32,position:Vec3){
         if self.trophies.drops.len()>=MAX_DROPS{self.trophies.drops.remove(0);}
         let yaw=self.rng.next()*std::f32::consts::TAU;
-        self.trophies.drops.push(DropFish{species,kg,position,velocity:Vec3::new(yaw.cos()*0.35,0.1,yaw.sin()*0.35),yaw,age:0.0,grounded:false,wet:false,next_hop:0.0,limp:false});
+        self.trophies.drops.push(DropFish{species,kg,position,velocity:Vec3::new(yaw.cos()*0.35,0.1,yaw.sin()*0.35),yaw,age:0.0,grounded:false,wet:false,next_hop:0.0,limp:None});
     }
-    pub(super) fn drop_limp(&mut self,species:usize,kg:f32,position:Vec3,velocity:Vec3,wet:bool){
+    pub(super) fn drop_limp(&mut self,species:usize,kg:f32,position:Vec3,basis:Mat3,swim:f32,velocity:Vec3,wet:bool){
         if self.trophies.drops.len()>=MAX_DROPS{self.trophies.drops.remove(0);}
-        let yaw=self.rng.next()*std::f32::consts::TAU;
+        let yaw=basis.z_axis.x.atan2(basis.z_axis.z);
         let velocity=if wet{velocity*0.2-Vec3::Y*0.3}else{velocity};
-        self.trophies.drops.push(DropFish{species,kg,position,velocity,yaw,age:if wet{DROP_LIFE-4.0}else{0.0},grounded:false,wet,next_hop:0.0,limp:true});
+        self.trophies.drops.push(DropFish{species,kg,position,velocity,yaw,age:if wet{DROP_LIFE-LIMP_LIFE}else{0.0},grounded:false,wet,next_hop:0.0,
+            limp:Some(Limp{from:Quat::from_mat3(&basis).normalize(),swim,since:0.0})});
     }
     fn drop_sling_slot(&mut self,index:usize,expected:u16,position:Vec3)->bool{
         let Some(&word)=self.trophies.sling.get(index)else{return false};
@@ -80,16 +85,17 @@ impl Fishing {
 impl DropFish {
     fn tick(&mut self,world:&mut impl TraceWorld,map:&water::WaterMap<'_>,dt:f32)->bool{
         self.age+=dt;
+        if let Some(limp)=&mut self.limp{limp.since+=dt;}
         if self.age>=DROP_LIFE{return false}
         if self.wet {
             let next=self.position+self.velocity*dt;
             let hit=trace(world,self.position,next,SOLID|BAD_LIQUID);
-            if hit.fraction<1.0 || hit.start_solid!=0 {self.velocity=Vec3::ZERO;return self.limp}
+            if hit.fraction<1.0 || hit.start_solid!=0 {self.velocity=Vec3::ZERO;return self.limp.is_some()}
             self.position=next;return true
         }
         let length=fish_length_cm(self.species,self.kg)*0.01;
         let radius=(length*0.12).clamp(0.025,0.16);
-        if self.grounded && !self.limp && self.age>=self.next_hop && self.age<4.5 {
+        if self.grounded && self.limp.is_none() && self.age>=self.next_hop && self.age<4.5 {
             let strength=(1.0-self.age/5.0).max(0.0);
             self.yaw+=0.8*(self.age*7.1).sin();
             self.velocity=Vec3::new(self.yaw.cos()*0.7,1.25,self.yaw.sin()*0.7)*strength;
@@ -112,7 +118,7 @@ impl DropFish {
                 // Local release only: swim a short distance and fade rather
                 // than injecting into the independent fish schools.
                 self.wet=true;self.position=p;
-                if self.limp{self.velocity=-Vec3::Y*0.3;self.age=self.age.max(DROP_LIFE-4.0);return true}
+                if self.limp.is_some(){self.velocity=-Vec3::Y*0.3;self.age=self.age.max(DROP_LIFE-4.0);return true}
                 self.yaw=self.velocity.x.atan2(self.velocity.z);
                 self.velocity=Vec3::new(self.yaw.sin()*1.15,-0.5,self.yaw.cos()*1.15);
                 self.age=self.age.max(DROP_LIFE-0.8);
@@ -121,14 +127,21 @@ impl DropFish {
         true
     }
     fn draw(&self,mesh:&visuals::Meshes,eye:Vec3,draws:&mut Vec<DynamicModelSurface>){
-        let roll=if self.limp{2.4}else if self.wet{0.0}else{std::f32::consts::FRAC_PI_2+0.6*(self.age*15.0).sin()*(1.0-self.age/5.0).clamp(0.0,1.0)};
+        let alpha=((DROP_LIFE-self.age)/0.8).clamp(0.0,1.0);
+        if let Some(limp)=&self.limp{
+            let k=(limp.since/LIMP_ROLL).min(1.0);
+            let over=Quat::from_rotation_y(self.yaw)*Quat::from_rotation_z(2.4);
+            let basis=Mat3::from_quat(limp.from.slerp(over,k*k*(3.0-2.0*k)));
+            mesh.draw_trophy(self.species,self.kg,self.position,basis,false,0.0,limp.swim,alpha,eye,draws);
+            return
+        }
+        let roll=if self.wet{0.0}else{std::f32::consts::FRAC_PI_2+0.6*(self.age*15.0).sin()*(1.0-self.age/5.0).clamp(0.0,1.0)};
         let q=Quat::from_rotation_y(self.yaw)*Quat::from_rotation_z(roll);
         // The mesh leaves the hook head-up, then tumbles onto its side.
         let fall=(self.age/0.4).clamp(0.0,1.0);
         let basis=Mat3::from_quat((Quat::from_rotation_y(self.yaw)*Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)).slerp(q,fall));
-        let flap=if self.limp{0.0}else if self.wet{(self.age*18.0).sin()*0.09}else{(self.age*15.0).sin()*0.13*(1.0-self.age/5.0).clamp(0.0,1.0)};
-        let alpha=((DROP_LIFE-self.age)/0.8).clamp(0.0,1.0);
-        mesh.draw_trophy(self.species,self.kg,self.position,basis,false,flap,if self.wet&&!self.limp{self.age*2.5}else{0.0},alpha,eye,draws);
+        let flap=if self.wet{(self.age*18.0).sin()*0.09}else{(self.age*15.0).sin()*0.13*(1.0-self.age/5.0).clamp(0.0,1.0)};
+        mesh.draw_trophy(self.species,self.kg,self.position,basis,false,flap,if self.wet{self.age*2.5}else{0.0},alpha,eye,draws);
     }
 }
 impl App {

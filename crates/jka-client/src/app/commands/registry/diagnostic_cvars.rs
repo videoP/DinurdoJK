@@ -284,10 +284,21 @@ CvarDef::new("r_riverDebug", "0", "0|1|2", "Live spawnriver diagnostics: 0 off, 
     }));
     Ok(())
 }),
-CvarDef::new("r_riverPromotion", "0", "0|1|2|3", "Experimental authored river promotion on map reload. 0 off, 1 log candidates and hydraulic plans, 2 preview with authored water visible, 3 replace eligible water after convergence.", CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::scene::river_promotion::mode())), |app, value| {
+CvarDef::new("r_riverPromotion", "0", "0|1|2", "Turn the map's own rivers into simulated ones, on map reload. 0 off, 1 replace each river once its flow has settled (it then belongs to the river, not to r_ocean), 2 preview: simulate every river found and keep the map's water. r_riverPromotionDebug shows rivers, sources and drains.", CvarType::Int { min: 0, max: 2 }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Int(i32::from(crate::scene::river_promotion::mode())), |app, value| {
     let CvarValue::Int(mode) = value else { unreachable!() };
     crate::scene::river_promotion::set_mode(mode as u8);
     app.push_console_line(format!("r_riverPromotion {mode}: reload map to apply"));
+    Ok(())
+}),
+CvarDef::new("r_riverPromotionFlow", "4", "0..10", "How hard promoted map rivers flow (r_riverPromotion): scales how far their sources lift the water and their drains lower it. 1 gentle, 4 default, 10 torrent, 0 no push. Applies live; a long river takes a minute to reach full speed. Session only.", CvarType::Float { min: 0.0, max: crate::river_runtime::PROMOTION_FLOW_MAX }, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Float(crate::river_runtime::promotion_flow()), |_app, value| {
+    let CvarValue::Float(flow) = value else { unreachable!() };
+    crate::river_runtime::set_promotion_flow(flow);
+    Ok(())
+}),
+CvarDef::new("r_riverPromotionDebug", "0", "0|1", "Show what r_riverPromotion found: blue river, orange rejected river, gray other water, green sources, red drains, arrows for the painted flow. The console lists positions and reasons. Session only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |app| CvarValue::Bool(app.river_promotion_debug), |app, value| {
+    let CvarValue::Bool(on) = value else { unreachable!() };
+    app.river_promotion_debug = on;
+    app.river_debug_sent = None;
     Ok(())
 }),
 CvarDef::new("r_riverPause", "0", "0|1", "Live river A/B: 1 stops the solver (no simulated time passes) while the water keeps drawing, with FFT detail and foam, from the last solved state. Compare GPU cost with r_gpuTimings 1 ([JKA RIVER PERF] sim/solve/draw) or plain FPS. Session-only.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::river_runtime::paused()), |app, value| {
@@ -436,12 +447,6 @@ CvarDef::new("r_riverTileGuard", "2", "1..4", "Sparse river guard ring in tiles 
     let CvarValue::Int(tiles) = value else { unreachable!() };
     jka_river::river_tiles::set_guard_tiles(tiles as u32);
     app.push_console_line(format!("^3r_riverTileGuard:^7 {} tiles", jka_river::river_tiles::guard_tiles()));
-    Ok(())
-}),
-CvarDef::new("r_underwaterReflections", "1", "0|1", "Underwater surface reflections (live), Hybrid/Blue Water and Tidewater oceans, lakes and rivers: 1 the surface seen from below mirrors the submerged scene (screen traced) where it reflects, fully past Snell's window; 0 shows the water's own color there (cheaper: no trace).", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::ocean::underwater_reflections()), |app, value| {
-    let CvarValue::Bool(enabled) = value else { unreachable!() };
-    crate::ocean::set_underwater_reflections(enabled);
-    app.push_console_line(format!("^3r_underwaterReflections:^7 {}", if enabled { "1 mirror the submerged scene" } else { "0 water color" }));
     Ok(())
 }),
 CvarDef::new("r_oceanUpdateSpread", "1", "0|1", "Blue Water ocean FFT pacing (live): 1 spreads each throttled update (r_oceanUpdates > 0) over the rendered frames of its period, computing it for the time it publishes; 0 encodes the whole update on its tick. The original/Hybrid ocean FFT already spreads its phases.", CvarType::Bool, CvarFlags::NONE, LatchScope::None, |_app| CvarValue::Bool(crate::ocean::update_spread()), |app, value| {

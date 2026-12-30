@@ -191,7 +191,7 @@ fn ninja_vortex_fragment(input: NinjaVortexOut, @builtin(front_facing) front: bo
     reflected = mix(sky, trace.color, trace.confidence);
 #endif
     let color = diffuse * ambient / 3.141592653589793 + (direct.diffuse + direct.specular) * sun * shadow
-        + vol.luminance + reflected * brdf + attrs.emissive;
+        + vol.luminance + reflected * brdf * step(-0.5, surface.reflections.x) + attrs.emissive;
     let alpha = 1.0 - smoothstep(NINJA_VORTEX_COLOR_BLEND.x, NINJA_VORTEX_COLOR_BLEND.y, reach);
     return vec4<f32>(jka_surface_legacy_fog(apply_fog(color, input.world), input.world), alpha);
 }

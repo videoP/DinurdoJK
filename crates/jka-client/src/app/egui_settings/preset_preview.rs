@@ -95,10 +95,10 @@ pub(in crate::app) fn preset_cvar_section(name: &str) -> Option<VideoSection> {
         "r_glow" | "r_halation" | "r_motionBlur" | "r_dofMode" | "r_depthOfField"
         | "r_dofQuality" | "r_chromaticAberration" | "r_vignette" | "r_filmGrain" => S::PostProcessing,
         "r_sunVisibility" => S::Lighting,
-        "r_clouds" | "r_cloudShadows" => S::Clouds,
+        "r_clouds" | "r_cloudShadows" => S::EnvironmentQuality,
         "r_cloudQuality" | "r_cloudRenderResolution" | "r_cloudTemporal"
-        | "r_cloudTemporalDepthFix" => S::Clouds,
-        "r_drawfog" => S::Weather,
+        | "r_cloudTemporalDepthFix" => S::EnvironmentQuality,
+        "r_drawfog" => S::EnvironmentQuality,
         "r_grass" | "r_footprints" => S::Surface,
         "r_ocean" => S::Water,
         "r_oceanUpdates" => S::Water,
@@ -204,7 +204,10 @@ fn preview_target_label_for_row(preset: QualityPreset, reset: theme::Reset) -> O
         },
         Reset::Video(ui::VIDEO_ROW_AMBIENT_OCCLUSION) => match preset_value(preset, "r_ambientOcclusion") {
             Some("1" | "2") => "Baked".to_owned(),
-            Some("3") => "Realtime".to_owned(),
+            Some("3") => "Baked, clean props".to_owned(),
+            Some("4") => "Baked, clean models".to_owned(),
+            Some("5") => "Baked, lower legs".to_owned(),
+            Some("6") => "Realtime".to_owned(),
             _ => "Off".to_owned(),
         },
         Reset::Video(ui::VIDEO_ROW_ENTITY_AMBIENT_LIGHTING) => match preset_value(preset, "r_entityAmbientLighting") {
@@ -343,11 +346,11 @@ mod tests {
             }
         }
         assert_eq!(preset_cvar_section("r_dlss"), Some(VideoSection::Display));
-        assert_eq!(preset_cvar_section("r_drawfog"), Some(VideoSection::Weather));
-        assert_eq!(preset_cvar_section("r_clouds"), Some(VideoSection::Clouds));
-        assert_eq!(preset_cvar_section("r_cloudShadows"), Some(VideoSection::Clouds));
+        assert_eq!(preset_cvar_section("r_drawfog"), Some(VideoSection::EnvironmentQuality));
+        assert_eq!(preset_cvar_section("r_clouds"), Some(VideoSection::EnvironmentQuality));
+        assert_eq!(preset_cvar_section("r_cloudShadows"), Some(VideoSection::EnvironmentQuality));
         assert_eq!(preset_cvar_section("r_ocean"), Some(VideoSection::Water));
-        assert_eq!(preset_cvar_section("r_cloudQuality"), Some(VideoSection::Clouds));
+        assert_eq!(preset_cvar_section("r_cloudQuality"), Some(VideoSection::EnvironmentQuality));
         assert_eq!(preset_cvar_section("r_reflectionQuality"), Some(VideoSection::Effects));
     }
 

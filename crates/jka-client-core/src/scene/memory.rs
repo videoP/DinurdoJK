@@ -35,7 +35,8 @@ impl PreparedMap {
             ("light grid/GI", grid),
             ("grass", bytes(&self.grass_patches) + self.grass_patches.iter()
                 .map(|patch| bytes(&patch.instances) + bytes(&patch.pvs_signature)).sum::<usize>()
-                + self.grass_planting.as_ref().map_or(0, |planting| planting.cpu_bytes())),
+                + self.grass_planting.as_ref().map_or(0, |planting| planting.cpu_bytes())
+                + self.ground_debris.as_ref().map_or(0, |ground| ground.cpu_bytes())),
         ]
     }
 

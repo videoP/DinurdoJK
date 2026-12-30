@@ -18,7 +18,7 @@ pub fn collect<'a>(
         .iter()
         .chain(full)
         .filter_map(|source| {
-            if !source.water_primary || !is_upward_water_face(source, vertices) {
+            if !source.water_primary || source.river_promoted || !is_upward_water_face(source, vertices) {
                 return None;
             }
             let (plane, minimum, maximum) = water_surface_extent(source, vertices);

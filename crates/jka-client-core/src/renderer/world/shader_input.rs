@@ -140,6 +140,11 @@ fn routes(variant: Option<WorldShaderVariantKey>, material: Option<MaterialFragm
     fragment_entry: &str) -> (slang_world::FragmentSource, slang_world::FragmentSource) {
     use slang_world::FragmentSource;
     let Some(variant) = variant else { return (FragmentSource::Companion, FragmentSource::Companion) };
+    if variant.ubershader && !variant.ray_traced_shadows {
+        let route = if matches!(fragment_entry, "fs_sky" | "fs_sky_outer") { FragmentSource::UbershaderSky }
+            else { FragmentSource::Ubershader };
+        return (route, route);
+    }
     let glass = variant.rt_receiver_glass;
     // Encoded blending is the LEGACY_WORLD_ENCODED_BLEND override, not a source.
     let surface = match (variant.ray_traced_shadows, variant.live_gi) {
@@ -196,8 +201,9 @@ mod tests {
         for glass in [false, true] {
             let entries = rt_receiver_layout_entries(ReceiverFeatures { glass });
             let map = native_binding_map(&[&[], &[], &[], &entries]).unwrap();
-            // Base + sparse cache, Tidewater (21..31, 39 and 40), snow melt and wall rain.
-            assert_eq!(map.len(), 17 + 13 + 2);
+            // Base + sparse cache, Tidewater (21..31, 39 and 40), snow melt, wall rain and the rain field.
+            assert_eq!(map.len(), 17 + 13 + 3);
+            assert_eq!(map[&naga::ResourceBinding { group: 3, binding: 41 }].binding, 32);
             assert_eq!(map[&naga::ResourceBinding { group: 3, binding: 38 }].binding, 29);
             for binding in 0..16 {
                 assert_eq!(map[&naga::ResourceBinding { group: 3, binding }].binding, binding);

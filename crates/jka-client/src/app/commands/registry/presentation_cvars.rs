@@ -3,7 +3,7 @@ use super::cvar_prelude::*;
 
 app_cvars! {
     APP_CG_SMOOTHCLIENTS {
-        runtime: CvarDef::new("cg_smoothClients", "1", "0..5", "0 TaystJK snapshot-base interpolation (no player extrapolation); 1 TaystJK native trajectories (default); 2 buffered linear/hold; 3 buffered linear + bounded extrapolation; 4 Hermite + extrapolation; 5 jaMME-inspired commandTime-aware spectator smoothing. Modes 2-5 are live-only history resamplers.", CvarType::Int { min: 0, max: 5 }, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("cg_smoothClients", "1", "0..5", "0 OpenJK snapshot-base interpolation (no player extrapolation); 1 OpenJK native trajectories (default); 2 buffered linear/hold; 3 buffered linear + bounded extrapolation; 4 Hermite + extrapolation; 5 jaMME-inspired commandTime-aware spectator smoothing. Modes 2-5 are live-only history resamplers.", CvarType::Int { min: 0, max: 5 }, CvarFlags::ARCHIVE, LatchScope::None,
             |_app| CvarValue::Int(crate::cgame::remote_smoothing::mode() as i32),
             |app, value| {
                 let CvarValue::Int(mode) = value else { unreachable!() };

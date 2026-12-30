@@ -57,12 +57,21 @@ impl super::PreparedMap {
     }
 
     fn released_pixel_indices(&self) -> Vec<usize> {
-        self.textures.iter().enumerate()
-            .filter(|&(index, image)| image.rgba.is_empty() && image.rgba16f.is_none()
-                && image.width > 0 && image.height > 0 && image.source.is_some()
-                && self.texture_hashes.get(index).is_some_and(|&hash| hash != 0))
-            .map(|(index, _)| index)
-            .collect()
+        (0..self.textures.len()).filter(|&index| self.pixels_released(index)).collect()
+    }
+
+    /// Whether `release_reloadable_pixels` emptied this image.
+    pub fn pixels_released(&self, index: usize) -> bool {
+        self.textures.get(index).is_some_and(|image| image.rgba.is_empty() && image.rgba16f.is_none()
+            && image.width > 0 && image.height > 0 && image.source.is_some())
+            && self.texture_hashes.get(index).is_some_and(|&hash| hash != 0)
+    }
+
+    /// A released image with its pixels decoded again. This map stays as it is.
+    pub fn reload_released_texture(&self, index: usize, assets: &mut jka_assets::pk3::AssetSearchPath)
+        -> Result<crate::materials::TextureData, String> {
+        let hash = self.texture_hashes.get(index).copied().unwrap_or(0);
+        crate::materials::reload_released_texture(assets, &self.textures[index], hash)
     }
 
     pub fn has_released_pixels(&self) -> bool {
@@ -79,9 +88,7 @@ impl super::PreparedMap {
             .map_err(|error| error.to_string())?;
         let restored = missing.par_iter()
             .map_init(|| assets.fork(), |assets, &index| {
-                let hash = self.texture_hashes.get(index).copied().unwrap_or(0);
-                crate::materials::reload_released_texture(assets, &self.textures[index], hash)
-                    .map(|image| (index, image))
+                self.reload_released_texture(index, assets).map(|image| (index, image))
             })
             .collect::<Result<Vec<_>, String>>()?;
         let count = restored.len();
@@ -224,15 +231,22 @@ impl StageFingerprint {
     /// signature (dozens of words per batch), so each signature is set aside,
     /// hashed as raw bytes, and put back.
     pub(in crate::scene) fn draw_batches(&mut self, batches: &mut [DrawBatch]) -> &mut Self {
-        use std::hash::Hasher;
-        self.0.write_usize(batches.len());
-        for batch in batches {
-            let signature = std::mem::replace(&mut batch.pvs_signature, Vec::new().into());
-            self.debug(&*batch);
-            self.pod(&signature);
-            batch.pvs_signature = signature;
-        }
-        self
+        use rayon::prelude::*;
+        // Formatting tens of thousands of pieces is the slow part: hash each on
+        // its own, then hash the hashes in order.
+        let hashes = batches
+            .par_iter_mut()
+            .with_min_len(64)
+            .map(|batch| {
+                crate::thread_activity::label_rayon_worker();
+                let mut hasher = StageFingerprint(FoldHasher::default());
+                let signature = std::mem::replace(&mut batch.pvs_signature, Vec::new().into());
+                hasher.debug(&*batch).pod(&signature);
+                batch.pvs_signature = signature;
+                hasher.finish()
+            })
+            .collect::<Vec<_>>();
+        self.pod(&hashes)
     }
 
     /// Hash vertex positions only, in blocks so the hasher sees large writes.

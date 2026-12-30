@@ -97,6 +97,8 @@ impl DynamicModelRenderer {
                 // shaders, which simply do not declare it: wgpu only requires a
                 // shader's bindings to be a subset of its layout.
                 texture_entry(3),
+                // `_rmo` of an `r_pbr` MD3 material.
+                texture_entry(4),
             ],
         });
         // Group 4: shared model lighting (model_lighting_resources.slang and
@@ -252,6 +254,21 @@ impl DynamicModelRenderer {
                 srgb: false,
             },
         );
+        let default_rmo = upload_texture(
+            device,
+            queue,
+            &TextureData {
+                label: "JKA default model RMO".to_owned(),
+                source: None,
+                width: 1,
+                height: 1,
+                rgba: vec![166, 0, 255, 255].into(),
+                rgba16f: None,
+                mip_level_count: 1,
+                clamp: true,
+                srgb: false,
+            },
+        );
         // The volume is map-owned. Bind a harmless empty atlas when no BSP is
         // loaded, so studio/menu models and all pipeline variants stay valid.
         let irradiance_fallback_texture = device.create_texture_with_data(
@@ -332,6 +349,10 @@ impl DynamicModelRenderer {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&flat_normal.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&default_rmo.view),
                 },
             ],
         });
@@ -516,6 +537,7 @@ impl DynamicModelRenderer {
             entity_dlights_rt_per_pixel: false,
             entity_dlights_fold_start: 0,
             model_brightness: 1.0,
+            micro_shadows: 0.0,
             entity_legacy_fog: EntityLegacyFog::default(),
             entity_weather: EntityWeather::default(),
             entity_water: Arc::new(std::collections::HashMap::new()),
@@ -598,6 +620,8 @@ impl DynamicModelRenderer {
             repeat_sampler,
             clamp_sampler,
             flat_normal,
+            default_rmo,
+            ao_debug: None,
             fallback_bind_group,
             textures: HashMap::new(),
             vertex_buffer,
@@ -1080,10 +1104,10 @@ impl DynamicModelRenderer {
         )
     }
 
-    /// Bind group for one surface's material: its colour map and, for Source 1
-    /// materials, its `$bumpmap`.
+    /// Bind group for one surface's material: its colour map, for Source 1
+    /// materials its `$bumpmap`, and for `r_pbr` MD3 materials its `_rmo`.
     ///
-    /// Both halves are part of the key. A bind group holds *two* texture views,
+    /// All of them are part of the key. A bind group holds every texture view,
     /// so keying on the colour map alone would let two surfaces that share a
     /// base texture but differ in normal map collide and silently take each
     /// other's bind group.
@@ -1094,24 +1118,23 @@ impl DynamicModelRenderer {
         queue: &wgpu::Queue,
         texture: Option<&Arc<TextureData>>,
         normal_map: Option<&Arc<TextureData>>,
+        rmo_map: Option<&Arc<TextureData>>,
     ) -> Option<Arc<str>> {
         let texture = texture?;
-        let pointer_key = (
-            Arc::as_ptr(texture) as usize,
-            normal_map.map_or(0, |normal| Arc::as_ptr(normal) as usize),
-        );
+        let pointer = |map: Option<&Arc<TextureData>>| map.map_or(0, |map| Arc::as_ptr(map) as usize);
+        let pointer_key = [pointer(Some(texture)), pointer(normal_map), pointer(rmo_map)];
         if let Some(key) = self.frame_texture_keys.get(&pointer_key) {
             return Some(Arc::clone(key));
         }
 
-        let key: Arc<str> = Arc::from(match normal_map {
-            None => Self::texture_identity(texture),
-            Some(normal) => format!(
-                "{}|n:{}",
-                Self::texture_identity(texture),
-                Self::texture_identity(normal)
-            ),
-        });
+        let mut key = Self::texture_identity(texture);
+        for (tag, map) in [("|n:", normal_map), ("|r:", rmo_map)] {
+            if let Some(map) = map {
+                key.push_str(tag);
+                key.push_str(&Self::texture_identity(map));
+            }
+        }
+        let key: Arc<str> = Arc::from(key);
         if let Entry::Vacant(entry) = self.textures.entry(Arc::clone(&key)) {
             let binding_id = self.next_texture_binding_id;
             self.next_texture_binding_id += 1;
@@ -1123,6 +1146,7 @@ impl DynamicModelRenderer {
             // Deliberately not registered with baked brightness: a normal map is
             // data, not colour, and `register` already skips non-sRGB textures.
             let normal_image = normal_map.map(|normal| crate::renderer::textures::upload_cached_texture_picmip(&self.image_cache, normal, picmip));
+            let rmo_image = rmo_map.map(|rmo| crate::renderer::textures::upload_cached_texture_picmip(&self.image_cache, rmo, picmip));
             let sampler = if texture.clamp {
                 &self.clamp_sampler
             } else {
@@ -1152,12 +1176,19 @@ impl DynamicModelRenderer {
                                 .map_or(&self.flat_normal.view, |normal| &normal.view),
                         ),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(
+                            &rmo_image.as_ref().unwrap_or(&self.default_rmo).view,
+                        ),
+                    },
                 ],
             });
             entry.insert(DynamicGpuTexture {
                 binding_id,
                 _image: image,
                 _normal_image: normal_image,
+                rmo_image,
                 bind_group,
             });
         }
@@ -1346,6 +1377,7 @@ impl DynamicModelRenderer {
             uniform.studio_sun=env.sun;
             uniform.studio_sun_direction=env.sun_direction;
         }
+        uniform.studio_sun_direction[3]=self.micro_shadows;
         for (i,light) in self.studio_lights.iter().take(32).enumerate() {
             uniform.studio_lights[i*4]=[light.position[0],light.position[1],light.position[2],light.radius];
             uniform.studio_lights[i*4+1]=[light.color[0],light.color[1],light.color[2],light.intensity];
@@ -1419,6 +1451,13 @@ impl DynamicModelRenderer {
         }
         self.cloud_shadow_sun = sun;
         self.write_entity_lighting(queue);
+    }
+
+    pub(in crate::renderer) fn set_micro_shadows(&mut self, queue: &wgpu::Queue, strength: f32) {
+        if self.micro_shadows != strength {
+            self.micro_shadows = strength;
+            self.write_entity_lighting(queue);
+        }
     }
 
     pub(in crate::renderer) fn set_model_brightness(

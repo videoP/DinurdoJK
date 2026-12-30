@@ -8,6 +8,7 @@ const HOOK: &str = "// @djk-private-before-sun";
 /// Helpers shared with other shader families.
 const WEATHER_LIGHT: &str = "#include \"weather_light.slang\"";
 const WEATHER_GLASS: &str = "#include \"weather_glass.slang\"";
+const SEABED: &str = "#include \"seabed.slang\"";
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -68,9 +69,13 @@ fn render(module: &str, route: &Route, private_hook: Option<&Path>, path: &Path)
                 }
                 result.push_str(&body);
             }
-        } else if directive == WEATHER_LIGHT || directive == WEATHER_GLASS {
+        } else if directive == WEATHER_LIGHT || directive == WEATHER_GLASS || directive == SEABED {
             if active {
-                let name = if directive == WEATHER_LIGHT { "weather_light.slang" } else { "weather_glass.slang" };
+                let name = match directive {
+                    WEATHER_LIGHT => "weather_light.slang",
+                    WEATHER_GLASS => "weather_glass.slang",
+                    _ => "seabed.slang",
+                };
                 result.push_str(&fs::read_to_string(path.with_file_name(name))?.replace("\r\n", "\n"));
             }
         } else if directive.trim_start().starts_with("// @djk-") || directive.trim_start().starts_with('#') {

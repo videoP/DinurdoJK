@@ -1,5 +1,6 @@
 //! Settings video.
 use crate::ui::{
+    AoModels,
     CloudRenderResolution, CloudType, ColorLutPreset, CullDebugMode, DlssMode, DlssModel, DofMode, DofQuality,
     DynamicLightsMode, DynamicShadowsMode, EntityAmbientLightingMode, FogMode,
     FootprintMode, FullscreenMode, FxGeometryMode, Ghoul2BatchMode, Ghoul2SkinningMode,
@@ -220,8 +221,8 @@ pub struct VideoSettings {
     pub draw_inline_models: bool,
     /// CPU, CPU workers, or GPU compute transforms for inline BSP movers.
     pub inline_transform_mode: crate::ui::InlineTransformMode,
-    /// r_fragmentShaderMode: 0 general, 1 material-specialized, 2 compact entries,
-    /// 3 shared families, 4 generated recipes, 5 hybrid (default).
+    /// r_fragmentShaderMode: 0 general, 5 specialized per material (default),
+    /// 7 ubershader, 8 specialized with the ubershader until compiled.
     pub fragment_shader_mode: u8,
     /// Archived, device-creation-latched Vulkan binary experiment.
     pub encoded_world_specialization: bool,
@@ -460,6 +461,9 @@ pub struct VideoSettings {
     pub halation: bool,
     pub ssao: bool,
     pub ao_fields: bool,
+    pub ao_models: AoModels,
+    /// Realtime AO and AO fields at half the width and height, upsampled by depth.
+    pub ao_half_res: bool,
     /// Realistic character shadow tile resolution (32..1024) for the nearest characters.
     pub character_shadow_map_size: u16,
     /// Sun cascade (CSM) array edge in texels, power of two 512..4096.
@@ -477,8 +481,6 @@ pub struct VideoSettings {
     /// World units per atlas AO texel (STATIC_BSP_AO_TEXELS).
     pub static_bsp_ao_texel: u32,
     pub static_bsp_ao_samples: u32,
-    /// Baked AO blend strength, percentage (25..100).
-    pub static_bsp_ao_strength: u32,
     /// Baked AO distance scale, percentage of the 32/128/512-unit defaults.
     pub static_bsp_ao_range: u32,
     /// Debug/testing mode: bake only the nearest AO lightmap tile to the camera.
@@ -600,7 +602,7 @@ pub struct VideoSettings {
     pub weather_wind: crate::ocean::AtmosphericWind,
     /// Wind source (`r_weatherWindCustom`): false takes the map's authored wind.
     pub weather_wind_custom: bool,
-    /// Strength of camera-centred dust/motes and sparse gust wisps that make the shared atmospheric wind visible.
+    /// `r_windVisuals`: camera-centred dust, gust wisps and flying grass that make the shared atmospheric wind visible.
     pub wind_visuals: f32,
     /// Archived weather choice (`r_we`), independent of server world effects.
     /// Weather type choice (`r_we`); `None` is "Map authored".
@@ -643,12 +645,32 @@ pub struct VideoSettings {
     pub snow_cloud_color: [f32; 3],
     /// `r_acidRainColor`: acid rain's drops, fumes and water on the lens.
     pub acid_rain_color: [f32; 3],
+    /// `r_rainWeatherLight`: rain clouds dim the sun and grey the sky.
+    pub rain_weather_light: bool,
+    /// `r_rainLightGrid`: drops and splashes take the map's light around them.
+    pub rain_light_grid: bool,
+    /// `r_rainStreaks` 0..2: length of the reflection streaks on wet ground.
+    pub rain_streaks: f32,
     /// Shared outdoor fog override for light, regular and heavy rain.
     pub rain_fog: f32,
     /// `r_acidRainFog`: as `snow_fog`, in the acid rain colour.
     pub acid_rain_fog: f32,
     /// `r_acidRainFumes`: the blowing smoke sprites in the acid colour.
     pub acid_rain_fumes: bool,
+    /// `r_tornado`: the tornado of a map that has one. 0 off, 1 fast, 2 worked out in full on every frame.
+    pub tornado: u8,
+    /// `r_tornadoWidth` and the rest of its shape.
+    pub tornado_look: jka_client_core::tornado::TornadoLook,
+    /// `r_thunderstorm`: lightning and thunder in any rain.
+    pub thunderstorm: bool,
+    /// `r_lightningRate`: how often it strikes, 1 = about every 3.5 seconds.
+    pub lightning_rate: f32,
+    /// `r_lightningDistance`: how far off it strikes, 1 = 2.5 to 14 km.
+    pub lightning_distance: f32,
+    /// `r_lightningFlash`: its light on the map and in the clouds; the bolts stay.
+    pub lightning_flash: f32,
+    /// `s_thunderVolume`, on top of the effects volume.
+    pub thunder_volume: f32,
     /// `r_groundFogDensity`: the ground fog of snow and sand weather, 0 off,
     /// 1 = the ground still shows through seen from above.
     pub ground_fog: f32,
@@ -855,6 +877,8 @@ pub struct VideoSettings {
     pub deluxe_mapping: bool,
     /// Scale the specular response produced by directional baked lighting.
     pub deluxe_specular: f32,
+    /// `r_microShadows`: how far material AO shadows direct light; 0 is off.
+    pub micro_shadows: f32,
     pub emissive_area_lights: u8,
     pub dynamic_shadows: DynamicShadowsMode,
     pub enemy_ground_markers: bool,
@@ -1286,6 +1310,8 @@ impl Default for VideoSettings {
             halation: false,
             ssao: false,
             ao_fields: false,
+            ao_models: AoModels::Full,
+            ao_half_res: true,
             character_shadow_map_size: 256,
             shadow_map_size: 2048,
             character_shadow_softness: 1.0,
@@ -1294,9 +1320,8 @@ impl Default for VideoSettings {
             capsule_shadow_max_lights: 2,
             capsule_shadow_direct_strength: 1.25,
             static_bsp_ao: false,
-            static_bsp_ao_texel: 4,
+            static_bsp_ao_texel: 1,
             static_bsp_ao_samples: 32,
-            static_bsp_ao_strength: 100,
             static_bsp_ao_range: 100,
             static_bsp_ao_current_cell: false,
             fxaa: false,
@@ -1369,7 +1394,7 @@ impl Default for VideoSettings {
             cloud_shadows: true,
             weather_wind: Self::DEFAULT_WEATHER_WIND,
             weather_wind_custom: false,
-            wind_visuals: 0.0,
+            wind_visuals: 0.5,
             weather_type: None,
             rain: false,
             rain_intensity: RainIntensity::Rain,
@@ -1387,9 +1412,19 @@ impl Default for VideoSettings {
             snow_melt: 2,
             snow_cloud_color: SNOW_CLOUD_COLOR_DEFAULT,
             acid_rain_color: ACID_RAIN_COLOR_DEFAULT,
+            rain_weather_light: true,
+            rain_light_grid: true,
+            rain_streaks: 1.0,
             rain_fog: 1.0,
             acid_rain_fog: 0.0,
             acid_rain_fumes: true,
+            tornado: 1,
+            tornado_look: Default::default(),
+            thunderstorm: false,
+            lightning_rate: 1.0,
+            lightning_distance: 0.35,
+            lightning_flash: 1.0,
+            thunder_volume: 1.0,
             ground_fog: 1.0,
             smoke_dust: SmokeDustLook::default(),
             snow_flake_density: 1.0,
@@ -1515,6 +1550,7 @@ impl Default for VideoSettings {
             pbr_cubemaps: true,
             deluxe_mapping: true,
             deluxe_specular: 1.0,
+            micro_shadows: 0.0,
             emissive_area_lights: 0,
             dynamic_shadows: DynamicShadowsMode::Off,
             enemy_ground_markers: false,
@@ -1643,13 +1679,27 @@ impl VideoSettings {
 
     /// Canonical archived AO selection; renderer receives derived flags.
     pub fn ambient_occlusion_mode(&self) -> u8 {
-        if self.ssao { 3 } else if self.static_bsp_ao { if self.ao_fields { 2 } else { 1 } } else { 0 }
+        if self.ssao { return 6; }
+        if !self.static_bsp_ao { return 0; }
+        if !self.ao_fields { return 1; }
+        match self.ao_models {
+            AoModels::Full => 2,
+            AoModels::CleanProps => 3,
+            AoModels::Clean => 4,
+            AoModels::LowerLegs => 5,
+        }
     }
 
     pub fn set_ambient_occlusion_mode(&mut self, mode: u8) {
-        self.ssao = mode == 3;
-        self.static_bsp_ao = mode == 1 || mode == 2;
-        self.ao_fields = mode == 2;
+        self.ssao = mode == 6;
+        self.static_bsp_ao = matches!(mode, 1..=5);
+        self.ao_fields = matches!(mode, 2..=5);
+        self.ao_models = match mode {
+            3 => AoModels::CleanProps,
+            4 => AoModels::Clean,
+            5 => AoModels::LowerLegs,
+            _ => AoModels::Full,
+        };
     }
 
     /// Baked uses entity cascades plus the static lightmap compositor unless

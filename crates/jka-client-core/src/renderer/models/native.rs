@@ -12,7 +12,7 @@ const PROTECT_MD3: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/mode
 const PROTECT_SKIN: &str = include_str!(concat!(env!("OUT_DIR"), "/djk_slang/models/ghoul2_protect.slang"));
 const CAMERA: &[u32] = &[0,1,2,3,4];
 /// Group 1: the per-texture material. Shared model lighting is group 4.
-const MATERIAL: &[u32] = &[0,1,2,3];
+const MATERIAL: &[u32] = &[0,1,2,3,4];
 /// Group 4: shared model lighting (model_lighting_resources.slang, tidewater_receiver.slang).
 const LIGHTING: &[u32] = &[4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32];
 /// A group the pipeline layout leaves empty so the lighting group keeps index 4.
@@ -67,6 +67,12 @@ pub fn speed(prepass: bool) -> Recipe<'static> {
 pub fn force_protect(skin: bool) -> Recipe<'static> {
     let source = if skin { PROTECT_SKIN } else { PROTECT_MD3 };
     Recipe { vertex: source, fragment: source, ..model(skin, Variant::Ordinary) }
+}
+
+/// `r_aoDebug 3` over models: the ordinary Source-material vertex shader and `fs_ao_debug`.
+/// Group 3 is the scene depth.
+pub fn ao_debug(fragment: &str) -> Recipe<'_> {
+    Recipe { tidewater: false, vertex: SKIN, fragment, groups: &[CAMERA,MATERIAL,BONES,&[20],LIGHTING] }
 }
 
 pub const FLAT_ENTRY: &str = "fs_flat";

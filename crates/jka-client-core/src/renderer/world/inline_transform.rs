@@ -271,6 +271,8 @@ impl Renderer {
     /// A failed frame may have dropped its encoder before submission. Retry
     /// active poses even when the following snapshot has identical transforms.
     pub(in crate::renderer) fn retry_inline_transforms(&mut self) {
+        // Its shadow layers were dropped with it.
+        self.shadow_resources.forget_live_layers();
         if self.inline_transform_mode != InlineTransformMode::Gpu {
             return;
         }

@@ -16,14 +16,19 @@ if ((lighting_settings.baked_sun_debug_mode.z & 8u) == 0u || (!ENABLE_RUNTIME_CE
     shadow_input.world_position = twShadow(input.world_position, input.world_normal, input.clip_position.xy);
     let sun_visible = sun_shadow_transmission(shadow_input, input.world_normal);
     var csm = max(lightmap + radiance * (unshadowed * sun_visible - flux), float3(0.0));
-    if (ENABLE_TIDEWATER_LIGHTING) {
+    if (ENABLE_WATER_DIRECT) {
         csm = max((lightmap - radiance * flux) * twAmbient(input.world_position, input.world_normal) + radiance * unshadowed * sun_visible * twDirect(input.world_position, input.world_normal), float3(0.0));
     }
+    relit_sun_light = radiance * (unshadowed * sun_visible);
     if (inside >= 1.0) { return float4(csm, 1.0); }
     var baked = refined.rgb;
+    float3 baked_sun = float3(0.0);
     if (refined.a > 0.0) {
-        baked = max(refined.rgb - radiance * refined.a * (1.0 - lightmap_moving_sun_visibility(input)) * shadow_settings.params.z, float3(0.0));
+        let shadowed = (1.0 - lightmap_moving_sun_visibility(input)) * shadow_settings.params.z;
+        baked = max(refined.rgb - radiance * refined.a * shadowed, float3(0.0));
+        baked_sun = radiance * refined.a * (1.0 - shadowed);
     }
+    relit_sun_light = lerp(baked_sun, relit_sun_light, inside);
     return float4(lerp(baked, csm, inside), 1.0);
 }
 
@@ -39,7 +44,8 @@ let refined=refine_composed_sun(lightmap,flux,input);
     if (refined.a <= 0.0) { return refined.rgb; }
     let visibility = lightmap_moving_sun_visibility(input);
     if ((ENABLE_RUNTIME_CELESTIAL && lighting_settings.runtime_sun_radiance.w > 0.5)) {
-        if (ENABLE_TIDEWATER_LIGHTING) {
+        relit_sun_light = lighting_settings.runtime_sun_radiance.rgb * (refined.a * (1.0 - (1.0 - visibility) * shadow_settings.params.z));
+        if (ENABLE_WATER_DIRECT) {
             let sun = lighting_settings.runtime_sun_radiance.rgb * refined.a;
             return max((refined.rgb - sun) * twAmbient(input.world_position, input.world_normal) + sun * (1.0 - (1.0-visibility)*shadow_settings.params.z) * twDirect(input.world_position, input.world_normal), float3(0.0));
         }

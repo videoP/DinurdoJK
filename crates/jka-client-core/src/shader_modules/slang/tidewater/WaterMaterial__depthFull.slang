@@ -9,10 +9,16 @@
 // the defaults (all 1) are the always-ready fallback that switches everything at runtime.
 // TW_SHOREBREAK 0: no ShoreBreak surf shading (only drawn where no shore field covers the pixel).
 // TW_POOL_CLIP 0: no footprint discard (sky-extended pools), so early depth testing stays on.
-// TW_PONLAI_SEA 0: Tidewater's own sea lighting only (r_tidewaterPonlaiSea off).
-// TW_SSR 0: no screen-space reflection march (r_hybridSSR off).
+// TW_PONLAI_SEA 0: Tidewater's own sea lighting only (every r_tidewaterPonlai* off).
+// TW_SSR 0: no screen-space reflection march (r_waterReflections 0).
+// TW_SSR_MARCH 0: with TW_SSR, no march in this shader, only the lookup of what the flat water reflects,
+// traced beforehand at half resolution (r_waterReflectionResolution) or the planar capture. TW_SSR_MIRROR 0: only the march.
 // TW_FROZEN 0: no grease-ice / slush layer (r_tidewaterFrozen 0).
 // TW_SLICKS 0: no calm streaks (r_tidewaterSlicks 0); default in tw_seaDetail.
+// TW_WIND_FOAM 0: no wind-drawn foam lines (r_tidewaterWindFoam 0, or too little wind).
+#ifndef TW_WIND_FOAM
+#define TW_WIND_FOAM 1
+#endif
 #ifndef TW_SHOREBREAK
 #define TW_SHOREBREAK 1
 #endif
@@ -25,6 +31,12 @@
 #ifndef TW_SSR
 #define TW_SSR 1
 #endif
+#ifndef TW_SSR_MARCH
+#define TW_SSR_MARCH 1
+#endif
+#ifndef TW_SSR_MIRROR
+#define TW_SSR_MIRROR 1
+#endif
 #ifndef TW_FROZEN
 #define TW_FROZEN 1
 #endif
@@ -34,6 +46,7 @@
 #ifndef TW_FROM_BELOW
 #define TW_FROM_BELOW 1
 #endif
+// TW_ROOM_LIGHT 0: the map has a sun, no room light (default in tw_client_djk_water).
 // TW_SEABED 0: water too deep to see anything in it: no bed trace, no scene behind the surface.
 #ifndef TW_SEABED
 #define TW_SEABED 1
@@ -66,7 +79,9 @@ struct SeaDetailParams {
 	float2 offset;
 	float gustAmount;
 	float slickAmount;
-	float streakAmount;
+	float foamCover; // the wind's foam lines (tw_wind_foam): mean share of the water, 0 off
+	float _pad;
+	float2 foamAlong; // unit vector along them
 };
 
 struct WaterSurfaceParams {
@@ -218,6 +233,9 @@ float4 _waterSSR( float3 posV, float3 Rv, float y0, float ry ) {
 	var t = 0.15 * stepScale;
 	var dt = 0.25 * stepScale;
 	var prevT = 0.0;
+	// view Z between the ray and the scene: in front of it at the last miss, behind it at the hit
+	var missGap = 1e30;
+	var hitGap = 0.0;
 	for ( var i = 0; i < 11; i++ ) {
 		prevT = t;
 		if ( prevT >= 260.0 || ( ry <= 0.0 && y0 + ry * prevT < frame.seaLevel - 0.2 ) ) { break; }
@@ -230,8 +248,11 @@ float4 _waterSSR( float3 posV, float3 Rv, float y0, float ry ) {
 		// behind the visible surface, within a thickness covering the last step
 		if ( p.z < sz && sz - p.z < max( dt * 1.3, max( t * 0.08, 0.3 ) ) ) {
 			hit = true;
+			hitGap = sz - p.z;
 			break;
 		}
+		// (a miss far behind an object does not bracket the surface)
+		missGap = twSelect( 1e30, p.z - sz, p.z >= sz );
 	}
 
 	var color = (float3)(0.0);
@@ -242,16 +263,26 @@ float4 _waterSSR( float3 posV, float3 Rv, float y0, float ry ) {
 		for ( var k = 0; k < 3; k++ ) {
 			let m = ( a + b ) * 0.5;
 			let p = posV + Rv * m;
-			let behind = p.z < _waterSceneZAt( _waterProject( p ) );
+			let ahead = p.z - _waterSceneZAt( _waterProject( p ) );
+			let behind = ahead < 0.0;
 			b = twSelect( b, m, behind );
+			hitGap = twSelect( hitGap, - ahead, behind );
 			a = twSelect( m, a, behind );
+			missGap = twSelect( ahead, missGap, behind );
 		}
+		// DinurdoJK: upstream stops here. The bracket is still up to 5% of the distance, more than the
+		// touch test below allows, so on calm water its error showed as contour stripes of sky. Go to
+		// where the two gaps cross, unless that is no closer (the edge of an object).
+		let crossT = lerp( a, b, missGap / max( missGap + hitGap, 1e-6 ) );
+		let crossV = posV + Rv * crossT;
+		let crossGap = abs( _waterSceneZAt( _waterProject( crossV ) ) - crossV.z );
+		b = twSelect( b, crossT, crossGap < hitGap );
+		let gap = min( crossGap, hitGap );
 		let hitT = b;
 		let hitV = posV + Rv * b;
 		let uv = _waterProject( hitV );
 		// after refining, the ray must really touch the surface there (a ray that only passed far
 		// behind a thin or distant object is a false hit)
-		let gap = abs( _waterSceneZAt( uv ) - hitV.z );
 		let touch = smoothstep( max( b * 0.04, 0.4 ), max( b * 0.02, 0.2 ), gap );
 		// anything under the surface (seabed seen through the water, submerged hull) is not
 		// visible to a reflected ray: those rays run into the next wave instead
@@ -265,7 +296,7 @@ float4 _waterSSR( float3 posV, float3 Rv, float y0, float ry ) {
 }
 
 // DinurdoJK: r_underwaterReflections. Upstream's underside mirrors open water only (one colour); in
-// a pool the walls, pillars and bed below belong there. Traced off the flat plane at half resolution
+// a pool the walls, pillars and bed below belong there. Traced off the flat plane or captured beforehand
 // (blue-water-gpu/src/under_mirror.rs).
 [[vk::binding(28, 1)]] Texture2D<float4> twUnderMirror;         // color * weight, weight
 [[vk::binding(29, 1)]] Texture2D<float4> twUnderMirrorDistance; // metres
@@ -280,6 +311,79 @@ float4 _djkUnderMirror( float3 pos, float3 R, float2 screenUV, out float dist ) 
 	dist = twUnderMirrorDistance.SampleLevel( smpLinearClamp, uv, 0.0 ).x;
 	let seen = twUnderMirror.SampleLevel( smpLinearClamp, uv, 0.0 );
 	return float4( seen.rgb / max( seen.a, 1e-3 ), seen.a );
+}
+// DinurdoJK: r_waterReflectionResolution. The same from above, in place of _waterSSR: point `pos + R * distance` is
+// seen in the flat water where its mirror image lies.
+float4 _djkTopMirror( float3 pos, float3 R, float2 screenUV ) {
+	let flatDist = twUnderMirrorDistance.SampleLevel( smpLinearClamp, screenUV, 0.0 ).x;
+	let end = pos + float3( R.x, max( R.y, 0.005 ), R.z ) * flatDist;
+	let image = mul( float4( end.x, 2.0 * frame.seaLevel - end.y, end.z, 1.0 ), frame.viewProj );
+	var uv = screenUV;
+	if ( image.w > 1e-3 ) { uv = clamp( image.xy / image.w * float2( 0.5, -0.5 ) + 0.5, (float2)(0.001), (float2)(0.999) ); }
+	let seen = twUnderMirror.SampleLevel( smpLinearClamp, uv, 0.0 );
+	// (a ray heading down runs into the next wave)
+	return float4( seen.rgb / max( seen.a, 1e-3 ), seen.a * smoothstep( -0.06, 0.02, R.y ) );
+}
+
+// DinurdoJK: r_waterReflections 2, the renderer's reflected view of the flat water (alpha -1 where only sky is).
+[[vk::binding(31, 1)]] Texture2DArray<float4> twPlanar;
+// It holds no distances: waves tilt it as if everything reflected were this far off (metres). Flat water
+// reads it at its own pixel for any distance.
+static const float DJK_PLANAR_DISTANCE = 30.0;
+float3 _djkPlanar( float3 pos, float3 R, float2 screenUV, float3 fallback ) {
+	let end = pos + float3( R.x, max( R.y, 0.005 ), R.z ) * DJK_PLANAR_DISTANCE;
+	let image = mul( float4( end.x, 2.0 * frame.seaLevel - end.y, end.z, 1.0 ), frame.viewProj );
+	var uv = screenUV;
+	if ( image.w > 1e-3 ) { uv = clamp( image.xy / image.w * float2( 0.5, -0.5 ) + 0.5, (float2)(0.001), (float2)(0.999) ); }
+	let seen = twPlanar.SampleLevel( smpLinearClamp, float3( uv, twDjkClip.reflection.x ), 0.0 );
+	return lerp( fallback, seen.rgb + fallback * ( 1.0 - clamp( seen.a + 1.0, 0.0, 1.0 ) ), smoothstep( -0.06, 0.02, R.y ) );
+}
+
+// DinurdoJK: r_waterReflections 3, the image of the map shader's `tcGen environment` stage, looked up as the
+// stock renderer does (bsp_tcgen.slang) but with each wave's own ray.
+[[vk::binding(32, 1)]] Texture2D<float4> twMapEnvironment;
+float3 _djkMapEnvironment( float3 R ) {
+	let uv = ( 0.5 - R.zy * 0.5 ) * twDjkClip.reflection.zw;
+	return twMapEnvironment.SampleGrad( smpLinearRepeat, uv, ddx( uv ), ddy( uv ) ).rgb;
+}
+
+// DinurdoJK: r_waterReflections 5, the pool's parallax-corrected cubemap (renderer/reflections/water_cubemaps.rs):
+// the wave's ray ends on the box around the pool, seen from the probe (Lagarde and Zanuttini 2012).
+// Color * coverage and coverage; 0 where only sky is.
+[[vk::binding(33, 1)]] TextureCubeArray<float4> twPoolCubemap;
+float4 _djkPoolCubemap(float3 pos, float3 R) {
+    // A wave's ray heading down sees the horizon: the sky there would show as white streaks indoors.
+    let ray = float3(R.x, max(R.y, 0.005), R.z);
+    let inverse_ray = 1.0 / float3(abs(ray.x) < 1e-5 ? 1e-5 : ray.x, ray.y, abs(ray.z) < 1e-5 ? 1e-5 : ray.z);
+    let pos_dx = ddx(pos); let pos_dy = ddy(pos); let ray_dx = ddx(ray); let ray_dy = ddy(ray);
+    // The two nearest probes.
+    int2 index = int2(0, 0);
+    float2 away = float2(1e9, 1e9);
+    let count = int(twDjkClip.cubeBoxes[0].w);
+    for (int i = 0; i < count; i++) {
+        let d = distance(twDjkClip.cubeBoxes[i * 3].xz, pos.xz);
+        if (d < away.x) { away = float2(d, away.x); index = int2(i, index.x); }
+        else if (d < away.y) { away.y = d; index.y = i; }
+    }
+    // Half and half on the border between them.
+    let near = count < 2 ? 1.0 : 0.5 + 0.5 * smoothstep(0.0, 0.2, (away.y - away.x) / max(away.x + away.y, 1e-3));
+    float4 seen = float4(0.0, 0.0, 0.0, 0.0);
+    for (int k = 0; k < 2; k++) {
+        let share = k == 0 ? near : 1.0 - near;
+        if (share <= 0.0) { break; }
+        let at = index[k] * 3;
+        let low = twDjkClip.cubeBoxes[at + 1].xyz; let high = twDjkClip.cubeBoxes[at + 2].xyz;
+        let origin = clamp(pos, low, high);
+        let ends = max((low - origin) * inverse_ray, (high - origin) * inverse_ray);
+        let far = min(ends.x, min(ends.y, ends.z));
+        let hit = origin + ray * far - twDjkClip.cubeBoxes[at].xyz;
+        // (derivatives of the ray's end, without the jumps between probes and between the box's sides)
+        let hit_dx = pos_dx + ray_dx * far; let hit_dy = pos_dy + ray_dy * far;
+        // The cubes are in the map's axes.
+        seen += share * twPoolCubemap.SampleGrad(smpLinearClamp, float4(hit.x, -hit.z, hit.y, float(index[k])),
+            float3(hit_dx.x, -hit_dx.z, hit_dx.y), float3(hit_dy.x, -hit_dy.z, hit_dy.y));
+    }
+    return seen;
 }
 
 #if TW_WHALE_WATER
@@ -416,6 +520,9 @@ CdlodVertex cdlodMorph( float4 node, float2 grid, float3 viewPos, float y0 ) {
 }
 
 #include "djk_shared/tw_seaDetail_9ab15d07.slang"
+#if TW_WIND_FOAM
+#include "djk_shared/tw_wind_foam.slang"
+#endif
 #include "djk_shared/tw_ponlai_rain.slang"
 
 // ---- waterSurface
@@ -560,6 +667,10 @@ WaterSurfaceFrag waterSurfaceFragment( float2 lagXZ, float footprint, float dept
 	// world-space gusts / slicks modulate the short wind waves (non-repeating dark and bright patches)
 	let det = seaDetailSample( lagXZ );
 	let rough = det.rough;
+#if TW_WIND_FOAM
+	let lagDx = ddx( lagXZ );
+	let lagDy = ddy( lagXZ );
+#endif
 
 	d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 0 ].x, float(0)) ) * ( waterSurfaceCascadeAttenuation( 0, depth ) );
 	d += oceanDerivatives.Sample( smpAniso4Repeat, float3(lagXZ / ocean.sizes[ 1 ].x, float(1)) ) * ( waterSurfaceCascadeAttenuation( 1, depth ) * lerp( 1.0, rough, 0.4 ) );
@@ -600,10 +711,10 @@ WaterSurfaceFrag waterSurfaceFragment( float2 lagXZ, float footprint, float dept
 	normal = normalize( shoreN + float3( -slopes.x, 0.0, -slopes.y ) );
 
 	// whitecaps: persistent (per vertex) + fresh where the surface is compressed right now;
-	// more of them inside gusts, plus windrow lines in fresh wind
+	// more of them inside gusts
 	let fresh = sat( ( ocean.foamBias - 0.15 - jac ) * 2.0 );
 	var whitecaps = vertexFoam + fresh;
-	whitecaps = whitecaps * lerp( 0.5, 1.5, det.gust ) + det.streak * 0.5;
+	whitecaps = whitecaps * lerp( 0.5, 1.5, det.gust );
 	let coverage = sat( whitecaps*(1.0-surfMask.x) * waterSurface.foamCoverage );
 
 #if TW_FROZEN == 2
@@ -624,6 +735,11 @@ WaterSurfaceFrag waterSurfaceFragment( float2 lagXZ, float footprint, float dept
 	// at distance the pattern averages out -> use coverage directly
 	let twFar = smoothstep( 0.15, 1.2, footprint );
 	var foam = lerp( detail, coverage * 0.85, twFar );
+#if TW_WIND_FOAM
+	if ( seaDetailParams.foamCover > 0.0 ) {
+		foam = max( foam, windFoamLines( lagXZ, lagDx, lagDy, sat( vertexFoam ) ) );
+	}
+#endif
 	foam = max(foam*(1.-surfMask.x),foamSum);
 #endif
 
@@ -718,8 +834,11 @@ float3x3 cofactor3( float4x4 m ) {
 	return float3x3( cross( b, c ), cross( c, a ), cross( a, b ) );
 }
 
-// ---- DinurdoJK r_tidewaterPonlaiSea: Ponlai's sea lighting (packages/render/ocean/Water.ts,
-// SlopeLobe.ts) on the Tidewater surface. frame.ponlaiSea: x on, y shared.skyLift, z keyChroma.
+// ---- DinurdoJK r_tidewaterPonlai*: parts of Ponlai's sea lighting (packages/render/ocean/Water.ts,
+// SlopeLobe.ts) on the Tidewater surface. frame.ponlaiSea: x PONLAI_* bits, y shared.skyLift, z keyChroma.
+static const uint PONLAI_REFLECTION = 1;
+static const uint PONLAI_HAZE = 2;
+static const uint PONLAI_GLINT = 4;
 static const float PONLAI_IOR = 1.333;
 // Water.ts BELOW_HORIZON, REFLECTION_BAND.ramp, MOON_UNRESOLVED, MOON_KNEE
 static const float PONLAI_BELOW_HORIZON = 0.6;
@@ -729,13 +848,6 @@ static const float PONLAI_MOON_KNEE = 1.5;
 // HORIZON_MIP 5 of the 512 x 256 panorama: 32 texels of PI / 256 (a band some 20 degrees high)
 static const float PONLAI_HORIZON_WIDTH = 32.0 * PI / 256.0;
 static const float PONLAI_PANORAMA_TEXEL = PI / 256.0;
-// SeaOptics.ts ABSORPTION, BACKSCATTER (shared.ts sigA, bb); Water.ts SURF_BUBBLES
-static const float3 PONLAI_SIG_A = float3( 0.30, 0.060, 0.040 );
-static const float3 PONLAI_BB = float3( 0.0022, 0.0028, 0.0046 );
-static const float PONLAI_SURF_BUBBLES = 0.02 * 0.75 * 0.005 / 1e-3;
-static const float PONLAI_SKY_INTO_WATER = 0.934;
-static const float PONLAI_SKY_PATH = 1.2;
-static const float PONLAI_RRS_MAX = 0.6 / PI;
 
 float ponlaiNormalPdf( float x ) { return exp( x * x * -0.5 ) * 0.3989422804; }
 float ponlaiNormalCdf( float x ) {
@@ -845,51 +957,43 @@ float4 ponlaiHazeTap( float3 texel, float block ) {
 	let y = clamp( texel.y - PONLAI_HAZE_FIRST_ROW, 0.5, PONLAI_HAZE_ROWS - 0.5 ) + block * PONLAI_HAZE_ROWS;
 	return twPonlaiHaze.SampleLevel( smpLinearClamp, float3( texel.x, y, texel.z ) / size, 0.0 );
 }
-// VolumetricHaze.ts sampleLight: a tricubic B-spline (eight trilinear taps) or trilinear
-float4 ponlaiHazeLight( float3 uvw, float block ) {
-	let size = twPonlaiHazeParams.grid.xyz;
-	let trilinear = ponlaiHazeTap( uvw * size, block );
-	if ( twPonlaiHazeParams.switches.y <= 0.5 ) { return trilinear; }
-	let coord = uvw * size - 0.5;
-	let index = floor( coord );
-	let f = coord - index;
-	let f2 = f * f;
-	let f3 = f2 * f;
-	let w0 = ( - f3 + f2 * 3.0 - f * 3.0 + 1.0 ) / 6.0;
-	let w1 = ( f3 * 3.0 - f2 * 6.0 + 4.0 ) / 6.0;
-	let w2 = ( f3 * -3.0 + f2 * 3.0 + f * 3.0 + 1.0 ) / 6.0;
-	let w3 = f3 / 6.0;
-	let g0 = w0 + w1;
-	let g1 = w2 + w3;
-	// (upstream's tap uvs times the size)
-	let h0 = index - 0.5 + w1 / g0;
-	let h1 = index + 1.5 + w3 / g1;
-	let z0 = lerp( lerp( ponlaiHazeTap( float3( h1.x, h1.y, h0.z ), block ), ponlaiHazeTap( float3( h0.x, h1.y, h0.z ), block ), g0.x ),
-		lerp( ponlaiHazeTap( float3( h1.x, h0.y, h0.z ), block ), ponlaiHazeTap( float3( h0.x, h0.y, h0.z ), block ), g0.x ), g0.y );
-	let z1 = lerp( lerp( ponlaiHazeTap( float3( h1.x, h1.y, h1.z ), block ), ponlaiHazeTap( float3( h0.x, h1.y, h1.z ), block ), g0.x ),
-		lerp( ponlaiHazeTap( float3( h1.x, h0.y, h1.z ), block ), ponlaiHazeTap( float3( h0.x, h0.y, h1.z ), block ), g0.x ), g0.y );
-	return lerp( z1, z0, g0.z );
+// Where the direction `dir` lies in its face's volume, `reach` metres along it: uvw, and the face's block.
+float4 ponlaiHazeAt( float3 dir, float reach ) {
+	let P = twPonlaiHazeParams;
+	let block = abs( dir.x ) > abs( dir.z ) ? ( dir.x > 0.0 ? 0.0 : 1.0 ) : ( dir.z > 0.0 ? 2.0 : 3.0 );
+	let view = mul( float4( dir, 0.0 ), P.view[ uint( block ) ] ).xyz;
+	let clip = mul( float4( view, 1.0 ), P.projection );
+	let at = min( reach * max( - view.z, 1e-4 ), P.grid.w );
+	return float4( clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5, ( ponlaiSliceCoordinate( at ) - 0.5 ) / P.grid.z, block );
+}
+// The haze's light, averaged over 70 degrees about the viewer. The volumes are frozen: upstream's fog banks and
+// cloud shafts drift through them, but here each stood still in its direction, over moving waves and with an
+// edge between two faces. As many taps as upstream's tricubic `sampleLight`.
+float3 ponlaiHazeLight( float3 dir, float reach ) {
+	var sum = float3( 0.0 );
+	for ( int i = 0; i < 8; i ++ ) {
+		let angle = ( float( i ) - 3.5 ) * 0.1745329;
+		let c = cos( angle );
+		let s = sin( angle );
+		let at = ponlaiHazeAt( float3( dir.x * c - dir.z * s, dir.y, dir.x * s + dir.z * c ), reach );
+		sum += ponlaiHazeTap( at.xyz * twPonlaiHazeParams.grid.xyz, at.w ).rgb;
+	}
+	return sum * 0.125;
 }
 float3 ponlaiOpacity( float d ) {
 	let tau = twPonlaiHazeParams.sigma.xyz * d;
 	return ponlaiBandToDisplay( tau * ponlaiExpShare3( tau ), twPonlaiHazeParams.sigma.w );
 }
 // `colour` seen through the haze along the world direction `dir` over `reach` metres from a camera at
-// Ponlai height `originY`: VolumetricHaze.ts `apply` with the sea's whole light (drifted, as the
-// composite reads it)
+// Ponlai height `originY`: VolumetricHaze.ts `apply` with the sea's whole light, not drifted (the volume's
+// alpha, the frozen banks, is left out; its mean is 1)
 float3 ponlaiSeaHaze( float3 colour, float3 dir, float reach, float originY ) {
 	let P = twPonlaiHazeParams;
-	let block = abs( dir.x ) > abs( dir.z ) ? ( dir.x > 0.0 ? 0.0 : 1.0 ) : ( dir.z > 0.0 ? 2.0 : 3.0 );
-	let view = mul( float4( dir, 0.0 ), P.view[ uint( block ) ] ).xyz;
-	let clip = mul( float4( view, 1.0 ), P.projection );
-	let q = float2( clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5 );
-	let forward = max( - view.z, 1e-4 );
+	let block = abs( dir.x ) > abs( dir.z ) ? ( dir.x > 0.0 ? 0 : 1 ) : ( dir.z > 0.0 ? 2 : 3 );
+	let forward = max( - mul( float4( dir, 0.0 ), P.view[ block ] ).z, 1e-4 );
 	let at = min( reach * forward, P.grid.w );
-	let uvw = float3( q, ( ponlaiSliceCoordinate( at ) - 0.5 ) / P.grid.z );
-	let light = ponlaiHazeLight( uvw, block );
-	let lit = light.rgb * P.layer.w * frame.envIntensity;
-	let depth = reach * ponlaiMeanExtinction( originY, originY + dir.y * reach, P.layer.xyz, P.ground.xyz );
-	let along = depth * light.a;
+	let lit = ponlaiHazeLight( dir, reach ) * P.layer.w * frame.envIntensity;
+	let along = reach * ponlaiMeanExtinction( originY, originY + dir.y * reach, P.layer.xyz, P.ground.xyz );
 	let exact = ponlaiOpacity( along );
 	let held = ponlaiOpacity( along * ponlaiSliceDepth( ceil( ponlaiSliceCoordinate( at ) ) ) / max( at, 1e-6 ) );
 	let opacity = P.switches.z > 0.5 ? exact : held;
@@ -1290,6 +1394,9 @@ float3 twFloeShade( TwFloes f, float footprint, float3 Nwave, float3 V, float3 L
 	albedo *= ( 0.34 + 0.66 * wet ) * ( 0.91 + 0.18 * grains );
 	let sun = frame.sunColor * ( INV_PI * seaShadow ); // the study's sun
 	var col = albedo * ( float3( 0.147, 0.223, 0.299 ) * e + sun * max( dot( N, L ), 0.0 ) * ( 0.11 + 0.89 * sh ) );
+#if TW_ROOM_LIGHT
+	if ( twInRoom() ) { col += albedo * twRoomHere.rgb; }
+#endif
 	col += float3( 0.063, 0.107, 0.123 ) * h.y * ( 0.35 + 0.65 * wet ) * ( 0.45 + 0.55 * sh ) * e;
 	col += float3( 0.017, 0.035, 0.051 ) * ( 1.0 - frost ) * wet * e;
 	col += sun * pow( max( 0.0, dot( N, normalize( V + L ) ) ), 92.0 ) * ( 0.32 - 0.21 * frost ) * sh;
@@ -1300,7 +1407,10 @@ float3 twFloeShade( TwFloes f, float footprint, float3 Nwave, float3 V, float3 L
 // Nwave: the FFT wave's normal (the study's -nw). seaShadow: the sea's sun shadow.
 float3 twIceShade( TwSlush s, TwFloes f, float footprint, float3 Nwave, float3 V, float3 L, float seaShadow ) {
 	// the study's sun is sunColor / pi; e: its luminance over the study sun's (1.3807)
-	let e = dot( frame.sunColor, float3( 0.2126, 0.7152, 0.0722 ) ) * ( INV_PI / 1.3807 );
+	var e = dot( frame.sunColor, float3( 0.2126, 0.7152, 0.0722 ) ) * ( INV_PI / 1.3807 );
+#if TW_ROOM_LIGHT
+	if ( twInRoom() ) { e = dot( twRoomHere.rgb, float3( 0.2126, 0.7152, 0.0722 ) ); }
+#endif
 	let shade = f.shade * seaShadow;
 	let ws = float2( Nwave.x, Nwave.z ) / max( Nwave.y, 0.05 );
 	let N = normalize( float3( ws.x + s.rip.x * 0.27, 1.0, ws.y + s.rip.y * 0.59 ) );
@@ -1354,9 +1464,9 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 	let keyShadow = sunShadow( pos, float3( 0.0, 1.0, 0.0 ), twIn.pixel );
 	var sunLight = frame.sunColor * keyShadow;
 #if TW_PONLAI_SEA
-	let ponlaiSea = frame.ponlaiSea.x > 0.5;
+	let ponlaiBits = uint( frame.ponlaiSea.x + 0.5 );
 #else
-	let ponlaiSea = false;
+	let ponlaiBits = 0u;
 #endif
 	let keyChroma = frame.ponlaiSea.z;
 
@@ -1502,7 +1612,7 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		var reflCol = (float3)(0.0);
 		// the water's blend weight with the reflection (Ponlai: the mean Fresnel over the visible facets)
 		var reflWeight = F;
-		if ( ponlaiSea ) {
+		if ( ( ponlaiBits & PONLAI_REFLECTION ) != 0 ) {
 			// Water.ts reflection: the mean surface's lobe over the slopes the pixel does not resolve
 			// (their variance along the view, one axis: half of Cox and Munk's mean square slope)
 			let cosMean = max( V.y, 1e-4 );
@@ -1529,18 +1639,41 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		// horizon can hit anything, so steep reflections skip the march entirely
 		// (looking down, F is tiny: the reflection can't be seen, skip the march)
 #if TW_SSR
-		if ( Rraw.y < 0.45 && F > 0.05 && mat.ssr > 0.5 ) {
+#if TW_SSR_MIRROR
+		if ( twDjkClip.reflection.y > 3.5 ) {
+			let seen = _djkPoolCubemap( pos, Rraw ) * mat.ssr;
+			reflCol = reflCol * ( 1.0 - seen.a ) + seen.rgb;
+		} else if ( twDjkClip.reflection.y > 2.5 ) {
+			reflCol = lerp( reflCol, _djkMapEnvironment( Rraw ), mat.ssr );
+		} else if ( twDjkClip.reflection.y > 1.5 ) {
+			if ( twDjkClip.reflection.x >= 0.0 ) {
+				reflCol = lerp( reflCol, _djkPlanar( pos, Rraw, screenUV, reflCol ), mat.ssr );
+			}
+		} else if ( twDjkClip.reflection.y > 0.5 && Rraw.y < 0.45 && F > 0.05 && mat.ssr > 0.0 ) {
+			let r = _djkTopMirror( pos, Rraw, screenUV );
+			reflCol = lerp( reflCol, r.rgb, r.a * mat.ssr );
+		}
+#endif
+#if TW_SSR_MARCH
+#if TW_SSR_MIRROR
+		if ( twDjkClip.reflection.y < 0.5 && Rraw.y < 0.45 && F > 0.05 && mat.ssr > 0.0 ) {
+#else
+		if ( Rraw.y < 0.45 && F > 0.05 && mat.ssr > 0.0 ) {
+#endif
 			let Rv = normalize( ( mul( float4( Rraw, 0.0 ), frame.view ) ).xyz );
 			// (rays toward the camera get no weight: see facing in _waterSSR)
 			if ( Rv.z < 0.5 ) {
 				let r = _waterSSR( posV, Rv, pos.y, Rraw.y );
-				reflCol = lerp( reflCol, r.rgb, r.a );
+				reflCol = lerp( reflCol, r.rgb, r.a * mat.ssr );
 			}
 		}
 #endif
+#endif
 
 
-		reflCol *= mat.reflectionStrength;
+		// DinurdoJK: 1, or 0 with r_waterReflections off (the sky included; the sun's glints stay).
+		reflWeight *= mat.reflectionStrength;
+		skyRefl *= mat.reflectionStrength;
 
 		// ---- sun specular (GGX), sun light already includes shadowing
 		let H = normalize( L + V );
@@ -1549,7 +1682,7 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		let VdH = max( dot( V, H ), 0.0 );
 		let Fs = fresnelDielectric( VdH, 1.333 );
 		var sunSpec = (float3)(0.0);
-		if ( ponlaiSea ) {
+		if ( ( ponlaiBits & PONLAI_GLINT ) != 0 ) {
 			// Water.ts key specular: Beckmann's distribution with its own Smith shadowing under the sun,
 			// GGX's visibility and a soft ceiling under the moon (the moon's alpha: MOON_UNRESOLVED)
 			// (Beckmann's alpha^2 is the mean square slope over both axes itself)
@@ -1677,40 +1810,12 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		let sss = sunLight * sssCol * back * crest * mat.sss * smoothstep( 0.0, 0.25, L.y );
 
 		// the bead of the meniscus shades the sand right under it
-		var bedSeen = sceneCol * Tview * ( 1.0 - 0.3 * lipW );
-		var transmitted = bedSeen + inSun + inAmb + sss;
-		// foam's key: Ponlai's foam takes twice the shadow's light (FOAM_SHADOW_GAIN)
-		var foamKey = sunLight;
-		if ( ponlaiSea ) {
-			// Water.ts water body: Lee et al.'s shallow-water model along the refracted view (WATER_BODY),
-			// the key in the body taking half the shadow over deep water (SHADOW_BODY)
-			let bodyShare = lerp( 1.0, 0.5, smoothstep( 2.0, 8.0, thickness ) );
-			let bodyLight = frame.sunColor * lerp( 1.0, keyShadow, bodyShare );
-			let bbW = PONLAI_BB + PONLAI_SURF_BUBBLES * aer;
-			let kappa = PONLAI_SIG_A + bbW;
-			let ub = bbW / kappa;
-			let rrsDeep = ( ub * 0.170 + 0.084 ) * ub;
-			let duColumn = sqrt( ub * 2.4 + 1.0 ) * 1.03;
-			let duFloor = sqrt( ub * 5.4 + 1.0 ) * 1.04;
-			let depthV = pathLen * muV;
-			// RefractedSun.ts refractedSunBeamScale: the refracted beam's cosine over its area
-			let muRefr = sqrt( max( 1.0 - ( 1.0 - L.y * L.y ) / ( PONLAI_IOR * PONLAI_IOR ), 0.0 ) );
-			let beam = max( L.y, 0.0 ) / max( muRefr, 1e-5 );
-			let edSun = bodyLight * ( 1.0 - fresnelDielectric( max( L.y, 0.02 ), PONLAI_IOR ) ) * beam * muS;
-			let edSky = twSkyIrradiance() * ( PI * PONLAI_SKY_INTO_WATER );
-			let floorSeen = sceneCol * exp( - kappa * duFloor * pathLen );
-			let bodySun = edSun * rrsDeep * ( 1.0 - exp( - kappa * ( depthV / muS + duColumn * pathLen ) ) );
-			let bodySky = edSky * rrsDeep * ( 1.0 - exp( - kappa * ( depthV * PONLAI_SKY_PATH + duColumn * pathLen ) ) );
-			let upwelling = floorSeen + bodySun + bodySky;
-			let rrs = min( ponlaiLum( upwelling ) / max( ponlaiLum( edSun + edSky ), 1e-6 ), PONLAI_RRS_MAX );
-			transmitted = upwelling * ( 1.0 / ( PONLAI_IOR * PONLAI_IOR ) ) / ( 1.0 - rrs * 1.5 );
-			bedSeen = floorSeen * ( 1.0 / ( PONLAI_IOR * PONLAI_IOR ) ) / ( 1.0 - rrs * 1.5 );
-			foamKey = frame.sunColor * min( keyShadow * 2.0, 1.0 );
-		}
+		let bedSeen = sceneCol * Tview * ( 1.0 - 0.3 * lipW );
+		let transmitted = bedSeen + inSun + inAmb + sss;
 
 		// ---- foam
 		// foam: bright diffuse scatterer (albedo ~0.85), wrapped sun + sky irradiance (skyIrradiance = E/PI)
-		let foamLit = ( foamKey * ( max( dot( N, L ), 0.0 ) * 0.75 + 0.25 ) * INV_PI + twSkyIrradiance() * 0.95 ) * 0.85;
+		let foamLit = ( sunLight * ( max( dot( N, L ), 0.0 ) * 0.75 + 0.25 ) * INV_PI + twSkyIrradiance() * 0.95 ) * 0.85;
 		// DinurdoJK: actor wake foam keeps only a quarter of the sun/sky tint, as the lake and Coast
 		let foamGrey = 0.5 * ( dot( foamLit, float3( 0.2126, 0.7152, 0.0722 ) ) + max( foamLit.r, max( foamLit.g, foamLit.b ) ) );
 		let foamCol = lerp( foamLit, (float3)( foamGrey ), 0.75 * sat( ninjaWake.z ) ) * mat.foamIntensity;
@@ -1752,9 +1857,9 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 #if TW_FROZEN
 		}
 #endif
-		// the haze over the sea (r_tidewaterPonlaiSea), from the camera's height over the sea: upstream's
+		// the haze over the sea (r_tidewaterPonlaiHaze), from the camera's height over the sea: upstream's
 		// medium lies on its sea (Ponlai y = 0), the fog layer's ground with it
-		if ( ponlaiSea && twPonlaiHazeParams.flags.x > 0.5 ) {
+		if ( ( ponlaiBits & PONLAI_HAZE ) != 0 && twPonlaiHazeParams.flags.x > 0.5 ) {
 			outCol = ponlaiSeaHaze( outCol, - V, dist, frame.cameraPos.y );
 		}
 		outCol = djkWaterGrade( outCol, min( mapLight, outCol ), ownLight, smpLinearClamp );
@@ -1798,30 +1903,30 @@ void materialOutput( FragInput twIn, Surface s, inout FragResult r ) {
 		let deepSun = eSunU * ( sigS * phR + albedoMS * sigT * INV_PI ) / kS;
 		let deepAmb = twSkyIrradiance() * PI * ( sigS * ( 1.0 / ( 4.0 * PI ) ) + albedoMS * sigT * INV_PI ) / kA;
 		var deepCol = deepSun + deepAmb;
-		if ( twDjkClip.wake.z > 0.5 && F > 0.02 ) {
+		if ( twDjkClip.wake.z > 0.5 && twDjkClip.reflection.y > 2.5 && twDjkClip.reflection.y < 3.5 ) {
+			deepCol = lerp( deepCol, _djkMapEnvironment( Rr ), mat.ssr );
+		} else if ( twDjkClip.wake.z > 0.5 && F > 0.02 ) {
 			var mirrorD = 0.0;
 			let mirror = _djkUnderMirror( pos, Rr, screenUV, mirrorD );
 			// the same light as above, only as far as what is mirrored, and that through as much water
 			let toHit = mirror.rgb * exp( - sigT * mirrorD )
 				+ deepSun * ( 1.0 - exp( - kS * mirrorD ) ) + deepAmb * ( 1.0 - exp( - kA * mirrorD ) );
-			deepCol = lerp( deepCol, toHit, mirror.a );
+			deepCol = lerp( deepCol, toHit, mirror.a * mat.ssr );
 		}
 
 		// objects above the water seen through Snell's window (from the viewport)
 		var objUV = screenUV;
 		var sceneDepthC = _waterSceneDepthAt( screenUV );
-		// DinurdoJK: r_tidewaterDistortion. The waves bend them as the lakes' do (lake.slang
+		// DinurdoJK: the waves bend them as the lakes' do (lake.slang
 		// source_water_beneath): shifted by the slope, unless something under water is seen there.
 		// 0.3 is about the real bend of water into air; the lakes use the whole slope of much calmer water.
-		if ( twDjkClip.wake.w > 0.0 ) {
-			let tilt = ( mul( float4( Nup - float3( 0.0, 1.0, 0.0 ), 0.0 ), frame.view ) ).xy * ( twDjkClip.wake.w * 0.3 );
-			let shift = float2( tilt.x, - tilt.y ) / ( 1.0 + length( tilt ) * 5.0 );
-			let at = clamp( screenUV + shift, (float2)(0.0005), (float2)(0.9995) );
-			let d = _waterSceneDepthAt( at );
-			if ( isSky( d ) || ( posV.z + viewDepth( d ) > 0.0 && worldFromDepth( at, d ).y > pos.y ) ) {
-				objUV = at;
-				sceneDepthC = d;
-			}
+		let tilt = ( mul( float4( Nup - float3( 0.0, 1.0, 0.0 ), 0.0 ), frame.view ) ).xy * 0.3;
+		let shift = float2( tilt.x, - tilt.y ) / ( 1.0 + length( tilt ) * 5.0 );
+		let at = clamp( screenUV + shift, (float2)(0.0005), (float2)(0.9995) );
+		let d = _waterSceneDepthAt( at );
+		if ( isSky( d ) || ( posV.z + viewDepth( d ) > 0.0 && worldFromDepth( at, d ).y > pos.y ) ) {
+			objUV = at;
+			sceneDepthC = d;
 		}
 		let sceneZ = - viewDepth( sceneDepthC );
 		let hasObj = posV.z - sceneZ > 0.0 && sceneZ > - frame.twFar * 0.9;
@@ -1929,6 +2034,9 @@ struct FragOut {
 };
 
 [shader("fragment")] FragOut fs( VSOut vs, bool front : SV_IsFrontFace ) {
+#if TW_ROOM_LIGHT
+	twRoomAt( vs.worldPos );
+#endif
 	let twIn = fragInput( vs, front );
 	var s = surfaceOf( twIn );
 	s.normal = normalize( s.normal );

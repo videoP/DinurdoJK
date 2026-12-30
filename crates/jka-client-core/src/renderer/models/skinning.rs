@@ -364,6 +364,7 @@ impl DynamicModelRenderer {
                         // the MD3 pipelines, which have no Source material path,
                         // so this surface only needs its colour map here.
                         None,
+                        None,
                     )
                 })
                 .flatten();

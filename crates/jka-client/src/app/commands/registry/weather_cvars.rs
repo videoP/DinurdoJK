@@ -887,7 +887,7 @@ app_cvars! {
 
     APP_R_DUSTDENSITY {
         runtime: CvarDef::new("r_dustDensity", "1", "0..4",
-            "How thick the blowing dust (smoke sprites) of snow and sand weather is. 0 is off, 1 is TaystJK's fog weather.",
+            "How thick the blowing dust (smoke sprites) of snow and sand weather is. 0 is off, 1 is OpenJK's fog weather.",
             CvarType::Float { min: 0.0, max: crate::ui::SmokeDustLook::DENSITY_MAX }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Float(app.video.smoke_dust.density),
             |app, value| {
@@ -1083,6 +1083,50 @@ app_cvars! {
         implementations: []
     }
 
+    APP_R_RAINWEATHERLIGHT {
+        runtime: CvarDef::new("r_rainWeatherLight", "1", "0|1", "Rain clouds dim the map's sun with the rain amount and turn its sky and sky light grey. Rooms the sky does not reach keep the map's light. 0 keeps the map's light and sky.",
+            CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(bool_value(app.video.rain_weather_light)),
+            |app, value| {
+                app.video.rain_weather_light = App::parse_cvar_bool("r_rainWeatherLight", &value.to_string())?;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            settings.rain_weather_light = parse_bool(value).unwrap_or(settings.rain_weather_light);
+        }), archive: Some((87, |state| u8::from(state.video.rain_weather_light).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_RAINLIGHTGRID {
+        runtime: CvarDef::new("r_rainLightGrid", "1", "0|1", "Drops and splashes take the map's light around them: bright under lamps, dark in the dark. 0 lights all rain alike.",
+            CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(bool_value(app.video.rain_light_grid)),
+            |app, value| {
+                app.video.rain_light_grid = App::parse_cvar_bool("r_rainLightGrid", &value.to_string())?;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            settings.rain_light_grid = parse_bool(value).unwrap_or(settings.rain_light_grid);
+        }), archive: Some((87, |state| u8::from(state.video.rain_light_grid).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_RAINSTREAKS {
+        runtime: CvarDef::new("r_rainStreaks", "1", "0..2", "Length of the reflection streaks on wet ground. 0 off. Needs r_reflectionQuality medium or higher and r_puddleQuality high.",
+            CvarType::Float { min: 0.0, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.rain_streaks),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.rain_streaks = value.clamp(0.0, 2.0);
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.rain_streaks = v.clamp(0.0, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.rain_streaks))), ..CvarBinding::NONE },
+        implementations: []
+    }
+
     APP_R_RAINFOG {
         runtime: CvarDef::new("r_rainFog", "1", "0..4", "In light, regular or heavy rain, replace map fog with outdoor volumetric fog. 0 keeps the map's fog, higher is thicker. r_drawfog and r_fogStrength are not used.",
             CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
@@ -1125,6 +1169,274 @@ app_cvars! {
         config: CvarBinding { load_video: Some(|settings, _, value, _| {
             settings.acid_rain_fumes = parse_bool(value).unwrap_or(settings.acid_rain_fumes);
         }), archive: Some((87, |state| u8::from(state.video.acid_rain_fumes).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+
+    APP_R_TORNADO {
+        runtime: CvarDef::new("r_tornado", "1", "0..2", "The tornado of a map with a misc_sailing_waterspout: 0 off, 1 fast (its cloud and light are baked a few times a second and turned in between), 2 full (all worked out on every frame). A server's wind and its sound stay when off.",
+            CvarType::Int { min: 0, max: 2 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Int(i32::from(app.video.tornado)),
+            |app, value| {
+                let CvarValue::Int(value) = value else { unreachable!() };
+                app.video.tornado = value.clamp(0, 2) as u8;
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Ok(v) = value.trim().parse::<u8>() { settings.tornado = v.min(2); }
+        }), archive: Some((87, |state| state.video.tornado.to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOWIDTH {
+        runtime: CvarDef::new("r_tornadoWidth", "1", "0.25..3", "The tornado's shape: width of the whole column.",
+            CvarType::Float { min: 0.25, max: 3.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.width),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.width = value.clamp(0.25, 3.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.width = v.clamp(0.25, 3.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.width))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOHEIGHT {
+        runtime: CvarDef::new("r_tornadoHeight", "1", "0.5..2.5", "The tornado's shape: height of its cloud above the foot.",
+            CvarType::Float { min: 0.5, max: 2.5 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.height),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.height = value.clamp(0.5, 2.5);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.height = v.clamp(0.5, 2.5); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.height))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOTAPER {
+        runtime: CvarDef::new("r_tornadoTaper", "0.75", "0..1", "The tornado's shape: how much narrower the foot is than the top.",
+            CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.taper),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.taper = value.clamp(0.0, 1.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.taper = v.clamp(0.0, 1.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.taper))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOFLARE {
+        runtime: CvarDef::new("r_tornadoFlare", "1", "0..3", "The tornado's shape: how far it opens where it meets the cloud.",
+            CvarType::Float { min: 0.0, max: 3.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.flare),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.flare = value.clamp(0.0, 3.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.flare = v.clamp(0.0, 3.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.flare))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOFADE {
+        runtime: CvarDef::new("r_tornadoFade", "0.5", "0..1", "The tornado's shape: how gradually its cloud ends in the sky.",
+            CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.fade),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.fade = value.clamp(0.0, 1.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.fade = v.clamp(0.0, 1.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.fade))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOCLOUD {
+        runtime: CvarDef::new("r_tornadoCloud", "1", "0.25..2.5", "The tornado's shape: spread of the turning cloud around its top.",
+            CvarType::Float { min: 0.25, max: 2.5 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.cloud),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.cloud = value.clamp(0.25, 2.5);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.cloud = v.clamp(0.25, 2.5); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.cloud))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOBEND {
+        runtime: CvarDef::new("r_tornadoBend", "1", "0..4", "The tornado's shape: how far it winds from side to side.",
+            CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.bend),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.bend = value.clamp(0.0, 4.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.bend = v.clamp(0.0, 4.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.bend))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOBENDLENGTH {
+        runtime: CvarDef::new("r_tornadoBendLength", "1", "0.4..2.5", "The tornado's shape: how long those bends are.",
+            CvarType::Float { min: 0.4, max: 2.5 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.bend_length),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.bend_length = value.clamp(0.4, 2.5);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.bend_length = v.clamp(0.4, 2.5); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.bend_length))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOWANDER {
+        runtime: CvarDef::new("r_tornadoWander", "1", "0..3", "The tornado's shape: how far its top drifts about.",
+            CvarType::Float { min: 0.0, max: 3.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.wander),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.wander = value.clamp(0.0, 3.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.wander = v.clamp(0.0, 3.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.wander))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOBULGE {
+        runtime: CvarDef::new("r_tornadoBulge", "1", "0..3", "The tornado's shape: bulges that travel up it.",
+            CvarType::Float { min: 0.0, max: 3.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.bulge),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.bulge = value.clamp(0.0, 3.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.bulge = v.clamp(0.0, 3.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.bulge))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADODUST {
+        runtime: CvarDef::new("r_tornadoDust", "1", "0..2", "The tornado's shape: dust or spray around its foot.",
+            CvarType::Float { min: 0.0, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.dust),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.dust = value.clamp(0.0, 2.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.dust = v.clamp(0.0, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.dust))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_TORNADOSPEED {
+        runtime: CvarDef::new("r_tornadoSpeed", "1", "0.25..2", "The tornado's shape: how fast it turns and moves.",
+            CvarType::Float { min: 0.25, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.tornado_look.speed),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.tornado_look.speed = value.clamp(0.25, 2.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.tornado_look.speed = v.clamp(0.25, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.tornado_look.speed))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_THUNDERSTORM {
+        runtime: CvarDef::new("r_thunderstorm", "0", "0|1", "Lightning and thunder while any rain falls.",
+            CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::String(bool_value(app.video.thunderstorm)),
+            |app, value| {
+                app.video.thunderstorm = App::parse_cvar_bool("r_thunderstorm", &value.to_string())?;
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            settings.thunderstorm = parse_bool(value).unwrap_or(settings.thunderstorm);
+        }), archive: Some((87, |state| u8::from(state.video.thunderstorm).to_string())), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_LIGHTNINGRATE {
+        runtime: CvarDef::new("r_lightningRate", "1", "0..4", "How often r_thunderstorm strikes. 1 is about every 3.5 seconds, 2 twice as often.",
+            CvarType::Float { min: 0.0, max: 4.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.lightning_rate),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.lightning_rate = value.clamp(0.0, 4.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.lightning_rate = v.clamp(0.0, 4.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.lightning_rate))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_LIGHTNINGDISTANCE {
+        runtime: CvarDef::new("r_lightningDistance", "0.35", "0.1..1", "How far off r_thunderstorm strikes. 0.35 is about 1 to 5 km, 1 is 2.5 to 14 km. Thunder follows at the speed of sound.",
+            CvarType::Float { min: 0.1, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.lightning_distance),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.lightning_distance = value.clamp(0.1, 1.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.lightning_distance = v.clamp(0.1, 1.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.lightning_distance))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_R_LIGHTNINGFLASH {
+        runtime: CvarDef::new("r_lightningFlash", "1", "0..2", "Brightness of the light r_thunderstorm throws on the map and the clouds. 0 leaves only the bolts.",
+            CvarType::Float { min: 0.0, max: 2.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.lightning_flash),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.lightning_flash = value.clamp(0.0, 2.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.lightning_flash = v.clamp(0.0, 2.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.lightning_flash))), ..CvarBinding::NONE },
+        implementations: []
+    }
+    APP_S_THUNDERVOLUME {
+        runtime: CvarDef::new("s_thunderVolume", "1", "0..1", "Level of the thunder of r_thunderstorm, scaled by s_volume. 0 silences it.",
+            CvarType::Float { min: 0.0, max: 1.0 }, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Float(app.video.thunder_volume),
+            |app, value| {
+                let value = value.to_string().parse::<f32>().map_err(|_| "Expected a number".to_owned())?;
+                if !value.is_finite() { return Err("Expected a number".into()); }
+                app.video.thunder_volume = value.clamp(0.0, 1.0);
+                app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding { load_video: Some(|settings, _, value, _| {
+            if let Some(v) = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()) { settings.thunder_volume = v.clamp(0.0, 1.0); }
+        }), archive: Some((87, |state| format!("{:.3}", state.video.thunder_volume))), ..CvarBinding::NONE },
         implementations: []
     }
 
@@ -1789,7 +2101,7 @@ app_cvars! {
                 "r_windVisuals",
                 "",
                 "0..1",
-                "Strength of procedural airborne dust and gust wisps driven by the shared atmospheric wind.",
+                "Amount of what the wind carries: airborne dust, gust wisps, flying blades of Fluid Ninja and Hybrid grass, and sand, dirt, gravel and leaves off the ground. 0 is off.",
                 CvarType::String,
                 CvarFlags::ARCHIVE,
                 LatchScope::None,

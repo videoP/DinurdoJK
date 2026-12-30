@@ -16,6 +16,7 @@ struct RainRenderUniform {
     float4 splash_light; // direction toward sun, strength
     float4 ponlai; // amount, pixel angle, units per metre, reserved
     float4 veil;   // direction toward incoming drops, time
+    float4 grid;   // light grid on, its scale, encoded light values, weather light sky color (rgb8, 0 = off)
 
 };
 
@@ -23,6 +24,16 @@ struct RainRenderUniform {
 [[vk::binding(0, 1)]] StructuredBuffer<RainParticle> particles;
 [[vk::binding(1, 1)]] ConstantBuffer<RainRenderUniform> rain;
 [[vk::binding(2, 1)]] StructuredBuffer<uint> visible;
+// The map's light grid (upload_static_light_grid): six light directions per cell, and which cells are lit.
+struct LightVolume {
+    float4 from_world[4]; // columns
+    float4 falloff_intensity;
+    float4 enabled;
+};
+[[vk::binding(3, 1)]] Texture3D<float4> light_volume;
+[[vk::binding(4, 1)]] Texture3D<float4> light_cells;
+[[vk::binding(5, 1)]] SamplerState light_sampler;
+[[vk::binding(6, 1)]] ConstantBuffer<LightVolume> light_volume_info;
 
 struct DropOut {
     float4 position : SV_Position;
@@ -30,6 +41,7 @@ struct DropOut {
     [[vk::location(1)]] float along : TEXCOORD1;
     [[vk::location(2)]] float opacity : TEXCOORD2;
     [[vk::location(3)]] float3 radiance : TEXCOORD3;
+    [[vk::location(4)]] float3 veil_light : TEXCOORD4;
 
 };
 

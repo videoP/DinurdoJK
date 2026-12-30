@@ -27,7 +27,7 @@ fn placement(section:VideoSection,label:&str,cvar:&str)->Placement {
     match section {
         Sun if label != "Sky mode" => Timeline(Track::Sky),
         Display if matches!(key.as_str(),"r_backend"|"r_gpuadapter"|"r_fullscreen"|"r_mode"|"r_swapinterval"|"r_maxframelatency")=>Skip,
-        Clouds if label=="Cloud coverage" || matches!(key.as_str(),"r_cloudcoverage"|"r_ponlaicloudcover")=>Timeline(Track::Sky),
+        EnvironmentQuality if label=="Cloud coverage" || matches!(key.as_str(),"r_cloudcoverage"|"r_ponlaicloudcover")=>Timeline(Track::Sky),
         Lighting if matches!(key.as_str(),"r_relightambient"|"r_sunlighting"|"r_sunshadowstrength")=>Timeline(Track::Lighting),
         Water|BlueWater if matches!(label,"Wave height"|"Swell direction"|"Peak wavelength (m)"|"Choppiness"|"Foam gain"|"Spectrum wind speed")=>Timeline(Track::Ocean),
         Color if key.starts_with("r_color") || matches!(key.as_str(),"r_gamma"|"r_tonemap"|"r_autoexposure")=>Timeline(Track::Grade),

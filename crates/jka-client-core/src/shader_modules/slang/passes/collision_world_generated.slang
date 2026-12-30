@@ -51,6 +51,17 @@ TexturedVertexOut output = (TexturedVertexOut)0;
 }
 
 
+// Shitter-prepared map: `uv` is the grid UV baked at map load (scene::geometry::bake_grid_uvs).
+[shader("vertex")]
+TexturedVertexOut vs_baked([[vk::location(0)]] float3 position : TEXCOORD0, [[vk::location(1)]] float3 normal : TEXCOORD1, [[vk::location(2)]] float2 uv : TEXCOORD2) {
+TexturedVertexOut output = (TexturedVertexOut)0;
+    output.position = mul(float4(position, 1.0), camera.view_proj);
+    output.shade = 0.16 + 0.20 * abs(normal.y) + 0.06 * abs(normal.z);
+    output.uv = uv;
+    return output;
+}
+
+
 [shader("vertex")]
 TexturedVertexOut vs_precomputed([[vk::location(0)]] float3 position : TEXCOORD0, [[vk::location(1)]] float shade : TEXCOORD1, [[vk::location(2)]] float2 uv : TEXCOORD2) {
 TexturedVertexOut output = (TexturedVertexOut)0;

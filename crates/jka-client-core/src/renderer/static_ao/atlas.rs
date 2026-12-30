@@ -607,8 +607,12 @@ fn bake_atlas_tile_group(
     Some((occlusion, traced))
 }
 
-fn strength_occlusion(raw: &[u8], strength: f32) -> Vec<u8> {
-    raw.iter().map(|&v| (f32::from(v) * strength + 0.5) as u8).collect()
+/// How much of the traced occlusion darkens the map: as dark overall as the realtime AO
+/// (r_ambientOcclusion 6), measured over 16 views of three maps.
+const STATIC_AO_STRENGTH: f32 = 0.5;
+
+fn strength_occlusion(raw: &[u8]) -> Vec<u8> {
+    raw.iter().map(|&v| (f32::from(v) * STATIC_AO_STRENGTH + 0.5) as u8).collect()
 }
 
 /// Progressive, resumable atlas bake; see `run_static_ao_worker` for the
@@ -624,7 +628,6 @@ pub(in crate::renderer) fn run_static_ao_atlas_worker(
     let started = Instant::now();
     let _ = progress.send((1, 100));
     let layout = build_atlas_layout(&source, key.texel.max(1) as f32)?;
-    let strength = (key.strength as f32 / 100.0).clamp(0.0, 1.0);
     let (tiles_x, tiles_y) = layout.tiles();
     rverbose!(
         1,
@@ -669,20 +672,18 @@ pub(in crate::renderer) fn run_static_ao_atlas_worker(
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     };
     let tile_rect = |tx: u32, ty: u32| [tx * ATLAS_TILE, ty * ATLAS_TILE, ATLAS_TILE, ATLAS_TILE];
-    if strength > 0.0 {
-        for (&(tx, ty), bytes) in cache.pages[0].stored_tiles() {
-            let _ = updates.send(StaticAoWorkerUpdate::AtlasTile {
-                key,
-                rect: tile_rect(tx, ty),
-                occlusion: strength_occlusion(bytes, strength),
-                fade: false,
-            });
-        }
+    for (&(tx, ty), bytes) in cache.pages[0].stored_tiles() {
+        let _ = updates.send(StaticAoWorkerUpdate::AtlasTile {
+            key,
+            rect: tile_rect(tx, ty),
+            occlusion: strength_occlusion(bytes),
+            fade: false,
+        });
     }
     let _ = progress.send((10, 100));
     let vertex_strength = |raw: &[u8]| -> Vec<u8> {
         raw.iter()
-            .map(|&v| (((1.0 - strength * (1.0 - f32::from(v) / 255.0)).clamp(0.0, 1.0)) * 255.0 + 0.5) as u8)
+            .map(|&v| ((1.0 - STATIC_AO_STRENGTH * (1.0 - f32::from(v) / 255.0)) * 255.0 + 0.5) as u8)
             .collect()
     };
     if cache.complete {
@@ -778,11 +779,11 @@ pub(in crate::renderer) fn run_static_ao_atlas_worker(
             }
             None => vec![0; (ATLAS_TILE * ATLAS_TILE) as usize],
         };
-        if strength > 0.0 && occlusion.iter().any(|&v| v != 0) {
+        if occlusion.iter().any(|&v| v != 0) {
             let _ = updates.send(StaticAoWorkerUpdate::AtlasTile {
                 key,
                 rect: tile_rect(tx, ty),
-                occlusion: strength_occlusion(&occlusion, strength),
+                occlusion: strength_occlusion(&occlusion),
                 fade: true,
             });
         }

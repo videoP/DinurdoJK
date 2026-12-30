@@ -36,6 +36,7 @@ impl SkyBake{
     pub(super) fn irradiance_texture(&self)->&wgpu::Texture{&self.irradiance._texture}
     /// The environment's source as the last `encode` stored it (radiance x 2^panoramaStops).
     pub(super) fn environment_texture(&self)->&wgpu::Texture{&self.source._texture}
+    pub(super) fn environment_view(&self)->&wgpu::TextureView{&self.source.view}
     /// The seen panorama as the last `encode` stored it (the same store as the source).
     pub(super) fn seen_texture(&self)->&wgpu::Texture{&self.seen._texture}
     /// Borrow completed outputs without dispatching the bake again.

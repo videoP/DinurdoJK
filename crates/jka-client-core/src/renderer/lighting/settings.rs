@@ -261,18 +261,24 @@ impl Renderer {
             &forward.view, &forward.sampler, &forward.uniform);
     }
 
-    /// Reflected water light compiled into the world shaders
-    /// (water_caustics.slang): r_waterReflectedLight on, the Slang route without
+    /// r_waterCaustics for the beds of stock water, lakes and rivers. Tidewater's receivers have it in their own
+    /// caustics, Hybrid has Blue Water's.
+    pub(in crate::renderer) fn shared_bed_caustics(&self) -> f32 {
+        if self.ocean_enabled && matches!(self.ocean_settings.backend, 2 | 4) { 0.0 } else { self.ocean_settings.caustics }
+    }
+
+    /// The map water's light compiled into the world shaders (water_caustics.slang):
+    /// r_waterReflectedLight or r_waterCaustics on, the Slang route without
     /// hardware RT (the RT receivers use the stub), and a map with water.
     /// Settings- and map-derived only; sunset is a uniform gate, not a variant.
     pub(in crate::renderer) fn water_caustics_active(&self) -> bool {
-        self.ocean_settings.reflected_light > 0.0
+        (self.ocean_settings.reflected_light > 0.0 || self.shared_bed_caustics() > 0.0)
             && !self.hardware_rt_requested() && self.shadow_resources.water_caustics.has_field()
     }
 
     /// Per frame: shares the binding with the models and writes the uniform from
     /// the relit celestial light (sun or moon), or the map's authored sun with
-    /// Relighting off. A map without an authored sun has no sunlight to reflect.
+    /// Relighting off. Without a sun the water has the light above it (water_caustics.rs).
     pub(in crate::renderer) fn sync_water_caustics(&mut self) {
         let world_active = self.world.as_ref().is_some_and(|w| w.active_pipeline_variant.water_caustics);
         let wanted = world_active || self.water_caustics_active();
@@ -282,20 +288,21 @@ impl Renderer {
                 .and_then(crate::ocean::OceanGpu::tidewater_lighting)
                 .map(|lighting| (lighting.caustics_fine.clone(), lighting.caustics_broad.clone(), lighting.generation()));
             let tidewater = tidewater.as_ref().map(|(fine, broad, generation)| (fine, broad, *generation));
-            if self.shadow_resources.water_caustics.select_source(&self.device, tidewater) {
+            if self.shadow_resources.water_caustics.select_source(&self.device, tidewater, self.ocean_settings.caustics_noise) {
                 self.rebuild_weather_surface_receiver_bind_group();
             }
         }
-        let light = wanted
+        let sunless = !self.sun_override && self.world.as_ref().is_none_or(|w| w.sun.is_none());
+        let light = (wanted && !sunless)
             .then(|| self.relit_celestial())
-            .filter(|_| self.sun_override || self.world.as_ref().is_some_and(|w| w.sun.is_some()))
             .filter(|light| light.intensity > 0.0)
             .map(|light| {
                 let scale = light.intensity / 255.0;
                 (light.direction, light.color.map(|c| c.max(0.0) * scale))
             });
         let (strength, reach) = (self.ocean_settings.reflected_light, self.ocean_settings.reflected_light_reach);
-        self.shadow_resources.water_caustics.write(&self.queue, light, strength, reach);
+        let bed = self.shared_bed_caustics();
+        self.shadow_resources.water_caustics.write(&self.queue, light, sunless, strength, reach, bed);
         let binding = &self.shadow_resources.water_caustics;
         self.dynamic_model_renderer.install_water_caustics(&self.device, binding);
     }
@@ -378,7 +385,7 @@ impl Renderer {
         let settings = PbrSettings {
             values: [
                 u32::from(self.pbr_enabled && PBR_PROFILE_MATERIALS),
-                u32::from(self.pbr_enabled && self.pom_enabled && PBR_PROFILE_PARALLAX_OCCLUSION),
+                (self.micro_shadows * 1000.0).round() as u32,
                 40,
                 self.world.as_ref().map_or(0, |world| world.pbr_baked_color_flags),
             ],
@@ -393,6 +400,13 @@ impl Renderer {
         };
         self.queue
             .write_buffer(&self.pbr_settings_buffer, 0, bytemuck::bytes_of(&settings));
+    }
+
+    /// `r_microShadows`: strength on PBR world surfaces and models. A uniform only, no pipeline change.
+    pub(in crate::renderer) fn set_micro_shadows(&mut self, strength: f32) {
+        self.micro_shadows = strength.clamp(0.0, 1.0);
+        self.write_material_enhancement_settings();
+        self.dynamic_model_renderer.set_micro_shadows(&self.queue, self.micro_shadows);
     }
 
     pub(in crate::renderer) fn set_pom_enabled(&mut self, enabled: bool) {

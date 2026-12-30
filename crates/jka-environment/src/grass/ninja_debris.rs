@@ -25,6 +25,8 @@ const ROOT_REFRESH_UNITS: f32 = 64.0;
 /// Blades are thin and grass-coloured; fewer go unnoticed over JKA's dark ground.
 const ATTEMPTS_PER_SQUARE_METRE: f32 = 12.0;
 const MAX_ATTEMPTS_PER_SECOND: f32 = 6000.0;
+/// `r_windVisuals` at which the rates above apply: its default.
+const REFERENCE_AMOUNT: f32 = 0.5;
 const JITTER_CM: f32 = 60.0;
 /// Host: air speed (cm/s) that lifts like the fluid's velocity 1. A blade's weight takes
 /// 1.5 to 1.8 of it, and the strongest gusts are 2.1 times the wind (`gd_wind`): nothing
@@ -75,6 +77,8 @@ pub(super) struct GrassDebris {
     roots_at: Option<Vec3>,
     root_count: u32,
     root_area: f32,
+    /// `r_windVisuals`, 0 = off.
+    amount: f32,
     pending: f32,
     tick: u32,
     /// Buffer the last tick wrote.
@@ -171,7 +175,7 @@ impl GrassDebris {
             sim_layout, buffers, counters, roots, params, args, lead, curl, wrap: wrap.clone(), clamp: clamp.clone(),
             sim_groups, args_group, material, particles,
             sim: Slot::Pending, draw: Slot::Pending,
-            roots_at: None, root_count: 0, root_area: 0.0,
+            roots_at: None, root_count: 0, root_area: 0.0, amount: 0.0,
             pending: 0.0, tick: 0, current: 0, ticked: false, queued: false, reset: true,
         })
     }
@@ -193,10 +197,17 @@ impl GrassDebris {
         self.roots_at = None;
     }
 
+    /// `r_windVisuals`. Off empties the pool: nothing is built, simulated or drawn.
+    pub(super) fn set_amount(&mut self, amount: f32) {
+        if amount <= 0.0 && self.amount > 0.0 { self.clear(); }
+        self.amount = amount;
+    }
+
     pub(super) fn ensure_pipelines(
         &mut self, jobs: &mut PipelineJobManager, device: &wgpu::Device,
         format: wgpu::TextureFormat, samples: u32, legacy_fog: bool,
     ) {
+        if self.amount <= 0.0 { return; }
         let (job_device, source) = (device.clone(), self.sim_source);
         let (sim_layout, args_layout) = (self.sim_pipeline_layout.clone(), self.args_pipeline_layout.clone());
         poll(&mut self.sim, jobs, PipelineJobKey::new("grass-debris-sim", 0, 0), "flying grass simulation", move ||
@@ -235,6 +246,7 @@ impl GrassDebris {
     pub(super) fn prepare(
         &mut self, queue: &wgpu::Queue, roots: DebrisRoots<'_>, window: [f32; 4], wind: ClumpWind, delta: f32,
     ) {
+        if self.amount <= 0.0 { return; }
         if !matches!((&self.sim, &self.draw), (Slot::Ready(_), Slot::Ready(_))) || !roots.follow.is_finite() { return; }
         if std::mem::take(&mut self.reset) { queue.write_buffer(&self.counters, 0, &[0u8; 32]); }
         self.pending = (self.pending + delta).min(MAX_TICK_SECONDS);
@@ -242,7 +254,7 @@ impl GrassDebris {
             let dt = std::mem::take(&mut self.pending);
             self.refresh_roots(queue, &roots);
             self.tick = self.tick.wrapping_add(1);
-            let attempts = (self.root_area * ATTEMPTS_PER_SQUARE_METRE).min(MAX_ATTEMPTS_PER_SECOND);
+            let attempts = (self.root_area * ATTEMPTS_PER_SQUARE_METRE).min(MAX_ATTEMPTS_PER_SECOND) * self.amount / REFERENCE_AMOUNT;
             let floats: [[f32; 4]; 4] = [
                 [dt, attempts, JITTER_CM, 0.0], window,
                 [wind.heading[0], wind.heading[1], wind.speed_cm, LIFT_SPEED],

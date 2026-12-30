@@ -73,18 +73,52 @@ pub(in crate::scene) fn append_world_flare_shadow_sources(
     (inferred, relocated)
 }
 
-/// True when `p` (JKA space) lies inside a solid brush of the world model.
-pub(in crate::scene) fn point_in_world_solid(bsp: &Bsp, p: [f32; 3]) -> bool {
+/// How far `flare_lamp_origin` searches for open space.
+const FLARE_EXIT_REACH: f32 = 64.0;
+
+/// Solid brushes of the world model.
+fn world_solid_brushes(bsp: &Bsp) -> Vec<usize> {
     const CONTENTS_SOLID: u32 = 0x0000_0001;
-    let Some(world) = bsp.models.first() else { return false; };
-    world.brushes.clone().any(|index| {
-        let Some(brush) = bsp.brushes.get(index) else { return false; };
-        if brush.sides.is_empty()
-            || bsp.shaders.get(brush.shader).is_none_or(|s| s.contents & CONTENTS_SOLID == 0)
-        {
-            return false;
-        }
-        brush.sides.clone().all(|side| {
+    let Some(world) = bsp.models.first() else { return Vec::new(); };
+    world.brushes.clone().filter(|&index| bsp.brushes.get(index).is_some_and(|brush| {
+        !brush.sides.is_empty()
+            && bsp.shaders.get(brush.shader).is_some_and(|s| s.contents & CONTENTS_SOLID != 0)
+    })).collect()
+}
+
+/// The `solids` that can hold a point `flare_lamp_origin` tests for `origin`.
+/// Drops a brush only when one of its planes has the whole search box outside,
+/// with a unit of slack for rounding.
+fn solids_near(bsp: &Bsp, solids: &[usize], origin: [f32; 3]) -> Vec<usize> {
+    solids.iter().copied().filter(|&index| {
+        !bsp.brushes[index].sides.clone().any(|side| {
+            bsp.brush_sides.get(side).and_then(|s| bsp.planes.get(s.plane)).is_none_or(|plane| {
+                let n = plane.normal;
+                n[0] * origin[0] + n[1] * origin[1] + n[2] * origin[2] - plane.distance
+                    - (n[0].abs() + n[1].abs() + n[2].abs()) * FLARE_EXIT_REACH > 1.0
+            })
+        })
+    }).collect()
+}
+
+/// `flare_lamp_origin` of every flare, keyed by the authored origin's bits.
+pub(in crate::scene) fn flare_lamp_origins(
+    bsp: &Bsp,
+    flares: &[crate::scene::WorldFlare],
+) -> std::collections::HashMap<[u32; 3], [f32; 3]> {
+    use rayon::prelude::*;
+    if flares.is_empty() { return Default::default(); }
+    let solids = world_solid_brushes(bsp);
+    flares.par_iter().map(|flare| {
+        crate::thread_activity::label_rayon_worker();
+        (flare.origin.map(f32::to_bits), flare_lamp_origin(bsp, &solids, flare.origin))
+    }).collect()
+}
+
+/// True when `p` (JKA space) lies inside one of `brushes`.
+fn point_in_brushes(bsp: &Bsp, brushes: &[usize], p: [f32; 3]) -> bool {
+    brushes.iter().any(|&index| {
+        bsp.brushes[index].sides.clone().all(|side| {
             bsp.brush_sides.get(side).and_then(|s| bsp.planes.get(s.plane)).is_some_and(|plane| {
                 plane.normal[0] * p[0] + plane.normal[1] * p[1] + plane.normal[2] * p[2]
                     - plane.distance <= 0.0
@@ -96,18 +130,19 @@ pub(in crate::scene) fn point_in_world_solid(bsp: &Bsp, p: [f32; 3]) -> bool {
 /// Cubemap origin for a world flare. Open-space origins are returned
 /// unchanged. Inside a solid brush, the nearest axial exit within 64 units
 /// (plus a 2 unit margin) is used; with no exit the authored origin is kept.
-pub(in crate::scene) fn flare_lamp_origin(bsp: &Bsp, origin: [f32; 3]) -> [f32; 3] {
-    if !point_in_world_solid(bsp, origin) {
+fn flare_lamp_origin(bsp: &Bsp, solids: &[usize], origin: [f32; 3]) -> [f32; 3] {
+    let near = solids_near(bsp, solids, origin);
+    if !point_in_brushes(bsp, &near, origin) {
         return origin;
     }
     let mut best: Option<(f32, [f32; 3])> = None;
     for axis in 0..3 {
         for sign in [-1.0_f32, 1.0] {
             let mut distance = 2.0_f32;
-            while distance <= 64.0 && best.is_none_or(|(d, _)| distance < d) {
+            while distance <= FLARE_EXIT_REACH && best.is_none_or(|(d, _)| distance < d) {
                 let mut candidate = origin;
                 candidate[axis] += sign * distance;
-                if !point_in_world_solid(bsp, candidate) {
+                if !point_in_brushes(bsp, &near, candidate) {
                     candidate[axis] += sign * 2.0;
                     best = Some((distance, candidate));
                     break;
@@ -488,6 +523,7 @@ pub(in crate::scene) fn prepare_static_light_grid(
             cells: classic_cells.into(),
             map_toward_sun: None,
             daylight: None,
+            open_space: jka_assets::bsp::OpenSpace::new(bsp).map(std::sync::Arc::new),
             relit: None,
         },
     }))
@@ -625,25 +661,48 @@ pub(in crate::scene) fn append_surface_light_triangle(
     );
 }
 
+/// What a surface's material says about the light it emits.
+#[derive(Clone, Copy)]
+pub(in crate::scene) struct SurfaceEmission {
+    surface_light: Option<materials::SurfaceLight>,
+    shader_light: Option<materials::ShaderLightPromotion>,
+    two_sided: bool,
+}
+
+impl From<&SurfaceMaterial> for SurfaceEmission {
+    fn from(material: &SurfaceMaterial) -> Self {
+        Self {
+            // A sky shader's q3map_surfacelight (e.g. ffa3 h_tatsky 145) is the
+            // compiler's sky fill: q3map2 already baked it into the original
+            // lightmap from the sky faces. Re-emitting it as a fixture would add a
+            // huge point light at the sky centroid and fill the runtime pool.
+            surface_light: material.surface_light.filter(|_| !material.sky),
+            shader_light: material.shader_light,
+            two_sided: material.cull == CullMode::None,
+        }
+    }
+}
+
+pub(in crate::scene) type SurfaceLights =
+    (Vec<DynamicLight>, SurfaceLightBuildStats, Vec<DynamicLight>, StaticLampPieces);
+
+/// Reads only the mesh and `emission` (per BSP shader), so it can run on a map
+/// worker while the loader goes on with the materials it was taken from.
 pub(in crate::scene) fn bsp_surface_lights(
     mesh: &jka_assets::bsp::Mesh,
-    materials: &[SurfaceMaterial],
-) -> (Vec<DynamicLight>, SurfaceLightBuildStats, Vec<DynamicLight>, StaticLampPieces) {
+    emission: &[SurfaceEmission],
+) -> SurfaceLights {
     let mut authored_candidates = Vec::new();
     let mut promoted_candidates = Vec::new();
     let mut static_promoted_candidates = Vec::new();
     let mut static_authored_candidates = Vec::new();
     for batch in &mesh.batches {
-        let Some(material) = materials.get(batch.shader) else {
+        let Some(&SurfaceEmission { surface_light, shader_light, two_sided }) =
+            emission.get(batch.shader)
+        else {
             continue;
         };
-        // A sky shader's q3map_surfacelight (e.g. ffa3 h_tatsky 145) is the
-        // compiler's sky fill: q3map2 already baked it into the original
-        // lightmap from the sky faces. Re-emitting it as a fixture would add a
-        // huge point light at the sky centroid and fill the runtime pool.
-        let surface_light = material.surface_light.filter(|_| !material.sky);
-        if surface_light.is_none() && material.shader_light.is_none() { continue; }
-        let two_sided = material.cull == CullMode::None;
+        if surface_light.is_none() && shader_light.is_none() { continue; }
         // A lamp is a connected fixture patch, not one cubemap per subdivided
         // triangle. Keep the original samples for the opt-in runtime/GI paths.
         let mut patches = Vec::new();
@@ -666,7 +725,7 @@ pub(in crate::scene) fn bsp_surface_lights(
                     two_sided,
                 );
             }
-            if let Some(promoted) = material.shader_light {
+            if let Some(promoted) = shader_light {
                 let overlap = if surface_light.is_some() {
                     materials::SHADER_LIGHT_AUTHORED_OVERLAP
                 } else {
@@ -695,7 +754,7 @@ pub(in crate::scene) fn bsp_surface_lights(
             append_emitting_patches(&mut static_authored_candidates, &patches,
                 authored.value, authored.color, authored.subdivide, two_sided, 0);
         }
-        if let Some(promoted) = material.shader_light.filter(|p| p.bake_reasons != 0) {
+        if let Some(promoted) = shader_light.filter(|p| p.bake_reasons != 0) {
             let overlap = if surface_light.is_some() { materials::SHADER_LIGHT_AUTHORED_OVERLAP } else { 0 };
             // Time-independent stages only, one static lamp per evidence part.
             for part in promoted.parts.iter().flatten().filter(|part| part.bake_value > 0.0) {

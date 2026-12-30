@@ -18,4 +18,6 @@ pub const ET_TEAM: i32 = 14;
 pub const ET_BODY: i32 = 15;
 pub const ET_TERRAIN: i32 = 16;
 pub const ET_FX: i32 = 17;
+/// jaPRO's `sailing` branch only, where ET_EVENTS is 19. Elsewhere 18 is an event entity without an event, never sent.
+pub const ET_WATERSPOUT: i32 = 18;
 pub const ET_EVENTS: i32 = 18;

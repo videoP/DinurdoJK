@@ -38,6 +38,7 @@ unsafe extern "C" {
     ) -> i32;
     pub fn jka_sailing_apply_ocean_state(index: i32, state: *const c_char) -> i32;
     pub fn jka_sailing_wave_height(x: f32, y: f32, time: i32, height: *mut f32) -> i32;
+    pub fn jka_sailing_set_waterspout(state: *const f32, seed: u32);
     pub fn jka_sailing_apply_weather_state(index: i32, state: *const c_char) -> i32;
     pub fn jka_sailing_sea(index: i32, params: *mut f32, waves: *mut f32, max_waves: i32) -> i32;
     #[cfg(test)]

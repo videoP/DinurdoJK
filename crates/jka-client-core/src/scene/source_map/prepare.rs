@@ -651,6 +651,7 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
     Ok(PreparedMap {
         river_plans: Arc::default(),
         river_promotion_mode: 0,
+        river_debug: Arc::default(),
         patch_draws: Vec::new(),
         inline_patch_draws: Vec::new(),
         coastal_bathymetry: None,
@@ -708,6 +709,7 @@ pub(in crate::scene) fn prepare_map_document_with_assets_options(
         reflection_probes: Vec::new(),
         grass_patches: Default::default(),
         grass_planting: None,
+        ground_debris: None,
         grass_local_fogs: vec![[0.0; 4]],
         surface_sprite_effects: Vec::new(),
         surface_sprite_bake: Default::default(),

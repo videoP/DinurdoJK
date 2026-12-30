@@ -1,7 +1,7 @@
 //! Authored reef fish and marine wildlife, with persistent BSP water habitats.
 use glam::{Mat4, Quat, Vec3};
 use std::sync::{Arc, mpsc};
-use crate::ocean::{OCEAN_UNITS_PER_METER as U, OceanSurface, upstream_coast::Source};
+use crate::ocean::{OCEAN_UNITS_PER_METER as U, OceanSurface, upstream_coast::{BedProgress, Source}};
 use super::ninja_blood::submerged_ink::InkClouds;
 use population::{DRIFT, Habitat, HabitatKey, MAX_FISH, Population};
 
@@ -21,7 +21,6 @@ struct Species {
 }
 mod acoustics;
 mod authored;
-mod decal;
 pub mod models;
 mod population;
 pub mod species;
@@ -41,6 +40,15 @@ pub struct FishClaim {
     /// Where a spear has just passed, in render units: takes the first fish in its way instead of calling one.
     /// `names` still applies; `point`, `reach` and `length` do not.
     pub strike: Option<[[f32; 3]; 2]>,
+    /// Who draws the fish once it is taken.
+    pub drawn_by: DrawnBy,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DrawnBy {
+    /// The fishing code. The fish is hidden here.
+    Claimant,
+    /// Still the school's renderer, at this point if one is given: the claimant has not got the fish or its model yet.
+    School(Option<[f32; 3]>),
 }
 pub use jka_render_core::draw::FishPick;
 /// The closest approach of segment `a`-`b` to segment `c`-`d`: how far along the first (0..1), and the distance.
@@ -68,7 +76,7 @@ pub(super) struct Life<'a> {
     pub claims: &'a [FishClaim],
     /// The way the sun shines under water; None without fish shadows.
     pub sunlight: Option<Vec3>,
-    /// The sun's part of the light at a point, for shadows laid over the scene (`decal.rs`); None in Tidewater,
+    /// The sun's part of the light at a point, for shadows laid over the scene (`life_shadows.rs`); None in Tidewater,
     /// whose receivers know it.
     pub sun_share: Option<&'a dyn Fn(Vec3) -> f32>,
 }
@@ -87,9 +95,23 @@ impl Gpu {
         Self{instances,capacity}
     }
 }
+type Bed=Arc<Vec<f32>>;
+/// The one habitat being built on a worker, and what it is built for.
+struct Pending {
+    source:Arc<Source>, key:HabitatKey, swell:f32, seed:u32,
+    progress:Arc<BedProgress>, started:std::time::Instant,
+    result:mpsc::Receiver<Result<(Bed,Vec<Population>),String>>,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {self.progress.cancelled.store(true,std::sync::atomic::Ordering::Relaxed);}
+}
 #[derive(Default)]
 pub(super) struct MarineFish {
-    source:Option<Arc<Source>>, pending:Option<(Arc<Source>,usize,mpsc::Receiver<Result<Vec<Population>,String>>)>,
+    source:Option<Arc<Source>>, pending:Option<Pending>,
+    /// Beds read from `source`, one per water surface: a new sea state or server only places the schools again.
+    beds:Vec<(HabitatKey,Bed)>,
+    /// Water surfaces of the drawn world, and whether fish are being shown at all.
+    pools:usize, active:bool,
     populations:Vec<Population>, failed:Vec<usize>,
     gpu:Option<Gpu>, draws:Vec<(usize,u32,u32)>, casters:Vec<(usize,Instance)>, shadow_draws:Vec<(usize,u32,u32)>, upload:Vec<Instance>,
     wire_enabled:bool, packs:[Reef;3], picmip:u32, seed:u32, frame:u32,
@@ -97,7 +119,6 @@ pub(super) struct MarineFish {
     swell:f32,
     sounds: acoustics::Sounds,
     ink: Option<Box<InkClouds>>,
-    decal: decal::ShadowDecal,
     /// Water plane of the nearest caster, and its distance.
     caster_plane: Option<(f32,f32)>,
     /// Fish out of their schools: claim, population, fish.
@@ -108,13 +129,34 @@ pub(super) struct MarineFish {
 enum Reef { #[default] Idle, Loading(mpsc::Receiver<Result<authored::Files,String>>), Ready(Box<authored::Authored>), Missing }
 impl MarineFish {
     pub(super) fn clear(&mut self) {
+        self.source=None; self.pending=None; self.beds.clear(); self.reseed();
+    }
+    /// Places the schools again, on the beds already read. Also for a new world: its water may be numbered differently.
+    pub(super) fn reseed(&mut self) {
         self.sounds=Default::default();
-        self.source=None; self.pending=None; self.populations.clear(); self.failed.clear(); self.taken.clear(); self.pause();
+        self.populations.clear(); self.failed.clear(); self.taken.clear(); self.pause();
+    }
+    /// The work still to be done before every school is shown, for the progress HUD; a total of 0 is unknown.
+    pub(super) fn hud_progress(&self)->Option<(&'static str,u32,u32)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.active {return None;}
+        if let Some(p)=&self.pending {
+            if self.beds.iter().any(|b|b.0==p.key) {return Some(("Placing schools",0,0));}
+            let (done,total)=(p.progress.done.load(Relaxed),p.progress.total.load(Relaxed));
+            if total==0 {return Some(("Reading map geometry",0,0));}
+            if done>=total && self.pools<=1 {return Some(("Placing schools",0,0));}
+            // The tiles of one surface are next to each other.
+            let mut slots:Vec<usize>=self.populations.iter().map(|p|p.habitat.key.slot).collect();slots.dedup();
+            let finished=(slots.len()+self.failed.len()) as u32;
+            return Some(("Measuring water depth",finished*100+done.min(total)*100/total,self.pools.max(1) as u32*100));
+        }
+        let loaded=self.packs.iter().filter(|r|matches!(r,Reef::Ready(_)|Reef::Missing)).count();
+        (loaded<self.packs.len()).then_some(("Loading fish models",loaded as u32,self.packs.len() as u32))
     }
     pub(super) fn pause(&mut self) {
+        self.active=false;
         self.draws.clear();
         self.shadow_draws.clear();
-        self.decal=Default::default();
         self.sounds.pending=None;
         if let Some(ink) = &mut self.ink { ink.clear(); }
     }
@@ -206,9 +248,10 @@ impl MarineFish {
     pub(super) fn prepare(&mut self, device:&wgpu::Device, queue:&wgpu::Queue, source:Option<&Arc<Source>>, surfaces:&[OceanSurface], eye:Vec3, vp:Mat4, height:u32, dt:f32, sun:crate::scene::DirectionalSun, format:wgpu::TextureFormat,samples:u32,wire:bool,density:f32,life:Life<'_>,assets:(&std::path::Path,Option<&std::path::Path>),receiver:&crate::renderer::lighting::shadow_resources::TidewaterReceiverBinding) {
         self.draws.clear();self.shadow_draws.clear();self.casters.clear();self.caster_plane=None;self.wire_enabled=wire;
         let Some(source)=source else{self.clear();return};
-        if life.seed.is_some_and(|seed|seed!=self.seed) {self.clear();self.seed=life.seed.unwrap_or(0);}
+        if life.seed.is_some_and(|seed|seed!=self.seed) {self.reseed();self.seed=life.seed.unwrap_or(0);}
         let same=self.source.as_ref().is_some_and(|s|Arc::ptr_eq(s,source));
         if !same {self.clear();self.source=Some(Arc::clone(source));}
+        self.active=true;
         // Where fish may spawn depends on the sea state: seed again when it changes. Quarter-metre steps.
         let swell=(crate::ocean::reef::Settings::surf_depth(life.wave_height)*4.0).ceil()/4.0;
         if swell!=self.swell {self.swell=swell;self.populations.clear();self.failed.clear();self.taken.clear();}
@@ -233,13 +276,24 @@ impl MarineFish {
             Reef::Ready(_)|Reef::Missing=>{}
         }
         }
-        let completed=self.pending.as_ref().and_then(|(_,_,rx)|match rx.try_recv(){Ok(v)=>Some(v),Err(mpsc::TryRecvError::Disconnected)=>Some(Err("worker disconnected".into())),Err(mpsc::TryRecvError::Empty)=>None});
+        self.pools=surfaces.len();
+        let completed=self.pending.as_ref().and_then(|p|match p.result.try_recv(){Ok(v)=>Some(v),Err(mpsc::TryRecvError::Disconnected)=>Some(Err("worker disconnected".into())),Err(mpsc::TryRecvError::Empty)=>None});
         if let Some(result)=completed {
-            let (src,slot,_)=self.pending.take().unwrap();
-            // A habitat seeded for an earlier sea state is dropped and requested again.
-            let stale=result.as_ref().is_ok_and(|tiles|tiles.first().is_some_and(|p|p.habitat.swell!=self.swell));
-            if Arc::ptr_eq(&src,source) && !stale {
-                match result {Ok(tiles)=>{eprintln!("Marine fish habitat {slot}: {} fish at 1x, {} at 4x, {} tiles",tiles.iter().map(|p|p.enabled_count(1.0)).sum::<usize>(),tiles.iter().map(|p|p.enabled_count(4.0)).sum::<usize>(),tiles.len());self.populations.extend(tiles);},Err(e)=>{self.failed.push(slot);eprintln!("Marine fish habitat unavailable: {e}");}}
+            let p=self.pending.take().unwrap();let slot=p.key.slot;
+            // A result for a world that has since been replaced says nothing about this one.
+            let current=surfaces.get(slot).and_then(|s|HabitatKey::new(slot,s))==Some(p.key);
+            if Arc::ptr_eq(&p.source,source) && current {
+                match result {
+                    Ok((bed,tiles))=>{
+                        if !self.beds.iter().any(|b|b.0==p.key) {self.beds.push((p.key,bed));}
+                        // Schools seeded for an earlier sea state or server are placed again on the same bed.
+                        if p.swell==self.swell && p.seed==self.seed {
+                            eprintln!("Marine fish habitat {slot}: {} fish at 1x, {} at 4x, {} tiles, {:.0} ms",tiles.iter().map(|p|p.enabled_count(1.0)).sum::<usize>(),tiles.iter().map(|p|p.enabled_count(4.0)).sum::<usize>(),tiles.len(),p.started.elapsed().as_secs_f64()*1000.0);
+                            self.populations.extend(tiles);
+                        }
+                    }
+                    Err(e)=>{self.failed.push(slot);eprintln!("Marine fish habitat unavailable: {e}");}
+                }
             }
         }
         // Load each authored surface once in the background, nearest first. Never discard a population
@@ -254,9 +308,15 @@ impl MarineFish {
             if let Some((slot,s,_))=nearest {
                 if let Some(key)=HabitatKey::new(slot,s) {
                     let src=Arc::clone(source);let (tx,rx)=mpsc::channel();let seed=self.seed;let swell=self.swell;
+                    let known=self.beds.iter().find(|b|b.0==key).map(|b|Arc::clone(&b.1));
+                    let progress=Arc::new(BedProgress::default());let report=Arc::clone(&progress);
                     match std::thread::Builder::new().name("marine-fish-habitat".into()).spawn(move||{
-                        let result=src.marine_fish_bed(slot,key.plane,key.origin,key.size,key.cell).map(|bed|Population::tiles(Habitat{key,bed,swell},seed));let _=tx.send(result);
-                    }) {Ok(_)=>self.pending=Some((Arc::clone(source),slot,rx)),Err(e)=>{self.failed.push(slot);eprintln!("Marine fish habitat worker: {e}");}}
+                        let bed=match known {Some(bed)=>Ok(bed),None=>src.marine_fish_bed(slot,key.plane,key.origin,key.size,key.cell,&report).map(Arc::new)};
+                        let _=tx.send(bed.map(|bed|{let tiles=Population::tiles(Habitat{key,bed:Arc::clone(&bed),swell},seed);(bed,tiles)}));
+                    }) {
+                        Ok(_)=>self.pending=Some(Pending{source:Arc::clone(source),key,swell,seed,progress,started:std::time::Instant::now(),result:rx}),
+                        Err(e)=>{self.failed.push(slot);eprintln!("Marine fish habitat worker: {e}");}
+                    }
                 }else{self.failed.push(slot);}
             }
         }
@@ -281,8 +341,13 @@ impl MarineFish {
             let mut sun_share=None;
             p.groups[gi].seen=self.frame;
             for i in p.groups[gi].first..p.groups[gi].end {
-            let (base,at,escape)=p.advance(gi,i,s,dt,life.scare,fresh);
-            if self.taken.iter().any(|t|(t.1,t.2)==(pi,i)) {p.fish[i].shown=0.0;continue;}
+            let (base,mut at,escape)=p.advance(gi,i,s,dt,life.scare,fresh);
+            if let Some(t)=self.taken.iter().find(|t|(t.1,t.2)==(pi,i)) {
+                match life.claims.iter().find(|c|c.id==t.0).map(|c|c.drawn_by) {
+                    Some(DrawnBy::School(point))=>if let Some(point)=point {at=Vec3::from_array(point);},
+                    _=>{p.fish[i].shown=0.0;continue;}
+                }
+            }
             p.fish[i].shown=(p.fish[i].shown+dt*0.5).min(1.0);
             let length=p.fish[i].length;
             let dist=at.distance(eye);if dist>(45.0+length)*U{continue;}
@@ -384,6 +449,12 @@ impl MarineFish {
         }
     }
     pub(super) fn casts_shadows(&self)->bool {!self.shadow_draws.is_empty()}
+    /// Where the shadows laid over the scene lie, and their water plane. After `prepare`; `to_sun`: above the water.
+    pub(super) fn decal_window(&self,to_sun:Vec3,eye:Vec3,forward:Vec3)->Option<(crate::ocean::FishShadowWindow,f32)> {
+        let (plane,_)=self.caster_plane.filter(|_|self.casts_shadows())?;
+        let eye=(eye-Vec3::Y*plane)/crate::ocean::OCEAN_UNITS_PER_METER;
+        Some((crate::ocean::FishShadowWindow::new(to_sun.to_array(),eye.to_array(),forward)?,plane))
+    }
     /// `plane`: the water's height in map units.
     pub(super) fn prepare_shadows(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,window:&crate::ocean::FishShadowWindow,plane:f32,format:wgpu::TextureFormat) {
         let frame=Frame{vp:[[0.0;4];4],eye:window.at,sun:[window.slope[0],window.slope[1],plane,0.0],light:[0.0;4]};

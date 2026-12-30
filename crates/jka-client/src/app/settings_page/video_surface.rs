@@ -1,4 +1,4 @@
-//! Setup > Video > Surface interaction, natively: footprints, foliage wind
+//! Setup > Video > Surface interaction, natively: footprints,
 //! grass, slime and (from `video_lava.rs`) lava.
 use super::video::{act, VideoId};
 use super::{Rows, Value};
@@ -21,10 +21,6 @@ impl App {
         let d = VideoSettings::default();
         rows.section("Surface interaction");
         self.footprint_row(rows, &d);
-        rows.cvar_switch("Foliage wind",
-            "Plants sway in the weather wind. Tree leaves, plants and grass cards; applies immediately. Procedural Godot grass keeps its own wind animation.",
-            "r_foliageWind", v.foliage_wind);
-        rows.preset_key(R::FoliageWind);
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 let sprites = k != 0;
                 if sprites != app.video.surface_sprites {

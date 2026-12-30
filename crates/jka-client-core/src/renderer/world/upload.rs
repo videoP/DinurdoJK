@@ -9,15 +9,14 @@ use crate::renderer::{
     material_specialization_eligible, material_specialization_jobs, world_base_fragment_entry,
     MaterialFragmentKey, gpu_point_lights, inspector_texture_meta,
     instantiate_portal_draw_plans, is_upward_water_face, legacy_dlight_runs_for_batch, packed_face_plane, authored_face_runs,
-    make_cull_record, material_uniform, ocean_surface_key, rt_alpha_mask_source_from_gpu_vertices, rt_glass_source_from_gpu_vertices,
+    make_cull_record, material_uniform, rt_alpha_mask_source_from_gpu_vertices, rt_glass_source_from_gpu_vertices,
     same_draw_state, scene, world_blend_probe_bucket, upload_reflection_probes, upload_static_light_grid,
     upload_texture_picmip, upload_voxel_probe_gi,
-    visible_batches_by_cluster, sky_reachability_by_cluster, water_surface_extent, weather, Arc, Auto4CollapseCache,
+    visible_batches_by_cluster, sky_reachability_by_cluster, weather, Arc, Auto4CollapseCache,
     Auto4CollapseWorker, Auto4GeometryState, Auto4Instance, BTreeMap, BTreeSet, BlendMode,
     DrawBatch, DrawClass, DrawIndexedIndirectArgs, GpuCullRecord, GpuImage, GpuPointLight,
-    GpuVertex, GrassRenderer, HashMap, IndexedGeometryBuilder, InlineModelGpu, InspectorVertex,
+    GpuVertex, GrassRenderer, HashMap, IndexedGeometryBuilder, InlineModelGpu, 
     Instant, MaterialUniform, PreparedMap, PreparedPortalPlanBatchRef, RtAlphaMaskSource,
-    OceanPromotionDecision,
     StaticAoWorldSource, SurfaceSpriteEffectGpu, SurfaceSpriteEffectRenderer,
     texture_compression, TextureData, UniformArena, UniformSlot, WorldBatch, WorldGpu,
     WorldPipelineCompilePlan, WorldPipelineReuseCatalog, WorldShaderVariantKey,
@@ -25,6 +24,7 @@ use crate::renderer::{
     LOCAL_SHADOW_CACHE_SLOTS, MAX_CLUSTER_LIGHTS, MAX_DYNAMIC_LIGHTS, MAX_LOCAL_SHADOW_LIGHTS,
     PLANAR_REFLECTION_SLOTS,
 };
+use super::ocean_pools::{pvs_footprints, under_sea, OceanPools, RainPlanes};
 use bytemuck::Zeroable;
 use wgpu::util::DeviceExt;
 
@@ -53,12 +53,12 @@ fn sun_caster_textures(textures: &Arc<Vec<TextureData>>, batches: &[DrawBatch]) 
 /// those keeps the clear.
 /// JKA_DUMP_WORLD_BATCHES=<file>: one line per uploaded world batch with its index
 /// range (to match GPU-capture draws), the base-pass fragment entry point, the
-/// override constants its PSO is compiled with in each r_fragmentShaderMode, and
+/// override constants its PSO is compiled with under r_fragmentShaderMode 5, and
 /// the material name. Diagnostics only.
-fn dump_world_batches(
+fn dump_world_batches<'a, B: super::types::WorldStage + 'a>(
     path: &std::ffi::OsStr,
-    coarse: &[WorldBatch],
-    full: &[WorldBatch],
+    // Set name, index range and stage.
+    batches: impl Iterator<Item = (&'static str, std::ops::Range<u32>, &'a B)>,
     variant: WorldShaderVariantKey,
     legacy_fog: bool,
     material_debug: &scene::MaterialDebugInfo,
@@ -69,26 +69,24 @@ fn dump_world_batches(
     let _ = writeln!(out, "variant\t{}\t{}", base_variant.short_label(),
         base_variant.compilation_constants().iter()
             .map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join(" "));
-    for (set, batches) in [("coarse", coarse), ("full", full)] {
-        for batch in batches {
-            let key = batch.source.pipeline;
-            let entry = world_base_fragment_entry(key, legacy_fog, true);
-            let alpha_test = key.class != DrawClass::Opaque;
-            let material = batch.fragment_key.for_variant(variant, alpha_test);
-            let specialized = material_specialization_eligible(&key);
-            let name = material_debug.entries.get(batch.source.material_debug_index as usize)
-                .map_or("?", |entry| entry.name.as_str());
-            let _ = writeln!(out, "{set}\t{}\t{}\t{entry}\t{:?}\tENABLE_ALPHA_TEST={}\t{}\t{}\t{:?}",
-                batch.indexed_range.start, batch.indexed_range.end - batch.indexed_range.start,
-                key.class, u8::from(alpha_test),
-                if specialized {
-                    material.compilation_constants().iter()
-                        .map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join(" ")
-                } else {
-                    "general".to_owned()
-                },
-                name, key.blend);
-        }
+    for (set, range, batch) in batches {
+        let key = batch.source().pipeline;
+        let entry = world_base_fragment_entry(key, legacy_fog, true);
+        let alpha_test = key.class != DrawClass::Opaque;
+        let material = batch.fragment_key().for_variant(variant, alpha_test);
+        let specialized = material_specialization_eligible(&key);
+        let name = material_debug.entries.get(batch.source().material_debug_index as usize)
+            .map_or("?", |entry| entry.name.as_str());
+        let _ = writeln!(out, "{set}\t{}\t{}\t{entry}\t{:?}\tENABLE_ALPHA_TEST={}\t{}\t{}\t{:?}",
+            range.start, range.end - range.start,
+            key.class, u8::from(alpha_test),
+            if specialized {
+                material.compilation_constants().iter()
+                    .map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join(" ")
+            } else {
+                "general".to_owned()
+            },
+            name, key.blend);
     }
     match std::fs::write(path, out) {
         Ok(()) => println!("JKA_DUMP_WORLD_BATCHES: wrote {}", std::path::Path::new(path).display()),
@@ -115,6 +113,10 @@ pub(super) fn trace_inline_material(
             word & MATERIAL_FLAG_FOLIAGE_WIND != 0,
             word & MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION != 0);
     }
+}
+
+fn side_job<T: Send + 'static>(name: &str, work: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+    std::thread::Builder::new().name(name.into()).spawn(work).expect("spawn map side job")
 }
 
 fn sky_outer_box_covers_background<'a>(sources: impl Iterator<Item = &'a DrawBatch>) -> bool {
@@ -209,6 +211,9 @@ pub(in crate::renderer) fn build_world(
     reuse_world: Option<&WorldGpu>,
     requested_base_texture_count: usize,
     prefetch_lightmap_charts: bool,
+    planar_policy: crate::renderer::reflections::planar::PlanarPolicy,
+    // The ubershader may draw the map first (r_fragmentShaderMode 8).
+    ubershader_fallback: bool,
 ) -> (WorldGpu, WorldUploadTimings) {
     let crate::runtime::WorldBuiltFeatures {
         ocean: build_ocean_meshes, reef: build_reef, bsp_model_lod: prepare_bsp_model_lod,
@@ -248,7 +253,7 @@ pub(in crate::renderer) fn build_world(
         hmm,
         batches: coarse_sources,
         pvs_batches: full_sources,
-        portal_draw_plan,
+        mut portal_draw_plan,
         textures: texture_data,
         footprint_mark_textures,
         lightmaps: lightmap_data,
@@ -278,10 +283,11 @@ pub(in crate::renderer) fn build_world(
         mark_surfaces,
         water_brush_bounds,
         stock_fish_water,
-        collision: mut collision,
+        collision,
         thermal_liquids,
         ..
     } = map;
+    let vertices = Arc::new(vertices);
     // Decide texture usages immediately after receiving the prepared map. BC
     // encoding depends on this immutable material classification, NOT on GPU
     // state, so workers can encode while the renderer builds indexed geometry.
@@ -292,9 +298,34 @@ pub(in crate::renderer) fn build_world(
     } else {
         eprintln!("[REEF] skipped: disabled at world upload");
     }
-    let reef = if build_reef && !source_map {
-        super::reef::ReefMap::prepare(&vertices, &coarse_sources, &water_brush_bounds, collision.as_mut(), visibility.as_ref(), picmip)
-    } else { None };
+    // Walks over the whole world geometry whose results only the finished
+    // world holds. They run beside the upload and are joined at its end.
+    let side_sources = Arc::new(coarse_sources.clone());
+    let reef_job = (build_reef && !source_map).then(|| {
+        let (vertices, sources) = (Arc::clone(&vertices), Arc::clone(&side_sources));
+        let (water, has_collision) = (water_brush_bounds.clone(), collision.is_some());
+        side_job("map-reef-terrain", move ||
+            super::reef::ReefMap::prepare(&vertices, &sources, &water, has_collision, picmip))
+    });
+    // Whatever r_seabed is: turning it on later needs no upload.
+    let seabed_job = (build_ocean_meshes && !source_map && collision.is_some() && side_sources.iter().any(|b| b.seabed)).then(|| {
+        let (vertices, sources, water) = (Arc::clone(&vertices), Arc::clone(&side_sources), water_brush_bounds.clone());
+        side_job("map-seabed-rocks", move || super::seabed_rocks::SeabedRocks::prepare(&vertices, &sources, &water))
+    });
+    let static_ao_job = static_bsp_ao_cache.is_some().then(|| {
+        use crate::renderer::static_ao::bake::collect_static_ao_lightmap_triangles_with_vertices;
+        let (vertices, sources) = (Arc::clone(&vertices), side_sources);
+        side_job("map-ao-walks", move || rayon::join(
+            || rayon::join(
+                || collect_static_ao_lightmap_triangles_with_vertices(&vertices, &*sources),
+                || collect_static_ao_vertex_receivers(vertices.len(), &*sources),
+            ),
+            || rayon::join(
+                || collect_static_ao_render_triangles(&vertices, &*sources),
+                || collect_static_ao_render_facing(&vertices, &*sources),
+            ),
+        ))
+    });
     let texture_classify_started = Instant::now();
     // Companion maps are only safe to BC-compress when that image is not also
     // referenced as authored color/emissive/sky data. Role bits choose rend2's
@@ -406,7 +437,11 @@ pub(in crate::renderer) fn build_world(
                     continue;
                 }
                 let range = ranges.entry((slot, key.0, key.1)).or_insert_with(|| {
-                    let baked = inline_bake_vertices.get_or_insert_with(|| vertices.clone());
+                    let baked = inline_bake_vertices.get_or_insert_with(|| {
+                        let mut baked = Vec::with_capacity(vertices.len() + inline_vertices.len());
+                        baked.extend_from_slice(&vertices);
+                        baked
+                    });
                     let start = u32::try_from(baked.len()).expect("inline bake vertices exceed u32");
                     baked.extend_from_slice(&inline_vertices[key.0 as usize..key.1 as usize]);
                     let range = start..u32::try_from(baked.len()).expect("inline bake vertices exceed u32");
@@ -437,18 +472,27 @@ pub(in crate::renderer) fn build_world(
     // plus band raster over every receiver (~1 s on large maps). Its inputs are
     // final here, so compute it while the rest of the upload runs. Same
     // receivers and sizes the StaticSun geometry below will use.
+    // World vertices, then the copied inline receivers.
+    let sun_vertices = inline_bake_vertices.map_or_else(|| Arc::clone(&vertices), Arc::new);
     let sun_patch_groups = crate::renderer::lighting::lightmap_sun::reversed_patch_groups(
-        inline_bake_vertices.as_deref().unwrap_or(&vertices), sun_patch_ranges);
-    let chart_prefetch = (prefetch_lightmap_charts && !source_map && static_bsp_ao_cache.is_some()
-        && baked_sun_lightmap_count > 0)
-        .then(|| {
-            let receivers = crate::renderer::lighting::lightmap_sun::collect_relight_receivers(
-                inline_bake_vertices.as_deref().unwrap_or(&vertices), &sun_bake_batches, &sun_patch_groups);
+        &sun_vertices, sun_patch_ranges);
+    let mut chart_prefetch = None;
+    let mut sun_receivers = None;
+    let mut sun_receivers_job = None;
+    if !source_map && static_bsp_ao_cache.is_some() {
+        use crate::renderer::lighting::lightmap_sun::{collect_relight_receivers, ChartPrefetch};
+        if prefetch_lightmap_charts && baked_sun_lightmap_count > 0 {
+            let receivers = Arc::new(collect_relight_receivers(&sun_vertices, &sun_bake_batches, &sun_patch_groups));
             let sizes = lightmap_data.iter().take(baked_sun_lightmap_count)
                 .map(|image| [image.width, image.height]).collect();
-            crate::renderer::lighting::lightmap_sun::ChartPrefetch::spawn(receivers, sizes)
-        })
-        .flatten();
+            chart_prefetch = ChartPrefetch::spawn(Arc::clone(&receivers), sizes);
+            sun_receivers = Some(receivers);
+        } else {
+            let (vertices, batches, groups) = (Arc::clone(&sun_vertices), sun_bake_batches.clone(), sun_patch_groups.clone());
+            sun_receivers_job = Some(side_job("map-sun-receivers", move ||
+                Arc::new(collect_relight_receivers(&vertices, &batches, &groups))));
+        }
+    }
     segments.lap("lightmap chart prefetch start");
     let may_project_authored_sun = !source_map && sun.is_some() && baked_sun_encoding.is_some()
         && lightmap_data.iter().all(|image| image.rgba16f.is_none() && image.mip_level_count == 1);
@@ -690,43 +734,20 @@ pub(in crate::renderer) fn build_world(
     let snow_shell_ms = snow_started.elapsed().as_secs_f64() * 1000.0;
     segments.lap("snow shell");
     let prelude_started = Instant::now();
-    let mut inspector_vertices = vertices
-        .iter()
-        .map(|vertex| InspectorVertex {
-            position: vertex.position,
-            normal: vertex.normal,
-            uv: vertex.uv,
-            lightmap_uv: vertex.lightmap_uv,
-            color: vertex.color,
-        })
-        .collect::<Vec<_>>();
-    segments.lap("inspector vertex copy");
+    use rayon::prelude::*;
     let inspector_textures = texture_data
-        .iter()
+        .par_iter()
         .map(inspector_texture_meta)
         .collect::<Vec<_>>();
     let inspector_lightmaps = lightmap_data
         .iter()
         .map(inspector_texture_meta)
         .collect::<Vec<_>>();
-    // Three independent read-only walks over the world geometry.
-    let (((static_ao_lightmap_triangles, static_ao_lightmap_triangle_vertices), static_ao_vertex_receivers), (static_ao_render_triangles, static_ao_render_facing)) =
-        rayon::join(
-            || rayon::join(
-                || crate::renderer::static_ao::bake::collect_static_ao_lightmap_triangles_with_vertices(&vertices, &coarse_sources),
-                || collect_static_ao_vertex_receivers(vertices.len(), &coarse_sources),
-            ),
-            || rayon::join(
-                || collect_static_ao_render_triangles(&vertices, &coarse_sources),
-                || collect_static_ao_render_facing(&vertices, &coarse_sources),
-            ),
-        );
     let static_ao_lightmap_sizes = lightmap_data
         .iter()
         .map(|image| [image.width, image.height])
         .collect::<Vec<_>>();
     let static_ao_cache_source = static_bsp_ao_cache;
-    segments.lap("static AO triangle/lightmap copies");
 
     let mut upload_timings = WorldUploadTimings::default();
     upload_timings.snow_shell_ms = snow_shell_ms;
@@ -761,197 +782,21 @@ pub(in crate::renderer) fn build_world(
     let mut vertex_gpu_calls_ms = 0.0;
     let mut indexed_builder =
         IndexedGeometryBuilder::new(&vertices, &legacy_dlight_triangle_surfaces);
-    let coarse_index_ranges = coarse_sources
-        .iter()
-        .map(|source| indexed_builder.batch_range(source))
-        .collect::<Vec<_>>();
-    let full_index_ranges = full_sources
-        .iter()
-        .map(|source| indexed_builder.batch_range(source))
-        .collect::<Vec<_>>();
+    let mut coarse_index_ranges = indexed_builder.batch_ranges(
+        coarse_sources.iter().chain(&full_sources).map(|source| source.vertices.clone()));
+    let full_index_ranges = coarse_index_ranges.split_off(coarse_sources.len());
     // AUTO 4 recipes concatenate FULL piece index ranges. The map worker only
     // decided which pieces each recipe holds; non-contiguous recipes are built
     // lazily on `jka-auto4-collapse`, drawing their FULL pieces meanwhile.
     let auto4_piece_ranges = Arc::new(full_index_ranges.clone());
-    // Contiguous water on one plane is one ocean surface, and the surface cap
-    // goes to the biggest ones first.
-    let mut ocean_pools = BTreeMap::<[u32; 6], u8>::new();
-    let mut ocean_surfaces = Vec::<crate::ocean::OceanSurface>::new();
-    let mut ocean_bottoms = Vec::new();
-    let mut ocean_promotion_decisions = BTreeMap::<[u32; 6], OceanPromotionDecision>::new();
-    let mut ocean_appearances = BTreeMap::new();
-    let mut ocean_masks = crate::ocean::OceanMasks::default();
-    // Sky contacts are directions, NOT geometry; the finite clipmap follows
-    // the camera at runtime. Do not feed this data to coastal/bathymetry.
-    let mut ocean_sky_regions = vec![None; crate::ocean::OCEAN_MAX_SURFACES];
     segments.lap("indexed geometry ranges");
-    let ocean_mesh_started = Instant::now();
-    let mut diffuse_stages = HashMap::new();
-    if build_ocean_meshes {
-        for source in coarse_sources.iter().chain(full_sources.iter()) {
-            if source.water && !source.texture_is_lightmap
-                && !matches!(source.tc_gen,jka_assets::shader::TcGen::Environment) {
-                let stage = diffuse_stages.entry((source.vertices.start,source.vertices.end))
-                    .or_insert_with(|| source.clone());
-                if stage.texture.is_none() && source.texture.is_some() { *stage = source.clone(); }
-            }
-        }
-    }
-
-    if build_ocean_meshes {
-        let mut water_faces = Vec::<crate::ocean::WaterFace>::new();
-        let mut water_face_keys = Vec::<[u32; 6]>::new();
-        let mut water_face_appearances = Vec::new();
-        let mut water_face_sources = Vec::new();
-        let mut water_face_triangles = Vec::<Vec<crate::ocean::MaskTriangle>>::new();
-        for entry in crate::ocean::surfaces::collect(&vertices, &coarse_sources, &full_sources) {
-            let source = entry.source;
-            water_face_triangles.push(entry.triangles);
-            water_face_keys.push(entry.key);
-            water_face_sources.push(source);
-            water_face_appearances.push(if source.authored_ocean.is_none() {
-                diffuse_stages.get(&(source.vertices.start, source.vertices.end))
-                    .map(|stage| crate::ocean::appearance::from_stage(stage, &vertices, &texture_data))
-            } else { None });
-            water_faces.push(entry.face);
-        }
-        let sky_triangles: Vec<crate::ocean::sky_extend::SkyTriangle> = coarse_sources.iter()
-            .filter(|s| s.pipeline.class == DrawClass::Sky)
-            .flat_map(|source| vertices[source.vertices.start as usize..source.vertices.end as usize]
-                .chunks_exact(3)
-                .map(|triangle| [triangle[0].position,triangle[1].position,triangle[2].position])
-                .collect::<Vec<_>>())
-            .collect();
-        let sky_blockers: Vec<crate::ocean::sky_extend::SkyTriangle> = coarse_sources.iter()
-            .filter(|s| s.pipeline.class == DrawClass::Opaque && !s.water)
-            .flat_map(|source| vertices[source.vertices.start as usize..source.vertices.end as usize]
-                .chunks_exact(3)
-                .map(|triangle| [triangle[0].position,triangle[1].position,triangle[2].position]))
-            .collect();
-        let footprints = crate::ocean::build_water_footprints(
-            &water_faces,
-            &water_face_triangles,
-            crate::ocean::WATER_FOOTPRINT_TILE_SIZE,
-        );
-        let promoted_count = crate::ocean::surfaces::promoted_count(&footprints, &water_faces);
-        if footprints.len() > promoted_count {
-            rverbose!(
-                1,
-                "Ocean: {} promoted water surfaces from {} faces; the {} smallest stay on their authored faces",
-                footprints.len(),
-                water_faces.len(),
-                footprints.len() - promoted_count,
-            );
-        }
-        // Preserve the actual map-load selection decision for every candidate.
-        // Both chosen and over-cap faces use the same keys as ocean_pools,
-        // so Trace never has to infer a rank from shader names or bounds.
-        for (index, footprint) in footprints.iter().enumerate() {
-            let decision = OceanPromotionDecision {
-                rank: index + 1,
-                total: footprints.len(),
-                area: footprint.area(),
-                faces: footprint.members.len(),
-                slot: (index < promoted_count).then_some(index as u8),
-            };
-            for &member in &footprint.members {
-                ocean_promotion_decisions.insert(water_face_keys[member], decision);
-            }
-        }
-        for (slot, footprint) in footprints.iter().take(promoted_count).enumerate() {
-            let authored = water_faces[footprint.members[0]].authored_ocean.is_some();
-            // Use one stable representative for every face sharing this clipmap.
-            // Choosing its largest member avoids PVS pieces changing tint,
-            // tcMod-derived swell direction, or calm-water LOD by submission order.
-            let representative = footprint.members.iter().copied().max_by(|&a, &b| {
-                let area = |i: usize| {
-                    let f = water_faces[i];
-                    (f.maximum[0]-f.minimum[0]) * (f.maximum[1]-f.minimum[1])
-                };
-                area(a).total_cmp(&area(b))
-            }).unwrap_or(footprint.members[0]);
-            let mut appearance = water_face_appearances[representative];
-            let mut promoted_source = None;
-            if !authored {
-                let primary = water_face_sources[representative];
-                let source = diffuse_stages
-                    .get(&(primary.vertices.start, primary.vertices.end))
-                    .unwrap_or(primary);
-                appearance = Some(appearance.unwrap_or_else(||
-                    crate::ocean::appearance::from_stage(source, &vertices, &texture_data)));
-                promoted_source = Some(source);
-            }
-
-            // Phase 1: extend only where real water triangles touch a vertical
-            // BSP sky wall at the same height. Never derive this from coastal
-            // banks, bathymetry or the shoreline solver.
-            let sky_candidate = (!authored).then(||
-                crate::ocean::sky_extend::detect(footprint, &sky_triangles, &sky_blockers)
-            ).flatten().map(|mut sky| {
-                if let Some(shelf) = crate::ocean::sky_extend::estimate_shelf(&sky, footprint.plane,
-                    &coarse_sources, &vertices, &texture_data, &lightmap_data)
-                {
-                    sky.shelf = shelf;
-                }
-                sky
-            });
-            // Keep two fully independent masks, so r_oceanSkyExtend 0 restores
-            // the exact original source-water outline without a map reload.
-            let base_needs_mask = !authored && crate::ocean::promoted_outline_needs_mask(
-                footprint.minimum, footprint.maximum, &footprint.triangles,
-            );
-            if base_needs_mask {
-                ocean_masks.push_footprint(slot, footprint);
-            } else if !authored {
-                ocean_masks.set_footprint(slot, footprint);
-            }
-            // Source water outline/mask stays exactly as authored. Sky contact
-            // intervals are passed separately to the ocean shader; no finite
-            // synthetic mask or coastal footprint is ever generated.
-            if let Some(sky) = sky_candidate {
-                eprintln!("OCEAN SKY phase1: pool {} has {} sky contacts (camera-relative); shelf rgb {:.3} {:.3} {:.3} depth {:.2} m",
-                    slot + 1, sky.count, sky.shelf[0], sky.shelf[1], sky.shelf[2], sky.shelf[3]);
-                ocean_sky_regions[slot] = Some(sky);
-            }
-            if let Some(source) = promoted_source {
-                let appearance = appearance.expect("promoted water appearance");
-                let name = source.texture.and_then(|i| texture_data.get(i))
-                    .map(|t| t.label.clone()).unwrap_or_else(|| format!("water shader {}", source.bsp_shader_index));
-                upload_timings.promoted_oceans.push(crate::ocean::appearance::PromotedOcean {
-                    index: slot, name,
-                    surface: crate::ocean::OceanSurface { plane_height:footprint.plane, minimum:footprint.minimum, maximum:footprint.maximum },
-                    heuristic:appearance.heuristic,
-                    roughness:(appearance.material[3] >= 0.0).then_some(appearance.material[3]),
-                    source_deformation:source.water_deformed.then_some(source.water_amplitude),
-                    source_alpha:(appearance.waves[2] == 5.0 && appearance.waves[3] == 5.0)
-                        .then_some(appearance.color[3].clamp(0.0, 1.0)),
-                    color:crate::ocean::appearance::linear_to_srgb([appearance.color[0],appearance.color[1],appearance.color[2]]),
-                    swell_direction:crate::ocean::appearance::swell_direction_from_stage(source, &vertices),
-                });
-            }
-            for &member in &footprint.members {
-                if let Some(appearance) = appearance {
-                    ocean_appearances.insert(water_face_keys[member], appearance);
-                }
-                ocean_pools.insert(water_face_keys[member], slot as u8);
-            }
-            ocean_surfaces.push(crate::ocean::OceanSurface {
-                plane_height: footprint.plane,
-                minimum: footprint.minimum,
-                maximum: footprint.maximum,
-            });
-            ocean_bottoms.push(crate::ocean::volume::promoted_bottom(footprint, &water_brush_bounds));
-        }
-    }
-    if build_ocean_meshes {
-        let extended = ocean_sky_regions.iter().filter(|region| region.is_some()).count();
-        eprintln!("OCEAN SKY phase1: {} / {} pools have sky contacts; r_oceanSkyExtend 0 baseline, 1 camera-relative clipmap, coastal untouched",
-            extended, ocean_surfaces.len());
-    }
-    if build_ocean_meshes {
-        rverbose!(2, "[MAP OCEAN GEOMETRY] CPU build {:.1} ms | {} pools",
-            ocean_mesh_started.elapsed().as_secs_f64() * 1000.0, ocean_surfaces.len());
-    }
+    // Without the ocean no face is claimed, and every batch keeps its authored draw.
+    let ocean = if build_ocean_meshes {
+        OceanPools::build(&vertices, &coarse_sources, &full_sources, &texture_data,
+            &mut |index| texture_data.get(index).map_or([1.0; 4], crate::ocean::appearance::texture_mean),
+            &lightmap_data, &water_brush_bounds)
+    } else { OceanPools::default() };
+    upload_timings.promoted_oceans = ocean.promoted.clone();
     segments.lap("ocean meshes");
     upload_timings.ocean_water_batches = coarse_sources
         .iter()
@@ -965,38 +810,45 @@ pub(in crate::renderer) fn build_world(
     // rgbGen vertex siblings remain correct. Their additive siblings decode
     // authored RGB in the VERTEX shader and recover gain independently.
     // No lightmap user is allowed to reference one of these indexed vertices.
-    let lightmap_gpu_users: BTreeSet<u32> = coarse_sources.iter().chain(full_sources.iter())
-        .flat_map(|s| std::iter::once(s).chain(s.additive_companions.iter()))
-        .filter(|s| s.modulate_lightmap || s.texture_is_lightmap
-            || s.lightstyle_slot != 0 || matches!(s.tc_gen, jka_assets::shader::TcGen::Lightmap))
-        .flat_map(|s| s.vertices.clone())
-        .filter_map(|i| indexed_builder.source_to_index.get(i as usize).and_then(|&v| v))
-        .collect();
+    let mut lightmap_gpu_users = vec![false; indexed_builder.vertices.len()];
+    if !baked_additive_ranges.is_empty() {
+        for index in coarse_sources.iter().chain(full_sources.iter())
+            .flat_map(|s| std::iter::once(s).chain(s.additive_companions.iter()))
+            .filter(|s| s.modulate_lightmap || s.texture_is_lightmap
+                || s.lightstyle_slot != 0 || matches!(s.tc_gen, jka_assets::shader::TcGen::Lightmap))
+            .flat_map(|s| s.vertices.clone())
+            .filter_map(|i| indexed_builder.source_to_index.get(i as usize).and_then(|&v| v))
+        {
+            lightmap_gpu_users[index as usize] = true;
+        }
+    }
     baked_additive_ranges.retain(|&(start, end)| {
         vertices.get(start as usize..end as usize).is_some_and(|vs| !vs.is_empty()
             && vs.iter().all(|v| v.color[..3].iter()
                 .all(|c| c.is_finite() && *c >= 1.0 / 255.0 && *c <= 1.0))
             && (start..end).all(|i| indexed_builder.source_to_index.get(i as usize)
-                .and_then(|&v| v).is_some_and(|v| !lightmap_gpu_users.contains(&v))))
+                .and_then(|&v| v).is_some_and(|v| !lightmap_gpu_users[v as usize])))
     });
-    let mut additive_gpu_vertices = BTreeSet::new();
+    let mut additive_gpu_vertices = vec![false; indexed_builder.vertices.len()];
     for &(start, end) in &baked_additive_ranges {
         for source_index in start..end {
             if let Some(Some(index)) = indexed_builder.source_to_index.get(source_index as usize) {
-                additive_gpu_vertices.insert(*index);
+                additive_gpu_vertices[*index as usize] = true;
             }
         }
     }
-    for gpu_index in additive_gpu_vertices.iter().copied() {
-        if let Some(vertex) = indexed_builder.vertices.get_mut(gpu_index as usize) {
+    let mut additive_vertex_count = 0usize;
+    for (vertex, &additive) in indexed_builder.vertices.iter_mut().zip(&additive_gpu_vertices) {
+        if additive {
+            additive_vertex_count += 1;
             let rgb = [vertex.color[0], vertex.color[1], vertex.color[2]]
                 .map(|c| (c * 255.0).round() as u32);
             vertex.lightmap_uv[0] = ((rgb[0] << 16) | (rgb[1] << 8) | rgb[2]) as f32;
         }
     }
-    if !additive_gpu_vertices.is_empty() {
+    if additive_vertex_count != 0 {
         println!("[SUN LIGHTMAP] baked additive sky: {} world ranges, {} indexed vertices (const/wave, no lightmap consumers)",
-            baked_additive_ranges.len(), additive_gpu_vertices.len());
+            baked_additive_ranges.len(), additive_vertex_count);
     }
     segments.lap("baked additive vertices");
     let static_ao_source_to_gpu = indexed_builder
@@ -1070,8 +922,8 @@ pub(in crate::renderer) fn build_world(
     // Never modify the AO-only mapping: its length must stay world-only.
     segments.lap("inline model geometry");
     let mut static_sun_vertex_to_gpu = static_ao_source_to_gpu.clone();
-    if let Some(source) = inline_bake_vertices.as_ref() {
-        static_sun_vertex_to_gpu.resize(source.len(), u32::MAX);
+    {
+        static_sun_vertex_to_gpu.resize(sun_vertices.len(), u32::MAX);
         for (range, slot, first) in &inline_sun_gpu_ranges {
             let model = &inline_model_sources[*slot];
             let gpu_start = inline_gpu_starts[*slot];
@@ -1081,26 +933,12 @@ pub(in crate::renderer) fn build_world(
             }
         }
     }
-    // Inline BSP surfaces occupy their own decoded vertex array, with batch
-    // source ranges offset by the static world count below. The inspector
-    // needs the same concatenation, or /trace cannot hit a func_static patch
-    // such as costadelsol's nonsolid waterfall and falls through to terrain.
-    // Keep compiled/local vertices; inspect_surface applies mover poses only
-    // when a trace is requested, without adding per-frame work.
-    debug_assert_eq!(inspector_vertices.len(), vertices.len());
-    inspector_vertices.extend(inline_vertices.iter().map(|vertex| InspectorVertex {
-        position: vertex.position,
-        normal: vertex.normal,
-        uv: vertex.uv,
-        lightmap_uv: vertex.lightmap_uv,
-        color: vertex.color,
-    }));
     let mut world_vertex_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST
         | wgpu::BufferUsages::STORAGE;
     if ray_tracing_supported {
         world_vertex_usage |= wgpu::BufferUsages::BLAS_INPUT;
     }
-    segments.lap("sun/inspector vertex maps");
+    segments.lap("sun vertex map");
     let vertex_gpu_started = Instant::now();
     // Streamed HMM relief (r_hmm != 0 only) keeps its vertex pool after the
     // world vertices, in the same buffer, so every pass draws it unchanged.
@@ -1251,6 +1089,419 @@ pub(in crate::renderer) fn build_world(
     );
     println!("r_colorClearMode: sky box covers the background: {}",
         if sky_covers_background { "yes (clear can be skipped)" } else { "no (clear kept)" });
+    let mut cull_records = Vec::<GpuCullRecord>::new();
+    let mut initial_indirect = Vec::<DrawIndexedIndirectArgs>::new();
+    // Deduplicated: PVS pieces of one material push identical uniforms, and
+    // shared slots let their bind groups be shared (WorldBindKey) as well.
+    let mut material_arena = UniformArena::new(
+        device,
+        "JKA material uniforms",
+        std::mem::size_of::<MaterialUniform>() as u64,
+    ).deduplicated();
+    let mut fog_arena = UniformArena::new(
+        device,
+        "JKA surface fog uniforms",
+        std::mem::size_of::<weather::fog::SurfaceFogUniform>() as u64,
+    ).deduplicated();
+    let hmm_margin = hmm.as_ref().map(|hmm| hmm.margin).filter(|margin| *margin > 0.0);
+    /// What one batch derives from its own stage and vertices alone.
+    struct PreparedWorldBatch {
+        source: DrawBatch,
+        index_range: std::ops::Range<u32>,
+        claim: super::ocean_pools::WaterClaim,
+        inline_baked_lightmap: bool,
+        additive_bake_enabled: bool,
+        material_uniform: MaterialUniform,
+        record: GpuCullRecord,
+        bounds_min: [f32; 3],
+        bounds_max: [f32; 3],
+        legacy_dlight_runs: Arc<[crate::renderer::LegacyDlightRun]>,
+        face_cull_runs: Arc<[crate::renderer::FacePlaneRun]>,
+        face_cull_plane: [f32; 4],
+    }
+    /// One batch after its sequential uniform/cull work, before bind groups.
+    struct PendingWorldBatch<'a> {
+        source: DrawBatch,
+        is_inline_entity: bool,
+        lava_owned: bool,
+        slime_owned: bool,
+        index_range: std::ops::Range<u32>,
+        inline_baked_lightmap: bool,
+        ocean_pool: Option<u8>,
+        ocean_owners: crate::ocean::OceanSlotMask,
+        river_owner: Option<u64>,
+        fragment_key: MaterialFragmentKey,
+        material_buffer: UniformSlot,
+        additive_uniforms: [UniformSlot; 2],
+        fog_buffer: UniformSlot,
+        authored_glow_fog_buffer: Option<UniformSlot>,
+        selected_detail_texture: &'a GpuImage,
+        bind_key: crate::renderer::world::bindings::WorldBindKey,
+        legacy_dlight_runs: Arc<[crate::renderer::LegacyDlightRun]>,
+        face_cull_runs: Arc<[crate::renderer::FacePlaneRun]>,
+        face_cull_plane: [f32; 4],
+        cull_index: u32,
+        bounds_min: [f32; 3],
+        bounds_max: [f32; 3],
+    }
+    impl super::types::WorldStage for PendingWorldBatch<'_> {
+        fn source(&self) -> &DrawBatch { &self.source }
+        fn fragment_key(&self) -> MaterialFragmentKey { self.fragment_key }
+        fn is_inline_entity(&self) -> bool { self.is_inline_entity }
+        fn ocean_pool(&self) -> Option<u8> { self.ocean_pool }
+        fn bounds(&self) -> ([f32; 3], [f32; 3]) { (self.bounds_min, self.bounds_max) }
+    }
+    let river_owners: std::collections::BTreeMap<_, _> = river_plans.iter()
+        .filter(|p| river_promotion_mode == crate::scene::river_promotion::REPLACE && p.replace)
+        .flat_map(|p| p.world_ranges.iter().map(move |&range| (range, p.id))).collect();
+    let mut rain_planes = RainPlanes::default();
+    let world_vertex_count = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+    let mut stage_batches = |sources: Vec<DrawBatch>,
+                              index_ranges: Vec<std::ops::Range<u32>>,
+                              source_vertices: &[GpuVertex],
+                              triangle_surfaces: Option<&[u32]>,
+                              inline_sources: bool| {
+        // Bounds, surface runs and planes walk each batch's vertices: do that on
+        // the rayon pool. Uniform slots and cull records follow in source order.
+        let prepared = sources.into_par_iter().zip(index_ranges).enumerate().map(|(source_index, (mut source, index_range))| {
+            crate::thread_activity::label_rayon_worker();
+            let inline_baked_lightmap = inline_sources
+                && inline_bake_eligible.get(source_index).copied().unwrap_or(false);
+            let claim = ocean.claim(&source, source_vertices);
+            // Preserve the authored draw of a water brush's other faces
+            // unless a replacement owns them.
+            source.water_primary = claim.plane.is_some();
+            if let Some((plane, _, _)) = claim.plane {
+                source.planar_plane = [0.0, 1.0, 0.0, -plane];
+            }
+            let detail_auto_word = source
+                .texture
+                .and_then(|texture| detail_texture_by_base.get(texture).copied())
+                .unwrap_or(0);
+            let mut material_uniform =
+                material_uniform(&source, (detail_auto_word & AUTO_DETAIL_ENABLED_BIT) != 0);
+            let additive_bake_enabled = !inline_sources
+                && baked_additive_ranges.contains(&(source.vertices.start, source.vertices.end))
+                && source.baked_sky_additive_stage()
+                && source.additive_companions.iter().all(DrawBatch::baked_sky_additive_stage);
+            if additive_bake_enabled { material_uniform.header[3] |= MATERIAL_FLAG_BAKED_ADDITIVE; }
+            if inline_sources && !inline_baked_lightmap {
+                // No original lightmap receiver exists here; do not sample
+                // cached UV-space sun visibility on this stage.
+                material_uniform.header[3] |= MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION;
+            }
+            if let Some(shading) = ocean.shading(&claim, &source, source_vertices, &texture_data) {
+                shading.write(&mut material_uniform);
+            }
+            let mut record = make_cull_record(&source, source_vertices, &index_range);
+            if let Some(margin) = hmm_margin {
+                // The HMM fade pass moves displaced vertices back toward their
+                // base positions, which may leave the full-relief bounds.
+                for axis in 0..3 {
+                    record.minimum[axis] -= margin;
+                    record.maximum[axis] += margin;
+                }
+            }
+            let mut bounds_min = [record.minimum[0], record.minimum[1], record.minimum[2]];
+            let mut bounds_max = [record.maximum[0], record.maximum[1], record.maximum[2]];
+            if source.water_primary {
+                // FFT displacement moves the promoted plane vertically beyond its
+                // authored BSP bounds. Keep CPU/frustum visibility conservative so
+                // wave crests do not disappear at the edge of the view.
+                bounds_min[1] -= 256.0;
+                bounds_max[1] += 256.0;
+            }
+            let legacy_dlight_runs =
+                legacy_dlight_runs_for_batch(&source, &index_range, triangle_surfaces);
+            // Use original BSP surface planes only for a wholly coplanar,
+            // one-sided draw range. Mixed/PVS-packed surfaces remain visible.
+            let face_cull_plane = packed_face_plane(
+                &source, &legacy_dlight_runs, &legacy_dlight_surfaces, source_vertices,
+            );
+            let face_cull_runs = authored_face_runs(
+                &source, &index_range, &legacy_dlight_runs, &legacy_dlight_surfaces, source_vertices,
+            );
+            record.face_plane = face_cull_plane;
+            PreparedWorldBatch {
+                source, index_range, claim, inline_baked_lightmap, additive_bake_enabled, material_uniform,
+                record, bounds_min, bounds_max, legacy_dlight_runs: legacy_dlight_runs.into(),
+                face_cull_runs: face_cull_runs.into(), face_cull_plane,
+            }
+        }).collect::<Vec<_>>();
+        let mut pending = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            let PreparedWorldBatch {
+                mut source, index_range, claim, inline_baked_lightmap, additive_bake_enabled, material_uniform,
+                record, bounds_min, bounds_max, legacy_dlight_runs, face_cull_runs, face_cull_plane,
+            } = item;
+            if inline_sources {
+                // Inline source ranges index `inline_vertices`, not `vertices`. Move them
+                // past every world range so world-indexed debug paths (surface inspector
+                // picking/highlight) skip them instead of aliasing a world surface.
+                source.vertices = source.vertices.start.saturating_add(world_vertex_count)
+                    ..source.vertices.end.saturating_add(world_vertex_count);
+            }
+            let river_owner = if inline_sources || river_owners.is_empty() { None } else { river_owners.get(&(source.vertices.start, source.vertices.end)).copied() };
+            if !inline_sources { rain_planes.add(&source, source_vertices, &claim); }
+            let fragment_key =
+                MaterialFragmentKey::from_uniform(&material_uniform);
+            let material_buffer =
+                material_arena.push(device, queue, bytemuck::bytes_of(&material_uniform));
+            if inline_sources {
+                trace_inline_material(&source, &material_uniform, &material_buffer, !inline_baked_lightmap, "upload base");
+            }
+            // Extra authored stage descriptors share the existing material uniform
+            // arena. Ordinary materials alias the base slot (zero extra uploads).
+            let additive_uniforms: [UniformSlot; 2] = std::array::from_fn(|i| {
+                source.additive_companions.get(i).map_or_else(
+                    || material_buffer.clone(),
+                    |companion| {
+                        let mut aux = crate::renderer::material_uniform(companion, false);
+                        if additive_bake_enabled { aux.header[3] |= MATERIAL_FLAG_BAKED_ADDITIVE; }
+                        if inline_sources && !inline_baked_lightmap { aux.header[3] |= MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION; }
+                        aux.params[3] = source.shader_time_offset;
+                        aux.vector_t[3] = source.shader_clamp_time.unwrap_or(0.0);
+                        if companion.texture.and_then(|idx| texture_clamp.get(idx)).copied().unwrap_or(false) {
+                            aux.header[3] |= MATERIAL_FLAG_ADDITIVE_CLAMP; // separate repeat/clamp sampler for each extra stage
+                        }
+                        let slot = material_arena.push(device, queue, bytemuck::bytes_of(&aux));
+                        if inline_sources {
+                            trace_inline_material(companion, &aux, &slot, !inline_baked_lightmap, "upload additive");
+                        }
+                        slot
+                    },
+                )
+            });
+            let fog_uniform = weather::fog::surface_fog_uniform(
+                source.fog,
+                source.fog_plane,
+                source.fog_is_global,
+                source.fog_color_override,
+                source.blend_local_fog_in_stage,
+                source.global_fog_post_eligible,
+                source.legacy_additive_only,
+            );
+            let fog_buffer = fog_arena.push(device, queue, bytemuck::bytes_of(&fog_uniform));
+            // OpenJK Dynamic Glow renders only `glow` stages and temporarily
+            // overrides fog colour to black. Preserve the stage's ordinary
+            // visibility/fog amount while preventing the fog colour itself
+            // from becoming an emissive source. This tiny alternate uniform is
+            // created only for authored glow batches; no per-frame cost exists
+            // for ordinary materials or Glow Off.
+            let authored_glow_fog_buffer = (source.authored_glow || source.thermal_source_stage).then(|| {
+                let glow_fog_uniform = weather::fog::surface_fog_uniform(
+                    source.fog,
+                    source.fog_plane,
+                    source.fog_is_global,
+                    weather::fog::FogColorOverride::GlowReplayBlack,
+                    source.blend_local_fog_in_stage,
+                    source.global_fog_post_eligible,
+                    source.legacy_additive_only,
+                );
+                fog_arena.push(device, queue, bytemuck::bytes_of(&glow_fog_uniform))
+            });
+            let selected_detail_texture = detail_texture_for_source(
+                &source,
+                detail_texture,
+                detail_texture_auto,
+                detail_auto_textures,
+                &detail_texture_by_base,
+            );
+            let cull_index = u32::try_from(cull_records.len()).unwrap_or(u32::MAX);
+            initial_indirect.push(DrawIndexedIndirectArgs {
+                index_count: record.draw[0],
+                instance_count: 1,
+                first_index: record.draw[1],
+                base_vertex: 0,
+                first_instance: 0,
+            });
+            cull_records.push(record);
+            let bind_key = crate::renderer::world::bindings::WorldBindKey::new(
+                &source, selected_detail_texture, 0, &material_buffer,
+                &additive_uniforms, &fog_buffer, authored_glow_fog_buffer.as_ref(),
+            );
+            pending.push(PendingWorldBatch {
+                is_inline_entity: inline_sources,
+                lava_owned: crate::renderer::ninja_lava::owns_batch(&source, source_vertices, inline_sources, false),
+                slime_owned: crate::renderer::ninja_lava::owns_batch(&source, source_vertices, inline_sources, true),
+                source,
+                bind_key,
+                index_range,
+                inline_baked_lightmap,
+                ocean_pool: claim.pool,
+                ocean_owners: claim.owners,
+                river_owner,
+                fragment_key,
+                material_buffer,
+                additive_uniforms,
+                fog_buffer,
+                authored_glow_fog_buffer,
+                selected_detail_texture,
+                legacy_dlight_runs,
+                face_cull_runs,
+                face_cull_plane,
+                cull_index,
+                bounds_min,
+                bounds_max,
+            });
+        }
+        pending
+    };
+    let batch_started = Instant::now();
+    // Every batch in upload order, up to the bind groups. Inline models join
+    // both sets after the static world, so every static batch index
+    // (reflectors, snow, AO) is unchanged. Their empty PVS signature keeps
+    // them in every cluster's list.
+    let has_full = visibility.is_some();
+    let coarse_stages = stage_batches(
+        coarse_sources, coarse_index_ranges, &vertices, Some(&legacy_dlight_triangle_surfaces), false);
+    let full_stages = if has_full {
+        stage_batches(full_sources, full_index_ranges, &vertices, Some(&legacy_dlight_triangle_surfaces), false)
+    } else { Vec::new() };
+    let inline_coarse_stages = stage_batches(
+        inline_batch_sources.clone(), inline_index_ranges.clone(), &inline_vertices, None, true);
+    let inline_full_stages = if has_full {
+        stage_batches(inline_batch_sources.clone(), inline_index_ranges, &inline_vertices, None, true)
+    } else { Vec::new() };
+    segments.lap("batch stages");
+    let planar_reflectors = collect_planar_reflectors(&coarse_stages, &vertices);
+    // The caller's key still describes the previous map's reflectors.
+    let shader_variant = WorldShaderVariantKey {
+        planar_reflections: planar_policy.active(&planar_reflectors),
+        ..shader_variant
+    };
+    segments.lap("planar reflectors");
+    let pipeline_started = Instant::now();
+    let coarse_sets = [&coarse_stages[..], &inline_coarse_stages[..]];
+    let full_sets = [&full_stages[..], &inline_full_stages[..]];
+    let coarse_stage = || coarse_sets.into_iter().flatten();
+    let full_stage = || full_sets.into_iter().flatten();
+    // Pointer-style PSO reuse on the remap mutation path: material stage
+    // descriptors still change, but a compatible compiled PSO never recompiles.
+    let reusable_pipeline = reusable_world
+        // A remap can give an existing draw key a height map. The catalog
+        // reuses only the encoded PSOs whose effective variants still match.
+        .filter(|_| !pipeline_catalog.encoded_specialization)
+        .filter(|old| old.remap_scene_format == surface_format
+            && old.remap_msaa_samples == msaa_samples)
+        .and_then(|old| old.pipeline_variants.get(&shader_variant).map(|psos| (old, psos)))
+        .filter(|(_, psos)| psos.fallback.is_none())
+        .filter(|(_, psos)| {
+            let keys = coarse_stage().map(|b| b.source.pipeline).collect::<BTreeSet<_>>();
+            keys.iter().all(|key| psos.pipelines.contains_key(key)
+                || (shader_variant.material_specialization && material_specialization_eligible(key)))
+                && (!shader_variant.legacy_dlights || coarse_stage()
+                    .filter(|b| crate::renderer::legacy_dlight_receives(&b.source))
+                    .all(|b| psos.legacy_dlight_pipelines.contains_key(&b.source.pipeline)))
+                && (!legacy_fog || crate::renderer::legacy_fog_pass_jobs(&coarse_sets)
+                    .iter().all(|job| psos.fog_pass_pipelines.contains_key(job)))
+                && (planar_reflectors.is_empty() || !shader_variant.planar_reflections
+                    || keys.iter().all(|key| psos.reflection_pipelines.contains_key(key)))
+                && (planar_reflectors.is_empty() || !shader_variant.planar_reflections || !legacy_fog
+                    || crate::renderer::legacy_fog_pass_jobs(&coarse_sets)
+                        .iter().all(|job| psos.reflection_fog_pass_pipelines.contains_key(job)))
+                && (!shader_variant.material_specialization || {
+                    let encoded_only = super::legacy_blend::encoded_only_jobs(
+                        coarse_stage().chain(full_stage()), shader_variant);
+                    material_specialization_jobs(coarse_stage().chain(full_stage()))
+                        .iter().all(|job| psos.specialized_pipelines.contains_key(job)
+                            || (encoded_only.contains(job) && psos.encoded_specialized_pipelines.contains_key(job)))
+                })
+        });
+    let mut pending_pipelines = None;
+    let prepared_pipelines = if let Some((old, compiled)) = reusable_pipeline {
+        rverbose!(1, "[SHADER REMAP] reused existing world PSOs (no pipeline compilation)");
+        let mut variants = BTreeMap::new();
+        variants.insert(shader_variant, compiled.clone());
+        let fast = if coarse_stage().all(|b| old.fast_pipelines.contains_key(&b.source.pipeline)) {
+            old.fast_pipelines.clone()
+        } else {
+            BTreeMap::new()
+        };
+        Some((variants, fast))
+    } else {
+        if let Some(path) = std::env::var_os("JKA_DUMP_WORLD_BATCHES") {
+            dump_world_batches(&path, [("coarse", coarse_sets), ("full", full_sets)].into_iter().flat_map(|(set, sets)|
+                sets.into_iter().flatten().map(move |batch| (set, batch.index_range.clone(), batch))), shader_variant, legacy_fog,
+                &material_debug);
+        }
+        // Use the same PSO identity/cancellation-aware compiler as runtime
+        // variants. This lets map reloads reuse PSOs without retaining old BSP
+        // geometry, textures or bind groups. The one-shot load token is never
+        // cancelled; the previous world's background job was cancelled first.
+        // AUTO 4 recipes are not instantiated yet; each one draws with the state
+        // of one FULL piece, so FULL already holds every key they can add.
+        let has_recipes = !full_stages.is_empty()
+            && !portal_draw_plan.plan_by_cluster.is_empty();
+        let recipes = if has_recipes { &portal_draw_plan.variants[..] } else { &[] };
+        let mut plan = WorldPipelineCompilePlan {
+            base_keys: coarse_stage().map(|b| b.source.pipeline)
+                .collect::<BTreeSet<_>>().into_iter().collect(),
+            legacy_dlight_keys: coarse_stage()
+                .filter(|b| crate::renderer::legacy_dlight_receives(&b.source))
+                .map(|b| b.source.pipeline).collect::<BTreeSet<_>>()
+                .into_iter().collect(),
+            fog_jobs: crate::renderer::legacy_fog_pass_jobs(&coarse_sets),
+            material_jobs: material_specialization_jobs(coarse_stage().chain(full_stage())),
+            encoded_only_jobs: super::legacy_blend::encoded_only_jobs(
+                coarse_stage().chain(full_stage()), shader_variant),
+            // AUTO 4 draws FULL's pieces, then its recipes. Stage deferral
+            // depends on draw order, so walk both as their batches will stand.
+            encoded_jobs: super::legacy_blend::encoded_jobs(coarse_stage().chain(full_stage())
+                .chain(full_stage().filter(|_| has_recipes))
+                .chain(recipes.iter().map(|recipe| &full_stages[portal_draw_plan.recipe_piece(recipe, full_stages.len())]))),
+            encoded_no_height_keys: pipeline_catalog.encoded_specialization.then(|| {
+                super::legacy_blend::no_height_keys(coarse_stage().chain(full_stage()))
+            }),
+            has_planar_reflectors: !planar_reflectors.is_empty(),
+            has_camera_portals: planar_reflectors.iter().any(|r| r.portal_camera.is_some()),
+        };
+        if reuse_world.is_none() {
+            // All material/pipeline identities are now final. Compile against
+            // owned device handles while the upload thread builds visibility,
+            // culling buffers, lighting resources and other independent data.
+            // The reflected-view passes follow in the background, so a mirror
+            // does not hold up the map.
+            let reflected_views_pending = plan.has_planar_reflectors && shader_variant.planar_reflections;
+            if reflected_views_pending {
+                plan.has_planar_reflectors = false;
+                plan.has_camera_portals = false;
+            }
+            let device = device.clone();
+            let layout = pipeline_layout.clone();
+            let catalog = pipeline_catalog.clone();
+            pending_pipelines = Some(std::thread::Builder::new()
+                .name("map-world-pso".into())
+                .spawn(move || {
+                    let started = Instant::now();
+                    let never_cancel = std::sync::atomic::AtomicBool::new(false);
+                    let mut compiled = if ubershader_fallback {
+                        super::fallback::load_first_ready(&device, &layout, surface_format, msaa_samples,
+                            shader_variant, plan, &catalog, reflected_views_pending)
+                    } else {
+                        create_world_pipeline_variant_from_plan(
+                            &device, &layout, surface_format,
+                            msaa_samples, shader_variant, &plan, &catalog, &never_cancel, true, None,
+                        ).expect("uncancelled BSP map upload must create a complete variant")
+                    };
+                    compiled.reflected_views_pending = reflected_views_pending;
+                    (compiled, started.elapsed().as_secs_f64() * 1000.0)
+                }).expect("spawn map world PSO coordinator"));
+            None
+        } else {
+            let never_cancel = std::sync::atomic::AtomicBool::new(false);
+            let compiled = create_world_pipeline_variant_from_plan(
+                device, pipeline_layout, surface_format,
+                msaa_samples, shader_variant, &plan, pipeline_catalog, &never_cancel, false, None,
+            ).expect("uncancelled BSP remap must create a complete variant");
+            let mut variants = BTreeMap::new();
+            variants.insert(shader_variant, compiled);
+            Some((variants, BTreeMap::new()))
+        }
+    };
+    let pipeline_setup_ms = pipeline_started.elapsed().as_secs_f64() * 1000.0;
+    segments.lap("PSO plan/dispatch");
+    // The rest of the upload runs beside that compile.
     let sky_average_started = Instant::now();
     // This single RGB value feeds optional cloud/ocean lighting. Keep it
     // available for runtime toggles; sampling at most six texture faces is
@@ -1378,283 +1629,29 @@ pub(in crate::renderer) fn build_world(
         reflection_probe_started.elapsed().as_secs_f64() * 1000.0;
     segments.lap("reflection probes");
 
-    let mut cull_records = Vec::<GpuCullRecord>::new();
-    let mut initial_indirect = Vec::<DrawIndexedIndirectArgs>::new();
-    // Deduplicated: PVS pieces of one material push identical uniforms, and
-    // shared slots let their bind groups be shared (WorldBindKey) as well.
-    let mut material_arena = UniformArena::new(
-        device,
-        "JKA material uniforms",
-        std::mem::size_of::<MaterialUniform>() as u64,
-    ).deduplicated();
-    let mut fog_arena = UniformArena::new(
-        device,
-        "JKA surface fog uniforms",
-        std::mem::size_of::<weather::fog::SurfaceFogUniform>() as u64,
-    ).deduplicated();
-    /// One batch after its sequential uniform/cull work, before bind groups.
-    struct PendingWorldBatch<'a> {
-        source: DrawBatch,
-        index_range: std::ops::Range<u32>,
-        inline_baked_lightmap: bool,
-        ocean_pool: Option<u8>,
-        ocean_owners: crate::ocean::OceanSlotMask,
-        river_owner: Option<u64>,
-        fragment_key: MaterialFragmentKey,
-        material_buffer: UniformSlot,
-        additive_uniforms: [UniformSlot; 2],
-        fog_buffer: UniformSlot,
-        authored_glow_fog_buffer: Option<UniformSlot>,
-        selected_detail_texture: &'a GpuImage,
-        bind_key: Option<crate::renderer::world::bindings::WorldBindKey>,
-        legacy_dlight_runs: Vec<crate::renderer::LegacyDlightRun>,
-        face_cull_runs: Arc<[crate::renderer::FacePlaneRun]>,
-        face_cull_plane: [f32; 4],
-        cull_index: u32,
-        bounds_min: [f32; 3],
-        bounds_max: [f32; 3],
-    }
-    let river_owners: std::collections::BTreeMap<_, _> = river_plans.iter()
-        .filter(|p| river_promotion_mode == 3 && p.replace)
-        .flat_map(|p| p.world_ranges.iter().map(move |&range| (range, p.id))).collect();
-    // Both world variants may describe the same plane. Keep one footprint per
-    // height and owner set for this map, independent of ocean mesh creation.
-    let mut vanilla_rain_planes = BTreeMap::new();
-    let mut upload_batches = |sources: Vec<DrawBatch>,
-                              index_ranges: Vec<std::ops::Range<u32>>,
-                              source_vertices: &[GpuVertex],
-                              triangle_surfaces: Option<&[u32]>,
-                              inline_sources: bool| {
-        let mut pending = Vec::with_capacity(sources.len());
-        for (source_index, (mut source, index_range)) in sources.into_iter().zip(index_ranges).enumerate() {
-            let inline_baked_lightmap = inline_sources
-                && inline_bake_eligible.get(source_index).copied().unwrap_or(false);
-            let river_owner = if inline_sources || river_owners.is_empty() { None } else { river_owners.get(&(source.vertices.start, source.vertices.end)).copied() };
-            let mut water_plane: Option<(f32, [f32; 2], [f32; 2])> = None;
-            if source.water_primary {
-                if is_upward_water_face(&source, source_vertices) {
-                    water_plane = Some(water_surface_extent(&source, source_vertices));
-                } else {
-                    // A water brush contributes its underside and its sides
-                    // too. Those are not the surface to promote. Preserve
-                    // their authored draw unless a replacement owns them.
-                    source.water_primary = false;
-                }
-            }
-            // Ownership is independent of stage order or face orientation.
-            // Coplanar undersides and all sibling stages share the replacement.
-            let surface_key = source.water.then(|| {
-                let (plane, min, max) = water_surface_extent(&source, source_vertices);
-                ocean_surface_key(plane, min, max, source.bsp_shader_index)
-            });
-            // A demoted overlay sheet lying over a promoted ocean is a duplicate of
-            // the surf and foam that ocean draws. Same suppression as a replaced
-            // face, so it still returns when r_ocean is off.
-            let overlay_slots = if source.water_overlay {
-                crate::ocean::surfaces::overlay_ocean_slots(
-                    &source_vertices[source.vertices.start as usize..source.vertices.end as usize],
-                    &ocean_surfaces,
-                )
-            } else {
-                0
-            };
-            let surface_slot = surface_key.and_then(|key| ocean_pools.get(&key))
-                .map_or(0, |slot| 1 << *slot);
-            let ocean_owners = overlay_slots | surface_slot;
-            let ocean_pool = water_plane.and_then(|(plane, minimum, maximum)| {
-                ocean_pools.get(&ocean_surface_key(plane, minimum, maximum, source.bsp_shader_index)).copied()
-            });
-            if let Some((plane, _, _)) = water_plane {
-                source.planar_plane = [0.0, 1.0, 0.0, -plane];
-            }
-            // A flat sheet without a water brush is still a rain receiver.
-            // This does not promote it or change its authored planar reflection.
-            if !inline_sources && (source.water_primary || source.water_overlay) {
-                let rain_plane = water_plane.or_else(|| {
-                    is_upward_water_face(&source, source_vertices)
-                        .then(|| water_surface_extent(&source, source_vertices))
-                });
-                if let Some((plane, minimum, maximum)) = rain_plane {
-                    let surface = vanilla_rain_planes.entry((plane.round() as i32, ocean_owners))
-                        .or_insert(crate::ocean::OceanSurface { plane_height: plane, minimum, maximum });
-                    for axis in 0..2 {
-                        surface.minimum[axis] = surface.minimum[axis].min(minimum[axis]);
-                        surface.maximum[axis] = surface.maximum[axis].max(maximum[axis]);
-                    }
-                }
-            }
-            let detail_auto_word = source
-                .texture
-                .and_then(|texture| detail_texture_by_base.get(texture).copied())
-                .unwrap_or(0);
-            let mut material_uniform =
-                material_uniform(&source, (detail_auto_word & AUTO_DETAIL_ENABLED_BIT) != 0);
-            let additive_bake_enabled = !inline_sources
-                && baked_additive_ranges.contains(&(source.vertices.start, source.vertices.end))
-                && source.baked_sky_additive_stage()
-                && source.additive_companions.iter().all(DrawBatch::baked_sky_additive_stage);
-            if additive_bake_enabled { material_uniform.header[3] |= MATERIAL_FLAG_BAKED_ADDITIVE; }
-            if inline_sources && !inline_baked_lightmap {
-                // No original lightmap receiver exists here; do not sample
-                // cached UV-space sun visibility on this stage.
-                material_uniform.header[3] |= MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION;
-            }
-            if let Some(appearance) = surface_key.and_then(|key| ocean_appearances.get(&key)) {
-                material_uniform.ocean_color = appearance.color;
-                material_uniform.ocean_material = appearance.material;
-                material_uniform.ocean_waves = appearance.waves;
-                let own = crate::ocean::appearance::from_stage(&source,source_vertices,&texture_data);
-                material_uniform.ocean_blend_color = own.blend_color;
-            }
-            let fragment_key =
-                MaterialFragmentKey::from_uniform(&material_uniform);
-            let material_buffer =
-                material_arena.push(device, queue, bytemuck::bytes_of(&material_uniform));
-            if inline_sources {
-                trace_inline_material(&source, &material_uniform, &material_buffer, !inline_baked_lightmap, "upload base");
-            }
-            // Extra authored stage descriptors share the existing material uniform
-            // arena. Ordinary materials alias the base slot (zero extra uploads).
-            let additive_uniforms: [UniformSlot; 2] = std::array::from_fn(|i| {
-                source.additive_companions.get(i).map_or_else(
-                    || material_buffer.clone(),
-                    |companion| {
-                        let mut aux = crate::renderer::material_uniform(companion, false);
-                        if additive_bake_enabled { aux.header[3] |= MATERIAL_FLAG_BAKED_ADDITIVE; }
-                        if inline_sources && !inline_baked_lightmap { aux.header[3] |= MATERIAL_FLAG_INLINE_BAKED_RECEIVER_EXCLUSION; }
-                        aux.params[3] = source.shader_time_offset;
-                        aux.vector_t[3] = source.shader_clamp_time.unwrap_or(0.0);
-                        if companion.texture.and_then(|idx| texture_clamp.get(idx)).copied().unwrap_or(false) {
-                            aux.header[3] |= MATERIAL_FLAG_ADDITIVE_CLAMP; // separate repeat/clamp sampler for each extra stage
-                        }
-                        let slot = material_arena.push(device, queue, bytemuck::bytes_of(&aux));
-                        if inline_sources {
-                            trace_inline_material(companion, &aux, &slot, !inline_baked_lightmap, "upload additive");
-                        }
-                        slot
-                    },
-                )
-            });
-            let fog_uniform = weather::fog::surface_fog_uniform(
-                source.fog,
-                source.fog_plane,
-                source.fog_is_global,
-                source.fog_color_override,
-                source.blend_local_fog_in_stage,
-                source.global_fog_post_eligible,
-                source.legacy_additive_only,
-            );
-            let fog_buffer = fog_arena.push(device, queue, bytemuck::bytes_of(&fog_uniform));
-            // OpenJK Dynamic Glow renders only `glow` stages and temporarily
-            // overrides fog colour to black. Preserve the stage's ordinary
-            // visibility/fog amount while preventing the fog colour itself
-            // from becoming an emissive source. This tiny alternate uniform is
-            // created only for authored glow batches; no per-frame cost exists
-            // for ordinary materials or Glow Off.
-            let authored_glow_fog_buffer = (source.authored_glow || source.thermal_source_stage).then(|| {
-                let glow_fog_uniform = weather::fog::surface_fog_uniform(
-                    source.fog,
-                    source.fog_plane,
-                    source.fog_is_global,
-                    weather::fog::FogColorOverride::GlowReplayBlack,
-                    source.blend_local_fog_in_stage,
-                    source.global_fog_post_eligible,
-                    source.legacy_additive_only,
-                );
-                fog_arena.push(device, queue, bytemuck::bytes_of(&glow_fog_uniform))
-            });
-            let selected_detail_texture = detail_texture_for_source(
-                &source,
-                detail_texture,
-                detail_texture_auto,
-                detail_auto_textures,
-                &detail_texture_by_base,
-            );
-            let cull_index = u32::try_from(cull_records.len()).unwrap_or(u32::MAX);
-            let mut record = make_cull_record(&source, source_vertices, &index_range);
-            if let Some(margin) = hmm.as_ref().map(|hmm| hmm.margin).filter(|margin| *margin > 0.0) {
-                // The HMM fade pass moves displaced vertices back toward their
-                // base positions, which may leave the full-relief bounds.
-                for axis in 0..3 {
-                    record.minimum[axis] -= margin;
-                    record.maximum[axis] += margin;
-                }
-            }
-            initial_indirect.push(DrawIndexedIndirectArgs {
-                index_count: record.draw[0],
-                instance_count: 1,
-                first_index: record.draw[1],
-                base_vertex: 0,
-                first_instance: 0,
-            });
-            let mut bounds_min = [record.minimum[0], record.minimum[1], record.minimum[2]];
-            let mut bounds_max = [record.maximum[0], record.maximum[1], record.maximum[2]];
-            if source.water_primary {
-                // FFT displacement moves the promoted plane vertically beyond its
-                // authored BSP bounds. Keep CPU/frustum visibility conservative so
-                // wave crests do not disappear at the edge of the view.
-                bounds_min[1] -= 256.0;
-                bounds_max[1] += 256.0;
-            }
-            let legacy_dlight_runs =
-                legacy_dlight_runs_for_batch(&source, &index_range, triangle_surfaces);
-            // Use original BSP surface planes only for a wholly coplanar,
-            // one-sided draw range. Mixed/PVS-packed surfaces remain visible.
-            let face_cull_plane = packed_face_plane(
-                &source, &legacy_dlight_runs, &legacy_dlight_surfaces, source_vertices,
-            );
-            let face_cull_runs = authored_face_runs(
-                &source, &index_range, &legacy_dlight_runs, &legacy_dlight_surfaces, source_vertices,
-            );
-            let mut record = record;
-            record.face_plane = face_cull_plane;
-            cull_records.push(record);
-            let bind_key = crate::renderer::world::bindings::WorldBindKey::new(
-                &source, selected_detail_texture, 0, &material_buffer,
-                &additive_uniforms, &fog_buffer, authored_glow_fog_buffer.as_ref(),
-            );
-            pending.push(PendingWorldBatch {
-                source,
-                bind_key,
-                index_range,
-                inline_baked_lightmap,
-                ocean_pool,
-                ocean_owners,
-                river_owner,
-                fragment_key,
-                material_buffer,
-                additive_uniforms,
-                fog_buffer,
-                authored_glow_fog_buffer,
-                selected_detail_texture,
-                legacy_dlight_runs,
-                face_cull_runs: face_cull_runs.into(),
-                face_cull_plane,
-                cull_index,
-                bounds_min,
-                bounds_max,
-            });
-        }
+    // One set of bind groups per distinct WorldBindKey, shared by the coarse,
+    // FULL and inline batches: they draw the same materials from the same
+    // uniform arenas.
+    let mut bind_sets = std::collections::HashMap::<crate::renderer::world::bindings::WorldBindKey,
+        (wgpu::BindGroup, Option<wgpu::BindGroup>, wgpu::BindGroup, Option<crate::renderer::WorldBatchAnimation>)>::new();
+    let mut create_batches = |pending: Vec<PendingWorldBatch<'_>>, inline_sources: bool| {
         // Bind group creation is independent per batch and wgpu is
-        // thread-safe, so it runs on the rayon pool; uniforms, cull records
-        // and indirect args above stay sequential and in source order.
-        use rayon::prelude::*;
-        // Equal WorldBindKeys get identical bind groups: create one set per
-        // distinct key on the rayon pool and share the handles.
+        // thread-safe, but it takes the same device locks as the pipeline
+        // compile running beside it: a full rayon pool only queues on them.
+        const CREATORS: usize = 4;
         let representatives = crate::renderer::world::bindings::bind_group_representatives(
-            pending.iter().map(|item| item.bind_key.as_ref()));
+            pending.iter().map(|item| &item.bind_key));
+        let creating = (0..pending.len())
+            .filter(|&index| representatives[index] == index && !bind_sets.contains_key(&pending[index].bind_key))
+            .collect::<Vec<_>>();
         if crate::logging::renderer_verbose_enabled(2) {
-            let creating = representatives.iter().enumerate().filter(|(index, rep)| index == *rep).count();
-            let unkeyed = pending.iter().filter(|item| item.bind_key.is_none()).count();
-            rverbose!(2, "[WORLD BIND GROUPS] {} batch(es){}: {} create bind groups, {} share ({} unkeyed: animated)",
+            rverbose!(2, "[WORLD BIND GROUPS] {} batch(es){}: {} create bind groups, {} share",
                 pending.len(), if inline_sources { " (inline)" } else { "" },
-                creating, pending.len() - creating, unkeyed);
+                creating.len(), pending.len() - creating.len());
         }
-        let mut created: Vec<Option<(wgpu::BindGroup, Option<wgpu::BindGroup>, wgpu::BindGroup, Option<crate::renderer::WorldBatchAnimation>)>> =
-            pending.par_iter().enumerate().map(|(index, item)| {
-            if representatives[index] != index {
-                return None;
-            }
+        let share = creating.len().div_ceil(CREATORS).max(1);
+        let groups = creating.par_iter().with_min_len(share).map(|&index| {
+            let item = &pending[index];
             crate::thread_activity::label_rayon_worker();
             let PendingWorldBatch {
                 source,
@@ -1777,28 +1774,16 @@ pub(in crate::renderer) fn build_world(
                     }),
                 },
             );
-            Some((bind_group, authored_glow_bind_group, fast_bind_group, animation))
-        }).collect();
-        let mut shared: Vec<Option<(wgpu::BindGroup, Option<wgpu::BindGroup>, wgpu::BindGroup)>> =
-            (0..pending.len()).map(|_| None).collect();
-        pending.into_iter().enumerate().map(|(index, item)| {
-            let representative = representatives[index];
+            (bind_group, authored_glow_bind_group, fast_bind_group, animation)
+        }).collect::<Vec<_>>();
+        bind_sets.extend(creating.into_iter().map(|index| pending[index].bind_key.clone()).zip(groups));
+        pending.into_iter().map(|item| {
             let (bind_group, authored_glow_bind_group, fast_bind_group, animation) =
-                if representative == index {
-                    let groups = created[index].take().expect("representative bind groups were created");
-                    if item.bind_key.is_some() {
-                        shared[index] = Some((groups.0.clone(), groups.1.clone(), groups.2.clone()));
-                    }
-                    groups
-                } else {
-                    let (bind_group, glow, fast) = shared[representative]
-                        .clone()
-                        .expect("representative precedes its sharers");
-                    // Keyed batches have no animation.
-                    (bind_group, glow, fast, None)
-                };
+                bind_sets[&item.bind_key].clone();
             let PendingWorldBatch {
                 source,
+                lava_owned,
+                slime_owned,
                 index_range,
                 inline_baked_lightmap,
                 ocean_pool,
@@ -1833,11 +1818,9 @@ pub(in crate::renderer) fn build_world(
                 ocean_owners,
                 river_owner,
                 river_replaced: false,
-                lava_owned: crate::renderer::ninja_lava::owns_batch(&source, source_vertices, inline_sources, false),
-                slime_owned: crate::renderer::ninja_lava::owns_batch(&source, source_vertices, inline_sources, true),
-                under_sea: ocean_surfaces.iter().any(|sea| bounds_min[1] < sea.plane_height
-                    && bounds_max[0] >= sea.minimum[0] && bounds_min[0] <= sea.maximum[0]
-                    && bounds_max[2] >= sea.minimum[1] && bounds_min[2] <= sea.maximum[1]),
+                lava_owned,
+                slime_owned,
+                under_sea: under_sea(&ocean.surfaces, bounds_min, bounds_max),
                 source,
                 bind_group,
                 fragment_key,
@@ -1858,56 +1841,15 @@ pub(in crate::renderer) fn build_world(
         }).collect::<Vec<_>>()
     };
 
-    let batch_started = Instant::now();
-    let mut coarse_batches = upload_batches(
-        coarse_sources,
-        coarse_index_ranges,
-        &vertices,
-        Some(&legacy_dlight_triangle_surfaces),
-        false,
-    );
+    let mut coarse_batches = create_batches(coarse_stages, false);
     segments.lap("batches: world bind groups");
-    let mut full_batches = if visibility.is_some() {
-        upload_batches(
-            full_sources,
-            full_index_ranges,
-            &vertices,
-            Some(&legacy_dlight_triangle_surfaces),
-            false,
-        )
-    } else {
-        Vec::new()
-    };
+    let mut full_batches = create_batches(full_stages, false);
     segments.lap("batches: PVS FULL bind groups");
-    // Keep one compact footprint per exact FULL/PVS water piece. At runtime we
-    // union only the pieces already selected by the current cluster's PVS list;
-    // no second visibility system or per-cluster ocean allocation is needed.
-    let mut ocean_pvs_footprints =
-        crate::ocean::OceanPvsFootprints::with_batch_count(full_batches.len());
-    for (batch_index, batch) in full_batches.iter().enumerate() {
-        let Some(slot) = batch.ocean_pool.map(usize::from).filter(|_| batch.source.water_primary) else {
-            continue;
-        };
-        let Some(surface) = ocean_surfaces.get(slot).copied() else {
-            continue;
-        };
-        let source = batch.source.vertices.start as usize..batch.source.vertices.end as usize;
-        let triangles = vertices[source].chunks_exact(3).map(|triangle| {
-            [0, 1, 2].map(|vertex| {
-                [
-                    triangle[vertex].position[0],
-                    triangle[vertex].position[2],
-                ]
-            })
-        });
-        ocean_pvs_footprints.add_piece(batch_index, slot, surface, triangles);
-    }
+    let ocean_pvs_footprints = pvs_footprints(&ocean.surfaces, &vertices, full_batches.len(),
+        full_batches.iter().enumerate().filter(|(_, batch)| batch.source.water_primary)
+            .filter_map(|(index, batch)| batch.ocean_pool.map(|pool| (index, pool, &batch.source))));
+    let ocean_masks = Arc::new(ocean.masks.clone());
     segments.lap("ocean PVS footprints");
-    let planar_reflectors = collect_planar_reflectors(&coarse_batches, &vertices);
-    // Inline models join both batch sets after the static world, so every
-    // static batch index (reflectors, snow, AO) is unchanged. Their empty PVS
-    // signature keeps them in every cluster's list.
-    segments.lap("planar reflectors");
     let inline_coarse_start = coarse_batches.len();
     let mut rt_shadow_ranges = Vec::<std::ops::Range<u32>>::new();
     let mut rt_shadow_surfaces = BTreeSet::<(u32, u32)>::new();
@@ -2088,23 +2030,9 @@ pub(in crate::renderer) fn build_world(
         .collect::<Vec<_>>();
     segments.lap("inline RT sources");
     let inline_batch_count = inline_batch_sources.len();
-    coarse_batches.extend(upload_batches(
-        inline_batch_sources.clone(),
-        inline_index_ranges.clone(),
-        &inline_vertices,
-        None,
-        true,
-    ));
+    coarse_batches.extend(create_batches(inline_coarse_stages, true));
     let inline_full_start = full_batches.len();
-    if visibility.is_some() {
-        full_batches.extend(upload_batches(
-            inline_batch_sources,
-            inline_index_ranges,
-            &inline_vertices,
-            None,
-            true,
-        ));
-    }
+    full_batches.extend(create_batches(inline_full_stages, true));
     segments.lap("batches: inline bind groups");
     // Map every authored inline stage to its *render-instance slot*, not to
     // its BSP model handle. A shared handle can appear in multiple mover slots;
@@ -2160,18 +2088,6 @@ pub(in crate::renderer) fn build_world(
             .max(1),
     )
     .unwrap_or(u32::MAX);
-    // Inline source ranges index `inline_vertices`, not `vertices`. Move them
-    // past every world range so world-indexed debug paths (surface inspector
-    // picking/highlight) skip them instead of aliasing a world surface.
-    let world_vertex_count = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
-    for batch in coarse_batches[inline_coarse_start..]
-        .iter_mut()
-        .chain(full_batches[inline_full_start..].iter_mut())
-    {
-        let range = &mut batch.source.vertices;
-        *range = range.start.saturating_add(world_vertex_count)
-            ..range.end.saturating_add(world_vertex_count);
-    }
     let inline_models = inline_model_sources
         .iter()
         .zip(inline_gpu_starts)
@@ -2210,6 +2126,7 @@ pub(in crate::renderer) fn build_world(
                     Vec::new()
                 },
                 uploaded: None,
+                pose_revision: 0,
             },
         )
         .collect::<Vec<_>>();
@@ -2225,8 +2142,10 @@ pub(in crate::renderer) fn build_world(
     // recipe as one real indexed draw. Their FULL fallback pieces keep FULL's
     // compaction groups.
     let mut auto4 = if visibility.is_some() {
+        let members = portal_draw_plan.take_members();
         instantiate_portal_draw_plans(
             &portal_draw_plan,
+            members,
             &full_batches,
             inline_full_start,
             &mut cull_records,
@@ -2312,112 +2231,6 @@ pub(in crate::renderer) fn build_world(
         }
     }
     segments.lap("cull flag bits");
-    let pipeline_started = Instant::now();
-    // Pointer-style PSO reuse on the remap mutation path: material stage
-    // descriptors still change, but a compatible compiled PSO never recompiles.
-    let reusable_pipeline = reusable_world
-        // A remap can give an existing draw key a height map. The catalog
-        // reuses only the encoded PSOs whose effective variants still match.
-        .filter(|_| !pipeline_catalog.encoded_specialization)
-        .filter(|old| old.remap_scene_format == surface_format
-            && old.remap_msaa_samples == msaa_samples)
-        .and_then(|old| old.pipeline_variants.get(&shader_variant).map(|psos| (old, psos)))
-        .filter(|(_, psos)| {
-            let keys = coarse_batches.iter().map(|b| b.source.pipeline).collect::<BTreeSet<_>>();
-            keys.iter().all(|key| psos.pipelines.contains_key(key)
-                || (shader_variant.material_specialization && material_specialization_eligible(key)))
-                && (!shader_variant.legacy_dlights || coarse_batches.iter()
-                    .filter(|b| crate::renderer::legacy_dlight_receives(&b.source))
-                    .all(|b| psos.legacy_dlight_pipelines.contains_key(&b.source.pipeline)))
-                && (!legacy_fog || crate::renderer::legacy_fog_pass_jobs(&coarse_batches)
-                    .iter().all(|job| psos.fog_pass_pipelines.contains_key(job)))
-                && (planar_reflectors.is_empty() || !shader_variant.planar_reflections
-                    || keys.iter().all(|key| psos.reflection_pipelines.contains_key(key)))
-                && (planar_reflectors.is_empty() || !shader_variant.planar_reflections || !legacy_fog
-                    || crate::renderer::legacy_fog_pass_jobs(&coarse_batches)
-                        .iter().all(|job| psos.reflection_fog_pass_pipelines.contains_key(job)))
-                && (!shader_variant.material_specialization || {
-                    let encoded_only = super::legacy_blend::encoded_only_jobs(
-                        coarse_batches.iter().chain(&full_batches), shader_variant);
-                    material_specialization_jobs(coarse_batches.iter().chain(&full_batches))
-                        .iter().all(|job| psos.specialized_pipelines.contains_key(job)
-                            || (encoded_only.contains(job) && psos.encoded_specialized_pipelines.contains_key(job)))
-                })
-        });
-    let mut pending_pipelines = None;
-    let prepared_pipelines = if let Some((old, compiled)) = reusable_pipeline {
-        rverbose!(1, "[SHADER REMAP] reused existing world PSOs (no pipeline compilation)");
-        let mut variants = BTreeMap::new();
-        variants.insert(shader_variant, compiled.clone());
-        let fast = if coarse_batches.iter().all(|b| old.fast_pipelines.contains_key(&b.source.pipeline)) {
-            old.fast_pipelines.clone()
-        } else {
-            BTreeMap::new()
-        };
-        Some((variants, fast))
-    } else {
-        if let Some(path) = std::env::var_os("JKA_DUMP_WORLD_BATCHES") {
-            dump_world_batches(&path, &coarse_batches, &full_batches, shader_variant, legacy_fog,
-                &material_debug);
-        }
-        // Use the same PSO identity/cancellation-aware compiler as runtime
-        // variants. This lets map reloads reuse PSOs without retaining old BSP
-        // geometry, textures or bind groups. The one-shot load token is never
-        // cancelled; the previous world's background job was cancelled first.
-        let plan = WorldPipelineCompilePlan {
-            base_keys: coarse_batches.iter().map(|b| b.source.pipeline)
-                .collect::<BTreeSet<_>>().into_iter().collect(),
-            legacy_dlight_keys: coarse_batches.iter()
-                .filter(|b| crate::renderer::legacy_dlight_receives(&b.source))
-                .map(|b| b.source.pipeline).collect::<BTreeSet<_>>()
-                .into_iter().collect(),
-            fog_jobs: crate::renderer::legacy_fog_pass_jobs(&coarse_batches),
-            material_jobs: material_specialization_jobs(coarse_batches.iter().chain(&full_batches)),
-            encoded_only_jobs: super::legacy_blend::encoded_only_jobs(coarse_batches.iter().chain(&full_batches)
-                .chain(auto4.as_ref().into_iter().flat_map(|instance| instance.batches.iter())), shader_variant),
-            encoded_jobs: super::legacy_blend::encoded_jobs(coarse_batches.iter().chain(&full_batches)
-                .chain(auto4.as_ref().into_iter().flat_map(|instance| instance.batches.iter()))),
-            encoded_no_height_keys: pipeline_catalog.encoded_specialization.then(|| {
-                super::legacy_blend::no_height_keys(coarse_batches.iter().chain(&full_batches)
-                    .chain(auto4.as_ref().into_iter().flat_map(|instance| instance.batches.iter())))
-            }),
-            has_planar_reflectors: !planar_reflectors.is_empty(),
-            has_camera_portals: planar_reflectors.iter().any(|r| r.portal_camera.is_some()),
-        };
-        if reuse_world.is_none() {
-            // All material/pipeline identities are now final. Compile against
-            // owned device handles while the upload thread builds visibility,
-            // culling buffers, lighting resources and other independent data.
-            let device = device.clone();
-            let layout = pipeline_layout.clone();
-            let catalog = pipeline_catalog.clone();
-            pending_pipelines = Some(std::thread::Builder::new()
-                .name("map-world-pso".into())
-                .spawn(move || {
-                    let started = Instant::now();
-                    let never_cancel = std::sync::atomic::AtomicBool::new(false);
-                    let compiled = create_world_pipeline_variant_from_plan(
-                        &device, &layout, surface_format,
-                        msaa_samples, shader_variant, &plan, &catalog, &never_cancel, true,
-                    ).expect("uncancelled BSP map upload must create a complete variant");
-                    (compiled, started.elapsed().as_secs_f64() * 1000.0)
-                }).expect("spawn map world PSO coordinator"));
-            None
-        } else {
-            let never_cancel = std::sync::atomic::AtomicBool::new(false);
-            let compiled = create_world_pipeline_variant_from_plan(
-                device, pipeline_layout, surface_format,
-                msaa_samples, shader_variant, &plan, pipeline_catalog, &never_cancel, false,
-            ).expect("uncancelled BSP remap must create a complete variant");
-            let mut variants = BTreeMap::new();
-            variants.insert(shader_variant, compiled);
-            Some((variants, BTreeMap::new()))
-        }
-    };
-    let pipeline_setup_ms = pipeline_started.elapsed().as_secs_f64() * 1000.0;
-
-
-    segments.lap("PSO plan/dispatch");
     let cull_started = Instant::now();
     let cull_count = u32::try_from(cull_records.len()).unwrap_or(u32::MAX);
     if cull_records.is_empty() {
@@ -2445,7 +2258,7 @@ pub(in crate::renderer) fn build_world(
     });
     let early_indirect_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("JKA Hi-Z early indirect draw arguments"),
-        size: (cull_records.len().max(1) * std::mem::size_of::<DrawIndexedIndirectArgs>()) as u64,
+        size: (cull_records.len().max(1) * 3 * std::mem::size_of::<DrawIndexedIndirectArgs>()) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
         mapped_at_creation: false,
     });
@@ -2484,7 +2297,8 @@ pub(in crate::renderer) fn build_world(
         usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let compact_counts = vec![0_u32; compact_groups.len().max(1)];
+    // The last three count the Hi-Z early draws (`cs_early`).
+    let compact_counts = vec![0_u32; compact_groups.len().max(1) + 3];
     let compact_count_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("JKA compacted indirect draw counts"),
         contents: bytemuck::cast_slice(&compact_counts),
@@ -2523,21 +2337,40 @@ pub(in crate::renderer) fn build_world(
         .collect::<Vec<_>>();
     let runtime_light_count = dynamic_lights.len();
     let mut static_bake_sources=Vec::new();
+    // Maps carry thousands of lamps, so index them by position. Equal positions
+    // share a key once -0.0 is folded into 0.0; the full comparison still decides,
+    // on candidates in list order.
+    let position_key = |position: [f32; 3]| position.map(|v| (v + 0.0).to_bits());
+    let mut lights_at = std::collections::HashMap::<[u32; 3], Vec<usize>>::new();
+    for (index, light) in dynamic_lights.iter().enumerate() {
+        lights_at.entry(position_key(light.position)).or_default().push(index);
+    }
+    // First bake source per exact position, and per exact position and mask.
+    let mut source_at = std::collections::HashMap::<[u32; 3], usize>::new();
+    let mut masked_source_at = std::collections::HashMap::<([u32; 3], u32), usize>::new();
     for light in static_bake_lights {
-        if let Some(index)=dynamic_lights.iter().position(|l| { let mut candidate=*l; candidate.shader_promotion_mask=light.shader_promotion_mask; candidate==light }) { static_bake_sources.push((index,light)); }
-        else { static_bake_sources.push((dynamic_lights.len(),light)); dynamic_lights.push(light); }
+        let here = lights_at.entry(position_key(light.position)).or_default();
+        let index = here.iter().copied().find(|&index| {
+            let mut candidate = dynamic_lights[index];
+            candidate.shader_promotion_mask = light.shader_promotion_mask;
+            candidate == light
+        }).unwrap_or_else(|| {
+            here.push(dynamic_lights.len());
+            dynamic_lights.push(light);
+            dynamic_lights.len() - 1
+        });
+        let bits = light.position.map(f32::to_bits);
+        source_at.entry(bits).or_insert(index);
+        masked_source_at.entry((bits, light.shader_promotion_mask)).or_insert(index);
+        static_bake_sources.push((index, light));
     }
     let lamp_pieces: std::collections::HashMap<usize, crate::scene::LampShape> = static_lamp_pieces.into_iter()
-        .filter_map(|(key, pieces)| static_bake_sources.iter()
-            .find(|(_, light)| light.position.map(f32::to_bits) == key)
-            .map(|(index, _)| (*index, pieces)))
+        .filter_map(|(key, pieces)| source_at.get(&key).map(|&index| (index, pieces)))
         .collect();
     let glow_grid_gains: std::collections::HashMap<usize, f32> = static_glow_grid_gains.into_iter()
-        .filter_map(|(key, mask, gain)| static_bake_sources.iter()
-            .find(|(_, light)| light.position.map(f32::to_bits) == key && light.shader_promotion_mask == mask)
-            .map(|(index, _)| (*index, gain)))
+        .filter_map(|(key, mask, gain)| masked_source_at.get(&(key, mask)).map(|&index| (index, gain)))
         .collect();
-    let light_clusters = dynamic_lights.iter().enumerate().map(|(index, light)| {
+    let light_clusters = dynamic_lights.par_iter().enumerate().map(|(index, light)| {
         let vis = visibility.as_ref()?;
         // Area-fixture pieces sit across the fixture, away from its centre.
         let spread = lamp_pieces.get(&index).map_or(0.0, |shape| shape.pieces.iter()
@@ -2804,9 +2637,9 @@ pub(in crate::renderer) fn build_world(
     let auto4_plan_refs = if auto4_batches.is_empty() {
         Vec::new()
     } else {
-        portal_draw_plan.plans.clone()
+        std::mem::take(&mut portal_draw_plan.plans)
     };
-    let auto4_plan_by_cluster = portal_draw_plan.plan_by_cluster.clone();
+    let auto4_plan_by_cluster = std::mem::take(&mut portal_draw_plan.plan_by_cluster);
     let lazy_geometries = auto4_geometry_states
         .iter()
         .filter(|state| matches!(state, Auto4GeometryState::Uncached))
@@ -2847,9 +2680,12 @@ pub(in crate::renderer) fn build_world(
     upload_timings.grass_upload_ms = grass_started.elapsed().as_secs_f64() * 1000.0;
     segments.lap("grass upload");
 
-    let static_ao_source = static_ao_cache_source.map(|cache| StaticAoWorldSource {
+    let static_ao_source = static_ao_cache_source.zip(static_ao_job).map(|(cache, job)| {
+        let (((static_ao_lightmap_triangles, static_ao_lightmap_triangle_vertices), static_ao_vertex_receivers),
+            (static_ao_render_triangles, static_ao_render_facing)) = job.join().expect("static AO walks panicked");
+        StaticAoWorldSource {
         cache,
-        vertices: Arc::new(vertices),
+        vertices: Arc::clone(&vertices),
         vertex_ao_receivers: Arc::new(static_ao_vertex_receivers),
         lightmap_triangles: Arc::new(static_ao_lightmap_triangles),
         lightmap_triangle_vertices: Arc::new(static_ao_lightmap_triangle_vertices),
@@ -2857,35 +2693,37 @@ pub(in crate::renderer) fn build_world(
         render_facing: Arc::new(static_ao_render_facing),
         lightmap_sizes: Arc::new(static_ao_lightmap_sizes),
         inline_atlas: Arc::new(static_ao_inline_atlas),
+        }
     });
     // The AO cache must stay world-only (inline_atlas is self-occlusion for
     // atlas mode only). Static sun calibration/receivers use
     // their own immutable geometry snapshot, including lightmapped *N.
-    let sun_bake_source = static_ao_source.as_ref().map(|source| {
-        let mut out = source.clone();
-        if let Some(extra) = inline_bake_vertices.take() {
-            out.vertices = Arc::new(extra);
-        }
-        out
-    });
+    let sun_bake_source = static_ao_source.as_ref()
+        .map(|source| StaticAoWorldSource { vertices: sun_vertices, ..source.clone() });
     segments.lap("static AO source");
     // Both sun bakes live for the whole map; give them only the texels they
     // read so they do not pin every decoded image after upload.
     // Only retain the full decoded table until RC's packed atlas has been built.
     let rc_textures = (ray_tracing_supported && rc_material_capture_requested)
         .then(|| Arc::clone(&texture_data));
-    let texture_data = sun_caster_textures(&texture_data, &sun_bake_batches);
+    let sun_textures = sun_caster_textures(&texture_data, &sun_bake_batches);
+    // Nothing below reads the decoded images or the recipe plan; freeing them
+    // takes about 0.1 s on large maps.
+    let _ = std::thread::Builder::new().name("map-source-free".into())
+        .spawn(move || drop((texture_data, portal_draw_plan)));
     let static_sun = crate::renderer::lighting::lightmap_sun::StaticSun::new(
         sun_bake_source.as_ref().filter(|_| !source_map).map(|source|
             crate::renderer::lighting::lightmap_sun::Geometry::new(
-                Arc::clone(&source.vertices), sun_bake_batches.clone(), Arc::clone(&texture_data), &material_debug,
-                static_sun_world_batch_count, static_sun_vertex_to_gpu, sun_patch_groups)
+                Arc::clone(&source.vertices), sun_bake_batches.clone(), Arc::clone(&sun_textures), &material_debug,
+                static_sun_world_batch_count, static_sun_vertex_to_gpu, sun_patch_groups,
+                sun_receivers.or_else(|| sun_receivers_job.map(|job| job.join().expect("sun receiver walk panicked")))
+                    .expect("sun receivers follow the static AO source"))
                 .with_disk_cache(Some(source.cache.clone()))
                 .with_chart_prefetch(chart_prefetch)));
     segments.lap("static sun geometry");
     let sun_bake = crate::renderer::lighting::sun_bake::SunBake::new(
         sun_bake_source.as_ref(), sun, baked_sun_encoding, sun_bake_batches,
-        texture_data, if baked_sun_lightmap_count == lightmap_data.len() {
+        sun_textures, if baked_sun_lightmap_count == lightmap_data.len() {
             Arc::clone(&lightmap_data)
         } else { Arc::new(lightmap_data[..baked_sun_lightmap_count].to_vec()) },
         &legacy_dlight_triangle_surfaces, &legacy_dlight_surfaces,
@@ -2916,7 +2754,9 @@ pub(in crate::renderer) fn build_world(
     } else { None };
 
     let mut world = WorldGpu {
-            reef,
+            reef: reef_job.and_then(|job| job.join().expect("reef terrain walk panicked")),
+            reef_live: None,
+            seabed_rocks: seabed_job.and_then(|job| job.join().expect("seabed walk panicked")),
             pbr_baked_color_flags,
             rc_static_scene: None,
             rc_hit_table_needs_upload: ray_tracing_supported && rc_textures.is_none(),
@@ -2953,8 +2793,7 @@ pub(in crate::renderer) fn build_world(
             animated_batches: None,
             patch_lod,
             vanilla_wakes: Default::default(),
-            vanilla_rain_planes: vanilla_rain_planes.into_iter()
-                .map(|((_, owners), surface)| (surface, owners)).collect(),
+            vanilla_rain_planes: rain_planes.into_planes(),
             bsp_model_lod,
             mark_surfaces,
             view_contents_collision: collision,
@@ -2965,19 +2804,24 @@ pub(in crate::renderer) fn build_world(
             sky_portal,
             primary_skybox,
             sky_covers_background,
-            stock_fish_water,
-            ocean_surfaces,
-            ocean_bottoms,
+            has_sky: coarse_batches.iter().any(|batch| batch.source.pipeline.class == crate::renderer::DrawClass::Sky),
+            // With pools, wildlife uses the promoted water and its shore bake.
+            stock_fish_water: stock_fish_water.filter(|_| !build_ocean_meshes),
+            water_cubemaps: Default::default(),
+            ocean_surfaces: ocean.surfaces,
+            ocean_bottoms: ocean.bottoms,
             thermal_liquids,
             built: build,
-            ocean_promotion_decisions,
-            promoted_oceans: upload_timings.promoted_oceans.clone(),
-            ocean_masks: Arc::new(ocean_masks.clone()),
-            ocean_base_masks: Arc::new(ocean_masks),
-            ocean_sky_regions,
+            ocean_promotion_decisions: ocean.decisions,
+            promoted_oceans: ocean.promoted,
+            ocean_masks: Arc::clone(&ocean_masks),
+            ocean_base_masks: ocean_masks,
+            ocean_sky_regions: ocean.sky_regions,
+            ocean_live: None,
             ocean_pvs_footprints,
             inline_models,
             inline_transform: None,
+            inline_pose_revision: 0,
             vertex_buffer,
             hmm,
             index_buffer,
@@ -3098,7 +2942,14 @@ pub(in crate::renderer) fn build_world(
             texture_clamp,
             detail_texture_by_base,
             material_debug,
-            inspector_vertices,
+            // Inline BSP surfaces occupy their own decoded vertex array, with batch
+            // source ranges offset by the world count. The inspector reads the same
+            // concatenation, or /trace cannot hit a func_static patch such as
+            // costadelsol's nonsolid waterfall and falls through to terrain. Vertices
+            // stay compiled/local; inspect_surface applies mover poses on request.
+            inspector_vertices: crate::renderer::diagnostics::inspector::InspectorVertices {
+                world: vertices, inline: inline_vertices,
+            },
             inspector_textures,
             inspector_lightmaps,
             snow_shell,
@@ -3246,18 +3097,15 @@ const INLINE_AO_FIELD_MAX_EXTENT: f32 = 1024.0;
 fn inline_ao_field_triangles(
     base: &[GpuVertex],
     rt_indices: &[u32],
-) -> Option<std::sync::Arc<Vec<[[f32; 3]; 3]>>> {
+) -> Option<crate::renderer::TriangleList> {
     let mut triangles = Vec::with_capacity(rt_indices.len() / 3);
     let (mut min, mut max) = (glam::Vec3::splat(f32::INFINITY), glam::Vec3::splat(f32::NEG_INFINITY));
     for corners in rt_indices.chunks_exact(3) {
-        let Some(positions) = corners
-            .iter()
-            .map(|&i| base.get(i as usize).map(|v| v.position))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let [Some(a), Some(b), Some(c)] = [0, 1, 2].map(|i| base.get(corners[i] as usize)) else {
             continue;
         };
-        let p = [positions[0], positions[1], positions[2]];
+        let p = crate::renderer::outward_triangle(
+            [a.position, b.position, c.position], [a.normal, b.normal, c.normal]);
         for corner in p {
             min = min.min(glam::Vec3::from_array(corner));
             max = max.max(glam::Vec3::from_array(corner));

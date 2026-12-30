@@ -123,9 +123,20 @@ struct Md3SurfaceAsset {
     extra_stages: Vec<Arc<Md3Stage>>,
     two_sided_indices: Option<Arc<Vec<u32>>>,
     authored_lighting: bool,
-    /// `deformVertexes` of the surface shader. Every pass of such a surface is
-    /// drawn through the rigid Ghoul2 GPU path (`md3_deform_skinning`).
+    /// `deformVertexes` of the surface shader. Every pass of such a surface, or
+    /// of one with PBR maps in `source_material`, is drawn through the rigid Ghoul2 GPU path (`md3_deform_skinning`).
     deforms: VertexDeforms,
+}
+
+/// The pass of an MD3 surface that `md3_deform_skinning` builds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Md3Pass {
+    /// The surface's own first stage, the one its PBR maps belong to.
+    Base,
+    /// A further authored stage over it.
+    Extra,
+    /// A stage of another shader (`customShader`).
+    Custom,
 }
 
 const IDENTITY_UV: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -2230,7 +2241,7 @@ impl EntityPresenter {
                     self.md3_deform_skinning(&asset, surface_asset, 0, two_sided, deforms,
                         axis, origin, 1.0, color,
                         super::player_presenter::assets::loading::stage_uv_affine(&material.tc_mods, stage_time),
-                        false)
+                        Md3Pass::Custom, false)
                 };
                 draws.push(DynamicModelSurface {
                     min_light: false,
@@ -2728,23 +2739,31 @@ impl EntityPresenter {
             }
             let gpu=if stage==0&&material.tc_mods.is_empty()&&program.is_none(){normal.as_ref().map(|normal|{
                 let vertices=self.prop_gpu_vertices.entry(path.into()).or_insert_with(||Arc::new(mesh.vertices.iter().map(|v|crate::renderer::Ghoul2GpuVertex{position:v.position,normal:v.normal,uv:v.uv,bone_indices:v.bones.map(|n|n as u32),weights:v.weights,weight_count:4,jiggle_region:u32::MAX,jiggle_weight:0.,jiggle_slope:0}).collect())).clone();
-                crate::renderer::Ghoul2GpuSkinning{ capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: false,mesh_key:Arc::from(format!("{path}#native{}",section.first)),vertices,indices:indices.clone(),bones:bones.clone(),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,deform:Default::default(),env_map:false,jiggle_offsets:Default::default(),source_material:Some(crate::renderer::SourceMaterialParams{normal_map:Some(normal.clone()),phong_boost:0.15,phong_exponent:32.,phong_fresnel:[0.,0.5,1.],rimlight_boost:0.,rimlight_exponent:1.,half_lambert:false,volume_bump:false, metal_rough: false})}
+                crate::renderer::Ghoul2GpuSkinning{ capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: false,mesh_key:Arc::from(format!("{path}#native{}",section.first)),vertices,indices:indices.clone(),bones:bones.clone(),heat_bone:0,axis,origin,color,uv_xform:[1.,1.,0.,0.],uv_cross:[0.;4],specular:None,deform:Default::default(),env_map:false,jiggle_offsets:Default::default(),source_material:Some(crate::renderer::SourceMaterialParams{normal_map:Some(normal.clone()),phong_boost:0.15,phong_exponent:32.,phong_fresnel:[0.,0.5,1.],rimlight_boost:0.,rimlight_exponent:1.,half_lambert:false,volume_bump:false, metal_rough: false, pbr: None})}
             })}else{None};
             let masked=definition.as_ref().and_then(|s|s.stages.get(stage)).is_some_and(|s|!s.alpha_test.is_empty());
             draws.push(DynamicModelSurface{ min_light: false, geometry_source:crate::renderer::ModelGeometrySource::Md3,authored_lighting:false,material_trace:None,entity_num,wireframe_class:DynamicWireframeClass::Entity,raster_visible:true, portal_only: false,vertices:Arc::new(tinted),indices:Arc::clone(&indices),lighting_origin:if program.as_ref().is_some_and(|p|p.unlit){None}else{Some(origin)},rt_rigid:None,ao_glm: None, rt_skinned_key:None,ghoul2_gpu:gpu,cloth_gpu: None, fx_gpu_sprites:None,texture:material.texture,alpha_mode:if masked{DynamicModelAlphaMode::Mask}else{material.blend.custom_shader_alpha_mode()},authored_glow:material.authored_glow||program.as_ref().is_some_and(|p|p.unlit)});
         }}Ok(draws)
     }
 
-    /// One pass of a deformed MD3 surface as a rigid Ghoul2 GPU draw: the
-    /// model-space frame is uploaded once and `skin_deform.slang` animates it.
-    /// `None` for an ordinary surface. `uv` is a `stage_uv_affine` matrix.
+    /// The PBR material of an MD3 surface. Not with RT shadows, whose model shaders have no such path.
+    fn md3_pbr<'a>(&self, surface_asset: &'a Md3SurfaceAsset) -> Option<&'a crate::renderer::SourceMaterialParams> {
+        surface_asset.source_material.as_ref()
+            .filter(|material| material.pbr.is_some() && !self.rt_rigid_casters_enabled)
+    }
+
+    /// One pass of a deformed or PBR MD3 surface as a rigid Ghoul2 GPU draw: the
+    /// model-space frame is uploaded once, `skin_deform.slang` animates it and
+    /// `metal_rough_shade` lights it. `None` for an ordinary surface, and for a first-person
+    /// one without PBR maps. `uv` is a `stage_uv_affine` matrix.
     #[allow(clippy::too_many_arguments)]
     fn md3_deform_skinning(
         &mut self, asset: &Md3Asset, surface_asset: &Md3SurfaceAsset, frame: usize, two_sided: bool,
         deforms: VertexDeforms, axis: [[f32; 3]; 3], origin: [f32; 3], scale: f32,
-        color: [f32; 4], uv: [f32; 6], env_map: bool,
+        color: [f32; 4], uv: [f32; 6], pass: Md3Pass, view_model: bool,
     ) -> Option<Ghoul2GpuSkinning> {
-        if deforms.is_empty() { return None; }
+        let pbr = self.md3_pbr(surface_asset).filter(|_| pass != Md3Pass::Custom);
+        if pbr.is_none() && (view_model || deforms.is_empty()) { return None; }
         let source = asset.model.surfaces.get(surface_asset.surface_index)?;
         let frame_vertices = source.frame_vertices(frame).filter(|vertices| !vertices.is_empty())?;
         // Same keys as `static_md3_gpu_surfaces` for the shared frame 0.
@@ -2765,15 +2784,15 @@ impl EntityPresenter {
             (Arc::new(vertices), md3_two_sided_indices(&surface_asset.cached_indices, two_sided))
         });
         Some(Ghoul2GpuSkinning {
-            capsule_proxy: None, skin_gore: None, speed_smear: None, view_model: false, foliage_wind: surface_asset.foliage_wind,
+            capsule_proxy: None, skin_gore: None, speed_smear: None, view_model, foliage_wind: surface_asset.foliage_wind,
             mesh_key: Arc::from(key),
             vertices: Arc::clone(vertices), indices: Arc::clone(indices),
             bones: Arc::clone(&self.static_md3_identity_bone), heat_bone: 0,
             axis: axis.map(|row| row.map(|c| c * scale)), origin, color,
             uv_xform: [uv[0], uv[3], uv[4], uv[5]], uv_cross: [uv[2], uv[1], 0.0, 0.0],
             // The renderer's clock: static props keep these draws for the whole map.
-            specular: None, deform: ModelDeform { steps: deforms, seconds: None }, env_map,
-            jiggle_offsets: Default::default(), source_material: None,
+            specular: None, deform: ModelDeform { steps: deforms, seconds: None }, env_map: false,
+            jiggle_offsets: Default::default(), source_material: pbr.filter(|_| pass == Md3Pass::Base).cloned(),
         })
     }
 
@@ -2881,10 +2900,8 @@ impl EntityPresenter {
             );
             let indices = surface_asset.two_sided_indices.as_ref()
                 .map(Arc::clone).unwrap_or(indices);
-            let ghoul2_gpu = if depth_hack != 0.0 { None } else {
-                self.md3_deform_skinning(asset, surface_asset, frame, surface_asset.two_sided_indices.is_some(),
-                    surface_asset.deforms, axis, origin, scale, stage_color, IDENTITY_UV, false)
-            };
+            let ghoul2_gpu = self.md3_deform_skinning(asset, surface_asset, frame, surface_asset.two_sided_indices.is_some(),
+                surface_asset.deforms, axis, origin, scale, stage_color, IDENTITY_UV, Md3Pass::Extra, depth_hack != 0.0);
             draws.push(DynamicModelSurface {
                 min_light: false,
                 geometry_source: crate::renderer::ModelGeometrySource::Md3,
@@ -3022,7 +3039,8 @@ impl EntityPresenter {
             // The CPU vertices stay: the billboard bake reads them.
             let ghoul2_gpu = self.md3_deform_skinning(&asset, surface_asset, 0,
                 surface_asset.two_sided_indices.is_some(), custom_deforms.unwrap_or(surface_asset.deforms),
-                submission.axis, submission.origin, 1.0, submission.rgba, IDENTITY_UV, false);
+                submission.axis, submission.origin, 1.0, submission.rgba, IDENTITY_UV,
+                if custom.is_some() { Md3Pass::Custom } else { Md3Pass::Base }, false);
             let (texture, alpha_mode, authored_glow) = custom.clone().unwrap_or_else(|| {
                 (
                     surface_asset.texture.clone(),
@@ -3150,7 +3168,7 @@ impl EntityPresenter {
                 entity.origin, scale, color, 0.0);
             let ghoul2_gpu = self.md3_deform_skinning(&asset, surface_asset, frame,
                 surface_asset.two_sided_indices.is_some(), surface_asset.deforms,
-                axis, entity.origin, scale, color, IDENTITY_UV, false);
+                axis, entity.origin, scale, color, IDENTITY_UV, Md3Pass::Base, false);
             draws.push(DynamicModelSurface {
                 min_light: false,
                 geometry_source: crate::renderer::ModelGeometrySource::Md3,
@@ -3423,6 +3441,10 @@ impl EntityPresenter {
             let (vertices, indices) = self.md3_geometry(
                 &asset, surface_asset, entity_num, 0, 0, axis, origin,
                 1.0, [1.0, 1.0, 1.0, alpha], 1.0);
+            let ghoul2_gpu = if flat_equipment { None } else {
+                self.md3_deform_skinning(&asset, surface_asset, 0, surface_asset.two_sided_indices.is_some(),
+                    surface_asset.deforms, axis, origin, 1.0, [1.0, 1.0, 1.0, alpha], IDENTITY_UV, Md3Pass::Base, true)
+            };
             draws.push(DynamicModelSurface {
                 min_light: false,
                 geometry_source: crate::renderer::ModelGeometrySource::Md3,
@@ -3440,7 +3462,7 @@ impl EntityPresenter {
                 rt_rigid: None,
                 ao_glm: None,
                 rt_skinned_key: None,
-                ghoul2_gpu: None,
+                ghoul2_gpu,
                 cloth_gpu: None, fx_gpu_sprites: None,
                 // Use one opaque material for first person gun and barrel
                 // surfaces in collision-world contrast mode.
@@ -3506,6 +3528,9 @@ impl EntityPresenter {
             let (vertices, indices) = self.md3_geometry(
                 &asset, surface_asset, entity_num, 0, frame, axis, origin,
                 1.0, rgba, 0.0);
+            let ghoul2_gpu = self.md3_deform_skinning(&asset, surface_asset, frame,
+                surface_asset.two_sided_indices.is_some(), surface_asset.deforms,
+                axis, origin, 1.0, rgba, IDENTITY_UV, Md3Pass::Base, false);
             draws.push(DynamicModelSurface {
                 min_light: false,
                 geometry_source: crate::renderer::ModelGeometrySource::Md3,
@@ -3529,7 +3554,7 @@ impl EntityPresenter {
                 )),
                 ao_glm: None,
                 rt_skinned_key: None,
-                ghoul2_gpu: None,
+                ghoul2_gpu,
                 cloth_gpu: None, fx_gpu_sprites: None,
                 texture: surface_asset.texture.clone(),
                 alpha_mode: if rgba[3] < 1.0 {
@@ -3618,7 +3643,7 @@ impl EntityPresenter {
                     ));
                 }
                 if folded_lightmap {
-                    lines.push("EFFECTIVE MD3 BASE: LIGHTMAP_NONE -> white fallback; neutral filter pair folded to opaque depth-writing base (no authored diffuse lighting). Later supported stages remain separate.".into());
+                    lines.push("EFFECTIVE MD3 BASE: LIGHTMAP_NONE -> white fallback; neutral filter pair folded to opaque depth-writing base with the filter stage's own rgbGen. Later supported stages remain separate.".into());
                 } else if shader.stages.len() > 1 {
                     lines.push("NOTICE: MD3 submits supported authored stages as separate material draws. Unsupported effects remain explicit in this trace.".into());
                 }
@@ -3641,6 +3666,28 @@ impl EntityPresenter {
         let effective = self.shader_remaps.effective_name(source);
         jka_assets::shader::find_shader(&self.shaders, &effective)
             .is_some_and(md3_shader_is_color_depth_noop)
+    }
+
+    /// The `_n` and `_rmo` maps of an MD3 surface whose base is `image`, and its shader's PBR settings.
+    fn md3_pbr_material(&mut self, stage: Option<&Stage>, image: &str, clamp: bool)
+        -> Option<crate::renderer::SourceMaterialParams> {
+        let base = self.textures.load(&mut self.assets, image, clamp)?;
+        let maps = materials::model_pbr_maps(stage, base, &mut self.assets, &mut self.textures)?;
+        let mut arc = |index: usize| Arc::clone(self.texture_arcs.entry(index)
+            .or_insert_with(|| Arc::new(self.textures.images[index].clone())));
+        Some(crate::renderer::SourceMaterialParams {
+            normal_map: maps.normal.map(&mut arc),
+            phong_boost: 0.0, phong_exponent: 1.0, phong_fresnel: [0.0; 3],
+            rimlight_boost: 0.0, rimlight_exponent: 1.0, half_lambert: false, volume_bump: false,
+            metal_rough: true,
+            pbr: Some(crate::renderer::ModelPbr {
+                rmo_map: maps.rmo.map(&mut arc),
+                normal_scale: stage.and_then(|stage| stage.normal_scale).unwrap_or([1.0; 2]),
+                roughness: stage.and_then(|stage| stage.roughness),
+                specular_reflectance: stage.and_then(|stage| stage.specular_reflectance),
+                specular_alpha: stage.is_some_and(|stage| stage.rmo_specular_alpha),
+            }),
+        })
     }
 
     fn md3_surface_material(&mut self, surface: &md3::Surface, key: &str,
@@ -3732,10 +3779,24 @@ impl EntityPresenter {
             normal.and_then(|name| self.load_texture_arc(&name, false)).map(|texture| {
                 let mut linear = (*texture).clone();
                 linear.srgb = false;
-                crate::renderer::SourceMaterialParams { normal_map: Some(Arc::new(linear)), phong_boost: 0.15, phong_exponent: 32., phong_fresnel: [0., 0.5, 1.], rimlight_boost: 0., rimlight_exponent: 1., half_lambert: false, volume_bump: false, metal_rough: false }
+                crate::renderer::SourceMaterialParams { normal_map: Some(Arc::new(linear)), phong_boost: 0.15, phong_exponent: 32., phong_fresnel: [0., 0.5, 1.], rimlight_boost: 0., rimlight_exponent: 1., half_lambert: false, volume_bump: false, metal_rough: false, pbr: None }
             })
         } else { None };
+        // `source_material` is still the imported kind here; PBR surfaces take `md3_deform_skinning` instead.
         let gpu_vertices = source_material.as_ref().map(|_| Arc::new(surface.vertices.iter().map(|v| crate::renderer::Ghoul2GpuVertex { position: v.position, normal: v.normal, uv: v.uv, bone_indices: [0; 4], weights: [1., 0., 0., 0.], weight_count: 1, jiggle_region: u32::MAX, jiggle_weight: 0., jiggle_slope: 0 }).collect()));
+        let source_material = source_material.or_else(|| {
+            let shader = definition.as_ref();
+            let base = shader.and_then(Shader::primary);
+            // One still image in its own coordinates, on a solid surface.
+            let plain = matches!(alpha_mode, DynamicModelAlphaMode::Opaque | DynamicModelAlphaMode::Mask)
+                && base.is_none_or(|stage| !stage.video && stage.animation.is_none() && stage.tc_gen == TcGen::Base)
+                && shader.is_none_or(|shader| !shader.auto_sprite && !shader.auto_sprite2)
+                && extra_stages.iter().all(|stage| !matches!(stage.tc_gen, TcGen::Vector(..)));
+            let found = texture.as_ref().is_some_and(|texture| !Arc::ptr_eq(texture, &self.missing_texture));
+            if !self.pbr || invisible_without_override || !plain || !found { return None; }
+            let (image, clamp) = base.map_or((effective.as_str(), false), |stage| (stage.image.as_str(), stage.clamp));
+            self.md3_pbr_material(base, image, clamp)
+        });
         Md3SurfaceAsset { foliage_wind, surface_index, cached_indices, texture, alpha_mode,
             authored_glow, source_material, gpu_vertices, material_trace, invisible_without_override,
             primary_stage, extra_stages, two_sided_indices, authored_lighting, deforms }
@@ -3952,6 +4013,11 @@ impl EntityPresenter {
         for surface in std::iter::once(&base).chain(lods).flat_map(|asset| &asset.surfaces) {
             if surface.invisible_without_override { continue; }
             textures.extend(surface.texture.iter().cloned());
+            if let Some(material) = self.md3_pbr(surface) {
+                // The renderer's image cache then has them before the material is first bound.
+                textures.extend(material.normal_map.iter().cloned());
+                textures.extend(material.pbr.iter().filter_map(|pbr| pbr.rmo_map.clone()));
+            }
             if !modes.contains(&surface.alpha_mode) { modes.push(surface.alpha_mode); }
             if let Some(animation) = surface.primary_stage.as_ref().and_then(|stage| stage.animation.as_ref()) {
                 textures.extend(animation.frames.iter().cloned());
@@ -4509,7 +4575,7 @@ impl EntityPresenter {
 /// ParseStage substitutes white for an unavailable $lightmap, and
 /// CollapseMultitexture permits an opaque stage followed by either filter
 /// equation. For a neutral white first stage, the product is just the base
-/// image; retain the opaque/depth-writing state rather than blending against
+/// image (with its own `lightingDiffuse`, if any); retain the opaque/depth-writing state rather than blending against
 /// unrelated scene color. This is the conservative single-texture subset of
 /// that collapse, not a general rewrite of MD3 shader stages.
 fn md3_neutral_lightmap_filter_pair(shader: &Shader) -> bool {
@@ -4521,7 +4587,7 @@ fn md3_neutral_lightmap_filter_pair(shader: &Shader) -> bool {
         return false;
     }
     let neutral = |stage: &Stage| {
-        stage.rgb_gen == RgbGen::Identity && stage.alpha_gen == AlphaGen::Identity
+        stage.alpha_gen == AlphaGen::Identity
             && !stage.entity_rgb && !stage.alpha_portal
             && stage.color.is_none() && stage.alpha.is_none()
             && stage.alpha_test.is_empty() && !stage.depth_equal
@@ -4533,9 +4599,10 @@ fn md3_neutral_lightmap_filter_pair(shader: &Shader) -> bool {
     lightmap.image.eq_ignore_ascii_case("$lightmap")
         && lightmap.blend.trim().is_empty()
         && matches!(lightmap.tc_gen, TcGen::Base | TcGen::Lightmap)
-        && neutral(lightmap)
+        && neutral(lightmap) && lightmap.rgb_gen == RgbGen::Identity
         && !base.image.is_empty() && !base.image.starts_with('$')
         && base.tc_gen == TcGen::Base && neutral(base)
+        && matches!(base.rgb_gen, RgbGen::Identity | RgbGen::LightingDiffuse)
         && !base.depth_write
         && crate::fx::draw::FxBlend::from_blend_func(&base.blend)
             == crate::fx::draw::FxBlend::Modulate
@@ -5729,14 +5796,18 @@ filter_only
             let shaders = jka_assets::shader::parse(&script).unwrap();
             assert!(md3_neutral_lightmap_filter_pair(&shaders["test"]));
         }
+        // The PBR pack's ore cart (models/map_objects/ships/cart).
+        let lit = original.replace("map textures/test/door", "map textures/test/door\nrgbGen lightingDiffuse");
+        assert!(md3_neutral_lightmap_filter_pair(&jka_assets::shader::parse(&lit).unwrap()["test"]));
         for script in [
+            original.replace("map $lightmap", "map $lightmap\nrgbGen lightingDiffuse"),
             original.replace("map $lightmap", "map $lightmap\nrgbGen wave sin 0.5 0.5 0 1"),
             original.replace("map $lightmap", "map $lightmap\nblendFunc add"),
             original.replace("map $lightmap", "map $lightmap\nalphaFunc GE128"),
             original.replace("GL_DST_COLOR GL_ZERO", "GL_SRC_ALPHA GL_ONE_MINUS_SRC_ALPHA"),
             original.replace("map textures/test/door", "map textures/test/door\ntcGen environment"),
             original.replace("map textures/test/door", "map textures/test/door\ndepthFunc equal"),
-            original.replace("map textures/test/door", "map textures/test/door\nrgbGen lightingDiffuse"),
+            original.replace("map textures/test/door", "map textures/test/door\nrgbGen wave sin 0.5 0.5 0 1"),
         ] {
             let shaders = jka_assets::shader::parse(&script).unwrap();
             assert!(!md3_neutral_lightmap_filter_pair(&shaders["test"]), "{script}");

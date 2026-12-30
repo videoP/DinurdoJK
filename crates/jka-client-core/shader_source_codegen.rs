@@ -184,13 +184,14 @@ fn expand_slang(
                     return Err(bad("cyclic shared Slang include"));
                 }
                 // Post/SSR and the BSP material must decode the same height pages; bakes,
-                // models and the BSP material must apply the same weather light.
-                let path = if matches!(name, "weather_cover.slang" | "weather_column.slang" | "weather_light.slang" | "weather_glass.slang") {
+                // models and the BSP material must apply the same weather light and microshadows.
+                let path = if matches!(name, "weather_cover.slang" | "weather_column.slang" | "weather_light.slang" | "weather_glass.slang" | "micro_shadow.slang") {
                     directory.parent().and_then(Path::parent)
                         .ok_or_else(|| bad("missing Slang family root"))?
                         .join("bsp/djk_shared").join(name)
-                } else if matches!(name, "tw_water_grade.slang" | "map_grade.slang") {
-                    // The water, the map's light and the models take the same Ponlai grade.
+                } else if matches!(name, "tw_water_grade.slang" | "map_grade.slang" | "water_caustic_light.slang") {
+                    // The water, the map's light and the models take the same Ponlai grade; the map and
+                    // the models the same caustics.
                     directory.parent().and_then(Path::parent)
                         .ok_or_else(|| bad("missing Slang family root"))?
                         .join("tidewater/djk_shared").join(name)

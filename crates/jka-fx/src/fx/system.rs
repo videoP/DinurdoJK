@@ -46,6 +46,10 @@ const SURF_NOIMPACT: i32 = 0x0008_0000;
 
 pub type Axis = [[f32; 3]; 3];
 
+/// Retail misc/waterbreath delays spawns by up to 500 ms, plus the
+/// scheduler's one millisecond for a bolted effect.
+pub const WATER_BURST_MS: i32 = 501;
+
 /// Presentation ownership for a spawned FX tree. Child/death/emitter effects
 /// inherit the root class so runtime A/B switches suppress the authored tree
 /// without guessing from shader names.
@@ -82,11 +86,16 @@ struct Scheduled {
     start_time: i32,
     effect: EffectId,
     primitive: usize,
-    origin: [f32; 3],
-    axis: Axis,
+    source: SpawnSource,
     class: FxClass,
     combat_owners: u32,
     auto_light_driver: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SpawnSource {
+    Fixed([f32; 3], Axis),
+    PlayerMouth(u16),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -639,6 +648,8 @@ pub struct FxSystem {
     ids: HashMap<String, EffectId>,
     failed: HashSet<String>,
     scheduled: Vec<Scheduled>,
+    // Latest pose per breathing player since the last FX tick.
+    mouth_poses: HashMap<u16, ([f32; 3], Axis)>,
     active: Vec<Primitive>,
     // Stage-only transport for GPU particle ownership; disabled in production
     // until the corresponding unified-renderer consumer has been validated.
@@ -698,6 +709,7 @@ impl FxSystem {
             ids: HashMap::new(),
             failed: HashSet::new(),
             scheduled: Vec::new(),
+            mouth_poses: HashMap::new(),
             active: Vec::new(),
             gpu_staging: false,
             gpu_generation: 0,
@@ -817,6 +829,7 @@ impl FxSystem {
         self.gpu_offloaded_last_frame = 0;
         self.active.clear();
         self.scheduled.clear();
+        self.mouth_poses.clear();
         self.sounds.clear();
         self.shakes.clear();
         self.runner_queue.clear();
@@ -983,6 +996,19 @@ impl FxSystem {
     }
 
     fn play_effect_class(&mut self, id: EffectId, origin: [f32; 3], axis: Axis, class: FxClass, combat_owners: u32) {
+        self.schedule_effect(id, origin, SpawnSource::Fixed(origin, axis), class, combat_owners);
+    }
+
+    /// TaystJK FX_PlayBoltedEffectID with isRelative=false. Sample the bolt
+    /// at each birth, then let the particle move independently in world space.
+    pub fn water_breath(&mut self, player: u16, start: Option<EffectId>, origin: [f32; 3], axis: Axis) {
+        self.mouth_poses.insert(player, (origin, axis));
+        if let Some(id) = start {
+            self.schedule_effect(id, origin, SpawnSource::PlayerMouth(player), FxClass::General, self.combat_scope);
+        }
+    }
+
+    fn schedule_effect(&mut self, id: EffectId, origin: [f32; 3], source: SpawnSource, class: FxClass, combat_owners: u32) {
         if combat_owners & self.hidden_combat_owners != 0 { return; }
         if crate::fx::diagnostics::enabled() {
             *self.population_plays.entry(id).or_default() += 1;
@@ -1043,15 +1069,29 @@ impl FxSystem {
                 } else {
                     self.effects[(id - 1) as usize].template.primitives[index].spawn_delay.get(&mut self.rng) as i32
                 };
-                if delay < 1 {
-                    self.create_effect(id, index, origin, axis, -delay, class, combat_owners, auto_light_driver);
-                } else if self.scheduled.len() < MAX_SCHEDULED {
+                let delay = match source {
+                    SpawnSource::Fixed(_, axis) if delay < 1 => {
+                        self.create_effect(id, index, origin, axis, -delay, class, combat_owners, auto_light_driver);
+                        continue;
+                    }
+                    SpawnSource::Fixed(..) => delay,
+                    SpawnSource::PlayerMouth(_) => delay.saturating_add(1),
+                };
+                if self.scheduled.len() < MAX_SCHEDULED {
+                    // Preserve fixed-origin playback for mod additions beyond
+                    // the retail pose sampling window.
+                    let source = match source {
+                        SpawnSource::PlayerMouth(player) if delay > WATER_BURST_MS => {
+                            let (origin, axis) = self.mouth_poses[&player];
+                            SpawnSource::Fixed(origin, axis)
+                        }
+                        _ => source,
+                    };
                     self.scheduled.push(Scheduled {
-                        start_time: self.time + delay,
+                        start_time: self.time.saturating_add(delay),
                         effect: id,
                         primitive: index,
-                        origin,
-                        axis,
+                        source,
                         class,
                         combat_owners,
                         auto_light_driver,
@@ -1096,17 +1136,25 @@ impl FxSystem {
             }
         });
         for scheduled in due {
+            let (origin, axis, late) = match scheduled.source {
+                SpawnSource::Fixed(origin, axis) => (origin, axis, 0),
+                SpawnSource::PlayerMouth(player) => {
+                    let Some(&(origin, axis)) = self.mouth_poses.get(&player) else { continue; };
+                    (origin, axis, now.saturating_sub(scheduled.start_time))
+                }
+            };
             self.create_effect(
                 scheduled.effect,
                 scheduled.primitive,
-                scheduled.origin,
-                scheduled.axis,
-                0,
+                origin,
+                axis,
+                late,
                 scheduled.class,
                 scheduled.combat_owners,
                 scheduled.auto_light_driver,
             );
         }
+        self.mouth_poses.clear();
 
         let mut out = FxFrame {
             decals: std::mem::take(&mut self.decal_spawns).into_iter().map(|(_, value)| value).collect(),
@@ -2453,6 +2501,27 @@ mod tests {
         assert_eq!(fx.register("effects/blaster/shot.efx", &mut read), 2);
         assert_eq!(fx.register("missing/effect", &mut read), 0);
         assert_eq!(fx.effect_name(1), Some("blaster/shot"));
+    }
+
+    #[test]
+    fn water_breath_samples_the_mouth_at_birth_and_releases_the_particle() {
+        const BREATH: &str = "particle\n{\ndelay 100\nlife 800\nshader gfx/effects/bubble\n}\n";
+        let mut fx = FxSystem::new();
+        let id = fx.register("misc/waterbreath", &mut read_fixture(&[("effects/misc/waterbreath.efx", BREATH)]));
+        let axis = angles_to_axis([0.0; 3]);
+        fx.adjust_time(1000);
+        fx.water_breath(3, Some(id), [0.0; 3], axis);
+        assert!(fx.frame().draws.is_empty());
+        fx.adjust_time(1100);
+        fx.water_breath(3, None, [10.0; 3], axis);
+        assert!(fx.frame().draws.is_empty());
+        for (now, mouth) in [(1101, 12.0), (1160, 24.0)] {
+            fx.adjust_time(now);
+            fx.water_breath(3, None, [mouth; 3], axis);
+            let frame = fx.frame();
+            let [FxDraw::Sprite { origin, .. }] = frame.draws.as_slice() else { panic!() };
+            assert_eq!(*origin, [12.0; 3]);
+        }
     }
 
     #[test]

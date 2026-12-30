@@ -1,10 +1,11 @@
 //! Ordered authored BSP stages blend in display space, as in TaystJK.
 //! Keep material stages and their fog redraws in one attachment scope.
 use crate::renderer::{
-    BlendFactor, BlendMode, DrawClass, MaterialFragmentKey, PipelineKey, WorldBatch, WorldGpu,
+    BlendFactor, BlendMode, DrawClass, MaterialFragmentKey, PipelineKey, WorldGpu,
     WorldShaderVariantKey,
 };
 use crate::material_flags::MATERIAL_FLAG_HEIGHT_MAP;
+use super::types::WorldStage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -32,18 +33,18 @@ pub(super) fn ordinary_fragment(key: PipelineKey) -> bool {
 /// opaque one only where `WorldTransparencyOrder` holds it back with its blended
 /// siblings. Nothing under an opaque stage shows through, so everywhere else,
 /// movers included, it draws in the base format and needs no second PSO.
-pub(super) fn encoded_jobs<'a>(
-    batches: impl Iterator<Item = &'a WorldBatch>,
+pub(super) fn encoded_jobs<'a, B: WorldStage + 'a>(
+    batches: impl Iterator<Item = &'a B>,
 ) -> BTreeSet<(PipelineKey, MaterialFragmentKey)> {
     let mut order = crate::renderer::frame::plan::WorldTransparencyOrder::default();
     batches.filter_map(|batch| {
-        let source = &batch.source;
+        let source = batch.source();
         let key = source.pipeline;
         // The draw loop's call, with the choice that defers the most.
         let deferred = order.defer_stage(&source.vertices, source.bsp_shader_index, key.class, false,
             source.late_sorted_material, source.authored_sort_priority < crate::scene::SS_OPAQUE_SORT_PRIORITY);
         (key.class != DrawClass::Sky && (key.blend != BlendMode::Opaque || deferred))
-            .then_some((key, batch.fragment_key))
+            .then_some((key, batch.fragment_key()))
     }).collect()
 }
 
@@ -53,17 +54,17 @@ pub(super) fn encoded_jobs<'a>(
 /// has one (`encoded_world` in frame/draw.rs holds on every frame that draws BSP
 /// stages). Glow and thermal replays, inline movers and snow shells draw base
 /// format; glass has its own PSO. A replay counts only while `variant` has it on.
-pub(super) fn encoded_only_jobs<'a>(
-    batches: impl Iterator<Item = &'a WorldBatch>,
+pub(super) fn encoded_only_jobs<'a, B: WorldStage + 'a>(
+    batches: impl Iterator<Item = &'a B>,
     variant: WorldShaderVariantKey,
 ) -> BTreeSet<(PipelineKey, MaterialFragmentKey)> {
     use crate::renderer::frame::plan::WorldTransparencyOrder;
     let mut jobs = BTreeMap::<_, bool>::new();
     for batch in batches {
-        let source = &batch.source;
+        let source = batch.source();
         let key = source.pipeline;
         if key.blend == BlendMode::Opaque || !super::pipelines::material_specialization_eligible(&key) { continue; }
-        *jobs.entry((key, batch.fragment_key)).or_insert(true) &= !batch.is_inline_entity
+        *jobs.entry((key, batch.fragment_key())).or_insert(true) &= !batch.is_inline_entity()
             && !(variant.glow_replay && source.authored_glow)
             && !(variant.thermal_replay && source.thermal_source_stage)
             && !source.glass_primary
@@ -84,15 +85,15 @@ pub(super) fn ab_general() -> bool {
 
 /// A shared encoded pipeline may drop POM only when every uploaded batch
 /// that can bind it lacks a height map. This includes inline and AUTO4 batches.
-pub(super) fn no_height_keys<'a>(
-    batches: impl Iterator<Item = &'a WorldBatch>,
+pub(super) fn no_height_keys<'a, B: WorldStage + 'a>(
+    batches: impl Iterator<Item = &'a B>,
 ) -> BTreeSet<PipelineKey> {
     let mut uses_height = BTreeMap::<PipelineKey, bool>::new();
     for batch in batches {
-        let key = batch.source.pipeline;
+        let key = batch.source().pipeline;
         if ordinary_fragment(key) {
             *uses_height.entry(key).or_default() |=
-                batch.fragment_key.flags & MATERIAL_FLAG_HEIGHT_MAP != 0;
+                batch.fragment_key().flags & MATERIAL_FLAG_HEIGHT_MAP != 0;
         }
     }
     uses_height.into_iter().filter_map(|(key, uses_height)| (!uses_height).then_some(key)).collect()

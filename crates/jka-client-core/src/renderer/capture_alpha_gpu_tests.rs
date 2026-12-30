@@ -17,7 +17,7 @@ fn studio_alpha_gpu_preserves_light_coverage_and_normal_rendering() {
         let (foliage_noise,foliage_sampler)=crate::foliage::test_noise_resources(&device,&queue);
         let uniform=CameraUniform {view_proj:glam::Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos_time:[0.0,0.0,1.0,0.0],clip_plane:[0.0;4],render_flags:[0;4],camera_forward:[0.0,0.0,-1.0,0.0],
-            unjittered_view_proj:glam::Mat4::IDENTITY.to_cols_array_2d(),previous_unjittered_view_proj:glam::Mat4::IDENTITY.to_cols_array_2d(),jump_shade:[0.0;4],foliage_wind:[0.0;4]};
+            unjittered_view_proj:glam::Mat4::IDENTITY.to_cols_array_2d(),previous_unjittered_view_proj:glam::Mat4::IDENTITY.to_cols_array_2d(),jump_shade:[0.0;4],foliage_wind:[0.0;4],world_features:[0;4]};
         let camera_buffer=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:None,contents:bytemuck::bytes_of(&uniform),usage:wgpu::BufferUsages::UNIFORM});
         let camera=crate::foliage::scene_camera_group(&device,None,&camera_layout,&camera_buffer,&foliage_noise,&foliage_sampler,None);
         let white=device.create_texture_with_data(&queue,&wgpu::TextureDescriptor {label:None,

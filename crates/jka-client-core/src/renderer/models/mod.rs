@@ -12,6 +12,7 @@ pub mod submission;
 pub mod types;
 pub mod skin_gore;
 pub mod speed_smear;
+pub mod ao_debug;
 pub mod resident_fx;
 pub mod lightning_gpu;
 

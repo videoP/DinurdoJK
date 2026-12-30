@@ -24,7 +24,7 @@ app_cvars! {
     APP_R_BREAKABLES {
         runtime: CvarDef::<App>::new(
             "r_breakables", "", "0..1",
-            "Presentation of server breakables: 0 TaystJK Legacy, 1 Enhanced Rapier fragments (15 seconds).",
+            "Presentation of server breakables: 0 OpenJK Legacy, 1 Enhanced Rapier fragments (15 seconds).",
             CvarType::String, CvarFlags::ARCHIVE, LatchScope::None,
             |app| CvarValue::String(u8::from(app.video.breakables_enhanced).to_string()),
             |app, value| App::cvar_set_r_breakables(app, APP_R_BREAKABLES.entry.name, &value.to_string()),

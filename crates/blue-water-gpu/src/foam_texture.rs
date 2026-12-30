@@ -13,7 +13,11 @@ pub struct FoamMap {
 
 impl FoamMap {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let generated = FoamTexture::generate();
+        Self::upload(device, queue, &FoamTexture::generate())
+    }
+
+    /// `new` for texels generated elsewhere (on a worker).
+    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, generated: &FoamTexture) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Blue Water original ocean foam"),
             size: wgpu::Extent3d {

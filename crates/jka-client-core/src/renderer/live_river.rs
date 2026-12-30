@@ -13,13 +13,14 @@ pub(super) struct PromotionClaim {
 }
 
 impl PromotionClaim {
-    /// A dense river draws as one body. Keep the authored pieces whenever
-    /// only part of the body is visible through the active PVS or area mask.
-    fn fully_visible(&self, world: &WorldGpu, mode: PvsMode, area_mask: Option<&[u8; 32]>) -> bool {
+    /// A dense river draws as one body, replacing every authored piece, whenever
+    /// any piece can be seen. Pieces outside the PVS or area mask are behind
+    /// walls, so depth hides that part of the river.
+    fn visible(&self, world: &WorldGpu, mode: PvsMode, area_mask: Option<&[u8; 32]>) -> bool {
         let cluster = world.last_cluster.flatten();
         let area_mask = effective_area_mask(world, mode, area_mask);
         let visible = |batches: &[WorldBatch], owned: &[usize], indices: Option<&[usize]>| {
-            owned.iter().all(|&index| {
+            owned.iter().any(|&index| {
                 indices.is_none_or(|list| list.binary_search(&index).is_ok())
                     && batch_area_visible(&batches[index], area_mask)
             })
@@ -464,7 +465,7 @@ impl super::Renderer {
         plans: &[jka_river::river_promotion::Plan],
         mode: u8,
     ) {
-        if mode < 2 || plans.is_empty() {
+        if mode == 0 || plans.is_empty() {
             return;
         }
         if let Err(error) = self.ensure_river_surface(None) {
@@ -475,7 +476,7 @@ impl super::Renderer {
             return;
         };
         let grid = world.entity_light_grid.as_ref();
-        let replace = mode == 3;
+        let replace = mode == crate::scene::river_promotion::REPLACE;
         for plan in plans {
             let claim = if replace {
                 if !plan.replace || plan.world_ranges.is_empty() {
@@ -573,7 +574,7 @@ impl super::Renderer {
                     .live_rivers
                     .iter()
                     .any(|r| r.id == claim.id && r.promoted_ready())
-                    && claim.fully_visible(world, self.pvs_mode, area_mask)
+                    && claim.visible(world, self.pvs_mode, area_mask)
                 {
                     active |= 1 << i;
                 }
@@ -606,6 +607,24 @@ impl super::Renderer {
             surface.reset_audio_probe();
         }
         eprintln!("[RIVER PROMOTION] active replacement mask {active:#x}");
+    }
+
+    /// Rivers give up authored water that the ocean now owns, as on a map loaded with the ocean.
+    pub(in crate::renderer) fn release_ocean_claimed_rivers(&mut self) {
+        let Some(world) = self.world.as_ref() else { return };
+        let owned = |batches: &[WorldBatch], indices: &[usize]| indices.iter()
+            .any(|&index| batches.get(index).is_some_and(|batch| batch.ocean_owners != 0));
+        let lost: Vec<_> = self.river_promotion_claims.iter()
+            .filter(|claim| owned(&world.coarse_batches, &claim.coarse) || owned(&world.full_batches, &claim.full))
+            .map(|claim| claim.id).collect();
+        if lost.is_empty() { return; }
+        self.refresh_river_ownership(false, None);
+        self.river_promotion_claims.retain(|claim| !lost.contains(&claim.id));
+        self.live_rivers.retain(|river| !lost.contains(&river.id));
+        crate::river_runtime::set_river_probe_presence(
+            self.live_rivers.iter().any(LiveRiver::audio_enabled),
+            self.live_rivers.iter().any(LiveRiver::contact_probe_enabled),
+        );
     }
 
     pub(in crate::renderer) fn clear_promoted_rivers(&mut self) {
@@ -752,7 +771,7 @@ impl super::Renderer {
             if ninja_requested {
                 view.right[3] = ninja_game_seconds.unwrap_or(clock) as f32;
             }
-            view.up[3] = f32::from(self.tidewater_underwater_effects());
+            view.up[3] = if self.waterline_wanted() { 2.0 } else { f32::from(self.tidewater_underwater_effects()) };
             let (absorption, scattering) = crate::ocean::tidewater::medium(&self.ocean_settings);
             view.tidewater_absorption[..3].copy_from_slice(&absorption);
             view.tidewater_scattering[..3].copy_from_slice(&scattering);
@@ -767,7 +786,7 @@ impl super::Renderer {
             view.material_lod[1] = crate::river_runtime::material_lod_cutoff();
             view.material_lod[2] = if crate::river_runtime::adaptive_ssr() { 1.0 } else { 0.0 };
             // r_underwaterReflections, shared with the ocean.
-            view.material_lod[3] = if crate::ocean::underwater_reflections() { 1.0 } else { 0.0 };
+            view.material_lod[3] = if self.ocean_settings.reflections.underwater { 1.0 } else { 0.0 };
             if ninja_requested {
                 view.ninja_debug[0] = jka_river::river_ninja::material_debug();
             }

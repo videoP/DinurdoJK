@@ -364,23 +364,19 @@ impl WorldPatchLod {
         states: &mut [Auto4GeometryState],
     ) {
         if !self.has_patches() { return; }
-        for (i, members) in members.iter().enumerate() {
-            if members
-                .iter()
-                .any(|&m| full.get(m).is_some_and(|b| b.patch_geometry.is_some()))
-            {
-                states[i] = Auto4GeometryState::Uncached;
-            }
-        }
+        use rayon::prelude::*;
         self.recipe_members = members
-            .iter()
+            .par_iter()
             .map(|members| {
                 members
                     .iter()
                     .filter_map(|&m| full.get(m).and_then(|b| b.patch_geometry))
                     .collect()
             })
-            .collect();
+            .collect::<Vec<Vec<usize>>>();
+        for (state, patches) in states.iter_mut().zip(&self.recipe_members) {
+            if !patches.is_empty() { *state = Auto4GeometryState::Uncached; }
+        }
         self.recipe_versions.resize_with(members.len(), Vec::new);
         self.recipe_reserved.resize(members.len(), None);
     }

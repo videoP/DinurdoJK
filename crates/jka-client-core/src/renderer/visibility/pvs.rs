@@ -8,25 +8,26 @@ pub(in crate::renderer) fn visible_batches_by_cluster(
     batches: &[WorldBatch],
     vis: &jka_assets::bsp::Visibility,
 ) -> Vec<Vec<usize>> {
-    // Cluster-major on the rayon pool: each list is still in batch order, the
-    // same result as the batch-major loop, but 13k clusters x 25k batches no
-    // longer run on the render thread alone.
+    // One rayon task per signature word: a batch's 64 cluster bits are read
+    // once and only its set bits visited. Each list is still in batch order.
     use rayon::prelude::*;
     let signatures: Vec<&[u64]> = batches.iter().map(|batch| &*batch.source.pvs_signature).collect();
-    (0..vis.clusters)
+    (0..vis.clusters.div_ceil(64))
         .into_par_iter()
-        .map(|cluster| {
+        .flat_map_iter(|word| {
             crate::thread_activity::label_rayon_worker();
-            let word = cluster / 64;
-            let mask = 1_u64 << (cluster % 64);
-            signatures
-                .iter()
-                .enumerate()
-                .filter(|(_, signature)| {
-                    signature.is_empty() || signature.get(word).is_none_or(|value| *value & mask != 0)
-                })
-                .map(|(batch_index, _)| batch_index)
-                .collect()
+            let count = (vis.clusters - word * 64).min(64);
+            let used = u64::MAX >> (64 - count);
+            let mut lists = vec![Vec::new(); count];
+            for (batch_index, signature) in signatures.iter().enumerate() {
+                // No signature, or one too short for this cluster: always visible.
+                let mut bits = signature.get(word).copied().unwrap_or(u64::MAX) & used;
+                while bits != 0 {
+                    lists[bits.trailing_zeros() as usize].push(batch_index);
+                    bits &= bits - 1;
+                }
+            }
+            lists
         })
         .collect()
 }
@@ -517,7 +518,12 @@ pub(in crate::renderer) fn update_active_cull_indices(
             .indices
             .iter()
             .filter(|&&batch_index| batch_area_visible(&active.batches[batch_index], area_mask))
-            .map(|&batch_index| active.batches[batch_index].cull_index)
+            .map(|&batch_index| {
+                // Hi-Z occluder class in the top two bits (`gpu_cull.slang`).
+                let batch = &active.batches[batch_index];
+                let side = crate::renderer::world::ground_occluders::hiz_side(batch).map_or(0, |side| side as u32 + 1);
+                batch.cull_index | side << 30
+            })
             .collect::<Vec<_>>();
         let debug_reasons = debug_enabled.then(|| {
             let mut reasons = vec![0_u32; world.cull_record_count.max(1)];

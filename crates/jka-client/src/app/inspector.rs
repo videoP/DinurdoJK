@@ -689,7 +689,7 @@ impl App {
         // final framebuffer projection to the render thread's late-latched camera.
         let policy = PlayerViewPolicyState::from_player_state(ps);
         let third_person =
-            rendering_third_person(self.third_person, self.first_person_lightsaber || self.spearfishing.active(), policy);
+            rendering_third_person(self.third_person, self.fpls_mode != 0 || self.spearfishing.active(), policy);
         let viewer_entity = session
             .audio_followed_entity
             .as_ref()

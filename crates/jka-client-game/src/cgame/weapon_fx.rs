@@ -386,6 +386,7 @@ enum FxWorkerCommand {
     PlayDir { name: String, origin: [f32; 3], dir: [f32; 3], owners: u32 },
     PlayDirClass { name: String, origin: [f32; 3], dir: [f32; 3], class: FxClass, owners: u32 },
     PlayAxis { name: String, origin: [f32; 3], axis: [[f32; 3]; 3], owners: u32 },
+    WaterBreath { player: u16, start: bool, origin: [f32; 3], axis: [[f32; 3]; 3], owners: u32 },
     Frame { saber_impact_fx: bool, runner_culling: bool, rate_limited: bool, reply: mpsc::SyncSender<(FxFrame, FxStats, f64)> },
     /// `effects` register first and in order; whole `effect_prefixes` families
     /// only fill the capacity left over.
@@ -587,6 +588,12 @@ fn fx_worker_loop(rx: mpsc::Receiver<FxWorkerCommand>, assets: AssetSearchPath) 
                 }
                 let id = worker.effect(&name);
                 if id != 0 { worker.fx.play_effect(id, origin, axis); }
+            }
+            FxWorkerCommand::WaterBreath { player, start, origin, axis, owners } => {
+                if !crate::fx::simulation_enabled() { continue; }
+                worker.fx.set_combat_scope(owners);
+                let id = start.then(|| worker.effect("misc/waterbreath")).filter(|&id| id != 0);
+                worker.fx.water_breath(player, id, origin, axis);
             }
             FxWorkerCommand::Frame { saber_impact_fx, runner_culling, rate_limited, reply } => {
                 let started = std::time::Instant::now();
@@ -2790,7 +2797,7 @@ impl WeaponFx {
         // While a solo game is paused the drops would pile up where they are.
         if self.repeated_time { return; }
         if !self.blood_mode_enabled() { return; }
-        self.ninja_blood.bleed(origin, velocity, [0.0; 3], crate::ninja_blood::BleedStyle::Leak);
+        self.ninja_blood.bleed_lingering(origin, velocity);
     }
 
     fn add_chunks(&mut self, specs: &[ChunkSpec]) {
@@ -3490,9 +3497,7 @@ impl WeaponFx {
         true
     }
 
-    /// Every live print folded into two meshes (light and heavy steps), so a
-    /// crowd's tracks cost two draws. They fade over their last second the way
-    /// `CG_AddMarks` does without `alphaFade`: the colour, not the alpha.
+    /// Batch light and heavy prints separately, with their own batches for blood.
     fn append_foot_marks(&mut self, frame: &mut FxFrame) {
         #[derive(Default)]
         struct Batch {
@@ -3516,7 +3521,6 @@ impl WeaponFx {
             } else {
                 1.0
             };
-            let channel = (255.0 * fade.clamp(0.0, 1.0)).round() as u8;
             let (batch, rgba) = if let Some(strength) = mark.blood_strength {
                 // Distinct concepts: pigment fades over successive FOOTFALLS,
                 // while an individual print holds its color until the final
@@ -3529,6 +3533,9 @@ impl WeaponFx {
                     // The alpha comes from the authored footprint material.
                     [pigment(185.0), 0, 0, 255])
             } else {
+                // TaystJK CG_AddMarks writes normalized RGB straight into byte
+                // modulate. White becomes 1, truncating to 0 in the last second.
+                let channel = fade as u8;
                 (if mark.heavy { &mut heavy } else { &mut light }, [channel, channel, channel, 255])
             };
             let base = batch.positions.len() as u32;
@@ -3821,6 +3828,11 @@ impl WeaponFx {
             }
             PlayerFxRequest::Effect { name, origin, axis } => {
                 let _ = self.worker_tx.send(FxWorkerCommand::PlayAxis { name: (*name).to_owned(), origin: *origin, axis: *axis, owners: self.combat_scope });
+            }
+            PlayerFxRequest::WaterBreath { entity_num, start, origin, axis } => {
+                let _ = self.worker_tx.send(FxWorkerCommand::WaterBreath {
+                    player: *entity_num, start: *start, origin: *origin, axis: *axis, owners: self.combat_scope,
+                });
             }
             PlayerFxRequest::ForceEffect { entity_num, name, origin, axis } => {
                 if force_fx_sample_due(&mut self.force_fx_cadence, *entity_num,
@@ -6604,7 +6616,7 @@ mod tests {
             assert!((uv[1] - (0.5 + (position[1] - 50.0) / 12.0)).abs() < 1e-4, "v follows the toe direction: {position:?} {uv:?}");
             assert!((position[2] - 10.24).abs() < 1e-4, "lifted off the floor");
         }
-        assert!(rgba.iter().all(|c| *c == [255, 255, 255, 255]));
+        assert!(rgba.iter().all(|c| *c == [1, 1, 1, 255]));
     }
 
     #[test]
@@ -6620,7 +6632,8 @@ mod tests {
         for (position, uv) in positions.iter().zip(&uvs) {
             assert!((uv[0] - (0.5 - (position[1] - 50.0) / 12.0)).abs() < 1e-4);
         }
-        assert!(mesh_of(&frame, "footstep_heavy_r").is_some());
+        let (_, _, rgba) = mesh_of(&frame, "footstep_heavy_r").expect("the heavy right print");
+        assert!(rgba.iter().all(|c| *c == [1, 1, 1, 255]));
     }
 
     #[test]
@@ -6650,14 +6663,14 @@ mod tests {
     }
 
     #[test]
-    fn prints_fade_their_colour_over_the_last_second() {
+    fn prints_truncate_rgb_and_keep_alpha_in_the_last_second() {
         use jka_assets::animevents::FootstepType;
         let mut fx = footprint_fx();
         fx.begin_frame(1000);
         fx.footstep(&footprint_at(0.0, FootstepType::Right), FootstepStages::from_level(3), false);
         fx.begin_frame(1000 + SABER_MARK_LIFETIME_MS - 500);
         let (_, _, rgba) = mesh_of(&fx.end_frame(), "footstep_r").unwrap();
-        assert!(rgba.iter().all(|c| *c == [128, 128, 128, 255]), "half faded: {rgba:?}");
+        assert!(rgba.iter().all(|c| *c == [0, 0, 0, 255]), "half faded: {rgba:?}");
         fx.begin_frame(1000 + SABER_MARK_LIFETIME_MS);
         assert!(mesh_of(&fx.end_frame(), "footstep_r").is_none(), "gone after 10 s");
     }

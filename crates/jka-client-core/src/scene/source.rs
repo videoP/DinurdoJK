@@ -1,5 +1,7 @@
 //! Source.
+use crate::map_jobs::{JobHandle, MapJobPool};
 use crate::scene::{BTreeMap, DirectionalSun, Shader, ShaderSun};
+use crate::thread_activity::Task;
 
 pub(in crate::scene) fn render_sun(sun: ShaderSun) -> DirectionalSun {
     DirectionalSun::from_q3_angles(sun.color, sun.intensity, sun.azimuth, sun.elevation)
@@ -113,26 +115,70 @@ fn q3map2_area_radiance(name: &str, shader: &Shader,
     Some(color.map(|c| c * (0.75 * shader.surface_light / 255.0)))
 }
 
-/// Emitted radiance of non-sky `q3map_surfacelight` shaders, indexed by BSP
-/// shader-table index (the draw batches' `bsp_shader_index`). Empty when the
-/// map has none. RC treats these surfaces as Lambertian emitters.
-pub(in crate::scene) fn authored_surface_emission(
-    bsp_shader_names: &[String],
-    library: &BTreeMap<String, Shader>,
-    assets: &mut jka_assets::pk3::AssetSearchPath,
-    warnings: &mut Vec<String>,
-) -> Vec<Option<[f32; 3]>> {
-    let mut out = Vec::new();
-    for (index, name) in bsp_shader_names.iter().enumerate() {
-        let Some(shader) = library.get(name).filter(|s| !s.sky && s.surface_light > 0.0) else { continue };
-        let Some(radiance) = q3map2_area_radiance(name, shader, assets) else {
-            warnings.push(format!("surfacelight image for {name} not found; RC emission omitted"));
-            continue;
-        };
-        if out.is_empty() { out.resize(bsp_shader_names.len(), None); }
-        out[index] = Some(radiance);
+/// The non-sky `q3map_surfacelight` shaders of a BSP shader table, copied out so
+/// their images can be averaged on a worker: nothing before upload reads the result.
+pub(in crate::scene) struct SurfaceEmitters {
+    table_len: usize,
+    shaders: Vec<(usize, String, Shader)>,
+}
+
+impl SurfaceEmitters {
+    pub(in crate::scene) fn collect(bsp_shader_names: &[String], library: &BTreeMap<String, Shader>) -> Self {
+        Self {
+            table_len: bsp_shader_names.len(),
+            shaders: bsp_shader_names.iter().enumerate().filter_map(|(index, name)| {
+                let shader = library.get(name).filter(|s| !s.sky && s.surface_light > 0.0)?;
+                Some((index, name.clone(), shader.clone()))
+            }).collect(),
+        }
     }
-    out
+
+    /// Average the images on a map worker, or right here without a pool.
+    pub(in crate::scene) fn start(
+        self,
+        assets: &mut jka_assets::pk3::AssetSearchPath,
+        jobs: Option<&MapJobPool>,
+    ) -> Result<SurfaceEmissionJob, String> {
+        Ok(match jobs {
+            Some(jobs) if !self.shaders.is_empty() => {
+                let mut assets = assets.fork();
+                SurfaceEmissionJob::Worker(jobs.submit(Task::MapPrepare, move || self.radiance(&mut assets))?)
+            }
+            _ => SurfaceEmissionJob::Ready(self.radiance(assets)),
+        })
+    }
+
+    fn radiance(&self, assets: &mut jka_assets::pk3::AssetSearchPath) -> SurfaceEmission {
+        let (mut out, mut warnings) = (Vec::new(), Vec::new());
+        for (index, name, shader) in &self.shaders {
+            let Some(radiance) = q3map2_area_radiance(name, shader, assets) else {
+                warnings.push(format!("surfacelight image for {name} not found; RC emission omitted"));
+                continue;
+            };
+            if out.is_empty() { out.resize(self.table_len, None); }
+            out[*index] = Some(radiance);
+        }
+        (out, warnings)
+    }
+}
+
+/// Emitted radiance indexed by BSP shader-table index (the draw batches'
+/// `bsp_shader_index`), and warnings. Empty when the map has none. RC treats
+/// these surfaces as Lambertian emitters.
+type SurfaceEmission = (Vec<Option<[f32; 3]>>, Vec<String>);
+
+pub(in crate::scene) enum SurfaceEmissionJob {
+    Ready(SurfaceEmission),
+    Worker(JobHandle<SurfaceEmission>),
+}
+
+impl SurfaceEmissionJob {
+    pub(in crate::scene) fn finish(self) -> Result<SurfaceEmission, String> {
+        match self {
+            Self::Ready(emission) => Ok(emission),
+            Self::Worker(job) => job.join(),
+        }
+    }
 }
 
 pub(in crate::scene) fn validate_map_name(name: &str) -> Result<(), String> {

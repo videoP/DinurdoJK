@@ -24,12 +24,6 @@ pub mod bathymetry;
 pub mod blue_water;
 pub use blue_water::{set_update_spread, update_spread};
 
-// r_underwaterReflections (live): seen from below, the Hybrid/Blue Water and Tidewater oceans
-// and the lakes and rivers mirror the submerged scene (screen traced) where the surface
-// reflects: totally past Snell's window. 0 keeps the water's own color there.
-static UNDERWATER_REFLECTIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-pub fn underwater_reflections() -> bool { UNDERWATER_REFLECTIONS.load(std::sync::atomic::Ordering::Relaxed) }
-pub fn set_underwater_reflections(enabled: bool) { UNDERWATER_REFLECTIONS.store(enabled, std::sync::atomic::Ordering::Relaxed); }
 pub mod blue_wake;
 pub use blue_wake::{ShipClass, StrikeKind, WakeCommand};
 pub mod eye_wave;
@@ -47,13 +41,15 @@ pub mod ninja_coast_whitewater;
 pub mod ninja_coast_dump;
 pub mod ninja_vortex;
 pub mod water_medium;
+pub mod lens_drain;
 pub use ninja_ocean::{Assets as NinjaOceanAssets, Authority as NinjaOceanAuthority};
 pub use ninja_vortex::Assets as NinjaVortexAssets;
 pub mod upstream_coast;
 pub mod lake_noise;
+mod room_light;
 pub mod lakes;
 pub mod tidewater;
-pub use tidewater::{DiveLampParams, ReefLightParams, TidewaterLighting, TidewaterHookParams, AB_SHORE_NO_RIBBON, AB_SHORE_NO_SPRAY};
+pub use tidewater::{DiveLampParams, ReefLightParams, TidewaterLighting, TidewaterHookParams, AB_NO_HAZE, AB_NO_LENS, AB_NO_WATERLINE, AB_SHORE_NO_RIBBON, AB_SHORE_NO_SPRAY};
 
 /// Tidewater ShoreBreak GPU phases, timed by the renderer's profiler
 /// (`r_gpuTimings 1`, printed by `r_perfTrace 1` as `[JKA SHORE PERF]`).
@@ -68,8 +64,8 @@ pub mod ninja_lake;
 pub mod wake_foam;
 pub use lakes::LakeSettings;
 pub use tidewater::TidewaterSettings;
-pub use tidewater::HazeInput;
-pub use tidewater::fish_shadow::{sun_slope, DecalMap, FishShadowWindow, DECAL_FORMAT};
+pub use tidewater::{AirHaze, HazeInput, OpenWater};
+pub use tidewater::fish_shadow::{sun_slope, DecalMaps, FishShadowWindow, DECAL_FORMAT};
 pub use tidewater::fish_shadow::{CORAL_SPAN_M, FORMAT as FISH_SHADOW_FORMAT};
 pub mod sky_extend;
 pub mod volume;
@@ -1029,6 +1025,8 @@ use jka_assets::bsp::bathymetry::cluster_water_faces;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OceanSettings {
     pub reef: reef::Settings,
+    /// r_seabed: 0 off, else sand, seagrass and rubble on the ocean's bed and this many times the rocks and pebbles.
+    pub seabed: f32,
     /// 2 Hybrid, 3 lakes/ponds, 4 Tidewater. Off is represented by the existing r_ocean enable state.
     pub backend: u8,
     pub lake: LakeSettings,
@@ -1036,15 +1034,22 @@ pub struct OceanSettings {
     /// Authored wildlife in BSP water, independent of the water renderer.
     /// 0 off, else the persistent school population multiplier (1 = original).
     pub marine_fish: f32,
-    /// r_marineFishShadows: the fish shade the surfaces and light shafts under Tidewater water.
+    /// r_marineFishShadows: the fish shade the surfaces under water, and Tidewater's light shafts.
     pub marine_fish_shadows: bool,
-    /// r_reefShadows: the corals shade the surfaces and light shafts under Tidewater water.
+    /// r_reefShadows: the corals shade the surfaces under water, and Tidewater's light shafts.
     pub reef_shadows: bool,
     /// Sunlight mirrored by BSP water onto the geometry and models above it
     /// (r_waterReflectedLight). 0 off, 1 = water's physical reflectance.
     pub reflected_light: f32,
     /// r_waterReflectedLightReach: farthest reflected-light travel, in metres.
     pub reflected_light_reach: f32,
+    /// r_waterCaustics: moving sunlight on the bed, in every water but Hybrid's. 0 off, 1 = Tidewater's.
+    pub caustics: f32,
+    /// r_waterCausticsNoise: the caustics are cell noise instead of light refracted by waves.
+    pub caustics_noise: bool,
+    /// r_seaHaze: Tidewater's air haze over lakes and stock water too. The Tidewater ocean has its own switch
+    /// (r_tidewaterAB 128).
+    pub sea_haze: bool,
     /// Runtime only: first published map/server ocean; never archived.
     pub tidewater_authored: Option<OceanAuthoring>,
     /// Original Blue Water depth/fetch/surf model.
@@ -1146,7 +1151,7 @@ pub struct OceanSettings {
     pub hybrid_underwater_mode: u8,
     /// `water_medium::VANILLA` or `TIDEWATER`: the view under every water but Hybrid, stock water included.
     pub underwater_effects: u8,
-    pub hybrid_ssr: bool,
+    pub reflections: WaterReflections,
     /// Hybrid quality: 0 original; 1 optimized honoring SSR; 2 optimized sky-only.
     /// 0 original; 1 compact; 2 compact without SSR; 3 adaptive compact with fine ripples and cheap glints.
     pub hybrid_material: u8,
@@ -1173,9 +1178,6 @@ pub struct OceanSettings {
     /// `r_ninjaCoastWakeFoam`: add the FNL Lake textured velocity-foam lane to
     /// shore and deep water. False = the original Coastline MI.
     pub ninja_coast_wake_foam: bool,
-    /// `r_lakeNinjaWake`: Fluid Ninja lake wake on Source lakes (a player-following
-    /// Water_Dense_Lake window: wake normals and foam). Needs cg_waterwake != 0.
-    pub lake_ninja_wake: bool,
     /// `r_ninjaCoastSimDistance` (m, 0 = always): hold the Coast solver and whitewater while the
     /// eye is farther than this (3D) from the nearest water in the sim window.
     pub ninja_coast_sim_distance: f32,
@@ -1277,6 +1279,7 @@ impl Default for OceanSettings {
     fn default() -> Self {
         Self {
             reef: reef::Settings::default(),
+            seabed: 1.0,
             backend: 3,
             lake: LakeSettings::default(),
             tidewater: TidewaterSettings::default(),
@@ -1285,6 +1288,9 @@ impl Default for OceanSettings {
             reef_shadows: true,
             reflected_light: 1.0,
             reflected_light_reach: 20.0,
+            caustics: 1.0,
+            caustics_noise: false,
+            sea_haze: false,
             tidewater_authored: None,
             blue_water_coast: false,
             blue_water_coast_shelter: false,
@@ -1328,7 +1334,7 @@ impl Default for OceanSettings {
             hybrid_procedural_speed: 1.0,
             hybrid_underwater_mode: 0,
             underwater_effects: water_medium::TIDEWATER,
-            hybrid_ssr: false,
+            reflections: WaterReflections::default(),
             hybrid_material: 1,
             ninja_preset: 1,
             ninja_coast_debug: 0,
@@ -1338,7 +1344,6 @@ impl Default for OceanSettings {
             ninja_coast_tile_map: true,
             ninja_coast_tile_normals: true,
             ninja_coast_wake_foam: true,
-            lake_ninja_wake: true,
             ninja_coast_sim_distance: 0.0,
             ninja_coast_far_mesh_levels: 2,
             ninja_coast_shore_depth: 8.0,
@@ -1396,6 +1401,11 @@ impl Default for OceanSettings {
     }
 }
 
+/// Above-water depth cut of the Tidewater ocean for its least extinction per metre.
+fn tidewater_cull_depth(extinction: f32) -> f32 {
+    ((2.0f32 / 0.002).ln() / extinction + tidewater::CREST_METRES) * OCEAN_UNITS_PER_METER
+}
+
 impl OceanSettings {
     /// Absorption-matched world/clipmap culling distance for the active water
     /// backend. Blue Water derives this from its native RGB extinction.
@@ -1411,7 +1421,7 @@ impl OceanSettings {
             // Same conservative 2x scene brightness and 0.2% cutoff as surface_cull_depth.
             4 if tidewater_ready =>
                 (2.0f32 / 0.002).ln() / tidewater::min_extinction(&self) * OCEAN_UNITS_PER_METER,
-            3 => water_medium::lake_cull_distance(&self.lake),
+            3 => (2.0f32 / 0.002).ln() / tidewater::min_extinction(&self) * OCEAN_UNITS_PER_METER,
             // Blue Water's medium also below a Ninja surface, not that surface's
             // above-water transmission depth.
             2 => self.blue_water_optics.absorption_cull_distance_units(),
@@ -1445,18 +1455,16 @@ impl OceanSettings {
     /// underwater mode. Call on settings resolved for GPU.
     pub fn surface_cull_depth(self) -> f32 {
         match self.backend {
-            // Source water's fog end (blue-water-gpu lake.slang) below the displaced
-            // surface; the trough adds the amplitude.
-            3 => (self.lake.opaque_depth * 0.3048 + self.lake.amplitude * 0.0254) * OCEAN_UNITS_PER_METER,
+            // The lake shader attenuates the bed as Tidewater does (lake.slang); the
+            // trough adds the ripple height.
+            3 => ((2.0f32 / 0.002).ln() / tidewater::min_extinction(&self)
+                + self.lake_amplitude() * 0.0254)
+                * OCEAN_UNITS_PER_METER,
             // Tidewater: the water shader attenuates the bed once, along the
             // refracted view ray (WaterMaterial `Tview`, path >= the vertical
             // depth); the light reaching the bed is not attenuated there. Cut at
             // 0.2% of a doubled scene over the vertical depth, plus the crest.
-            // r_tidewaterPonlaiSea fades the bed with Ponlai's own absorption
-            // (`floorSeen`), whatever the clarity: the clearer of the two decides.
-            4 => ((2.0f32 / 0.002).ln() / tidewater::bed_extinction(&self)
-                + tidewater::CREST_METRES)
-                * OCEAN_UNITS_PER_METER,
+            4 => tidewater_cull_depth(tidewater::min_extinction(&self)),
             2 if self.ninja_requested() => self.ninja_surface_cull_depth().unwrap_or_else(|| self.optics.cull_distance()),
             // Native and Hybrid keep the Blue Water surface above water in every underwater mode.
             2 => self.blue_water_optics.absorption_cull_distance_units(),
@@ -1498,7 +1506,7 @@ impl OceanSettings {
     /// in the post-water queue. Call on settings resolved for GPU.
     pub fn submerged_blend_crest(self) -> Option<f32> {
         match self.backend {
-            3 => Some(self.lake.amplitude.max(0.0) * 0.0254 * OCEAN_UNITS_PER_METER + 1.0),
+            3 => Some(self.lake_amplitude() * 0.0254 * OCEAN_UNITS_PER_METER + 1.0),
             4 => Some(tidewater::CREST_METRES * OCEAN_UNITS_PER_METER + 1.0),
             2 if self.ninja_requested() => {
                 let crest = if self.ninja_fft() { self.blue_water_waves.height.max(0.0) * 0.5 } else { 0.0 };
@@ -1532,8 +1540,6 @@ impl OceanSettings {
             self.interaction = false;
             self.optics.caustics = 0.0;
             self.optics.transparency = optics::Settings::default().transparency * 0.5;
-            // One lake color: the Source water color ($fogcolor) is also the underwater fog.
-            self.optics.fog_color = self.lake.deep_color;
         } else if self.backend == 4 {
             // Tidewater: its own FFT, foam and query drive the surface, and its
             // own medium the view below it.
@@ -1553,7 +1559,9 @@ impl OceanSettings {
             self.blue_water_refraction_mode = self.hybrid_refraction_mode;
             self.blue_water_caustics_mode = self.hybrid_caustics_mode;
             self.blue_water_underwater_mode = self.hybrid_underwater_mode;
-            self.blue_water_ssr = self.hybrid_ssr;
+            // Hybrid has no planar or map image lookup: it traces the screen for the first, the second is its sky, as is Cubemaps.
+            self.blue_water_ssr = self.reflections.on()
+                && !matches!(self.reflections.mode, WaterReflections::MAP | WaterReflections::CUBEMAP);
             if self.ninja_requested() && !jka_ninja::INCLUDED {
                 static WARN: std::sync::Once = std::sync::Once::new();
                 WARN.call_once(|| eprintln!("[OCEAN NINJA] private provider absent; using compact Hybrid"));
@@ -1601,7 +1609,7 @@ impl OceanSettings {
     /// Any promoted water that consumes the shared Fluid Ninja actor wake:
     /// the Ninja ocean material, or the Ninja wake window of the Source lakes or Tidewater.
     pub fn ninja_wake_requested(&self) -> bool {
-        self.ninja_requested() || (self.backend == 3 && self.lake_ninja_wake)
+        self.ninja_requested() || self.backend == 3
             || (self.backend == 4 && self.tidewater.ninja_wake_on())
     }
 
@@ -1620,6 +1628,7 @@ impl OceanSettings {
 
     pub fn sanitize(mut self) -> Self {
         self.reef = self.reef.sanitize();
+        self.seabed = if self.seabed.is_finite() { self.seabed.clamp(0.0, 3.0) } else { Self::default().seabed };
         if !matches!(self.backend, 2..=4) { self.backend = Self::default().backend; }
         self.hybrid_breaker = self.hybrid_breaker.min(3);
         self.hybrid_material = self.hybrid_material.min(5);
@@ -1650,6 +1659,7 @@ impl OceanSettings {
         } else { 1.0 };
         self.reflected_light = if self.reflected_light.is_finite() { self.reflected_light.clamp(0.0, 8.0) } else { 1.0 };
         self.reflected_light_reach = if self.reflected_light_reach.is_finite() { self.reflected_light_reach.clamp(2.0, 60.0) } else { 20.0 };
+        self.caustics = if self.caustics.is_finite() { self.caustics.clamp(0.0, 2.0) } else { 1.0 };
         self.lake = self.lake.sanitize();
         self.tidewater = self.tidewater.sanitize();
         self.tidewater_authored = self.tidewater_authored.map(OceanAuthoring::sanitize);
@@ -1698,6 +1708,7 @@ impl OceanSettings {
         self.interaction_edge_fade = if self.interaction_edge_fade.is_finite() { self.interaction_edge_fade.clamp(0.0,256.0) } else { 81.92 };
         self.optics = self.optics.sanitize();
         self.wind = self.wind.sanitize();
+        self.reflections = self.reflections.sanitize();
         self.updates_per_second = if self.updates_per_second.is_finite() {
             self.updates_per_second.clamp(0.0, 60.0)
         } else { 48.0 };
@@ -1707,6 +1718,101 @@ impl OceanSettings {
         self.foam_gain = if self.foam_gain.is_finite() { self.foam_gain.clamp(0.0, 16.0) } else { 1.0 };
         self
     }
+}
+
+/// What the promoted waters reflect of the scene, shared by all of them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterReflections {
+    /// `SKY`, `SSR`, `PLANAR`, `MAP`, `OFF` or `CUBEMAP`.
+    pub mode: u8,
+    /// Source and Tidewater: 0 full, 1 half, 2 quarter resolution. Below full, SSR is traced once off
+    /// the flat plane (`blue_water_gpu::under_mirror`) and looked up per wave; from below always.
+    pub resolution: u8,
+    /// Source and Tidewater: how much of the scene replaces the sky's reflection, or the water's own
+    /// color from below.
+    pub strength: f32,
+    /// The same reflections on the surface seen from below, fully past Snell's window. Rivers too.
+    pub underwater: bool,
+}
+impl WaterReflections {
+    pub const SKY: u8 = 0;
+    pub const SSR: u8 = 1;
+    pub const PLANAR: u8 = 2;
+    /// The image of the map shader's own `tcGen environment` stage; the sky where it has none.
+    pub const MAP: u8 = 3;
+    /// Nothing is reflected, the sky included. Sun glints stay.
+    pub const OFF: u8 = 4;
+    /// A capture of the world around each pool, drawn once; the sky where it holds none. From below the
+    /// water is traced as with SSR.
+    pub const CUBEMAP: u8 = 5;
+
+    pub fn off(&self) -> bool { self.mode == Self::OFF }
+    /// Something of the scene is reflected over the sky.
+    pub fn on(&self) -> bool { !matches!(self.mode, Self::SKY | Self::OFF) && self.strength > 0.0 }
+    /// The surface reflects on its underside.
+    pub fn underside(&self) -> bool { self.on() && self.underwater }
+    /// SSR through the trace off the flat plane.
+    pub fn half_res_ssr(&self) -> bool { self.on() && self.mode == Self::SSR && self.resolution > 0 }
+    /// Screen pixels per pixel of the trace or planar capture, along each axis.
+    pub fn divisor(&self) -> u32 { 1 << self.resolution.min(2) }
+
+    fn sanitize(mut self) -> Self {
+        self.mode = self.mode.min(Self::CUBEMAP);
+        self.resolution = self.resolution.min(2);
+        self.strength = if self.strength.is_finite() { self.strength.clamp(0.0, 1.0) } else { 1.0 };
+        self
+    }
+}
+impl Default for WaterReflections {
+    fn default() -> Self { Self { mode: Self::SSR, resolution: 1, strength: 1.0, underwater: true } }
+}
+
+/// A cubemap probe over a pool and the box its reflected rays end on, in renderer units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CubemapProbe {
+    pub probe: [f32; 3],
+    pub minimum: [f32; 3],
+    pub maximum: [f32; 3],
+}
+
+/// A pool's cubemaps (`WaterReflections::CUBEMAP`) in the map's axes, color * coverage and coverage: a cube array
+/// with one cube per probe.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoolCubemap {
+    pub view: wgpu::TextureView,
+    pub probes: Vec<CubemapProbe>,
+}
+impl PoolCubemap {
+    pub const MAX_PROBES: usize = blue_water_gpu::lakes::MAX_CUBEMAP_PROBES;
+
+    /// Probe, minimum and maximum of each in metres, height over the pool's plane. The first w is their number.
+    fn shader_boxes(&self, plane_height: f32) -> [[f32; 4]; 3 * Self::MAX_PROBES] {
+        let mut boxes = [[0.0; 4]; 3 * Self::MAX_PROBES];
+        for (out, at) in boxes.chunks_exact_mut(3).zip(&self.probes) {
+            for (out, [x, y, z]) in out.iter_mut().zip([at.probe, at.minimum, at.maximum]) {
+                *out = [x / OCEAN_UNITS_PER_METER, (y - plane_height) / OCEAN_UNITS_PER_METER, z / OCEAN_UNITS_PER_METER, 0.0];
+            }
+        }
+        boxes[0][3] = self.probes.len().min(Self::MAX_PROBES) as f32;
+        boxes
+    }
+}
+
+/// The renderer's planar captures: the color array, its sampler, the plane of each layer, and the depth
+/// of the ocean's own capture.
+pub type PlanarCaptures<'a> = (&'a wgpu::TextureView, &'a wgpu::Sampler, &'a [Option<[f32; 4]>; 4], &'a wgpu::TextureView);
+
+/// The capture of a plane for the underside of its water; none unless the eye (metres above it) is below.
+fn planar_underside<'a>(planar: Option<PlanarCaptures<'a>>, plane_height: f32, eye_height: f32) -> Option<blue_water_gpu::under_mirror::PlanarCapture<'a>> {
+    let (color, _, planes, depth) = planar.filter(|_| eye_height < -0.01)?;
+    Some(blue_water_gpu::under_mirror::PlanarCapture { color, depth, layer: planar_slot(planes, plane_height)? as u32 })
+}
+
+/// The planar capture of a pool's plane (`Renderer::planar_slot_history`), if it has one this frame.
+fn planar_slot(planes: &[Option<[f32; 4]>; 4], plane_height: f32) -> Option<usize> {
+    planes.iter().position(|plane| {
+        plane.is_some_and(|p| p[1].abs() > 0.99 && (p[1] * plane_height + p[3]).abs() < 0.5)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1741,6 +1847,24 @@ impl OceanEnvironment {
     fn map_sun_intensity(&self) -> f32 {
         self.sun_direction_intensity[3] * 5.0
     }
+
+    fn sun_light(&self) -> ::blue_water_sky::CelestialLight {
+        let ([x, y, z, _], [r, g, b, _]) = (self.sun_direction_intensity, self.sun_color);
+        ::blue_water_sky::CelestialLight { direction: -glam::Vec3::new(x, y, z), color: glam::Vec3::new(r, g, b),
+            intensity: self.map_sun_intensity(), night: false }
+    }
+}
+
+/// `OceanEnvironment::sun_direction_intensity` of a sun in q3map units.
+fn map_sun(direction: [f32; 3], intensity: f32) -> [f32; 4] {
+    let direction = glam::Vec3::from_array(direction).try_normalize().unwrap_or(glam::Vec3::new(-0.3, -0.8, -0.2));
+    direction.extend((intensity / 250.0).clamp(0.0, 4.0)).to_array()
+}
+
+/// The map's own sun as the waters light themselves with it. `direction`: the light's travel.
+pub fn map_sun_light(direction: [f32; 3], color: [f32; 3], intensity: f32) -> ::blue_water_sky::CelestialLight {
+    OceanEnvironment { sun_direction_intensity: map_sun(direction, intensity),
+        sun_color: [color[0].max(0.0), color[1].max(0.0), color[2].max(0.0), 1.0], ..Default::default() }.sun_light()
 }
 
 /// Matches `OceanRenderSettings` in ocean_optics.slang.
@@ -1829,20 +1953,25 @@ pub struct OceanGpu {
     fishing_wave: Option<eye_wave::EyeWaveProbe>,
     fishing_ninja_params: Option<wgpu::Buffer>,
     fishing_wave_request: Option<(FishingWaveRequest, usize)>,
-    sky_extend_enabled: bool,
-    sky_infinite_enabled: bool,
-    sky_extend_regions: [Option<sky_extend::SkyExtension>; OCEAN_MAX_SURFACES],
+    sky_extend: sky_extend::SkyExtend,
     promoted_centres: [Option<[f32; 2]>; OCEAN_MAX_SURFACES],
     promoted_far_radii: [Option<f32>; OCEAN_MAX_SURFACES],
     enabled: bool,
     settings: OceanSettings,
     environment: OceanEnvironment,
+    /// The pools' light on a map without a sun.
+    room_lights: room_light::RoomLights,
     masks: std::sync::Arc<OceanMasks>,
     elapsed: f32,
     render_buffer: wgpu::Buffer,
     pub render_bind_group: wgpu::BindGroup,
     render_sampler: wgpu::Sampler,
     promoted_surfaces: Vec<PromotedRenderSurface>,
+    /// The pools' `PromotedOcean::environment` images, while the water shows them.
+    pool_environments: [Option<wgpu::TextureView>; OCEAN_MAX_SURFACES],
+    pool_cubemaps: [Option<PoolCubemap>; OCEAN_MAX_SURFACES],
+    /// The renderer's revision of `pool_cubemaps`.
+    cubemap_revision: u64,
     /// Shared map-wide weather roof field and its world-space UV transform.
     /// Keep one reference; no additional water mask bake or texture allocation.
     sky_admission: Option<(wgpu::TextureView, [f32; 4])>,
@@ -1980,14 +2109,15 @@ impl OceanGpu {
             lake_normal: lake_normal.clone(), source_water_normal: None,
             lake_actors: std::sync::Arc::new(Vec::new()),
             eye_wave: None, fishing_wave: None, fishing_ninja_params: None, fishing_wave_request: None,
-            sky_extend_enabled: false, sky_infinite_enabled: false,
-            sky_extend_regions: [None; OCEAN_MAX_SURFACES],
+            sky_extend: Default::default(),
             promoted_centres: [None; OCEAN_MAX_SURFACES],
             promoted_far_radii: [None; OCEAN_MAX_SURFACES],
             enabled: false, settings, environment: OceanEnvironment::default(),
+            room_lights: Default::default(),
             masks: std::sync::Arc::new(OceanMasks::default()), elapsed: 0.0,
             render_buffer, render_bind_group, render_sampler,
-            promoted_surfaces: Vec::new(), sky_admission: None,
+            promoted_surfaces: Vec::new(), pool_environments: std::array::from_fn(|_| None),
+            pool_cubemaps: std::array::from_fn(|_| None), cubemap_revision: 0, sky_admission: None,
         }
     }
 
@@ -2098,13 +2228,7 @@ impl OceanGpu {
         for (index, region) in regions.iter().enumerate().take(OCEAN_MAX_SURFACES) {
             selected[index] = *region;
         }
-        if self.sky_extend_enabled == enabled && self.sky_infinite_enabled == infinite
-            && self.sky_extend_regions == selected {
-            return;
-        }
-        self.sky_extend_enabled = enabled;
-        self.sky_infinite_enabled = infinite;
-        self.sky_extend_regions = selected;
+        self.sky_extend = sky_extend::SkyExtend { enabled, infinite, regions: selected };
     }
 
     /// Per pool: the snapped centre and reach of the camera-following sea area.
@@ -2143,6 +2267,35 @@ impl OceanGpu {
         self.promoted_surfaces = descriptors.map(|p| PromotedRenderSurface { descriptor: p.clone(), bottom: bottom(p) }).collect();
     }
 
+    /// `texture`: the view of a world texture. After `set_promoted_surfaces`.
+    pub fn set_pool_environments<'a>(&mut self, texture: impl Fn(usize) -> Option<&'a wgpu::TextureView>) {
+        let mut views = std::array::from_fn(|_| None);
+        if self.settings.reflections.on() && self.settings.reflections.mode == WaterReflections::MAP {
+            for descriptor in self.promoted_surfaces.iter().map(|promoted| &promoted.descriptor) {
+                if let (Some(slot), Some(image)) = (views.get_mut(descriptor.index), descriptor.environment) {
+                    *slot = texture(image.texture).cloned();
+                }
+            }
+        }
+        if self.pool_environments != views {
+            self.pool_environments = views;
+            if let Some(lakes) = self.lakes.as_mut() { lakes.resources = None; }
+            if let Some(tidewater) = self.tidewater.as_mut() { tidewater.rebind_pools(); }
+        }
+    }
+
+    /// The finished cubemaps by pool. `revision` changes with them.
+    pub fn set_pool_cubemaps<'a>(&mut self, revision: u64, cubemaps: impl Iterator<Item = (usize, &'a PoolCubemap)>) {
+        if self.cubemap_revision == revision { return; }
+        self.cubemap_revision = revision;
+        self.pool_cubemaps = std::array::from_fn(|_| None);
+        for (index, cubemap) in cubemaps {
+            if let Some(slot) = self.pool_cubemaps.get_mut(index) { *slot = Some(cubemap.clone()); }
+        }
+        if let Some(lakes) = self.lakes.as_mut() { lakes.resources = None; }
+        if let Some(tidewater) = self.tidewater.as_mut() { tidewater.rebind_pools(); }
+    }
+
     /// Hands the ocean the outlines of the world's promoted surfaces. They are
     /// indexed by the slot baked into each clipmap, which is not the order of
     /// `set_surfaces` (that list drops surfaces an authored ocean covers).
@@ -2163,14 +2316,8 @@ impl OceanGpu {
         sky_average: [f32; 3],
         has_skybox: bool,
     ) {
-        let length = (sun_direction[0]*sun_direction[0] + sun_direction[1]*sun_direction[1] + sun_direction[2]*sun_direction[2]).sqrt();
-        let direction = if length > 1.0e-6 {
-            [sun_direction[0]/length, sun_direction[1]/length, sun_direction[2]/length]
-        } else {
-            [-0.3, -0.8, -0.2]
-        };
         let environment = OceanEnvironment {
-            sun_direction_intensity: [direction[0], direction[1], direction[2], (sun_intensity / 250.0).clamp(0.0, 4.0)],
+            sun_direction_intensity: map_sun(sun_direction, sun_intensity),
             sun_color: [sun_color[0].max(0.0), sun_color[1].max(0.0), sun_color[2].max(0.0), 1.0],
             sky_ambient: [sky_average[0].max(0.0), sky_average[1].max(0.0), sky_average[2].max(0.0), if has_skybox { 1.0 } else { 0.0 }],
         };
@@ -2324,8 +2471,8 @@ impl OceanGpu {
     /// readback jitter, plus the swell's peak vertical speed (about 2 ω_p Hs) over the sample's age. None when
     /// the sample is too old, from before a timeline reset, or the sea has no wavelength.
     pub fn eye_wave_rise_m(&self, sample: &eye_wave::EyeWaveSample) -> Option<f32> {
-        // No Tidewater sea-state bound yet: callers treat the camera as unclassified.
-        if self.backend() == 4 { return None; }
+        // No bound yet for Tidewater's sea state or a lake's relief: callers treat the camera as unclassified.
+        if matches!(self.backend(), 3 | 4) { return None; }
         let age = self.elapsed - sample.time;
         if !(0.0..=eye_wave::MAX_SAMPLE_AGE_S).contains(&age) {
             return None;
@@ -2342,6 +2489,7 @@ impl OceanGpu {
 
     pub fn eye_wave_sample(&self, slot: usize) -> Option<eye_wave::EyeWaveSample> {
         if self.backend() == 4 { return self.tidewater_eye_sample(slot); }
+        if self.backend() == 3 { return self.lake_eye_sample(slot); }
         let ninja_source = if self.settings.ninja_requested() {
             Some(self.blue_water.as_ref()?.original_surface.as_ref()?.ninja_eye_source(slot)?)
         } else {
@@ -2519,12 +2667,8 @@ mod tests {
     fn lake_settings_resolve_without_fft_or_saved_setting_changes() {
         let mut settings = OceanSettings::default();
         settings.backend = 3;
-        settings.lake.water_color = [0.8, 0.4, 0.2];
-        settings.lake.tint_color = [0.5, 1.0, 1.0];
-        settings.lake.deep_color = [0.2, 0.3, 0.4];
         let saved = settings;
         let resolved = settings.resolved_for_gpu().sanitize();
-        assert_eq!(resolved.optics.fog_color, settings.lake.deep_color);
         assert!(!resolved.blue_water_adapter && !resolved.interaction);
         assert_eq!(resolved.optics.caustics, 0.0);
         let uniform = make_render_uniform(true, &resolved);
@@ -2532,7 +2676,6 @@ mod tests {
         assert_eq!(uniform.swell, [0.0; 4]);
         assert_eq!(uniform.swell_motion, [0.0; 4]);
         assert_eq!(uniform.foam_color[3], 0.0);
-        assert_eq!(uniform.water_color, [0.4, 0.4, 0.2, 1.0]);
         assert_eq!(uniform.appearance_b[0], 1.0);
         assert_eq!(settings, saved);
     }

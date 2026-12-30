@@ -88,6 +88,8 @@ pub mod grass;
 pub mod glass;
 pub mod surface_deformation;
 pub mod saber_melt;
+pub mod thunderstorm;
+pub mod tornado;
 pub mod aurora;
 pub mod cgame_shared;
 pub mod skin_gore_assets;

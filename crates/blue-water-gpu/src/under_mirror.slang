@@ -1,6 +1,8 @@
 // What still water mirrors on its underside (under_mirror.rs): for every pixel looking up, the view ray meets
 // the flat water plane (y = 0), turns down and is marched through the opaque depth copy. The water shaders look
 // the result up where each wave really sends the ray, instead of marching in a shader many times this size.
+// Pixels looking down at the plane from above hold what its top reflects instead (r_waterReflectionResolution):
+// a pixel only ever sees one of the two sides.
 // DJK_ROW_MAJOR
 struct Camera {
     float4x4 view;
@@ -19,11 +21,13 @@ struct Camera {
     float dt;
     uint frame;
     float curvature;
-    uint padding;
+    uint sides; // bits 0-3: 1 the underside, 2 the top; 4-7: scene pixels per pixel; 8 up: planar capture layer
 };
 [[vk::binding(0, 0)]] ConstantBuffer<Camera> camera;
 [[vk::binding(1, 0)]] Texture2D<float4> scene_color;
 [[vk::binding(2, 0)]] Texture2D<float> scene_depth;
+[[vk::binding(3, 0)]] Texture2DArray<float4> planar_color;
+[[vk::binding(4, 0)]] Texture2D<float> planar_depth;
 
 struct Output {
     float4 seen : SV_Target0;     // color * weight, weight
@@ -71,19 +75,107 @@ float4 offscreen(float3 origin, float2 uv, float height, out float away) {
     return float4(sum.rgb / n, sum.a / 9.0);
 }
 
+static const float TOP_RANGE = 260.0;
+
+// The march of Tidewater's `_waterSSR` (WaterMaterial__depthFull.slang), off the flat plane.
+Output top_side(float3 down_ray, float2 uv) {
+    Output output;
+    output.seen = float4(0.0, 0.0, 0.0, 0.0);
+    output.distance = TOP_RANGE;
+    // On a crest the eye can be under the plane: the surface it looks down at is then just below it.
+    float height = min(0.0, camera.position.y - 0.05);
+    float3 origin = camera.position + down_ray * ((height - camera.position.y) / down_ray.y);
+    float3 ray = float3(down_ray.x, -down_ray.y, down_ray.z);
+    float4 clip0 = mul(float4(origin, 1.0), camera.view_projection);
+    float4 clip1 = mul(float4(ray, 0.0), camera.view_projection);
+    float z0 = -mul(float4(origin, 1.0), camera.view).z;
+    float z1 = -mul(float4(ray, 0.0), camera.view).z;
+    // Steep reflections meet nothing, and rays toward the camera leave the screen.
+    if (ray.y > 0.6 || z1 < -0.5) { return output; }
+    float step_scale = max(z0 / 60.0, 1.0);
+    float a = 0.0;
+    float b = 0.15 * step_scale;
+    float step = 0.25 * step_scale;
+    // How far the ray is in front of the scene at the last miss, and behind it at the hit.
+    float miss_gap = 1e30;
+    float hit_gap = 0.0;
+    bool hit = false;
+    for (int i = 0; i < 11; i++) {
+        a = b;
+        if (a >= TOP_RANGE) { break; }
+        b += step;
+        step *= 1.7;
+        float z = z0 + z1 * b;
+        float2 at = screen_uv(clip0 + clip1 * b);
+        if (z < 0.1 || any(at < float2(0.0, 0.0)) || any(at > float2(1.0, 1.0))) { break; }
+        float behind = z - depth_at(at);
+        if (behind > 0.0 && behind < max(step * 1.3, max(b * 0.08, 0.3))) { hit = true; hit_gap = behind; break; }
+        miss_gap = behind <= 0.0 ? -behind : 1e30;
+    }
+    if (!hit) { return output; }
+    for (int k = 0; k < 3; k++) {
+        float m = (a + b) * 0.5;
+        float behind = z0 + z1 * m - depth_at(screen_uv(clip0 + clip1 * m));
+        if (behind > 0.0) { b = m; hit_gap = behind; } else { a = m; miss_gap = -behind; }
+    }
+    // Where the two gaps cross, unless that is no closer (the edge of an object).
+    float cross_at = lerp(a, b, miss_gap / max(miss_gap + hit_gap, 1e-6));
+    float cross_gap = abs(z0 + z1 * cross_at - depth_at(screen_uv(clip0 + clip1 * cross_at)));
+    if (cross_gap < hit_gap) { b = cross_at; }
+    float gap = min(cross_gap, hit_gap);
+    float2 at = screen_uv(clip0 + clip1 * b);
+    float edge = min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y));
+    float weight = smoothstep(0.0, 0.06, edge) * (1.0 - smoothstep(0.1, 0.5, -z1))
+        * (1.0 - smoothstep(max(b * 0.02, 0.2), max(b * 0.04, 0.4), gap))
+        * (1.0 - smoothstep(120.0, TOP_RANGE, b))
+        * smoothstep(-0.15, 0.35, height + ray.y * b);
+    output.seen = float4(scene_color.Load(int3(texel(at), 0)).rgb * weight, weight);
+    output.distance = b;
+    return output;
+}
+
+// The targets are the scene divided by a whole number, rounded up.
+float2 target_uv(float2 position) {
+    uint divisor = (camera.sides >> 4) & 15;
+    return position / float2((uint2(camera.viewport.xy) + divisor - 1) / divisor);
+}
+float3 world_ray(float2 uv) {
+    float4 near_view = mul(float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 1.0, 1.0), camera.inverse_projection);
+    return mul(float4(normalize(near_view.xyz / near_view.w), 0.0), camera.inverse_view).xyz;
+}
+
+// The underside from the renderer's planar capture: the scene mirrored in the plane, on the main view's
+// screen, with its own depth. Off-screen parts are there, and nothing is searched for.
+[shader("fragment")]
+Output planar_main(float4 position : SV_Position) {
+    Output output;
+    output.seen = float4(0.0, 0.0, 0.0, 0.0);
+    output.distance = RANGE;
+    float2 uv = target_uv(position.xy);
+    float3 up_ray = world_ray(uv);
+    if (up_ray.y < 1e-3 || camera.position.y >= 0.0) { return output; }
+    uint width, height;
+    planar_depth.GetDimensions(width, height);
+    int2 pixel = clamp(int2(uv * float2(float(width), float(height))), int2(0, 0), int2(int(width), int(height)) - 1);
+    float d = planar_depth.Load(int3(pixel, 0));
+    if (d <= 0.0 || d >= 1.0) { return output; }
+    float4 h = mul(float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), d, 1.0), camera.inverse_view_projection);
+    // The mirror image lies straight on past the surface, as far off as the thing itself.
+    float3 origin = camera.position + up_ray * (-camera.position.y / up_ray.y);
+    output.distance = distance(h.xyz / h.w, origin);
+    output.seen = float4(planar_color.Load(int4(pixel, int(camera.sides >> 8), 0)).rgb, 1.0);
+    return output;
+}
+
 [shader("fragment")]
 Output fragment_main(float4 position : SV_Position) {
     Output output;
     output.seen = float4(0.0, 0.0, 0.0, 0.0);
     output.distance = RANGE;
-    uint width, height_px;
-    scene_depth.GetDimensions(width, height_px);
-    // The targets are half the scene, rounded up.
-    float2 uv = position.xy / float2(float((width + 1) / 2), float((height_px + 1) / 2));
-    float4 near_view = mul(float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 1.0, 1.0), camera.inverse_projection);
-    float3 view_ray = normalize(near_view.xyz / near_view.w);
-    float3 up_ray = mul(float4(view_ray, 0.0), camera.inverse_view).xyz;
-    if (up_ray.y < 1e-3) { return output; }
+    float2 uv = target_uv(position.xy);
+    float3 up_ray = world_ray(uv);
+    if (up_ray.y < -1e-3 && (camera.sides & 2) != 0) { return top_side(up_ray, uv); }
+    if (up_ray.y < 1e-3 || (camera.sides & 1) == 0) { return output; }
     // In a trough the eye can be above the plane: the surface it sees is then just over it.
     float height = max(0.0, camera.position.y + 0.05);
     float3 origin = camera.position + up_ray * ((height - camera.position.y) / up_ray.y);

@@ -143,6 +143,7 @@ impl Renderer {
             previous_unjittered_view_proj: view_proj.to_cols_array_2d(),
             jump_shade: [0.0; 4],
             foliage_wind: [0.0; 4],
+            world_features: [0; 4],
         };
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));

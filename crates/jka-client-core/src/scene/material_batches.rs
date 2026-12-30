@@ -126,17 +126,17 @@ pub(in crate::scene) fn opaque_composite_before_clouds(material: &SurfaceMateria
     })
 }
 
-/// A late-sorted shader (`sort additive`) that nevertheless starts with an
-/// alpha-tested, depth-writing stage, so its geometry is a cutout that
-/// occupies the scene like an opaque surface. Seaweed and fish: they draw after
-/// the water by sort, yet sit underneath it and must be absorbed with the rest.
-fn late_sorted_depth_seed(material: &SurfaceMaterial) -> bool {
+/// The first stage is solid or a cutout and writes depth, so the surface occupies
+/// the scene like an opaque one and all its stages belong under the water's scene
+/// copy. Whatever its sort (seaweed and fish: `sort additive`) or its surfaceparms
+/// say: `trans`/`nonopaque` walls blend their dirt and lightmap over a solid base.
+fn depth_seed(material: &SurfaceMaterial) -> bool {
     if material.sky
         || material.water
         || material.planar_reflection
         || (material.auto_sprite || material.auto_sprite2)
         || material.glass_promotion
-        || !material.sort.is_some_and(|sort| sort.is_finite() && sort >= 5.0)
+        || material.sort.is_some_and(|sort| !sort.is_finite())
     {
         return false;
     }
@@ -438,13 +438,14 @@ pub(in crate::scene) fn stage_batch(
             && !material_is_authored_environment_composite(material)
             && materials::thermal_emission_stage(stage) != 0 && !stage.glow,
         weather_ground_overlay: false,
+        seabed: material.seabed,
         glass_primary: material.glass_promotion && first,
         glass_tint: material.glass_tint,
         glass_reflectance: material.glass_reflectance,
         opaque_composite_before_clouds: opaque_composite_before_clouds(material),
         lit_overlay: false,
         baked_sky_overlay: false,
-        late_depth_seed: late_sorted_depth_seed(material),
+        depth_seed: depth_seed(material),
         late_sorted_material: material.sort.is_some_and(|sort| sort >= 5.0),
         authored_sort_priority: effective_material_sort(material),
         texture,
@@ -520,6 +521,7 @@ pub(in crate::scene) fn stage_batch(
         light_filter: material.light_filter,
         water_primary: material.water && first && !water_fades_to_nothing(material),
         water_overlay: material.water && water_fades_to_nothing(material),
+        river_promoted: false,
         authored_ocean: None,
         planar_environment_candidate: matches!(stage.tc_gen, TcGen::Environment)
             && !authored_environment_composite,
@@ -1594,7 +1596,9 @@ fn plan_opaque_stack(draws: &[DrawBatch], index: usize) -> Option<(usize, Vec<Dr
     let stages = || siblings.iter().flat_map(|b| std::iter::once(b).chain(&b.additive_companions));
     let taken = stages().take(OPAQUE_STACK_COMPANIONS)
         .take_while(|stage| opaque_stack_companion(root, stage)).count();
-    if taken == 0 || stages().any(reads_destination_alpha) {
+    // The folded stages have no r_seabed fade, so one lying over the seabed keeps its own draw.
+    if taken == 0 || stages().any(reads_destination_alpha)
+        || (root.seabed && stages().any(|stage| stage.weather_ground_overlay)) {
         return None;
     }
     let mut companions = super::shader_remap::expand_additive_batches(siblings);
@@ -2718,7 +2722,7 @@ mod cloud_composite_order_tests {
     }
 
     #[test]
-    fn late_sorted_cutouts_are_surfaces_but_late_blends_are_not() {
+    fn depth_writing_bases_are_surfaces_but_blends_are_not() {
         // costadelsol seaweed/fish: `sort additive`, GE128 depthWrite base.
         let mut cutout = base_stage();
         cutout.alpha_cutoff = 0.5;
@@ -2726,9 +2730,16 @@ mod cloud_composite_order_tests {
         let seaweed = SurfaceMaterial {
             sort: Some(15.0), stages: vec![cutout.clone()], ..Default::default()
         };
-        assert!(late_sorted_depth_seed(&seaweed));
+        assert!(depth_seed(&seaweed));
         let unsorted = SurfaceMaterial { sort: None, ..seaweed.clone() };
-        assert!(!late_sorted_depth_seed(&unsorted));
+        assert!(depth_seed(&unsorted));
+        // sunken_palace wall: `surfaceparm nonopaque`, solid base, then blended stages.
+        let wall = SurfaceMaterial {
+            authored_translucent: true, stages: vec![base_stage()], ..Default::default()
+        };
+        assert!(depth_seed(&wall) && !opaque_composite_before_clouds(&wall));
+        assert!(!depth_seed(&SurfaceMaterial { water: true, ..wall.clone() }));
+        assert!(!depth_seed(&SurfaceMaterial { glass_promotion: true, ..wall }));
         let additive_fx = MaterialStage {
             blend: Some(materials::BlendFunc { src: BlendFactor::SrcAlpha, dst: BlendFactor::One }),
             alpha_cutoff: 0.0,
@@ -2736,7 +2747,7 @@ mod cloud_composite_order_tests {
             ..cutout
         };
         let glow = SurfaceMaterial { sort: Some(15.0), stages: vec![additive_fx], ..Default::default() };
-        assert!(!late_sorted_depth_seed(&glow));
+        assert!(!depth_seed(&glow));
     }
 
     #[test]

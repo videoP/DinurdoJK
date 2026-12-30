@@ -398,10 +398,6 @@ impl App {
         let s = &self.video.blue_water_environment;
         let e = Sky::default();
         rows.section("Atmosphere");
-        rows.dropdown(act(|app, value| if let Value::Index(k) = value { app.edit_sky_environment(|s| s.ponlai_weather = k.min(6) as u8) }),
-            "Weather", "Sets the sky, light and haze. Choose falling rain separately on the Weather page.",
-            "r_ponlaiWeather", &crate::blue_water_environment::PONLAI_WEATHERS, usize::from(s.ponlai_weather.min(6)));
-        rows.set_default(Some(Value::Index(usize::from(e.ponlai_weather))));
         rows.color(act(|app, value| if let Value::Color(rgb) = value {
                 app.edit_sky_environment(|s| s.ponlai_night_tint = rgb);
             }), "Night color grade", "Display white balance for the Ponlai night sky and clouds. White is neutral; black is treated as neutral. Brightness is separate.",
@@ -411,12 +407,6 @@ impl App {
             "r_ponlaiNightTintStrength", s.ponlai_night_tint_strength, 0.0, 1.0, 0.01);
         rows.set_default(Some(Value::Number(e.ponlai_night_tint_strength)));
         rows.display_last(&format!("{:.0}%", s.ponlai_night_tint_strength * 100.0));
-        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_sky_environment(|s| s.ponlai_day_fog = on) }),
-            "Day fog", "Ponlai's day fog layer under a clear or fair sky (upstream 'day fog'). Recaptures the sky.", "r_ponlaiDayFog", s.ponlai_day_fog);
-        rows.set_default(Some(Value::Bool(e.ponlai_day_fog)));
-        rows.switch(act(|app, value| if let Value::Bool(on) = value { app.edit_sky_environment(|s| s.ponlai_sea_fog = on) }),
-            "Sea fog", "Ponlai's deep sea fog, whatever the sky (upstream 'sea fog'). Recaptures the sky.", "r_ponlaiSeaFog", s.ponlai_sea_fog);
-        rows.set_default(Some(Value::Bool(e.ponlai_sea_fog)));
         rows.cvar_slider("Map grade", "Ponlai's display grade in the light on the map, models and players, so they match the sky and the ocean. Fades out indoors. 0% is off, 100% matches the sky.",
             "r_ponlaiMapGrade", s.ponlai_map_grade, 0.0, 1.0, 0.01);
         rows.set_default(Some(Value::Number(e.ponlai_map_grade)));
@@ -425,32 +415,6 @@ impl App {
             "r_ponlaiSunMirage", s.ponlai_sun_mirage, 0.0, 2.0, 0.05);
         rows.set_default(Some(Value::Number(e.ponlai_sun_mirage)));
         rows.display_last(&format!("{:.0}%", s.ponlai_sun_mirage * 100.0));
-        let w = usize::from(s.ponlai_weather.min(3));
-        let tune = &s.ponlai_tune;
-        let base = crate::blue_water_environment::PonlaiTune::default();
-        macro_rules! tune {
-            ($label:expr, $help:literal, $cvar:literal, $field:ident, $lo:expr, $hi:expr, $step:expr, $log:expr) => {
-                rows.slider(act(|app, value| if let Value::Number(n) = value {
-                        let w = usize::from(app.video.blue_water_environment.ponlai_weather.min(3));
-                        app.edit_sky_environment(|s| s.ponlai_tune.$field[w] = n)
-                    }),
-                    $label, $help, $cvar, tune.$field[w], $lo, $hi, $step);
-                rows.set_default(Some(Value::Number(base.$field[w])));
-                if $log { rows.logarithmic_last(); }
-            };
-        }
-        if crate::blue_water_environment::PONLAI_DECKED.contains(&w) {
-            if s.ponlai_weather >= 3 {
-                rows.note("Overcast, Rain, Storm and Fog share these haze settings.", Tone::Faint);
-            }
-            tune!("Haze amount", "The weather's haze (sky.weather.haze).", "r_ponlaiHaze", haze, 0.0002, 0.02, 0.0001, true);
-            tune!("Haze red scale", "Red extinction of the haze (sky.weather.sigmaRed).", "r_ponlaiHazeSigmaRed", sigma_red, 0.2, 5.0, 0.01, true);
-            tune!("Haze blue scale", "Blue extinction of the haze (sky.weather.sigmaBlue).", "r_ponlaiHazeSigmaBlue", sigma_blue, 0.2, 5.0, 0.01, true);
-            tune!("Aerosol scale", "Aerosol share of the haze (sky.weather.aerosolScale).", "r_ponlaiAerosolScale", aerosol_scale, 0.1, 30.0, 0.01, true);
-            tune!("Aerosol height", "Aerosol scale height (sky.weather.aerosolHeight).", "r_ponlaiAerosolHeight", aerosol_height, 0.2, 10.0, 0.01, true);
-            tune!("Haze top scale", "Top of the haze's ground layer (sky.weather.topScale).", "r_ponlaiHazeTopScale", top_scale, 0.1, 5.0, 0.01, true);
-            tune!("Haze width scale", "Width of the haze's ground layer (sky.weather.widthScale).", "r_ponlaiHazeWidthScale", width_scale, 0.2, 5.0, 0.01, true);
-        }
     }
 
     fn atmosphere_rows(&self, rows: &mut Rows) {

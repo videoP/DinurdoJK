@@ -215,6 +215,7 @@ impl GameSession {
             event_presenter: EventPresenter::default(),
             pending_out_of_ammo: Vec::new(),
             view_offset_z: 0.0,
+            fpls_view: None,
             item_pickup: None,
             timer_bar: None,
             reward_active: None,

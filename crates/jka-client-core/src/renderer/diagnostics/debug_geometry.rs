@@ -54,6 +54,8 @@ pub(in crate::renderer) struct DebugVolumeRenderer {
     /// bathymetry job completes or `r_coastalDebug` changes.
     pub(in crate::renderer) coastal_enabled: bool,
     pub(in crate::renderer) coastal: Option<DebugVolumeMeshGpu>,
+    /// `r_riverPromotionDebug`: water bodies, sources and drains.
+    pub(in crate::renderer) rivers: Option<DebugVolumeMeshGpu>,
     pub(in crate::renderer) fill_pipeline: Option<wgpu::RenderPipeline>,
     pub(in crate::renderer) line_pipeline: Option<wgpu::RenderPipeline>,
     /// Sun-to-head beam shown while the sun angles are being edited. Unlike the
@@ -146,7 +148,7 @@ pub(in crate::renderer) fn sun_ray_vertices_colored(
 impl DebugVolumeRenderer {
     fn fill_enabled(&self) -> bool {
         self.triggers_enabled || self.clips_enabled || self.slicks_enabled
-            || self.entities_enabled || self.coastal_enabled
+            || self.entities_enabled || self.coastal_enabled || self.rivers.is_some()
     }
 
     pub(in crate::renderer) fn any_enabled(&self) -> bool {
@@ -193,6 +195,15 @@ impl DebugVolumeRenderer {
         self.collision = None;
         self.coastal = None;
         self.coastal_enabled = false;
+        self.rivers = None;
+    }
+
+    pub(in crate::renderer) fn set_river_debug_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        mesh: Option<&jka_assets::bsp::DebugVolumeMesh>,
+    ) {
+        self.rivers = mesh.and_then(|mesh| Self::upload(device, mesh, "rivers"));
     }
 
     /// Replaces the entity-marker mesh immediately (not lazily like
@@ -400,6 +411,7 @@ impl DebugVolumeRenderer {
                 self.slicks.as_ref().filter(|_| self.slicks_enabled),
                 self.entities.as_ref().filter(|_| self.entities_enabled),
                 self.coastal.as_ref().filter(|_| self.coastal_enabled),
+                self.rivers.as_ref(),
             ];
         for mesh in meshes.into_iter().flatten() {
             pass.set_bind_group(0, camera_bind_group, &[]);

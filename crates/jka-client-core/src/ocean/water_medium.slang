@@ -2,7 +2,11 @@
 //   medium   Underwater__tidewater_composite.slang's sun and sky light scattered along the view ray, over the
 //            finished scene. The CPU packs the light with the coefficients (water_medium.rs `Medium`).
 //   shimmer  Underwater__shimmer.slang's wobble and blur (r_tidewaterShimmer).
-// Shafts, drifting haze, caustics, marine snow and the waterline need the ocean's simulation and are not here.
+//   lamps    twDiveLampOverlay (tw_dive_lamp.slang, prepended by water_medium.rs) on the scene before the medium.
+//            With the vanilla tint, or in a river, they are all this draws: the medium is then clear.
+//   waterline  tw_meniscus.slang (also prepended) where the near plane crosses the surface: water below, air above.
+//            The surface is level across the few centimetres of the lens, so the line is straight.
+// Shafts, drifting haze and marine snow need the ocean's simulation and are not here.
 
 struct Params {
     float4x4 inverse_view_projection;
@@ -13,7 +17,16 @@ struct Params {
     float4 sun_lobe;   // rgb per metre, times the phase function; w full shimmer distance (m, 0 = everywhere)
     float4 sun_even;   // rgb per metre
     float4 sky_even;   // rgb per metre
-    float4 size;       // scene width, height, power-of-two size
+    float4 size;       // scene width, height, power-of-two size, w 1 = 8-bit scene
+    float4 lamp_extinction; // rgb per metre
+    // Pixels the first pixel lies below the waterline, and its change per pixel right and down.
+    float4 lens;
+    float4 line_sky; // rgb, the light in the waterline's rim
+    float4 line_sun;
+    // renderer/dive_lamp.rs, metres from the eye; the lamps in use first, range 0 ends them.
+    float4 lamp_at[4];
+    float4 lamp_aim[4];
+    float4 lamp_color[4];
 };
 
 [[vk::binding(0, 0)]] ConstantBuffer<Params> params;
@@ -50,10 +63,45 @@ float shimmer_ramp(float metres) {
     return end > 0.0 ? smoothstep(0.5 * end, end, metres) : 1.0;
 }
 
-// The scene texel at `pixel` through the water; a = its shimmer ramp (none in the nearer half of the distance).
+// `color` at `at` (metres from the eye) in the light of the dive lamps.
+float3 lamplit(float3 color, float3 at) {
+    if (params.lamp_at[0].w <= 0.0) { return color; }
+    float3 light = float3(0.0, 0.0, 0.0);
+    for (int i = 0; i < 4; i++) {
+        if (params.lamp_at[i].w <= 0.0) { break; }
+        light += twDiveLampOverlay(params.lamp_at[i], params.lamp_aim[i], params.lamp_color[i], at, params.lamp_extinction.rgb);
+    }
+    float3 bright = color * (1.0 + light);
+    // Only as far as the lamps reach: the rest of the picture keeps its own highlights.
+    float share = saturate(max(light.r, max(light.g, light.b))) * params.size.w;
+    return share > 0.0 ? lerp(bright, twHighlightRolloff(bright), share) : bright;
+}
+
+// Pixels from the waterline, positive under water.
+float lens_depth(int2 p) { return params.lens.x + dot(params.lens.yz, float2(p)); }
+
+// The scene at `p`, bent by the water's edge near the waterline.
+float3 scene_at(int2 p, float below) {
+    if (abs(below) >= TW_MENISCUS_BAND) { return scene_color.Load(int3(p, 0)).rgb; }
+    float2 away = params.lens.yz * (below > 0.0 ? 1.0 : -1.0);
+    float2 at = float2(p) + 0.5 + away * twMeniscusBend(abs(below), TW_MENISCUS_BAND);
+    return scene_color.SampleLevel(clamp_linear, at / params.size.xy, 0.0).rgb;
+}
+
+// The finished pixel with the waterline's contact line and rim.
+float4 lined(float3 color, float4 clip) {
+    float below = abs(lens_depth(int2(clip.xy)));
+    if (below < TW_MENISCUS_BAND) { color = twMeniscusLine(color, below, TW_MENISCUS_BAND, params.line_sky.rgb, params.line_sun.rgb); }
+    return float4(color, 1.0);
+}
+
+// The scene texel at `pixel` through the water; a = its shimmer ramp (none in the nearer half of the distance, nor
+// over the waterline).
 float4 submerged(int2 pixel) {
     int2 p = clamp(pixel, int2(0, 0), int2(params.size.xy) - 1);
-    float3 color = scene_color.Load(int3(p, 0)).rgb;
+    float below = lens_depth(p);
+    float3 color = scene_at(p, below);
+    if (below <= 0.0) { return float4(color, 0.0); }
     float depth = scene_depth.Load(int3(p, 0));
     float2 ndc = (float2(p) + 0.5) / params.size.xy * float2(2.0, -2.0) + float2(-1.0, 1.0);
     // Reversed depth: nothing drawn is 0, which only gives the direction.
@@ -61,6 +109,7 @@ float4 submerged(int2 pixel) {
     float3 offset = (world_h.xyz / world_h.w - params.camera.xyz) * params.extinction.w;
     float seen = depth > 0.0 ? length(offset) : FAR_METRES;
     float3 dir = normalize(offset);
+    if (depth > 0.0) { color = lamplit(color, offset); }
     float eye_depth = max(params.camera.w - params.camera.y, 0.0) * params.extinction.w;
     // The water ends at its surface: stock water does not write depth.
     float path = min(seen, FAR_METRES);
@@ -93,7 +142,7 @@ float4 weighted(int2 pixel) {
 
 [shader("fragment")]
 float4 medium_fragment(float4 clip : SV_Position) : SV_Target0 {
-    return float4(submerged(int2(clip.xy)).rgb, 1.0);
+    return lined(submerged(int2(clip.xy)).rgb, clip);
 }
 
 // The finished picture stretched (bilinear) to size.z^2, premultiplied by its ramp.
@@ -113,7 +162,7 @@ float4 shimmer_fragment(float4 clip : SV_Position) : SV_Target0 {
     float2 uv = clip.xy / params.size.xy;
     float strength = params.to_sun.w;
     float4 here = submerged(int2(clip.xy));
-    if (here.a <= 0.0) { return float4(here.rgb, 1.0); }
+    if (here.a <= 0.0) { return lined(here.rgb, clip); }
     float2 bump = uv + float2(0.70710678, 0.70710678) * (0.1 * params.downwelling.w);
     uint width, height, layers;
     normals.GetDimensions(width, height, layers);
@@ -135,5 +184,5 @@ float4 shimmer_fragment(float4 clip : SV_Position) : SV_Target0 {
     if (amount < 1.0) {
         result = lerp(submerged_bilinear(coord * params.size.xy - 0.5), result, amount);
     }
-    return float4(result, 1.0);
+    return lined(result, clip);
 }

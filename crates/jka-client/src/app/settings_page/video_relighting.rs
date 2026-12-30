@@ -187,7 +187,7 @@ impl App {
             }
         }
         if mode == 1 || mode == 2 {
-            rows.cvar_slider("Ambient", "Linear ambient fill with a logarithmic slider for finer dark-scene adjustments. 0 is off, 0.01 is 1%, 1 is full intensity. Click the number to enter an exact value. Locked, it uses the worldspawn's authored map ambient in Baked or Live (r_relightAmbientAuto); unlock for a manual neutral ambient. Independent of GI. Cached credits ambient retained in the original lightmap.", "r_relightAmbient", v.relight_ambient, 0.0, 1.0, 0.0001);
+            rows.cvar_slider("Ambient", "Linear ambient fill with a logarithmic slider for finer dark-scene adjustments. 0 is off, 0.01 is 1%, 1 is full intensity. Click the number to enter an exact value. Locked, it uses the worldspawn's authored map ambient and minimum light in Baked or Live (r_relightAmbientAuto); unlock for a manual neutral ambient that replaces both. Independent of GI. Cached credits ambient retained in the original lightmap.", "r_relightAmbient", v.relight_ambient, 0.0, 1.0, 0.0001);
             rows.logarithmic_last();
             rows.lock_cvar_last("r_relightAmbientAuto", v.relight_ambient_auto);
         }

@@ -20,6 +20,7 @@ const ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct LakeUniforms {
     pub offset: [f32; 4],
+    /// xy: how far the wind has carried the surface.
     pub wind: [f32; 4],
     pub mask: [f32; 4],
     pub land: [f32; 4],
@@ -41,13 +42,18 @@ pub struct LakeUniforms {
     pub shallow_color: [f32; 4],
     pub deep_color: [f32; 4],
     pub ripples: [f32; 4],
-    /// x 1: the camera is underwater (the Source $bottommaterial); y 1: it mirrors the submerged scene; z: water depth in metres (0 unknown); w 1: native sky irradiance.
+    /// x 1: the camera is underwater (the Source $bottommaterial); y 1: its surface reflects from below (`reflection`); z: water depth in metres (0 unknown); w 1: native sky irradiance.
     pub underwater: [f32; 4],
+    /// The room light on a map without a sun: minimum xz in metres, inverse span; zero off.
+    pub room: [f32; 4],
+    /// The pool's cubemaps (`reflection` y 5): each one's probe and the box around it; metres, y over the water.
+    /// The first w is their number.
+    pub cubemap: [[f32; 4]; 3 * MAX_CUBEMAP_PROBES],
 }
 impl LakeUniforms {
     /// The upstream struct layout is kept for the shared vertex stage; fields
     /// only the removed original/Cheapwater materials read stay zero.
-    pub fn new(direction: f32, aerial: bool) -> Self {
+    pub fn new(aerial: bool) -> Self {
         let mut u = Self::zeroed();
         u.offset[2] = f32::from(aerial);
         u.tint = [1.0, 1.0, 1.0, 1.0];
@@ -56,7 +62,6 @@ impl LakeUniforms {
         u.transmission = [0.0, 0.026, 0.0, 2.4384];
         u.deep_color = [0.03, 0.12, 0.14, 4.0];
         u.ripples = [0.0, 0.0, 0.0, -1.0];
-        u.wind = [direction.cos(), direction.sin(), 0.0, 0.0];
         u
     }
 }
@@ -79,6 +84,14 @@ const SHADOW_UNIFORM_BYTES: u64 = 8 * 112 + 64;
 pub struct NinjaLakeWakeUniform {
     pub window: [f32; 4],
     pub params: [f32; 4],
+}
+
+/// Cubemap probes over one pool (lake.slang CUBE_PROBES, tw_client_djk_water.slang TW_CUBE_PROBES).
+pub const MAX_CUBEMAP_PROBES: usize = 12;
+
+/// A black cubemap without coverage, bound where a pool has none.
+pub fn empty_cubemap(device: &wgpu::Device) -> wgpu::TextureView {
+    placeholder(device, "no water cubemap", wgpu::TextureFormat::Rgba16Float, wgpu::TextureViewDimension::CubeArray, 6)
 }
 
 struct LakeShaders {
@@ -186,6 +199,7 @@ pub struct LakePipeline {
     repeat: wgpu::Sampler,
     cloud: wgpu::TextureView,
     cloud_params: wgpu::Buffer,
+    no_cubemap: wgpu::TextureView,
     photo: wgpu::TextureView,
     ninja_off: wgpu::Buffer,
 }
@@ -249,6 +263,12 @@ impl LakePipeline {
                 // What the underside mirrors (under_mirror.rs): color and weight, distance.
                 sampled(29, frag, t2, false),
                 sampled(30, frag, t2, false),
+                // The pool's light on a map without a sun (jka-client-core ocean/room_light.rs).
+                sampled(31, frag, t2, false),
+                // The map shader's own environment image.
+                sampled(32, frag, t2, false),
+                // The pool's cubemap (jka-client-core renderer/reflections/water_cubemaps.rs).
+                sampled(33, frag, wgpu::TextureViewDimension::CubeArray, false),
             ],
         });
         let environment_layout =
@@ -347,6 +367,7 @@ impl LakePipeline {
             ),
             cloud_params: buffer(device, "lake disabled cloud", 64, false),
             ninja_off: buffer(device, "lake Fluid Ninja wake off", std::mem::size_of::<NinjaLakeWakeUniform>() as u64, false),
+            no_cubemap: empty_cubemap(device),
             photo: placeholder(
                 device,
                 "lake no satellite photo",
@@ -372,6 +393,9 @@ impl LakePipeline {
         ripples: Option<&wgpu::TextureView>,
         sky_roof: Option<&wgpu::TextureView>,
         ninja: Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::Buffer, &wgpu::TextureView)>,
+        room: Option<&wgpu::TextureView>,
+        map_environment: Option<&wgpu::TextureView>,
+        cubemap: Option<&wgpu::TextureView>,
     ) -> LakeBindings {
         let camera = buffer(
             device,
@@ -440,6 +464,9 @@ impl LakePipeline {
                 entry_texture(28, ninja.map_or(&self.cloud, |n| n.4)),
                 entry_texture(29, mirror.map_or(&self.cloud, |m| &m.seen)),
                 entry_texture(30, mirror.map_or(&self.cloud, |m| &m.distance)),
+                entry_texture(31, room.unwrap_or(&self.cloud)),
+                entry_texture(32, map_environment.unwrap_or(&self.cloud)),
+                entry_texture(33, cubemap.unwrap_or(&self.no_cubemap)),
             ],
         });
         LakeBindings {
@@ -739,6 +766,9 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
+                    None,
                 )
             };
             let bindings = bind(&noise);
@@ -854,10 +884,11 @@ mod tests {
                 let bindings = if moving { &moving_bindings } else { &bindings };
                 camera.position_time[3] = time;
                 queue.write_buffer(&bindings.camera, 0, bytemuck::bytes_of(&camera));
-                let mut uniforms = LakeUniforms::new(0., false);
+                let mut uniforms = LakeUniforms::new(false);
                 uniforms.frames = [[0., 0., 0.5, 2.]; 10];
                 uniforms.clipmap = [32., 0., 0., 0.];
-                uniforms.deformation = [0.0508, f32::from(relief), 0., speed];
+                uniforms.deformation = [0.0508, f32::from(relief), 0., 0.];
+                uniforms.wind = [time * speed, 0., 0., 0.];
                 uniforms.mask = [-4., -4., 0.125, 0.125];
                 if case == 4 {
                     uniforms.frames = clipmap

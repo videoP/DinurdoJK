@@ -8,6 +8,9 @@ use crate::renderer::{
 /// Steps of `weather_sun_cut`; the surface shader reads it in the same ones.
 const WEATHER_CUT_STEPS: f32 = 64.0;
 
+/// Linear hue of rain clouds, by eye.
+const RAIN_CLOUD_HUE: [f32; 3] = [0.92, 0.96, 1.0];
+
 /// The weather's fog thickens with the cube root of the particle amount (`set_snow_fog`); the sun
 /// fades through the same thickness, half of it gone at the default amount.
 fn weather_sun_cut(particles: f32) -> f32 {
@@ -37,6 +40,8 @@ impl Renderer {
             &self.shadow_resources.water_caustics,
             &self.shadow_resources.snow_melt_view,
             self.shadow_resources.rain_beads.as_ref().unwrap_or(&self.shadow_resources.snow_melt_fallback),
+            &self.shadow_resources.rain_surface,
+            &self.shadow_resources.seabed,
         );
         if let Some(rt) = self.ray_traced_shadows.as_mut() {
             rt.receiver_bind_group = create_rt_receiver_bind_group(
@@ -77,7 +82,7 @@ impl Renderer {
             && self.dynamic_model_renderer.entity_water.is_empty() {
             EntityWeather::default()
         } else {
-            let sun = self.active_sun();
+            let sun = self.rain_sun();
             EntityWeather {
                 sun_direction: [
                     sun.direction[0],
@@ -98,8 +103,8 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn update_weather_surface_uniform(&self) {
-        // The snow ground lights with the shared snow sun; rain keeps the scene sun.
-        let sun = if self.surface_deformation.weather_ground() { self.snow_sun() } else { self.active_sun() };
+        // The snow ground lights with the shared snow sun; rain takes the scene sun, dimmed by its weather light.
+        let sun = if self.surface_deformation.weather_ground() { self.snow_sun() } else { self.rain_sun() };
         let wind = self
             .weather_wind
             .at(self.weather.rain.surface_wetness_last_time);
@@ -107,6 +112,7 @@ impl Renderer {
             &self.queue,
             &self.shadow_resources.weather_surface_buffer,
             &weather::WeatherSurfaceEnvironment {
+                forward_puddle_film: !self.ssr_enabled && !self.weather.rain.fast_post,
                 sun_direction: sun.direction,
                 sun_color: sun.color,
                 sun_intensity: sun.intensity,
@@ -116,8 +122,8 @@ impl Renderer {
                     .as_ref()
                     .is_some_and(|world| world.primary_skybox.is_some()),
                 wake: self.weather.rain.wake.events(),
-                weather_light: match self.ninja_snow_volume.weather_light_value() {
-                    weather_light if weather_light > 0.0 && self.surface_deformation.weather_ground() => {
+                weather_light: match self.weather_light_value() {
+                    weather_light if weather_light > 0.0 => {
                         let (lightmap, vertex) = self.weather_light_baked_in();
                         weather_light + 2.0 * f32::from(u8::from(lightmap) | (u8::from(vertex) << 1))
                     }
@@ -141,10 +147,13 @@ impl Renderer {
     /// the shared snow sky (the relighting sky color resolver, which needs no
     /// relighting, shifted by the snow weather light).
     pub(in crate::renderer) fn snow_ground_sky_rgb8(&self) -> u32 {
-        let Some(rgb) = self.snow_sky_rgb() else { return 0; };
+        let rain = self.rain_weather_light_wanted();
+        let rgb = self.snow_sky_rgb().unwrap_or([0.0; 3]);
         let peak = rgb.into_iter().fold(0.0f32, f32::max);
-        if !(peak > 1e-6) { return 0; }
-        let [r, g, b] = rgb.map(|c| ((c.max(0.0) / peak) * 255.0).round() as u32);
+        let hue = if peak > 1e-6 { rgb.map(|c| c.max(0.0) / peak) } else if rain { [1.0; 3] } else { return 0; };
+        // Rain clouds hide most of the sky's own color.
+        let hue = if rain { std::array::from_fn(|i| hue[i] + (RAIN_CLOUD_HUE[i] - hue[i]) * 0.7) } else { hue };
+        let [r, g, b] = hue.map(|c| (c * 255.0).round() as u32);
         (r | (g << 8) | (b << 16)).max(1)
     }
 
@@ -153,8 +162,56 @@ impl Renderer {
     /// default 1, about nine tenths in the heaviest weather. In steps, so a slider drag does not
     /// recompose the lightmap for changes nobody can see.
     pub(in crate::renderer) fn weather_sun_cut(&self) -> f32 {
-        if !self.surface_deformation.weather_ground() || self.ninja_snow_volume.weather_light_value() <= 0.0 { return 0.0; }
-        weather_sun_cut(self.weather.snow.flake_density)
+        if self.weather_light_value() <= 0.0 { return 0.0; }
+        weather_sun_cut(if self.surface_deformation.weather_ground() { self.weather.snow.flake_density } else {
+            match self.weather.rain.intensity {
+                crate::renderer::RainIntensity::Light => 0.3,
+                crate::renderer::RainIntensity::Rain => 1.0,
+                crate::renderer::RainIntensity::Heavy => 2.5,
+            }
+        })
+    }
+
+    /// `r_rainWeatherLight` while rain falls. Snow and sand ground have their own.
+    pub(in crate::renderer) fn rain_weather_light_wanted(&self) -> bool {
+        let rain = &self.weather.rain;
+        rain.enabled && rain.weather_light && rain.density_scale > 0.001 && !self.weather_snow_ground_wanted()
+    }
+
+    /// Weather light as the shaders read it, of the weather on screen: 0 off, else 1 + the sky
+    /// contribution. Rain leaves rooms the sky does not reach as the map lights them.
+    pub(in crate::renderer) fn weather_light_value(&self) -> f32 {
+        if self.surface_deformation.weather_ground() { return self.ninja_snow_volume.weather_light_value(); }
+        if self.rain_weather_light_wanted() && !self.ninja_snow_volume.weather_light_waiting { 2.0 } else { 0.0 }
+    }
+
+    /// The sun on wet surfaces and drops. The relit sun arrives dimmed already.
+    fn rain_sun(&self) -> scene::DirectionalSun {
+        let mut sun = self.active_sun();
+        if !self.sun_override { sun.intensity *= 1.0 - self.weather_sun_cut(); }
+        sun
+    }
+
+    /// How far rain clouds cover the map's own sky box, 0..1.
+    pub(in crate::renderer) fn rain_overcast(&self) -> f32 {
+        if self.sky_backend != 0 || !self.rain_weather_light_wanted() { return 0.0; }
+        (self.weather_sun_cut() * 2.0).min(1.0)
+    }
+
+    /// World shadows decide per pixel where rain dims the map's sun, so every lightmapped stage
+    /// needs the surface shader's weather light.
+    pub(in crate::renderer) fn rain_weather_light_in_shader(&self) -> bool {
+        self.rain_weather_light_wanted() && self.cascaded_shadows_enabled && !self.sun_override
+    }
+
+    /// Uploads the rain's weather light when it changes, also when it ends with the rain.
+    pub(in crate::renderer) fn sync_rain_weather_light(&mut self) {
+        let state = (self.rain_weather_light_wanted() && self.weather_light_value() > 0.0)
+            .then(|| (self.snow_ground_sky_rgb8(), self.weather_sun_cut().to_bits(), self.rain_overcast().to_bits()));
+        if self.weather.rain.weather_light_shown == state { return; }
+        self.weather.rain.weather_light_shown = state;
+        self.update_weather_surface_uniform();
+        self.update_lighting_settings();
     }
 
     /// `r_snowWeatherLight` for lightgrid-lit models: the sky hue the BSP
@@ -162,8 +219,8 @@ impl Renderer {
     /// normalized, neutral when no sky color) and the weather field that tells
     /// which models stand under the sky, or None when Weather light is off.
     pub(in crate::renderer) fn entity_weather_light(&self) -> Option<super::super::models::types::EntityWeatherLight> {
-        let weather_light = self.ninja_snow_volume.weather_light_value();
-        if !self.surface_deformation.weather_ground() || weather_light <= 0.0 { return None; }
+        let weather_light = self.weather_light_value();
+        if weather_light <= 0.0 { return None; }
         let packed = self.snow_ground_sky_rgb8();
         let rgb = [packed & 255, (packed >> 8) & 255, (packed >> 16) & 255].map(|c| c as f32 / 255.0);
         let y = jka_render_core::light::light_luminance(rgb);
@@ -238,7 +295,7 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn ensure_weather_occlusion(&mut self) {
-        let Some(weather_height_view) = self
+        let Some((weather_height_view, rain_surface)) = self
             .weather
             .rain
             .ensure_occlusion(&self.device, &self.queue)
@@ -246,6 +303,7 @@ impl Renderer {
             return;
         };
         self.shadow_resources.weather_height_view = weather_height_view;
+        self.shadow_resources.rain_surface = rain_surface;
         {
             let weather = &mut self.weather;
             weather.snow.rebuild_collision_bind_group(
@@ -256,6 +314,12 @@ impl Renderer {
                 &weather.rain.gpu.wind_noise_sampler,
             );
             weather.wind_visuals.rebuild_field_bind_group(
+                &self.device,
+                weather.rain.collision_view(),
+                &weather.rain.gpu.wind_noise_view,
+                &weather.rain.gpu.wind_noise_sampler,
+            );
+            weather.ground_debris.rebuild_field_bind_group(
                 &self.device,
                 weather.rain.collision_view(),
                 &weather.rain.gpu.wind_noise_view,
@@ -362,7 +426,8 @@ impl Renderer {
     /// Refreshes `eye_wave_slot` / `eye_wave_offset` from the latest probe sample.
     /// Zero (the flat plane) whenever Hybrid is not classifying by waves.
     pub(in crate::renderer) fn refresh_eye_wave_offset(&mut self, eye: Vec3) {
-        let slot = self.hybrid_wave_surface_active().then(|| self.promoted_pool_over(eye)).flatten();
+        let lakes = self.ocean_enabled && self.ocean_settings.backend == 3;
+        let slot = (lakes || self.hybrid_wave_surface_active()).then(|| self.promoted_pool_over(eye)).flatten();
         self.eye_wave_slot = slot;
         let sample = slot.and_then(|slot| self.ocean.as_ref()?.eye_wave_sample(slot));
         self.eye_wave_offset = sample.map_or(0.0, |s| s.offset());
@@ -500,12 +565,35 @@ impl Renderer {
         );
     }
 
+    pub(in crate::renderer) fn prepare_ground_debris_frame(&mut self, camera: &Camera, frame_time: f32) {
+        if !self.weather.ground_debris.active() { return; }
+        self.ensure_weather_occlusion();
+        let occlusion = match &self.weather.rain.occlusion {
+            weather::WeatherOcclusionCache::Ready(info) => Some(*info),
+            _ => None,
+        };
+        let frame = weather::GroundDebrisFrame {
+            camera: camera.position,
+            frame_time,
+            viewport_height: self.targets.render_size.1,
+            wind: self.weather_wind,
+            occlusion,
+            sun_intensity: self.rain_sun().intensity,
+            encoded_light: self.jk2_legacy_color,
+        };
+        self.weather.ground_debris.prepare(&mut self.pipeline_jobs, &self.device, &self.queue, &frame);
+    }
+
     pub(in crate::renderer) fn prepare_rain_frame(&mut self, camera: &Camera, frame_time: f32) {
         self.weather
             .rain
             .ensure_render_pipelines(&mut self.pipeline_jobs, &self.device);
         self.ensure_weather_occlusion();
-        let sun = self.active_sun();
+        let sun = self.rain_sun();
+        // The grid still holds the map's full sun: dim it by about its share of open-air light.
+        // 24 bits fit a float exactly.
+        let sky = if self.rain_weather_light_wanted() { (self.snow_ground_sky_rgb8() & 0xff_ffff) as f32 } else { 0.0 };
+        self.weather.rain.light_grid_look = [0.9 * (1.0 - 0.6 * self.weather_sun_cut()), f32::from(self.jk2_legacy_color), sky];
         let world = self.world.as_ref();
         self.weather.rain.ripple_surface = world.is_some_and(|w| !w.vanilla_rain_planes.is_empty())
             || (self.ocean_enabled && matches!(self.ocean_settings.backend, 3 | 4));

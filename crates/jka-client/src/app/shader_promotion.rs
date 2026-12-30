@@ -101,11 +101,16 @@ impl ShaderPromotionState {
         Self {
             directives,
             ocean_prepared,
-            river_prepared: map.river_promotion_mode == 3
+            river_prepared: map.river_promotion_mode == scene::river_promotion::REPLACE
                 && !map.river_plans.is_empty()
                 && map.sub_bsp_boundary.is_none(),
             applied: None,
         }
+    }
+
+    /// The loaded map got its water pools during play; the next sync re-resolves.
+    pub(in crate::app) fn set_ocean_prepared(&mut self, prepared: bool) {
+        self.ocean_prepared = prepared;
     }
 
     /// A runtime remap upload clears promoted rivers; the next sync re-resolves.

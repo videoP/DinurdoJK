@@ -1,16 +1,17 @@
 // Reflected water light without Tidewater: Tidewater's caustic splat
-// (Caustics__causticsFine0/1, Caustics.js) rendered from a set of analytic
-// periodic waves instead of its FFT derivatives. The refraction offset, area
-// ratio and soft limit are Tidewater's; the wave set is our approximation
-// (water_caustics.rs). Each draw is one focal plane into channel x or y.
+// (Caustics__causticsFine0/1 and Broad0/1, Caustics.js) over the derivatives of
+// its two short-wave cascades (ocean/tidewater/caustic_waves.rs). Each draw is
+// one focal plane into channel x or y.
 // WATER_CAUSTIC_MIP selects the mip-chain entry points instead.
 #if !WATER_CAUSTIC_MIP
 struct CausticGen {
-    float4 waves[12]; // xy wave vector (rad/m), z amplitude (m), w phase
     float4 params;    // x tile (m), y focal depth (m), z grid cells, w channel
     float4 sun;       // xyz toward the sun
+    float4 source;    // x derivative layer, y its level
 };
 [[vk::binding(0, 0)]] ConstantBuffer<CausticGen> cgen;
+[[vk::binding(1, 0)]] Texture2DArray<float4> derivatives;
+[[vk::binding(2, 0)]] SamplerState linear_repeat;
 
 struct CauOut { float4 pos : SV_Position; [[vk::location(0)]] float2 vOld : TEXCOORD0; [[vk::location(1)]] float2 vNew : TEXCOORD1; };
 
@@ -21,12 +22,8 @@ struct CauOut { float4 pos : SV_Position; [[vk::location(0)]] float2 vOld : TEXC
     let uv = cell / cells * 1.7 - 0.35;
     let tile = cgen.params.x;
     let p = uv * tile;
-    // slope of h = sum a cos(k.p + phase)
-    var s = float2(0.0, 0.0);
-    for (uint i = 0u; i < 12u; i += 1u) {
-        let w = cgen.waves[i];
-        s -= w.z * w.xy * sin(dot(w.xy, p) + w.w);
-    }
+    let d = derivatives.SampleLevel(linear_repeat, float3(uv, cgen.source.x), cgen.source.y);
+    let s = float2(d.x / max(d.z + 1.0, 0.3), d.y / max(d.w + 1.0, 0.3));
     let n = normalize(float3(-s.x, 1.0, -s.y));
     let sunDir = cgen.sun.xyz;
     let T = refract(-sunDir, n, 1.0 / 1.333);
@@ -40,7 +37,7 @@ struct CauOut { float4 pos : SV_Position; [[vk::location(0)]] float2 vOld : TEXC
     o.vOld = p;
     o.vNew = qq;
     let ndc = qq / tile * 2.0 - 1.0;
-    // texture v runs with +z, so the waves move the way water_caustics.rs sets them
+    // texture v runs with +z, as the lookup reads it
     o.pos = float4(ndc.x, -ndc.y, 0.0, 1.0);
     return o;
 }

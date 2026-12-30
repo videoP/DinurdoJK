@@ -151,6 +151,7 @@ fn inline_transform_gpu_matches_cpu() {
                 coarse_batches: Vec::new(),
                 full_batches: Vec::new(),
                 uploaded: None,
+                pose_revision: 0,
             })
             .collect();
         let mut expected: Vec<_> = (0..268).map(vertex).collect();

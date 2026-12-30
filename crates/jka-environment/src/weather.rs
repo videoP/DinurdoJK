@@ -2,6 +2,7 @@ pub use jka_client_core::weather::{cpu_field, field, melt, melt_impacts, slope, 
 pub mod atmosphere;
 pub mod blizzard;
 pub mod fog;
+pub mod ground_debris;
 pub mod open_sky;
 pub mod rain;
 pub mod rain_beads;
@@ -31,6 +32,7 @@ pub fn full_brightness(color: [f32; 3]) -> [f32; 3] {
 }
 pub use cpu_field::CpuField;
 pub use wind_visuals::WindVisualSystem;
+pub use ground_debris::{GroundDebrisFrame, GroundDebrisSystem};
 
 pub struct WeatherSystem {
     pub rain: RainSystem,
@@ -38,6 +40,7 @@ pub struct WeatherSystem {
     pub atmosphere: AtmosphereSystem,
     pub fog: FogSystem,
     pub wind_visuals: WindVisualSystem,
+    pub ground_debris: GroundDebrisSystem,
 }
 
 impl WeatherSystem {
@@ -49,7 +52,7 @@ impl WeatherSystem {
         sample_count: u32,
         wind_noise_texture: &wgpu::Texture,
     ) -> Self {
-        let ((rain, snow, wind_visuals), (atmosphere, fog)) = crate::renderer::both(|| {
+        let ((rain, snow, wind_visuals, ground_debris), (atmosphere, fog)) = crate::renderer::both(|| {
             let rain = RainSystem::new(
                 device,
                 queue,
@@ -78,11 +81,20 @@ impl WeatherSystem {
                 &rain.gpu.wind_noise_view,
                 &rain.gpu.wind_noise_sampler,
             );
-            (rain, snow, wind_visuals)
+            let ground_debris = GroundDebrisSystem::new(
+                device,
+                camera_layout,
+                surface_format,
+                sample_count,
+                rain.collision_view(),
+                &rain.gpu.wind_noise_view,
+                &rain.gpu.wind_noise_sampler,
+            );
+            (rain, snow, wind_visuals, ground_debris)
         }, || (
             AtmosphereSystem::new(device, camera_layout, surface_format, sample_count),
             FogSystem::new(device),
         ));
-        Self { rain, snow, atmosphere, fog, wind_visuals }
+        Self { rain, snow, atmosphere, fog, wind_visuals, ground_debris }
     }
 }

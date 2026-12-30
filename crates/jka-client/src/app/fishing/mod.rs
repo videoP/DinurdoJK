@@ -907,7 +907,7 @@ impl App{
             _=>self.fishing.holster_wait=None,
         }
         let mut aim=self.camera;
-        let third=self.current_player_state().is_some_and(|p|super::rendering_third_person(self.third_person,self.first_person_lightsaber,super::PlayerViewPolicyState::from_player_state(p)));
+        let third=self.current_player_state().is_some_and(|p|super::rendering_third_person(self.third_person,self.fpls_mode != 0,super::PlayerViewPolicyState::from_player_state(p)));
         // In third person use the presented player eye/aim, not the chase camera.
         let hand=if third {
             let Some((eye,angles,hand))=self.game_session.as_ref().and_then(|s|s.fishing_attachment) else {self.fishing.draws=Arc::default();self.fishing.last=Some(now);return};

@@ -431,7 +431,7 @@ impl App {
                     .or_else(|| self.local_server.as_ref().and_then(|server| {
                         let view = server.view();
                         let policy = PlayerViewPolicyState::from_entity_view(server.entity_view(), view.legs_timer);
-                        rendering_third_person(self.third_person, self.first_person_lightsaber || self.spearfishing.active(), policy).then(|| {
+                        rendering_third_person(self.third_person, self.fpls_mode != 0 || self.spearfishing.active(), policy).then(|| {
                             let [x, y, z] = view.origin;
                             let eye = self.local_player_presenter.as_ref()
                                 .filter(|_| server.mode == jka_movement::JoinMode::Player)
@@ -447,10 +447,12 @@ impl App {
             other_player_views: if isolated_preview || profile_scene || self.front_end || self.loading.is_some() { Default::default() } else {
                 self.game_session.as_ref().map_or_else(Default::default, |session| Arc::clone(&session.other_player_views))
             },
-            free_spectator: !isolated_preview && !profile_scene && !self.front_end
+            // Profile/preview cameras are not the player's eye: swapping to and
+            // from them must not read as surfacing.
+            free_spectator: isolated_preview || profile_scene || (!self.front_end
                 && (self.spectator_broadcast.free_active()
                     || (self.demo_playback_active() && self.demo_view_mode == DemoViewMode::Free)
-                    || self.game_session.as_ref().is_some_and(|session| session.client_game.viewer_is_free_spectator())),
+                    || self.game_session.as_ref().is_some_and(|session| session.client_game.viewer_is_free_spectator()))),
             vanilla_wake_mode: if isolated_preview || self.front_end || self.loading.is_some() { 0 } else { self.video.water_wake },
             vanilla_wake_contacts: self.game_session.as_ref().map_or_else(
                 || Arc::new(Vec::new()), |s| s.water_wake.normal_contacts()),
@@ -538,6 +540,8 @@ impl App {
                     .as_ref()
                     .and_then(|session| session.weapon_fx.saber_melt_scene())
             },
+            thunderstorm: if isolated_preview || self.front_end { None } else { self.thunderstorm.frame() },
+            tornado: if isolated_preview || self.front_end { None } else { self.tornado.frame() },
             ninja_fire: if isolated_preview || self.front_end {
                 None
             } else {
@@ -683,7 +687,7 @@ impl App {
         }
         let entity_view = server.entity_view();
         let policy = PlayerViewPolicyState::from_entity_view(entity_view, player_view.legs_timer);
-        if rendering_third_person(self.third_person, self.first_person_lightsaber || self.spearfishing.active(), policy)
+        if rendering_third_person(self.third_person, self.fpls_mode != 0 || self.spearfishing.active(), policy)
             && !matches!(self.render_view_latch, ViewLatchMode::ThirdPerson(_))
         {
             // Around a wall, during camera damping, or on the first camera frame,

@@ -235,12 +235,19 @@ impl App {
 
         rows.section("Ambient occlusion");
         let ao = v.ambient_occlusion_mode();
-        rows.cvar_choice("Ambient occlusion", "Baked combines cached BSP occlusion with MD3/GLM AO fields. Realtime uses full-resolution screen-space AO.",
-            "r_ambientOcclusion", &[("0", "Off"), ("2", "Baked"), ("3", "Realtime")],
-            match ao { 1 | 2 => "2", 3 => "3", _ => "0" });
-        if ao == 1 || ao == 2 {
-            rows.subsettings(|rows| self.baked_ao_rows(rows, &d, developer));
+        rows.cvar_choice("Ambient occlusion", "Baked combines cached BSP occlusion with MD3/GLM AO fields. Clean props: MD3 props only darken what is around them, not themselves. Clean models: the same for players too. Lower legs: of upright players just the feet and shins darken the ground, of fallen ones the whole body. Realtime uses screen-space AO.",
+            "r_ambientOcclusion", &[("0", "Off"), ("2", "Baked"), ("3", "Baked, clean props"), ("4", "Baked, clean models"), ("5", "Baked, lower legs"), ("6", "Realtime")],
+            match ao { 1 | 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", _ => "0" });
+        if ao >= 2 {
+            rows.cvar_choice("AO Quality", "Low works out ambient occlusion at half the width and height: cheaper, softer in fine detail. High uses full resolution. The baked map AO keeps its own resolution.",
+                "r_aoHalfRes", &[("1", "Low"), ("0", "High")], if v.ao_half_res { "1" } else { "0" });
         }
+        if developer && matches!(ao, 1..=5) {
+            rows.subsettings(|rows| self.baked_ao_rows(rows, &d));
+        }
+        rows.cvar_slider("Microshadows", "Small cracks and grooves in PBR materials also shadow direct light, not just ambient light. Affects only surfaces and models with an ambient occlusion map. 0 is off.",
+            "r_microShadows", v.micro_shadows, 0.0, 1.0, 0.05);
+        rows.disable_last(!v.pbr);
 
 
         rows.section("Models");
@@ -306,26 +313,13 @@ impl App {
         rows.disable_last(!relit);
     }
 
-    fn baked_ao_rows(&self, rows: &mut Rows, d: &VideoSettings, developer: bool) {
+    fn baked_ao_rows(&self, rows: &mut Rows, d: &VideoSettings) {
         let v = &self.video;
         let current = position(&AO_SAMPLES, &v.static_bsp_ao_samples, 2);
-        if developer {
         rows.choice(step(u::VIDEO_ROW_BAKED_AO_SAMPLES, current), "Baked AO samples",
             "Rays cast per bake point. More samples remove blotchiness and make the bake take proportionally longer.",
             "r_staticBspAoSamples", &["8", "16", "32", "64", "128"], current);
         rows.reset_by(&d.static_bsp_ao_samples.to_string(), vreset(u::VIDEO_ROW_BAKED_AO_SAMPLES));
-        }
-        // Two quality steps over the stored texel size (1|2|4|8 stay valid for
-        // the console and old cfgs): 1 and 2 read as High, 4 and 8 as Low.
-        rows.cvar_choice("Baked AO quality",
-            "High resolves finer contact detail but makes the bake much longer. Same on every surface regardless of the map's lightmap scale.",
-            "r_staticBspAoTexel", &[("4", "Low"), ("1", "High")],
-            if v.static_bsp_ao_texel <= 2 { "1" } else { "4" });
-        rows.cvar_slider("Baked AO strength", "How dark baked occlusion may get.",
-            "r_staticBspAoStrength", v.static_bsp_ao_strength as f32, 0.0, 100.0, 5.0);
-        if !developer {
-            return;
-        }
         let current = position(&AO_RANGES, &v.static_bsp_ao_range, 1);
         rows.choice(step(u::VIDEO_ROW_BAKED_AO_RANGE, current), "Baked AO range",
             "World distance the occlusion rays reach. Longer range darkens whole rooms; shorter keeps it to creases and corners.",

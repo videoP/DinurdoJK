@@ -1,5 +1,9 @@
-//! Reflected water light: sunlight mirrored by map water onto the world and the
-//! models above it, as moving caustics (r_waterReflectedLight).
+//! The map water's caustics: light mirrored onto the world and the models above
+//! it (r_waterReflectedLight), and focused on the bed below it (r_waterCaustics).
+//! Tidewater and Hybrid water light their own beds.
+//!
+//! On the bed it is Tidewater's own lookup at the refracted entry point, without its
+//! absorption: lakes, rivers and stock water draw their own.
 //!
 //! There is no upstream reference for reflected caustics (OpenJK/rend2 have
 //! none; Tidewater, Blue Water and Source light only submerged receivers), so
@@ -7,21 +11,29 @@
 //!
 //! * a top-down field, built once per map from the BSP water brushes, holds the
 //!   water height where the water is open to the sky (R) and the height of the
-//!   nearest water within the largest reach (G);
+//!   nearest water within the largest reach (G), and the bottom of the water (B);
 //! * the receiver mirrors the light direction in the water plane, walks back to
 //!   the water point it came from and reads Tidewater's two caustic maps there
 //!   (fine 7.1 m tile with focal planes at 1.2 / 4 m, broad 33.3 m at 3 / 9 m),
 //!   with the reflected path length mapped to Tidewater's refracted depth;
 //! * with r_oceanType 5 the maps are Tidewater's own, rasterised from its FFT
-//!   ocean; otherwise `Generator` rasterises them with Tidewater's splat from a
-//!   set of analytic periodic waves (water_caustics_generate.slang);
+//!   ocean; otherwise `Generator` runs that ocean's two short-wave cascades alone
+//!   (ocean/tidewater/caustic_waves.rs) and rasterises them with Tidewater's splat,
+//!   or draws noise like them (r_waterCausticsNoise, ocean/tidewater/caustic_noise.rs);
 //! * the light is the relit or authored sun times the water's Fresnel
-//!   reflectance at the sun's angle, added to the receiver's light.
+//!   reflectance at the sun's angle, added to the receiver's light;
+//! * water under a roof, and all water of a map without a sun, mirrors the light
+//!   the lightgrid (or `_minlight` / `ambient`) holds just above it instead. It
+//!   comes from all around, so each wall takes it from the water in front of it
+//!   and each ceiling from the water below, up to the water's own roof.
+//!   `LOCAL_REFLECTANCE` is a look, not physics: Fresnel's 2% would not show.
 //!
 //! Approximations: open-sky cover is tested straight up, not along the sun,
-//! nothing tests the path from the water to the receiver, and the analytic wave
-//! set stands in for the ocean when Tidewater is not running.
+//! nothing tests the path from the water to the receiver, and other waters take
+//! the caustics of Tidewater's default sea, not of their own waves.
 
+use crate::ocean::tidewater::caustic_noise::CausticNoise;
+use crate::ocean::tidewater::caustic_waves::{CausticSea, CausticWaves, BROAD_LAYER, FINE_LAYER};
 use crate::ocean::{AtmosphericWind, WaterVolume, OCEAN_UNITS_PER_METER};
 use crate::scene::WeatherOcclusionSource;
 use bytemuck::{Pod, Zeroable};
@@ -37,6 +49,17 @@ const FIELD_PAD: f32 = 60.0 * OCEAN_UNITS_PER_METER;
 /// A drawn underside this far above the water roofs it (the water sky
 /// admission's JKA_WATER_COVER_REACH), so a stacked arena is not a roof.
 const COVER_REACH: f32 = 2048.0;
+/// No roof over the water.
+const OPEN: f32 = 1.0e20;
+/// Share of the lightgrid's light the water mirrors at r_waterReflectedLight 1.
+const LOCAL_REFLECTANCE: f32 = 0.3;
+/// Tidewater's caustic strength (lighting.rs CAUSTIC_STRENGTH) times the mean of its gust factor
+/// (causticsDetailK), whose gusts are hundreds of metres wide.
+const BED_STRENGTH: f32 = 0.75 * 0.9;
+/// Strength of the bed caustics under the local light.
+const LOCAL_BED: f32 = 0.7;
+/// Heights above the water where its light is read; the next if a probe is in a solid.
+const LOCAL_PROBE_HEIGHTS: [f32; 3] = [16.0, 64.0, 128.0];
 
 // Tidewater's caustic maps (ocean/tidewater/lighting.rs, Caustics.js:32-62):
 // [fine, broad] size, mips, splat grid, tile (m) and focal depths (m).
@@ -45,38 +68,50 @@ const CAUSTIC_MIPS: [u32; 2] = [10, 9];
 const CAUSTIC_GRID: [u32; 2] = [436, 218];
 const CAUSTIC_TILE: [f32; 2] = [7.1, 33.3];
 const CAUSTIC_FOCUS: [[f32; 2]; 2] = [[1.2, 4.0], [3.0, 9.0]];
-/// Analytic wave set (ours): count, the largest wave number per tile, and the
-/// RMS surface curvature (1/m) at 4.5 m/s wind. The fine set folds near its far
-/// focal plane like a light chop; the broad set only modulates.
-const WAVE_COUNT: usize = 12;
-const WAVE_MAX_NUMBER: [f32; 2] = [10.0, 8.0];
-const WAVE_CURVATURE: [f32; 2] = [1.4, 0.45];
-/// Spread of the wave directions either side of the wind.
-const WAVE_SPREAD_DEGREES: f32 = 80.0;
+/// The wave cascade each map is drawn from, and the level read (Caustics.js).
+const CAUSTIC_LAYER: [u32; 2] = [FINE_LAYER, BROAD_LAYER];
+const CAUSTIC_LEVEL: [f32; 2] = [1.0, 0.5];
+/// Updates a second of the generator's maps: Tidewater's default r_tidewaterFftRate.
+const CAUSTIC_RATE: f32 = 48.0;
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// Shader-side `WaterCaustics` (water_caustics.slang, model_lighting_resources.slang).
+/// Shader-side `WaterCaustics` (water_caustic_light.slang).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub(in crate::renderer) struct WaterCausticsUniform {
     /// xyz toward the light (renderer space, unit), w 1 while lit.
     pub sun: [f32; 4],
-    /// rgb light x Fresnel reflectance x strength.
+    /// rgb light x Fresnel reflectance x strength, w strength on the bed.
     pub radiance: [f32; 4],
     /// xy field origin (renderer x, z), z texel size, w map units per metre.
     pub field: [f32; 4],
-    /// xy field texel counts, z reach (units).
+    /// xy field texel counts, z reach of the reflected light (units, 0 none), w the topmost water's height.
     pub shape: [f32; 4],
+    /// The light of water without a sun: x its reflectance x strength, y 1 when open water takes it too,
+    /// z its strength on the bed.
+    pub local: [f32; 4],
 }
 
-/// CPU water field: RG per texel, see the module comment.
+/// CPU water field, two blocks of `width * height` texels. The first is open water height, nearest water
+/// height, bottom, and the height its light stops at (the nearest water's roof). The second is the light the
+/// water mirrors without a sun: RGB, and `pack_lean` (negative for open water, 0 for none).
 pub(in crate::renderer) struct WaterField {
     pub min: [f32; 2],
     pub step: f32,
     pub width: usize,
     pub height: usize,
-    pub texels: Vec<[f32; 2]>,
+    pub texels: Vec<[f32; 4]>,
+    /// Height of the topmost water.
+    pub top: f32,
+    /// Roofed water, and open water, that has light of its own in the second block.
+    pub local: [bool; 2],
+}
+
+/// The horizontal direction of the light over a water texel times its directional share, 11 bits each, from 1.
+fn pack_lean(lean: [f32; 2]) -> f32 {
+    let [x, z] = lean.map(|v| ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 2047.0).round());
+    1.0 + x * 2048.0 + z
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +120,8 @@ struct Placement {
     step: f32,
     width: usize,
     height: usize,
+    top: f32,
+    local: [bool; 2],
 }
 
 /// Texel indices overlapped by `lo..hi` along an axis.
@@ -95,8 +132,11 @@ fn span(origin: f32, step: f32, count: usize, lo: f32, hi: f32) -> std::ops::Ran
 }
 
 /// Builds the field from the water brushes (renderer coordinates) and the
-/// weather blockers (JKA coordinates). None when the map has no water.
-pub(in crate::renderer) fn build_field(water: &[WaterVolume], cover: Option<&WeatherOcclusionSource>) -> Option<WaterField> {
+/// weather blockers (JKA coordinates). None when the map has no water. `grid`
+/// and `floor` (light units / 255) light the water no sun reaches: under a roof,
+/// and with `sunless` all of it.
+pub(in crate::renderer) fn build_field(water: &[WaterVolume], cover: Option<&WeatherOcclusionSource>,
+    grid: Option<&crate::scene::StaticLightGrid>, floor: [f32; 3], sunless: bool) -> Option<WaterField> {
     let bodies: Vec<&WaterVolume> = water.iter().filter(|v| {
         (0..3).all(|a| v.minimum[a].is_finite() && v.maximum[a].is_finite())
             && v.maximum[0] - v.minimum[0] > 1.0 && v.maximum[2] - v.minimum[2] > 1.0
@@ -128,9 +168,23 @@ pub(in crate::renderer) fn build_field(water: &[WaterVolume], cover: Option<&Wea
         }
     }
 
-    // Water under a drawn roof, or inside a solid that crosses its surface,
-    // reflects no sky light.
-    let mut covered = vec![false; width * height];
+    // Its bottom, through the brushes stacked under it.
+    let mut bottom = level.clone();
+    let mut downward = bodies.clone();
+    downward.sort_by(|a, b| b.maximum[1].total_cmp(&a.maximum[1]));
+    for v in downward {
+        for z in span(lo[1], step, height, v.minimum[2], v.maximum[2]) {
+            for x in span(lo[0], step, width, v.minimum[0], v.maximum[0]) {
+                let texel = &mut bottom[z * width + x];
+                if v.maximum[1] >= *texel - 1.0 { *texel = texel.min(v.minimum[1]); }
+            }
+        }
+    }
+
+    // Water under a drawn roof reflects no sky light, water inside a solid that
+    // crosses its surface no light at all.
+    let mut solid = vec![false; width * height];
+    let mut roof = vec![OPEN; width * height];
     if let Some(source) = cover {
         for brush in &source.brushes {
             // JKA (x, y) is renderer (x, -z).
@@ -138,7 +192,7 @@ pub(in crate::renderer) fn build_field(water: &[WaterVolume], cover: Option<&Wea
                 for x in span(lo[0], step, width, brush.mins_xy[0], brush.maxs_xy[0]) {
                     let offset = z * width + x;
                     let h = level[offset];
-                    if h <= NONE || covered[offset] {
+                    if h <= NONE || solid[offset] {
                         continue;
                     }
                     let [jka_x, render_z] = centre(x, z);
@@ -163,9 +217,10 @@ pub(in crate::renderer) fn build_field(water: &[WaterVolume], cover: Option<&Wea
                     if !inside || lower > upper + 0.05 {
                         continue;
                     }
-                    let crosses = lower <= h + 1.0 && upper > h + 1.0;
-                    let roof = brush.drawn_underside && lower > h && lower < h + COVER_REACH;
-                    covered[offset] = crosses || roof;
+                    solid[offset] = lower <= h + 1.0 && upper > h + 1.0;
+                    if brush.drawn_underside && lower > h && lower < h + COVER_REACH {
+                        roof[offset] = roof[offset].min(lower);
+                    }
                 }
             }
         }
@@ -183,7 +238,7 @@ pub(in crate::renderer) fn build_field(water: &[WaterVolume], cover: Option<&Wea
                 for x in xs.clone() {
                     let offset = z * width + x;
                     let h = level[offset];
-                    if h <= NONE || covered[offset] {
+                    if h <= NONE || solid[offset] {
                         continue;
                     }
                     let [px, pz] = centre(x, z);
@@ -194,7 +249,9 @@ pub(in crate::renderer) fn build_field(water: &[WaterVolume], cover: Option<&Wea
                         continue;
                     }
                     let y = w0 * a[2] + w1 * b[2] + w2 * c[2];
-                    covered[offset] = y > h + 1.0 && y < h + COVER_REACH;
+                    if y > h + 1.0 && y < h + COVER_REACH {
+                        roof[offset] = roof[offset].min(y);
+                    }
                 }
             }
         }
@@ -202,115 +259,119 @@ pub(in crate::renderer) fn build_field(water: &[WaterVolume], cover: Option<&Wea
 
     // G: the nearest water's height (two-pass chamfer), within the field pad.
     let mut distance = vec![f32::INFINITY; width * height];
-    let mut source_level = vec![NONE; width * height];
+    let mut nearest = vec![0_u32; width * height];
     for (i, &h) in level.iter().enumerate() {
         if h > NONE {
             distance[i] = 0.0;
-            source_level[i] = h;
+            nearest[i] = i as u32;
         }
     }
     let diagonal = std::f32::consts::SQRT_2;
-    let relax = |distance: &mut [f32], source_level: &mut [f32], at: usize, from: usize, cost: f32| {
+    let relax = |distance: &mut [f32], nearest: &mut [u32], at: usize, from: usize, cost: f32| {
         let candidate = distance[from] + cost;
         if candidate < distance[at] {
             distance[at] = candidate;
-            source_level[at] = source_level[from];
+            nearest[at] = nearest[from];
         }
     };
     for z in 0..height {
         for x in 0..width {
             let at = z * width + x;
-            if x > 0 { relax(&mut distance, &mut source_level, at, at - 1, 1.0); }
+            if x > 0 { relax(&mut distance, &mut nearest, at, at - 1, 1.0); }
             if z > 0 {
-                relax(&mut distance, &mut source_level, at, at - width, 1.0);
-                if x > 0 { relax(&mut distance, &mut source_level, at, at - width - 1, diagonal); }
-                if x + 1 < width { relax(&mut distance, &mut source_level, at, at - width + 1, diagonal); }
+                relax(&mut distance, &mut nearest, at, at - width, 1.0);
+                if x > 0 { relax(&mut distance, &mut nearest, at, at - width - 1, diagonal); }
+                if x + 1 < width { relax(&mut distance, &mut nearest, at, at - width + 1, diagonal); }
             }
         }
     }
     for z in (0..height).rev() {
         for x in (0..width).rev() {
             let at = z * width + x;
-            if x + 1 < width { relax(&mut distance, &mut source_level, at, at + 1, 1.0); }
+            if x + 1 < width { relax(&mut distance, &mut nearest, at, at + 1, 1.0); }
             if z + 1 < height {
-                relax(&mut distance, &mut source_level, at, at + width, 1.0);
-                if x + 1 < width { relax(&mut distance, &mut source_level, at, at + width + 1, diagonal); }
-                if x > 0 { relax(&mut distance, &mut source_level, at, at + width - 1, diagonal); }
+                relax(&mut distance, &mut nearest, at, at + width, 1.0);
+                if x + 1 < width { relax(&mut distance, &mut nearest, at, at + width + 1, diagonal); }
+                if x > 0 { relax(&mut distance, &mut nearest, at, at + width - 1, diagonal); }
             }
         }
     }
     let texels = (0..width * height).map(|i| {
-        let open = if level[i] > NONE && !covered[i] { level[i] } else { NONE };
-        let nearest = if distance[i] * step <= FIELD_PAD { source_level[i] } else { NONE };
-        [open, nearest]
+        let open = if level[i] > NONE && !solid[i] && roof[i] == OPEN { level[i] } else { NONE };
+        let near = nearest[i] as usize;
+        // The ceiling itself takes the light: a texel's slope and a little more.
+        let (near_level, stop) = if distance[i] * step <= FIELD_PAD { (level[near], roof[near] + step + 8.0) } else { (NONE, NONE) };
+        [open, near_level, bottom[i], stop]
+    });
+    // The light above the water no sun reaches.
+    use rayon::prelude::*;
+    let light = (0..width * height).into_par_iter().map(|i| {
+        let roofed = roof[i] < OPEN;
+        if level[i] <= NONE || solid[i] || !(roofed || sunless) {
+            return [0.0; 4];
+        }
+        let [x, z] = centre(i % width, i / width);
+        let probe = grid.and_then(|grid| LOCAL_PROBE_HEIGHTS.iter()
+            .filter(|&&up| level[i] + up < roof[i])
+            .find_map(|up| grid.probe([x, -z, level[i] + up])));
+        let (rgb, lean) = probe.map_or((floor, [0.0; 2]), |(rgb, toward)| (rgb.map(|c| c / 255.0), [toward[0], toward[2]]));
+        let lean = pack_lean(lean);
+        [rgb[0], rgb[1], rgb[2], if roofed { lean } else { -lean }]
     }).collect::<Vec<_>>();
-    texels.iter().any(|t| t[0] > NONE).then_some(WaterField { min: lo, step, width, height, texels })
+    let local = [light.iter().any(|t| t[3] > 0.0), light.iter().any(|t| t[3] < 0.0)];
+    let texels: Vec<_> = texels.chain(light.iter().copied()).collect();
+    (local != [false; 2] || texels[..width * height].iter().any(|t| t[0] > NONE)).then_some(WaterField {
+        min: lo, step, width, height, texels, top: bodies.iter().fold(NONE, |top, v| top.max(v.maximum[1])), local,
+    })
 }
 
 /// Splat uniform (water_caustics_generate.slang `CausticGen`).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GenUniform {
-    /// xy wave vector (rad/m), z amplitude (m), w phase.
-    waves: [[f32; 4]; WAVE_COUNT],
     /// x tile (m), y focal depth (m), z grid cells, w channel.
     params: [f32; 4],
     /// xyz toward the sun.
     sun: [f32; 4],
-}
-
-fn fract(v: f32) -> f32 {
-    v - v.floor()
-}
-
-/// The analytic waves of one map scale at `seconds`: integer wave numbers per
-/// tile keep the map periodic, directions spread around the wind (`wind` is the
-/// angle in the renderer xz plane), amplitudes give every wave the same
-/// curvature, phases follow deep-water dispersion.
-fn wave_set(scale: usize, wind: f32, curvature: f32, seconds: f64) -> [[f32; 4]; WAVE_COUNT] {
-    use std::f64::consts::TAU;
-    let tile = CAUSTIC_TILE[scale];
-    let per_wave = curvature * (2.0 / WAVE_COUNT as f32).sqrt();
-    std::array::from_fn(|i| {
-        let i_f = i as f32;
-        let number = 2.0 + (WAVE_MAX_NUMBER[scale] - 2.0) * fract(i_f * 0.618_034 + 0.31);
-        let spread = (fract(i_f * 0.754_877_7 + 0.17 + scale as f32 * 0.5) * 2.0 - 1.0) * WAVE_SPREAD_DEGREES.to_radians();
-        let angle = wind + spread;
-        let mut m = [(number * angle.cos()).round(), (number * angle.sin()).round()];
-        if m == [0.0, 0.0] {
-            m[0] = angle.cos().signum();
-        }
-        let k = m.map(|v| v * std::f32::consts::TAU / tile);
-        let length = (k[0] * k[0] + k[1] * k[1]).sqrt();
-        let omega = (9.81 * f64::from(length)).sqrt();
-        let phase0 = TAU * f64::from(fract(i_f * 0.381_966 + scale as f32 * 0.29));
-        let phase = (phase0 - omega * seconds).rem_euclid(TAU) as f32;
-        [k[0], k[1], per_wave / (length * length), phase]
-    })
+    /// x derivative layer, y its level.
+    source: [f32; 4],
 }
 
 struct CausticMap {
     sampled: wgpu::TextureView,
-    uniforms: [wgpu::Buffer; 2],
-    splat_groups: [wgpu::BindGroup; 2],
     /// Single-mip render views, level 0 first.
     levels: Vec<wgpu::TextureView>,
     /// mip_groups[i] reads level i into level i + 1.
     mip_groups: Vec<wgpu::BindGroup>,
 }
 
-/// Tidewater's caustic splat over analytic waves, for the water renderers
-/// that have no Tidewater maps. Built on first use.
+/// Tidewater's caustic splat over its short waves.
+struct WaveSplat {
+    pipeline: wgpu::RenderPipeline,
+    /// Per map and focal plane.
+    planes: [[(wgpu::Buffer, wgpu::BindGroup); 2]; 2],
+    waves: CausticWaves,
+    /// Per layer, level 0 of the wave derivatives into level 1.
+    wave_mips: [wgpu::BindGroup; 2],
+}
+
+enum Pattern {
+    Waves(WaveSplat),
+    Noise(CausticNoise),
+}
+
+/// The caustic maps of the water renderers that have no Tidewater maps, in one
+/// of the two patterns. Built on first use and when r_waterCausticsNoise changes.
 pub(in crate::renderer) struct Generator {
-    splat: wgpu::RenderPipeline,
     mip: wgpu::RenderPipeline,
     maps: [CausticMap; 2],
+    pattern: Pattern,
 }
 
 impl Generator {
-    fn new(device: &wgpu::Device) -> Result<Self, String> {
+    fn new(device: &wgpu::Device, noise: bool) -> Result<Self, String> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let result = Self::build(device);
+        let result = Self::build(device, noise);
         let validation = futures_lite::future::block_on(scope.pop());
         match (result, validation) {
             (Err(error), _) => Err(error),
@@ -319,27 +380,36 @@ impl Generator {
         }
     }
 
-    fn build(device: &wgpu::Device) -> Result<Self, String> {
+    fn build(device: &wgpu::Device, noise: bool) -> Result<Self, String> {
         use crate::slang_runtime::Stage;
-        use wgpu::util::DeviceExt;
         const SOURCE: &str = include_str!("water_caustics_generate.slang");
         let mip_defines: std::collections::BTreeMap<String, String> = [("WATER_CAUSTIC_MIP".to_owned(), "1".to_owned())].into();
         let stage = |entry, stage, defines: &std::collections::BTreeMap<String, String>, groups: &[&[u32]]| {
             crate::renderer::prepare_slang_stage(device, SOURCE, entry, stage, defines, groups, (1, 1, 1))
                 .map_err(|error| format!("{entry}: {error}"))
         };
-        let splat_vs = stage("vs_splat", Stage::Vertex, &Default::default(), &[&[0]])?;
-        let splat_fs = stage("fs_splat", Stage::Fragment, &Default::default(), &[&[0]])?;
         let mip_vs = stage("vs_mip", Stage::Vertex, &mip_defines, &[&[0, 1]])?;
         let mip_fs = stage("fs_mip", Stage::Fragment, &mip_defines, &[&[0, 1]])?;
 
         let splat_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("water caustics splat"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            }],
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
         });
         let mip_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("water caustics mip"),
@@ -379,17 +449,23 @@ impl Generator {
                 cache: crate::pipeline_cache::get().as_ref(),
             })
         };
-        let splat = pipeline("water caustics splat", &splat_layout, &splat_vs, "vs_splat", &splat_fs, "fs_splat",
-            Some(wgpu::BlendState { color: add, alpha: add }), wgpu::PrimitiveTopology::TriangleStrip);
         let mip = pipeline("water caustics mip", &mip_layout, &mip_vs, "vs_mip", &mip_fs, "fs_mip",
             None, wgpu::PrimitiveTopology::TriangleList);
         let mip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("water caustics mip sampler"),
             address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let maps = std::array::from_fn(|scale| {
+        let mip_group = |label, source: &wgpu::TextureView| device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label), layout: &mip_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&mip_sampler) },
+            ],
+        });
+        let maps: [CausticMap; 2] = std::array::from_fn(|scale| {
             let label = ["water caustics fine", "water caustics broad"][scale];
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -402,40 +478,68 @@ impl Generator {
             let levels: Vec<_> = (0..CAUSTIC_MIPS[scale]).map(|level| texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some(label), base_mip_level: level, mip_level_count: Some(1), ..Default::default()
             })).collect();
-            let uniforms: [wgpu::Buffer; 2] = std::array::from_fn(|_| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label), contents: bytemuck::bytes_of(&GenUniform::zeroed()),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            }));
-            let splat_groups = std::array::from_fn(|plane| device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label), layout: &splat_layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms[plane].as_entire_binding() }],
-            }));
-            let mip_groups = levels[..levels.len() - 1].iter().map(|source| device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label), layout: &mip_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&mip_sampler) },
-                ],
-            })).collect();
-            CausticMap { sampled: texture.create_view(&Default::default()), uniforms, splat_groups, levels, mip_groups }
+            let mip_groups = levels[..levels.len() - 1].iter().map(|source| mip_group(label, source)).collect();
+            CausticMap { sampled: texture.create_view(&Default::default()), levels, mip_groups }
         });
-        Ok(Self { splat, mip, maps })
+        if noise {
+            return Ok(Self { mip, maps, pattern: Pattern::Noise(CausticNoise::new(device)?) });
+        }
+        let splat_vs = stage("vs_splat", Stage::Vertex, &Default::default(), &[&[0, 1, 2]])?;
+        let splat_fs = stage("fs_splat", Stage::Fragment, &Default::default(), &[&[0, 1, 2]])?;
+        let splat = pipeline("water caustics splat", &splat_layout, &splat_vs, "vs_splat", &splat_fs, "fs_splat",
+            Some(wgpu::BlendState { color: add, alpha: add }), wgpu::PrimitiveTopology::TriangleStrip);
+        let waves = CausticWaves::new(device)?;
+        let wave_mips = std::array::from_fn(|layer| mip_group("water caustics wave mip", &waves.levels[layer][0]));
+        let planes = std::array::from_fn(|_| std::array::from_fn(|_| {
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("water caustics splat"), size: std::mem::size_of::<GenUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("water caustics splat"), layout: &splat_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&waves.derivatives) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&mip_sampler) },
+                ],
+            });
+            (uniform, group)
+        }));
+        Ok(Self { mip, maps, pattern: Pattern::Waves(WaveSplat { pipeline: splat, planes, waves, wave_mips }) })
+    }
+
+    /// One mip level: `group` reads the level above, `target` is drawn.
+    fn encode_mip(&self, encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, target: &wgpu::TextureView) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("water caustics mip"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target, depth_slice: None, resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.mip);
+        pass.set_bind_group(0, group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// The waves `dt` seconds on, with the one mip level the splat reads.
+    fn encode_waves(&self, splat: &WaveSplat, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, sea: &mut CausticSea, wind: AtmosphericWind, dt: f32) {
+        splat.waves.encode(queue, encoder, sea, wind, dt);
+        for (group, levels) in splat.wave_mips.iter().zip(&splat.waves.levels) {
+            self.encode_mip(encoder, group, &levels[1]);
+        }
     }
 
     /// Caustics.js:124-142,171-180: per scale one clear and two focal planes,
     /// then the mip chain.
-    fn encode(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, seconds: f64, toward_sun: [f32; 3], wind: AtmosphericWind) {
-        let speed = wind.speed / OCEAN_UNITS_PER_METER;
-        let roughness = (0.55 + 0.1 * speed).clamp(0.6, 1.5);
-        // JKA (x, y) is renderer (x, -z).
-        let angle = -wind.direction.to_radians();
+    fn encode_maps(&self, splat: &WaveSplat, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, toward_sun: [f32; 3]) {
         for (scale, map) in self.maps.iter().enumerate() {
-            let waves = wave_set(scale, angle, WAVE_CURVATURE[scale] * roughness, seconds);
-            for plane in 0..2 {
-                queue.write_buffer(&map.uniforms[plane], 0, bytemuck::bytes_of(&GenUniform {
-                    waves,
+            for (plane, (uniform, _)) in splat.planes[scale].iter().enumerate() {
+                queue.write_buffer(uniform, 0, bytemuck::bytes_of(&GenUniform {
                     params: [CAUSTIC_TILE[scale], CAUSTIC_FOCUS[scale][plane], CAUSTIC_GRID[scale] as f32, plane as f32],
                     sun: [toward_sun[0], toward_sun[1], toward_sun[2], 0.0],
+                    source: [CAUSTIC_LAYER[scale] as f32, CAUSTIC_LEVEL[scale], 0.0, 0.0],
                 }));
             }
             {
@@ -447,25 +551,21 @@ impl Generator {
                     })],
                     ..Default::default()
                 });
-                pass.set_pipeline(&self.splat);
+                pass.set_pipeline(&splat.pipeline);
                 let cells = CAUSTIC_GRID[scale];
-                for group in &map.splat_groups {
+                for (_, group) in &splat.planes[scale] {
                     pass.set_bind_group(0, group, &[]);
                     pass.draw(0..2 * (cells + 1), 0..cells);
                 }
             }
+        }
+        self.encode_map_mips(encoder);
+    }
+
+    fn encode_map_mips(&self, encoder: &mut wgpu::CommandEncoder) {
+        for map in &self.maps {
             for (level, group) in map.mip_groups.iter().enumerate() {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("water caustics mip"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &map.levels[level + 1], depth_slice: None, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                    })],
-                    ..Default::default()
-                });
-                pass.set_pipeline(&self.mip);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..3, 0..1);
+                self.encode_mip(encoder, group, &map.levels[level + 1]);
             }
         }
     }
@@ -494,11 +594,26 @@ pub(in crate::renderer) struct WaterCausticsBinding {
     source: Source,
     generator: Option<Arc<Generator>>,
     generator_failed: bool,
-    /// Toward the light while lit, for the generator.
+    /// r_waterCausticsNoise, as the generator was last wanted.
+    noise: bool,
+    /// Toward the light while lit (overhead without a sun), for the generator.
     lit_sun: Option<[f32; 3]>,
     /// Changes whenever a view changes; models rebind on a new value.
     generation: u64,
-    started: std::time::Instant,
+    clock: Clock,
+}
+
+/// When the generator's waves and maps are next due.
+#[derive(Clone)]
+struct Clock {
+    sea: CausticSea,
+    last: Option<std::time::Instant>,
+    /// Seconds since the waves last moved.
+    pending: f32,
+    /// The noise's time.
+    seconds: f64,
+    /// The maps still show the waves before the last ones.
+    maps_due: bool,
 }
 
 fn texture(device: &wgpu::Device, label: &str, size: (u32, u32), format: wgpu::TextureFormat) -> wgpu::Texture {
@@ -514,7 +629,7 @@ fn texture(device: &wgpu::Device, label: &str, size: (u32, u32), format: wgpu::T
 impl WaterCausticsBinding {
     /// 1x1 fallbacks and a zero (disabled) uniform.
     pub(in crate::renderer) fn new(device: &wgpu::Device) -> Self {
-        let field = texture(device, "water caustics field fallback", (1, 1), wgpu::TextureFormat::Rg32Float);
+        let field = texture(device, "water caustics field fallback", (1, 1), wgpu::TextureFormat::Rgba32Float);
         let map = texture(device, "water caustics map fallback", (1, 1), wgpu::TextureFormat::Rgba16Float);
         // Tidewater's smpAnisoRepeat.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -535,13 +650,13 @@ impl WaterCausticsBinding {
             field_view: field.create_view(&Default::default()),
             fine_view: map_view.clone(), broad_view: map_view,
             sampler, uniform, placement: None, source: Source::None,
-            generator: None, generator_failed: false, lit_sun: None,
+            generator: None, generator_failed: false, noise: false, lit_sun: None,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
-            started: std::time::Instant::now(),
+            clock: Clock { sea: CausticSea::new(), last: None, pending: 0.0, seconds: 0.0, maps_due: false },
         }
     }
 
-    /// Field (unfilterable RG32F), fine map, broad map, sampler, uniform at
+    /// Field (unfilterable RGBA32F), fine map, broad map, sampler, uniform at
     /// `base..base + 5`.
     pub(in crate::renderer) fn layout_entries(base: u32, visibility: wgpu::ShaderStages) -> Vec<wgpu::BindGroupLayoutEntry> {
         let texture = |binding, filterable| wgpu::BindGroupLayoutEntry {
@@ -589,39 +704,46 @@ impl WaterCausticsBinding {
             if self.placement.take().is_none() {
                 return false;
             }
-            let fallback = texture(device, "water caustics field fallback", (1, 1), wgpu::TextureFormat::Rg32Float);
+            let fallback = texture(device, "water caustics field fallback", (1, 1), wgpu::TextureFormat::Rgba32Float);
             self.field_view = fallback.create_view(&Default::default());
             self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
             return true;
         };
-        let size = (field.width as u32, field.height as u32);
-        let texture_field = texture(device, "water caustics field", size, wgpu::TextureFormat::Rg32Float);
+        let size = (field.width as u32, field.height as u32 * 2);
+        let texture_field = texture(device, "water caustics field", size, wgpu::TextureFormat::Rgba32Float);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &texture_field, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             bytemuck::cast_slice(&field.texels),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.0 * 8), rows_per_image: Some(size.1) },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.0 * 16), rows_per_image: Some(size.1) },
             wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         );
         self.field_view = texture_field.create_view(&Default::default());
-        self.placement = Some(Placement { min: field.min, step: field.step, width: field.width, height: field.height });
+        self.placement = Some(Placement { min: field.min, step: field.step, width: field.width, height: field.height, top: field.top, local: field.local });
         self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         true
     }
 
     /// Per frame, while the effect is on: binds Tidewater's caustic maps when
     /// `tidewater` gives them (fine, broad, resource generation), otherwise
-    /// the generator's (built here on first use). Returns whether the views
+    /// the generator's (built here on first use, as `noise` or waves). Returns whether the views
     /// changed (rebind the receiver group).
     pub(in crate::renderer) fn select_source(&mut self, device: &wgpu::Device,
-        tidewater: Option<(&wgpu::TextureView, &wgpu::TextureView, u64)>) -> bool {
+        tidewater: Option<(&wgpu::TextureView, &wgpu::TextureView, u64)>, noise: bool) -> bool {
+        if self.noise != noise {
+            self.noise = noise;
+            self.generator_failed = false;
+            // The bound views stay valid until the new ones replace them below.
+            if self.generator.take().is_some() && self.source == Source::Own { self.source = Source::None; }
+            (self.clock.last, self.clock.maps_due) = (None, false);
+        }
         let (wanted, fine, broad) = if let Some((fine, broad, generation)) = tidewater {
             (Source::Tidewater(generation), fine.clone(), broad.clone())
         } else {
             if self.generator.is_none() && !self.generator_failed {
-                match Generator::new(device) {
+                match Generator::new(device, noise) {
                     Ok(generator) => self.generator = Some(Arc::new(generator)),
                     Err(error) => {
-                        log::warn!("r_waterReflectedLight: caustic generator unavailable: {error}");
+                        log::warn!("r_waterReflectedLight, r_waterCaustics: caustic generator unavailable: {error}");
                         self.generator_failed = true;
                     }
                 }
@@ -641,43 +763,81 @@ impl WaterCausticsBinding {
         true
     }
 
-    /// Rasterises the generator's maps for this frame, when they are the bound
-    /// source and the light is on. Encode before the world and model passes.
-    pub(in crate::renderer) fn encode(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, wind: AtmosphericWind) {
+    /// Moves the generator's waves and maps, when they are the bound source and
+    /// the light is on: `CAUSTIC_RATE` times a second, the two in separate frames
+    /// where the frame rate allows. Encode before the world and model passes.
+    pub(in crate::renderer) fn encode(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, wind: AtmosphericWind) {
         if self.source != Source::Own {
             return;
         }
         if let (Some(generator), Some(sun)) = (&self.generator, self.lit_sun) {
-            let seconds = self.started.elapsed().as_secs_f64();
-            generator.encode(queue, encoder, seconds, sun, wind);
+            let clock = &mut self.clock;
+            let now = std::time::Instant::now();
+            let first = clock.last.is_none();
+            // Water that was off or out of sight goes on where it stopped.
+            let dt = clock.last.replace(now).map_or(0.0, |last| (now - last).as_secs_f32().min(0.25));
+            clock.pending += dt;
+            let due = first || clock.pending * CAUSTIC_RATE >= 1.0;
+            let splat = match &generator.pattern {
+                Pattern::Waves(splat) => splat,
+                Pattern::Noise(noise) => {
+                    if due {
+                        clock.seconds += f64::from(std::mem::take(&mut clock.pending));
+                        // JKA (x, y) is renderer (x, -z).
+                        let (z, x) = (-wind.direction.to_radians()).sin_cos();
+                        noise.encode(queue, encoder, [&generator.maps[0].levels[0], &generator.maps[1].levels[0]], clock.seconds, [x, z]);
+                        generator.encode_map_mips(encoder);
+                    }
+                    return;
+                }
+            };
+            if std::mem::take(&mut clock.maps_due) {
+                generator.encode_maps(splat, queue, encoder, sun);
+            } else if due {
+                generator.encode_waves(splat, queue, encoder, &mut clock.sea, wind, std::mem::take(&mut clock.pending));
+                if first || dt * CAUSTIC_RATE * 2.0 >= 1.0 {
+                    generator.encode_maps(splat, queue, encoder, sun);
+                } else {
+                    clock.maps_due = true;
+                }
+            }
         }
     }
 
     /// Per frame: `light` is (direction the light travels, linear radiance),
     /// None disables the lookup. `strength` is r_waterReflectedLight, `reach`
-    /// r_waterReflectedLightReach in metres.
-    pub(in crate::renderer) fn write(&mut self, queue: &wgpu::Queue, light: Option<([f32; 3], [f32; 3])>, strength: f32, reach: f32) {
-        let lit = self.placement.filter(|_| self.source != Source::None).zip(light).and_then(|(placement, (travel, radiance))| {
+    /// r_waterReflectedLightReach in metres, `bed` r_waterCaustics. `sunless`:
+    /// the map has no sun at all, so its open water takes the local light too.
+    pub(in crate::renderer) fn write(&mut self, queue: &wgpu::Queue, light: Option<([f32; 3], [f32; 3])>, sunless: bool,
+        strength: f32, reach: f32, bed: f32) {
+        // Both effects off: nothing reads the maps, so `encode` must not draw them either.
+        let placement = self.placement.filter(|_| self.source != Source::None && (strength > 0.0 || bed > 0.0));
+        let sun = light.and_then(|(travel, radiance)| {
             let toward = glam::Vec3::from_array(travel).try_normalize().map(|d| -d)?;
             // Below ~1 degree the mirrored ray runs along the water.
-            (toward.y > 0.0175).then_some((placement, toward, radiance))
+            (toward.y > 0.0175).then_some((toward, radiance))
         });
-        let Some((placement, toward, radiance)) = lit else {
+        let lit = placement.map(|placement| (placement, placement.local[0] || sunless && placement.local[1]))
+            .filter(|&(_, local)| local || sun.is_some());
+        let Some((placement, local)) = lit else {
             if self.lit_sun.take().is_some() {
                 queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&WaterCausticsUniform::default()));
             }
             return;
         };
+        let (toward, radiance) = sun.unwrap_or((glam::Vec3::Y, [0.0; 3]));
         // Schlick, water F0 0.02, at the sun's incidence on the mean surface.
         let fresnel = 0.02 + 0.98 * (1.0 - toward.y).powi(5);
         // Fade in over 1..3.5 degrees instead of popping at the horizon.
         let horizon = ((toward.y - 0.0175) / 0.0435).clamp(0.0, 1.0);
         let gain = fresnel * strength * horizon;
         let uniform = WaterCausticsUniform {
-            sun: [toward.x, toward.y, toward.z, 1.0],
-            radiance: [radiance[0] * gain, radiance[1] * gain, radiance[2] * gain, 0.0],
+            sun: [toward.x, toward.y, toward.z, f32::from(u8::from(sun.is_some()))],
+            radiance: [radiance[0] * gain, radiance[1] * gain, radiance[2] * gain, BED_STRENGTH * bed * horizon],
             field: [placement.min[0], placement.min[1], placement.step, OCEAN_UNITS_PER_METER],
-            shape: [placement.width as f32, placement.height as f32, reach * OCEAN_UNITS_PER_METER, 0.0],
+            shape: [placement.width as f32, placement.height as f32,
+                if strength > 0.0 { reach * OCEAN_UNITS_PER_METER } else { 0.0 }, placement.top],
+            local: if local { [LOCAL_REFLECTANCE * strength, f32::from(u8::from(sunless)), LOCAL_BED * bed, 0.0] } else { [0.0; 4] },
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         self.lit_sun = Some(toward.to_array());

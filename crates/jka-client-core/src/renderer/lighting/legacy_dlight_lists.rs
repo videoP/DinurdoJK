@@ -78,7 +78,7 @@ impl LegacyDlightIndex {
             let batch = &batches[index];
             let batch_id = index as u32;
             let Some(geometry) = batch.patch_geometry else {
-                for run in &batch.legacy_dlight_runs {
+                for run in batch.legacy_dlight_runs.iter() {
                     if run.surface_id != u32::MAX {
                         pairs.push((run.surface_id, Entry {
                             batch: batch_id,

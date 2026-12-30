@@ -135,6 +135,7 @@ impl Renderer {
         self.weather.snow.prewarm_scene_target(jobs, device, format, samples);
         self.weather.atmosphere.prewarm_scene_target(jobs, device, format, samples);
         self.weather.wind_visuals.prewarm_scene_target(jobs, device, format, samples);
+        self.weather.ground_debris.prewarm_scene_target(jobs, device, format, samples);
         if self.world_flares_mode != 0 {
             use crate::renderer::world_flares::{SCENE_JOB, SKY_JOB};
             let thermal = (1..=5).contains(&self.thermal_vision);

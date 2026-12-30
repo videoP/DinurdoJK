@@ -49,7 +49,7 @@ const RECEIVER: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7];
 /// lights, the RT receiver group and the shared model lighting group (rt_models.rs).
 pub const RT_MODEL_GROUPS: &[&[u32]] = &[
     CAMERA,
-    &[0, 1, 2, 3],
+    &[0, 1, 2, 3, 4],
     &[0, 1, 2, 4, 5, 17],
     &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17],
     &[4, 5, 6, 7, 8, 9, 10, 11],
@@ -118,11 +118,15 @@ pub enum ScreenShader {
     PhotoDownsample,
     /// Needs `DJK_SAMPLES` (render_defined).
     PhotoProjection,
+    /// `DJK_SAMPLES` and `DJK_WRITE_DEPTH` (render_defined): see the shader.
+    AoReceiver,
+    /// `DJK_SAMPLES` (render_defined) only when the depth is multisampled.
+    AoWorld,
+    /// `AoWorld` with the surface's material; needs `DJK_AUTHORED` (render_defined).
+    AoWorldAuthored,
     AoField,
-    /// Needs `DJK_SAMPLES` (render_defined).
-    AoFieldMsaa,
-    ReefAo,
-    ReefAoMsaa,
+    /// Half-resolution AO fields over the scene; `DJK_SAMPLES` as in `AoReceiver`.
+    AoComposite,
     /// BSP glass transmission, and its camera-only coverage mask.
     GlassWorld,
     GlassWorldMask,
@@ -133,6 +137,9 @@ pub enum ScreenShader {
     ReefGlowCopy,
     /// The corals' shadow map: the receiver, which reads the map, is not bound.
     ReefShadow,
+    /// Rocks and pebbles on the ocean's bed, and their part of the corals' shadow map.
+    SeabedRocks,
+    SeabedRocksShadow,
     GrassPrepared,
     GrassShadow,
     /// The alpha-tested tuft caster.
@@ -161,6 +168,8 @@ pub enum ScreenShader {
     Snow,
     /// Motes and wisps.
     WindVisuals,
+    /// Sand, dirt, gravel and leaves off the map's ground.
+    GroundDebris,
     Atmosphere,
     /// The wet-lens fullscreen pass.
     RainGlass,
@@ -186,14 +195,17 @@ impl ScreenShader {
             DlssCopy => (slang!("passes/dlss_copy_generated"), &[&[0]]),
             PhotoDownsample => (slang!("passes/photo_downsample_generated"), &[&[0]]),
             PhotoProjection => (slang!("passes/photo_projection_generated"), &[&[0, 1, 2]]),
-            AoField => (slang!("passes/ao_field_generated"), &[&[0, 1], &[0, 1]]),
-            ReefAo => (slang!("passes/reef_ao_generated"), &[&[0, 1], &[0, 1]]),
-            ReefAoMsaa => (slang!("passes/reef_ao_msaa_generated"), &[&[0, 1], &[0, 1]]),
-            AoFieldMsaa => (slang!("passes/ao_field_msaa_generated"), &[&[0, 1], &[0, 1]]),
+            AoReceiver => (slang!("passes/ao_receiver"), &[&[0, 1]]),
+            AoWorld => (slang!("passes/ao_world"), &[&[0, 1, 2, 3, 4]]),
+            AoWorldAuthored => (slang!("passes/ao_world"), &[&[0, 1, 2, 3, 4], SURFACE]),
+            AoField => (slang!("passes/ao_field"), &[&[0, 1, 2], &[0, 1]]),
+            AoComposite => (slang!("passes/ao_composite"), &[&[0, 1, 2]]),
             // The third group is `ocean::optics::layout`.
             GlassWorld => (slang!("passes/glass_world_generated"), &[CAMERA, SURFACE, &[0, 1, 2, 3, 4, 5, 6, 7], RECEIVER]),
             GlassWorldMask => (slang!("passes/glass_world_generated"), &[CAMERA]),
             Reef => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]]),
+            SeabedRocks => (slang!("effects/seabed_rocks"), &[&[0, 1], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]]),
+            SeabedRocksShadow => (slang!("effects/seabed_rocks"), &[&[0, 1]]),
             ReefShadow => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7]]),
             ReefGlowCopy => (slang!("effects/reef_generated"), &[&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &[0]]),
             Grass => (slang!("effects/grass_generated"), &[CAMERA, GRASS, RECEIVER, &[0]]),
@@ -216,9 +228,10 @@ impl ScreenShader {
             GroundOccluder => (slang!("passes/ground_occluder"), &[CAMERA]),
             DepthPrepass => (slang!("lighting/depth_prepass"), &[CAMERA, SURFACE, &[0, 1, 2]]),
             ShadowCaster => (slang!("lighting/shadow"), &[&[0], SURFACE]),
-            Rain => (slang!("sky_weather/rain"), &[CAMERA, &[0, 1, 2]]),
+            Rain => (slang!("sky_weather/rain"), &[CAMERA, &[0, 1, 2, 3, 4, 5, 6]]),
             Snow => (slang!("sky_weather/snow"), &[CAMERA, &[0, 1]]),
             WindVisuals => (slang!("sky_weather/wind_visuals"), &[CAMERA, &[0, 1, 2, 3]]),
+            GroundDebris => (slang!("sky_weather/ground_debris"), &[CAMERA, &[0, 1, 2, 3, 4, 5]]),
             Atmosphere => (slang!("sky_weather/atmosphere"), &[CAMERA, &[0]]),
             RainGlass => (slang!("sky_weather/rain_glass"), &[&[0, 1, 2, 3, 4, 5]]),
             SunMask => (slang!("lighting/sun_mask"), &[&[0, 1, 2]]),
@@ -238,6 +251,7 @@ pub enum ComputeShader {
     GpuCull,
     RainSim,
     SnowSim,
+    GroundDebrisSim,
     ClusterLights,
     GrassPrepare,
     GrassRelight,
@@ -271,6 +285,7 @@ impl ComputeShader {
             ),
             RainSim => (slang!("sky_weather/rain_sim"), &[&[0, 1, 2, 3, 4, 5, 6, 7]], (128, 1, 1)),
             SnowSim => (slang!("sky_weather/snow_sim"), &[&[0, 1, 2, 3, 4]], (128, 1, 1)),
+            GroundDebrisSim => (slang!("sky_weather/ground_debris_sim"), &[&[0, 1, 2, 3, 4, 5]], (64, 1, 1)),
             ClusterLights => (slang!("lighting/cluster_lights"), &[CAMERA, &[0, 1, 2]], (64, 1, 1)),
             GrassPrepare => (slang!("effects/grass_prepare_generated"), &[GRASS, &[0, 1, 2, 3], RECEIVER], (64, 1, 1)),
             GrassRelight => (slang!("effects/grass_relight_generated"), &[&[0, 1, 2, 3]], (64, 1, 1)),

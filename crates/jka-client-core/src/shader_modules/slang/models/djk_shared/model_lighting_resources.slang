@@ -34,19 +34,14 @@ struct ModelCloudShadow {
 [[vk::binding(14, 4)]] ConstantBuffer<ModelCloudShadow> model_cloud : register(b14, space4);
 #endif
 
-// Reflected water light, shared with the world pass (bsp water_caustics.slang).
-struct ModelWaterCaustics {
-    float4 sun;
-    float4 radiance;
-    float4 field;
-    float4 shape;
-};
+// The map's water light, shared with the world pass.
+#include "water_caustic_light.slang"
 #if !DJK_MODEL_GLASS
-[[vk::binding(26, 4)]] Texture2D<float2> model_water_field : register(t26, space4);
+[[vk::binding(26, 4)]] Texture2D<float4> model_water_field : register(t26, space4);
 [[vk::binding(27, 4)]] Texture2D<float4> model_water_fine : register(t27, space4);
 [[vk::binding(28, 4)]] Texture2D<float4> model_water_broad : register(t28, space4);
 [[vk::binding(29, 4)]] SamplerState model_water_sampler : register(s29, space4);
-[[vk::binding(30, 4)]] ConstantBuffer<ModelWaterCaustics> model_water : register(b30, space4);
+[[vk::binding(30, 4)]] ConstantBuffer<WaterCaustics> model_water : register(b30, space4);
 #endif
 
 struct ModelIrradianceVolumeSettings {

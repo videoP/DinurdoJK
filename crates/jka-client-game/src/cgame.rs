@@ -2821,6 +2821,40 @@ impl ClientGameState {
         self.current_snapshot.as_ref()
     }
 
+    /// The `ET_WATERSPOUT` of a server with jaPRO's sailing (CG_WaterspoutState) and its loop sound. On others the
+    /// number is that of an event entity, which has no such dimensions.
+    pub fn waterspout(&self, time: i32) -> Option<(jka_movement::SailingWaterspout, Option<String>)> {
+        let read = |state: &EntityState| {
+            if field_i32(state, "eType") != ET_WATERSPOUT { return None; }
+            let value = |name: &str| state.field_f32(name).filter(|value| value.is_finite());
+            let spout = jka_movement::SailingWaterspout {
+                origin: evaluate_entity_trajectory(state, "pos", time)?,
+                radius: value("origin2[0]")?, core_radius: value("origin2[1]")?, height: value("origin2[2]")?,
+                tangential_speed: value("angles2[0]")?, inflow_speed: value("angles2[1]")?, lift_speed: value("angles2[2]")?,
+                intensity: value("speed")?.clamp(0.0, 1.0),
+                seed: field_i32(state, "time") as u32,
+            };
+            (spout.core_radius > 0.0 && spout.radius >= spout.core_radius && spout.height > 0.0
+                && spout.origin.iter().all(|value| value.is_finite())).then_some(spout)
+        };
+        let (state, mut spout) = self.current_snapshot.as_ref()?.entities.iter().find_map(|state| Some((state, read(state)?)))?;
+        if let Some(next) = self.next_snapshot.as_ref()
+            .and_then(|next| next.entities.iter().find(|entity| entity.number == state.number)).and_then(read) {
+            let part = self.frame_interpolation.clamp(0.0, 1.0);
+            let blend = |from: &mut f32, to: f32| *from += (to - *from) * part;
+            for axis in 0..3 { blend(&mut spout.origin[axis], next.origin[axis]); }
+            blend(&mut spout.radius, next.radius);
+            blend(&mut spout.core_radius, next.core_radius);
+            blend(&mut spout.height, next.height);
+            blend(&mut spout.tangential_speed, next.tangential_speed);
+            blend(&mut spout.inflow_speed, next.inflow_speed);
+            blend(&mut spout.lift_speed, next.lift_speed);
+            blend(&mut spout.intensity, next.intensity);
+        }
+        let sound = field_i32(state, "loopSound");
+        Some((spout, (sound != 0).then(|| self.sound_qpath(sound)).flatten()))
+    }
+
     /// TaystJK `CG_AddCEntity` keys its intermission presentation gate from
     /// `cg.predictedPlayerState.pm_type`. The current snapshot is the
     /// authoritative base for that predicted state in this client.

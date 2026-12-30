@@ -97,7 +97,7 @@ pub(in crate::renderer) fn create_ssao_temporal_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
 ) -> wgpu::RenderPipeline {
-    fullscreen_color_pipeline(device, layout, shader, "JKA temporal SSAO pipeline", "fs_main", wgpu::TextureFormat::Rgba16Float, ScreenShader::SsaoTemporal)
+    fullscreen_color_pipeline(device, layout, shader, "JKA temporal SSAO pipeline", "fs_main", wgpu::TextureFormat::Rg16Float, ScreenShader::SsaoTemporal)
 }
 
 pub(in crate::renderer) fn create_ssr_visibility_resources(

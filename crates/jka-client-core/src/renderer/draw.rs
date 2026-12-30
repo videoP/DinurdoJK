@@ -36,6 +36,23 @@ pub struct SourceMaterialParams {
     /// `r_pbr` model material: the texture in `normal_map` holds the normal's x and y, then roughness and
     /// metalness, and replaces the phong terms above. Build it with `pack_metal_rough`.
     pub metal_rough: bool,
+    /// Metal/rough from the map's own kind of textures instead: `normal_map` is then an ordinary `_n` image
+    /// and roughness, metalness and occlusion come from here. Needs `metal_rough`.
+    pub pbr: Option<ModelPbr>,
+}
+
+/// The rest of an `r_pbr` MD3 material (`materials::model_pbr_maps`).
+#[derive(Clone, Debug)]
+pub struct ModelPbr {
+    /// `_rmo`: R roughness, G metalness, B occlusion, linear. `None` uses a plain rough non-metal.
+    pub rmo_map: Option<Arc<TextureData>>,
+    pub normal_scale: [f32; 2],
+    /// A fixed roughness from the shader, in place of the map's.
+    pub roughness: Option<f32>,
+    /// Reflectance of the non-metal part; 0.04 when the shader has none.
+    pub specular_reflectance: Option<[f32; 3]>,
+    /// `rmosMap`: the map's alpha scales that reflectance.
+    pub specular_alpha: bool,
 }
 
 /// SkinGore UV damage map, kept per (entity, GLM mesh). The renderer
@@ -260,13 +277,26 @@ pub struct FxGpuResidentFrame {
     pub ready_modes: Arc<std::sync::atomic::AtomicU16>,
 }
 
+/// Object-space triangles of one AO field caster, wound to face outward (see [`outward_triangle`]).
+pub type TriangleList = Arc<Vec<[[f32; 3]; 3]>>;
+
+/// Corner order that makes `(b - a) x (c - a)` point the way the authored normals do.
+/// The AO field bake tells the outside of a caster from its inside by this order alone.
+pub fn outward_triangle([a, b, c]: [[f32; 3]; 3], normals: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let [p, q, r] = [a, b, c].map(Vec3::from_array);
+    let authored: Vec3 = normals.into_iter().map(Vec3::from_array).sum();
+    if (q - p).cross(r - p).dot(authored) < 0.0 { [a, c, b] } else { [a, b, c] }
+}
+
 /// Immutable bind-space triangles assigned to one dominant skinning bone.
 /// Blended triangles are a rigid AO proxy, not a replacement for skinning.
 /// Shared by all instances of this registered GLM mesh, built only for AO.
 #[derive(Clone, Debug)]
 pub struct GlmAoGroup {
     pub bone: u32,
-    pub triangles: Arc<Vec<[[f32; 3]; 3]>>,
+    /// From the knee down.
+    pub lower_leg: bool,
+    pub triangles: TriangleList,
 }
 
 /// Independent AO metadata for either CPU or GPU Ghoul2 submission.
@@ -348,7 +378,7 @@ pub struct DynamicModelSurface {
 impl DynamicModelSurface {
     pub fn vertex_translation(&self) -> Option<glam::Vec3> {
         if self.geometry_source == ModelGeometrySource::TranslatedFx {
-            return self.lighting_origin.map(|origin| glam::Vec3::from_array(crate::scene::render_position(origin)));
+            return self.lighting_origin.map(|origin| Vec3::from_array(crate::scene::render_position(origin)));
         }
         None
     }

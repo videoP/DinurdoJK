@@ -71,16 +71,24 @@ fn ranges_for_body(
 
 pub(in crate::scene) fn admit(
     plans: &mut [Plan],
-    coarse: &[DrawBatch],
-    full: &[DrawBatch],
+    debug: &mut [super::debug::BodyDebug],
+    coarse: &mut [DrawBatch],
+    full: &mut [DrawBatch],
     triangle_surfaces: &[u32],
 ) {
-    for plan in plans {
+    let mut reject = |id: u64, reason: &str| {
+        if let Some(body) = debug.iter_mut().find(|body| body.plan == Some(id)) {
+            body.outcome = super::debug::Outcome::Rejected;
+            body.reason = reason.to_owned();
+        }
+    };
+    for plan in plans.iter_mut() {
         if !plan.replace {
             continue;
         }
         if plan.surfaces.iter().any(|&(_, model, _)| model != 0) {
             plan.replace = false;
+            reject(plan.id, "part of an entity");
             eprintln!(
                 "[RIVER PROMOTION] {}: inline entity remains preview-only",
                 plan.id
@@ -97,11 +105,18 @@ pub(in crate::scene) fn admit(
             Ok(ranges) => plan.world_ranges = ranges.into_iter().collect(),
             Err(reason) => {
                 plan.replace = false;
+                reject(plan.id, reason);
                 eprintln!(
                     "[RIVER PROMOTION] {}: authored draw retained: {reason}",
                     plan.id
                 );
             }
         }
+    }
+    // The ocean leaves these surfaces to the river.
+    let owned: BTreeSet<(u32, u32)> = plans.iter().filter(|plan| plan.replace)
+        .flat_map(|plan| plan.world_ranges.iter().copied()).collect();
+    for batch in coarse.iter_mut().chain(full) {
+        batch.river_promoted = owned.contains(&(batch.vertices.start, batch.vertices.end));
     }
 }

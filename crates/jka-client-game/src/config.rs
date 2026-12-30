@@ -74,7 +74,8 @@ pub struct ClientPresentationSettings {
     pub simple_main_menu: bool,
     pub third_person: ThirdPersonSettings,
     pub spectator_camera: SpectatorCameraSettings,
-    pub first_person_lightsaber: bool,
+    /// cg_fpls 0..3 (see `PlayerPresenter::fpls_mode`).
+    pub fpls_mode: i32,
     /// OpenJK cg_saberTrail: 0 disables saber swing trails, 1 is normal,
     /// 2 requests the legacy special/high-frequency mode.
     pub saber_trail: i32,
@@ -477,7 +478,7 @@ impl Default for ClientPresentationSettings {
             simple_main_menu: false,
             third_person: ThirdPersonSettings::default(),
             spectator_camera: SpectatorCameraSettings::default(),
-            first_person_lightsaber: true,
+            fpls_mode: 1,
             saber_trail: 1,
             speed_trail: 1,
             force_protect_style: 0,
@@ -580,6 +581,8 @@ pub fn load_client_presentation_settings(
             || assignment.name.eq_ignore_ascii_case("r_detailtexture")
             || assignment.name.eq_ignore_ascii_case("r_shitterTexture")
             || ["r_lakeSourceStyle", "r_lakeSourceCubemapFade", "r_lakeShimmer", "r_lakeShimmerDistance",
+                "r_lakeSourceHints", "r_lakeAmplitude", "r_lakeRefraction", "r_lakeOpaqueDepth", "r_lakeWaterColor",
+                "r_lakeDeepColor", "r_lakeTint", "r_lakeNinjaWake", "r_tidewaterNinjaWake",
                 "r_lakeUnderwaterMode", "r_lakeUnderwaterCaustics", "r_riverUnderwaterOptics", "r_riverUnderwaterColor",
                 "r_blueWaterCausticsMode", "r_blueWaterUnderwaterMode", "r_blueWaterSSR", "r_blueWaterRefractionMode",
                 "r_blueWaterTransparency", "r_blueWaterWaterColor", "r_blueWaterFogColor", "r_blueWaterPrepareGodotMesh", "r_oceanBackend",
@@ -736,7 +739,7 @@ fn config_section(name: &str) -> usize {
         3
     } else if matches(&["r_ghoul2", "r_lod", "r_pvs", "r_novis", "r_faceplane", "r_world", "r_model", "r_grass", "r_terrain", "r_distancecull", "r_occlusion", "r_patch", "r_bsp", "r_foliage", "fs_allowasset"] ) {
         4
-    } else if matches(&["r_sun", "r_shadow", "r_light", "r_rt", "r_ambient", "r_ssr", "r_reflect", "r_mirror", "r_cascade", "r_contactshadow", "r_staticbspao", "r_ssao", "r_aofields", "r_capsuleshadows", "r_entitysun"]) {
+    } else if matches(&["r_sun", "r_shadow", "r_light", "r_rt", "r_ambient", "r_ssr", "r_reflect", "r_mirror", "r_cascade", "r_contactshadow", "r_staticbspao", "r_ssao", "r_aofields", "r_aohalfres", "r_capsuleshadows", "r_entitysun"]) {
         5
     } else if matches(&["r_gamma", "r_hdr", "r_tonemap", "r_autoexposure", "r_glow", "r_bloom", "r_fxaa", "r_smaa", "r_taa", "r_halation", "r_color", "r_lut", "r_crt", "r_film", "r_saturation", "r_contrast", "r_vibrance", "r_exposure", "r_splittoning", "r_post", "r_brightness", "r_dof", "r_depthoffield", "r_motionblur"]) {
         6
@@ -2023,7 +2026,7 @@ mod tests {
                 "seta cg_thirdPerson \"2\"\n",
                 "seta cg_specCameraMotion \"1\"\n",
                 "seta cg_specOrbitRange \"220\"\n",
-                "seta cg_fpls \"0\"\n",
+                "seta cg_fpls \"3\"\n",
                 "seta r_jumpHeightShade \"1\"\n",
                 "seta cg_saberTrail \"2\"\n",
                 "seta cg_thirdPersonAlpha \"0.375\"\n",
@@ -2063,7 +2066,7 @@ mod tests {
         assert_eq!(loaded.spectator_camera.mode, SpectatorCameraMode::Orbit);
         assert!(loaded.spectator_camera.motion_direction);
         assert!((loaded.spectator_camera.orbit_range - 220.0).abs() < 1e-6);
-        assert!(!loaded.first_person_lightsaber);
+        assert_eq!(loaded.fpls_mode, 3);
         assert!(loaded.jump_height_shade);
         assert_eq!(loaded.saber_trail, 2);
         assert!((loaded.third_person.alpha - 0.375).abs() < 1e-6);
@@ -2117,7 +2120,7 @@ mod tests {
         presentation.spectator_camera.mode = SpectatorCameraMode::ThirdPerson;
         presentation.spectator_camera.motion_direction = true;
         presentation.spectator_camera.orbit_range = 256.0;
-        presentation.first_person_lightsaber = false;
+        presentation.fpls_mode = 2;
         presentation.jump_height_shade = true;
         presentation.saber_trail = 0;
         presentation.third_person.alpha = 0.25;
@@ -2168,7 +2171,7 @@ mod tests {
         assert!(text.contains("seta cg_thirdPerson \"1\""));
         assert!(text.contains("seta cg_specCameraMotion \"1\""));
         assert!(text.contains("seta cg_specOrbitRange \"256.000\""));
-        assert!(text.contains("seta cg_fpls \"0\""));
+        assert!(text.contains("seta cg_fpls \"2\""));
         assert!(text.contains("seta r_jumpHeightShade \"1\""));
         assert!(text.contains("seta cg_saberTrail \"0\""));
         assert!(text.contains("seta cg_fxFPS \"90\""));
@@ -2204,7 +2207,7 @@ mod tests {
             settings.spectator_camera,
             SpectatorCameraSettings::default()
         );
-        assert!(settings.first_person_lightsaber);
+        assert_eq!(settings.fpls_mode, 1);
         assert_eq!(settings.saber_trail, 1);
         assert_eq!(settings.crosshair, CrosshairSettings::default());
         assert!((settings.third_person.alpha - 1.0).abs() < 1e-6);

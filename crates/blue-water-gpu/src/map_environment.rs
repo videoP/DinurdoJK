@@ -133,6 +133,15 @@ impl MapEnvironment {
         Self { map, bake, blur, bake_output, blur_steps }
     }
 
+    /// Stand-in ambient for a map without a skybox, also over the last map's.
+    pub fn stand_in(&self, queue: &wgpu::Queue) {
+        let (width, height) = (self.map.layout.width, self.map.layout.height);
+        let pixel: [u16; 4] = [0x3400, 0x3600, 0x3800, 0x3c00];
+        queue.write_texture(self.map.texture.as_image_copy(), bytemuck::cast_slice(&vec![pixel; (width * height) as usize]),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 8), rows_per_image: Some(height) },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
+    }
+
     pub fn bake(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
         faces: [&wgpu::TextureView; 6]) {
         let mut entries: Vec<_> = faces.iter().enumerate().map(|(binding, face)| wgpu::BindGroupEntry {

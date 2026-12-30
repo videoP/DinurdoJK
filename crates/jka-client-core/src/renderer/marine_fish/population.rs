@@ -24,7 +24,7 @@ pub(super) const DRIFT: f32 = 8.0;
 const CALM: f32 = 0.6;
 
 // A fixed map-space raster per authored water surface, not a camera-centred window.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct HabitatKey { pub slot: usize, pub origin: [f32; 2], pub size: [usize; 2], pub cell: f32, pub plane: f32 }
 impl HabitatKey {
     pub fn new(slot: usize, s: &OceanSurface) -> Option<Self> {
@@ -54,7 +54,7 @@ fn deep_water_chance(name: &str) -> f32 {
 }
 /// `swell`: the sea state's surf depth (m), 0 for flat water. Fish need that much more water under them and
 /// swim at least that far below the still surface, so a wave trough does not leave them in the air.
-pub(super) struct Habitat { pub key: HabitatKey, pub bed: Vec<f32>, pub swell: f32 }
+pub(super) struct Habitat { pub key: HabitatKey, pub bed: Arc<Vec<f32>>, pub swell: f32 }
 impl Habitat {
     /// Metres from `p` down to the lowest bed corner around it.
     pub fn bed_below(&self, p: Vec3) -> f32 {
@@ -196,13 +196,15 @@ impl Population {
         let span=key.size.map(|n|(n-3) as f32);
         let side=span.map(|v|((v*key.cell/(TILE_METERS*U)).ceil() as usize).clamp(1,MAX_TILES_SIDE));
         let step=[span[0]/side[0] as f32,span[1]/side[1] as f32];
-        let mut tiles=Vec::new();
-        for z in 0..side[1] { for x in 0..side[0] {
+        // Each tile has its own random numbers, so the order they are built in does not matter.
+        let mut tiles=crate::ocean::upstream_coast::background_map(side[0]*side[1],|i| {
+            let (x,z)=(i%side[0],i/side[0]);
             let tile=[1.0+x as f32*step[0],1.0+(x+1) as f32*step[0],1.0+z as f32*step[1],1.0+(z+1) as f32*step[1]];
             let mut p=Self::empty(Arc::clone(&habitat),tile);
             p.seed((z*MAX_TILES_SIDE+x) as u32,server);
-            if !p.fish.is_empty() { tiles.push(p); }
-        }}
+            p
+        });
+        tiles.retain(|p|!p.fish.is_empty());
         // Keep a record of a fishless surface so it is not requested again.
         if tiles.is_empty() { tiles.push(Self::empty(habitat,[0.0;4])); }
         tiles
@@ -449,7 +451,7 @@ mod tests {
             let (x,z)=(i%n,i/n);
             if (2..n-2).contains(&x)&&(2..n-2).contains(&z) {-depth*U} else {f32::NAN}
         }).collect();
-        Population::tiles(Habitat{key:HabitatKey{slot:0,origin:[0.0;2],size:[n,n],cell:U,plane:0.0},bed,swell:0.0},server)
+        Population::tiles(Habitat{key:HabitatKey{slot:0,origin:[0.0;2],size:[n,n],cell:U,plane:0.0},bed:Arc::new(bed),swell:0.0},server)
     }
     fn total(tiles: &[Population], density: f32) -> usize { tiles.iter().map(|p|p.enabled_count(density)).sum() }
 

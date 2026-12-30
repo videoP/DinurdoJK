@@ -15,7 +15,7 @@ const NATIVE_SECTIONS: &[VideoSection] = &[
     VideoSection::Display, VideoSection::Geometry, VideoSection::Lighting, VideoSection::Materials,
     VideoSection::Effects, VideoSection::PostProcessing, VideoSection::Color, VideoSection::DebugTools,
     VideoSection::Physics, VideoSection::Sun, VideoSection::EnvironmentLooks,
-    VideoSection::Clouds, VideoSection::Weather, VideoSection::Surface,
+    VideoSection::EnvironmentQuality, VideoSection::Weather, VideoSection::Surface,
     VideoSection::Water, VideoSection::BlueWater, VideoSection::River,
     VideoSection::Glass, VideoSection::Optimizations,
 ];
@@ -142,7 +142,7 @@ const PRESETS: [(QualityPreset, &str); 6] = [
 /// the bake waits while one is held (the egui page does the same).
 fn defers_relight_bake(section: VideoSection) -> bool {
     matches!(section, VideoSection::Sun | VideoSection::Lighting
-        | VideoSection::Clouds)
+        | VideoSection::Weather | VideoSection::EnvironmentQuality)
 }
 
 impl App {
@@ -164,7 +164,7 @@ impl App {
             VideoSection::Physics => self.physics_rows(rows),
             VideoSection::Sun => self.sky_rows(rows),
             VideoSection::EnvironmentLooks => self.looks_rows(rows),
-            VideoSection::Clouds => self.clouds_rows(rows),
+            VideoSection::EnvironmentQuality => self.environment_quality_rows(rows),
             VideoSection::Weather => self.weather_rows(rows),
             VideoSection::Surface => self.surface_rows(rows),
             VideoSection::Water | VideoSection::BlueWater => self.ocean_rows(rows),

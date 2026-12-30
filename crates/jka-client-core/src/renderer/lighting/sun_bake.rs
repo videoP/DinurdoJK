@@ -320,7 +320,7 @@ fn cache_path(source: &Source, key: u64) -> PathBuf {
         ))
 }
 
-fn lower_priority() {
+pub(in crate::renderer) fn lower_priority() {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Threading::{

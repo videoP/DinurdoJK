@@ -11,6 +11,22 @@ const EDGE_EPSILON: f32 = 2.0;
 /// Renderer X/Y/Z coordinates (Y up).
 pub type SkyTriangle = [[f32; 3]; 3];
 
+/// Which pools continue to the sky, and how far (r_oceanSkyExtend). One rule for every water renderer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SkyExtend {
+    pub enabled: bool,
+    /// On to the horizon, past the far plane.
+    pub infinite: bool,
+    pub regions: [Option<SkyExtension>; super::OCEAN_MAX_SURFACES],
+}
+
+impl SkyExtend {
+    /// The pool's continuation. `seen`: the pools whose sky contact the camera's cluster can see.
+    pub fn region(&self, pool: usize, seen: super::OceanSlotMask) -> Option<SkyExtension> {
+        self.regions[pool].filter(|_| self.enabled && seen & (1 << pool) != 0)
+    }
+}
+
 /// Each segment: [sky-wall coordinate, tangential minimum, tangential maximum,
 /// side+1]. Side order is -X,+X,-Z,+Z; 0 means unused.
 /// There is intentionally NO world-space extension distance.
@@ -96,7 +112,7 @@ pub fn estimate_shelf(
     plane: f32,
     sources: &[crate::scene::DrawBatch],
     vertices: &[crate::scene::GpuVertex],
-    textures: &[crate::materials::TextureData],
+    texture_mean: &mut dyn FnMut(usize) -> [f32; 4],
     lightmaps: &[crate::materials::TextureData],
 ) -> Option<[f32; 4]> {
     use glam::{Vec2, Vec3};
@@ -185,8 +201,7 @@ pub fn estimate_shelf(
         let Some((y, index, first, weights)) = best else { continue };
         let source = &sources[index];
         let triangle = &vertices[first..first + 3];
-        let mean = source.texture.map_or([1.0; 4], |texture| *means.entry(texture).or_insert_with(||
-            textures.get(texture).map_or([1.0; 4], super::appearance::texture_mean)));
+        let mean = source.texture.map_or([1.0; 4], |texture| *means.entry(texture).or_insert_with(|| texture_mean(texture)));
         let light = match source.lightmap.and_then(|page| lightmaps.get(page)) {
             Some(image) => lightmap_texel(image, (0..3)
                 .map(|i| Vec2::from_array(triangle[i].lightmap_uv) * weights[i]).sum::<Vec2>()),

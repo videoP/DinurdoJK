@@ -100,6 +100,30 @@ let size = params.size_face_roughness_luma.x;
 }
 
 
+// Water cubemaps (renderer/reflections/water_cubemaps.rs): a capture's alpha is -1 where nothing was drawn.
+// Out: color * coverage, coverage.
+[shader("fragment")]
+float4 fs_water_resolve(float4 position : SV_Position) : SV_Target0 {
+let p = position.xy / params.size_face_roughness_luma.x * 2.0 - float2(1.0);
+    let seen = textureSampleLevel(environment, environment_sampler, cube_direction(uint(params.size_face_roughness_luma.y), p), 0.0);
+    let coverage = clamp(seen.a + 1.0, 0.0, 1.0);
+    return float4(max(seen.rgb, float3(0.0)) * coverage, coverage);
+}
+
+
+[shader("fragment")]
+float4 fs_water_downsample(float4 position : SV_Position) : SV_Target0 {
+let size = params.size_face_roughness_luma.x;
+    let face = uint(params.size_face_roughness_luma.y);
+    var sum = float4(0.0);
+    for (var y = 0u; y < 2u; y += 1u) { for (var x = 0u; x < 2u; x += 1u) {
+        let p = (position.xy + float2(float(x), float(y)) * 0.5 - float2(0.25)) / size * 2.0 - float2(1.0);
+        sum += textureSampleLevel(environment, environment_sampler, cube_direction(face, p), 0.0);
+    }}
+    return sum * 0.25;
+}
+
+
 [shader("fragment")]
 float4 fs_brdf(float4 position : SV_Position) : SV_Target0 {
 let roughness = position.x / 128.0;

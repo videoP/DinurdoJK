@@ -295,6 +295,88 @@ pub(in crate::scene) fn encode_autosprite_quad(vertices: &mut [GpuVertex]) -> bo
     true
 }
 
+/// Shitter grid repeats per world unit.
+const GRID_SCALE: f32 = 1.0 / 128.0;
+
+/// The world axis a triangle's plane faces most (0 x, 1 up, 2 z), or `None`
+/// without area. The tolerance keeps both triangles of a 45 degree face on one axis.
+fn grid_axis(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<usize> {
+    let (a, b, c) = (Vec3::from_array(a), Vec3::from_array(b), Vec3::from_array(c));
+    let normal = (b - a).cross(c - a).try_normalize()?.abs();
+    const TIE: f32 = 1.0e-3;
+    Some(if normal.y + TIE >= normal.x && normal.y + TIE >= normal.z {
+        1
+    } else if normal.x + TIE >= normal.z {
+        0
+    } else {
+        2
+    })
+}
+
+fn grid_projection(axis: usize, [x, y, z]: [f32; 3]) -> [f32; 2] {
+    (match axis { 1 => [x, z], 0 => [z, y], _ => [x, y] }).map(|v| v * GRID_SCALE)
+}
+
+/// Shitter world: replace the authored UVs with the grid's, in the pose the map
+/// was compiled in, so the grid stays on movers. The axis is chosen per triangle:
+/// smooth vertex normals can disagree about it and smear the grid.
+///
+/// A curve (`patch`: its grid width and height) needs one UV per grid point to
+/// keep its LOD. When its triangles face different axes, the grid follows the
+/// surface instead of the world.
+pub(in crate::scene) fn bake_grid_uvs(vertices: &mut [GpuVertex], patch: Option<(usize, usize)>) {
+    if let Some((width, height)) = patch.filter(|&(w, h)|
+        w > 1 && h > 1 && vertices.len() == (w - 1) * (h - 1) * 6)
+    {
+        let mut axes = vertices.as_chunks::<3>().0.iter()
+            .filter_map(|[a, b, c]| grid_axis(a.position, b.position, c.position));
+        let first = axes.next().unwrap_or(1);
+        if axes.all(|axis| axis == first) {
+            for vertex in vertices { vertex.uv = grid_projection(first, vertex.position); }
+        } else {
+            wrap_grid_uvs(vertices, width, height);
+        }
+        return;
+    }
+    for triangle in vertices.as_chunks_mut::<3>().0 {
+        let axis = grid_axis(triangle[0].position, triangle[1].position, triangle[2].position).unwrap_or(1);
+        for vertex in triangle { vertex.uv = grid_projection(axis, vertex.position); }
+    }
+}
+
+/// Lay the grid along a curve by its mean row and column lengths. Each direction
+/// starts at the world coordinate it runs along, so the straight side of an arch
+/// or pipe lines up with the grid next to it.
+fn wrap_grid_uvs(vertices: &mut [GpuVertex], width: usize, height: usize) {
+    // Two triangles per cell: a, a+1, a+w, a+1, a+w+1, a+w.
+    let points: Vec<Vec3> = (0..width * height).map(|i| {
+        let (x, y) = (i % width, i / width);
+        let (cx, cy) = (x.min(width - 2), y.min(height - 2));
+        let corner = [0, 1, 2, 4][(y - cy) * 2 + (x - cx)];
+        Vec3::from_array(vertices[(cy * (width - 1) + cx) * 6 + corner].position)
+    }).collect();
+    let lengths = |count: usize, lines: usize, step: usize, line: usize| -> Vec<f32> {
+        let direction = (1..count).map(|i| points[i * step] - points[0])
+            .find(|d| d.length_squared() > 1.0e-6).unwrap_or(Vec3::X);
+        let axis = direction.abs().max_position();
+        let mut at = points[0][axis] * direction[axis].signum();
+        let mut out = vec![at * GRID_SCALE];
+        for i in 1..count {
+            at += (0..lines).map(|l| points[i * step + l * line].distance(points[(i - 1) * step + l * line]))
+                .sum::<f32>() / lines as f32;
+            out.push(at * GRID_SCALE);
+        }
+        out
+    };
+    let u = lengths(width, height, 1, width);
+    let v = lengths(height, width, width, 1);
+    for (i, vertex) in vertices.iter_mut().enumerate() {
+        let (cell, corner) = (i / 6, i % 6);
+        let (dx, dy) = [(0, 0), (1, 0), (0, 1), (1, 0), (1, 1), (0, 1)][corner];
+        vertex.uv = [u[cell % (width - 1) + dx], v[cell / (width - 1) + dy]];
+    }
+}
+
 /// Match independent quads by their actual shared triangle edge rather than
 /// assuming two adjacent triangles in the BSP index stream. This runs once
 /// during map preparation, only for authored billboard shaders.
@@ -434,5 +516,42 @@ mod billboard_preparation_tests {
         assert!(geometry[..12].iter().all(|v| v.normal[2] == -1337.));
         assert_eq!(geometry[0].position, [0.,1.,0.]);
         assert_eq!(geometry[3].position, [10.,1.,0.]);
+    }
+}
+
+#[cfg(test)]
+mod grid_uv_tests {
+    use super::{bake_grid_uvs, GpuVertex};
+    use bytemuck::Zeroable;
+
+    fn soup(points: &[[f32; 3]]) -> Vec<GpuVertex> {
+        points.iter().map(|&position| {
+            let mut vertex = GpuVertex::zeroed();
+            vertex.position = position;
+            vertex
+        }).collect()
+    }
+
+    #[test]
+    fn one_triangle_uses_one_axis_whatever_its_normals_say() {
+        let mut floor = soup(&[[0., 8., 0.], [0., 8., 128.], [256., 8., 0.]]);
+        floor[1].normal = [1., 0., 0.];
+        bake_grid_uvs(&mut floor, None);
+        assert_eq!([floor[0].uv, floor[1].uv, floor[2].uv], [[0., 0.], [0., 1.], [2., 0.]]);
+    }
+
+    #[test]
+    fn a_curve_across_axes_keeps_one_uv_per_grid_point() {
+        // Floor cell, then a wall cell: 3 x 2 grid points.
+        let at = |x: usize, y: usize| [[0., 0.], [128., 0.], [128., 128.]].map(|[px, py]: [f32; 2]| [px, py, y as f32 * 64.])[x];
+        let mut points = Vec::new();
+        for x in 0..2 {
+            points.extend([at(x, 0), at(x + 1, 0), at(x, 1), at(x + 1, 0), at(x + 1, 1), at(x, 1)]);
+        }
+        let mut curve = soup(&points);
+        bake_grid_uvs(&mut curve, Some((3, 2)));
+        assert_eq!(curve[1].uv, curve[6].uv);
+        assert_eq!(curve[4].uv, curve[8].uv);
+        assert_eq!([curve[0].uv, curve[7].uv, curve[10].uv], [[0., 0.], [2., 0.], [2., 0.5]]);
     }
 }

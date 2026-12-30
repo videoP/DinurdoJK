@@ -110,6 +110,28 @@ pub(in crate::renderer) fn occludes(batch: &WorldBatch, variant: &WorldPipelineV
         && variant.pipeline(batch, false).is_some()
 }
 
+/// `occludes` for the Hi-Z early pass, as the `CULL_MODES` index to draw with.
+/// Decided once per visible set, so a batch that some setting can replace later
+/// (promoted river, lava, sea) never counts.
+pub(in crate::renderer) fn hiz_side(batch: &WorldBatch) -> Option<usize> {
+    let source = &batch.source;
+    let state = &source.pipeline;
+    let solid = state.class == DrawClass::Opaque
+        && state.blend == BlendMode::Opaque
+        && state.depth_write
+        && !(state.depth_equal || state.offset || state.depth_test_disabled)
+        && !(state.auto_sprite || state.auto_sprite2 || state.deform_move)
+        && source.deforms.is_empty()
+        && !(source.foliage_wind || source.water || source.acid_slime || source.glass_primary)
+        && !(source.late_sorted_material || source.fog_only || source.force_sight_only)
+        && !batch.is_inline_entity
+        && batch.ocean_pool.is_none()
+        && batch.ocean_owners == 0
+        && batch.river_owner.is_none()
+        && !(batch.lava_owned || batch.slime_owned || batch.under_sea);
+    solid.then(|| CULL_MODES.iter().position(|&mode| mode == state.cull).unwrap_or(0))
+}
+
 /// An occluder's `CULL_MODES` index and its index range.
 pub(in crate::renderer) fn range(batch: &WorldBatch) -> (usize, std::ops::Range<u32>) {
     let cull = batch.source.pipeline.cull;

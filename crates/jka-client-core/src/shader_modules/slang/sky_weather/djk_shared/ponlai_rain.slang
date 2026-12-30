@@ -15,6 +15,43 @@ float3 ponlaiRainLight(float3 view, float skyBias) {
     return behind + sky * 0.25 + key * forward;
 }
 
+float3 rainGridFaces(float3 uvw, float3 n) {
+    let negative = select(n < 0.0, float3(0.5), float3(0.0));
+    let squared = n * n;
+    return light_volume.SampleLevel(light_sampler, uvw + float3(0.0, negative.x, 0.0), 0.0).rgb * squared.x
+        + light_volume.SampleLevel(light_sampler, uvw + float3(0.0, negative.y, 1.0 / 3.0), 0.0).rgb * squared.y
+        + light_volume.SampleLevel(light_sampler, uvw + float3(0.0, negative.z, 2.0 / 3.0), 0.0).rgb * squared.z;
+}
+
+// Not in RainDrops.ts: rain under a lamp takes the lamp's light and rain in the dark stays dark
+// (r_rainLightGrid). Water scatters mostly forward, so light from behind the drop counts more.
+float3 rainLight(float3 world, float3 view, float skyBias) {
+    let open = ponlaiRainLight(view, skyBias);
+    if (rain.look.x > 0.5 || rain.grid.x < 0.5) return open;
+    let p = world.x * light_volume_info.from_world[0].xyz + world.y * light_volume_info.from_world[1].xyz
+        + world.z * light_volume_info.from_world[2].xyz + light_volume_info.from_world[3].xyz;
+    if (any(abs(p) > 0.5)) return open;
+    uint width, height, depth;
+    light_cells.GetDimensions(width, height, depth);
+    let cells = float3(width, height, depth);
+    let uvw = clamp((p + 0.5) * cells, 0.5, cells - 0.5) / cells;
+    // Cells inside walls are black: divide by the lit part.
+    let lit = light_cells.SampleLevel(light_sampler, uvw, 0.0).a;
+    let atlas = uvw / float3(1.0, 2.0, 3.0);
+    var light = (rainGridFaces(atlas, view) * 0.65 + rainGridFaces(atlas, -view) * 0.35)
+        * (light_volume_info.falloff_intensity.w / max(lit, 0.1));
+    if (rain.grid.z > 0.5) light *= light;
+    // The weather light on the world around the drop (weather_light_tint); drops fall in the open, so all of it.
+    let packed = uint(rain.grid.w);
+    if (packed != 0u) {
+        let hue = float3(packed & 255u, (packed >> 8u) & 255u, (packed >> 16u) & 255u);
+        let luminance = float3(0.2126, 0.7152, 0.0722);
+        light = hue * (dot(light, luminance) / max(dot(hue, luminance), 1.0));
+    }
+    let tint = rain.color.rgb / max(max(rain.color.r, rain.color.g), max(rain.color.b, 0.001));
+    return lerp(open, light * tint * rain.grid.y + open * 0.06, smoothstep(0.02, 0.2, lit));
+}
+
 DropOut ponlaiStreak(RainParticle drop, uint vertex) {
     DropOut result;
     let head = drop.position_state.xyz;
@@ -33,7 +70,8 @@ DropOut ponlaiStreak(RainParticle drop, uint vertex) {
     result.position = mul(camera.view_proj, float4(p, 1.0));
     let glint = 0.35 + 1.3 * drop.misc.z * drop.misc.z;
     result.opacity = drop.velocity_age.w * pow(diameter / width, 0.6) * glint * (0.5 + 0.6 * rain.ponlai.x);
-    result.radiance = ponlaiRainLight(-toEye / distance, 0.0);
+    result.radiance = rainLight(head, -toEye / distance, 0.0);
+    result.veil_light = float3(0.0);
     return result;
 }
 
@@ -92,7 +130,7 @@ SplashOut ponlaiImpact(RainParticle drop, float2 corner) {
     result.local = p;
     result.field = float2(tilt, drawn / pixel);
     result.effect = float2(drop.misc.z, (size / drawn) * (size / drawn));
-    result.incident = ponlaiRainLight(-view, 0.6);
+    result.incident = rainLight(base + float3(0.0, 8.0, 0.0), -view, 0.6);
     return result;
 }
 
@@ -121,6 +159,7 @@ DropOut ponlaiVeilVertex(uint vertex, uint instance) {
     result.along = float(shell);
     result.opacity = -1.0;
     result.radiance = dir;
+    result.veil_light = rain.grid.x > 0.5 ? rainLight(world, dir, 0.0) : float3(0.0);
     return result;
 }
 
@@ -155,5 +194,6 @@ float4 ponlaiVeil(DropOut input) {
     let g = ponlaiRainHash(seed + row * 1.31 + 5.1);
     let streak = smoothstep(0.0, 0.15, along) * (1.0 - smoothstep(0.6, 1.0, along)) * (g * g * 1.6 + 0.25);
     let opacity = profile * streak * away * (rain.ponlai.x * 0.5 + 0.5);
-    return float4(ponlaiRainLight(direction, 0.0), saturate(opacity));
+    let light = rain.grid.x > 0.5 ? input.veil_light : ponlaiRainLight(direction, 0.0);
+    return float4(light, saturate(opacity));
 }

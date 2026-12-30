@@ -1,6 +1,6 @@
 //! Visibility compaction.
 use crate::renderer::{
-    gpu_vertex_key, mpsc, thread, world_blend_probe_bucket, Arc, AtomicBool, BTreeMap, DrawBatch, DrawClass,
+    gpu_vertex_key, mpsc, thread, world_blend_probe_bucket, Arc, AtomicBool, BTreeMap, DrawClass,
     DrawIndexedIndirectArgs, GpuCullRecord, GpuVertex, JoinHandle, Ordering,
     PreparedPortalDrawPlan, PreparedPortalPlanBatchRef, Receiver, WorldBatch, WorldGpu, merged_face_plane, merged_face_runs,
     AUTO4_COLLAPSE_QUEUE_DEPTH,
@@ -208,13 +208,12 @@ pub(in crate::renderer) struct IndexedGeometryBuilder<'a> {
     // A shared geometric vertex may belong to different authored BSP surfaces.
     // Keep those identities distinct so the Legacy-only flat surface-id stream
     // remains exact without enlarging GpuVertex for every renderer mode.
-    // Open-addressing table of indices into `vertices` (`u32::MAX` = empty). A
-    // slot is matched by comparing the stored vertex's key and surface id, so no
-    // 64-byte keys are stored: the table is a few MiB instead of ~100 MiB of
-    // scattered map entries. Indices are assigned in first-seen order, so the
-    // lookup structure cannot change the result.
-    pub(in crate::renderer) table: Vec<u32>,
-    pub(in crate::renderer) table_mask: usize,
+    // `intern`'s open-addressing table of indices into `vertices`
+    // (`u32::MAX` = empty). Map loads number everything in `batch_ranges`.
+    #[cfg(test)]
+    table: Vec<u32>,
+    #[cfg(test)]
+    table_mask: usize,
     pub(in crate::renderer) indices: Vec<u32>,
     pub(in crate::renderer) cache: BTreeMap<(u32, u32, u32), std::ops::Range<u32>>,
     pub(in crate::renderer) source_to_index: Vec<Option<u32>>,
@@ -226,13 +225,16 @@ impl<'a> IndexedGeometryBuilder<'a> {
         source_triangle_surfaces: &'a [u32],
     ) -> Self {
         // At most one entry per source vertex, so this keeps the load under 2/3.
+        #[cfg(test)]
         let slots = (source.len() * 3 / 2).max(16).next_power_of_two();
         Self {
             source,
             source_triangle_surfaces,
             vertices: Vec::new(),
             legacy_dlight_surface_ids: Vec::new(),
+            #[cfg(test)]
             table: vec![u32::MAX; slots],
+            #[cfg(test)]
             table_mask: slots - 1,
             indices: Vec::new(),
             cache: BTreeMap::new(),
@@ -240,6 +242,8 @@ impl<'a> IndexedGeometryBuilder<'a> {
         }
     }
 
+    /// One vertex at a time; `batch_ranges` must number a map the same way.
+    #[cfg(test)]
     pub(in crate::renderer) fn intern(&mut self, vertex: GpuVertex, surface_id: u32) -> u32 {
         use std::hash::Hasher;
         let key = gpu_vertex_key(&vertex);
@@ -269,6 +273,121 @@ impl<'a> IndexedGeometryBuilder<'a> {
         index
     }
 
+    /// Index ranges of a whole list of source ranges, for a builder that is
+    /// still empty. Equal vertices share one number, given in first-visit order.
+    pub(in crate::renderer) fn batch_ranges(
+        &mut self, batches: impl Iterator<Item = std::ops::Range<u32>>,
+    ) -> Vec<std::ops::Range<u32>> {
+        use rayon::prelude::*;
+        use std::hash::Hasher;
+        const SHARDS: usize = 64;
+        assert!(self.vertices.is_empty() && self.indices.is_empty() && self.cache.is_empty());
+        // Distinct source ranges in first-seen order, with their index runs.
+        let mut runs = Vec::<std::ops::Range<usize>>::new();
+        let mut index_count = 0_u32;
+        let ranges = batches.map(|range| {
+            let key = (range.start, range.end, 0_u32);
+            self.cache.entry(key).or_insert_with(|| {
+                let run = key.0 as usize..key.1 as usize;
+                let start = index_count;
+                index_count = index_count.saturating_add(u32::try_from(run.len()).unwrap_or(u32::MAX));
+                runs.push(run);
+                start..index_count
+            }).clone()
+        }).collect();
+        // Source vertices in first-visit order.
+        let source = self.source;
+        let mut visited = vec![false; source.len()];
+        let mut order = Vec::<u32>::with_capacity(source.len());
+        for run in &runs {
+            for index in run.clone() {
+                if !std::mem::replace(&mut visited[index], true) { order.push(index as u32); }
+            }
+        }
+        drop(visited);
+        let surfaces = self.source_triangle_surfaces;
+        let words = |index: u32| {
+            let mut words = [0_u32; 16];
+            words[..15].copy_from_slice(&gpu_vertex_key(&source[index as usize]));
+            words[15] = surfaces.get(index as usize / 3).copied().unwrap_or(u32::MAX);
+            words
+        };
+        let hashes = order.par_iter().map(|&index| {
+            let mut hasher = crate::scene::FoldHasher::default();
+            hasher.write(bytemuck::cast_slice(&words(index)));
+            hasher.finish()
+        }).collect::<Vec<u64>>();
+        // Equal vertices share a hash, so a shard sees all of them, in order:
+        // each entry resolves to the earliest equal position.
+        let matched = (0..SHARDS).into_par_iter().map(|shard| {
+            crate::thread_activity::label_rayon_worker();
+            let positions = hashes.iter().enumerate()
+                .filter(|(_, hash)| (*hash >> 58) as usize == shard)
+                .map(|(position, _)| position as u32).collect::<Vec<_>>();
+            let mask = (positions.len() * 3 / 2).max(16).next_power_of_two() - 1;
+            let mut table = vec![u32::MAX; mask + 1];
+            positions.into_iter().filter_map(|position| {
+                let hash = hashes[position as usize];
+                let mut slot = hash as usize & mask;
+                loop {
+                    let first = table[slot];
+                    if first == u32::MAX {
+                        table[slot] = position;
+                        return None;
+                    }
+                    if hashes[first as usize] == hash
+                        && words(order[first as usize]) == words(order[position as usize])
+                    {
+                        return Some((position, first));
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }).collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+        let mut first_of = (0..order.len() as u32).collect::<Vec<_>>();
+        for (position, first) in matched.into_iter().flatten() { first_of[position as usize] = first; }
+        // Number the first occurrences in order, chunk by chunk, then their repeats.
+        const CHUNK: usize = 1 << 15;
+        let is_first = |(position, first): (usize, &u32)| *first as usize == position;
+        let mut next = 0_u32;
+        let bases = first_of.par_chunks(CHUNK).enumerate()
+            .map(|(chunk, firsts)| firsts.iter().enumerate()
+                .filter(|&(offset, first)| is_first((chunk * CHUNK + offset, first))).count() as u32)
+            .collect::<Vec<_>>().into_iter()
+            .map(|count| { let base = next; next += count; base }).collect::<Vec<_>>();
+        let mut first_numbers = vec![0_u32; order.len()];
+        first_numbers.par_chunks_mut(CHUNK).zip(first_of.par_chunks(CHUNK)).zip(bases).enumerate()
+            .for_each(|(chunk, ((numbers, firsts), mut number))| {
+                for (offset, (slot, first)) in numbers.iter_mut().zip(firsts).enumerate() {
+                    if is_first((chunk * CHUNK + offset, first)) { *slot = number; number += 1; }
+                }
+            });
+        let unique = first_of.par_iter().enumerate().filter(|&entry| is_first(entry))
+            .map(|(position, _)| position as u32).collect::<Vec<_>>();
+        for (&index, &first) in order.iter().zip(&first_of) {
+            self.source_to_index[index as usize] = Some(first_numbers[first as usize]);
+        }
+        let source_to_index = &self.source_to_index;
+        self.indices = vec![0; index_count as usize];
+        let mut slices = Vec::with_capacity(runs.len());
+        let mut rest = &mut self.indices[..];
+        for run in runs {
+            let (slice, tail) = std::mem::take(&mut rest).split_at_mut(run.len());
+            slices.push((slice, run));
+            rest = tail;
+        }
+        slices.into_par_iter().for_each(|(slice, run)| for (value, index) in slice.iter_mut().zip(run) {
+            *value = source_to_index[index].expect("visited source vertex");
+        });
+        let (vertices, surface_ids) = rayon::join(
+            || unique.par_iter().map(|&position| source[order[position as usize] as usize]).collect(),
+            || unique.par_iter().map(|&position| words(order[position as usize])[15]).collect(),
+        );
+        self.vertices = vertices;
+        self.legacy_dlight_surface_ids = surface_ids;
+        ranges
+    }
+
     pub(in crate::renderer) fn append_indices(&mut self, values: &[u32]) -> std::ops::Range<u32> {
         let start = u32::try_from(self.indices.len()).unwrap_or(u32::MAX);
         self.indices.extend_from_slice(values);
@@ -276,7 +395,8 @@ impl<'a> IndexedGeometryBuilder<'a> {
         start..end
     }
 
-    pub(in crate::renderer) fn batch_range(&mut self, batch: &DrawBatch) -> std::ops::Range<u32> {
+    #[cfg(test)]
+    pub(in crate::renderer) fn batch_range(&mut self, batch: &crate::renderer::DrawBatch) -> std::ops::Range<u32> {
         let key = (batch.vertices.start, batch.vertices.end, 0u32);
         if let Some(range) = self.cache.get(&key) {
             return range.clone();
@@ -333,6 +453,7 @@ pub(in crate::renderer) struct Auto4Instance {
 /// that run immediately and never touch the collapse cache.
 pub(in crate::renderer) fn instantiate_portal_draw_plans(
     plan: &PreparedPortalDrawPlan,
+    members: crate::scene::PortalPlanMembers,
     full_batches: &[WorldBatch],
     inline_full_start: usize,
     cull_records: &mut Vec<GpuCullRecord>,
@@ -344,15 +465,16 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
     if plan.plan_by_cluster.is_empty() || full_batches.is_empty() {
         return None;
     }
+    use rayon::prelude::*;
     let piece_count = plan.piece_count.min(inline_full_start);
     let world_piece = |member: usize| member < piece_count;
 
-    let geometry_ranges = plan
+    let geometry_ranges = members
         .geometries
-        .iter()
-        .map(|geometry| {
+        .par_iter()
+        .map(|members| {
             let mut run: Option<std::ops::Range<u32>> = None;
-            for &member in &geometry.members {
+            for &member in members {
                 if !world_piece(member) {
                     return None;
                 }
@@ -382,14 +504,14 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
     // inherit the representative's plane for mixed geometry. Depends only on
     // the geometry, so it is merged once and shared by its variants.
     let empty_runs: Arc<[crate::renderer::FacePlaneRun]> = Arc::from([]);
-    let geometry_faces = plan
+    let geometry_faces = members
         .geometries
-        .iter()
-        .map(|geometry| {
-            if geometry.members.iter().all(|&member| world_piece(member) && member < full_batches.len()) {
+        .par_iter()
+        .map(|members| {
+            if members.iter().all(|&member| world_piece(member) && member < full_batches.len()) {
                 // One non-empty member with its own runs: merging would only
                 // copy them (offsets start at 0), so share that allocation.
-                if let [member] = geometry.members[..] {
+                if let [member] = members[..] {
                     let piece = &full_batches[member];
                     if !piece.face_cull_runs.is_empty() && piece.indexed_range.end > piece.indexed_range.start {
                         return (
@@ -399,8 +521,8 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
                     }
                 }
                 (
-                    merged_face_plane(geometry.members.iter().map(|&member| &full_batches[member].face_cull_plane)),
-                    Arc::from(merged_face_runs(geometry.members.iter().map(|&member| &full_batches[member]))),
+                    merged_face_plane(members.iter().map(|&member| &full_batches[member].face_cull_plane)),
+                    Arc::from(merged_face_runs(members.iter().map(|&member| &full_batches[member]))),
                 )
             } else {
                 ([0.0; 4], Arc::clone(&empty_runs))
@@ -411,19 +533,16 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
     // Exact capacity: WorldBatch is large, and growing by doubling left up to
     // half of a ~33 MB allocation unused for the whole map (ctf4).
     let mut batches = Vec::with_capacity(full_batches.len() + plan.variants.len());
-    batches.extend_from_slice(full_batches);
-    cull_records.reserve(plan.variants.len());
-    initial_indirect.reserve(plan.variants.len());
+    batches.par_extend(full_batches.par_iter().cloned());
     let variant_base = batches.len();
     let mut geometry_variants = vec![Vec::new(); plan.geometries.len()];
     for (index, variant) in plan.variants.iter().enumerate() {
         geometry_variants[variant.geometry].push(index);
-        let representative = if world_piece(variant.representative) {
-            variant.representative
-        } else {
-            0
-        };
-        let mut batch = full_batches[representative].clone();
+    }
+    let first_cull_index = cull_records.len();
+    let no_signature: Arc<[u64]> = Arc::from([]);
+    batches.par_extend(plan.variants.par_iter().enumerate().map(|(index, variant)| {
+        let mut batch = full_batches[plan.recipe_piece(variant, inline_full_start)].clone();
         (batch.face_cull_plane, batch.face_cull_runs) = geometry_faces
             .get(variant.geometry)
             .cloned()
@@ -431,13 +550,13 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
         batch.indexed_range = geometry_ranges[variant.geometry].clone().unwrap_or(0..0);
         batch.full_indexed_range = batch.indexed_range.clone();
         batch.patch_geometry = None;
-        batch.source.pvs_signature = Vec::new().into();
+        batch.source.pvs_signature = Arc::clone(&no_signature);
         batch.source.area_signature = variant.area_signature;
         batch.is_inline_entity = false;
         batch.ocean_pool = None;
         batch.ocean_owners = 0;
         // A recipe may claim a river only if all of its exact FULL pieces do.
-        let members = &plan.geometries[variant.geometry].members;
+        let members = &members.geometries[variant.geometry];
         let owner = members.first().and_then(|&i| full_batches.get(i)).and_then(|b| b.river_owner);
         batch.river_owner = owner.filter(|&id| members.iter().all(|&i| full_batches.get(i).is_some_and(|b| b.river_owner == Some(id))));
         batch.river_replaced = false;
@@ -447,12 +566,16 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
         batch.compact_group = None;
         batch.bounds_min = variant.bounds_min.map(|value| value - bounds_margin);
         batch.bounds_max = variant.bounds_max.map(|value| value + bounds_margin);
-
+        batch.cull_index = u32::try_from(first_cull_index + index).unwrap_or(u32::MAX);
+        batch
+    }));
+    cull_records.reserve(plan.variants.len());
+    initial_indirect.reserve(plan.variants.len());
+    for batch in &batches[variant_base..] {
         let index_count = batch
             .indexed_range
             .end
             .saturating_sub(batch.indexed_range.start);
-        let cull_index = u32::try_from(cull_records.len()).unwrap_or(u32::MAX);
         cull_records.push(GpuCullRecord {
             minimum: [
                 batch.bounds_min[0],
@@ -482,19 +605,13 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
             base_vertex: 0,
             first_instance: 0,
         });
-        batch.cull_index = cull_index;
-        batches.push(batch);
     }
 
     Some(Auto4Instance {
         batches,
         variant_base,
         always_start: piece_count,
-        variant_members: plan
-            .variants
-            .iter()
-            .map(|variant| variant.members.clone())
-            .collect(),
+        variant_members: members.variants,
         variant_geometry: plan
             .variants
             .iter()
@@ -505,11 +622,7 @@ pub(in crate::renderer) fn instantiate_portal_draw_plans(
             .iter()
             .map(|variant| variant.area_mixed)
             .collect(),
-        geometry_members: plan
-            .geometries
-            .iter()
-            .map(|geometry| geometry.members.clone())
-            .collect(),
+        geometry_members: members.geometries,
         geometry_variants,
         geometry_states,
     })
@@ -716,4 +829,47 @@ pub(in crate::renderer) fn auto4_accept_collapse(
     };
     world.auto4_collapse_cache.completed = world.auto4_collapse_cache.completed.saturating_add(1);
     auto4_set_geometry_range(queue, world, geometry, active_range);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Map upload numbers vertices in parallel; it must match one-by-one interning.
+    #[test]
+    fn batch_ranges_match_serial_interning() {
+        // 40k triangles over few distinct vertices, so repeats cross every chunk.
+        let source = (0..120_000_u32).map(|index| {
+            let mut vertex: GpuVertex = bytemuck::Zeroable::zeroed();
+            vertex.position = [(index.wrapping_mul(2_654_435_761) >> 19) as f32, (index / 40_000) as f32, 0.0];
+            vertex
+        }).collect::<Vec<_>>();
+        let surfaces = (0..39_000_u32).map(|triangle| triangle % 7).collect::<Vec<_>>();
+        // Out of order, overlapping, repeated and empty ranges.
+        let ranges = [60_000..120_000, 0..30_000, 60_000..120_000, 9_000..9_000, 15_000..75_000, 0..3];
+
+        let mut serial = IndexedGeometryBuilder::new(&source, &surfaces);
+        let expected = ranges.iter().map(|range| {
+            let start = serial.indices.len() as u32;
+            let key = (range.start, range.end, 0);
+            if let Some(known) = serial.cache.get(&key) { return known.clone(); }
+            for index in range.clone().map(|index| index as usize) {
+                let surface = surfaces.get(index / 3).copied().unwrap_or(u32::MAX);
+                let number = serial.intern(source[index], surface);
+                serial.source_to_index[index] = Some(number);
+                serial.indices.push(number);
+            }
+            let known = start..serial.indices.len() as u32;
+            serial.cache.insert(key, known.clone());
+            known
+        }).collect::<Vec<_>>();
+
+        let mut builder = IndexedGeometryBuilder::new(&source, &surfaces);
+        assert_eq!(builder.batch_ranges(ranges.iter().cloned()), expected);
+        assert_eq!(builder.indices, serial.indices);
+        assert_eq!(builder.source_to_index, serial.source_to_index);
+        assert_eq!(builder.legacy_dlight_surface_ids, serial.legacy_dlight_surface_ids);
+        assert_eq!(builder.cache, serial.cache);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&builder.vertices), bytemuck::cast_slice::<_, u8>(&serial.vertices));
+    }
 }

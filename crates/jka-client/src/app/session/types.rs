@@ -202,6 +202,8 @@ pub(in crate::app) struct GameSession {
     pub(in crate::app) pending_out_of_ammo: Vec<(i32, i32)>,
     /// This frame's `CG_StepOffset` / landing dip, added to the render camera's height.
     pub(in crate::app) view_offset_z: f32,
+    /// cg_fpls: the player whose head carries this frame's camera, and that eye (render space).
+    pub(in crate::app) fpls_view: Option<(u16, [f32; 3])>,
     /// The last item the viewer picked up (icon qpath, when) for the HUD.
     pub(in crate::app) item_pickup: Option<(String, Instant)>,
     /// EV_LOCALTIMER generic timing bar: (started, duration ms).
@@ -321,6 +323,17 @@ pub(in crate::app) struct LiveCgamePrepared {
     pub(in crate::app) fx_assets: jka_assets::pk3::AssetSearchPath,
     pub(in crate::app) stringed: Option<crate::cgame::stringed::StringEd>,
     pub(in crate::app) elapsed_ms: f64,
+}
+
+/// One map load, timed from what the player did (`devmap`, `connect`, the
+/// server changing level) to the first frame that shows the map to them.
+#[derive(Debug, Clone)]
+pub(in crate::app) struct MapVisibleTiming {
+    pub(in crate::app) request_id: u64,
+    pub(in crate::app) started: Instant,
+    pub(in crate::app) joining: bool,
+    /// The renderer finished the world, still behind the loading screen.
+    pub(in crate::app) world_ready_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone)]

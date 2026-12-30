@@ -1,7 +1,7 @@
 //! Diagnostics profiling.
 use crate::renderer::{mpsc, Receiver, TryRecvError};
 
-pub(in crate::renderer) const GPU_PASS_COUNT: usize = 87;
+pub(in crate::renderer) const GPU_PASS_COUNT: usize = 89;
 
 pub(in crate::renderer) const GPU_QUERY_COUNT: u32 = (GPU_PASS_COUNT * 2) as u32;
 
@@ -163,6 +163,10 @@ pub(in crate::renderer) enum GpuPass {
     SnowDraw = 85,
     // Independent pre-world interval: the rows of the aurora sky texture.
     Aurora = 86,
+    // Realtime AO (r_ambientOcclusion 6), nested in Post.
+    AoRealtime = 87,
+    // The model AO fields of r_ambientOcclusion 2..5, between World and Post. The reef's own are in World.
+    AoFields = 88,
 }
 
 impl GpuPass {
@@ -260,6 +264,8 @@ impl GpuPass {
         Self::SnowSim,
         Self::SnowDraw,
         Self::Aurora,
+        Self::AoRealtime,
+        Self::AoFields,
     ];
 
     pub(in crate::renderer) fn label(self) -> &'static str {
@@ -290,6 +296,8 @@ impl GpuPass {
             Self::SnowSim => "snow_sim",
             Self::SnowDraw => "snow_draw",
             Self::Aurora => "aurora",
+            Self::AoRealtime => "ao_realtime",
+            Self::AoFields => "ao_fields",
             Self::RainDraw => "rain_draw",
             Self::RainLens => "rain_lens",
             Self::WeatherFog => "weather_fog",
@@ -435,6 +443,7 @@ impl GpuTiming {
             GpuPass::LocalShadowMoving,
             GpuPass::LocalShadowStatic,
             GpuPass::World,
+            GpuPass::AoFields,
             GpuPass::CapsuleShadows,
             GpuPass::Clouds,
             GpuPass::Post,

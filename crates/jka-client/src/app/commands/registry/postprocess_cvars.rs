@@ -1071,9 +1071,9 @@ app_cvars! {
     }
 
     APP_R_AMBIENTOCCLUSION {
-        runtime: CvarDef::new("r_ambientOcclusion", "0", "0..3",
-            "0 off, 1 baked BSP only, 2 baked BSP and model AO fields, 3 full-resolution realtime SSAO.",
-            CvarType::Int { min: 0, max: 3 }, CvarFlags::ARCHIVE, LatchScope::None,
+        runtime: CvarDef::new("r_ambientOcclusion", "0", "0..6",
+            "0 off, 1 baked BSP only, 2 baked BSP and model AO fields, 3 like 2 but MD3 models do not shade themselves, 4 like 3 but players do not shade themselves either, 5 like 4 but only the feet and shins of upright players shade the ground (corpses and knocked down players shade it whole), 6 realtime screen-space AO. r_aoHalfRes sets the resolution of 2 to 6.",
+            CvarType::Int { min: 0, max: 6 }, CvarFlags::ARCHIVE, LatchScope::None,
             |app: &App| CvarValue::Int(app.video.ambient_occlusion_mode() as i32),
             |app, value| {
                 let CvarValue::Int(mode) = value else { unreachable!() };
@@ -1083,12 +1083,45 @@ app_cvars! {
         config: CvarBinding {
             load_video: Some(|settings, _name, value, _context| {
                 if let Ok(mode) = value.trim().parse::<u8>() {
-                    if mode <= 3 { settings.set_ambient_occlusion_mode(mode); }
+                    if mode <= 6 { settings.set_ambient_occlusion_mode(mode); }
                 }
             }),
             archive: Some((43, |state| state.video.ambient_occlusion_mode().to_string())),
             ..CvarBinding::NONE
         },
+        implementations: []
+    }
+
+    APP_R_AOHALFRES {
+        runtime: CvarDef::new("r_aoHalfRes", "1", "0|1",
+            "Resolution of r_ambientOcclusion 2 to 6: 0 full, 1 half the width and height, upsampled along depth edges (cheaper, softer in fine detail). The baked map AO and the coral reef's AO are not affected.",
+            CvarType::Bool, CvarFlags::ARCHIVE, LatchScope::None,
+            |app: &App| CvarValue::Bool(app.video.ao_half_res),
+            |app, value| {
+                let CvarValue::Bool(half) = value else { unreachable!() };
+                app.video.ao_half_res = half;
+                app.sync_post_effects(); app.mark_config_dirty(); app.publish_ui(); Ok(())
+            }),
+        config: CvarBinding {
+            load_video: Some(|settings, _name, value, _context| {
+                settings.ao_half_res = parse_bool(value).unwrap_or(settings.ao_half_res);
+            }),
+            archive: Some((27400, |state| u8::from(state.video.ao_half_res).to_string())),
+            ..CvarBinding::NONE
+        },
+        implementations: []
+    }
+
+    APP_R_AODEBUG {
+        runtime: CvarDef::new("r_aoDebug", "0", "0..3",
+            "Show ambient occlusion alone, for the current r_ambientOcclusion: 0 normal, 1 white scene darkened only by AO, on the same scale for every mode, 2 how many AO field boxes are worked on at each pixel (brighter is more; red is full work, blue stopped early), 3 like 1 but with the AO painted into the PBR textures of the map and of MD3 models as well (needs r_pbr 1; the game applies that part to ambient light and reflections only). Session-only.",
+            CvarType::Int { min: 0, max: 3 }, CvarFlags::NONE, LatchScope::None,
+            |_app| CvarValue::Int(crate::renderer::ao_fields::ao_debug() as i32),
+            |_app, value| {
+                if let CvarValue::Int(view) = value { crate::renderer::ao_fields::set_ao_debug(view as u32); }
+                Ok(())
+            }),
+        config: CvarBinding::NONE,
         implementations: []
     }
 
@@ -1307,65 +1340,6 @@ app_cvars! {
                             return Err("usage: r_staticBspAoSamples <8|16|32|64|128>".into());
                         };
                         self.video.static_bsp_ao_samples = samples;
-                        self.sync_post_effects();
-                        self.mark_config_dirty();
-                        self.publish_ui();
-                        return Ok(());
-                    }
-                }
-            }
-        ]
-    }
-
-    APP_R_STATICBSPAOSTRENGTH {
-        runtime: CvarDef::new(
-                "r_staticBspAoStrength",
-                "",
-                "0..100",
-                "Baked AO strength in percent: how dark baked occlusion may get.",
-                CvarType::String,
-                CvarFlags::ARCHIVE,
-                LatchScope::None,
-                |app| CvarValue::String(App::cvar_get_r_staticbspaostrength(app)),
-                |app, value| {
-                    App::cvar_set_r_staticbspaostrength(
-                        app,
-                        APP_R_STATICBSPAOSTRENGTH.entry.name,
-                        &value.to_string(),
-                    )
-                },
-            )
-            .with_text_setter(App::cvar_set_r_staticbspaostrength, None),
-        config: CvarBinding {
-                load_video: Some(|settings, _name, value, _context| {
-                    if let Ok(value) = value.trim().parse::<f32>() {
-                        if value.is_finite() { settings.static_bsp_ao_strength = value.round().clamp(0.0, 100.0) as u32; }
-                    }
-                }),
-                archive: Some((47, |state| {
-                    let settings = state.video;
-                    format!("{}", settings.static_bsp_ao_strength)
-                })),
-                ..CvarBinding::NONE
-            },
-        implementations: [
-            impl App {
-                fn cvar_get_r_staticbspaostrength(&self) -> String {
-                    self.video.static_bsp_ao_strength.to_string()
-                }
-                fn cvar_set_r_staticbspaostrength(
-                    &mut self,
-                    _name: &str,
-                    value: &str,
-                ) -> Result<(), String> {
-                    {
-                        let requested = value
-                            .trim()
-                            .parse::<f32>()
-                            .ok()
-                            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
-                            .ok_or_else(|| "usage: r_staticBspAoStrength <0..100>".to_string())?;
-                        self.video.static_bsp_ao_strength = requested.round() as u32;
                         self.sync_post_effects();
                         self.mark_config_dirty();
                         self.publish_ui();

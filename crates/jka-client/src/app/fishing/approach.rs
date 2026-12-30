@@ -2,7 +2,7 @@
 //! The bite itself is decided elsewhere. This only shows where its fish comes from: a visible fish
 //! that leaves its school when a suitable one is near, otherwise one that comes up out of the deep.
 use super::*;
-use crate::renderer::marine_fish::{FishClaim,FishPick};
+use crate::renderer::marine_fish::{DrawnBy,FishClaim,FishPick};
 use std::{sync::atomic::{AtomicU64,Ordering},time::Duration};
 
 /// From the bite being decided to the fish reaching the lure.
@@ -92,22 +92,25 @@ impl Claims{
         let length=fish_length_cm(species,kg)*0.01;
         // No further than the fish can swim in time.
         let reach=((length*3.5).max(1.2)*APPROACH_SECONDS).min(14.0);
-        self.0.push((FishClaim{id,names:VISIBLE[species],point:(lure*U).to_array(),reach,length,strike:None},None));
+        self.0.push((FishClaim{id,names:VISIBLE[species],point:(lure*U).to_array(),reach,length,strike:None,drawn_by:DrawnBy::Claimant},None));
         id
     }
     /// For a spear: takes whichever catchable fish it meets. Give it the way of the spear with `strike`.
     pub(in crate::app) fn open_strike(&mut self)->u64{
         static CATCHABLE:std::sync::LazyLock<Vec<&'static str>>=std::sync::LazyLock::new(||VISIBLE.concat());
         let id=self.open(0,0.0,Vec3::ZERO);
-        if let Some(c)=self.0.last_mut(){c.0.names=CATCHABLE.as_slice();c.0.strike=Some([[0.0;3];2]);}
+        if let Some(c)=self.0.last_mut(){c.0.names=CATCHABLE.as_slice();c.0.strike=Some([[0.0;3];2]);c.0.drawn_by=DrawnBy::School(None);}
         id
     }
     /// The last stretch the spear went, in render units.
     pub(in crate::app) fn strike(&mut self,id:u64,from:Vec3,to:Vec3){
         if let Some(c)=self.0.iter_mut().find(|c|c.0.id==id){c.0.strike=Some([from.to_array(),to.to_array()]);}
     }
+    pub(in crate::app) fn drawn_by(&mut self,id:u64,who:DrawnBy){
+        if let Some(c)=self.0.iter_mut().find(|c|c.0.id==id){c.0.drawn_by=who;}
+    }
     pub(in crate::app) fn release(&mut self,id:u64,after:Duration){
-        if let Some(c)=self.0.iter_mut().find(|c|c.0.id==id){c.1=Some(Instant::now()+after);}
+        if let Some(c)=self.0.iter_mut().find(|c|c.0.id==id){c.0.drawn_by=DrawnBy::Claimant;c.1=Some(Instant::now()+after);}
     }
     pub(super) fn release_all(&mut self){
         let until=Instant::now()+AWAY_GONE;

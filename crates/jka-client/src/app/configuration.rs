@@ -72,7 +72,7 @@ impl App {
             simple_main_menu: self.simple_main_menu,
             third_person: self.third_person,
             spectator_camera: self.spectator_camera,
-            first_person_lightsaber: self.first_person_lightsaber,
+            fpls_mode: self.fpls_mode,
             saber_trail: self.saber_trail,
             speed_trail: self.speed_trail,
             force_protect_style: self.force_protect_style,

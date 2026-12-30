@@ -80,7 +80,7 @@ let ny = clamp(normal_y, 0.0, 1.0);
 
 #include "weather_cover.slang"
 
-WeatherPuddle weather_puddle_shape(WeatherField field, float2 world_xz, float accumulation, float scatter_amount) {
+WeatherPuddle weather_puddle_from_noise(WeatherField field, float2 noise, float accumulation, float scatter_amount) {
 WeatherPuddle puddle = (WeatherPuddle)0;
     puddle.coverage = 0.0;
     puddle.depth = 0.0;
@@ -93,7 +93,7 @@ WeatherPuddle puddle = (WeatherPuddle)0;
     if ((field.flat_area > 0.02 && scatter_amount > 0.01)) {
         let eligibility = smoothstep(0.05, 0.6, field.flat_area);
         let amount = sqrt(smoothstep(0.0, 1.0, scatter_amount));
-        let cluster = weather_puddle_cluster(world_xz);
+        let cluster = noise.y;
         let scatter_level = amount * (0.235 + 0.15 * accumulation + (cluster - 0.5) * 0.14);
         level = max(level, scatter_level * eligibility);
     }
@@ -101,7 +101,7 @@ WeatherPuddle puddle = (WeatherPuddle)0;
         return puddle;
     }
 
-    let submerged = level - weather_relief(world_xz);
+    let submerged = level - noise.x;
     
     
     
@@ -119,6 +119,11 @@ WeatherPuddle puddle = (WeatherPuddle)0;
     
     puddle.damp = smoothstep(-0.18, 0.0, submerged);
     return puddle;
+}
+
+WeatherPuddle weather_puddle_shape(WeatherField field, float2 world_xz, float accumulation, float scatter_amount) {
+    return weather_puddle_from_noise(field, float2(weather_relief(world_xz), weather_puddle_cluster(world_xz)),
+        accumulation, scatter_amount);
 }
 
 
@@ -331,7 +336,7 @@ WeatherSurfaceResponse result = (WeatherSurfaceResponse)0;
     result.runoff_tilt = 0.0;
     result.water_normal = float3(0.0, 1.0, 0.0);
     if ((!ENABLE_WEATHER_SURFACE
-        || (material.header.z & MATERIAL_FLAG_DYNAMIC_RECEIVER) == 0u
+        || (material_flags() & MATERIAL_FLAG_DYNAMIC_RECEIVER) == 0u
         || (weather_surface.amount_distance.x <= 0.001 && weather_surface.puddle.x <= 0.001))) {
         return result;
     }
@@ -352,29 +357,49 @@ WeatherSurfaceResponse result = (WeatherSurfaceResponse)0;
     
     let facet_normal = weather_facet_normal(world, normal);
 
+    // Compute derivatives above the per-pixel exits. Once the film dries only
+    // upward faces can retain water, including the damp rim of each puddle.
+    let film = weather_surface.amount_distance.x * weather_surface.amount_distance.w
+        * distance_weight * smoothstep(-0.45, 0.12, normal_y);
+    let accumulation = clamp(weather_surface.puddle.x, 0.0, 1.0);
+    let can_pool = accumulation > 0.001 && normal_y > 0.75;
+    if (!can_pool && film <= 0.0) return result;
+
     var field = weather_default_field();
+    float2 baked_noise = float2(0.0);
+    bool baked = false;
     if ((weather_surface.occlusion_size.z != 0u)) {
-        field = weather_sample_field(
-            weather_occlusion_height,
-            world,
-            weather_surface.occlusion_uv.xy,
-            weather_surface.occlusion_uv.zw,
-            normal_y
-        );
+        let bounds = weather_surface.occlusion_uv;
+        let uv = (world.xz - bounds.xy) * bounds.zw;
+        let dims = float2(weather_surface.occlusion_size.xy);
+        // SSR also evaluates the analytic shape in post. Keep both paths in
+        // agreement there, and retain procedural noise for coarse grids.
+        baked = ENABLE_COMPACT_RAIN && all(bounds.zw * dims >= float2(1.0 / 8.01));
+        let exposure = weather_block_exposure(weather_occlusion_height, world, bounds.xy, bounds.zw);
+        if (exposure == 0.0) return result;
+        float4 mask = float4(0.0);
+        if (ENABLE_COMPACT_RAIN && (can_pool || exposure < 0.0)) {
+            let edge = 0.5 / dims;
+            mask = rain_surface_map.SampleLevel(lightmap_sampler, clamp(uv, edge, 1.0 - edge), 0.0);
+            baked_noise = mask.xy;
+        }
+        field = weather_read_receiver(weather_occlusion_height, world, bounds.xy, bounds.zw,
+            normal_y, film > 0.0, can_pool, exposure, ENABLE_COMPACT_RAIN, mask.zw);
+        if (field.exposure <= 0.0) return result;
     }
 
-    let orientation = smoothstep(-0.45, 0.12, normal_y);
-    var wetness = clamp(weather_surface.amount_distance.x * weather_surface.amount_distance.w
-        * distance_weight * field.exposure * orientation, 0.0, 1.0);
+    var wetness = saturate(film * field.exposure);
 
     
     
     
     let upright = smoothstep(0.75, 0.95, normal_y);
 
-    let accumulation = clamp(weather_surface.puddle.x, 0.0, 1.0);
-    if ((accumulation > 0.001 && field.exposure > 0.001)) {
-        let shape = weather_puddle_shape(field, world.xz, accumulation, weather_surface.look.x);
+    if (can_pool && field.exposure > 0.001 &&
+        (field.basin > 0.001 || (field.flat_area > 0.02 && weather_surface.look.x > 0.01))) {
+        let shape = baked
+            ? weather_puddle_from_noise(field, baked_noise, accumulation, weather_surface.look.x)
+            : weather_puddle_shape(field, world.xz, accumulation, weather_surface.look.x);
         
         
         
@@ -495,7 +520,7 @@ let material_kind = (material.header.w & MATERIAL_SURFACE_KIND_MASK) >> MATERIAL
         || material_kind == 28u)) { return 1.0; }
     
     
-    return 0.6;
+    return 0.75;
 }
 
 
@@ -507,9 +532,9 @@ return max(weather.puddle, clamp(weather.runoff, 0.0, 1.0));
 float3 weather_wet_albedo(float3 dry, WeatherSurfaceResponse weather) {
 let porosity = weather_material_porosity();
     let soak = clamp(weather.wetness, 0.0, 1.0);
-    var darkening = 1.0 - 0.52 * porosity * soak;
+    var darkening = 1.0 - 0.64 * porosity * soak;
     
-    darkening *= 1.0 - 0.22 * porosity * clamp(weather.puddle + weather.rim * 0.5, 0.0, 1.0);
+    darkening *= 1.0 - 0.35 * porosity * clamp(weather.puddle + weather.rim * 0.5, 0.0, 1.0);
     
     
     
@@ -604,6 +629,14 @@ let window_end = max(weather_surface.film_fade.z, 0.02);
 }
 
 
+// The sky as the sky box draws it in rain weather light (vanilla_sky_night_tone).
+float3 weather_overcast_sky(float3 sky) {
+    let overcast = saturate(floor(max(lighting_settings.runtime_sun_direction.w, 0.0) * 0.5) / 64.0);
+    let grey = dot(sky, float3(0.2126, 0.7152, 0.0722)) * float3(0.90, 0.96, 1.04) * (1.0 - 0.38 * overcast);
+    return lerp(sky, grey, 0.85 * overcast);
+}
+
+
 WeatherCoatEnvironment weather_coat_environment(float3 reflection, float wetness, float puddle) {
 WeatherCoatEnvironment result = (WeatherCoatEnvironment)0;
     let water = smoothstep(0.05, 0.80, puddle);
@@ -619,7 +652,7 @@ WeatherCoatEnvironment result = (WeatherCoatEnvironment)0;
         
         
         
-        result.sky = sample_map_sky_renderer(reflection, lerp(0.30, 0.04, water));
+        result.sky = weather_overcast_sky(sample_map_sky_renderer(reflection, lerp(0.30, 0.04, water)));
         result.sky_share = weather_coat_sky_share(reflection.y);
     }
     result.radiance = lerp(result.probe, result.sky, result.sky_share);
@@ -649,6 +682,7 @@ var fresnel = 0.025 + 0.975 * pow(1.0 - n_dot_v, 5.0);
 
 
 float3 weather_surface_coat(VertexOut input, WeatherSurfaceResponse weather) {
+    if (ENABLE_COMPACT_RAIN) return float3(0.0);
 let wetness = weather.wetness;
     let puddle = weather.puddle;
     if (((lighting_settings.feature_flags.w & 255u) < 1u || (wetness <= 0.001 && puddle <= 0.001))) {

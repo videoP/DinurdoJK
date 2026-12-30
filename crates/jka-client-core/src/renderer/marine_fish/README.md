@@ -2,7 +2,7 @@
 
 Use **Setup > Video > Ocean > Fish** or set `r_marineFish 1` to enable ambient wildlife. Density ranges from 0 to 4. Schools need suitable BSP water with a valid bed and work with stock JKA, Hybrid, Lakes and Tidewater. Fishing can load a hooked model independently.
 
-Under Tidewater water the animals shade the bed, models, corals, each other and the light shafts (`r_marineFishShadows`, on by default). In other water `decal.rs` lays the same shadow map over the scene below them, as strong as the sun is there. Rivers have no fish, and hooked fish cast no shadow.
+Under Tidewater water the animals shade the bed, models, corals, each other and the light shafts (`r_marineFishShadows`, on by default). In other water `renderer/life_shadows.rs` lays the same shadow map, with the corals', over the scene below them, as strong as the sun is there. Rivers have no fish, and hooked fish cast no shadow.
 
 ## Fishing previews
 

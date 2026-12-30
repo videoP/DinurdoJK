@@ -8,11 +8,26 @@ float3 weather_kernel(float u) {
     return float3(a, 1.0 - a - b, b);
 }
 
+// Extend film beneath short ledges without projecting a high walkway onto the floor.
+float weather_lip_exposure(float fine, float4 heights, float2 f, float surface) {
+    if (fine >= 0.99999) return 1.0;
+    let lip = 1.0 - smoothstep(64.0, 128.0, max(max(heights.x, heights.y), max(heights.z, heights.w)) - surface);
+    if (lip <= 0.0) return fine;
+    let w = float4(1.0 - f.y, 1.0 - f.y, f.y, f.y) * float4(1.0 - f.x, f.x, 1.0 - f.x, f.x);
+    let open = 1.0 - smoothstep(float4(6.0), float4(24.0), heights - surface);
+    let mean = dot(w, open);
+    return min(1.0, max(fine, lip * (mean + 3.0 * max(0.0, dot(w, open * open) - mean * mean))));
+}
+
 float weather_surface_exposure(Texture2D<float4> field, float4 a, float4 b, float4 c, float4 d,
                                float2 f, float y, float pitch, float ny, uint width) {
     let surface = y + weather_slope_slack(ny, pitch);
     float2 moments = float2(0.0);
     if (min(min(a.z, b.z), min(c.z, d.z)) >= 0.0) {
+        // All taps agree away from a roof edge. Both kernels and the low-lip
+        // correction then give the same result, independent of position.
+        if (max(max(a.x, b.x), max(c.x, d.x)) <= surface + 6.0) return 1.0;
+        if (min(min(a.x, b.x), min(c.x, d.x)) >= surface + 24.0) return 0.0;
         // All four cells are constant. Collapse the same kernel analytically.
         let r = clamp((f - 0.5) * 4.0, -1.0, 1.0);
         let w = 0.5 + r * (1.0 - 0.5 * abs(r));
@@ -43,15 +58,8 @@ float weather_surface_exposure(Texture2D<float4> field, float4 a, float4 b, floa
             }
         }
     }
-    // Extend ground film under low lips using the same four puddle taps. Low ones only:
-    // from a high walkway it would draw the shelter line in whole cells.
     let fine = moments.x + 2.0 * max(0.0, moments.y - moments.x * moments.x);
-    if (fine >= 0.99999) return 1.0;
-    let w = float4(1.0 - f.y, 1.0 - f.y, f.y, f.y) * float4(1.0 - f.x, f.x, 1.0 - f.x, f.x);
-    let open = 1.0 - smoothstep(float4(6.0), float4(24.0), float4(a.x, b.x, c.x, d.x) - surface);
-    let mean = dot(w, open);
-    let lip = 1.0 - smoothstep(64.0, 128.0, max(max(a.x, b.x), max(c.x, d.x)) - surface);
-    return min(1.0, max(fine, lip * (mean + 3.0 * max(0.0, dot(w, open * open) - mean * mean))));
+    return weather_lip_exposure(fine, float4(a.x, b.x, c.x, d.x), f, surface);
 }
 
 // Mip 2 stores the wider footprint after falling through elevated openings.
@@ -68,10 +76,12 @@ float weather_spread_floor(float2 floor_bits, float y, float local) {
 
 float weather_spread_tap(Texture2D<float4> field, int2 cell, int2 last, float y, float local) {
     let t = field.Load(int3(clamp(cell, int2(0), last), 2));
+    // Unoccupied floors are packed as zero. A floor can reach at most 32 units.
+    if ((t.y == 0.0 || abs(t.x - y) >= 32.0) && (t.w == 0.0 || abs(t.z - y) >= 32.0)) return local;
     return weather_spread_floor(t.zw, y, weather_spread_floor(t.xy, y, local));
 }
 
-float weather_spread(Texture2D<float4> field, float2 p, int2 dims, float3 world, float local) {
+float weather_spread_amount(Texture2D<float4> field, float2 p, int2 dims, float3 world, float local) {
     if (any(dims < int2(4))) return local;
     let last = dims / 4 - int2(1);
     let q = p * 0.25 - 0.5;
@@ -81,27 +91,75 @@ float weather_spread(Texture2D<float4> field, float2 p, int2 dims, float3 world,
     let b = weather_spread_tap(field, cell + int2(1, 0), last, world.y, local);
     let c = weather_spread_tap(field, cell + int2(0, 1), last, world.y, local);
     let d = weather_spread_tap(field, cell + int2(1, 1), last, world.y, local);
-    let amount = lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+float weather_spread(Texture2D<float4> field, float2 p, int2 dims, float3 world, float local) {
+    let amount = weather_spread_amount(field, p, dims, world, local);
     if (amount <= 0.0 || amount >= 1.0) return amount;
     let grain = weather_value_noise(world.xz / 26.0) - 0.5;
     return amount + 0.45 * amount * (1.0 - amount) * grain;
 }
 
-// Whether a point lies below every height with sky exposure (mip 3, weather/field/shelter.rs):
-// `weather_sample_field` then returns exposure 0. The placeholder field is smaller than any real one.
-bool weather_sheltered(Texture2D<float4> field, float3 world, float2 min_xz, float2 inverse_extent) {
+// Mip 3 (weather/field/shelter.rs) includes every tap of both filters.
+// Return 0 or 1 for a known result and -1 where the full filter is needed.
+float weather_block_exposure(Texture2D<float4> field, float3 world, float2 min_xz, float2 inverse_extent) {
     let uv = (world.xz - min_xz) * inverse_extent;
-    if (any(uv <= float2(0.0)) || any(uv >= float2(1.0))) return false;
+    if (any(uv <= float2(0.0)) || any(uv >= float2(1.0))) return 1.0;
     uint width, height;
     field.GetDimensions(width, height);
-    if (min(width, height) < 64u) return false;
+    if (min(width, height) < 64u) return -1.0;
     let block = min(uint2(uv * float2(width, height)) / 4u, uint2(width, height) / 8u * 2u - 1u);
     let levels = field.Load(int3(int2(block / 2u), 3));
-    return world.y < levels[(block.y & 1u) * 2u + (block.x & 1u)];
+    let packed = uint(levels[(block.y & 1u) * 2u + (block.x & 1u)]);
+    let lower = packed & 4095u;
+    let upper = packed >> 12u;
+    if (lower != 0u && world.y < (float(lower) - 2048.0) * 4.0) return 0.0;
+    if (upper != 4095u && world.y > (float(upper) - 2048.0) * 4.0) return 1.0;
+    return -1.0;
 }
 
-WeatherField weather_sample_field(Texture2D<float4> field, float3 world, float2 min_xz, float2 inverse_extent, float normal_y) {
+bool weather_sheltered(Texture2D<float4> field, float3 world, float2 min_xz, float2 inverse_extent) {
+    return weather_block_exposure(field, world, min_xz, inverse_extent) == 0.0;
+}
+
+// For a wall or sloping receiver, sample the same adaptive columns as the
+// full quadratic kernel on a bilinear footprint. Compare before filtering.
+float weather_rain_tap(Texture2D<float4> field, float4 a, float4 b, float4 c, float4 d,
+                       int2 k, float y, float slack, uint width) {
+    let t = k.y < 4 ? (k.x < 4 ? a : b) : (k.x < 4 ? c : d);
+    if (t.z >= 0.0) return weather_exposure_from_cover(t.x, y + slack);
+    let code = uint(-t.z) - 1u;
+    let side = 2u << (code & 3u);
+    let cell = (uint2(k) % 4u) * side / 4u;
+    let h = weather_quad(field, code, cell, side, width);
+    let values = 1.0 - smoothstep(float4(6.0), float4(24.0), h - (y + slack / float(side)));
+    return side == 8u ? dot(values, float4(0.25)) : values[(cell.y & 1u) * 2u + (cell.x & 1u)];
+}
+
+float weather_rain_exposure(Texture2D<float4> field, float4 a, float4 b, float4 c, float4 d,
+                            float2 f, float y, float slack, uint width) {
+    let q = (f + 0.5) * 4.0 - 0.5;
+    let k = int2(floor(q));
+    let w = frac(q);
+    let e = float4(weather_rain_tap(field, a,b,c,d, k, y, slack, width),
+                   weather_rain_tap(field, a,b,c,d, k + int2(1,0), y, slack, width),
+                   weather_rain_tap(field, a,b,c,d, k + int2(0,1), y, slack, width),
+                   weather_rain_tap(field, a,b,c,d, k + int2(1,1), y, slack, width));
+    let weights = float4(1.0 - w.y, 1.0 - w.y, w.y, w.y) * float4(1.0 - w.x, w.x, 1.0 - w.x, w.x);
+    let mean = dot(e, weights);
+    let fine = mean + 2.0 * max(0.0, dot(e * e, weights) - mean * mean);
+    return weather_lip_exposure(fine, float4(a.x, b.x, c.x, d.x), f, y + slack);
+}
+
+WeatherField weather_read_receiver(Texture2D<float4> field, float3 world, float2 min_xz, float2 inverse_extent,
+                                   float normal_y, bool need_film, bool can_pool, float exposure,
+                                   bool baked, float2 floor_and_grain) {
     var result = weather_default_field();
+    if (exposure == 0.0 || (exposure == 1.0 && !can_pool)) {
+        result.exposure = exposure;
+        return result;
+    }
     let uv = (world.xz - min_xz) * inverse_extent;
     if (any(uv <= float2(0.0)) || any(uv >= float2(1.0))) return result;
 
@@ -115,16 +173,42 @@ WeatherField weather_sample_field(Texture2D<float4> field, float3 world, float2 
     let s10 = weather_field_load(field, base + int2(1, 0));
     let s01 = weather_field_load(field, base + int2(0, 1));
     let s11 = weather_field_load(field, base + int2(1, 1));
-    let pitch = 1.0 / (inverse_extent * dims);
-    let local_exposure = weather_surface_exposure(field, s00, s10, s01, s11, f, world.y, max(pitch.x, pitch.y), normal_y, width);
-    result.exposure = weather_spread(field, p, int2(width, height), world, local_exposure);
-
-    let weights = 1.0 - smoothstep(float4(6.0), float4(20.0), abs(float4(s00.y, s10.y, s01.y, s11.y) - world.y));
-    let score = lerp(lerp(weather_scores(s00) * weights.x, weather_scores(s10) * weights.y, f.x),
-                     lerp(weather_scores(s01) * weights.z, weather_scores(s11) * weights.w, f.x), f.y);
-    result.flat_area = score.x;
-    result.basin = score.y;
+    let distance_y = abs(float4(s00.y, s10.y, s01.y, s11.y) - world.y);
+    if (can_pool) {
+        let weights = 1.0 - smoothstep(float4(6.0), float4(20.0), distance_y);
+        let score = lerp(lerp(weather_scores(s00) * weights.x, weather_scores(s10) * weights.y, f.x),
+                         lerp(weather_scores(s01) * weights.z, weather_scores(s11) * weights.w, f.x), f.y);
+        result.flat_area = score.x;
+        result.basin = score.y;
+        if (!need_film && score.x <= 0.02 && score.y <= 0.001) {
+            result.exposure = 0.0;
+            return result;
+        }
+    }
+    if (exposure < 0.0) {
+        let pitch = 1.0 / (inverse_extent * dims);
+        if (baked && max(pitch.x, pitch.y) <= 8.01 && normal_y >= 0.985 && all(distance_y <= float4(4.0))) {
+            result.exposure = floor_and_grain.x;
+        } else if (baked) {
+            let slack = weather_slope_slack(normal_y, max(pitch.x, pitch.y));
+            let local = weather_rain_exposure(field, s00, s10, s01, s11, f, world.y, slack, width);
+            let amount = weather_spread_amount(field, p, int2(width, height), world, local);
+            result.exposure = amount + 0.45 * amount * (1.0 - amount) * (floor_and_grain.y - 0.5);
+        } else {
+            let local_exposure = weather_surface_exposure(field, s00, s10, s01, s11, f, world.y, max(pitch.x, pitch.y), normal_y, width);
+            result.exposure = weather_spread(field, p, int2(width, height), world, local_exposure);
+        }
+    }
     return result;
+}
+
+WeatherField weather_read_field(Texture2D<float4> field, float3 world, float2 min_xz, float2 inverse_extent,
+                                float normal_y, bool need_film, bool can_pool, float exposure) {
+    return weather_read_receiver(field, world, min_xz, inverse_extent, normal_y, need_film, can_pool, exposure, false, float2(0.0));
+}
+
+WeatherField weather_sample_field(Texture2D<float4> field, float3 world, float2 min_xz, float2 inverse_extent, float normal_y) {
+    return weather_read_field(field, world, min_xz, inverse_extent, normal_y, true, true, -1.0);
 }
 
 // Melted weather snow (r_snowMelt) reads the globals `weather_surface`, `snow_melt_mask`

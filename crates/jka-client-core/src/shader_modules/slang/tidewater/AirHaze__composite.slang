@@ -1,6 +1,7 @@
 // DJK_ROW_MAJOR
 // AirHaze.js: WP14, moon/clouds/terrain disabled.
 #include "djk_shared/tw_haze_common.slang"
+#define TW_ROOM_LIGHT 0
 #include "djk_shared/tw_client_djk_water.slang"
 float3 atmosphereSkyLuminance(float3 dir) { return twEnvRadiance(normalize(dir),0.0); }
 [[vk::binding(7,1)]] Texture2D<float4> hazeLow;

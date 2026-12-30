@@ -14,7 +14,6 @@ impl Renderer {
             map_hash: source.cache.map_hash,
             samples: self.static_bsp_ao_samples,
             texel: self.static_bsp_ao_texel,
-            strength: self.static_bsp_ao_strength,
             range: self.static_bsp_ao_range,
             current_cell_only: self.static_bsp_ao_current_cell,
         })
@@ -95,7 +94,7 @@ impl Renderer {
 
     pub(in crate::renderer) fn request_static_ao(&mut self, force_rebuild: bool) {
         // Any request supersedes the running job (map load, enable toggle,
-        // quality/strength change). The worker saves its progress and exits;
+        // quality change). The worker saves its progress and exits;
         // poll_static_ao_worker then starts the replacement.
         if let Some(pending) = &self.static_ao_pending {
             pending.control.cancel();
@@ -120,10 +119,9 @@ impl Renderer {
         let control = Arc::new(StaticAoJobControl::with_camera(self.previous_camera_position));
         let worker_control = Arc::clone(&control);
         println!(
-            "Static BSP AO: starting atlas bake/cache lookup at {} samples / {} / {}% strength / {:.2}x range{}",
+            "Static BSP AO: starting atlas bake/cache lookup at {} samples / {} / {:.2}x range{}",
             key.samples,
             key.density_label(),
-            key.strength,
             key.range as f32 / 100.0,
             if force_rebuild { " (forced rebuild)" } else if key.current_cell_only { " (current cell only)" } else { "" }
         );
@@ -168,12 +166,19 @@ impl Renderer {
     }
 
     pub(in crate::renderer) fn rebuild_world_surface_bind_groups(&self, world: &mut WorldGpu) {
+        self.rebuild_world_surface_bind_groups_for(world, |_| true);
+    }
+
+    /// Only the `wanted` batches, and the AUTO recipes that draw them.
+    pub(in crate::renderer) fn rebuild_world_surface_bind_groups_for(
+        &self, world: &mut WorldGpu, wanted: impl Fn(&crate::renderer::WorldBatch) -> bool,
+    ) {
         crate::renderer::world::bindings::rebuild_world_bind_groups(
             &self.device,&self.surface_layout,&self.fast_surface_layout,&self.white,&self.missing,
             &self.flat_normal,&self.repeat_sampler,&self.clamp_sampler,&self.pbr_repeat_sampler,
             &self.pbr_clamp_sampler,&self.lightmap_sampler,&self.sky_sampler,&self.detail_texture,
             self.detail_texture_auto,&self.detail_auto_textures,&self.surface_deformation,
-            world);
+            world,wanted);
     }
 
     pub(in crate::renderer) fn apply_static_vertex_ao(
@@ -288,21 +293,19 @@ impl Renderer {
                 );
             }
             Ok(result) if desired == Some(result.key) => println!(
-                "Static BSP AO: {} atlas at {} samples / {} / {}% / {:.2}x range: {} cached + {} baked tile(s) in {:.1} ms",
+                "Static BSP AO: {} atlas at {} samples / {} / {:.2}x range: {} cached + {} baked tile(s) in {:.1} ms",
                 if result.cache_hit { "cache hit" } else { "bake complete" },
                 result.key.samples,
                 result.key.density_label(),
-                result.key.strength,
                 result.key.range as f32 / 100.0,
                 result.resumed_tiles,
                 result.baked_tiles,
                 result.elapsed_ms
             ),
             Ok(result) => println!(
-                "Static BSP AO: discarded stale atlas {}-sample {} / {}% / {:.2}x range result",
+                "Static BSP AO: discarded stale atlas {}-sample {} / {:.2}x range result",
                 result.key.samples,
                 result.key.density_label(),
-                result.key.strength,
                 result.key.range as f32 / 100.0
             ),
             Err(error) => eprintln!("Static BSP AO worker: {error}"),

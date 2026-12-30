@@ -56,6 +56,11 @@ pub(in crate::renderer) struct Ghoul2GpuDrawUniform {
 /// which is also what a zero boost means to the shader: term off.
 pub(in crate::renderer) fn source_phong(material: Option<&SourceMaterialParams>) -> [f32; 4] {
     material.map_or([0.0; 4], |material| {
+        if let Some(pbr) = &material.pbr {
+            // Fixed roughness or -1, then the non-metal reflectance.
+            let f0 = pbr.specular_reflectance.unwrap_or([0.04; 3]);
+            return [pbr.roughness.unwrap_or(-1.0), f0[0], f0[1], f0[2]];
+        }
         [
             material.phong_boost,
             material.phong_exponent,
@@ -66,9 +71,13 @@ pub(in crate::renderer) fn source_phong(material: Option<&SourceMaterialParams>)
 }
 
 /// `SkinDraw::source_fresnel`: packed `$phongfresnelranges` plus the
-/// `$halflambert` (1), `volume_bump` (2) and `metal_rough` (4) flags in w.
+/// `$halflambert` (1), `volume_bump` (2) and `metal_rough` (4) flags in w. A `pbr`
+/// material has its normal scale in xy, and adds 8 and, for `specular_alpha`, 16.
 pub(in crate::renderer) fn source_fresnel(material: Option<&SourceMaterialParams>) -> [f32; 4] {
     material.map_or([0.0; 4], |material| {
+        if let Some(pbr) = &material.pbr {
+            return [pbr.normal_scale[0], pbr.normal_scale[1], 0.0, if pbr.specular_alpha { 28.0 } else { 12.0 }];
+        }
         [
             material.phong_fresnel[0],
             material.phong_fresnel[1],
@@ -439,6 +448,7 @@ pub(in crate::renderer) struct DynamicEntityLightingUniform {
     pub(in crate::renderer) studio_lights: [[f32;4];128],
     pub(in crate::renderer) studio_ambient: [f32;4],
     pub(in crate::renderer) studio_sun: [f32;4],
+    // w: r_microShadows, outside Studio too.
     pub(in crate::renderer) studio_sun_direction: [f32;4],
     // Model sky-light uniform for the optional material path (not used by the
     // standalone fullscreen lighting effect). Written by model_sky_light and
@@ -531,6 +541,8 @@ pub(in crate::renderer) struct DynamicGpuTexture {
     /// The surface's `$bumpmap`, kept alive for as long as its bind group. Not
     /// registered with baked brightness: it is linear, which `register` skips.
     pub(in crate::renderer) _normal_image: Option<GpuImage>,
+    /// The `_rmo` map of a `ModelPbr` material, also linear.
+    pub(in crate::renderer) rmo_image: Option<GpuImage>,
     /// Material only (albedo, sampler, entity lighting uniform, `$bumpmap`).
     /// Shared lighting lives in `DynamicModelRenderer::lighting_bind_group`, so a
     /// map or lighting change never touches this.
@@ -699,6 +711,7 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// so `prepare_rt_skinned` leaves `entity_dlights` out rather than add them twice.
     pub(in crate::renderer) entity_dlights_rt_per_pixel: bool,
     pub(in crate::renderer) model_brightness: f32,
+    pub(in crate::renderer) micro_shadows: f32,
     pub(in crate::renderer) entity_legacy_fog: EntityLegacyFog,
     pub(in crate::renderer) entity_weather: EntityWeather,
     pub(in crate::renderer) entity_water: Arc<std::collections::HashMap<u16, crate::water_wetness::WaterProfile>>,
@@ -826,6 +839,10 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     /// map wherever a surface has none, so the bind group always satisfies the
     /// layout and the perturbed normal collapses to the geometric one.
     pub(in crate::renderer) flat_normal: GpuImage,
+    /// Bound where a material has no `_rmo`: rough, not metal, unoccluded.
+    pub(in crate::renderer) default_rmo: GpuImage,
+    /// `r_aoDebug 3` for models (models/ao_debug.rs).
+    pub(in crate::renderer) ao_debug: Option<super::ao_debug::ModelAoDebug>,
     pub(in crate::renderer) fallback_bind_group: wgpu::BindGroup,
     pub(in crate::renderer) textures: HashMap<Arc<str>, DynamicGpuTexture>,
     pub(in crate::renderer) vertex_buffer: wgpu::Buffer,
@@ -940,7 +957,7 @@ pub(in crate::renderer) struct DynamicModelRenderer {
     // surfaces can avoid rebuilding the same formatted texture cache key
     // hundreds of times in crowd scenes. Cleared every frame so allocator
     // pointer reuse can never alias an older TextureData.
-    pub(in crate::renderer) frame_texture_keys: HashMap<(usize, usize), Arc<str>>,
+    pub(in crate::renderer) frame_texture_keys: HashMap<[usize; 3], Arc<str>>,
     /// Latched `r_picmip` for the authored fishing fish maps.
     pub(in crate::renderer) fish_picmip: u32,
 }

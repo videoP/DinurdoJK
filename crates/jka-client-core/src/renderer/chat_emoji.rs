@@ -105,7 +105,7 @@ impl Renderer {
                     self.ui_state.chat_emoji_atlas = (count > 0).then(|| Arc::new(result.atlas));
                     self.ui_chat_emoji_loaded = true;
                     self.rebuild_ui_bind_group();
-                    rverbose!(1, "TaystJK chat emotes: {count} loaded in one GPU atlas");
+                    rverbose!(1, "EternalJK chat emotes: {count} loaded in one GPU atlas");
                     return true;
                 }
                 Err(mpsc::TryRecvError::Empty) => return false,

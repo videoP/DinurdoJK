@@ -46,6 +46,40 @@ pub fn from_bsp(bsp: &Bsp) -> Vec<WaterVolume> {
         .collect()
 }
 
+/// Shortest side, in metres, of a body of water that counts as an ocean and not a pool or a pond.
+const OCEAN_SIDE_METRES: f32 = 40.0;
+
+/// The brushes of bodies of water large enough to be an ocean. Touching brushes form one body.
+pub fn ocean_brushes(brushes: &[WaterVolume]) -> Vec<WaterVolume> {
+    let touches = |a: &WaterVolume, b: &WaterVolume| (0..3)
+        .all(|axis| a.minimum[axis] <= b.maximum[axis] + 1.0 && b.minimum[axis] <= a.maximum[axis] + 1.0);
+    let mut out = Vec::new();
+    let mut taken = vec![false; brushes.len()];
+    for first in 0..brushes.len() {
+        if std::mem::replace(&mut taken[first], true) { continue; }
+        let mut body = vec![first];
+        let mut next = 0;
+        while let Some(&at) = body.get(next) {
+            next += 1;
+            for other in 0..brushes.len() {
+                if !taken[other] && touches(&brushes[at], &brushes[other]) {
+                    taken[other] = true;
+                    body.push(other);
+                }
+            }
+        }
+        let side = [0, 2].map(|axis| {
+            let low = body.iter().map(|&i| brushes[i].minimum[axis]).fold(f32::INFINITY, f32::min);
+            let high = body.iter().map(|&i| brushes[i].maximum[axis]).fold(f32::NEG_INFINITY, f32::max);
+            high - low
+        });
+        if side[0].min(side[1]) >= OCEAN_SIDE_METRES * super::OCEAN_UNITS_PER_METER {
+            out.extend(body.into_iter().map(|i| brushes[i]));
+        }
+    }
+    out
+}
+
 fn overlaps(triangle: super::MaskTriangle, minimum: [f32; 2], maximum: [f32; 2]) -> bool {
     let edges = [0, 1, 2].map(|i| {
         let a = triangle[i];
@@ -118,6 +152,16 @@ mod tests {
             256.0,
         )
         .remove(0)
+    }
+
+    #[test]
+    fn an_ocean_is_a_wide_body_of_touching_brushes() {
+        let brush = |x: [f32; 2], z: [f32; 2]| WaterVolume {
+            minimum: [x[0], -400.0, z[0]], maximum: [x[1], 0.0, z[1]], mask_slot: None };
+        // Two halves of a sea, a pool, and a long narrow canal.
+        let water = [brush([0.0, 1000.0], [0.0, 2000.0]), brush([1000.0, 2000.0], [0.0, 2000.0]),
+            brush([5000.0, 5400.0], [0.0, 400.0]), brush([9000.0, 9200.0], [0.0, 9000.0])];
+        assert_eq!(ocean_brushes(&water), water[..2]);
     }
 
     #[test]

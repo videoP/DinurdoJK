@@ -35,10 +35,12 @@ pub(crate) fn digest(text: &str) -> String {
         .replace(", scope_mode: ", ", image: 0, scope_mode: ")
         .replace(", cloud_quality: 4", "")
         .replace(", draw_slicks: false", "")
+        .replace(", seabed: 1.0", "")
         .replace(", marine_fish: 0.0", "")
         .replace(", marine_fish_shadows: true", "")
         .replace(", reef_shadows: true", "")
         .replace(", reflected_light: 1.0, reflected_light_reach: 20.0", "")
+        .replace(", caustics: 1.0, caustics_noise: false, sea_haze: false, tidewater_authored: ", ", tidewater_authored: ")
         // These fields were added after the frozen Debug layout. Project them
         // out for legacy fixtures; promoted defaults and live A/B setters are
         // checked by the headless runtime test. Ghoul2's intentional default
@@ -289,7 +291,7 @@ pub(crate) fn assert_snapshot(name: &str, actual: &str) {
                 let cvar_name = line.split_whitespace().next().unwrap_or_default();
                 if matches!(cvar_name, "cg_predictbackend" | "cg_snapmode" | "r_detailtexture"
                     | "r_cascadedshadows" | "r_entityshadowlight" | "r_entitysunlighting"
-                    | "r_sunoverride" | "r_voxelprobegi" | "cg_crosshairimage" | "r_jigglephysics") {
+                    | "r_sunoverride" | "r_voxelprobegi" | "cg_crosshairimage" | "r_jigglephysics" | "r_staticbspaostrength") {
                     return false; // No longer registered; previous behavior is intentionally gone.
                 }
                 name != "config-matrix.txt" || (cvar_name != "r_hdr" && crate::app::cvar_registry().find(cvar_name).is_some())
@@ -723,15 +725,6 @@ fn lake_promoted_defaults_match_console_resets_and_archive_without_overriding_sa
     assert_eq!(crate::app::cvar_registry().find("r_oceanType").unwrap().entry.default, "4");
     let fixture = Fixture::new();
     let path = fixture.0.join("lakes.cfg");
-    let mut from_console = defaults;
-    let mut context = config::cvars::VideoLoadState::default();
-    for def in crate::app::cvar_definitions().iter().filter(|d|
-        d.runtime.entry.name.starts_with("r_lake") && d.config.archive.is_some()) {
-        let cvar = crate::app::cvar_registry().find(def.runtime.entry.name).unwrap();
-        def.config.load_video.unwrap()(&mut from_console, cvar.entry.name, cvar.entry.default, &mut context);
-    }
-    assert_eq!(from_console.ocean_settings.lake, defaults.ocean_settings.lake,
-        "console resets and slider resets must select the same lake preset");
     config::save_video_settings(&path, defaults, &crate::keybinds::Bindings::default(),
         &config::ClientPresentationSettings::default(), &config::AudioSettings::default()).unwrap();
     let loaded = config::load_video_settings(&path);
@@ -741,8 +734,7 @@ fn lake_promoted_defaults_match_console_resets_and_archive_without_overriding_sa
     fs::write(&path, "seta r_oceanType \"1\"\nseta r_lakeShader \"0\"\nseta r_lakeAmplitude \"2\"\n").unwrap();
     let previous = config::load_video_settings(&path);
     assert_eq!(previous.ocean_settings.backend, 3, "the removed Godot ocean (1) keeps the default");
-    // A stale r_lakeShader line from older configs is ignored.
-    assert_eq!(previous.ocean_settings.lake.amplitude, 2.0);
+    // Stale lake lines from older configs are ignored.
     fs::write(&path, "seta r_oceanType \"2\"\nseta r_lakeSourceStyle \"0\"\nseta r_lakeSourceCubemapFade \"50\"\nseta r_blueWaterSSR \"0\"\n").unwrap();
     let migrated = config::load_video_settings(&path);
     assert!(migrated.ocean);

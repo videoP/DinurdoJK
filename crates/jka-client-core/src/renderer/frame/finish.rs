@@ -99,13 +99,11 @@ pub(super) fn eligible(
     rt: bool,
     reflection: PlanarReflectionMode,
     debug: PlanarReflectionDebugMode,
-    gpu_driven: bool,
 ) -> bool {
     mode != 0
         && !ocean
         && !optical
         && !rt
-        && !gpu_driven
         && reflection == PlanarReflectionMode::Off
         && debug == PlanarReflectionDebugMode::Off
 }
@@ -150,21 +148,19 @@ mod tests {
     fn split_finish_requires_the_conservative_raster_path() {
         let off = PlanarReflectionMode::Off;
         let debug = PlanarReflectionDebugMode::Off;
-        assert!(!eligible(0, false, false, false, off, debug, false));
-        assert!(eligible(1, false, false, false, off, debug, false));
-        assert!(eligible(2, false, false, false, off, debug, false));
-        assert!(!eligible(2, true, false, false, off, debug, false));
-        assert!(!eligible(2, false, true, false, off, debug, false));
-        assert!(!eligible(2, false, false, true, off, debug, false));
-        assert!(!eligible(2, false, false, false, off, debug, true));
+        assert!(!eligible(0, false, false, false, off, debug));
+        assert!(eligible(1, false, false, false, off, debug));
+        assert!(eligible(2, false, false, false, off, debug));
+        assert!(!eligible(2, true, false, false, off, debug));
+        assert!(!eligible(2, false, true, false, off, debug));
+        assert!(!eligible(2, false, false, true, off, debug));
         assert!(!eligible(
             2,
             false,
             false,
             false,
             PlanarReflectionMode::Environment,
-            debug,
-            false
+            debug
         ));
         assert!(!eligible(
             2,
@@ -172,8 +168,7 @@ mod tests {
             false,
             false,
             off,
-            PlanarReflectionDebugMode::BindingTest,
-            false
+            PlanarReflectionDebugMode::BindingTest
         ));
     }
 

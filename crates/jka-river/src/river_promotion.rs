@@ -13,6 +13,8 @@ pub struct Cell {
     pub bed: f32,
     pub velocity: [f32; 2],
     pub wet: bool,
+    /// Water is drawn here: every wet cell, and rock or bank the sheet runs on into.
+    pub covered: bool,
     /// Signed boundary exchange rate in units/s (positive inlet, negative outlet).
     pub exchange: f32,
     pub target: f32,

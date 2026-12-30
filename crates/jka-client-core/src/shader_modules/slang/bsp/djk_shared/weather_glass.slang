@@ -1,3 +1,8 @@
+#ifndef DJK_ENABLE_COMPACT_RAIN
+#define DJK_ENABLE_COMPACT_RAIN false
+#endif
+static const bool ENABLE_COMPACT_RAIN = DJK_ENABLE_COMPACT_RAIN;
+
 // World-space rain beads on BSP glass and optional opaque walls. Y is up.
 float pane_exposure(float3 world) {
     let uv = (world.xz - weather_surface.occlusion_uv.xy) * weather_surface.occlusion_uv.zw;

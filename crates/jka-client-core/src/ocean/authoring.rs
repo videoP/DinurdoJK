@@ -345,7 +345,7 @@ pub fn sailing_spawns(bsp: &jka_assets::bsp::Bsp) -> Vec<jka_movement::SailingSp
                 .and_then(|s| s.strip_prefix('*')).and_then(|s| s.parse::<usize>().ok())
                 .and_then(|i| bsp.models.get(i)).map(|m| (m.mins, m.maxs)),
         };
-        spawn.is_sailing_marker().then_some(spawn)
+        (spawn.is_sailing_marker() || spawn.is_waterspout_part()).then_some(spawn)
     }).collect()
 }
 

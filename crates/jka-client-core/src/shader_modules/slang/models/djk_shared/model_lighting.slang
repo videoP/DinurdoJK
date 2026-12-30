@@ -77,53 +77,13 @@ float model_cloud_gain(float3 world_position, float3 normal) {
 #endif
 }
 
-float2 model_water_stretch(float2 g, float min_length) {
-    return g * max(min_length / max(length(g), 1e-9), 1.0);
-}
-
-// The world's water_caustic_light (bsp water_caustics.slang) for models.
+// The world's water_caustic_light for models.
 float3 model_water_caustic_light(float3 world_position, float3 normal) {
 #if DJK_MODEL_GLASS
     return float3(0.0);
 #else
-    let dpdx = ddx(world_position);
-    let dpdy = ddy(world_position);
-    if (model_water.sun.w < 0.5) { return float3(0.0); }
-    let sun = model_water.sun.xyz;
-    let size = model_water.shape.xy;
-    let cell = (world_position.xz - model_water.field.xy) / model_water.field.z;
-    if (any(cell < float2(0.0)) || any(cell >= size)) { return float3(0.0); }
-    let level = model_water_field.Load(int3(int2(cell), 0)).y;
-    let above = world_position.y - level;
-    let travel = above / sun.y;
-    let reach = model_water.shape.z;
-    if (above <= 2.0 || above >= reach) { return float3(0.0); }
-    let facing = dot(normalize(normal), float3(sun.x, -sun.y, sun.z));
-    if (facing <= 0.0) { return float3(0.0); }
-    let slant = sun.xz / sun.y;
-    let water = world_position.xz + slant * above;
-    let water_cell = (water - model_water.field.xy) / model_water.field.z;
-    if (any(water_cell < float2(0.0)) || any(water_cell >= size)) { return float3(0.0); }
-    if (abs(model_water_field.Load(int3(int2(water_cell), 0)).x - level) > 4.0) { return float3(0.0); }
-    let metres = 1.0 / model_water.field.w;
-    let entry = water * metres;
-    let travel_m = travel * metres;
-    let depth = travel_m * 8.0;
-    let gdx = (dpdx.xz + slant * dpdx.y) * metres;
-    let gdy = (dpdy.xz + slant * dpdy.y) * metres;
-    let fine_level = log2(max(0.0093 * travel_m * (512.0 / 7.1), 1.0));
-    let fine_min = exp2(fine_level) / 512.0;
-    let t = model_water_fine.SampleGrad(model_water_sampler, entry / 7.1,
-        model_water_stretch(gdx / 7.1, fine_min), model_water_stretch(gdy / 7.1, fine_min));
-    let g = lerp(t.x, t.y, saturate((depth - 1.2) / 2.8));
-    let broad_min = exp2(1.5) / 256.0;
-    let b = model_water_broad.SampleGrad(model_water_sampler, entry / 33.3,
-        model_water_stretch(gdx / 33.3, broad_min), model_water_stretch(gdy / 33.3, broad_min));
-    let br = lerp(b.x, b.y, saturate(depth / 9.0));
-    var c = g * lerp(1.0, br, 0.6) * 1.125;
-    c = lerp(1.0, c, smoothstep(0.03, 0.5, depth));
-    let fade = 1.0 - smoothstep(reach * 0.55, reach, above);
-    return model_water.radiance.rgb * (c * facing * fade);
+    return waterCausticReflected(model_water, model_water_field, model_water_fine, model_water_broad,
+        model_water_sampler, world_position, normal, ddx(world_position), ddy(world_position));
 #endif
 }
 

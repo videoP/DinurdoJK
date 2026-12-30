@@ -1,5 +1,5 @@
 //! Tidewater's underwater view for the water that does not run Tidewater's simulation: the lakes and stock
-//! JKA water. One pass over the finished scene, plus the shimmer. Rivers have the same medium in
+//! JKA water. One pass over the finished scene, with the waterline, plus the shimmer. Rivers have the same medium in
 //! river_underwater.slang, the Tidewater ocean its full composite (`tidewater::post_effects`).
 use blue_water_gpu::scene_copy::{SceneCopy, SceneCopyPipelines};
 use bytemuck::{Pod, Zeroable};
@@ -21,6 +21,11 @@ struct Params {
     sun_even: [f32; 4],
     sky_even: [f32; 4],
     size: [f32; 4],
+    lamp_extinction: [f32; 4],
+    lens: [f32; 4],
+    line_sky: [f32; 4],
+    line_sun: [f32; 4],
+    lamps: super::DiveLampParams,
 }
 
 /// The shimmer's blurred copy is 1024x1024 unless that is larger than the
@@ -63,30 +68,21 @@ pub struct Medium {
 const BACKSCATTER: f32 = 0.035;
 const MULTIPLE_GAIN: f32 = 1.3;
 const FOUR_PI: f32 = 4.0 * std::f32::consts::PI;
-/// The composite's phase function square to the sun.
-const PHASE_SIDEWAYS: f32 = 0.0272;
-/// Lake light fades with depth at this share of the fog's rate: a fog distance of a few feet
-/// would otherwise leave a pond black at its own bed, unlike the same pond seen from above.
-const LAKE_DOWNWELLING: f32 = 0.1;
-
-/// The Source fog the lake surface draws from above (lake.slang `source_water_fog_mix`):
-/// 95% at the fog distance in the brightest channel, faster in the others.
-const FOG_BITS: f32 = 4.321928;
-fn lake_fog_rate(color: [f32; 3]) -> Vec3 {
-    let peak = color.iter().copied().fold(1e-4f32, f32::max);
-    Vec3::from_array(color.map(|c| 1.0 + 4.0 * (1.0 - (c / peak).clamp(0.0, 1.0))))
-}
-
-/// Distance (render units) where a lake hides everything: 99.8% fog.
-pub fn lake_cull_distance(lake: &super::LakeSettings) -> f32 {
-    const T: f32 = 8.965784 / FOG_BITS; // log2(1 / 0.002) / 4.32
-    T * (lake.opaque_depth * 0.3048 * super::OCEAN_UNITS_PER_METER).max(1.0)
-}
-
 impl Medium {
+    /// Perfectly clear water: the picture stays as it is.
+    pub const CLEAR: Self = Self {
+        extinction: Vec3::ZERO, downwelling: Vec3::ZERO, sun_lobe: Vec3::ZERO, sun_even: Vec3::ZERO, sky_even: Vec3::ZERO,
+    };
+
+    pub fn extinction(&self) -> Vec3 { self.extinction }
+
     /// Tidewater's own water colour, scattering and clarity.
     pub fn tidewater(settings: &super::OceanSettings, light: &Light) -> Self {
-        let (absorption, scattering) = super::tidewater::medium(settings);
+        Self::of(super::tidewater::medium(settings), light)
+    }
+
+    /// From absorption and scattering per metre (`tidewater::pool_medium`).
+    pub fn of((absorption, scattering): ([f32; 3], [f32; 3]), light: &Light) -> Self {
         let (absorption, scattering) = (Vec3::from_array(absorption), Vec3::from_array(scattering));
         let extinction = absorption + scattering;
         let back = scattering * BACKSCATTER;
@@ -101,29 +97,6 @@ impl Medium {
         }
     }
 
-    /// The lake's own color and fog distance, so endless water just under the surface shows exactly the color
-    /// the surface fades to from above. `body` is the light on that color (1 = as set).
-    pub fn lake(settings: &super::OceanSettings, lake: &super::LakeSettings, body: Vec3, light: &Light) -> Self {
-        let extinction = lake_fog_rate(lake.deep_color)
-            * (FOG_BITS * std::f32::consts::LN_2 / (lake.opaque_depth.max(0.01) * 0.3048));
-        // Tidewater's balance of scattering and absorption, equal in every channel to keep the hue.
-        let (absorption, scattering) = super::tidewater::medium(settings);
-        let albedo = ((0..3).map(|i| scattering[i] / (absorption[i] + scattering[i]).max(1e-6)).sum::<f32>() / 3.0)
-            .clamp(0.05, 0.95);
-        let back = albedo * BACKSCATTER;
-        let even = back * MULTIPLE_GAIN / (1.0 - albedo + back) / std::f32::consts::PI;
-        let sun = light.sun_share.clamp(0.0, 1.0);
-        let sky = albedo / FOUR_PI + even;
-        let gain = Vec3::from_array(lake.deep_color) * body * extinction
-            / (sun * (albedo * PHASE_SIDEWAYS + even) + sky);
-        Self {
-            extinction,
-            downwelling: extinction * LAKE_DOWNWELLING,
-            sun_lobe: gain * sun * albedo,
-            sun_even: gain * sun * even,
-            sky_even: gain * sky,
-        }
-    }
 }
 
 const CONTENTS_SOLID: i32 = 0x1;
@@ -157,14 +130,26 @@ pub fn surface_above(eye: f32, mut contents: impl FnMut(f32) -> i32) -> f32 {
 }
 
 /// What the camera is under this frame, when `WaterMedium` draws its view.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy)]
 pub struct CameraMedium {
     pub medium: Medium,
     pub to_sun: Vec3,
     /// Render-space height of the surface.
     pub surface: f32,
+    /// The light in the waterline's rim, while the lens can reach the surface. None: the whole view is under water.
+    pub waterline: Option<Light>,
     /// A promoted lake, whose scene copy the pass can use.
     pub lake: bool,
+    /// r_tidewaterDiveLamp, in map units; all zero where the water lights itself with it (Tidewater's receivers).
+    pub lamps: super::DiveLampParams,
+    /// What the water takes from the lamps' light, per metre. Not `medium`'s own in a river, which draws its
+    /// medium itself: there only the lamps are left to this pass.
+    pub lamp_extinction: Vec3,
+}
+
+impl CameraMedium {
+    /// Only the lamps to draw: the vanilla tint or a river's own medium is the view.
+    pub fn is_clear(&self) -> bool { self.medium == Medium::CLEAR }
 }
 
 pub struct View {
@@ -176,6 +161,22 @@ pub struct View {
     pub shimmer: f32,
     /// Eye distance (metres) of the full overlay; clear in its nearer half. 0 = everywhere.
     pub shimmer_distance: f32,
+}
+
+/// The waterline over the lens, in pixels: how far the first pixel's centre lies below it, and the change of that
+/// per pixel to the right and down. The near plane and the water are both flat, so it is a straight line.
+fn waterline(view_projection: Mat4, eye: Vec3, surface: f32, size: (u32, u32)) -> [f32; 4] {
+    // Around the eye: map coordinates are too large for the few units before the lens.
+    let inverse = (view_projection * Mat4::from_translation(eye)).inverse();
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    // Reversed depth: 1 is the near plane.
+    let below = |x: f32, y: f32| surface - eye.y - inverse.project_point3(Vec3::new(x / w * 2.0 - 1.0, 1.0 - y / h * 2.0, 1.0)).y;
+    let first = below(0.5, 0.5);
+    let step = [(below(w - 0.5, 0.5) - first) / (w - 1.0).max(1.0), (below(0.5, h - 0.5) - first) / (h - 1.0).max(1.0)];
+    let slope = step[0].hypot(step[1]);
+    // Looking straight up or down the lens is level too: all in one or the other.
+    if !slope.is_finite() || slope < 1e-7 { return [if first > 0.0 { 1e6 } else { -1e6 }, 0.0, 0.0, 0.0]; }
+    [first / slope, step[0] / slope, step[1] / slope, 0.0]
 }
 
 pub struct WaterMedium {
@@ -202,7 +203,10 @@ impl WaterMedium {
         use crate::slang_runtime::Stage;
         const BINDINGS: &[&[u32]] = &[&[0, 1, 2, 3, 4, 5, 6]];
         let compile = |entry: &str, stage| crate::renderer::prepare_slotted_slang_stage(device,
-            concat!("// DJK_ROW_MAJOR\n", include_str!("water_medium.slang")),
+            concat!("// DJK_ROW_MAJOR\n",
+                include_str!("../shader_modules/slang/tidewater/djk_shared/tw_dive_lamp.slang"),
+                include_str!("../shader_modules/slang/tidewater/djk_shared/tw_meniscus.slang"),
+                include_str!("water_medium.slang")),
             entry, stage, &Default::default(), BINDINGS, (1, 1, 1));
         let vertex = compile("vs_main", Stage::Vertex)?;
         let [medium, pot, shimmer] = ["medium_fragment", "pot_fragment", "shimmer_fragment"]
@@ -376,7 +380,14 @@ impl WaterMedium {
             sun_lobe: medium.sun_lobe.extend(view.shimmer_distance).to_array(),
             sun_even: medium.sun_even.extend(0.0).to_array(),
             sky_even: medium.sky_even.extend(0.0).to_array(),
-            size: [key.0 as f32, key.1 as f32, pot_size as f32, 0.0],
+            // An 8-bit target would clip what the lamps light.
+            size: [key.0 as f32, key.1 as f32, pot_size as f32,
+                f32::from(self.config.1 != wgpu::TextureFormat::Rgba16Float)],
+            lamp_extinction: water.lamp_extinction.extend(0.0).to_array(),
+            lens: if water.waterline.is_some() { waterline(view.view_projection, view.eye, water.surface, (key.0, key.1)) } else { [1e6, 0.0, 0.0, 0.0] },
+            line_sky: water.waterline.map_or(Vec3::ZERO, |light| light.sky).extend(0.0).to_array(),
+            line_sun: water.waterline.map_or(Vec3::ZERO, |light| light.sun).extend(0.0).to_array(),
+            lamps: water.lamps.in_metres(view.eye),
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let group = |pot: &wgpu::TextureView| {
@@ -453,27 +464,19 @@ impl WaterMedium {
 mod tests {
     use super::*;
 
-    fn light(sun_share: f32) -> Light {
-        Light { to_sun: Vec3::Y, sun: Vec3::splat(3.0) * sun_share, sky: Vec3::splat(0.3), sun_share }
-    }
-
     #[test]
-    fn endless_lake_water_shows_the_lakes_own_color() {
-        let settings = super::super::OceanSettings::default();
-        let lake = super::super::LakeSettings { deep_color: [0.02, 0.1, 0.05], ..Default::default() };
-        for share in [0.0, 0.4, 1.0] {
-            let m = Medium::lake(&settings, &lake, Vec3::ONE, &light(share));
-            let seen = (m.sun_lobe * PHASE_SIDEWAYS + m.sun_even + m.sky_even) / m.extinction;
-            assert!((seen - Vec3::from_array(lake.deep_color)).abs().max_element() < 1e-5, "{share}: {seen}");
-        }
-    }
-
-    #[test]
-    fn lake_fog_is_95_percent_at_the_fog_distance() {
-        let lake = super::super::LakeSettings::default();
-        let m = Medium::lake(&Default::default(), &lake, Vec3::ONE, &light(1.0));
-        let left = (-m.extinction.min_element() * lake.opaque_depth * 0.3048).exp();
-        assert!((left - 0.05).abs() < 1e-3, "{left}");
+    fn the_waterline_is_where_the_near_plane_crosses_the_surface() {
+        let eye = Vec3::new(8000.0, 500.0, -6000.0);
+        let projection = glam::camera::rh::proj::directx::perspective(1.2, 16.0 / 9.0, 60000.0, 4.0);
+        let look = |forward: Vec3| projection * glam::camera::rh::view::look_to_mat4(eye, forward, Vec3::Y);
+        let at = |line: [f32; 4], x: f32, y: f32| line[0] + line[1] * x + line[2] * y;
+        // Level view, eye on the surface: the line runs through the middle, the lower half is wet.
+        let line = waterline(look(Vec3::X), eye, eye.y, (1920, 1080));
+        assert!((at(line, 960.0, 539.5)).abs() < 0.5, "{line:?}");
+        assert!((at(line, 100.0, 1079.0) - 539.5).abs() < 1.0, "{line:?}");
+        // Far above or below, no pixel is on the other side.
+        assert!(at(waterline(look(Vec3::X), eye, eye.y - 20.0, (1920, 1080)), 960.0, 1079.0) < 0.0);
+        assert!(at(waterline(look(Vec3::X), eye, eye.y + 20.0, (1920, 1080)), 960.0, 0.0) > 0.0);
     }
 
     #[test]

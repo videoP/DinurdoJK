@@ -366,6 +366,8 @@ pub(in crate::renderer) fn create_targets(
     enable_authored_glow: bool,
     enable_dof: bool,
     enable_ssao: bool,
+    // 0 half width and height, 1 full.
+    ssao_resolution: u8,
     enable_ssr: bool,
     enable_resolved_depth: bool,
     enable_temporal: bool,
@@ -442,7 +444,10 @@ pub(in crate::renderer) fn create_targets(
     });
     let bloom = enable_bloom.then(|| create_bloom_pyramid(device, width, height));
     let dof = enable_dof.then(|| create_dof_target(device, width, height));
-    let ssao_history = enable_ssao.then(|| create_temporal_ssao_history(device, width, height));
+    let ssao_history = enable_ssao.then(|| {
+        let divisor = if ssao_resolution == 0 { 2 } else { 1 };
+        create_temporal_ssao_history(device, width.div_ceil(divisor), height.div_ceil(divisor))
+    });
     let ssr_history = enable_ssr.then(|| create_temporal_ssr_history(device, width, height));
     // Inactive effects still need valid sampled bindings, but no viewport-sized
     // storage. Rebuild at full size before enabling their render passes.
@@ -555,8 +560,10 @@ pub(in crate::renderer) fn create_targets(
         .as_ref()
         .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
     let previous_power_of_two = |value: u32| 1_u32 << (31 - value.max(1).leading_zeros());
-    let hiz_width = previous_power_of_two(width);
-    let hiz_height = previous_power_of_two(height);
+    // A quarter of that size: the base pass reads every depth pixel either way,
+    // and only boxes a few pixels wide would ever use a finer level.
+    let hiz_width = (previous_power_of_two(width) / 4).max(1);
+    let hiz_height = (previous_power_of_two(height) / 4).max(1);
     let hiz_mip_count = 32 - hiz_width.max(hiz_height).leading_zeros();
     let hiz_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("JKA Hi-Z depth pyramid"),

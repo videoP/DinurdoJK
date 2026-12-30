@@ -140,7 +140,7 @@ impl App {
 
         rows.section("Debris");
         rows.cvar_choice("Breakables",
-            "Server breakable and glass presentation. Legacy uses TaystJK trajectories and 6-second glass. Enhanced simulates fragments with Rapier for 15 seconds. Server destruction and collision are unchanged.",
+            "Server breakable and glass presentation. Legacy uses OpenJK trajectories and 6-second glass. Enhanced simulates fragments with Rapier for 15 seconds. Server destruction and collision are unchanged.",
             "r_breakables", &[("0", "Legacy"), ("1", "Enhanced")], if v.breakables_enhanced { "1" } else { "0" });
         rows.switch(act_n(physics_bool, u32::from(PHYS_DEBRIS)), "Physical debris",
             "Rigid-body fragments. Instead of purely ballistic particles for client-spawned fragments.",

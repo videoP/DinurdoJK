@@ -123,7 +123,7 @@ Vary vs(Input v) {
 struct ShadowVary {
     float4 clip : SV_Position;
     [[vk::location(0)]] float3 uv : TEXCOORD0;
-    [[vk::location(1)]] float3 at : TEXCOORD1; // stored height, coverage, stored height of the bed (decal.rs)
+    [[vk::location(1)]] float3 at : TEXCOORD1; // stored height, coverage, stored height of the bed (life_shadows.slang)
 };
 
 [shader("vertex")]

@@ -180,7 +180,7 @@ impl App {
         let ocean = &v.ocean_settings;
         rows.section("Water wake");
         rows.cvar_choice("Water wake",
-            "Player wakes on every water type. Off disables all player wakes, including the Fluid Ninja river and ocean wake. Legacy uses the animated JKA wake on unpromoted water and the shared Fluid Ninja wake on Ninja rivers and ocean. Enhanced applies lake ripple normals to vanilla water instead of the wake shader and enables promoted-water deformation (Godot, Hybrid and lakes). Enhanced also enables full-resolution lava and slime wakes. Ship wakes and ambient wave foam are unchanged.",
+            "Player wakes on every water type. Off disables all player wakes, including the Fluid Ninja river and ocean wake. Legacy uses the animated JKA wake on unpromoted water and the shared Fluid Ninja wake on lakes, Tidewater, Ninja rivers and Ninja ocean. Enhanced applies lake ripple normals to vanilla water instead of the wake shader and enables promoted-water deformation (Godot, Hybrid and lakes). Enhanced also enables full-resolution lava and slime wakes. Ship wakes and ambient wave foam are unchanged.",
             "cg_waterwake", &[("0", "Off"), ("1", "Legacy"), ("2", "Enhanced")], &v.water_wake.to_string());
         if v.water_wake == 0 {
             return;
@@ -189,6 +189,12 @@ impl App {
             "Ripples from shots and explosions. Bullets and explosions disturb water and lava through the player wake (japro sailing route). 1 = japro's strengths, 0 off. Needs Water wake on; lava and slime require Enhanced.",
             "cg_waterImpactStrength", v.water_impact_strength, 0.0, 4.0, 0.05);
         rows.display_last(&format!("{:.2}x", v.water_impact_strength));
+        if jka_ninja::INCLUDED {
+            rows.slider(act(|app, value| if let Value::Number(n) = value { app.edit_shared_ocean(|o| o.tidewater.ninja_wake_height = n) }),
+                "Wake height", "How far the Fluid Ninja wake raises the Tidewater ocean's surface. 1 is Fluid Ninja's own strength; 0 keeps the surface flat, with ripples and foam only. Lakes and rivers draw ripples and foam without it.",
+                "r_tidewaterNinjaWakeHeight", ocean.tidewater.ninja_wake_height, 0.0, 10.0, 0.25);
+            rows.set_default(Some(Value::Number(crate::ocean::OceanSettings::default().tidewater.ninja_wake_height)));
+        }
         if v.water_wake != 2 {
             return;
         }
@@ -222,7 +228,7 @@ impl App {
         let game = &self.audio.game;
         rows.section("Blood & gore");
         rows.cvar_choice("Blood effects",
-            "Blood, pools, gore and gibs. Blood: animated Ninja blood, surface pools, SkinGore and a skull/brain gib. Blood + gibs: full TaystJK gib models with Ninja blood droplets/marks instead of the legacy trail and marks. SkinGore requires GPU Ghoul2 skinning; gibs need the gib MD3 assets. Dynamic gibs use the actual player model. Physical debris and detached-limb limits are under Physics.",
+            "Blood, pools, gore and gibs. Blood: animated Ninja blood, surface pools, SkinGore and a skull/brain gib. Blood + gibs: full jaPRO gib models with Ninja blood droplets/marks instead of the legacy trail and marks. SkinGore requires GPU Ghoul2 skinning; gibs need the gib MD3 assets. Dynamic gibs use the actual player model. Physical debris and detached-limb limits are under Physics.",
             "cg_blood", &[("0", "Off"), ("1", "Blood"), ("2", "Blood + gibs"), ("3", "Dynamic gibs")], &game.blood.to_string());
         rows.choice(act(|app, value| if let Value::Index(k) = value {
                 app.video.dismemberment = k.min(2) as u8;

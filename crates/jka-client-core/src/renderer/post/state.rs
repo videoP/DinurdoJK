@@ -246,10 +246,13 @@ impl Renderer {
     /// Whether BSP global fog must read the linear-depth prepass and its per-surface
     /// fog bit instead of the scene depth (`SceneDepthFog`): something writes scene
     /// depth without taking the fog, or the depth is too coarse (16-bit iGPU test).
+    /// The lakes and Tidewater do write depth, but the fog then reads their opaque
+    /// copy from before the surface (`fog_reads_water_copy` in frame/draw.rs). Hybrid's
+    /// copy can leave out rows, so it keeps the prepass.
     pub(in crate::renderer) fn legacy_fog_needs_prepass(&self) -> bool {
         self.weather.fog.legacy_global_fog_active()
             && (self.scene_depth_fog.failed()
-                || self.ocean_in_world()
+                || (self.ocean_in_world() && !matches!(self.ocean_settings.backend, 3 | 4))
                 || !self.live_rivers.is_empty()
                 || crate::renderer::depth_format() != wgpu::TextureFormat::Depth32Float
                 || self.world.as_ref().is_some_and(|world| !world.global_fog_covers_depth))
@@ -422,7 +425,8 @@ impl Renderer {
                     self.tone_mapping_strength
                 },
                 bloom: if self.glow_mode.enabled() { 1.0 } else { 0.0 },
-                ssao: if self.ssao_enabled { 1.0 } else { 0.0 },
+                // 2: half resolution, which the shader upsamples.
+                ssao: if !self.ssao_enabled { 0.0 } else if self.ao_half_res { 2.0 } else { 1.0 },
             },
             aa: PostAaSettings {
                 fxaa: if self.fxaa_enabled { 1.0 } else { 0.0 },
@@ -432,10 +436,14 @@ impl Renderer {
             },
             taa_params: [
                 if self.gameplay_scene_format() == wgpu::TextureFormat::Rgba16Float { 1.0 } else { 0.0 },
-                if self.reflection_debug_enabled {
-                    1.0
-                } else {
-                    0.0
+                // 1 reflection debug, 2 raw realtime AO, 3 that times the AO already in the scene, 4 only the latter.
+                match crate::renderer::ao_fields::ao_debug() {
+                    _ if self.reflection_debug_enabled => 1.0,
+                    crate::renderer::ao_fields::AoDebugView::Occlusion if self.ssao_enabled => 2.0,
+                    crate::renderer::ao_fields::AoDebugView::Combined if self.ssao_enabled => 3.0,
+                    crate::renderer::ao_fields::AoDebugView::Occlusion | crate::renderer::ao_fields::AoDebugView::Combined
+                        if self.world.is_some() && !self.asset_preview_mode => 4.0,
+                    _ => 0.0,
                 },
                 self.reflection_quality.shader_value() as f32,
                 legacy_fog_scale,
@@ -533,7 +541,9 @@ impl Renderer {
                 if self.weather.rain.enabled && !self.weather.rain.fast_post { 1.0 } else { 0.0 },
                 self.weather.rain.intensity.shader_value(),
                 0.0,
-                if self.weather.rain.fast_post {
+                // Only SSR needs screen-space coverage. Otherwise the receiving
+                // material finishes its own film, even after linear depth stops.
+                if self.weather.rain.fast_post || !self.ssr_enabled {
                     0.0
                 } else {
                     self.weather.rain.puddle_amount
@@ -643,10 +653,12 @@ impl Renderer {
                 self.targets.render_size.0 as f32,
                 self.targets.render_size.1 as f32,
                 if self.ssao_history_valid { 1.0 } else { 0.0 },
-                0.0,
+                // The noise pattern repeats after 64 frames.
+                (self.ssao_frame_index & 63) as f32,
             ],
             camera_pos_time,
-            previous_camera_pos: [previous_camera.x, previous_camera.y, previous_camera.z, 0.0],
+            previous_camera_pos: [previous_camera.x, previous_camera.y, previous_camera.z,
+                if self.ao_half_res { 1.0 } else { 0.0 }],
             view_proj: view_proj.to_cols_array_2d(),
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
             prev_view_proj: previous_view_proj.to_cols_array_2d(),

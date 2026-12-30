@@ -69,6 +69,13 @@ fn water_exposure(exposure: f32, engine_share: f32) -> f32 {
     exposure / (1.0 + (exposure - 1.0) * engine_share)
 }
 
+/// A bake's environment source and seen panorama, with the read that undoes their store.
+pub(in crate::renderer) struct Source<'a> {
+    pub environment: &'a wgpu::TextureView,
+    pub seen: &'a wgpu::TextureView,
+    pub read: f32,
+}
+
 pub(in crate::renderer) struct PonlaiRelight {
     map: EnvironmentMap,
     prefilter: EnvironmentPrefilter,
@@ -76,7 +83,7 @@ pub(in crate::renderer) struct PonlaiRelight {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
-    /// The seen panorama filtered the same way (r_tidewaterPonlaiSea): the sky upstream's sea
+    /// The seen panorama filtered the same way (r_tidewaterPonlaiReflection): the sky upstream's sea
     /// reflects (Water.ts `sky.sample`, Sky.ts `equirect`), with the fog layer the land's lacks.
     sea_map: EnvironmentMap,
     sea_prefilter: EnvironmentPrefilter,
@@ -92,8 +99,11 @@ pub(in crate::renderer) struct PonlaiRelight {
     water_engine_share: f32,
     /// Upstream's `shared.skyLift` for the installed look (Ponlai sea reflection band).
     water_sky_lift: f32,
-    /// The installed cube's sea haze volumes and their composite's parameters (r_tidewaterPonlaiSea).
+    /// The installed cube's sea haze volumes and their composite's parameters (r_tidewaterPonlaiHaze).
     sea_haze: Option<(wgpu::TextureView, [f32; SEA_HAZE_PARAMS])>,
+    /// The cube `sea_haze` is from, and whether the light is the live sky's (live.rs), not a cube's.
+    haze_of: Option<CaptureKey>,
+    live: bool,
     /// Names the installed cube for the relight caches; never 0 (0 = nothing filtered yet).
     key: u64,
 }
@@ -131,13 +141,29 @@ impl PonlaiRelight {
         let sea_params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("Ponlai sea source"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         Ok(Self { map, prefilter, pipeline, layout, sampler, params, sea_map, sea_prefilter, sea_params, installed: None,
             light: CelestialLight { direction: Vec3::Y, color: Vec3::ONE, intensity: 0.0, night: false },
-            water_light: CelestialLight { direction: Vec3::Y, color: Vec3::ONE, intensity: 0.0, night: false }, water_engine_share: 0.0, water_sky_lift: 1.0, sea_haze: None, key: 0 })
+            water_light: CelestialLight { direction: Vec3::Y, color: Vec3::ONE, intensity: 0.0, night: false }, water_engine_share: 0.0, water_sky_lift: 1.0, sea_haze: None, haze_of: None, live: false, key: 0 })
     }
 
     fn ready(&self) -> bool { self.installed.is_some() }
 
-    /// The cube's environment source into level 0, the prefilter over the rest, and the key light.
+    /// The displayed cube's light. Its key names it until another cube's or a live sky's replaces it.
     fn install(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cube: &Cube, look: &FrozenLook, lighting_key: &CaptureKey) {
+        self.fill(device, queue, Source { environment: &cube.environment, seen: &cube.seen, read: cube.environment_read }, look);
+        self.set_sea_haze(cube, look);
+        let k = lighting_key;
+        self.key = hash_config(&(k.scene_digest, k.size, k.pre_exposure_bits, k.eye_bits, self.map.generation)).max(1);
+        self.installed = Some(lighting_key.clone());
+        self.live = false;
+        rverbose!(1, "[PONLAI ENV] installed generation={} read={:.6} key_intensity={:.3}", self.map.generation, cube.environment_read, self.light.intensity);
+    }
+
+    fn set_sea_haze(&mut self, cube: &Cube, look: &FrozenLook) {
+        self.sea_haze = look.sea_haze.as_ref().map(|h| (cube.haze.clone(), sea_haze_params(h)));
+        self.haze_of = Some(cube.key.clone());
+    }
+
+    /// The source into level 0, the prefilter over the rest, and the key light.
+    fn fill(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, source: Source<'_>, look: &FrozenLook) {
         let face = self.map.layout.face_size;
         let sea_face = self.sea_map.layout.face_size;
         let mut params = [0u8; 16];
@@ -146,7 +172,7 @@ impl PonlaiRelight {
         // water and relight readers use 6.6 at reference daylight (255 Q3 units).
         // Undo the panorama's storage exposure, then convert once at the adapter.
         let scale = crate::blue_water_environment::Settings::SUN_REFERENCE_INTENSITY / (11.0 / 16.0);
-        let read = cube.environment_read * scale;
+        let read = source.read * scale;
         let airglow = look.engine.map_or(0.0, |v| (v.night_sky * look.night_visibility) as f32);
         // Upstream scatters its sky from a physically scaled moon (~2.5e-6 of the sun) and
         // only its display exposure makes that visible. The map's moonlight is the engine's
@@ -172,8 +198,8 @@ impl PonlaiRelight {
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(storage) },
             wgpu::BindGroupEntry { binding: 3, resource: params.as_entire_binding() },
         ]});
-        let group = source_group("Ponlai relight source", &cube.environment, &storage, &self.params);
-        let sea_group = source_group("Ponlai sea source", &cube.seen, &sea_storage, &self.sea_params);
+        let group = source_group("Ponlai relight source", source.environment, &storage, &self.params);
+        let sea_group = source_group("Ponlai sea source", source.seen, &sea_storage, &self.sea_params);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("Ponlai relight environment") });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("Ponlai relight environment"), timestamp_writes: None });
@@ -222,7 +248,6 @@ impl PonlaiRelight {
         self.water_engine_share = if engine_key && self.light.intensity > 0.0 { 1.0 }
             else if night_fill > 0.0 { look.night_visibility.clamp(0.0, 1.0) as f32 } else { 0.0 };
         self.water_sky_lift = look.sky_lift as f32;
-        self.sea_haze = look.sea_haze.as_ref().map(|h| (cube.haze.clone(), sea_haze_params(h)));
         let uniforms = EnvironmentUniforms::new(&self.map.layout, self.map.generation, &self.light,
             v(look.sun_dir), v(look.moon_dir), look.moon_phase as f32);
         queue.write_buffer(&self.map.uniforms, 0, bytemuck::bytes_of(&uniforms));
@@ -230,10 +255,6 @@ impl PonlaiRelight {
             v(look.sun_dir), v(look.moon_dir), look.moon_phase as f32);
         queue.write_buffer(&self.sea_map.uniforms, 0, bytemuck::bytes_of(&sea_uniforms));
         queue.submit([encoder.finish()]);
-        let k = lighting_key;
-        self.key = hash_config(&(k.scene_digest, k.size, k.pre_exposure_bits, k.eye_bits, self.map.generation)).max(1);
-        self.installed = Some(lighting_key.clone());
-        rverbose!(1, "[PONLAI ENV] installed generation={} read={:.6} night_fill={:.3} key_intensity={:.3}", self.map.generation, read, night_fill, self.light.intensity);
     }
 }
 
@@ -247,12 +268,19 @@ pub(in crate::renderer) struct Slot {
 
 impl Slot {
     pub(in crate::renderer) fn clear_installed(&mut self) {
-        if let Some(relight) = self.relight.as_mut() { relight.installed = None; relight.key = 0; }
+        if let Some(relight) = self.relight.as_mut() { relight.installed = None; relight.key = 0; relight.live = false; }
+    }
+    /// The live sky's bake lights the map in place of the shown cube, until a cube is installed again.
+    pub(in crate::renderer) fn install_live(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, source: Source<'_>, look: &FrozenLook) {
+        let Some(relight) = self.relight.as_mut().filter(|r| r.ready()) else { return; };
+        relight.fill(device, queue, source, look);
+        relight.key = hash_config(&("live", relight.map.generation)).max(1);
+        relight.live = true;
     }
     fn ready(&self) -> Option<&PonlaiRelight> { self.relight.as_ref().filter(|r| r.ready()) }
     /// The filtered environment, borrowing this field alone (for callers holding other fields).
     pub(in crate::renderer) fn environment(&self) -> Option<&EnvironmentMap> { self.ready().map(|r| &r.map) }
-    /// The seen panorama's environment (r_tidewaterPonlaiSea), borrowing this field alone.
+    /// The seen panorama's environment (r_tidewaterPonlaiReflection), borrowing this field alone.
     pub(in crate::renderer) fn sea_environment(&self) -> Option<&EnvironmentMap> { self.ready().map(|r| &r.sea_map) }
     /// Its key light, likewise.
     pub(in crate::renderer) fn light(&self) -> Option<CelestialLight> { self.ready().map(|r| r.light) }
@@ -262,7 +290,7 @@ impl Slot {
     pub(in crate::renderer) fn water_exposure(&self, exposure: f32) -> f32 {
         water_exposure(exposure, self.ready().map_or(0.0, |r| r.water_engine_share))
     }
-    /// The installed cube's sea haze volumes and parameters (r_tidewaterPonlaiSea).
+    /// The installed cube's sea haze volumes and parameters (r_tidewaterPonlaiHaze).
     pub(in crate::renderer) fn sea_haze(&self) -> Option<&(wgpu::TextureView, [f32; SEA_HAZE_PARAMS])> { self.ready().and_then(|r| r.sea_haze.as_ref()) }
     /// Upstream's low-sun sky lift for the installed look (1 for none).
     pub(in crate::renderer) fn water_sky_lift(&self) -> f32 { self.ready().map_or(1.0, |r| r.water_sky_lift) }
@@ -272,7 +300,7 @@ impl Renderer {
     /// After the Ponlai host's tick: keep the relight environment on the displayed cube. Encodes
     /// only when the displayed cube changes.
     pub(in crate::renderer) fn tick_ponlai_relight(&mut self) {
-        if self.sky_backend != 2 { return; }
+        if self.sky_backend != 2 && !self.tornado_under_ponlai_clouds() { return; }
         let slot = &mut self.ponlai_relight;
         if slot.relight.is_none() {
             if slot.failed { return; }
@@ -297,10 +325,15 @@ impl Renderer {
         let (Some(display), Some(host)) = (self.ponlai_cached_sky.as_ref(), self.ponlai_host.as_ref()) else { return; };
         let (Some(cube), Some(look)) = (display.cube(), host.displayed_look(display)) else { return; };
         let Some(relight) = self.ponlai_relight.relight.as_mut() else { return; };
+        // The live sky's bakes light the map (`install_live`); the sea's haze is the last captured cube's.
+        if display.live() && relight.ready() {
+            if relight.haze_of.as_ref() != Some(&cube.key) { relight.set_sea_haze(cube, look); }
+            return;
+        }
         // Motion-only cloud captures must not restart the cached BSP lightmap
         // compositor. Freeze the lighting snapshot until actual settings change.
         let lighting_key=display.lighting_key().unwrap_or(&cube.key);
-        if relight.installed.as_ref() != Some(lighting_key) {
+        if relight.live || relight.installed.as_ref() != Some(lighting_key) {
             relight.install(&self.device, &self.queue, cube, look, lighting_key);
         }
     }

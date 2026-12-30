@@ -25,6 +25,7 @@ pub mod geometry;
 pub mod hmm;
 pub mod lighting;
 pub mod glow_estimate;
+pub mod ground_debris;
 pub mod memory;
 pub mod lightmaps;
 use lightmaps::{overbright_rgb, shift_lightmap_rgba};
@@ -32,6 +33,7 @@ pub mod material_batches;
 pub mod prepare;
 pub mod river_promotion;
 pub mod reflections;
+pub mod seabed;
 pub mod shader_remap;
 pub mod source;
 pub mod source_map;
@@ -116,7 +118,7 @@ use reflections::{
 };
 #[cfg(test)]
 use source::render_sun;
-use source::{authored_sky_light, authored_surface_emission, authored_sun, map_asset_name, validate_map_name};
+use source::{authored_sky_light, authored_sun, map_asset_name, validate_map_name};
 pub use source_map::brushes::reconstruct_brush;
 use source_map::brushes::{
     face_uv, is_utility_shader, map_chunk_key, map_vec, reconstruct_source_brushes,
@@ -446,6 +448,8 @@ pub struct DrawBatch {
     /// Alpha or `$lightmap` stage over an opaque base that takes weather snow: it fades
     /// where snow lies. On the opaque base itself: a `$lightmap` stage follows.
     pub weather_ground_overlay: bool,
+    /// Some of this shader's ground lies on the bed of the map's ocean (`scene::seabed`): r_seabed can paint it.
+    pub seabed: bool,
     /// First and only pass of an explicitly authored Glass material.
     pub glass_primary: bool,
     pub glass_tint: [f32; 3],
@@ -463,11 +467,10 @@ pub struct DrawBatch {
     /// world sky gain without changing their authored RGB/alpha generators.
     /// Computed from stage order once during material preparation, not per frame.
     pub baked_sky_overlay: bool,
-    /// `sort additive` shader whose first stage is a depth-writing cutout
-    /// (underwater seaweed and fish). The late sort keeps its stages behind the
-    /// water, but when the ocean optics run they must be part of the scene the
-    /// capture absorbs and refracts.
-    pub late_depth_seed: bool,
+    /// The material's first stage is a depth-writing solid or cutout, whatever its
+    /// sort or surfaceparms. Its stages may be deferred, but when the ocean optics
+    /// run they must be part of the scene the water copies, absorbs and refracts.
+    pub depth_seed: bool,
     /// Explicit TaystJK shader sort at/after SS_SEE_THROUGH (including
     /// `sort additive`). The complete stage chain, even an alpha-tested
     /// depth-writing base, must be presented in the late-sorted world queue.
@@ -602,6 +605,8 @@ pub struct DrawBatch {
     /// brush behind it). It is never promoted, and is hidden while it lies over
     /// a promoted ocean, which supplies its own surf and foam.
     pub water_overlay: bool,
+    /// Owned by a promoted river (`r_riverPromotion 1`), so no ocean pool takes it.
+    pub river_promoted: bool,
     pub authored_ocean: Option<usize>,
     /// A `tcGen environment` stage whose source geometry is sufficiently planar
     /// to be promoted to the exact planar-reflection path when requested.
@@ -690,6 +695,35 @@ pub struct PreparedPortalDrawPlan {
     pub packed_index_count: usize,
     pub reused_variant_hits: usize,
     pub reused_plan_hits: usize,
+}
+
+/// Member lists of a plan's recipes and of its geometries.
+pub struct PortalPlanMembers {
+    pub variants: Vec<Vec<usize>>,
+    pub geometries: Vec<Vec<usize>>,
+}
+
+impl PreparedPortalDrawPlan {
+    pub fn clone_members(&self) -> PortalPlanMembers {
+        PortalPlanMembers {
+            variants: self.variants.iter().map(|variant| variant.members.clone()).collect(),
+            geometries: self.geometries.iter().map(|geometry| geometry.members.clone()).collect(),
+        }
+    }
+
+    /// Move the member lists out; every count and index stays valid.
+    pub fn take_members(&mut self) -> PortalPlanMembers {
+        PortalPlanMembers {
+            variants: self.variants.iter_mut().map(|variant| std::mem::take(&mut variant.members)).collect(),
+            geometries: self.geometries.iter_mut().map(|geometry| std::mem::take(&mut geometry.members)).collect(),
+        }
+    }
+
+    /// FULL batch a recipe takes its material, pipeline and bind state from.
+    /// `static_pieces`: FULL batches ahead of the inline models.
+    pub fn recipe_piece(&self, recipe: &PreparedPortalMergedVariant, static_pieces: usize) -> usize {
+        if recipe.representative < self.piece_count.min(static_pieces) { recipe.representative } else { 0 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1418,6 +1452,8 @@ pub struct ClassicEntityLightGrid {
     relit: Option<RelitEntityLightGrid>,
     /// How much of each cell's light is daylight, once traced (weather_light_sky.rs).
     daylight: Option<Arc<Vec<u8>>>,
+    /// Where q3map2 could light a probe, for that trace.
+    pub open_space: Option<Arc<jka_assets::bsp::OpenSpace>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1433,18 +1469,55 @@ impl StaticLightGrid {
     pub fn estimate_entity_sun(&mut self, direction: [f32; 3], color: [f32; 3]) {
         self.classic_entity_grid.estimate_sun_weights(direction, color);
         let [bx, by, bz] = self.bounds.map(|v| v as usize);
-        for z in 0..bz { for y in 0..by { for x in 0..bx {
-            let cell = self.classic_entity_grid.cells[x + bx * (y + by * z)];
-            for axis in 0..3 { for negative in 0..2 {
-                let at = 4 * (x + bx * ((y + negative * by) + 2 * by * (z + axis * bz)));
+        if bx == 0 || by == 0 || bz == 0 { return; }
+        use rayon::prelude::*;
+        let cells = &self.classic_entity_grid.cells;
+        let intensity = self.irradiance_intensity;
+        // Atlas rows: +/- halves along y, the three axes along z.
+        self.irradiance_volume_rgba.par_chunks_exact_mut(4 * bx).take(6 * by * bz).enumerate().for_each(|(row, texels)| {
+            let (tile_y, tile_z) = (row % (2 * by), row / (2 * by));
+            let (y, negative) = (tile_y % by, tile_y / by);
+            let (z, axis) = (tile_z % bz, tile_z / bz);
+            for (x, texel) in texels.chunks_exact_mut(4).enumerate() {
+                let cell = cells[x + bx * (y + by * z)];
                 let facing = (cell.direction[axis] * if negative == 0 { 1.0 } else { -1.0 }).max(0.0);
                 let sun = jka_render_core::light::light_luminance(cell.directed) * cell.sun_weight * facing;
-                let rgb = std::array::from_fn(|c| f32::from(self.irradiance_volume_rgba[at + c]) * self.irradiance_intensity);
+                let rgb = std::array::from_fn(|c| f32::from(texel[c]) * intensity);
                 let total = jka_render_core::light::light_luminance(rgb);
                 let fraction = if cell.valid && total > 1e-4 { (sun / total).clamp(0.0, 1.0) } else { 0.0 };
-                self.irradiance_volume_rgba[at + 3] = (fraction * 255.0).round() as u8;
-            }}
-        }}}
+                texel[3] = (fraction * 255.0).round() as u8;
+            }
+        });
+    }
+
+    /// The baked light at `origin` (JKA), unclamped: its total in light units, and the renderer-space direction it
+    /// comes from times its directional share (0..1). None where every probe around is unusable.
+    pub fn probe(&self, origin: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+        let grid = &self.classic_entity_grid;
+        let bounds = grid.bounds.map(|v| v.max(1) as i32);
+        let at: [f32; 3] = std::array::from_fn(|axis| (origin[axis] - grid.origin[axis]) / grid.size[axis]);
+        let (mut rgb, mut toward, mut total) = ([0.0_f32; 3], [0.0_f32; 3], 0.0);
+        for corner in 0..8 {
+            let mut weight = 1.0;
+            let cell: [i32; 3] = std::array::from_fn(|axis| {
+                let (low, step) = (at[axis].floor(), corner >> axis & 1);
+                let part = at[axis] - low;
+                weight *= if step == 1 { part } else { 1.0 - part };
+                (low as i32).saturating_add(step).clamp(0, bounds[axis] - 1)
+            });
+            let index = (cell[0] + bounds[0] * (cell[1] + bounds[1] * cell[2])) as usize;
+            let Some(cell) = grid.cells.get(index).filter(|cell| cell.valid) else { continue; };
+            let directed = weight * jka_render_core::light::light_luminance(cell.directed);
+            for c in 0..3 {
+                rgb[c] += weight * (cell.ambient[c] + cell.directed[c]);
+                toward[c] += directed * cell.direction[c];
+            }
+            total += weight;
+        }
+        (total > 1e-4).then(|| {
+            let light = jka_render_core::light::light_luminance(rgb).max(1e-4);
+            (rgb.map(|v| v / total), toward.map(|v| v / light))
+        })
     }
 
     pub fn into_classic_entity_grid(self) -> ClassicEntityLightGrid {
@@ -1604,14 +1677,17 @@ impl ClassicEntityLightGrid {
             .sqrt()
             .max(1e-6);
         let sun_chroma = sun_color.map(|v| v.max(0.0) / sun_chroma_len);
-        for cell in Arc::make_mut(&mut self.cells) {
+        use rayon::prelude::*;
+        // The prepared map still holds these cells, so write a new set at once.
+        self.cells = Arc::new(self.cells.par_iter().with_min_len(1024).map(|&cell| {
+            let mut cell = cell;
             cell.sun_weight = 0.0;
             if !cell.valid {
-                continue;
+                return cell;
             }
             let directed_len = cell.directed.iter().map(|v| v * v).sum::<f32>().sqrt();
             if directed_len < 1.0 {
-                continue;
+                return cell;
             }
             let alignment: f32 = (0..3)
                 .map(|axis| cell.direction[axis] * toward_sun[axis])
@@ -1621,7 +1697,8 @@ impl ClassicEntityLightGrid {
                 .sum();
             cell.sun_weight =
                 smoothstep_range(0.6, 0.95, alignment) * smoothstep_range(0.85, 0.98, chroma);
-        }
+            cell
+        }).collect());
         self.map_toward_sun = Some(toward_sun);
     }
 
@@ -1966,8 +2043,10 @@ impl PreparedRemapPlan {
         self.apply_remap_diagnostics(&mut map.material_debug);
         map.river_plans = Arc::default();
         map.river_promotion_mode = 0;
+        map.river_debug = Arc::default();
         map.batches = self.batches;
         map.pvs_batches = self.pvs_batches;
+        map.release_river_water();
         map.inline_batches = self.inline_batches;
         map.inline_models = self.inline_models;
         map.portal_draw_plan = self.portal_draw_plan;
@@ -2046,6 +2125,8 @@ pub struct LampQuad {
 pub struct PreparedMap {
     pub river_plans: Arc<Vec<jka_river::river_promotion::Plan>>,
     pub river_promotion_mode: u8,
+    /// What river promotion decided, for `r_riverPromotionDebug`.
+    pub river_debug: Arc<Vec<river_promotion::debug::BodyDebug>>,
     pub patch_draws: Vec<PreparedPatchDraw>,
     pub inline_patch_draws: Vec<PreparedPatchDraw>,
     /// Background static coastal geometry; never waited on by map loading or rendering.
@@ -2173,6 +2254,8 @@ pub struct PreparedMap {
     pub grass_patches: Arc<Vec<GrassPatch>>,
     /// Plants the other types when the style changes. None without grass.
     pub grass_planting: Option<Arc<GrassPlanting>>,
+    /// Loose ground for the wind debris (`r_windVisuals`). None without any.
+    pub ground_debris: Option<Arc<ground_debris::GroundDebris>>,
     /// Compact local BSP fog parameters indexed by the per-blade fog slot.
     /// Slot 0 is always none; slots 1..=255 are map-local brush fogs only.
     pub grass_local_fogs: Vec<[f32; 4]>,

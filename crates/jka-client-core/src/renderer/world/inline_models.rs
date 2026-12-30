@@ -94,6 +94,7 @@ impl Renderer {
         let WorldGpu {
             inline_models,
             inline_transform,
+            inline_pose_revision,
             coarse_batches,
             full_batches,
             auto4_batches,
@@ -152,6 +153,8 @@ impl Renderer {
                 continue;
             }
             model.pvs_bounds_dirty = true;
+            *inline_pose_revision += 1;
+            model.pose_revision = *inline_pose_revision;
             let was_hidden = matches!(model.uploaded, Some(None));
             model.uploaded = Some(target);
             glass_poses_changed |= model.rt_mask_sources.iter().any(|source| source.material.glass);

@@ -36,6 +36,7 @@ const ESTIMATED: &[(&str, CostLevel)] = &[
     ("r_reflectionQuality", High),
     ("r_hmm", High),
     ("r_reef", High),
+    ("r_seabed", Medium),
     ("r_ninjaFirePromote", High),
     ("r_ninjaSmokePromote", High),
     ("Anti-aliasing", Medium),
@@ -51,7 +52,7 @@ const ESTIMATED: &[(&str, CostLevel)] = &[
     ("r_dofQuality", Medium),
     ("r_lavaPromotion", Medium),
     ("r_slimePromotion", Medium),
-    ("r_hybridSSR", Medium),
+    ("r_waterReflections", Medium),
     ("r_underwaterReflections", Medium),
     ("r_tidewaterFrozen", Medium),
     ("r_snowGround", Medium),
@@ -76,6 +77,7 @@ const ESTIMATED: &[(&str, CostLevel)] = &[
     ("r_waterReflectedLight", Low),
     ("r_marineFish", Low),
     ("r_foliageWind", Low),
+    ("r_windVisuals", Low),
 ];
 
 pub(super) fn gpu_cost(label: &str, cvar: &str) -> Option<Cost> {
@@ -101,7 +103,7 @@ pub(super) fn pending_reload(key: &str) -> Reload {
     match key {
         "picmip" | "texture_compression" | "patch_subdivisions" | "hmm" | "gen_normal_maps" | "float_lightmap"
         | "glass_promotion" | "pbr" | "asset_overrides" => Reload::Map,
-        "ocean" | "grass" | "reef" | "md3_auto_lod" | "gpu_driven" | "world_gi" | "dynamic_gi" => Reload::MapToEnable,
+        "grass" | "md3_auto_lod" | "gpu_driven" | "world_gi" | "dynamic_gi" => Reload::MapToEnable,
         "reflections" => Reload::MapToRaise,
         "render_backend" | "gpu_adapter" | "display_mode" | "resolution" | "hdr_output" => Reload::Renderer,
         _ => Reload::None,

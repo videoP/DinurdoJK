@@ -13,7 +13,6 @@ struct SeaDetailParams {
 	float2 offset;
 	float gustAmount;
 	float slickAmount;
-	float streakAmount;
 };
 
 struct CausticsParams {

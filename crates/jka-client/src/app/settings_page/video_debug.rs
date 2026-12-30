@@ -114,7 +114,7 @@ impl App {
         rows.reset_by(on_off(d.draw_entities), vreset(u::VIDEO_ROW_DRAW_ENTITIES));
         rows.choice(step(u::VIDEO_ROW_CULL_DEBUG, v.cull_debug.index()), "Cull rejection debug",
             "Why geometry was culled. Counters only keeps the scene unobstructed. Hi-Z only shows magenta dots for GPU wall occlusion; Rejection reasons also shows frustum, PVS and area rejections. Dots never accumulate into a solid fill.",
-            "", &CULL_LABELS, v.cull_debug.index());
+            "r_cullDebug", &CULL_LABELS, v.cull_debug.index());
         rows.reset_by(CULL_LABELS[d.cull_debug.index().min(3)], vreset(u::VIDEO_ROW_CULL_DEBUG));
 
         rows.section("Performance");

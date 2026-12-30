@@ -92,6 +92,8 @@ pub fn shader_source() -> String {
         crate::river_composite::TRACE_SHADER,
         crate::river_composite::SHADER,
         include_str!("slang/underwater_optics.slang"),
+        // The ocean's and the lakes' waterline.
+        include_str!("../../jka-client-core/src/shader_modules/slang/tidewater/djk_shared/tw_meniscus.slang"),
         include_str!("slang/river_underwater.slang"),
         jka_water::river::NORMAL_CODEC_SLANG,
         include_str!("slang/river_far.slang"),
@@ -115,7 +117,8 @@ pub struct ViewUniform {
     pub forward: [f32; 4],
     /// Screen right in xyz, Fluid Ninja material time in w.
     pub right: [f32; 4],
-    /// Screen up in xyz. In w, 1 = Tidewater underwater effects (0 = the vanilla tint, no medium).
+    /// Screen up in xyz. In w, 1 = Tidewater underwater effects (0 = the vanilla tint, no medium), 2 = with the
+    /// waterline.
     pub up: [f32; 4],
     pub distortion: [f32; 4],
     pub sun_direction: [f32; 4],

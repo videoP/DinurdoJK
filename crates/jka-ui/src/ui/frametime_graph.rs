@@ -28,8 +28,9 @@ pub struct FrameGraphSummary {
     /// `r_cullDebug` counts.
     pub cull: Option<[u32; 5]>,
     /// Measured hardware VS invocations / clipped primitives / FS invocations.
-    /// Scope is the first primary BSP render pass (NOT all world passes).
+    /// Scope is the primary BSP draws (NOT blended world stages).
     pub bsp: Option<(u8, [u64; 3])>,
+    pub overdraw: Option<SceneOverdraw>,
     /// Measured VS / clipped primitives / FS for the OceanSurface interval, and
     /// the ocean occlusion query's samples passed (async, separate cadences).
     pub ocean: Option<([u64; 3], u64)>,
@@ -37,6 +38,17 @@ pub struct FrameGraphSummary {
     /// total, eligible, global, sky, fusion, ocean stage, sprite2, RGB3,
     /// special tcGen, glass, other. Disabled for active modes 0/1.
     pub fallback_map: Option<(u8, [u32; 11])>,
+}
+
+/// Pixel shader runs of each scene part divided by the rendered pixels. `None`
+/// = not drawn. Pixels rejected by early depth are not shaded, so not counted.
+#[derive(Clone, Copy, Default)]
+pub struct SceneOverdraw {
+    pub world: Option<f32>,
+    pub models: Option<f32>,
+    pub blended: Option<f32>,
+    pub ocean: Option<f32>,
+    pub effects: Option<f32>,
 }
 
 /// Named GPU passes shown in the renderer card, in `gpu` array order.
@@ -76,7 +88,7 @@ pub fn build_frame_time_graph_vertices(
         graph_strip(&mut p, g, oldest_to_newest, bucket_count, gpu_buckets, flags & bits::RENDERER != 0, &summary);
     }
     if let Some(r) = regions.renderer.filter(|_| flags & bits::RENDERER != 0) {
-        renderer_card(&mut p, r, width, height, gpu, &summary);
+        renderer_card(&mut p, r, gpu, &summary);
     }
 }
 
@@ -181,7 +193,7 @@ fn graph_strip(
 
 }
 
-fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Option<[Option<f32>; 11]>, sm: &FrameGraphSummary) {
+fn renderer_card(p: &mut Painter, r: Bounds, gpu: Option<[Option<f32>; 11]>, sm: &FrameGraphSummary) {
     let s = p.scale;
     card_fit(p, r, |p, b| {
         let c = p.c;
@@ -210,10 +222,21 @@ fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Optio
 
         subhead(p, [x, y, w, SMALL_LINE * s], "FRAME AND WORLD", c.dim);
         y += SMALL_LINE * s;
-        let mut rows: Vec<(&str, String)> = Vec::with_capacity(11);
+        let mut rows: Vec<(&str, String)> = Vec::with_capacity(12);
         let d = sm.history.distribution;
         rows.push(("FRAME", format!("P50 {} · P80 {} · P95 {} · P99 {} · N {}{}", fmt_ms(d.p50_ms), fmt_ms(d.p80_ms),
             fmt_ms(d.p95_ms), fmt_ms(d.p99_ms), d.count, if d.capacity_limited { " · CAP" } else { "" })));
+        rows.push(("OVERDRAW", match sm.overdraw {
+            Some(o) => {
+                let parts = [("WORLD", o.world), ("MODELS", o.models), ("BLEND", o.blended), ("OCEAN", o.ocean), ("FX", o.effects)];
+                let mut text = format!("{:.2}×", parts.iter().filter_map(|(_, v)| *v).sum::<f32>());
+                for (name, value) in parts {
+                    if let Some(value) = value { text.push_str(&format!(" · {name} {value:.2}")); }
+                }
+                text
+            }
+            None => "--".to_owned(),
+        }));
         if let Some(raw) = sm.cpu {
             rows.push(("CPU RAW", format!("PREP {} · ACQ {} · ENC {} · SUB {} · PRES {}", fmt_ms(raw[0] as f32),
                 fmt_ms(raw[1] as f32), fmt_ms(raw[2] as f32), fmt_ms(raw[3] as f32), fmt_ms(raw[4] as f32))));
@@ -222,11 +245,11 @@ fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Optio
         rows.push(("APP TICK", format!("{} · ACTIVE {} · P95 {} · P99 {} · MAX {} · SCENE AGE {}", fmt_ms(tick),
             fmt_ms(active), fmt_ms(p95), fmt_ms(p99), fmt_ms(max), fmt_ms(sm.scene_age_ms))));
         if let Some(shader) = sm.shader {
-            let [general, special, minimal, shared, generated] = shader.binds;
+            let [general, special, minimal, generated, uber] = shader.binds;
             rows.push(("SHADER", format!("MODE {}/{} · BATCHES {} · PSOS GEN {} SPEC {}",
                 shader.requested, shader.active, sm.scene.unwrap_or_default().world_draws,
                 sm.pipeline_counts.map_or(0, |v| v.0), sm.pipeline_counts.map_or(0, |v| v.1))));
-            rows.push(("BINDS", format!("GEN {general} · SPEC {special} · MIN {minimal} · SHARED {shared} · GENERATED {generated}")));
+            rows.push(("BINDS", format!("GEN {general} · SPEC {special} · MIN {minimal} · GENERATED {generated} · UBER {uber}")));
         }
         if let Some(scene) = sm.scene {
             rows.push(("SCENE", format!("WORLD TRI {} · MODEL TRI {} · CULLED PVS {} · VIEW {}", fmt_count(scene.world_triangles),
@@ -237,12 +260,9 @@ fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Optio
             rows.push(("CULL DEBUG", format!("VIS {visible} · FRUSTUM {frustum} · HI-Z {hiz} · PVS {pvs} · AREA {area}")));
         }
         rows.push(("PRIMARY BSP", match sm.bsp {
-            Some((mode, [vs, tris, fs])) => {
-                let screen = (f64::from(width) * f64::from(height)).max(1.0);
-                format!("MODE {mode} · VS {} · TRI {} · FS {} · {:.2}× SCREEN",
-                    fmt_count(vs), fmt_count(tris), fmt_count(fs), fs as f64 / screen)
-            }
-            None => "PIPELINE STATS -- · NOT MEASURED IN THIS BLEND MODE, OR WAITING".to_owned(),
+            Some((mode, [vs, tris, fs])) => format!("MODE {mode} · VS {} · TRI {} · FS {}",
+                fmt_count(vs), fmt_count(tris), fmt_count(fs)),
+            None => "PIPELINE STATS -- · UNSUPPORTED OR WAITING".to_owned(),
         }));
         if let Some(([vs, tris, fs], passed)) = sm.ocean {
             let ratio = if passed > 0 { format!("{:.2}×", fs as f64 / passed as f64) } else { "--".to_owned() };
@@ -263,7 +283,7 @@ fn renderer_card(p: &mut Painter, r: Bounds, width: u32, height: u32, gpu: Optio
             y += LINE * s;
         }
         if y + SMALL_LINE * s <= limit {
-            p.text([x, y, w, SMALL_LINE * s], "FS INCLUDES OVERDRAW + HELPER LANES · NOT TEXEL OR RAM TRAFFIC", size::MICRO, c.faint);
+            p.text([x, y, w, SMALL_LINE * s], "OVERDRAW = SCENE PIXEL SHADER RUNS / RENDERED PIXELS, WITH HELPER LANES", size::MICRO, c.faint);
             y += SMALL_LINE * s;
         }
         y - b[1]

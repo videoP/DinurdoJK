@@ -100,11 +100,12 @@ fn tilt_jiggle_normals(
 
 fn glm_ao_source(
     asset: &PlayerSurfaceAsset,
+    gla: &GlaAnimation,
     bones: &Arc<Vec<crate::renderer::Ghoul2GpuBone>>,
     axis: [[f32; 3]; 3], origin: [f32; 3],
 ) -> Option<Arc<crate::renderer::GlmAoSource>> {
     let mesh = asset.gpu_meshes.iter().find_map(Option::as_ref)?;
-    let groups = mesh.ao_groups();
+    let groups = mesh.ao_groups(gla);
     if groups.is_empty() { return None; }
     Some(Arc::new(crate::renderer::GlmAoSource {
         mesh_key: Arc::clone(&mesh.base_key), groups: Arc::clone(groups),
@@ -533,7 +534,7 @@ impl PlayerPresenter {
                     ao_glm: if self.ao_fields_enabled && !gpu_jiggle_surface
                         && !jiggle_profile.is_some_and(|p| p.affects_surface(lod_index, surface.surface_index))
                         && alpha_mode == DynamicModelAlphaMode::Opaque && !authored_glow {
-                        glm_ao_source(asset, &bones, axis, origin)
+                        glm_ao_source(asset, gla, &bones, axis, origin)
                     } else { None },
                     rt_skinned_key: self.rt_shadow_casters_enabled.then(|| Arc::clone(draw_key)),
                     ghoul2_gpu: Some(Ghoul2GpuSkinning {
@@ -745,7 +746,7 @@ impl PlayerPresenter {
                 lighting_origin: Some(origin),
                 rt_rigid: None,
                 ao_glm: if !ao_deformed && alpha_mode == DynamicModelAlphaMode::Opaque && !authored_glow {
-                    ao_bones.as_ref().and_then(|bones| glm_ao_source(asset, bones, axis, origin))
+                    ao_bones.as_ref().and_then(|bones| glm_ao_source(asset, gla, bones, axis, origin))
                 } else { None },
                 rt_skinned_key: self.rt_shadow_casters_enabled.then(|| {
                     Arc::clone(remesh.as_ref().map_or(&gpu_mesh.base_key, |r| &r.key))

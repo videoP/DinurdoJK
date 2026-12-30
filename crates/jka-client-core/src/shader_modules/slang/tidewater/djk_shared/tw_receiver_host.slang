@@ -22,7 +22,7 @@ struct HookFrame {
     float2 windDir;
 };
 struct UwMapParams { float2 origin0, origin1; float reach; };
-struct SeaDetailParams { float2 offset; float gustAmount, slickAmount, streakAmount; };
+struct SeaDetailParams { float2 offset; float gustAmount, slickAmount; };
 struct CausticsParams { float strength; };
 HookFrame twFrame() {
     HookFrame f;
@@ -33,7 +33,7 @@ HookFrame twFrame() {
     return f;
 }
 UwMapParams twMap() { UwMapParams p; p.origin0=twParams.map_origins.xy; p.origin1=twParams.map_origins.zw; p.reach=twParams.map_reach.x; return p; }
-SeaDetailParams twDetail() { SeaDetailParams p; p.offset=twParams.sea_detail0.xy; p.gustAmount=twParams.sea_detail0.z; p.slickAmount=twParams.sea_detail0.w; p.streakAmount=twParams.sea_detail1.x; return p; }
+SeaDetailParams twDetail() { SeaDetailParams p; p.offset=twParams.sea_detail0.xy; p.gustAmount=twParams.sea_detail0.z; p.slickAmount=twParams.sea_detail0.w; return p; }
 CausticsParams twCaustics() { CausticsParams p; p.strength=twParams.caustic.x; return p; }
 #define frame twFrame()
 #define uwMapParams twMap()

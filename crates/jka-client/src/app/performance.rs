@@ -35,11 +35,11 @@ impl App {
     /// renderer reports `mode` both requested and active with no world variant
     /// still compiling, so scripted measurements never sample a compile.
     pub(in crate::app) fn begin_shader_mode_wait(&mut self, arguments: &[&str]) {
-        let mode = arguments.first().and_then(|text| text.parse::<u8>().ok()).filter(|mode| *mode <= 5);
+        let mode = arguments.first().and_then(|text| text.parse::<u8>().ok()).filter(|mode| matches!(mode, 0 | 5 | 7 | 8));
         let timeout = arguments.get(1).map_or(Some(120.0), |text| text.parse::<f64>().ok())
             .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
         let (Some(mode), Some(timeout)) = (mode, timeout) else {
-            self.push_console_line("usage: waitshadermode <0-5> [timeout_seconds] [bake]".to_owned());
+            self.push_console_line("usage: waitshadermode <0|5|7|8> [timeout_seconds] [bake]".to_owned());
             return;
         };
         crate::pipeline_jobs::trace_readiness(format_args!("phase=wait-start mode={mode}"));
@@ -99,11 +99,12 @@ impl App {
             }
         }
         self.push_console_line(format!(
-            "[JKA SHADER MODE {}] mode={mode} requested={} active={} pending={} waited_ms={:.0} binds[general={} specialized={} minimal={} shared={} generated={}]",
+            "[JKA SHADER MODE {}] mode={mode} requested={} active={} pending={} waited_ms={:.0} binds[general={} specialized={} minimal={} generated={} ubershader={}]",
             if ready { "READY" } else { "TIMEOUT" },
             programs.requested, programs.active, programs.pending,
             elapsed.as_secs_f64() * 1000.0,
-            programs.binds[0], programs.binds[1], programs.binds[2], programs.binds[3], programs.binds[4],
+            programs.binds[0], programs.binds[1], programs.binds[2], programs.binds[3],
+            programs.binds[4],
         ));
     }
 
@@ -138,7 +139,7 @@ impl App {
         let max = sample.fps.iter().copied().fold(0.0, f64::max);
         let position = self.camera.position;
         let line = format!(
-            "[JKA PERF SAMPLE] label={} fps_avg={:.1} fps_min={:.1} fps_max={:.1} cpu_frame_avg={:.3}ms gpu_frame_avg={} windows={} view=({:.0} {:.0} {:.0}) yaw={:.1} pitch={:.1} world_programs={}spec/{}gen shader_mode={}/{} binds[general={} specialized={} minimal={} shared={} generated={}]",
+            "[JKA PERF SAMPLE] label={} fps_avg={:.1} fps_min={:.1} fps_max={:.1} cpu_frame_avg={:.3}ms gpu_frame_avg={} windows={} view=({:.0} {:.0} {:.0}) yaw={:.1} pitch={:.1} world_programs={}spec/{}gen shader_mode={}/{} binds[general={} specialized={} minimal={} generated={} ubershader={}]",
             sample.label,
             mean(&sample.fps).unwrap_or(0.0),
             min,
@@ -155,7 +156,8 @@ impl App {
             sample.world_program_binds.1,
             sample.world_shader_programs.requested, sample.world_shader_programs.active,
             sample.world_shader_programs.binds[0], sample.world_shader_programs.binds[1],
-            sample.world_shader_programs.binds[2], sample.world_shader_programs.binds[3], sample.world_shader_programs.binds[4],
+            sample.world_shader_programs.binds[2], sample.world_shader_programs.binds[3],
+            sample.world_shader_programs.binds[4],
         );
         self.push_console_line(line);
     }

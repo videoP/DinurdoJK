@@ -70,6 +70,8 @@ pub(in crate::cgame::player_presenter) const MAX_SKIN_BYTES: usize = 4 * 1024 * 
 /// `R_AddGhoulSurfaces`/`G2_ComputeLOD`.
 #[derive(Clone, Copy, Debug)]
 pub struct Ghoul2PresentationView {
+    /// Camera water contact supplied by client water surfaces outside the BSP.
+    pub in_surface_water: bool,
     pub(in crate::cgame::player_presenter) position: Vec3,
     pub(in crate::cgame::player_presenter) forward: Vec3,
     pub(in crate::cgame::player_presenter) right: Vec3,
@@ -94,6 +96,7 @@ impl Ghoul2PresentationView {
         }
         let up = right.cross(forward).normalize_or_zero();
         Self {
+            in_surface_water: false,
             position: Vec3::from_array(position),
             forward,
             right,

@@ -16,6 +16,11 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 const MERGE_GAP_VERTICES: u32 = 256;
 /// Past this many writes the gap doubles until they fit.
 const MAX_WRITES: usize = 64;
+/// While the sky's colour moves, about this many vertices are lit again per frame, in turn: a big map's
+/// props would otherwise all be written in one frame.
+const REGRADE_VERTICES: u32 = 8192;
+/// What sampling one prop's light costs, in vertices.
+const SAMPLE_VERTICES: u32 = 100;
 
 type Light = scene::ClassicEntityLight;
 
@@ -38,7 +43,8 @@ struct LightKey {
     linear: bool,
     relight: Option<EntitySunRelight>,
     weather: Option<EntityWeatherLight>,
-    map_grade: Option<EntityMapGrade>,
+    /// Its mode and strength; the colours reach the props in turn (`regrade`).
+    map_grade: Option<([f32; 4], bool)>,
 }
 
 /// Surfaces lit alike: one prop's, normally.
@@ -48,6 +54,12 @@ struct Group {
     min_light: bool,
     base: Option<Light>,
     base_serial: u64,
+    /// `StaticPropBuffer::grade_serial` of the grade in `base`.
+    grade_serial: u64,
+    /// The last `StaticPropBuffer::pass` that drew it.
+    seen: u64,
+    /// Of all its surfaces.
+    vertices: u32,
     light: Option<Light>,
     light_serial: u64,
 }
@@ -91,6 +103,13 @@ pub(in crate::renderer) struct StaticPropBuffer {
     visible_changed: bool,
     key: Option<LightKey>,
     key_serial: u64,
+    grade: Option<EntityMapGrade>,
+    grade_serial: u64,
+    /// Visible props still wait for `grade`.
+    grade_behind: bool,
+    /// Where in the visible list the next frame goes on.
+    grade_cursor: usize,
+    pass: u64,
     dlights: Vec<EntityDlight>,
     light_serial: u64,
     buffers: Option<(wgpu::Buffer, wgpu::Buffer)>,
@@ -216,10 +235,11 @@ impl StaticPropBuffer {
             let group = *groups.entry(key).or_insert_with(|| {
                 self.groups.push(Group {
                     origin, authored: surface.authored_lighting, min_light: surface.min_light,
-                    base: None, base_serial: 0, light: None, light_serial: 0,
+                    base: None, base_serial: 0, grade_serial: 0, seen: 0, vertices: 0, light: None, light_serial: 0,
                 });
                 self.groups.len() as u32 - 1
             });
+            self.groups[group as usize].vertices += surface.vertices.len() as u32;
             self.slots.push(Slot { group, position: 0, first_vertex: 0, first_index: 0,
                 index_count: surface.indices.len() as u32, baked: None });
         }
@@ -264,13 +284,14 @@ impl StaticPropBuffer {
         }
         let light_changed = self.update_light_key(light);
         let visible_changed = std::mem::take(&mut self.visible_changed);
-        if !(light_changed || vertices_lost || visible_changed) {
+        if !(light_changed || vertices_lost || visible_changed || self.grade_behind) {
             return (0, index_bytes);
         }
+        self.regrade(&frame.visible, light, REGRADE_VERTICES);
         let mut dirty = std::mem::take(&mut self.dirty);
         dirty.clear();
         for &index in &frame.visible {
-            let group_light = self.group_light(self.slots[index as usize].group, light);
+            let group_light = self.group_light(self.slots[index as usize].group, light, false);
             let slot = &self.slots[index as usize];
             if slot.baked.as_ref().is_none_or(|baked| !same_light(baked.as_ref(), group_light.as_ref())) {
                 dirty.push(slot.position);
@@ -288,7 +309,7 @@ impl StaticPropBuffer {
             let first_vertex = self.slots[self.layout[span.start as usize] as usize].first_vertex;
             for position in span {
                 let index = self.layout[position as usize] as usize;
-                let group_light = self.group_light(self.slots[index].group, light);
+                let group_light = self.group_light(self.slots[index].group, light, false);
                 super::prepare::append_classic_lit_vertices(
                     &mut scratch, &frame.set.surfaces[index].surface.vertices, group_light);
                 self.slots[index].baked = Some(group_light);
@@ -311,7 +332,7 @@ impl StaticPropBuffer {
             // A grid that already carries the relit probes ignores this; its stamp covers them.
             relight: light.relight.filter(|_| light.grid.is_some_and(|grid| !grid.sun_relight_cached())),
             weather: light.weather.cloned(),
-            map_grade: light.map_grade,
+            map_grade: light.map_grade.map(|grade| (grade.grade[0], grade.linear)),
         };
         let key_changed = self.key.as_ref() != Some(&key);
         if key_changed {
@@ -324,19 +345,53 @@ impl StaticPropBuffer {
             self.dlights.extend_from_slice(light.dlights);
         }
         if key_changed || dlights_changed { self.light_serial += 1; }
-        key_changed || dlights_changed
+        let grade_changed = self.grade != light.map_grade;
+        if grade_changed {
+            self.grade = light.map_grade;
+            self.grade_serial += 1;
+        }
+        key_changed || dlights_changed || grade_changed
     }
 
-    /// The same light the per-frame path computes for a surface of this group (`prepare`).
-    fn group_light(&mut self, group: u32, light: &StaticPropLight) -> Option<Light> {
-        let (key_serial, light_serial) = (self.key_serial, self.light_serial);
+    /// Gives the new grade to the next visible props, `budget` vertices of them, and to all that just came
+    /// into view.
+    fn regrade(&mut self, visible: &[u32], light: &StaticPropLight, budget: u32) {
+        self.pass += 1;
+        self.grade_behind = false;
+        let start = if self.grade_cursor < visible.len() { self.grade_cursor } else { 0 };
+        let mut spent = 0;
+        for at in (start..visible.len()).chain(0..start) {
+            let index = self.slots[visible[at] as usize].group;
+            let group = &mut self.groups[index as usize];
+            let appeared = group.seen + 1 < self.pass;
+            group.seen = self.pass;
+            // A group with an old key takes the grade when it is drawn.
+            if group.grade_serial == self.grade_serial || group.base_serial != self.key_serial { continue; }
+            if !appeared && spent >= budget {
+                self.grade_behind = true;
+                continue;
+            }
+            let (before, vertices) = (group.light, group.vertices);
+            let after = self.group_light(index, light, true);
+            if !appeared {
+                spent += SAMPLE_VERTICES + if same_light(before.as_ref(), after.as_ref()) { 0 } else { vertices };
+                self.grade_cursor = at + 1;
+            }
+        }
+    }
+
+    /// The same light the per-frame path computes for a surface of this group (`prepare`), with the grade
+    /// it has already unless `regrade`.
+    fn group_light(&mut self, group: u32, light: &StaticPropLight, regrade: bool) -> Option<Light> {
+        let (key_serial, light_serial, grade_serial) = (self.key_serial, self.light_serial, self.grade_serial);
         let group = &mut self.groups[group as usize];
-        if group.light_serial == light_serial { return group.light; }
+        let sample = group.base_serial != key_serial || (regrade && group.grade_serial != grade_serial);
+        if !sample && group.light_serial == light_serial { return group.light; }
         let lit = light.mode == EntityAmbientLightingMode::BspLightgridClassic
             || (group.authored && light.mode == EntityAmbientLightingMode::Off);
         let source = light.grid.zip(group.origin).filter(|_| lit);
-        if group.base_serial != key_serial {
-            group.base_serial = key_serial;
+        if sample {
+            (group.base_serial, group.grade_serial) = (key_serial, grade_serial);
             group.base = source.and_then(|(grid, origin)| sample_entity_base_light(grid, origin, light.relight, light.weather, light.map_grade.as_ref()));
         }
         group.light_serial = light_serial;
@@ -417,6 +472,43 @@ mod tests {
         assert_eq!(buffer.runs().len(), 2, "batching off keeps one draw per surface");
         buffer.sync(None, true);
         assert_eq!((buffer.vertex_base(), buffer.index_base(), buffer.runs().len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_moving_grade_reaches_the_props_in_turn_and_new_ones_at_once() {
+        let mut buffer = StaticPropBuffer::default();
+        buffer.install(&set());
+        let light = |sky: f32| {
+            let mut grade = [[0.0; 4]; 15];
+            grade[1][0] = sky;
+            StaticPropLight { grid: None, mode: EntityAmbientLightingMode::BspLightgridClassic, linear: true, relight: None,
+                weather: None, map_grade: Some(EntityMapGrade { grade, linear: true }), dlights: &[] }
+        };
+        // Draws one frame: a budget of one sample is one prop.
+        let frame = |buffer: &mut StaticPropBuffer, visible: &[u32], sky: f32| {
+            let light = light(sky);
+            buffer.update_light_key(&light);
+            buffer.regrade(visible, &light, 1);
+            for &index in visible { buffer.group_light(buffer.slots[index as usize].group, &light, false); }
+            visible.iter().filter(|&&index| {
+                buffer.groups[buffer.slots[index as usize].group as usize].grade_serial == buffer.grade_serial
+            }).count()
+        };
+        assert_eq!(frame(&mut buffer, &[0, 2], 1.0), 2, "the first light is whole");
+        assert_eq!(frame(&mut buffer, &[0, 2], 2.0), 1);
+        assert!(buffer.grade_behind);
+        assert_eq!(frame(&mut buffer, &[0, 2], 2.0), 2);
+        assert!(!buffer.grade_behind);
+        // Every frame a new grade: the turn passes on.
+        frame(&mut buffer, &[0, 2], 3.0);
+        frame(&mut buffer, &[0, 2], 4.0);
+        assert_eq!([0, 2].map(|slot: usize| buffer.groups[buffer.slots[slot].group as usize].grade_serial),
+            [buffer.grade_serial - 1, buffer.grade_serial]);
+        // Prop 0 leaves and comes back.
+        frame(&mut buffer, &[2], 5.0);
+        frame(&mut buffer, &[2], 6.0);
+        frame(&mut buffer, &[2, 0], 7.0);
+        assert_eq!(buffer.groups[buffer.slots[0].group as usize].grade_serial, buffer.grade_serial);
     }
 
     #[test]
